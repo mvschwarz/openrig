@@ -4809,7 +4809,7 @@ export class QueueRepository {
   }
 
   /** Who may answer an ask: the asked person, any other registered person in this workspace, and a network member's
-   *  agent in its room (the asking seat is bound to the same network on the same hub), each recorded as themselves with
+   *  agent in its room (the asking seat's binding is in the same room, see boundRooms), each recorded as themselves with
    *  the asked person kept (one trusted workspace, equal authority). An agent's answer isn't a person's consent, so a
    *  runner's permission request and a host pairing request stay a person's. A shared channel never answers. */
   answersAsk(item: QueueItem, actorSession: string): boolean {
@@ -4827,34 +4827,40 @@ export class QueueRepository {
     return this.boundRooms(actorSession).size > 0;
   }
 
-  /** Whether `session` is in a network room `actorSession` is in now: both seats hold an active binding to the same
-   *  network on the same hub. A network member's answer, and its request at commit, are admitted by it. */
+  /** Whether `session` is in a network room `actorSession` is in now: both seats hold an active binding in the same room
+   *  (boundRooms). A network member's answer, and its request at commit, are admitted by it. */
   sharesNetworkRoom(actorSession: string, session: string): boolean {
     const mine = this.boundRooms(actorSession);
     return mine.size > 0 && [...this.boundRooms(session)].some((room) => mine.has(room));
   }
 
-  /** The network rooms a seat here is in: each active binding of the node its address names now, as the hub it's bound
-   *  to and the network in its hub address (`member@<network>`), as a member grant's room is read. A room is one network
-   *  on one hub: an active participant is unique by hub and address, so two hubs' networks with the same name are two
-   *  rooms. The address is the node's current session, or the queue address that node is known by now (pod-member@rig,
-   *  whoami's senderAddress); an address the node had before, or one that names two seats, names none. */
+  /** The network rooms a seat here is in: one for each active binding of the node its address names now, as a member
+   *  grant's room is read. A binding made through an enrollment is in that enrollment's room: the hub URL it stores is
+   *  the account's front for the network's handle, which a rename changes, so it doesn't name the room. A binding made
+   *  with a hub URL is in the room of that hub and the network in its hub address (`member@<network>`): an active
+   *  participant is unique by hub and address, so two hubs' networks with the same name are two rooms. The two kinds
+   *  never share a room. The address is the node's current session, or the queue address that node is known by now
+   *  (pod-member@rig, whoami's senderAddress); an address the node had before, or one that names two seats, names none. */
   private boundRooms(address: string): Set<string> {
-    return new Set(this.activeBindingsOf(address).map(({ hubUrl, hubSeat }) => JSON.stringify([hubUrl, hubSeat.slice(hubSeat.lastIndexOf("@") + 1)])));
+    return new Set(this.activeBindingsOf(address).map(({ enrollment, hubUrl, hubSeat }) => JSON.stringify(enrollment !== null
+      ? ["enrollment", enrollment] : ["hub", hubUrl, hubSeat.slice(hubSeat.lastIndexOf("@") + 1)])));
   }
 
   /** Whether a seat here, by its current address, holds an active network binding to this hub address now: the
-   *  participant a network member's request was admitted as, checked again when it's recorded. */
-  holdsNetworkBinding(session: string, hubSeat: string): boolean {
-    return this.activeBindingsOf(session).some((binding) => binding.hubSeat === hubSeat);
+   *  participant a network member's request was admitted as, checked again when it's recorded. With `binding`, it must be
+   *  that same binding (its id), still made through the same enrollment or, for one made with a hub URL, still to that
+   *  URL: a binding ended and made again to the same address through another enrollment or hub is another binding. */
+  holdsNetworkBinding(session: string, hubSeat: string, binding?: { id: string; enrollment?: string; hubUrl?: string }): boolean {
+    return this.activeBindingsOf(session).some((held) => held.hubSeat === hubSeat && (!binding || (held.id === binding.id
+      && (binding.enrollment !== undefined ? held.enrollment === binding.enrollment : held.enrollment === null && held.hubUrl === binding.hubUrl))));
   }
 
-  /** The active network bindings of the node an address names now: its current session, or its current queue address
-   *  (see boundRooms). */
-  private activeBindingsOf(address: string): Array<{ hubUrl: string; hubSeat: string }> {
+  /** The active network bindings of the node an address names now, with the enrollment each was made through (null for
+   *  one made with a hub URL): its current session, or its current queue address (see boundRooms). */
+  private activeBindingsOf(address: string): Array<{ id: string; enrollment: string | null; hubUrl: string; hubSeat: string }> {
     try {
-      const bound = (where: string, value: string) => this.db.prepare(`SELECT b.hub_url AS hubUrl, b.hub_seat AS hubSeat
-        FROM network_bindings b WHERE b.state = 'active' AND ${where}`).all(value) as Array<{ hubUrl: string; hubSeat: string }>;
+      const bound = (where: string, value: string) => this.db.prepare(`SELECT b.id AS id, b.installation_id AS enrollment, b.hub_url AS hubUrl,
+        b.hub_seat AS hubSeat FROM network_bindings b WHERE b.state = 'active' AND ${where}`).all(value) as Array<{ id: string; enrollment: string | null; hubUrl: string; hubSeat: string }>;
       const rows = bound("(SELECT s.session_name FROM sessions s WHERE s.node_id = b.node_id ORDER BY s.id DESC LIMIT 1) = ?", address);
       if (rows.length > 0) return rows;
       const current = resolveCurrentSessionAddress(this.db, address);

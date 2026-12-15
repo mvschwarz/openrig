@@ -66,6 +66,15 @@ const SETTLING_VERBS = new Set<MissionControlVerb>(["approve", "deny", "resolve"
  *  commit (admitMember). */
 const NETWORK_MEMBER_ROUTE = "network-member";
 
+/** The binding a network member's request was admitted by, as its route's audit notes name it (`binding`): its id, and
+ *  the enrollment it was made through or, for one made with a hub URL, that URL. Null when the notes name one that can't
+ *  be read. */
+function admittedBinding(value: unknown): { id: string; enrollment?: string; hubUrl?: string } | null {
+  const { id, enrollment, hubUrl } = (value && typeof value === "object" ? value : {}) as Record<string, unknown>;
+  if (typeof id !== "string" || id === "" || (typeof enrollment !== "string" && typeof hubUrl !== "string")) return null;
+  return { id, ...(typeof enrollment === "string" ? { enrollment } : { hubUrl: hubUrl as string }) };
+}
+
 export class MissionControlWriteContractError extends Error {
   constructor(
     public readonly code: string,
@@ -1081,11 +1090,13 @@ export class MissionControlWriteContract {
   /**
    * A network member's request (its MCP answer route, `network-member`) acts only as its room is now, checked here at
    * commit: its MCP preflight read the room earlier, and a binding can end or move in between. Its seat still holds an
-   * active network binding, to the participant the request was admitted as (`hubSeat`, when the route names it); the row
-   * is its room's question (an ask a seat in that room sent, or a row a seat in that room holds parked on a person); and
-   * it isn't a person's own decision (a runner's permission request or a host pairing request). Anything else records
-   * nothing, and a request whose binding ended is never taken as an ordinary local seat's. Attribution is separate: an
-   * answer the agent recorded while bound stays its own.
+   * active network binding, to the participant the request was admitted as (`hubSeat`, when the route names it) and, when
+   * the route names the binding it was admitted by (`binding`: its id, and its enrollment or hub URL), that same binding:
+   * one ended and made again under the same spelling, through another enrollment or to another hub, is another network's
+   * participant. The row is its room's question (an ask a seat in that room sent, or a row a seat in that room holds parked
+   * on a person); and it isn't a person's own decision (a runner's permission request or a host pairing request). Anything
+   * else records nothing, and a request whose binding ended is never taken as an ordinary local seat's. Attribution is
+   * separate: an answer the agent recorded while bound stays its own.
    */
   private admitMember(input: MissionControlActionInput, row: QueueItem): void {
     const refuse = (why: string): never => {
@@ -1094,8 +1105,13 @@ export class MissionControlWriteContract {
     const actor = input.actorSession;
     if (!this.queueRepo.isNetworkMember(actor)) refuse(`${actor} has no active network binding now, so it doesn't act in a network's room.`);
     const admittedAs = input.auditNotes?.hubSeat;
-    if (typeof admittedAs === "string" && !this.queueRepo.holdsNetworkBinding(actor, admittedAs)) {
-      refuse(`${actor} isn't bound to ${admittedAs} now, the participant this request was admitted as.`);
+    // A request from before the binding was named carries the participant alone, which is checked as it was.
+    const admittedBy = input.auditNotes?.binding === undefined ? undefined : admittedBinding(input.auditNotes?.binding);
+    if (admittedBy === null) return refuse("The binding this request names can't be read, so it isn't admitted.");
+    if (typeof admittedAs === "string" && !this.queueRepo.holdsNetworkBinding(actor, admittedAs, admittedBy)) {
+      refuse(admittedBy
+        ? `${actor} doesn't hold binding ${admittedBy.id} to ${admittedAs} ${admittedBy.enrollment !== undefined ? `through enrollment ${admittedBy.enrollment}` : "with the same hub URL"} now, the binding this request was admitted by.`
+        : `${actor} isn't bound to ${admittedAs} now, the participant this request was admitted as.`);
     }
     if (runnerPermissionOrigin(row) || isHostPairingAsk(row)) refuse(`${row.qitemId} is a person's own decision, which a network member's agent doesn't settle.`);
     const parked = row.state === "blocked";

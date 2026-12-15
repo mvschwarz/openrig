@@ -65,12 +65,17 @@ describe("a network member's agent answers a person's question as itself", () =>
   });
   afterEach(() => { vi.unstubAllEnvs(); db.close(); rmSync(home, { recursive: true, force: true }); });
 
+  /** Bind a seat, ending its earlier binding: with a hub URL, or `through` an enrollment here (its id here, and the
+   *  account's installation its name was listed under), as rig network connect does. Each bind is a new binding. */
   function bindTo(nodeId: string, session: string, hubSeat: string, state: "active" | "revoked" | "disconnected" = "active",
-    hubUrl = "https://hub.example/mcp") {
+    hubUrl = "https://hub.example/mcp", through?: { enrollment: string; listedUnder: string }): string {
     db.prepare("UPDATE network_bindings SET state = 'disconnected' WHERE node_id = ? AND state = 'active'").run(nodeId);
-    db.prepare(`INSERT INTO network_bindings (id, node_id, local_session, hub_url, hub_seat, state, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`)
-      .run(`netb-${Math.random().toString(16).slice(2)}`, nodeId, session, hubUrl, hubSeat, state);
+    const id = `netb-${Math.random().toString(16).slice(2)}`;
+    db.prepare(`INSERT INTO network_bindings (id, node_id, local_session, hub_url, hub_seat, state, created_at, updated_at, installation_id,
+      participant_name, account_installation_id) VALUES (?, ?, ?, ?, ?, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', ?, ?, ?)`)
+      .run(id, nodeId, session, hubUrl, hubSeat, state, through?.enrollment ?? null, through ? hubSeat.slice(0, hubSeat.indexOf("@")) : null,
+        through?.listedUnder ?? null);
+    return id;
   }
   const bind = (state: "active" | "revoked" | "disconnected") => bindTo(agentNode, AGENT, "helper@crew", state);
   const register = (...ids: string[]) => {
@@ -303,5 +308,76 @@ describe("a network member's agent answers a person's question as itself", () =>
     expect(last(sams.qitemId)).toMatchObject({ state: "done", actor_session: AGENT });
     expect(repo.deliveryOutcomeFor(sams.qitemId)?.outcome).toBe("posted");
     expect(repo.list({ limit: 100, state: "done" }).find((item) => item.qitemId === sams.qitemId)?.deliveryOutcome).toBe("posted");
+  });
+
+  // Enrollments here (rig network enroll): each has the account's installation id for this instance in its network. A seat
+  // connected through one stores the account's front for the network's handle as its hub URL.
+  const ONE = `ins${"a".repeat(26)}`;
+  const TWO = `ins${"b".repeat(26)}`;
+  const FIRST = "neti-00000000000000000001";
+  const SECOND = "neti-00000000000000000002";
+  const FRONT = "https://account.example/n/crew/mcp";
+  const enroll = (id: string, accountInstallation: string, site: string) => db.prepare(`INSERT INTO network_installations (id, site, installation_id,
+    allow_http, created_at) VALUES (?, ?, ?, 0, '2026-01-01T00:00:00Z')`).run(id, site, accountInstallation);
+
+  it("a member's request names the binding it was admitted by: that binding ended and made again before the answer is recorded, as a new row or in place, records nothing", async () => {
+    register("sam");
+    enroll(FIRST, ONE, "https://account.example");
+    enroll(SECOND, TWO, "https://account-two.example");
+    const admitted = bindTo(agentNode, AGENT, "helper@crew", "active", FRONT, { enrollment: FIRST, listedUnder: ONE });
+    bindTo(askerNode, ASKER, "writer@crew", "active", FRONT, { enrollment: FIRST, listedUnder: ONE });
+    // As the member's MCP connection sends it: the participant and the binding it was admitted by.
+    const asMember = (qitemId: string, binding: Record<string, unknown>) => act({ verb: "answer", qitemId, actorSession: AGENT, decision: "Ship it",
+      auditNotes: { ...MEMBER, hubSeat: "helper@crew", binding } });
+    const notAdmitted = { status: 400, body: { error: "answer_not_recorded", message: expect.stringContaining("the binding this request was admitted by") } };
+    const byEnrollment = { id: admitted, enrollment: FIRST, basis: "installation" };
+    // The binding it holds: recorded, with that binding beside the answer.
+    const recorded = await ask("sam@external");
+    expect((await asMember(recorded.qitemId, byEnrollment)).status).toBe(200);
+    expect(audit(recorded.qitemId).notes).toMatchObject({ hubSeat: "helper@crew", binding: byEnrollment });
+    // Revoked after the request was read, then connected again under the same spelling, through the same enrollment and
+    // front: a new binding, so the same participant and room, but not the binding the request was admitted by.
+    const pending = await ask("sam@external");
+    bindTo(agentNode, AGENT, "helper@crew", "revoked", FRONT, { enrollment: FIRST, listedUnder: ONE });
+    const again = bindTo(agentNode, AGENT, "helper@crew", "active", FRONT, { enrollment: FIRST, listedUnder: ONE });
+    expect(await asMember(pending.qitemId, byEnrollment)).toMatchObject(notAdmitted);
+    expect(repo.getById(pending.qitemId)?.state).toBe("pending");
+    // A binding that kept its row and moved to another enrollment isn't the one a request was admitted by either.
+    db.prepare("UPDATE network_bindings SET installation_id = ?, account_installation_id = ? WHERE id = ?").run(SECOND, TWO, again);
+    expect(await asMember(pending.qitemId, { id: again, enrollment: FIRST, basis: "installation" })).toMatchObject(notAdmitted);
+    expect(repo.getById(pending.qitemId)?.state).toBe("pending");
+    // A binding made with a hub URL is named by that URL: the same row moved to another hub, with the asking seat, isn't it.
+    const direct = bindTo(agentNode, AGENT, "helper@crew");
+    bindTo(askerNode, ASKER, "writer@crew");
+    const byHub = { id: direct, hubUrl: "https://hub.example/mcp", basis: "hub-binding" };
+    const onHub = await ask("sam@external");
+    expect((await asMember(onHub.qitemId, byHub)).status).toBe(200);
+    db.prepare("UPDATE network_bindings SET hub_url = ? WHERE state = 'active' AND node_id IN (?, ?)").run(SECOND_HUB, agentNode, askerNode);
+    expect(await asMember(pending.qitemId, byHub)).toMatchObject(notAdmitted);
+    // A binding named in a shape that can't be read admits nothing.
+    expect(await asMember(pending.qitemId, { basis: "assumed" })).toMatchObject({ status: 400, body: { error: "answer_not_recorded" } });
+    expect(repo.getById(pending.qitemId)?.state).toBe("pending");
+    // A request that names only its participant, as one sent before the binding was named, is checked as before: the
+    // seat is still bound to that participant, in the asking seat's room, so it's recorded.
+    expect((await act({ verb: "answer", qitemId: pending.qitemId, actorSession: AGENT, decision: "Ship it",
+      auditNotes: { ...MEMBER, hubSeat: "helper@crew" } })).status).toBe(200);
+  });
+
+  it("a seat connected through an enrollment is in that enrollment's room, whatever front its binding stores; a seat bound with a hub URL isn't, even to the same front", async () => {
+    register("sam");
+    enroll(FIRST, ONE, "https://account.example");
+    // The agent was connected before the network's handle was renamed and the asker after, so their fronts differ.
+    bindTo(agentNode, AGENT, "helper@crew", "active", FRONT, { enrollment: FIRST, listedUnder: ONE });
+    bindTo(askerNode, ASKER, "writer@crew", "active", "https://account.example/n/crew-renamed/mcp", { enrollment: FIRST, listedUnder: ONE });
+    const direct = "direct@team";
+    bindTo(seat("direct.seat", direct), direct, "direct@crew", "active", FRONT);
+    const fromAsker = await ask("sam@external");
+    const fromDirect = await ask("sam@external", direct);
+    expect(repo.answersAsk(fromAsker, AGENT)).toBe(true);
+    expect(repo.answersAsk(fromDirect, AGENT)).toBe(false);
+    expect((await act({ verb: "answer", qitemId: fromAsker.qitemId, actorSession: AGENT, decision: "Ship it", auditNotes: MEMBER })).status).toBe(200);
+    expect(await act({ verb: "answer", qitemId: fromDirect.qitemId, actorSession: AGENT, decision: "Ship it", auditNotes: MEMBER }))
+      .toMatchObject({ status: 400, body: { error: "answer_not_recorded" } });
+    expect(replies(fromDirect.qitemId)).toHaveLength(0);
   });
 });

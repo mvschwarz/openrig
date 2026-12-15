@@ -589,7 +589,7 @@ function scopeFor(access: McpAccess, seatOf: () => string | undefined): Scope {
   };
 }
 
-/** A network member's room: this instance's seats bound to the member's network on its hub, the caller's own among them,
+/** A network member's room: this instance's seats in its own binding's room (see McpAccess), the caller's own among them,
  *  each by every current name. Inside it the member has a teammate's reach, the same for every member: any room seat, and
  *  any item a room seat sends or is sent (a person's ask to or from one included); it may change any item addressed to a
  *  room seat (the daemon's claim still keeps one executor), and send to a room seat or a person. A seat that only shares
@@ -627,6 +627,13 @@ function roomRigs(room: NonNullable<McpAccess["room"]>): string[] {
 const ROOM_SEAT_IDENTITY = ["rigId", "rigName", "nodeId", "logicalId", "attachmentType", "podId", "podNamespace", "podLabel", "memberId",
   "memberLabel", "sessionName", "senderAddress", "runtime", "networkBinding"] as const;
 
+/** How a member's binding was known to be its grant's, in words, beside `basis` in its rig_whoami. */
+const ROOM_BINDING_BASIS: Record<NonNullable<McpAccess["room"]>["binding"]["basis"], string> = {
+  installation: "The grant named the installation this binding was made through, so this seat is that network's participant.",
+  "hub-binding": "This binding was made with a hub URL, so it records no installation to check the grant's against; it's the one such binding here with this participant's address.",
+  assumed: "The grant service named no installation, so this seat was taken as the one binding here with this participant's address, without checking which network's it is.",
+};
+
 /** rig_whoami for a network member, chosen field by field rather than passed through, so this instance's own workspace (its
  *  repositories, workspace and knowledge roots) and its local files (the seat's folder, its transcript) never come with
  *  it: its bound seat's identity, with the room's seats as its only peers, edges and examples, and the room itself. A seat
@@ -642,6 +649,11 @@ function roomWhoami(data: unknown, room: NonNullable<McpAccess["room"]>): Record
     peers: Array.isArray(source.peers) ? source.peers.filter((peer) => named((peer as { sessionName?: unknown } | null)?.sessionName)) : [],
     ...(source.rosterState !== undefined ? { rosterState: source.rosterState } : {}),
   };
+  // The binding this connection was admitted by, and how it was known to be the grant's, so an assumed one shows as
+  // assumed. The daemon's own view of the seat's binding comes with it only while it's that same binding.
+  const shown = identity.networkBinding && typeof identity.networkBinding === "object" ? identity.networkBinding as Record<string, unknown> : {};
+  (out.identity as Record<string, unknown>).networkBinding = { ...(shown.id === room.binding.id ? shown : {}), id: room.binding.id, hubSeat: room.hubSeat,
+    ...(room.binding.enrollment ? { enrollment: room.binding.enrollment } : {}), basis: room.binding.basis, basisNote: ROOM_BINDING_BASIS[room.binding.basis] };
   const edges = source.edges as { outgoing?: unknown; incoming?: unknown } | null | undefined;
   const kept = (list: unknown, end: "to" | "from") => (Array.isArray(list) ? list : [])
     .filter((edge) => named(((edge as Record<string, { sessionName?: unknown } | undefined> | null)?.[end])?.sessionName));
@@ -883,12 +895,17 @@ export type McpAccess = {
     peerSeats?: readonly string[];
     throttle?: { retryAfterSeconds: number } };
   /** A member of a network this instance's seats are bound to (openrig.grant/v1 `connection: "member"`), acting as its own
-   *  bound seat: `seats`, the room, are this instance's seats bound to that network on the same hub (the caller's among
-   *  them), each by every current name (its session and its queue address); `rigs`, the rigs they're on; and `person`,
-   *  when the grant service names one, is the member's own person, for routing and attribution only. `unreadSeats`: how
-   *  many of the room's other seats couldn't be read for this request, and so are left out of it. Never beside
-   *  `external`. See roomScope. */
-  room?: { seats: readonly string[]; rigs: readonly string[]; hubSeat: string; networks: readonly string[]; person?: string; unreadSeats?: number };
+   *  bound seat: `seats`, the room, are this instance's seats in its binding's room (bound through the same enrollment, or
+   *  for a binding made with a hub URL, to the same network on the same hub; the caller's among them), each by every
+   *  current name (its session and its queue address); `rigs`, the rigs they're on; and `person`, when the grant service
+   *  names one, is the member's own person, for routing and attribution only. `binding` is the binding it was admitted
+   *  by: its id, the enrollment it was made through or, for one made with a hub URL, that URL, and how it was known to be
+   *  the grant's (`basis`: "installation" when the grant named that enrollment's installation, "hub-binding" for a
+   *  binding with no installation to compare, "assumed" when the grant named no installation and one binding had its
+   *  address). `unreadSeats`: how many of the room's other seats couldn't be read for this request, and so are left out
+   *  of it. Never beside `external`. See roomScope. */
+  room?: { seats: readonly string[]; rigs: readonly string[]; hubSeat: string; networks: readonly string[]; person?: string; unreadSeats?: number;
+    binding: { id: string; basis: "installation" | "hub-binding" | "assumed"; enrollment?: string; hubUrl?: string } };
 };
 
 /** The tool each external object/action pair offers. A pair not listed here offers nothing. */
@@ -2710,6 +2727,14 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
           const view = externalView(scope);
           const rows = res.data.filter((row) => scope.item(row)).map(withoutDaemonLinkedRows);
           const result = paged(mapResult({ ...res, data: view ? rows.map((row) => projectForExternal(row, view)) : rows }, undefined, { structured: true }));
+          // A member's room seats this request couldn't read aren't among the list's parties, so their items may be missing
+          // from it: said beside the rows, never read as no work. A list of its own seat's items has them all.
+          const seatsUnread = access?.room?.unreadSeats ?? 0;
+          if (seatsUnread > 0 && !owned && !mine && !result.isError) {
+            const message = `${seatsUnread} of the room's seats couldn't be read just now, so their items may be missing from this list. List again shortly.`;
+            return { ...result, content: [...result.content, { type: "text", text: message }],
+              structuredContent: { ...result.structuredContent, incomplete: { unreadSeats: seatsUnread, message } } };
+          }
           // An external caller's empty inbox says so in a line its assistant can repeat, naming the team as the person
           // knows it. The rows keep their shape; the line rides beside them, only when nothing narrowed the list. The
           // default list holds open items only, so its empty answer says no open requests, never none at all.
@@ -3366,13 +3391,18 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
           }));
           const viewed = results.flatMap((result) => "view" in result && result.view !== null ? [result.view] : []);
           const unread = results.flatMap((result) => "unread" in result ? [result.unread] : []);
+          // A room seat this request couldn't read isn't among the seats whose questions were read, so its questions are
+          // missing here: counted, never read as none.
+          const seatsUnread = room.unreadSeats ?? 0;
           const said = [
             unread.length ? `${unread.length} of the room's questions couldn't be read just now, so they aren't shown (unread); they may still be waiting. List again shortly.` : "",
+            seatsUnread ? `${seatsUnread} of the room's seats couldn't be read just now, so their questions aren't shown; they may still be waiting. List again shortly.` : "",
             read.cut ? "The daemon read only the newest 1,000 of the room's open questions to people, so older ones may not be shown." : "",
           ].filter(Boolean).join(" ");
           return mapResult({ status: 200, data: { person: personAddress, items: viewed.slice(0, QUESTION_LIST_LIMIT),
             ...(viewed.length > QUESTION_LIST_LIMIT ? { more: viewed.length - QUESTION_LIST_LIMIT } : {}),
-            ...(said ? { incomplete: { ...(unread.length ? { unread } : {}), ...(read.cut ? { cut: true } : {}), message: said } } : {}) } }, undefined, { structured: true });
+            ...(said ? { incomplete: { ...(unread.length ? { unread } : {}), ...(seatsUnread ? { unreadSeats: seatsUnread } : {}), ...(read.cut ? { cut: true } : {}),
+              message: said } } : {}) } }, undefined, { structured: true });
         }
         const found = await answerable();
         if (!Array.isArray(found)) return found;
@@ -3439,9 +3469,15 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         const notWaiting = (): TextResult => theirs
           ? refuse("not_waiting_on_person", `That question isn't waiting on ${askedOf ?? personAddress} any more: it's ${row!.state}.`, { state: row!.state, answered: row!.humanAnswers ?? null })
           : refuse("not_waiting_on_person", "That question isn't waiting on this connection's person: it was answered or closed, or it isn't theirs.");
+        // A member's open question whose seat isn't in the room as this request read it may be a room seat's that couldn't
+        // be read: whether it's the room's question is unknown now, so it's refused for now, never as not waiting.
+        const openRow = row !== null && (row.state === "pending" || row.state === "blocked");
+        if (room?.unreadSeats && row && openRow && !entry && scope?.session(row.state === "blocked" ? row.destinationSession : row.sourceSession) !== true) {
+          return refuse("questions_unavailable", `${room.unreadSeats} of the room's seats couldn't be read just now, and that question may be one of theirs, so it wasn't answered and nothing was recorded. Try again shortly.`);
+        }
         // Out of the person's view, only a row no longer open for any answer is asked about: an identical retry there
         // learns whether this same operation settled it. An open row out of view is never answered.
-        if (!row || (!entry && (row.state === "pending" || row.state === "blocked"))) return notWaiting();
+        if (!row || (!entry && openRow)) return notWaiting();
         // A settled park is back at work and a settled ask is done. The verb shapes only the daemon's fingerprint: the
         // operation id on its last action is what's checked.
         const verb = entry ? (entry.verb === "resolve" ? "resolve" : "answer") : row.state === "in-progress" ? "resolve" : "answer";
@@ -3465,8 +3501,9 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         const grant = access?.external?.grant;
         const route = { route: access?.external ? "external-assistant" : room ? "network-member" : "file-grant", assistantSeat: seatOf(), principal: access?.principal, ...(grant ? { grant: grant.id, grantVersion: grant.version } : {}),
           // A member's person is its association, never the actor; any other grant answers as its person. A member's names
-          // the participant it was admitted as, which the daemon checks its seat is still bound to when it records.
-          ...(room ? { association: room.person ? `${room.person}@external` : null, hubSeat: room.hubSeat } : { person: personAddress }) };
+          // the participant it was admitted as and the binding it was admitted by (its id, its enrollment or hub URL, and
+          // how it was known to be the grant's), which the daemon checks its seat still holds when it records.
+          ...(room ? { association: room.person ? `${room.person}@external` : null, hubSeat: room.hubSeat, binding: room.binding } : { person: personAddress }) };
         // One operation per submission, one id per step: a retry of the same answer to the same revision is recognised by
         // these ids, never by equal answers. A member's names its own seat too, since two members' grants can share a
         // principal and each answers as its own seat.

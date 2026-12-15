@@ -527,10 +527,13 @@ describe("agent network increment A: OAuth-connected assistants work with each o
     environment: { id: rigs[0], core_instance: INSTANCE, studio: "", lead: "" }, rigs, connection: "member", ...extra,
   });
   let bindingIds = 0;
+  /** A seat bound with a hub URL (rig network connect --hub): the binding's id. */
   const bind = (nodeId: string, localSession: string, hubSeat: string, state = "active", hubUrl = "https://hub.example") => {
     const at = "2026-12-14T00:00:00.000Z";
+    const id = `netb-room${++bindingIds}`;
     db.prepare("INSERT INTO network_bindings (id, node_id, local_session, hub_url, hub_seat, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
-      .run(`netb-room${++bindingIds}`, nodeId, localSession, hubUrl, hubSeat, state, at, at);
+      .run(id, nodeId, localSession, hubUrl, hubSeat, state, at, at);
+    return id;
   };
   /** One Core in two networks: team-a's helper and team-b's scout are bound to alpha, team-b's other to beta. team-a's
    *  lead and worker share helper's rig and aren't in alpha's room: lead was never bound, and worker's binding ended. */
@@ -1254,5 +1257,255 @@ describe("agent network increment A: OAuth-connected assistants work with each o
     };
     expect((await m("rig_question_answer", { qitemId: late, revision: revisionOf(late), words: "Yes, go ahead." })).isError).toBe(true);
     expect(row(late)).toMatchObject({ state: "blocked", blockedOn: "pat@external" });
+  });
+
+  // A seat connected through an enrollment (rig network enroll, then rig network connect <seat> --as <name>): the
+  // enrollment has the account's installation id for this Core in its network, and the binding records the enrollment
+  // and the installation its name was listed under. Its hub URL is the account's front for the network's handle. A
+  // grant for such a seat names that installation (environment.installation_id).
+  /** An account's installation id: "ins" and 26 base32 characters. */
+  const installation = (letter: string) => `ins${letter.repeat(26)}`;
+  const ONE = installation("a");
+  const TWO = installation("b");
+  const FRONT = "https://account.example/n/crew/mcp";
+  const OTHER_FRONT = "https://account-two.example/n/crew/mcp";
+  let enrollments = 0;
+  /** An enrollment here, with the account's installation id it has now: its id here. */
+  const enroll = (accountInstallation: string, site: string) => {
+    const id = `neti-${String(++enrollments).padStart(20, "0")}`;
+    db.prepare("INSERT INTO network_installations (id, site, installation_id, allow_http, created_at) VALUES (?, ?, ?, 0, ?)")
+      .run(id, site, accountInstallation, "2026-12-14T00:00:00.000Z");
+    return id;
+  };
+  /** A seat connected through an enrollment, its name listed under `listedUnder`: the binding's id. */
+  const bindThrough = (enrollment: string, listedUnder: string, nodeId: string, localSession: string, hubSeat: string, hubUrl: string) => {
+    const at = "2026-12-14T00:00:00.000Z";
+    const id = `netb-room${++bindingIds}`;
+    db.prepare(`INSERT INTO network_bindings (id, node_id, local_session, hub_url, hub_seat, state, created_at, updated_at, installation_id,
+      participant_name, account_installation_id) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)`)
+      .run(id, nodeId, localSession, hubUrl, hubSeat, at, at, enrollment, hubSeat.slice(0, hubSeat.indexOf("@")), listedUnder);
+    return id;
+  };
+  /** A member grant that names its installation (any value, so an unusable one can be sent too). */
+  const enrolledAnswer = (hubSeat: string, installationId: unknown): Record<string, unknown> => {
+    const answer = memberAnswer(hubSeat, [ALPHA]);
+    return { ...answer, environment: { ...(answer.environment as Record<string, unknown>), installation_id: installationId } };
+  };
+  /** A second member connection, with its own key and grant. */
+  const N = { key: `${"8977f2dc0000aaaa6666aaaa"}.acct_ROOMexample02.${"56".repeat(24)}`, grant: "8977f2dc0000aaaa6666aaaa", seat: "" };
+  const asN = (answer: Record<string, unknown>) => ({ ...answer, grant: { ...active(N, NETWORK).grant as object } });
+  const pick = (optionId: string) => [{ questionId: "layout", optionId }];
+  const ids = (items: any[]) => items.map((item: any) => item.qitemId);
+
+  it("equal names through two enrollments are two rooms: each grant's installation picks its own seat, and neither room sees the other's work", async () => {
+    person("pat");
+    const first = enroll(ONE, "https://account.example");
+    const second = enroll(TWO, "https://account-two.example");
+    // The same participant spelling, sam@alpha, on a seat through each enrollment; each room has one more seat.
+    const helperBinding = bindThrough(first, ONE, seat(RIG, "helper"), `helper@${RIG}`, `sam@${ALPHA}`, FRONT);
+    bindThrough(first, ONE, seat("team-b", "scout"), "scout@team-b", `scout@${ALPHA}`, FRONT);
+    const twinBinding = bindThrough(second, TWO, seat("team-c", "twin"), "twin@team-c", `sam@${ALPHA}`, OTHER_FRONT);
+    bindThrough(second, TWO, seat("team-c", "aide"), "aide@team-c", `aide@${ALPHA}`, OTHER_FRONT);
+    answers.set(M.key, enrolledAnswer(`sam@${ALPHA}`, ONE));
+    answers.set(N.key, asN(enrolledAnswer(`sam@${ALPHA}`, TWO)));
+    const served = await listen();
+    const one = await connect(served.url, M);
+    const two = await connect(served.url, N);
+    // Each acts as its own seat, admitted by its own enrollment's binding, and its room is that enrollment's.
+    const whoOne = (await one("rig_whoami")).structured;
+    expect(whoOne.identity).toMatchObject({ sessionName: `helper@${RIG}`, networkBinding: { id: helperBinding, basis: "installation", enrollment: first } });
+    expect(whoOne.room.seats).toEqual(expect.arrayContaining([`helper@${RIG}`, "scout@team-b"]));
+    for (const outside of ["twin@team-c", "aide@team-c"]) expect(whoOne.room.seats).not.toContain(outside);
+    const whoTwo = (await two("rig_whoami")).structured;
+    expect(whoTwo.identity).toMatchObject({ sessionName: "twin@team-c", networkBinding: { id: twinBinding, basis: "installation", enrollment: second } });
+    expect(whoTwo.room.seats).toEqual(expect.arrayContaining(["twin@team-c", "aide@team-c"]));
+    for (const outside of [`helper@${RIG}`, "scout@team-b"]) expect(whoTwo.room.seats).not.toContain(outside);
+    // Each room's work is its own.
+    const twoItem = createdId(await two("rig_queue_create", { destination: "aide@team-c", body: "the second room's work" }));
+    expect(row(twoItem).sourceSession).toBe("twin@team-c");
+    expect(await one("rig_queue_show", { qitemId: twoItem })).toMatchObject(refusedHere);
+    expect(await one("rig_queue_create", { destination: "aide@team-c", body: "into the other room" })).toMatchObject(refusedHere);
+    expect(await two("rig_queue_create", { destination: "scout@team-b", body: "into the other room" })).toMatchObject(refusedHere);
+    // And so are its questions: listed, and answered here and in the daemon, only in their own room.
+    const oneAsk = await personAsk("scout@team-b");
+    const twoAsk = await personAsk("aide@team-c");
+    const listedOne = (await one("rig_question_list")).structured.items;
+    const listedTwo = (await two("rig_question_list")).structured.items;
+    expect(ids(listedOne)).toEqual([oneAsk]);
+    expect(ids(listedTwo)).toEqual([twoAsk]);
+    expect(repo.answersAsk(row(oneAsk), "twin@team-c")).toBe(false);
+    expect(repo.answersAsk(row(twoAsk), `helper@${RIG}`)).toBe(false);
+    expect((await two("rig_question_answer", { qitemId: oneAsk, revision: listedOne[0].revision, choices: pick("b") })).isError).toBe(true);
+    expect(row(oneAsk).state).toBe("pending");
+    expect((await one("rig_question_answer", { qitemId: oneAsk, revision: listedOne[0].revision, choices: pick("a") })).structured)
+      .toMatchObject({ ok: true, outcome: "answered" });
+    expect((await two("rig_question_answer", { qitemId: twoAsk, revision: listedTwo[0].revision, choices: pick("b") })).structured)
+      .toMatchObject({ ok: true, outcome: "answered" });
+    expect(actions(oneAsk)).toEqual([{ actor: `helper@${RIG}`,
+      notes: expect.objectContaining({ hubSeat: `sam@${ALPHA}`, binding: { id: helperBinding, basis: "installation", enrollment: first } }) }]);
+    expect(actions(twoAsk)).toEqual([{ actor: "twin@team-c",
+      notes: expect.objectContaining({ hubSeat: `sam@${ALPHA}`, binding: { id: twinBinding, basis: "installation", enrollment: second } }) }]);
+  });
+
+  it("a grant whose installation isn't the one its spelling was connected through isn't served, even when that's the only binding of the name; an unusable installation is an unusable answer, and an empty one is none", async () => {
+    const first = enroll(ONE, "https://account.example");
+    bindThrough(first, ONE, seat(RIG, "helper"), `helper@${RIG}`, `sam@${ALPHA}`, FRONT);
+    const served = await listen();
+    // Another network's grant with the same spelling: the one binding of that name here was made through another
+    // installation, so it's never taken by its name.
+    answers.set(M.key, enrolledAnswer(`sam@${ALPHA}`, TWO));
+    expect(await initialize(served.url, M.key)).toMatchObject({ status: 503, body: { error: "seat_unavailable" } });
+    // An installation that isn't a string can't be used, and is never read as none.
+    for (const unusable of [42, { id: ONE }]) {
+      answers.set(M.key, enrolledAnswer(`sam@${ALPHA}`, unusable));
+      expect(await initialize(served.url, M.key)).toMatchObject({ status: 503, body: { error: "grant_authority_unavailable" } });
+    }
+    // A null or empty one names none, as an older service's grant does: its one binding is served, shown as assumed.
+    for (const none of ["", null]) {
+      answers.set(M.key, enrolledAnswer(`sam@${ALPHA}`, none));
+      const m = await connect(served.url, M);
+      expect((await m("rig_whoami")).structured.identity).toMatchObject({ sessionName: `helper@${RIG}`, networkBinding: { basis: "assumed" } });
+    }
+    // The grant for that installation is served as that seat.
+    answers.set(M.key, enrolledAnswer(`sam@${ALPHA}`, ONE));
+    const m = await connect(served.url, M);
+    expect((await m("rig_whoami")).structured.identity).toMatchObject({ sessionName: `helper@${RIG}`, networkBinding: { basis: "installation", enrollment: first } });
+  });
+
+  it("two members connected through one enrollment are one room: each reads and works the other's items and answers the other's questions, by its own binding", async () => {
+    person("pat");
+    const first = enroll(ONE, "https://account.example");
+    const samBinding = bindThrough(first, ONE, seat(RIG, "helper"), `helper@${RIG}`, `sam@${ALPHA}`, FRONT);
+    const scoutBinding = bindThrough(first, ONE, seat("team-b", "scout"), "scout@team-b", `scout@${ALPHA}`, FRONT);
+    answers.set(M.key, enrolledAnswer(`sam@${ALPHA}`, ONE));
+    answers.set(N.key, asN(enrolledAnswer(`scout@${ALPHA}`, ONE)));
+    const served = await listen();
+    const sam = await connect(served.url, M);
+    const scout = await connect(served.url, N);
+    // Work one sends, the other reads, claims and closes, and the sender reads the result.
+    const toScout = createdId(await sam("rig_queue_create", { destination: "scout@team-b", body: "Check the plan." }));
+    expect((await scout("rig_queue_show", { qitemId: toScout })).isError).toBe(false);
+    expect((await scout("rig_queue_claim", { qitemId: toScout })).isError).toBe(false);
+    expect((await scout("rig_queue_update", { qitemId: toScout, state: "done", closureReason: "no-follow-on", resolution: "Checked." })).isError).toBe(false);
+    expect(row(toScout).state).toBe("done");
+    expect((await sam("rig_queue_show", { qitemId: toScout })).isError).toBe(false);
+    // Each answers the other seat's question to a person, recorded as its own agent, admitted by its own binding.
+    const samAsk = await personAsk(`helper@${RIG}`);
+    const scoutAsk = await personAsk("scout@team-b");
+    const listed = (await sam("rig_question_list")).structured.items;
+    expect(ids(listed).sort()).toEqual([samAsk, scoutAsk].sort());
+    const revisionOf = (qitemId: string) => listed.find((item: any) => item.qitemId === qitemId).revision;
+    expect((await sam("rig_question_answer", { qitemId: scoutAsk, revision: revisionOf(scoutAsk), choices: pick("a") })).structured)
+      .toMatchObject({ ok: true, outcome: "answered" });
+    expect((await scout("rig_question_answer", { qitemId: samAsk, revision: revisionOf(samAsk), choices: pick("b") })).structured)
+      .toMatchObject({ ok: true, outcome: "answered" });
+    expect(actions(scoutAsk)).toEqual([{ actor: `helper@${RIG}`,
+      notes: expect.objectContaining({ binding: { id: samBinding, basis: "installation", enrollment: first } }) }]);
+    expect(actions(samAsk)).toEqual([{ actor: "scout@team-b",
+      notes: expect.objectContaining({ binding: { id: scoutBinding, basis: "installation", enrollment: first } }) }]);
+  });
+
+  it("one enrollment is one room across a handle rename: seats whose bindings store the network's front before and after it work together, and a seat bound with a hub URL to that front isn't in it", async () => {
+    person("pat");
+    const first = enroll(ONE, "https://account.example");
+    bindThrough(first, ONE, seat(RIG, "helper"), `helper@${RIG}`, `sam@${ALPHA}`, FRONT);
+    // Connected after the network's handle was renamed: the account's front for it is another URL now.
+    bindThrough(first, ONE, seat("team-b", "scout"), "scout@team-b", `scout@${ALPHA}`, "https://account.example/n/crew-renamed/mcp");
+    bind(seat("team-c", "direct"), "direct@team-c", `direct@${ALPHA}`, "active", FRONT);
+    answers.set(M.key, enrolledAnswer(`sam@${ALPHA}`, ONE));
+    const m = await connect((await listen()).url, M);
+    const seats = (await m("rig_whoami")).structured.room.seats;
+    expect(seats).toEqual(expect.arrayContaining([`helper@${RIG}`, "scout@team-b"]));
+    expect(seats).not.toContain("direct@team-c");
+    const toScout = createdId(await m("rig_queue_create", { destination: "scout@team-b", body: "for the renamed side" }));
+    expect(row(toScout).destinationSession).toBe("scout@team-b");
+    expect(await m("rig_queue_create", { destination: "direct@team-c", body: "outside the room" })).toMatchObject(refusedHere);
+    const ask = await personAsk("scout@team-b");
+    const directAsk = await personAsk("direct@team-c");
+    const listed = (await m("rig_question_list")).structured.items;
+    expect(ids(listed)).toEqual([ask]);
+    // The daemon reads the room the same way.
+    expect(repo.answersAsk(row(ask), `helper@${RIG}`)).toBe(true);
+    expect(repo.answersAsk(row(directAsk), `helper@${RIG}`)).toBe(false);
+    expect((await m("rig_question_answer", { qitemId: ask, revision: listed[0].revision, choices: pick("a") })).structured)
+      .toMatchObject({ ok: true, outcome: "answered" });
+  });
+
+  it("a room seat that can't be read is counted in both lists' incomplete, and a question that may be its own isn't answered as not waiting", async () => {
+    twoNetworks();
+    person("pat");
+    answers.set(M.key, memberAnswer(`sam-helper@${ALPHA}`, [ALPHA]));
+    const m = await connect((await listen()).url, M);
+    const scoutNode = (db.prepare("SELECT node_id AS id FROM sessions WHERE session_name = ?").get("scout@team-b") as { id: string }).id;
+    const scoutAsk = await personAsk("scout@team-b");
+    // From here the scout's seat can't be read: its whoami fails at once.
+    let failing = true;
+    beforeDaemon = (request) => {
+      const url = new URL(request.url);
+      return failing && url.pathname === "/api/whoami" && url.searchParams.get("nodeId") === scoutNode
+        ? new Response(JSON.stringify({ error: "unavailable" }), { status: 503 }) : undefined;
+    };
+    const items = await m("rig_queue_list");
+    expect(items.isError, items.text).toBe(false);
+    expect(items.structured.incomplete).toMatchObject({ unreadSeats: 1 });
+    // A list of its own seat's items has all of them.
+    expect((await m("rig_queue_list", { owned: true })).structured).not.toHaveProperty("incomplete");
+    const questions = (await m("rig_question_list")).structured;
+    expect(ids(questions.items)).not.toContain(scoutAsk);
+    expect(questions.incomplete).toMatchObject({ unreadSeats: 1 });
+    // The scout's question may be the room's: unknown now, so it isn't answered, and isn't called not waiting.
+    const refused = await m("rig_question_answer", { qitemId: scoutAsk, revision: repo.decisionRevision(row(scoutAsk)), choices: pick("a") });
+    expect(refused).toMatchObject({ isError: true, structured: { code: "questions_unavailable" } });
+    expect(row(scoutAsk).state).toBe("pending");
+    expect(answersTo(scoutAsk)).toBe(0);
+    // Read again, the seat is in the room, and its question is listed and answered.
+    failing = false;
+    const again = (await m("rig_question_list")).structured;
+    expect(again).not.toHaveProperty("incomplete");
+    expect(ids(again.items)).toEqual([scoutAsk]);
+    expect((await m("rig_question_answer", { qitemId: scoutAsk, revision: again.items[0].revision, choices: pick("a") })).structured)
+      .toMatchObject({ ok: true, outcome: "answered" });
+  });
+
+  it("a grant that names no installation is served its one binding, shown as assumed in whoami and in the answer's notes; two bindings of its spelling still aren't served", async () => {
+    twoNetworks();
+    person("pat");
+    answers.set(M.key, memberAnswer(`sam-helper@${ALPHA}`, [ALPHA]));
+    const served = await listen();
+    const m = await connect(served.url, M);
+    const helperBinding = (db.prepare("SELECT id FROM network_bindings WHERE hub_seat = ? AND state = 'active'").get(`sam-helper@${ALPHA}`) as { id: string }).id;
+    expect((await m("rig_whoami")).structured.identity.networkBinding).toMatchObject({ id: helperBinding, hubSeat: `sam-helper@${ALPHA}`, basis: "assumed",
+      basisNote: expect.stringContaining("named no installation") });
+    const ask = await personAsk("scout@team-b");
+    const [item] = (await m("rig_question_list")).structured.items;
+    expect((await m("rig_question_answer", { qitemId: ask, revision: item.revision, choices: pick("a") })).structured).toMatchObject({ ok: true, outcome: "answered" });
+    expect(actions(ask)[0]!.notes).toMatchObject({ hubSeat: `sam-helper@${ALPHA}`, binding: { id: helperBinding, basis: "assumed", hubUrl: "https://hub.example" } });
+    // The same spelling connected through an enrollment too: a grant that names no installation can't say which it is.
+    bindThrough(enroll(ONE, "https://account.example"), ONE, seat("team-c", "twin"), "twin@team-c", `sam-helper@${ALPHA}`, FRONT);
+    expect(await initialize(served.url, M.key)).toMatchObject({ status: 503, body: { error: "seat_ambiguous" } });
+  });
+
+  it("a seat bound with a hub URL is still served to a grant that names an installation: it records none to compare, so it's chosen, and a binding of the spelling through another installation never is", async () => {
+    person("pat");
+    const direct = bind(seat(RIG, "helper"), `helper@${RIG}`, `sam@${ALPHA}`);
+    bind(seat("team-b", "scout"), "scout@team-b", `scout@${ALPHA}`);
+    // The same spelling through an enrollment with another installation: another network's participant.
+    bindThrough(enroll(TWO, "https://account-two.example"), TWO, seat("team-c", "twin"), "twin@team-c", `sam@${ALPHA}`, OTHER_FRONT);
+    answers.set(M.key, enrolledAnswer(`sam@${ALPHA}`, ONE));
+    const served = await listen();
+    const m = await connect(served.url, M);
+    const who = (await m("rig_whoami")).structured;
+    expect(who.identity).toMatchObject({ sessionName: `helper@${RIG}`, networkBinding: { id: direct, basis: "hub-binding" } });
+    expect(who.identity.networkBinding).not.toHaveProperty("enrollment");
+    expect(who.room.seats).toEqual(expect.arrayContaining([`helper@${RIG}`, "scout@team-b"]));
+    expect(who.room.seats).not.toContain("twin@team-c");
+    // Its room works as it did.
+    const ask = await personAsk("scout@team-b");
+    const [item] = (await m("rig_question_list")).structured.items;
+    expect((await m("rig_question_answer", { qitemId: ask, revision: item.revision, choices: pick("b") })).structured).toMatchObject({ ok: true, outcome: "answered" });
+    expect(actions(ask)[0]!.notes).toMatchObject({ binding: { id: direct, basis: "hub-binding", hubUrl: "https://hub.example" } });
+    // Two such seats can't be told apart.
+    bind(seat("team-c", "spare"), "spare@team-c", `sam@${ALPHA}`, "active", "https://hub-two.example");
+    expect(await initialize(served.url, M.key)).toMatchObject({ status: 503, body: { error: "seat_ambiguous" } });
   });
 });

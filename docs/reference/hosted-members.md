@@ -504,22 +504,39 @@ A grant answered with `connection: "member"` is a member of a network this insta
 `rig network connect`), not an outside assistant. Its `seat` is the participant's address in the network's hub
 (`member@<network>`), and `rigs` names the networks it belongs to, which must include that one.
 
-- **Its seat is its own bound seat here:** the seat with an active network binding to that hub address. Without one (no
-  binding, or one that was disconnected or revoked), the request is refused with `seat_unavailable`. The grant doesn't
-  name its hub, so when that same address is bound here from two hubs, the request is refused with `seat_ambiguous`
-  rather than acting as either seat.
-- **Its room** is every seat on this instance with an active binding to its seat's network on the same hub: the network
-  in its hub address, on the hub its own seat is bound to. Two hubs' networks with the same name are two rooms. A seat
-  that only shares a rig or a machine with a bound seat isn't in it, and neither is another network's seat. Other
-  networks in `rigs` don't widen it: the daemon takes a member's answer only inside the network its own seat is bound to,
-  so the room shows only that network's work. To work in another network as well, the member uses that network's grant,
-  whose seat is bound there.
+- **Its seat is its own bound seat here:** the seat whose active network binding is the grant's participant. The grant
+  service names the account's installation for this instance in that network (`environment.installation_id`) when the
+  seat was connected through an enrollment (`rig network enroll`, then `rig network connect <seat> --as <name>`):
+  - With it, the seat is the one bound to that hub address through the enrollment that has that installation now. The
+    same address bound through another enrollment is another network's participant with the same spelling, so it's
+    never chosen, even when it's the only one here. With no such binding, a seat bound to that address with a hub URL
+    (`rig network connect <seat> --hub <url> --token-file <file>`) is chosen when there's exactly one: it records no
+    installation, so the grant neither confirms nor contradicts it.
+  - Without it (an older grant service), the seat is the one binding here to that hub address, taken as the grant's
+    without being checked against an installation.
+  - Two candidates are refused with `seat_ambiguous`, never chosen by a list's order. None (no binding, or one that was
+    disconnected or revoked) is refused with `seat_unavailable`. A null or empty value counts as none; any other value
+    that isn't a string is an answer the server can't use (`grant_authority_unavailable`).
+  - `rig_whoami`'s `identity.networkBinding` names the binding the connection was admitted by and how it was known to be
+    the grant's (`basis`): `installation`, `hub-binding`, or `assumed` when the grant named no installation.
+- **Its room** is every seat on this instance with an active binding in the same room as its own seat's. A binding made
+  through an enrollment is in that enrollment's room, whatever hub URL it stores: that URL is the account's front for the
+  network's handle, which a rename changes, so two seats connected through one enrollment before and after a rename are
+  still one room. A binding made with a hub URL is in the room of that network on that hub: the network in its hub
+  address, on the hub it's bound to, so two hubs' networks with the same name are two rooms. The two kinds never share a
+  room. A seat that only shares a rig or a machine with a bound seat isn't in it, and neither is another network's seat.
+  Other networks in `rigs` don't widen it: the daemon takes a member's answer only inside the room its own seat's binding
+  is in, so the room shows only that network's work. To work in another network as well, the member uses that network's
+  grant, whose seat is bound there.
   - A room seat is known by both of its current names: its session and its queue address (`senderAddress` in
     `rig whoami`, which differ for an attached seat). An item, ask or park under either one is the room's, in the
     member's reads and lists and in the daemon's answer check; a name the seat had before isn't.
   - The room is read on each request, a few seats at a time, within one budget for that request (5 seconds) that also
     ends when the request does. The member's own seat must be read; another room seat that can't be read in time is
-    left out of that request, and `rig_whoami`'s `room.unreadSeats` counts it.
+    left out of that request, and counted: `rig_whoami`'s `room.unreadSeats`, and `incomplete.unreadSeats` in
+    `rig_queue_list` (unless it lists only the member's own seat's items, which are all there) and `rig_question_list`.
+    `rig_question_answer` refuses an open question whose seat isn't in the room as that request read it while a room seat
+    is unread (`questions_unavailable`, try again), since it may be that seat's.
 - **What it reaches:**
   - Inside the room, it has a teammate's reach: it hands work to any room seat or a person, reads any item a room seat
     sends or is sent, and changes any item addressed to a room seat. The daemon's claim still lets only the item's own
@@ -566,12 +583,14 @@ A grant answered with `connection: "member"` is a member of a network this insta
   the answer ("associated with sam@external"), never shown as the one who answered. The answer keeps the delivery the
   person was asked by: a posted ask still reads posted after a member's agent answers it.
 - **The daemon checks a member's answer again when it records it,** by its room as it is then: the member's seat still
-  has an active network binding, to the participant the grant named, and the question is that room's (an ask a seat in
-  the room sent, or a row a seat in the room parked on a person), by any route: another network's ask, an unbound
-  seat's, or a park held outside the room isn't its room's. The seat is its node's current address; one the node had
-  before doesn't answer. A binding disconnected, revoked, or moved to another participant or network after the member's
-  request was read, but before the answer is recorded, records nothing, and the request is never taken as an ordinary
-  seat's. An answer it recorded before stays in the question's answers.
+  holds the same active binding it was admitted by (the answer's audit notes name it: its id, its enrollment or hub URL,
+  and its `basis`), to the participant the grant named, and the question is that room's (an ask a seat in the room
+  sent, or a row a seat in the room parked on a person), by any route: another network's ask, an unbound seat's, or a
+  park held outside the room isn't its room's. The seat is its node's current address; one the node had before doesn't
+  answer. A binding disconnected, revoked, or made again (to another participant or network, or to the same spelling
+  through another enrollment or hub) after the member's request was read, but before the answer is recorded, records
+  nothing, and the request is never taken as an ordinary seat's. An answer it recorded before stays in the question's
+  answers.
 - **What stays a person's:** a runner's permission request and a host pairing request. An agent's answer isn't a
   person's consent, so a member's agent doesn't list, answer or decide one: `rig_question_list` leaves it out,
   `rig_question_answer` and the daemon refuse it, and `rig_seat_decide_permission` isn't offered to a member. The asked
@@ -589,6 +608,8 @@ A grant answered with `connection: "member"` is a member of a network this insta
   packs, snapshots and telemetry belong to the whole instance; nobody brought them into the network, so a member isn't
   offered them. What a member can read is every room item and its evidence (above). Sharing the workspace into a room
   is a later feature.
-- **A member's grant doesn't name its hub.** Its room is taken from the one binding here to the grant's hub address, and
-  that binding's hub. When the same address is bound here from two hubs, the request is refused (`seat_ambiguous`)
-  rather than guessed.
+- **A grant without an installation is taken on trust.** A grant service that doesn't name its installation
+  (`environment.installation_id`) is served the one binding here to its hub address, shown as `basis: "assumed"`; when
+  that address is bound here more than once, the request is refused (`seat_ambiguous`) rather than guessed. A seat
+  connected with a hub URL records no installation, so a grant's installation can't confirm it either
+  (`basis: "hub-binding"`).
