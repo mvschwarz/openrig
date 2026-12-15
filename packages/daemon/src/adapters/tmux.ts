@@ -1,4 +1,5 @@
 import type { InputReadDiagnostic } from "../domain/input-read-diagnostic.js";
+import { isSessionAbsenceError, tmuxDiagnosticStart, tmuxReportedError } from "./tmux-diagnostics.js";
 import { DeliveryGuardError, type SeatDeliveryGuard } from "../domain/seat-delivery-guard.js";
 import { writeFile as fsWriteFile, unlink as fsUnlink, readFile as fsReadFile, mkdir as fsMkdir } from "node:fs/promises";
 import { accessSync, statSync, constants as fsConstants } from "node:fs";
@@ -240,11 +241,6 @@ function serverDiagnostic(error: unknown): string {
   return tmuxDiagnosticStart(message).split(/\r?\n/, 1)[0]!.trim();
 }
 
-/** Injected executors may retain exec's one-line command wrapper instead of stderr. */
-function tmuxDiagnosticStart(message: string): string {
-  return message.replace(/^Command failed:[^\r\n]*\r?\n/, "");
-}
-
 const TMUX_FIELD_SEPARATOR = "|";
 const SESSION_FORMAT = [
   "#{session_name}",
@@ -286,13 +282,6 @@ export function isNoServerError(err: unknown): boolean {
   return error instanceof Error && probeShowsNoServer({ state: "transport_unavailable", cause: error.message });
 }
 
-/** The error tmux reported, without the stdout an exec error carries: in a chain that stdout is the earlier panes'
- *  text, which an agent controls. Errors that kept no stderr classify on their message. */
-export function tmuxReportedError(err: unknown): unknown {
-  const stderr = (err as { execStderr?: unknown } | null)?.execStderr;
-  return typeof stderr === "string" ? new Error(stderr) : err;
-}
-
 /** No server answers on the socket: tmux's "no server running", or a socket that is missing or refuses, read from what
  *  tmux said (its stderr when the exec kept it, else the message past an exec's "Command failed" line). */
 function isServerMissingError(err: unknown): boolean {
@@ -300,12 +289,6 @@ function isServerMissingError(err: unknown): boolean {
   if (!(reported instanceof Error)) return false;
   const said = new Error(tmuxDiagnosticStart(reported.message).trim());
   return isNoServerError(said) || isTmuxTransportAbsentError(said);
-}
-
-export function isSessionAbsenceError(err: unknown): boolean {
-  if (!(err instanceof Error)) return false;
-  const msg = tmuxDiagnosticStart(err.message).toLowerCase();
-  return /^(?:session not found|can't find session|no current target|no sessions?)\b/.test(msg);
 }
 
 function isPaneAbsenceError(err: unknown): boolean {
