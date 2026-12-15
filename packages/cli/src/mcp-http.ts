@@ -419,14 +419,24 @@ async function nodeSeat(client: DaemonClient, seat: string): Promise<"found" | "
   return matches === 1 ? "found" : matches === 0 ? "absent" : unavailable(`${matches} nodes are named ${seat}`);
 }
 
-/** A member grant's room on this instance, read from the daemon's network bindings: the seats with an active binding to
- *  a participant of one of the grant's networks (a participant's hub address is `member@<network>`), and the caller's own
- *  seat, the one bound to the grant's hub address. A binding follows its node, so each seat is that node's current
- *  session, from whoami; a bound node with no session isn't in the room until it has one. Another network's bindings,
- *  and seats that only share a rig or a host with a bound seat, are never in it. */
-async function memberRoom(daemonUrl: string, member: MemberGrant, signal?: AbortSignal): Promise<{ seat: string; seats: string[] } | Refusal> {
+/** How many room seats memberRoom reads at once: a large room is read a few seats at a time, not all at once. */
+const ROOM_SEAT_READS = 8;
+
+/** A member grant's room on this instance, read from the daemon's network bindings within the request's budget
+ *  (`signal`, which every read here takes).
+ *  - Its own seat is the seat with an active binding to the grant's hub address. That must be one binding: the grant
+ *    doesn't name its hub, so the same address bound from two hubs is refused, never chosen by the list's order.
+ *  - The room is the seats with an active binding to that same network on that same hub. An active participant is unique
+ *    by hub and address, so two hubs' networks with one name are two rooms, and a seat that only shares a rig or a host
+ *    with a bound seat isn't in it.
+ *  - A binding follows its node, so each seat is that node's current names, from whoami: its session, the queue address
+ *    it's known by (senderAddress, which whoami checks resolves back to the node), and its rig. A bound node with no
+ *    session isn't in the room until it has one.
+ *  The own seat must be read. Another seat that can't be read in the budget is left out, never put in on a guess, and
+ *  counted. */
+async function memberRoom(daemonUrl: string, member: MemberGrant, signal: AbortSignal): Promise<{ seat: string; seats: string[]; rigs: string[]; unread: number } | Refusal> {
   const base = daemonUrl.replace(/\/+$/, "");
-  const get = (path: string) => fetch(`${base}${path}`, { signal: signal ?? AbortSignal.timeout(5_000) });
+  const get = (path: string) => fetch(`${base}${path}`, { signal });
   let listed: unknown;
   try {
     const res = await get("/api/network/bindings");
@@ -436,37 +446,57 @@ async function memberRoom(daemonUrl: string, member: MemberGrant, signal?: Abort
     return unavailable(`the network bindings couldn't be read: ${(err as Error).message}`);
   }
   if (!Array.isArray(listed)) return unavailable("the network bindings answered without a list");
-  const bound = listed.filter((binding): binding is { nodeId: string; hubSeat: string } => {
-    const { state, hubSeat, nodeId } = (binding ?? {}) as Record<string, unknown>;
-    return state === "active" && typeof nodeId === "string" && typeof hubSeat === "string"
-      && member.networks.includes(hubSeat.slice(hubSeat.lastIndexOf("@") + 1));
+  const networkOf = (hubSeat: string) => hubSeat.slice(hubSeat.lastIndexOf("@") + 1);
+  const active = listed.filter((binding): binding is { nodeId: string; hubSeat: string; hubUrl: string } => {
+    const { state, hubSeat, hubUrl, nodeId } = (binding ?? {}) as Record<string, unknown>;
+    return state === "active" && typeof nodeId === "string" && typeof hubSeat === "string" && typeof hubUrl === "string";
   });
-  const own = bound.find((binding) => binding.hubSeat === member.hubSeat);
+  const named = active.filter((binding) => binding.hubSeat === member.hubSeat);
   const notHere = { status: 503, error: "seat_unavailable", message: "This connection's seat isn't connected on this instance.",
     log: `The member grant named ${member.hubSeat}, which no active network binding here has a session for` };
-  if (!own) return notHere;
-  const sessionOf = async (nodeId: string): Promise<string | null | Refusal> => {
+  if (named.length === 0) return notHere;
+  if (named.length > 1) {
+    return { status: 503, error: "seat_ambiguous", message: "This connection's seat is connected here from more than one hub, and its grant doesn't say which, so it isn't served.",
+      log: `The member grant named ${member.hubSeat}, which ${named.length} active network bindings here have, on different hubs; the grant names no hub to choose by` };
+  }
+  const own = named[0]!;
+  const room = active.filter((binding) => binding.hubUrl === own.hubUrl && networkOf(binding.hubSeat) === networkOf(own.hubSeat));
+  type RoomSeat = { sessionName: string; senderAddress: string | null; rigName: string | null };
+  const seatOf = async (nodeId: string): Promise<RoomSeat | null | Refusal> => {
     try {
       const res = await get(`/api/whoami?${new URLSearchParams({ nodeId, compact: "1" }).toString()}`);
       if (res.status === 404) return null;
       if (!res.ok) return unavailable(`the seat of node ${nodeId} answered HTTP ${res.status}`);
-      const name = ((await res.json()) as { identity?: { sessionName?: unknown } }).identity?.sessionName;
-      return typeof name === "string" && name !== "" ? name : null;
+      const identity: Record<string, unknown> = ((await res.json()) as { identity?: Record<string, unknown> }).identity ?? {};
+      const { sessionName, senderAddress, rigName } = identity;
+      if (typeof sessionName !== "string" || sessionName === "") return null;
+      return { sessionName, senderAddress: typeof senderAddress === "string" && senderAddress !== "" ? senderAddress : null,
+        rigName: typeof rigName === "string" && rigName !== "" ? rigName : null };
     } catch (err) {
       return unavailable(`the seat of node ${nodeId} couldn't be read: ${(err as Error).message}`);
     }
   };
-  const seat = await sessionOf(own.nodeId);
-  if (seat === null) return notHere;
-  if (typeof seat !== "string") return seat;
-  // Another room seat that can't be read now is left out of this request's room, never put in on a guess.
-  const seats = new Set([seat]);
-  for (const nodeId of new Set(bound.map((binding) => binding.nodeId))) {
-    if (nodeId === own.nodeId) continue;
-    const other = await sessionOf(nodeId);
-    if (typeof other === "string") seats.add(other);
+  const seats = new Set<string>();
+  const rigs = new Set<string>();
+  const add = (seat: RoomSeat) => {
+    seats.add(seat.sessionName);
+    if (seat.senderAddress) seats.add(seat.senderAddress);
+    if (seat.rigName) rigs.add(seat.rigName);
+  };
+  const mine = await seatOf(own.nodeId);
+  if (mine === null) return notHere;
+  if ("status" in mine) return mine;
+  add(mine);
+  let unread = 0;
+  const others = [...new Set(room.map((binding) => binding.nodeId))].filter((nodeId) => nodeId !== own.nodeId);
+  for (let at = 0; at < others.length; at += ROOM_SEAT_READS) {
+    for (const other of await Promise.all(others.slice(at, at + ROOM_SEAT_READS).map(seatOf))) {
+      if (other === null) continue;
+      if ("status" in other) unread += 1;
+      else add(other);
+    }
   }
-  return { seat, seats: [...seats] };
+  return { seat: mine.sessionName, seats: [...seats], rigs: [...rigs].sort(), unread };
 }
 
 /** Provider-owned removal, separate from ordinary MCP work grants. Core treats every reference/token as opaque. */
@@ -493,7 +523,8 @@ export type McpHttpOptions = {
   grantService?: GrantServiceOptions;
   /** Resolve opaque credentials per request, instead of a grant service or token file. No fallback on failure. */
   resolver?: CallerResolver;
-  /** One budget for body reading, instance lookup, resolver and seat check (default 5000 ms). */
+  /** One budget for body reading, instance lookup, resolver and seat check (default 5000 ms); with a grant service, the
+   *  same budget for reading a member grant's room. */
   resolverTimeoutMs?: number;
   /** Endpoint-owned introduction and static resources, beside Core's caller-scoped guidance. */
   instructions?: McpInstructionExtension;
@@ -667,7 +698,7 @@ export async function startMcpHttpServer(opts: McpHttpOptions): Promise<{ url: s
     return caller;
   };
 
-  const serviceRequestCaller = async (req: http.IncomingMessage): Promise<AuthenticatedCaller | Refusal> => {
+  const serviceRequestCaller = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<AuthenticatedCaller | Refusal> => {
     const key = bearer(req);
     if (!key) return unauthenticated(NO_BEARER);
     if (!GRANT_KEY.test(key)) return unauthenticated(NOT_VALID_HERE);
@@ -676,12 +707,25 @@ export async function startMcpHttpServer(opts: McpHttpOptions): Promise<{ url: s
     const caller = await grantServiceCaller(service!, serviceUrl!, key, self);
     if (!("seat" in caller)) return caller;
     if (!caller.member) return checkedSeat(caller);
-    // A member acts as its own bound seat here, inside its room: the seat check is the binding's.
-    const room = await memberRoom(opts.daemonUrl, caller.member);
+    // A member acts as its own bound seat here, inside its room: the seat check is the binding's. The room is read within
+    // one budget, as a caller resolver's answer is: it ends when the request does, or after resolverTimeout, and every
+    // read in it stops then.
+    const budget = new AbortController();
+    const disconnect = () => { if (!res.writableFinished) budget.abort(); };
+    res.once("close", disconnect);
+    const timer = setTimeout(() => budget.abort(), resolverTimeout);
+    timer.unref();
+    let room: Awaited<ReturnType<typeof memberRoom>>;
+    try {
+      room = await memberRoom(opts.daemonUrl, caller.member, budget.signal);
+    } finally {
+      clearTimeout(timer);
+      res.off("close", disconnect);
+    }
     if ("status" in room) return room;
     return { seat: room.seat, principal: caller.principal, access: { ...caller.access,
-      room: { seats: room.seats, hubSeat: caller.member.hubSeat, networks: caller.member.networks,
-        ...(caller.member.person ? { person: caller.member.person } : {}) } } };
+      room: { seats: room.seats, rigs: room.rigs, hubSeat: caller.member.hubSeat, networks: caller.member.networks,
+        ...(caller.member.person ? { person: caller.member.person } : {}), ...(room.unread > 0 ? { unreadSeats: room.unread } : {}) } } };
   };
 
   const handle = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
@@ -790,7 +834,8 @@ export async function startMcpHttpServer(opts: McpHttpOptions): Promise<{ url: s
       ({ access, seat, seats, principal } = caller);
       authenticated = true;
     } else if (service) {
-      const caller = await serviceRequestCaller(req);
+      const caller = await serviceRequestCaller(req, res);
+      if (res.destroyed) return;
       if (!("seat" in caller)) { refuse(res, caller, bearer(req) !== undefined); return; }
       ({ access, seat, seats, principal } = caller);
       authenticated = true;

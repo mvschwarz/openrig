@@ -55,12 +55,16 @@ import {
 import { isHumanSeatSessionRef } from "../session-name.js";
 import { humanAnswerText, formatHumanAnswers, unansweredQuestions, type HumanAnswers } from "@openrig/work-rules/human-questions";
 import { nativeAnswerReach, nativePermissionHook, runnerPermissionOrigin } from "../runner-permissions.js";
+import { isHostPairingAsk } from "../hosts/pairing-ask.js";
 
 /** The terminal's act, which names no responder: the generic human seat the web UI also records, read as explicitly
  *  unattributed, never a person. */
 export const UNNAMED_PRIMARY_USER = UNATTRIBUTED_ACTOR;
 /** Verbs that settle what a person was asked. */
 const SETTLING_VERBS = new Set<MissionControlVerb>(["approve", "deny", "resolve", "answer"]);
+/** The route a network member's agent answers by (rig_question_answer's audit notes): such a request is admitted again at
+ *  commit (admitMember). */
+const NETWORK_MEMBER_ROUTE = "network-member";
 
 export class MissionControlWriteContractError extends Error {
   constructor(
@@ -255,7 +259,7 @@ export class MissionControlWriteContract {
     const parkedOn = source.state === "blocked" && source.blockedOn && isHumanSeatSessionRef(source.blockedOn) ? source.blockedOn : null;
     const asked = input.verb === "dismiss" ? source.destinationSession
       : parkedOn ?? (this.queueRepo.isPersonAddress(source.destinationSession) ? source.destinationSession : null);
-    const acting = this.asActor(input, runnerPermissionOrigin(source) && this.queueRepo.answersAsk(source, input.actorSession) ? null : asked);
+    const acting = this.asActor(input, runnerPermissionOrigin(source) && this.queueRepo.answersAsk(source, input.actorSession) ? null : asked, source);
     input = acting.input;
 
     // A runner's permission ask approved or denied from the Feed or Steering is the person's answer, as a click on its
@@ -445,7 +449,7 @@ export class MissionControlWriteContract {
     const source = this.requireMutableQitem(input.qitemId);
     // The same actor rule as every other verb: a channel never annotates, and the terminal's authority names the primary
     // user. An annotation settles no ask.
-    input = this.asActor(input, null).input;
+    input = this.asActor(input, null, source).input;
     const snapshot = snapshotQitem(source);
     const evaluatedAt = this.now().toISOString();
     let actionEntry: ReturnType<MissionControlActionLog["record"]> | null = null;
@@ -540,8 +544,9 @@ export class MissionControlWriteContract {
       );
     }
     // Only a person was asked; a typed gate has no asked person. Another registered person settles it as themselves, and
-    // the record names the person asked.
-    const acting = this.asActor(input, humanPark ? source.blockedOn : null);
+    // the record names the person asked. A network member's request is admitted again here (asActor), by the seat that
+    // parked the row: no await separates that check from the resume below.
+    const acting = this.asActor(input, humanPark ? source.blockedOn : null, source);
     input = acting.input;
 
     const evaluatedAt = this.now().toISOString();
@@ -648,7 +653,7 @@ export class MissionControlWriteContract {
     }
     const primaryUser = input.authority === "primary-user";
     // Any registered person answers any ask, recorded as themselves; a runner's request keeps its own notes.
-    input = this.asActor(input, runnerPermissionOrigin(ask) && this.queueRepo.answersAsk(ask, input.actorSession) ? null : ask.destinationSession).input;
+    input = this.asActor(input, runnerPermissionOrigin(ask) && this.queueRepo.answersAsk(ask, input.actorSession) ? null : ask.destinationSession, ask).input;
     // The asked person or another registered person answers, or the person at the terminal does on anyone's ask.
     if ((!this.queueRepo.answersAsk(ask, input.actorSession) && !primaryUser) || ask.humanIntent === "update" || !this.queueRepo.isPersonAddress(ask.destinationSession)) {
       throw new MissionControlWriteContractError("answer_not_recorded",
@@ -1038,9 +1043,11 @@ export class MissionControlWriteContract {
    * authority the terminal names no responder (its claimed actor is the Feed's recipient-derived value), so the act is
    * human@host, explicitly unattributed, never the default person or the claim, whether or not anyone is registered. A
    * shared channel never acts on a row, for any verb: its
-   * messages are correspondence, so the asking seat or the person at the terminal acts on a channel's row.
+   * messages are correspondence, so the asking seat or the person at the terminal acts on a channel's row. A network
+   * member's request is admitted again by its room as it is now (admitMember), whatever its seat's binding is.
    */
-  private asActor(input: MissionControlActionInput, asked: string | null): { input: MissionControlActionInput; note: string } {
+  private asActor(input: MissionControlActionInput, asked: string | null, item: QueueItem): { input: MissionControlActionInput; note: string } {
+    if (input.auditNotes?.route === NETWORK_MEMBER_ROUTE) this.admitMember(input, item);
     const channel = this.queueRepo.isSharedChannel(input.actorSession);
     if (input.authority !== "primary-user") {
       if (channel) {
@@ -1069,6 +1076,32 @@ export class MissionControlWriteContract {
       : actor === UNNAMED_PRIMARY_USER ? `; by someone at the terminal OpenRig can't name (${UNNAMED_PRIMARY_USER}), unattributed, on ${asked}'s ${row}`
       : `; by ${actor}, the primary user at the terminal, on ${asked}'s ${row}`;
     return { input: { ...input, actorSession: actor, writerRuntime: undefined, auditNotes }, note };
+  }
+
+  /**
+   * A network member's request (its MCP answer route, `network-member`) acts only as its room is now, checked here at
+   * commit: its MCP preflight read the room earlier, and a binding can end or move in between. Its seat still holds an
+   * active network binding, to the participant the request was admitted as (`hubSeat`, when the route names it); the row
+   * is its room's question (an ask a seat in that room sent, or a row a seat in that room holds parked on a person); and
+   * it isn't a person's own decision (a runner's permission request or a host pairing request). Anything else records
+   * nothing, and a request whose binding ended is never taken as an ordinary local seat's. Attribution is separate: an
+   * answer the agent recorded while bound stays its own.
+   */
+  private admitMember(input: MissionControlActionInput, row: QueueItem): void {
+    const refuse = (why: string): never => {
+      throw new MissionControlWriteContractError("answer_not_recorded", `${why} Nothing was recorded on qitem ${row.qitemId}.`, { qitemId: row.qitemId });
+    };
+    const actor = input.actorSession;
+    if (!this.queueRepo.isNetworkMember(actor)) refuse(`${actor} has no active network binding now, so it doesn't act in a network's room.`);
+    const admittedAs = input.auditNotes?.hubSeat;
+    if (typeof admittedAs === "string" && !this.queueRepo.holdsNetworkBinding(actor, admittedAs)) {
+      refuse(`${actor} isn't bound to ${admittedAs} now, the participant this request was admitted as.`);
+    }
+    if (runnerPermissionOrigin(row) || isHostPairingAsk(row)) refuse(`${row.qitemId} is a person's own decision, which a network member's agent doesn't settle.`);
+    const parked = row.state === "blocked";
+    if (parked && !(row.blockedOn && this.queueRepo.isPersonAddress(row.blockedOn))) refuse(`${row.qitemId} isn't parked on a person.`);
+    const owner = parked ? row.destinationSession : row.sourceSession;
+    if (!this.queueRepo.sharesNetworkRoom(actor, owner)) refuse(`${owner} isn't in ${actor}'s network room now, so this isn't its room's question.`);
   }
 
   private requireMutableQitem(qitemId: string): QueueItem {

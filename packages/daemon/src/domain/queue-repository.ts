@@ -103,7 +103,7 @@ import { stopBeforeStart } from "./seat-stop-before-start.js";
 import { resolveSessionNodeId } from "./queue-owner.js";
 import { DRAFT_HELD_REOFFER_MS } from "./draft-held-reoffer.js";
 /** A queue wake the draft-aware guard held for a draft in the input (#48). */
-import { physicalSessionName, SessionRegistry } from "./session-registry.js";
+import { physicalSessionName, resolveCurrentSessionAddress, SessionRegistry } from "./session-registry.js";
 import type { QueueWakeFacts } from "./draft-aware-delivery.js";
 import { derivePickup, INBOX_CHECKIN_WRITE_INTERVAL_MS, isTerminalPickupState, readPickupCompaction, type PickupCompactionReader, type PickupReceipt } from "./queue-pickup.js";
 import { withRecoveryIndex } from "./queue-recovery.js";
@@ -1157,6 +1157,9 @@ export interface QueueListOptions {
   /** Pick and order rows by their latest update instead of their creation, so a bounded window of closed items holds
    *  the ones closed most recently. */
   sortByUpdated?: boolean;
+  /** Only items one of these seats sent or is sent (a network member's room), each by its current addresses. Applied
+   *  with the other filters, before the result bound, so other seats' items never fill it. */
+  parties?: readonly string[];
 }
 
 /** Adds the exact, conjunctive tag predicates shared by the bounded list paths. */
@@ -4806,8 +4809,8 @@ export class QueueRepository {
   }
 
   /** Who may answer an ask: the asked person, any other registered person in this workspace, and a network member's
-   *  agent in its room (the asking seat is bound to one of the agent's networks), each recorded as themselves with the
-   *  asked person kept (one trusted workspace, equal authority). An agent's answer isn't a person's consent, so a
+   *  agent in its room (the asking seat is bound to the same network on the same hub), each recorded as themselves with
+   *  the asked person kept (one trusted workspace, equal authority). An agent's answer isn't a person's consent, so a
    *  runner's permission request and a host pairing request stay a person's. A shared channel never answers. */
   answersAsk(item: QueueItem, actorSession: string): boolean {
     if (item.destinationSession === actorSession) return true;
@@ -4815,26 +4818,49 @@ export class QueueRepository {
     const registry = this.readHumanRegistry();
     if (registry.ok && resolveRegisteredHumanAddress(actorSession, registry.entities) !== null) return true;
     if (runnerPermissionOrigin(item) || isHostPairingAsk(item)) return false;
-    const mine = this.boundNetworks(actorSession);
-    return [...this.boundNetworks(item.sourceSession)].some((network) => mine.has(network));
+    return this.sharesNetworkRoom(actorSession, item.sourceSession);
   }
 
   /** A seat here with an active network binding: a network member's agent, which answers a person's question in its
    *  room as itself, never as a person. A revoked or removed binding isn't one. */
   isNetworkMember(actorSession: string): boolean {
-    return this.boundNetworks(actorSession).size > 0;
+    return this.boundRooms(actorSession).size > 0;
   }
 
-  /** The networks a seat here is bound to: each active binding's network, from its hub address (`member@<network>`), as
-   *  a member grant's room is read. The seat is its node's current session, as whoami resolves it; an address the node
-   *  had before isn't it. */
-  private boundNetworks(session: string): Set<string> {
+  /** Whether `session` is in a network room `actorSession` is in now: both seats hold an active binding to the same
+   *  network on the same hub. A network member's answer, and its request at commit, are admitted by it. */
+  sharesNetworkRoom(actorSession: string, session: string): boolean {
+    const mine = this.boundRooms(actorSession);
+    return mine.size > 0 && [...this.boundRooms(session)].some((room) => mine.has(room));
+  }
+
+  /** The network rooms a seat here is in: each active binding of the node its address names now, as the hub it's bound
+   *  to and the network in its hub address (`member@<network>`), as a member grant's room is read. A room is one network
+   *  on one hub: an active participant is unique by hub and address, so two hubs' networks with the same name are two
+   *  rooms. The address is the node's current session, or the queue address that node is known by now (pod-member@rig,
+   *  whoami's senderAddress); an address the node had before, or one that names two seats, names none. */
+  private boundRooms(address: string): Set<string> {
+    return new Set(this.activeBindingsOf(address).map(({ hubUrl, hubSeat }) => JSON.stringify([hubUrl, hubSeat.slice(hubSeat.lastIndexOf("@") + 1)])));
+  }
+
+  /** Whether a seat here, by its current address, holds an active network binding to this hub address now: the
+   *  participant a network member's request was admitted as, checked again when it's recorded. */
+  holdsNetworkBinding(session: string, hubSeat: string): boolean {
+    return this.activeBindingsOf(session).some((binding) => binding.hubSeat === hubSeat);
+  }
+
+  /** The active network bindings of the node an address names now: its current session, or its current queue address
+   *  (see boundRooms). */
+  private activeBindingsOf(address: string): Array<{ hubUrl: string; hubSeat: string }> {
     try {
-      const bound = this.db.prepare(`SELECT b.hub_seat AS hubSeat FROM network_bindings b WHERE b.state = 'active'
-        AND (SELECT s.session_name FROM sessions s WHERE s.node_id = b.node_id ORDER BY s.id DESC LIMIT 1) = ?`).all(session) as Array<{ hubSeat: string }>;
-      return new Set(bound.map(({ hubSeat }) => hubSeat.slice(hubSeat.lastIndexOf("@") + 1)));
+      const bound = (where: string, value: string) => this.db.prepare(`SELECT b.hub_url AS hubUrl, b.hub_seat AS hubSeat
+        FROM network_bindings b WHERE b.state = 'active' AND ${where}`).all(value) as Array<{ hubUrl: string; hubSeat: string }>;
+      const rows = bound("(SELECT s.session_name FROM sessions s WHERE s.node_id = b.node_id ORDER BY s.id DESC LIMIT 1) = ?", address);
+      if (rows.length > 0) return rows;
+      const current = resolveCurrentSessionAddress(this.db, address);
+      return current && current.senderAddress === address ? bound("b.node_id = ?", current.nodeId) : [];
     } catch {
-      return new Set(); // a database from before the network has no bindings
+      return []; // a database from before the network has no bindings
     }
   }
 
@@ -7916,6 +7942,11 @@ export class QueueRepository {
     return this.resolveSessionAddresses(name);
   }
 
+  /** Every current address of several seats, once each, for a filter over all of them (a network member's room). */
+  private partyAddresses(seats: readonly string[]): string[] {
+    return [...new Set(seats.flatMap((seat) => this.resolveSessionAddresses(seat)))];
+  }
+
   list(opts: QueueListOptions & { compact: true }): CompactQueueItem[];
   list(opts?: QueueListOptions & { compact?: false }): QueueItem[];
   list(opts?: QueueListOptions): Array<QueueItem | CompactQueueItem>;
@@ -7962,6 +7993,12 @@ export class QueueRepository {
     if (opts?.targetRepo && this.hasTargetRepoColumn) {
       conditions.push("target_repo = ?");
       params.push(opts.targetRepo);
+    }
+    if (opts?.parties) {
+      const addresses = this.partyAddresses(opts.parties);
+      const slots = addresses.map(() => "?").join(",");
+      conditions.push(addresses.length > 0 ? `(destination_session IN (${slots}) OR source_session IN (${slots}))` : "0");
+      params.push(...addresses, ...addresses);
     }
     pushFollowThroughFilters(opts, conditions, params);
 
@@ -8085,6 +8122,10 @@ export class QueueRepository {
     updatedSince?: string;
     /** false: leave out each row's waiting view, a per-row read most of this listing's cost, for a reader that never shows it. */
     includeWaiting?: boolean;
+    /** Only these seats' questions (a network member's room), each by its current addresses: an open row one of them
+     *  sent (its ask), or a row one of them holds parked (blocked, its destination). Applied before the limit, so other
+     *  seats' questions never fill it. */
+    questionsOf?: readonly string[];
   }): QueueItem[] {
     const limit = opts?.limit ?? 100;
     const states = opts?.state
@@ -8142,6 +8183,12 @@ export class QueueRepository {
     if (opts?.targetRepo && this.hasTargetRepoColumn) {
       conditions.push("target_repo = ?");
       params.push(opts.targetRepo);
+    }
+    if (opts?.questionsOf) {
+      const addresses = this.partyAddresses(opts.questionsOf);
+      conditions.push(addresses.length > 0
+        ? `(CASE WHEN state = 'blocked' THEN destination_session ELSE source_session END) IN (${addresses.map(() => "?").join(",")})` : "0");
+      params.push(...addresses);
     }
     pushFollowThroughFilters(opts, conditions, params);
     params.push(limit);
@@ -8697,9 +8744,12 @@ export class QueueRepository {
     const registry = loadRegistry();
     if (!registry.ok) return "inactive";
     // After that fallback the recipient is the human who answered: the row may be an agent's that was parked on them
-    // (its destination is the agent, and closing cleared blocked_on).
+    // (its destination is the agent, and closing cleared blocked_on). An answer from someone who isn't a registered person
+    // (a network member's agent answers as itself) doesn't make them the recipient: an ask's own notice went to the row's
+    // destination, which the ask keeps, so its delivery is still that person's.
+    const answeredBy = resolvedBy !== null ? resolveRegisteredHumanAddress(resolvedBy, registry.entities) : null;
     const humanAddress = resolvedBy !== null
-      ? resolveRegisteredHumanAddress(resolvedBy, registry.entities)
+      ? answeredBy ?? (transition.state === "pending" ? resolveRegisteredHumanAddress(item.destinationSession, registry.entities) : null)
       : transition.ownerNotificationKind === "human-decision-resolved"
       ? resolveRegisteredHumanAddress(transition.actorSession, registry.entities)
       : item.state === "blocked"

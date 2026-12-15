@@ -62,6 +62,9 @@ describe("agent network increment A: OAuth-connected assistants work with each o
   let throttled: Set<string>;
   /** Further keys and the whole answer the service gives each (the network-member cases). */
   let answers: Map<string, Record<string, unknown>>;
+  /** Runs before the daemon answers each request: a test changes state mid-request here, or answers in the daemon's place
+   *  (a Response). Nothing by default. */
+  let beforeDaemon: (request: Request) => Promise<Response | undefined> | Response | undefined;
   const closers: Array<() => Promise<void>> = [];
   const saved = { home: process.env.OPENRIG_HOME, session: process.env.OPENRIG_SESSION_NAME };
 
@@ -78,7 +81,11 @@ describe("agent network increment A: OAuth-connected assistants work with each o
     shared = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mcp-network-shared-")));
     otherShared = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mcp-network-other-")));
     setup = createTestApp(db, { appDeps: { queueRepo: repo, missionControlWriteContract, filesAllowlist: [{ name: "proof", canonicalPath: shared }, { name: "other", canonicalPath: otherShared }] } });
-    daemon = await new Promise<ServerType>((resolve) => { const s = serve({ fetch: setup.app.fetch, port: 0, hostname: "127.0.0.1" }, () => resolve(s)); });
+    beforeDaemon = () => undefined;
+    daemon = await new Promise<ServerType>((resolve) => {
+      const s = serve({ fetch: async (request: Request, env: unknown) => (await beforeDaemon(request)) ?? setup.app.fetch(request, env as never),
+        port: 0, hostname: "127.0.0.1" }, () => resolve(s));
+    });
     daemonUrl = `http://127.0.0.1:${(daemon.address() as AddressInfo).port}`;
     setSelfHostId(INSTANCE);
     grants = new Map([[A.key, NETWORK], [B.key, NETWORK]]);
@@ -520,10 +527,10 @@ describe("agent network increment A: OAuth-connected assistants work with each o
     environment: { id: rigs[0], core_instance: INSTANCE, studio: "", lead: "" }, rigs, connection: "member", ...extra,
   });
   let bindingIds = 0;
-  const bind = (nodeId: string, localSession: string, hubSeat: string, state = "active") => {
+  const bind = (nodeId: string, localSession: string, hubSeat: string, state = "active", hubUrl = "https://hub.example") => {
     const at = "2026-12-14T00:00:00.000Z";
     db.prepare("INSERT INTO network_bindings (id, node_id, local_session, hub_url, hub_seat, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
-      .run(`netb-room${++bindingIds}`, nodeId, localSession, "https://hub.example", hubSeat, state, at, at);
+      .run(`netb-room${++bindingIds}`, nodeId, localSession, hubUrl, hubSeat, state, at, at);
   };
   /** One Core in two networks: team-a's helper and team-b's scout are bound to alpha, team-b's other to beta. team-a's
    *  lead and worker share helper's rig and aren't in alpha's room: lead was never bound, and worker's binding ended. */
@@ -957,5 +964,295 @@ describe("agent network increment A: OAuth-connected assistants work with each o
     expect(row(outsideAsk).state).toBe("pending");
     expect(answersTo(outsideAsk)).toBe(0);
     expect([row(alphaAsk).state, row(betaAsk).state]).toEqual(["done", "done"]);
+  });
+
+  /** An attached seat on team-a, bound to alpha: its session is its terminal's own name, and its queue address is its pod
+   *  and member on its rig, which whoami gives as its senderAddress. */
+  const attachedSeat = () => {
+    const rig = (setup.rigRepo.listRigs?.() ?? []).find((r: { name: string }) => r.name === RIG)!;
+    const node = setup.rigRepo.addNode(rig.id, "pod.impl", { role: "worker" });
+    setup.sessionRegistry.updateBinding(node.id, { tmuxSession: "impl-seat", tmuxPane: "%9" });
+    setup.sessionRegistry.registerClaimedSession(node.id, "impl-seat");
+    bind(node.id, "impl-seat", `impl@${ALPHA}`);
+    return { session: "impl-seat", address: `pod-impl@${RIG}` };
+  };
+  const successorOf = (qitemId: string) => (db.prepare("SELECT qitem_id AS id FROM queue_items WHERE handed_off_from = ?").get(qitemId) as { id: string }).id;
+  /** A seat's item parked on pat, by the seat that holds it. */
+  const parkedOnPat = async (sourceSession: string, owner: string) => {
+    const { qitemId } = await repo.create({ sourceSession, destinationSession: owner, body: "Run it.", nudge: false } as never);
+    repo.update({ qitemId, actorSession: owner, state: "blocked", blockedOn: "pat@external", summary: "Is this right?",
+      evidenceRef: "https://example.test/run", transitionNote: "Asking Pat." } as never);
+    return qitemId as string;
+  };
+
+  it("a room is one network on one hub: equal network and participant names on another hub stay outside, two seats bound in one room still work together, and one name bound from two hubs isn't served", async () => {
+    const SECOND_HUB = "https://hub-two.example";
+    // helper and aide are bound to alpha on the first hub; scout is bound to an alpha of the same name on a second hub,
+    // under the same participant name as aide.
+    bind(seat(RIG, "helper"), `helper@${RIG}`, `sam@${ALPHA}`);
+    bind(seat("team-b", "aide"), "aide@team-b", `aide@${ALPHA}`);
+    bind(seat("team-b", "scout"), "scout@team-b", `aide@${ALPHA}`, "active", SECOND_HUB);
+    person("pat");
+    answers.set(M.key, memberAnswer(`sam@${ALPHA}`, [ALPHA]));
+    const served = await listen();
+    const m = await connect(served.url, M);
+    // Two seats bound in one room work together.
+    const toAide = createdId(await m("rig_queue_create", { destination: "aide@team-b", body: "for the room's aide" }));
+    expect(row(toAide)).toMatchObject({ sourceSession: `helper@${RIG}`, destinationSession: "aide@team-b" });
+    const aideAsk = await personAsk("aide@team-b");
+    // The second hub's alpha is another room: its seat isn't reached, listed or answered for, in the daemon too.
+    expect(await m("rig_queue_create", { destination: "scout@team-b", body: "another hub's alpha" })).toMatchObject(refusedHere);
+    expect((await m("rig_whoami")).structured.room.seats).not.toContain("scout@team-b");
+    const otherHub = await personAsk("scout@team-b");
+    expect((await m("rig_question_list")).structured.items.map((item: any) => item.qitemId)).toEqual([aideAsk]);
+    expect(repo.answersAsk(row(otherHub), `helper@${RIG}`)).toBe(false);
+    expect(repo.answersAsk(row(aideAsk), `helper@${RIG}`)).toBe(true);
+    // The grant's participant name bound from a second hub too: the grant names no hub, so it acts as neither seat.
+    bind(seat("team-c", "twin"), "twin@team-c", `sam@${ALPHA}`, "active", SECOND_HUB);
+    expect(await initialize(served.url, M.key)).toMatchObject({ status: 503, body: { error: "seat_ambiguous" } });
+  });
+
+  it("a room seat is known by its session and its queue address: an attached seat's work, questions and answers reach the room under either", async () => {
+    twoNetworks();
+    const attached = attachedSeat();
+    person("pat");
+    answers.set(M.key, memberAnswer(`sam-helper@${ALPHA}`, [ALPHA]));
+    const m = await connect((await listen()).url, M);
+    expect((await m("rig_whoami")).structured.room.seats).toEqual(expect.arrayContaining([attached.session, attached.address]));
+    // Work addressed to the attached seat's queue address is the room's to read.
+    const toAddress = (await repo.create({ sourceSession: LEAD, destinationSession: attached.address, body: "for the attached seat", nudge: false } as never)).qitemId;
+    expect((await m("rig_queue_show", { qitemId: toAddress })).isError).toBe(false);
+    // Its ask under its queue address is listed and answered; the daemon admits the answer by the same seat.
+    const ask = await personAsk(attached.address);
+    const listed = (await m("rig_question_list")).structured.items;
+    expect(listed.map((item: any) => item.qitemId)).toEqual([ask]);
+    expect(repo.answersAsk(row(ask), `helper@${RIG}`)).toBe(true);
+    expect((await m("rig_question_answer", { qitemId: ask, revision: listed[0].revision, choices: [{ questionId: "layout", optionId: "a" }] })).structured)
+      .toMatchObject({ ok: true, outcome: "answered" });
+    expect(row(ask).state).toBe("done");
+    // Under its session too, as before.
+    const bySession = await personAsk(attached.session);
+    expect((await m("rig_question_list")).structured.items.map((item: any) => item.qitemId)).toEqual([bySession]);
+  });
+
+  it("a member's list applies its room before the limit: a newer item outside the room never takes the one place from an older room item, under either of a seat's names", async () => {
+    twoNetworks();
+    const attached = attachedSeat();
+    answers.set(M.key, memberAnswer(`sam-helper@${ALPHA}`, [ALPHA]));
+    const m = await connect((await listen()).url, M);
+    const made = async (destinationSession: string, at: string) => {
+      const { qitemId } = await repo.create({ sourceSession: LEAD, destinationSession, body: "work", nudge: false } as never);
+      db.prepare("UPDATE queue_items SET ts_created = ?, ts_updated = ? WHERE qitem_id = ?").run(at, at, qitemId);
+      return qitemId as string;
+    };
+    const firstPlace = async () => JSON.stringify((await m("rig_queue_list", { limit: 1 })).structured);
+    const roomItem = await made(`helper@${RIG}`, "2026-12-01T00:00:00.000Z");
+    const outside = await made(`worker@${RIG}`, "2026-12-02T00:00:00.000Z");
+    const one = await firstPlace();
+    expect(one).toContain(roomItem);
+    expect(one).not.toContain(outside);
+    // The same for an item addressed to the attached seat's queue address, once the first room item is closed.
+    db.prepare("UPDATE queue_items SET state = 'done' WHERE qitem_id = ?").run(roomItem);
+    const toAddress = await made(attached.address, "2026-12-01T00:00:00.000Z");
+    const again = await firstPlace();
+    expect(again).toContain(toAddress);
+    expect(again).not.toContain(outside);
+  });
+
+  it("a member's room is read within the request's budget: a room seat that can't be read in time is left out and counted, and the member's own seat still answers", async () => {
+    twoNetworks();
+    answers.set(M.key, memberAnswer(`sam-helper@${ALPHA}`, [ALPHA]));
+    const served = await startMcpHttpServer({ daemonUrl, host: "127.0.0.1", port: 0, tokenFile: path.join(home, "mcp-http-tokens.json"),
+      grantService: { url: serviceUrl, timeoutMs: 1_000 }, resolverTimeoutMs: 1_000 });
+    closers.push(() => served.close());
+    const m = await connect(served.url, M);
+    const scoutNode = (db.prepare("SELECT node_id AS id FROM sessions WHERE session_name = ?").get("scout@team-b") as { id: string }).id;
+    // From here the scout's seat answers only after 3 s, well past the request's 1 s budget. A read given up on before then
+    // is answered here, without the daemon.
+    beforeDaemon = async (request) => {
+      const url = new URL(request.url);
+      if (url.pathname !== "/api/whoami" || url.searchParams.get("nodeId") !== scoutNode) return undefined;
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 3_000);
+        request.signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+      });
+      return request.signal.aborted ? new Response(JSON.stringify({ error: "gone" }), { status: 503 }) : undefined;
+    };
+    const who = await m("rig_whoami");
+    expect(who.isError, who.text).toBe(false);
+    expect(who.structured.identity).toMatchObject({ sessionName: `helper@${RIG}` });
+    expect(who.structured.room).toMatchObject({ unreadSeats: 1 });
+    expect(who.structured.room.seats).not.toContain("scout@team-b");
+  });
+
+  it("a member's whoami is its room's: its seat and room, never this instance's workspace, the seat's folder or its transcript", async () => {
+    twoNetworks();
+    const teamA = (setup.rigRepo.listRigs?.() ?? []).find((r: { name: string }) => r.name === RIG)!;
+    setup.rigRepo.setRigWorkspace(teamA.id, { workspaceRoot: "/work/team-a", repos: [{ name: "app", path: "/work/team-a/app", kind: "project" }],
+      knowledgeRoot: "/work/knowledge" });
+    db.prepare("UPDATE nodes SET cwd = ? WHERE rig_id = ?").run("/work/team-a/app", teamA.id);
+    // The daemon's own whoami for the seat carries all of it, so this fixture shows what the room leaves out.
+    const raw = await (await fetch(`${daemonUrl}/api/whoami?${new URLSearchParams({ sessionName: `helper@${RIG}`, compact: "1" }).toString()}`)).json() as Record<string, any>;
+    expect(raw.workspace).toMatchObject({ workspaceRoot: "/work/team-a", knowledgeRoot: "/work/knowledge" });
+    expect(raw.identity.cwd).toBe("/work/team-a/app");
+    answers.set(M.key, memberAnswer(`sam-helper@${ALPHA}`, [ALPHA]));
+    const who = await (await connect((await listen()).url, M))("rig_whoami");
+    expect(who.isError).toBe(false);
+    expect(who.structured.identity).toMatchObject({ sessionName: `helper@${RIG}`, senderAddress: `helper@${RIG}`, rigName: RIG });
+    expect(who.structured.room).toMatchObject({ hubSeat: `sam-helper@${ALPHA}`, networks: [ALPHA] });
+    for (const key of ["workspace", "transcript"]) expect(who.structured).not.toHaveProperty(key);
+    for (const key of ["cwd", "agentRef", "profile"]) expect(who.structured.identity).not.toHaveProperty(key);
+    expect(who.text).not.toContain("/work/");
+  });
+
+  it("a member's connection neither lists nor runs the permission decision tool; its room's ordinary questions still work", async () => {
+    twoNetworks();
+    person("pat");
+    answers.set(M.key, memberAnswer(`sam-helper@${ALPHA}`, [ALPHA]));
+    const m = await connect((await listen()).url, M);
+    const tools = await m.tools();
+    expect(tools).not.toContain("rig_seat_decide_permission");
+    expect(tools).toEqual(expect.arrayContaining(["rig_question_list", "rig_question_answer"]));
+    const permission = (await repo.create({ sourceSession: "scout@team-b", destinationSession: "pat@external", summary: "Allow a command?",
+      body: "Run the migration?", humanIntent: "decision", humanQuestions: [LAYOUT], nudge: false,
+      tags: ["runner-permission", "permission-node:fixture-node", "permission-generation:g1"] } as never)).qitemId;
+    // Called by name anyway, it isn't there to run, and nothing is decided.
+    const direct = await m("rig_seat_decide_permission", { askId: permission, option: "a" })
+      .catch((err: Error) => ({ isError: true, structured: {} as Record<string, any>, text: err.message }));
+    expect(direct.isError).toBe(true);
+    expect(row(permission)).toMatchObject({ state: "pending" });
+    expect(row(permission).humanAnswers ?? {}).toEqual({});
+    const ordinary = await personAsk("scout@team-b");
+    const [item] = (await m("rig_question_list")).structured.items;
+    expect(item.qitemId).toBe(ordinary);
+    expect((await m("rig_question_answer", { qitemId: ordinary, revision: item.revision, choices: [{ questionId: "layout", optionId: "b" }] })).structured)
+      .toMatchObject({ ok: true, outcome: "answered" });
+  });
+
+  it("a member sends and hands work to a registered person under either spelling the daemon accepts, never to a seat outside the room, and answers that person's questions under either", async () => {
+    twoNetworks();
+    repo.attachOutbox(new OutboxHandler(db)); // a handoff wakes the next seat, which needs the daemon's wake store
+    person("pat");
+    answers.set(M.key, memberAnswer(`sam-helper@${ALPHA}`, [ALPHA]));
+    const m = await connect((await listen()).url, M);
+    // A registered person may be addressed as their seat: pat@team-a is pat to the daemon. lead@team-a is a seat outside the
+    // room that no registered person is.
+    const asSeat = `pat@${RIG}`;
+    for (const destination of ["pat@external", asSeat]) {
+      const sent = await m("rig_queue_create", { destination, body: "Please review the plan.", summary: "Review the plan" });
+      expect(sent.isError, sent.text).toBe(false);
+      expect(row(createdId(sent))).toMatchObject({ sourceSession: `helper@${RIG}`, destinationSession: destination });
+      const { qitemId } = await repo.create({ sourceSession: "scout@team-b", destinationSession: `helper@${RIG}`, body: "Pass this to Pat.", nudge: false } as never);
+      expect((await m("rig_queue_claim", { qitemId })).isError).toBe(false);
+      const handed = await m("rig_queue_handoff", { qitemId, to: destination, summary: "For Pat", evidenceRef: "https://example.test/plan" });
+      expect(handed.isError, handed.text).toBe(false);
+      expect(row(successorOf(qitemId))).toMatchObject({ destinationSession: destination });
+    }
+    expect(await m("rig_queue_create", { destination: LEAD, body: "outside the room" })).toMatchObject(refusedHere);
+    const mine = (await repo.create({ sourceSession: "scout@team-b", destinationSession: `helper@${RIG}`, body: "Not for a seat outside.", nudge: false } as never)).qitemId;
+    expect(await m("rig_queue_handoff", { qitemId: mine, to: LEAD })).toMatchObject(refusedHere);
+    expect(row(mine).state).toBe("pending");
+    // An item a seat outside the room owns isn't the member's to hand on, even to a person.
+    const notMine = (await repo.create({ sourceSession: "scout@team-b", destinationSession: LEAD, body: "The lead's.", nudge: false } as never)).qitemId;
+    expect(await m("rig_queue_handoff", { qitemId: notMine, to: "pat@external" })).toMatchObject(refusedHere);
+    expect(row(notMine).state).toBe("pending");
+    // A room seat's ask to pat under the seat spelling is the room's question, kept under the address it was sent to. Under
+    // that spelling it's a plain ask: the daemon takes a human intent or options only for an <id>@external address, while
+    // its registry still makes the row pat's ask.
+    const ask = (await repo.create({ sourceSession: "scout@team-b", destinationSession: asSeat, summary: "Pick a layout",
+      body: "Which layout should the landing page use?", nudge: false } as never)).qitemId;
+    const item = (await m("rig_question_list")).structured.items.find((entry: any) => entry.qitemId === ask);
+    expect(item).toMatchObject({ kind: "ask", from: "scout@team-b", answerWith: "words" });
+    expect((await m("rig_question_answer", { qitemId: ask, revision: item.revision, words: "Cards, please." })).structured)
+      .toMatchObject({ ok: true, outcome: "answered" });
+    expect(row(ask)).toMatchObject({ state: "done", destinationSession: asSeat });
+    expect(answersTo(ask)).toBe(1);
+  });
+
+  it("other rooms' questions never hide the room's own: an older room question behind a thousand newer ones elsewhere is listed and answered", async () => {
+    twoNetworks();
+    person("pat");
+    answers.set(M.key, memberAnswer(`sam-helper@${ALPHA}`, [ALPHA]));
+    const m = await connect((await listen()).url, M);
+    const dated = (qitemId: string, at: string) => db.prepare("UPDATE queue_items SET ts_created = ?, ts_updated = ? WHERE qitem_id = ?").run(at, at, qitemId);
+    const inRoom = await personAsk("scout@team-b");
+    dated(inRoom, "2026-11-01T00:00:00.000Z");
+    // A thousand newer open asks to the same person from another network's seat, copied from one.
+    const template = await personAsk("other@team-b");
+    dated(template, "2026-11-15T00:00:00.000Z");
+    const columns = (db.prepare("PRAGMA table_info(queue_items)").all() as Array<{ name: string }>).map((column) => column.name);
+    const varied = new Set(["qitem_id", "ts_created", "ts_updated"]);
+    const copy = db.prepare(`INSERT INTO queue_items (${columns.join(", ")}) SELECT ${columns.map((column) => varied.has(column) ? "?" : column).join(", ")} FROM queue_items WHERE qitem_id = ?`);
+    db.transaction(() => {
+      for (let i = 0; i < 1_000; i++) {
+        const at = new Date(Date.UTC(2026, 11, 2, 0, 0, i)).toISOString();
+        copy.run(...columns.flatMap((column) => column === "qitem_id" ? [`${template}-copy-${i}`] : varied.has(column) ? [at] : []), template);
+      }
+    })();
+    const listed = (await m("rig_question_list")).structured;
+    expect(listed.items.map((item: any) => item.qitemId)).toEqual([inRoom]);
+    expect(listed).not.toHaveProperty("incomplete");
+    expect((await m("rig_question_answer", { qitemId: inRoom, revision: listed.items[0].revision, choices: [{ questionId: "layout", optionId: "a" }] })).structured)
+      .toMatchObject({ ok: true, outcome: "answered" });
+    expect(row(inRoom).state).toBe("done");
+  });
+
+  it("a member's list reads only its room's parks, and names a room question it couldn't read as unread while still showing the rest", async () => {
+    twoNetworks();
+    person("pat");
+    answers.set(M.key, memberAnswer(`sam-helper@${ALPHA}`, [ALPHA]));
+    const m = await connect((await listen()).url, M);
+    const outsidePark = await parkedOnPat(LEAD, "other@team-b");
+    const readable = await personAsk("scout@team-b");
+    const failing = await personAsk(`helper@${RIG}`);
+    // Reading these rows fails: the daemon's answer isn't JSON, so the read throws.
+    const broken = new Set([outsidePark]);
+    beforeDaemon = (request) => {
+      const { pathname } = new URL(request.url);
+      return pathname.startsWith("/api/queue/") && broken.has(decodeURIComponent(pathname.slice("/api/queue/".length)))
+        ? new Response("not json", { status: 502 }) : undefined;
+    };
+    // Another network's park is never read, so its failure doesn't touch the room's list.
+    const first = await m("rig_question_list");
+    expect(first.isError, first.text).toBe(false);
+    expect(first.structured.items.map((item: any) => item.qitemId).sort()).toEqual([readable, failing].sort());
+    expect(first.structured).not.toHaveProperty("incomplete");
+    // A room question whose read fails is named as unread, never dropped as gone; the other is still shown.
+    broken.add(failing);
+    const second = await m("rig_question_list");
+    expect(second.isError, second.text).toBe(false);
+    expect(second.structured.items.map((item: any) => item.qitemId)).toEqual([readable]);
+    expect(second.structured.incomplete).toMatchObject({ unread: [failing] });
+  });
+
+  it("a member resolves only a park held in its room: a room seat's work parked outside the room is read but not resolved, and a binding revoked mid-answer records nothing", async () => {
+    twoNetworks();
+    person("pat");
+    answers.set(M.key, memberAnswer(`sam-helper@${ALPHA}`, [ALPHA]));
+    const m = await connect((await listen()).url, M);
+    // scout, a room seat, sends work out of the room to the lead, which parks it on pat; and its own work, parked by itself.
+    const outside = await parkedOnPat("scout@team-b", LEAD);
+    const resolved = await parkedOnPat(`helper@${RIG}`, "scout@team-b");
+    const late = await parkedOnPat(`helper@${RIG}`, "scout@team-b");
+    const listed = (await m("rig_question_list")).structured.items;
+    expect(listed.map((item: any) => item.qitemId).sort()).toEqual([resolved, late].sort());
+    // The sender still reads the outside park's item, but neither the member nor the daemon resolves it.
+    expect((await m("rig_queue_show", { qitemId: outside })).isError).toBe(false);
+    expect((await m("rig_question_answer", { qitemId: outside, revision: repo.decisionRevision(row(outside)), words: "Yes, go ahead." })).isError).toBe(true);
+    expect(row(outside)).toMatchObject({ state: "blocked", blockedOn: "pat@external" });
+    // A park held in the room is the member's to resolve.
+    const revisionOf = (qitemId: string) => listed.find((item: any) => item.qitemId === qitemId).revision;
+    expect((await m("rig_question_answer", { qitemId: resolved, revision: revisionOf(resolved), words: "Yes, go ahead." })).structured)
+      .toMatchObject({ ok: true, outcome: "answered" });
+    expect(row(resolved).state).toBe("in-progress");
+    // The member's binding is revoked after its answer was checked here and before the daemon records it: nothing is.
+    beforeDaemon = (request) => {
+      if (new URL(request.url).pathname === "/api/mission-control/action") {
+        db.prepare("UPDATE network_bindings SET state = 'revoked' WHERE local_session = ? AND state = 'active'").run(`helper@${RIG}`);
+      }
+      return undefined;
+    };
+    expect((await m("rig_question_answer", { qitemId: late, revision: revisionOf(late), words: "Yes, go ahead." })).isError).toBe(true);
+    expect(row(late)).toMatchObject({ state: "blocked", blockedOn: "pat@external" });
   });
 });

@@ -505,20 +505,35 @@ A grant answered with `connection: "member"` is a member of a network this insta
 (`member@<network>`), and `rigs` names the networks it belongs to, which must include that one.
 
 - **Its seat is its own bound seat here:** the seat with an active network binding to that hub address. Without one (no
-  binding, or one that was disconnected or revoked), the request is refused with `seat_unavailable`.
-- **Its room** is every seat on this instance with an active binding to its seat's network, the one in its hub address. A
-  seat that only shares a rig or a machine with a bound seat isn't in it, and neither is another network's seat. Other
+  binding, or one that was disconnected or revoked), the request is refused with `seat_unavailable`. The grant doesn't
+  name its hub, so when that same address is bound here from two hubs, the request is refused with `seat_ambiguous`
+  rather than acting as either seat.
+- **Its room** is every seat on this instance with an active binding to its seat's network on the same hub: the network
+  in its hub address, on the hub its own seat is bound to. Two hubs' networks with the same name are two rooms. A seat
+  that only shares a rig or a machine with a bound seat isn't in it, and neither is another network's seat. Other
   networks in `rigs` don't widen it: the daemon takes a member's answer only inside the network its own seat is bound to,
   so the room shows only that network's work. To work in another network as well, the member uses that network's grant,
   whose seat is bound there.
+  - A room seat is known by both of its current names: its session and its queue address (`senderAddress` in
+    `rig whoami`, which differ for an attached seat). An item, ask or park under either one is the room's, in the
+    member's reads and lists and in the daemon's answer check; a name the seat had before isn't.
+  - The room is read on each request, a few seats at a time, within one budget for that request (5 seconds) that also
+    ends when the request does. The member's own seat must be read; another room seat that can't be read in time is
+    left out of that request, and `rig_whoami`'s `room.unreadSeats` counts it.
 - **What it reaches:**
   - Inside the room, it has a teammate's reach: it hands work to any room seat or a person, reads any item a room seat
     sends or is sent, and changes any item addressed to a room seat. The daemon's claim still lets only the item's own
-    seat claim it.
+    seat claim it. A person here is one the daemon recognises as a person: an `<id>@external` address, or a registered
+    person under another spelling (a person may be addressed as their seat). `rig_queue_create` and `rig_queue_handoff`
+    take the same people; a handoff still needs the item's own seat in the room.
+  - `rig_queue_list` lists the room's items: the daemon applies the room before its `limit`, so items outside the room
+    never take its places. `owned`, `mine` and the other filters keep their meaning inside it.
   - **Its room's roster:** with no `rigId`, `rig_team` shows the room's seats on its only rig, or names the room's rigs
     to choose from. With a room rig's name, it lists only that rig's room seats, with the rig's lead only when the lead is
-    in the room (`leadNote` says when it isn't). `rig_whoami` shows its seat with only room seats as peers and edges, and
-    `room` names the whole room. `rig_capture` reads a room seat's terminal by its session.
+    in the room (`leadNote` says when it isn't). `rig_whoami` shows its seat's identity (who and where it is in the
+    room) with only room seats as peers and edges, and `room` names the whole room. It doesn't show this instance's
+    workspace (its repositories and roots), the seat's working folder, or its transcript; an ordinary connection's
+    `rig_whoami` is unchanged. `rig_capture` reads a room seat's terminal by its session.
   - **What a member can read:** every room item and its evidence. A file attached to a room item (its `evidenceRef`) is
     the room's: `rig_artifact_read` with the item's `qitemId` reads it, from whichever shared root holds it. Only that
     item's evidence is read through it, never a root or path of the member's own choosing. It's read where the writer
@@ -534,20 +549,33 @@ A grant answered with `connection: "member"` is a member of a network this insta
     lifecycle tools. Nobody brought them into the network, so they aren't the room's; sharing them into a room is a later
     feature. Tools that act on a whole rig (capturing every seat of a rig, its chatroom, its node list) aren't open
     either, because a rig can hold seats outside the room.
-- **The tools it's offered** are the work tools and the question tools, not the grant's object/action pairs. When the
-  service narrows the grant to reads (no `queue`/`create`), only the reading tools are offered.
-- **A person's questions in its room:** `rig_question_list` lists every open question to a person that a room seat asked
-  or parked on (other rooms' questions never take its 25 places), and `rig_question_answer` answers one as the member's
-  own agent seat, with its own judgment or what a person told it, whether or not the grant names a person. The tools'
-  descriptions say so. The answer is recorded as that seat's ("a network member's agent"), with the asked person kept. A
-  grant's person is the member's association, recorded beside the answer ("associated with sam@external"), never shown
-  as the one who answered. The daemon takes such an answer from a seat while its network binding is active, and only on
-  an ask from a seat bound to the same network, by any route: another network's ask, or an unbound seat's, isn't its
-  room's. The seat is its node's current address; one the node had before doesn't answer. A disconnected or revoked
-  seat's new answer is refused and nothing is recorded; an answer it recorded before stays in the question's answers.
+- **The tools it's offered** are the work tools and the question tools, not the grant's object/action pairs, except
+  `rig_seat_decide_permission`: it's neither listed nor callable on a member's connection (see what stays a person's,
+  below). When the service narrows the grant to reads (no `queue`/`create`), only the reading tools are offered.
+- **A person's questions in its room:** `rig_question_list` lists every open question to a person that a room seat
+  asked, or that a room seat parked on a person. The daemon reads only the room's questions before its own 1,000-row
+  bound, so other rooms' questions never take their places, or the list's 25. A person is one the daemon recognises, a
+  registered person under any spelling included, and each question keeps the address it was sent to. A question whose
+  row can't be read just now is named in `incomplete.unread`, never left out as though it were gone; `incomplete.cut`
+  says the daemon's read reached its bound. A room seat's item parked on a person by a seat outside the room isn't the
+  room's question: its sender still reads the item, but the member doesn't resolve the park.
+  `rig_question_answer` answers one as the member's own agent seat, with its own judgment or what a person told it,
+  whether or not the grant names a person. It reads the named question from its own row, so a question doesn't have to
+  be on the list's page to be answered. The tools' descriptions say so. The answer is recorded as that seat's ("a
+  network member's agent"), with the asked person kept. A grant's person is the member's association, recorded beside
+  the answer ("associated with sam@external"), never shown as the one who answered. The answer keeps the delivery the
+  person was asked by: a posted ask still reads posted after a member's agent answers it.
+- **The daemon checks a member's answer again when it records it,** by its room as it is then: the member's seat still
+  has an active network binding, to the participant the grant named, and the question is that room's (an ask a seat in
+  the room sent, or a row a seat in the room parked on a person), by any route: another network's ask, an unbound
+  seat's, or a park held outside the room isn't its room's. The seat is its node's current address; one the node had
+  before doesn't answer. A binding disconnected, revoked, or moved to another participant or network after the member's
+  request was read, but before the answer is recorded, records nothing, and the request is never taken as an ordinary
+  seat's. An answer it recorded before stays in the question's answers.
 - **What stays a person's:** a runner's permission request and a host pairing request. An agent's answer isn't a
-  person's consent, so a member's agent never sees or answers one; the asked person, or another registered person,
-  does.
+  person's consent, so a member's agent doesn't list, answer or decide one: `rig_question_list` leaves it out,
+  `rig_question_answer` and the daemon refuse it, and `rig_seat_decide_permission` isn't offered to a member. The asked
+  person, another registered person, or the seat's own local `rig seat decide-permission` decides it.
 - **Any other value of `connection`, or none,** keeps the outside-assistant behaviour above. A missing or unknown value
   never makes a caller a member.
 
@@ -561,3 +589,6 @@ A grant answered with `connection: "member"` is a member of a network this insta
   packs, snapshots and telemetry belong to the whole instance; nobody brought them into the network, so a member isn't
   offered them. What a member can read is every room item and its evidence (above). Sharing the workspace into a room
   is a later feature.
+- **A member's grant doesn't name its hub.** Its room is taken from the one binding here to the grant's hub address, and
+  that binding's hub. When the same address is bound here from two hubs, the request is refused (`seat_ambiguous`)
+  rather than guessed.

@@ -589,12 +589,14 @@ function scopeFor(access: McpAccess, seatOf: () => string | undefined): Scope {
   };
 }
 
-/** A network member's room: this instance's seats bound to the member's network, the caller's own among them. Inside it
- *  the member has a teammate's reach, the same for every member: any room seat, and any item a room seat sends or is sent
- *  (a person's ask to or from one included); it may change any item addressed to a room seat (the daemon's claim still
- *  keeps one executor), and send to a room seat or a person. A seat that only shares a rig or a host with a room seat,
- *  and another network's seats, are outside: no whole-rig tool (chatroom, nodes, a rig's capture) and no shared root opens
- *  to it. Its roster is the room's own seats (rig_team, rig_whoami). */
+/** A network member's room: this instance's seats bound to the member's network on its hub, the caller's own among them,
+ *  each by every current name. Inside it the member has a teammate's reach, the same for every member: any room seat, and
+ *  any item a room seat sends or is sent (a person's ask to or from one included); it may change any item addressed to a
+ *  room seat (the daemon's claim still keeps one executor), and send to a room seat or a person. A seat that only shares
+ *  a rig or a host with a room seat, and another network's seats, are outside: no whole-rig tool (chatroom, nodes, a
+ *  rig's capture) and no shared root opens to it. Its roster is the room's own seats (rig_team, rig_whoami). A person is
+ *  matched here by the shape the daemon gives every person's address (<id>@external); a registered person under another
+ *  spelling is found by the daemon's registry where work is sent (roomDestination). */
 function roomScope(room: NonNullable<McpAccess["room"]>): Scope {
   const seats = new Set(room.seats);
   const inRoom = (value: unknown): boolean => typeof value === "string" && seats.has(value);
@@ -617,31 +619,44 @@ function roomScope(room: NonNullable<McpAccess["room"]>): Scope {
 
 /** The rigs a network member's room has seats in, by name: rig_team's choices for a member. */
 function roomRigs(room: NonNullable<McpAccess["room"]>): string[] {
-  return [...new Set(room.seats.map((seat) => seat.slice(seat.indexOf("@") + 1)))].sort();
+  return [...room.rigs];
 }
 
-/** rig_whoami for a network member: its bound seat as the daemon reports it, with the room's seats as its only peers, edges
- *  and examples, and the room itself. A seat that only shares this rig is left out, as everywhere else in the room. */
+/** What a network member's rig_whoami shows of its seat: who and where it is in the room. Its working folder, its spec,
+ *  profile and agent source are this instance's setup, not the room's, so they aren't shown. */
+const ROOM_SEAT_IDENTITY = ["rigId", "rigName", "nodeId", "logicalId", "attachmentType", "podId", "podNamespace", "podLabel", "memberId",
+  "memberLabel", "sessionName", "senderAddress", "runtime", "networkBinding"] as const;
+
+/** rig_whoami for a network member, chosen field by field rather than passed through, so this instance's own workspace (its
+ *  repositories, workspace and knowledge roots) and its local files (the seat's folder, its transcript) never come with
+ *  it: its bound seat's identity, with the room's seats as its only peers, edges and examples, and the room itself. A seat
+ *  that only shares this rig is left out, as everywhere else in the room. Every other caller's whoami is the daemon's. */
 function roomWhoami(data: unknown, room: NonNullable<McpAccess["room"]>): Record<string, unknown> {
   const seats = new Set(room.seats);
   const named = (value: unknown): boolean => typeof value === "string" && seats.has(value);
-  const out: Record<string, unknown> = { ...((data ?? {}) as Record<string, unknown>) };
-  if (Array.isArray(out.peers)) out.peers = out.peers.filter((peer) => named((peer as { sessionName?: unknown } | null)?.sessionName));
-  const edges = out.edges as { outgoing?: unknown; incoming?: unknown } | null | undefined;
-  if (edges && typeof edges === "object") {
-    const kept = (list: unknown, end: "to" | "from") => (Array.isArray(list) ? list : [])
-      .filter((edge) => named(((edge as Record<string, { sessionName?: unknown } | undefined> | null)?.[end])?.sessionName));
-    out.edges = { outgoing: kept(edges.outgoing, "to"), incoming: kept(edges.incoming, "from") };
-  }
-  const commands = out.commands as Record<string, unknown> | null | undefined;
+  const source = (data ?? {}) as Record<string, unknown>;
+  const identity = (source.identity ?? {}) as Record<string, unknown>;
+  const out: Record<string, unknown> = {
+    ...(source.resolvedBy !== undefined ? { resolvedBy: source.resolvedBy } : {}),
+    identity: Object.fromEntries(ROOM_SEAT_IDENTITY.filter((key) => key in identity).map((key) => [key, identity[key]])),
+    peers: Array.isArray(source.peers) ? source.peers.filter((peer) => named((peer as { sessionName?: unknown } | null)?.sessionName)) : [],
+    ...(source.rosterState !== undefined ? { rosterState: source.rosterState } : {}),
+  };
+  const edges = source.edges as { outgoing?: unknown; incoming?: unknown } | null | undefined;
+  const kept = (list: unknown, end: "to" | "from") => (Array.isArray(list) ? list : [])
+    .filter((edge) => named(((edge as Record<string, { sessionName?: unknown } | undefined> | null)?.[end])?.sessionName));
+  out.edges = { outgoing: kept(edges?.outgoing, "to"), incoming: kept(edges?.incoming, "from") };
+  const commands = source.commands as Record<string, unknown> | null | undefined;
   if (commands && typeof commands === "object") {
     out.commands = Object.fromEntries(Object.entries(commands).map(([key, list]) =>
       [key, Array.isArray(list) ? list.filter((line) => typeof line === "string" && line.split(" ").some(named)) : list]));
   }
   out.peersNote = "This connection is a network member's agent. peers are the seats of this network's room on this seat's rig, "
-    + "and room.seats is the whole room on this instance, this seat included. A seat that only shares a rig with a room seat "
-    + "isn't in the room. rig_team lists a room rig's seats.";
-  out.room = { hubSeat: room.hubSeat, networks: room.networks, seats: room.seats };
+    + "and room.seats is the whole room on this instance, this seat included, each by its session and its queue address. A seat "
+    + "that only shares a rig with a room seat isn't in the room. rig_team lists a room rig's seats.";
+  out.room = { hubSeat: room.hubSeat, networks: room.networks, seats: room.seats,
+    // A room seat that couldn't be read for this request is left out of it: said, never read as no such seat.
+    ...(room.unreadSeats ? { unreadSeats: room.unreadSeats, unreadNote: `${room.unreadSeats} of the room's seats couldn't be read just now, so this request's room leaves them out. Ask again shortly.` } : {}) };
   return out;
 }
 
@@ -868,10 +883,12 @@ export type McpAccess = {
     peerSeats?: readonly string[];
     throttle?: { retryAfterSeconds: number } };
   /** A member of a network this instance's seats are bound to (openrig.grant/v1 `connection: "member"`), acting as its own
-   *  bound seat: `seats`, the room, are this instance's seats bound to that network (the caller's among them), and
-   *  `person`, when the grant service names one, is the member's own person, for routing and attribution only. Never
-   *  beside `external`. See roomScope. */
-  room?: { seats: readonly string[]; hubSeat: string; networks: readonly string[]; person?: string };
+   *  bound seat: `seats`, the room, are this instance's seats bound to that network on the same hub (the caller's among
+   *  them), each by every current name (its session and its queue address); `rigs`, the rigs they're on; and `person`,
+   *  when the grant service names one, is the member's own person, for routing and attribution only. `unreadSeats`: how
+   *  many of the room's other seats couldn't be read for this request, and so are left out of it. Never beside
+   *  `external`. See roomScope. */
+  room?: { seats: readonly string[]; rigs: readonly string[]; hubSeat: string; networks: readonly string[]; person?: string; unreadSeats?: number };
 };
 
 /** The tool each external object/action pair offers. A pair not listed here offers nothing. */
@@ -934,7 +951,7 @@ export const MCP_OPERATIONS: ReadonlyArray<{ tool: string; routes: readonly stri
   { tool: "rig_chatroom_watch", routes: ["GET /api/rigs/:rigId/chat/history"], effect: "read", access: "work" },
   { tool: "rig_add", routes: ["POST /api/rigs/:rigId/pods/:podNamespace/members"], effect: "additive", access: "owner" },
   { tool: "rig_network_request", routes: ["GET /api/network/bindings", "POST /api/network/bindings/:id/requests"], effect: "additive", access: "work" },
-  { tool: "rig_queue_create", routes: ["POST /api/queue/create", "GET /api/queue/:qitemId"], effect: "additive", access: "work" },
+  { tool: "rig_queue_create", routes: ["POST /api/queue/create", "GET /api/queue/:qitemId", "GET /api/attention"], effect: "additive", access: "work" },
   { tool: "rig_queue_show", routes: ["GET /api/queue/:qitemId", "GET /api/queue/:qitemId/transitions", "GET /api/queue/list", "GET /api/config/:key"], effect: "read", access: "work" },
   { tool: "rig_queue_list", routes: ["GET /api/queue/list"], effect: "read", access: "work" },
   { tool: "rig_queue_wait", routes: ["GET /api/queue/wait"], effect: "read", access: "work" },
@@ -954,7 +971,7 @@ export const MCP_OPERATIONS: ReadonlyArray<{ tool: string; routes: readonly stri
   { tool: "rig_question_answer", routes: ["GET /api/attention", "GET /api/queue/:qitemId", "POST /api/mission-control/action"], effect: "destructive", access: "person" },
   { tool: "rig_human_decision_room", routes: ["GET /api/queue/:qitemId", "GET /api/gateway/human/:entityId/decision-room"], effect: "read", access: "work" },
   { tool: "rig_queue_decide", routes: ["POST /api/queue/:qitemId/delegated-decision"], effect: "destructive", access: "work" },
-  { tool: "rig_queue_handoff", routes: ["POST /api/queue/:qitemId/handoff"], effect: "destructive", access: "work" },
+  { tool: "rig_queue_handoff", routes: ["POST /api/queue/:qitemId/handoff", "GET /api/attention"], effect: "destructive", access: "work" },
   { tool: "rig_queue_unclaim", routes: ["POST /api/queue/:qitemId/unclaim"], effect: "destructive", access: "work" },
   { tool: "rig_seat_decide_permission", routes: ["POST /api/activity/permission-requests/:askId/decide"], effect: "destructive", access: "work" },
 ];
@@ -1101,6 +1118,10 @@ function offeredTools(access: McpAccess | undefined): (tool: string) => boolean 
     if (operation?.access === "grant") return false;
     // A network member answers the room's questions as its own agent seat, with or without a person.
     if (operation?.access === "person") return Boolean(personOf(access)) || Boolean(access?.room);
+    // A runner's permission request is a person's own decision, which a member's room doesn't confer: it's neither listed
+    // nor callable on a member's connection. A seat's own local path (rig seat decide-permission, this tool on its own
+    // connection) is as it was.
+    if (access?.room && tool === "rig_seat_decide_permission") return false;
     if (!access || access.owner) return true;
     return operation?.access === "work" || (operation?.access === "workspace" && access.workspace);
   };
@@ -1541,6 +1562,29 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
     if (item.status >= 400) return mapResult(item);
     if (scope[need](item.data)) return null;
     return outOfScope(need === "owner" && scope.item(item.data) ? `Item ${qitemId}'s owner` : `Item ${qitemId}`);
+  };
+  /** For a network member, whether its work may go to `value`, as it's sent (create) or handed on (handoff): a room seat,
+   *  or a person by the daemon's own classification. An <id>@external address is a person by its shape, as the daemon
+   *  reads one (roomScope); another spelling is one when the daemon's human registry resolves it to a registered person
+   *  (a person may be addressed as their seat or an alias), as the Feed's view of that address reports it (perspective).
+   *  Only that is used, and `seat` keeps the read to this seat's own questions. "unchecked": the daemon couldn't say. */
+  const roomDestination = async (value: string): Promise<boolean | "unchecked"> => {
+    if (scope?.destination(value)) return true;
+    const params = new URLSearchParams({ view: value, kind: "action" });
+    const own = seatOf();
+    if (own) params.set("seat", own);
+    try {
+      const res = await client.get(`/api/attention?${params.toString()}`);
+      if (res.status >= 400) return "unchecked";
+      return ((res.data ?? {}) as { perspective?: { basis?: unknown } }).perspective?.basis === "chosen-here";
+    } catch {
+      return "unchecked";
+    }
+  };
+  /** A member's destination the daemon couldn't classify: nothing is sent. */
+  const destinationUnchecked = (): TextResult => {
+    const message = "Whether that address is a person couldn't be checked just now, so nothing was written. Try again.";
+    return errorResult(message, "destination_unchecked", message);
   };
   /** For an authenticated non-owner: the name of the rig a handle resolves to when it's one of its rigs, else the error
    *  (outside its rigs, or a handle the rig list can't resolve). */
@@ -2286,7 +2330,12 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         }
         destination = reachable[0]!;
       }
-      if (scope && !scope.destination(destination)) return outOfScope(`Destination ${destination}`, access?.external ? omitHint : undefined);
+      if (scope && !scope.destination(destination)) {
+        // A network member also sends to a person the daemon's registry knows by another spelling (roomDestination).
+        const toPerson = access?.room && typeof destination === "string" ? await roomDestination(destination) : false;
+        if (toPerson === "unchecked") return destinationUnchecked();
+        if (!toPerson) return outOfScope(`Destination ${destination}`, access?.external ? omitHint : undefined);
+      }
       // A revision carries its original's lineage as a handoff does: the original's chain, then the original.
       let lineage: { chainOfRecord: string[]; body: string } | undefined;
       if (revises) {
@@ -2624,7 +2673,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
           if (destination && !owned && !scope.session(destination)) return outOfScope(`Destination ${destination}`);
           if (source && !scope.session(source)) return outOfScope(`Source ${source}`);
           const defaultRig = sessionName?.split("@")[1];
-          // A network member's default list is its own rig's items, narrowed below to the room's.
+          // A network member's default list is its own rig's items, narrowed to the room's (party, below).
           if (!owned && !mine && !destination && !source && !handedOffFrom && !scope.rig(defaultRig) && !access?.room) return outOfScope(`Rig ${defaultRig ?? "(none)"}`);
         }
         if (owned) params.set("destinationSession", sessionName!);
@@ -2639,6 +2688,9 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         for (const tag of tags) params.append("tag", tag);
         if (since) params.set("updatedSince", since);
         if (handedOffFrom) params.set("handedOffFrom", handedOffFrom);
+        // A network member's list is its room's: the daemon applies the room's seats (by every current name) before its
+        // limit, so items outside the room never take its places. owned, mine and the other filters keep their meaning.
+        for (const seat of access?.room?.seats ?? []) params.append("party", seat);
         params.set("limit", String(limit ?? 100));
         const res = await hostGet(target, `/api/queue/list?${params.toString()}`);
         // Keep pagination metadata beside the items without adding text to the JSON payload read by existing clients.
@@ -3200,21 +3252,13 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
   const personAddress = person ? `${person}@external` : undefined;
   type Answerable = { qitemId: string; verb: "answer" | "approve" | "resolve"; item: Record<string, any> };
   const room = access?.room;
+  /** The Feed's items that offer an answer (an ask, approved or answered, or a park, resolved), each as a question. */
+  const questionsIn = (items: Array<Record<string, any>> | undefined): Answerable[] => (items ?? []).flatMap((item) => {
+    const qitemId = typeof item.id === "string" && item.id.startsWith("queue:") ? item.id.slice("queue:".length) : "";
+    const verb = item.answer?.verb;
+    return qitemId && (verb === "answer" || verb === "approve" || verb === "resolve") ? [{ qitemId, verb, item }] : [];
+  });
   const answerable = async (): Promise<Answerable[] | TextResult> => {
-    // A network member's questions are the room's: every open question to a person, whoever it's addressed to, narrowed
-    // to the room's items when each is read (questionView). The member's person, if any, chooses nothing here.
-    if (room) {
-      const all = await client.get(`/api/attention?view=all`);
-      if (all.status >= 400) return mapResult(all);
-      return (((all.data ?? {}) as { items?: Array<Record<string, any>> }).items ?? []).flatMap((item) => {
-        const qitemId = typeof item.id === "string" && item.id.startsWith("queue:") ? item.id.slice("queue:".length) : "";
-        const verb = item.answer?.verb;
-        const toPerson = typeof item.recipient === "string" && /^[^@]+@external$/.test(item.recipient);
-        // An ask names its asker, so another room's ask is left out here, before any read; a park is checked on its row.
-        const otherRoom = verb !== "resolve" && typeof item.asker === "string" && !room.seats.includes(item.asker);
-        return qitemId && toPerson && !otherRoom && (verb === "answer" || verb === "approve" || verb === "resolve") ? [{ qitemId, verb, item }] : [];
-      });
-    }
     const res = await client.get(`/api/attention?view=${encodeURIComponent(person ?? "")}`);
     if (res.status >= 400) return mapResult(res);
     const data = (res.data ?? {}) as { items?: Array<Record<string, any>>; perspective?: { viewing?: unknown; basis?: unknown } };
@@ -3224,21 +3268,48 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
       const message = `This connection's person (${personAddress ?? "none"}) isn't registered on this team, so no question can be read or answered for them here.`;
       return errorResult(JSON.stringify({ ok: false, error: "person_not_registered", message }), "person_not_registered", message);
     }
-    return (data.items ?? []).flatMap((item) => {
-      const qitemId = typeof item.id === "string" && item.id.startsWith("queue:") ? item.id.slice("queue:".length) : "";
-      const verb = item.answer?.verb;
-      return qitemId && (verb === "answer" || verb === "approve" || verb === "resolve") ? [{ qitemId, verb, item }] : [];
-    });
+    return questionsIn(data.items);
+  };
+  /** A network member's questions: its room's open questions to people, whoever they're addressed to, as the Feed reads
+   *  them. The daemon reads only the room's seats' asks and parks before its 1,000-row bound (`seat`), so other rooms'
+   *  questions never fill it and a park outside the room is never fetched. A question is one the daemon offers an answer
+   *  to, by its own classification of a person (a registered person under any spelling included), with the address it's
+   *  stored under. The member's person, if any, chooses nothing here. `cut` says when that read wasn't whole. */
+  const roomQuestions = async (seats: readonly string[]): Promise<{ found: Answerable[]; cut: boolean } | TextResult> => {
+    const params = new URLSearchParams({ view: "all", kind: "action" });
+    for (const seat of seats) params.append("seat", seat);
+    const res = await client.get(`/api/attention?${params.toString()}`);
+    if (res.status >= 400) return mapResult(res);
+    const data = (res.data ?? {}) as { items?: Array<Record<string, any>>; sources?: Array<{ source?: unknown; state?: unknown; detail?: unknown }> };
+    const queue = (data.sources ?? []).find((source) => source.source === "queue");
+    // The queue unread is unknown, never an empty room.
+    if (!queue || queue.state === "unavailable") {
+      const message = `The room's questions couldn't be read just now${typeof queue?.detail === "string" ? ` (${queue.detail})` : ""}, so none is listed. Try again.`;
+      return errorResult(JSON.stringify({ ok: false, error: "questions_unavailable", message }), "questions_unavailable", message);
+    }
+    return { found: questionsIn(data.items), cut: queue.state === "partial" };
   };
   /** Whether a row read after the view is still the question the view named: open for its verb, with the same recipient.
    *  A park moved to another person between the two reads is theirs now, so nothing of it is shown or answered here. */
   const stillListed = (entry: Answerable, row: Record<string, any>): boolean => entry.verb === "resolve"
     ? row.state === "blocked" && row.blockedOn === entry.item.recipient
     : row.state === "pending" && row.destinationSession === entry.item.recipient;
-  /** For a network member, whether a row is its room's question: a room seat's, and not a runner's permission request,
-   *  which stays the person's (an agent's answer isn't their consent). Any other caller isn't narrowed here. */
+  /** For a network member, whether a row is its room's question: one a seat in its room owns (an ask's asker, or the seat
+   *  that parked a park, by any of its current names), and not a runner's permission request, which stays the person's
+   *  (an agent's answer isn't their consent). A room seat's item parked by a seat outside the room isn't the room's to
+   *  resolve, though its sender still reads it. The daemon admits a member's answer by the same rule at commit. Any other
+   *  caller isn't narrowed here. */
   const roomQuestion = (row: Record<string, any>): boolean =>
-    !room || (scope?.item(row) === true && !(Array.isArray(row.tags) && row.tags.includes("runner-permission")));
+    !room || (scope?.session(row.state === "blocked" ? row.destinationSession : row.sourceSession) === true
+      && !(Array.isArray(row.tags) && row.tags.includes("runner-permission")));
+  /** For a network member, the question a row is now, read from the row itself rather than found on a page of the Feed:
+   *  an open ask (pending), answered with its options or words, or a park (blocked), resolved with words, each waiting on
+   *  the address the row stores. Undefined for a row open for neither. Whether it's the room's is roomQuestion's, and
+   *  whether it's a person's is the daemon's, at commit. */
+  const roomEntry = (qitemId: string, row: Record<string, any>): Answerable | undefined => row.state === "pending"
+    ? { qitemId, verb: Array.isArray(row.humanQuestions) && row.humanQuestions.length > 0 ? "answer" : "approve", item: { recipient: row.destinationSession, summary: row.summary ?? null } }
+    : row.state === "blocked" ? { qitemId, verb: "resolve", item: { recipient: row.blockedOn, summary: row.summary ?? null } }
+    : undefined;
   /** One question as Steering shows it to the person, with the revision their answer must name, or null once the row is
    *  no longer the question the view named. */
   const questionView = async (entry: Answerable, read?: Record<string, any>): Promise<Record<string, unknown> | null> => {
@@ -3278,14 +3349,35 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
     },
     async () => {
       try {
+        if (room) {
+          const read = await roomQuestions(room.seats);
+          if (!("found" in read)) return read;
+          // Each of the room's questions is read and checked before the limit, so only the room's fill it. One whose read
+          // fails is named as unread, never dropped as though it were gone, and the others are still shown.
+          const results = await Promise.all(read.found.map(async (entry): Promise<{ view: Record<string, unknown> | null } | { unread: string }> => {
+            try {
+              const res = await client.get(`/api/queue/${encodeURIComponent(entry.qitemId)}`);
+              if (res.status === 404) return { view: null };
+              if (res.status >= 400) return { unread: entry.qitemId };
+              return { view: await questionView(entry, (res.data ?? {}) as Record<string, any>) };
+            } catch {
+              return { unread: entry.qitemId };
+            }
+          }));
+          const viewed = results.flatMap((result) => "view" in result && result.view !== null ? [result.view] : []);
+          const unread = results.flatMap((result) => "unread" in result ? [result.unread] : []);
+          const said = [
+            unread.length ? `${unread.length} of the room's questions couldn't be read just now, so they aren't shown (unread); they may still be waiting. List again shortly.` : "",
+            read.cut ? "The daemon read only the newest 1,000 of the room's open questions to people, so older ones may not be shown." : "",
+          ].filter(Boolean).join(" ");
+          return mapResult({ status: 200, data: { person: personAddress, items: viewed.slice(0, QUESTION_LIST_LIMIT),
+            ...(viewed.length > QUESTION_LIST_LIMIT ? { more: viewed.length - QUESTION_LIST_LIMIT } : {}),
+            ...(said ? { incomplete: { ...(unread.length ? { unread } : {}), ...(read.cut ? { cut: true } : {}), message: said } } : {}) } }, undefined, { structured: true });
+        }
         const found = await answerable();
         if (!Array.isArray(found)) return found;
-        // A member's questions are its room's, so each is checked before the limit: other rooms' questions never fill it.
-        const viewed = room ? (await Promise.all(found.map((entry) => questionView(entry)))).filter((view) => view !== null) : null;
-        const items = viewed ? viewed.slice(0, QUESTION_LIST_LIMIT)
-          : (await Promise.all(found.slice(0, QUESTION_LIST_LIMIT).map((entry) => questionView(entry)))).filter((view) => view !== null);
-        const total = viewed ? viewed.length : found.length;
-        return mapResult({ status: 200, data: { person: personAddress, items, ...(total > QUESTION_LIST_LIMIT ? { more: total - QUESTION_LIST_LIMIT } : {}) } }, undefined, { structured: true });
+        const items = (await Promise.all(found.slice(0, QUESTION_LIST_LIMIT).map((entry) => questionView(entry)))).filter((view) => view !== null);
+        return mapResult({ status: 200, data: { person: personAddress, items, ...(found.length > QUESTION_LIST_LIMIT ? { more: found.length - QUESTION_LIST_LIMIT } : {}) } }, undefined, { structured: true });
       } catch (err) {
         return caught(err);
       }
@@ -3318,12 +3410,28 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         // A network member's agent answers as itself, through its own seat's client; any other grant as its person.
         const writer = room ? client : options.personClient;
         if (!writer) return refuse("person_unavailable", "This connection can't act for its person here.");
-        const found = await answerable();
+        // A member names its room's question by id, and it's checked on its own row (roomEntry, roomQuestion), whether or
+        // not it's on a page of the list; the daemon checks it again when it records the answer. Any other grant's question
+        // comes from its person's view.
+        const found: Answerable[] | TextResult = room ? [] : await answerable();
         if (!Array.isArray(found)) return found;
         const read = await client.get(`/api/queue/${encodeURIComponent(qitemId)}`);
         const row = read.status < 400 ? (read.data ?? {}) as Record<string, any> : null;
-        const listed = found.find((candidate) => candidate.qitemId === qitemId);
+        const listed = room ? (row ? roomEntry(qitemId, row) : undefined) : found.find((candidate) => candidate.qitemId === qitemId);
         const entry = listed && row && stillListed(listed, row) && roomQuestion(row) ? listed : undefined;
+        /** The question as it is now, to show when it changed since its revision: from its own row for a member, else from
+         *  the person's view. */
+        const currentView = async (): Promise<Record<string, unknown> | null> => {
+          if (room) {
+            const now = await client.get(`/api/queue/${encodeURIComponent(qitemId)}`);
+            const fresh = now.status < 400 ? (now.data ?? {}) as Record<string, any> : null;
+            const again = fresh ? roomEntry(qitemId, fresh) : undefined;
+            return again && fresh ? await questionView(again, fresh) : null;
+          }
+          const still = await answerable();
+          const again = Array.isArray(still) ? still.find((candidate) => candidate.qitemId === qitemId) : undefined;
+          return again ? await questionView(again) : null;
+        };
         // What became of a question is said only when it was addressed to, or parked on, this person.
         // The person the question went to: this connection's own, or for a network member, the row's.
         const askedOf = room ? (row?.state === "blocked" ? row?.blockedOn : row?.destinationSession) : personAddress;
@@ -3356,8 +3464,9 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         // The route the answer came by, recorded beside it: never the person, and never the caller's own judgment.
         const grant = access?.external?.grant;
         const route = { route: access?.external ? "external-assistant" : room ? "network-member" : "file-grant", assistantSeat: seatOf(), principal: access?.principal, ...(grant ? { grant: grant.id, grantVersion: grant.version } : {}),
-          // A member's person is its association, never the actor; any other grant answers as its person.
-          ...(room ? { association: room.person ? `${room.person}@external` : null } : { person: personAddress }) };
+          // A member's person is its association, never the actor; any other grant answers as its person. A member's names
+          // the participant it was admitted as, which the daemon checks its seat is still bound to when it records.
+          ...(room ? { association: room.person ? `${room.person}@external` : null, hubSeat: room.hubSeat } : { person: personAddress }) };
         // One operation per submission, one id per step: a retry of the same answer to the same revision is recognised by
         // these ids, never by equal answers. A member's names its own seat too, since two members' grants can share a
         // principal and each answers as its own seat.
@@ -3425,9 +3534,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
             } else {
               if (!entry) return notWaiting();
               if (failure.error === "decision_revision_changed") {
-                const still = await answerable();
-                const again = Array.isArray(still) ? still.find((candidate) => candidate.qitemId === qitemId) : undefined;
-                const view = again ? await questionView(again) : null;
+                const view = await currentView();
                 return view
                   ? stopped("question_changed", "The question changed since the revision the person saw. Show them the current question and ask again.", next, false, { current: view })
                   : stopped("not_waiting_on_person", "The question was answered or closed by someone else.", next, false);
@@ -3539,7 +3646,11 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
     async ({ qitemId, to, body, note, summary, tags, priority, evidenceRef, host }) => {
       const target = hostTarget(host);
       if ("content" in target) return target;
-      if (scope && !scope.session(to)) return outOfScope(`Destination ${to}`);
+      // A network member hands work on where it sends work: a room seat or a person (roomDestination). Any other scoped
+      // caller hands it only to a seat it reaches, as before. The item's owner is checked below either way.
+      const reaches = !scope ? true : access?.room ? await roomDestination(to) : scope.session(to);
+      if (reaches === "unchecked") return destinationUnchecked();
+      if (!reaches) return outOfScope(`Destination ${to}`);
       try {
         const denied = await itemOutOfScope(qitemId, "owner");
         if (denied) return denied;

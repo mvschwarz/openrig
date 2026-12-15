@@ -22,7 +22,13 @@ export function underSharedRoot(roots: SharedRoot[], absolute: string): { root: 
 export function planItemArtifact(ref: unknown, roots: SharedRoot[], root?: string, shared: SharedRoot[] = roots): { read: { root: string; path: string } } | { unavailable: string } {
   if (typeof ref !== "string" || !ref.trim()) return { unavailable: "This item names no artifact: it has no evidenceRef." };
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(ref)) return { unavailable: "The evidenceRef is a link, not a file in a shared root: open it where it lives." };
-  if (roots.length === 0) return { unavailable: "This daemon shares no roots (OPENRIG_FILES_ALLOWLIST is empty), so no artifact can be read through it." };
+  // No root to read from: either the daemon shares none, or it shares some and none is one this item's attachment may be
+  // read from. The second names no root, so a root this caller can't read stays unnamed.
+  if (roots.length === 0) {
+    return { unavailable: shared.length === 0
+      ? "This daemon shares no roots (OPENRIG_FILES_ALLOWLIST is empty), so no artifact can be read through it."
+      : "None of the daemon's shared roots is one this item's attachment can be read from, so it isn't read." };
+  }
   if (!nodePath.isAbsolute(ref)) {
     if (!root) return { unavailable: "The evidenceRef is a relative path: name the shared root it's under (root)." };
     // A root the daemon doesn't share at all goes to the daemon, whose root_unknown answers (naming the roots this caller

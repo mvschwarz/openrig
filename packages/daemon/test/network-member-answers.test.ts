@@ -33,6 +33,10 @@ describe("a network member's agent answers a person's question as itself", () =>
   let app: Hono;
   let agentNode: string;
   let askerNode: string;
+  /** A seat on the fixture's rig: its node, with a session of that name. */
+  let seat: (logicalId: string, session: string) => string;
+  let rigs: RigRepository;
+  let rigId: string;
 
   beforeEach(() => {
     home = mkdtempSync(join(tmpdir(), "network-member-answers-"));
@@ -46,10 +50,10 @@ describe("a network member's agent answers a person's question as itself", () =>
     app.route("/api/mission-control", missionControlRoutes());
     // The agent's seat and the asking seat here, both bound to the network "crew" (a hub address is member@<network>), and
     // a seat bound to another network. The unbound seat has no binding.
-    const rigs = new RigRepository(db);
-    const rig = rigs.createRig("team");
-    const seat = (logicalId: string, session: string) => {
-      const nodeId = rigs.addNode(rig.id, logicalId, { role: "worker", runtime: "claude-code" }).id;
+    rigs = new RigRepository(db);
+    rigId = rigs.createRig("team").id;
+    seat = (logicalId: string, session: string) => {
+      const nodeId = rigs.addNode(rigId, logicalId, { role: "worker", runtime: "claude-code" }).id;
       new SessionRegistry(db).registerSession(nodeId, session);
       return nodeId;
     };
@@ -61,11 +65,12 @@ describe("a network member's agent answers a person's question as itself", () =>
   });
   afterEach(() => { vi.unstubAllEnvs(); db.close(); rmSync(home, { recursive: true, force: true }); });
 
-  function bindTo(nodeId: string, session: string, hubSeat: string, state: "active" | "revoked" | "disconnected" = "active") {
+  function bindTo(nodeId: string, session: string, hubSeat: string, state: "active" | "revoked" | "disconnected" = "active",
+    hubUrl = "https://hub.example/mcp") {
     db.prepare("UPDATE network_bindings SET state = 'disconnected' WHERE node_id = ? AND state = 'active'").run(nodeId);
     db.prepare(`INSERT INTO network_bindings (id, node_id, local_session, hub_url, hub_seat, state, created_at, updated_at)
-      VALUES (?, ?, ?, 'https://hub.example/mcp', ?, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`)
-      .run(`netb-${Math.random().toString(16).slice(2)}`, nodeId, session, hubSeat, state);
+      VALUES (?, ?, ?, ?, ?, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`)
+      .run(`netb-${Math.random().toString(16).slice(2)}`, nodeId, session, hubUrl, hubSeat, state);
   }
   const bind = (state: "active" | "revoked" | "disconnected") => bindTo(agentNode, AGENT, "helper@crew", state);
   const register = (...ids: string[]) => {
@@ -202,5 +207,101 @@ describe("a network member's agent answers a person's question as itself", () =>
     expect(await act({ verb: "answer", qitemId: sams.qitemId, actorSession: AGENT, decision: "Ship it" }))
       .toMatchObject({ status: 400, body: { error: "answer_not_recorded" } });
     expect((await act({ verb: "answer", qitemId: sams.qitemId, actorSession: renamed, decision: "Ship it" })).status).toBe(200);
+  });
+
+  const SECOND_HUB = "https://hub-two.example/mcp";
+  const MEMBER = { route: "network-member", association: null };
+
+  it("a room is one network on one hub: a seat bound to a network of the same name on another hub, even under the agent's own participant name, isn't in its room", async () => {
+    register("sam");
+    // The asking seat moves to a second hub's network of the same name; a third seat there takes the agent's own name.
+    bindTo(askerNode, ASKER, "writer@crew", "active", SECOND_HUB);
+    const twin = "twin@team";
+    bindTo(seat("twin.agent", twin), twin, "helper@crew", "active", SECOND_HUB);
+    const fromAsker = await ask("sam@external");
+    const fromTwin = await ask("sam@external", twin);
+    expect(repo.answersAsk(fromAsker, AGENT)).toBe(false);
+    expect(repo.answersAsk(fromTwin, AGENT)).toBe(false);
+    expect(await act({ verb: "answer", qitemId: fromAsker.qitemId, actorSession: AGENT, decision: "Ship it", auditNotes: MEMBER }))
+      .toMatchObject({ status: 400, body: { error: "answer_not_recorded" } });
+    expect(replies(fromAsker.qitemId)).toHaveLength(0);
+    // Two seats bound to the same network on one hub are one room.
+    expect(repo.answersAsk(fromAsker, twin)).toBe(true);
+    bindTo(askerNode, ASKER, "writer@crew");
+    expect(repo.answersAsk(fromAsker, AGENT)).toBe(true);
+  });
+
+  it("a room seat is its node's current queue address as well as its session: an attached seat's ask under either is the agent's room's", async () => {
+    register("sam");
+    // An attached seat: its session is its terminal's own name, and its queue address its pod and member on its rig.
+    const sessions = new SessionRegistry(db);
+    const attached = rigs.addNode(rigId, "crew.attached", { role: "worker", runtime: "claude-code" }).id;
+    sessions.updateBinding(attached, { tmuxSession: "attached-terminal", tmuxPane: "%3" });
+    sessions.registerClaimedSession(attached, "attached-terminal");
+    bindTo(attached, "attached-terminal", "attached@crew");
+    const byAddress = await ask("sam@external", "crew-attached@team");
+    const bySession = await ask("sam@external", "attached-terminal");
+    expect(repo.answersAsk(byAddress, AGENT)).toBe(true);
+    expect(repo.answersAsk(bySession, AGENT)).toBe(true);
+    expect((await act({ verb: "answer", qitemId: byAddress.qitemId, actorSession: AGENT, decision: "Ship it", auditNotes: MEMBER })).status).toBe(200);
+    expect(last(byAddress.qitemId)).toMatchObject({ state: "done", actor_session: AGENT });
+  });
+
+  it("a member's resolve is admitted again when it's recorded: only a park a room seat holds, while the agent's binding is active and in that room", async () => {
+    register("sam");
+    const parkedBy = async (owner: string) => {
+      const { qitemId } = await repo.create({ sourceSession: ASKER, destinationSession: owner, body: "Run it.", nudge: false } as never);
+      repo.update({ qitemId, actorSession: owner, state: "blocked", blockedOn: "sam@external", summary: "Run it?",
+        evidenceRef: "https://example.test/run", transitionNote: "Asking Sam." } as never);
+      return qitemId as string;
+    };
+    // The request names the participant it was admitted as, as the member's MCP connection does.
+    const resolveAsMember = (qitemId: string) => act({ verb: "resolve", qitemId, actorSession: AGENT, decision: "Yes, go ahead.",
+      auditNotes: { ...MEMBER, hubSeat: "helper@crew" } });
+    const stateOf = (qitemId: string) => repo.getById(qitemId)!.state;
+    // A park a room seat holds is the room's: resolved as the agent.
+    const inRoom = await parkedBy(ASKER);
+    expect((await resolveAsMember(inRoom)).status).toBe(200);
+    expect(last(inRoom)).toMatchObject({ state: "in-progress", actor_session: AGENT });
+    // A room seat's work parked by a seat outside the room isn't, though the room seat sent it.
+    const outside = await parkedBy(UNBOUND);
+    expect(await resolveAsMember(outside)).toMatchObject({ status: 400, body: { error: "answer_not_recorded" } });
+    expect(stateOf(outside)).toBe("blocked");
+    // The agent's seat is bound again, to another participant of the same room, after the request was read: it isn't
+    // the participant the request was admitted as, so nothing is recorded.
+    const pending = await parkedBy(ASKER);
+    bindTo(agentNode, AGENT, "helper-two@crew");
+    expect(await resolveAsMember(pending)).toMatchObject({ status: 400, body: { error: "answer_not_recorded" } });
+    expect(stateOf(pending)).toBe("blocked");
+    // The agent's binding is revoked after its request was read and before this write: nothing is recorded, and the
+    // request isn't taken as an ordinary seat's.
+    bind("revoked");
+    expect(await resolveAsMember(pending)).toMatchObject({ status: 400, body: { error: "answer_not_recorded" } });
+    expect(stateOf(pending)).toBe("blocked");
+    // Bound again, to another network: neither the participant it was admitted as, nor the park's room.
+    bindTo(agentNode, AGENT, "helper@elsewhere");
+    expect(await resolveAsMember(pending)).toMatchObject({ status: 400, body: { error: "answer_not_recorded" } });
+    expect(stateOf(pending)).toBe("blocked");
+    // Its earlier resolve stays its own.
+    expect(db.prepare("SELECT actor_session FROM queue_transitions WHERE qitem_id = ? AND state = 'in-progress'").get(inRoom)).toEqual({ actor_session: AGENT });
+    // A registered person, and an ordinary seat acting with no member route, resolve as before.
+    expect((await act({ verb: "resolve", qitemId: outside, actorSession: "sam@external", decision: "Yes." })).status).toBe(200);
+    expect(stateOf(outside)).toBe("in-progress");
+    expect((await act({ verb: "resolve", qitemId: pending, actorSession: UNBOUND, decision: "Go." })).status).toBe(200);
+    expect(stateOf(pending)).toBe("in-progress");
+  });
+
+  it("a posted ask still reads posted after the agent answers it: the answer is the agent's, the delivery stays the asked person's", async () => {
+    register("sam");
+    const sams = await ask("sam@external", ASKER, { humanAlert: true });
+    const notice = repo.transitionLog.latestOwnerNotificationForQitem(sams.qitemId)!;
+    expect(notice.ownerNotificationKind).toBe("human-required");
+    repo.update({ qitemId: sams.qitemId, actorSession: "daemon@kernel",
+      transitionNote: `slack-owner-notification-posted notification_key=${sams.qitemId}:${notice.transitionId} level=ALERT message_ts=1.2` } as never);
+    expect(repo.deliveryOutcomeFor(sams.qitemId)?.outcome).toBe("posted");
+    expect((await act({ verb: "answer", qitemId: sams.qitemId, actorSession: AGENT, decision: "Ship it", auditNotes: MEMBER })).status).toBe(200);
+    expect(last(sams.qitemId)).toMatchObject({ state: "done", actor_session: AGENT });
+    expect(repo.deliveryOutcomeFor(sams.qitemId)?.outcome).toBe("posted");
+    expect(repo.list({ limit: 100, state: "done" }).find((item) => item.qitemId === sams.qitemId)?.deliveryOutcome).toBe("posted");
   });
 });
