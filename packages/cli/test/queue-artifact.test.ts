@@ -52,6 +52,30 @@ describe("a code result in an item's artifact", () => {
     expect(planItemArtifact("run/result.json", roots)).toMatchObject({ unavailable: expect.stringContaining("relative path") });
     expect(planItemArtifact("/elsewhere/a.md", roots)).toMatchObject({ unavailable: expect.stringContaining("outside every shared root") });
   });
+
+  it("reads a relative evidenceRef only from a root among those given, as an absolute one", () => {
+    // Through an item, the roots given are those its writer could attach from: here attached, while the daemon also shares other.
+    const attachedOnly = [{ name: "attached", path: "/shared/attached" }];
+    const everyRoot = [...attachedOnly, { name: "other", path: "/shared/other" }];
+    expect(planItemArtifact("report.md", attachedOnly, "attached", everyRoot)).toEqual({ read: { root: "attached", path: "report.md" } });
+    expect(planItemArtifact("report.md", attachedOnly, "other", everyRoot)).toMatchObject({ unavailable: expect.stringContaining("other isn't a shared root") });
+    expect(planItemArtifact("/shared/other/report.md", attachedOnly, undefined, everyRoot)).toMatchObject({ unavailable: expect.stringContaining("outside every shared root") });
+    // A root the daemon doesn't share at all goes to the daemon, whose root_unknown says which roots this caller may read.
+    expect(planItemArtifact("report.md", attachedOnly, "stale", everyRoot)).toEqual({ read: { root: "stale", path: "report.md" } });
+    // A writer with no root limit: every shared root is given, so either one is read.
+    expect(planItemArtifact("report.md", everyRoot, "other", everyRoot)).toEqual({ read: { root: "other", path: "report.md" } });
+  });
+
+  it("says why no root is read: the daemon shares none, or none is one this attachment may be read from, naming no root", () => {
+    const shared = [{ name: "proof", path: "/shared/proof" }];
+    expect(planItemArtifact("/shared/proof/a.md", [], undefined, [])).toMatchObject({ unavailable: expect.stringContaining("shares no roots") });
+    // The daemon shares proof, but this attachment's writer recorded no root: nothing is read, and the reason says so.
+    const none = planItemArtifact("/shared/proof/a.md", [], undefined, shared) as { unavailable: string };
+    expect(none.unavailable).toContain("None of the daemon's shared roots is one this item's attachment can be read from");
+    expect(none.unavailable).not.toContain("OPENRIG_FILES_ALLOWLIST");
+    expect(none.unavailable).not.toContain("proof");
+    expect(planItemArtifact("a.md", [], "proof", shared)).toMatchObject({ unavailable: expect.stringContaining("can be read from") });
+  });
 });
 
 describe("rig queue artifact", () => {

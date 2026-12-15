@@ -103,7 +103,7 @@ import { stopBeforeStart } from "./seat-stop-before-start.js";
 import { resolveSessionNodeId } from "./queue-owner.js";
 import { DRAFT_HELD_REOFFER_MS } from "./draft-held-reoffer.js";
 /** A queue wake the draft-aware guard held for a draft in the input (#48). */
-import { physicalSessionName, SessionRegistry } from "./session-registry.js";
+import { physicalSessionName, resolveCurrentSessionAddress, SessionRegistry } from "./session-registry.js";
 import type { QueueWakeFacts } from "./draft-aware-delivery.js";
 import { derivePickup, INBOX_CHECKIN_WRITE_INTERVAL_MS, isTerminalPickupState, readPickupCompaction, type PickupCompactionReader, type PickupReceipt } from "./queue-pickup.js";
 import { withRecoveryIndex } from "./queue-recovery.js";
@@ -126,7 +126,7 @@ import { keptDestination, keptDestinationLabel, keptHandoffNote, keptHandoffReco
 import { KEPT_HANDOFF_NOTE_PREFIX } from "./queue-transition-log.js";
 import { parseReplyToChoice, parseArrivalThread, parseReplyToThreadMissing, formatReplyToChoice, describeReplyToFallback, REPLY_TO_CHOICE_ACTOR, type ReplyToChoice } from "./reply-to-choice.js";
 import { classifyDestination, recordsNoWakeRoute, type DestinationClass } from "./gateway/destination-resolver.js";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { SettingsStore } from "./user-settings/settings-store.js";
 import { hostedMembersAt, hostedWakeFor, isHostedMemberAt, type RosterMember, type RosterWake } from "./rosters.js";
 import { memberCheckInStatus, type MemberCheckIn } from "./connection-contract.js";
@@ -1160,6 +1160,9 @@ export interface QueueListOptions {
   /** Pick and order rows by their latest update instead of their creation, so a bounded window of closed items holds
    *  the ones closed most recently. */
   sortByUpdated?: boolean;
+  /** Only items one of these seats sent or is sent (a network member's room), each by its current addresses. Applied
+   *  with the other filters, before the result bound, so other seats' items never fill it. */
+  parties?: readonly string[];
 }
 
 /** Adds the exact, conjunctive tag predicates shared by the bounded list paths. */
@@ -3830,7 +3833,9 @@ export class QueueRepository {
           ${this.hasSummaryColumn ? "OR (qitem_id LIKE 'qitem-slack-inbound-%' AND COALESCE(summary, '') NOT LIKE '[Recovered after gap] %')" : ""})
       ORDER BY ts_created, rowid`).all(askId, ask.sourceSession) as Array<{ qitem_id: string; source_session: string; ts_created: string; tagged: number }>)
       .filter((row) => !this.isSharedChannel(row.source_session)
-        && (this.answersAsk(ask, row.source_session) || (row.tagged === 1 && row.source_session === UNATTRIBUTED_ACTOR)));
+        && (this.answersAsk(ask, row.source_session) || (row.tagged === 1 && row.source_session === UNATTRIBUTED_ACTOR)
+          // A member's agent's recorded answer stays in the history after its binding ends: admission is for a new answer.
+          || (row.tagged === 1 && this.heldNetworkBinding(row.source_session))));
     const firstTagged = candidates.findIndex((row) => row.tagged === 1);
     const history = this.transitionLog.listForQitem(askId);
     // The ask's first close, whatever its state now: a reopen doesn't make later thread replies its answers.
@@ -4789,13 +4794,77 @@ export class QueueRepository {
     return registry.ok ? resolveRegisteredHumanAddress(address, registry.entities) : null;
   }
 
-  /** Who may answer an ask: the asked person, and any other registered person in this workspace, who's recorded as
-   *  themselves with the asked person kept (one trusted workspace, equal authority). A shared channel never answers. */
+  /** Who may answer an ask: the asked person, any other registered person in this workspace, and a network member's
+   *  agent in its room (the asking seat's binding is in the same room, see boundRooms), each recorded as themselves with
+   *  the asked person kept (one trusted workspace, equal authority). An agent's answer isn't a person's consent, so a
+   *  runner's permission request and a host pairing request stay a person's. A shared channel never answers. */
   answersAsk(item: QueueItem, actorSession: string): boolean {
     if (item.destinationSession === actorSession) return true;
     if (this.isSharedChannel(actorSession)) return false;
     const registry = this.readHumanRegistry();
-    return registry.ok && resolveRegisteredHumanAddress(actorSession, registry.entities) !== null;
+    if (registry.ok && resolveRegisteredHumanAddress(actorSession, registry.entities) !== null) return true;
+    if (runnerPermissionOrigin(item) || isHostPairingAsk(item)) return false;
+    return this.sharesNetworkRoom(actorSession, item.sourceSession);
+  }
+
+  /** A seat here with an active network binding: a network member's agent, which answers a person's question in its
+   *  room as itself, never as a person. A revoked or removed binding isn't one. */
+  isNetworkMember(actorSession: string): boolean {
+    return this.boundRooms(actorSession).size > 0;
+  }
+
+  /** Whether `session` is in a network room `actorSession` is in now: both seats hold an active binding in the same room
+   *  (boundRooms). A network member's answer, and its request at commit, are admitted by it. */
+  sharesNetworkRoom(actorSession: string, session: string): boolean {
+    const mine = this.boundRooms(actorSession);
+    return mine.size > 0 && [...this.boundRooms(session)].some((room) => mine.has(room));
+  }
+
+  /** The network rooms a seat here is in: one for each active binding of the node its address names now, as a member
+   *  grant's room is read. A binding made through an enrollment is in that enrollment's room: the hub URL it stores is
+   *  the account's front for the network's handle, which a rename changes, so it doesn't name the room. A binding made
+   *  with a hub URL is in the room of that hub and the network in its hub address (`member@<network>`): an active
+   *  participant is unique by hub and address, so two hubs' networks with the same name are two rooms. The two kinds
+   *  never share a room. The address is the node's current session, or the queue address that node is known by now
+   *  (pod-member@rig, whoami's senderAddress); an address the node had before, or one that names two seats, names none. */
+  private boundRooms(address: string): Set<string> {
+    return new Set(this.activeBindingsOf(address).map(({ enrollment, hubUrl, hubSeat }) => JSON.stringify(enrollment !== null
+      ? ["enrollment", enrollment] : ["hub", hubUrl, hubSeat.slice(hubSeat.lastIndexOf("@") + 1)])));
+  }
+
+  /** Whether a seat here, by its current address, holds an active network binding to this hub address now: the
+   *  participant a network member's request was admitted as, checked again when it's recorded. With `binding`, it must be
+   *  that same binding (its id), still made through the same enrollment or, for one made with a hub URL, still to that
+   *  URL: a binding ended and made again to the same address through another enrollment or hub is another binding. */
+  holdsNetworkBinding(session: string, hubSeat: string, binding?: { id: string; enrollment?: string; hubUrl?: string }): boolean {
+    return this.activeBindingsOf(session).some((held) => held.hubSeat === hubSeat && (!binding || (held.id === binding.id
+      && (binding.enrollment !== undefined ? held.enrollment === binding.enrollment : held.enrollment === null && held.hubUrl === binding.hubUrl))));
+  }
+
+  /** The active network bindings of the node an address names now, with the enrollment each was made through (null for
+   *  one made with a hub URL): its current session, or its current queue address (see boundRooms). */
+  private activeBindingsOf(address: string): Array<{ id: string; enrollment: string | null; hubUrl: string; hubSeat: string }> {
+    try {
+      const bound = (where: string, value: string) => this.db.prepare(`SELECT b.id AS id, b.installation_id AS enrollment, b.hub_url AS hubUrl,
+        b.hub_seat AS hubSeat FROM network_bindings b WHERE b.state = 'active' AND ${where}`).all(value) as Array<{ id: string; enrollment: string | null; hubUrl: string; hubSeat: string }>;
+      const rows = bound("(SELECT s.session_name FROM sessions s WHERE s.node_id = b.node_id ORDER BY s.id DESC LIMIT 1) = ?", address);
+      if (rows.length > 0) return rows;
+      const current = resolveCurrentSessionAddress(this.db, address);
+      return current && current.senderAddress === address ? bound("b.node_id = ?", current.nodeId) : [];
+    } catch {
+      return []; // a database from before the network has no bindings
+    }
+  }
+
+  /** Whether a seat ever held a network binding here, in any state: an answer it recorded then was a network member's
+   *  agent's, and stays its answer after the binding ends. */
+  private heldNetworkBinding(session: string): boolean {
+    try {
+      return this.db.prepare(`SELECT 1 FROM network_bindings b JOIN sessions s ON s.node_id = b.node_id
+        WHERE s.session_name = ? LIMIT 1`).get(session) !== undefined;
+    } catch {
+      return false;
+    }
   }
 
   /** A registered shared channel. It takes correspondence, so it never answers, approves, resolves or denies (0.7.3). */
@@ -4942,7 +5011,7 @@ export class QueueRepository {
       }
 
       this.persistSummary(newId, input.summary ?? null);
-      this.persistEvidenceRef(newId, input.evidenceRef ?? null, input.evidenceRefRoots);
+      this.persistEvidenceRef(newId, input.evidenceRef ?? null, this.namedEvidenceRoots(source, input.evidenceRef, input.evidenceRefRoots));
       // The goal's return route goes with the work, as its body does.
       this.persistReturnRoute(newId, source.returnRoute ?? null, source.returnRouteBasis ?? null);
       this.persistMintingGeneration(newId, input.fromSession);
@@ -5131,7 +5200,7 @@ export class QueueRepository {
       }
 
       this.persistSummary(newId, input.summary ?? null);
-      this.persistEvidenceRef(newId, input.evidenceRef ?? null, input.evidenceRefRoots);
+      this.persistEvidenceRef(newId, input.evidenceRef ?? null, this.namedEvidenceRoots(source, input.evidenceRef, input.evidenceRefRoots));
       // The goal's return route goes with the work, as its body does.
       this.persistReturnRoute(newId, source.returnRoute ?? null, source.returnRouteBasis ?? null);
       this.persistMintingGeneration(newId, input.fromSession);
@@ -6405,7 +6474,7 @@ export class QueueRepository {
     // stored, on a park on a person too: a blank one would erase the row's
     // subject or evidence link, and the route reports it as not stored.
     if (hasValidSummary) this.persistSummary(input.qitemId, input.summary!);
-    if (hasValidEvidenceRef) this.persistEvidenceRef(input.qitemId, input.evidenceRef!, input.evidenceRefRoots);
+    if (hasValidEvidenceRef) this.persistEvidenceRef(input.qitemId, input.evidenceRef!, this.namedEvidenceRoots(qitem, input.evidenceRef, input.evidenceRefRoots));
 
     const transition = this.transitionLog.append({
       qitemId: input.qitemId,
@@ -7245,6 +7314,7 @@ export class QueueRepository {
       : primaryUser && actor === UNATTRIBUTED_ACTOR
         ? `reply from someone at the terminal OpenRig can't name (${UNATTRIBUTED_ACTOR}), unattributed, on ${asked}'s ask; not answered by ${asked}`
       : primaryUser ? `reply from ${actor}, the primary user at the terminal, on ${asked}'s ask; not answered by ${asked}`
+      : this.isNetworkMember(actor) ? `reply from ${actor}, a network member's agent, on ${asked}'s ask; not answered by ${asked}`
       : runnerPermissionOrigin(item) ? `reply from ${actor}, a registered person, on the runner permission request asked of ${asked}`
       : `reply from ${actor}, a registered person, on ${asked}'s ask; not answered by ${asked}`;
     const placed = this.placeTypedReply(item, decision);
@@ -7824,6 +7894,11 @@ export class QueueRepository {
     return this.resolveSessionAddresses(name);
   }
 
+  /** Every current address of several seats, once each, for a filter over all of them (a network member's room). */
+  private partyAddresses(seats: readonly string[]): string[] {
+    return [...new Set(seats.flatMap((seat) => this.resolveSessionAddresses(seat)))];
+  }
+
   list(opts: QueueListOptions & { compact: true }): CompactQueueItem[];
   list(opts?: QueueListOptions & { compact?: false }): QueueItem[];
   list(opts?: QueueListOptions): Array<QueueItem | CompactQueueItem>;
@@ -7870,6 +7945,12 @@ export class QueueRepository {
     if (opts?.targetRepo && this.hasTargetRepoColumn) {
       conditions.push("target_repo = ?");
       params.push(opts.targetRepo);
+    }
+    if (opts?.parties) {
+      const addresses = this.partyAddresses(opts.parties);
+      const slots = addresses.map(() => "?").join(",");
+      conditions.push(addresses.length > 0 ? `(destination_session IN (${slots}) OR source_session IN (${slots}))` : "0");
+      params.push(...addresses, ...addresses);
     }
     pushFollowThroughFilters(opts, conditions, params);
 
@@ -7993,6 +8074,10 @@ export class QueueRepository {
     updatedSince?: string;
     /** false: leave out each row's waiting view, a per-row read most of this listing's cost, for a reader that never shows it. */
     includeWaiting?: boolean;
+    /** Only these seats' questions (a network member's room), each by its current addresses: an open row one of them
+     *  sent (its ask), or a row one of them holds parked (blocked, its destination). Applied before the limit, so other
+     *  seats' questions never fill it. */
+    questionsOf?: readonly string[];
   }): QueueItem[] {
     const limit = opts?.limit ?? 100;
     const states = opts?.state
@@ -8050,6 +8135,12 @@ export class QueueRepository {
     if (opts?.targetRepo && this.hasTargetRepoColumn) {
       conditions.push("target_repo = ?");
       params.push(opts.targetRepo);
+    }
+    if (opts?.questionsOf) {
+      const addresses = this.partyAddresses(opts.questionsOf);
+      conditions.push(addresses.length > 0
+        ? `(CASE WHEN state = 'blocked' THEN destination_session ELSE source_session END) IN (${addresses.map(() => "?").join(",")})` : "0");
+      params.push(...addresses);
     }
     pushFollowThroughFilters(opts, conditions, params);
     params.push(limit);
@@ -8605,9 +8696,12 @@ export class QueueRepository {
     const registry = loadRegistry();
     if (!registry.ok) return "inactive";
     // After that fallback the recipient is the human who answered: the row may be an agent's that was parked on them
-    // (its destination is the agent, and closing cleared blocked_on).
+    // (its destination is the agent, and closing cleared blocked_on). An answer from someone who isn't a registered person
+    // (a network member's agent answers as itself) doesn't make them the recipient: an ask's own notice went to the row's
+    // destination, which the ask keeps, so its delivery is still that person's.
+    const answeredBy = resolvedBy !== null ? resolveRegisteredHumanAddress(resolvedBy, registry.entities) : null;
     const humanAddress = resolvedBy !== null
-      ? resolveRegisteredHumanAddress(resolvedBy, registry.entities)
+      ? answeredBy ?? (transition.state === "pending" ? resolveRegisteredHumanAddress(item.destinationSession, registry.entities) : null)
       : transition.ownerNotificationKind === "human-decision-resolved"
       ? resolveRegisteredHumanAddress(transition.actorSession, registry.entities)
       : item.state === "blocked"
@@ -9823,11 +9917,26 @@ export class QueueRepository {
     }
   }
 
+  /** The roots recorded with an evidenceRef a handoff or an update names. A new reference is the writer's own, with the
+   *  writer's roots. The same absolute reference again (a teammate passing the room's attachment on, or an update
+   *  repeating it) names the same file, so it keeps what was recorded and adds this writer's: a carrier with fewer roots
+   *  takes nothing away, while a writer with no root limit (a trusted local seat naming it itself) still records none.
+   *  A relative reference names a file only together with the root it's read from, so named again it keeps exactly the
+   *  recorded roots: another writer's roots would let the same name read another root's file. An empty list stays
+   *  empty: it never reads as no limit. */
+  private namedEvidenceRoots(recorded: QueueItem, evidenceRef: string | null | undefined, callerRoots?: readonly string[] | null): readonly string[] | null | undefined {
+    if (evidenceRef == null || evidenceRef !== recorded.evidenceRef) return callerRoots;
+    if (!isAbsolute(evidenceRef)) return recorded.evidenceRefRoots ?? null;
+    if (!recorded.evidenceRefRoots || !callerRoots) return null;
+    return [...new Set([...recorded.evidenceRefRoots, ...callerRoots])];
+  }
+
   /** OPR.0.4.4.19 FR-5 — persist the optional evidence_ref additively, same
    *  contract as persistSummary (pre-048 fixtures degrade; NULL default).
-   *  The writer's shared roots are written with the reference, every time it is written, so the authority a later
-   *  attachment reads is always this reference's writer's: a state change, note or alert that leaves the reference
-   *  alone leaves its authority alone, and a writer with no root grant records null. */
+   *  The writer's shared roots are written with the reference, so the authority a later attachment reads is always this
+   *  reference's producer's: a state change, note or alert that leaves the reference alone leaves its authority alone, an
+   *  update or handoff naming the same reference keeps it and adds its own (namedEvidenceRoots), and a writer with no
+   *  root grant records null. */
   private persistEvidenceRef(qitemId: string, evidenceRef: string | null, roots?: readonly string[] | null): void {
     if (this.hasEvidenceRefColumn && evidenceRef !== null) {
       this.db.prepare("UPDATE queue_items SET evidence_ref = ? WHERE qitem_id = ?").run(evidenceRef, qitemId);

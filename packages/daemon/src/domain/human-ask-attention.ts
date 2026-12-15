@@ -1,9 +1,11 @@
 import type { QueueRepository, QueueItem } from "./queue-repository.js";
 import { isHumanSeatSessionRef } from "./session-name.js";
 
-/** Shared queue attention membership; projection and delivery details remain with each reader. */
-export function humanAskAttention(queue: QueueRepository) {
-  const rows = queue.listAttention({ limit: 1001, includeWaiting: false });
+/** Shared queue attention membership; projection and delivery details remain with each reader. `seats`: only those seats'
+ *  questions (a network member's room: an ask one of them sent, or a row one of them holds parked), read before the
+ *  1,000-row bound, so other seats' questions never fill it. */
+export function humanAskAttention(queue: QueueRepository, opts: { seats?: readonly string[] } = {}) {
+  const rows = queue.listAttention({ limit: 1001, includeWaiting: false, ...(opts.seats ? { questionsOf: opts.seats } : {}) });
   const bounded = rows.slice(0, 1000);
   const asked = new Set(bounded.filter(q => queue.isCurrentHumanAsk(q.qitemId)).map(q => q.qitemId));
   const current = bounded.filter(q => isHumanSeatSessionRef(q.destinationSession) || asked.has(q.qitemId)

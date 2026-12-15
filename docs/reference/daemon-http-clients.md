@@ -463,7 +463,8 @@ recorded answer and linked work". The steps below add no route and no promise; e
 3. **Check support, then read what needs the person.** Every app call sends `Authorization: Bearer orapp_…`.
    `GET /api/apps/v1/capabilities` returns `contract: openrig.core-app` and `version: 1`. An older daemon may return an
    ordinary 404, which means the job is unavailable. `GET /api/apps/v1/needs-me?actor=<person>` lists the current
-   structured asks in that person's Feed perspective. `GET /api/apps/v1/requests/<requestId>?actor=<person>` gives one
+   structured asks in that person's Feed perspective, and `&view=all` adds everyone else's, which a colleague may answer
+   as themselves. `GET /api/apps/v1/requests/<requestId>?actor=<person>` gives one
    in full: its body, the actual question and option ids, the answers so far, the opaque `decisionRevision` and the
    episode. Show the options as they are: an ask with no structured questions has `answer: null` and an
    `unsupportedReason`, and no questions are inferred from its text.
@@ -601,6 +602,11 @@ Detail reads remain separate; clients need not fetch every body just to label co
 - **A seat's new work:** since 0.7.31, `GET /api/queue/wait?seat=<session>&since=<cursor>&waitSeconds=<0-50>` returns
   the seat's new pending work without claiming it, as `rig queue wait` does. A `waitSeconds` that isn't a whole number from 0 to 50
   returns `invalid_wait_seconds`, and a `since` that isn't empty or a whole number returns `invalid_since` (an empty one counts as none).
+- **Several seats' items, before the limit:** `party=<seat>` (repeatable) on `GET /api/queue/list` keeps only the
+  items one of those seats sent or is sent, each by its current addresses, and applies with the other filters before
+  `limit`, so other seats' items never fill the page. `seat=<seat>` (repeatable) on `GET /api/attention` does the same
+  for the queue's asks and parks: only the asks one of those seats sent, and the rows one of them holds parked on a
+  person, before its 1,000-row bound. A network member's MCP connection reads its room this way.
 - **A rig's queue history:** `GET /api/queue/list?rig=<rig>&updatedSince=<ISO time>&sort=updated` returns the
   rig's queue items (any whose source or destination seat is in the rig) updated at or after that time: open items
   (`pending`, `in-progress`, `blocked`) first, then the rest by latest update. `limit` defaults to 100 and has no

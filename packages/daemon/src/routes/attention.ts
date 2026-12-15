@@ -54,9 +54,12 @@ export function attentionRoutes(): Hono {
     if (kind === "update") result.sources.push({ source: "kind", state: "partial", detail: "kind=update: the queue's asks and parks weren't read." });
     if (reads("action")) try {
       if (!queue) throw new Error("Queue repository unavailable");
+      // `seat` (repeatable) reads only those seats' asks and parks, before the bound: a network member's room.
+      const seats = c.req.queries("seat")?.filter((seat) => seat.trim() !== "");
       // The Feed shows no row's waiting view, which would be most of this read's cost. Membership is the one shared definition.
-      const { current, asked, partial } = humanAskAttention(queue);
-      result.sources.push({ source: "queue", state: partial ? "partial" : "available", detail: partial ? "Attention query reached 1001 rows; showing at most 1000." : "Open human-addressed requests and explicit human blockers; a human-gate tier alone is insufficient." });
+      const { current, asked, partial } = humanAskAttention(queue, seats?.length ? { seats } : {});
+      const only = seats?.length ? " Only the asks and parks of the seats named by seat were read." : "";
+      result.sources.push({ source: "queue", state: partial ? "partial" : "available", detail: `${partial ? "Attention query reached 1001 rows; showing at most 1000." : "Open human-addressed requests and explicit human blockers; a human-gate tier alone is insufficient."}${only}` });
       const quiet = (qitemId: string) => asked.has(qitemId) && queue.humanAskWithoutAlert(qitemId);
       // A person with no connector binding is asked on Steering and in the Feed only: nothing is posted to them in Slack.
       const people = queue.humanRegistry();
