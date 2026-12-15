@@ -698,22 +698,28 @@ function runsForThisSeatsProject(env = process.env) {
       ]).join("\n");
   let additionalContext = payload;
   let contextOutput;
-  if (runtime() === "codex") {
-    // Keep the handler declaration unchanged; Codex's default is 2,500 tokens, ceil(UTF-8 bytes / 4).
-    const limitTokens = 2_500;
+  // Keep the Codex handler declaration unchanged; Codex's default is 2,500 tokens, ceil(UTF-8 bytes / 4).
+  // Claude Code saves additionalContext over 10,000 characters to a file and gives the model only a 2 KB preview.
+  // UTF-8 bytes are never fewer than characters, so 9,000 bytes stays under that with headroom.
+  const limitTokens = runtime() === "codex" ? 2_500 : undefined;
+  const limitBytes = runtime() === "codex" ? limitTokens * 4 : runtime() === "claude" ? 9_000 : 0;
+  if (limitBytes) {
     const bytes = Buffer.from(payload);
-    contextOutput = { status: "full", limitTokens, originalBytes: bytes.length, outputBytes: bytes.length, omittedBytes: 0 };
-    if (bytes.length > limitTokens * 4) {
+    contextOutput = { status: "full", limitTokens, limitBytes, originalBytes: bytes.length, outputBytes: bytes.length, omittedBytes: 0 };
+    if (bytes.length > limitBytes) {
       let fullPath = `${stateFile}.${crypto.randomUUID()}.context.txt`;
       try { fs.writeFileSync(fullPath, payload, { flag: "wx", mode: 0o600 }); }
       catch { fullPath = null; }
       const location = fullPath ? `Full text saved to: ${fullPath}` : "Full text could not be saved.";
       // Reserve the notice before taking the prefix; streaming decode drops an incomplete final UTF-8 character.
-      const prefix = new TextDecoder().decode(bytes.subarray(0, Math.max(0, limitTokens * 4 - Buffer.byteLength(location) - 256)), { stream: true });
+      const prefix = new TextDecoder().decode(bytes.subarray(0, Math.max(0, limitBytes - Buffer.byteLength(location) - 256)), { stream: true });
       const prefixBytes = Buffer.byteLength(prefix);
       const omittedBytes = bytes.length - prefixBytes;
-      additionalContext = `${prefix}\n\n[REFOCUS SHORTENED: omitted ${omittedBytes} trailing UTF-8 bytes from the assembled trace, role and standing instructions. ${location}]`;
-      contextOutput = { status: "shortened", limitTokens, originalBytes: bytes.length, outputBytes: Buffer.byteLength(additionalContext), prefixBytes, omittedBytes, fullPath };
+      // Claude gets the notice first, so the pointer to the omitted tail is read before the shortened text.
+      additionalContext = runtime() === "claude"
+        ? `[REFOCUS SHORTENED: the text below omits the last ${omittedBytes} UTF-8 bytes of the assembled trace, role and standing instructions. Read the rest before acting. ${location}]\n\n${prefix}`
+        : `${prefix}\n\n[REFOCUS SHORTENED: omitted ${omittedBytes} trailing UTF-8 bytes from the assembled trace, role and standing instructions. ${location}]`;
+      contextOutput = { status: "shortened", limitTokens, limitBytes, originalBytes: bytes.length, outputBytes: Buffer.byteLength(additionalContext), prefixBytes, omittedBytes, fullPath };
     }
   }
   const output = JSON.stringify({
