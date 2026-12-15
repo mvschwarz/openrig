@@ -67,6 +67,15 @@ export function parseClaudeSeatTokenRef(value: unknown): ClaudeSeatTokenRef | nu
   }
 }
 
+/** readClaudeSeatTokenRef for many seats at once: one read of all the given nodes' references, parsed when asked for. */
+export function claudeSeatTokenRefReader(db: Database.Database, nodeIds: readonly string[]): (nodeId: string) => ClaudeSeatTokenRef | null {
+  const columns = db.prepare("PRAGMA table_info(nodes)").all() as Array<{ name: string }>;
+  if (!columns.some((column) => column.name === "claude_token_ref")) return () => null;
+  const refs = new Map((db.prepare("SELECT id, claude_token_ref AS ref FROM nodes WHERE id IN (SELECT value FROM json_each(?))")
+    .all(JSON.stringify([...new Set(nodeIds)])) as Array<{ id: string; ref?: unknown }>).map((row) => [row.id, row.ref]));
+  return (nodeId) => parseClaudeSeatTokenRef(refs.get(nodeId));
+}
+
 /** A seat's reference, read where a launch needs it; null before the column exists. */
 export function readClaudeSeatTokenRef(db: Database.Database, nodeId: string): ClaudeSeatTokenRef | null {
   const columns = db.prepare("PRAGMA table_info(nodes)").all() as Array<{ name: string }>;

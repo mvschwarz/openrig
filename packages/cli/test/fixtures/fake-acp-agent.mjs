@@ -4,6 +4,7 @@
 //   reply <text>   progress, then <text>, a usage_update, end_turn
 //   permission     a tool_call, then session/request_permission; reports the outcome it received
 //   slow           a chunk every 20 ms until cancelled (then stopReason cancelled) or 200 chunks
+//   wait-file      waits for the given file before completing, for waiter interruption tests
 //   empty          a zero usage_update and end_turn with no content (an upstream failure the agent didn't surface)
 //   error          a JSON-RPC error carrying the original code, message and data
 //   hang           never answers the prompt
@@ -13,7 +14,7 @@
 // way that adapter does (-32002 with data.sessionId; -32603 with Codex's "no rollout found" text). FAKE_ACP_COST=1 adds
 // a cost to the reply's usage_update, and FAKE_ACP_PROMPT_USAGE=1 a token usage to its prompt response.
 import { spawn } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
 const sessions = new Map(); // sessionId -> { cancelled: boolean }
@@ -45,6 +46,13 @@ async function prompt(id, { sessionId, prompt }) {
       chunk(sessionId, `step ${i} `);
       await sleep(20);
     }
+    return send({ id, result: { stopReason: "end_turn" } });
+  }
+  if (name === "wait-file") {
+    const deadline = Date.now() + 30_000;
+    while (!existsSync(arg) && !session.cancelled && Date.now() < deadline) await sleep(20);
+    if (!existsSync(arg) || session.cancelled) return send({ id, result: { stopReason: "cancelled" } });
+    chunk(sessionId, "Released by the test");
     return send({ id, result: { stopReason: "end_turn" } });
   }
   if (name === "permission") {

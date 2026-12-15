@@ -22,18 +22,28 @@ export interface ViewerRecord {
   nonce: string;
   /** The exact argv the viewer was started with (verified before it is ever ended). */
   argv: string[];
+  /** Started kept (`hc run --keep`): `argv` runs the viewer's resume file, which names `argv` as its resume command, so
+   *  herdr-core restarts the same viewer in place after it loses it. */
+  keep?: true;
+  /** The pane's attach program as the view composed it (its tile, or its ssh command). A later open of the same view
+   *  reuses this viewer only while that is unchanged. */
+  tile?: string[];
+  /** herdr-core restarted this kept viewer's terminal, and whether it runs the viewer again couldn't be told: said once. */
+  resumeUnknown?: true;
   /** As the view composed the pane: a read-only tile only shows its seat; an interactive one takes typed keys. */
   readOnly: boolean;
   /** Interactive local viewers only. pending: the app hasn't shown it yet, so it takes no input; open: its gate file is
-   *  written, and its writable tile runs. */
-  gate?: "pending" | "open";
+   *  written, and its writable tile runs; unknown: its gate file was written just as its window ended, so whether the
+   *  cell saw it, and takes input, is unknown (never reported opened; a later open replaces it). */
+  gate?: "pending" | "open" | "unknown";
   /** While pending: until when (ISO, wall clock) OpenRig keeps waiting for the app to show it, across a daemon restart. */
   gateUntil?: string;
   /** Local seats run the view's own tile for the seat (openrig-tile); remote seats run their own ssh command. */
   attach: "local" | "remote";
   terminal: string | null;
   /** planned: journalled, not confirmed started; start-unknown: hc run outcome unknown; live: its terminal is known; ended: written as an ended cell;
-   *  replaced (core placement): herdr-core brought its terminal back as a plain shell, left running and never ended. */
+   *  replaced: herdr-core brought its terminal back as a plain shell, left running and never ended (in the Rig layout, its
+   *  cell is written as ended). */
   state: "planned" | "start-unknown" | "live" | "ended" | "replaced";
 }
 
@@ -46,6 +56,11 @@ export interface ViewRecord {
   /** core: placed in herdr-core for a window on another machine, in no layout file. Absent: a view in the Rig layout. */
   placement?: "core";
   columns?: number;
+  /** A later open of the same view replaced this one, and herdr-app hasn't shown that open yet: this stays until it does.
+   *  It names that open's first page; `opening` finds its other pages. */
+  supersededBy?: string;
+  /** A Rig layout open's first page id, on each of its pages, so a replaced open is retired against all of them. */
+  opening?: string;
   viewers: ViewerRecord[];
 }
 

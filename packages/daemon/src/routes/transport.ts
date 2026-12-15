@@ -87,6 +87,7 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       deliveryId?: string;
       expectedIdentity?: unknown;
       expectedActivity?: unknown;
+      deliverNowOrNotAtAll?: boolean;
       text: string;
       verify?: boolean;
       force?: boolean;
@@ -271,6 +272,7 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
     const result = await transport.send(body.session, text, {
       deliveryId: body.deliveryId,
       expectedIdentity,
+      ...(expectedIdentity && body.deliverNowOrNotAtAll === true ? { deliverNowOrNotAtAll: true } : {}),
       ...(activity ? { expectedActivity: activity } : {}),
       verify: body.verify,
       force: body.force,
@@ -312,11 +314,13 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
         retained_quota_full: 409,
         delivery_already_attempted: 409,
         delivery_in_progress: 409,
+        native_input_pending: 409,
         delivery_indeterminate: 409,
         override_input_present: 409,
         draft_input_busy: 409,
         draft_input_unknown: 409,
         draft_input_changed: 409,
+        draft_held_behind_earlier: 409,
         draft_hold_expired: 409,
         draft_wake_superseded: 409,
         session_missing: 404,

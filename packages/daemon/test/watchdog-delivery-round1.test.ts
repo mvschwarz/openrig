@@ -53,15 +53,17 @@ const interactive: SendResult = { ...absent, reason: "target_needs_input", error
 const limitState = (): WatchdogUsageLimitState => ({ identity: "occupant-a/account-a",
   limit: { asOf: "2026-01-01T00:59:00.000Z", resetsAt: "2026-01-06T00:00:00.000Z" } });
 
-it.each([false, true])("records the usage reset, keeps the park owed across restart, and retries at reset (digest=%s)", async digest => {
-  let result = interactive;
+it.each([[false, false], [true, false], [false, true], [true, true]] as const)(
+  "records the usage reset, keeps the park owed across restart, and retries at reset (digest=%s, retained=%s)", async (digest, retained) => {
+  let result: SendResult = retained ? { ok: true, sessionName: seat, outcome: "retained", sent: false,
+    inputPhase: "not_reached", reason: "draft_input_busy", outboxIds: ["held-limit-wake"], error: "The seat has an unsubmitted input." } : interactive;
   const state = limitState(), read = vi.fn(() => state), send = vi.fn(async () => result);
   const f = fixture(send, undefined, digest, read), rows = [await f.park()];
   if (digest) rows.push(await f.park());
   later(3600); await f.scheduler.runTickNow();
   const ids = f.outbox.listForSender("watchdog@system").map(e => e.outboxId).sort();
   for (const row of rows) {
-    expect(f.history.listForJob(row.jobId)[0]).toMatchObject({ outcome: "refused", evaluationNotes: {
+    expect(f.history.listForJob(row.jobId)[0]).toMatchObject({ outcome: retained ? "failed" : "refused", evaluationNotes: {
       retryAt: state.limit!.resetsAt, deliveryReason: expect.stringContaining(`usage limit until ${state.limit!.resetsAt}`),
     } });
     expect(f.repo.getParkWakeStatus(row.qitemId)).toMatchObject({ phase: "armed", live: true });
@@ -81,8 +83,28 @@ it.each([false, true])("records the usage reset, keeps the park owed across rest
   expect(resumed.errors).toEqual([]);
 });
 
-it("reconsiders the same owed occurrence on a newer working frame despite a fresh limit hook, through the real fold and reader", async () => {
-  let result = interactive, structural: StructuralObservation | null = null;
+it.each(["missing hook", "expired hook", "input already written"] as const)(
+  "leaves a retained draft under existing custody with %s", async condition => {
+  const state = condition === "missing hook" ? null : limitState();
+  if (state && condition === "expired hook") state.limit!.resetsAt = "2026-01-01T00:30:00.000Z";
+  const send = vi.fn(async (): Promise<SendResult> => ({ ok: true, sessionName: seat, outcome: "retained",
+    reason: "draft_input_busy", sent: condition === "input already written",
+    inputPhase: condition === "input already written" ? "written" : "not_reached", outboxIds: ["held-draft"] }));
+  const f = fixture(send, undefined, false, () => state), row = await f.park();
+  later(3600); await f.scheduler.runTickNow();
+  const entry = f.outbox.listForSender("watchdog@system").find(e => e.auditPointer === row.jobId)!;
+  expect(entry.deliveryState).toBe("retained");
+  const receipt = JSON.parse((f.db.prepare("SELECT guard_delivery FROM outbox_entries WHERE outbox_id=?").get(entry.outboxId) as { guard_delivery: string }).guard_delivery).watchdog;
+  expect(receipt.usageLimit).toBeUndefined();
+  expect(receipt.retryAt).toBeUndefined();
+  later(1); await f.scheduler.runTickNow();
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
+it.each([false, true])("reconsiders the same owed occurrence on a newer working frame despite a fresh limit hook, through the real fold and reader (retained=%s)", async retained => {
+  let result: SendResult = retained ? { ok: true, sessionName: seat, outcome: "retained", sent: false,
+    inputPhase: "not_reached", reason: "draft_input_busy", outboxIds: ["held-limit-wake"], error: "The seat has an unsubmitted input." } : interactive;
+  let structural: StructuralObservation | null = null;
   let read = (_session: string): WatchdogUsageLimitState | null => null;
   const send = vi.fn(async () => result), f = fixture(send, undefined, false, session => read(session));
   const rig = new RigRepository(f.db).createRig("test");
