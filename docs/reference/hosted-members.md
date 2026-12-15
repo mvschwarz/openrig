@@ -526,7 +526,10 @@ A grant answered with `connection: "member"` is a member of a network this insta
     scoped grant from its own roots, and a member from none, so a path a member names on an item isn't read back
     through it. Handing a room item on, or updating it, with the same `evidenceRef` keeps the rule of the writer who
     attached it (a member adds nothing to it and takes nothing away), so the next seat reads the file too; a new
-    reference is read as its new writer's.
+    reference is read as its new writer's. A relative `evidenceRef` is read from the root named with it (`root`), and
+    only from a root its writer could attach from. Named again, it keeps exactly the roots recorded with it, because a
+    relative name doesn't say which root's file it means. One from a writer with no root limit records no root, so it's
+    read from whichever shared root is named.
   - **What isn't in the room yet:** this instance's own workspace: its missions, slices, context packs, shared roots and
     lifecycle tools. Nobody brought them into the network, so they aren't the room's; sharing them into a room is a later
     feature. Tools that act on a whole rig (capturing every seat of a rig, its chatroom, its node list) aren't open

@@ -126,7 +126,7 @@ import { keptDestination, keptDestinationLabel, keptHandoffNote, keptHandoffReco
 import { KEPT_HANDOFF_NOTE_PREFIX } from "./queue-transition-log.js";
 import { parseReplyToChoice, parseArrivalThread, parseReplyToThreadMissing, formatReplyToChoice, describeReplyToFallback, REPLY_TO_CHOICE_ACTOR, type ReplyToChoice } from "./reply-to-choice.js";
 import { classifyDestination, recordsNoWakeRoute, type DestinationClass } from "./gateway/destination-resolver.js";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { SettingsStore } from "./user-settings/settings-store.js";
 import { hostedMembersAt, hostedWakeFor, isHostedMemberAt, type RosterMember, type RosterWake } from "./rosters.js";
 import { memberCheckInStatus, type MemberCheckIn } from "./connection-contract.js";
@@ -9916,12 +9916,15 @@ export class QueueRepository {
   }
 
   /** The roots recorded with an evidenceRef a handoff or an update names. A new reference is the writer's own, with the
-   *  writer's roots. The same reference again (a teammate passing the room's attachment on, or an update repeating it)
-   *  keeps what was recorded and adds this writer's: the file is the one already attached, so a carrier with fewer roots
+   *  writer's roots. The same absolute reference again (a teammate passing the room's attachment on, or an update
+   *  repeating it) names the same file, so it keeps what was recorded and adds this writer's: a carrier with fewer roots
    *  takes nothing away, while a writer with no root limit (a trusted local seat naming it itself) still records none.
-   *  An empty list stays empty: it never reads as no limit. */
+   *  A relative reference names a file only together with the root it's read from, so named again it keeps exactly the
+   *  recorded roots: another writer's roots would let the same name read another root's file. An empty list stays
+   *  empty: it never reads as no limit. */
   private namedEvidenceRoots(recorded: QueueItem, evidenceRef: string | null | undefined, callerRoots?: readonly string[] | null): readonly string[] | null | undefined {
     if (evidenceRef == null || evidenceRef !== recorded.evidenceRef) return callerRoots;
+    if (!isAbsolute(evidenceRef)) return recorded.evidenceRefRoots ?? null;
     if (!recorded.evidenceRefRoots || !callerRoots) return null;
     return [...new Set([...recorded.evidenceRefRoots, ...callerRoots])];
   }

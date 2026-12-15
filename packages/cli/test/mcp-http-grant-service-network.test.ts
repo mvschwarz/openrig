@@ -48,6 +48,8 @@ describe("agent network increment A: OAuth-connected assistants work with each o
   let home: string;
   /** The daemon's one shared root (proof): where a room item's evidence is read from. */
   let shared: string;
+  /** A second shared root, other, for reads that must stay in an attachment's own root. */
+  let otherShared: string;
   let repo: QueueRepository;
   let daemon: ServerType;
   let daemonUrl: string;
@@ -74,7 +76,8 @@ describe("agent network increment A: OAuth-connected assistants work with each o
     // The question tools answer through Mission Control's action route, as on a running daemon.
     const missionControlWriteContract = new MissionControlWriteContract({ db, eventBus: bus, queueRepo: repo, actionLog: new MissionControlActionLog(db) });
     shared = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mcp-network-shared-")));
-    setup = createTestApp(db, { appDeps: { queueRepo: repo, missionControlWriteContract, filesAllowlist: [{ name: "proof", canonicalPath: shared }] } });
+    otherShared = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mcp-network-other-")));
+    setup = createTestApp(db, { appDeps: { queueRepo: repo, missionControlWriteContract, filesAllowlist: [{ name: "proof", canonicalPath: shared }, { name: "other", canonicalPath: otherShared }] } });
     daemon = await new Promise<ServerType>((resolve) => { const s = serve({ fetch: setup.app.fetch, port: 0, hostname: "127.0.0.1" }, () => resolve(s)); });
     daemonUrl = `http://127.0.0.1:${(daemon.address() as AddressInfo).port}`;
     setSelfHostId(INSTANCE);
@@ -106,6 +109,7 @@ describe("agent network increment A: OAuth-connected assistants work with each o
     db.close();
     fs.rmSync(home, { recursive: true, force: true });
     fs.rmSync(shared, { recursive: true, force: true });
+    fs.rmSync(otherShared, { recursive: true, force: true });
     if (saved.home === undefined) delete process.env.OPENRIG_HOME; else process.env.OPENRIG_HOME = saved.home;
     if (saved.session === undefined) delete process.env.OPENRIG_SESSION_NAME; else process.env.OPENRIG_SESSION_NAME = saved.session;
   });
@@ -872,7 +876,6 @@ describe("agent network increment A: OAuth-connected assistants work with each o
     expect(row(carried).evidenceRefRoots).toBeUndefined();
     expect((await m("rig_artifact_read", { qitemId: carried })).text).toContain("THE ROOM'S RESULT");
     // An update naming the unchanged reference keeps those roots too.
-    // An update naming the unchanged reference keeps those roots too.
     const kept = await attached();
     expect((await m("rig_queue_update", { qitemId: kept, state: "done", closureReason: "no-follow-on", resolution: "Checked.", evidenceRef: result })).isError).toBe(false);
     expect(row(kept).evidenceRefRoots).toBeUndefined();
@@ -892,6 +895,31 @@ describe("agent network increment A: OAuth-connected assistants work with each o
     const unread = await m("rig_artifact_read", { qitemId: renamed });
     expect(unread.structured).toMatchObject({ available: false });
     expect(unread.text).not.toContain("ANOTHER FILE");
+  });
+
+  it("a relative attachment is read only from a root its writer could attach from, and named again it stays in that root", async () => {
+    twoNetworks();
+    repo.attachOutbox(new OutboxHandler(db)); // the close below wakes, which needs the daemon's wake store
+    answers.set(M.key, memberAnswer(`sam-helper@${ALPHA}`, [ALPHA]));
+    const m = await connect((await listen()).url, M);
+    fs.writeFileSync(path.join(shared, "report.md"), "THE ATTACHED REPORT");
+    fs.writeFileSync(path.join(otherShared, "report.md"), "ANOTHER ROOT'S FILE");
+    // A scoped writer attached report.md from its own root, proof; the daemon also shares other, with a file of that name.
+    const { qitemId } = await repo.create({ sourceSession: "scout@team-b", destinationSession: `helper@${RIG}`, body: "Check the report.",
+      evidenceRef: "report.md", nudge: false } as never);
+    db.prepare("UPDATE queue_items SET evidence_ref_roots = ? WHERE qitem_id = ?").run(JSON.stringify(["proof"]), qitemId);
+    expect((await m("rig_artifact_read", { qitemId, root: "proof" })).text).toContain("THE ATTACHED REPORT");
+    const elsewhere = await m("rig_artifact_read", { qitemId, root: "other" });
+    expect(elsewhere.structured).toMatchObject({ available: false });
+    expect(elsewhere.text).not.toContain("ANOTHER ROOT'S FILE");
+    // Named again by a writer with no root limit, the relative name keeps its root: it can't say which root's report.md it
+    // means, so other's file doesn't become this item's.
+    repo.claim({ qitemId, destinationSession: `helper@${RIG}` } as never);
+    repo.update({ qitemId, actorSession: `helper@${RIG}`, state: "done", closureReason: "no-follow-on", evidenceRef: "report.md",
+      transitionNote: "The same report." } as never);
+    expect(row(qitemId).evidenceRefRoots).toEqual(["proof"]);
+    expect((await m("rig_artifact_read", { qitemId, root: "other" })).text).not.toContain("ANOTHER ROOT'S FILE");
+    expect((await m("rig_artifact_read", { qitemId, root: "proof" })).text).toContain("THE ATTACHED REPORT");
   });
 
   it("a grant naming two networks is its hub seat's room alone: list, read and answer agree, and a second admission on the same Core works its own room", async () => {

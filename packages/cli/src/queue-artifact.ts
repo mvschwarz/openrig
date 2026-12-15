@@ -15,17 +15,24 @@ export function underSharedRoot(roots: SharedRoot[], absolute: string): { root: 
   return null;
 }
 
-/** Which file an item's evidenceRef names under the daemon's shared roots, or why none is read. `root` names the shared
- *  root a relative evidenceRef is under. Shared by rig_artifact_read and rig queue artifact. */
-export function planItemArtifact(ref: unknown, roots: SharedRoot[], root?: string): { read: { root: string; path: string } } | { unavailable: string } {
+/** Which file an item's evidenceRef names under the daemon's shared roots, or why none is read. `roots` are the roots it
+ *  may be read from (through an item, those its writer could attach from), and `shared` every root the daemon lists.
+ *  `root` names the one a relative evidenceRef is under: a shared root outside `roots` isn't read, as an absolute
+ *  evidenceRef outside them isn't. Shared by rig_artifact_read and rig queue artifact. */
+export function planItemArtifact(ref: unknown, roots: SharedRoot[], root?: string, shared: SharedRoot[] = roots): { read: { root: string; path: string } } | { unavailable: string } {
   if (typeof ref !== "string" || !ref.trim()) return { unavailable: "This item names no artifact: it has no evidenceRef." };
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(ref)) return { unavailable: "The evidenceRef is a link, not a file in a shared root: open it where it lives." };
   if (roots.length === 0) return { unavailable: "This daemon shares no roots (OPENRIG_FILES_ALLOWLIST is empty), so no artifact can be read through it." };
   if (!nodePath.isAbsolute(ref)) {
-    return root ? { read: { root, path: ref } } : { unavailable: "The evidenceRef is a relative path: name the shared root it's under (root)." };
+    if (!root) return { unavailable: "The evidenceRef is a relative path: name the shared root it's under (root)." };
+    // A root the daemon doesn't share at all goes to the daemon, whose root_unknown answers (naming the roots this caller
+    // may read); one it shares but this item's evidence isn't read from gives nothing back.
+    const outside = !roots.some((entry) => entry.name === root) && shared.some((entry) => entry.name === root);
+    return outside ? { unavailable: `The evidenceRef is a relative path, and ${root} isn't a shared root this item's evidence is read from.` }
+      : { read: { root, path: ref } };
   }
-  const shared = underSharedRoot(roots, ref);
-  return shared ? { read: shared }
+  const under = underSharedRoot(roots, ref);
+  return under ? { read: under }
     : { unavailable: "The evidenceRef is outside every shared root as the daemon lists them, so it isn't read. If it reaches a root through a link, read the file with root and path." };
 }
 

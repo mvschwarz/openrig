@@ -3177,13 +3177,13 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         // path a member names on an item (recorded with no roots) is never read, and a teammate's attached result is.
         const writerRoots = ((item.data ?? {}) as { evidenceRefRoots?: unknown }).evidenceRefRoots;
         const attachedFrom = (name: string) => !Array.isArray(writerRoots) || writerRoots.includes(name);
-        const roots = (((rootsRes.data ?? {}) as { roots?: SharedRoot[] }).roots ?? [])
-          .filter((entry) => !scope || (throughItem ? attachedFrom(entry.name) : scope.root(entry.name)));
+        const shared = ((rootsRes.data ?? {}) as { roots?: SharedRoot[] }).roots ?? [];
+        const roots = shared.filter((entry) => !scope || (throughItem ? attachedFrom(entry.name) : scope.root(entry.name)));
         // The roots named back are those the caller may read as roots: none for a member, which reads only through items.
         const unavailable = (reason: string) => mapResult({ status: 200, data: {
           available: false, qitemId, reason, evidenceRef: typeof ref === "string" ? ref : null, roots: throughItem ? [] : roots.map((entry) => entry.name),
         } }, undefined, { structured: true });
-        const plan = planItemArtifact(ref, roots, root);
+        const plan = planItemArtifact(ref, roots, root, shared);
         if ("unavailable" in plan) return unavailable(plan.unavailable);
         return await read("evidenceRef", plan.read.root, plan.read.path);
       } catch (err) {
