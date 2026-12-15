@@ -36,9 +36,13 @@ export function queueDependencies(db: Database.Database) {
   function trace(start: WaitRow, chain: string[]): Root {
     const visited = new Map([[start.qitemId, 0]]);
     let current = start;
-    for (let hop = 0; hop < limits.hops; hop++) {
+    for (let hop = 0; ; hop++) {
       const ref = current.blockedOn;
       if (!ref?.trim()) return { kind: "unrecorded", ref: current.qitemId };
+      if (hop === limits.hops) {
+        partialReasons.add("hop-limit");
+        return { kind: "hop-limit", ref: current.qitemId };
+      }
       chain.push(ref);
       if (typedGateBlockerPrefix(ref)) return { kind: isTypedGateBlocker(ref) ? "gate" : "unresolved", ref };
 
@@ -63,8 +67,6 @@ export function queueDependencies(db: Database.Database) {
       visited.set(ref, chain.length - 1);
       current = next;
     }
-    partialReasons.add("hop-limit");
-    return { kind: "hop-limit", ref: current.qitemId };
   }
 
   for (const row of waiting.slice(0, limits.waitingItems)) {

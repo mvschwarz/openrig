@@ -82,6 +82,22 @@ it("reports recorded wait chains over HTTP without changing the SQLite queue", a
     expect(text).toContain("cycle: loop-a [loop-a -> loop-b -> loop-a]");
     expect(snapshot()).toEqual(before);
 
+    const chainId = (prefix: string, n: number) => `${prefix}-${String(n).padStart(3, "0")}`;
+    for (let i = 0; i <= 32; i++) {
+      add.run(chainId("edge", i), "left@rig", "blocked", i < 32 ? chainId("edge", i + 1) : null);
+      add.run(chainId("deep", i), "left@rig", "blocked", i < 32 ? chainId("deep", i + 1) : "qitem-beyond");
+    }
+    const limited = JSON.parse(await run("--json"));
+    const group = (kind: string, ref: string) =>
+      limited.groups.find((g: { root: { kind: string; ref: string } }) => g.root.kind === kind && g.root.ref === ref);
+    expect(limited).toMatchObject({ partial: true, partialReasons: ["hop-limit"] });
+    expect(group("unrecorded", "edge-032").affected).toHaveLength(33);
+    expect(group("hop-limit", "deep-032").affected).toEqual([{
+      qitemId: "deep-000", destinationSession: "left@rig",
+      chain: Array.from({ length: 33 }, (_, i) => chainId("deep", i)),
+    }]);
+    expect(group("missing-item", "qitem-beyond").affected).toHaveLength(32);
+
     for (let i = 0; i < 201; i++) {
       const id = (n: number) => `bound-${String(n).padStart(3, "0")}`;
       add.run(id(i), "left@rig", "blocked", id(i + 1));
