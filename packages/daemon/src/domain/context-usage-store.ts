@@ -746,6 +746,12 @@ export class ContextUsageStore {
     try { kept.db.close(); } catch { /* Already closed. */ }
   }
 
+  /** Every unqualified search path, in search order (the daemon's home, then declared homes), each home newest first: the
+   *  same list a fresh discovery gives. */
+  private resolveCodexStateDbPaths(): string[] {
+    return [...new Set(this.resolveCodexStateHomes().flatMap(home => home.paths))];
+  }
+
   private resolveCodexStateHomes(): CodexStateHome[] {
     const homes = this.codexHome || this.codexHomeDir ? [this.listCodexStateHome(this.codexHomeDir ?? "", this.codexHome)] : [];
     // Unqualified telemetry discovery searches declared homes after the daemon's.
