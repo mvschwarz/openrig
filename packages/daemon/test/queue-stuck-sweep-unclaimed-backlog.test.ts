@@ -501,5 +501,133 @@ describe("stuck sweep: unclaimed rows of a seat with no escalation route (#2430)
       expect(open).toHaveLength(1);
       expect(open[0]!.body).toContain(row.qitemId);
     });
+
+    // A parked notice for rows A and B, with A only routed away while B still stands: its ordinary rewrite keeps A on the
+    // list, so once B is claimed it still reads A as routed and stays parked, and A comes back to it.
+    /** A seat with no route, rows A and B, their notice, and the seat's park of that notice with a live timer. */
+    async function parkedPair() {
+      seat("front", "door.root", "root@front");
+      const a = await work("root@front");
+      const b = await work("root@front");
+      await sweep();
+      const [notice] = findingsTo("root@front");
+      expect(listedBy(notice!.qitemId)).toEqual([a.qitemId, b.qitemId].sort());
+      const jobId = park(notice!.qitemId)!;
+      return { a, b, notice: queue.getById(notice!.qitemId)!, jobId };
+    }
+
+    it("keeps a row on a typing hold on its list while another stands, so claiming the other doesn't close it", async () => {
+      const { a, b, notice, jobId } = await parkedPair();
+      typingHold(a.qitemId, true);
+      await sweep();
+      expectStillParked(notice.qitemId, jobId);
+      expect(listedBy(notice.qitemId)).toEqual([a.qitemId, b.qitemId].sort());
+      queue.claim({ qitemId: b.qitemId, destinationSession: "root@front" });
+      await sweep();
+      await sweep();
+      expectStillParked(notice.qitemId, jobId);
+      expect(listedBy(notice.qitemId)).toContain(a.qitemId);
+      // A's hold clears: it rejoins the same notice, which now stands for it alone, and no new notice is filed.
+      typingHold(a.qitemId, false);
+      await sweep();
+      await sweep();
+      expectStillParked(notice.qitemId, jobId);
+      expect(listedBy(notice.qitemId)).toEqual([a.qitemId]);
+      expect(findingsTo("root@front").filter((f) => (f.tags ?? []).includes("stuck-sweep:unclaimed-backlog:root@front"))
+        .map((f) => f.qitemId)).toEqual([notice.qitemId]);
+    });
+
+    it("keeps a row with a finding of its own on its list while another stands, and closes as before once both are claimed", async () => {
+      const { a, b, notice, jobId } = await parkedPair();
+      // A's wake fails, so A gets its own couldn't-wake finding, while B still stands on the notice.
+      db.prepare("UPDATE queue_items SET last_nudge_result = 'failed: pane gone', last_nudge_attempt = ? WHERE qitem_id = ?")
+        .run(new Date().toISOString(), a.qitemId);
+      const ownFinding = () => queue.list({ limit: 500 })
+        .filter((f) => isOpen(f) && (f.tags ?? []).includes(`stuck-sweep:undelivered-wake:${a.qitemId}`));
+      await sweep();
+      expect(ownFinding()).toHaveLength(1);
+      expectStillParked(notice.qitemId, jobId);
+      expect(listedBy(notice.qitemId)).toEqual([a.qitemId, b.qitemId].sort());
+      queue.claim({ qitemId: b.qitemId, destinationSession: "root@front" });
+      await sweep();
+      await sweep();
+      expectStillParked(notice.qitemId, jobId);
+      expect(listedBy(notice.qitemId)).toContain(a.qitemId);
+      expect(ownFinding()).toHaveLength(1);
+      // A is claimed too: every row is resolved, so the notice closes as before and its timer stops.
+      queue.claim({ qitemId: a.qitemId, destinationSession: "root@front" });
+      await sweep();
+      expect(queue.getById(notice.qitemId)).toMatchObject({ state: "done", closureReason: "no-follow-on" });
+      expect(jobState(jobId)).toBe("terminal");
+    });
+
+    it("keeps a row that moved into the seat's new delegation parent's notice on its list while another stands", async () => {
+      const lead = seat("lane", "work.lead", "lead@lane");
+      const a = await work("lead@lane");
+      const b = await work("lead@lane");
+      await sweep();
+      const [notice] = findingsTo("lead@lane");
+      const jobId = park(notice!.qitemId, "lead@lane")!;
+      // B's wake ladder is still waking it, so it stays on this notice; A goes to the notice of the seat's new parent.
+      queue.update({ qitemId: b.qitemId, actorSession: "wake-ladder@system", transitionNote: "wake-attempt: 1 of 3" });
+      const parent = seat("lane", "coord.owner", "owner@lane");
+      rigs.addEdge(lead.rig.id, parent.node.id, lead.node.id, "delegates_to");
+      await sweep();
+      const toParent = findingsTo("owner@lane");
+      expect(toParent).toHaveLength(1);
+      expect(toParent[0]!.body).toContain(a.qitemId);
+      expect(toParent[0]!.body).not.toContain(b.qitemId);
+      expectStillParked(notice!.qitemId, jobId, "lead@lane");
+      expect(listedBy(notice!.qitemId)).toEqual([a.qitemId, b.qitemId].sort());
+      queue.claim({ qitemId: b.qitemId, destinationSession: "lead@lane" });
+      await sweep();
+      await sweep();
+      expectStillParked(notice!.qitemId, jobId, "lead@lane");
+      expect(listedBy(notice!.qitemId)).toContain(a.qitemId);
+      expect(findingsTo("lead@lane")).toHaveLength(1);
+    });
+
+    it("lets a new row join while a routed row stays on its list, rather than freezing the old text", async () => {
+      const { a, b, notice, jobId } = await parkedPair();
+      typingHold(a.qitemId, true);
+      const c = await work("root@front");
+      await sweep();
+      expectStillParked(notice.qitemId, jobId);
+      expect(listedBy(notice.qitemId)).toEqual([a.qitemId, b.qitemId, c.qitemId].sort());
+      expect(queue.getById(notice.qitemId)!.summary).toBe("Checked on root@front's work: 3 items nobody has picked up");
+      queue.claim({ qitemId: b.qitemId, destinationSession: "root@front" });
+      queue.claim({ qitemId: c.qitemId, destinationSession: "root@front" });
+      await sweep();
+      await sweep();
+      expectStillParked(notice.qitemId, jobId);
+      expect(listedBy(notice.qitemId)).toContain(a.qitemId);
+      expect(findingsTo("root@front").map((f) => f.qitemId)).toEqual([notice.qitemId]);
+    });
+
+    it.each(["unparked", "fired", "none"] as const)("a notice with no live wake (%s) lets go of a routed row while another stands, as before", async (how) => {
+      seat("front", "door.root", "root@front");
+      const a = await work("root@front");
+      const b = await work("root@front");
+      await sweep();
+      const [notice] = findingsTo("root@front");
+      if (how !== "unparked") {
+        const jobId = park(notice!.qitemId, "root@front", how === "none" ? null : 3600);
+        if (how === "fired") queue.recordWatchdogWakeAttempt(jobId!, "verified");
+      }
+      expect(queue.getParkWakeStatus(notice!.qitemId)?.live ?? false).toBe(false);
+      typingHold(a.qitemId, true);
+      await sweep();
+      expect(listedBy(notice!.qitemId)).toEqual([b.qitemId]);
+      queue.claim({ qitemId: b.qitemId, destinationSession: "root@front" });
+      await sweep();
+      expect(queue.getById(notice!.qitemId)).toMatchObject({ state: "done", closureReason: "no-follow-on" });
+      // A wasn't on the closed notice's list, so once its hold clears it gets a new notice.
+      typingHold(a.qitemId, false);
+      await sweep();
+      const open = findingsTo("root@front").filter(isOpen);
+      expect(open).toHaveLength(1);
+      expect(open[0]!.qitemId).not.toBe(notice!.qitemId);
+      expect(open[0]!.body).toContain(a.qitemId);
+    });
   });
 });

@@ -2662,8 +2662,9 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
           .all(seat, onlyFrom, onlyFrom, STUCK_SWEEP_FINDING_TAG) as Array<{ qitem_id: string }>).map((r) => r.qitem_id));
         // #2988: rows this notice lets go of only because something else stands for them now (a finding of their own,
         // another parent's or the seat's own notice, a temporary typing hold, or this pass's route for them). Nothing resolved them, so a notice the
-        // sweep closes doesn't hold them back: they leave its list before it closes.
-        const routedAway = new Set<string>();
+        // sweep closes doesn't hold them back: they leave its list before it closes. Each is kept with the row as read, for a
+        // parked notice that keeps listing them (below).
+        const routedAway = new Map<string, QueueItem>();
         // Read within the sweep's bounded yield (a rebuilt list can be long); a notice changed meanwhile is left for the next pass.
         const still: BacklogRow[] = [];
         let yielded = false;
@@ -2678,7 +2679,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
           // A typing hold is temporary custody, not a dismissal of this work. Let the closed notice release the row:
           // when the hold clears, it can qualify again even without a newer pending timestamp or wake attempt.
           if (row.state === "pending" && !row.claimedAt && row.lastNudgeResult === "retained:typing_guard") {
-            routedAway.add(id);
+            routedAway.set(id, row);
             continue;
           }
           if (deliveryResolutionEvidence(deps, "unclaimed-obligation", id, now)) continue;
@@ -2687,7 +2688,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
           // holding it once closed: a fold into a parent's notice (#2988) can release that finding's custody, and the row
           // must then be able to reach a notice again.
           if (recoveries.find(id)) {
-            routedAway.add(id);
+            routedAway.set(id, row);
             continue;
           }
           // A parent's notice lets go of a row whose seat's delegation parent is now another seat (or none), or whose one
@@ -2695,7 +2696,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
           if (parent
             ? (parentNow(seat) !== parent || hasConsumedEscalationHop(deps.db, id)) && coveredElsewhere(seat, id)
             : parentNoticeStandsFor(seat, id)) {
-            routedAway.add(id);
+            routedAway.set(id, row);
             continue;
           }
           still.push({ qitemId: id, since: pendingSince(deps.db, id) ?? row.tsCreated, from: row.sourceSession, summary: row.summary });
@@ -2780,7 +2781,15 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
               WHERE NOT (type = 'text' AND substr(value, 1, length(?)) = ?))
             WHERE qitem_id = ? AND json_valid(tags)`).run(BACKLOG_TO_CREATOR_PREFIX, BACKLOG_TO_CREATOR_PREFIX, last.qitem_id);
         }
-        const text = backlogText(standsFor);
+        // A notice parked with a live wake (parkedWithLiveWake) keeps listing the rows that are only routed elsewhere for now,
+        // each as it was listed, beside the rows it stands for. Dropped here, they'd be gone from its list once the rest are
+        // resolved: it would read as resolved and close, ending its park and wake while they still wait, and a returning row
+        // would get a new notice. Any other notice lets go of them, as before.
+        const routedKept: BacklogRow[] = routedAway.size > 0 && parkedWithLiveWake(last.qitem_id)
+          ? [...routedAway.values()].map((row) => ({ qitemId: row.qitemId, since: pendingSince(deps.db, row.qitemId) ?? row.tsCreated,
+            from: row.sourceSession, summary: row.summary }))
+          : [];
+        const text = backlogText([...standsFor, ...routedKept]);
         let written = text.summary === last.summary && text.body === last.body;
         if (!written) {
           written = deps.db.prepare("UPDATE queue_items SET body = ?, summary = ? WHERE qitem_id = ? AND body = ? AND summary IS ? AND state IN ('pending', 'in-progress', 'blocked')")
