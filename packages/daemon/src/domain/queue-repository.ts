@@ -5777,6 +5777,8 @@ export class QueueRepository {
    * view bridge.
    */
   update(input: QueueUpdateInput): QueueItem {
+    // The writer is reserved before the first read (#4665's class): the lifecycle heartbeat writes on its own connection,
+    // and one that commits between this read and the first write would fail the update with "database is locked".
     const { result, staged, followUpEvents } = this.db.transaction(() => {
       const result = this.updateInTransactionalContext(input);
       const late = input.state === "done" || input.reopen ? this.lateAnswerRecord("question_id", input.qitemId) : undefined;
@@ -5785,7 +5787,7 @@ export class QueueRepository {
       const followUpEvents = delivery?.queued
         ? this.reconcileLateAnswerFollowUp(this.getByIdOrThrow(delivery.question_id), delivery, true) : [];
       return { result, staged: undefined, followUpEvents };
-    })();
+    }).immediate();
     for (const event of result.persistedEvents) this.eventBus.notifySubscribers(event);
     this.notifyCommitted(followUpEvents);
     this.notifyLateAnswer(staged);
