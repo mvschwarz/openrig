@@ -161,6 +161,43 @@ describe("Codex state database reads kept across a poll", () => {
     expect(first?.open).toBe(true);
   });
 
+  // A newer state database in the same, still-declared home is preferred at once, as a fresh discovery would.
+  function newerStateDb(dir: string, threads: Array<[string, string]>): void {
+    const state = new BetterSqlite3(join(dir, "state_6.sqlite"));
+    state.exec("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL)");
+    for (const [id, path] of threads) state.prepare("INSERT INTO threads VALUES (?, ?)").run(id, path);
+    state.close();
+  }
+
+  it("prefers a newer state database that appears in a home after a warm read, at once", () => {
+    const dir = home("a", [["t", "/r/old"]]);
+    declare(dir);
+    const s = store();
+    expect(rollout(s, "t")).toBe("/r/old");
+    newerStateDb(dir, [["t", "/r/new"]]);
+    expect(rollout(s, "t")).toBe("/r/new");
+    // The newer database's connection is then kept and reused.
+    const newer = kept(s).find(d => d.name.endsWith("state_6.sqlite"));
+    expect(rollout(s, "t")).toBe("/r/new");
+    expect(kept(s).find(d => d.name.endsWith("state_6.sqlite"))).toBe(newer);
+    expect(newer?.open ?? true).toBe(true);
+    // A qualified read of the same home agrees.
+    const q = s as unknown as { readCodexThread(id: string, home?: string): { rollout_path: string } | null };
+    expect(q.readCodexThread("t", dir)?.rollout_path).toBe("/r/new");
+  });
+
+  it("notices the folder change even when its listing had settled", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const dir = home("a", [["t", "/r/old"]]);
+    declare(dir);
+    // Well after the folder's last change, so the listing counts as settled and only the folder's time can show the new file.
+    vi.setSystemTime(Date.now() + 10_000);
+    const s = store();
+    expect(rollout(s, "t")).toBe("/r/old");
+    newerStateDb(dir, [["t", "/r/new"]]);
+    expect(rollout(s, "t")).toBe("/r/new");
+  });
+
   it("keeps a qualified read to its own home", () => {
     declare(home("a", [["t", "/r/a"]]));
     const b = home("b", [["t", "/r/b"]]);
