@@ -85,6 +85,7 @@ function fixtureReview(): ComposedSliceReview {
 describe("FileViewer — resolvable-target honesty (retro-demo fixback)", () => {
   it.each([
     ["C:\\work", "C:/work/docs/note.md", "docs/note.md"],
+    ["C:\\work", "c:/work/docs/Note.md", "docs/Note.md"],
     ["\\\\host\\share", "\\\\host\\share\\docs\\note.md", "docs/note.md"],
     ["/work", "/work/literal\\name.md", "literal\\name.md"],
     ["/work", "/work/..notes/note.md", "..notes/note.md"],

@@ -46,6 +46,15 @@ describe("resolveScopePathToAllowlist (pure)", () => {
     expect(resolveScopePathToAllowlist([{ name: "ws", path: root }], scope)).toEqual({ rootName: "ws", relPath });
     expect(resolveScopePathToAllowlist([{ name: "ws", path: root }], root)).toEqual({ rootName: "ws", relPath: "" });
   });
+
+  it("matches nested and exact scope roots with a differently cased drive letter", () => {
+    const roots = [{ name: "ws", path: "C:\\work" }];
+    expect(resolveScopePathToAllowlist(roots, "c:/work/missions/Release")).toEqual({
+      rootName: "ws",
+      relPath: "missions/Release",
+    });
+    expect(resolveScopePathToAllowlist(roots, "c:/work")).toEqual({ rootName: "ws", relPath: "" });
+  });
   it("matches the deepest root that prefixes the absolute scope path", () => {
     const roots = [
       { name: "home", path: "/Users/x" },

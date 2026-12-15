@@ -49,7 +49,9 @@ export function relativeServerPath(candidate: string, directory: string): string
   const win = windowsRoot(directory);
   const canonical = (value: string) => {
     const root = windowsRoot(value);
-    return root ? normalized(root.root, root.rest, true) : value.startsWith("/") ? normalized("/", value.slice(1), false) : null;
+    if (!root) return value.startsWith("/") ? normalized("/", value.slice(1), false) : null;
+    const identity = /^[A-Za-z]:\/$/.test(root.root) ? root.root.toUpperCase() : root.root;
+    return normalized(identity, root.rest, true);
   };
   const child = canonical(candidate), parent = canonical(directory);
   if (!child || !parent || Boolean(windowsRoot(candidate)) !== Boolean(win)) return null;

@@ -27,6 +27,8 @@ it.each([
 
 it("matches whole normalized path segments without merging case-distinct entries", () => {
   expect(serverPathIsWithin("C:/specs/agent/agent.yaml", "C:\\specs\\agent")).toBe(true);
+  expect(serverPathIsWithin("c:/specs/agent/agent.yaml", "C:\\specs\\agent")).toBe(true);
+  expect(serverPathIsWithin("c:/specs/Agent/agent.yaml", "C:\\specs\\agent")).toBe(false);
   expect(serverPathIsWithin("C:/specs/agent-other/agent.yaml", "C:/specs/agent")).toBe(false);
   expect(serverPathIsWithin("/specs/Agent/agent.yaml", "/specs/agent")).toBe(false);
   expect(serverPathIsWithin("D:/specs/agent/agent.yaml", "C:/specs/agent")).toBe(false);
