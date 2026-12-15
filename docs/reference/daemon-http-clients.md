@@ -168,7 +168,21 @@ When a machine's daemon sits behind something that needs its own headers, such a
 
 ## Conditional terminal input
 
-`POST /api/transport/send-expected` accepts `session`, `text`, `expectedIdentity` and an optional `expectedActivity`.
+`POST /api/transport/send-expected` accepts `session`, `text`, `expectedIdentity`, optional `expectedActivity`,
+and optional `deliverNowOrNotAtAll` (boolean, default false).
+An older daemon can accept this endpoint while ignoring `deliverNowOrNotAtAll`. A client requiring now-or-not-at-all
+delivery must establish support for the option before sending, for example from a known build containing it.
+If support is unknown or absent, the client must report that limitation and not send the input.
+With `deliverNowOrNotAtAll: true`, a new admission that would have to wait returns HTTP 409 with `ok: false`, `sent: false`
+and a reason identifying the hold, draft, busy input lease, idle wait or pending native input. For that new admission,
+no message or expected-identity constraint is kept for later delivery, and no input is issued.
+Reusing an existing native request ID returns its existing receipt before this new-admission refusal, unless the ID
+has a stored activity condition: that reuse returns `delivery_already_attempted` before receipt lookup, even when
+the retry omits the condition. Neither result withdraws or cancels the original input still pending for the runner.
+Immediate delivery keeps the ordinary input checks. If input may already have started before a later check refuses it,
+the response instead reports `inputPhase: "attempted"` or `"written"`; it does not claim cancellation and never retries that input.
+Omitting the option or setting it to false preserves ordinary retention behavior. An ordinary activity-bound send whose load-buffer fails is recorded as `failed` (retryable) rather than `indeterminate`, because no input was issued.
+
 Use the event's `seq` and `activity.generation` from the daemon's event stream as `expectedActivity.eventSeq` and
 `expectedActivity.occupantGeneration`. The node detail exposes the latest stored hook's identity as
 `agentActivity.eventSeq` when it can read that hook.

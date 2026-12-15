@@ -249,10 +249,12 @@ describe("a queue-only seat's watchdog reminders go through its queue, as startu
 
   it("a reminder's cold row is OpenRig's, with no nudge: nothing wakes the seat", async () => {
     const create = vi.spyOn(deps.queueRepo!, "create");
+    const recordDelivery = vi.fn(() => { expect(db.inTransaction).toBe(true); });
     try {
       const row = await deliverDeps().createQueueRow!({ qitemId: "qitem-watchdog-pin", destinationSession: typist, body: "Check the deploy.",
-        summary: "Watchdog (periodic-reminder): Check the deploy.", tags: ["watchdog", "queue-only"] });
-      expect(create).toHaveBeenCalledWith(expect.objectContaining({ sourceSession: "watchdog@system", nudge: false, wakeTrigger: "openrig" }));
+        summary: "Watchdog (periodic-reminder): Check the deploy.", tags: ["watchdog", "queue-only"], recordDelivery });
+      expect(create).toHaveBeenCalledWith(expect.objectContaining({ sourceSession: "watchdog@system", nudge: false, wakeTrigger: "openrig" }), recordDelivery);
+      expect(recordDelivery).toHaveBeenCalledOnce();
       expect(row).toEqual({ qitemId: "qitem-watchdog-pin", state: "pending" });
       expect(deps.queueRepo!.getById(row.qitemId)).toMatchObject({ sourceSession: "watchdog@system", destinationSession: typist });
       expect(deps.queueRepo!.getById(row.qitemId)!.lastNudgeAttempt ?? null).toBeNull();
@@ -267,10 +269,11 @@ describe("a queue-only seat's watchdog reminders go through its queue, as startu
       expect(deliverDeps().resolveParkedRows!({ jobId: "pin-job", targetSession: typist })).toEqual(["qitem-parked-pin"]);
       expect(parked).toHaveBeenCalledWith("pin-job", typist);
       const notes = [{ qitemId: "qitem-parked-pin", jobId: "pin-job", note: "n" }];
-      expect(deliverDeps().noteParkedRows!({ owner: typist, notes })).toEqual(["qitem-parked-pin"]);
-      expect(noted).toHaveBeenCalledWith(typist, notes);
-      expect(deliverDeps().noteQueuedRow!({ jobId: "pin-job", destinationSession: typist, note: "again" })).toBe("qitem-watchdog-pin");
-      expect(again).toHaveBeenCalledWith("pin-job", typist, "again");
+      const recordDelivery = vi.fn();
+      expect(deliverDeps().noteParkedRows!({ owner: typist, notes, recordDelivery })).toEqual(["qitem-parked-pin"]);
+      expect(noted).toHaveBeenCalledWith(typist, notes, recordDelivery);
+      expect(deliverDeps().noteQueuedRow!({ jobId: "pin-job", destinationSession: typist, note: "again", recordDelivery })).toBe("qitem-watchdog-pin");
+      expect(again).toHaveBeenCalledWith("pin-job", typist, "again", recordDelivery);
     } finally { parked.mockRestore(); noted.mockRestore(); again.mockRestore(); }
   });
 });

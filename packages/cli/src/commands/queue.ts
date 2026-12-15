@@ -3427,7 +3427,7 @@ Examples:
           crossHostRun: deps.crossHostRun ?? runCrossHostCommand,
           selfHostId: deps.selfHostId ?? (() => resolveOriginSelfHostId(deps.lifecycleDeps)),
           accept: (body) => client.post("/api/queue/pull/accept", body),
-          isLocalDaemon: () => client.isLocalInstance(),
+          localDaemonHostId: () => client.localInstanceId(),
           daemonUrl: client.baseUrl,
           cursorStore: deps.pullCursorStore ?? filePullCursorStore(),
         }, { hosts: opts.host });

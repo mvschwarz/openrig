@@ -56,6 +56,6 @@ const LIFECYCLE_READ_FLAGS = {
     "seat launch": { read: "--plan", flags: ["--fresh", "--stop", "--recap", "--json"] },
     "seat restart": { read: "--plan", flags: ["--keep-conversation", "--verify", "--restart-anyway", "--all-rigs", "--detach", "--json"] },
     "setup": { read: "--dry-run", flags: ["--json", "--full", "--no-herdr", "--ghostty", "--no-ghostty"] },
-    "compact": { read: "--state", flags: ["--json", "--skip-map", "--cancel"] },
+    "compact": { read: "--state", flags: ["--json", "--skip-map", "--cancel", "--rearm"] },
 };
 module.exports = { KERNEL_CLAUDE_ALLOW, TEAM_CLAUDE_ALLOW, TEAM_CLAUDE_ASK, RECEIVING_AGENT_NO_ASK, LIFECYCLE_READ_FLAGS };

@@ -316,6 +316,51 @@ describe("POST /pull/accept (receiver)", () => {
     expect(await res.json()).toMatchObject({ outcome: "conflict", localQitemId: first.localQitemId });
     expect(queueRows(laptop.db)).toBe(1);
   });
+
+  // #4345 item 14: the pull names the home its start check found; this daemon compares it with its own stored identity.
+  describe("the home the pull checked at its start", () => {
+    const storeHome = (hostId: string) => laptop.db.prepare(
+      "INSERT INTO self_host_identity (singleton, host_id, minted_at, reconciled_at) VALUES (1, ?, 'x', 'x')").run(hostId);
+
+    it("an accept that names this home is accepted, and the answer says the home matched", async () => {
+      storeHome("home-laptop");
+      const res = await accept(remotePayload(), { checkedHostId: "home-laptop" });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ outcome: "accepted", checkedHostMatched: true });
+      expect(queueRows(laptop.db)).toBe(1);
+    });
+
+    it("an accept that names another home is refused (409) before any other check, and nothing is written", async () => {
+      storeHome("home-laptop");
+      for (const entry of ["dell", "nobody"]) {
+        const res = await accept(remotePayload(), { entry, checkedHostId: "home-other" });
+        expect(res.status).toBe(409);
+        const json = await res.json() as { error: string; message: string };
+        expect(json.error).toBe("pull_home_changed");
+        expect(json.message).toContain("this daemon is home 'home-laptop', not 'home-other'");
+        expect(json.message).toContain("stays staged on the sender");
+      }
+      expect(queueRows(laptop.db)).toBe(0);
+      expect(count(laptop.db, "SELECT COUNT(*) c FROM queue_pull_receipts")).toBe(0);
+    });
+
+    it("an accept that names no home, or reaches a daemon with no stored identity, is accepted as before, unchecked", async () => {
+      const unstored = await (await accept(remotePayload(), { checkedHostId: "home-other" })).json() as Record<string, unknown>;
+      expect(unstored).toMatchObject({ outcome: "accepted" });
+      expect(unstored).not.toHaveProperty("checkedHostMatched");
+
+      storeHome("home-laptop");
+      const unnamed = await (await accept(remotePayload({ qitemId: "qitem-remote-2" }), {}, { qitemId: "qitem-remote-2" })).json() as Record<string, unknown>;
+      expect(unnamed).toMatchObject({ outcome: "accepted" });
+      expect(unnamed).not.toHaveProperty("checkedHostMatched");
+
+      // Only text names a home: any other value is read as no home named.
+      const other = await (await accept(remotePayload({ qitemId: "qitem-remote-3" }), { checkedHostId: 42 }, { qitemId: "qitem-remote-3" })).json() as Record<string, unknown>;
+      expect(other).toMatchObject({ outcome: "accepted" });
+      expect(other).not.toHaveProperty("checkedHostMatched");
+      expect(queueRows(laptop.db)).toBe(3);
+    });
+  });
 });
 
 describe("full round trip: stage on the sender, accept on the laptop, ack back", () => {

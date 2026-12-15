@@ -427,7 +427,7 @@ export class PsmuxAdapter extends TmuxAdapter {
 
   /** ConPTY removes bracketed-paste delimiters on its pipe. Console input records preserve the delimiters
    *  and raw LF for the receiving editor, so a bracketed paste to anything but PowerShell goes that way. */
-  protected override async deliverNativeText(target: string, path: string, bracketed: boolean, beforeWrite: () => void,
+  protected override async deliverNativeText(target: string, path: string, bracketed: boolean, beforeWrite: () => void, onDispatch: () => void,
     policy?: { beforePaste: () => Promise<void>; afterPaste: () => Promise<void> }): Promise<TmuxResult | null> {
     if (!this.isNativeWindows) return null;
     const windowsCommand = await this.paneRuntime(target);
@@ -438,6 +438,7 @@ export class PsmuxAdapter extends TmuxAdapter {
     if (!pid) throw new Error("Windows pane process unavailable; no payload submitted");
     if (policy) await policy.beforePaste();
     beforeWrite();
+    onDispatch();
     try {
       await execFileAsync(windowsPowerShell(), ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", CONSOLE_INPUT(),
         "-TargetPid", String(pid), "-PayloadFile", path, "-Mode", windowsCodex ? "codex" : "bracketed"], { windowsHide: true, timeout: 15000 });
@@ -469,7 +470,10 @@ export class PsmuxAdapter extends TmuxAdapter {
     }
     let created = false;
     try {
-      await this.fileOps.writeFile(script, `Remove-Item -LiteralPath ${powershellQuote(script)}\n${command}\n`, { mode: 0o600, flag: "wx" });
+      // A bridge runs in a separate PowerShell process. Its default exit code
+      // reflects script evaluation, so explicitly return the launch's child status.
+      const exit = paneShell === "cmd" || posix ? "if ($?) { exit $LASTEXITCODE }; exit 1\n" : "";
+      await this.fileOps.writeFile(script, `Remove-Item -LiteralPath ${powershellQuote(script)}\n${command}\n${exit}`, { mode: 0o600, flag: "wx" });
       created = true;
       const prompt = await this.launchPrompt(observedPane);
       const text = await this.guardedInput(target, (pane, check) => this.sendTextUnchecked(pane, invocation,
