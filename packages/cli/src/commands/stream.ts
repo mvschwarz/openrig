@@ -251,7 +251,8 @@ To keep emits passive: rig config set stream.intake off`)
     .option("--json", "Emit one StreamItem JSON object per line")
     .action(async (opts: { json?: boolean }) => {
       const deps = getDeps();
-      await withClient(deps, opts.json, async (client) => {
+      // --json promises one StreamItem per line, so a failure to connect goes to stderr like watch's other errors.
+      await withClient(deps, undefined, async (client) => {
         try {
           // OPENRIG_URL's entrance (a sign-in door) wants its headers here too; a redirect isn't followed, so they go nowhere else.
           const door = openRigUrlHeaders(client.baseUrl);
