@@ -40,16 +40,15 @@ function getGatherer(c: ReviewRouteContext): ReviewGatherer | null {
   return (c.get("reviewGatherer") as ReviewGatherer | undefined) ?? null;
 }
 
-// mission-control-catalog-routing slice 01: ?project=<id> on /slice/:name and
-// /mission/:name resolves against that catalog project's own missions root
-// (same selectedProject()/projectById() catalog lookup /api/proof already
-// uses), not just the daemon's single default-workspace gatherer. A
-// project-scoped indexer+gatherer is built once per (db, project root) and
-// cached — the default startup-time gatherer is never rebuilt or mutated.
-// Scope note: the per-project gatherer always degrades gitRepoPath to null
-// (honest "unknown" lineage) and uses default participants/no activityStore,
-// unlike the default gatherer's OPENRIG_REVIEW_GIT_REPO/activity wiring —
-// acceptable for this slice's minimal fix; flagged for maintainer review.
+// ?project=<id> on /slice/:name and /mission/:name must resolve against that
+// catalog project's own missions root (the same selectedProject()/projectById()
+// catalog lookup /api/proof already uses), not just the daemon's single
+// default-workspace gatherer. A project-scoped indexer+gatherer is built once
+// per (db, project root) and cached — the default startup-time gatherer is
+// never rebuilt or mutated. The per-project gatherer always degrades
+// gitRepoPath to null (honest "unknown" lineage) and uses default
+// participants/no activityStore, unlike the default gatherer's
+// OPENRIG_REVIEW_GIT_REPO/activity wiring.
 const projectGathererCache = new WeakMap<object, Map<string, ReviewGatherer>>();
 
 function resolveGatherer(c: ReviewRouteContext): { ok: true; gatherer: ReviewGatherer } | { ok: false; response: Response } {

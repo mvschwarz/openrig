@@ -1,6 +1,5 @@
-// Regression test for the Mission Control dashboard catalog-project gap
-// (mission-control-catalog-routing slice 01): /api/review/slice/:name and
-// /api/review/mission/:name only read the daemon's single default
+// Regression test for the Mission Control dashboard catalog-project gap:
+// /api/review/slice/:name and /api/review/mission/:name only read the daemon's single default
 // SliceIndexer/ReviewGatherer; they ignore ?project=<id> entirely, unlike
 // proof.ts's selectedProject()/projectById() catalog resolution.
 import { afterEach, describe, expect, it } from "vitest";
@@ -40,7 +39,7 @@ function makeSchemaDb(): Database.Database {
   return db;
 }
 
-describe("GET /api/review/slice|mission/:name — catalog-project resolution (#mission-control-catalog-routing)", () => {
+describe("GET /api/review/slice|mission/:name — catalog-project resolution", () => {
   it("resolves ?project=<id> against the catalog project's own missions root, not just the daemon's default workspace", async () => {
     // Legacy/default project — this is what the single startup-time SliceIndexer is wired to.
     const legacyWs = makeFixtureWorkspace();
@@ -82,12 +81,11 @@ describe("GET /api/review/slice|mission/:name — catalog-project resolution (#m
     const unqualified = await app.request("/api/review/slice/01-beta-only");
     expect(unqualified.status).toBe(404);
 
-    // THIS is the bug: even with ?project=beta naming the correct catalog project explicitly,
-    // the route still only consults the single default-workspace indexer and 404s on a slice
-    // that genuinely exists — it never resolves against beta's own missions root the way
-    // proof.ts's selectedProject()/projectById() does for /api/proof.
+    // ?project=beta must resolve against beta's own missions root; the route previously
+    // consulted only the default-workspace indexer and 404'd instead of applying
+    // proof.ts's selectedProject()/projectById() catalog resolution as /api/proof does.
     const qualified = await app.request("/api/review/slice/01-beta-only?project=beta");
-    expect(qualified.status).toBe(200); // currently fails: receives 404
+    expect(qualified.status).toBe(200);
     const body = await qualified.json();
     expect(body.sliceId).toBe("OPR.BETA.1");
     expect(body.intent.text).toBe("Only exists in the beta catalog project.");
