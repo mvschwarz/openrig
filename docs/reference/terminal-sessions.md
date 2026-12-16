@@ -257,7 +257,7 @@ before retrying. `rig terminal status` gives Rex about a second to answer.
 
 ## herdr-app
 
-`--provider herdr-app` opens the view in the herdr-app window you run it in. Inside a herdr-app terminal, plain `rig terminal open <view>` does the same when that window is answering (finding the socket file is how OpenRig guesses you are in a herdr-app window, and whether the window is reachable is checked by asking it). A named `--session` selects Herdr instead. `--window` uses the desktop window path, which can reuse the current Herdr terminal when its endpoint matches. See [OpenRig views in herdr-app](herdr-app.md).
+`--provider herdr-app` opens the view in the herdr-app window you run it in. Inside a herdr-app terminal, plain `rig terminal open <view>` does the same when that window is answering (finding the socket file is how OpenRig guesses you are in a herdr-app window, and whether the window is reachable is checked by asking it). A named `--session` selects Herdr instead. `--window` uses the desktop window path unless `--no-follow` is set. The desktop path can reuse the current Herdr terminal when its endpoint matches. With `--no-follow`, `--provider herdr-app` rejects a named `--session` even when `--window` is set. See [OpenRig views in herdr-app](herdr-app.md).
 
 ## Orca (experimental)
 

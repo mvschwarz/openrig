@@ -36,15 +36,15 @@ rig-ended) and updates them when OpenRig is updated.
   open both use that window, so the plan you previewed is the one that opens. The preview says the view opens in
   this window; it shows no desktop or SSH recipe. A shared TUI viewed from a herdr-app terminal does the same. The
   kernel view opens in its narrow arrangement there (one seat per page): the window's width isn't the TUI's.
-- **From a shell:** `--provider herdr-app` opens the view in the herdr-app window you run it in. Inside a herdr-app terminal, plain `rig terminal open <view>` does the same when that window is answering and no `--session` is named. A named session selects Herdr. `--window` uses the desktop window path, which can reuse the current Herdr terminal when its endpoint matches.
+- **From a shell:** `--provider herdr-app` opens the view in the herdr-app window you run it in. Inside a herdr-app terminal, plain `rig terminal open <view>` does the same when that window is answering and no `--session` is named. A named session selects Herdr. Unless you pass `--no-follow`, `--window` uses the desktop window path, which can reuse the current Herdr terminal when its endpoint matches.
 
   | Command | Where the view opens |
   |---|---|
   | `rig terminal open <view> --provider herdr-app [--app-home <dir>]` | In the herdr-app window this runs in (requires the window to answer). |
   | `rig terminal open <view>` | Inside a herdr-app terminal when the window is answering, in that herdr-app window; otherwise a desktop window. |
-  | `rig terminal open <view> --window` | Uses the desktop window path; a matching current Herdr terminal can be reused. |
+  | `rig terminal open <view> --window` | Uses the desktop window path unless `--no-follow` is set. The desktop path can reuse a matching current Herdr terminal. |
 
-Without `--window`, `--provider herdr-app --session <name>` is rejected: use `--provider herdr` to select a named Herdr session.
+`--provider herdr-app --session <name>` requires `--window` with follow enabled. `--no-follow` disables the desktop window path, so the combination is rejected even with `--window`. Use `--provider herdr` to select a named Herdr session directly.
 
 The herdr-app window must be answering on its socket (`<app home>/herdr-app.sock`); otherwise an explicit open fails and says
 so. Finding the socket file is how OpenRig guesses you are in a herdr-app window; whether the window is reachable is
