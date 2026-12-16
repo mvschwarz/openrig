@@ -1992,6 +1992,51 @@ describe("network connector", () => {
         expect(repo.getById("window-q")?.state).toBe("failed");
       });
 
+      // Review 4938109400: a body can end in the same text another request's options are hashed with. A request sent without
+      // options under the same id isn't that request.
+      it("a request without options whose words end in another request's options isn't taken for it", async () => {
+        hub.humanQuestions = true; const binding = bind();
+        await askWindow(binding);
+        const local = repo.getById("window-q")!.body!;
+        const lead = "Options for the person to click (humanQuestions): ";
+        const json = local.slice(local.indexOf(lead) + lead.length).split("\n")[0]!;
+        await expect(originateNetworkRequest(deps, binding, { peer: CHECK, requestId: "window-q", body: `${WINDOW[0].question}\n${json}` }))
+          .rejects.toMatchObject({ code: "request_id_reused" });
+        expect(hub.creates).toBe(1);
+      });
+
+      it("a request without options keeps its plain body hash; one with options is tagged", async () => {
+        const binding = bind();
+        await originateNetworkRequest(deps, binding, { peer: CHECK, requestId: "plain-q", body: "Ship it?" });
+        await askWindow(binding);
+        const hash = (id: string) => (db.prepare("SELECT body_sha256 FROM network_requests WHERE local_qitem_id = ?").get(id) as { body_sha256: string }).body_sha256;
+        expect(hash("plain-q")).toBe(createHash("sha256").update("Ship it?").digest("hex"));
+        expect(hash("window-q")).toMatch(/^options:[0-9a-f]{64}$/);
+      });
+
+      // Review 4938109424: a lost create's first read-back, the hub holding another request's words under the id, isn't adopted.
+      it.each(["command", "pass"])("a lost create read back by the %s, the hub holding other words under the id, is another request, refused", async (recovery) => {
+        const binding = bind(); const id = networkHubRequestId(binding, "window-q");
+        hub.down = true; expect((await askWindow(binding)).state).toBe("unknown"); hub.down = false;
+        hub.items.set(id, { qitemId: id, sourceSession: PARTICIPANT, state: "pending", body: "Which release window?", summary: null, resolution: null,
+          closureReason: null, notes: [], requesterOf: null, destinationSession: CHECK, humanQuestions: null });
+        if (recovery === "command") expect((await askWindow(binding)).state).toBe("refused"); else await pass(binding.id);
+        expect(hub.creates).toBe(0);
+        expect(repo.getById("window-q")?.state).toBe("failed");
+      });
+
+      // Review 6361712409 (outside the diff): a create refused as a reused id, read back without the options, says so too.
+      it("a create refused as a reused id, read back without the options, says the answer comes back in words", async () => {
+        hub.humanQuestions = true; const binding = bind(); const id = networkHubRequestId(binding, "window-q");
+        hub.items.set(id, { qitemId: id, sourceSession: PARTICIPANT, state: "pending", body: WINDOW_IN_WORDS, summary: null, resolution: null,
+          closureReason: null, notes: [], requesterOf: null, destinationSession: CHECK, humanQuestions: null });
+        hub.refuseCreate = (input) => input.qitemId === id ? new HubError("refused", `qitemId ${id} is already taken.`, "qitem_id_reuse") : null;
+        const sent = await askWindow(binding);
+        expect(sent.state).toBe("sent");
+        expect(`${sent.message} ${notes("window-q").join(" ")}`)
+          .toContain("The hub didn't keep the options to click; they're in the request's words, and the answer comes back in words.");
+      });
+
       it("other options under the same id are refused here, and the original stays", async () => {
         hub.humanQuestions = true; const binding = bind(); const first = await askWindow(binding);
         const before = repo.getById("window-q")!.body;

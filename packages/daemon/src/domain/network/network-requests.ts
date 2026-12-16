@@ -230,9 +230,11 @@ const summaryLead = (peer: string): string => `To ${peer} via network hub`;
  *  same ones and erasing the item erases them; the receipt keeps only their hash, with the body's (requestHash). */
 const CHOICES_LEAD = "\n\n---\nOptions for the person to click (humanQuestions): ";
 const requestChoices = (questions: readonly HumanQuestion[] | null): string => questions ? `${CHOICES_LEAD}${JSON.stringify(questions)}` : "";
-/** The receipt's hash of a request: its body, or its body and options. A request without options hashes as before. */
+/** The receipt's hash of a request: its body, or its body and options. A request without options hashes as before. One with
+ *  options is tagged: a body can end in the same text as another request's options, and a body-only hash is never tagged, so
+ *  the two can't be taken for the same request. */
 const requestHash = (body: string, questions: readonly HumanQuestion[] | null): string =>
-  questions ? sha256(`${body}\n${JSON.stringify(questions)}`) : sha256(body);
+  questions ? `options:${sha256(`${body}\n${JSON.stringify(questions)}`)}` : sha256(body);
 
 type RequestPayload = { body: string; summary: string | null; humanQuestions: HumanQuestion[] | null };
 
@@ -315,9 +317,9 @@ function choicesLostOn(item: HubItem, payload: RequestPayload, offered: boolean)
  *  connection's own tool list offers them now (the caller asks before its last check, so nothing waits between that
  *  check and this create). */
 async function createOnHub(hub: HubSession, receipt: RequestRow, payload: RequestPayload, optionsOffered: boolean): Promise<CreateOutcome> {
+  const offered = payload.humanQuestions !== null && optionsOffered;
   try {
     const route = receipt.requester_hub_qitem_id ? { requesterOf: receipt.requester_hub_qitem_id } : { destination: receipt.peer };
-    const offered = payload.humanQuestions !== null && optionsOffered;
     const created = await hub.create({ qitemId: receipt.hub_qitem_id, ...route, body: hubBody(payload), summary: payload.summary,
       ...(offered ? { humanQuestions: payload.humanQuestions! } : {}) });
     const lost = choicesLostOn(created, payload, offered);
@@ -335,7 +337,9 @@ async function createOnHub(hub: HubSession, receipt: RequestRow, payload: Reques
     // read, the outcome stays unknown, a refused credential included: the hub may hold the request all the same.
     if (error.kind === "refused" && error.code === "qitem_id_reuse") {
       try {
-        return confirmedQuestion(receipt, await hub.show(receipt.hub_qitem_id), "found");
+        // Options asked for that the item read back doesn't hold are said here too, as on the create's own answer.
+        const shown = await hub.show(receipt.hub_qitem_id);
+        return confirmedQuestion(receipt, shown, "found", choicesLostOn(shown, payload, offered));
       } catch (shown) {
         if (!(shown instanceof HubError)) throw shown;
         return { kind: "unknown", error: shown };
@@ -378,9 +382,14 @@ async function reachOnHub(deps: NetworkRequestDeps, hub: HubSession, bindingId: 
   if (showFirst) {
     try {
       const shown = await hub.show(receipt.hub_qitem_id);
-      // First confirmed by this read (its create's answer was lost): options asked for that the hub's item doesn't hold.
+      // First confirmed by this read (its create's answer was lost): the hub's item under this id must be this request, by the
+      // matching a create's answer gets (holdsThisRequest); another request there is refused, as a create's would be. Options
+      // asked for that the hub's item doesn't hold are said.
       const local = !receipt.hub_created_at ? deps.queueRepo.getById(receipt.local_qitem_id) : null;
       const asked = local ? requestPayload(local, receipt) : null;
+      if (asked && !holdsThisRequest(shown, asked)) {
+        return { kind: "refused", error: new HubError("refused", "The hub already holds a different request under this id.", "qitem_id_reuse") };
+      }
       return confirmedQuestion(receipt, shown, "found", asked ? choicesLostOn(shown, asked, true) : undefined);
     } catch (error) {
       if (!(error instanceof HubError) || error.kind === "revoked") throw error;
