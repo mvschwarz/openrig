@@ -371,7 +371,7 @@ describe("GET /api/review/slice?project= — scoped predicate isolation (workflo
   });
 });
 
-describe("PR #5027 round 5 — scoped approval audit is an exact identity match", () => {
+describe("scoped approval audit — exact decoded identity match", () => {
   let seatDb: Database.Database | undefined;
   afterEach(() => { seatDb?.close(); seatDb = undefined; });
 
