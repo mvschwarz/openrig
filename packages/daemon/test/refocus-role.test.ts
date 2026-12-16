@@ -79,6 +79,39 @@ it.each([6_000, 12_000, 28_000])("Codex refocus output budgets %i standing-conte
   expect(run("codex", "UserPromptSubmit").stdout).toBe("");
 });
 
+it.each([3_000, 12_000])("Claude refocus output stays under the 10,000-character hook limit with %i standing-content bytes", (bytes) => {
+  const content = join(root, "standing.md");
+  // Unicode, quotes and control characters that JSON escapes, with numbered lines so a lost tail is visible.
+  const lines = Array.from({ length: bytes / 100 }, (_, i) => `${String(i).padStart(4, "0")} 🙂 "quoted" \\ tab\t ${"é".repeat(36)}`);
+  writeFileSync(content, `STANDING START\n${lines.join("\n")}\nSTANDING END`);
+  run("claude", "PostCompact");
+  const r = run("claude", "UserPromptSubmit", { OPENRIG_REFOCUS_CONTENT_FILE: content });
+  const text = context(r);
+  expect(text.length).toBeLessThan(10_000);
+  expect(Buffer.byteLength(text)).toBeLessThanOrEqual(9_000);
+  expect(r.stdout.length).toBeLessThan(10_000 + 2_000);
+  const state = JSON.parse(readFileSync(refocusStatePath(), "utf8"));
+  expect(state.firedAt).toEqual(expect.any(String));
+  expect(state.contextOutput).toMatchObject({ limitBytes: 9_000, outputBytes: Buffer.byteLength(text) });
+  if (bytes === 3_000) {
+    expect(text).toContain("STANDING END");
+    expect(state.contextOutput).toMatchObject({ status: "full", omittedBytes: 0 });
+  } else {
+    expect(text.startsWith("[REFOCUS SHORTENED:")).toBe(true);
+    expect(text).not.toContain("STANDING END");
+    expect(text).not.toContain("�");
+    const full = readFileSync(state.contextOutput.fullPath, "utf8");
+    expect(text).toContain(`Full text saved to: ${state.contextOutput.fullPath}`);
+    expect(full).toContain("STANDING END");
+    expect(full).toContain(`${String(lines.length - 1).padStart(4, "0")} 🙂`);
+    expect(state.contextOutput).toMatchObject({ status: "shortened", originalBytes: Buffer.byteLength(full) });
+    expect(state.contextOutput.omittedBytes).toBe(Buffer.byteLength(full) - state.contextOutput.prefixBytes);
+    expect(text.endsWith(Buffer.from(full).subarray(0, state.contextOutput.prefixBytes).toString("utf8"))).toBe(true);
+  }
+  // Delivered once per compaction.
+  expect(run("claude", "UserPromptSubmit").stdout).toBe("");
+});
+
 it("Codex refocus output still fires and records shortening when the full-text file cannot be saved", () => {
   const content = join(root, "standing.md");
   writeFileSync(content, "x".repeat(25_000));
