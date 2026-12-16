@@ -235,6 +235,13 @@ const requestChoices = (questions: readonly HumanQuestion[] | null): string => q
  *  the two can't be taken for the same request. */
 const requestHash = (body: string, questions: readonly HumanQuestion[] | null): string =>
   questions ? `options:${sha256(`${body}\n${JSON.stringify(questions)}`)}` : sha256(body);
+/** The hash a request with options was recorded under before that tag: its body, a newline and the options. It's read only
+ *  with the local item holding those options after the request's words, which a request without options doesn't hold even
+ *  when its words end in the same text. So a question recorded then still sends and reads its own answer. */
+const untaggedOptionsHash = (body: string, questions: readonly HumanQuestion[]): string => sha256(`${body}\n${JSON.stringify(questions)}`);
+/** Whether a request read from its local item (requestPayload) is this one: the same words and the same options or none. */
+const sameRequest = (recorded: RequestPayload, body: string, questions: readonly HumanQuestion[] | null): boolean =>
+  recorded.body === body && JSON.stringify(recorded.humanQuestions) === JSON.stringify(questions);
 
 type RequestPayload = { body: string; summary: string | null; humanQuestions: HumanQuestion[] | null };
 
@@ -270,8 +277,11 @@ function requestPayload(local: QueueItem, receipt: RequestRow): RequestPayload |
     let parsed: unknown;
     try { parsed = at < 0 ? null : JSON.parse(body.slice(at + CHOICES_LEAD.length)); } catch { return null; }
     const checked = parseHumanQuestions(parsed);
-    if (!checked.ok || requestHash(body.slice(0, at), checked.questions) !== receipt.body_sha256) return null;
-    body = body.slice(0, at);
+    if (!checked.ok) return null;
+    const words = body.slice(0, at);
+    // A question recorded before option hashes were tagged has the untagged hash of these same words and options.
+    if (requestHash(words, checked.questions) !== receipt.body_sha256 && untaggedOptionsHash(words, checked.questions) !== receipt.body_sha256) return null;
+    body = words;
     humanQuestions = checked.questions;
   }
   const lead = `${summaryLead(receipt.peer)}: `;
@@ -617,8 +627,15 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
     }
   }
   if (existing) {
+    // A question recorded before option hashes were tagged has the untagged hash (untaggedOptionsHash), which a request
+    // without options whose words end in the same text also has. Its local item says which request it is: the request read
+    // from there has to be this one, words and options. With the local item gone there's nothing to send either way.
+    const held = deps.queueRepo.getById(requestId);
+    const recorded = held ? requestPayload(held, existing) : null;
+    const digest = existing.body_sha256 === bodySha || (humanQuestions !== null && existing.body_sha256 === untaggedOptionsHash(body, humanQuestions));
     if (existing.node_id !== binding.nodeId || existing.hub_url !== binding.hubUrl || existing.hub_seat !== binding.hubSeat
-      || existing.peer !== peer || existing.body_sha256 !== bodySha || (existing.requester_local_qitem_id ?? null) !== requesterLocal) throw reused();
+      || existing.peer !== peer || !digest || (existing.requester_local_qitem_id ?? null) !== requesterLocal
+      || (recorded && !sameRequest(recorded, body, humanQuestions))) throw reused();
     if (existing.outcome === "refused") return reply(existing, "refused", `The hub refused this request earlier: ${existing.last_error ?? "no reason recorded"}. ${requestId} is closed failed.`);
     if (existing.hub_created_at) {
       // Report the actual local disposition and the separately recorded continuation.
