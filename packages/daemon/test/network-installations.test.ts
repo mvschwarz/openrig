@@ -670,3 +670,24 @@ it("tells the account which local seat each listed name is, the one connecting i
   expect(account.puts.at(-1)).toEqual([]);
   expect(account.localSessionLists.at(-1)).toBeUndefined();
 });
+
+it("names a seat by its one canonical name whichever spelling connects it, and a seat with no pod by the name it used", async () => {
+  const rig = rigs.listRigs().find((r) => r.name === "lab") ?? rigs.createRig("lab");
+  const node = rigs.addNode(rig.id, "dev.impl", { runtime: "claude-code" });
+  db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES (?, ?, 'staged-x@lab', 'running')").run(`s${++seq}`, node.id);
+  db.prepare("INSERT INTO bindings (id, node_id, tmux_session, attachment_type) VALUES (?, ?, 'staged-x@lab', 'tmux')").run("impl-binding", node.id);
+  seat("flat@lab");
+  await enroll();
+  // Connected by its physical session name: the account hears its canonical name.
+  const first = await connect("staged-x@lab", "alpha");
+  expect(first.status).toBe(201);
+  expect(account.localSessionLists.at(-1)).toEqual({ alpha: "dev-impl@lab" });
+  await post(`/bindings/${first.data.id}/disconnect`, {});
+  // Reconnected by its derived address: the same string, so the account sees the same seat.
+  const again = await connect("dev-impl@lab", "alpha");
+  expect(again.status).toBe(201);
+  expect(account.localSessionLists.at(-1)).toEqual({ alpha: "dev-impl@lab" });
+  // A seat with no pod (a flat legacy rig) keeps the name it connected with.
+  expect((await connect("flat@lab", "beta")).status).toBe(201);
+  expect(account.localSessionLists.at(-1)).toEqual({ alpha: "dev-impl@lab", beta: "flat@lab" });
+});

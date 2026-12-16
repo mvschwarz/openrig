@@ -2070,7 +2070,7 @@ export function countAssignedWorkForEntry(
  *  `{pod}-{member}@{rig}` for an inventory entry — the binding layer's
  *  ONE string rule (tiebreak key AND recorded destination) reuses
  *  exactly this dual-key derivation, never a parallel one. */
-export function deriveCanonicalFromEntry(entry: NodeInventoryEntry): string | null {
+export function deriveCanonicalFromEntry(entry: Pick<NodeInventoryEntry, "rigName" | "logicalId">): string | null {
   if (!entry.rigName || !entry.logicalId) return null;
   const dotIdx = entry.logicalId.indexOf(".");
   if (dotIdx <= 0 || dotIdx === entry.logicalId.length - 1) return null;

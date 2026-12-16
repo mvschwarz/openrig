@@ -12,6 +12,7 @@ import { existsSync, renameSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { displayLine, displayText } from "../text-cut.js";
 import { resolveRigRepresentativeNodeId } from "../queue-owner.js";
+import { deriveCanonicalFromEntry } from "../node-inventory.js";
 import { NetworkBindingError, readPrivateToken, writePrivateToken, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
 
 /** The account's network an enrollment belongs to: its id (the key), its handle (the network's address) and its label
@@ -688,6 +689,14 @@ export class NetworkInstallationStore {
     return bindings.active().filter((b) => b.installationId === installation.id && b.participantName).map((b) => b.participantName!);
   }
 
+  /** The one name the account knows a seat by: its canonical `{pod}-{member}@{rig}` from the node, whether it connected by
+   *  that address or its physical session name. A seat with no pod (a flat legacy rig) keeps the name it connected with. */
+  private seatName(nodeId: string, connectedAs: string): string {
+    const node = this.db.prepare("SELECT n.logical_id AS logicalId, r.name AS rigName FROM nodes n JOIN rigs r ON r.id = n.rig_id WHERE n.id = ?")
+      .get(nodeId) as { logicalId: string; rigName: string } | undefined;
+    return (node && deriveCanonicalFromEntry(node)) ?? connectedAs;
+  }
+
   private instance(): string {
     const instance = this.opts.selfHostId();
     if (!instance) throw new NetworkBindingError("instance_unknown", "This daemon hasn't resolved its host id yet. Try again once it's fully up.", 503);
@@ -714,9 +723,10 @@ export class NetworkInstallationStore {
         return node && resolveRigRepresentativeNodeId(this.db, node.rig_id) === candidate.nodeId;
       }).map((candidate) => candidate.name))];
       // Which local seat each listed name is, the one connecting in this request included, so the account can tell a seat
-      // reconnecting from another seat taking a disconnected name.
+      // reconnecting from another seat taking a disconnected name. The account compares it exactly, so it's the seat's one
+      // canonical name, whichever spelling connected it.
       const localSessions = Object.fromEntries(candidates.filter((candidate) => participants.includes(candidate.name))
-        .map((candidate) => [candidate.name, candidate.session]));
+        .map((candidate) => [candidate.name, this.seatName(candidate.nodeId, candidate.session)]));
       // Keep the existing string list: older services ignore the additive top-level lead and local-seat declarations.
       return this.call(installation.site, "PUT", "/api/connector/identities", key, { instance, participants,
         ...(leads.length ? { leads } : {}), ...(Object.keys(localSessions).length ? { localSessions } : {}) }, until);
