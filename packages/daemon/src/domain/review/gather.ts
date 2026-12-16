@@ -957,24 +957,55 @@ export class ReviewGatherer {
     const auditRowPresent = (approvalScope: "spec" | "delivery"): boolean => {
       if (!this.tableExists("mission_control_actions")) return false;
       try {
-        const conditions = [
-          "action_verb='approve'",
-          "audit_notes_json LIKE ?",
-          "(audit_notes_json LIKE ? OR audit_notes_json LIKE ?)",
-        ];
-        const params: string[] = [
-          `%"approval_scope":"${approvalScope}"%`,
-          // A null slice id must never match an empty scope_id row.
-          sliceId ? `%"scope_id":"${sliceId}"%` : `%"scope_id":"${slice.name}"%`,
-          `%${slice.name}%`,
-        ];
         if (this.acceptedProjectIds !== null) {
-          conditions.push("audit_notes_json LIKE ?");
-          params.push(`%"missions_root":"${this.indexer.slicesRoot}"%`);
+          // Scoped reads verify by decoded exact identity: a fixed-literal SQL prefilter (no
+          // path/id values in LIKE - they are wildcard-prone and JSON-escape-fragile), then
+          // JSON equality on every binding field. No name-substring alternative.
+          const rows = this.db
+            .prepare(
+              `SELECT audit_notes_json FROM mission_control_actions
+               WHERE action_verb='approve' AND audit_notes_json LIKE ?`,
+            )
+            .all(`%"approval_scope":"${approvalScope}"%`) as Array<{ audit_notes_json: string | null }>;
+          for (const row of rows) {
+            let notes: Record<string, unknown> | null = null;
+            try {
+              notes = JSON.parse(row.audit_notes_json ?? "") as Record<string, unknown>;
+            } catch {
+              continue;
+            }
+            if (!notes || typeof notes !== "object") continue;
+            if (notes.kind !== "scope-approval") continue;
+            if (notes.approval_scope !== approvalScope) continue;
+            if (notes.scope_tier !== "slice") continue;
+            if (notes.missions_root !== this.indexer.slicesRoot) continue;
+            if (sliceId) {
+              if (notes.scope_id !== sliceId) continue;
+            } else {
+              const open = `${slice.missionId}/slices/${slice.name}`;
+              const closed = `${slice.missionId}/closed/${slice.name}`;
+              if (notes.scope_path !== open && notes.scope_path !== closed) continue;
+            }
+            return true;
+          }
+          return false;
         }
-        return this.db.prepare(
-          `SELECT 1 FROM mission_control_actions WHERE ${conditions.join(" AND ")} LIMIT 1`,
-        ).get(...params) !== undefined;
+        return (
+          this.db
+            .prepare(
+              `SELECT 1 FROM mission_control_actions
+               WHERE action_verb='approve'
+                 AND audit_notes_json LIKE ?
+                 AND (audit_notes_json LIKE ? OR audit_notes_json LIKE ?)
+               LIMIT 1`,
+            )
+            .get(
+              `%"approval_scope":"${approvalScope}"%`,
+              // A null slice id must never match an empty scope_id row.
+              sliceId ? `%"scope_id":"${sliceId}"%` : `%"scope_id":"${slice.name}"%`,
+              `%${slice.name}%`,
+            ) !== undefined
+        );
       } catch {
         return false;
       }

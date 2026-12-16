@@ -348,6 +348,7 @@ describe("GET /api/review/slice?project= — scoped predicate isolation (workflo
         NOW,
         JSON.stringify({
           kind: "scope-approval",
+          scope_tier: "slice",
           approval_scope: "spec",
           scope_id: "OPR.BETA.1",
           scope_path: "beta-m/slices/01-beta-only",
@@ -365,6 +366,131 @@ describe("GET /api/review/slice?project= — scoped predicate isolation (workflo
     insertAudit("audit-beta", join(catalogRoot, "beta", "missions"));
     const scopedSame = await (await app.request("/api/review/slice/01-beta-only?project=beta")).json();
     expect(scopedSame.plan.lock.auditVerified).toBe(true);
+
+    db.close();
+  });
+});
+
+describe("PR #5027 round 5 — scoped approval audit is an exact identity match", () => {
+  let seatDb: Database.Database | undefined;
+  afterEach(() => { seatDb?.close(); seatDb = undefined; });
+
+  function auditJson(over: Record<string, unknown>): string {
+    return JSON.stringify({ kind: "scope-approval", scope_tier: "slice", approval_scope: "spec", ...over });
+  }
+
+  function insertAudit(db: Database.Database, id: string, notes: string): void {
+    db.prepare(
+      `INSERT INTO mission_control_actions (action_id, action_verb, actor_session, acted_at, audit_notes_json)
+       VALUES (?, 'approve', 'lead@rig', ?, ?)`,
+    ).run(id, NOW, notes);
+  }
+
+  function clearAudits(db: Database.Database): void {
+    db.prepare("DELETE FROM mission_control_actions").run();
+  }
+
+  it("does not verify when the audit root differs only by a LIKE-wildcard character from the selected root", async () => {
+    const { app, db, catalogRoot } = makeApp({ additionalProjects: [{ id: "te_am" }] });
+    const teamRoot = join(catalogRoot, "te_am", "missions");
+    writeFixtureSlice(
+      { root: teamRoot, missionDir: (m) => join(teamRoot, m), sliceDir: (m, s) => join(teamRoot, m, "slices", s) },
+      "m",
+      "01-x",
+      { id: "OPR.TEAM.1", specApprovedBy: "lead@rig", specApprovedAt: NOW, prd: { prdBody: "team body." } },
+    );
+    // `_` in the selected root is a single-char wildcard in SQL LIKE: with the old LIKE
+    // comparison this audit (from teXam) would stand in for te_am's own.
+    insertAudit(db, "audit-wild", auditJson({ scope_id: "OPR.TEAM.1", scope_path: "m/slices/01-x", missions_root: join(catalogRoot, "teXam", "missions") }));
+
+    const body = await (await app.request("/api/review/slice/01-x?project=te_am")).json();
+    expect(body.plan.lock.auditVerified).toBe(false);
+
+    db.close();
+  });
+
+  it("does not verify a same-root audit for a different scope whose path merely contains the slice name", async () => {
+    const { app, db, catalogRoot } = makeApp({ mirrorBetaInDefault: true });
+    insertAudit(db, "audit-sub", auditJson({
+      scope_id: "OPR.OTHER.9",
+      scope_path: "beta-m/slices/01-beta-only-extra",
+      missions_root: join(catalogRoot, "beta", "missions"),
+    }));
+
+    const body = await (await app.request("/api/review/slice/01-beta-only?project=beta")).json();
+    expect(body.plan.lock.auditVerified).toBe(false);
+
+    db.close();
+  });
+
+  it("verifies on exact scope_id plus exact missions_root", async () => {
+    const { app, db, catalogRoot } = makeApp({ mirrorBetaInDefault: true });
+    insertAudit(db, "audit-exact", auditJson({
+      scope_id: "OPR.BETA.1",
+      scope_path: "beta-m/slices/01-beta-only",
+      missions_root: join(catalogRoot, "beta", "missions"),
+    }));
+
+    const body = await (await app.request("/api/review/slice/01-beta-only?project=beta")).json();
+    expect(body.plan.lock.auditVerified).toBe(true);
+
+    db.close();
+  });
+
+  it("falls back to exact scope_path when the slice has no frontmatter id, accepting slices/ and closed/ and rejecting another mission's same name", async () => {
+    const { app, db, catalogRoot } = makeApp({ mirrorBetaInDefault: true });
+    const betaRoot = join(catalogRoot, "beta", "missions");
+    writeFixtureSlice(
+      { root: betaRoot, missionDir: (m) => join(betaRoot, m), sliceDir: (m, s) => join(betaRoot, m, "slices", s) },
+      "m2",
+      "01-y",
+      { specApprovedBy: "lead@rig", specApprovedAt: NOW, prd: { prdBody: "no-id body." } },
+    );
+
+    insertAudit(db, "audit-path", auditJson({ scope_id: "OPR.UNRELATED.1", scope_path: "m2/slices/01-y", missions_root: betaRoot }));
+    const withSlices = await (await app.request("/api/review/slice/01-y?project=beta")).json();
+    expect(withSlices.plan.lock.auditVerified).toBe(true);
+
+    clearAudits(db);
+    insertAudit(db, "audit-closed", auditJson({ scope_path: "m2/closed/01-y", missions_root: betaRoot }));
+    const withClosed = await (await app.request("/api/review/slice/01-y?project=beta")).json();
+    expect(withClosed.plan.lock.auditVerified).toBe(true);
+
+    clearAudits(db);
+    insertAudit(db, "audit-other-mission", auditJson({ scope_path: "other-m/slices/01-y", missions_root: betaRoot }));
+    const otherMission = await (await app.request("/api/review/slice/01-y?project=beta")).json();
+    expect(otherMission.plan.lock.auditVerified).toBe(false);
+
+    db.close();
+  });
+
+  it("skips an unparseable audit row instead of throwing, and still verifies on a valid row", async () => {
+    const { app, db, catalogRoot } = makeApp({ mirrorBetaInDefault: true });
+    const betaRoot = join(catalogRoot, "beta", "missions");
+
+    insertAudit(db, "audit-broken", "this is not json {{{");
+    const brokenOnly = await (await app.request("/api/review/slice/01-beta-only?project=beta")).json();
+    expect(brokenOnly.plan.lock.auditVerified).toBe(false);
+
+    insertAudit(db, "audit-good", auditJson({ scope_id: "OPR.BETA.1", scope_path: "beta-m/slices/01-beta-only", missions_root: betaRoot }));
+    const withGood = await (await app.request("/api/review/slice/01-beta-only?project=beta")).json();
+    expect(withGood.plan.lock.auditVerified).toBe(true);
+
+    db.close();
+  });
+
+  it("leaves the unscoped read on the legacy loose match, unchanged", async () => {
+    const { app, db, catalogRoot } = makeApp({ mirrorBetaInDefault: true });
+    // An audit that only the legacy name-substring alternative could match: foreign root,
+    // foreign scope_id, but the slice name appears in the JSON.
+    insertAudit(db, "audit-legacy", auditJson({
+      scope_id: "OPR.OTHER.9",
+      scope_path: "somewhere-else/01-beta-only",
+      missions_root: join(catalogRoot, "alpha", "missions"),
+    }));
+
+    const body = await (await app.request("/api/review/slice/01-beta-only")).json();
+    expect(body.plan.lock.auditVerified).toBe(true);
 
     db.close();
   });
