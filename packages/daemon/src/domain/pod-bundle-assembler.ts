@@ -87,6 +87,11 @@ export class PodBundleAssembler {
     const vendorPaths = new Map<string, string>();
     // Compared without letter case: on a case-insensitive volume agents/Worker-2 and agents/worker-2 are one folder.
     const usedVendorPaths = new Set<string>();
+    // A name can hold a slash: agents/worker-2/sub is inside agents/worker-2, so one copy could replace the other's files.
+    const overlapsVendorPath = (candidate: string): boolean => {
+      const folder = `${candidate.toLowerCase()}/`;
+      return [...usedVendorPaths].some((used) => folder.startsWith(`${used}/`) || `${used}/`.startsWith(folder));
+    };
     let rigAgentFolders: Set<string> | undefined;
     const rigHasFolder = (candidate: string): boolean => {
       rigAgentFolders ??= new Set(this.fs.listFiles(nodePath.join(opts.rigRoot, "agents"), () => true)
@@ -99,9 +104,10 @@ export class PodBundleAssembler {
       const base = `agents/${agent.spec.name}`;
       let path = base;
       // A suffixed folder must not land on one the rig already has: its declared files travel at their own paths.
-      const taken = (candidate: string) => usedVendorPaths.has(candidate.toLowerCase())
+      const taken = (candidate: string) => overlapsVendorPath(candidate)
         || (candidate !== base && rigHasFolder(candidate));
-      for (let suffix = 2; taken(path); suffix++) path = `${base}-${suffix}`;
+      // Flattened, so the suffixed folder can't stay inside another agent's.
+      for (let suffix = 2; taken(path); suffix++) path = `agents/${agent.spec.name.replace(/\//g, "-")}-${suffix}`;
       vendorPaths.set(agent.sourcePath, path);
       usedVendorPaths.add(path.toLowerCase());
       return path;

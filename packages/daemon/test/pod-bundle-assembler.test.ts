@@ -137,6 +137,29 @@ describe("agent names shared by different source folders", () => {
     expect(manifest.agents.map(agent => agent.path)).toEqual(["agents/worker", "agents/worker-2", "agents/Worker-2-2"]);
   });
 
+  it.each([
+    ["before", ["worker", "worker-2/sub", "worker"], ["agents/worker", "agents/worker-2/sub", "agents/worker-3"]],
+    ["after", ["worker", "worker", "worker-2/sub"], ["agents/worker", "agents/worker-2", "agents/worker-2-sub-2"]],
+  ])("keeps a nested agent name apart from a renamed agent's folder when it comes %s it", (_order, names, paths) => {
+    const spec = makeRigSpec();
+    const member = spec.pods[0]!.members[0]!;
+    spec.pods[0]!.members = names.map((_, i) => ({ ...member, id: `m${i}`, agentRef: `local:sources/${i}` }));
+    const files: Record<string, string> = { [`${RIG_ROOT}/rig.yaml`]: rigSpecYaml(spec) };
+    names.forEach((name, i) => {
+      files[`${RIG_ROOT}/sources/${i}/agent.yaml`] = validAgentYaml(name);
+      files[`${RIG_ROOT}/sources/${i}/${name === "worker" ? "sub/" : ""}role.md`] = `role ${i}`;
+    });
+    const fs = mockFs(files);
+    const outputDir = "/tmp/nested-agent-name";
+    const { manifest } = new PodBundleAssembler({ fsOps: fs }).assemble({
+      rigRoot: RIG_ROOT, rigSpecPath: `${RIG_ROOT}/rig.yaml`, outputDir, bundleName: "test", bundleVersion: "1.0",
+    });
+    expect(manifest.agents.map(agent => agent.path)).toEqual(paths);
+    names.forEach((name, i) => {
+      expect(String(fs.readFile(`${outputDir}/${paths[i]}/${name === "worker" ? "sub/" : ""}role.md`))).toBe(`role ${i}`);
+    });
+  });
+
   it.each(["worker-2", "Worker-2"])("does not package a renamed agent over the %s folder the rig already has", (folder) => {
     const spec = makeRigSpec();
     const member = spec.pods[0]!.members[0]!;
