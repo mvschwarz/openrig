@@ -91,11 +91,16 @@ export class PodBundleAssembler {
       if (existing) return existing;
       const base = `agents/${agent.spec.name}`;
       let path = base;
-      for (let suffix = 2; usedVendorPaths.has(path); suffix++) path = `${base}-${suffix}`;
+      // A suffixed folder must not land on one the rig already has: its declared files travel at their own paths.
+      const taken = (candidate: string) => usedVendorPaths.has(candidate)
+        || (candidate !== base && this.fs.exists(nodePath.join(opts.rigRoot, candidate)));
+      for (let suffix = 2; taken(path); suffix++) path = `${base}-${suffix}`;
       vendorPaths.set(agent.sourcePath, path);
       usedVendorPaths.add(path);
       return path;
     };
+    // Wrappers can share a base: a second pass over its file would match refs the first pass already rewrote.
+    const rewrittenDirs = new Set<string>();
     const unresolvedSkills = new Set<string>();
 
     // 2a. Rig spec — written after ref rewriting (deferred to step 4)
@@ -202,6 +207,8 @@ export class PodBundleAssembler {
         // its imports: each is rewritten to the vendored folders, so an installed bundle resolves them from the archive.
         if (wrapped) {
           for (const [file, dir] of [["wrapper", agentVendorPath], ["base", vendorPathFor(wrapped.base)]] as const) {
+            if (rewrittenDirs.has(dir)) continue;
+            rewrittenDirs.add(dir);
             this.rewriteAgentYamlImportRefs(
               nodePath.join(opts.outputDir, dir, "agent.yaml"),
               dir,
@@ -211,7 +218,8 @@ export class PodBundleAssembler {
         }
 
         // Rewrite vendored agent.yaml import refs to local: vendored paths
-        if (!wrapped && result.imports.length > 0) {
+        if (!wrapped && result.imports.length > 0 && !rewrittenDirs.has(agentVendorPath)) {
+          rewrittenDirs.add(agentVendorPath);
           this.rewriteAgentYamlImportRefs(
             nodePath.join(opts.outputDir, agentVendorPath, "agent.yaml"),
             agentVendorPath,

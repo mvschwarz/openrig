@@ -93,6 +93,60 @@ describe("agent names shared by different source folders", () => {
       kind === "member" ? [[], []] : [[], [["agents/worker-2", "local:../right"]]],
     );
   });
+
+  it("keeps a shared base's imports apart when two wrappers use it", () => {
+    const spec = makeRigSpec();
+    const member = spec.pods[0]!.members[0]!;
+    spec.pods[0]!.members = ["worker", "one", "two"].map(id => ({ ...member, id, agentRef: `local:agents/${id}` }));
+    const wrapper = (name: string) => `name: ${name}\nversion: "1.0"\nwraps:\n  ref: local:../stock\nprofiles: {}\n`;
+    const fs = mockFs({
+      [`${RIG_ROOT}/rig.yaml`]: rigSpecYaml(spec),
+      [`${RIG_ROOT}/agents/worker/agent.yaml`]: validAgentYaml("worker"),
+      [`${RIG_ROOT}/agents/one/agent.yaml`]: wrapper("one"),
+      [`${RIG_ROOT}/agents/two/agent.yaml`]: wrapper("two"),
+      // "first" is packaged as agents/worker-2, which is also how stock spells its other import.
+      [`${RIG_ROOT}/agents/stock/agent.yaml`]: validAgentYaml("stock", { imports: "imports:\n  - ref: local:../first\n  - ref: local:../worker-2\n" }),
+      [`${RIG_ROOT}/agents/first/agent.yaml`]: validAgentYaml("worker"),
+      [`${RIG_ROOT}/agents/worker-2/agent.yaml`]: validAgentYaml("other"),
+    });
+    const outputDir = "/tmp/shared-wrapped-base";
+    new PodBundleAssembler({ fsOps: fs }).assemble({
+      rigRoot: RIG_ROOT, rigSpecPath: `${RIG_ROOT}/rig.yaml`, outputDir, bundleName: "test", bundleVersion: "1.0",
+    });
+    const written = (fs as unknown as { _written: Record<string, string | Uint8Array> })._written;
+    const packaged = RigSpecSchema.normalize(RigSpecCodec.parse(String(written[`${outputDir}/rig.yaml`])) as Record<string, unknown>);
+    for (const m of packaged.pods[0]!.members.slice(1)) {
+      const result = resolveAgentRef(m.agentRef, outputDir, fs);
+      if (!result.ok) throw new Error(`${m.id} did not resolve: ${JSON.stringify(result)}`);
+      expect(result.imports.map(agent => agent.spec.name)).toEqual(expect.arrayContaining(["worker", "other"]));
+    }
+  });
+
+  it("does not package a renamed agent over a folder the rig already has", () => {
+    const spec = makeRigSpec();
+    const member = spec.pods[0]!.members[0]!;
+    spec.pods[0]!.members = [
+      { ...member, id: "left", agentRef: "local:sources/left", appendSystemPromptFile: "agents/worker-2/prompt.md" },
+      { ...member, id: "right", agentRef: "local:sources/right" },
+    ];
+    const files: Record<string, string> = {
+      [`${RIG_ROOT}/rig.yaml`]: rigSpecYaml(spec),
+      [`${RIG_ROOT}/agents/worker-2/prompt.md`]: "declared prompt",
+      [`${RIG_ROOT}/sources/left/agent.yaml`]: validAgentYaml("worker"),
+      [`${RIG_ROOT}/sources/right/agent.yaml`]: validAgentYaml("worker"),
+      [`${RIG_ROOT}/sources/right/prompt.md`]: "agent prompt",
+    };
+    const fs = mockFs(files);
+    const exists = fs.exists;
+    fs.exists = (p) => exists(p) || Object.keys(files).some(file => file.startsWith(`${p}/`)); // folders exist too
+    const outputDir = "/tmp/agent-over-rig-file";
+    const { manifest } = new PodBundleAssembler({ fsOps: fs }).assemble({
+      rigRoot: RIG_ROOT, rigSpecPath: `${RIG_ROOT}/rig.yaml`, outputDir, bundleName: "test", bundleVersion: "1.0",
+    });
+    expect(manifest.agents.map(agent => agent.path)).toEqual(["agents/worker", "agents/worker-3"]);
+    expect(String(fs.readFile(`${outputDir}/agents/worker-2/prompt.md`))).toBe("declared prompt");
+    expect(String(fs.readFile(`${outputDir}/agents/worker-3/prompt.md`))).toBe("agent prompt");
+  });
 });
 
 const RIG_ROOT = "/project/rigs/my-rig";
