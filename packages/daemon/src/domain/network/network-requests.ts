@@ -636,6 +636,11 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
     if (existing.node_id !== binding.nodeId || existing.hub_url !== binding.hubUrl || existing.hub_seat !== binding.hubSeat
       || existing.peer !== peer || !digest || (existing.requester_local_qitem_id ?? null) !== requesterLocal
       || (recorded && !sameRequest(recorded, body, humanQuestions))) throw reused();
+    // Matched by the untagged hash alone, with no readable local item: the receipt could be another request's, without
+    // options, so it isn't reported as this one, sent or refused.
+    if (existing.body_sha256 !== bodySha && !recorded && (existing.outcome === "refused" || existing.hub_created_at)) {
+      return reply(existing, "unknown", `${requestId}'s local item is gone, and its receipt alone can't tell this request from another one sent under the same id, so whether this request was ${existing.hub_created_at ? "sent" : "refused"} is unknown. Nothing was sent.`);
+    }
     if (existing.outcome === "refused") return reply(existing, "refused", `The hub refused this request earlier: ${existing.last_error ?? "no reason recorded"}. ${requestId} is closed failed.`);
     if (existing.hub_created_at) {
       // Report the actual local disposition and the separately recorded continuation.

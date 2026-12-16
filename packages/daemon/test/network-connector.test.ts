@@ -2148,6 +2148,31 @@ describe("network connector", () => {
           await expect(askWindow(binding)).rejects.toMatchObject({ code: "request_id_reused" });
           expect(hub.creates).toBe(0);
         });
+
+        // Review 4940247550: the untagged hash is also that request without options. With the local item erased, nothing
+        // says which request the receipt holds, so a retry matched by that hash alone isn't reported as sent.
+        const eraseWindow = async (action: "scrub" | "delete") =>
+          expect((await eraseQueue(db, { scope: { kind: "ids", entries: [{ qitemId: "window-q", action }] }, apply: true, nowIso: new Date().toISOString() })).complete).toBe(true);
+        it.each(["scrub", "delete"] as const)("with the local item erased (%s), a sent request without options under that hash isn't reported as this one", async (action) => {
+          hub.humanQuestions = true; const binding = bind();
+          expect((await originateNetworkRequest(deps, binding, { peer: CHECK, requestId: "window-q", body: `${WINDOW[0].question}\n${JSON.stringify(WINDOW)}` })).state).toBe("sent");
+          await eraseWindow(action);
+          const retry = await askWindow(binding);
+          expect(retry.state).toBe("unknown");
+          expect(retry.message).toContain("can't tell this request from another one");
+          expect(hub.creates).toBe(1);
+        });
+
+        it("with the local item erased, a request read by its own hash still reads sent: with options (tagged) or without", async () => {
+          hub.humanQuestions = true; const binding = bind();
+          await askWindow(binding);
+          await eraseWindow("delete");
+          expect((await askWindow(binding)).state).toBe("sent");
+          await originateNetworkRequest(deps, binding, { peer: CHECK, requestId: "plain-q", body: "Ship it?" });
+          expect((await eraseQueue(db, { scope: { kind: "ids", entries: [{ qitemId: "plain-q", action: "delete" }] }, apply: true, nowIso: new Date().toISOString() })).complete).toBe(true);
+          expect((await originateNetworkRequest(deps, binding, { peer: CHECK, requestId: "plain-q", body: "Ship it?" })).state).toBe("sent");
+          expect(hub.creates).toBe(2);
+        });
       });
 
       it("other options under the same id are refused here, and the original stays", async () => {
