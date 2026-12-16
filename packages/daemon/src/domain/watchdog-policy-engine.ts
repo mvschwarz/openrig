@@ -97,8 +97,9 @@ export interface DeliveryOutcome {
   /** A seat move changed the recipient before any input (#4420): nothing was written, and the occurrence is still owed
    *  to the current recipient without spending an attempt. */
   recipientChanged?: boolean;
-  /** The recipient couldn't be resolved before any input (a draining seat, #4420): nothing was written, and the
-   *  occurrence stays owed without spending an attempt. */
+  /** The recipient couldn't be resolved before any input (#4420): the job is gone or no longer active, its policy, spec
+   *  or occupant changed, or its seat's delivery drains. Nothing was written, and the occurrence stays owed without
+   *  spending an attempt. */
   recipientUnresolved?: boolean;
   memberOutcomes?: Record<string, DeliveryOutcome>;
   /** What the attempt's own send result says happened, in the shared words (member-connection.v1); `ok` beside it is
@@ -697,7 +698,10 @@ export class WatchdogPolicyEngine {
     const currentDispatchSession = outcome.action === "send"
       ? this.dispatchTarget(job, outcome.target.session, false)
       : null;
-    const deferredAfterPolicy = this.deferredJobResult(job, currentDispatchSession ?? job.targetSession);
+    // A skip or terminal outcome is deferred by the spec's own target, as before the policy ran, read again in case a
+    // move changed it.
+    const deferredAfterPolicy = this.deferredJobResult(job, currentDispatchSession
+      ?? (outcome.action === "send" ? job.targetSession : this.dispatchTarget(job, target.session, false) ?? target.session));
     if (deferredAfterPolicy) return deferredAfterPolicy;
 
     if (outcome.action === "skip") {
@@ -1053,7 +1057,6 @@ export class WatchdogPolicyEngine {
     digest = digest.filter(held => !this.deferredJobResult(held.job, seat));
     if (!digest.length) return;
     if (digest.length === 1) return this.deliverAlone(seat, digest[0]!, digest[0]!.entry);
-    const schedules = digest.map((held) => this.jobsRepo.deliverySchedule(held.job.jobId));
     const members = digest.map((held) => ({ jobId: held.job.jobId, occurrenceId: held.occurrenceId }));
     const digestId = `digest-${createHash("sha256").update(JSON.stringify(members.map((m) => m.occurrenceId).sort())).digest("hex")}`;
     const lines = digest.map(({ entry }) => {
@@ -1072,8 +1075,10 @@ export class WatchdogPolicyEngine {
       return targets.length > 0 && typeof targets[0] === "string" && targets.every((target) => target === targets[0]) ? targets[0] : null;
     } : undefined;
     const targetSessionCandidate = resolveTarget ? resolveTarget() : seat;
+    // Members that no longer share one recipient stay due, and no delivery is in flight for them.
     if (!targetSessionCandidate) return;
     const targetSession = targetSessionCandidate;
+    const schedules = digest.map((held) => this.jobsRepo.deliverySchedule(held.job.jobId));
     const source: WatchdogDeliverySource = { jobId: digestId, policy: "periodic-reminder", occurrenceId: digestId, members,
       parkedRows: digest.map(({ job, entry }) => ({ jobId: job.jobId, qitemId: entry.qitemId })) };
     if (resolveTarget) Object.defineProperty(source, "resolveTarget", { value: resolveTarget, enumerable: false });

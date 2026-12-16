@@ -145,7 +145,8 @@ import {
 } from "./queue-wake-repository.js";
 import { AUTO_REGISTERED_POLICIES, WatchdogJobsRepository, isGeneratedContinuityWatch, type WatchdogJob } from "./watchdog-jobs-repository.js";
 import { nextDueAt as nextJobDueAt } from "./watchdog-due.js";
-import { isMap, isNode, isScalar, isSeq, parse as parseYaml, parseDocument, visit, type Document, type Node as YamlNode, type YAMLMap } from "yaml";
+import { isNode, parse as parseYaml, parseDocument, visit, type Document, type Node as YamlNode, type YAMLMap } from "yaml";
+import { retargetReminderSpec, sameValue, withoutAnchors } from "./yaml-spec-edit.js";
 import { parseWatchdogSpec, watchdogJobTarget } from "./watchdog-policy-engine.js";
 import { periodicReminderSpecProblem } from "./policies/periodic-reminder.js";
 import { NOTED_ON_QUEUED_ROW, QUEUED_AS_ROW, isQueueOnlyDeliveryCode } from "./watchdog-history-log.js";
@@ -453,33 +454,6 @@ export function canonicalJson(value: unknown): string {
     ? Object.fromEntries(Object.entries(v as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b))) : v);
 }
 
-/** A park timer's spec with its delivery target set to `session`, as an edit of its YAML document: a target mapping gets
- *  the session inside it, and any other target node is replaced by the session name. An alias elsewhere that pointed
- *  into the old target becomes a copy of the value it read, without anchors, so it keeps that value; every other node,
- *  its tags, anchors and comments stay as written. */
-function retargetReminderSpec(specYaml: string, session: string): string {
-  const doc = parseDocument(specYaml);
-  const target = doc.get("target", true);
-  if (isMap(target) || isSeq(target) || isScalar(target)) {
-    const inside = new Set<unknown>();
-    visit(target, (_key, node) => { inside.add(node); });
-    visit(doc, {
-      Alias(_key, alias) {
-        const source = alias.resolve(doc);
-        return source && inside.has(source) ? withoutAnchors(source.clone() as YamlNode) : undefined;
-      },
-    });
-  }
-  if (isMap(target)) target.set("session", doc.createNode(session));
-  else doc.set("target", doc.createNode(session));
-  return String(doc);
-}
-
-function withoutAnchors(node: YamlNode): YamlNode {
-  visit(node, (_key, inner) => { if (isNode(inner)) inner.anchor = undefined; });
-  return node;
-}
-
 /** Whether `next`, a re-armed timer's spec, is `prior` as the watchdog reads it apart from its target, and its target is
  *  `session`: it parses and passes the reminder policy's spec check, the watchdog reads `session` as its target (the
  *  spec's own, else the job's), and every other value is the same, of the same type (a date isn't its text, a set
@@ -506,21 +480,6 @@ function rearmedSpec(specYaml: string, session: string): string | null {
   } catch {
     return null;
   }
-}
-
-/** Deep equality that also compares each value's type, and follows a cycle (a recursive alias) once. */
-function sameValue(a: unknown, b: unknown, seen = new Map<object, object>()): boolean {
-  if (Object.is(a, b)) return true;
-  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
-  if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
-  if (seen.get(a) === b) return true;
-  seen.set(a, b);
-  if (a instanceof Date) return a.getTime() === (b as Date).getTime();
-  if (a instanceof Map || a instanceof Set) return sameValue([...a], [...(b as Map<unknown, unknown> | Set<unknown>)], seen);
-  if (ArrayBuffer.isView(a)) return sameValue([...(a as Uint8Array)], [...(b as Uint8Array)], seen);
-  const keys = Reflect.ownKeys(a);
-  return keys.length === Reflect.ownKeys(b).length && keys.every((key) => Object.prototype.hasOwnProperty.call(b, key))
-    && keys.every((key) => sameValue((a as Record<PropertyKey, unknown>)[key], (b as Record<PropertyKey, unknown>)[key], seen));
 }
 
 /** Sets `key` of `map` to the string `value`, as a plain string with no tag or anchor (a `!!null` tag would read it as
@@ -9275,8 +9234,12 @@ export class QueueRepository {
     }
     // #4479 round 3: an address another seat (archived or earlier) also derives doesn't show whose a reminder to it is,
     // as it doesn't for a row there, and a job has no claim to prove it: the job stays.
-    const sharedWith = shared?.addresses.find((entry) => entry.address === recipientSession);
-    if (sharedWith) return `recipient ${recipientSession} is also derived by ${sharedWith.with.join(", ")}; the job can't be shown to be this seat's`;
+    // The stored target is checked too: a move rewrites it with the recipient.
+    const sharedWith = shared?.addresses.find((entry) => entry.address === recipientSession || entry.address === job.targetSession);
+    if (sharedWith) {
+      const role = sharedWith.address === recipientSession ? "recipient" : "stored target";
+      return `${role} ${sharedWith.address} is also derived by ${sharedWith.with.join(", ")}; the job can't be shown to be this seat's`;
+    }
     const outside = attachments.filter((qitemId) => !selectedIds.has(qitemId));
     if (outside.length > 0) return `job is shared with rows outside the move: ${outside.join(", ")}`;
     return null;
@@ -9294,20 +9257,30 @@ export class QueueRepository {
     };
     if (receiptBacked && this.hasOutboxTable()) {
       const row = this.db.prepare(
-        `SELECT outbox_id, destination_session, delivery_state, ts_dispatched FROM outbox_entries
+        `SELECT outbox_id, destination_session, delivery_state, ts_dispatched, guard_delivery FROM outbox_entries
           WHERE audit_pointer = ? AND substr(outbox_id, 1, 20) = 'watchdog-occurrence-'
           ORDER BY ts_dispatched DESC, rowid DESC LIMIT 1`,
-      ).get(job.jobId) as { outbox_id: string; destination_session: string; delivery_state: string; ts_dispatched: string } | undefined;
+      ).get(job.jobId) as { outbox_id: string; destination_session: string; delivery_state: string; ts_dispatched: string; guard_delivery: string | null } | undefined;
       // A queue row or note an artifact policy wrote at a queue-only seat before such a write got its own receipt (#4420)
-      // is in history alone, untracked by any receipt, and is newer than the receipt of an earlier occurrence.
+      // is in history alone, untracked by any receipt, and is newer than the receipt of an earlier occurrence. So is such
+      // a write that failed with no input: it is the last occurrence, not the earlier receipt.
       const history = row && job.policy !== "periodic-reminder" ? latestHistory() : undefined;
-      const laterUntracked = !!history && history.evaluated_at >= row!.ts_dispatched
-        && isQueueOnlyDeliveryCode(history.delivery_status) && parseNotes(history.evaluation_notes).outboxIds === undefined;
+      const historyNotes = history ? parseNotes(history.evaluation_notes) : {};
+      const laterUntracked = !!history && history.evaluated_at >= row!.ts_dispatched && historyNotes.outboxIds === undefined
+        && (isQueueOnlyDeliveryCode(history.delivery_status) || (history.delivery_status === "failed"
+          && historyNotes.deliveryInputPhase !== undefined && historyNotes.deliveryInputPhase !== "attempted" && historyNotes.deliveryInputPhase !== "written"));
       if (row && !laterUntracked) {
+        // A pending receipt has no input started: a reminder's claim given back, or an artifact intent never attempted
+        // (the receipt's own reconcile reads it so). It is a failed attempt, still owed, not unconfirmed input.
+        const attempts = (() => {
+          try { return (JSON.parse(row.guard_delivery ?? "{}") as { watchdog?: { attempts?: unknown } }).watchdog?.attempts; } catch { return undefined; }
+        })();
+        const owed = row.delivery_state === "pending" && (job.policy === "periodic-reminder" || attempts === 0);
         const status = row.delivery_state === "delivered" ? "delivered"
           : row.delivery_state === "retained" || row.delivery_state === "retired" ? "retained"
-            : row.delivery_state === "pending" || row.delivery_state === "sending" || row.delivery_state === "indeterminate" ? "indeterminate"
-              : row.delivery_state === "failed" ? "failed" : "not_yet_due";
+            : owed ? "failed"
+              : row.delivery_state === "pending" || row.delivery_state === "sending" || row.delivery_state === "indeterminate" ? "indeterminate"
+                : row.delivery_state === "failed" ? "failed" : "not_yet_due";
         return { status, targetSession: row.destination_session, occurrenceId: row.outbox_id.slice("watchdog-occurrence-".length) };
       }
     }
@@ -9508,6 +9481,8 @@ export class QueueRepository {
           return null;
         };
         for (const planned of plannedJobs) {
+          // A job this move already recorded keeps that outcome on a retry: a moved job's rows still here move with it.
+          if (keys.recordedJob(planned.jobId)) continue;
           const problem = attachedRowsProblem(planned);
           if (problem) jobActions.set(planned.jobId, { kind: "skip", reason: `${problem}; move all attached rows or detach this job, then move again` });
         }

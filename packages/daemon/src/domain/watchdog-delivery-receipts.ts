@@ -179,6 +179,10 @@ export function withWatchdogReceipts(send: DeliveryFn, deps: {
     let queued: typeof selected = [];
     if (source.policy !== "periodic-reminder" && deps.isQueueOnlySeat?.(activeRequest.targetSession)) { queued = selected; selected = []; }
     if (!selected.length) {
+      // An occurrence a receipt already accounts for (delivered as typed input before the seat turned queue-only, say)
+      // isn't written again as a row or note, whoever calls.
+      const prior = queued.length ? reconcile(source) : null;
+      if (prior) return prior;
       const delivery = await send({ ...activeRequest, recordQueueDelivery: delivery =>
         recordQueued(queued, delivery.code, { ...delivery, status: "ok" }) }, source);
       // Nothing was written and nothing is spent: the job stays due for its current recipient, or until it resolves.
@@ -230,8 +234,8 @@ export function withWatchdogReceipts(send: DeliveryFn, deps: {
     catch (error) { result = { status: "failed", error: (error as Error).message }; }
     const noInput = result.sent === false || result.inputPhase === "not_reached";
     if ((result.recipientChanged || result.recipientUnresolved) && noInput) {
-      // Moved, or not resolvable (a draining seat), before any input: not a failed attempt. The next pass claims it again
-      // for the current recipient once it resolves.
+      // Moved, or not resolvable (the job gone or changed, or its seat draining), before any input: not a failed attempt.
+      // The next pass claims it again for the current recipient once it resolves.
       releaseClaim();
       return { status: "failed", occurrenceTracked: true, deferred: true, sent: false, inputPhase: "not_reached", targetSession: activeRequest.targetSession };
     }
