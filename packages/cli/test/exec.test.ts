@@ -119,6 +119,34 @@ function record(h: Home, runId: string, fields: Partial<ExecRun>): string {
 }
 
 describe("rig exec", () => {
+  it("returns batch status around a run whose settlement cannot be published", async () => {
+    const h = setup();
+    for (const id of ["exec-first", "exec-last"]) {
+      record(h, id, { state: "finished", outcome: "completed", endedAt: "2026-11-06T00:00:05Z" });
+    }
+    record(h, "exec-broken", { state: "requested" });
+    // Fail only this child's settlement link, even on hosts that ignore file permissions.
+    const hook = join(h.home, "fail-link.cjs");
+    writeFileSync(hook, `
+      const fs = require("node:fs");
+      const link = fs.linkSync;
+      fs.linkSync = (from, to) => {
+        if (to.endsWith("exec-broken.start.json")) throw new Error("settlement unavailable");
+        return link(from, to);
+      };
+      require("node:module").syncBuiltinESMExports();
+    `);
+    h.env.NODE_OPTIONS = `--import=${pathToFileURL(hook).href}`;
+    const batch = start(h, ["status", "exec-first", "exec-broken", "exec-last", "--json"]);
+    expect(await batch.exited).toBe(1);
+    expect(batch.stderr()).toContain("exec-broken: settlement unavailable");
+    expect(JSON.parse(batch.stdout())).toEqual([
+      expect.objectContaining({ runId: "exec-first" }),
+      null,
+      expect.objectContaining({ runId: "exec-last" }),
+    ]);
+  }, 40_000);
+
   it("returns batch status in argument order and keeps the records around an unknown target", async () => {
     const h = setup();
     record(h, "exec-first", { state: "finished", outcome: "completed", endedAt: "2026-11-06T00:00:05Z" });

@@ -677,16 +677,21 @@ Guide: rig context get reference/acp-agents.md`)
     .action(async (targets: string[], opts: { json?: boolean }) => {
       const results = [];
       for (const target of targets) {
-        const runId = readRun(target) ? target : rowRun(target);
-        const run = runId ? readRun(runId) : undefined;
-        if (!run) {
+        try {
+          const runId = readRun(target) ? target : rowRun(target);
+          const run = runId ? readRun(runId) : undefined;
+          if (run) {
+            const current = await reconcileRun(run, queueFor);
+            results.push(opts.json ? printedRun(current) : describeRun(current));
+            continue;
+          }
           console.error(`No rig exec run for ${target} on this machine`);
-          process.exitCode = 1;
-          results.push(null);
-          continue;
+        } catch (error) {
+          if (targets.length === 1) throw error;
+          console.error(`Cannot get status for ${target}: ${(error as Error).message}`);
         }
-        const current = await reconcileRun(run, queueFor);
-        results.push(opts.json ? printedRun(current) : describeRun(current));
+        process.exitCode = 1;
+        results.push(null);
       }
       if (opts.json) {
         if (targets.length > 1) console.log(JSON.stringify(results, null, 2));
