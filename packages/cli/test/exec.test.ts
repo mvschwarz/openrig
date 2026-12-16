@@ -60,8 +60,10 @@ function start(h: Home, args: string[], options: { group?: boolean } = {}) {
     ? spawn("python", [PRIVATE_CONSOLE, ...command], { env: h.env, windowsHide: true })
     : spawn(command[0]!, command.slice(1), { env: h.env, stdio: ["ignore", "pipe", "pipe"], detached: options.group });
   let out = "";
-  child.stdout!.on("data", (data: Buffer) => { out += data.toString(); });
-  child.stderr!.on("data", (data: Buffer) => { out += data.toString(); });
+  let stdout = "";
+  let stderr = "";
+  child.stdout!.on("data", (data: Buffer) => { stdout += data.toString(); out += data.toString(); });
+  child.stderr!.on("data", (data: Buffer) => { stderr += data.toString(); out += data.toString(); });
   const exited = new Promise<number | null>((resolve) => child.once("close", (code) => resolve(code)));
   cleanup.push(() => {
     if (privateConsole) child.stdin!.end();
@@ -71,7 +73,7 @@ function start(h: Home, args: string[], options: { group?: boolean } = {}) {
     if (privateConsole) child.stdin!.end("interrupt\n");
     else process.kill(-child.pid!, "SIGINT");
   }
-  return { exited, interrupt, out: () => out };
+  return { exited, interrupt, out: () => out, stdout: () => stdout, stderr: () => stderr };
 }
 async function rig(h: Home, args: string[]) {
   const run = start(h, args);
@@ -117,6 +119,31 @@ function record(h: Home, runId: string, fields: Partial<ExecRun>): string {
 }
 
 describe("rig exec", () => {
+  it("returns batch status in argument order and keeps the records around an unknown target", async () => {
+    const h = setup();
+    record(h, "exec-first", { state: "finished", outcome: "completed", endedAt: "2026-11-06T00:00:05Z" });
+    record(h, "exec-second", {
+      qitemId: "qitem-other", state: "finished", outcome: "failed", endedAt: "2026-11-06T00:00:08Z",
+    });
+    const claimDir = join(h.home, "acp", "runs", "rows", "qitem-other");
+    mkdirSync(claimDir, { recursive: true });
+    writeFileSync(join(claimDir, "000001.json"), JSON.stringify({
+      runId: "exec-second", qitemId: "qitem-other", replaces: null,
+    }));
+
+    const batch = start(h, ["status", "qitem-other", "exec-missing", "exec-first", "--json"]);
+    expect(await batch.exited).toBe(1);
+    expect(batch.stderr()).toContain("No rig exec run for exec-missing");
+    expect(JSON.parse(batch.stdout())).toEqual([
+      expect.objectContaining({ runId: "exec-second", outcome: "failed" }),
+      null,
+      expect.objectContaining({ runId: "exec-first", outcome: "completed" }),
+    ]);
+    const single = await rig(h, ["status", "exec-second", "--json"]);
+    expect(single.code).toBe(0);
+    expect(JSON.parse(single.out)).toMatchObject({ runId: "exec-second", outcome: "failed" });
+  }, 40_000);
+
   it("keeps the adapter from a relative PATH entry when the run changes directory", async () => {
     const h = setup(undefined, {}, process.cwd());
     const cwd = join(h.home, "work");

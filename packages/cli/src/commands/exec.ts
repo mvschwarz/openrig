@@ -517,7 +517,7 @@ interrupted, outcome unknown.
 The agent keeps its own permission mode, and rig exec adds no policy: your environment passes through (rig exec
 harnesses lists what each harness reads). A permission request becomes a row to --permissions-to.
 
-  rig exec status <runId|qitemId>   state, outcome, usage and cost as the agent reported them, and what still runs
+  rig exec status <runId|qitemId>...   state, outcome, usage and cost as the agent reported them, and what still runs
   rig exec cancel <runId>           asks the agent to cancel its turn; the acknowledgement isn't settlement
 
 Guide: rig context get reference/acp-agents.md`)
@@ -671,15 +671,30 @@ Guide: rig context get reference/acp-agents.md`)
     });
 
   cmd
-    .command("status <runIdOrQitemId>")
-    .description("Show a run's state, the outcome as the agent reported it, usage and cost, and what still runs")
+    .command("status <runIdOrQitemId...>")
+    .description("Show runs' states, the outcomes as the agents reported them, usage and cost, and what still runs")
     .option("--json", "JSON output")
-    .action(async (target: string, opts: { json?: boolean }) => {
-      const runId = readRun(target) ? target : rowRun(target);
-      const run = runId ? readRun(runId) : undefined;
-      if (!run) { console.error(`No rig exec run for ${target} on this machine`); process.exitCode = 1; return; }
-      const current = await reconcileRun(run, queueFor);
-      console.log(opts.json ? JSON.stringify(printedRun(current), null, 2) : describeRun(current));
+    .action(async (targets: string[], opts: { json?: boolean }) => {
+      const results = [];
+      for (const target of targets) {
+        const runId = readRun(target) ? target : rowRun(target);
+        const run = runId ? readRun(runId) : undefined;
+        if (!run) {
+          console.error(`No rig exec run for ${target} on this machine`);
+          process.exitCode = 1;
+          results.push(null);
+          continue;
+        }
+        const current = await reconcileRun(run, queueFor);
+        results.push(opts.json ? printedRun(current) : describeRun(current));
+      }
+      if (opts.json) {
+        if (targets.length > 1) console.log(JSON.stringify(results, null, 2));
+        else if (results[0] !== null) console.log(JSON.stringify(results[0], null, 2));
+      } else {
+        const descriptions = results.filter((result) => result !== null);
+        if (descriptions.length) console.log(descriptions.join("\n\n"));
+      }
     });
 
   cmd
