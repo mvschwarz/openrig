@@ -106,8 +106,9 @@ export class PodBundleAssembler {
       // A suffixed folder must not land on one the rig already has: its declared files travel at their own paths.
       const taken = (candidate: string) => overlapsVendorPath(candidate)
         || (candidate !== base && rigHasFolder(candidate));
-      // Flattened, so the suffixed folder can't stay inside another agent's.
-      for (let suffix = 2; taken(path); suffix++) path = `agents/${agent.spec.name.replace(/\//g, "-")}-${suffix}`;
+      // Flattened, so the suffixed folder can't stay inside another agent's, and cut to fit the 255-byte limit on a folder name.
+      const stem = Buffer.from(agent.spec.name.replace(/\//g, "-")).subarray(0, 200).toString().replace(/\uFFFD+$/, "");
+      for (let suffix = 2; taken(path); suffix++) path = `agents/${stem}-${suffix}`;
       vendorPaths.set(agent.sourcePath, path);
       usedVendorPaths.add(path.toLowerCase());
       return path;

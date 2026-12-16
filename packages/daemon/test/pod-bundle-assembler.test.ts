@@ -160,6 +160,27 @@ describe("agent names shared by different source folders", () => {
     });
   });
 
+  it.each([
+    ["nested under another agent", ["worker", `worker/${"x".repeat(250)}`, `worker/${"x".repeat(249)}y`]],
+    ["already at the limit", ["x".repeat(255), "X".repeat(255)]],
+    ["multi-byte", ["worker", `worker/${"\u00e9".repeat(125)}`]],
+  ])("keeps a renamed agent's folder within the filename limit when its name is %s", (_case, names) => {
+    const spec = makeRigSpec();
+    const member = spec.pods[0]!.members[0]!;
+    spec.pods[0]!.members = names.map((_, i) => ({ ...member, id: `m${i}`, agentRef: `local:sources/${i}` }));
+    const files: Record<string, string> = { [`${RIG_ROOT}/rig.yaml`]: rigSpecYaml(spec) };
+    names.forEach((name, i) => { files[`${RIG_ROOT}/sources/${i}/agent.yaml`] = validAgentYaml(name); });
+    const { manifest } = new PodBundleAssembler({ fsOps: mockFs(files) }).assemble({
+      rigRoot: RIG_ROOT, rigSpecPath: `${RIG_ROOT}/rig.yaml`, outputDir: "/tmp/long-agent-name", bundleName: "test", bundleVersion: "1.0",
+    });
+    const paths = manifest.agents.map(agent => agent.path);
+    expect(new Set(paths.map(path => path.toLowerCase())).size).toBe(names.length);
+    for (const component of paths.flatMap(path => path.split("/"))) {
+      expect(Buffer.byteLength(component)).toBeLessThanOrEqual(255);
+      expect(component).not.toContain("\uFFFD");
+    }
+  });
+
   it.each(["worker-2", "Worker-2"])("does not package a renamed agent over the %s folder the rig already has", (folder) => {
     const spec = makeRigSpec();
     const member = spec.pods[0]!.members[0]!;
