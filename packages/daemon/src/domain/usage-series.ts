@@ -226,9 +226,13 @@ export function computeTopBurn(db: Database, q: TopBurnQuery): TopBurnResult {
       // different windows. Within it, a falling percentage still means an unseen reset (or
       // readings without resets_at), so like a token reset it yields no velocity, never a negative one.
       const current = rows.filter((r) => sameReset(r.resetsAt, last.resetsAt));
-      const percentages = current.map((r) => r.windowUsedPercent).filter((percent) => percent !== null);
-      const noDecrease = percentages.every((percent, i) => i === 0 || percent >= percentages[i - 1]!);
       const windowFirst = current[0]!;
+      // An unlabelled reading inside this span can still reveal a drop; it must not
+      // move the group's baseline or pull readings from another explicit window in.
+      const percentages = rows.slice(rows.indexOf(windowFirst))
+        .filter((r) => r.resetsAt === null || sameReset(r.resetsAt, last.resetsAt))
+        .map((r) => r.windowUsedPercent).filter((percent) => percent !== null);
+      const noDecrease = percentages.every((percent, i) => i === 0 || percent >= percentages[i - 1]!);
       const wSpan = hoursBetween(windowFirst.capturedAt, last.capturedAt);
       const measurable =
         current.length >= 2 && wSpan > 0 && windowFirst.windowUsedPercent !== null && last.windowUsedPercent !== null
