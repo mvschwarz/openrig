@@ -85,18 +85,25 @@ export class PodBundleAssembler {
     const agentEntries: PodBundleAgentEntry[] = [];
     const resolvedAgentPaths = new Set<string>();
     const vendorPaths = new Map<string, string>();
+    // Compared without letter case: on a case-insensitive volume agents/Worker-2 and agents/worker-2 are one folder.
     const usedVendorPaths = new Set<string>();
+    let rigAgentFolders: Set<string> | undefined;
+    const rigHasFolder = (candidate: string): boolean => {
+      rigAgentFolders ??= new Set(this.fs.listFiles(nodePath.join(opts.rigRoot, "agents"), () => true)
+        .map((file) => `agents/${file.split(/[\\/]/)[0]!}`.toLowerCase()));
+      return rigAgentFolders.has(candidate.toLowerCase()) || this.fs.exists(nodePath.join(opts.rigRoot, candidate));
+    };
     const vendorPathFor = (agent: ResolvedAgentSpec): string => {
       const existing = vendorPaths.get(agent.sourcePath);
       if (existing) return existing;
       const base = `agents/${agent.spec.name}`;
       let path = base;
       // A suffixed folder must not land on one the rig already has: its declared files travel at their own paths.
-      const taken = (candidate: string) => usedVendorPaths.has(candidate)
-        || (candidate !== base && this.fs.exists(nodePath.join(opts.rigRoot, candidate)));
+      const taken = (candidate: string) => usedVendorPaths.has(candidate.toLowerCase())
+        || (candidate !== base && rigHasFolder(candidate));
       for (let suffix = 2; taken(path); suffix++) path = `${base}-${suffix}`;
       vendorPaths.set(agent.sourcePath, path);
-      usedVendorPaths.add(path);
+      usedVendorPaths.add(path.toLowerCase());
       return path;
     };
     // Wrappers can share a base: a second pass over its file would match refs the first pass already rewrote.

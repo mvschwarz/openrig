@@ -122,16 +122,31 @@ describe("agent names shared by different source folders", () => {
     }
   });
 
-  it("does not package a renamed agent over a folder the rig already has", () => {
+  it("does not package a renamed agent as a folder that differs only in letter case from another agent's", () => {
+    const spec = makeRigSpec();
+    const member = spec.pods[0]!.members[0]!;
+    spec.pods[0]!.members = ["left", "right", "third"].map(id => ({ ...member, id, agentRef: `local:sources/${id}` }));
+    const { manifest } = new PodBundleAssembler({ fsOps: mockFs({
+      [`${RIG_ROOT}/rig.yaml`]: rigSpecYaml(spec),
+      [`${RIG_ROOT}/sources/left/agent.yaml`]: validAgentYaml("worker"),
+      [`${RIG_ROOT}/sources/right/agent.yaml`]: validAgentYaml("worker"),
+      [`${RIG_ROOT}/sources/third/agent.yaml`]: validAgentYaml("Worker-2"),
+    }) }).assemble({
+      rigRoot: RIG_ROOT, rigSpecPath: `${RIG_ROOT}/rig.yaml`, outputDir: "/tmp/agent-letter-case", bundleName: "test", bundleVersion: "1.0",
+    });
+    expect(manifest.agents.map(agent => agent.path)).toEqual(["agents/worker", "agents/worker-2", "agents/Worker-2-2"]);
+  });
+
+  it.each(["worker-2", "Worker-2"])("does not package a renamed agent over the %s folder the rig already has", (folder) => {
     const spec = makeRigSpec();
     const member = spec.pods[0]!.members[0]!;
     spec.pods[0]!.members = [
-      { ...member, id: "left", agentRef: "local:sources/left", appendSystemPromptFile: "agents/worker-2/prompt.md" },
+      { ...member, id: "left", agentRef: "local:sources/left", appendSystemPromptFile: `agents/${folder}/prompt.md` },
       { ...member, id: "right", agentRef: "local:sources/right" },
     ];
     const files: Record<string, string> = {
       [`${RIG_ROOT}/rig.yaml`]: rigSpecYaml(spec),
-      [`${RIG_ROOT}/agents/worker-2/prompt.md`]: "declared prompt",
+      [`${RIG_ROOT}/agents/${folder}/prompt.md`]: "declared prompt",
       [`${RIG_ROOT}/sources/left/agent.yaml`]: validAgentYaml("worker"),
       [`${RIG_ROOT}/sources/right/agent.yaml`]: validAgentYaml("worker"),
       [`${RIG_ROOT}/sources/right/prompt.md`]: "agent prompt",
@@ -144,7 +159,7 @@ describe("agent names shared by different source folders", () => {
       rigRoot: RIG_ROOT, rigSpecPath: `${RIG_ROOT}/rig.yaml`, outputDir, bundleName: "test", bundleVersion: "1.0",
     });
     expect(manifest.agents.map(agent => agent.path)).toEqual(["agents/worker", "agents/worker-3"]);
-    expect(String(fs.readFile(`${outputDir}/agents/worker-2/prompt.md`))).toBe("declared prompt");
+    expect(String(fs.readFile(`${outputDir}/agents/${folder}/prompt.md`))).toBe("declared prompt");
     expect(String(fs.readFile(`${outputDir}/agents/worker-3/prompt.md`))).toBe("agent prompt");
   });
 });
