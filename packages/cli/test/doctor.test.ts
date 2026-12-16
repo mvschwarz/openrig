@@ -5,6 +5,10 @@ import { doctorCommand, runDoctorChecks, readLiveSpecNodes, type DoctorDeps } fr
 import { DaemonClient } from "../src/client.js";
 import { resolveCmuxSettingsPath } from "../src/cmux-config.js";
 import type { NetworkInterfaceInfo } from "node:os";
+import { execSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 
 const CMUX_SETTINGS_PATH = resolveCmuxSettingsPath();
 
@@ -35,6 +39,37 @@ function makeDeps(overrides?: Partial<DoctorDeps>): DoctorDeps {
 }
 
 describe("runDoctorChecks", () => {
+  it.skipIf(process.platform !== "win32")("checks a Windows Git shim on an isolated PATH", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "openrig-doctor-git-"));
+    try {
+      writeFileSync(path.join(dir, "git.cmd"), "@echo git version fixture\r\n");
+      const deps = makeDeps({ platform: "win32", exec: (cmd, opts) => cmd === "git --version"
+        ? execSync(cmd, { encoding: "utf8", timeout: opts?.timeoutMs, env: { ...process.env, PATH: dir } })
+        : "" });
+      expect(runDoctorChecks(deps).checks.find(c => c.name === "git")).toMatchObject({ status: "pass", message: "git version fixture (on this shell's PATH)." });
+      rmSync(path.join(dir, "git.cmd"));
+      expect(runDoctorChecks(deps).checks.find(c => c.name === "git")).toMatchObject({ status: "warn" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reports whether Git can run on the Windows caller's PATH", () => {
+    const available = makeDeps({ platform: "win32", exec: (cmd) => {
+      if (cmd === "git --version") return "git version 2.50.0.windows.1\n";
+      return "";
+    } });
+    expect(runDoctorChecks(available).checks.find(c => c.name === "git")).toMatchObject({
+      status: "pass", message: "git version 2.50.0.windows.1 (on this shell's PATH).",
+    });
+    const missing = makeDeps({ platform: "win32", exec: (cmd) => {
+      if (cmd === "git --version") throw new Error("not found");
+      return "";
+    } });
+    expect(runDoctorChecks(missing).checks.find(c => c.name === "git")).toMatchObject({ status: "warn" });
+    expect(runDoctorChecks(makeDeps()).checks.find(c => c.name === "git")).toBeUndefined();
+  });
+
   it("monorepo command-dir base resolves via the same daemon root seam as daemon start", () => {
     const deps = makeDeps({
       baseDir: "/Users/example/code/openrig/packages/cli/src/commands",

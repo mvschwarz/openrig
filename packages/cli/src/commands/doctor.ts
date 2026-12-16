@@ -236,6 +236,21 @@ export function runDoctorChecks(deps: DoctorDeps, providerChecks: DoctorCheck[] 
     });
   }
 
+  // Git is needed by the native starter's local checkout and Git-aware operations.
+  // This checks this CLI's PATH, which may differ from an already running daemon's.
+  if (platform === "win32") {
+    try {
+      const version = deps.exec("git --version", { timeoutMs: 5000 }).trim();
+      checks.push({ name: "git", status: "pass", message: `${version} (on this shell's PATH).` });
+    } catch {
+      checks.push({
+        name: "git", status: "warn", message: "Git could not be run from this shell's PATH.",
+        reason: "The native Windows starter uses a local Git checkout, and Git-aware operations need Git.",
+        fix: "Install Git for Windows or add its command directory to PATH, then rerun rig doctor. A running daemon may have a different PATH.",
+      });
+    }
+  }
+
   // 4. tmux
   const tmuxProbe = probeTmuxControl((cmd) => deps.exec(cmd));
   if (tmuxProbe.code === "not_installed") {
