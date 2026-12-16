@@ -690,7 +690,9 @@ export class NetworkInstallationStore {
   }
 
   /** The one name the account knows a seat by: its canonical `{pod}-{member}@{rig}` from the node, whether it connected by
-   *  that address or its physical session name. A seat with no pod (a flat legacy rig) keeps the name it connected with. */
+   *  that address or its physical session name. A seat with no pod (a flat legacy rig) keeps the name it connected with.
+   *  Deliberately the derived name, not the inventory's `canonicalSessionName ?? derived` form other views use: that one is
+   *  the physical session, which a staged or renamed seat changes, and the account compares this string exactly. */
   private seatName(nodeId: string, connectedAs: string): string {
     const node = this.db.prepare("SELECT n.logical_id AS logicalId, r.name AS rigName FROM nodes n JOIN rigs r ON r.id = n.rig_id WHERE n.id = ?")
       .get(nodeId) as { logicalId: string; rigName: string } | undefined;
