@@ -9,6 +9,8 @@ import { REPLY_TO_CHOICE_ACTOR } from "./reply-to-choice.js";
 import { noteEventsRewritten } from "./event-rewrites.js";
 import { awaitingStagedPulls, awaitingStagedPullsOf, removeAwaitingStagedPulls, selfHostIdOf } from "./queue-pull.js";
 import { REPLY_LINKED_NOTE_PREFIX, replyLinkedNoteSqlFor } from "./queue-transition-log.js";
+import { QueueWakeRepository } from "./queue-wake-repository.js";
+import { WatchdogJobsRepository } from "./watchdog-jobs-repository.js";
 
 /**
  * Queue erasure: the maintained way to remove queue content, for closed-work retention and account deletion on a
@@ -466,6 +468,25 @@ function recordedOrigins(st: Statements, ids: readonly string[]): Map<string, st
   if (ids.length === 0 || !st.hasTable("queue_item_origins")) return new Map();
   return new Map((st.get(`SELECT qitem_id AS id, sender_host_id AS origin FROM queue_item_origins WHERE qitem_id IN ${IDS}`)
     .all({ ids: JSON.stringify(ids) }) as Array<{ id: string; origin: string }>).map((row) => [row.id, row.origin]));
+}
+
+/** A park-generated timer of a row being deleted stops with it (#5019), as closing the row retires it. Its wake records go
+ *  with the row, so a job left active would read as an operator's reminder and keep firing at a row that is gone. A timer
+ *  another row still attaches to keeps running for that row, as the close path leaves a shared timer running; a row
+ *  transferred to another host keeps no timer here, so its attachment doesn't hold the timer (#4479). */
+function retireDeletedParkTimers(db: Database.Database, st: Statements, ids: string[]): void {
+  const wakes = new QueueWakeRepository(db);
+  const jobs = new WatchdogJobsRepository(db);
+  const deleting = new Set(ids);
+  const transferred = (qitemId: string) => st.hasTable("queue_transfer_relinquished")
+    && st.get("SELECT 1 FROM queue_transfer_relinquished WHERE qitem_id = ?").get(qitemId) !== undefined;
+  for (const qitemId of ids) {
+    const armed = wakes.getStatus(qitemId);
+    if (armed?.kind !== "timer" || !armed.live) continue;
+    if (wakes.findLiveQitemsByAttachedWatchdog(armed.ref)
+      .some(({ qitemId: attached }) => !deleting.has(attached) && !transferred(attached))) continue;
+    jobs.markTerminal(armed.ref, "park_ended:erased");
+  }
 }
 
 /** origins: each id's marker origin (a ledger replay's, or the row's recorded sender). A row still here when it's deleted
@@ -1230,6 +1251,7 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
         const remove = [...planned.rows.filter((row) => row.action === "delete").map((row) => row.qitemId), ...planned.absent];
         if (scrub.length > 0 || remove.length > 0) redactCoreAppSubmissions(db, [...scrub, ...remove], opts.nowIso);
         if (scrub.length > 0) scrubRows(st, scrub, opts.nowIso);
+        if (remove.length > 0) retireDeletedParkTimers(db, st, remove);
         if (remove.length > 0) deleteRows(st, remove, opts.nowIso, reason, originOf, (qitemId) => carried.has(qitemId), rowKind);
         // A delete merges both records into one marker. A scrub keeps the queue row and marks only the removed stage.
         markErased(st, stagedWithRows.map((qitemId) => ({ qitemId, origin: stagedOrigin(qitemId) })),
