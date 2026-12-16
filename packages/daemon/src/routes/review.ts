@@ -44,7 +44,7 @@ function getGatherer(c: ReviewRouteContext): ReviewGatherer | null {
 // catalog project's own missions root (the same selectedProject()/projectById()
 // catalog lookup /api/proof already uses), not just the daemon's single
 // default-workspace gatherer. A project-scoped indexer+gatherer is built once
-// per (db, catalog id, project root) and cached — the default startup-time
+// per (db, catalog id, resolved aliases, project root) and cached — the default startup-time
 // gatherer is never rebuilt or mutated. The per-project gatherer always
 // degrades gitRepoPath to null (honest "unknown" lineage) and omits
 // activityStore; participants and the live clock stay shared with the startup gatherer.
@@ -72,14 +72,15 @@ function resolveGatherer(c: ReviewRouteContext): { ok: true; gatherer: ReviewGat
     byProject = new Map();
     projectGathererCache.set(db, byProject);
   }
-  const cacheKey = JSON.stringify([project.id, project.missionsRoot]);
+  const acceptedAliases = project.aliases ?? [];
+  const cacheKey = JSON.stringify([project.id, [...acceptedAliases].sort(), project.missionsRoot]);
   let gatherer = byProject.get(cacheKey);
   if (!gatherer) {
     const indexer = new SliceIndexer({ slicesRoot: project.missionsRoot, additionalSliceRoots: [], dogfoodEvidenceRoot: null, db });
     const startupGatherer = getGatherer(c);
     gatherer = startupGatherer
-      ? startupGatherer.projectScoped(indexer, project.id)
-      : new ReviewGatherer({ db, indexer, gitRepoPath: null });
+      ? startupGatherer.projectScoped(indexer, project.id, acceptedAliases)
+      : new ReviewGatherer({ db, indexer, gitRepoPath: null, projectId: project.id, acceptedAliases });
     byProject.set(cacheKey, gatherer);
   }
   return { ok: true, gatherer, project };

@@ -17,6 +17,7 @@ import type Database from "better-sqlite3";
 import { isHumanSeatSessionRef, sessionMemberLabel } from "../session-name.js";
 import type { SliceIndexer, SliceRecord } from "../slices/slice-indexer.js";
 import { parseScopeTags } from "../slices/qitem-membership.js";
+import { projectTagIds } from "../workspace/project-catalog.js";
 import {
   composeMissionReview,
   composeRecordedGreenForSlice,
@@ -59,6 +60,8 @@ export interface ReviewGathererDeps {
   participants?: ReviewParticipants;
   /** Catalog id whose own queue rows may join this read; null preserves legacy all-project visibility. */
   projectId?: string | null;
+  /** Former ids already validated by the catalog resolver, never raw or ambiguous declarations. */
+  acceptedAliases?: readonly string[];
 }
 
 export interface ReviewParticipants {
@@ -132,7 +135,7 @@ export class ReviewGatherer {
   private readonly activityStore: AgentActivityStore | null;
   private readonly now: () => string;
   private readonly participants: ReviewParticipants;
-  private readonly projectId: string | null;
+  private readonly acceptedProjectIds: ReadonlySet<string> | null;
 
   constructor(deps: ReviewGathererDeps) {
     this.db = deps.db;
@@ -141,10 +144,11 @@ export class ReviewGatherer {
     this.activityStore = deps.activityStore ?? null;
     this.now = deps.now ?? (() => new Date().toISOString());
     this.participants = deps.participants ?? LEXICAL_PARTICIPANTS;
-    this.projectId = deps.projectId ?? null;
+    const projectId = deps.projectId ?? null;
+    this.acceptedProjectIds = projectId === null ? null : new Set([projectId, ...(deps.acceptedAliases ?? [])]);
   }
 
-  projectScoped(indexer: SliceIndexer, projectId: string): ReviewGatherer {
+  projectScoped(indexer: SliceIndexer, projectId: string, acceptedAliases: readonly string[] = []): ReviewGatherer {
     return new ReviewGatherer({
       db: this.db,
       indexer,
@@ -152,28 +156,15 @@ export class ReviewGatherer {
       now: this.now,
       participants: this.participants,
       projectId,
+      acceptedAliases,
     });
   }
 
   private rowProjectMatches(rawTags: string | null): boolean {
-    if (this.projectId === null) return true;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(rawTags ?? "[]");
-    } catch {
-      return true;
-    }
-    if (!Array.isArray(parsed)) return true;
-    const expected = `project:${this.projectId}`;
-    for (const element of parsed) {
-      if (typeof element !== "string") continue;
-      for (const rawToken of element.split(",")) {
-        const token = rawToken.trim();
-        // Legacy untagged work stays visible; only an explicitly different catalog id is excluded.
-        if (token.startsWith("project:") && token !== expected) return false;
-      }
-    }
-    return true;
+    const accepted = this.acceptedProjectIds;
+    if (accepted === null) return true;
+    const tags = projectTagIds(rawTags);
+    return tags.length === 0 || tags.some((id) => accepted.has(id));
   }
 
   /** One read's view of who the queue's addresses are, each address asked once. A shared channel is never a person. */

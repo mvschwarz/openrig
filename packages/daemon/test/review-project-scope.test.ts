@@ -44,6 +44,8 @@ type ProjectScopeFixtureOptions = {
   now?: () => string;
   includeAlias?: boolean;
   mirrorBetaInDefault?: boolean;
+  betaAliases?: string[];
+  additionalProjects?: Array<{ id: string; aliases?: string[] }>;
 };
 
 function makeApp(opts: ProjectScopeFixtureOptions = {}) {
@@ -65,12 +67,24 @@ function makeApp(opts: ProjectScopeFixtureOptions = {}) {
     sliceDir: (mission, slice) => join(betaMissionsRoot, mission, "slices", slice),
   };
   writeFixtureSlice(betaWs, "beta-m", "01-beta-only", { id: "OPR.BETA.1", intent: "Only exists in the beta catalog project." });
+  const setBetaAliases = (aliases: string[]) => {
+    fs.writeFileSync(join(catalogRoot, "beta", "project.yaml"), YAML.stringify({ id: "beta", aliases }));
+  };
+  if (opts.betaAliases) setBetaAliases(opts.betaAliases);
   const projects = [
-    { id: "beta", root: "beta" },
-    ...(opts.includeAlias ? [{ id: "beta-alias", root: "beta" }] : []),
+    { id: "beta", root: "beta", aliases: opts.betaAliases },
+    ...(opts.includeAlias ? [{ id: "beta-alias", root: "beta", aliases: undefined as string[] | undefined }] : []),
+    ...(opts.additionalProjects ?? []).map((project) => {
+      const root = join(catalogRoot, project.id);
+      fs.mkdirSync(root, { recursive: true });
+      fs.writeFileSync(join(root, "README.md"), `# ${project.id}\n`);
+      if (project.aliases) {
+        fs.writeFileSync(join(root, "project.yaml"), YAML.stringify({ id: project.id, aliases: project.aliases }));
+      }
+      return { id: project.id, root: project.id, aliases: project.aliases };
+    }),
   ];
   fs.writeFileSync(join(catalogRoot, "workspace.yaml"), YAML.stringify({ projects }));
-
   const db = makeSchemaDb();
   const indexer = new SliceIndexer({ slicesRoot: legacyWs.root, additionalSliceRoots: [], dogfoodEvidenceRoot: null, db });
   const gatherer = new ReviewGatherer({
@@ -109,7 +123,7 @@ function makeApp(opts: ProjectScopeFixtureOptions = {}) {
     ).run(row.id, NOW, NOW, row.dest, row.state ?? "in-progress", row.tier ?? null, JSON.stringify(row.tags), row.summary ?? row.id);
   }
 
-  return { app, db, insertQitem };
+  return { app, db, insertQitem, setBetaAliases };
 }
 
 function needIds(body: any): string[] {
@@ -196,6 +210,71 @@ describe("GET /api/review/slice|mission/:name — catalog-project resolution", (
     const aliasBody = await (await app.request("/api/review/slice/01-beta-only?project=beta-alias")).json();
     expect(agentSessions(betaBody)).toEqual(["beta-agent@seat"]);
     expect(agentSessions(aliasBody)).toEqual(["alias-agent@seat"]);
+
+    db.close();
+  });
+
+  it("includes resolved former-id aliases in both scoped queue reads", async () => {
+    const { app, db, insertQitem } = makeApp({ betaAliases: ["legacy-beta"] });
+    insertQitem({ id: "q-legacy-human", dest: "human@external", tags: ["project:legacy-beta", "slice:01-beta-only"] });
+    insertQitem({ id: "q-legacy-agent", dest: "legacy-agent@seat", tags: ["project:legacy-beta", "slice:01-beta-only"] });
+
+    const body = await (await app.request("/api/review/slice/01-beta-only?project=beta")).json();
+    expect(needIds(body)).toEqual(["q-legacy-human"]);
+    expect(agentSessions(body)).toEqual(["legacy-agent@seat"]);
+
+    db.close();
+  });
+
+  it("does not accept a declared alias that is another project's current id", async () => {
+    const { app, db, insertQitem } = makeApp({ betaAliases: ["alpha"], additionalProjects: [{ id: "alpha" }] });
+    insertQitem({ id: "q-current-owner-human", dest: "human@external", tags: ["project:alpha", "slice:01-beta-only"] });
+    insertQitem({ id: "q-current-owner-agent", dest: "current-agent@seat", tags: ["project:alpha", "slice:01-beta-only"] });
+
+    const body = await (await app.request("/api/review/slice/01-beta-only?project=beta")).json();
+    expect(needIds(body)).toEqual([]);
+    expect(agentSessions(body)).toEqual([]);
+
+    db.close();
+  });
+
+  it("does not accept an alias declared by two catalog projects", async () => {
+    const { app, db, insertQitem } = makeApp({ betaAliases: ["shared"], additionalProjects: [{ id: "gamma", aliases: ["shared"] }] });
+    insertQitem({ id: "q-ambiguous-human", dest: "human@external", tags: ["project:shared", "slice:01-beta-only"] });
+    insertQitem({ id: "q-ambiguous-agent", dest: "ambiguous-agent@seat", tags: ["project:shared", "slice:01-beta-only"] });
+
+    const body = await (await app.request("/api/review/slice/01-beta-only?project=beta")).json();
+    expect(needIds(body)).toEqual([]);
+    expect(agentSessions(body)).toEqual([]);
+
+    db.close();
+  });
+
+  it("includes a row when any project token is in the accepted set", async () => {
+    const { app, db, insertQitem } = makeApp({ betaAliases: ["previous-beta"] });
+    insertQitem({ id: "q-mixed-human", dest: "human@external", tags: ["project:unrelated", "project:previous-beta", "slice:01-beta-only"] });
+    insertQitem({ id: "q-mixed-agent", dest: "mixed-agent@seat", tags: ["project:unrelated", "project:previous-beta", "slice:01-beta-only"] });
+
+    const body = await (await app.request("/api/review/slice/01-beta-only?project=beta")).json();
+    expect(needIds(body)).toEqual(["q-mixed-human"]);
+    expect(agentSessions(body)).toEqual(["mixed-agent@seat"]);
+
+    db.close();
+  });
+
+  it("refreshes scoped aliases when the project manifest changes", async () => {
+    const { app, db, insertQitem, setBetaAliases } = makeApp({ betaAliases: ["legacy-beta"] });
+    insertQitem({ id: "q-new-alias-human", dest: "human@external", tags: ["project:fresh-beta", "slice:01-beta-only"] });
+    insertQitem({ id: "q-new-alias-agent", dest: "fresh-agent@seat", tags: ["project:fresh-beta", "slice:01-beta-only"] });
+
+    const before = await (await app.request("/api/review/slice/01-beta-only?project=beta")).json();
+    expect(needIds(before)).toEqual([]);
+    expect(agentSessions(before)).toEqual([]);
+
+    setBetaAliases(["legacy-beta", "fresh-beta"]);
+    const after = await (await app.request("/api/review/slice/01-beta-only?project=beta")).json();
+    expect(needIds(after)).toEqual(["q-new-alias-human"]);
+    expect(agentSessions(after)).toEqual(["fresh-agent@seat"]);
 
     db.close();
   });
