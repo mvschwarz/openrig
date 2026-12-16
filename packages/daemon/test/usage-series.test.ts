@@ -195,6 +195,16 @@ describe("computeTopBurn — tokens/hour + window velocity, facts not judgments"
     expect(w.percentPerHour).toBeNull(); // main gave +10%/h across two windows
   });
 
+  it.each([null, "2026-08-07T16:00:00.000Z"])("does not rate a drop followed by recovery within reset identity %s", (reset) => {
+    providerSample("2026-08-07T10:00:00.000Z", 40, reset);
+    providerSample("2026-08-07T11:00:00.000Z", 10, reset);
+    providerSample("2026-08-07T12:00:00.000Z", 60, reset);
+    const w = fiveHour();
+    expect(w.usedPercentFirst).toBe(40);
+    expect(w.usedPercentLast).toBe(60);
+    expect(w.percentPerHour).toBeNull();
+  });
+
   it("rates only the latest window's readings after a reset", () => {
     providerSample("2026-08-07T09:00:00.000Z", 95, "2026-08-07T09:30:00.000Z");
     providerSample("2026-08-07T10:00:00.000Z", 10, "2026-08-07T14:30:00.000Z");
