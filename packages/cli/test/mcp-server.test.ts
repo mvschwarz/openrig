@@ -312,7 +312,7 @@ describe("MCP Server", () => {
 
   it("rig_restore says it only starts the restore, and rig_restore_status follows the attempt", async () => {
     const getFn = vi.fn(async (path: string) => {
-      if (path.startsWith("/api/rigs/summary")) return { status: 200, data: [{ id: "rig-1", name: "my-rig" }] };
+      if (path.startsWith("/api/rigs?includeArchived=true")) return { status: 200, data: [{ id: "rig-1", name: "my-rig", archivedAt: null }] };
       if (path === "/api/rigs/rig-1/restore/status/7") return { status: 409, data: { error: "Restore attempt 7 has no terminal completion event", code: "attempt_incomplete" } };
       if (path === "/api/rigs/rig-1/restore/status/8") return { status: 200, data: { ok: true, attemptId: 8, rigResult: "fully_restored" } };
       return { status: 404, data: { error: "unexpected" } };
@@ -425,7 +425,7 @@ describe("MCP Server", () => {
       vi.stubEnv("RIGGED_TARGET_REPO", "");
       // A hosted address has no session, so whoami answers 404; the rig itself exists.
       const getFn = vi.fn(async (p: string) => p.startsWith("/api/whoami") ? { status: 404, data: { error: "session not found" } }
-        : p.startsWith("/api/rigs/summary") ? { status: 200, data: [{ id: "rig-1", name: "my-rig", archivedAt: null }] } : { status: 404, data: {} });
+        : p.startsWith("/api/rigs?includeArchived=true") ? { status: 200, data: [{ id: "rig-1", name: "my-rig", archivedAt: null }] } : { status: 404, data: {} });
       await setup({ get: getFn }, { frontDoor: true });
       const instructions = mcpClient.getInstructions() ?? "";
       expect(FRONT_DOOR_WORKFLOW).toContain(`(${FRONT_DOOR_WORKFLOW_VERSION})`);
@@ -827,7 +827,7 @@ describe("MCP Server", () => {
     const detail = { rig: { id: "rig-1", name: "my-rig" }, nodes: [{ id: "n1", logicalId: "dev.impl" }], edges: [] };
     let served: Record<string, unknown> = { ...detail, representative: null };
     const getFn = vi.fn(async (path: string) => {
-      if (path.startsWith("/api/rigs/summary")) return { status: 200, data: [{ id: "rig-1", name: "my-rig" }] };
+      if (path.startsWith("/api/rigs?includeArchived=true")) return { status: 200, data: [{ id: "rig-1", name: "my-rig", archivedAt: null }] };
       if (path === "/api/rigs/rig-1") return { status: 200, data: served };
       if (path === "/api/rigs/rig-1/nodes") return { status: 200, data: [{ logicalId: "dev.impl", canonicalSessionName: "dev-impl@my-rig", agentActivity: { state: "idle" }, activityState: null }] };
       return { status: 404, data: {} };
@@ -864,7 +864,7 @@ describe("MCP Server", () => {
       lastCheckInAt: "2026-10-26T09:00:00.000Z", expectedMinutes: 60, reporter: "openrig-observed" }] };
     const getFn = vi.fn(async (p: string) => {
       if (p === "/api/queue/hosted-members") return checkIns === null ? { status: 404, data: {} } : { status: 200, data: checkIns };
-      if (p.startsWith("/api/rigs/summary")) return { status: 200, data: [{ id: "rig-1", name: "my-rig" }] };
+      if (p.startsWith("/api/rigs?includeArchived=true")) return { status: 200, data: [{ id: "rig-1", name: "my-rig", archivedAt: null }] };
       if (p === "/api/rigs/rig-1") return { status: 200, data: { rig: { id: "rig-1", name: "my-rig" }, nodes: [{ id: "n1", logicalId: "dev.impl" }, { id: "n2", logicalId: "dev.qa" }], edges: [], representative: null } };
       if (p === "/api/rigs/rig-1/nodes") return { status: 200, data: [
         { logicalId: "dev.impl", canonicalSessionName: "dev-impl@my-rig", hostSelfId, agentActivity: { state: "idle" }, activityState: null },
@@ -1574,7 +1574,7 @@ describe("MCP Server", () => {
   it("rig_chatroom_send returns result", async () => {
     const getFn = vi.fn(async () => ({
       status: 200,
-      data: [{ id: "rig-1", name: "my-rig", nodeCount: 2 }],
+      data: [{ id: "rig-1", name: "my-rig", nodeCount: 2, archivedAt: null }],
     }));
     const postFn = vi.fn(async () => ({
       status: 201,
@@ -1597,10 +1597,10 @@ describe("MCP Server", () => {
   // T-chatroom-watch: rig_chatroom_watch returns recent history
   it("rig_chatroom_watch returns recent history", async () => {
     const getFn = vi.fn(async (path: string) => {
-      if (path.startsWith("/api/rigs/summary")) {
+      if (path.startsWith("/api/rigs?includeArchived=true")) {
         return {
           status: 200,
-          data: [{ id: "rig-1", name: "my-rig", nodeCount: 2 }],
+          data: [{ id: "rig-1", name: "my-rig", nodeCount: 2, archivedAt: null }],
         };
       }
       if (path.includes("/chat/history")) {
@@ -1657,7 +1657,7 @@ describe("MCP Server", () => {
     vi.stubEnv("OPENRIG_SESSION_NAME", "desk@my-rig");
     onTestFinished(() => { vi.unstubAllEnvs(); });
     const getFn = vi.fn(async (path: string) => {
-      if (path.startsWith("/api/rigs/summary")) return { status: 200, data: [{ id: "01RIG", name: "my-rig", nodeCount: 2 }] };
+      if (path.startsWith("/api/rigs?includeArchived=true")) return { status: 200, data: [{ id: "01RIG", name: "my-rig", nodeCount: 2, archivedAt: null }] };
       return { status: 200, data: [] };
     });
     const postFn = vi.fn(async () => ({ status: 201, data: { id: "msg-1", body: "hello" } }));
@@ -1679,7 +1679,7 @@ describe("MCP Server", () => {
   });
 
   it("the chatroom tools report a rig list they can't read, instead of an empty room", async () => {
-    const getFn = vi.fn(async (path: string) => (path.startsWith("/api/rigs/summary")
+    const getFn = vi.fn(async (path: string) => (path.startsWith("/api/rigs?includeArchived=true")
       ? { status: 500, data: { error: "unavailable" } }
       : { status: 200, data: [] }));
     await setup({ get: getFn });

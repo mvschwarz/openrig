@@ -108,7 +108,7 @@ describe("#174 remove/shrink human output names a kept session", () => {
         lifecycleDeps: deps().lifecycleDeps,
         clientFactory: () => ({
           get: vi.fn(overrides.get ?? (async (path: string) => {
-            if (path.includes("/api/rigs/summary")) return { status: 200, data: RIG_SUMMARY };
+            if (path.includes("/api/rigs?includeArchived=true")) return { status: 200, data: RIG_SUMMARY };
             return { status: 404, data: { error: "not found" } };
           })),
           delete: vi.fn(overrides.delete ?? (async () => ({

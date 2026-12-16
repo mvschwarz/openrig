@@ -21,7 +21,7 @@ function deps(client: DaemonClient): StatusDeps {
 /** The launch resolves the rig handle with one summary read first; answer it at once with no rigs, so the handle
  *  goes on as an id and only the launch request itself is slow. */
 function answerRigLookup(req: http.IncomingMessage, res: http.ServerResponse): boolean {
-  if (req.method !== "GET" || !req.url?.startsWith("/api/rigs/summary")) return false;
+  if (req.method !== "GET" || !req.url?.startsWith("/api/rigs?includeArchived=true")) return false;
   res.writeHead(200, { "Content-Type": "application/json" });
   res.end("[]");
   return true;

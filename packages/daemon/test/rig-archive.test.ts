@@ -18,6 +18,7 @@ import { RestoreOrchestrator } from "../src/domain/restore-orchestrator.js";
 import { PsProjectionService } from "../src/domain/ps-projection.js";
 import { Hono } from "hono";
 import { psRoutes } from "../src/routes/ps.js";
+import { rigsRoutes } from "../src/routes/rigs.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import type { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
 import type { CodexResumeAdapter } from "../src/adapters/codex-resume.js";
@@ -148,6 +149,41 @@ describe("rig archive affordance (OPR.0.3.3.19)", () => {
       expect(onlyArchived.map((s) => s.id)).toEqual([archived]);
       expect(onlyArchived[0]!.archivedAt).not.toBeNull();
     });
+  });
+
+  it("lists rig identities without reading nodes or snapshots on an archive-heavy host", async () => {
+    const active = seedRigWithTopology("active");
+    const archived = db.transaction(() => Array.from({ length: 435 }, (_, index) => {
+      const id = seedRigWithTopology(`archived-${index}`);
+      snapshotCapture.captureSnapshot(id, "manual");
+      rigRepo.archiveRig(id);
+      return id;
+    }))();
+    const app = new Hono();
+    app.use("*", async (c, next) => {
+      c.set("rigRepo" as never, rigRepo);
+      await next();
+    });
+    app.route("/api/rigs", rigsRoutes);
+
+    const prepare = vi.spyOn(db, "prepare");
+    try {
+      const result = await app.request("/api/rigs?includeArchived=true");
+      expect(result.status).toBe(200);
+      const rows = await result.json() as Array<{ id: string; archivedAt: string | null }>;
+      expect(rows).toHaveLength(436);
+      expect(rows.find((row) => row.id === active)).toMatchObject({ name: "active", archivedAt: null });
+      expect(new Set(rows.filter((row) => typeof row.archivedAt === "string").map((row) => row.id))).toEqual(new Set(archived));
+      expect(prepare).toHaveBeenCalledOnce();
+      expect(prepare.mock.calls[0]?.[0]).toMatch(/SELECT .* FROM rigs /);
+
+      prepare.mockClear();
+      const summary = await app.request("/api/rigs/summary?includeArchived=true");
+      expect(summary.status).toBe(200);
+      expect(prepare.mock.calls.some(([sql]) => /\bFROM snapshots\b/.test(sql))).toBe(true);
+    } finally {
+      prepare.mockRestore();
+    }
   });
 
   describe("ps-projection archive filter", () => {

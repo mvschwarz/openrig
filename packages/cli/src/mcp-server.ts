@@ -848,7 +848,7 @@ function externalTools(external: NonNullable<McpAccess["external"]>): Set<string
 
 /** What each tool calls and what it does, kept beside the registrations. The MCP contract tests check that it names every
  *  registered tool, that each tool's annotations match its effect, and that each route is mounted in the daemon. Tools that
- *  take a rig name also read GET /api/rigs/summary to resolve it. rig_join isn't listed: it's registered only for a
+ *  take a rig name also read GET /api/rigs to resolve it. rig_join isn't listed: it's registered only for a
  *  credential that names several seats, and it calls no daemon route (it lists the seats and signs a handle). */
 export const MCP_OPERATIONS: ReadonlyArray<{ tool: string; routes: readonly string[]; effect: "read" | "additive" | "destructive"; access: McpAccessClass }> = [
   { tool: "rig_up", routes: ["POST /api/up"], effect: "destructive", access: "owner" },

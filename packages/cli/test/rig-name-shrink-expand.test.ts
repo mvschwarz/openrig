@@ -35,7 +35,7 @@ function fakeDaemon(rigs: Array<{ id: string; name: string }>) {
   const client = {
     get: vi.fn(async (path: string) => {
       requests.push(`GET ${path}`);
-      if (path.startsWith("/api/rigs/summary")) return { status: 200, data: rigs.map((r) => ({ ...r, archivedAt: null })) };
+      if (path.startsWith("/api/rigs?includeArchived=true")) return { status: 200, data: rigs.map((r) => ({ ...r, archivedAt: null })) };
       return { status: 404, data: { error: "not found" } };
     }),
     delete: vi.fn(async (path: string) => {

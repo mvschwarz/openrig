@@ -112,7 +112,7 @@ describe("MCP operation table against the daemon", () => {
 
   it("mounts every route the table names in the daemon", () => {
     const mounted = new Set(routes.map((route) => `${route.method} ${shape(route.path)}`));
-    for (const route of [...MCP_OPERATIONS.flatMap((op) => op.routes), "GET /api/rigs/summary"]) {
+    for (const route of [...MCP_OPERATIONS.flatMap((op) => op.routes), "GET /api/rigs", "GET /api/rigs/summary"]) {
       const [method, routePath] = route.split(" ");
       expect(mounted.has(`${method} ${shape(routePath!)}`), route).toBe(true);
     }
