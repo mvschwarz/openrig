@@ -32,6 +32,7 @@ export class CoreAppJob {
   }
   /** Conservative continuity proof: filtered sequence jumps are fine; deleted log rows or a retention sweep reset. */
   eventReplay(cursor: string | undefined) {
+    // A read only, so deferred: it takes no writer (createDb's default reserves one).
     return this.access.db.transaction(() => {
       const head = this.bus.maxSeq(), after = cursor === undefined ? head : this.cursorSequence(cursor);
       const floor = (this.access.db.prepare("SELECT low_water_seq n FROM events_retention_marks WHERE id = 1").get() as { n: number } | undefined)?.n ?? 0;
@@ -52,7 +53,7 @@ export class CoreAppJob {
         replayAfter = page[page.length - 1]!.seq;
       }
       return { head, sequences };
-    })();
+    }).deferred();
   }
   snapshot<T>(read: () => T): T & { readAt: string; cursor: string } {
     return this.access.db.transaction(() => ({ ...read(), readAt: new Date().toISOString(), cursor: this.cursor() }))();
