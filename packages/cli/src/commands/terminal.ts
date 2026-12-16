@@ -402,7 +402,13 @@ export function terminalCommand(depsOverride?: TerminalDeps): Command {
       }
       const following: FollowControls | undefined = opts.follow !== undefined || hasControls
         ? { enabled: opts.follow !== false, maxTiles, pin, unpin, suppress, unsuppress, suppressionMs, graceMs, focusRetentionMs } : undefined;
-      const herdrApp = herdrAppClient(opts, deps);
+      const openWindow = following?.enabled !== false && (opts.window || !opts.provider);
+      if (session !== undefined && named === "herdr-app" && !openWindow) {
+        printResult(opts.json ?? false, { ok: false, provider: "herdr-app", code: "unsupported_terminal_session",
+          error: "--session selects a Herdr session; use --provider herdr." }, 400);
+        return;
+      }
+      const herdrApp = session === undefined ? herdrAppClient(opts, deps) : null;
       await withClient(deps, async (client) => {
         // An ambient herdr-app terminal does not claim --follow; only an explicit --provider herdr-app errors with follow_unsupported.
         let selectedHerdrApp = herdrApp?.ambient && following ? null : herdrApp;
@@ -445,7 +451,7 @@ export function terminalCommand(depsOverride?: TerminalDeps): Command {
         // Herdr's control socket can answer with no desktop client attached.
         // The default requests a desktop; an explicit provider reuses its workspace.
         // --window never selects herdr-app
-        if (following?.enabled !== false && (opts.window || !opts.provider)) {
+        if (openWindow) {
           const windowProvider = opts.provider?.trim() === "herdr-app" ? undefined : opts.provider;
           const result = await openTerminalWindow(client, view, windowProvider, deps.windowDeps, opts.expectedPlan, session, following);
           const out = ambientFallbackNote ? { ...result, notes: [...(result.notes ?? []), ambientFallbackNote] } : result;
