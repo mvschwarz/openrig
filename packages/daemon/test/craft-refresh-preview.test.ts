@@ -1,0 +1,99 @@
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { SpecLibraryService } from "../src/domain/spec-library-service.js";
+import { SpecReviewService } from "../src/domain/spec-review-service.js";
+import { SettingsStore } from "../src/domain/user-settings/settings-store.js";
+import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
+
+describe("GET /api/context/craft-refresh", () => {
+  let root: string;
+  let db: ReturnType<typeof createFullTestDb>;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), "openrig-craft-preview-"));
+    db = createFullTestDb();
+  });
+
+  afterEach(() => {
+    db.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  function setup(origin: "builtin" | "custom" | "unknown" | "old-install" = "builtin") {
+    const topologyRoot = join(root, "live");
+    const installed = join(root, "current", "specs");
+    const custom = join(root, "custom", "specs");
+    const template = join(installed, "rigs", "launch", "factory");
+    const spec = readFileSync(new URL("../specs/rigs/launch/factory/rig.yaml", import.meta.url), "utf8");
+    function put(base: string, file: string, content: string) {
+      const target = join(base, file);
+      mkdirSync(dirname(target), { recursive: true });
+      writeFileSync(target, content);
+    }
+    put(template, "rig.yaml", spec);
+    put(join(custom, "rigs", "launch", "factory"), "rig.yaml", spec);
+    put(template, "topology/instance/CRAFT.md", "same\n");
+    put(template, "topology/rig/ORCHESTRATION-CRAFT.md", "intro\nshipped\n");
+    put(template, "topology/pods/dev/CRAFT.md", "pod\n");
+    put(template, "topology/pods/undeclared/CRAFT.md", "ignore\n");
+    put(template, "topology/seats/dev-qa/CRAFT.md", "seat");
+    put(template, "topology/rig/LEARNED.md", "ignored\n");
+    put(topologyRoot, "CRAFT.md", "same\n");
+    put(topologyRoot, "rigs/factory/ORCHESTRATION-CRAFT.md", "intro\nlocal edit\n");
+    put(topologyRoot, "rigs/factory/LEARNED.md", "earned\n");
+    mkdirSync(join(topologyRoot, "rigs/factory/pods/dev/CRAFT.md"), { recursive: true });
+
+    const specLibraryService = new SpecLibraryService({
+      roots: [{ path: installed, sourceType: "builtin" }, { path: custom, sourceType: "user_file" }],
+      specReviewService: new SpecReviewService(),
+    });
+    specLibraryService.scan();
+    const settingsStore = new SettingsStore(join(root, "settings.json"));
+    settingsStore.set("topology.root", topologyRoot);
+    const setup = createTestApp(db, { appDeps: { specLibraryService, settingsStore } });
+    const rig = setup.rigRepo.createRig("factory");
+    if (origin !== "unknown") {
+      const dir = origin === "builtin" ? template
+        : join(origin === "custom" ? custom : join(root, "previous", "specs"), "rigs", "launch", "factory");
+      const run = setup.bootstrapRepo.createRun("rig_spec", join(dir, "rig.yaml"));
+      setup.bootstrapRepo.updateRunStatus(run.id, "completed", { rigId: rig.id });
+      setup.rigRepo.setRigStartupLayers(rig.id, { root: dir });
+    }
+    return { ...setup, topologyRoot };
+  }
+
+  it("compares only shipped craft across all four levels and leaves the topology untouched", async () => {
+    const { app, topologyRoot } = setup();
+    const url = "/api/context/craft-refresh?rig=factory";
+    const before = readdirSync(topologyRoot, { recursive: true }).sort();
+    const response = await app.request(url + "&diff=true");
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      status: "comparable", template: "factory",
+      files: [
+        { path: "CRAFT.md", status: "matches" },
+        { path: "rigs/factory/ORCHESTRATION-CRAFT.md", status: "differs", diff:
+          "--- local/rigs/factory/ORCHESTRATION-CRAFT.md\n+++ shipped/rigs/factory/ORCHESTRATION-CRAFT.md\n"
+          + "@@ -1,2 +1,2 @@\n intro\n-local edit\n+shipped\n" },
+        { path: "rigs/factory/pods/dev/CRAFT.md", status: "unreadable" },
+        { path: "rigs/factory/seats/dev-qa/CRAFT.md", status: "missing", diff:
+          "--- /dev/null\n+++ shipped/rigs/factory/seats/dev-qa/CRAFT.md\n"
+          + "@@ -0,0 +1,1 @@\n+seat\n\\ No newline at end of file\n" },
+      ],
+    });
+    const summary = await (await app.request(url)).json();
+    expect(summary.files.every((file: { diff?: string }) => file.diff === undefined)).toBe(true);
+    expect(readdirSync(topologyRoot, { recursive: true }).sort()).toEqual(before);
+    expect(readFileSync(join(topologyRoot, "rigs/factory/ORCHESTRATION-CRAFT.md"), "utf8")).toBe("intro\nlocal edit\n");
+    expect(readFileSync(join(topologyRoot, "rigs/factory/LEARNED.md"), "utf8")).toBe("earned\n");
+  });
+
+  it.each(["custom", "unknown", "old-install"] as const)("reports %s provenance as incomparable", async (origin) => {
+    const { app } = setup(origin);
+    const response = await app.request("/api/context/craft-refresh?rig=factory");
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ status: "incomparable", reason: expect.stringContaining("built-in template") });
+  });
+});

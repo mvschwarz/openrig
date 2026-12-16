@@ -53,6 +53,7 @@ import { adaptersRoutes } from "./routes/adapters.js";
 import { eventsRoute } from "./routes/events.js";
 import { snapshotsRoutes, restoreRoutes } from "./routes/snapshots.js";
 import { handleExportYaml, handleExportJson, rigspecImportRoutes } from "./routes/rigspec.js";
+import { previewCraftRefresh } from "./domain/craft-refresh-preview.js";
 import { packagesRoutes } from "./routes/packages.js";
 import { bootstrapRoutes } from "./routes/bootstrap.js";
 import { discoveryRoutes } from "./routes/discovery.js";
@@ -941,6 +942,23 @@ export function createApp(deps: AppDeps): Hono {
   app.route("/api/rigs/import", rigspecImportRoutes);
   app.get("/api/rigs/:rigId/spec", handleExportYaml);
   app.get("/api/rigs/:rigId/spec.json", handleExportJson);
+  app.get("/api/context/craft-refresh", (c) => {
+    const name = c.req.query("rig");
+    if (!name) return c.json({ error: "A rig name is required" }, 400);
+    const rigs = deps.rigRepo.findUnarchivedRigsByName(name);
+    if (rigs.length === 0) return c.json({ error: `No rig named "${name}"` }, 404);
+    if (rigs.length > 1) return c.json({ error: `Multiple rigs named "${name}"` }, 409);
+    if (!deps.specLibraryService || !deps.settingsStore) {
+      return c.json({ error: "Craft preview is unavailable on this daemon" }, 503);
+    }
+    return c.json(previewCraftRefresh({
+      repo: deps.rigRepo,
+      library: deps.specLibraryService,
+      rig: rigs[0]!,
+      topologyRoot: String(deps.settingsStore.resolveOne("topology.root").value),
+      diff: c.req.query("diff") === "true",
+    }));
+  });
   app.route("/api/packages", packagesRoutes);
   app.route("/api/agents", agentsRoutes);
   app.route("/api/bootstrap", bootstrapRoutes);
