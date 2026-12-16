@@ -44,14 +44,13 @@ function getGatherer(c: ReviewRouteContext): ReviewGatherer | null {
 // catalog project's own missions root (the same selectedProject()/projectById()
 // catalog lookup /api/proof already uses), not just the daemon's single
 // default-workspace gatherer. A project-scoped indexer+gatherer is built once
-// per (db, project root) and cached — the default startup-time gatherer is
-// never rebuilt or mutated. The per-project gatherer always degrades
-// gitRepoPath to null (honest "unknown" lineage) and uses default
-// participants/no activityStore, unlike the default gatherer's
-// OPENRIG_REVIEW_GIT_REPO/activity wiring.
+// per (db, catalog id, project root) and cached — the default startup-time
+// gatherer is never rebuilt or mutated. The per-project gatherer always
+// degrades gitRepoPath to null (honest "unknown" lineage) and omits
+// activityStore; participants and the live clock stay shared with the startup gatherer.
 const projectGathererCache = new WeakMap<object, Map<string, ReviewGatherer>>();
 
-function resolveGatherer(c: ReviewRouteContext): { ok: true; gatherer: ReviewGatherer } | { ok: false; response: Response } {
+function resolveGatherer(c: ReviewRouteContext): { ok: true; gatherer: ReviewGatherer; project: ReturnType<typeof selectedProject> } | { ok: false; response: Response } {
   let project: ReturnType<typeof selectedProject>;
   try {
     project = selectedProject(c as never);
@@ -61,25 +60,29 @@ function resolveGatherer(c: ReviewRouteContext): { ok: true; gatherer: ReviewGat
   }
   if (!project) {
     const gatherer = getGatherer(c);
-    return gatherer ? { ok: true, gatherer } : { ok: false, response: Response.json({ error: "review_composer_unavailable" }, { status: 503 }) };
+    return gatherer ? { ok: true, gatherer, project } : { ok: false, response: Response.json({ error: "review_composer_unavailable" }, { status: 503 }) };
   }
   const db = c.get("db") as Database.Database | undefined;
   if (!db) {
     const gatherer = getGatherer(c);
-    return gatherer ? { ok: true, gatherer } : { ok: false, response: Response.json({ error: "review_composer_unavailable" }, { status: 503 }) };
+    return gatherer ? { ok: true, gatherer, project } : { ok: false, response: Response.json({ error: "review_composer_unavailable" }, { status: 503 }) };
   }
   let byProject = projectGathererCache.get(db);
   if (!byProject) {
     byProject = new Map();
     projectGathererCache.set(db, byProject);
   }
-  let gatherer = byProject.get(project.missionsRoot);
+  const cacheKey = JSON.stringify([project.id, project.missionsRoot]);
+  let gatherer = byProject.get(cacheKey);
   if (!gatherer) {
     const indexer = new SliceIndexer({ slicesRoot: project.missionsRoot, additionalSliceRoots: [], dogfoodEvidenceRoot: null, db });
-    gatherer = new ReviewGatherer({ db, indexer, gitRepoPath: null, now: () => new Date().toISOString() });
-    byProject.set(project.missionsRoot, gatherer);
+    const startupGatherer = getGatherer(c);
+    gatherer = startupGatherer
+      ? startupGatherer.projectScoped(indexer, project.id)
+      : new ReviewGatherer({ db, indexer, gitRepoPath: null });
+    byProject.set(cacheKey, gatherer);
   }
-  return { ok: true, gatherer };
+  return { ok: true, gatherer, project };
 }
 
 function parseScope(raw: string | undefined): AgentsScope | null {
@@ -151,7 +154,8 @@ export function reviewRoutes(): Hono {
     if (!resolved.ok) return resolved.response;
     const composed = resolved.gatherer.composeSlice(c.req.param("name"));
     if (!composed) return c.json({ error: "slice_not_found", name: c.req.param("name") }, 404);
-    return c.json({ ...composed, sourceObservation: proofSourceObservation(c) });
+    const sourceObservation = resolved.project ? { state: "unavailable", revision: "unverified" } : proofSourceObservation(c);
+    return c.json({ ...composed, sourceObservation });
   });
 
   app.get("/mission/:name", (c) => {
@@ -159,7 +163,8 @@ export function reviewRoutes(): Hono {
     if (!resolved.ok) return resolved.response;
     const composed = resolved.gatherer.composeMission(c.req.param("name"));
     if (!composed) return c.json({ error: "mission_not_found", name: c.req.param("name") }, 404);
-    return c.json({ ...composed, sourceObservation: proofSourceObservation(c) });
+    const sourceObservation = resolved.project ? { state: "unavailable", revision: "unverified" } : proofSourceObservation(c);
+    return c.json({ ...composed, sourceObservation });
   });
 
   // FR-6 — the ONE synchronous compose-and-freeze endpoint (the P1/P2

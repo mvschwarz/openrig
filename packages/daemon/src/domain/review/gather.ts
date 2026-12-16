@@ -57,6 +57,8 @@ export interface ReviewGathererDeps {
    *  registered shared channel, as the queue knows them. A shared channel takes correspondence, so its rows never need
    *  anyone in NEEDS YOU. Absent: a person is the lexical human-class form and no address is a shared channel. */
   participants?: ReviewParticipants;
+  /** Catalog id whose own queue rows may join this read; null preserves legacy all-project visibility. */
+  projectId?: string | null;
 }
 
 export interface ReviewParticipants {
@@ -130,6 +132,7 @@ export class ReviewGatherer {
   private readonly activityStore: AgentActivityStore | null;
   private readonly now: () => string;
   private readonly participants: ReviewParticipants;
+  private readonly projectId: string | null;
 
   constructor(deps: ReviewGathererDeps) {
     this.db = deps.db;
@@ -138,6 +141,39 @@ export class ReviewGatherer {
     this.activityStore = deps.activityStore ?? null;
     this.now = deps.now ?? (() => new Date().toISOString());
     this.participants = deps.participants ?? LEXICAL_PARTICIPANTS;
+    this.projectId = deps.projectId ?? null;
+  }
+
+  projectScoped(indexer: SliceIndexer, projectId: string): ReviewGatherer {
+    return new ReviewGatherer({
+      db: this.db,
+      indexer,
+      gitRepoPath: null,
+      now: this.now,
+      participants: this.participants,
+      projectId,
+    });
+  }
+
+  private rowProjectMatches(rawTags: string | null): boolean {
+    if (this.projectId === null) return true;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawTags ?? "[]");
+    } catch {
+      return true;
+    }
+    if (!Array.isArray(parsed)) return true;
+    const expected = `project:${this.projectId}`;
+    for (const element of parsed) {
+      if (typeof element !== "string") continue;
+      for (const rawToken of element.split(",")) {
+        const token = rawToken.trim();
+        // Legacy untagged work stays visible; only an explicitly different catalog id is excluded.
+        if (token.startsWith("project:") && token !== expected) return false;
+      }
+    }
+    return true;
   }
 
   /** One read's view of who the queue's addresses are, each address asked once. A shared channel is never a person. */
@@ -549,6 +585,7 @@ export class ReviewGatherer {
         if (!needsPerson(view, r)) return false;
         // Row-level canonical confirm (authoritative over the prefilter).
         const scopes = parseScopeTags(r.tags);
+        if (!this.rowProjectMatches(r.tags)) return false;
         if (tagIsSlice && !sliceKeys.some((key) => scopes.slices.has(key))) return false;
         if (tagIsMission && !scopes.missions.has(tagName!)) return false;
         // d2: excludeTagPrefix aligned to the canonical set (its documented
@@ -610,6 +647,7 @@ export class ReviewGatherer {
     for (const r of rows) {
       if (view.person(r.destination_session) || view.channel(r.destination_session)) continue;
       const scopes = parseScopeTags(r.tags);
+      if (!this.rowProjectMatches(r.tags)) continue;
       const rowSlices = [...scopes.slices];
       // Membership (canonical): a row belongs when it carries one of the
       // named slices OR — for the mission band (C3, pm ruling i) — the
