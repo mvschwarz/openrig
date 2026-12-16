@@ -494,4 +494,56 @@ describe("scoped approval audit — exact decoded identity match", () => {
 
     db.close();
   });
+
+  it("verifies an audit stamped under the canonical root when the selected project's missions dir is reached through a symlink", async () => {
+    const { app, db, catalogRoot } = makeApp({ additionalProjects: [{ id: "symproj" }] });
+    const projectRoot = join(catalogRoot, "symproj");
+    const realMissions = join(projectRoot, "real-missions");
+    fs.mkdirSync(realMissions, { recursive: true });
+    fs.symlinkSync(realMissions, join(projectRoot, "missions"), "dir");
+    writeFixtureSlice(
+      { root: realMissions, missionDir: (m) => join(realMissions, m), sliceDir: (m, s) => join(realMissions, m, "slices", s) },
+      "m",
+      "01-sym",
+      { id: "OPR.SYM.1", specApprovedBy: "lead@rig", specApprovedAt: NOW, prd: { prdBody: "sym body." } },
+    );
+    // The writer stores realpathSync of the root; the read side sees the configured symlink spelling.
+    insertAudit(db, "audit-sym", auditJson({
+      scope_id: "OPR.SYM.1",
+      scope_path: "m/slices/01-sym",
+      missions_root: fs.realpathSync(realMissions),
+    }));
+
+    const body = await (await app.request("/api/review/slice/01-sym?project=symproj")).json();
+    expect(body.plan.lock.auditVerified).toBe(true);
+
+    db.close();
+  });
+
+  it("does not verify when the stamped root is a different real directory carrying the same slice id", async () => {
+    const { app, db, catalogRoot } = makeApp({ additionalProjects: [{ id: "symproj" }] });
+    const projectRoot = join(catalogRoot, "symproj");
+    const realMissions = join(projectRoot, "real-missions");
+    const otherMissions = join(catalogRoot, "other-symproj", "missions");
+    for (const root of [realMissions, otherMissions]) {
+      fs.mkdirSync(root, { recursive: true });
+      writeFixtureSlice(
+        { root, missionDir: (m) => join(root, m), sliceDir: (m, s) => join(root, m, "slices", s) },
+        "m",
+        "01-sym",
+        { id: "OPR.SYM.2", specApprovedBy: "lead@rig", specApprovedAt: NOW, prd: { prdBody: "two roots, one id." } },
+      );
+    }
+    fs.symlinkSync(realMissions, join(projectRoot, "missions"), "dir");
+    insertAudit(db, "audit-sym-other", auditJson({
+      scope_id: "OPR.SYM.2",
+      scope_path: "m/slices/01-sym",
+      missions_root: fs.realpathSync(otherMissions),
+    }));
+
+    const body = await (await app.request("/api/review/slice/01-sym?project=symproj")).json();
+    expect(body.plan.lock.auditVerified).toBe(false);
+
+    db.close();
+  });
 });

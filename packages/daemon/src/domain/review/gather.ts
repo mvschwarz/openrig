@@ -16,6 +16,7 @@ import { findFrontmatterBlock } from "../frontmatter.js";
 import type Database from "better-sqlite3";
 import { isHumanSeatSessionRef, sessionMemberLabel } from "../session-name.js";
 import type { SliceIndexer, SliceRecord } from "../slices/slice-indexer.js";
+import { canonicalDirectory } from "../scope/scope-approve.js";
 import { parseScopeTags } from "../slices/qitem-membership.js";
 import { projectTagIds } from "../workspace/project-catalog.js";
 import {
@@ -961,6 +962,9 @@ export class ReviewGatherer {
           // Scoped reads verify by decoded exact identity: a fixed-literal SQL prefilter (no
           // path/id values in LIKE - they are wildcard-prone and JSON-escape-fragile), then
           // JSON equality on every binding field. No name-substring alternative.
+          // The writer stamps the canonical directory; comparing the configured spelling here
+          // would read a symlinked missions dir as a false UNVERIFIED.
+          const auditRoot = canonicalDirectory(this.indexer.slicesRoot);
           const rows = this.db
             .prepare(
               `SELECT audit_notes_json FROM mission_control_actions
@@ -978,7 +982,7 @@ export class ReviewGatherer {
             if (notes.kind !== "scope-approval") continue;
             if (notes.approval_scope !== approvalScope) continue;
             if (notes.scope_tier !== "slice") continue;
-            if (notes.missions_root !== this.indexer.slicesRoot) continue;
+            if (notes.missions_root !== auditRoot) continue;
             if (sliceId) {
               if (notes.scope_id !== sliceId) continue;
             } else {
