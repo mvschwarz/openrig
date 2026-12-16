@@ -47,7 +47,7 @@ export interface TerminalDeps extends StatusDeps {
  * The herdr-app client a command addresses, or null when it doesn't use herdr-app: `--provider herdr-app` opens the
  * view in the herdr-app window you run it in. Inside a herdr-app terminal, plain `rig terminal open <view>` does the
  * same when that window is answering (its socket file is a hint; the window is asked before it is chosen). `--window`
- * always asks for a new desktop window.
+ * selects the desktop window path, which can reuse a matching Herdr terminal.
  */
 export function herdrAppClient(opts: { provider?: string; window?: boolean; appHome?: string }, deps: TerminalDeps):
   { appHome: string; ambient: boolean } | null {

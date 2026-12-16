@@ -578,11 +578,11 @@ what actually appeared. SSH, headless, CI and unsupported Linux hosts get a
 no-window result with the reason, a command for the person to run, and any
 follow-up the agent needs to perform.
 
-On native Windows, `--window` without `--provider herdr` asks Windows Terminal (`wt.exe`) for one
+On native Windows, `--window` without `--provider herdr` or a named `--session` asks Windows Terminal (`wt.exe`) for one
 new window: a tab per page and a pane per local seat, each running the same psmux attach as
 `rig attach` (read-only seats with `-r`). It reports a window request, as on Linux; verify what
 appeared. Seats on other hosts are listed as degraded rather than attached. `rig terminal open --all`
-without `--provider herdr` requests one such window per non-empty local rig.
+without `--provider herdr` or a named `--session` requests one such window per non-empty local rig.
 
 OpenRig's Herdr launch and its printed manual command keep your personal Herdr
 config when present. If it is absent, OpenRig creates private sidebar defaults;
