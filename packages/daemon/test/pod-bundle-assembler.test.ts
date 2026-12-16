@@ -89,6 +89,9 @@ describe("agent names shared by different source folders", () => {
     expect(fs.readFile(`${right.sourcePath}/skills/role/SKILL.md`)).toBe("right role");
     expect(loaded[2]!.resolved.sourcePath).toBe(left.sourcePath);
     expect(manifest.agents).toHaveLength(2);
+    expect(manifest.agents.map(agent => agent.importEntries.map(entry => [entry.path, entry.originalRef]))).toEqual(
+      kind === "member" ? [[], []] : [[], [["agents/worker-2", "local:../right"]]],
+    );
   });
 });
 
