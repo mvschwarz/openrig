@@ -29,6 +29,19 @@ async function withClient<T>(
   return fn(client);
 }
 
+/**
+ * Decimal megabytes to bytes, moving the decimal point six places instead of
+ * multiplying in floating point: 4.1 MB is 4,100,000 bytes, where
+ * `4.1 * 1_000_000` is 4099999.9999999995. A value with more than six
+ * fractional digits still leaves a fraction of a byte.
+ */
+function megabytesToBytes(raw: string): number {
+  const megabytes = Number(raw);
+  const decimal = String(megabytes);
+  if (!/^-?\d+(\.\d+)?$/.test(decimal)) return megabytes * 1_000_000;
+  return Number(`${decimal}e6`);
+}
+
 /** The daemon's watchdog job states (its `WATCHDOG_JOB_STATES`). */
 const WATCHDOG_JOB_STATES = ["active", "stopped", "terminal"];
 
@@ -184,7 +197,7 @@ The returned job id can be attached to a deliberate park with: rig queue block <
       const thresholdBytes = opts.thresholdBytes !== undefined
         ? Number(opts.thresholdBytes)
         : opts.thresholdMb !== undefined
-          ? Number(opts.thresholdMb) * 1_000_000
+          ? megabytesToBytes(opts.thresholdMb)
           : undefined;
       if (
         isContextUsageThreshold &&
