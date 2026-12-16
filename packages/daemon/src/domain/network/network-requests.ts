@@ -337,8 +337,12 @@ async function createOnHub(hub: HubSession, receipt: RequestRow, payload: Reques
     // read, the outcome stays unknown, a refused credential included: the hub may hold the request all the same.
     if (error.kind === "refused" && error.code === "qitem_id_reuse") {
       try {
-        // Options asked for that the item read back doesn't hold are said here too, as on the create's own answer.
+        // The item read back must be this request, by the matching a create's answer gets (holdsThisRequest); another
+        // request under the id is refused, not adopted. Options asked for that it doesn't hold are said, as on a create's answer.
         const shown = await hub.show(receipt.hub_qitem_id);
+        if (!holdsThisRequest(shown, payload)) {
+          return { kind: "refused", error: new HubError("refused", "The hub already holds a different request under this id.", "qitem_id_reuse") };
+        }
         return confirmedQuestion(receipt, shown, "found", choicesLostOn(shown, payload, offered));
       } catch (shown) {
         if (!(shown instanceof HubError)) throw shown;

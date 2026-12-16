@@ -2037,6 +2037,52 @@ describe("network connector", () => {
           .toContain("The hub didn't keep the options to click; they're in the request's words, and the answer comes back in words.");
       });
 
+      // The id taken on the hub and read back after a create refused as a reused id: the item read back is kept only when it's
+      // this request, by the matching a create's own answer gets.
+      const takenBy = (binding: ReturnType<typeof bind>, sourceSession: string, destinationSession: string, held: Partial<HubItem>) => {
+        const id = networkHubRequestId(binding, "window-q");
+        hub.items.set(id, { qitemId: id, sourceSession, destinationSession, state: "pending", body: "", summary: null, resolution: null,
+          closureReason: null, notes: [], requesterOf: null, humanQuestions: null, ...held });
+        return id;
+      };
+      const askReused = (binding: ReturnType<typeof bind>, plain: boolean) => plain
+        ? originateNetworkRequest(deps, binding, { peer: CHECK, requestId: "window-q", body: "Ship it?" }) : askWindow(binding);
+      const OTHER_OPTIONS = [{ ...WINDOW[0], options: [{ id: "early", label: "Friday" }, WINDOW[0].options[1]] }];
+
+      it.each([
+        ["other words", false, { body: "Which release window?" }],
+        ["other options", false, { body: WINDOW_IN_WORDS, humanQuestions: OTHER_OPTIONS }],
+        ["other words, for a request without options", true, { body: "Ship the other build?" }],
+      ])("a create refused as a reused id, the hub holding %s there, is another request, refused", async (_name, plain, held) => {
+        hub.humanQuestions = true; const binding = bind();
+        // Another seat's item under the id: the hub refuses this create as a reused id.
+        const id = takenBy(binding, "sender-a@team", CHECK, held);
+        const sent = await askReused(binding, plain);
+        expect(sent.state).toBe("refused");
+        expect(repo.getById("window-q")?.state).toBe("failed");
+        expect(hub.creates).toBe(1);
+        expect(hub.items.get(id)).toMatchObject({ sourceSession: "sender-a@team", ...held });
+      });
+
+      it.each([
+        ["the options kept", false, { body: WINDOW_IN_WORDS, humanQuestions: WINDOW }, null],
+        ["the options, sent before they went in words", false, { body: WINDOW[0].question, humanQuestions: WINDOW }, null],
+        ["the options in its words only", false, { body: WINDOW_IN_WORDS },
+          "The hub didn't keep the options to click; they're in the request's words, and the answer comes back in words."],
+        ["the question's words only", false, { body: WINDOW[0].question }, "The hub's item has no options to click; the answer comes back in words."],
+        ["the words of a request without options", true, { body: "Ship it?" }, null],
+      ])("a create refused as a reused id, this request read back moved on there with %s, is found, and its answer comes back", async (_name, plain, held, said) => {
+        hub.humanQuestions = true; const binding = bind();
+        // An earlier attempt's item, handed to the person since: the hub refuses this create as a reused id.
+        const id = takenBy(binding, PARTICIPANT, PERSON, held);
+        const sent = await askReused(binding, plain);
+        expect(sent.state).toBe("sent");
+        expect(hub.creates).toBe(1);
+        const told = `${sent.message} ${notes("window-q").join(" ")}`;
+        if (said) expect(told).toContain(said); else expect(told).not.toContain("the answer comes back in words");
+        await answer(binding, id);
+      });
+
       it("other options under the same id are refused here, and the original stays", async () => {
         hub.humanQuestions = true; const binding = bind(); const first = await askWindow(binding);
         const before = repo.getById("window-q")!.body;
