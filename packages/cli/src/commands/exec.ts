@@ -293,7 +293,7 @@ type Liveness = "live" | "dead" | "unknown";
  *  and may itself be waiting. */
 async function liveness(run: ExecRun): Promise<Liveness> {
   if (run.endedAt) return "dead";
-  if (run.state !== "requested" && run.processStart !== undefined && processStart(run.pid) === run.processStart) return "live";
+  if (run.state !== "requested" && run.processStart !== undefined && processStart(run.pid, 5_000) === run.processStart) return "live";
   const found = await findRunProcesses(run.connectorId ?? run.runId, CONNECTOR_MARKER).catch(() => undefined);
   return found === undefined ? "unknown" : found.length > 0 ? "live" : "dead";
 }

@@ -30,7 +30,9 @@ export async function findRunProcesses(runId: string, markerName = RUN_MARKER): 
     }
     return found;
   }
-  const { stdout } = await promisify(execFile)("ps", ["axeww", "-o", "pid=,command="], { maxBuffer: 32 * 1024 * 1024 });
+  const { stdout } = await promisify(execFile)("ps", ["axeww", "-o", "pid=,command="], {
+    maxBuffer: 32 * 1024 * 1024, timeout: 5_000, killSignal: "SIGKILL",
+  });
   return stdout.split("\n").flatMap((line) => {
     const match = /^\s*(\d+)\s+(.*)$/.exec(line);
     if (!match || !match[2]!.split(/\s+/).includes(marker)) return [];
