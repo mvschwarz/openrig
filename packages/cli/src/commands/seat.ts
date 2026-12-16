@@ -1880,7 +1880,7 @@ resume/successor launch reads it at call time. Examples:
     .option("--account-label <label>", "With --token-file, the selected account's label")
     .option("--permission-mode <mode>", "Target native permission choice, or inherit for member and rig policy; default: an account move within one runtime keeps the seat's own choice, otherwise member and rig policy")
     .option("--confirm-timeout <seconds>", "How long the successor has to confirm the handover (default 180)")
-    .option("--dry-run", "Show the plan and any Claude permission mode blocker without changing anything")
+    .option("--dry-run", "With --runtime: show the plan and any Claude permission mode blocker without changing anything")
     .option("--confirm <switch-id>", "For the staged successor only: confirm the handover (with --note)")
     .option("--note <text>", "With --confirm: what you'll do first")
     .option("--recover", "Finish an interrupted switch from its record")
@@ -1928,6 +1928,11 @@ A seat can switch itself (its CLI may end when it retires; the daemon finishes).
       const modes = [opts.confirm !== undefined, opts.recover === true, opts.runtime !== undefined].filter(Boolean).length;
       if (modes !== 1) {
         console.error("Pass exactly one of --runtime <runtime> (with --reason), --confirm <switch-id> (with --note), or --recover.");
+        process.exitCode = 1;
+        return;
+      }
+      if (opts.dryRun && opts.runtime === undefined) {
+        console.error("Use --dry-run with --runtime only.");
         process.exitCode = 1;
         return;
       }

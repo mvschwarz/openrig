@@ -259,6 +259,8 @@ describe("rig seat set-runtime", () => {
     [["dev.impl@my-rig", "--runtime", "codex", "--recover"], /exactly one of --runtime/],
     [["dev.impl@my-rig", "--runtime", "codex"], /Pass --reason with --runtime/],
     [["dev.impl@my-rig", "--confirm", "01SW"], /Pass --note with --confirm/],
+    [["dev.impl@my-rig", "--recover", "--dry-run"], /Use --dry-run with --runtime only/],
+    [["dev.impl@my-rig", "--confirm", "01SW", "--note", "Ready", "--dry-run"], /Use --dry-run with --runtime only/],
     [["dev.impl@my-rig", "--runtime", "codex", "--reason", "x", "--confirm-timeout", "5"], /from 10 to 3600/],
   ])("%j is refused before anything is sent", async (args, message) => {
     const { calls, errors, exitCode } = await run({ status: 200, data: {} }, args);
