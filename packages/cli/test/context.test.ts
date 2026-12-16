@@ -211,6 +211,59 @@ describe("rig context CLI (PL-014)", () => {
       files: [{ path: "CRAFT.md", status: "differs", diff: "-local\n+shipped\n" }] });
   });
 
+  it.each([
+    ["127.0.0.1", false, false, undefined],
+    ["127.0.0.1", true, true, undefined],
+    ["127.0.0.2", true, false, "Bearer local-fixture"],
+  ] as const)("checks craft target %s (own=%s, different port=%s)", async (host, own, differentPort, expected) => {
+    const home = mkdtempSync(join(tmpdir(), "craft-home-"));
+    const url = `http://${host}:${port}`;
+    vi.stubEnv("OPENRIG_HOME", home);
+    vi.stubEnv("OPENRIG_URL", url);
+    vi.stubEnv("OPENRIG_AUTH_BEARER_TOKEN", "local-fixture");
+    try {
+      writeFileSync(join(home, "daemon.json"), JSON.stringify({ pid: process.pid, host, port: differentPort ? 1234 : port }));
+      const client = new DaemonClient(url);
+      vi.spyOn(client, "isLocalInstance").mockResolvedValue(own);
+      const get = vi.spyOn(client, "get").mockResolvedValue({ status: 200, data: { status: "comparable", files: [] } });
+      const cmd = new Command().addCommand(contextCommand({ ...runningDeps(port), clientFactory: () => client }));
+      await captureLogs(async () => {
+        await cmd.parseAsync(["node", "rig", "context", "craft-refresh", "--rig", "product"]);
+      });
+      expect(get).toHaveBeenCalledOnce();
+      expect(get.mock.calls[0]![1]?.headers?.Authorization).toBe(expected);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("uses only the selected registry entry for a named craft host", async () => {
+    const home = mkdtempSync(join(tmpdir(), "craft-registry-"));
+    vi.stubEnv("OPENRIG_HOME", home);
+    vi.stubEnv("OPENRIG_AUTH_BEARER_TOKEN", "local-fixture");
+    vi.stubEnv("CRAFT_TEST_TOKEN", "remote-fixture");
+    try {
+      const url = "https://craft.example.test";
+      writeFileSync(join(home, "hosts.yaml"), JSON.stringify({
+        hosts: [{ id: "preview", transport: "http", url, bearer_env: "CRAFT_TEST_TOKEN" }],
+      }));
+      const client = new DaemonClient(url);
+      const get = vi.spyOn(client, "get").mockResolvedValue({ status: 200, data: { status: "comparable", files: [] } });
+      const clientFactory = vi.fn(() => client);
+      const cmd = new Command().addCommand(contextCommand({ ...runningDeps(port), clientFactory }));
+      const result = await captureLogs(async () => {
+        await cmd.parseAsync(["node", "rig", "context", "craft-refresh", "--rig", "product", "--host", "preview"]);
+      });
+      expect(result.errLogs).toEqual([]);
+      expect(clientFactory).toHaveBeenCalledWith(url);
+      expect(get.mock.calls[0]![1]).toEqual({ headers: { Authorization: "Bearer remote-fixture" }, redirect: "manual" });
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   function writePack(manifest: string): string {
     const dir = mkdtempSync(join(tmpdir(), "openrig-context-pack-test-"));
     writeFileSync(join(dir, "manifest.yaml"), manifest);
