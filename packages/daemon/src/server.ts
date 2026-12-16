@@ -942,7 +942,8 @@ export function createApp(deps: AppDeps): Hono {
   app.route("/api/rigs/import", rigspecImportRoutes);
   app.get("/api/rigs/:rigId/spec", handleExportYaml);
   app.get("/api/rigs/:rigId/spec.json", handleExportJson);
-  app.get("/api/context/craft-refresh", (c) => {
+  const craftOperator = authBearerTokenMiddleware({ expectedToken: deps.missionControlBearerToken ?? null });
+  app.get("/api/context/craft-refresh", craftOperator, async (c) => {
     const name = c.req.query("rig");
     if (!name) return c.json({ error: "A rig name is required" }, 400);
     const rigs = deps.rigRepo.findUnarchivedRigsByName(name);
@@ -951,7 +952,7 @@ export function createApp(deps: AppDeps): Hono {
     if (!deps.specLibraryService || !deps.settingsStore) {
       return c.json({ error: "Craft preview is unavailable on this daemon" }, 503);
     }
-    return c.json(previewCraftRefresh({
+    return c.json(await previewCraftRefresh({
       repo: deps.rigRepo,
       library: deps.specLibraryService,
       rig: rigs[0]!,

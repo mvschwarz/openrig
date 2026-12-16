@@ -1,4 +1,5 @@
-import * as fs from "node:fs";
+import { isUtf8 } from "node:buffer";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { RigRepository } from "./rig-repository.js";
 import type { SpecLibraryService } from "./spec-library-service.js";
@@ -18,8 +19,17 @@ export type CraftRefreshPreview =
 
 const craftNames = ["CRAFT.md", "ORCHESTRATION-CRAFT.md"];
 
+async function statIfPresent(file: string) {
+  try {
+    return await fs.lstat(file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
+
 /** Only read regular files beneath the configured root. An absent path is distinct from an unreadable one. */
-function readCraft(root: string, relative: string): Buffer | null {
+async function readCraft(root: string, relative: string): Promise<Buffer | null> {
   if (path.isAbsolute(relative) || relative.split(path.sep).includes("..")) {
     throw new Error("Craft path escapes its root");
   }
@@ -27,13 +37,13 @@ function readCraft(root: string, relative: string): Buffer | null {
   const parts = relative.split(path.sep);
   for (const [index, part] of parts.entries()) {
     current = path.join(current, part);
-    const stat = fs.lstatSync(current, { throwIfNoEntry: false });
+    const stat = await statIfPresent(current);
     if (!stat) return null;
     if (index === parts.length - 1 ? !stat.isFile() : !stat.isDirectory()) {
       throw new Error("Craft path is not a regular file beneath its root");
     }
   }
-  return fs.readFileSync(current);
+  return fs.readFile(current);
 }
 
 /** A unified hunk covering the changed span, with up to three context lines at each end. */
@@ -66,13 +76,13 @@ function unifiedDiff(file: string, local: Buffer | null, shipped: Buffer): strin
     + format(" ", after.slice(newEnd, newEnd + trailing));
 }
 
-export function previewCraftRefresh(input: {
+export async function previewCraftRefresh(input: {
   repo: RigRepository;
   library: SpecLibraryService;
   rig: { id: string; name: string };
   topologyRoot: string;
   diff: boolean;
-}): CraftRefreshPreview {
+}): Promise<CraftRefreshPreview> {
   const { repo, library, rig, topologyRoot } = input;
   const source = repo.getRigSpecBootstrapSource(rig.id);
   const template = source && path.isAbsolute(source) && library.list({ kind: "rig" }).find(entry =>
@@ -86,7 +96,7 @@ export function previewCraftRefresh(input: {
   const mapping = { specDir, topologyRoot, rigName: rig.name };
   const files: CraftFile[] = [];
   try {
-    const raw = RigSpecCodec.parse(fs.readFileSync(template.sourcePath, "utf8"));
+    const raw = RigSpecCodec.parse(await fs.readFile(template.sourcePath, "utf8"));
     if (!RigSpecSchema.validate(raw).valid) {
       return { status: "incomparable", reason: "The installed template has no valid pod-aware rig specification." };
     }
@@ -97,25 +107,28 @@ export function previewCraftRefresh(input: {
       ...spec.pods.map(pod => topologyDefaultSection(mapping, "pods", pod.id)),
     ];
     const seatsDir = path.join(specDir, "topology", "seats");
-    if (fs.lstatSync(seatsDir, { throwIfNoEntry: false })?.isDirectory()) {
-      const seats = fs.readdirSync(seatsDir, { withFileTypes: true })
+    if ((await statIfPresent(seatsDir))?.isDirectory()) {
+      const seats = (await fs.readdir(seatsDir, { withFileTypes: true }))
         .filter(entry => entry.isDirectory()).map(entry => entry.name).sort();
       sections.push(...seats.map(seat => topologyDefaultSection(mapping, "seats", seat)));
     }
     for (const section of sections) {
       for (const name of craftNames) {
-        const shipped = readCraft(specDir, path.relative(specDir, path.join(section.source, name)));
+        const shipped = await readCraft(specDir, path.relative(specDir, path.join(section.source, name)));
         if (!shipped) continue;
         const relative = path.relative(topologyRoot, path.join(section.destination, name));
         const file = relative.split(path.sep).join("/");
+        let local: Buffer | null;
         try {
-          const local = readCraft(topologyRoot, relative);
-          const status = local === null ? "missing" : local.equals(shipped) ? "matches" : "differs";
-          const showDiff = input.diff && status !== "matches" && (local !== null || shipped.length > 0);
-          files.push({ path: file, status, ...(showDiff && { diff: unifiedDiff(file, local, shipped) }) });
+          local = await readCraft(topologyRoot, relative);
         } catch {
           files.push({ path: file, status: "unreadable" });
+          continue;
         }
+        const status = local === null ? "missing" : local.equals(shipped) ? "matches" : "differs";
+        const showDiff = input.diff && status !== "matches" && isUtf8(shipped)
+          && (local === null ? shipped.length > 0 : isUtf8(local));
+        files.push({ path: file, status, ...(showDiff && { diff: unifiedDiff(file, local, shipped) }) });
       }
     }
   } catch {

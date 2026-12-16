@@ -21,7 +21,7 @@ describe("GET /api/context/craft-refresh", () => {
     rmSync(root, { recursive: true, force: true });
   });
 
-  function setup(origin: "builtin" | "custom" | "unknown" | "old-install" = "builtin") {
+  function setup(origin: "builtin" | "custom" | "unknown" | "old-install" = "builtin", missionControlBearerToken?: string) {
     const topologyRoot = join(root, "live");
     const installed = join(root, "current", "specs");
     const custom = join(root, "custom", "specs");
@@ -52,7 +52,7 @@ describe("GET /api/context/craft-refresh", () => {
     specLibraryService.scan();
     const settingsStore = new SettingsStore(join(root, "settings.json"));
     settingsStore.set("topology.root", topologyRoot);
-    const setup = createTestApp(db, { appDeps: { specLibraryService, settingsStore } });
+    const setup = createTestApp(db, { appDeps: { specLibraryService, settingsStore, missionControlBearerToken } });
     const rig = setup.rigRepo.createRig("factory");
     if (origin !== "unknown") {
       const dir = origin === "builtin" ? template
@@ -63,6 +63,24 @@ describe("GET /api/context/craft-refresh", () => {
     }
     return { ...setup, topologyRoot };
   }
+
+  it("uses the configured operator policy for craft previews", async () => {
+    const { app } = setup("builtin", "preview-test");
+    const url = "/api/context/craft-refresh?rig=factory&diff=true";
+    expect((await app.request(url)).status).toBe(401);
+    const response = await app.request(url, { headers: { Authorization: "Bearer preview-test" } });
+    expect(response.status).toBe(200);
+  });
+
+  it("keeps the byte comparison when a text diff cannot be rendered", async () => {
+    const { app, topologyRoot } = setup();
+    writeFileSync(join(topologyRoot, "CRAFT.md"), Buffer.from([0xff]));
+    const url = "/api/context/craft-refresh?rig=factory";
+    for (const suffix of ["", "&diff=true"]) {
+      const response = await app.request(url + suffix);
+      expect((await response.json()).files[0]).toEqual({ path: "CRAFT.md", status: "differs" });
+    }
+  });
 
   it("compares only shipped craft across all four levels and leaves the topology untouched", async () => {
     const { app, topologyRoot } = setup();

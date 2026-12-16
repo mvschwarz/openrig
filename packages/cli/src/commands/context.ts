@@ -28,7 +28,7 @@ import { parse as parseYaml } from "yaml";
 import { assertSafeInstallRef, assertTreeHasNoSymlinks, assertDestinationNamespaceContained, validateContextPackManifestForInstall } from "../lib/context-install.js";
 import { addGitContext, inspectGitContext, updateGitContext } from "../lib/context-git.js";
 import { ConfigStore } from "../config-store.js";
-import { DaemonClient, formatDaemonHostForUrl } from "../client.js";
+import { DaemonClient, formatDaemonHostForUrl, operatorAuthHeaders } from "../client.js";
 import { enumArg, renderCaughtTransportError } from "../cli-error.js";
 import { getDaemonStatus, getDaemonUrl, startDaemon, statusGuardMessage } from "../daemon-lifecycle.js";
 import { daemonMayAnswer } from "../daemon-reachability.js";
@@ -612,7 +612,9 @@ Examples:
         type Preview =
           | { status: "incomparable"; reason: string }
           | { status: "comparable"; template: string; files: Array<{ path: string; status: string; diff?: string }> };
-        const res = await client.get<Preview | { error: string }>(`/api/context/craft-refresh?${query}`);
+        const local = ["127.0.0.1", "localhost", "[::1]"].includes(new URL(client.baseUrl).hostname);
+        const res = await client.get<Preview | { error: string }>(`/api/context/craft-refresh?${query}`,
+          local ? { headers: operatorAuthHeaders() } : undefined);
         if (res.data && "error" in res.data) throw new Error(res.data.error);
         if (res.status !== 200) throw new Error(`Daemon returned HTTP ${res.status}`);
         const preview = res.data;

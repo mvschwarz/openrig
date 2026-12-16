@@ -112,7 +112,9 @@ Run `rig context craft-refresh --rig <name>` to compare the rig's shipped
 `CRAFT.md` and `ORCHESTRATION-CRAFT.md` with the files under the daemon's
 `topology.root`, including the shared instance-level defaults for that template.
 Add `--diff` for a unified diff from local to shipped or `--json` for machine-readable
-results. Differences can come from either an upgrade or local edits. The command
+results. Non-UTF-8 files retain their comparison status without a text diff.
+The preview uses the daemon's configured operator access policy.
+Differences can come from either an upgrade or local edits. The command
 is read-only. It reports an incomparable result when the saved rig source cannot
 be matched to a built-in template in the current installation, including custom
 templates and installs that moved to a different path.
