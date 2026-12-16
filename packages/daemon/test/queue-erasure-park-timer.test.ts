@@ -103,6 +103,24 @@ describe("#5019: erasing a parked row retires its park timer", () => {
     expect(jobState(jobId)).toMatchObject({ state: "terminal", terminal_reason: "park_ended:erased" });
   });
 
+  // The erasure orders its rows itself, so both listings cover both batch orders.
+it.each([["listed timer row first", 0], ["listed attached row first", 1]])("a timer and its only attachment erased in separate batches stops it (%s)", async (_name, first) => {
+    const { qitemId, jobId } = await parked();
+    const attached = await parked();
+    repo.update({ qitemId: attached.qitemId, actorSession: OWNER, state: "blocked", blockedOn: "external:attached",
+      wakeWatchdogId: jobId, transitionNote: "shared timer" });
+    const entries = [qitemId, attached.qitemId].map((id) => ({ qitemId: id, action: "delete" as const }));
+    if (first === 1) entries.reverse();
+
+    await eraseQueue(db, { scope: { kind: "ids", entries }, apply: true, nowIso: NOW, batchSize: 1 });
+
+    expect(repo.getById(qitemId)).toBeNull();
+    expect(repo.getById(attached.qitemId)).toBeNull();
+    expect(jobState(jobId)).toMatchObject({ state: "terminal", terminal_reason: "park_ended:erased" });
+    for (let fire = 0; fire < 3; fire++) await fireTimer(jobId);
+    expect(delivered).toEqual([]);
+  });
+
   it("a timer another row still attaches to keeps running for that row", async () => {
     const { qitemId, jobId } = await parked();
     const keeper = await parked();
