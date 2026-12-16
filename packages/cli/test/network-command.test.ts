@@ -256,7 +256,7 @@ it.each([
     await cli().parseAsync(["node", "rig", "network", "connect", "dev-impl@lab", "--as", "alpha", ...(json ? ["--json"] : [])]);
     const output = String(err.mock.calls.at(-1)?.[0]);
     if (json) expect(JSON.parse(output)).toEqual({ error: "name_taken", message: expected });
-    else expect(output).toBe(`${expected} (name_taken)`);
+    else expect(output).toBe(expected);
     expect(process.exitCode).toBe(1);
   }
   expect((await app.request("/api/network/bindings").then((r) => r.json())).bindings).toHaveLength(0);
@@ -789,4 +789,28 @@ it.each([false, true])("a retryable local request failure is visible and exits n
   expect(process.exitCode).toBe(2);
   expect(out).not.toHaveBeenCalled();
   expect(err.mock.calls.at(-1)?.[0]).toBe(json ? JSON.stringify({ error: "local_request_failed", message }) : message + " (local_request_failed)");
+});
+
+it("shows a connection refusal in its own words, without the code, and keeps the code in JSON and on other refusals", async () => {
+  const node = rigs.addNode(rigs.listRigs().find((r) => r.name === "lab")!.id, "qa", { runtime: "claude-code" });
+  db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES ('s2', ?, 'qa@lab', 'running')").run(node.id);
+  vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  await cli().parseAsync(["node", "rig", "network", "enroll", CODE, ...SITE]);
+  await cli().parseAsync(["node", "rig", "network", "connect", "dev-impl@lab", "--as", "alpha"]);
+  expect(process.exitCode).toBeUndefined();
+  const refused = async (args: string[], json: boolean) => {
+    process.exitCode = undefined;
+    await cli().parseAsync(["node", "rig", "network", "connect", ...args, ...(json ? ["--json"] : [])]);
+    expect(process.exitCode).toBe(1);
+    return String(err.mock.calls.at(-1)?.[0]);
+  };
+  // Another seat under a name that's connected here.
+  expect(await refused(["qa@lab", "--as", "alpha"], false)).toBe("alpha is already connected here.");
+  expect(JSON.parse(await refused(["qa@lab", "--as", "alpha"], true))).toEqual({ error: "participant_already_connected", message: "alpha is already connected here." });
+  // A seat that's already connected.
+  expect(await refused(["dev-impl@lab", "--as", "beta"], false)).toMatch(/^dev-impl@lab is already connected \(netb-[0-9a-f]{20}\)\. Disconnect it first\.$/);
+  expect(JSON.parse(await refused(["dev-impl@lab", "--as", "beta"], true))).toMatchObject({ error: "seat_already_connected" });
+  // Other refusals keep their code after the words.
+  expect(await refused(["nobody@lab", "--as", "gamma"], false)).toBe("No local seat is named 'nobody@lab'. (seat_not_found)");
 });

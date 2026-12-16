@@ -12,6 +12,7 @@ import { existsSync, renameSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { displayLine, displayText } from "../text-cut.js";
 import { resolveRigRepresentativeNodeId } from "../queue-owner.js";
+import { deriveCanonicalFromEntry } from "../node-inventory.js";
 import { NetworkBindingError, readPrivateToken, writePrivateToken, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
 
 /** The account's network an enrollment belongs to: its id (the key), its handle (the network's address) and its label
@@ -688,6 +689,16 @@ export class NetworkInstallationStore {
     return bindings.active().filter((b) => b.installationId === installation.id && b.participantName).map((b) => b.participantName!);
   }
 
+  /** The one name the account knows a seat by: its canonical `{pod}-{member}@{rig}` from the node, whether it connected by
+   *  that address or its physical session name. A seat with no pod (a flat legacy rig) keeps the name it connected with.
+   *  Deliberately the derived name, not the inventory's `canonicalSessionName ?? derived` form other views use: that one is
+   *  the physical session, which a staged or renamed seat changes, and the account compares this string exactly. */
+  private seatName(nodeId: string, connectedAs: string): string {
+    const node = this.db.prepare("SELECT n.logical_id AS logicalId, r.name AS rigName FROM nodes n JOIN rigs r ON r.id = n.rig_id WHERE n.id = ?")
+      .get(nodeId) as { logicalId: string; rigName: string } | undefined;
+    return (node && deriveCanonicalFromEntry(node)) ?? connectedAs;
+  }
+
   private instance(): string {
     const instance = this.opts.selfHostId();
     if (!instance) throw new NetworkBindingError("instance_unknown", "This daemon hasn't resolved its host id yet. Try again once it's fully up.", 503);
@@ -698,7 +709,7 @@ export class NetworkInstallationStore {
     return Date.now() + (this.opts.timeoutMs ?? ACCOUNT_DEADLINE_MS);
   }
 
-  private async setParticipants(bindings: NetworkBindingStore, installation: NetworkInstallation, names: () => string[], until: number, connecting?: { nodeId: string; name: string }): Promise<Identities> {
+  private async setParticipants(bindings: NetworkBindingStore, installation: NetworkInstallation, names: () => string[], until: number, connecting?: { nodeId: string; name: string; session: string }): Promise<Identities> {
     const instance = this.instance();
     const repair = `Get a new code from the account page and run rig network enroll <code> --site ${installation.site} --replace.`;
     const key = readPrivateToken(networkInstallationKeyFile(this.home, installation.id),
@@ -706,15 +717,21 @@ export class NetworkInstallationStore {
     const put = () => {
       const participants = names();
       const candidates = bindings.active().filter((binding) => binding.installationId === installation.id && binding.participantName)
-        .map((binding) => ({ name: binding.participantName!, nodeId: binding.nodeId }));
+        .map((binding) => ({ name: binding.participantName!, nodeId: binding.nodeId, session: binding.localSession }));
       if (connecting) candidates.push(connecting);
       const leads = [...new Set(candidates.filter((candidate) => {
         if (!participants.includes(candidate.name)) return false;
         const node = this.db.prepare("SELECT rig_id FROM nodes WHERE id = ?").get(candidate.nodeId) as { rig_id: string } | undefined;
         return node && resolveRigRepresentativeNodeId(this.db, node.rig_id) === candidate.nodeId;
       }).map((candidate) => candidate.name))];
-      // Keep the existing string list: older services ignore the additive top-level lead declarations.
-      return this.call(installation.site, "PUT", "/api/connector/identities", key, { instance, participants, ...(leads.length ? { leads } : {}) }, until);
+      // Which local seat each listed name is, the one connecting in this request included, so the account can tell a seat
+      // reconnecting from another seat taking a disconnected name. The account compares it exactly, so it's the seat's one
+      // canonical name, whichever spelling connected it.
+      const localSessions = Object.fromEntries(candidates.filter((candidate) => participants.includes(candidate.name))
+        .map((candidate) => [candidate.name, this.seatName(candidate.nodeId, candidate.session)]));
+      // Keep the existing string list: older services ignore the additive top-level lead and local-seat declarations.
+      return this.call(installation.site, "PUT", "/api/connector/identities", key, { instance, participants,
+        ...(leads.length ? { leads } : {}), ...(Object.keys(localSessions).length ? { localSessions } : {}) }, until);
     };
     let answer = await put();
     // The account couldn't apply a drop while something else changed this installation: the list is read and sent once more.
