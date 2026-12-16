@@ -699,12 +699,15 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
     deps.db.prepare("UPDATE network_requests SET last_error = ? WHERE local_qitem_id = ?").run(outcome.error.message.slice(0, 500), requestId);
     return reply(receipt, "unknown", `${requestId} is recorded, and whether the hub has it yet is unknown (${outcome.error.message}). The connector checks hub item ${hubId} on its next pass and creates it there under the same id if it's missing. Retry only with the same --id.`);
   }
+  const lost = noteChoicesLost(deps, receipt, now, outcome.choicesLost);
   deps.db.prepare("UPDATE network_requests SET hub_created_at = ?, last_error = NULL WHERE local_qitem_id = ?").run(now().toISOString(), requestId);
   return reply(receipt, "sent", `${outcome.kind === "found" ? `${requestId} is already on the hub as hub item ${hubId}` : `Sent to ${peer} as hub item ${hubId}`}. `
-    + `Its answer comes back to ${requestId}: read it with rig queue show ${requestId}.${noteChoicesLost(deps, receipt, now, outcome.choicesLost)}`);
+    + `Its answer comes back to ${requestId}: read it with rig queue show ${requestId}.${lost}`);
 }
 
-/** Said once on the local item when a request's options didn't reach the hub's item; returns the words for the caller. */
+/** Said on the local item when a request's options didn't reach the hub's item; returns the words for the caller. It's
+ *  written before the receipt is confirmed, which is never read for it again: a write that fails or stops between the two
+ *  leaves the request to be read and said again, not confirmed without it. */
 function noteChoicesLost(deps: NetworkRequestDeps, receipt: RequestRow, now: () => Date, lost: ChoicesLost | undefined): string {
   if (!lost) return "";
   writeLocal(deps, receipt, now, () => deps.queueRepo.update({ qitemId: receipt.local_qitem_id, actorSession: OPENRIG_SENDER, transitionNote: CHOICES_LOST[lost] }));
@@ -921,8 +924,8 @@ export async function reconcileNetworkRequests(deps: NetworkRequestDeps, binding
     }
     const shown = reached.item;
     if (!receipt.hub_created_at) {
-      deps.db.prepare("UPDATE network_requests SET hub_created_at = ?, last_error = NULL WHERE local_qitem_id = ?").run(now().toISOString(), receipt.local_qitem_id);
       noteChoicesLost(deps, receipt, now, reached.choicesLost);
+      deps.db.prepare("UPDATE network_requests SET hub_created_at = ?, last_error = NULL WHERE local_qitem_id = ?").run(now().toISOString(), receipt.local_qitem_id);
     }
     // A hub item handed on there: its answer is its successor's, followed while this participant can read it.
     let end: HubItem | null = shown;

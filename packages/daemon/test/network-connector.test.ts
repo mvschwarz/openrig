@@ -2033,8 +2033,31 @@ describe("network connector", () => {
         hub.refuseCreate = (input) => input.qitemId === id ? new HubError("refused", `qitemId ${id} is already taken.`, "qitem_id_reuse") : null;
         const sent = await askWindow(binding);
         expect(sent.state).toBe("sent");
-        expect(`${sent.message} ${notes("window-q").join(" ")}`)
-          .toContain("The hub didn't keep the options to click; they're in the request's words, and the answer comes back in words.");
+        const said = "The hub didn't keep the options to click; they're in the request's words, and the answer comes back in words.";
+        expect(sent.message).toContain(said);
+        expect(notes("window-q")).toContain(said);
+      });
+
+      // Review 6364223025: the notice is written before the receipt is confirmed, which is never read for it again. A write
+      // that fails between them leaves the request to be read again, and the notice is written then.
+      it.each([["command", "command"], ["command", "pass"], ["pass", "pass"]])("a notice whose write fails in the %s is written when the %s reads the request again", async (failsIn, recovery) => {
+        const binding = bind();
+        const update = repo.update.bind(repo); let failed = false;
+        vi.spyOn(repo, "update").mockImplementation((input) => {
+          if (!failed && input.transitionNote?.includes("the answer comes back in words")) { failed = true; throw Object.assign(new Error("disk I/O error"), { code: "SQLITE_IOERR" }); }
+          return update(input);
+        });
+        if (failsIn === "command") await expect(askWindow(binding)).rejects.toThrow("disk I/O error");
+        else {
+          hub.down = true; expect((await askWindow(binding)).state).toBe("unknown"); hub.down = false;
+          expect(await pass(binding.id)).toMatchObject({ error: "local" });
+        }
+        expect(failed).toBe(true);
+        if (recovery === "command") expect((await askWindow(binding)).message).toContain("the answer comes back in words");
+        else await pass(binding.id);
+        expect(notes("window-q").join(" ")).toContain("the answer comes back in words");
+        expect(hub.creates).toBe(1);
+        await answer(binding, networkHubRequestId(binding, "window-q"));
       });
 
       // The id taken on the hub and read back after a create refused as a reused id: the item read back is kept only when it's
@@ -2078,8 +2101,8 @@ describe("network connector", () => {
         const sent = await askReused(binding, plain);
         expect(sent.state).toBe("sent");
         expect(hub.creates).toBe(1);
-        const told = `${sent.message} ${notes("window-q").join(" ")}`;
-        if (said) expect(told).toContain(said); else expect(told).not.toContain("the answer comes back in words");
+        if (said) { expect(sent.message).toContain(said); expect(notes("window-q")).toContain(said); }
+        else { expect(sent.message).not.toContain("the answer comes back in words"); expect(notes("window-q").join(" ")).not.toContain("the answer comes back in words"); }
         await answer(binding, id);
       });
 
