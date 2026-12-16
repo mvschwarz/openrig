@@ -66,19 +66,32 @@ describe("GET /api/context/craft-refresh", () => {
 
   const operator = { headers: { Authorization: "Bearer preview-test" } };
 
-  it("offers only status summaries without configured operator authentication", async () => {
+  it.each(["127.0.0.1", "::1"])("shows local diffs without an operator token on %s", async remoteAddress => {
+    const { app } = setup();
+    const response = await app.request("/api/context/craft-refresh?rig=factory&diff=true", {}, {
+      incoming: { socket: { remoteAddress } },
+    });
+    expect(response.status).toBe(200);
+    expect((await response.json()).files[1].diff).toContain("-local edit");
+  });
+
+  it("offers only status summaries without a local peer or configured operator authentication", async () => {
     const { app } = setup();
     const url = "/api/context/craft-refresh?rig=factory";
     const summary = await app.request(url);
     expect(summary.status).toBe(200);
     expect((await summary.json()).files.every((file: { diff?: string }) => file.diff === undefined)).toBe(true);
     expect((await app.request(url + "&diff=true")).status).toBe(403);
+    expect((await app.request(url + "&diff=true", {}, {
+      incoming: { socket: { remoteAddress: "192.0.2.1" } },
+    })).status).toBe(403);
   });
 
   it("uses the configured operator policy for craft previews", async () => {
     const { app } = setup("builtin", "preview-test");
     const url = "/api/context/craft-refresh?rig=factory&diff=true";
     expect((await app.request(url)).status).toBe(401);
+    expect((await app.request(url, {}, { incoming: { socket: { remoteAddress: "127.0.0.1" } } })).status).toBe(401);
     const response = await app.request(url, operator);
     expect(response.status).toBe(200);
   });

@@ -222,8 +222,6 @@ interface DaemonRequestOptions {
 }
 
 interface DaemonClientOptions {
-  /** Registry-only requests use the selected entry even when OPENRIG_URL matches. */
-  headerSource?: "environment" | "registry";
   ownerProbe?: (baseUrl: string, timeoutMs?: number, signal?: AbortSignal) => Promise<LocalDaemonOwner>;
   fetchImpl?: typeof fetch;
   /** For a request allowed FETCH_HEADERS_TIMEOUT_MS or longer, which fetch would cut; default: fetchImpl when given, else
@@ -388,7 +386,8 @@ export class DaemonClient {
   private readonly principal?: DaemonClientOptions["principal"];
   private readonly fileRoots?: readonly string[] | null;
   /** OPENRIG_HEADERS_FILE: extra request headers for OPENRIG_URL's daemon (a sign-in door's pass in front of it, for example), in
-   *  hosts.yaml headers_file's format, read at each request. Only for the matching origin unless registry-only headers were selected. */
+   *  hosts.yaml headers_file's format, read at each request. Decided by ORIGIN: a client whose address is OPENRIG_URL's origin, however
+   *  it was built (no address, OPENRIG_URL passed on, or status's kept origin), sends them; any other address never does. */
   private readonly headersFile?: string;
 
   /** Isolated terminal tools require this home's durable identity, even on loopback. */
@@ -542,7 +541,7 @@ export class DaemonClient {
       }
     }
 
-    this.headersFile = options?.headerSource === "registry" ? undefined : headersFileFor(this.baseUrl);
+    this.headersFile = headersFileFor(this.baseUrl);
     this.fetchImpl = options?.fetchImpl ?? daemonFetch(this.baseUrl);
     this.longFetchImpl = options?.longFetchImpl ?? options?.fetchImpl ?? daemonFetch(this.baseUrl, nodeHttpFetch);
     this.ownerProbe = options?.ownerProbe ?? ((url, timeoutMs, signal) => assessLocalDaemonOwner(url, { fetchImpl: this.fetchImpl, timeoutMs, signal }));

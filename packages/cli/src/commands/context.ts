@@ -28,8 +28,7 @@ import { parse as parseYaml } from "yaml";
 import { assertSafeInstallRef, assertTreeHasNoSymlinks, assertDestinationNamespaceContained, validateContextPackManifestForInstall } from "../lib/context-install.js";
 import { addGitContext, inspectGitContext, updateGitContext } from "../lib/context-git.js";
 import { ConfigStore } from "../config-store.js";
-import { DaemonClient, formatDaemonHostForUrl, remoteDaemonClient } from "../client.js";
-import { hostRequestHeaders, loadHostRegistry, resolveHost } from "../host-registry.js";
+import { DaemonClient, formatDaemonHostForUrl } from "../client.js";
 import { enumArg, renderCaughtTransportError } from "../cli-error.js";
 import { getDaemonStatus, getDaemonUrl, startDaemon, statusGuardMessage } from "../daemon-lifecycle.js";
 import { daemonMayAnswer } from "../daemon-reachability.js";
@@ -600,37 +599,21 @@ Examples:
       }
     });
 
-  async function craftTarget(host?: string) {
-    if (host !== undefined) {
-      const registry = loadHostRegistry();
-      if (!registry.ok) throw new Error(registry.error);
-      const match = resolveHost(registry.registry, host);
-      if (!match.ok) throw new Error(match.error);
-      if (match.host.transport !== "http") throw new Error("Craft preview requires an HTTP host.");
-      const target = hostRequestHeaders(match.host);
-      if (!target.ok) throw new Error(target.error);
-      const client = remoteDaemonClient(url => new DaemonClient(url, { headerSource: "registry" }), match.host.url);
-      return { client, headers: target.headers };
-    }
-    return { client: await getClient(), headers: {} };
-  }
-
   cmd.command("craft-refresh")
     .description("Compare a rig's craft files with the installed built-in defaults")
     .requiredOption("--rig <name>", "Name of the rig whose template supplies the defaults")
-    .option("--host <id>", "Use a registered HTTP host and its headers for previews requiring operator authentication")
-    .option("--diff", "Show a unified diff from local to shipped (requires operator authentication)")
+    .option("--diff", "Show a unified diff from local to shipped")
     .option("--json", "JSON output")
-    .action(async (opts: { rig: string; host?: string; diff?: boolean; json?: boolean }) => {
+    .action(async (opts: { rig: string; diff?: boolean; json?: boolean }) => {
       try {
-        const { client, headers } = await craftTarget(opts.host);
+        const client = await getClient();
         const query = new URLSearchParams({ rig: opts.rig });
         if (opts.diff) query.set("diff", "true");
         type Preview =
           | { status: "incomparable"; reason: string }
           | { status: "comparable"; template: string; files: Array<{ path: string; status: string; diff?: string }> };
         const res = await client.get<Preview | { error: string }>(`/api/context/craft-refresh?${query}`,
-          { headers, redirect: "manual" });
+          { redirect: "manual" });
         if (res.data && "error" in res.data) throw new Error(res.data.error);
         if (res.status !== 200) throw new Error(`Daemon returned HTTP ${res.status}`);
         const preview = res.data;

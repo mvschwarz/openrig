@@ -839,7 +839,7 @@ Only Claude and Codex tenures can be woken.
 | `rig context list` | — | `--json` |
 | `rig context show <name-or-ref>` | — | `--json` |
 | `rig context preview <name-or-ref>` | — | `--json` |
-| `rig context craft-refresh` | — | `--rig <name>` **required**<br>`--host <id>`<br>`--diff`<br>`--json` |
+| `rig context craft-refresh` | — | `--rig <name>` **required**<br>`--diff`<br>`--json` |
 | `rig context get <name-or-ref>` | — | `--json` |
 | `rig context profile <name-or-ref>` | — | `--situation <situation>` **required**<br>`--runtime <runtime>`<br>`--profile <profile>`<br>`--budget <tokens>`<br>`--rig <rig>`<br>`--seat <seat>`<br>`--mission <mission>`<br>`--slice <slice>`<br>`--json` |
 | `rig context recap-write` | — | `--rig <rig>` (default: the calling seat's rig)<br>`--seat <seat>` (default: the calling seat; the part of its session name before `@`)<br>`--file <path>` **required** |

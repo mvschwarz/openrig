@@ -107,7 +107,6 @@ describe("rig context CLI (PL-014)", () => {
   let port: number;
   let composeLog: Array<{ outRef?: string; sources?: Array<{ path: string; label: string }> }>;
   let deleteLog: string[];
-  let craftAuthorization: string | undefined;
 
   beforeAll(async () => {
     composeLog = [];
@@ -118,7 +117,6 @@ describe("rig context CLI (PL-014)", () => {
       req.on("end", () => {
         const url = req.url ?? "";
         if (url === "/api/context/craft-refresh?rig=product+team&diff=true" && req.method === "GET") {
-          craftAuthorization = req.headers.authorization;
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ status: "comparable", template: "factory",
             files: [{ path: "CRAFT.md", status: "differs", diff: "-local\n+shipped\n" }] }));
@@ -211,53 +209,6 @@ describe("rig context CLI (PL-014)", () => {
     expect(result.exitCode).toBeUndefined();
     expect(JSON.parse(result.logs.join(""))).toEqual({ status: "comparable", template: "factory",
       files: [{ path: "CRAFT.md", status: "differs", diff: "-local\n+shipped\n" }] });
-  });
-
-  it.each(["127.0.0.1", "127.0.0.2"])("does not attach the shell operator token for %s", async (host) => {
-    const home = mkdtempSync(join(tmpdir(), "craft-home-"));
-    const url = `http://${host}:${port}`;
-    vi.stubEnv("OPENRIG_HOME", home);
-    vi.stubEnv("OPENRIG_URL", url);
-    vi.stubEnv("OPENRIG_AUTH_BEARER_TOKEN", "local-fixture");
-    try {
-      writeFileSync(join(home, "daemon.json"), JSON.stringify({ pid: process.pid, host, port }));
-      const client = new DaemonClient(url);
-      vi.spyOn(client, "isLocalInstance").mockResolvedValue(true);
-      const get = vi.spyOn(client, "get").mockResolvedValue({ status: 200, data: { status: "comparable", files: [] } });
-      const cmd = new Command().addCommand(contextCommand({ ...runningDeps(port), clientFactory: () => client }));
-      await captureLogs(async () => {
-        await cmd.parseAsync(["node", "rig", "context", "craft-refresh", "--rig", "product"]);
-      });
-      expect(get).toHaveBeenCalledOnce();
-      expect(get.mock.calls[0]![1]?.headers?.Authorization).toBeUndefined();
-    } finally {
-      vi.unstubAllEnvs();
-      rmSync(home, { recursive: true, force: true });
-    }
-  });
-
-  it("uses only the selected registry entry for a named craft host", async () => {
-    const home = mkdtempSync(join(tmpdir(), "craft-registry-"));
-    vi.stubEnv("OPENRIG_HOME", home);
-    vi.stubEnv("OPENRIG_AUTH_BEARER_TOKEN", "local-fixture");
-    vi.stubEnv("CRAFT_TEST_TOKEN", "remote-fixture");
-    try {
-      const url = `http://127.0.0.1:${port}`;
-      vi.stubEnv("OPENRIG_URL", url);
-      vi.stubEnv("OPENRIG_HEADERS_FILE", join(home, "missing-environment-headers.json"));
-      writeFileSync(join(home, "hosts.yaml"), JSON.stringify({
-        hosts: [{ id: "preview", transport: "http", url, bearer_env: "CRAFT_TEST_TOKEN" }],
-      }));
-      craftAuthorization = undefined;
-      const result = await captureLogs(async () => {
-        await makeCmd().parseAsync(["node", "rig", "context", "craft-refresh", "--rig", "product team", "--diff", "--json", "--host", "preview"]);
-      });
-      expect(result.errLogs).toEqual([]);
-      expect(craftAuthorization).toBe("Bearer remote-fixture");
-    } finally {
-      vi.unstubAllEnvs();
-      rmSync(home, { recursive: true, force: true });
-    }
   });
 
   function writePack(manifest: string): string {
