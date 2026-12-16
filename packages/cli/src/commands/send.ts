@@ -637,7 +637,7 @@ agent@rig@host is sugar for --host when the suffix is a REGISTERED host id
       // return alone when --verify asked for consumption.
       let effect: EffectCheck | undefined;
       if (opts.verify && res.status < 400) {
-        effect = await classifyDeliveryEffect(client, session, stagedIdentityFor(payload, res.data["envelopeOmitted"] ? payload : outboundText), waitForIdleMs, res.data["promptInteraction"], opts.dangerouslyInteract, res.data["submission"]);
+        effect = await classifyDeliveryEffect(client, session, stagedIdentityFor(payload, res.data["envelopeOmitted"] ? payload : outboundText), waitForIdleMs, res.data["promptInteraction"], opts.dangerouslyInteract, res.data["submission"], res.data["verified"]);
       }
 
       if (opts.json) {
@@ -757,6 +757,7 @@ async function classifyDeliveryEffect(
   promptInteraction?: unknown,
   dangerouslyInteract = false,
   submission?: unknown,
+  daemonVerified?: unknown,
 ): Promise<EffectCheck> {
   // A prompt answer can consume itself and advance to another menu. Never
   // let generic residual matching turn observational verification into a key.
@@ -770,7 +771,9 @@ async function classifyDeliveryEffect(
   // The agent's own report that it took this message (#14: Claude's UserPromptSubmit hook; Codex's report once its box
   // reads empty) outranks a screen read taken after it. A box still redrawing, or this detector's looser match than the
   // daemon's, would only turn a taken message into a refused Enter, so no screen check and no extra Enter.
-  if (submission === "reported") return { checked: true, state: "agent-reported" };
+  // Unless the daemon's own configured check (transport.verify_input_box) still said verified: false: a report doesn't
+  // overrule that negative, so the staged check and its guarded Enter run as for any unconfirmed send.
+  if (submission === "reported" && daemonVerified !== false) return { checked: true, state: "agent-reported" };
   const probe = await detectStagedAtPrompt(client, session, identity);
   if (probe.state === "unchecked") return { checked: false, why: probe.why };
   if (probe.state === "not-staged") return { checked: true, state: "no-staged-residual" };
@@ -1258,9 +1261,9 @@ async function runFanOutSend(params: {
   let effects: Array<{ sessionName: string; effect: EffectCheck }> | undefined;
   if (opts.verify && res.status < 400) {
     effects = [];
-    const okRecipients = ((res.data["results"] as Array<{ sessionName: string; ok: boolean; outcome?: string; runnerReceipt?: NativeSendReceipt; promptInteraction?: unknown; submission?: unknown }> | undefined) ?? []).filter((r) => r.ok && r.outcome !== "retained" && !r.runnerReceipt && r.sessionName);
+    const okRecipients = ((res.data["results"] as Array<{ sessionName: string; ok: boolean; outcome?: string; runnerReceipt?: NativeSendReceipt; promptInteraction?: unknown; submission?: unknown; verified?: unknown }> | undefined) ?? []).filter((r) => r.ok && r.outcome !== "retained" && !r.runnerReceipt && r.sessionName);
     for (const r of okRecipients) {
-      effects.push({ sessionName: r.sessionName, effect: await classifyDeliveryEffect(client, r.sessionName, stagedIdentityFor(message, message), undefined, r.promptInteraction, opts.dangerouslyInteract, r.submission) });
+      effects.push({ sessionName: r.sessionName, effect: await classifyDeliveryEffect(client, r.sessionName, stagedIdentityFor(message, message), undefined, r.promptInteraction, opts.dangerouslyInteract, r.submission, r.verified) });
     }
   }
   const effectBySeat = new Map((effects ?? []).map((e) => [e.sessionName, e.effect]));

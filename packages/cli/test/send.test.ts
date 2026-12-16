@@ -680,6 +680,70 @@ describe("Send CLI", () => {
     }
   });
 
+  // Under transport.verify_input_box the daemon can report Claude's submission and still say verified: false
+  // (session-transport.ts: that setting's own rule decides). The report doesn't overrule the negative: the staged check
+  // and its one guarded Enter still run, and the send stays unconfirmed (exit 1).
+  it.each([false, true])("a reported send the daemon's own check still calls unverified keeps the staged check and stays unconfirmed (json: %s)", async json => {
+    const session = "dev-impl@my-rig";
+    let submits = 0;
+    const requests: string[] = [];
+    const client = {
+      post: async (path: string, body: Record<string, unknown>) => {
+        requests.push(path);
+        if (path === "/api/transport/capture") return { status: 200, data: { ok: true, sessionName: session, content: claudeBox("make test") } };
+        if (body["submitOnly"]) { submits++; return stagedMismatch(session); }
+        return { status: 200, data: { ok: true, sessionName: session, submission: "reported", verified: false, outcome: "rendered-unconfirmed" } };
+      },
+    } as unknown as DaemonClient;
+    const { logs, exitCode } = await captureLogs(() => makeCmd({ ...runningDeps(port), clientFactory: () => client }).parseAsync([
+      "node", "rig", "send", session, "make test", "--verify", ...(json ? ["--json"] : []),
+    ]));
+    expect(requests).toContain("/api/transport/capture");
+    expect(submits).toBe(1);
+    expect(exitCode).toBe(1);
+    if (json) {
+      const out = JSON.parse(logs.find(line => line.trim().startsWith("{")) ?? "{}");
+      expect(out).toMatchObject({ submission: "reported", verified: false, effectCheck: { checked: true, state: "staged", remedy: "submit-refused", reason: "staged_mismatch" } });
+      expect(out.outcome).not.toBe("delivered");
+      expect(out.effectCheck.state).not.toBe("agent-reported");
+    } else {
+      expect(logs.join("\n")).toContain("Delivery: unconfirmed");
+      expect(logs).not.toContain("Verified: yes");
+    }
+  });
+
+  it.each([false, true])("fan-out --verify: a recipient reported but unverified by the daemon's own check keeps the staged check and isn't counted delivered (json: %s)", async json => {
+    const captured: string[] = [];
+    let submits = 0;
+    const client = {
+      post: async (route: string, body: Record<string, unknown>) => {
+        if (route === "/api/transport/broadcast") return { status: 200, data: { total: 2, sent: 2, failed: 0, results: [
+          { sessionName: "worker@test", ok: true, submission: "reported", verified: false, outcome: "rendered-unconfirmed" },
+          { sessionName: "sibling@test", ok: true },
+        ] } };
+        if (route === "/api/transport/capture") {
+          captured.push(String(body["session"]));
+          return { status: 200, data: { ok: true, content: body["session"] === "worker@test" ? claudeBox("make test") : claudeBox("") } };
+        }
+        if (body["submitOnly"]) { submits++; return stagedMismatch(String(body["session"])); }
+        throw new Error("unexpected request");
+      },
+    } as unknown as DaemonClient;
+    const { logs, exitCode } = await captureLogs(() => makeCmd({ ...runningDeps(port), clientFactory: () => client }).parseAsync([
+      "node", "rig", "send", "--to", "worker@test,sibling@test", "make test", "--verify", ...(json ? ["--json"] : []),
+    ]));
+    expect(captured).toEqual(["worker@test", "sibling@test"]);
+    expect(submits).toBe(1);
+    expect(exitCode).toBe(1);
+    if (json) {
+      const out = JSON.parse(logs.find(line => line.trim().startsWith("{")) ?? "{}");
+      expect(out).toMatchObject({ sent: 1, failed: 1 });
+      expect(out.effectChecks[0]).toMatchObject({ sessionName: "worker@test", effect: { checked: true, state: "staged" } });
+    } else {
+      expect(logs.join("\n")).not.toContain("2/2 delivered");
+    }
+  });
+
   it.each([false, true])("a guarded Enter the daemon refuses, on a send it couldn't confirm, reads unconfirmed and may have arrived, never refused (json: %s)", async json => {
     const session = "dev-impl@my-rig";
     let submits = 0;

@@ -400,8 +400,10 @@ Routes: `packages/daemon/src/routes/{transport,transcripts,ask,chat,whoami}.ts`
    pane shows the expected staged text), and ends `staged-not-consumed` with
    exit code 1 if it is still there. When the send's result already says
    `submission: "reported"` (the seat's own record that it took a prompt after
-   this send's Enter; on Claude Code that record isn't tied to this message's
-   text), it does neither and says so. A retry the daemon refuses reads `unconfirmed`
+   the watch was armed; on Claude Code that record isn't tied to this message's
+   text), it does neither and says so, unless the daemon's own check under
+   `transport.verify_input_box` still says `verified: false`: a report doesn't
+   overrule that, so the check and its one guarded Enter run as above. A retry the daemon refuses reads `unconfirmed`
    (exit code 1): the message may have arrived, so the line says not to send it
    again and to check with `rig capture`.
 7. Honest result with reason on failure. Reasons missing from the send
