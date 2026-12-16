@@ -6724,7 +6724,7 @@ export class QueueRepository {
     return this.db.transaction(() => ({
       item: this.getById(qitemId),
       wake: this.wakeRepo.getStatus(qitemId),
-    }))();
+    }))(); // not deferred: getById's waiting view runs seat-activity arbitration, which can emit an event
   }
 
   /** For parked diagnosis only (see QueueWakeRepository.servedByOwnRepeatingReminder). */

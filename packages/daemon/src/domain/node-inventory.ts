@@ -2080,7 +2080,8 @@ export function deriveCanonicalFromEntry(entry: NodeInventoryEntry): string | nu
 }
 
 export function readAssignedWorkBySession(db: Database.Database): Map<string, AssignedWorkCounts> {
-  // The aggregate and notice subtraction must observe one snapshot, including with another connection writing.
+  // The aggregate and notice subtraction must observe one snapshot, including with another connection writing. A read
+  // only, so deferred: it takes no writer.
   return db.transaction(() => {
     const rows = db.prepare(`
       SELECT destination_session,
@@ -2126,7 +2127,7 @@ export function readAssignedWorkBySession(db: Database.Database): Map<string, As
       });
     }
     return out;
-  })();
+  }).deferred();
 }
 
 /**
