@@ -7,7 +7,7 @@ import { createServer, type RequestListener, type Server } from "node:http";
 import { WebSocket, WebSocketServer } from "ws";
 import { afterEach, expect, it, vi } from "vitest";
 import {
-  closeHttpServer, closeWebSocketServer, createDaemonShutdown, SHUTDOWN_PENDING_REQUESTS_LISTED, trackHttpServerResponses,
+  barePath, closeHttpServer, closeWebSocketServer, createDaemonShutdown, SHUTDOWN_PENDING_REQUESTS_LISTED, trackHttpServerResponses,
   type DaemonShutdownReceipt,
 } from "../src/daemon-shutdown.js";
 
@@ -218,4 +218,49 @@ it("leaves the timeout, its failure text and the exit code as they were", async 
     failures: [{ phase: "held", error: "whole-shutdown budget exhausted (120ms); pending effects are unverified" }] });
   expect(receipt.phases).toEqual([{ name: "held", startMs: expect.any(Number), elapsedMs: null, result: "pending" }]);
   expect(f.markClean).not.toHaveBeenCalled();
+});
+
+it("keeps only the path of an absolute-form target: no scheme, user info, host, query or fragment", async () => {
+  const { server, port } = await listening(() => { /* holds */ });
+  const targets = [
+    "http://admin:SECRET-PASS@internal.example:8080/api/queue/q1?token=SECRET#f",
+    "HTTPS://SECRET-USER@example/",
+    "http://SECRET-HOST.example",
+    "*",
+  ];
+  for (const target of targets) {
+    const socket = await rawClient(port);
+    socket.write(`${target === "*" ? "OPTIONS" : "GET"} ${target} HTTP/1.1\r\nHost: x\r\n\r\n`);
+  }
+  await sleep(50);
+  const f = fixture([["connections", () => closeHttpServer(server)]], 300);
+  f.shutdown("SIGTERM");
+  expect(await f.exitCode).toBe(1);
+  const raw = fs.readFileSync(path.join(dirs.at(-1)!, "daemon-shutdown.json"), "utf8");
+  expect(raw).not.toMatch(/SECRET|admin|example|token|https?:/i);
+  const http = JSON.parse(raw).pendingCloses[0];
+  expect(http.requests.map((r: { path: string }) => r.path).sort()).toEqual(["*", "/", "/", "/api/queue/q1"]);
+});
+
+it.each([
+  ["/a/b?x=1#y", "/a/b"], ["http://u:p@h:1/a?x", "/a"], ["ws://h", "/"], ["host.example:443", "(non-path target)"],
+  ["*", "*"], ["", "(non-path target)"], ["/" + "p".repeat(400), "/" + "p".repeat(199)],
+])("reduces the target %s to %s", (target, expected) => {
+  expect(barePath(target)).toBe(expected);
+});
+
+it("reads the WebSocket client count without visiting the clients at timeout", async () => {
+  const total = 20_000;
+  let visits = 0;
+  const members = Array.from({ length: total }, () => ({ close: () => {}, terminate: () => {} }));
+  const clients = {
+    size: total,
+    *[Symbol.iterator]() { for (const member of members) { visits++; yield member; } },
+  };
+  const f = fixture([["connections", () => closeWebSocketServer({ clients, close: () => { /* never settles */ } }, 20)]], 200);
+  f.shutdown("SIGTERM");
+  expect(await f.exitCode).toBe(1);
+  // The close itself visits every client twice, as before (going-away close, then terminate after the grace).
+  expect(visits).toBe(2 * total);
+  expect(f.receipt().pendingCloses).toEqual([expect.objectContaining({ kind: "websocket", openClients: total, terminateSent: true })]);
 });

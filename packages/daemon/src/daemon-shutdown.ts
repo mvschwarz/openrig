@@ -72,10 +72,18 @@ function describePendingCloses(): ShutdownPendingClose[] {
     try { return describe(); } catch (error) { return { kind: "unknown" as const, error: String(error).slice(0, SHUTDOWN_PATH_CHARS) }; }
   });
 }
-/** Method and bare path only: no query string, fragment, headers or body. */
+/** Method and bare path only: no scheme, authority (user info, host), query string, fragment, headers or body. */
 function requestLine(request: unknown): { method: string; path: string } {
   const { method, url } = (request ?? {}) as { method?: unknown; url?: unknown };
-  return { method: String(method ?? "").slice(0, 16), path: String(url ?? "").split(/[?#]/, 1)[0]!.slice(0, SHUTDOWN_PATH_CHARS) };
+  return { method: String(method ?? "").slice(0, 16), path: barePath(String(url ?? "")) };
+}
+export function barePath(target: string): string {
+  // An absolute-form target (http://user:pass@host/p) keeps only its path; any other form that isn't a path ("*",
+  // host:port) is reported as that kind, never as text.
+  const absolute = /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i.exec(target);
+  const rest = absolute ? target.slice(absolute[0].length) || "/" : target;
+  if (!rest.startsWith("/")) return rest === "*" ? "*" : "(non-path target)";
+  return rest.split(/[?#]/, 1)[0]!.slice(0, SHUTDOWN_PATH_CHARS);
 }
 const elapsed = (sinceMs: number) => Math.round(performance.now() - sinceMs);
 
@@ -215,7 +223,7 @@ function listenerLabel(server: ServerShutdownHandle): string | null {
 }
 
 interface WebSocketServerShutdownHandle {
-  clients: Iterable<{ close(code?: number, reason?: string): void; terminate(): void }>;
+  clients: Iterable<{ close(code?: number, reason?: string): void; terminate(): void }> & { size?: number };
   close(callback: (error?: Error) => void): unknown;
 }
 
@@ -228,8 +236,9 @@ export function closeWebSocketServer(server: WebSocketServerShutdownHandle, grac
     let terminateSent = false;
     let serverClosed = false;
     const describe = (): ShutdownPendingClose => {
-      let openClients: number | null = 0;
-      try { for (const _client of server.clients) openClients++; } catch { openClients = null; }
+      // The client set's size, read without visiting a client; a collection without one counts as unknown.
+      let openClients: number | null = null;
+      try { if (typeof server.clients.size === "number") openClients = server.clients.size; } catch { /* unknown */ }
       return { kind: "websocket", closeAgeMs: elapsed(closeBeganMs), serverClosed, terminateSent, openClients };
     };
     pendingCloses.add(describe);
