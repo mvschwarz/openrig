@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// Generated from regen-edge-digests.mts by npm run generate:script-entries.
 // Disk-truth regen of scripts/skill-edge-digests.generated.json.
 //
 // Recomputes every edge's file-integrity hashes from the files ON DISK, using the in-repo (already
@@ -15,21 +16,15 @@
 // blessed by a regen.
 //
 // Usage: node scripts/regen-edge-digests.mjs   (writes in place; run when folded skill edges drift)
-
 import { readFileSync, writeFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildEdgeDigests } from "../packages/daemon/scripts/gen-control-plane-json.mjs";
-
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 const layoutPath = join(repoRoot, "scripts/skill-edge-layout.generated.json");
 const outPath = join(repoRoot, "scripts/skill-edge-digests.generated.json");
-
 const layout = JSON.parse(readFileSync(layoutPath, "utf8"));
 const digests = buildEdgeDigests({ repoRoot, layout });
 writeFileSync(outPath, `${JSON.stringify(digests, null, 2)}\n`);
-
 const fileCount = Object.values(digests.edges).reduce((n, files) => n + Object.keys(files).length, 0);
-console.log(
-  `Regenerated ${outPath} from disk: ${Object.keys(digests.edges).length} edges, ${fileCount} files.`,
-);
+console.log(`Regenerated ${outPath} from disk: ${Object.keys(digests.edges).length} edges, ${fileCount} files.`);

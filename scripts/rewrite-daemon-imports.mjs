@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// Generated from rewrite-daemon-imports.mts by npm run generate:script-entries.
 // Packaging step (build-package.sh): point the CLI's and TUI's compiled imports and declarations of
 // `@openrig/daemon/<subpath>` at the daemon copy the CLI package already ships in
 // `daemon/dist`, so the published package has no dependency on the unpublished
@@ -13,157 +14,156 @@
 // non-literal `import()`/`require()` argument naming the package, and on any daemon
 // import left afterwards. Running it twice is a no-op. Source imports and development
 // resolution are unchanged.
-
 import { readFileSync, writeFileSync, readdirSync, statSync, existsSync, realpathSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
-
 const PACKAGE = "@openrig/daemon";
 const isPackageSpecifier = (value, pkg) => value === pkg || value.startsWith(`${pkg}/`);
-
 // One package's module specifiers in one file, from its syntax tree.
 function daemonSpecifiers(text, file, pkg = PACKAGE) {
-  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, file.endsWith(".d.ts") ? ts.ScriptKind.TS : ts.ScriptKind.JS);
-  if (source.parseDiagnostics.length > 0) {
-    throw new Error(`${file}: cannot parse (${source.parseDiagnostics[0].messageText})`);
-  }
-  const found = [];
-  const visit = (node) => {
-    let literal;
-    if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier) {
-      literal = node.moduleSpecifier;
-    } else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) {
-      literal = node.argument.literal;
-    } else if (ts.isCallExpression(node)
-      && (node.expression.kind === ts.SyntaxKind.ImportKeyword
-        || (ts.isIdentifier(node.expression) && node.expression.text === "require"))) {
-      const argument = node.arguments[0];
-      if (argument && ts.isStringLiteralLike(argument)) literal = argument;
-      else if (argument && argument.getText(source).includes(pkg)) {
-        throw new Error(`${file}: cannot rewrite non-literal module argument ${argument.getText(source)}`);
-      }
-    }
-    if (literal && ts.isStringLiteralLike(literal) && isPackageSpecifier(literal.text, pkg)) {
-      found.push({ value: literal.text, start: literal.getStart(source), end: literal.getEnd() });
-    }
-    ts.forEachChild(node, visit);
-  };
-  visit(source);
-  return found;
+    const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, file.endsWith(".d.ts") ? ts.ScriptKind.TS : ts.ScriptKind.JS);
+    // The compiler attaches parser diagnostics to SourceFile at runtime.
+    const diagnostic = source.parseDiagnostics[0];
+    if (diagnostic)
+        throw new Error(`${file}: cannot parse (${diagnostic.messageText})`);
+    const found = [];
+    const visit = (node) => {
+        let literal;
+        if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier) {
+            literal = node.moduleSpecifier;
+        }
+        else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) {
+            literal = node.argument.literal;
+        }
+        else if (ts.isCallExpression(node)
+            && (node.expression.kind === ts.SyntaxKind.ImportKeyword
+                || (ts.isIdentifier(node.expression) && node.expression.text === "require"))) {
+            const argument = node.arguments[0];
+            if (argument && ts.isStringLiteralLike(argument))
+                literal = argument;
+            else if (argument && argument.getText(source).includes(pkg)) {
+                throw new Error(`${file}: cannot rewrite non-literal module argument ${argument.getText(source)}`);
+            }
+        }
+        if (literal && ts.isStringLiteralLike(literal) && isPackageSpecifier(literal.text, pkg)) {
+            found.push({ value: literal.text, start: literal.getStart(source), end: literal.getEnd() });
+        }
+        ts.forEachChild(node, visit);
+    };
+    visit(source);
+    return found;
 }
-
 export function loadSubpathTargets(daemonPackageJsonPath) {
-  const exportsMap = JSON.parse(readFileSync(daemonPackageJsonPath, "utf8")).exports ?? {};
-  const targets = new Map();
-  for (const [key, value] of Object.entries(exportsMap)) {
-    const target = typeof value === "string" ? value : value?.import;
-    if (typeof target === "string") targets.set(key, target);
-  }
-  return targets;
+    const manifest = JSON.parse(readFileSync(daemonPackageJsonPath, "utf8"));
+    const exportsMap = manifest.exports ?? {};
+    const targets = new Map();
+    for (const [key, value] of Object.entries(exportsMap)) {
+        const target = typeof value === "string" ? value : value?.import;
+        if (typeof target === "string")
+            targets.set(key, target);
+    }
+    return targets;
 }
-
 // Rewrites one file's text. `targetFor(subpath)` returns the absolute target path or throws.
 export function rewriteSource(text, file, targetFor, pkg = PACKAGE) {
-  const found = daemonSpecifiers(text, file, pkg);
-  let output = text;
-  // Replace from the end so earlier offsets stay valid; keep each literal's own quotes.
-  for (const { value, start, end } of [...found].reverse()) {
-    const target = targetFor(value.slice(pkg.length), file);
-    let specifier = relative(dirname(file), target).split(sep).join("/");
-    if (!specifier.startsWith(".")) specifier = `./${specifier}`;
-    output = `${output.slice(0, start + 1)}${specifier}${output.slice(end - 1)}`;
-  }
-  return { output, count: found.length };
+    const found = daemonSpecifiers(text, file, pkg);
+    let output = text;
+    // Replace from the end so earlier offsets stay valid; keep each literal's own quotes.
+    for (const { value, start, end } of [...found].reverse()) {
+        const target = targetFor(value.slice(pkg.length), file);
+        let specifier = relative(dirname(file), target).split(sep).join("/");
+        if (!specifier.startsWith("."))
+            specifier = `./${specifier}`;
+        output = `${output.slice(0, start + 1)}${specifier}${output.slice(end - 1)}`;
+    }
+    return { output, count: found.length };
 }
-
 export function remainingDaemonImports(text, file = "<input>", pkg = PACKAGE) {
-  return daemonSpecifiers(text, file, pkg).map(({ value }) => value);
+    return daemonSpecifiers(text, file, pkg).map(({ value }) => value);
 }
-
 function moduleFiles(root) {
-  if (!existsSync(root)) return [];
-  const files = [];
-  for (const entry of readdirSync(root)) {
-    const path = join(root, entry);
-    if (statSync(path).isDirectory()) files.push(...moduleFiles(path));
-    else if (path.endsWith(".js") || path.endsWith(".d.ts")) files.push(path);
-  }
-  return files;
+    if (!existsSync(root))
+        return [];
+    const files = [];
+    for (const entry of readdirSync(root)) {
+        const path = join(root, entry);
+        if (statSync(path).isDirectory())
+            files.push(...moduleFiles(path));
+        else if (path.endsWith(".js") || path.endsWith(".d.ts"))
+            files.push(path);
+    }
+    return files;
 }
-
 // Rewrites one unpublished package's imports in the staged roots to the copy staged in `stagedDir`.
 export function rewritePackageImports({ pkg, label, stagedDir, packageJsonPath, roots }) {
-  const targets = loadSubpathTargets(packageJsonPath);
-  const targetFor = (subpath, file) => {
-    const target = targets.get(`.${subpath}`);
-    if (!target) {
-      throw new Error(`${file}: ${pkg}${subpath} has no entry in the ${label} exports map`);
+    const targets = loadSubpathTargets(packageJsonPath);
+    const targetFor = (subpath, file) => {
+        const target = targets.get(`.${subpath}`);
+        if (!target) {
+            throw new Error(`${file}: ${pkg}${subpath} has no entry in the ${label} exports map`);
+        }
+        const absolute = resolve(stagedDir, target);
+        if (!existsSync(absolute)) {
+            throw new Error(`${file}: ${pkg}${subpath} maps to ${target}, which is not staged at ${absolute}`);
+        }
+        return absolute;
+    };
+    let rewritten = 0;
+    let files = 0;
+    for (const file of roots.flatMap(moduleFiles)) {
+        const text = readFileSync(file, "utf8");
+        const { output, count } = rewriteSource(text, file, targetFor, pkg);
+        if (count === 0)
+            continue;
+        writeFileSync(file, output);
+        rewritten += count;
+        files += 1;
     }
-    const absolute = resolve(stagedDir, target);
-    if (!existsSync(absolute)) {
-      throw new Error(`${file}: ${pkg}${subpath} maps to ${target}, which is not staged at ${absolute}`);
-    }
-    return absolute;
-  };
-
-  let rewritten = 0;
-  let files = 0;
-  for (const file of roots.flatMap(moduleFiles)) {
-    const text = readFileSync(file, "utf8");
-    const { output, count } = rewriteSource(text, file, targetFor, pkg);
-    if (count === 0) continue;
-    writeFileSync(file, output);
-    rewritten += count;
-    files += 1;
-  }
-
-  const left = roots.flatMap(moduleFiles).flatMap((file) =>
-    remainingDaemonImports(readFileSync(file, "utf8"), file, pkg).map((found) => `${file}: ${found}`));
-  if (left.length > 0) throw new Error(`${label} imports left after rewrite:\n${left.join("\n")}`);
-  return { rewritten, files };
+    const left = roots.flatMap(moduleFiles).flatMap((file) => remainingDaemonImports(readFileSync(file, "utf8"), file, pkg).map((found) => `${file}: ${found}`));
+    if (left.length > 0)
+        throw new Error(`${label} imports left after rewrite:\n${left.join("\n")}`);
+    return { rewritten, files };
 }
-
 export function rewriteDaemonImports({ cliDir, daemonPackageJsonPath }) {
-  return rewritePackageImports({
-    pkg: PACKAGE, label: "daemon", stagedDir: join(cliDir, "daemon"), packageJsonPath: daemonPackageJsonPath,
-    roots: [join(cliDir, "dist"), join(cliDir, "tui", "dist")],
-  });
+    return rewritePackageImports({
+        pkg: PACKAGE, label: "daemon", stagedDir: join(cliDir, "daemon"), packageJsonPath: daemonPackageJsonPath,
+        roots: [join(cliDir, "dist"), join(cliDir, "tui", "dist")],
+    });
 }
-
 // The shipped daemon imports @openrig/work-rules too, so its staged copy is one of the roots.
 export function rewriteWorkRulesImports({ cliDir, workRulesPackageJsonPath }) {
-  return rewritePackageImports({
-    pkg: "@openrig/work-rules", label: "work-rules", stagedDir: join(cliDir, "work-rules"), packageJsonPath: workRulesPackageJsonPath,
-    roots: [join(cliDir, "dist"), join(cliDir, "tui", "dist"), join(cliDir, "daemon", "dist")],
-  });
+    return rewritePackageImports({
+        pkg: "@openrig/work-rules", label: "work-rules", stagedDir: join(cliDir, "work-rules"), packageJsonPath: workRulesPackageJsonPath,
+        roots: [join(cliDir, "dist"), join(cliDir, "tui", "dist"), join(cliDir, "daemon", "dist")],
+    });
 }
-
 // Run only when executed directly. Compare real file paths, not a hand-built URL:
 // import.meta.url is percent-encoded (spaces, "#") and names the symlink-resolved file.
 function invokedDirectly() {
-  try {
-    return Boolean(process.argv[1]) && fileURLToPath(import.meta.url) === realpathSync(process.argv[1]);
-  } catch {
-    return false; // argv[1] is not an existing file, so this module was imported, not run
-  }
+    try {
+        return process.argv[1] !== undefined && fileURLToPath(import.meta.url) === realpathSync(process.argv[1]);
+    }
+    catch {
+        return false; // argv[1] is not an existing file, so this module was imported, not run
+    }
 }
-
 if (invokedDirectly()) {
-  const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-  try {
-    const { rewritten, files } = rewriteDaemonImports({
-      cliDir: join(repoRoot, "packages", "cli"),
-      daemonPackageJsonPath: join(repoRoot, "packages", "daemon", "package.json"),
-    });
-    console.log(`Rewrote ${rewritten} @openrig/daemon import(s) in ${files} file(s) to the shipped daemon/dist.`);
-    const rules = rewriteWorkRulesImports({
-      cliDir: join(repoRoot, "packages", "cli"),
-      workRulesPackageJsonPath: join(repoRoot, "packages", "work-rules", "package.json"),
-    });
-    console.log(`Rewrote ${rules.rewritten} @openrig/work-rules import(s) in ${rules.files} file(s) to the shipped work-rules/dist.`);
-  } catch (error) {
-    console.error(`rewrite-daemon-imports: ${error.message}`);
-    process.exitCode = 1;
-  }
+    const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+    try {
+        const { rewritten, files } = rewriteDaemonImports({
+            cliDir: join(repoRoot, "packages", "cli"),
+            daemonPackageJsonPath: join(repoRoot, "packages", "daemon", "package.json"),
+        });
+        console.log(`Rewrote ${rewritten} @openrig/daemon import(s) in ${files} file(s) to the shipped daemon/dist.`);
+        const rules = rewriteWorkRulesImports({
+            cliDir: join(repoRoot, "packages", "cli"),
+            workRulesPackageJsonPath: join(repoRoot, "packages", "work-rules", "package.json"),
+        });
+        console.log(`Rewrote ${rules.rewritten} @openrig/work-rules import(s) in ${rules.files} file(s) to the shipped work-rules/dist.`);
+    }
+    catch (error) {
+        console.error(`rewrite-daemon-imports: ${error instanceof Error ? error.message : String(error)}`);
+        process.exitCode = 1;
+    }
 }
