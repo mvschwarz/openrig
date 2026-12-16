@@ -1337,10 +1337,14 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // Runtime --version/--help probes are bounded and end their process group: startup awaits the Codex probe
   // before it listens (fresh DB), so a hung binary must not hold it. An injected test exec keeps probing as given.
   const runtimeVerifier = new RuntimeVerifier({ exec, db, ...(opts?.tmuxExec ? {} : { probeExec: boundedProbeExec() }) });
+  let codexVersionProbe: Promise<string | undefined> | undefined;
   const resolveCodexVersion = async (): Promise<string | undefined> => {
-    const row = db.prepare("SELECT version FROM runtime_verifications WHERE runtime = 'codex' ORDER BY verified_at DESC LIMIT 1").get() as { version: string | null } | undefined;
-    if (row?.version) return row.version;
-    try { return (await runtimeVerifier.verifyCodex()).version ?? undefined; } catch { return undefined; }
+    if (!codexVersionProbe) {
+      codexVersionProbe = (async () => {
+        try { return (await runtimeVerifier.verifyCodex()).version ?? undefined; } catch { return undefined; }
+      })().finally(() => { codexVersionProbe = undefined; });
+    }
+    return codexVersionProbe;
   };
   const probeRegistry = new RequirementsProbeRegistry(exec);
   if (process.platform === "win32" && !opts?.tmuxExec && !opts?.argvExec) {
