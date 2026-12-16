@@ -467,11 +467,11 @@ export class ReviewGatherer {
           (id) =>
             this.db
               .prepare(
-                `SELECT qitem_id, state, destination_session, ts_created, claimed_at, closure_required_at
+                `SELECT qitem_id, state, destination_session, ts_created, claimed_at, closure_required_at, tags
                  FROM queue_items WHERE qitem_id = ?`,
               )
               .get(id) as
-              | { qitem_id: string; state: string; destination_session: string; ts_created: string; claimed_at: string | null; closure_required_at: string | null }
+              | { qitem_id: string; state: string; destination_session: string; ts_created: string; claimed_at: string | null; closure_required_at: string | null; tags: string | null }
               | undefined,
         );
         const frontierRefsNonOpenPacket =
@@ -500,15 +500,20 @@ export class ReviewGatherer {
         );
         const item = this.db
           .prepare(
-            `SELECT qitem_id, destination_session, tier, ts_created, summary, state, blocked_on
+            `SELECT qitem_id, destination_session, tier, ts_created, summary, state, blocked_on, tags
              FROM queue_items
              WHERE state IN ('pending','in-progress','blocked')
                AND tags LIKE ? AND tags LIKE ?
              ORDER BY ts_created DESC LIMIT 1`,
           )
           .get(`%"instance:${row.instance_id}"%`, `%"workflow-exception"%`) as
-          | { qitem_id: string; destination_session: string; tier: string | null; ts_created: string; summary: string | null; state: string; blocked_on: string | null }
+          | { qitem_id: string; destination_session: string; tier: string | null; ts_created: string; summary: string | null; state: string; blocked_on: string | null; tags: string | null }
           | undefined;
+        const scopeTagSets: Array<string | null> = [
+          item?.tags ?? null,
+          ...packets.filter((p) => p !== undefined).map((p) => p!.tags),
+        ];
+        if (!scopeTagSets.every((tags) => this.rowProjectMatches(tags))) continue;
         out.push({
           instanceId: row.instance_id,
           workflowName: row.workflow_name,
@@ -928,6 +933,7 @@ export class ReviewGatherer {
       `SELECT tags FROM queue_items WHERE state IN (${ACTIVE_STATES.map(() => "?").join(",")}) AND (${keys.map(() => "tags LIKE ?").join(" OR ")})`,
     );
     for (const r of stmt.iterate(...ACTIVE_STATES, ...keys.map((key) => `%slice:${key}%`)) as Iterable<{ tags: string | null }>) {
+      if (!this.rowProjectMatches(r.tags)) continue;
       const tagged = parseScopeTags(r.tags).slices;
       if (keys.some((key) => tagged.has(key))) return true;
     }
@@ -951,22 +957,24 @@ export class ReviewGatherer {
     const auditRowPresent = (approvalScope: "spec" | "delivery"): boolean => {
       if (!this.tableExists("mission_control_actions")) return false;
       try {
-        return (
-          this.db
-            .prepare(
-              `SELECT 1 FROM mission_control_actions
-               WHERE action_verb='approve'
-                 AND audit_notes_json LIKE ?
-                 AND (audit_notes_json LIKE ? OR audit_notes_json LIKE ?)
-               LIMIT 1`,
-            )
-            .get(
-              `%"approval_scope":"${approvalScope}"%`,
-              // A null slice id must never match an empty scope_id row.
-              sliceId ? `%"scope_id":"${sliceId}"%` : `%"scope_id":"${slice.name}"%`,
-              `%${slice.name}%`,
-            ) !== undefined
-        );
+        const conditions = [
+          "action_verb='approve'",
+          "audit_notes_json LIKE ?",
+          "(audit_notes_json LIKE ? OR audit_notes_json LIKE ?)",
+        ];
+        const params: string[] = [
+          `%"approval_scope":"${approvalScope}"%`,
+          // A null slice id must never match an empty scope_id row.
+          sliceId ? `%"scope_id":"${sliceId}"%` : `%"scope_id":"${slice.name}"%`,
+          `%${slice.name}%`,
+        ];
+        if (this.acceptedProjectIds !== null) {
+          conditions.push("audit_notes_json LIKE ?");
+          params.push(`%"missions_root":"${this.indexer.slicesRoot}"%`);
+        }
+        return this.db.prepare(
+          `SELECT 1 FROM mission_control_actions WHERE ${conditions.join(" AND ")} LIMIT 1`,
+        ).get(...params) !== undefined;
       } catch {
         return false;
       }

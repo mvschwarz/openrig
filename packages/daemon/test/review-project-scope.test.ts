@@ -20,6 +20,7 @@ import { queueItemsSchema } from "../src/db/migrations/024_queue_items.js";
 import { queueTransitionsSchema } from "../src/db/migrations/025_queue_transitions.js";
 import { missionControlActionsSchema } from "../src/db/migrations/037_mission_control_actions.js";
 import { queueItemSummarySchema } from "../src/db/migrations/044_queue_item_summary.js";
+import { workflowInstancesSchema } from "../src/db/migrations/034_workflow_instances.js";
 import { SliceIndexer } from "../src/domain/slices/slice-indexer.js";
 import { ReviewGatherer, type ReviewParticipants } from "../src/domain/review/gather.js";
 import { reviewRoutes } from "../src/routes/review.js";
@@ -34,7 +35,7 @@ function makeSchemaDb(): Database.Database {
   migrate(db, [
     coreSchema, bindingsSessionsSchema, rigArchiveSchema, eventsSchema,
     streamItemsSchema, queueItemsSchema, queueTransitionsSchema,
-    missionControlActionsSchema, queueItemSummarySchema,
+    missionControlActionsSchema, queueItemSummarySchema, workflowInstancesSchema,
   ]);
   return db;
 }
@@ -53,7 +54,13 @@ function makeApp(opts: ProjectScopeFixtureOptions = {}) {
   fixtures.push(legacyWs.root);
   writeFixtureSlice(legacyWs, "legacy-m", "01-legacy", { id: "OPR.LEGACY.1", intent: "Legacy default workspace slice." });
   if (opts.mirrorBetaInDefault) {
-    writeFixtureSlice(legacyWs, "beta-m", "01-beta-only", { id: "OPR.BETA.1", intent: "Only exists in the beta catalog project." });
+    writeFixtureSlice(legacyWs, "beta-m", "01-beta-only", {
+      id: "OPR.BETA.1",
+      intent: "Only exists in the beta catalog project.",
+      specApprovedBy: "lead@rig",
+      specApprovedAt: NOW,
+      prd: { prdBody: "Beta PRD body." },
+    });
   }
 
   const catalogRoot = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "review-catalog-")));
@@ -66,7 +73,13 @@ function makeApp(opts: ProjectScopeFixtureOptions = {}) {
     missionDir: (mission) => join(betaMissionsRoot, mission),
     sliceDir: (mission, slice) => join(betaMissionsRoot, mission, "slices", slice),
   };
-  writeFixtureSlice(betaWs, "beta-m", "01-beta-only", { id: "OPR.BETA.1", intent: "Only exists in the beta catalog project." });
+  writeFixtureSlice(betaWs, "beta-m", "01-beta-only", {
+    id: "OPR.BETA.1",
+    intent: "Only exists in the beta catalog project.",
+    specApprovedBy: "lead@rig",
+    specApprovedAt: NOW,
+    prd: { prdBody: "Beta PRD body." },
+  });
   const setBetaAliases = (aliases: string[]) => {
     fs.writeFileSync(join(catalogRoot, "beta", "project.yaml"), YAML.stringify({ id: "beta", aliases }));
   };
@@ -123,7 +136,7 @@ function makeApp(opts: ProjectScopeFixtureOptions = {}) {
     ).run(row.id, NOW, NOW, row.dest, row.state ?? "in-progress", row.tier ?? null, JSON.stringify(row.tags), row.summary ?? row.id);
   }
 
-  return { app, db, insertQitem, setBetaAliases };
+  return { app, db, insertQitem, setBetaAliases, catalogRoot };
 }
 
 function needIds(body: any): string[] {
@@ -275,6 +288,83 @@ describe("GET /api/review/slice|mission/:name — catalog-project resolution", (
     const after = await (await app.request("/api/review/slice/01-beta-only?project=beta")).json();
     expect(needIds(after)).toEqual(["q-new-alias-human"]);
     expect(agentSessions(after)).toEqual(["fresh-agent@seat"]);
+
+    db.close();
+  });
+});
+
+describe("GET /api/review/slice?project= — scoped predicate isolation (workflow exceptions, active rows, approval audits)", () => {
+  it("excludes a foreign project's workflow exception from a scoped slice read; keeps same-project, untagged and unscoped reads", async () => {
+    const { app, db, insertQitem } = makeApp({ mirrorBetaInDefault: true });
+    const insertInstance = (id: string, frontier: string[]) =>
+      db.prepare(
+        `INSERT INTO workflow_instances (instance_id, workflow_name, workflow_version, created_by_session, created_at, status, current_frontier_json)
+         VALUES (?, 'review-flow', '1', 'src@test', ?, 'failed', ?)`,
+      ).run(id, NOW, JSON.stringify(frontier));
+    insertInstance("wf-alpha", []);
+    insertInstance("wf-beta", ["qp-beta-packet"]);
+    insertInstance("wf-untagged", []);
+    insertQitem({ id: "qp-beta-packet", dest: "worker@seat", tags: ["project:beta", "slice:01-beta-only"] });
+    insertQitem({ id: "wx-alpha", dest: "lead@rig", tags: ["workflow-exception", "instance:wf-alpha", "project:alpha"], state: "pending" });
+    insertQitem({ id: "wx-beta", dest: "lead@rig", tags: ["workflow-exception", "instance:wf-beta", "project:beta"], state: "pending" });
+    insertQitem({ id: "wx-untagged", dest: "lead@rig", tags: ["workflow-exception", "instance:wf-untagged"], state: "pending" });
+
+    const instanceIds = (body: any): string[] =>
+      body.needsYou.items
+        .map((i: { workflow?: { instanceId?: string } }) => i.workflow?.instanceId)
+        .filter((v: unknown): v is string => typeof v === "string")
+        .sort();
+
+    const scoped = await (await app.request("/api/review/slice/01-beta-only?project=beta")).json();
+    expect(instanceIds(scoped)).toEqual(["wf-beta", "wf-untagged"]);
+
+    const unscoped = await (await app.request("/api/review/slice/01-beta-only")).json();
+    expect(instanceIds(unscoped)).toEqual(["wf-alpha", "wf-beta", "wf-untagged"]);
+
+    db.close();
+  });
+
+  it("does not let a foreign project's active row on a colliding slice name flip the scoped phase to building", async () => {
+    const { app, db, insertQitem } = makeApp({ mirrorBetaInDefault: true });
+    insertQitem({ id: "q-alpha-collide", dest: "worker@seat", tags: ["project:alpha", "slice:01-beta-only"] });
+
+    const scoped = await (await app.request("/api/review/slice/01-beta-only?project=beta")).json();
+    expect(scoped.phase).toBe("spec");
+
+    const unscoped = await (await app.request("/api/review/slice/01-beta-only")).json();
+    expect(unscoped.phase).toBe("building");
+
+    db.close();
+  });
+
+  it("verifies a scoped slice's approval stamp only against audit rows from the same missions root; unscoped keeps matching by scope identity", async () => {
+    const { app, db, catalogRoot } = makeApp({ mirrorBetaInDefault: true });
+    const insertAudit = (id: string, missionsRoot: string) =>
+      db.prepare(
+        `INSERT INTO mission_control_actions (action_id, action_verb, actor_session, acted_at, audit_notes_json)
+         VALUES (?, 'approve', 'lead@rig', ?, ?)`,
+      ).run(
+        id,
+        NOW,
+        JSON.stringify({
+          kind: "scope-approval",
+          approval_scope: "spec",
+          scope_id: "OPR.BETA.1",
+          scope_path: "beta-m/slices/01-beta-only",
+          missions_root: missionsRoot,
+        }),
+      );
+    insertAudit("audit-alpha", join(catalogRoot, "alpha", "missions"));
+
+    const scopedForeign = await (await app.request("/api/review/slice/01-beta-only?project=beta")).json();
+    expect(scopedForeign.plan.lock.auditVerified).toBe(false);
+
+    const unscoped = await (await app.request("/api/review/slice/01-beta-only")).json();
+    expect(unscoped.plan.lock.auditVerified).toBe(true);
+
+    insertAudit("audit-beta", join(catalogRoot, "beta", "missions"));
+    const scopedSame = await (await app.request("/api/review/slice/01-beta-only?project=beta")).json();
+    expect(scopedSame.plan.lock.auditVerified).toBe(true);
 
     db.close();
   });
