@@ -727,26 +727,26 @@ function custodyFindingRoute(db: Database.Database, queueRepo: QueueRepository, 
   return row.destinationSession;
 }
 
-function hasLiveLadder(db: Database.Database, qitemId: string, now: Date | undefined, suppressionMinutes: number): boolean {
+/** The newest ladder marker owns the window; exhaustion ends it even if an older marker is still fresh. */
+function ladderMarkerAt(db: Database.Database, qitemId: string): number | null {
   const notes = db
     .prepare("SELECT ts, transition_note FROM queue_transitions WHERE qitem_id = ? ORDER BY transition_id DESC")
     .all(qitemId) as Array<{ ts: string | null; transition_note: string | null }>;
   for (const { ts, transition_note: note } of notes) {
     if (!note) continue;
-    if (note.startsWith(LADDER_EXHAUSTED_PREFIX)) return false;
-    if (note.startsWith(LADDER_ATTEMPT_PREFIX) || note.startsWith(LADDER_RUNG_PREFIX)) {
-      // Freshness bounds the suppression (#1419): the marker's time decides, and a missing,
-      // unparsable or future timestamp fails open for reporting instead of suppressing
-      // forever.
-      const tsMs = Date.parse(ts ?? "");
-      // A dispatcher may write this marker after the pass starts. Judge it at the read, not against the
-      // pass-start snapshot; an injected clock still supplies the exact time for deterministic callers.
-      const nowMs = now?.getTime() ?? Date.now();
-      const ageMs = nowMs - tsMs;
-      return !Number.isNaN(tsMs) && tsMs <= nowMs && ageMs <= suppressionMinutes * 60_000;
-    }
+    if (note.startsWith(LADDER_EXHAUSTED_PREFIX)) return null;
+    if (note.startsWith(LADDER_ATTEMPT_PREFIX) || note.startsWith(LADDER_RUNG_PREFIX)) return Date.parse(ts ?? "");
   }
-  return false;
+  return null;
+}
+
+function hasLiveLadder(db: Database.Database, qitemId: string, now: Date | undefined, suppressionMinutes: number): boolean {
+  const tsMs = ladderMarkerAt(db, qitemId);
+  if (tsMs === null) return false;
+  // Freshness bounds suppression (#1419): missing, unparsable or future times fail open for reporting.
+  // A dispatcher may write the marker after the pass starts. Judge it at the read; an injected clock stays exact.
+  const nowMs = now?.getTime() ?? Date.now();
+  return !Number.isNaN(tsMs) && tsMs <= nowMs && nowMs - tsMs <= suppressionMinutes * 60_000;
 }
 
 
@@ -3099,10 +3099,14 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
             group.destination,
           );
         }
-        // Partial groups and quiet-hours custody keep their normal per-row checks. No time-based hold is memoized.
+        // Partial groups, quiet-hours custody and bound late answers keep their per-row checks. A late answer's
+        // original recipient can change outside this group's routing inputs; a future ladder marker can become live
+        // without any write. Read the same newest/exhausted marker as hasLiveLadder before remembering the group.
         try {
           if (!surviving.every(c => unchangedUnroutable(c.row.qitemId))
-            && !surviving.some(c => deferredCandidates.has(c.row.qitemId) || quietHoldCustody(deps.db, c.row.qitemId, now))) {
+            && !surviving.some(c => deferredCandidates.has(c.row.qitemId) || quietHoldCustody(deps.db, c.row.qitemId, now)
+              || deps.queueRepo.isBoundLateAnswerDelivery(c.row.qitemId)
+              || (ladderMarkerAt(deps.db, c.row.qitemId) ?? -Infinity) > now.getTime())) {
             const members = queryPendingMeta(group.source, group.destination);
             const ids = new Set(surviving.map(c => c.row.qitemId));
             if (members.length === ids.size && members.every(m => ids.has(m.qitem_id))) {

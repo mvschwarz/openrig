@@ -156,6 +156,58 @@ describe("stuck sweep: create-once unreachable notices (#514)", () => {
     return { rows, now };
   }
 
+  it("rechecks a rerouted late-answer delivery when its original recipient is revoked", async () => {
+    seedSeat("ops", "work.parked", "parked@ops", { running: "exited", bound: false });
+    seedSeat("ops", "work.sender", "sender@ops", { running: "exited", bound: false });
+    const recipient = "fixture-person@external";
+    humanRegistry = { ok: true, entities: [{ entityId: "fixture-person", class: "human", address: recipient,
+      displayName: "Fixture Person", connectorBindings: [{ kind: "slack", connectorRef: "fixture", secretsRef: "fixture",
+        role: "primary", handle: "U123456" }], prefs: { deliveryClass: "A" } }] };
+    const question = await queue.create({ sourceSession: "caller@ops", destinationSession: "sender@ops", body: "Question",
+      identityProvenance: "principal:v1", identityPrincipal: "fixture", lateAnswerRecipient: recipient, nudge: false });
+    const { deliveryId, followUpId } = queue.stopLateAnswerWait(question.qitemId, "caller@ops", "fixture", recipient)!;
+    queue.update({ qitemId: question.qitemId, actorSession: "sender@ops", identityProvenance: "transport:v1",
+      state: "done", closureReason: "no-follow-on", resolution: "The answer" });
+    await queue.create({ qitemId: deliveryId, sourceSession: "sender@ops", destinationSession: recipient,
+      body: "The answer", humanIntent: "update", identityProvenance: "transport:v1", nudge: false });
+    // A fallback preserves the delivery id and its original recipient binding; the new destination is an agent.
+    queue.routeToFallback(deliveryId, "parked@ops", "Recipient's fallback handler");
+    const now = new Date();
+    await ageRow(deliveryId, 90, now);
+    db.prepare("UPDATE queue_items SET last_nudge_result = 'unroutable:no terminal' WHERE qitem_id = ?").run(deliveryId);
+    expect(queue.isBoundLateAnswerDelivery(deliveryId)).toBe(true);
+    expect(queue.getByIdOrThrow(followUpId!).state).toBe("done");
+    expect((await sweep({ now })).findings.some(f => f.qitemId === deliveryId && f.action === "unreported")).toBe(true);
+
+    const reads = vi.spyOn(queue, "getById");
+    const recovery = vi.spyOn(queue, "recoverLateAnswerDelivery");
+    humanRegistry = { ok: true, entities: [] };
+    await sweep({ now: new Date(now.getTime() + 60_000) });
+    expect(recovery).toHaveBeenCalledWith(deliveryId);
+    expect(reads.mock.calls.some(([id]) => id === deliveryId)).toBe(true);
+    expect(queue.getByIdOrThrow(followUpId!).state).toBe("pending");
+  });
+
+  it.each([stuckSweep.LADDER_ATTEMPT_PREFIX, stuckSweep.LADDER_RUNG_PREFIX])(
+    "rechecks an unchanged group across a future %s marker's live window", async (prefix) => {
+      seedSeat("ops", "work.parked", "parked@ops", { running: "exited", bound: false });
+      seedSeat("ops", "work.sender", "sender@ops", { running: "exited", bound: false });
+      const now = new Date();
+      const row = await createNoNudge("sender@ops", "parked@ops", "Waiting task", 90, now);
+      db.prepare("UPDATE queue_items SET last_nudge_result = 'unroutable:no terminal' WHERE qitem_id = ?").run(row.qitemId);
+      const marker = queue.transitionLog.append({ qitemId: row.qitemId, state: "pending", actorSession: "wake-ladder@system",
+        transitionNote: `${prefix} 1 failed: terminal unavailable` });
+      const markerAt = now.getTime() + 60_000;
+      db.prepare("UPDATE queue_transitions SET ts = ? WHERE transition_id = ?").run(new Date(markerAt).toISOString(), marker.transitionId);
+      const reportsRow = (result: Awaited<ReturnType<typeof sweep>>) =>
+        result.findings.some(f => f.qitemId === row.qitemId && f.action === "unreported");
+      expect(reportsRow(await sweep({ now, ladderSuppressionMinutes: 5 }))).toBe(true);
+      expect(reportsRow(await sweep({ now: new Date(markerAt), ladderSuppressionMinutes: 5 }))).toBe(false);
+      expect(reportsRow(await sweep({ now: new Date(markerAt + 5 * 60_000), ladderSuppressionMinutes: 5 }))).toBe(false);
+      expect(reportsRow(await sweep({ now: new Date(markerAt + 5 * 60_000 + 1), ladderSuppressionMinutes: 5 }))).toBe(true);
+    },
+  );
+
   it("reuses an unchanged unroutable group without deriving its rows again, but still reports every obligation", async () => {
     const { rows, now } = await unchangedGroup(36);
     const ids = new Set(rows.map(r => r.qitemId));
