@@ -113,10 +113,10 @@ Run `rig context craft-refresh --rig <name>` to compare the rig's shipped
 `topology.root`, including the shared instance-level defaults for that template.
 Add `--diff` for a unified diff from local to shipped or `--json` for machine-readable
 results. Non-UTF-8 files retain their comparison status without a text diff.
-The preview uses the daemon's configured operator access policy. The CLI uses
-local operator credentials only for a verified local instance at this home's
-loopback endpoint. For another daemon, use `--host <id>` to select a registered
-HTTP host and its configured headers instead of `OPENRIG_URL`.
+The preview does not automatically attach the shell's operator token. If the
+daemon requires operator authentication, select a registered HTTP host with
+`--host <id>`, even on loopback. This uses the registry entry's URL and headers
+instead of `OPENRIG_URL` and `OPENRIG_HEADERS_FILE`.
 Differences can come from either an upgrade or local edits. The command
 is read-only. It reports an incomparable result when the saved rig source cannot
 be matched to a built-in template in the current installation, including custom

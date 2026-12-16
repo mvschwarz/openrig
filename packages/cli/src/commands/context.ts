@@ -28,9 +28,8 @@ import { parse as parseYaml } from "yaml";
 import { assertSafeInstallRef, assertTreeHasNoSymlinks, assertDestinationNamespaceContained, validateContextPackManifestForInstall } from "../lib/context-install.js";
 import { addGitContext, inspectGitContext, updateGitContext } from "../lib/context-git.js";
 import { ConfigStore } from "../config-store.js";
-import { DaemonClient, formatDaemonHostForUrl, homeDaemonUrl, operatorAuthHeaders, remoteDaemonClient } from "../client.js";
+import { DaemonClient, formatDaemonHostForUrl, remoteDaemonClient } from "../client.js";
 import { hostRequestHeaders, loadHostRegistry, resolveHost } from "../host-registry.js";
-import { isIPv4 } from "node:net";
 import { enumArg, renderCaughtTransportError } from "../cli-error.js";
 import { getDaemonStatus, getDaemonUrl, startDaemon, statusGuardMessage } from "../daemon-lifecycle.js";
 import { daemonMayAnswer } from "../daemon-reachability.js";
@@ -610,19 +609,16 @@ Examples:
       if (match.host.transport !== "http") throw new Error("Craft preview requires an HTTP host.");
       const target = hostRequestHeaders(match.host);
       if (!target.ok) throw new Error(target.error);
-      return { client: remoteDaemonClient(getDeps().clientFactory, match.host.url), headers: target.headers };
+      const client = remoteDaemonClient(url => new DaemonClient(url, { headerSource: "registry" }), match.host.url);
+      return { client, headers: target.headers };
     }
-    const client = await getClient();
-    const { hostname, origin } = new URL(client.baseUrl);
-    const loopback = hostname === "localhost" || hostname === "[::1]" || (isIPv4(hostname) && hostname.startsWith("127."));
-    const own = loopback && origin === new URL(homeDaemonUrl()).origin && await client.isLocalInstance();
-    return { client, headers: own ? operatorAuthHeaders() : {} };
+    return { client: await getClient(), headers: {} };
   }
 
   cmd.command("craft-refresh")
     .description("Compare a rig's craft files with the installed built-in defaults")
     .requiredOption("--rig <name>", "Name of the rig whose template supplies the defaults")
-    .option("--host <id>", "Use a registered HTTP host and its configured headers instead of the default daemon")
+    .option("--host <id>", "Use a registered HTTP host and its headers for previews requiring operator authentication")
     .option("--diff", "Show a unified diff from local to shipped")
     .option("--json", "JSON output")
     .action(async (opts: { rig: string; host?: string; diff?: boolean; json?: boolean }) => {
