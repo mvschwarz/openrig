@@ -340,7 +340,8 @@ determined (unknown / missing / stale telemetry) the send PROCEEDS with an
 advisory note — telemetry is advisory, not authority over whether agents can
 communicate. Use --wait-for-idle to send only after explicit idle evidence. Use
 --verify to confirm the message appeared in the pane only; it is not agent
-acknowledgement. Local and HTTP sends wait up to 60 s for the response, plus any
+acknowledgement, except that a send the seat reported taking (above) skips its
+screen check. Local and HTTP sends wait up to 60 s for the response, plus any
 --wait-for-idle duration. A timeout or missing pane text does not prove the
 message was not delivered: a busy agent can hold input off-screen. Reconcile
 with the recipient before resending or filing the same work as a queue item.
@@ -816,7 +817,9 @@ function effectHumanLines(effect: EffectCheck, session: string): string[] {
   // the extra Enter, so it never heads this line: the message itself may well have been taken.
   if (effect.remedy === "submit-refused") return [
     `Delivery: unconfirmed — the message may have arrived; don't send it again. OpenRig pressed no extra Enter${effect.reason === "staged_mismatch"
-      ? ", because when it looked again it couldn't find the message in the input box" : ` (${effect.detail})`}. Check with: rig capture ${session}`,
+      ? ", because when it looked again it couldn't find the message in the input box"
+      // Only the reason: the daemon's own text for a refused extra Enter ends "No text was sent.", which is about that Enter, not the message.
+      : `: the daemon refused that extra Enter (${effect.reason ?? "no reason given"})`}. Check with: rig capture ${session}`,
   ];
   const out = ["Delivery: staged, not consumed (checked: post-send pane capture; observed: the sent text is still at the prompt — typed, never submitted)"];
   if (effect.remedy === "submitted-cleared") {

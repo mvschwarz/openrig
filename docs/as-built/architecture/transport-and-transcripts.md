@@ -393,14 +393,15 @@ Routes: `packages/daemon/src/routes/{transport,transcripts,ask,chat,whoami}.ts`
    re-sent: the ladder's unconfirmed path skips its retry rung
    (`queue-wake-ladder.ts`), and nothing in the send path retries or
    re-sends.
-6. CLI `--verify` goes further (`packages/cli/src/commands/send.ts:596`): it
+6. CLI `--verify` goes further (`packages/cli/src/commands/send.ts:640`): it
    looks for the text still unsubmitted at the prompt, makes one guarded
    Enter-only retry through the daemon's `submitOnly` path
-   (`session-transport.ts:1344`, which refuses with `staged_mismatch` unless the
+   (`session-transport.ts:4218`, which refuses with `staged_mismatch` unless the
    pane shows the expected staged text), and ends `staged-not-consumed` with
    exit code 1 if it is still there. When the send's result already says
-   `submission: "reported"` (the agent's own record that it took the message),
-   it does neither and says so. A retry the daemon refuses reads `unconfirmed`
+   `submission: "reported"` (the seat's own record that it took a prompt after
+   this send's Enter; on Claude Code that record isn't tied to this message's
+   text), it does neither and says so. A retry the daemon refuses reads `unconfirmed`
    (exit code 1): the message may have arrived, so the line says not to send it
    again and to check with `rig capture`.
 7. Honest result with reason on failure. Reasons missing from the send

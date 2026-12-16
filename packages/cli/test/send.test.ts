@@ -708,6 +708,38 @@ describe("Send CLI", () => {
     }
   });
 
+  // Any other refusal of the extra Enter (here the daemon's runtime check, session-transport.ts: "Refused: …. No text was sent.") names
+  // only its reason: the daemon's "No text was sent" is about that extra Enter, and beside "may have arrived" it reads as a failed send.
+  it.each([false, true])("a guarded Enter refused for another reason names only the reason, never the daemon's 'No text was sent' (json: %s)", async json => {
+    const session = "dev-impl@my-rig";
+    let submits = 0;
+    const client = {
+      post: async (path: string, body: Record<string, unknown>) => {
+        if (path === "/api/transport/capture") return { status: 200, data: { ok: true, sessionName: session, content: claudeBox("make test") } };
+        if (body["submitOnly"]) {
+          submits++;
+          return { status: 409, data: { ok: false, sessionName: session, sent: false, inputPhase: "not_reached", reason: "target_runtime_not_running",
+            error: "Refused: the bound pane shows a shell, not the seat's agent. No text was sent." } };
+        }
+        return { status: 200, data: { ok: true, sessionName: session, submission: "unconfirmed", verified: false, outcome: "rendered-unconfirmed" } };
+      },
+    } as unknown as DaemonClient;
+    const { logs, exitCode } = await captureLogs(() => makeCmd({ ...runningDeps(port), clientFactory: () => client }).parseAsync([
+      "node", "rig", "send", session, "make test", "--verify", ...(json ? ["--json"] : []),
+    ]));
+    expect(submits).toBe(1);
+    expect(exitCode).toBe(1);
+    if (json) {
+      expect(JSON.parse(logs.find(line => line.trim().startsWith("{")) ?? "{}")).toMatchObject({
+        outcome: "submission-unconfirmed",
+        effectCheck: { checked: true, state: "staged", remedy: "submit-refused", reason: "target_runtime_not_running" },
+      });
+    } else {
+      expect(logs).toContain(`Delivery: unconfirmed — the message may have arrived; don't send it again. OpenRig pressed no extra Enter: the daemon refused that extra Enter (target_runtime_not_running). Check with: rig capture ${session}`);
+      expect(logs.join("\n")).not.toMatch(/No text was sent|Nothing was submitted/);
+    }
+  });
+
   // The CLI's staged check (detectStagedAtPrompt: the last prompt row to the bottom of the screen) and the daemon's check
   // before its guarded Enter (hasExpectedStagedText: inside the input box, up to its closing rule) read the same real
   // screens. The first row is the shape suspected of splitting them; they agree there, because the empty box's own `❯`
@@ -761,6 +793,36 @@ describe("Send CLI", () => {
         expect(output).not.toContain("Delivery: unconfirmed");
         expect(exitCode).toBeUndefined();
       }
+    });
+
+    // Both checks agree the message is still in the box: the daemon presses the one Enter the CLI asks for. Tightening
+    // either check later can't silently turn every stuck message into "unconfirmed" with no rescue.
+    it("a message both checks read as still in the box gets the one guarded Enter, and the box clears", async () => {
+      const session = "dev-impl@sample-rig", payload = "Reply with the single word OK.";
+      const staged = frame("submit-staged.J"), cleared = frame("after-enter-15s.J");
+      let pressed = false;
+      const asked: Array<Record<string, unknown>> = [];
+      const client = {
+        post: async (route: string, body: Record<string, unknown>) => {
+          if (route === "/api/transport/capture") return { status: 200, data: { ok: true, sessionName: session, content: pressed ? cleared : staged } };
+          if (body["submitOnly"]) {
+            asked.push(body);
+            if (!hasExpectedStagedText(staged, String(body["expectedStagedText"]), "claude-code")) return stagedMismatch(session);
+            pressed = true;
+            return { status: 200, data: { ok: true, sessionName: session, outcome: "rendered-unconfirmed", submitOnly: true } };
+          }
+          return { status: 200, data: { ok: true, sessionName: session, submission: "unconfirmed", verified: false, outcome: "rendered-unconfirmed", envelopeOmitted: true } };
+        },
+      } as unknown as DaemonClient;
+      const { logs, exitCode } = await captureLogs(() => makeCmd({ ...runningDeps(port), clientFactory: () => client }).parseAsync([
+        "node", "rig", "send", session, payload, "--raw", "--verify",
+      ]));
+      expect(hasExpectedStagedText(staged, payload, "claude-code")).toBe(true);
+      expect(asked).toHaveLength(1);
+      expect(pressed).toBe(true);
+      expect(logs).toContain("Remedy: one guarded Enter submitted — the staged text left the prompt.");
+      expect(logs.join("\n")).not.toContain("Delivery: unconfirmed");
+      expect(exitCode).toBeUndefined();
     });
   });
 
