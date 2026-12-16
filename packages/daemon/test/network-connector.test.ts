@@ -2060,6 +2060,30 @@ describe("network connector", () => {
         await answer(binding, networkHubRequestId(binding, "window-q"));
       });
 
+      // The queue can refuse the notice's write (a handled refusal) while the item stays open. The request isn't confirmed
+      // without it: the next command retry or pass reads it again and writes the notice, and nothing is sent again.
+      it.each([["command", "command"], ["command", "pass"], ["pass", "pass"]])("a notice the queue refuses in the %s, the item still open, is written when the %s reads the request again", async (refusedIn, recovery) => {
+        const binding = bind();
+        const update = repo.update.bind(repo); let refused = false;
+        vi.spyOn(repo, "update").mockImplementation((input) => {
+          if (!refused && input.transitionNote?.includes("the answer comes back in words")) { refused = true; throw new QueueRepositoryError("fixture_refused", "fixture note refusal"); }
+          return update(input);
+        });
+        if (refusedIn === "command") expect((await askWindow(binding)).state).toBe("sent");
+        else {
+          hub.down = true; expect((await askWindow(binding)).state).toBe("unknown"); hub.down = false;
+          await pass(binding.id);
+        }
+        expect(refused).toBe(true);
+        expect(notes("window-q").join(" ")).not.toContain("the answer comes back in words");
+        expect(repo.getById("window-q")?.state).toBe("blocked");
+        if (recovery === "command") expect((await askWindow(binding)).message).toContain("the answer comes back in words");
+        else await pass(binding.id);
+        expect(notes("window-q").join(" ")).toContain("the answer comes back in words");
+        expect(hub.creates).toBe(1);
+        await answer(binding, networkHubRequestId(binding, "window-q"));
+      });
+
       // The id taken on the hub and read back after a create refused as a reused id: the item read back is kept only when it's
       // this request, by the matching a create's own answer gets.
       const takenBy = (binding: ReturnType<typeof bind>, sourceSession: string, destinationSession: string, held: Partial<HubItem>) => {

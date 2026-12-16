@@ -266,8 +266,13 @@ words. They say the same when the hub's item doesn't hold the options it was sen
 connections disagree about options send the same words: the hub's item either attempt created is that request, so
 it's found, not refused, and its answer comes back. Other words or other options under the id are another request. The local request keeps the options after its body, so a retry or a later pass sends the same ones, and a
 retry with other options under the same id is refused as another request. The person's click comes back the way
-any answer does: their words in the request's resolution, and the chosen option ids (`humanAnswers`) in its
-closing note, which names who answered.
+any answer does: their words in the request's resolution, and the chosen option ids (`humanAnswers`, with any words
+they typed under a question instead of clicking) in its closing note, which names who answered.
+
+After upgrading, run the `rig` command and the daemon at the same version: an earlier daemon ignores
+`--human-questions-file` and sends the request without its options. Before going back to an earlier OpenRig version,
+let open questions with options be answered, or cancel them: an earlier version can't send one the hub hasn't
+confirmed yet, and keeps a person's click only as the words in the resolution.
 
 If the hub stops advertising support before a deferred create, the question stays open and the work stays blocked;
 cancel the question to release the work. Recovering an existing question never replaces a later dependency selected by the owner.

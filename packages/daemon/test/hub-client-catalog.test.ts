@@ -85,8 +85,22 @@ it("a create carries options only when given, and a show reads a person's choice
     fixture.callTool.mockResolvedValueOnce(answer({ item: { qitemId: "q-1", sourceSession: "alex@team", destinationSession: "pat@team", state: "done",
       closureReason: "no-follow-on", resolution: "Ship the draft?: Yes", humanQuestions: SHIP, humanAnswers: { ship: "yes" } } }));
     expect(await hub.show("q-1")).toMatchObject({ resolution: "Ship the draft?: Yes", humanAnswers: { ship: "yes" }, humanQuestions: SHIP });
-    // Anything but a map of ids to ids isn't read as a choice.
+    // An answer that's neither an option's id nor a typed reply isn't read as one.
     fixture.callTool.mockResolvedValueOnce(answer({ item: { qitemId: "q-1", state: "done", humanAnswers: { ship: 1 } } }));
     expect((await hub.show("q-1")).humanAnswers).toBeNull();
+  } finally { await hub.end(); }
+});
+
+it("a show keeps a mixed answer: one question's clicked option and the words typed under another", async () => {
+  const hub = await connectMcpHub("https://hub.example/mcp", "fixture");
+  try {
+    // Core records a typed reply under its question beside the clicks (HumanAnswers: an option id or a typed reply).
+    const typed = { kind: "typed-reply", text: "After the Tuesday release", placement: "explicit", unansweredCount: 0 };
+    fixture.callTool.mockResolvedValueOnce(answer({ item: { qitemId: "q-1", state: "done", humanAnswers: { ship: "yes", when: typed } } }));
+    expect((await hub.show("q-1")).humanAnswers).toEqual({ ship: "yes", when: { kind: "typed-reply", text: "After the Tuesday release", placement: "explicit" } });
+    // An entry that's neither is left out and the rest kept; nothing is made up for it.
+    fixture.callTool.mockResolvedValueOnce(answer({ item: { qitemId: "q-1", state: "done",
+      humanAnswers: { ship: "yes", when: { kind: "typed-reply" }, how: { text: "Quietly" }, count: 2 } } }));
+    expect((await hub.show("q-1")).humanAnswers).toEqual({ ship: "yes" });
   } finally { await hub.end(); }
 });

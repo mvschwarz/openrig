@@ -728,6 +728,19 @@ it("sends --human-questions-file's options with the request, and sends nothing w
   expect(process.exitCode).toBe(1);
 });
 
+it.each([["null", "null"], ["{}", "a JSON object"], ['"Ship it?"', "a JSON string"]])("sends nothing when --human-questions-file holds %s, not a list of questions", async (content, named) => {
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  vi.spyOn(console, "log").mockImplementation(() => {});
+  hubRequests();
+  const ask = join(home, "ask.md"); writeFileSync(ask, "Ship the draft? Yes or no.");
+  const file = join(home, "questions.json"); writeFileSync(file, content);
+  vi.stubEnv("OPENRIG_SESSION_NAME", "worker-a@team");
+  await cli().parseAsync(["node", "rig", "network", "request", "needs-you:check-week1", "--id", "check-ask", "--body-file", ask, "--human-questions-file", file]);
+  expect(posts).toHaveLength(0);
+  expect(String(err.mock.calls.at(-1)?.[0])).toBe(`--human-questions-file ${file} must hold a JSON array of questions, not ${named}. Nothing was sent.`);
+  expect(process.exitCode).toBe(1);
+});
+
 it.each(["", "   "])("CR rejects supplied blank requesterOf %j without sending a peer request", async (value) => {
   hubRequests();
   const ask = join(home, "ask.md"); writeFileSync(ask, "Which audience?");

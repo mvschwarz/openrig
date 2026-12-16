@@ -541,6 +541,12 @@ resolution, and as the chosen option ids in its closing note.`)
           process.exitCode = 1;
           return;
         }
+        // A supplied file is the questions: null, or anything else that isn't a list, would send the request without them.
+        if (!Array.isArray(humanQuestions)) {
+          console.error(`--human-questions-file ${opts.humanQuestionsFile} must hold a JSON array of questions, not ${humanQuestions === null ? "null" : `a JSON ${typeof humanQuestions}`}. Nothing was sent.`);
+          process.exitCode = 1;
+          return;
+        }
       }
       const daemon = await client();
       if (!daemon) return;

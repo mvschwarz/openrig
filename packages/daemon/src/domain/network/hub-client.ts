@@ -22,9 +22,13 @@ export interface HubItem {
   successor?: string | null;
   /** A question to a person with options to click, as the hub stored them (Core's humanQuestions shape). */
   humanQuestions?: unknown[] | null;
-  /** The person's choice on the close that answered it: each question's id to the chosen option's id. */
-  humanAnswers?: Record<string, string> | null;
+  /** The person's answer on the close that answered it: each question's id to the chosen option's id, or to the words they
+   *  typed under it instead (Core's typed reply, with where it was placed when the hub says). */
+  humanAnswers?: Record<string, string | HubTypedAnswer> | null;
 }
+
+/** Words a person typed as a question's answer instead of clicking an option, as the hub recorded them. */
+export type HubTypedAnswer = { kind: "typed-reply"; text: string; placement?: "explicit" | "first-unanswered" };
 
 /** The hub's own answer to rig_team, passed through: the seats and members this participant may address. */
 export type HubTeam = Record<string, unknown>;
@@ -123,6 +127,19 @@ export function parseHubToolResult(result: { isError?: boolean; content?: unknow
   try { return JSON.parse(text); } catch { throw new HubError("refused", "The hub answered with something that isn't JSON."); }
 }
 
+/** A person's answers as the hub recorded them: a clicked option's id, or a typed reply's own words. One click and one typed
+ *  reply in the same answer are both kept; an entry that's neither is left out, and nothing is made up for it. */
+const answers = (value: unknown): HubItem["humanAnswers"] => {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const kept = Object.entries(value).flatMap(([questionId, answer]): Array<[string, string | HubTypedAnswer]> => {
+    if (typeof answer === "string") return [[questionId, answer]];
+    const { kind, text, placement } = (answer ?? {}) as { kind?: unknown; text?: unknown; placement?: unknown };
+    if (kind !== "typed-reply" || typeof text !== "string") return [];
+    return [[questionId, { kind, text, ...(placement === "explicit" || placement === "first-unanswered" ? { placement } : {}) }]];
+  });
+  return kept.length ? Object.fromEntries(kept) : null;
+};
+
 const item = (value: unknown): HubItem => {
   const row = (value ?? {}) as Record<string, unknown>;
   if (typeof row.qitemId !== "string") throw new HubError("refused", "The hub answered without an item id.");
@@ -138,8 +155,7 @@ const item = (value: unknown): HubItem => {
     blockedOn: typeof row.blockedOn === "string" ? row.blockedOn : null,
     requesterOf: typeof row.requesterOf === "string" ? row.requesterOf : null,
     humanQuestions: Array.isArray(row.humanQuestions) ? row.humanQuestions : null,
-    humanAnswers: row.humanAnswers && typeof row.humanAnswers === "object" && !Array.isArray(row.humanAnswers)
-      && Object.values(row.humanAnswers).every((value) => typeof value === "string") ? row.humanAnswers as Record<string, string> : null,
+    humanAnswers: answers(row.humanAnswers),
   };
 };
 

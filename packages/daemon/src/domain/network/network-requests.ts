@@ -700,17 +700,22 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
     return reply(receipt, "unknown", `${requestId} is recorded, and whether the hub has it yet is unknown (${outcome.error.message}). The connector checks hub item ${hubId} on its next pass and creates it there under the same id if it's missing. Retry only with the same --id.`);
   }
   const lost = noteChoicesLost(deps, receipt, now, outcome.choicesLost);
-  deps.db.prepare("UPDATE network_requests SET hub_created_at = ?, last_error = NULL WHERE local_qitem_id = ?").run(now().toISOString(), requestId);
+  if (lost !== null) deps.db.prepare("UPDATE network_requests SET hub_created_at = ?, last_error = NULL WHERE local_qitem_id = ?").run(now().toISOString(), requestId);
   return reply(receipt, "sent", `${outcome.kind === "found" ? `${requestId} is already on the hub as hub item ${hubId}` : `Sent to ${peer} as hub item ${hubId}`}. `
-    + `Its answer comes back to ${requestId}: read it with rig queue show ${requestId}.${lost}`);
+    + `Its answer comes back to ${requestId}: read it with rig queue show ${requestId}.${lost
+      ?? ` ${CHOICES_LOST[outcome.choicesLost!]} That isn't noted on ${requestId} yet; the connector's next pass notes it.`}`);
 }
 
 /** Said on the local item when a request's options didn't reach the hub's item; returns the words for the caller. It's
  *  written before the receipt is confirmed, which is never read for it again: a write that fails or stops between the two
- *  leaves the request to be read and said again, not confirmed without it. */
-function noteChoicesLost(deps: NetworkRequestDeps, receipt: RequestRow, now: () => Date, lost: ChoicesLost | undefined): string {
+ *  leaves the request to be read and said again, not confirmed without it. Null when the queue refused the note and the
+ *  item is still open: the caller leaves the receipt unconfirmed, so the next retry or pass reads it and says it then. */
+function noteChoicesLost(deps: NetworkRequestDeps, receipt: RequestRow, now: () => Date, lost: ChoicesLost | undefined): string | null {
   if (!lost) return "";
-  writeLocal(deps, receipt, now, () => deps.queueRepo.update({ qitemId: receipt.local_qitem_id, actorSession: OPENRIG_SENDER, transitionNote: CHOICES_LOST[lost] }));
+  if (!writeLocal(deps, receipt, now, () => deps.queueRepo.update({ qitemId: receipt.local_qitem_id, actorSession: OPENRIG_SENDER, transitionNote: CHOICES_LOST[lost] }))) {
+    const local = deps.queueRepo.getById(receipt.local_qitem_id);
+    if (local && !LOCAL_CLOSED.has(local.state)) return null;
+  }
   return ` ${CHOICES_LOST[lost]}`;
 }
 
@@ -924,7 +929,8 @@ export async function reconcileNetworkRequests(deps: NetworkRequestDeps, binding
     }
     const shown = reached.item;
     if (!receipt.hub_created_at) {
-      noteChoicesLost(deps, receipt, now, reached.choicesLost);
+      // A notice the queue refused, the item still open: unconfirmed, so the next pass reads the request and says it.
+      if (noteChoicesLost(deps, receipt, now, reached.choicesLost) === null) continue;
       deps.db.prepare("UPDATE network_requests SET hub_created_at = ?, last_error = NULL WHERE local_qitem_id = ?").run(now().toISOString(), receipt.local_qitem_id);
     }
     // A hub item handed on there: its answer is its successor's, followed while this participant can read it.
