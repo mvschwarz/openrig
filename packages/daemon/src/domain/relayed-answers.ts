@@ -1,4 +1,4 @@
-import { formatHumanAnswers, type HumanAnswers, type HumanQuestion, type TypedHumanReply } from "./human-questions.js";
+import { formatHumanAnswers, type HumanAnswers, type HumanQuestion, type TypedHumanReply } from "@openrig/work-rules/human-questions";
 
 export interface RelaySubmission {
   readonly attributedTo: string;

@@ -316,7 +316,9 @@ await main();
     const wrapper = ["generic-wrapper", "arg with spaces", "quote's", "$UNEXPANDED;false", "", "--"];
     const model =
       mode === "staged-long" ? "provider/model-" + "m".repeat(1200)
-      : mode === "long-tmpdir-retry" ? "provider/model-" + "m".repeat(100)
+      // The wrapped command must reach the 1024-byte staging bound while the unwrapped one stays under it, whatever
+      // length the temp root has: at 100 characters the wrapped command measured 1051 bytes under /tmp but 1021 under /dev/shm.
+      : mode === "long-tmpdir-retry" ? "provider/model-" + "m".repeat(300)
       : "provider/model-short";
 
     try {

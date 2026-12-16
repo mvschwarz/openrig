@@ -15,11 +15,12 @@
 // resolveWorkspacePaths) project the raw strings into structured data
 // the daemon's UEP routes + Slice Story View consume.
 
-import { readFileSync, writeFileSync, mkdirSync, unlinkSync, existsSync, lstatSync, readlinkSync, statSync, chmodSync, chownSync, openSync, closeSync, renameSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, unlinkSync, existsSync, lstatSync, readlinkSync, realpathSync, statSync, chmodSync, chownSync, openSync, closeSync, renameSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import * as path from "node:path";
 import * as os from "node:os";
 import { DEFAULT_QUEUE_WAIT_MAX_SECONDS, QUEUE_WAIT_MAX_SECONDS_KEY, validateQueueWaitCeiling } from "../../queue-wait-settings.js";
+import { isIP } from "node:net";
 
 const DEFAULT_CONFIG_PATH = path.join(
   process.env["OPENRIG_HOME"] || process.env["RIGGED_HOME"] || path.join(os.homedir(), ".openrig"),
@@ -76,6 +77,11 @@ export const SETTINGS_VALID_KEYS = [
   // each start, not by the running daemon. Twin of the CLI key.
   "daemon.start_readiness_wait_seconds",
   QUEUE_WAIT_MAX_SECONDS_KEY,
+  // The browser boundary's two allowlists, saved (target names and browser origins the daemon accepts, such as the name an HTTPS
+  // entrance serves it under). Read once at daemon start; OPENRIG_ALLOWED_HOSTS / OPENRIG_ALLOWED_ORIGINS win whenever set, even
+  // to "" (server.ts). Twins of the CLI keys.
+  "daemon.allowed_hosts",
+  "daemon.allowed_origins",
   // OPR.0.4.6.MH1 FR-1 — the persisted host-selection pointer, ONE
   // static key, lockstep with cli/src/config-store.ts VALID_KEYS (the
   // twins parity test pins both). Default "local" (unset ≡ local host).
@@ -167,7 +173,7 @@ export const SETTINGS_VALID_KEYS = [
   "runtime.codex.hooks_enabled",
   "runtime.readiness_timeout_seconds",
   // Slice 27 — Claude auto-compaction policy. SC-29 EXCEPTION #10:
-  // 8 keys (lockstep with cli/src/config-store.ts VALID_KEYS).
+  // 9 keys (lockstep with cli/src/config-store.ts VALID_KEYS).
   // Opt-in default-off; daemon ContextMonitor reads `enabled` +
   // `threshold_percent` to decide when to send pre-compact prep +
   // /compact. The daemon wraps `pre_compact_instruction` with usage
@@ -183,6 +189,9 @@ export const SETTINGS_VALID_KEYS = [
   "policies.claude_compaction.message_inline",
   "policies.claude_compaction.message_file_path",
   "policies.claude_compaction.post_restore_audit_instruction",
+  // #4839: opt-in (0 = off), minutes a new automatic preparation may wait while a person or the operator agent is
+  // writing to the seat, counted from when it first became due.
+  "policies.claude_compaction.live_conversation_max_delay_minutes",
   "policies.idle_gate_qitem.scan_interval_seconds",
   "policies.idle_gate_qitem.active_wake_interval_seconds",
   // B6 founder ruling — idle-gate auto-registration is NOT default-on. "off"
@@ -248,6 +257,7 @@ export const SETTINGS_VALID_KEYS = [
   // flip is read at the next daily maintenance tick — never retroactive to an
   // in-flight sweep.
   "retention.enabled",
+  "retention.recaps_keep",
   "retention.transitions_days",
   "retention.watchdog_days",
   "retention.usage_samples_days",
@@ -298,6 +308,8 @@ const ENV_MAP: Record<SettingsValidKey, { primary: string; legacy?: string }> = 
   "daemon.identity_poll_interval_ms": { primary: "OPENRIG_IDENTITY_POLL_INTERVAL_MS" },
   "daemon.start_readiness_wait_seconds": { primary: "OPENRIG_DAEMON_START_READINESS_WAIT_SECONDS" },
   [QUEUE_WAIT_MAX_SECONDS_KEY]: { primary: "OPENRIG_DAEMON_QUEUE_WAIT_MAX_SECONDS" },
+  "daemon.allowed_hosts": { primary: "OPENRIG_ALLOWED_HOSTS" },
+  "daemon.allowed_origins": { primary: "OPENRIG_ALLOWED_ORIGINS" },
   "db.path": { primary: "OPENRIG_DB", legacy: "RIGGED_DB" },
   "transcripts.enabled": { primary: "OPENRIG_TRANSCRIPTS_ENABLED", legacy: "RIGGED_TRANSCRIPTS_ENABLED" },
   "transcripts.path": { primary: "OPENRIG_TRANSCRIPTS_PATH", legacy: "RIGGED_TRANSCRIPTS_PATH" },
@@ -358,6 +370,7 @@ const ENV_MAP: Record<SettingsValidKey, { primary: string; legacy?: string }> = 
   "policies.claude_compaction.message_inline": { primary: "OPENRIG_POLICIES_CLAUDE_COMPACTION_MESSAGE_INLINE" },
   "policies.claude_compaction.message_file_path": { primary: "OPENRIG_POLICIES_CLAUDE_COMPACTION_MESSAGE_FILE_PATH" },
   "policies.claude_compaction.post_restore_audit_instruction": { primary: "OPENRIG_POLICIES_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION" },
+  "policies.claude_compaction.live_conversation_max_delay_minutes": { primary: "OPENRIG_POLICIES_CLAUDE_COMPACTION_LIVE_CONVERSATION_MAX_DELAY_MINUTES" },
   "policies.idle_gate_qitem.scan_interval_seconds": { primary: "OPENRIG_POLICIES_IDLE_GATE_QITEM_SCAN_INTERVAL_SECONDS" },
   "policies.idle_gate_qitem.active_wake_interval_seconds": { primary: "OPENRIG_POLICIES_IDLE_GATE_QITEM_ACTIVE_WAKE_INTERVAL_SECONDS" },
   "policies.idle_gate_qitem.auto_register": { primary: "OPENRIG_POLICIES_IDLE_GATE_QITEM_AUTO_REGISTER" },
@@ -398,6 +411,7 @@ const ENV_MAP: Record<SettingsValidKey, { primary: string; legacy?: string }> = 
   "acp.to": { primary: "OPENRIG_ACP_TO" },
   // OPR.0.4.6.FS-1 W2 — retention knobs; net-new keys, OPENRIG_* primary only.
   "retention.enabled": { primary: "OPENRIG_RETENTION_ENABLED" },
+  "retention.recaps_keep": { primary: "OPENRIG_RETENTION_RECAPS_KEEP" },
   "retention.transitions_days": { primary: "OPENRIG_RETENTION_TRANSITIONS_DAYS" },
   "retention.watchdog_days": { primary: "OPENRIG_RETENTION_WATCHDOG_DAYS" },
   "retention.usage_samples_days": { primary: "OPENRIG_RETENTION_USAGE_SAMPLES_DAYS" },
@@ -430,6 +444,8 @@ const KEY_TO_PATH: Record<SettingsValidKey, string[]> = {
   "daemon.identity_poll_interval_ms": ["daemon", "identityPollIntervalMs"],
   "daemon.start_readiness_wait_seconds": ["daemon", "startReadinessWaitSeconds"],
   [QUEUE_WAIT_MAX_SECONDS_KEY]: ["daemon", "queueWaitMaxSeconds"],
+  "daemon.allowed_hosts": ["daemon", "allowedHosts"],
+  "daemon.allowed_origins": ["daemon", "allowedOrigins"],
   "db.path": ["db", "path"],
   "transcripts.enabled": ["transcripts", "enabled"],
   "transcripts.path": ["transcripts", "path"],
@@ -484,6 +500,7 @@ const KEY_TO_PATH: Record<SettingsValidKey, string[]> = {
   "policies.claude_compaction.message_inline": ["policies", "claudeCompaction", "messageInline"],
   "policies.claude_compaction.message_file_path": ["policies", "claudeCompaction", "messageFilePath"],
   "policies.claude_compaction.post_restore_audit_instruction": ["policies", "claudeCompaction", "postRestoreAuditInstruction"],
+  "policies.claude_compaction.live_conversation_max_delay_minutes": ["policies", "claudeCompaction", "liveConversationMaxDelayMinutes"],
   "policies.idle_gate_qitem.scan_interval_seconds": ["policies", "idleGateQitem", "scanIntervalSeconds"],
   "policies.idle_gate_qitem.active_wake_interval_seconds": ["policies", "idleGateQitem", "activeWakeIntervalSeconds"],
   "policies.idle_gate_qitem.auto_register": ["policies", "idleGateQitem", "autoRegister"],
@@ -522,6 +539,7 @@ const KEY_TO_PATH: Record<SettingsValidKey, string[]> = {
   "decisions.template_dir": ["decisions", "templateDir"],
   "acp.to": ["acp", "to"],
   "retention.enabled": ["retention", "enabled"],
+  "retention.recaps_keep": ["retention", "recapsKeep"],
   "retention.transitions_days": ["retention", "transitionsDays"],
   "retention.watchdog_days": ["retention", "watchdogDays"],
   "retention.usage_samples_days": ["retention", "usageSamplesDays"],
@@ -637,6 +655,48 @@ function coerceFeedHostSubscriptionValue(key: string, raw: string): boolean {
   throw new Error(`Invalid value for ${key}: expected "true" or "false", got "${raw}"`);
 }
 
+const ALLOWED_NAME = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.?$/;
+/**
+ * The daemon's two allowlists (twin of the CLI store's): comma lists in browser-boundary.ts's own format. Its parsers drop an entry
+ * they can't use (a host with a port, an origin with a path), so a saved value names that entry instead. "" clears the list.
+ * daemon.allowed_hosts: host names or IP addresses, no port. daemon.allowed_origins: http(s)://host[:port] with no path, a bare host
+ * name (any scheme and port), or another scheme's exact origin. Returns the problem, or null.
+ */
+export function allowedListProblem(key: "daemon.allowed_hosts" | "daemon.allowed_origins", raw: string): string | null {
+  for (const item of raw.split(",")) {
+    const e = item.trim().toLowerCase();
+    if (!e) continue;
+    // eslint-disable-next-line no-control-regex
+    if (/[\u0000-\u001f\u007f\s]/.test(e)) return `Invalid value for ${key}: "${item.trim()}" has a space or a control character`;
+    const bare = (h: string) => ALLOWED_NAME.test(h) || isIP(h.replace(/^\[|\]$/g, "")) !== 0;
+    if (key === "daemon.allowed_hosts") {
+      if (!bare(e)) return `Invalid value for ${key}: "${item.trim()}" isn't a host name (give the name alone, with no port or scheme)`;
+      continue;
+    }
+    if (/^https?:\/\//.test(e)) {
+      let u: URL;
+      try { u = new URL(e); } catch { return `Invalid value for ${key}: "${item.trim()}" isn't an origin`; }
+      if (u.username || u.password || u.search || u.hash || (u.pathname !== "/" && u.pathname !== "")) return `Invalid value for ${key}: "${item.trim()}" must be an origin alone (no path, query or user)`;
+      if (!bare(u.hostname)) return `Invalid value for ${key}: "${item.trim()}" has no usable host name`;
+    } else if (!e.includes("://") && !bare(e)) {
+      return `Invalid value for ${key}: "${item.trim()}" isn't a host name or an origin`;
+    }
+  }
+  return null;
+}
+
+/**
+ * What a saved daemon.allowed_origins value holds that the browser boundary will ignore (twin of the CLI store's). The boundary
+ * reads an http(s) entry as written (scheme://host[:port], an optional trailing slash), not as URL parsing repairs it, so an entry
+ * such as "https:///me.ts.net" saves but never matches. Said at save, never refused or rewritten: it's a likely typo, not a
+ * reason to stop the save, since the list's other entries still apply and OPENRIG_ALLOWED_ORIGINS can replace the setting.
+ */
+export function ignoredOriginEntries(raw: string): string[] {
+  return raw.split(",").map((item) => item.trim())
+    .filter((item) => /^https?:\/\//i.test(item) && !/^https?:\/\/[^/?#]+\/?$/i.test(item))
+    .map((item) => `daemon.allowed_origins entry "${item}" is saved, but the browser origin check ignores it: write an origin as scheme://host[:port], e.g. https://me.ts.net`);
+}
+
 function readEnv(primary: string, legacy?: string): string | undefined {
   const p = process.env[primary];
   if (p !== undefined && p !== "") return p;
@@ -705,6 +765,16 @@ function deriveLegacyWorkspaceDefault(key: SettingsValidKey, workspaceRoot: stri
   }
 }
 
+// The same migration predicate as the CLI's config store: a file value that names the derived legacy default (on Windows,
+// by normalized path or the same real file) is the default, not an override. Distinct values stay overrides.
+function matchesLegacyWorkspaceDefault(value: unknown, expected: string): boolean {
+  if (value === expected) return true;
+  if (process.platform !== "win32" || typeof value !== "string") return false;
+  if (path.normalize(value) === path.normalize(expected)) return true;
+  try { return realpathSync.native(value) === realpathSync.native(expected); }
+  catch { return false; }
+}
+
 const WORKSPACE_DERIVED_KEYS: ReadonlySet<SettingsValidKey> = new Set([
   "workspace.slices_root",
   "workspace.steering_path",
@@ -765,6 +835,8 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
     case "daemon.identity_poll_interval_ms": return 5000;
     case "daemon.start_readiness_wait_seconds": return 180;
     case QUEUE_WAIT_MAX_SECONDS_KEY: return DEFAULT_QUEUE_WAIT_MAX_SECONDS;
+    case "daemon.allowed_hosts": return "";
+    case "daemon.allowed_origins": return "";
     case "db.path": return path.join(path.dirname(DEFAULT_CONFIG_PATH), "openrig.sqlite");
     case "transcripts.enabled": return true;
     case "transcripts.path": return path.join(path.dirname(DEFAULT_CONFIG_PATH), "transcripts");
@@ -831,6 +903,7 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
     case "policies.claude_compaction.message_inline": return DEFAULT_CLAUDE_COMPACTION_RESTORE_INSTRUCTION;
     case "policies.claude_compaction.message_file_path": return defaultClaudeCompactionExtraInstructionFilePath();
     case "policies.claude_compaction.post_restore_audit_instruction": return DEFAULT_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION;
+    case "policies.claude_compaction.live_conversation_max_delay_minutes": return 0;
     case "policies.idle_gate_qitem.scan_interval_seconds": return 60;
     case "policies.idle_gate_qitem.active_wake_interval_seconds": return 900;
     // B6 — NOT default-on by founder ruling; "all" is the explicit fleet opt-in.
@@ -880,6 +953,7 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
     // terminal+aged transitions >30d; prune watchdog_history >14d keep-50/job;
     // 500 rows/qitems per bounded batch; enabled by default).
     case "retention.enabled": return true;
+    case "retention.recaps_keep": return 0;
     case "retention.transitions_days": return 30;
     case "retention.watchdog_days": return 14;
     case "retention.usage_samples_days": return 14;
@@ -974,6 +1048,11 @@ function seatScaleRigListConstraint(raw: string): void {
 }
 
 const KEY_CONSTRAINTS: Partial<Record<SettingsValidKey, KeyConstraint>> = {
+  "retention.recaps_keep": (raw, value) => {
+    if (!/^\d+$/.test(raw.trim()) || typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+      throw new Error(`Invalid value for retention.recaps_keep: must be an integer >= 0, got "${raw}"`);
+    }
+  },
   "policies.seat_scale.idle_threshold_minutes": (raw, value) => {
     positiveIntegerConstraint("policies.seat_scale.idle_threshold_minutes")(raw, value);
     if (typeof value !== "number" || value < 60 || value > 525600) throw new RangeError("Seat idle threshold must be 60..525600 whole minutes");
@@ -1034,6 +1113,8 @@ const KEY_CONSTRAINTS: Partial<Record<SettingsValidKey, KeyConstraint>> = {
     }
   },
   [QUEUE_WAIT_MAX_SECONDS_KEY]: validateQueueWaitCeiling,
+  "daemon.allowed_hosts": (raw) => { const p = allowedListProblem("daemon.allowed_hosts", raw); if (p) throw new Error(p); },
+  "daemon.allowed_origins": (raw) => { const p = allowedListProblem("daemon.allowed_origins", raw); if (p) throw new Error(p); },
   "transport.draft_delivery": choiceConstraint(["refuse", "deliver"],
     (raw) => `Invalid value for transport.draft_delivery: must be "refuse" or "deliver", got "${raw}"`),
   "transcripts.lines": (raw, value) => {
@@ -1121,6 +1202,11 @@ const KEY_CONSTRAINTS: Partial<Record<SettingsValidKey, KeyConstraint>> = {
       throw new Error(
         `Invalid value for policies.claude_compaction.threshold_percent: must be in [1, 100], got ${coerced}`,
       );
+    }
+  },
+  "policies.claude_compaction.live_conversation_max_delay_minutes": (raw, coerced) => {
+    if (!/^\d+$/.test(raw.trim()) || typeof coerced !== "number" || !Number.isInteger(coerced) || coerced < 0 || coerced > 60) {
+      throw new Error(`Invalid value for policies.claude_compaction.live_conversation_max_delay_minutes: must be an integer in [0, 60] (0 is off), got "${raw}"`);
     }
   },
   "snapshots.periodic.interval_seconds": (raw, coerced) => {
@@ -1341,6 +1427,8 @@ export interface ClaudeCompactionPolicy {
   messageInline: string;
   messageFilePath: string;
   postRestoreAuditInstruction: string;
+  /** #4839: 0 (the default) is off. Optional so a policy built before the key reads as off. */
+  liveConversationMaxDelayMinutes?: number;
 }
 
 export interface ContextPressurePolicy {
@@ -1410,6 +1498,10 @@ export class SettingsStore {
 
   private resolveOneUnpaired(key: SettingsValidKey, fc: Record<string, unknown>, wr: string): ResolvedSetting {
     const defaultValue = getDefaultValue(key, wr);
+    // These lists use environment presence at boot, including an empty value that clears the saved list.
+    const allowedListEnv = key === "daemon.allowed_hosts" || key === "daemon.allowed_origins"
+      ? process.env[ENV_MAP[key].primary] : undefined;
+    if (allowedListEnv !== undefined) return { value: allowedListEnv, source: "env", defaultValue };
     // Slice 27 BLOCKING-FIX-2 — env override is validated; on invalid
     // env, drop the override + warn so the operator sees the
     // misconfiguration on daemon stderr (which captures-pane / log
@@ -1428,7 +1520,7 @@ export class SettingsStore {
     const fileVal = getNestedValue(fc, KEY_TO_PATH[key]);
     if (fileVal !== undefined && fileVal !== null && fileVal !== "") {
       const legacyDefault = deriveLegacyWorkspaceDefault(key, wr);
-      if (legacyDefault !== null && fileVal === legacyDefault) {
+      if (legacyDefault !== null && matchesLegacyWorkspaceDefault(fileVal, legacyDefault)) {
         return { value: defaultValue, source: "default", defaultValue };
       }
       // Validate the file-source value too. Hand-edited config.json
@@ -1500,6 +1592,7 @@ export class SettingsStore {
       messageInline: this.resolveOne("policies.claude_compaction.message_inline", fc, wr).value as string,
       messageFilePath: this.resolveOne("policies.claude_compaction.message_file_path", fc, wr).value as string,
       postRestoreAuditInstruction: this.resolveOne("policies.claude_compaction.post_restore_audit_instruction", fc, wr).value as string,
+      liveConversationMaxDelayMinutes: this.resolveOne("policies.claude_compaction.live_conversation_max_delay_minutes", fc, wr).value as number,
     };
   }
 
@@ -1625,6 +1718,7 @@ export class SettingsStore {
     mkdirSync(path.dirname(this.configPath), { recursive: true });
     this.writeConfig(JSON.stringify(fc, null, 2) + "\n");
     this.verifyPersisted(KEY_TO_PATH[key], coerced);
+    if (key === "daemon.allowed_origins") for (const note of ignoredOriginEntries(value)) process.stderr.write(`[openrig-settings] warning: ${note}\n`);
   }
 
   /** OPR.0.4.4.15 — resolve one dynamic feed-host subscription key.

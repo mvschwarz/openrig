@@ -19,6 +19,7 @@ import { terminalRoutes } from "../../daemon/src/routes/terminal.js";
 import { TerminalService } from "../../daemon/src/domain/terminal/terminal-service.js";
 import { HERDR_PANES_PER_PAGE } from "../../daemon/src/domain/terminal/herdr-adapter.js";
 import type { TerminalProvider } from "../../daemon/src/domain/terminal/terminal-provider.js";
+import { tmuxFixtureName } from "../../../test/tmux-fixture-sweep.js";
 
 vi.mock("../src/local-origin.js", () => ({ readLocalOrigin: () => "window-fixture" }));
 
@@ -37,7 +38,9 @@ afterEach(() => {
 
 async function fixture(herdrAvailable: boolean) {
   const id = randomUUID().slice(0, 12);
-  const source = `src-${id}`, viewer = `view-${id}`;
+  // Keep the prefixed socket names under 30 bytes for macOS's 104-byte path limit; the full id
+  // stays in the openrig-view-<id> session names, which live inside the server.
+  const source = tmuxFixtureName(`src-${id.slice(0, 5)}`), viewer = tmuxFixtureName(`view-${id.slice(0, 5)}`);
   sockets.push(source, viewer);
   const dir = mkdtempSync(path.join(tmpdir(), "tui-window-"));
   dirs.push(dir);

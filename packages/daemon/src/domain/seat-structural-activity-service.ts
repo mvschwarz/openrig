@@ -88,6 +88,8 @@ export class SeatStructuralActivityService {
   // window_activity (epoch seconds) when each cached verdict's capture was taken, with that sweep's start second.
   private readonly capturedActivity = new Map<string, { activity: number; size?: string; startSec: number; fullAt: number }>();
   private timer: ReturnType<typeof setInterval> | null = null;
+  private pollDb: Database.Database | null = null;
+  private pollIntervalMs = DEFAULT_STRUCTURAL_POLL_INTERVAL_MS;
   private sweeping = false; // single-flight guard: one whole-fleet sweep at a time (MUST-FIX 2)
   private activityChanged?: (sessionName: string) => void;
   private sweepCompleted?: () => void;
@@ -306,10 +308,26 @@ export class SeatStructuralActivityService {
 
   start(db: Database.Database, intervalMs: number = DEFAULT_STRUCTURAL_POLL_INTERVAL_MS): void {
     if (this.timer) return; // idempotent
+    this.pollDb = db;
+    this.pollIntervalMs = intervalMs;
     this.timer = setInterval(() => { void this.pollAllRunningTmuxSeats(db); }, intervalMs);
     if (this.timer && typeof this.timer === "object" && "unref" in this.timer) {
       (this.timer as NodeJS.Timeout).unref();
     }
+  }
+
+  /** The cadence the running poller sweeps at, or null when it isn't running. */
+  runningIntervalMs(): number | null {
+    return this.timer ? this.pollIntervalMs : null;
+  }
+
+  /** Move the running poller to a new cadence (daemon.seat_poll_interval_ms changed while the daemon runs). The next sweep
+   *  comes one new interval after the change; a sweep already running finishes, and the single-flight guard skips ticks
+   *  until it does, so an old and a new sweep never overlap. Nothing happens when not running or unchanged. */
+  setPollIntervalMs(intervalMs: number): void {
+    if (!this.timer || !this.pollDb || intervalMs === this.pollIntervalMs) return;
+    this.stop();
+    this.start(this.pollDb, intervalMs);
   }
 
   stop(): void {

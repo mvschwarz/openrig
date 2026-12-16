@@ -4,6 +4,7 @@ import type { Context } from "hono";
 import { expectedConversation, resolveExpectedConversation, resolveVerifiedConversation, type ExpectedConversation } from "../domain/expected-conversation.js";
 import { unknownModelObservation, type CurrentModelReader } from "../domain/model-divergence/current-model-reader.js";
 import { RemoteControlObservationStore } from "../domain/remote-control-observations.js";
+import { currentTurnResults } from "../domain/recent-turn-results.js";
 import { inventoryCaptureOptions, type ShadowCapture } from "../domain/shadow-capture.js";
 import { Hono } from "hono";
 import { observeInventoryHandler } from "../domain/request-phase-observer.js";
@@ -42,7 +43,9 @@ import { launchStatusIsRunning } from "../domain/restore-orchestrator.js";
 import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
 import type { MiddlewareHandler } from "hono";
 import type { EventBus } from "../domain/event-bus.js";
-import { validateResumeToken } from "../domain/resume-token-validation.js";
+import { validateCommunityResumeToken, validateResumeToken, validateSessionFileFormat } from "../domain/resume-token-validation.js";
+import { isCommunityHarnessRuntime } from "../domain/built-in-runtimes.js";
+import { loadCommunityHarnessPreset } from "../domain/community-harness-presets.js";
 import type { PermissionDriftReader } from "../domain/permission-drift-observer.js";
 import { runSyncSiteWhenSlow } from "../domain/sync-site-wrap.js";
 
@@ -219,6 +222,7 @@ export async function projectRigNodesPayload(
   };
   return withTerminalAndWork.map((n, i) => ({ ...n, hostSelfId,
     modelObservation: observations?.[i] ?? unknownModelObservation(opts.skipModel ? "not-requested" : "observer-unavailable"),
+    turnResults: currentTurnResults(deps.rigRepo.db, n),
     remoteControl: remoteControlOf(n.nodeId),
   }));
 }
@@ -374,16 +378,22 @@ nodesRoutes.post("/:logicalId/launch", async (c) => {
   if (!seat.ok) return c.json({ ok: false, code: seat.code, error: seat.error }, seat.code === "seat_ambiguous" ? 409 : 404);
   const node = rig.nodes.find((entry) => entry.logicalId === seat.logicalId)!;
 
-  const body = await c.req.json().catch(() => ({})) as { snapshotId?: string; retryStartupFrom?: { member?: Record<string, unknown>; rigRoot?: string } };
+  const body = await c.req.json().catch(() => ({})) as { snapshotId?: string; keepModel?: unknown; retryStartupFrom?: { member?: Record<string, unknown>; rigRoot?: string } };
   if (body.retryStartupFrom !== undefined) {
     const retry = body.retryStartupFrom;
-    if (body.snapshotId || !retry || !retry.member || typeof retry.member !== "object" || Array.isArray(retry.member) || typeof retry.rigRoot !== "string") {
-      return c.json({ ok: false, code: "invalid_retry", message: "Supply retryStartupFrom.member and an absolute rigRoot, without snapshotId." }, 400);
+    if (body.snapshotId || body.keepModel !== undefined || !retry || !retry.member || typeof retry.member !== "object" || Array.isArray(retry.member) || typeof retry.rigRoot !== "string") {
+      return c.json({ ok: false, code: "invalid_retry", message: "Supply retryStartupFrom.member and an absolute rigRoot, without snapshotId or keepModel." }, 400);
     }
     const instantiator = c.get("podInstantiator" as never) as PodRigInstantiator | undefined;
     if (!instantiator) return c.json({ ok: false, code: "internal_error", message: "Pod instantiator unavailable" }, 500);
     const result = await instantiator.retryFirstStart(rigId, node.id, retry.member, retry.rigRoot);
     return c.json(result, result.ok ? 201 : processLimitsStatus(result.code) ?? (result.code === "failed" ? 500 : 409));
+  }
+
+  // A model the seat's original process ran, for this launch from that exact snapshot only.
+  const keepModel = typeof body.keepModel === "string" ? body.keepModel.trim() : undefined;
+  if (body.keepModel !== undefined && (!keepModel || typeof body.snapshotId !== "string" || !body.snapshotId.trim())) {
+    return c.json({ ok: false, code: "invalid_keep_model", message: "keepModel needs a model id and the snapshotId of the launch it applies to." }, 400);
   }
 
   if (node.podId || body.snapshotId !== undefined) {
@@ -400,7 +410,7 @@ nodesRoutes.post("/:logicalId/launch", async (c) => {
     if (!restoreOrchestrator) {
       return c.json({ ok: false, code: "internal_error", error: "Restore orchestrator not available" }, 500);
     }
-    const result = await restoreOrchestrator.launchSingleNode(rigId, node.logicalId, { snapshotId: body.snapshotId, ...(await resumeLaunchOpts(c)) });
+    const result = await restoreOrchestrator.launchSingleNode(rigId, node.logicalId, { snapshotId: body.snapshotId, ...(keepModel ? { keepModel } : {}), ...(await resumeLaunchOpts(c)) });
     if (!result.ok) {
       return c.json(result, narrowLaunchErrorStatus(result.code));
     }
@@ -815,8 +825,34 @@ sessionAdminRoutes.post("/:sessionName/resume-token", terminalAuthGuard(), async
   }
 
   // FR-2: validate per runtime; reject malformed. The error is redacted (it
-  // never contains the token value).
-  const validation = validateResumeToken(ctx.runtime, body["token"]);
+  // never contains the token value). Community harnesses with an installed
+  // preset declaring `resume: true` persist `community:<runtime>` (#4551).
+  let validation: { ok: true; resumeType: string; token: string } | { ok: false; error: string };
+  if (isCommunityHarnessRuntime(ctx.runtime)) {
+    const preset = loadCommunityHarnessPreset(ctx.runtime);
+    if (!preset.ok) {
+      return c.json({
+        error: "invalid_token",
+        message: `set-resume-token requires an installed community harness preset for "${ctx.runtime}" with resume enabled.`,
+      }, 422);
+    }
+    if (!preset.preset.resume) {
+      return c.json({
+        error: "invalid_token",
+        message: `Community harness "${ctx.runtime}" does not declare resume support (resume: true).`,
+      }, 422);
+    }
+    if (preset.preset.protocol === "pi-rpc") {
+      const fileValidation = validateSessionFileFormat(body["token"], ctx.runtime);
+      validation = fileValidation.ok
+        ? { ok: true, resumeType: `community:${ctx.runtime}`, token: fileValidation.token }
+        : fileValidation;
+    } else {
+      validation = validateCommunityResumeToken(ctx.runtime, body["token"]);
+    }
+  } else {
+    validation = validateResumeToken(ctx.runtime, body["token"]);
+  }
   if (!validation.ok) {
     return c.json({ error: "invalid_token", message: validation.error }, 422);
   }

@@ -8,6 +8,7 @@ export {
   listRecapChain,
   validateRecapContract,
   RECAP_FILENAME,
+  RECAP_RESERVATION_WAIT_MS,
   RecapWriteError,
   type RecapChainEntry,
   type RecapContractFinding,

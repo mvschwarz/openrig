@@ -20,7 +20,10 @@ export function historyWriter(db: Database.Database, recordId: string, origin: P
   const stats = { transitionsImported: 0, wakeEvidenceImportedNotScheduled: 0, missionControlActionsImported: 0 };
   return { stats, write(row: ParsedQueueTransfer["rows"][number]) {
     const ids = new Map<number, number>();
-    for (const transition of row.transitions) {
+    // Local numbers follow the origin's own transition order, not the archive's (which is by time, and a clock that stepped back puts a later
+    // transition first): what a row's history means, such as a redirect ending a delivery record, depends on that order.
+    const inOriginOrder = [...row.transitions].sort((a, b) => (typeof a.transitionId === "number" && typeof b.transitionId === "number" ? a.transitionId - b.transitionId : 0));
+    for (const transition of inOriginOrder) {
       if (typeof transition.transitionId !== "number") continue;
       const local = Number(live(transition).lastInsertRowid);
       if (transition.archivedAt != null) {

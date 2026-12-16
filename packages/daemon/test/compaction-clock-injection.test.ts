@@ -172,7 +172,10 @@ describe("A3-R3 compaction-asset clock/stamp injection (real-spawn)", () => {
       const m = readMarker(home);
       // Normalize the ephemeral per-run tmp prefix out of outputDir — the timestamped
       // STAMP element (the clock-derived part) is what the pin proves deterministic.
-      const outStamp = String(m["outputDir"]).split("/").pop();
+      const packetName = String(m["outputDir"]).split("/").pop() ?? "";
+      expect(packetName).toMatch(/^fixture-sess-2021-06-06T06-06-06-000Z-.+$/);
+      // The exclusive-allocation suffix is not clock-derived and must remain unique.
+      const outStamp = packetName.slice(0, packetName.lastIndexOf("-"));
       return { createdAt: m["createdAt"], outputDir: outStamp, deliveredAt: m["deliveredAt"], postCompactAt: m["postCompactAt"] };
     };
     const run1 = runOnce();

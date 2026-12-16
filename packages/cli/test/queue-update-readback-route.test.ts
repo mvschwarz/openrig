@@ -147,10 +147,39 @@ describe("#4541: a park on a blank blocker succeeds and warns", () => {
   });
 });
 
+describe("#4868: rig queue block on an untyped name with no local item succeeds and warns", () => {
+  it.each([["JSON", ["--json"]], ["text", []]] as const)("in the %s receipt", async (_label, flags) => {
+    vi.stubEnv("OPENRIG_OUTPUT_COMPACT", "true");
+    const id = await claimedRow();
+    const { out, err, exit } = await runCli(["block", id, "--on", "fc-4868-cli-remote", "--wake-after", "30m", "--note", "parked", ...flags]);
+
+    expect(exit, err).toBeFalsy();
+    expect(repo.getByIdOrThrow(id)).toMatchObject({ state: "blocked", blockedOn: "fc-4868-cli-remote" });
+    if (flags.length > 0) {
+      const printed = JSON.parse(out) as { advisories?: Array<{ code?: string; message?: string }> };
+      const advisory = printed.advisories?.find((entry) => entry.code === "blocker_no_local_item");
+      expect(advisory?.message).toMatch(/external:<host>\/<id> with --wake-after <duration> or --wake-watchdog <job-id>/);
+    } else {
+      expect(out).toMatch(/advisory: .*fc-4868-cli-remote.*external:<host>\/<id>/);
+    }
+  });
+
+  it("a block on a live local custom-id row prints no such warning", async () => {
+    vi.stubEnv("OPENRIG_OUTPUT_COMPACT", "true");
+    await repo.create({ qitemId: "fc-4868-cli-live", sourceSession: "orch@rig", destinationSession: "dev-y@rig", body: "upstream", nudge: false });
+    const id = await claimedRow();
+    const { out, err, exit } = await runCli(["block", id, "--on", "fc-4868-cli-live", "--note", "parked", "--json"]);
+
+    expect(exit, err).toBeFalsy();
+    const printed = JSON.parse(out) as { advisories?: Array<{ code?: string }> };
+    expect(printed.advisories?.find((entry) => entry.code === "blocker_no_local_item")).toBeUndefined();
+  });
+});
+
 describe("a conversation's close of a question prints the plugin offer's cue first, on stderr", () => {
   // A front-door conversation: it handed its goal over naming itself as the return route.
   const CONVERSATION = "conversation-5d1e8a2c9b30@team";
-  const CUE = "The rigs skill you're following for this person (in your skills list, or the file you read it from) makes its optional openrig plugin offer here (its step 2). If this app doesn't already have the plugin and you haven't offered it in this conversation, ask them once no other question to them is still open (relay any that is, and wait for the reply, first), in a message of its own, before relaying anything new; in Codex, where asking ends your turn, relay anything new first in the same reply and ask last, as its own question (a bare yes to that reply isn't a yes to the plugin: ask once more, alone). After a yes, until it's installed or they say not now, end each message to them with its install command.";
+  const CUE = "The rigs skill you're following for this person (in your skills list, or the file you read it from) makes its optional openrig plugin offer here (its step 2). If this app doesn't already have the plugin, they haven't said no to it or said not to ask about it, and you haven't offered it in this conversation, ask them once no other question to them is still open (relay any that is, and wait for the reply, first), in a message of its own, before relaying anything new; in Codex, where asking ends your turn, relay anything new first in the same reply and ask last, as its own question (a bare yes to that reply isn't a yes to the plugin: ask once more, alone, unless they said 'don't ask about the plugin', 'don't ask again' or 'ask once'). After a yes, until it's installed or they say not now, end each message to them with its install command.";
   async function question(): Promise<string> {
     await repo.create({ sourceSession: CONVERSATION, destinationSession: "dev-y@rig", summary: "Goal", body: "Add word counts",
       returnRoute: CONVERSATION, returnRouteBasis: "caller", nudge: false });

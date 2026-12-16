@@ -6,8 +6,6 @@ import { join } from "node:path";
 import { gatewayRoutes } from "../src/routes/gateway.js";
 import { loadConfig, saveConfig, DEFAULT_CONFIG } from "../src/domain/gateway/slack/config.js";
 import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { SeenStore } from "../src/domain/gateway/slack/state-store.js";
@@ -15,6 +13,7 @@ import { addHumanFragment, writeProjection } from "../src/domain/gateway/human-r
 import { setSharedChannel } from "../src/domain/gateway/participants.js";
 import { DispatchBuffer } from "../src/domain/gateway/dispatch-buffer.js";
 import { OUTBOUND_OP } from "../src/domain/gateway/slack/outbound-driver.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const homes: string[] = [];
 const databases: ReturnType<typeof createDb>[] = [];
@@ -32,9 +31,8 @@ function fixture(opts: { registerHuman?: boolean } = {}) {
     prefs: { deliveryClass: "B" } }, home);
   saveConfig({ ...DEFAULT_CONFIG, secretsEnvFile: "private-pointer", channel: "C-private" }, home);
   const restart = vi.fn();
-  const db = createDb();
+  const db = createAllMigrationsTestDb();
   databases.push(db);
-  migrate(db, ALL_MIGRATIONS);
   const queueRepo = new QueueRepository(db, new EventBus(db));
   const prepare = vi.spyOn(db, "prepare");
   const selectionCount = () => prepare.mock.calls.filter(([sql]) => /SELECT qitem_id FROM queue_items/.test(sql)).length;

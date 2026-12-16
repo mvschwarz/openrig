@@ -18,6 +18,21 @@ it("keeps kill on the shell builtin when PATH has no kill executable", async () 
   finally { vi.unstubAllEnvs(); rmSync(home, { recursive: true, force: true }); }
 });
 
+it("ends one call at its own shorter timeoutMs and settles only after the program has ended", async () => {
+  const home = mkdtempSync(join(tmpdir(), "openrig-exec-call-timeout-"));
+  const pidFile = join(home, "pid"), program = join(home, "slow-reader");
+  writeFileSync(program, `#!/bin/sh\necho "$$" > ${shellQuote(pidFile)}\nexec sleep 60\n`, { mode: 0o755 });
+  try {
+    expect(TMUX_EXEC_TIMEOUT_MS).toBe(30_000);
+    const started = performance.now();
+    await expect(execArgvCommand([program, "list-clients"], { timeoutMs: DEADLINE_MS })).rejects.toThrow();
+    expect(performance.now() - started).toBeLessThan(TMUX_EXEC_TIMEOUT_MS / 2);
+    // The call settled after the program ended, not beside a program still running.
+    const pid = Number(readFileSync(pidFile, "utf8").trim());
+    expect(() => process.kill(pid, 0)).toThrow();
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
 it.each(["argv", "shell"] as const)("kills a stalled %s client and releases the next operation for that seat", async mode => {
   const home = mkdtempSync(join(tmpdir(), "openrig-tmux-deadline-"));
   const pidFile = join(home, "child.json"), calls = join(home, "calls");

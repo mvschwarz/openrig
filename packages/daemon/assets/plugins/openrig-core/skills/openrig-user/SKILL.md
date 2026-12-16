@@ -74,7 +74,8 @@ guard verdicts, QA results, full-tip reviews, multi-item batches. Survives agent
 restarts. Tracked in the daemon SQLite schema. Surfaces in Project / queue views
 + in the destination seat's inbox. Tag with mission / slice / gate / checkpoint
 so future-you (and any peer) can find it. Give the row a `--summary` (its subject, wherever the row is listed)
-and the `project:`, `mission:` and `slice:` tags when it is project work.
+and the `project:`, `mission:` and `slice:` tags when it is project work. Title finished work by what it produced, in
+the person's words, never by its ids.
 
 Body discipline: substantive bodies go through **`--body-file <path>`** (or `-` for stdin) — the
 purpose-built, corruption-safe surface (it kills the backtick-shell-corruption class for multi-line
@@ -191,8 +192,11 @@ process does not require.
   flag-like tokens inline.
 - Putting backticks or `$(...)` in a double-quoted note, reason or message
   (`--note`, `--reason`, a `rig send` argument) → the shell runs them as
-  commands before `rig` starts. Use `--note-file`, `--reason-file` or
-  `--text-file` with a path (or `-` for stdin).
+  commands before `rig` starts. Use the file form with a path (or `-` for
+  stdin): `--note-file` for a queue note, `--reason-file` for the reason on
+  `rig queue unclaim` or `rig queue fallback`, and `--text-file` for a
+  `rig send` message. `rig send --reason` has no file form, so keep that
+  reason to plain words.
 
 ## Runtime-Gated Coordination Primitives
 
@@ -308,6 +312,11 @@ The command additively creates any missing canonical entries and preserves
 every existing one; only a complete six-entry scaffold is a no-op. Run
 `rig workspace validate /path/to/new/workspace --json` after to confirm the
 contract holds.
+
+### Standing or recurring work (a service)
+
+A daily digest or a weekly report is a service, not a mission that ends: a mission folder with `workshape: service`, an
+owner seat, a runbook and a `periodic-reminder` clock. The `running-a-service` skill sets one up, with the exact commands.
 
 ### Create a workflow inside an existing workspace
 

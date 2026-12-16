@@ -244,4 +244,46 @@ describe("rig seat record-runtime-home", () => {
       .toMatchObject({ ok: false, code: "invalid_operation_id" });
     expect(counts()).toEqual({ records: 0, events: 0 });
   });
+
+  it("#4546: reports a wrapped seat's configured runtime home alongside launchWrapper and effectiveHome=unverified", async () => {
+    const daemonHome = codexHome("daemon-claude");
+    const memberHome = codexHome("member-claude");
+    const wrapper = ["/path/to/claude-profile", "--flag"];
+    const rig = setup.rigRepo.createRig("wrapped-homes");
+    const wrappedDaemon = setup.rigRepo.addNode(rig.id, "dev.wrapped", { runtime: "claude-code" });
+    const wrappedMember = setup.rigRepo.addNode(rig.id, "dev.member", { runtime: "claude-code", env: { CLAUDE_CONFIG_DIR: memberHome } });
+    setup.rigRepo.setNodeLaunchWrapper(wrappedDaemon.id, wrapper);
+    setup.rigRepo.setNodeLaunchWrapper(wrappedMember.id, wrapper);
+
+    const prev = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = daemonHome;
+    try {
+      const resDaemon = await setup.app.request("/api/seat/runtime-home/dev.wrapped");
+      expect(resDaemon.status).toBe(200);
+      expect(await resDaemon.json()).toMatchObject({
+        ok: true,
+        runtime: "claude-code",
+        variable: "CLAUDE_CONFIG_DIR",
+        home: daemonHome,
+        source: "daemon_environment",
+        launchWrapper: wrapper,
+        effectiveHome: "unverified",
+      });
+
+      const resMember = await setup.app.request("/api/seat/runtime-home/dev.member");
+      expect(resMember.status).toBe(200);
+      expect(await resMember.json()).toMatchObject({
+        ok: true,
+        runtime: "claude-code",
+        variable: "CLAUDE_CONFIG_DIR",
+        home: memberHome,
+        source: "member",
+        launchWrapper: wrapper,
+        effectiveHome: "unverified",
+      });
+    } finally {
+      if (prev === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = prev;
+    }
+  });
 });

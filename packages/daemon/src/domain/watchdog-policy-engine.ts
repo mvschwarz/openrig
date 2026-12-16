@@ -11,12 +11,15 @@ import { PARK_WAKE_GUIDANCE, parkContinuationPreview, withContinuationPreview } 
 import { isRefusedInteractive } from "./policies/parked-owner-consumer.js";
 import {
   isGeneratedContinuityWatch,
+  sameSpecApartFromRecipient,
   WatchdogJobsError,
   type WatchdogJob,
   type WatchdogJobsRepository,
 } from "./watchdog-jobs-repository.js";
 import { isQueueOnlyDeliveryCode, type QueueOnlyDeliveryCode, type WatchdogHistoryEntry, type WatchdogHistoryLog } from "./watchdog-history-log.js";
 import { resolveWakeRetryIntervalSeconds } from "./queue-wake-ladder.js";
+import type { CompactionCondition } from "./compaction-observations.js";
+import { isQueueWait } from "./queue-wait-backoff.js";
 
 /**
  * Watchdog policy engine (PL-004 Phase C R1).
@@ -50,10 +53,16 @@ export interface DeliveryRequest {
     type: "create-cutover-baton";
     jobId: string;
     occupantGeneration: string;
+    /** Set for count and floor watches: the launch the action belongs to (see ContinuityCutoverAction). */
+    launchKey?: string;
     sourceSession: string;
     destination: string;
     body: string;
   };
+  /** Re-read the recipient after any delivery-side wait, immediately before queue-only or terminal input begins. */
+  refreshTarget?: () => string | null;
+  /** Internal synchronous receipt writer, invoked inside the queue effect's transaction. */
+  recordQueueDelivery?: (delivery: { code: QueueOnlyDeliveryCode; targetSession: string; queuedQitemId?: string }) => void;
 }
 
 export interface DeliveryOutcome {
@@ -83,6 +92,14 @@ export interface DeliveryOutcome {
   retryAt?: string;
   nextAction?: string;
   terminalReason?: string;
+  /** The recipient actually used after the dispatch re-check. */
+  targetSession?: string;
+  /** A seat move changed the recipient before any input (#4420): nothing was written, and the occurrence is still owed
+   *  to the current recipient without spending an attempt. */
+  recipientChanged?: boolean;
+  /** The recipient couldn't be resolved before any input (a draining seat, #4420): nothing was written, and the
+   *  occurrence stays owed without spending an attempt. */
+  recipientUnresolved?: boolean;
   memberOutcomes?: Record<string, DeliveryOutcome>;
   /** What the attempt's own send result says happened, in the shared words (member-connection.v1); `ok` beside it is
    *  the status, not the fact, so `ok` with `unknown` is unknown. Absent where no send result was read (an exception, or a
@@ -94,10 +111,15 @@ export interface WatchdogDeliverySource {
   occurrenceId?: string;
   jobId: string;
   policy: string;
+  /** The occurrence id that names this wake's row at a queue-only seat, when it differs from `occurrenceId` (the artifact
+   *  policies keep main's message-based id there, #4420). */
+  queueRowOccurrenceId?: string;
   /** A digest's members, when one send carries several reminders: each job and the occurrence it was due for. */
   members?: Array<{ jobId: string; occurrenceId: string }>;
   /** A digest's parked rows, one per member's park timer. A queue-only seat gets the digest as a note on each. */
   parkedRows?: Array<{ jobId: string; qitemId: string }>;
+  /** Current recipient(s) for the move-eligible recipient policies; null means do not start an obsolete send. */
+  resolveTarget?: () => string | null;
 }
 
 /** The status a delivery is recorded under: at a queue-only seat, what the reminder became, never a typed `ok`. */
@@ -180,6 +202,11 @@ interface WatchdogPolicyEngineDeps {
     sampledAt: string | null;
     fresh: boolean;
   } | null;
+  /**
+   * Issue #4219 — the seat's compaction reading for a count or floor job: its current occupant's own compactions since
+   * launch, with the as-of of the reading, from the cached reader. Null = none available (a job says so once, and never fires).
+   */
+  resolveCompactionReading?: (sessionName: string) => CompactionCondition | null;
   /** Last defense before transport for persisted jobs whose owning domain can
    *  prove they are no longer actionable. A reason terminals the job without
    *  delivering; null preserves the existing send path. */
@@ -250,6 +277,9 @@ const QUIET_SKIP_REASONS = new Set<string>([
   "no_missing_edge_artifacts",
   "active_wake_not_due",
   "context_usage_below_threshold",
+  // A count or floor watch whose floor is not known yet: nothing changed since the last scan, so no history row per interval.
+  "compaction_floor_not_known",
+  "compaction_floor_newer_unresolved",
   "threshold_receipt_stable",
   // A context watch that already told its target it can't read the sample, and still can't: told once, not every scan.
   "context_sample_unreadable_notified",
@@ -325,6 +355,7 @@ export class WatchdogPolicyEngine {
   private readonly resolveTargetGeneration?: (sessionName: string) => string | null;
   private readonly targetNameCarried?: (sessionName: string) => boolean;
   private readonly resolveContextUsage?: WatchdogPolicyEngineDeps["resolveContextUsage"];
+  private readonly resolveCompactionReading?: WatchdogPolicyEngineDeps["resolveCompactionReading"];
   private readonly resolvePreDeliveryTerminalReason?: (input: { jobId: string }) => string | null;
   private readonly fireWithoutDelivery?: WatchdogPolicyEngineDeps["fireWithoutDelivery"];
   private readonly resolveQueueWait?: WatchdogPolicyEngineDeps["resolveQueueWait"];
@@ -349,6 +380,7 @@ export class WatchdogPolicyEngine {
     this.resolveTargetGeneration = deps.resolveTargetGeneration;
     this.targetNameCarried = deps.targetNameCarried;
     this.resolveContextUsage = deps.resolveContextUsage;
+    this.resolveCompactionReading = deps.resolveCompactionReading;
     this.resolvePreDeliveryTerminalReason = deps.resolvePreDeliveryTerminalReason;
     this.fireWithoutDelivery = deps.fireWithoutDelivery;
     this.onWakeAttempt = deps.onWakeAttempt;
@@ -466,6 +498,33 @@ export class WatchdogPolicyEngine {
       outcome: { action: "skip", reason: "rig_delivery_drain" }, history: null, delivery: null, meaningful: false };
   }
 
+  /** Only recipient-only policies that a seat move may retarget receive a final recipient refresh. */
+  private dispatchRecheckApplies(job: WatchdogJob): boolean {
+    return job.policy === "artifact-pool-ready" || job.policy === "edge-artifact-required"
+      || (job.policy === "periodic-reminder" && !isQueueWait(job.specYaml));
+  }
+
+  private dispatchTarget(job: WatchdogJob, evaluatedSession: string, checkGeneration = true): string | null {
+    if (!this.dispatchRecheckApplies(job)) return evaluatedSession;
+    const current = this.jobsRepo.getById(job.jobId);
+    if (!current || current.state !== "active" || current.policy !== job.policy) return null;
+    // Queue waits keep the live-owner target resolved by their own rule; a spec refresh must not put them back on the
+    // row's historical target_session.
+    if (current.policy === "periodic-reminder" && isQueueWait(current.specYaml)) return evaluatedSession;
+    try {
+      // Read with the plain spec parser, not the evaluation's (parseSpec): this re-reads the recipient only, so an
+      // evaluation still parses its spec once.
+      const session = watchdogJobTarget(current, parseWatchdogSpec(current.specYaml).target).session;
+      if (checkGeneration && current.targetGeneration !== null && this.resolveTargetGeneration) {
+        const liveGeneration = this.resolveTargetGeneration(session);
+        if (liveGeneration !== null && liveGeneration !== current.targetGeneration) return null;
+      }
+      return session;
+    } catch {
+      return null;
+    }
+  }
+
   async evaluate(job: WatchdogJob, evaluationPassStartedAt?: string, pass?: ReminderPass): Promise<EvaluationResult> {
     // #3479: a delivered wake whose recording failed again waits out its retry interval: no pass, history row or log until then.
     const backoff = this.accountingBackoff.get(job.jobId);
@@ -475,6 +534,11 @@ export class WatchdogPolicyEngine {
     // A prior job's delivery may have yielded since the scheduler selected this row.
     const inactive = this.inactiveJobResult(job.jobId);
     if (inactive) return inactive;
+    // Its stored row may also have changed meanwhile: a seat move rewrites a shared timer's reminder (#4479) or gives a
+    // reminder another recipient (#4420). Read it now.
+    const storedAtStart = this.jobsRepo.getByIdOrThrow(job.jobId);
+    if (storedAtStart.policy === job.policy) job = storedAtStart;
+    else if (storedAtStart.specYaml !== job.specYaml) job = { ...job, specYaml: storedAtStart.specYaml };
     const deferred = this.deferredJobResult(job);
     if (deferred) return deferred;
     const policy = this.resolvePolicy(job.policy);
@@ -518,6 +582,8 @@ export class WatchdogPolicyEngine {
     // Issue #1180 — token/percent jobs measure the seat's sampled context use,
     // so only byte-gated jobs need a transcript-file binding.
     const byteGated = job.thresholdBytes != null;
+    // Issue #4219 — a count or floor job reads the seat's compactions, not its context sample.
+    const compactionGated = isContextUsageThreshold && (job.thresholdCompactions != null || job.thresholdFloorTokens != null);
     // A file the person named (`--watched-file`, the spec's `context.watched_file`) stays the watched file when the
     // target's occupant changes, and a binding an earlier rebind moved off it goes back to it. Only a binding resolved
     // from the target's own transcript follows its new occupant.
@@ -553,8 +619,16 @@ export class WatchdogPolicyEngine {
       }
     }
     const requiredJob = job.requiresJobId ? this.jobsRepo.getById(job.requiresJobId) : null;
-    const requiredReceiptGenerationMatched = occupantGeneration !== null &&
-      requiredJob?.lastFiredGeneration === occupantGeneration;
+    // A count or floor prerequisite acts once per LAUNCH, so its receipt names the launch (`compactions:<key>`, `floor:<key>`),
+    // and it is banked, with the fire time, only once its notice was delivered and any declared action completed. That receipt
+    // alone satisfies a dependent: an attempt that failed or was held has none, and an adoption with no launch (a new
+    // generation, the same key) does not make it stale. A real launch or handover changes the key. Other units keep the
+    // generation test.
+    const requiredUnit = requiredJob?.thresholdCompactions != null ? "compactions" : requiredJob?.thresholdFloorTokens != null ? "floor" : null;
+    const requiredLaunchKey = requiredUnit ? (this.resolveCompactionReading?.(job.targetSession)?.launchKey ?? null) : null;
+    const requiredReceiptGenerationMatched = occupantGeneration !== null && (requiredUnit !== null
+      ? requiredLaunchKey !== null && requiredJob?.lastFiredCondition === `${requiredUnit}:${requiredLaunchKey}`
+      : requiredJob?.lastFiredGeneration === occupantGeneration);
     const requiredFireMs = Date.parse(requiredJob?.lastFireAt ?? "");
     const receiptCutoffMs = Date.parse(receiptCutoffAt);
     const receiptPredatesBoundary = evaluationPassStartedAt === undefined
@@ -590,9 +664,12 @@ export class WatchdogPolicyEngine {
       thresholdBytes: job.thresholdBytes,
       thresholdTokens: job.thresholdTokens,
       thresholdPercent: job.thresholdPercent,
+      thresholdCompactions: job.thresholdCompactions,
+      thresholdFloorTokens: job.thresholdFloorTokens,
+      compactionCondition: compactionGated ? (this.resolveCompactionReading?.(job.targetSession) ?? null) : null,
       // Issue #1180 — sampled context use for the target seat under its live
       // occupant generation; only fetched for token/percent jobs.
-      contextUsageSample: isContextUsageThreshold && !byteGated
+      contextUsageSample: isContextUsageThreshold && !byteGated && !compactionGated
         ? (this.resolveContextUsage?.(job.targetSession, occupantGeneration) ?? null)
         : null,
       requiresJobId: job.requiresJobId,
@@ -615,7 +692,12 @@ export class WatchdogPolicyEngine {
     // Discard every outcome before it can deliver or overwrite the retirement's state.
     const retired = this.inactiveJobResult(job.jobId);
     if (retired) return retired;
-    const deferredAfterPolicy = this.deferredJobResult(job, outcome.action === "send" ? outcome.target.session : target.session);
+    const storedAfterPolicy = this.jobsRepo.getByIdOrThrow(job.jobId);
+    if (storedAfterPolicy.policy === job.policy) job = storedAfterPolicy;
+    const currentDispatchSession = outcome.action === "send"
+      ? this.dispatchTarget(job, outcome.target.session, false)
+      : null;
+    const deferredAfterPolicy = this.deferredJobResult(job, currentDispatchSession ?? job.targetSession);
     if (deferredAfterPolicy) return deferredAfterPolicy;
 
     if (outcome.action === "skip") {
@@ -681,6 +763,10 @@ export class WatchdogPolicyEngine {
     }
 
     // outcome.action === "send".
+    // Re-resolve the recipient after the policy await, before schedule, generation or drain gates. The scheduler's
+    // snapshot may have been retargeted while the policy was reading external state.
+    if (!currentDispatchSession) return { job: this.jobsRepo.getById(job.jobId) ?? job,
+      outcome: { action: "skip", reason: "dispatch_target_unavailable" }, history: null, delivery: null, meaningful: false };
     // POC active-wake throttle (engine.mjs:49-64, :243-263):
     //   - If state.actionable was already true AND active_wake_interval
     //     is set AND wake-window has not elapsed → quiet skip. Preserves
@@ -719,7 +805,7 @@ export class WatchdogPolicyEngine {
     // (the protective act is SKIPPING, so unknown never skips — note-2). Only a resolved MISMATCH
     // skips LOUD (loud reason → recorded + emitted), with a structured audit naming BOTH generations.
     if (job.targetGeneration !== null && this.resolveTargetGeneration) {
-      const liveGeneration = this.resolveTargetGeneration(outcome.target.session);
+      const liveGeneration = this.resolveTargetGeneration(currentDispatchSession);
       if (liveGeneration !== null && liveGeneration !== job.targetGeneration) {
         const reason = "target_generation_mismatch";
         this.jobsRepo.recordEvaluation(job.jobId, evaluatedAt, false);
@@ -732,7 +818,7 @@ export class WatchdogPolicyEngine {
           evaluationNotes: {
             armedForGeneration: job.targetGeneration,
             liveGeneration,
-            targetSession: outcome.target.session,
+            targetSession: currentDispatchSession,
           },
         });
         this.eventBus.emit({
@@ -765,15 +851,25 @@ export class WatchdogPolicyEngine {
       parsed.context["continuity_action"],
       job,
       occupantGeneration,
+      // Only a count or floor fire names its launch in its notes.
+      typeof outcome.notes?.["occupantLaunchKey"] === "string" ? outcome.notes["occupantLaunchKey"] : undefined,
     );
 
-    const occurrence = [job.jobId, occupantGeneration, outcome.conditionReceipt ?? (job.policy === "periodic-reminder" ? job.lastFireAt : outcome.message)];
+    const occurrenceCycle = job.policy === "periodic-reminder" ? job.lastFireAt
+      : job.policy === "artifact-pool-ready" || job.policy === "edge-artifact-required" ? "conditional-cycle" : outcome.message;
+    const occurrence = [job.jobId, occupantGeneration, outcome.conditionReceipt ?? occurrenceCycle];
     const recurring = outcome.conditionReceipt === undefined && job.policy !== "periodic-reminder" && job.policy !== "context-usage-threshold";
     // Identify cadence for grouping/history and durable scheduled-occurrence custody, separate from explicit sends.
     if (recurring && job.lastFireAt !== null) {
       occurrence.push(job.lastFireAt);
     }
     const occurrenceId = createHash("sha256").update(JSON.stringify(occurrence)).digest("hex");
+    // An artifact wake's row at a queue-only seat keeps main's id, built from the message (#4420): a row written before
+    // an upgrade is found again, so the same wake doesn't get a second row.
+    const queueRowOccurrenceId = job.policy === "artifact-pool-ready" || job.policy === "edge-artifact-required"
+      ? createHash("sha256").update(JSON.stringify([job.jobId, occupantGeneration, outcome.conditionReceipt ?? outcome.message,
+        ...(recurring && job.lastFireAt !== null ? [job.lastFireAt] : [])])).digest("hex")
+      : undefined;
     const recovered = this.deliver.reconcile?.({ jobId: job.jobId, policy: job.policy, occurrenceId });
     if (recovered) return this.recordAttempt({ job, outcome, evaluatedAt,
       deliverySchedule: this.jobsRepo.deliverySchedule(job.jobId), delivery: recovered,
@@ -790,33 +886,54 @@ export class WatchdogPolicyEngine {
     // Outside a pass an ordinary park reminder still goes alone, with its continuation's preview.
     const message = digestEntry ? withContinuationPreview(outcome.message, digestEntry.qitemId, digestEntry.continuation) : outcome.message;
 
-    const deferredBeforeEffect = this.deferredJobResult(job, outcome.target.session);
+    const dispatchSession = this.dispatchTarget(job, currentDispatchSession);
+    if (!dispatchSession) {
+      return { job: this.jobsRepo.getById(job.jobId) ?? job, outcome: { action: "skip", reason: "dispatch_target_unavailable" },
+        history: null, delivery: null, meaningful: false };
+    }
+    const dispatchOutcome = dispatchSession === outcome.target.session ? outcome
+      : { ...outcome, target: { ...outcome.target, session: dispatchSession } };
+    const deferredBeforeEffect = this.deferredJobResult(job, dispatchSession);
     if (deferredBeforeEffect) return deferredBeforeEffect;
 
     // Plain wakes retain the proven at-most-once ordering. Structured
     // continuity custody is retry-safe by deterministic qitem id, so its
     // receipt waits until the durable action has completed.
-    if (thresholdFire && occupantGeneration && !continuityAction) {
+    // A count or floor fire is recorded (generation and time) only once it succeeded, below: its receipt is the same moment.
+    const compactionFire = thresholdFire && (job.thresholdCompactions != null || job.thresholdFloorTokens != null);
+    if (thresholdFire && occupantGeneration && !continuityAction && !compactionFire) {
       this.jobsRepo.recordThresholdFire(job.jobId, occupantGeneration, evaluatedAt);
     }
     const deliverySchedule = this.jobsRepo.deliverySchedule(job.jobId);
+    const refreshTarget = this.dispatchRecheckApplies(job) ? () => {
+      const session = this.dispatchTarget(job, dispatchOutcome.target.session);
+      return session && this.deliveryDeferred?.(job.jobId, session) ? null : session;
+    } : undefined;
+    const source: WatchdogDeliverySource = { jobId: job.jobId, policy: job.policy, occurrenceId, ...(queueRowOccurrenceId ? { queueRowOccurrenceId } : {}) };
+    if (refreshTarget) Object.defineProperty(source, "resolveTarget", { value: refreshTarget, enumerable: false });
     const delivery = await this.deliver(
-      {
-        targetSession: outcome.target.session,
-        message,
-        ...(continuityAction ? { continuityAction } : {}),
-      },
-      { jobId: job.jobId, policy: job.policy, occurrenceId },
+      { targetSession: dispatchSession, message, ...(continuityAction ? { continuityAction } : {}) },
+      source,
     );
     if (
       isContextUsageThreshold &&
       occupantGeneration &&
       continuityAction &&
+      !compactionFire &&
       delivery.continuityActionCompleted === true
     ) {
       this.jobsRepo.recordThresholdFire(job.jobId, occupantGeneration, evaluatedAt);
     }
-    return this.recordAttempt({ job, outcome, evaluatedAt, deliverySchedule, delivery, isContextUsageThreshold: thresholdFire, notice: outcome.notice === true, sentMessage: message });
+    if (compactionFire && occupantGeneration) {
+      // The same condition that banks the receipt: delivered, and the declared action (if any) completed. Anything else is
+      // an attempt: it moves the evaluation time (so the retry waits its interval) and records no fire.
+      if (delivery.status === "ok" && (!continuityAction || delivery.continuityActionCompleted === true)) {
+        this.jobsRepo.recordThresholdFire(job.jobId, occupantGeneration, evaluatedAt);
+      } else {
+        this.jobsRepo.recordEvaluation(job.jobId, evaluatedAt, false);
+      }
+    }
+    return this.recordAttempt({ job, outcome: dispatchOutcome, evaluatedAt, deliverySchedule, delivery, isContextUsageThreshold: thresholdFire, notice: outcome.notice === true, sentMessage: message, continuityRequested: continuityAction !== undefined });
   }
 
   /** The pre-transport guard: a job its owning domain can prove is no longer actionable, or fires itself with no
@@ -884,16 +1001,42 @@ export class WatchdogPolicyEngine {
     for (;;) {
       if (shouldStop()) return;
       const digest: HeldReminder[] = [];
+      const movedGroups = new Map<string, HeldReminder[]>();
       let alone: { held: HeldReminder; entry: ParkReminderEntry | null } | null = null;
       for (const held of group) {
         if (finished.has(held)) continue;
-        if (this.inactiveJobResult(held.job.jobId) || this.deferredJobResult(held.job, seat) || this.terminalBeforeDelivery(held.job, held.evaluatedAt)) {
+        if (this.inactiveJobResult(held.job.jobId) || this.terminalBeforeDelivery(held.job, held.evaluatedAt)) {
           finished.add(held);
           continue;
         }
+        // A job whose spec changed since it was evaluated (a seat move rewrites a shared timer's reminder, #4479) isn't sent
+        // from the old spec: nothing has changed for it yet, so it stays due and the next pass evaluates it as it is. A
+        // change of its recipient alone (a seat move retargets the job, #4420) leaves what it sends as it was: it goes to
+        // the current recipient below.
+        const stored = this.jobsRepo.getById(held.job.jobId);
+        if (stored?.specYaml !== held.job.specYaml && !sameSpecApartFromRecipient(stored?.specYaml, held.job.specYaml)) {
+          finished.add(held);
+          continue;
+        }
+        const target = this.dispatchTarget(held.job, held.outcome.target.session);
+        if (!target) { finished.add(held); continue; }
+        held.outcome = { ...held.outcome, target: { ...held.outcome.target, session: target } };
+        if (target !== seat) {
+          finished.add(held);
+          movedGroups.set(target, [...(movedGroups.get(target) ?? []), held]);
+          continue;
+        }
+        if (this.deferredJobResult(held.job, target)) { finished.add(held); continue; }
         const current = this.resolveDigestEntry?.({ jobId: held.job.jobId, message: held.outcome.message }) ?? null;
         if (current) digest.push({ ...held, entry: current });
         else alone ??= { held, entry: current };
+      }
+      if (movedGroups.size > 0) {
+        for (const [target, moved] of movedGroups) {
+          if (shouldStop()) return;
+          await this.deliverHeldGroup(target, moved, shouldStop);
+        }
+        continue;
       }
       if (alone) {
         finished.add(alone.held);
@@ -923,11 +1066,18 @@ export class WatchdogPolicyEngine {
       ...lines,
       ...(digest.some(({ entry }) => entry.continuation?.trim()) ? [PARK_WAKE_GUIDANCE] : []),
     ].join("\n");
-    const delivery = await this.deliver(
-      { targetSession: seat, message },
-      { jobId: digestId, policy: "periodic-reminder", occurrenceId: digestId, members,
-        parkedRows: digest.map(({ job, entry }) => ({ jobId: job.jobId, qitemId: entry.qitemId })) },
-    );
+    const canRefresh = digest.every((held) => this.dispatchRecheckApplies(held.job));
+    const resolveTarget = canRefresh ? () => {
+      const targets = digest.map((held) => this.dispatchTarget(held.job, held.outcome.target.session));
+      return targets.length > 0 && typeof targets[0] === "string" && targets.every((target) => target === targets[0]) ? targets[0] : null;
+    } : undefined;
+    const targetSessionCandidate = resolveTarget ? resolveTarget() : seat;
+    if (!targetSessionCandidate) return;
+    const targetSession = targetSessionCandidate;
+    const source: WatchdogDeliverySource = { jobId: digestId, policy: "periodic-reminder", occurrenceId: digestId, members,
+      parkedRows: digest.map(({ job, entry }) => ({ jobId: job.jobId, qitemId: entry.qitemId })) };
+    if (resolveTarget) Object.defineProperty(source, "resolveTarget", { value: resolveTarget, enumerable: false });
+    const delivery = await this.deliver({ targetSession, message }, source);
     digest.forEach((held, i) => this.recordAttempt({
       ...held, deliverySchedule: schedules[i]!, delivery: delivery.memberOutcomes?.[held.job.jobId] ?? delivery, isContextUsageThreshold: false,
       digest: { deliveryId: digestId, size: digest.length, line: lines[i]! },
@@ -937,13 +1087,15 @@ export class WatchdogPolicyEngine {
   /** A held reminder sent on its own, exactly as `evaluate` would have sent it: an ordinary park reminder with its
    *  continuation's preview, anything else verbatim. */
   private async deliverAlone(seat: string, held: HeldReminder, entry: ParkReminderEntry | null): Promise<void> {
-    if (this.deferredJobResult(held.job, seat)) return;
+    const refreshTarget = this.dispatchRecheckApplies(held.job) ? () => this.dispatchTarget(held.job, held.outcome.target.session) : undefined;
+    const targetSession = refreshTarget ? refreshTarget() : seat;
+    if (!targetSession || this.deferredJobResult(held.job, targetSession)) return;
+    held.outcome = { ...held.outcome, target: { ...held.outcome.target, session: targetSession } };
     const schedule = this.jobsRepo.deliverySchedule(held.job.jobId);
     const message = entry ? withContinuationPreview(held.outcome.message, entry.qitemId, entry.continuation) : held.outcome.message;
-    const delivery = await this.deliver(
-      { targetSession: seat, message },
-      { jobId: held.job.jobId, policy: held.job.policy, occurrenceId: held.occurrenceId },
-    );
+    const source: WatchdogDeliverySource = { jobId: held.job.jobId, policy: held.job.policy, occurrenceId: held.occurrenceId };
+    if (refreshTarget) Object.defineProperty(source, "resolveTarget", { value: refreshTarget, enumerable: false });
+    const delivery = await this.deliver({ targetSession, message }, source);
     this.recordAttempt({ ...held, deliverySchedule: schedule, delivery, isContextUsageThreshold: false, sentMessage: message });
   }
 
@@ -979,15 +1131,19 @@ export class WatchdogPolicyEngine {
     isContextUsageThreshold: boolean;
     /** A notice about the watch itself (PolicyEvaluation `notice`), not its condition firing. */
     notice?: boolean;
+    /** The send carried a continuity action: its condition receipt is banked only once that action completed. */
+    continuityRequested?: boolean;
     /** Set when this job's reminder went out inside a digest with others: the digest, its size and this job's line. */
     digest?: { deliveryId: string; size: number; line: string };
     /** The text a lone send delivered, when it differs from the outcome's message (a park wake's continuation preview). */
     sentMessage?: string;
   }): EvaluationResult {
     const { job, outcome, evaluatedAt, deliverySchedule, delivery, isContextUsageThreshold, digest, sentMessage } = input;
+    const actualTarget = delivery.targetSession ?? outcome.target.session;
+    const actualOutcome = actualTarget === outcome.target.session ? outcome : { ...outcome, target: { ...outcome.target, session: actualTarget } };
     if (delivery.deferred) {
       this.jobsRepo.deliveryAccounted(job.jobId);
-      return { job: this.jobsRepo.getByIdOrThrow(job.jobId), outcome, history: null, delivery, meaningful: false };
+      return { job: this.jobsRepo.getByIdOrThrow(job.jobId), outcome: actualOutcome, history: null, delivery, meaningful: false };
     }
     const notes = digest
       ? { ...(outcome.notes ?? {}), digestDeliveryId: digest.deliveryId, digestSize: digest.size }
@@ -1014,7 +1170,7 @@ export class WatchdogPolicyEngine {
         this.onWakeAttempt?.({ jobId: job.jobId, deliveryStatus: deliveryStatusLabel(delivery),
           ...(retryPending && delivery.retryAt ? { retryAt: delivery.retryAt } : {}),
           ...(delivery.queuedQitemId ? { queuedQitemId: delivery.queuedQitemId } : {}),
-          ...(delivery.status === "ok" && isQueueOnlyDeliveryCode(delivery.code) ? { targetSession: outcome.target.session } : {}) });
+          ...(delivery.status === "ok" && isQueueOnlyDeliveryCode(delivery.code) ? { targetSession: actualTarget } : {}) });
       }
       if (delivery.terminalReason) this.jobsRepo.markTerminal(job.jobId, delivery.terminalReason);
     };
@@ -1034,7 +1190,7 @@ export class WatchdogPolicyEngine {
         outcome: delivery.reconciled ? "skipped" : delivery.status === "retained" ? "skipped" : delivery.status === "ok" ? "sent"
           : isRefusedInteractive(delivery.error) ? "refused" : "failed",
         skipReason: delivery.reconciled ? "delivery_receipt_reconciled" : delivery.status === "retained" ? "typing_guard_retained" : null,
-        deliveryTargetSession: outcome.target.session,
+        deliveryTargetSession: actualTarget,
         // `sent` with a queue-only status (watchdog-history-log.ts) means it reached the seat's queue, not typed.
         deliveryStatus: deliveryStatusLabel(delivery),
         deliveryMessage: digest?.line ?? delivery.sentMessage ?? sentMessage ?? outcome.message,
@@ -1057,9 +1213,9 @@ export class WatchdogPolicyEngine {
       // retirement SQLite can't journal), wait the wake retry interval between tries and report it once per failing run,
       // instead of a pass, a history row and a stack trace every tick.
       if (!(delivery.occurrenceTracked && delivery.status === "ok")) throw err;
-      const report = this.backOffAccounting(job, outcome, evaluatedAt, delivery, err);
+      const report = this.backOffAccounting(job, actualOutcome, evaluatedAt, delivery, err);
       if (report) throw report;
-      return { job: this.jobsRepo.getById(job.jobId) ?? job, outcome, history, delivery, meaningful: false };
+      return { job: this.jobsRepo.getById(job.jobId) ?? job, outcome: actualOutcome, history, delivery, meaningful: false };
     }
     this.accountingBackoff.delete(job.jobId);
     // OPR.0.5.8.1 S2 — a policy's condition receipt is banked ONLY on positive
@@ -1067,7 +1223,8 @@ export class WatchdogPolicyEngine {
     // leaves the receipt untouched so the next scan retries. A policy that does
     // not propose a receipt is untouched by this, so no other policy's
     // behaviour changes.
-    if (outcome.conditionReceipt !== undefined && delivery.status === "ok") {
+    if (outcome.conditionReceipt !== undefined && delivery.status === "ok"
+      && !(input.continuityRequested && delivery.continuityActionCompleted !== true)) {
       this.jobsRepo.recordConditionReceipt(job.jobId, outcome.conditionReceipt);
     }
     if (input.notice) this.jobsRepo.setActionable(job.jobId, false, evaluatedAt);
@@ -1076,7 +1233,7 @@ export class WatchdogPolicyEngine {
       type: "watchdog.evaluation_fired",
       jobId: job.jobId,
       policy: job.policy,
-      targetSession: outcome.target.session,
+      targetSession: actualTarget,
       deliveryStatus: deliveryStatusLabel(delivery),
       ...(delivery.queuedQitemId ? { queuedQitemId: delivery.queuedQitemId } : {}),
     });
@@ -1084,7 +1241,7 @@ export class WatchdogPolicyEngine {
     this.jobsRepo.deliveryAccounted(job.jobId);
     return {
       job: this.jobsRepo.getByIdOrThrow(job.jobId),
-      outcome,
+      outcome: actualOutcome,
       history,
       delivery,
       meaningful: true,
@@ -1096,6 +1253,7 @@ function parseContinuityAction(
   raw: unknown,
   job: WatchdogJob,
   occupantGeneration: string | null,
+  launchKey?: string,
 ): DeliveryRequest["continuityAction"] | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const value = raw as Record<string, unknown>;
@@ -1111,6 +1269,7 @@ function parseContinuityAction(
     type: "create-cutover-baton",
     jobId: job.jobId,
     occupantGeneration,
+    ...(launchKey ? { launchKey } : {}),
     sourceSession: job.targetSession,
     destination: value["destination"],
     body: value["body"],

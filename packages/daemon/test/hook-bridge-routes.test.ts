@@ -76,6 +76,18 @@ function fixture() {
 
 const armBody = (f: ReturnType<typeof fixture>, extra: Record<string, unknown> = {}) => ({ sessionName: SEAT, generation: f.generation(f.seat.id), hookEvent: "Stop", ...extra });
 
+
+/** Fails the registry's combined current-tenure read (the tenure with its newest session's mark) as a failing disk would;
+ *  every other statement, including the ledger-existence read, still runs. `succeedFirst` lets that many combined reads
+ *  through before the failures start. */
+function failCurrentTenureRead(db: ReturnType<typeof createAllMigrationsTestDb>, succeedFirst = 0) {
+  const prepare = db.prepare.bind(db);
+  let reads = 0;
+  return vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
+    if (sql.includes("newest_session_mark") && ++reads > succeedFirst) throw new Error("disk I/O error");
+    return prepare(sql);
+  }) as typeof db.prepare);
+}
 describe("the hook bridge's routes (slice 13, #3270 round 1)", () => {
   it("records an opt-in from a terminal with no seat identity as unattributed, and still needs a reason", async () => {
     const f = fixture();
@@ -178,6 +190,163 @@ describe("the hook bridge's routes (slice 13, #3270 round 1)", () => {
     const answer = await polling;
     expect(answer).toMatchObject({ status: 200, body: { action: "deliver" } });
     expect((answer.body.messages as Array<{ outboxId: string }>).map((m) => m.outboxId)).toEqual(["m1"]);
+  });
+
+  // #4405: a failed mint leaves the current generation UNKNOWN (null). A waiter whose own generation is registered keeps
+  // polling through it (the 503 an unreadable generation gives on main), and is stopped only by a KNOWN different one.
+  it("an unknown current generation keeps a registered waiter polling: retryable, never 'replaced'", async () => {
+    const f = fixture();
+    f.bridge.setPreference(f.seat.id, true, "human@team", "on");
+    const armed = await f.post("arm", INSTALL_TOKEN, armBody(f));
+    const body = armBody(f, { armId: armed.body.armId });
+    queueOne(f, "m1");
+    const mark = (unknown: 0 | 1) => f.db.prepare("UPDATE sessions SET occupant_tenure_unknown = ? WHERE node_id = ?").run(unknown, f.seat.id);
+    mark(1);
+    expect(f.sessions.currentOccupantTenure(f.seat.id)).toBeNull();
+    const unknown = await f.post("poll", INSTALL_TOKEN, body);
+    expect(unknown).toMatchObject({ status: 503, body: { code: "generation_resolver_error" } });
+    expect(unknown.body.stop).toBeUndefined();
+    expect(f.bridge.queued(f.seat.id).map((r) => r.outboxId)).toEqual(["m1"]);
+    mark(0); // the generation reads again: the same waiter is delivered to
+    expect(await f.post("poll", INSTALL_TOKEN, body)).toMatchObject({ status: 200, body: { action: "deliver" } });
+  });
+
+  // #4405 round 6: the same through a legacy activity grant. bindToGrant must not call the grant stale while the current
+  // generation is unknown: it isn't known to be replaced.
+  it("an unknown current generation answers a registered legacy grant's poll 503, never 'stale', and claims nothing", async () => {
+    const f = fixture();
+    f.bridge.setPreference(f.seat.id, true, "human@team", "on");
+    const grant = f.issue();
+    const armed = await f.post("arm", grant.token, armBody(f));
+    expect(armed).toMatchObject({ status: 200 });
+    const body = armBody(f, { armId: armed.body.armId });
+    queueOne(f, "m1");
+    const mark = (unknown: 0 | 1) => f.db.prepare("UPDATE sessions SET occupant_tenure_unknown = ? WHERE node_id = ?").run(unknown, f.seat.id);
+    mark(1);
+    expect(f.sessions.currentOccupantTenure(f.seat.id)).toBeNull();
+    const unknown = await f.post("poll", grant.token, body);
+    expect(unknown).toMatchObject({ status: 503, body: { code: "generation_resolver_error" } });
+    expect(unknown.body.stop).toBeUndefined();
+    expect(f.bridge.queued(f.seat.id).map((r) => r.outboxId)).toEqual(["m1"]);
+    mark(0); // the generation reads again: the same waiter is delivered to
+    const delivered = await f.post("poll", grant.token, body);
+    expect(delivered).toMatchObject({ status: 200, body: { action: "deliver" } });
+    expect((delivered.body.messages as Array<{ outboxId: string }>).map((m) => m.outboxId)).toEqual(["m1"]);
+  });
+
+  it("a current-tenure read that fails with the mark still 0 answers a legacy grant 503 too; a known replacement stays stale", async () => {
+    const f = fixture();
+    f.bridge.setPreference(f.seat.id, true, "human@team", "on");
+    const grant = f.issue();
+    const armed = await f.post("arm", grant.token, armBody(f));
+    const body = armBody(f, { armId: armed.body.armId });
+    queueOne(f, "m1");
+    const read = failCurrentTenureRead(f.db); // the combined read fails; the mark stays 0
+    expect(f.sessions.isOccupantGenerationUnknown(f.seat.id)).toBe(false);
+    expect(await f.post("poll", grant.token, body)).toMatchObject({ status: 503, body: { code: "generation_resolver_error" } });
+    expect(f.bridge.queued(f.seat.id).map((r) => r.outboxId)).toEqual(["m1"]);
+    read.mockRestore();
+    f.replace(); // a known different generation: stale, as before
+    expect(await f.post("poll", grant.token, body)).toMatchObject({ status: 409, body: { code: "activity_grant_stale" } });
+  });
+
+  it("after a real failed mint, the predecessor's legacy grant is answered 503, not stale", async () => {
+    const f = fixture();
+    f.bridge.setPreference(f.seat.id, true, "human@team", "on");
+    const grant = f.issue();
+    expect(await f.post("arm", grant.token, armBody(f))).toMatchObject({ status: 200 });
+    f.db.exec("CREATE TRIGGER fail_mint BEFORE INSERT ON occupant_tenures BEGIN SELECT RAISE(ABORT, 'mint refused'); END;");
+    f.replace();
+    expect(f.sessions.currentOccupantTenure(f.seat.id)).toBeNull();
+    expect(await f.post("arm", grant.token, { sessionName: SEAT, generation: grant.generation, hookEvent: "Stop" }))
+      .toMatchObject({ status: 503, body: { code: "generation_resolver_error" } });
+  });
+
+  // #4405 round 5: a waiter with NO generation (OPENRIG_OCCUPANT_GENERATION unset) on a seat whose generation is unknown
+  // after a real failed mint must not arm: null === null is "no generation recorded" only on a seat with no tenure.
+  it("a waiter with no generation can't arm on a seat whose generation is unknown after a failed mint", async () => {
+    const f = fixture();
+    f.bridge.setPreference(f.seat.id, true, "human@team", "on");
+    const predecessor = f.generation(f.seat.id);
+    expect(await f.post("arm", INSTALL_TOKEN, armBody(f))).toMatchObject({ status: 200 });
+    expect(f.bridge.preference(f.seat.id)?.armedGeneration).toBe(predecessor);
+    f.db.exec("CREATE TRIGGER fail_mint BEFORE INSERT ON occupant_tenures BEGIN SELECT RAISE(ABORT, 'mint refused'); END;");
+    f.replace(); // a new registration whose mint fails: the newest session is marked, the ledger's newest is the predecessor's
+    expect(f.sessions.currentOccupantTenure(f.seat.id)).toBeNull();
+    expect(f.sessions.isOccupantGenerationUnknown(f.seat.id)).toBe(true);
+    const noGeneration = { sessionName: SEAT, generation: null, hookEvent: "Stop" };
+    const refused = await f.post("arm", INSTALL_TOKEN, noGeneration);
+    expect(refused).toMatchObject({ status: 503, body: { code: "generation_resolver_error" } });
+    expect(refused.body.stop).toBeUndefined();
+    expect(refused.body.retryAfterMs).toBeUndefined(); // the client's arm loop ends without arming
+    expect(refused.body.armId).toBeUndefined();
+    expect(f.bridge.preference(f.seat.id)?.armedGeneration).toBe(predecessor); // never replaced by a null arm
+    // The same request with a generation key absent altogether is refused the same way.
+    expect(await f.post("arm", INSTALL_TOKEN, { sessionName: SEAT, hookEvent: "Stop" })).toMatchObject({ status: 503, body: { code: "generation_resolver_error" } });
+  });
+
+  it("a waiter with no generation still arms on a seat with no tenure at all (no generation recorded), as before", async () => {
+    const f = fixture();
+    f.bridge.setPreference(f.seat.id, true, "human@team", "on");
+    f.db.prepare("DELETE FROM occupant_tenures WHERE node_id = ?").run(f.seat.id);
+    expect(f.sessions.currentOccupantTenure(f.seat.id)).toBeNull();
+    expect(f.sessions.isOccupantGenerationUnknown(f.seat.id)).toBe(false);
+    const armed = await f.post("arm", INSTALL_TOKEN, { sessionName: SEAT, generation: null, hookEvent: "Stop" });
+    expect(armed).toMatchObject({ status: 200 });
+    expect(typeof armed.body.armId).toBe("string");
+  });
+
+  // #4405 round 7: a current-tenure read that FAILS is not an empty ledger. With the mark 0 and the ledger readable, a
+  // waiter with no generation gets the 503 main gives a read error when it is admitted: the existing arm stays, and
+  // nothing is claimed. Once the read works again the same waiter is delivered to. (The next test fails the recheck alone.)
+  it("a failed current-tenure read answers a waiter with no generation 503: the arm stays and nothing is claimed", async () => {
+    const f = fixture();
+    f.bridge.setPreference(f.seat.id, true, "human@team", "on");
+    const current = f.generation(f.seat.id);
+    const armed = await f.post("arm", INSTALL_TOKEN, armBody(f));
+    expect(f.bridge.preference(f.seat.id)?.armedGeneration).toBe(current);
+    queueOne(f, "m1");
+    const read = failCurrentTenureRead(f.db);
+    try {
+      expect(f.db.prepare("SELECT 1 FROM occupant_tenures WHERE node_id = ? LIMIT 1").get(f.seat.id)).toBeTruthy(); // the ledger reads
+      expect(f.sessions.isOccupantGenerationUnknown(f.seat.id)).toBe(false); // mark 0
+      const noGeneration = { sessionName: SEAT, generation: null, hookEvent: "Stop" };
+      const refused = await f.post("arm", INSTALL_TOKEN, noGeneration);
+      expect(refused).toMatchObject({ status: 503, body: { code: "generation_resolver_error" } });
+      expect(refused.body.stop).toBeUndefined();
+      expect(refused.body.armId).toBeUndefined();
+      expect(f.bridge.preference(f.seat.id)?.armedGeneration).toBe(current); // never replaced by a null arm
+      const poll = await f.post("poll", INSTALL_TOKEN, { sessionName: SEAT, generation: null, armId: armed.body.armId });
+      expect(poll).toMatchObject({ status: 503, body: { code: "generation_resolver_error" } });
+      expect(f.bridge.queued(f.seat.id).map((r) => r.outboxId)).toEqual(["m1"]);
+    } finally {
+      read.mockRestore();
+    }
+    expect(await f.post("poll", INSTALL_TOKEN, armBody(f, { armId: armed.body.armId })))
+      .toMatchObject({ status: 200, body: { action: "deliver" } });
+  });
+
+  // #4405 round 7: the same failure at the recheck before arm alone. Admission reads the generation; the read fails only
+  // afterwards, so the arm is refused 503 by the recheck and the stored arm isn't touched.
+  it("a current-tenure read that fails only at the recheck before arm answers 503 and leaves the stored arm", async () => {
+    const f = fixture();
+    f.bridge.setPreference(f.seat.id, true, "human@team", "on");
+    const current = f.generation(f.seat.id);
+    expect(await f.post("arm", INSTALL_TOKEN, armBody(f))).toMatchObject({ status: 200 });
+    f.db.prepare("UPDATE seat_hook_bridge SET armed_at = ? WHERE node_id = ?").run("2000-01-01T00:00:00.000Z", f.seat.id);
+    const before = f.bridge.preference(f.seat.id);
+    expect(before?.armedGeneration).toBe(current);
+    const again = armBody(f); // reads the generation itself: built before the failures start
+    const read = failCurrentTenureRead(f.db, 1); // admission's read succeeds; the recheck's fails
+    let refused;
+    try {
+      refused = await f.post("arm", INSTALL_TOKEN, again);
+    } finally {
+      read.mockRestore();
+    }
+    expect(refused).toMatchObject({ status: 503, body: { code: "generation_resolver_error" } });
+    expect(refused.body.armId).toBeUndefined();
+    expect(f.bridge.preference(f.seat.id)).toEqual(before); // same generation, same armed_at: nothing re-armed
   });
 
   it("answers the opt-in route's JSON null body as a refusal, not a server error (optional)", async () => {

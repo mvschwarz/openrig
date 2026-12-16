@@ -12,7 +12,8 @@ const PINNED_MARKER = "openrig-tmux-pinned-v1\n";
 // its TMPDIR exactly (OPENRIG_TEST_KEEP_TMPDIR=1, as in the shared hermetic setup) or /tmp is not writable.
 // Resolved like the setup's TMPDIR: on macOS /tmp is a symlink to /private/tmp, and the selector reads paths canonically.
 function makeFixtureRoot(): string {
-  const underTmpdir = () => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "t")));
+  // On Windows the selector reads the physical spelling (realpathSync.native), e.g. C:\Windows\Temp for TEMP=C:\Windows\TEMP.
+  const underTmpdir = () => (process.platform === "win32" ? fs.realpathSync.native : fs.realpathSync)(fs.mkdtempSync(path.join(os.tmpdir(), "t")));
   if (process.platform === "win32" || process.env.OPENRIG_TEST_KEEP_TMPDIR === "1") return underTmpdir();
   try { return fs.realpathSync(fs.mkdtempSync("/tmp/ors-")); }
   catch { return underTmpdir(); }
@@ -281,12 +282,13 @@ describe("durable tmux server selection", () => {
   });
 
   it("reads session ownership from the inspected server", async () => {
-    vi.spyOn(execution, "execArgvCommand").mockResolvedValue(`owned\t${home}\nlegacy\t\n`);
+    // Every row ends with the protocol's marker, so an empty owner field survives clients that trim lines.
+    vi.spyOn(execution, "execArgvCommand").mockResolvedValue(`owned\t${home}\topenrig-owner-v1\nlegacy\t\topenrig-owner-v1\n`);
     expect(await inspectTmuxServer(oldSocket)).toEqual({ state: "available", sessions: [
       { name: "owned", home }, { name: "legacy" },
     ] });
     expect(execution.execArgvCommand).toHaveBeenCalledWith([
-      "tmux", "-u", "-S", oldSocket, "list-sessions", "-F", "#{session_name}\t#{OPENRIG_HOME}",
+      "tmux", "-u", "-S", oldSocket, "list-sessions", "-F", "#{session_name}\t#{OPENRIG_HOME}\topenrig-owner-v1",
     ]);
   });
 
@@ -399,12 +401,12 @@ describe("durable tmux server selection", () => {
     expect(fs.readFileSync(file, "utf8")).toBe(original);
   });
 
-  it("reports the unsupported Windows selection without pretending to isolate psmux", async () => {
-    expect(await selectTmuxServer({ ...options(), platform: "win32", mode: "isolated" })).toMatchObject({
-      requestedMode: "isolated", mode: "inherit", serverArgs: [], migrationPending: true,
-      note: expect.stringContaining("POSIX"),
+  it("isolates a Windows selection as a native psmux socket under its own home", async () => {
+    const selected = await selectTmuxServer({ ...options(), platform: "win32", mode: "isolated" });
+    expect(selected).toMatchObject({
+      requestedMode: "isolated", mode: "isolated", migrationPending: false, serverArgs: ["-S", selected.socketPath],
     });
-    expect(fs.existsSync(home)).toBe(false);
+    expect(path.dirname(selected.socketPath!)).toBe(home);
   });
 
   it.each([

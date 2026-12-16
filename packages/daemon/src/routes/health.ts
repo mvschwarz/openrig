@@ -5,13 +5,16 @@ import {
   type HealthScope,
 } from "../domain/health-projection.js";
 import type { HealthProjectionService } from "../domain/health-detectors.js";
+import { turnResultsForHealth } from "../domain/recent-turn-results.js";
+import type { SessionRegistry } from "../domain/session-registry.js";
+import { getOpenRigHome } from "../openrig-compat.js";
 
 const SCOPE_TYPES: HealthScope["type"][] = ["instance", "rig", "seat", "mission", "slice"];
 
-export function healthRoutes(): Hono {
+export function healthRoutes(opts: { home?: string } = {}): Hono {
   const app = new Hono();
 
-  app.get("/", (c) => {
+  app.get("/", async (c) => {
     const service = c.get("healthProjection" as never) as HealthProjectionService | undefined;
     if (!service) return c.json({ error: "health_projection_unavailable" }, 503);
     const scopeTypeRaw = c.req.query("scope_type");
@@ -33,13 +36,25 @@ export function healthRoutes(): Hono {
     const limitRaw = c.req.query("limit");
     const limit = limitRaw === undefined ? 100 : Number(limitRaw);
     try {
-      return c.json(service.list({
+      const projection = service.list({
         limit,
         scopeType: scopeTypeRaw as HealthScope["type"] | undefined,
         scopeId,
         severity: severity as (typeof HEALTH_SEVERITIES)[number] | undefined,
         status: status as (typeof HEALTH_STATUSES)[number] | undefined,
-      }));
+      });
+      const registry = c.get("sessionRegistry" as never) as SessionRegistry | undefined;
+      const includeTurnResults = scopeTypeRaw === undefined || scopeTypeRaw === "rig" || scopeTypeRaw === "seat"
+        || scopeTypeRaw === "instance";
+      let turnResults: ReturnType<typeof turnResultsForHealth> | undefined;
+      if (registry && includeTurnResults
+        && registry.db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'seat_turn_results'").get()) {
+        const scope = { type: scopeTypeRaw, id: scopeId, home: opts.home ?? getOpenRigHome(), limit: projection.limit };
+        // A health read stays a pure read: owed notices are delivered by the report paths and the
+        // queue's existing periodic sweep, never as a side effect of a TUI refresh.
+        turnResults = turnResultsForHealth(registry, scope);
+      }
+      return c.json({ ...projection, ...(turnResults ? { turnResults } : {}) });
     } catch (error) {
       return c.json({ error: error instanceof Error ? error.message : String(error) }, 400);
     }

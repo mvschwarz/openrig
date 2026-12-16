@@ -6,7 +6,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { getDefaultOpenRigPath, getOpenRigHome } from "./openrig-compat.js";
 import { VIRTUAL_DOMAIN_TOKENS } from "./session-name.js";
 import type { FailedStep } from "./cross-host-types.js";
-import { DaemonClient, RemoteOutcomeUnconfirmedError, operatorAuthHeaders } from "./client.js";
+import { DaemonClient, DaemonHttpRefusalError, RemoteOutcomeUnconfirmedError, headersFileFor, operatorAuthHeaders } from "./client.js";
 
 export type { FailedStep };
 
@@ -74,6 +74,7 @@ export function classifyHttpFailedStep(status: number, body?: { error?: string }
 }
 
 export function classifyHttpError(err: unknown): FailedStep {
+  if (err instanceof DaemonHttpRefusalError) return classifyHttpFailedStep(err.status);
   // 202 unconfirmed from a remote (client.ts): it may have arrived, so the outcome is unknown, never "unreachable".
   if (err instanceof RemoteOutcomeUnconfirmedError) return "remote-outcome-unknown";
   return "remote-daemon-unreachable";
@@ -115,6 +116,8 @@ export interface HttpHostEntry {
   headers_file?: string;
   /** #3269: this host's queue rows are staged on this side for it to pull, never pushed to `url`. */
   queue_delivery?: "pull";
+  /** typing_off: seats on that machine whose input this daemon's relay doesn't send (`member@rig`). See typingOffList. */
+  typing_off?: string[];
   notes?: string;
 }
 
@@ -138,6 +141,10 @@ export interface ReverseHostEntry {
   transport: "reverse";
   bearer_env?: string;
   bearer_file?: string;
+  /** Extra request headers for what this home sends it over the channel (a door's Openrig-Door-Pass), read per request. */
+  headers_file?: string;
+  /** typing_off: seats on that machine whose input this daemon's relay doesn't send (`member@rig`). See typingOffList. */
+  typing_off?: string[];
   notes?: string;
 }
 
@@ -245,6 +252,17 @@ function registryFileMissing(path: string): boolean {
   }
 }
 
+/** typing_off: the seats on that machine whose input this daemon's relay doesn't send, as that machine names them
+ *  (`member@rig`). An operator's choice for this relay only: that machine isn't told and doesn't enforce it. */
+function typingOffList(entry: Record<string, unknown>, prefix: string): { ok: true; value?: string[] } | { ok: false; error: string } {
+  const raw = entry["typing_off"];
+  if (raw === undefined) return { ok: true };
+  if (!Array.isArray(raw) || raw.some((s) => typeof s !== "string" || s.trim() === "")) {
+    return { ok: false, error: `${prefix}.typing_off: must be a list of that machine's seat names (member@rig)` };
+  }
+  return { ok: true, value: [...new Set((raw as string[]).map((s) => s.trim()))] };
+}
+
 export function validateHostRegistry(parsed: unknown, sourcePath: string): HostRegistryLoadResult {
   if (parsed === null || typeof parsed !== "object") {
     return { ok: false, error: `host registry at ${sourcePath} must be a YAML object with a 'hosts' array` };
@@ -331,7 +349,7 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
 
     if (isReverse) {
       // A machine that dials in is never called, so it takes no address; its one bearer is the pairing token (the daemon's twin).
-      for (const key of ["target", "url", "user", "queue_delivery", "queue_pull", "queue_pull_as", "headers_file"] as const) {
+      for (const key of ["target", "url", "user", "queue_delivery", "queue_pull", "queue_pull_as"] as const) {
         if (entry[key] !== undefined) {
           return { ok: false, error: `${prefix}.${key}: a reverse host dials its home daemon and is never called, so it takes no ${key}` };
         }
@@ -345,11 +363,21 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
       if (typeof value !== "string" || value.trim() === "") {
         return { ok: false, error: `${prefix}.${bearerEnv !== undefined ? "bearer_env" : "bearer_file"}: must be a non-empty string` };
       }
+      // Extra headers for the requests this home sends it over its channel (a door in front of that machine's daemon, which admits a
+      // request carrying its Openrig-Door-Pass): the file is read per request, as for an http host; never an address.
+      const reverseHeadersFile = entry["headers_file"];
+      if (reverseHeadersFile !== undefined && (typeof reverseHeadersFile !== "string" || reverseHeadersFile.trim() === "")) {
+        return { ok: false, error: `${prefix}.headers_file: must be a non-empty file path` };
+      }
+      const reverseTypingOff = typingOffList(entry, prefix);
+      if (!reverseTypingOff.ok) return reverseTypingOff;
       reverseHosts.push({
         id,
         ...(hostId !== undefined ? { hostId: hostId as string } : {}),
         transport: "reverse",
         ...(bearerEnv !== undefined ? { bearer_env: bearerEnv as string } : { bearer_file: bearerFile as string }),
+        ...(reverseHeadersFile !== undefined ? { headers_file: reverseHeadersFile as string } : {}),
+        ...(reverseTypingOff.value ? { typing_off: reverseTypingOff.value } : {}),
         ...(notes !== undefined ? { notes: notes as string } : {}),
       });
       continue;
@@ -447,6 +475,8 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
       if (headersFile !== undefined && (typeof headersFile !== "string" || headersFile.trim() === "")) {
         return { ok: false, error: `${prefix}.headers_file: must be a non-empty file path` };
       }
+      const typingOff = typingOffList(entry, prefix);
+      if (!typingOff.ok) return typingOff;
       validated.push({
         id,
         ...(hostId !== undefined ? { hostId: hostId as string } : {}),
@@ -455,12 +485,20 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
         ...(hasEnv ? { bearer_env: bearerEnv as string } : {}),
         ...(hasFile ? { bearer_file: bearerFile as string } : {}),
         ...(headersFile !== undefined ? { headers_file: headersFile as string } : {}),
+        ...(typingOff.value ? { typing_off: typingOff.value } : {}),
         ...(queueDelivery !== undefined ? { queue_delivery: "pull" as const } : {}),
         ...(notes !== undefined ? { notes: notes as string } : {}),
       });
     }
   }
   return { ok: true, registry: { hosts: validated, pullReceivers, ...(reverseHosts.length > 0 ? { reverseHosts } : {}) } };
+}
+
+/** A directory-only machine's `/api/hosts` id: `directory:<machine id>`. A colon is never in a registry id, so it can't be
+ *  taken for an alias; resolving it says what it is, never that the machine is gone. Mirrored in the daemon/CLI twin. */
+export const DIRECTORY_HOST_PREFIX = "directory:";
+export function directoryHostRefusal(id: string): string {
+  return `'${id}' is listed in the network's directory, but this machine has no route to it yet. Pair or link it here to act on it.`;
 }
 
 /**
@@ -476,6 +514,7 @@ export function resolveHost(
   id: string,
   learnedBindings?: Record<string, { hostId: string }>,
 ): HostResolution {
+  if (id.startsWith(DIRECTORY_HOST_PREFIX)) return { ok: false, error: directoryHostRefusal(id) };
   // alias -> id -> transport. The human alias is the intentional handle, so an `id` match is tried
   // across the WHOLE registry before any join key — that tiebreak is defined rather than accidental,
   // even though a collision with a random self-id is near-impossible. A registry-declared `hostId`
@@ -519,6 +558,10 @@ export function reverseViaLocalDaemon(reverse: ReverseHostEntry, localBaseUrl: s
     transport: "http",
     url: `${localBaseUrl.replace(/\/+$/, "")}/api/hosts/${encodeURIComponent(reverse.id)}/via`,
     ...bearer,
+    // This machine's own daemon behind its sign-in door (OPENRIG_URL names the door): the first hop carries OPENRIG_HEADERS_FILE's pass,
+    // exactly as every other local call does (headersFileFor: only for that same origin), read per request. The machine at the far end
+    // gets its own door's pass from the home's entry (the daemon's via route), never this one.
+    ...(headersFileFor(localBaseUrl) ? { headers_file: headersFileFor(localBaseUrl) } : {}),
     ...(reverse.notes !== undefined ? { notes: reverse.notes } : {}),
   };
 }
@@ -635,14 +678,14 @@ export function addHostEntry(rawEntry: Record<string, unknown>, path: string = d
 /** Fields an edit may touch, per transport (`pull`: an address-less pull receiver, #3269). id/transport never appear here. */
 const EDITABLE_FIELDS: Record<"ssh" | "http" | "pull" | "reverse", readonly string[]> = {
   ssh: ["target", "user", "notes", "queue_delivery", "queue_pull", "queue_pull_as"],
-  http: ["url", "notes", "queue_delivery", "headers_file"],
+  http: ["url", "notes", "queue_delivery", "headers_file", "typing_off"],
   pull: ["hostId", "notes"],
-  // A machine that dials in: its notes only; its credential changes by pairing again.
-  reverse: ["notes"],
+  // A machine that dials in: its notes and its extra request headers (a door's pass); its credential changes by pairing again.
+  reverse: ["notes", "headers_file", "typing_off"],
 };
 
 /** Optional editable fields an empty string CLEARS (drops the key). */
-const CLEARABLE_FIELDS = new Set(["user", "notes", "hostId", "queue_delivery", "queue_pull", "queue_pull_as", "headers_file"]);
+const CLEARABLE_FIELDS = new Set(["user", "notes", "hostId", "queue_delivery", "queue_pull", "queue_pull_as", "headers_file", "typing_off"]);
 
 export type UpdateHostResult =
   | { ok: true; path: string; entry: RegistryEntry; previous: RegistryEntry }

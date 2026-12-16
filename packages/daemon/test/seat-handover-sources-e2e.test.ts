@@ -1,7 +1,7 @@
 import { describe, it, expect, afterAll } from "vitest";
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
@@ -12,9 +12,9 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { SeatHandoverService } from "../src/domain/seat-handover-service.js";
 import { ResumeMetadataRefresher } from "../src/domain/resume-metadata-refresher.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { createDb } from "../src/db/connection.js";
+import { snapshotRecapHistory, retireRebuildRecapHistory, writeSeatRecap } from "../src/domain/context-packs/seat-recap-store.js";
+import { tmuxFixtureName } from "../../../test/tmux-fixture-sweep.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // OPR.0.5.5.5 — end-to-end money proof for the two NEW executable handover
 // sources against an ISOLATED tmux server (same D15 isolation discipline as
@@ -29,7 +29,7 @@ import { createDb } from "../src/db/connection.js";
 // set recorded on the result.
 
 const pexec = promisify(execFile);
-const SOCK = `openrig-s05e2e-${process.pid}`;
+const SOCK = tmuxFixtureName("s05e2e");
 const cleanEnv: any = { ...process.env };
 delete cleanEnv.TMUX;
 // Keep the caller's isolated socket root; -L still names only this test's server.
@@ -81,7 +81,7 @@ describe("seat-handover source execution e2e (isolated tmux)", () => {
       const SEAT = "dev-impl@fork-e2e-rig";
       const pane = await seedPane(SEAT);
 
-      const db = createDb(); db.pragma("foreign_keys = ON"); migrate(db, ALL_MIGRATIONS);
+      const db = createAllMigrationsTestDb(); db.pragma("foreign_keys = ON");
       const rigRepo = new RigRepository(db), sessionRegistry = new SessionRegistry(db);
       const discoveryRepo = new DiscoveryRepository(db), eventBus = new EventBus(db);
       const rig = rigRepo.createRig("fork-e2e-rig");
@@ -153,15 +153,21 @@ describe("seat-handover source execution e2e (isolated tmux)", () => {
       const recapAddress = join(seatDir, "RECAP.md");
       const learnedAddress = join(seatDir, "LEARNED.md"); // not written — a real gap
 
-      const db = createDb(); db.pragma("foreign_keys = ON"); migrate(db, ALL_MIGRATIONS);
+      const db = createAllMigrationsTestDb(); db.pragma("foreign_keys = ON");
       const rigRepo = new RigRepository(db), sessionRegistry = new SessionRegistry(db);
       const discoveryRepo = new DiscoveryRepository(db), eventBus = new EventBus(db);
       const rig = rigRepo.createRig("rebuild-e2e-rig");
-      const node = rigRepo.addNode(rig.id, "dev.impl", { runtime: "codex", cwd: "/tmp" });
+      const node = rigRepo.addNode(rig.id, "dev.impl", { runtime: "codex", cwd: seatDir });
       const session = sessionRegistry.registerSession(node.id, SEAT);
       sessionRegistry.updateStatus(session.id, "running");
       sessionRegistry.updateStartupStatus(session.id, "ready", new Date("2026-08-07T09:00:00Z").toISOString());
       sessionRegistry.updateBinding(node.id, { tmuxSession: SEAT, tmuxPane: pane });
+
+      await writeSeatRecap({ seatDir, content: "# RECAP\nreplacement recap\n" });
+      const predecessor = sessionRegistry.currentOccupantTenure(node.id)!.generationUuid;
+      const obsolete = await snapshotRecapHistory(seatDir, predecessor);
+      const delayed = await snapshotRecapHistory(seatDir, "unproven-reader");
+      expect(readFileSync(obsolete[0]!.path, "utf8")).toContain("S05 e2e recap body");
 
       const marker = {
         runtime: "codex",
@@ -176,6 +182,13 @@ describe("seat-handover source execution e2e (isolated tmux)", () => {
       const service = new SeatHandoverService({
         db, rigRepo, sessionRegistry, discoveryRepo, eventBus,
         tmuxAdapter: new TmuxAdapter(exec) as any, runtimeAdapters: { codex: marker as any },
+        retireRebuildHistory: (seatRef, generation) => {
+          expect(seatRef).toBe(SEAT);
+          expect(generation).toBe(predecessor);
+          // The observer runs after real pane exit, before the successor respawn.
+          expect(execFileSync("tmux", ["-L", SOCK, "display-message", "-p", "-t", pane, "#{pane_dead}"], { env: cleanEnv, encoding: "utf8" }).trim()).toBe("1");
+          return retireRebuildRecapHistory(seatDir, generation);
+        },
         // Production-shaped resolver: DECLARES addresses; the service existence-
         // filters them against the REAL filesystem (default existsSync).
         rebuildPrimingResolver: () => ({
@@ -192,6 +205,8 @@ describe("seat-handover source execution e2e (isolated tmux)", () => {
       const cap = await tmux(`capture-pane -p -t ${q(pane)} -S -400`);
 
       expect(result.ok, "rebuild handover executes").toBe(true);
+      expect(existsSync(obsolete[0]!.path)).toBe(false);
+      expect(readFileSync(delayed[0]!.path, "utf8")).toContain("S05 e2e recap body");
       expect(cap, "successor launched fresh (no fork/resume)").toContain("FRESH_REBUILD_TARGET");
       // The priming packet REALLY landed in the pane and points at the artifact.
       expect(cap, "priming packet delivered end-to-end").toContain("Seat rebuild handover");
@@ -213,7 +228,7 @@ describe("seat-handover source execution e2e (isolated tmux)", () => {
   async function forkSeat(seat: string, launch: { ok: boolean; error?: string; token?: string }, ready: { ready: boolean; code?: string; reason?: string },
     opts: { forkFrom?: { seat: string; token: string } } = {}) {
     const pane = await seedPane(seat);
-    const db = createDb(); db.pragma("foreign_keys = ON"); migrate(db, ALL_MIGRATIONS);
+    const db = createAllMigrationsTestDb(); db.pragma("foreign_keys = ON");
     const rigRepo = new RigRepository(db), sessionRegistry = new SessionRegistry(db);
     const discoveryRepo = new DiscoveryRepository(db), eventBus = new EventBus(db);
     const rig = rigRepo.createRig(seat.split("@")[1]!);

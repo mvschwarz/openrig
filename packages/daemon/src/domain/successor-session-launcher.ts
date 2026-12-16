@@ -59,11 +59,21 @@ export interface SuccessorNode {
   nonInterruptive?: boolean;
   kernelAuthority?: boolean;
   teamPermissionDefault?: boolean;
+  automaticPermissionFallback?: import("./native-permission-selection.js").AutomaticPermissionFallback;
   claudePermissions?: import("./claude-permission-rules.js").ClaudePermissionRules;
   claudeAutoMode?: import("./claude-auto-mode.js").ClaudeAutoModeChoice;
   claudeMcp?: import("./claude-mcp.js").ClaudeMcp;
   codexPermissions?: import("./codex-member-permissions.js").CodexMemberPermissions;
   permissionMode?: string;
+  /** The member's permission-policy reference (nodes.permission_policy): SEAT_FOLDER_ENV_NAMES includes
+   *  OPENRIG_PERMISSION_POLICY, so omitting it here clears the override on handover instead of carrying it over.
+   *  Populated by the caller from node provenance; absent = no override. */
+  permissionPolicy?: string | null;
+  /** The member's logical ID (nodes.logical_id). node-launcher.ts already sets OPENRIG_AGENT_LOGICAL_ID on an
+   *  ordinary launch; the scoped POSIX/tmux launch clears its environment before exporting the selected
+   *  values, so a successor cannot rely on inheriting the departing occupant's copy — it must be carried here
+   *  too, for both a seat handover and a staged runtime switch. Populated by the caller from node provenance. */
+  logicalId?: string | null;
   /** 0.5.2-07 model fidelity: the seat's SPEC-pinned model (nodes.model). The successor is a continuity
    *  edge of the same seat, so its launch must READ THE SPEC — a launch path that drops it makes the
    *  running topology drift from the founder-designed one. Populated by the caller from node provenance;
@@ -78,6 +88,7 @@ export interface SuccessorNode {
    *  adapter emits no -p flag (unchanged for legacy/unpinned seats). */
   codexConfigProfile?: string | null;
   codexRebuildPermissions?: import("./codex-rebuild-permissions.js").CodexPermissionEnvelope;
+  codexGuidance?: import("./codex-guidance-budget.js").CodexGuidanceObservation;
   /** The seat's declared launch environment (its rig's `env:` with the member's over it). The
    *  successor is the same seat, so it gets the same environment; absent = none declared. */
   seatEnv?: SeatEnv;
@@ -95,7 +106,10 @@ export interface StagedLaunch {
   canonicalSession: string;
   /** Target materials (seat storage, projection, pre-launch files), before the harness starts; returns notes. */
   prepare: (binding: NodeBinding, adapter: RuntimeAdapter) => Promise<string[]>;
-  binding?: Partial<Pick<NodeBinding, "seatSkillsRoot" | "claudeManagedBlockFile" | "runtimeSwitchFrom" | "accountHome" | "accountToken">>;
+  binding?: Partial<Pick<NodeBinding, "seatSkillsRoot" | "claudeManagedBlockFile" | "runtimeSwitchFrom" | "runtimeSwitchAllow" | "claudeForkFrom" | "accountHome" | "accountToken">>;
+  /** #4719: the successor's first turn, composed from prepare's notes. A community harness whose preset declares
+   *  first_input gets it at launch (OPENRIG_FIRST_INPUT); other runtimes never call it. */
+  firstInputText?: (notes: string[]) => string;
 }
 
 export type SuccessorLaunchResult =
@@ -265,6 +279,9 @@ export class SuccessorSessionLauncher {
       // #3328: the folder the respawned pane starts in (its -c below), for every seat; it replaces the session's copy.
       ...launchDirEnv(input.node.cwd),
       OPENRIG_OCCUPANT_GENERATION: input.occupantGeneration ?? undefined,
+      // SEAT_FOLDER_ENV_NAMES covers this name, so omitting it here would unset the session's copy instead of carrying it over.
+      OPENRIG_PERMISSION_POLICY: input.node.permissionPolicy ?? undefined,
+      OPENRIG_AGENT_LOGICAL_ID: input.node.logicalId ?? undefined,
     });
     const cwd = input.node.cwd ?? undefined;
 
@@ -423,10 +440,11 @@ export class SuccessorSessionLauncher {
     // A community harness's successor records the harness and its preset's runner declaration as launched (at commit).
     const communityHarness = launchedCommunityHarness(adapter);
     const started = await this.startAgent(input.node, departingSession, pane.id, cwd, input.forkSource, input.occupantGeneration, undefined, binding, adapter, input.firstInputText);
+    warnings.push(...(started.notes ?? []));
     if (!started.ok) {
       return { ok: false, code: started.code, step: "start_agent", message: started.message, replacementStarted: true,
         ...(started.firstInput ? { firstInput: started.firstInput } : {}),
-        tmuxPane: pane.id, ...limitsNotice, ...warningsNotice, ...(started.launched ? { successorLaunched: true, retireeExit: terminated.path, retireeExitDetail: terminated.detail,
+        tmuxPane: pane.id, ...limitsNotice, ...(warnings.length ? { warnings } : {}), ...(started.launched ? { successorLaunched: true, retireeExit: terminated.path, retireeExitDetail: terminated.detail,
           ...(started.resumeToken ? { resumeToken: started.resumeToken, resumeType: started.resumeType } : {}),
           ...(started.launchedExecutable ? { launchedExecutable: started.launchedExecutable } : {}),
           ...(started.appliedLaunch ? { appliedLaunch: started.appliedLaunch } : {}) } : {}) };
@@ -450,7 +468,7 @@ export class SuccessorSessionLauncher {
       resumeToken: started.resumeToken,
       resumeType: started.resumeType,
       ...(started.resumeProvenance ? { resumeProvenance: started.resumeProvenance } : {}),
-      ...(communityHarness ? { communityHarness } : {}),
+      ...(communityHarness ? { communityHarness: { ...communityHarness, ...(started.launchResultFile ? { launchResultFile: started.launchResultFile } : {}) } } : {}),
       ...(started.firstInput ? { firstInput: started.firstInput } : {}),
       appliedLaunch: started.appliedLaunch,
       ...(started.launchedExecutable ? { launchedExecutable: started.launchedExecutable } : {}),
@@ -467,7 +485,8 @@ export class SuccessorSessionLauncher {
    * seat's current occupant, which keeps the seat. It carries the seat's canonical session name and a reserved
    * generation; no session, binding or tenure is registered, so it has no authority until the switch commits. Its
    * target materials are prepared first, then it is launched fresh (no native history crosses runtimes) and waited
-   * on until ready. The caller retires the staging session on any failure.
+   * on until ready. A staged Claude fork uses the same launch boundary with a native parent.
+   * The caller retires the staging session on any failure.
    */
   async stageSuccessor(input: {
     node: SuccessorNode;
@@ -476,10 +495,15 @@ export class SuccessorSessionLauncher {
     occupantGeneration: string;
     onPaneCreated: (pane: string) => void;
     staged: Omit<StagedLaunch, "canonicalSession">;
-  }): Promise<{ ok: true; activityGrantId?: string; tmuxPane: string; resumeToken?: string; resumeType?: string; appliedLaunch?: AppliedLaunchObservation; notes?: string[];
+    forkSource?: ForkSource;
+    stagingEnv?: Record<string, string>;
+  }): Promise<{ ok: true; firstInput?: FirstInputPassed; activityGrantId?: string; tmuxPane: string; resumeToken?: string; resumeType?: string; launchResultFile?: string; appliedLaunch?: AppliedLaunchObservation; notes?: string[];
+      resumeProvenance?: "launcher" | "passed";
+      recheckReady?: () => Promise<ReadinessResult>;
+      finishFork?: (committed?: NodeBinding) => void;
       /** #3253: the staged successor started without the seat's requested process limit (the request stays stored). */
       processLimits?: import("../adapters/tmux.js").SeatProcessLimitsNotice }
-    | { ok: false; code: string; message: string;
+    | { ok: false; code: string; message: string; notes?: string[];
       /** #3253: the staging session went on without the seat's requested process limit before this failure. */
       processLimits?: import("../adapters/tmux.js").SeatProcessLimitsNotice }> {
     const env = compactEnv({
@@ -493,10 +517,16 @@ export class SuccessorSessionLauncher {
       ...(input.node.seatProjectDir && (input.node.runtime === "codex" || input.node.runtime === "claude-code") ? { [SEAT_NODE_ENV]: durableNodeExecutable() } : {}),
       ...launchDirEnv(input.node.cwd),
       OPENRIG_OCCUPANT_GENERATION: input.occupantGeneration,
+      // Same reasoning as createSuccessor: omitting it here would let a runtime switch copy the
+      // absence onto the canonical session and clear the member's policy override.
+      OPENRIG_PERMISSION_POLICY: input.node.permissionPolicy ?? undefined,
+      OPENRIG_AGENT_LOGICAL_ID: input.node.logicalId ?? undefined,
+      ...input.stagingEnv,
     });
     // #3253: the staging launch's own warning (a limit it went ahead without) reaches the switch's result, also when
     // the successor then fails, a later step throwing included.
     let limitsNotice: { processLimits?: import("../adapters/tmux.js").SeatProcessLimitsNotice } = {};
+    let finishFork: ((committed?: NodeBinding) => void) | undefined;
     try {
       const created = await this.tmuxAdapter.createSession(input.stagingSession, input.node.cwd ?? undefined, env,
         { processLimitsMode: "recovery" });
@@ -512,13 +542,71 @@ export class SuccessorSessionLauncher {
       if (!blank.ok) {
         return { ok: false, code: "successor_pane_not_blank", message: `The staging pane is running ${blank.observed ?? "an unknown command"}, not a blank shell; the target runtime wasn't started.`, ...limitsNotice };
       }
+      const adapter = this.adapterFor(input.node.runtime);
+      const binding = successorBinding(input.node, input.stagingSession, pane, input.node.cwd ?? undefined,
+        input.occupantGeneration, input.staged.binding);
+      if (input.forkSource && adapter) {
+        binding.stagedClaudeFork = true;
+        finishFork = (committed) => adapter.finishStagedClaudeFork?.(binding, committed);
+      }
       const started = await this.startAgent(input.node, input.stagingSession, pane, input.node.cwd ?? undefined,
-        undefined, input.occupantGeneration, { ...input.staged, canonicalSession: input.canonicalSession });
-      if (!started.ok) return { ...started, ...limitsNotice };
+        input.forkSource, input.occupantGeneration, { ...input.staged, canonicalSession: input.canonicalSession }, binding, adapter);
       const notes = [...(started.notes ?? []), ...(created.warnings ?? [])];
-      return { ...started, tmuxPane: pane, ...(notes.length ? { notes } : {}), ...limitsNotice };
+      if (!started.ok) {
+        finishFork?.();
+        return { ...started, ...(notes.length ? { notes } : {}), ...limitsNotice };
+      }
+      return { ...started, tmuxPane: pane, ...(notes.length ? { notes } : {}), ...limitsNotice,
+        ...(input.forkSource && adapter ? { recheckReady: () => adapter.checkReady(binding), finishFork } : {}) };
     } catch (err) {
+      finishFork?.();
       return { ok: false, code: "successor_launch_failed", message: (err as Error).message, ...limitsNotice };
+    }
+  }
+
+  /** Retire only the pane this staging operation owns. The canonical seat is never the cleanup target. */
+  async retireStagedClaudePane(session: string, pane: string): Promise<
+    { ok: true; process: { state: "ended-graceful" | "ended-forced"; detail: string } }
+    | { ok: false; message: string; process: { state: "not-touched" | "unknown" | "ended-graceful" | "ended-forced"; detail?: string } }
+  > {
+    let process: { state: "not-touched" | "unknown" | "ended-graceful" | "ended-forced"; detail?: string } = { state: "not-touched" };
+    const checkStaging = async () => {
+      const panes = await this.tmuxAdapter.listPanes(session, true);
+      if (!panes.some(candidate => candidate.id === pane)) return "The staging pane changed before cleanup.";
+      const others = panes.filter(candidate => candidate.id !== pane);
+      if (!others.length) return null;
+      const windows = await this.tmuxAdapter.listWindows(session);
+      const listed = windows.map(window => `${window.index} (${window.name})`).join(", ");
+      return `The staging session also holds panes ${others.map(candidate => candidate.id).join(", ")} in its windows${listed ? ` ${listed}` : ""}. The session was left in place.`;
+    };
+    try {
+      const existing = await checkStaging();
+      if (existing) return { ok: false, message: existing, process };
+      const terminal = await this.tmuxAdapter.paneTerminal?.(pane);
+      if (terminal && terminal.sessionName !== session) return { ok: false, message: "The staging pane moved before cleanup.", process };
+      process = { state: "unknown" };
+      const terminated = await this.terminateRetiree(pane, session, "claude-code", terminal);
+      const exit = terminated.ok ? terminated : terminated.processExit;
+      const ended = exit && { state: exit.path === "forced" ? "ended-forced" : "ended-graceful", detail: exit.detail } as const;
+      if (ended) process = ended;
+      if (!terminated.ok || !ended) return { ok: false, message: terminated.ok ? "The process outcome is unknown." : terminated.message, process };
+      const ensureSolePane = async () => {
+        const problem = await checkStaging();
+        if (problem) throw new Error(problem);
+      };
+      // With the guard, recheck after its own identity reads and before each destructive effect.
+      // A local unguarded adapter still checks all windows immediately before the call.
+      if (!this.tmuxAdapter.deliveryGuard) await ensureSolePane();
+      const removed = await this.tmuxAdapter.killSession(session, this.tmuxAdapter.deliveryGuard ? ensureSolePane : undefined,
+        { onlyPane: pane, staging: true });
+      if (!removed.ok) {
+        const changed = removed.code === "guard_target_changed" ? await checkStaging() : null;
+        return { ok: false, message: changed ?? removed.message ?? "The staging session could not be removed.", process };
+      }
+      this.tmuxAdapter.finishLaunchBinding(session);
+      return { ok: true, process: ended };
+    } catch (error) {
+      return { ok: false, message: error instanceof Error ? error.message : String(error), process };
     }
   }
 
@@ -541,8 +629,8 @@ export class SuccessorSessionLauncher {
     /** The adapter a handover already resolved and preflighted; a staged switch resolves its target here. */
     resolvedAdapter?: RuntimeAdapter,
     firstInputText?: string,
-  ): Promise<{ ok: true; firstInput?: FirstInputPassed; activityGrantId?: string; resumeToken?: string; resumeType?: string; resumeProvenance?: "launcher" | "passed"; appliedLaunch?: AppliedLaunchObservation; notes?: string[]; launchedExecutable?: { path: string; isScript: boolean } }
-    | { ok: false; firstInput?: FirstInputPassed; code: string; message: string; launched?: true; resumeToken?: string; resumeType?: string; appliedLaunch?: AppliedLaunchObservation; launchedExecutable?: { path: string; isScript: boolean } }> {
+  ): Promise<{ ok: true; firstInput?: FirstInputPassed; activityGrantId?: string; resumeToken?: string; resumeType?: string; resumeProvenance?: "launcher" | "passed"; launchResultFile?: string; appliedLaunch?: AppliedLaunchObservation; notes?: string[]; launchedExecutable?: { path: string; isScript: boolean } }
+    | { ok: false; firstInput?: FirstInputPassed; code: string; message: string; notes?: string[]; launched?: true; resumeToken?: string; resumeType?: string; appliedLaunch?: AppliedLaunchObservation; launchedExecutable?: { path: string; isScript: boolean } }> {
     const adapter = resolvedAdapter ?? this.adapterFor(node.runtime);
     if (!adapter) return { ok: false, code: "successor_runtime_unsupported", message: noAdapter(node.runtime) };
 
@@ -566,16 +654,23 @@ export class SuccessorSessionLauncher {
 
     let launch: Awaited<ReturnType<RuntimeAdapter["launchHarness"]>>;
     try {
-      launch = await adapter.launchHarness(binding, staged
-        ? { name: staged.canonicalSession }
-        : { name: tmuxSession, inPlace: true, ...(forkSource ? { forkSource } : {
-          ...(adapter instanceof CommunityHarnessRuntimeAdapter && adapter.firstInput() && firstInputText !== undefined ? { firstInputText } : {}) }) });
+      const passesFirstInput = !forkSource && adapter instanceof CommunityHarnessRuntimeAdapter && adapter.firstInput();
+      // #4719: a staged switch's handover goes in at launch, not typed into a harness that may still be starting.
+      const launchInput = !passesFirstInput ? undefined : staged ? staged.firstInputText?.(notes ?? []) : firstInputText;
+      launch = await adapter.launchHarness(binding, {
+        name: staged?.canonicalSession ?? tmuxSession,
+        ...(!staged || forkSource ? { inPlace: true } : {}),
+        ...(forkSource ? { forkSource } : {}),
+        ...(launchInput !== undefined ? { firstInputText: launchInput } : {}),
+      });
     } catch (err) {
       return { ok: false, code: "successor_launch_failed", message: `Successor harness launch threw: ${err instanceof Error ? err.message : String(err)}` };
     }
+    notes = [...(notes ?? []), ...(launch.warnings ?? [])];
+    const notesNotice = notes.length ? { notes } : {};
     const passedInput = launch.firstInput ? { firstInput: launch.firstInput } : {};
     if (!launch.ok) {
-      return { ok: false, ...passedInput, code: "successor_launch_failed", message: `Successor harness launch failed: ${launch.error}` };
+      return { ok: false, ...passedInput, ...notesNotice, code: "successor_launch_failed", message: `Successor harness launch failed: ${launch.error}` };
     }
 
     // Capture the launch-scraped resume token (never logged). Persisted by the
@@ -610,6 +705,7 @@ export class SuccessorSessionLauncher {
       return {
         ok: false,
         code: "successor_readiness_failed",
+        ...notesNotice,
         ...passedInput,
         message: `Successor readiness probe threw: ${err instanceof Error ? err.message : String(err)}`,
         launched: true,
@@ -627,6 +723,7 @@ export class SuccessorSessionLauncher {
       return {
         ok: false,
         ...passedInput,
+        ...notesNotice,
         code: attention ? "successor_attention_required" : "successor_not_ready",
         message: withUnrunLaunch(`Successor did not become a ready agent: ${readiness.reason ?? "readiness timeout"}`, unrun),
         launched: true,
@@ -636,7 +733,7 @@ export class SuccessorSessionLauncher {
       };
     }
 
-    return { ok: true, ...passedInput, resumeToken, resumeType, ...(resumeProvenance ? { resumeProvenance } : {}), ...(launch.activityGrantId ? { activityGrantId: launch.activityGrantId } : {}), appliedLaunch: launch.appliedLaunch, ...launchedExecutable, ...(notes?.length ? { notes } : {}) };
+    return { ok: true, ...passedInput, resumeToken, resumeType, ...(resumeProvenance ? { resumeProvenance } : {}), ...(launch.launchResultFile ? { launchResultFile: launch.launchResultFile } : {}), ...(launch.activityGrantId ? { activityGrantId: launch.activityGrantId } : {}), appliedLaunch: launch.appliedLaunch, ...launchedExecutable, ...notesNotice };
   }
 
   /** Use the installed community declaration; built-ins keep typed handover delivery. */
@@ -735,6 +832,7 @@ function successorBinding(node: SuccessorNode, tmuxSession: string, tmuxPane: st
       nonInterruptive: node.nonInterruptive,
       kernelAuthority: node.kernelAuthority,
       teamPermissionDefault: node.teamPermissionDefault,
+      automaticPermissionFallback: node.automaticPermissionFallback,
       claudePermissions: node.claudePermissions,
       claudeAutoMode: node.claudeAutoMode,
       claudeMcp: node.runtime === "claude-code" ? node.claudeMcp : undefined,
@@ -750,6 +848,7 @@ function successorBinding(node: SuccessorNode, tmuxSession: string, tmuxPane: st
       // 0.5.2-07 A4-profile: the successor reads the seat's SPEC-pinned codex config profile (adapter emits -p).
       codexConfigProfile: node.codexConfigProfile ?? undefined,
       codexRebuildPermissions: node.codexRebuildPermissions,
+      ...(node.codexGuidance ? { codexGuidance: node.codexGuidance } : {}),
       ...(node.launchAdditions ? { launchAdditions: node.launchAdditions } : {}),
       ...(node.launchWrapper?.length ? { launchWrapper: node.launchWrapper } : {}),
       ...(bindingOverrides ?? {}),

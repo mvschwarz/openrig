@@ -67,6 +67,16 @@ first_input: true                # optional: launcher takes the first turn, with
   for assisted startup below, the seat is called ready while something other than a shell runs in its pane, which says
   nothing about which conversation it is.
 
+### Member identity, in the launch's environment
+
+Every launch's command gets two more variables through the same `/usr/bin/env`, whatever the preset declares:
+
+- **`OPENRIG_AGENT_LOGICAL_ID`** - the member's logical ID.
+- **`OPENRIG_PERMISSION_POLICY`** - the member's own permission-policy REFERENCE (`builtin:<name>` or a path), not its
+  resolved policy. A custom reference is relative to the declaring spec's directory. It's absent when the member has no
+  override of its own, even when the rig carries a default policy - absence here means "no override on this member",
+  never "no policy at all".
+
 ### Assisted startup
 
 Set `startup_assisted: true` when startup submission needs a person's check. The seat may start its first turn
@@ -104,6 +114,12 @@ The seat still starts, with its identity **unavailable** and the reason named, w
 - or is reached through a link.
 
 None of these means the conversation is gone.
+
+A record that wasn't written within the wait can still come later, for example from a harness that names its
+conversation only at its first prompt. The session keeps that attempt's path, and a runtime switch's commit and the
+refresh before a snapshot or a `rig down` read a late record with the same checks, filling the seat's conversation only
+while it has none. A launch
+that replaced the seat's agent has its own attempt, so the earlier agent's record is never read for it.
 
 A reported id doesn't make the harness resumable on its own. Without `resume: true`, nothing resumes it: a restore
 stops and asks, as it did before (re-run it with `--fresh <seat>` only if you want a new conversation), and elsewhere a
@@ -343,7 +359,7 @@ Copy the launcher and the preset for your mode, and maintain them as your own.
 processes, a gateway say, may keep running after it. OpenRig doesn't stop them, and whether they survive isn't exercised
 by OpenRig's tests, so check the harness's own processes after `rig down`. Each preset's limits say what to expect.
 
-**Not supported for community harnesses:** restarting a seat in place (`rig seat restart` is for Codex seats). It says
+**Not supported for community harnesses:** restarting a seat in place (`rig seat restart` is for Codex and Claude Code seats). It says
 so before anything changes. To move a running single-pane seat to or from an installed harness, use
 `rig seat set-runtime <seat> --runtime <target> --reason <text>`, where the target is the harness's name, or `codex`,
 `claude-code` or `pi` to move off it. It starts a new conversation with a handover. A later resume of a harness

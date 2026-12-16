@@ -27,7 +27,7 @@ import type { ProjectionPlan, ProjectionEntry } from "../domain/projection-plann
 import { isPerSeatRoleGuidance, perSeatRoleSkipWarning } from "../domain/managed-blocks.js";
 import { writeManagedGuidanceBlock, type ManagedBlockRecords } from "../domain/managed-block-records.js";
 import {
-  stubSeatSidecarPath, buildStubRunnerCommand, parseStubRunnerState,
+  stubSeatSidecarPath, buildStubRunnerCommand, buildWindowsStubRunnerLaunch, parseStubRunnerState,
   type StubRunnerState,
 } from "./stub-runner-protocol.js";
 
@@ -188,18 +188,23 @@ export class StubRuntimeAdapter implements RuntimeAdapter {
         return { ok: false, error: `stub-runner entry not found at ${this.runnerEntryPath} — the daemon package is incomplete` };
       }
       const posture: ResolvedLaunchPosture = yoloEnabled(process.env, binding.launchPosture) ? "full_bypass" : "floor";
-      const cmd = buildStubRunnerCommand({
+      const launch = {
         runnerEntryPath: this.runnerEntryPath,
         sessionName,
         cwd: binding.cwd,
         launchId,
         posture,
         resumeToken: opts.resumeToken,
-      });
-      const textResult = await this.tmux.sendText(sessionName, cmd);
+      };
+      const native = this.tmux.isNativeWindows;
+      const textResult = native
+        ? await this.tmux.sendShellCommand(sessionName, buildWindowsStubRunnerLaunch(launch, process.execPath))
+        : await this.tmux.sendText(sessionName, buildStubRunnerCommand(launch));
       if (!textResult.ok) return { ok: false, error: `Failed to send stub launch command: ${textResult.message}` };
-      const enterResult = await this.tmux.sendKeys(sessionName, ["Enter"]);
-      if (!enterResult.ok) return { ok: false, error: `Failed to send Enter: ${enterResult.message}` };
+      if (!native) {
+        const enterResult = await this.tmux.sendKeys(sessionName, ["Enter"]);
+        if (!enterResult.ok) return { ok: false, error: `Failed to send Enter: ${enterResult.message}` };
+      }
 
       const ready = await this.waitForRunnerReady(binding, launchId);
       if (!ready.ok) return ready.failure;
@@ -318,7 +323,7 @@ export class StubRuntimeAdapter implements RuntimeAdapter {
           this.fsOps.writeFile(dest, this.fsOps.readFile(nodePath.join(entry.absolutePath, file)));
         }
       } else {
-        this.fsOps.writeFile(nodePath.join(targetDir, nodePath.basename(entry.absolutePath)), this.fsOps.readFile(entry.absolutePath));
+        this.fsOps.writeFile(nodePath.join(targetDir, entry.fileName ?? nodePath.basename(entry.absolutePath)), this.fsOps.readFile(entry.absolutePath));
       }
       return true;
     }

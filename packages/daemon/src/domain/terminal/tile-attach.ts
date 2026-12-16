@@ -29,17 +29,18 @@ export function tileAttachArgv(
   return argv;
 }
 
-/** Whether a kept tile is the one an earlier release generated for the same seat: exactly the command 0.7.26's, 0.7.24's or
+/** Whether a kept tile is the one an earlier release generated for the same seat: exactly the command 0.7.30's, 0.7.26's, 0.7.24's or
  * 0.7.23's pinned writable tile, pre-reflow 0.7.11's, 0.7.10's, 0.7.9's, or 0.7.5-0.7.8's, script makes for the current
  * tile's session, tmux, server and read-only intent. An upgrade changes only OpenRig's own script; any other difference,
  * an edited script included, is a different attachment. */
 export function earlierTileAttachment(kept: readonly string[], current: readonly string[], readOnly: boolean): boolean {
   if (current.length < 6) return false;
   const [session, tmux, ...server] = current.slice(4) as [string, string, ...string[]];
+  const pinned0730 = (t: string, s: readonly string[], n: string, ro: boolean) => ro ? [] : makePinnedTileAttachArgv(t, s, n, 30, false);
   const pinned0726 = (t: string, s: readonly string[], n: string, ro: boolean) => ro ? [] : pinnedTileAttachArgv0726(t, s, n);
   const pinned0724 = (t: string, s: readonly string[], n: string, ro: boolean) => ro ? [] : pinnedTileAttachArgv0724(t, s, n);
   const pinned0723 = (t: string, s: readonly string[], n: string, ro: boolean) => ro ? [] : pinnedTileAttachArgv0723(t, s, n);
-  return [pinned0726, pinned0724, pinned0723, tileAttachArgv0711, tileAttachArgv0710, tileAttachArgv079, tileAttachArgv078].some((make) => {
+  return [pinned0730, pinned0726, pinned0724, pinned0723, tileAttachArgv0711, tileAttachArgv0710, tileAttachArgv079, tileAttachArgv078].some((make) => {
     const earlier = make(tmux, server, session, readOnly);
     return earlier.length === kept.length && earlier.every((word, i) => word === kept[i]);
   });
@@ -55,8 +56,8 @@ export function earlierTileAttachment(kept: readonly string[], current: readonly
  *   ever sized, in a session created without a size of its own (as OpenRig creates seats), is still at tmux's default
  *   creation size, which nobody chose: it is pinned at the tile's own size instead, less the seat's status lines;
  * - sets the seat session's hooks at index 93: `client-focus-in` fits the window to the focused client, `client-focus-out`
- *   and `client-detached` give the recorded size back. The focused client is the hook's own (`#{hook_client}`, tmux 3.3 and
- *   later), whose size the hook reads back: a client format there can name another client, such as another seat's tile.
+ *   and `client-detached` give the recorded size back. `client-resized` follows only a client that received focus. The focused client is
+ *   the hook's own (`#{hook_client}`, tmux 3.3 and later), since a client format there can name another seat's tile.
  *   Without it (an older tmux, or a read that fails) the fit uses that format, as before. Each acts only while the window is still `manual` with the record,
  *   so unsetting `window-size` is a whole unpin until the next tile attach, and not while a temporary window pin (a web
  *   terminal's or a readable capture's, `window-pin.ts`) holds the window after an unpin. The resize runs in run-shell, since a hook's
@@ -73,16 +74,32 @@ export function pinnedTileAttachArgv(
   tmux: string, server: readonly string[], session: string,
   retrySeconds = 30,
 ): string[] {
+  return makePinnedTileAttachArgv(tmux, server, session, retrySeconds, true);
+}
+
+function makePinnedTileAttachArgv(
+  tmux: string, server: readonly string[], session: string, retrySeconds: number, followResizes: boolean,
+): string[] {
   const w = SEAT_PIN_WIDTH_OPTION;
   const h = SEAT_PIN_HEIGHT_OPTION;
-  const hook = (name: string, x: string, y: string) =>
-    String.raw`"$@" set-hook -t "$sid" "${name}[${SEAT_PIN_HOOK_INDEX}]" "run-shell -b $q$g$r -x \"${x}\" -y \"${y}\" || true$q" 2>/dev/null;`;
+  const owner = "@openrig-pin-focused-client";
+  const sameClient = `#{&&:#{hook_client},#{==:#{hook_client},#{${owner}}}}`;
+  const pinned = `#{&&:#{${w}},#{&&:#{==:#{window-size},manual},#{==:#{${WINDOW_SIZE_PRIOR_OPTION}},}}}`;
+  const remember = String.raw`if-shell -F \"${pinned}\" { set-option -wF ${owner} \"#{hook_client}\" }`;
+  const forget = String.raw`if-shell -F \"${sameClient}\" \"set-option -wu ${owner}\"`;
+  const hook = (name: string, command: string) =>
+    String.raw`"$@" set-hook -t "$sid" "${name}[${SEAT_PIN_HOOK_INDEX}]" "${command}" 2>/dev/null;`;
+  // Keep focus, resize and blur writes in tmux's notification order.
+  const resize = (x: string, y: string) =>
+    String.raw`run-shell${followResizes ? "" : " -b"} $q$g$r -x \"${x}\" -y \"${y}\" || true$q`;
   const own = (format: string) => `#{${format}}`;
   // The hook's own client's value, read back for that client (l: leaves the format for display-message to expand; ##
   // would break the conditional's braces); where tmux sets no hook_client (before 3.3), the plain format as before. The
   // choice is tmux's own conditional, since an unknown client makes display-message print nothing rather than fail.
   const focused = (format: string) =>
     String.raw`#{?hook_client,\$(\"$1\" -S \"#{socket_path}\" display-message -c \"#{hook_client}\" -p \"#{l:#{${format}}}\" 2>/dev/null),#{${format}}}`;
+  const fit = resize(focused("client_width"), focused("client_height"));
+  const restore = (followResizes ? forget + " ; " : "") + resize(own(w), own(h));
   // No apostrophes or control characters in the script: Herdr also stores this
   // argv as its restart command. All external values stay positional arguments; the hooks' quote comes from printf.
   const script = [
@@ -98,9 +115,14 @@ export function pinnedTileAttachArgv(
     // `manual` alone sizes a window from its creation size or last resize-window, not its current size: resize it too.
     `"$@" set-option -w -t "$wid" ${w} "$ww" 2>/dev/null && "$@" set-option -w -t "$wid" ${h} "$wh" 2>/dev/null && "$@" set-option -w -t "$wid" window-size manual 2>/dev/null && "$@" resize-window -t "$wid" -x "$ww" -y "$wh" 2>/dev/null || exit 0;; esac;`,
     String.raw`q=$(printf "\047"); r="\"$1\" -S \"#{socket_path}\" resize-window -t \"#{window_id}\""; g="[ -n \"#{${w}}\" ] && [ \"#{window-size}\" = manual ] && [ -z \"#{${WINDOW_SIZE_PRIOR_OPTION}}\" ] && ";`,
-    hook("client-focus-in", focused("client_width"), focused("client_height")),
-    hook("client-focus-out", own(w), own(h)),
-    hook("client-detached", own(w), own(h)),
+    hook("client-focus-in", (followResizes ? remember + " ; " : "") + fit),
+    ...(followResizes ? [
+      // A departed client's terminal name can be reused by a new, still-unfocused client.
+      hook("client-attached", forget),
+      hook("client-resized", String.raw`if-shell -F \"${sameClient}\" { ${fit} }`),
+    ] : []),
+    hook("client-focus-out", restore),
+    hook("client-detached", restore),
     '}; };',
     // giveback <tmux and server args...>: the seat's recorded size back, under the hooks' guard. Each value is read with a
     // letter before it, so an empty one can't shift the rest.

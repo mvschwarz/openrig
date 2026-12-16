@@ -16,6 +16,7 @@ export interface AppliedLaunchObservation {
   daemonOptOut?: boolean;
   /** Claude: the autoMode block this launch sent in --settings; null when it sent none, absent when not recorded. */
   claudeAutoMode?: import("./claude-auto-mode.js").AppliedClaudeAutoMode;
+  statusLineDecision?: import("./types.js").StatusLineDecision;
 }
 
 export type TransportState = "healthy" | "connect" | "timeout" | "response";

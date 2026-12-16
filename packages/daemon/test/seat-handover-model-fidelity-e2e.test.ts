@@ -14,6 +14,7 @@ import { SeatHandoverService } from "../src/domain/seat-handover-service.js";
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { createDb } from "../src/db/connection.js";
+import { tmuxFixtureName } from "../../../test/tmux-fixture-sweep.js";
 
 // 0.5.2-07 — THE MONEY PROOF (the EFFECT leg, PM gate). Boot a codex seat PINNED to a CHEAP model,
 // HAND IT OVER through the REAL SeatHandoverService + the REAL CodexRuntimeAdapter, then read the
@@ -29,7 +30,7 @@ import { createDb } from "../src/db/connection.js";
 // Opt-in: skips unless OPENRIG_E2E_REAL_CODEX=1, and when tmux/codex/auth are absent.
 
 const pexec = promisify(execFile);
-const SOCK = `openrig-mf-e2e-${process.pid}`;
+const SOCK = tmuxFixtureName("mf-e2e");
 const cleanEnv: any = { ...process.env };
 delete cleanEnv.TMUX;
 delete cleanEnv.TMUX_TMPDIR;

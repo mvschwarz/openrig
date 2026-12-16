@@ -37,7 +37,7 @@ function countPreparedSql(db: Database.Database, fn: () => void): string[] {
 }
 
 describe("issue #4060: history-bounded reads and bulk nodes endpoint", () => {
-  it("AgentActivityStore caches source-ordered and provider-failure reads by latest event seq and invalidates on new events", () => {
+  it("AgentActivityStore reuses source-ordered and provider-failure windows and invalidates on new events", () => {
     const db = createDb();
     databases.push(db);
     migrate(db, ALL_MIGRATIONS);
@@ -96,7 +96,7 @@ describe("issue #4060: history-bounded reads and bulk nodes endpoint", () => {
     const firstFailure = store.latestUnsupersededProviderFailure({ nodeId: "node-1", sessionName: "rig-one--dev-one" });
     expect(firstFailure?.reason).toBe("provider_auth_error");
 
-    // Subsequent polls only run the O(1) maxSeq check + occupant checks, never the 200-row json_extract window.
+    // Subsequent polls validate the bounded index window and occupant, without reading the payload window again.
     const warmSqls = countPreparedSql(db, () => {
       const second = store.getLatestForNode({ nodeId: "node-1", sessionName: "rig-one--dev-one", order: "source" });
       expect(second?.rawEvent).toBe("StopFailure");
@@ -194,9 +194,12 @@ describe("issue #4060: history-bounded reads and bulk nodes endpoint", () => {
     });
     expect(stripSampledAt(bulkFiltered.rigs[rigB.id])).toEqual(stripSampledAt(singleB));
     expect(Object.keys(bulkFiltered.rigs)).toEqual([rigB.id]);
+    // Main added turn results after this route was extracted; both views must retain them.
+    expect(bulkAll.rigs[rigA.id][0].turnResults).toMatchObject({ state: "no-sample" });
+    expect(bulkAll.rigs[rigB.id][0].turnResults).toMatchObject({ state: "no-sample" });
   });
 
-  it("AgentActivityStore keeps empty sessionName distinct from null in sourceOrderCache in both read orders", () => {
+  it("AgentActivityStore keeps empty sessionName distinct from null in the window memo in both read orders", () => {
     const db = createDb();
     databases.push(db);
     migrate(db, ALL_MIGRATIONS);
@@ -359,7 +362,7 @@ describe("issue #4060: history-bounded reads and bulk nodes endpoint", () => {
     observer.close();
   });
 
-  it("buildExecutionView stops at Q4 and Q2 setImmediate yields when opts.signal aborts", async () => {
+  it.each([["Q4", 1], ["Q2", 2]] as const)("buildExecutionView stops at %s setImmediate yield when opts.signal aborts", async (_phase, abortOnYield) => {
     const db = createDb();
     databases.push(db);
     migrate(db, ALL_MIGRATIONS);
@@ -367,14 +370,14 @@ describe("issue #4060: history-bounded reads and bulk nodes endpoint", () => {
     try {
       const missionsRoot = path.join(tmp, "missions");
       const mission = "m-abort";
-      for (const id of ["s1", "s2"]) {
+      for (const id of ["s1"]) {
         const dir = path.join(missionsRoot, mission, "slices", id);
         fs.mkdirSync(dir, { recursive: true });
         fs.writeFileSync(path.join(dir, "SPEC.md"), `---\nslice_id: ${id}\ndepends_on: []\n---\n\nbody\n`);
       }
 
-      // Abort at the 1st yield (Q4 loop) and at the 2nd yield (Q2 loop).
-      for (const abortOnYield of [1, 2]) {
+      // Exactly one slice: Q4 yields once, then Q2 yields once. Neither abort can hit a second Q4 iteration.
+      {
         const controller = new AbortController();
         let nowMs = 0;
         const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => {

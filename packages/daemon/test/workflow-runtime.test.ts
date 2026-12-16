@@ -33,6 +33,7 @@ import { WorkflowProjectorError } from "../src/domain/workflow-projector.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { Hono } from "hono";
 import { workflowRoutes } from "../src/routes/workflow.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const SPEC = `workflow:
   id: fr1-three-step
@@ -98,7 +99,7 @@ describe("WorkflowRuntime facade + FR-1 KEEP-fence pins (OPR.0.4.6.WF1)", () => 
   let fileDb: Database.Database | undefined;
 
   beforeEach(() => {
-    db = createDb();
+    db = createAllMigrationsTestDb();
     ({ bus, queueRepo, runtime } = buildRuntime(db));
     tmp = mkdtempSync(join(tmpdir(), "wf-runtime-"));
     specPath = join(tmp, "spec.yaml");

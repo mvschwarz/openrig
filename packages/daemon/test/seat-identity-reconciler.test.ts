@@ -330,6 +330,21 @@ describe("A3 Claude shell sampling", () => {
     expect(f.listProcesses).toHaveBeenCalledTimes(2);
   });
 
+  it.each(["argv-recovers", "argv-unavailable", "boundaries-change"] as const)("keeps Claude's two-sample identity honest when %s", async mode => {
+    const f = fixture("sh", "claude-code");
+    const argv = ["claude", "--resume", "saved-token", "--name", "seat", "--model", "sonnet"];
+    let reads = 0;
+    f.listProcesses.mockImplementation(async () => {
+      const second = ++reads === 2;
+      const observedArgv = mode === "argv-recovers" && !second || mode === "argv-unavailable" && second ? null
+        : mode === "boundaries-change" && second ? ["claude", "--resume", "saved-token", "--name", "seat --model sonnet"] : argv;
+      return f.rows().map(row => row.pid === 11 ? { ...row, command: argv.join(" "), argv: observedArgv } : row);
+    });
+    await f.rec.reconcileAll();
+    expect(f.verdict()?.verdict).toBe(mode === "boundaries-change" ? "unconfirmed" : "verified");
+    expect(f.listProcesses).toHaveBeenCalledTimes(2);
+  });
+
   it("leaves Codex sampling and command count unchanged", async () => {
     const f = fixture("codex", "codex");
     await f.rec.reconcileAll();

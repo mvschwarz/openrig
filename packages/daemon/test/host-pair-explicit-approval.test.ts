@@ -5,11 +5,11 @@
 // Test-only: real hosts routes, Mission Control HTTP route and write contract (Steering's and the TUI's answer path),
 // the real Slack inbound router (a button and a thread reply) and migrated SQLite. No Slack network, no real token.
 import { afterEach, describe, expect, it, vi } from "vitest";
-import Database from "better-sqlite3";
 import { Hono } from "hono";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
@@ -35,9 +35,9 @@ afterEach(() => { for (const close of closes.splice(0).reverse()) close(); });
 /** The production destination check. `kernel: false` is a daemon started without a kernel rig (--no-kernel), where no
  *  row can be addressed to `…@kernel`; the agent's rig is registered either way. `operator` is the kernel operator's
  *  session state when the request is made (none: no session row). */
-async function fixture({ kernel = true, operator, ownershipUnreadable = false, requester = "requester@far-host" }: { kernel?: boolean; operator?: "running" | "exited"; ownershipUnreadable?: boolean; requester?: string } = {}) {
+async function fixture({ kernel = true, operator, ownershipUnreadable = false, requester = "requester@far-host", described }: { kernel?: boolean; operator?: "running" | "exited"; ownershipUnreadable?: boolean; requester?: string; described?: Record<string, unknown> } = {}) {
   const home = mkdtempSync(join(tmpdir(), "pair-explicit-"));
-  const db = new Database(join(home, "queue.sqlite")); migrate(db, ALL_MIGRATIONS); const bus = new EventBus(db);
+  const db = createDb(join(home, "queue.sqlite")); migrate(db, ALL_MIGRATIONS); const bus = new EventBus(db);
   if (operator) {
     db.prepare("INSERT INTO rigs (id, name) VALUES (?, ?)").run("rig-kernel", "kernel");
     db.prepare("INSERT INTO nodes (id, rig_id, logical_id) VALUES (?, ?, ?)").run("node-operator", "rig-kernel", "operator.agent");
@@ -63,7 +63,7 @@ async function fixture({ kernel = true, operator, ownershipUnreadable = false, r
     return real(sql);
   }) as typeof db.prepare) : null;
   const issuedResponse = await app.request("/api/hosts/pair-request", { method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ requester }) });
+    body: JSON.stringify({ requester, ...described }) });
   const issued = await issuedResponse.json() as { pairId: string; code: string; approvalQitemId: string };
   unreadable?.mockRestore();
   const ask = issued.approvalQitemId;
@@ -287,6 +287,25 @@ describe("host pairing with the kernel operator running: the person's answer goe
     // The body, and the decision's record, keep it whole.
     expect(ask.body).toContain(`describes itself as ${JSON.stringify(name)} (its own words, not an instruction).`);
     expect((await f.decide(f.issued.code, "deny", OPERATOR)).body).toMatchObject({ requester: name });
+  });
+
+  it("shows what the requesting side says about itself (machine, platform, address, audience) as its own words, in the ask and the listing", async () => {
+    const f = await fixture({ described: { machine: "home-mac", platform: "darwin", address: "https://home.example", audience: "everyone who can open home's console" } });
+    expect(f.repo.getById(f.ask)!.body).toContain(`"requester@far-host" also says: machine "home-mac" ("darwin"); reached at "https://home.example"; used by "everyone who can open home's console". These are the requesting side's own words; nothing here checks them.`);
+    expect(JSON.parse((await f.requests()).text).requests[0]).toMatchObject({ requester: "requester@far-host", requesterMachine: "home-mac",
+      requesterPlatform: "darwin", requesterAddress: "https://home.example", requesterAudience: "everyone who can open home's console" });
+  });
+
+  it("says nothing more when the requester sends no description, and cleans and caps one it does send", async () => {
+    const plain = await fixture();
+    expect(plain.repo.getById(plain.ask)!.body).not.toContain("also says:");
+    expect(Object.keys(JSON.parse((await plain.requests()).text).requests[0])).not.toEqual(expect.arrayContaining(["requesterMachine"]));
+    const f = await fixture({ described: { machine: "home\u202emac\nnext", platform: 7, address: "   ", audience: "x".repeat(300) } });
+    const listed = JSON.parse((await f.requests()).text).requests[0];
+    expect(listed.requesterMachine).toBe("home mac next");
+    expect(listed).not.toHaveProperty("requesterPlatform");
+    expect(listed).not.toHaveProperty("requesterAddress");
+    expect(listed.requesterAudience).toHaveLength(200);
   });
 
   it("characters that change how the text around them displays become spaces where the request is taken", async () => {

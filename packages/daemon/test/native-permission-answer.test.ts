@@ -29,7 +29,7 @@ import { queueRoutes } from "../src/routes/queue.js";
 import { StreamStore } from "../src/domain/stream-store.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { createStuckSweepStatus, runStuckSweep } from "../src/domain/queue-stuck-sweep.js";
-import { nativeAskHoldsPrompt } from "../src/domain/runner-permissions.js";
+import { nativeAskHoldsPrompt, openStagedAsk, withdrawStagedSuccessorAsks } from "../src/domain/runner-permissions.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const require = createRequire(import.meta.url);
@@ -45,6 +45,9 @@ const COMMAND = { command: "git push origin docs", description: "Push the docs b
 const person = (id: string) => ({ entityId: id, class: "human" as const, displayName: id, address: `${id}@external`,
   connectorBindings: [{ kind: "slack" as const, connectorRef: "primary", secretsRef: "unused", role: "primary" as const, handle: `U${id.toUpperCase()}` }],
   prefs: { deliveryClass: "A" as const } });
+const LONG_PERSON_WORDS = '  Please keep my whole explanation, including "quotes" and \\paths.\r\n'
+  + "This paragraph gives the agent context for my answer. ".repeat(50)
+  + "\n\nOnly if it's the test file — keep the other files untouched. 🐈\n  ";
 const NATIVE_OPTIONS = [{ optionId: "allow", name: "Allow once", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }];
 const RUNNER_OPTIONS = [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "reject", name: "Reject", kind: "reject_once" }];
 
@@ -105,7 +108,8 @@ function fixture(options: { owner?: string | null; people?: string[]; decider?: 
   const submit = async (overrides: Record<string, unknown> = {}, action: Record<string, unknown> = {}) => {
     const invocation = `invocation-${++invocations}`;
     const tool = String(action.tool ?? "Bash"), input = action.input ?? COMMAND, agent = (action.agent as string | null | undefined) ?? null;
-    return post("/api/activity/permission-requests", { sessionName: SEAT, nodeId: node.id, generation: generation(), runtime: "claude-code",
+    return post("/api/activity/permission-requests", { sessionName: SEAT, nodeId: node.id,
+      generation: "generation" in overrides ? overrides.generation : generation(), runtime: "claude-code",
       nativeHook: "claude-code", nativeRef: CONVERSATION, turnId: invocation, requestId: invocation, holdSeconds: hook.WINDOW_SECONDS,
       action: { tool, input, agent, callFingerprint: relay.claudeToolCallFingerprint(CONVERSATION, agent, tool, input) },
       toolCall: { title: tool, kind: tool }, options: NATIVE_OPTIONS, occurredAt: new Date().toISOString(), ...overrides });
@@ -389,7 +393,7 @@ describe("no one to ask: nothing is decided, and the native prompt carries on", 
     const f = fixture({ owner: null, people: ["mike"] });
     const submitted = await f.submit();
     expect(submitted).toMatchObject({ status: 200, body: { ok: true, state: "not_asked" } });
-    expect(String(submitted.body.reason)).toContain("No one is chosen for this seat (rig seat set-permissions-to) and its work carries no return route on this host, so no one is asked by implication; the prompt goes through the seat's usual escalation instead");
+    expect(String(submitted.body.reason)).toContain("No one is chosen for this seat (rig seat set-permissions-to) and its work identifies no unambiguous return route on this host, so no one is asked by implication; the prompt goes through the seat's usual escalation instead");
     expect(f.asks()).toHaveLength(0);
     expect(f.rowsTo(PERSON)).toBe(0);
     // No open native ask, so the wake ladder's prompt alert and routed relay aren't held.
@@ -412,6 +416,68 @@ describe("no one to ask: nothing is decided, and the native prompt carries on", 
 });
 
 describe("the person's own conversation, through the return route of the work the seat is running", () => {
+  it.each(["pending", "blocked", "unrouted", "own", "mixed"] as const)("current work: %s work never selects an unrelated native-question recipient", async (shape) => {
+    const f = fixture({ owner: null, people: [] });
+    const work = await f.routedWork(ROUTE, shape === "pending" ? "pending" : "in-progress");
+    if (shape === "blocked") {
+      const wait = await f.queueRepo.create({ sourceSession: SEAT, destinationSession: DECIDER, body: "wait", nudge: false });
+      f.queueRepo.update({ qitemId: work, actorSession: SEAT, state: "blocked", blockedOn: wait.qitemId });
+    } else if (shape === "unrouted") {
+      const other = await f.queueRepo.create({ sourceSession: DECIDER, destinationSession: SEAT, body: "other", nudge: false });
+      f.queueRepo.claim({ qitemId: other.qitemId, destinationSession: SEAT });
+    } else if (shape === "own" || shape === "mixed") {
+      await f.routedWork(shape === "own" ? SEAT : OTHER_ROUTE);
+    }
+    expect((await f.submit()).body).toMatchObject({ state: "not_asked" });
+    expect(f.asks()).toHaveLength(0);
+    expect(nativeAskHoldsPrompt(f.db, SEAT)).toBe(false);
+  });
+
+  it.each(["handoff", "complete"] as const)("current work: recent %s fallback survives, but any new active work excludes it", async (form) => {
+    const f = fixture({ owner: null, people: [] });
+    const goal = await f.routedWork();
+    const input = { qitemId: goal, fromSession: SEAT, toSession: DECIDER, nudge: false };
+    if (form === "handoff") await f.queueRepo.handoff(input); else await f.queueRepo.handoffAndComplete(input);
+    const before = await f.submit();
+    expect(before.body).toMatchObject({ askedOf: ROUTE });
+    expect(f.queueRepo.getById(askIdOf(before))?.body).toContain("was handed off");
+    const other = await f.queueRepo.create({ sourceSession: DECIDER, destinationSession: SEAT, body: "new work", nudge: false });
+    // Unclaimed unrouted work does not change the existing fallback.
+    expect((await f.submit()).body).toMatchObject({ askedOf: ROUTE });
+    f.queueRepo.claim({ qitemId: other.qitemId, destinationSession: SEAT });
+    expect((await f.submit()).body).toMatchObject({ state: "not_asked" });
+  });
+
+  it.each(["park-first", "delegate-first"] as const)("current work: %s delegation, nested review, native answer and result return keep their separate recipients", async (order) => {
+    const f = fixture({ owner: null, people: [] });
+    const goal = await f.queueRepo.create({ sourceSession: ROUTE, destinationSession: DECIDER, body: "goal", nudge: false,
+      returnRoute: ROUTE, returnRouteBasis: "issued" });
+    f.queueRepo.claim({ qitemId: goal.qitemId, destinationSession: DECIDER });
+    const childId = "qitem-current-delegation";
+    if (order === "park-first") f.queueRepo.update({ qitemId: goal.qitemId, actorSession: DECIDER, state: "blocked", blockedOn: `external:delegation/${childId}` });
+    const delegated = await f.createAs(DECIDER, { qitemId: childId, destinationSession: SEAT, body: "build",
+      ...(order === "park-first" ? { returnRoute: f.queueRepo.getById(goal.qitemId)!.returnRoute } : {}) });
+    expect(delegated.body).toMatchObject({ returnRoute: ROUTE, returnRouteBasis: order === "park-first" ? "named" : "inherited" });
+    f.queueRepo.update({ qitemId: goal.qitemId, actorSession: DECIDER, state: "blocked", blockedOn: childId });
+    expect(f.queueRepo.getById(childId)?.returnRoute).toBe(ROUTE);
+    f.queueRepo.claim({ qitemId: childId, destinationSession: SEAT });
+    const nested = await f.createAs(SEAT, { destinationSession: "nested-review@team", body: "review", returnRoute: ROUTE });
+    expect(nested.body).toMatchObject({ returnRoute: ROUTE, destinationSession: "nested-review@team" });
+    const result = await f.queueRepo.handoffAndComplete({ qitemId: String(nested.body.qitemId), fromSession: "nested-review@team", toSession: SEAT,
+      body: "review result", nudge: false });
+    expect(result.created).toMatchObject({ destinationSession: SEAT, returnRoute: ROUTE });
+    const submitted = await f.submit();
+    expect(submitted.body).toMatchObject({ askedOf: ROUTE });
+    const askId = askIdOf(submitted);
+    expect(f.queueRepo.getById(askId)?.destinationSession).toBe(ROUTE);
+    expect((await f.decide(askId, "allow", ROUTE, { relay: true, personSaid: "yes" })).body).toMatchObject({ state: "answered", optionId: "allow" });
+    expect((await f.read(askId)).body).toMatchObject({ state: "answered", optionId: "allow" });
+    const back = await f.queueRepo.handoffAndComplete({ qitemId: childId, fromSession: SEAT, toSession: DECIDER, body: "built", nudge: false });
+    expect(back.created).toMatchObject({ destinationSession: DECIDER, returnRoute: ROUTE });
+    const done = await f.queueRepo.handoffAndComplete({ qitemId: back.created.qitemId, fromSession: DECIDER, toSession: ROUTE, body: "goal result", nudge: false });
+    expect(done.created.destinationSession).toBe(ROUTE);
+  });
+
   it("owns the ask, which shows the exact action and how to relay the answer", async () => {
     const f = fixture({ people: [] });
     const work = await f.routedWork();
@@ -420,7 +486,7 @@ describe("the person's own conversation, through the return route of the work th
     const ask = f.queueRepo.getById(askIdOf(submitted))!;
     expect(ask).toMatchObject({ destinationSession: ROUTE, state: "pending" });
     expect(ask.tags).toContain("permission-asked:return-route");
-    expect(ask.body).toContain(`your conversation handed ${SEAT} the work it's running (${work})`);
+    expect(ask.body).toContain(`${SEAT}'s in-progress work (${work}) all carries this return route`);
     expect(ask.body).toContain("git push origin docs");
     expect(ask.body).toContain(`rig seat decide-permission ${ask.qitemId} --option allow --relay --person-said`);
     expect(ask.body).toContain("Never decide without their answer");
@@ -488,8 +554,7 @@ describe("the person's own conversation, through the return route of the work th
     expect(submitted.body).toMatchObject({ ok: true, askedOf: OTHER_ROUTE });
     const ask = f.queueRepo.getById(askIdOf(submitted))!;
     expect(ask.tags).toContain("permission-asked:return-route");
-    expect(ask.body).toContain(`your conversation handed ${SEAT} the work it's running (${running}), and this address is that work's return route; `
-      + "it holds open work from 2 conversations, and this one's is in progress");
+    expect(ask.body).toContain(`${SEAT}'s in-progress work (${running}) all carries this return route; this identifies a conversation to ask, not which task caused the prompt`);
   });
 
   // 0.7.26 C4 run2: the builder gave out the review as a new row naming its own address as the route, so all six of the
@@ -503,6 +568,7 @@ describe("the person's own conversation, through the return route of the work th
     person.queueRepo.update({ qitemId: goal.qitemId, actorSession: DECIDER, state: "in-progress" });
     const review = await person.createAs(DECIDER, { destinationSession: SEAT, body: "Review the diff" });
     expect(review.body).toMatchObject({ returnRoute: ROUTE, returnRouteBasis: "inherited" });
+    person.queueRepo.claim({ qitemId: String(review.body.qitemId), destinationSession: SEAT });
     const asked = await person.submit();
     expect(asked.body).toMatchObject({ ok: true, askedOf: ROUTE });
     expect(person.queueRepo.getById(askIdOf(asked))!.tags).toContain("permission-asked:return-route");
@@ -514,21 +580,21 @@ describe("the person's own conversation, through the return route of the work th
     const named = await builder.createAs(DECIDER, { destinationSession: SEAT, body: "Review the diff", returnRoute: DECIDER });
     expect(named.body).toMatchObject({ returnRoute: DECIDER, returnRouteBasis: "named" });
     expect(named.body.advisories).toContainEqual(expect.objectContaining({ code: "return_route_own_address" }));
+    builder.queueRepo.claim({ qitemId: String(named.body.qitemId), destinationSession: SEAT });
     expect((await builder.submit()).body).toMatchObject({ ok: true, askedOf: DECIDER });
   });
 
-  it("takes the work in progress over newer work it hasn't started, else the newest open work", async () => {
+  it("takes unambiguous work in progress over pending work, never a newest open row", async () => {
     const started = fixture({ owner: null });
     await started.routedWork(ROUTE);
     await started.routedWork(OTHER_ROUTE, "pending");
     expect((await started.submit()).body).toMatchObject({ askedOf: ROUTE });
     const waiting = fixture({ owner: null });
     await waiting.routedWork(ROUTE, "pending");
-    const newest = await waiting.routedWork(OTHER_ROUTE, "pending");
+    await waiting.routedWork(OTHER_ROUTE, "pending");
     const submitted = await waiting.submit();
-    expect(submitted.body).toMatchObject({ askedOf: OTHER_ROUTE });
-    expect(waiting.queueRepo.getById(askIdOf(submitted))!.body).toContain(`your conversation handed ${SEAT} its newest open work (${newest}), `
-      + "and this address is that work's return route; it holds open work from 2 conversations, and none is in progress");
+    expect(submitted.body).toMatchObject({ state: "not_asked" });
+    expect(waiting.asks()).toHaveLength(0);
   });
 
   it("asks no one when the work the seat is running names a conversation on another host and no one is chosen, and a chosen person comes first", async () => {
@@ -594,6 +660,45 @@ describe("who decided what: the person's own answer, a relay and an agent's judg
     expect(read.native).not.toHaveProperty("said");
     expect(read.native).not.toHaveProperty("reported");
     expect((read.native as { message: string }).message).toBe(`Allowed once: ${ROUTE} ${UNCONFIRMED}, with none of their words.`);
+  });
+
+  it.each(["native", "runner"] as const)("personSaid keeps complete multiline words on a %s decision", async (kind) => {
+    const f = fixture({ decider: DECIDER });
+    const askId = askIdOf(await (kind === "native" ? f.submit() : f.submitRunner()));
+    const read = (await f.decide(askId, kind === "native" ? "deny" : "reject", DECIDER,
+      { reason: "the action changes another file", personSaid: LONG_PERSON_WORDS })).body;
+    await new Promise<void>((resolve) => setImmediate(resolve)); // Let the decision notification finish before fixture cleanup.
+    expect(LONG_PERSON_WORDS.length).toBeGreaterThan(1000);
+    expect(read).toMatchObject({ state: "answered" });
+    const note = f.notes(askId).find((value) => value.startsWith("runner-permission-decided"))!;
+    expect(note).toContain(`the decider reported they said ${kind === "native" ? JSON.stringify(LONG_PERSON_WORDS) : `"${LONG_PERSON_WORDS}"`}`);
+    if (kind === "native") {
+      expect(read.native).toMatchObject({ answeredAs: "agent", reported: LONG_PERSON_WORDS });
+      expect((read.native as { message: string }).message).toContain(JSON.stringify(LONG_PERSON_WORDS));
+      expect((await f.read(askId)).body.native).toEqual(read.native);
+      expect(f.queueRepo.getById(askId)?.resolution).toContain(JSON.stringify(LONG_PERSON_WORDS));
+    }
+  });
+
+  it.each(["native", "runner"] as const)("personSaid preserves a %s qualified answer through the deciding agent", async (kind) => {
+    const f = fixture({ decider: DECIDER });
+    const askId = askIdOf(await (kind === "native" ? f.submit() : f.submitRunner()));
+    const words = LONG_PERSON_WORDS.trim();
+    await f.answer(askId, { decision: words });
+    const task = f.queueRepo.list({ limit: 100 }).find((row) => row.destinationSession === DECIDER)!;
+    expect(task.body).toContain(words);
+    expect((await f.read(askId)).body).toMatchObject({ state: "pending" });
+    const read = (await f.decide(askId, "allow", DECIDER, { reason: "it edits only the test file", personSaid: words })).body;
+    await new Promise<void>((resolve) => setImmediate(resolve)); // Let the decision notification finish before fixture cleanup.
+    expect(read).toMatchObject({ state: "answered", optionId: "allow" });
+    const note = f.notes(task.qitemId).find((value) => value.startsWith("runner-permission-decided"))!;
+    expect(note).toContain(`the person wrote ${kind === "native" ? JSON.stringify(words) : `"${words}"`}`);
+    expect(note).not.toContain("the decider reported they said");
+    if (kind === "native") {
+      expect(read.native).toMatchObject({ answeredAs: "agent", said: words });
+      expect(read.native).not.toHaveProperty("reported");
+      expect((read.native as { message: string }).message).toContain(JSON.stringify(words));
+    }
   });
 
   it("keeps an agent's judgment on the words it reports as its judgment, with the words as its report", async () => {
@@ -717,6 +822,29 @@ describe("a late, concurrent or stale answer stays what it is", () => {
     expect((await f.decide(askId, "allow", DECIDER)).body).toMatchObject({ state: "stale", native: { unchanged: true } });
     // The old occupant's hook can't open a new one.
     expect(await f.submit({ generation: before })).toMatchObject({ status: 409, body: { code: "stale_generation" } });
+  });
+
+  // #4405 round 6: with the install token, a registered generation isn't called stale while the current one is unknown.
+  it("answers a registered generation 503 while the seat's current generation is unknown, and asks nothing", async () => {
+    const f = fixture();
+    const generation = f.generation();
+    const mark = (unknown: 0 | 1) => f.db.prepare("UPDATE sessions SET occupant_tenure_unknown = ? WHERE node_id = ?").run(unknown, f.node.id);
+    mark(1);
+    expect(await f.submit({ generation })).toMatchObject({ status: 503, body: { code: "generation_resolver_error" } });
+    expect(f.asks()).toHaveLength(0);
+    expect(await f.submit({ generation: "11111111-1111-4111-8111-111111111111" })) // unregistered: stale_generation, as before
+      .toMatchObject({ status: 409, body: { code: "stale_generation" } });
+    mark(0);
+    expect(askIdOf(await f.submit({ generation }))).toMatch(/^qitem-/);
+  });
+
+  it("after a real failed mint, the predecessor's generation is answered 503, not stale_generation", async () => {
+    const f = fixture();
+    const before = f.generation();
+    f.db.exec("CREATE TRIGGER fail_mint BEFORE INSERT ON occupant_tenures BEGIN SELECT RAISE(ABORT, 'mint refused'); END;");
+    f.relaunch();
+    expect(await f.submit({ generation: before })).toMatchObject({ status: 503, body: { code: "generation_resolver_error" } });
+    expect(f.asks()).toHaveLength(0);
   });
 
   it("lets the first answer win when two surfaces answer, and tells the second one it was already answered", async () => {
@@ -987,6 +1115,22 @@ describe("the real hook process against the real routes", () => {
     // Decided while the hook reads: the reply reads as it always has.
     expect(decided.body).toMatchObject({ state: "answered", optionId: "deny" });
     expect(decided.body.native).not.toHaveProperty("notReached");
+  });
+
+  it("personSaid reaches the real permission hook whole in a multiline denial", async () => {
+    const f = fixture({ people: [] });
+    await f.routedWork();
+    const port = await served(f);
+    const run = runHook(f, port, {});
+    const askId = await openAsk(f);
+    const decided = await f.decide(askId, "deny", ROUTE, { relay: true, personSaid: LONG_PERSON_WORDS });
+    const { stdout, code } = await run;
+    expect(code).toBe(0);
+    expect(decided.body.native).toMatchObject({ answeredAs: "relayed", reported: LONG_PERSON_WORDS });
+    const output = JSON.parse(stdout).hookSpecificOutput.decision;
+    expect(output).toEqual({ behavior: "deny", message: `Denied: ${ROUTE} relayed this as the person's answer`
+      + ` (unconfirmed: OpenRig didn't get this answer from them). ${ROUTE} reports they said: ${JSON.stringify(LONG_PERSON_WORDS)}` });
+    expect(JSON.parse(output.message.slice(output.message.indexOf("reports they said: ") + "reports they said: ".length))).toBe(LONG_PERSON_WORDS);
   });
 
   it("returns a conditional judgment through the real hook without calling it the person's own yes", async () => {
@@ -1416,5 +1560,99 @@ describe("routed recovery prompt context", () => {
       expect(submitted.body).toMatchObject({ ok: true, state: "not_asked" });
       expect(f.asks()).toHaveLength(0);
     }
+  });
+});
+
+// A runtime switch's staged successor (started beside the occupant, before the switch commits) hits its own permission
+// prompt. It asks the seat's person as the occupant would, and the answer reaches it through its own hook, until the
+// switch commits (its ask stays) or ends (its ask is withdrawn, naming the move).
+describe("a runtime switch's staged successor asks the seat's person", () => {
+  const STAGED = "22222222-2222-4222-8222-222222222222";
+  const STAGING = "openrig-switch-01staged";
+  /** A switch in progress on the seat, as the switch service records it, with the successor's reserved generation. */
+  const stage = (f: ReturnType<typeof fixture>, phase = "preparing") => f.db.prepare(`INSERT INTO seat_runtime_switches (id, node_id,
+    canonical_session, staging_session, predecessor_pane, predecessor_generation, successor_generation, from_runtime, to_runtime, phase,
+    reason, plan_json, deadline_at) VALUES (?, ?, ?, ?, '%1', ?, ?, 'claude-code', 'claude-code', ?, 'account move', '{}', ?)`)
+    .run("01STAGEDSWITCH", f.node.id, SEAT, STAGING, f.generation(), STAGED, phase, new Date(Date.now() + 600_000).toISOString());
+
+  it.each([
+    ["Allow once", "allow"],
+    ["Deny", "deny"],
+  ])("opens an ask for the same person, and their %s reaches the successor's hook", async (_label, optionId) => {
+    const f = fixture();
+    stage(f);
+    const submitted = await f.submit({ generation: STAGED });
+    expect(submitted).toMatchObject({ status: 200, body: { ok: true, askedOf: PERSON } });
+    const askId = askIdOf(submitted);
+    expect(f.queueRepo.getById(askId)).toMatchObject({ state: "pending", sourceSession: SEAT, destinationSession: PERSON });
+    expect(openStagedAsk(f.db, f.node.id, STAGED)).toMatchObject({ askId, askedOf: PERSON });
+    expect((await f.read(askId)).body).toMatchObject({ state: "pending" });
+    expect(await f.answer(askId, { optionId })).toMatchObject({ status: 200 });
+    expect((await f.read(askId)).body).toMatchObject({ state: "answered", optionId, native: { answeredAs: "person", by: PERSON } });
+  });
+
+  it("is refused as before once its switch has ended, and when no switch names it", async () => {
+    const f = fixture();
+    expect(await f.submit({ generation: STAGED })).toMatchObject({ status: 409, body: { code: "stale_generation" } });
+    stage(f, "abandoned");
+    expect(await f.submit({ generation: STAGED })).toMatchObject({ status: 409, body: { code: "stale_generation" } });
+  });
+
+  it("leaves the occupant's ask and the successor's ask open beside each other", async () => {
+    const f = fixture();
+    stage(f);
+    const occupantAsk = askIdOf(await f.submit());
+    const successorAsk = askIdOf(await f.submit({ generation: STAGED }));
+    const laterOccupantAsk = askIdOf(await f.submit());
+    for (const askId of [occupantAsk, successorAsk, laterOccupantAsk]) {
+      expect(f.queueRepo.getById(askId)?.state).toBe("pending");
+      expect((await f.read(askId)).body).toMatchObject({ state: "pending" });
+    }
+  });
+
+  // When the seat's current generation can't be read, the successor's ask is no evidence that the occupant was replaced, so
+  // the occupant's ask stays open for the person to answer.
+  it("leaves the occupant's ask open when the successor asks while the seat's current generation is unknown", async () => {
+    const f = fixture();
+    stage(f);
+    const occupantAsk = askIdOf(await f.submit());
+    f.db.prepare("UPDATE sessions SET occupant_tenure_unknown = 1 WHERE node_id = ?").run(f.node.id);
+    const successorAsk = askIdOf(await f.submit({ generation: STAGED }));
+    expect(f.queueRepo.getById(occupantAsk)?.state).toBe("pending");
+    expect(f.notes(occupantAsk).join("\n")).not.toContain("relaunched");
+    expect(f.queueRepo.getById(successorAsk)?.state).toBe("pending");
+  });
+
+  it("keeps its ask answerable when the switch commits and it becomes the occupant", async () => {
+    const f = fixture();
+    stage(f, "confirmed");
+    const askId = askIdOf(await f.submit({ generation: STAGED }));
+    new SessionRegistry(f.db).registerSession(f.node.id, SEAT, "handover", STAGED);
+    f.db.prepare("UPDATE seat_runtime_switches SET phase = 'committed', committed_at = ? WHERE id = ?").run(new Date().toISOString(), "01STAGEDSWITCH");
+    expect((await f.read(askId)).body).toMatchObject({ state: "pending" });
+    expect(await f.answer(askId, { optionId: "allow" })).toMatchObject({ status: 200 });
+    expect((await f.read(askId)).body).toMatchObject({ state: "answered", optionId: "allow" });
+  });
+
+  it("withdraws its ask when the switch ends before commit, naming the move", async () => {
+    const f = fixture();
+    stage(f);
+    const askId = askIdOf(await f.submit({ generation: STAGED }));
+    f.db.prepare("UPDATE seat_runtime_switches SET phase = 'abandoned' WHERE id = ?").run("01STAGEDSWITCH");
+    expect(withdrawStagedSuccessorAsks(f.db, f.queueRepo, f.node.id, STAGED, "Moving dev-impl@perm-rig to claude-code (switch 01STAGEDSWITCH) stopped: the successor didn't confirm.")).toBe(1);
+    expect(f.queueRepo.getById(askId)?.state).toBe("canceled");
+    expect(f.notes(askId).join("\n")).toContain("switch 01STAGEDSWITCH");
+    expect(f.notes(askId).join("\n")).toContain("an answer here would reach no one");
+    expect((await f.read(askId)).body).toMatchObject({ state: "withdrawn" });
+    expect(openStagedAsk(f.db, f.node.id, STAGED)).toBeNull();
+  });
+
+  it("with nobody to ask, asks no one and names the staging session where its prompt stays open", async () => {
+    const f = fixture({ owner: null });
+    stage(f);
+    const submitted = await f.submit({ generation: STAGED });
+    expect(submitted.body).toMatchObject({ ok: true, state: "not_asked" });
+    expect(String(submitted.body.reason)).toContain(`tmux session ${STAGING}`);
+    expect(f.asks()).toHaveLength(0);
   });
 });

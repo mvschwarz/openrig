@@ -3,7 +3,7 @@
 // in an error message (credential-class redaction).
 
 import { describe, it, expect } from "vitest";
-import { validateResumeToken, validateSessionFileFormat, resumeTypeForRuntime } from "../src/domain/resume-token-validation.js";
+import { validateCommunityResumeToken, validateResumeToken, validateSessionFileFormat, resumeTypeForRuntime } from "../src/domain/resume-token-validation.js";
 
 describe("resumeTypeForRuntime", () => {
   it("maps runtimes to their resume-id type", () => {
@@ -177,5 +177,63 @@ describe("validateResumeToken — pi_session_file (path-shaped, per-type)", () =
   it("keeps per-type separation: a path-shaped token is still rejected for claude/codex", () => {
     expect(validateResumeToken("claude-code", validPath).ok).toBe(false);
     expect(validateResumeToken("codex", validPath).ok).toBe(false);
+  });
+});
+
+describe("validateResumeToken — session files on a Windows host", () => {
+  const file = "C:\\Users\\Ada Lovelace\\.openrig\\omp\\seat@rig\\sessions\\2026_abc.jsonl";
+
+  it.each(["omp", "pi", "omp-tui"])("accepts a drive-rooted or UNC %s session file, including spaces and non-ASCII letters", runtime => {
+    expect(validateResumeToken(runtime, file, "win32")).toMatchObject({ ok: true, token: file });
+    expect(validateResumeToken(runtime, "\\\\server\\share\\用户\\sessions\\x.jsonl", "win32").ok).toBe(true);
+    expect(validateResumeToken(runtime, "/seat/sessions/2026_abc.jsonl", "win32").ok).toBe(true);
+  });
+
+  it("keeps a POSIX host's floor: a Windows path is not absolute there", () => {
+    const r = validateResumeToken("omp", file, "linux");
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error).toMatch(/starting with '\/'/);
+  });
+
+  it.each([
+    ["a relative path", "sessions\\x.jsonl", /absolute/],
+    ["a drive-relative path", "C:sessions\\x.jsonl", /absolute/],
+    ["a '..' segment", "C:\\seat\\..\\creds.jsonl", /'\.\.' path segment/],
+    ["device syntax", "\\\\?\\C:\\seat\\x.jsonl", /device\/stream/],
+    ["a stream", "C:\\seat\\x.jsonl:hidden.jsonl", /device\/stream/],
+    ["shell metacharacters", "C:\\seat\\x;y.jsonl", /disallowed/],
+  ])("rejects %s without echoing it", (_case, token, error) => {
+    const r = validateResumeToken("omp", token, "win32");
+    expect(r.ok).toBe(false);
+    if (!r.ok) { expect(r.error).toMatch(error); expect(r.error).not.toContain(token); }
+  });
+});
+
+describe("validateCommunityResumeToken (#4551)", () => {
+  it("accepts a well-formed community harness conversation id and returns community:<runtime>", () => {
+    const r = validateCommunityResumeToken("agy-plain", "  4c30bb49-c6d9-41ed-a123-add753cc5d3a  ");
+    expect(r).toEqual({
+      ok: true,
+      resumeType: "community:agy-plain",
+      token: "4c30bb49-c6d9-41ed-a123-add753cc5d3a",
+    });
+  });
+
+  it("rejects empty, non-string, over-long, or whitespace/control tokens without echoing", () => {
+    expect(validateCommunityResumeToken("agy-plain", "").ok).toBe(false);
+    expect(validateCommunityResumeToken("agy-plain", null).ok).toBe(false);
+
+    const huge = "x".repeat(513);
+    const over = validateCommunityResumeToken("agy-plain", huge);
+    expect(over.ok).toBe(false);
+    if (!over.ok) expect(over.error).not.toContain(huge);
+
+    const secret = "conv with spaces\nsecret-token";
+    const bad = validateCommunityResumeToken("agy-plain", secret);
+    expect(bad.ok).toBe(false);
+    if (!bad.ok) {
+      expect(bad.error).not.toContain("secret-token");
+      expect(bad.error).toMatch(/whitespace|control/i);
+    }
   });
 });

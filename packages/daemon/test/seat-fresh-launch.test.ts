@@ -12,8 +12,15 @@ import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { NodeLauncher } from "../src/domain/node-launcher.js";
-import { StartupOrchestrator } from "../src/domain/startup-orchestrator.js";
+import { ContextMonitor } from "../src/domain/context-monitor.js";
+import { ContextUsageStore } from "../src/domain/context-usage-store.js";
+import { SeatAttentionReconciler } from "../src/domain/seat-attention-reconciler.js";
+import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
+import { StartupOrchestrator, readPendingStartupContext } from "../src/domain/startup-orchestrator.js";
 import { SeatLifecycleService } from "../src/domain/seat-lifecycle-service.js";
+import { BootstrapRepository } from "../src/domain/bootstrap-repository.js";
+import { refreshRigClaudeManagedBlockFile } from "../src/domain/claude-managed-block-source.js";
+import { recordedGuidanceFile } from "../src/domain/restore-guidance.js";
 import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
 import { getNodeInventory } from "../src/domain/node-inventory.js";
 import { PsProjectionService } from "../src/domain/ps-projection.js";
@@ -64,6 +71,7 @@ describe("SeatLifecycleService.launchFresh", () => {
   let invalidations: Array<Record<string, unknown>>;
   let activitySwaps: Array<{ nodeId: string; generation: string }>;
   let service: SeatLifecycleService;
+  let startupTransport: NonNullable<import("../src/domain/seat-lifecycle-service.js").SeatLifecycleDeps["startupTransport"]>;
   let armed: Array<[string, string]> = [];
   let armWarning: string | null = null;
   let armFails = false;
@@ -153,7 +161,10 @@ describe("SeatLifecycleService.launchFresh", () => {
     readProcesses = async () => [];
     hiddenPids = [];
     runtimeAdapters = { "claude-code": adapter, codex: { ...adapter, runtime: "codex" } };
+    startupTransport = { waitUntilIdle: vi.fn(async () => ({ ok: true, activity: { state: "idle" } })) as any,
+      claudeComposerEmpty: vi.fn(async () => ({ empty: true, detail: "empty" })) };
     service = new SeatLifecycleService({
+      startupTransport,
       db,
       rigRepo,
       sessionRegistry,
@@ -251,6 +262,17 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
         expect.objectContaining({ effectiveId: "today", absolutePath: path.join(root, "today.json"),
           ...(follows ? { onRestore: "follow_source" } : {}) }),
       ]));
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("keeps the file name a subagent was planned under when a seat's saved selection is read back (#4352)", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-subagent-file-name-"));
+    try {
+      const seat = seedSeat({ clean: true, cwd: root });
+      const saved = [{ ...startupEntry("guidance", "rev"), category: "subagent", fileName: "local-builder-rev.md" }, { ...startupEntry("guidance", "plain"), category: "subagent" }];
+      db.prepare("UPDATE node_startup_context SET projection_entries_json = ? WHERE node_id = ?").run(JSON.stringify(saved), seat.node.id);
+      const context = service.readStartupContext(seat.node.id, root);
+      expect(context.ok && context.context.plan.entries.map(entry => [entry.effectiveId, entry.fileName])).toEqual([["rev", "local-builder-rev.md"], ["plain", undefined]]);
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
   });
 
@@ -517,6 +539,116 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
     expect(delivery).not.toHaveBeenCalled();
   });
 
+  it("#4547: a continuation keeps the Claude file its conversation was launched with after another launch changed the rig's setting", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "continue-claude-file-"));
+    try {
+      const seat = seedSeat({ cwd: root });
+      const specPath = path.join(root, "rig.yaml");
+      fs.writeFileSync(specPath, `version: "0.2"\nname: fresh-rig\n`);
+      const bootstraps = new BootstrapRepository(db);
+      const run = bootstraps.createRun("rig_spec", specPath);
+      bootstraps.updateRunStatus(run.id, "completed", { rigId: seat.rig.id });
+      adapter.checkReady = async () => ({ ready: false, code: "hook_trust_gate", reason: "native gate" });
+      expect((await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "explicit fresh" })).ok).toBe(false);
+
+      // Another seat's fresh launch applies the edited spec: the rig now names CLAUDE.local.md, and this seat is pinned.
+      fs.writeFileSync(specPath, `version: "0.2"\nname: fresh-rig\nmanaged_blocks:\n  claude-code: CLAUDE.local.md\n`);
+      expect(refreshRigClaudeManagedBlockFile(rigRepo, seat.rig.id)).toEqual({ file: "CLAUDE.local.md" });
+      const pin = path.join(root, "CLAUDE.md");
+      expect(recordedGuidanceFile(db, seat.node.id)).toBe(pin);
+
+      adapter.checkReady = async () => ({ ready: true });
+      const delivery = vi.spyOn(adapter, "deliverStartup");
+      expect(await service.continueStartup(seat.sessionName)).toMatchObject({ ok: true });
+      expect(delivery.mock.calls[0]?.[1].claudeManagedBlockFile).toBe("CLAUDE.md");
+      expect(recordedGuidanceFile(db, seat.node.id)).toBe(pin);
+
+      // A real fresh launch still takes the rig's current file, and its context follows the rig setting again.
+      delivery.mockClear();
+      expect((await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "explicit fresh" })).ok).toBe(true);
+      expect(delivery.mock.calls[0]?.[1].claudeManagedBlockFile).toBe("CLAUDE.local.md");
+      expect(recordedGuidanceFile(db, seat.node.id)).toBeNull();
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  describe("#4547: another seat changes the rig's Claude file while this seat's startup is in flight", () => {
+    let root: string;
+    let specPath: string;
+    let seat: ReturnType<typeof seedSeat>;
+    const pending = () => ({ ready: false as const, code: "hook_trust_gate", reason: "native gate" });
+
+    beforeEach(() => {
+      root = fs.mkdtempSync(path.join(os.tmpdir(), "claude-file-race-"));
+      seat = seedSeat({ cwd: root });
+      specPath = path.join(root, "rig.yaml");
+      fs.writeFileSync(specPath, `version: "0.2"\nname: fresh-rig\n`);
+      const bootstraps = new BootstrapRepository(db);
+      const run = bootstraps.createRun("rig_spec", specPath);
+      bootstraps.updateRunStatus(run.id, "completed", { rigId: seat.rig.id });
+    });
+    afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
+
+    /** While this seat's deliverStartup is pending, another seat's fresh launch applies the edited spec: the rig names
+     *  CLAUDE.local.md, and every Claude seat still following the old setting is pinned to CLAUDE.md. */
+    function otherSeatChangesRigDuringDelivery(): void {
+      const deliver = adapter.deliverStartup;
+      let changed = false;
+      adapter.deliverStartup = async (files, binding, send) => {
+        if (!changed) {
+          changed = true;
+          fs.writeFileSync(specPath, `version: "0.2"\nname: fresh-rig\nmanaged_blocks:\n  claude-code: CLAUDE.local.md\n`);
+          expect(refreshRigClaudeManagedBlockFile(rigRepo, seat.rig.id)).toEqual({ file: "CLAUDE.local.md" });
+        }
+        return deliver(files, binding, send);
+      };
+    }
+
+    it("a continuation in flight keeps the pin, and the next continuation uses its file", async () => {
+      adapter.checkReady = async () => pending();
+      expect((await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "explicit fresh" })).ok).toBe(false);
+      expect(recordedGuidanceFile(db, seat.node.id)).toBeNull();
+
+      otherSeatChangesRigDuringDelivery();
+      // The continuation's own readiness check passes; the seat is gated again after its delivery, so it stays pending.
+      let checks = 0;
+      adapter.checkReady = async () => (checks++ === 0 ? { ready: true } : pending());
+      const delivery = vi.spyOn(adapter, "deliverStartup");
+      expect(await service.continueStartup(seat.sessionName)).toMatchObject({ ok: false, startupStatus: "attention_required" });
+      // The rig's setting when this continuation started: none, so the default CLAUDE.md.
+      expect(delivery.mock.calls[0]?.[1].claudeManagedBlockFile).toBeUndefined();
+      expect(rigRepo.getRigClaudeManagedBlockFile(seat.rig.id)).toBe("CLAUDE.local.md");
+      expect(recordedGuidanceFile(db, seat.node.id)).toBe(path.join(root, "CLAUDE.md"));
+
+      delivery.mockClear();
+      adapter.checkReady = async () => ({ ready: true });
+      expect(await service.continueStartup(seat.sessionName)).toMatchObject({ ok: true });
+      expect(delivery.mock.calls[0]?.[1].claudeManagedBlockFile).toBe("CLAUDE.md");
+    });
+
+    it("a fresh launch in flight records its own file, and the next continuation uses it", async () => {
+      otherSeatChangesRigDuringDelivery();
+      adapter.checkReady = async () => pending();
+      const delivery = vi.spyOn(adapter, "deliverStartup");
+      expect((await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "explicit fresh" })).ok).toBe(false);
+      expect(delivery.mock.calls[0]?.[1].claudeManagedBlockFile).toBe("CLAUDE.md");
+      expect(rigRepo.getRigClaudeManagedBlockFile(seat.rig.id)).toBe("CLAUDE.local.md");
+      expect(recordedGuidanceFile(db, seat.node.id)).toBe(path.join(root, "CLAUDE.md"));
+
+      delivery.mockClear();
+      adapter.checkReady = async () => ({ ready: true });
+      expect(await service.continueStartup(seat.sessionName)).toMatchObject({ ok: true });
+      expect(delivery.mock.calls[0]?.[1].claudeManagedBlockFile).toBe("CLAUDE.md");
+
+      // Control: a fresh launch with no change in flight takes the rig's current file and follows the rig setting.
+      delivery.mockClear();
+      expect((await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "explicit fresh" })).ok).toBe(true);
+      expect(delivery.mock.calls[0]?.[1].claudeManagedBlockFile).toBe("CLAUDE.local.md");
+      expect(recordedGuidanceFile(db, seat.node.id)).toBeNull();
+    });
+  });
+
   it("continues a fresh occupant once when another pending event for it arrives during the readiness check", async () => {
     const seat = seedSeat();
     adapter.checkReady = async () => ({ ready: false, code: "hook_trust_gate", reason: "native gate" });
@@ -571,6 +703,460 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
     sessionRegistry.mintOccupantTenure(seat.node.id, "handover");
     expect(readFreshOccupantRelations(db, seat.rig.id)).toEqual({});
     expect(deriveRehydrateSessionIdByNode(history, [seat.node.id], readFreshOccupantRelations(db, seat.rig.id))[seat.node.id]).toBeNull();
+  });
+
+  describe("automatic startup after sign-in", () => {
+    let stateDir: string;
+    let monitor: ContextMonitor;
+    let savedClaudeHome: string | undefined;
+    beforeEach(() => {
+      savedClaudeHome = process.env.CLAUDE_CONFIG_DIR;
+      stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "startup-signin-"));
+      monitor = new ContextMonitor(db, new ContextUsageStore(db, { stateDir }), undefined, undefined,
+        { "claude-code": { checkReady: (...args) => adapter.checkReady(...args) } }, undefined, undefined,
+        (seat, expected) => service.continueStartup(seat, { afterSignIn: expected }));
+    });
+    afterEach(() => {
+      vi.restoreAllMocks();
+      monitor.stop();
+      if (savedClaudeHome === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = savedClaudeHome;
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    });
+    async function refusedFirstTurn(laterTurn = false, recap = false) {
+      const seat = seedSeat({ clean: true });
+      const actions = normalizeStartupBlock({ actions: [...(laterTurn ? [{ type: "send_text", value: "Earlier accepted instruction", idempotent: true }] : []), { type: "send_text", value: "Read the startup instructions", idempotent: true }] }).actions;
+      db.prepare("UPDATE node_startup_context SET startup_actions_json=? WHERE node_id=?").run(JSON.stringify(actions), seat.node.id);
+      if (recap) {
+        process.env.CLAUDE_CONFIG_DIR = path.join(stateDir, "claude");
+        const earlier = sessionRegistry.registerSession(seat.node.id, seat.sessionName);
+        db.prepare("UPDATE sessions SET resume_type='claude_id', resume_token='claude-before', status='exited' WHERE id=?").run(earlier.id);
+        const dir = path.join(process.env.CLAUDE_CONFIG_DIR, "projects", "-project");
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, "claude-before.jsonl"), [
+          { type: "user", sessionId: "claude-before", message: { role: "user", content: "what broke the build?" } },
+          { type: "assistant", sessionId: "claude-before", message: { role: "assistant", content: [{ type: "text", text: "a missing import in the router" }] } },
+        ].map(line => JSON.stringify(line)).join("\n") + "\n");
+      }
+      let refused = false;
+      let submitted = 0;
+      vi.mocked(tmux.sendKeys).mockImplementation(async (_session, keys) => {
+        if (keys.includes("Enter") && ++submitted === (laterTurn ? 2 : 1)) refused = true;
+        return { ok: true };
+      });
+      adapter.checkReady = async () => refused
+        ? { ready: false, code: "login_required", reason: "Login expired" } : { ready: true };
+      expect(await service.launchFresh({ seatRef: seat.sessionName, fresh: true, recap, reason: "test fresh start" })).toMatchObject({ ok: false });
+      const session = sessionRegistry.getSessionsForRig(seat.rig.id).at(-1)!;
+      db.prepare("UPDATE sessions SET status='running' WHERE id=?").run(session.id);
+      vi.mocked(tmux.sendText).mockClear();
+      adapter.checkReady = async () => ({ ready: true });
+      return { ...seat, session };
+    }
+    const status = (id: string) => (db.prepare("SELECT startup_status FROM sessions WHERE id=?").get(id) as any).startup_status;
+    const error = (id: string) => JSON.parse((db.prepare("SELECT payload FROM events WHERE node_id=? AND type='node.startup_failed' ORDER BY seq DESC LIMIT 1").get(id) as any).payload).error as string;
+
+    it("delivers the refused first turn once after sign-in, then reaches ready", async () => {
+      const seat = await refusedFirstTurn();
+      const failed = JSON.parse((db.prepare("SELECT payload FROM events WHERE node_id=? AND type='node.startup_failed' ORDER BY seq DESC LIMIT 1").get(seat.node.id) as any).payload);
+      const binding = sessionRegistry.getBindingForNode(seat.node.id)!;
+      expect(failed.signinContinuation, JSON.stringify(failed)).toEqual({ generationUuid: sessionRegistry.currentOccupantTenure(seat.node.id)!.generationUuid,
+        bindingId: binding.id, tmuxSession: binding.tmuxSession, tmuxPane: binding.tmuxPane });
+      await monitor.pollOnce();
+      expect(status(seat.session.id), error(seat.node.id)).toBe("ready");
+      expect(tmux.sendText).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(tmux.sendText).mock.calls[0]?.[1]).toContain("Read the startup instructions");
+      await monitor.pollOnce();
+      expect(tmux.sendText).toHaveBeenCalledTimes(1);
+      expect(startupTransport.claudeComposerEmpty).toHaveBeenCalledWith(seat.sessionName);
+    });
+
+    it("leaves a later refused turn for manual continuation rather than replaying accepted instructions", async () => {
+      const seat = await refusedFirstTurn(true);
+      await monitor.pollOnce();
+      expect(tmux.sendText).not.toHaveBeenCalled();
+      expect(status(seat.session.id)).toBe("attention_required");
+      expect(error(seat.node.id)).toContain("rig seat continue");
+    });
+
+    it.each(["busy", "draft", "pane", "generation", "legacy", "restore", "one-shot", "not login"])("does not replay with %s; keeps an actionable owed state", async kind => {
+      const seat = await refusedFirstTurn();
+      if (kind === "busy") vi.mocked(startupTransport.waitUntilIdle).mockResolvedValue({ ok: false, error: "working", activity: { state: "busy" } } as any);
+      if (kind === "draft") vi.mocked(startupTransport.claudeComposerEmpty).mockResolvedValue({ empty: false, detail: "typed input" });
+      if (kind === "pane") { livePanes.set(seat.sessionName, "%other"); sessionRegistry.updateBinding(seat.node.id, { tmuxPane: "%other" }); }
+      if (["generation", "legacy", "restore", "one-shot", "not login"].includes(kind)) {
+        const row = db.prepare("SELECT seq,payload FROM events WHERE node_id=? AND type='node.startup_failed' ORDER BY seq DESC LIMIT 1").get(seat.node.id) as any;
+        const event = JSON.parse(row.payload);
+        if (kind === "generation") event.signinContinuation = { ...event.signinContinuation, generationUuid: "old-generation" };
+        if (kind === "legacy" || kind === "not login") delete event.signinContinuation;
+        if (kind === "not login") event.readinessCode = "hook_trust_gate";
+        if (kind === "restore" || kind === "one-shot") { delete event.freshContextPending; delete event.signinContinuation; event.notContinuable = kind; }
+        db.prepare("UPDATE events SET payload=? WHERE seq=?").run(JSON.stringify(event), row.seq);
+      }
+      const originalError = error(seat.node.id);
+      await monitor.pollOnce();
+      expect(tmux.sendText).not.toHaveBeenCalled();
+      expect(status(seat.session.id)).toBe("attention_required");
+      if (kind === "legacy" || kind === "not login") {
+        expect(error(seat.node.id)).toBe(originalError);
+        expect(startupTransport.claudeComposerEmpty).not.toHaveBeenCalled();
+      } else if (kind !== "restore" && kind !== "one-shot") {
+        expect(error(seat.node.id)).toContain("startup context is still owed");
+        expect(error(seat.node.id)).toContain("rig seat continue");
+      }
+      if (kind === "busy" || kind === "draft") {
+        vi.mocked(startupTransport.waitUntilIdle).mockResolvedValue({ ok: true, activity: { state: "idle" } } as any);
+        vi.mocked(startupTransport.claudeComposerEmpty).mockResolvedValue({ empty: true, detail: "empty" });
+        await monitor.pollOnce();
+        expect(status(seat.session.id)).toBe("ready");
+        expect(tmux.sendText).toHaveBeenCalledTimes(1);
+      }
+    });
+
+    it.each(["draft", "busy", "unknown"])("rechecks a late %s at the paste boundary and delivers once after it clears", async kind => {
+      const seat = await refusedFirstTurn();
+      const pasted: string[] = [];
+      vi.mocked(tmux.sendKeys).mockClear();
+      vi.mocked(tmux.sendText).mockImplementation(async (_target, text, _beforeInput, options) => {
+        await options?.beforePaste?.(livePanes.get(seat.sessionName)!);
+        pasted.push(text);
+        return { ok: true };
+      });
+      const project = adapter.project;
+      adapter.project = async (...args) => {
+        const result = await project(...args);
+        if (kind === "draft") vi.mocked(startupTransport.claudeComposerEmpty).mockResolvedValue({ empty: false, detail: "person's unfinished instruction" });
+        if (kind === "busy") vi.mocked(startupTransport.waitUntilIdle).mockResolvedValue({ ok: false, error: "working", activity: { state: "busy" } } as any);
+        if (kind === "unknown") vi.mocked(startupTransport.claudeComposerEmpty).mockRejectedValue(new Error("capture unavailable"));
+        return result;
+      };
+      await monitor.pollOnce();
+      expect(pasted).toEqual([]);
+      expect(tmux.sendKeys).not.toHaveBeenCalled();
+      expect(status(seat.session.id)).toBe("attention_required");
+      expect(error(seat.node.id)).toContain("startup context is still owed");
+      expect(error(seat.node.id)).toContain("rig seat continue");
+      adapter.project = project;
+      vi.mocked(startupTransport.claudeComposerEmpty).mockResolvedValue({ empty: true, detail: "empty" });
+      vi.mocked(startupTransport.waitUntilIdle).mockResolvedValue({ ok: true, activity: { state: "idle" } } as any);
+      await monitor.pollOnce();
+      expect(pasted).toEqual(["Read the startup instructions"]);
+      expect(status(seat.session.id)).toBe("ready");
+      await monitor.pollOnce();
+      expect(pasted).toHaveLength(1);
+    });
+
+    it("r4 remembers a clear across a replacement failure when both cancellation reads were unavailable", async () => {
+      const seat = await refusedFirstTurn();
+      const activity = new AgentActivityStore({ db, eventBus });
+      expect(activity.recordHookEvent({ sessionName: seat.sessionName, runtime: "claude-code", hookEvent: "PermissionRequest",
+        generation: sessionRegistry.currentOccupantTenure(seat.node.id)!.generationUuid,
+        occurredAt: new Date(Date.now() - 120_000).toISOString() }).ok).toBe(true);
+      const reconciler = new SeatAttentionReconciler({ sessionRegistry, eventBus, agentActivityStore: activity });
+      const prepare = db.prepare.bind(db);
+      let unavailable = false, failedReads = 0;
+      const fault = vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
+        const statement = prepare(sql);
+        if (sql.includes("type='seat.attention_cleared' AND seq>?")) {
+          const get = statement.get.bind(statement);
+          vi.spyOn(statement, "get").mockImplementation((...args: unknown[]) => {
+            if (unavailable) { failedReads++; throw new Error("fixture cancellation read unavailable"); }
+            return get(...args);
+          });
+        }
+        return statement;
+      }) as any);
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      const pasted: string[] = [];
+      vi.mocked(tmux.sendText).mockImplementation(async (_target, text, _beforeInput, options) => {
+        await options?.beforePaste?.(livePanes.get(seat.sessionName)!);
+        pasted.push(text); return { ok: true };
+      });
+      const project = adapter.project;
+      adapter.project = async (...args) => {
+        const result = await project(...args);
+        expect(await reconciler.clearAttention(seat.sessionName, { reason: "I supplied the startup context by hand" })).toMatchObject({ ok: true });
+        unavailable = true;
+        vi.mocked(startupTransport.claudeComposerEmpty).mockResolvedValue({ empty: false, detail: "person's draft" });
+        return result;
+      };
+      await monitor.pollOnce();
+      expect(failedReads).toBe(2);
+      expect(pasted).toEqual([]);
+      expect(status(seat.session.id)).toBe("attention_required");
+      fault.mockRestore();
+      adapter.project = project;
+      vi.mocked(startupTransport.claudeComposerEmpty).mockResolvedValue({ empty: true, detail: "empty" });
+      await monitor.pollOnce();
+      await monitor.pollOnce();
+      expect(pasted).toEqual([]);
+    });
+
+    it.each(["readiness", "projection automatic", "projection manual"])("r4 keeps unsent startup and recap after %s fails before input", async kind => {
+      const seat = await refusedFirstTurn(false, true);
+      const original = readPendingStartupContext(db, seat.node.id, seat.session.id)!;
+      const pasted: string[] = [];
+      vi.mocked(tmux.sendText).mockImplementation(async (_target, text, _beforeInput, options) => {
+        await options?.beforePaste?.(livePanes.get(seat.sessionName)!);
+        pasted.push(text); return { ok: true };
+      });
+      const project = adapter.project;
+      adapter.project = async (...args) => {
+        if (kind.startsWith("projection")) throw new Error("fixture: required projection file temporarily unreadable");
+        const result = await project(...args);
+        adapter.checkReady = async () => ({ ready: false, code: "login_required", reason: "Login expired again" });
+        return result;
+      };
+      await monitor.pollOnce();
+      expect(pasted).toEqual([]);
+      expect(status(seat.session.id)).toBe("attention_required");
+      expect(readPendingStartupContext(db, seat.node.id, seat.session.id)).toMatchObject({
+        mode: "fresh", signinContinuation: original.signinContinuation,
+        predecessorRecap: { nativeId: "claude-before", runtime: "claude-code", why: "requested" },
+      });
+      adapter.project = project;
+      adapter.checkReady = async () => ({ ready: true });
+      if (kind === "projection manual") expect(await service.continueStartup(seat.sessionName)).toMatchObject({ ok: true });
+      else await monitor.pollOnce();
+      expect(status(seat.session.id), error(seat.node.id)).toBe("ready");
+      expect(pasted).toHaveLength(2);
+      expect(pasted[0]).toBe("Read the startup instructions");
+      expect(pasted[1]).toContain("assistant: a missing import in the router");
+      await monitor.pollOnce();
+      expect(pasted).toHaveLength(2);
+    });
+
+    it.each(["paste", "failure writer"])("r3 a cancellation-read error at the %s delivers or remains recoverable", async when => {
+      const seat = await refusedFirstTurn();
+      const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const prepare = db.prepare.bind(db);
+      let reads = 0;
+      const fault = vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
+        const statement = prepare(sql);
+        if (sql.includes("type='seat.attention_cleared' AND seq>?")) {
+          const get = statement.get.bind(statement);
+          vi.spyOn(statement, "get").mockImplementation((...args: unknown[]) => {
+            if (++reads === (when === "paste" ? 3 : 4)) throw new Error("fixture cancellation read unavailable");
+            return get(...args);
+          });
+        }
+        return statement;
+      }) as any);
+      const pasted: string[] = [];
+      vi.mocked(tmux.sendText).mockImplementation(async (_target, text, _beforeInput, options) => {
+        await options?.beforePaste?.(livePanes.get(seat.sessionName)!);
+        pasted.push(text);
+        return { ok: true };
+      });
+      const project = adapter.project;
+      adapter.project = async (...args) => {
+        const result = await project(...args);
+        if (when === "failure writer") vi.mocked(startupTransport.claudeComposerEmpty).mockResolvedValue({ empty: false, detail: "person's draft" });
+        return result;
+      };
+      await monitor.pollOnce();
+      expect(status(seat.session.id)).toBe(when === "paste" ? "ready" : "attention_required");
+      expect(warning.mock.calls.flat().join(" ")).toContain("Could not read startup cancellation");
+      expect(pasted).toEqual(when === "paste" ? ["Read the startup instructions"] : []);
+      fault.mockRestore();
+      warning.mockRestore();
+      adapter.project = project;
+      vi.mocked(startupTransport.claudeComposerEmpty).mockResolvedValue({ empty: true, detail: "empty" });
+      await monitor.pollOnce();
+      expect(status(seat.session.id)).toBe("ready");
+      expect(pasted).toEqual(["Read the startup instructions"]);
+      await monitor.pollOnce();
+      expect(pasted).toHaveLength(1);
+    });
+
+    it("r3 a throwing cancellation callback cannot bypass the startup failure writer", async () => {
+      const seat = await refusedFirstTurn();
+      const startNode = StartupOrchestrator.prototype.startNode;
+      const fault = vi.spyOn(StartupOrchestrator.prototype, "startNode").mockImplementation(function (input) {
+        if (input.automaticContinuation) input.automaticContinuation.cancelled = () => { throw new Error("fixture callback read unavailable"); };
+        return startNode.call(this, input);
+      });
+      const pasted: string[] = [];
+      vi.mocked(tmux.sendText).mockImplementation(async (_target, text, _beforeInput, options) => {
+        await options?.beforePaste?.(livePanes.get(seat.sessionName)!);
+        pasted.push(text);
+        return { ok: true };
+      });
+      const project = adapter.project;
+      adapter.project = async (...args) => {
+        const result = await project(...args);
+        vi.mocked(startupTransport.claudeComposerEmpty).mockResolvedValue({ empty: false, detail: "person's draft" });
+        return result;
+      };
+      await monitor.pollOnce();
+      expect(status(seat.session.id)).toBe("attention_required");
+      expect(error(seat.node.id)).toContain("Could not read startup cancellation");
+      expect(pasted).toEqual([]);
+      fault.mockRestore();
+      adapter.project = project;
+      vi.mocked(startupTransport.claudeComposerEmpty).mockResolvedValue({ empty: true, detail: "empty" });
+      await monitor.pollOnce();
+      expect(status(seat.session.id)).toBe("ready");
+      expect(pasted).toEqual(["Read the startup instructions"]);
+      await monitor.pollOnce();
+      expect(pasted).toHaveLength(1);
+    });
+
+    it.each(["projection", "last observation", "confirmed then unreadable"])("r2 an attention clear during %s cancels this paste and later polls", async when => {
+      const seat = await refusedFirstTurn();
+      const activity = new AgentActivityStore({ db, eventBus });
+      expect(activity.recordHookEvent({ sessionName: seat.sessionName, runtime: "claude-code", hookEvent: "PermissionRequest",
+        generation: sessionRegistry.currentOccupantTenure(seat.node.id)!.generationUuid,
+        occurredAt: new Date(Date.now() - 120_000).toISOString() }).ok).toBe(true);
+      const reconciler = new SeatAttentionReconciler({ sessionRegistry, eventBus, agentActivityStore: activity });
+      const clear = async () => {
+        expect(status(seat.session.id)).toBe("pending");
+        expect(await reconciler.clearAttention(seat.sessionName, { reason: "I supplied the startup context by hand" }))
+          .toMatchObject({ ok: true, clearedClasses: ["needs_input_hook"] });
+      };
+      const pasted: string[] = [];
+      vi.mocked(tmux.sendKeys).mockClear();
+      vi.mocked(tmux.sendText).mockImplementation(async (_target, text, _beforeInput, options) => {
+        await options?.beforePaste?.(livePanes.get(seat.sessionName)!);
+        pasted.push(text);
+        return { ok: true };
+      });
+      const project = adapter.project;
+      adapter.project = async (...args) => {
+        const result = await project(...args);
+        if (when !== "last observation") await clear();
+        return result;
+      };
+      let observations = 0;
+      vi.mocked(startupTransport.waitUntilIdle).mockImplementation(async () => {
+        // The admission check has two observations; the last paste-boundary observation is the fourth.
+        if (++observations === 4 && when === "last observation") await clear();
+        return { ok: true, activity: { state: "idle" } } as any;
+      });
+      let confirmed = false;
+      const prepare = db.prepare.bind(db);
+      const cancellationRead = vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
+        const statement = prepare(sql);
+        if (when === "confirmed then unreadable" && sql.includes("type='seat.attention_cleared' AND seq>?")) {
+          const get = statement.get.bind(statement);
+          vi.spyOn(statement, "get").mockImplementation((...args: unknown[]) => {
+            if (confirmed) throw new Error("fixture later cancellation read unavailable");
+            const result = get(...args);
+            confirmed ||= !!result;
+            return result;
+          });
+        }
+        return statement;
+      }) as any);
+      await monitor.pollOnce();
+      expect(pasted).toEqual([]);
+      expect(tmux.sendKeys).not.toHaveBeenCalled();
+      expect(status(seat.session.id)).toBe("attention_required");
+      expect(error(seat.node.id)).not.toContain("retry this startup automatically");
+      expect(error(seat.node.id)).not.toContain("startup context is still owed");
+      expect(error(seat.node.id)).toContain("If you already supplied the context by hand");
+      expect(error(seat.node.id)).toContain("no further context needs to be sent");
+      expect(error(seat.node.id).split("\n").filter(line => line.startsWith("rig seat "))).toEqual([
+        "rig seat clear-attention '" + seat.sessionName + "' --reason \"startup context supplied by hand\"",
+        "rig seat continue '" + seat.sessionName + "'",
+      ]);
+      cancellationRead.mockRestore();
+      adapter.project = project;
+      await monitor.pollOnce();
+      await monitor.pollOnce();
+      expect(pasted).toEqual([]);
+      expect(tmux.sendKeys).not.toHaveBeenCalled();
+    });
+
+    it.each(["draft", "busy", "unknown"])("r2 retains an unsent predecessor recap across a first-paste %s deferral", async kind => {
+      const seat = await refusedFirstTurn(false, true);
+      const pasted: string[] = [];
+      vi.mocked(tmux.sendKeys).mockClear();
+      vi.mocked(tmux.sendText).mockImplementation(async (_target, text, _beforeInput, options) => {
+        await options?.beforePaste?.(livePanes.get(seat.sessionName)!);
+        pasted.push(text);
+        return { ok: true };
+      });
+      const project = adapter.project;
+      adapter.project = async (...args) => {
+        const result = await project(...args);
+        if (kind === "draft") vi.mocked(startupTransport.claudeComposerEmpty).mockResolvedValue({ empty: false, detail: "unfinished instruction" });
+        if (kind === "busy") vi.mocked(startupTransport.waitUntilIdle).mockResolvedValue({ ok: false, error: "working", activity: { state: "busy" } } as any);
+        if (kind === "unknown") vi.mocked(startupTransport.claudeComposerEmpty).mockRejectedValue(new Error("capture unavailable"));
+        return result;
+      };
+      await monitor.pollOnce();
+      expect(pasted).toEqual([]);
+      expect(tmux.sendKeys).not.toHaveBeenCalled();
+      const failed = JSON.parse((db.prepare("SELECT payload FROM events WHERE node_id=? AND type='node.startup_failed' ORDER BY seq DESC LIMIT 1").get(seat.node.id) as any).payload);
+      expect(failed.heldRecap).toEqual({ nativeId: "claude-before", runtime: "claude-code", why: "requested" });
+      adapter.project = project;
+      vi.mocked(startupTransport.claudeComposerEmpty).mockResolvedValue({ empty: true, detail: "empty" });
+      vi.mocked(startupTransport.waitUntilIdle).mockResolvedValue({ ok: true, activity: { state: "idle" } } as any);
+      await monitor.pollOnce();
+      expect(status(seat.session.id), error(seat.node.id)).toBe("ready");
+      expect(pasted).toHaveLength(2);
+      expect(pasted[0]).toBe("Read the startup instructions");
+      expect(pasted[1]).toContain("assistant: a missing import in the router");
+      await monitor.pollOnce();
+      expect(pasted).toHaveLength(2);
+    });
+
+    it("a draft before a later paste does not make accepted startup input replayable", async () => {
+      const seat = await refusedFirstTurn();
+      const actions = normalizeStartupBlock({ actions: [
+        { type: "send_text", value: "First", idempotent: true },
+        { type: "send_text", value: "Second", idempotent: true },
+      ] }).actions;
+      db.prepare("UPDATE node_startup_context SET startup_actions_json=? WHERE node_id=?").run(JSON.stringify(actions), seat.node.id);
+      const pasted: string[] = [];
+      vi.mocked(tmux.sendText).mockImplementation(async (_target, text, _beforeInput, options) => {
+        await options?.beforePaste?.(livePanes.get(seat.sessionName)!);
+        pasted.push(text);
+        return { ok: true };
+      });
+      vi.mocked(tmux.sendKeys).mockImplementation(async () => {
+        vi.mocked(startupTransport.claudeComposerEmpty).mockResolvedValue({ empty: false, detail: "new draft after the first instruction" });
+        return { ok: true };
+      });
+      await monitor.pollOnce();
+      expect(pasted).toEqual(["First"]);
+      expect(status(seat.session.id)).toBe("attention_required");
+      expect(error(seat.node.id)).toContain("already sent");
+      vi.mocked(startupTransport.claudeComposerEmpty).mockResolvedValue({ empty: true, detail: "empty" });
+      await monitor.pollOnce();
+      expect(pasted).toEqual(["First"]);
+    });
+
+    it.each(["clear", "successor", "pane"])("rechecks %s after observing the input box", async change => {
+      const seat = await refusedFirstTurn();
+      vi.mocked(startupTransport.claudeComposerEmpty).mockImplementation(async () => {
+        if (change === "clear") sessionRegistry.updateStartupStatus(seat.session.id, "ready");
+        if (change === "successor") sessionRegistry.registerSession(seat.node.id, seat.sessionName);
+        if (change === "pane") sessionRegistry.updateBinding(seat.node.id, { tmuxPane: "%new" });
+        return { empty: true, detail: "empty" };
+      });
+      await monitor.pollOnce();
+      expect(startupTransport.claudeComposerEmpty).toHaveBeenCalled();
+      expect(tmux.sendText).not.toHaveBeenCalled();
+      if (change === "clear") expect(status(seat.session.id)).toBe("ready");
+    });
+
+    it("an operator who resent context can stop automatic retry with clear-attention", async () => {
+      const seat = await refusedFirstTurn();
+      const reconciler = new SeatAttentionReconciler({ sessionRegistry, eventBus, agentActivityStore: new AgentActivityStore({ db, eventBus }) });
+      const result = await reconciler.clearAttention(seat.sessionName, { reason: "I supplied the startup context by hand" });
+      expect(result).toMatchObject({ ok: true });
+      expect(result.detail).toContain("Automatic startup retry is stopped");
+      expect(result.detail).toMatch(/\nrig seat continue 'dev-impl@fresh-rig'$/);
+      await monitor.pollOnce();
+      expect(tmux.sendText).not.toHaveBeenCalled();
+      expect(status(seat.session.id)).toBe("ready");
+      // A later attention reading must not turn that explicit acknowledgement back into an automatic resend.
+      sessionRegistry.updateStartupStatus(seat.session.id, "attention_required");
+      await monitor.pollOnce();
+      await monitor.pollOnce();
+      expect(tmux.sendText).not.toHaveBeenCalled();
+    });
   });
 
   function seedSeat(opts?: { clean?: boolean; adopted?: boolean; model?: string; cwd?: string; withContext?: boolean; runtime?: "claude-code" | "codex" | "terminal" }) {

@@ -200,7 +200,7 @@ afterAll(async () => {
   fs.rmSync(tmuxDir, { recursive: true, force: true });
 });
 
-describe.runIf(available()).sequential("Claude installed version, native (private tmux socket, stub installations)", () => {
+describe.runIf(available())("Claude installed version, native (private tmux socket, stub installations)", { concurrent: false }, () => {
   async function setup(name: string, opts: { seatPath: string; command: string;
     /** What the launch reports it ran, as a launch naming its executable (managed, or a recorded launch path) does. */
     launchedExecutable?: { path: string; isScript: boolean; launcher?: string };
@@ -310,15 +310,39 @@ describe.runIf(available()).sequential("Claude installed version, native (privat
 
   it("npm's node-run cli.js (observation only): what the launch records and what the plan answers", async () => {
     writeNpm("2.1.300");
+    // npm's Claude names its process `claude`, which replaces its command line: the process runs node, and the script node
+    // runs can no longer be read from it. This stub does so once the launch is up (the marker), as a running one is. Linux
+    // also renames the process, which is the name tmux reports for the pane; macOS keeps `node` there.
+    const titled = nodePath.join(root, "npm-title-now");
+    fs.writeFileSync(npmScript, npmCli("2.1.300").replace('const fs = require("fs");',
+      `const fs = require("fs");\nsetInterval(() => { if (fs.existsSync(${JSON.stringify(titled)})) process.title = "claude"; }, 50);`), { mode: 0o755 });
     const link = nodePath.join(npm, "bin", "claude");
     fs.mkdirSync(nodePath.dirname(link), { recursive: true });
     fs.rmSync(link, { force: true });
     fs.symlinkSync("../lib/node_modules/@anthropic-ai/claude-code/cli.js", link);
-    const { first, record, post } = await setup("npm-node", { seatPath: `${nodePath.join(npm, "bin")}:${toolBin}:/usr/bin:/bin`, command: "claude" });
+    const ctx = await setup("npm-node", { seatPath: `${nodePath.join(npm, "bin")}:${toolBin}:/usr/bin:/bin`, command: "claude" });
+    const { first, record, post } = ctx;
     const plan = await post("restart-plan");
     fs.writeFileSync(nodePath.join(process.env["QA_DUMP"] ?? root, "npm-node.json"), JSON.stringify({ argv01: first.args.split(" ").slice(0, 2).map((a) => a.replace(root, "<root>")),
       record: record(), planStatus: plan.status, planCode: plan.body.code ?? null, planMessage: plan.body.message ?? null }, null, 1));
     expect(plan.status).toBeGreaterThanOrEqual(200);
+    // The pane shell's `claude` was an alias: the file it runs is node's script, which its command line no longer names, so
+    // the record names no file and no version, with a note, never node's own version.
+    fs.writeFileSync(titled, "");
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const lookup = nodePath.join(root, "run", "claude-lookup", "npm-node");
+    fs.mkdirSync(nodePath.dirname(lookup), { recursive: true });
+    fs.writeFileSync(lookup, "alias\n");
+    await (ctx.app.startupOrchestrator as unknown as { recordClaudeLaunch(sessionId: string, target: string, cwd: string, launched: unknown,
+      pinned: unknown, freshToken: unknown, lookupFile: string): Promise<void> }).recordClaudeLaunch(ctx.sessionId, ctx.pane, work, undefined, undefined, undefined, lookup);
+    if (process.platform === "darwin") {
+      // macOS: tmux reports the pane as `node`, and the pane identity check doesn't take a bare Node for Claude, so a classic
+      // launch of npm's Claude records nothing, as before; its next launch looks `claude` up again.
+      expect(record(), JSON.stringify(record())).toBeNull();
+      return;
+    }
+    expect(record(), JSON.stringify(record())).toMatchObject({ pid: first.pid, paneShell: "alias", executable: null, version: null,
+      versionNote: expect.any(String) });
   }, 90_000);
 
   it("native: the launcher symlink repointed to a new version while the old file stays — the relaunch runs the new one", async () => {
@@ -485,6 +509,52 @@ describe.runIf(available()).sequential("Claude installed version, native (privat
     expect(plan.change.reasons.join(" | ")).toContain("2.1.300 → 2.1.301");
     expect(run, JSON.stringify(run)).toMatchObject({ outcome: "restarted", versions: { observedAfter: { value: "2.1.301" } } });
     expect(argsOf(run.newProcess.pid)!.startsWith(`${v301} `)).toBe(true);
+  }, 120_000);
+
+  // #4488: a shim first on the pane shell's PATH that takes itself off PATH before it runs the installation,
+  // as a wrapper that sets the seat's environment does. Claude's own PATH no longer finds it, so only the pane shell's lookup
+  // names it: the record takes it from there, and a restart, with or without a record of this very process, goes through it.
+  it("a PATH shim that leaves Claude's PATH: recorded from the pane shell's lookup, and every restart goes through it", async () => {
+    const shimDir = nodePath.join(root, "shim-bin");
+    const shim = nodePath.join(shimDir, "claude");
+    const install = nodePath.join(root, "shim-install");
+    buildStub(nodePath.join(install, "claude"), "2.1.310");
+    fs.mkdirSync(shimDir, { recursive: true });
+    fs.writeFileSync(shim, `#!/bin/sh\necho "shim $1" >> ${q(calls)}\nPATH=$(printf '%s' "$PATH" | sed "s#^${shimDir}:##")\nexport PATH\nexec claude "$@"\n`, { mode: 0o755 });
+    const ctx = await setup("shim", { seatPath: `${shimDir}:${install}:${toolBin}:/usr/bin:/bin`, command: "claude" });
+    expect(callLines().filter((line) => line === "shim --model"), "the pane's `claude` was the shim").toHaveLength(1);
+    expect(ctx.record()?.launcher, "Claude's own PATH can't find the shim: a launcher rebuilt from it names the installation")
+      .toBe(nodePath.join(install, "claude"));
+
+    // What the classic launch's pane shell wrote before Claude started (seat-launch-environment's claudeLookupFile).
+    const lookup = nodePath.join(root, "run", "claude-lookup", "shim");
+    fs.mkdirSync(nodePath.dirname(lookup), { recursive: true });
+    fs.writeFileSync(lookup, `${shim}\n`);
+    await (ctx.app.startupOrchestrator as unknown as { recordClaudeLaunch(sessionId: string, target: string, cwd: string, launched: unknown,
+      pinned: unknown, freshToken: unknown, lookupFile: string): Promise<void> }).recordClaudeLaunch(ctx.sessionId, ctx.pane, work, undefined, undefined, undefined, lookup);
+    expect(ctx.record(), "the record names the shim the pane shell found").toMatchObject({ pid: ctx.first.pid, launcher: shim, paneShell: "path",
+      launcherHow: expect.stringContaining("pane shell") });
+
+    const shimRuns = () => callLines().filter((line) => line === "shim --model").length;
+    const one = await restart(ctx.post, true);
+    expect(one.plan.launcher, JSON.stringify(one.plan)).toMatchObject({ launcher: shim, customScript: true });
+    expect(one.run, JSON.stringify(one.run)).toMatchObject({ outcome: "restarted" });
+    expect(shimRuns(), "the restart went through the shim").toBe(2);
+    expect(await ctx.screen(), "the shim ran the installation").toContain(`pid ${one.run.newProcess.pid} version 2.1.310`);
+
+    // No record of this very process (a move's successor, or a launch OpenRig didn't record): the seat's latest record is
+    // its start path, before any lookup on Claude's own PATH.
+    ctx.db.prepare("UPDATE sessions SET claude_launch = json_set(claude_launch, '$.pid', 1) WHERE id = ?").run(ctx.sessionId);
+    const two = await restart(ctx.post, true);
+    expect(two.plan.launcher, JSON.stringify(two.plan)).toMatchObject({ launcher: shim, customScript: true });
+    expect(two.plan.versions.runningBefore.value, "another process's version isn't this one's").toBeNull();
+    expect(two.run, JSON.stringify(two.run)).toMatchObject({ outcome: "restarted" });
+    expect(shimRuns(), "the second restart went through the shim too").toBe(3);
+    expect(await ctx.screen()).toContain(`pid ${two.run.newProcess.pid} version 2.1.310`);
+    expect(ctx.record(), "the relaunch's record keeps the start path's own account, not a reconstruction").toMatchObject({ pid: two.run.newProcess.pid,
+      launcher: shim, launcherHow: expect.stringContaining("pane shell"), by: "restart_in_place" });
+    expect(ctx.record()).not.toHaveProperty("launcherReconstructed");
+    expect(callLines().filter((line) => line.startsWith("9.9.9")), "the daemon's installation was never run").toEqual([]);
   }, 120_000);
 
   it("an unreadable --version, at the launch or now: unknown, never 'nothing to change', and the restart goes ahead", async () => {

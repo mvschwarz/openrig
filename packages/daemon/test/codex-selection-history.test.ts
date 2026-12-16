@@ -1,7 +1,6 @@
 // Codex 0.160.0 normal-frame ownership: bottom_pane/mod.rs at upstream a956835d.
 // The HTTP route, guard and tmux input methods are real; pane/process reads and command execution are recorded.
 // This is synthetic plumbing coverage, not a native Codex picker or message-consumption claim.
-import Database from "better-sqlite3";
 import { Hono } from "hono";
 import { serve } from "@hono/node-server";
 import type { Server } from "node:http";
@@ -10,8 +9,6 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
 import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
@@ -20,6 +17,7 @@ import { SessionRegistry } from "../src/domain/session-registry.js";
 import { classifyPaneActivity, SessionTransport } from "../src/domain/session-transport.js";
 import { findComposerInputLineIndex } from "../src/domain/composer-prompts.js";
 import { transportRoutes } from "../src/routes/transport.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const quote = "• Ran a command\n  › 1. Yes, proceed (y)\n  2. No (esc)\n  Press enter to confirm or esc to cancel";
 const status = "• Working (23s • esc to interrupt)";
@@ -79,9 +77,8 @@ afterAll(() => {
 });
 
 async function fixture(frame: Frame, hook: "none" | "running" | "permission") {
-  const db = new Database(":memory:");
+  const db = cloneAllMigrationsTestDb();
   cleanup.push(() => db.close());
-  migrate(db, ALL_MIGRATIONS);
   const runtime = frame.runtime ?? "codex";
   db.prepare("INSERT INTO rigs(id,name) VALUES ('rig','test')").run();
   db.prepare("INSERT INTO nodes(id,rig_id,logical_id,runtime) VALUES ('node','rig','worker',?)").run(runtime);

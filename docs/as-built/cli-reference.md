@@ -9,8 +9,8 @@ applies-when: |
   the source that implements a command. Use command help for invocation details.
 siblings: [README.md, codemap.md]
 prerequisite-reads: [../reference/help.md]
-last-verified-against-source: 50b0168877a3d8cbce11de842f2b91e5309e68a8
-last-updated: 2026-12-07
+last-verified-against-source: 99c84f139c22a199f9381ebfcf7ca6d63ec389f1
+last-updated: 2026-12-11
 ---
 
 # CLI Reference — Registered Commands and Options
@@ -21,18 +21,20 @@ The inventory below comes from the actual Commander tree returned by
 [`createProgram()`](../../packages/cli/src/index.ts), not a grep of command
 strings or an installed CLI from a different commit.
 
-There are **94 top-level registrations**, **498 registered command objects**
+There are **96 top-level registrations**, **508 registered command objects**
 below `rig` (including groups and the hidden `restore apply` and `exec connector` commands), and
-**1,739 explicitly registered option objects**, including the root version
+**1,792 explicitly registered option objects**, including the root version
 option. Aliases do not add command objects; short and long spellings of one option do not add option
 objects. Commander-generated help is additional. These counts were taken from `createProgram()` at
-`50b01688`, not from a deployed release. The snapshot covers the `exec`, `environment`
+`99c84f13`, not from a deployed release. The snapshot covers the `exec`, `environment`
 and `network` families, the `roster` and `telemetry` rows, `host edit`, `host remove`,
 `terminal attach`, the `terminal open --all` and `terminal close --all` flags, the herdr-app
 provider's `terminal close` row and `--app-home` options, and `scope slice close --in-place`;
 since `e16972d7` it adds `queue wait`, `queue relay-answer`, `queue tag`, `queue export`,
 `queue import` and `queue staging`, `mcp token rotate`, `scope mission parent`, and the file
-forms (`--text-file`, `--body-file`, `--note-file`, `--reason-file`) beside their inline options.
+forms (`--text-file`, `--body-file`, `--note-file`, `--reason-file`) beside their inline options;
+since `50b01688` it adds `claude-context-collector`, the `compaction-packets` group, `host dial-home`
+and `seat move-work`.
 
 ## Reading this reference
 
@@ -175,7 +177,11 @@ Root: `rig`; declared option: `-V, --version`.
 report `healthy: false`, and may carry a `reason` and `eventLoop` evidence). `false`: positively down
 (`state` is `stopped` or `stale`). `null`: not confirmed (`state` is `unverified`, or `running`
 with `reason: "unresponsive"` because `/healthz` did not answer). When `reachable` is not `true`,
-the sections that were not read are `null`. On `running` and `unverified`, `daemon.bearerChecks` says what the
+the sections that were not read are `null`. `daemon.eventLoop` appears only when `daemon.healthy` is `false` and
+`/healthz` answered with event-loop evidence, and it never includes the ten-minute `recent` window. `/healthz`'s own
+`eventLoop.healthy: true` doesn't rule out a recent stall: to see recent completed gaps, read
+`eventLoop.recent.maxGapMs` from the daemon's `/healthz`
+(see [Daemon HTTP clients](../reference/daemon-http-clients.md)). On `running` and `unverified`, `daemon.bearerChecks` says what the
 daemon's two bearer checks had when it started, never a token: `operator` is `configured`, `empty`, `absent` or `unknown`,
 and `terminal` is `configured`, `operator`, `absent` or `unknown` (see
 [Bearer tokens](../reference/daemon-http-clients.md#bearer-tokens)). `rig daemon start` and `rig daemon status` print
@@ -324,7 +330,7 @@ runtime.
 
 | Invocation | Aliases | Declared options |
 |---|---|---|
-| `rig attach` | — | `--self` **required**<br>`--rig <rigId>` **required**<br>`--node <logicalId>`<br>`--pod <namespace>`<br>`--member <name>`<br>`--runtime <runtime>`<br>`--cwd <path>`<br>`--display-name <name>`<br>`--print-env`<br>`--json` |
+| `rig attach` | — | `--self` **required**<br>`--rig <rigId>` **required**<br>`--node <logicalId>`<br>`--pod <namespace>`<br>`--member <name>`<br>`--runtime <runtime>`<br>`--cwd <path>`<br>`--display-name <name>`<br>`--print-env`<br>`--shell <shell>` (`sh`, `powershell`)<br>`--json` |
 
 ### bind
 
@@ -390,9 +396,10 @@ terminal then closed is the stop's own result: the session count and any warning
 | `rig host add` | — | `--id <id>` **required**<br>`--host-id <hostId>`<br>`--transport <transport>`<br>`--target <target>`<br>`--user <user>`<br>`--url <url>`<br>`--bearer-env <name>`<br>`--bearer-file <path>`<br>`--headers-file <path>`<br>`--queue-delivery <mode>`<br>`--queue-pull`<br>`--queue-pull-as <name>`<br>`--notes <text>`<br>`--json` |
 | `rig host select <id>` | — | `--json` |
 | `rig host rename <name>` | — | `--json` |
-| `rig host edit <id>` | — | `--host-id <hostId>`<br>`--target <target>`<br>`--user <user>`<br>`--url <url>`<br>`--headers-file <path>`<br>`--queue-delivery <mode>`<br>`--queue-pull`<br>`--no-queue-pull`<br>`--queue-pull-as <name>`<br>`--notes <text>`<br>`--json` |
+| `rig host edit <id>` | — | `--host-id <hostId>`<br>`--target <target>`<br>`--user <user>`<br>`--url <url>`<br>`--headers-file <path>`<br>`--queue-delivery <mode>`<br>`--queue-pull`<br>`--no-queue-pull`<br>`--queue-pull-as <name>`<br>`--notes <text>`<br>`--typing-off <seats>`<br>`--json` |
 | `rig host remove <id>` | — | `--json` |
-| `rig host pair <url>` | — | `--id <id>`<br>`--timeout <seconds>`<br>`--human <address>`<br>`--json` |
+| `rig host pair <url>` | — | `--id <id>`<br>`--timeout <seconds>`<br>`--human <address>`<br>`--headers-file <path>`<br>`--json` |
+| `rig host dial-home [address]` | — | `--attempt <id>`<br>`--status`<br>`--remove`<br>`--headers-file <path>`<br>`--bearer <token>`<br>`--json` |
 | `rig host approve <request>` | — | `--bearer <token>`<br>`--json` |
 | `rig host deny <request>` | — | `--bearer <token>`<br>`--json` |
 | `rig host list` | `ls` | `--json` |
@@ -471,6 +478,12 @@ than an invalid command. `--json` keeps its single JSON result without these hin
 The host CLI tests execute the advertised command against an isolated config and cover
 registration, reserved names and JSON output; pairing responses are simulated, so they
 do not establish connectivity to a live peer.
+
+### claude-context-collector
+
+| Invocation | Aliases | Declared options |
+|---|---|---|
+| `rig claude-context-collector <context-output-path-or-dir> [provider-usage-dir]` | — | — |
 
 ### ps
 
@@ -563,7 +576,7 @@ for retry and waiting behavior, including the external client's need to check ag
 |---|---|---|
 | `rig stream` | — | — |
 | `rig stream emit` | — | `--source <session>` **required**<br>`--body <text>`<br>`--body-file <path>`<br>`--hint-destination <session>`<br>`--hint-type <type>`<br>`--hint-urgency <urgency>`<br>`--hint-tags <tags>`<br>`--format <fmt>`<br>`--interrupt`<br>`--id <streamItemId>`<br>`--json` |
-| `rig stream list` | — | `--source <session>`<br>`--hint-destination <session>`<br>`--tag <tag>`<br>`--since <iso>`<br>`--until <iso>`<br>`--limit <n>`<br>`--after <sortKey>`<br>`--include-archived`<br>`--json` |
+| `rig stream list` | — | `--source <session>`<br>`--hint-destination <session>`<br>`--tag <tag>`<br>`--since <iso>`<br>`--until <iso>`<br>`--limit <n>`<br>`--after <sortKey>`<br>`--include-archived`<br>`--metadata-only`<br>`--json` |
 | `rig stream watch` | — | `--json` |
 | `rig stream show <streamItemId>` | — | `--json` |
 | `rig stream archive <streamItemId>` | — | `--json` |
@@ -625,7 +638,7 @@ rig queue block qitem-20261010180000-abcd --on external:ci --wake-after 30m \
 | `rig queue overdue` | — | `--rig <name>`<br>`-A, --all-rigs`<br>`--full`<br>`--limit <n>`<br>`--json` |
 | `rig queue undelivered` | — | `--rig <name>`<br>`-A, --all-rigs`<br>`--full`<br>`--limit <n>`<br>`--json` |
 | `rig queue pull` | — | `--host <id>` (repeatable)<br>`--json` |
-| `rig queue staged` | — | `--for <host>`<br>`--state <state>` (`awaiting-pull`, `accepted`, `all`)<br>`--limit <n>`<br>`--after <qitemId>`<br>`--json` |
+| `rig queue staged` | — | `--for <host>`<br>`--state <state>` (`awaiting-pull`, `accepted`, `all`)<br>`--limit <n>`<br>`--after <qitemId>`<br>`--push`<br>`--json` |
 | `rig queue staged-ack` | — | `--for <host>` **required**<br>`--sender <hostId>` **required**<br>`--json` |
 | `rig queue inbox-drop <destinationSession>` | — | `--sender <session>`<br>`--body <text>`<br>`--body-file <path>`<br>`--tags <tags>`<br>`--urgency <urgency>`<br>`--audit <pointer>`<br>`--id <inboxId>`<br>`--json` |
 | `rig queue inbox-absorb <inboxId>` | — | `--receiver <session>` **required**<br>`--json` |
@@ -724,8 +737,8 @@ herdr-app views (`--provider herdr-app`, plain `rig terminal open <view>` inside
 | Invocation | Aliases | Declared options |
 |---|---|---|
 | `rig watchdog` | — | — |
-| `rig watchdog register` | — | `--spec <path>`<br>`--policy <policy>` **required**<br>`--target-session <session>` **required**<br>`--interval-seconds <n>` **required**<br>`--registered-by <session>` **required**<br>`--threshold-bytes <n>`<br>`--threshold-mb <n>`<br>`--threshold-tokens <n>`<br>`--threshold-percent <n>`<br>`--watched-file <path>`<br>`--requires-job <jobId>`<br>`--message <text>`<br>`--active-wake-interval-seconds <n>`<br>`--scan-interval-seconds <n>`<br>`--json` |
-| `rig watchdog list` | — | `-a, --all`<br>`--full`<br>`--limit <n>`<br>`--json` |
+| `rig watchdog register` | — | `--spec <path>`<br>`--policy <policy>` **required**<br>`--target-session <session>` **required**<br>`--interval-seconds <n>` **required**<br>`--registered-by <session>` **required**<br>`--threshold-bytes <n>`<br>`--threshold-mb <n>`<br>`--threshold-tokens <n>`<br>`--threshold-percent <n>`<br>`--threshold-compactions <n>`<br>`--threshold-floor-tokens <n>`<br>`--watched-file <path>`<br>`--requires-job <jobId>`<br>`--message <text>`<br>`--active-wake-interval-seconds <n>`<br>`--scan-interval-seconds <n>`<br>`--json` |
+| `rig watchdog list` | — | `-a, --all`<br>`--full`<br>`--limit <n>`<br>`--state <states>`<br>`--target <session>`<br>`--json` |
 | `rig watchdog show <jobId>` | — | `--json` |
 | `rig watchdog status <jobId>` | — | `--json` |
 | `rig watchdog stop <jobId>` | — | `--reason <text>`<br>`--json` |
@@ -1039,7 +1052,7 @@ It drives the maintained OpenShell reference; see the [OpenShell example](../ref
 
 | Invocation | Aliases | Declared options |
 |---|---|---|
-| `rig doctor` | — | `--json`<br>`--spec <path>` |
+| `rig doctor` | — | `--json`<br>`--community-harnesses`<br>`--spec <path>` |
 
 ### expand
 
@@ -1110,7 +1123,7 @@ for input and receipt examples, rollback, and snapshot behavior.
 
 | Invocation | Aliases | Declared options |
 |---|---|---|
-| `rig launch <rig> [nodeRef]` | — | `--seats <ids>`<br>`--hold-reason <reason>`<br>`--snapshot-id <id>`<br>`--retry-startup-from <member-file>`<br>`--rig-root <path>`<br>`--plan`<br>`--json`<br>`--host <id>` |
+| `rig launch <rig> [nodeRef]` | — | `--seats <ids>`<br>`--hold-reason <reason>`<br>`--snapshot-id <id>`<br>`--keep-model <model>`<br>`--retry-startup-from <member-file>`<br>`--rig-root <path>`<br>`--plan`<br>`--json`<br>`--host <id>` |
 
 ### remove
 
@@ -1229,6 +1242,23 @@ This extension is Pi-only: OMP and other non-Claude runtimes remain unsupported.
 See [Pi native compaction](architecture/plugin-agent-image-context-pack.md#pi-native-compaction)
 for producer/consumer wiring and launch-scoped state lifetime.
 
+### compaction-packets
+
+| Invocation | Aliases | Declared options |
+|---|---|---|
+| `rig compaction-packets` | — | — |
+| `rig compaction-packets preview` | — | `--limit <n>`<br>`--json` |
+| `rig compaction-packets apply` | — | `--limit <n>` **required**<br>`--json` |
+| `rig compaction-packets claim` | — | `--session <session>` **required**<br>`--job <jobId>` **required**<br>`--occupant <occupant>` **required**<br>`--attempt <attemptId>`<br>`--json` |
+| `rig compaction-packets release` | — | `--session <session>` **required**<br>`--job <jobId>` **required**<br>`--claim <claimId>` **required**<br>`--attempt <attemptId>` **required**<br>`--occupant <occupant>` **required**<br>`--json` |
+
+- The restore packets the PreCompact hook leaves under the packet root. Nothing here runs on its own, and OpenRig never removes a packet by default: `apply` takes an explicit per-session count and there is no standing setting.
+- `preview` shows, per session, what the limit would remove (count, and bytes by file size, not disk space freed) and which packet folders were covered. Default output aggregates kept reasons by count and omits packet job IDs; use `--json` for per-packet reasons and eligible job IDs. It removes nothing. Without `--limit` it says the limit is off.
+- `apply` checks each packet again under its own lock before it removes it, marks it unavailable first, and skips a packet a restore has taken a hold on since the preview. The recheck needs as many newer physical packet folders as the limit, each still complete (all writer files and a valid completion summary are present and readable). Shared canonical folders are kept and count once. An unreadable result or keep record protects every packet of that session; an unreadable claim record protects only its packet. Always kept: the newest published packet per session, packets held by a restore, builds still running, failed or incomplete builds, manual exports and anything whose session is unclear. A session whose kept folders exceed the limit is reported as over it; nothing held or protected is removed to meet the number.
+- A restore takes a hold on the packet it is handed (the bridge hook and the daemon's restore request both do), and the restore skill ends it with `release` after its audit and its last lookup in the packet. `release` is bound to the packet, the attempt and the occupant the hold was taken for; any other identity is refused and the hold stays open. A hold nobody released only keeps the packet.
+- Each lookup without an attempt ID takes a distinct claim. Supplying the same explicit attempt, occupant and reader reuses an open claim for retries. A release whose claim is not found cannot confirm that a hold remains open or that the packet is protected.
+- Packets without a keep reason (made before this feature, or whose build did not publish) are never selected.
+
 ### heartbeat
 
 | Invocation | Aliases | Declared options |
@@ -1255,9 +1285,11 @@ for producer/consumer wiring and launch-scoped state lifetime.
 | `rig seat switch-client <seat>` | — | `--to-window <n>`<br>`--client <id>`<br>`--json` |
 | `rig seat clear-attention <session>` | — | `--reason <text>`<br>`--json` |
 | `rig seat set-terminal-policy <seat>` | — | `--preset <preset>` **required**<br>`--helper <addresses...>`<br>`--rig-default`<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json`<br>`--peer-compaction <decision>`<br>`--peer-model <decision>`<br>`--self-compaction <decision>`<br>`--self-model <decision>`<br>`--openrig-compaction <decision>`<br>`--openrig-model <decision>` |
+| `rig seat move-work <source>` | — | `--to <destination>` **required**<br>`--dry-run`<br>`--plan <file>`<br>`--strict`<br>`--move-id <id>`<br>`--reason <text>`<br>`--operator <address>`<br>`--json` |
 | `rig seat set-permissions <seat>` | — | `--mode <mode>`<br>`--rules <file>`<br>`--auto-mode <file>`<br>`--clear-auto-mode`<br>`--codex-permissions <file>`<br>`--codex-profile <name>`<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json` |
 | `rig seat set-effort <seat>` | — | `--effort <level>`<br>`--clear`<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json` |
 | `rig seat set-statusline-throttle <seat>` | — | `--seconds <n>`<br>`--clear`<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json` |
+| `rig seat set-env <seat> [assignments...]` | — | `--unset <name>` (repeatable)<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json` |
 | `rig seat set-permissions-to <seat>` | — | `--to <person>`<br>`--clear`<br>`--deny`<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json` |
 | `rig seat decide-permission <request>` | — | `--option <id>` **required**<br>`--reason <text>`<br>`--person-said <words>`<br>`--relay`<br>`--json` |
 | `rig seat effort <seat>` | — | `--json` |
@@ -1342,6 +1374,17 @@ The legacy `continuityTransferred` field is always `false`, not a transfer verdi
 does not prove a lineage write: `sideEffects.provenanceRecordWritten` reads back this handover's occupant
 tenure. If it is false, inspect the daemon log; do not repeat a handover whose seat is already bound.
 
+A `fresh` or `rebuild` successor's first message lists the seat's startup files by path (its role file first, then the
+other files a fresh start sends it) and asks it to read each. A `fork:<seat>` successor carries the seat's conversation
+instead and isn't pointed to them. To keep the conversation after a role or startup file changed, fork as usual, then
+send the seat the changed files by their paths, in a message (`rig send`) or a queue item (`rig queue create`). The
+seat keeps its address across the handover. Ask it to read the files, reconcile them with the work it's carrying and
+report any conflict before going on. If only the instructions changed, sending the files to the current occupant this
+way may make the handover unnecessary. A delivered message isn't proof the agent read it, so check its reply. Sending
+files isn't a relaunch either: settings the agent reads only when it starts aren't reloaded. `rig seat continue`
+doesn't cover this. It delivers startup context still pending in the same fresh or forked conversation, not changed
+files after a completed fork.
+
 Before the successor starts in the same pane, the previous occupant exits through its own shutdown where it has one:
 TERM to Claude Code itself (not to its pane's shell), `/exit` typed into Codex only while its input box is empty with
 no prompt open. Its exit is read from its own process: a wait of up to 3 s, then KILL and up to 3 s again; then the
@@ -1377,7 +1420,7 @@ reports launch intent, not the model actually used by the successor. Older daemo
 | `rig network sharing <network> [choice]` | — | `--json` |
 | `rig network disconnect <binding-or-seat>` | — | `--reason <text>`<br>`--json` |
 | `rig network peers [binding-or-seat]` | — | `--json` |
-| `rig network request [binding-or-seat] <peer>` | — | `--id <request-id>` **required**<br>`--body-file <path>` **required**<br>`--summary <text>`<br>`--requester-of <qitemId>`<br>`--json` |
+| `rig network request [binding-or-seat] [peer]` | — | `--id <request-id>` **required**<br>`--body-file <path>` **required**<br>`--summary <text>`<br>`--requester-of <qitemId>` (excludes a peer; without it, a peer is required)<br>`--json` |
 
 ### startup-proof
 

@@ -6,6 +6,7 @@ CLI_DIR="$REPO_ROOT/packages/cli"
 DAEMON_DIR="$REPO_ROOT/packages/daemon"
 UI_DIR="$REPO_ROOT/packages/ui"
 TUI_DIR="$REPO_ROOT/packages/tui"
+WORK_RULES_DIR="$REPO_ROOT/packages/work-rules"
 SUBSTANCE_SURFACE_ROOTS=()
 
 echo "=== OpenRig Package Build ==="
@@ -14,10 +15,11 @@ echo ""
 
 # 1. Clean previous build artifacts
 echo "[1/6] Cleaning previous artifacts..."
-rm -rf "$CLI_DIR/daemon" "$CLI_DIR/ui" "$CLI_DIR/tui"
+rm -rf "$CLI_DIR/daemon" "$CLI_DIR/ui" "$CLI_DIR/tui" "$CLI_DIR/work-rules"
 
 # 2. Build daemon
-echo "[2/6] Building daemon..."
+echo "[2/6] Building work rules and daemon..."
+(cd "$WORK_RULES_DIR" && npm run build)
 (cd "$DAEMON_DIR" && npm run build)
 
 # 3. Build UI
@@ -40,7 +42,7 @@ echo "[6/6] Assembling package..."
 # build-info module into EACH package's dist (per-package generated modules;
 # the committed src/build-info.ts files stay the honest dev stubs). No
 # runtime cross-package import.
-STAMP_SEMVER="$(node -p "require('$CLI_DIR/package.json').version")"
+STAMP_SEMVER="$(cd "$CLI_DIR" && node -p "require('./package.json').version")"
 STAMP_COMMIT="$(git -C "$REPO_ROOT" rev-parse HEAD)"
 # DIRTY = the BUILD INPUTS differ from the commit, not "the working dir has scratch in it".
 # Bare `git status --porcelain` counts UNTRACKED files repo-wide, so ordinary scratch
@@ -158,6 +160,10 @@ cp -r "$UI_DIR/dist/"* "$CLI_DIR/ui/dist/"
 # TUI: dist (public openrig-tui bin declared by the CLI package)
 mkdir -p "$CLI_DIR/tui/dist"
 cp -r "$TUI_DIR/dist/"* "$CLI_DIR/tui/dist/"
+
+# Work rules: dist. The daemon imports them as @openrig/work-rules/<subpath>, an unpublished package like the daemon.
+mkdir -p "$CLI_DIR/work-rules/dist"
+cp -r "$WORK_RULES_DIR/dist/"* "$CLI_DIR/work-rules/dist/"
 
 # The CLI and TUI import daemon code as @openrig/daemon/<subpath>. That package is not published, so
 # rewrite those specifiers in the staged JS to the daemon/dist copy shipped above (#66). Fails the

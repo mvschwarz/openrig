@@ -93,7 +93,7 @@ afterAll(async () => {
   fs.rmSync(tmuxDir, { recursive: true, force: true });
 });
 
-describe.runIf(available()).sequential("Claude fleet restart, native (private tmux socket, stub claude)", () => {
+describe.runIf(available())("Claude fleet restart, native (private tmux socket, stub claude)", { concurrent: false }, () => {
   it("restarts each seat of both pane shapes in its own pane on its own conversation, one after the other, marked with the run", async () => {
     for (const dir of [bin, configDir, work]) fs.mkdirSync(dir, { recursive: true });
     const source = nodePath.join(root, "claude.c");

@@ -27,6 +27,8 @@ describe("SuccessorSessionLauncher", () => {
   let getDefaultShell: ReturnType<typeof vi.fn>;
   let getPaneCommand: ReturnType<typeof vi.fn>;
   let getSessionEnv: ReturnType<typeof vi.fn>;
+  let setSessionEnv: ReturnType<typeof vi.fn>;
+  let unsetSessionEnv: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
     db = createFullTestDb();
@@ -41,6 +43,8 @@ describe("SuccessorSessionLauncher", () => {
     getDefaultShell = vi.fn(async () => "/bin/zsh");
     getPaneCommand = vi.fn(async () => "zsh");
     getSessionEnv = vi.fn(async () => undefined);
+    setSessionEnv = vi.fn(async () => {});
+    unsetSessionEnv = vi.fn(async () => {});
     // Cutover: default = retiree exits gracefully (dead right after SIGTERM), so no forced fallback.
     isPaneDead = vi.fn(async () => true);
     // A live successor is launched via the runtime adapter (launchHarness + readiness), not left as a
@@ -56,7 +60,7 @@ describe("SuccessorSessionLauncher", () => {
   }
 
   function launcher(tmuxOptionDefaults?: TmuxOptionDefaultsApplier): SuccessorSessionLauncher {
-    const tmux = { createSession, listPanes, killSession, respawnPane, setRemainOnExit, signalPaneProcess, isPaneDead, getDefaultShell, getPaneCommand, getSessionEnv, setSessionEnv: vi.fn(async () => {}), unsetSessionEnv: vi.fn(async () => {}) } as unknown as TmuxAdapter;
+    const tmux = { createSession, listPanes, killSession, respawnPane, setRemainOnExit, signalPaneProcess, isPaneDead, getDefaultShell, getPaneCommand, getSessionEnv, setSessionEnv, unsetSessionEnv } as unknown as TmuxAdapter;
     return new SuccessorSessionLauncher(tmux, discoveryRepo, {
       sessionEnv: { OPENRIG_HOME: "/home", HOME: "/daemon-home", CODEX_HOME: "/daemon-codex" },
       newId: () => "01ABCDEFG",
@@ -68,6 +72,25 @@ describe("SuccessorSessionLauncher", () => {
       tmuxOptionDefaults,
     });
   }
+
+  it.each(["ordinary", "staged"].flatMap(path => ["ready", "not-ready", "throws"].map(readiness => ({ path, readiness }))))(
+    "keeps the adapter fallback warning ($path, $readiness)", async ({ path, readiness }) => {
+    const warning = "Native Auto default unavailable; the earlier permission defaults were used.";
+    launchHarness.mockResolvedValue({ ok: true, resumeToken: "claude-successor", resumeType: "claude_id", warnings: [warning] });
+    if (readiness === "not-ready") checkReady.mockResolvedValue({ ready: false, code: "login_required", reason: "Login required" });
+    if (readiness === "throws") checkReady.mockRejectedValue(new Error("readiness unavailable"));
+    const earlier = "Earlier launch preparation notice";
+    respawnPane.mockResolvedValue({ ok: true, warnings: [earlier] });
+    createSession.mockResolvedValue({ ok: true, warnings: ["Staging session notice"] });
+    const node = { id: "n", runtime: "claude-code", cwd: "/w" };
+    const result = path === "ordinary"
+      ? await launcher().createSuccessor({ node, departingSessionName: "a@r" })
+      : await launcher().stageSuccessor({ node, canonicalSession: "a@r", stagingSession: "openrig-switch-1",
+        occupantGeneration: "gen-1", onPaneCreated: () => {}, staged: { prepare: async () => [earlier] } });
+    expect(result.ok).toBe(readiness === "ready");
+    const notes = path === "ordinary" ? (result as { warnings?: string[] }).warnings : (result as { notes?: string[] }).notes;
+    expect(notes).toEqual(path === "ordinary" ? [earlier, warning] : [earlier, warning, "Staging session notice"]);
+  });
 
   it("uses the seat identity for guarded cutover when a detached binding shares the pane", async () => {
     db.exec(`INSERT INTO rigs (id,name) VALUES ('rig-1','rig');
@@ -217,6 +240,48 @@ describe("SuccessorSessionLauncher", () => {
     expect(res).toMatchObject({ ok: true, warnings: [expect.stringMatching(/dev-impl@rig.*dropped environment keys may remain/)] });
     expect(signalPaneProcess).toHaveBeenCalled();
     expect(respawnPane.mock.calls[0]![2].seatEnvironment).toEqual({ set: {}, remove: [] });
+  });
+
+  it("a handover carries the member's permission policy forward, not just the launch's folder vars", async () => {
+    // SEAT_FOLDER_ENV_NAMES includes OPENRIG_PERMISSION_POLICY, and recordSeatFolderEnvInSession
+    // unsets any name the launch env omits - so createSuccessor must carry the policy, or a handover clears it.
+    const res = await launcher().createSuccessor({
+      node: { id: "node-1", runtime: "codex", cwd: "/w", permissionPolicy: "builtin:locked" },
+      departingSessionName: "dev-impl@rig",
+    });
+    expect(res.ok).toBe(true);
+    expect(respawnPane.mock.calls[0]![2].env).toMatchObject({ OPENRIG_PERMISSION_POLICY: "builtin:locked" });
+    expect(setSessionEnv).toHaveBeenCalledWith("dev-impl@rig", "OPENRIG_PERMISSION_POLICY", "builtin:locked");
+    expect(unsetSessionEnv).not.toHaveBeenCalledWith("dev-impl@rig", "OPENRIG_PERMISSION_POLICY");
+  });
+
+  it("a staged runtime-switch successor's env carries the member's permission policy too", async () => {
+    const res = await launcher().stageSuccessor({
+      node: { id: "node-1", runtime: "codex", cwd: "/w", permissionPolicy: "builtin:locked" },
+      canonicalSession: "dev-impl@rig", stagingSession: "openrig-switch-1", occupantGeneration: "gen-1",
+      onPaneCreated: () => {}, staged: { prepare: async () => [] },
+    });
+    expect(res.ok).toBe(true);
+    expect(createSession.mock.calls[0]![2]).toMatchObject({ OPENRIG_PERMISSION_POLICY: "builtin:locked" });
+  });
+
+  it("a handover carries the member's logical ID forward too - the scoped tmux launch clears env, so it cannot rely on inheriting it", async () => {
+    const res = await launcher().createSuccessor({
+      node: { id: "node-1", runtime: "codex", cwd: "/w", logicalId: "dev1-impl" },
+      departingSessionName: "dev-impl@rig",
+    });
+    expect(res.ok).toBe(true);
+    expect(respawnPane.mock.calls[0]![2].env).toMatchObject({ OPENRIG_AGENT_LOGICAL_ID: "dev1-impl" });
+  });
+
+  it("a staged runtime-switch successor's env carries the member's logical ID too", async () => {
+    const res = await launcher().stageSuccessor({
+      node: { id: "node-1", runtime: "codex", cwd: "/w", logicalId: "dev1-impl" },
+      canonicalSession: "dev-impl@rig", stagingSession: "openrig-switch-1", occupantGeneration: "gen-1",
+      onPaneCreated: () => {}, staged: { prepare: async () => [] },
+    });
+    expect(res.ok).toBe(true);
+    expect(createSession.mock.calls[0]![2]).toMatchObject({ OPENRIG_AGENT_LOGICAL_ID: "dev1-impl" });
   });
 
   it("MONEY PROOF (0.5.2-07): the successor's launch binding carries the SPEC-pinned model, not the runtime default", async () => {
@@ -971,6 +1036,41 @@ describe("SuccessorSessionLauncher", () => {
         nodeId: "node-1",
         launchWrapper: ["rtk", "--staged"],
       });
+    });
+  });
+
+  // A move back to the default login (a staged clear) starts the successor in a new session built from the seat's configured
+  // environment. A credential only the predecessor's session holds is never read into it; the daemon's configured default is.
+  describe("a staged clear's new session", () => {
+    const stage = (l: SuccessorSessionLauncher) => l.stageSuccessor({
+      node: { id: "node-1", runtime: "claude-code", cwd: "/w" },
+      canonicalSession: "dev-impl@rig",
+      stagingSession: "openrig-switch-1",
+      occupantGeneration: "gen-1",
+      onPaneCreated: () => {},
+      staged: { prepare: async () => [], binding: { accountHome: null, accountToken: null } },
+    });
+    const withDefault = (sessionEnv: Record<string, string>) => new SuccessorSessionLauncher({ createSession, listPanes, killSession,
+      respawnPane, setRemainOnExit, signalPaneProcess, isPaneDead, getDefaultShell, getPaneCommand, getSessionEnv,
+      setSessionEnv: vi.fn(async () => {}), unsetSessionEnv: vi.fn(async () => {}) } as unknown as TmuxAdapter, discoveryRepo, {
+      sessionEnv, newId: () => "01ABCDEFG", runtimeAdapters: { "claude-code": fakeAdapter("claude-code") },
+      readinessTimeoutMs: 50, sleep: async () => {}, exitPollMs: 1, exitTimeoutMs: 5 });
+
+    it("never carries a credential only the predecessor's session holds", async () => {
+      getSessionEnv.mockImplementation(async (_session: string, key: string) =>
+        key === "CLAUDE_CODE_OAUTH_TOKEN" ? "synthetic-predecessor-only" : undefined);
+      expect((await stage(launcher())).ok).toBe(true);
+      const env = createSession.mock.calls[0]![2] as Record<string, string>;
+      expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
+      expect(Object.values(env)).not.toContain("synthetic-predecessor-only");
+    });
+
+    it("carries the configured default's credential when the daemon forwards one", async () => {
+      getSessionEnv.mockImplementation(async (_session: string, key: string) =>
+        key === "CLAUDE_CODE_OAUTH_TOKEN" ? "synthetic-predecessor-only" : undefined);
+      expect((await stage(withDefault({ OPENRIG_HOME: "/home", HOME: "/daemon-home", CLAUDE_CODE_OAUTH_TOKEN: "synthetic-configured-default" }))).ok).toBe(true);
+      const env = createSession.mock.calls[0]![2] as Record<string, string>;
+      expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBe("synthetic-configured-default");
     });
   });
 });

@@ -52,6 +52,8 @@ export interface Node {
   /** #3416 (3): the seat's status line throttle in seconds (spec `statusline_throttle`, `rig seat set-statusline-throttle`);
    *  null/absent = none. */
   statuslineThrottle?: number | null;
+  /** #3871: a Claude seat's Remote Control at startup (spec `claude_remote_control`); null/absent = Claude decides. */
+  claudeRemoteControl?: boolean | null;
   /** OPR.0.7.0.7: the seat's explicit effort choice (rig seat set-effort); null = none. */
   effortChoice?: string | null;
   /** Explicit native account-home selection; a path only, not credential data. */
@@ -206,6 +208,8 @@ export type RigEvent =
       reason: string; operator: string | null }
   | { type: "node.effort_changed"; actorClass?: string; rigId: string; nodeId: string; logicalId: string; from: string | null; to: string | null; reason: string; operator: string | null }
   | { type: "node.statusline_throttle_changed"; rigId: string; nodeId: string; logicalId: string; from: number | null; to: number | null; reason: string; operator: string | null }
+  /** #4273: names only; the values stay in the seat's saved env. */
+  | { type: "node.env_changed"; rigId: string; nodeId: string; logicalId: string; set: string[]; unset: string[]; reason: string; operator: string | null }
   | { type: "node.permissions_to_changed"; rigId: string; nodeId: string; logicalId: string; from: string | null; to: string | null; reason: string; operator: string | null }
   | { type: "node.permission_rules_changed"; rigId: string; nodeId: string; from: unknown; to: unknown; actor: string; reason: string; effect: "future_launches_only" }
   | { type: "node.claude_auto_mode_changed"; rigId: string; nodeId: string; from: unknown; to: unknown; actor: string; reason: string; effect: "future_launches_only" }
@@ -224,7 +228,7 @@ export type RigEvent =
   | { type: "node.launched"; rigId: string; nodeId: string; logicalId: string; sessionName: string }
   | { type: "topology.roster_recorded"; rigId: string; intendedNodeIds: string[]; source: "materialized_topology" }
   // OPR.0.7.0.5 — in-place restart (same conversation, same pane). Started is persisted before any signal, so
-  // a request that waited behind it, or a restart that never recorded a result, is refused rather than repeated.
+  // a request that waited behind it is refused rather than repeated, and so is one while it runs in this daemon (#4628).
   | { type: "seat.restart_in_place_started"; rigId: string; nodeId: string; logicalId: string; sessionName: string; pane: string; paneShape: "shell_backed" | "direct_native"; oldPid: number; oldStartedAt: string | null; codexHome: string; reason: string; operator: string | null }
   | { type: "seat.restart_in_place_finished"; sessionId?: string; rigId: string; nodeId: string; logicalId: string; sessionName: string; outcome: "restarted_account_unverified" | "not_started" | "incomplete" | "native_unknown"; newPid: number | null; newStartedAt: string | null; codexHome: string; paneHeld: boolean; accountLinesAtRestart?: Record<string, number> | null; accountTextAtRestart?: { anchor: string[]; counts: Record<string, number> } | null; finishedAt: string }
   // #3766: a Claude seat's in-place restart, in the same journal as Codex's (overlapping-request sequencing reads both).
@@ -376,9 +380,11 @@ export type RigEvent =
   | { type: "node.startup_first_input_passed"; rigId: string; nodeId: string; sessionId: string; path: string; submission: "unconfirmed" }
   | { type: "node.startup_model_passed"; rigId: string; nodeId: string; sessionId: string; model: string; resume: boolean }
   | { type: "node.startup_ready"; rigId: string; nodeId: string; previousStatus?: "failed" | "attention_required"; submission?: { status: "unverified" | "staged"; reasons: string[]; warning?: string; diagnostics?: StartupSubmissionDiagnostic[] } }
-  | { type: "node.startup_failed"; rigId: string; nodeId: string; error: string; sessionId?: string; freshContextPending?: boolean; guidanceLaunchInstructions?: boolean; forkContextPending?: { parentToken: string; isRestore: boolean }; submissionDiagnostics?: StartupSubmissionDiagnostic[]; stage?: StartupFailureStage; hasPendingWork?: boolean; requestedResumeToken?: string | null; requestedResumeType?: string | null; probe?: import("./native-resume-probe-evidence.js").NativeResumeProbeEvidence;
+  | { type: "node.startup_failed"; rigId: string; nodeId: string; error: string; sessionId?: string; freshContextPending?: boolean; guidanceLaunchInstructions?: boolean; forkContextPending?: { parentToken: string; isRestore: boolean }; submissionDiagnostics?: StartupSubmissionDiagnostic[]; stage?: StartupFailureStage; hasPendingWork?: boolean; notContinuable?: string; requestedResumeToken?: string | null; requestedResumeType?: string | null; probe?: import("./native-resume-probe-evidence.js").NativeResumeProbeEvidence;
       /** A readiness failure's last readiness code; `returned_to_shell` means the harness left the pane as a proven idle shell. */
-      readinessCode?: string }
+      readinessCode?: string;
+      /** The exact fresh launch that can continue automatically once sign-in succeeds. */
+      signinContinuation?: import("./startup-orchestrator.js").SigninContinuation }
   // OPR.0.4.3.06 — startup proof (challenge-verified orientation). Append-only.
   // `node.startup_challenged` freezes this launch's challenge ground truth
   // (challengeId + contractHash; the expected answer is recomputed, never
@@ -520,6 +526,8 @@ export interface PersistedProjectionEntry {
   resourceType?: string;
   mergeStrategy?: string;
   target?: string;
+  /** The file a subagent is written to when another selected subagent's source file has its name (#4352). */
+  fileName?: string;
   /** A skill or supported runtime fragment whose resource follows today's source. */
   onRestore?: SkillOnRestore;
 }
@@ -732,7 +740,13 @@ export interface RestoreNodeResult {
   /** #3253: the seat was launched without its requested process limit (the request stays stored; a fresh launch
    *  applies it). */
   processLimits?: import("../adapters/tmux.js").SeatProcessLimitsNotice;
+  /** The model this launch was given for itself (`keepModel`) and selected for the seat, and the model it would otherwise
+   *  have used: the seat's saved model, else the snapshot's (null: the runtime's default). Selected, not proof of dispatch:
+   *  the seat's status says whether its agent started. The seat's saved model is unchanged. */
+  keptModel?: KeptModel;
 }
+
+export interface KeptModel { model: string; insteadOf: string | null }
 
 export type RestoreOutcome =
   | { ok: true; result: RestoreResult }
@@ -992,6 +1006,8 @@ export interface NodeInventoryEntry {
   tmuxAttachCommand: string | null;
   /** Structured server identity for clients that attach without a shell. */
   tmuxServerArgs?: string[];
+  /** Executable and prefix arguments for direct local attachment. */
+  tmuxCommand?: string[];
   /** Effective mode; inherited non-default sockets also have server arguments. */
   tmuxServerMode?: "inherit" | "isolated";
   resumeCommand: string | null;
@@ -1002,6 +1018,14 @@ export interface NodeInventoryEntry {
   latestError: string | null;
   /** The stage of this session's own startup failure, read only while startup needs attention (`harness_not_started`: no harness). */
   latestErrorStage?: string | null;
+  /** When the current session began (its session row, ISO UTC): a startup error from before it belongs to an earlier session. */
+  sessionStartedAt?: string | null;
+  /** Whether this session's owed startup can be continued (`rig seat continue`; POST /api/seat/continue/<seat>): the route's first
+   *  check passes (a binding with a tmux session, and Core holding its startup context), and the session hasn't ended, which the
+   *  route's live pane check would refuse. The route still checks the seat is ready (signed in) first. Null when no startup is owed. */
+  startupContinuable?: boolean | null;
+  /** Why not, when startupContinuable is false. */
+  startupContinuableReason?: string;
   // Extended fields
   model: string | null;
   /** The effort a managed launch sends: the seat's explicit choice, else the authored value.
@@ -1019,6 +1043,12 @@ export interface NodeInventoryEntry {
   resolvedSpecName: string | null;
   resolvedSpecVersion: string | null;
   resolvedSpecHash: string | null;
+  /** What the agent is for, for a person (its spec's summary, else its profile's), trimmed; any line breaks inside it are
+   *  kept. Null when neither declares one or the seat predates it. */
+  agentSummary: string | null;
+  /** The node's stored readable name: its rig spec member's `label:`, stored when the node is created, or the display name
+   *  `rig attach --display-name` gave a tmux attach, which replaces it. Null when it has none. */
+  label: string | null;
   cwd: string | null;
   restorePolicy: string | null;
   resumeType: string | null;
@@ -1032,6 +1062,7 @@ export interface NodeInventoryEntry {
   needsInputEvidence?: import("./activity-taxonomy.js").ArbitratedSeatState["needsInputEvidence"];
   agentActivity?: AgentActivity;
   contextUsage?: ContextUsage;
+  statusLineDecision?: StatusLineDecision;
   /** Health of the daemon-owned transcript capture for this seat. */
   transcriptIngest?: import("./transcript-store.js").TranscriptIngestHealth & {
     runtime: string | null;
@@ -1230,6 +1261,12 @@ export interface ImportSpec {
   version?: string;
 }
 
+/** #4314: the one stock spec a wrapper spec extends (`wraps:`), by the same kind of ref an import uses. */
+export interface WrapsSpec {
+  ref: string;
+  version?: string;
+}
+
 export interface StartupFile {
   /** Explicit per-seat role orientation; never inferred from the filename. */
   orientation?: "role";
@@ -1338,6 +1375,15 @@ export interface ProfileSpec {
     plugins: string[];
     runtimeResources: string[];
   };
+  /** #4314: selections a wrapper spec adds to this profile of its base (`adds.uses`); they are resolved in the wrapper's scope,
+   *  never merged into `uses`, so the base's own selections keep their meaning. */
+  adds?: {
+    skills: string[];
+    guidance: string[];
+    subagents: string[];
+    plugins: string[];
+    runtimeResources: string[];
+  };
   /**
    * Per-seat activity-detection tuning. `silenceWindowSeconds` is the
    * threshold below which terminal output reads as "terminal-active".
@@ -1355,6 +1401,8 @@ export interface AgentSpec {
   name: string;
   summary?: string;
   imports: ImportSpec[];
+  /** #4314: present on a wrapper spec: the one stock spec it extends. */
+  wraps?: WrapsSpec;
   defaults?: {
     runtime?: string;
     model?: string;
@@ -1397,6 +1445,8 @@ export interface LegacyRigSpecNode {
   processLimits?: import("./process-limits.js").SpecProcessLimits;
   /** #3416 (3): Claude members only, the status line throttle in seconds (`statusline_throttle`); 0 explicitly clears. */
   statuslineThrottle?: number;
+  /** #3871: Claude members only, `remoteControlAtStartup` in the launch's --settings (`claude_remote_control`). */
+  claudeRemoteControl?: boolean;
   cwd?: string;
   surfaceHint?: string;
   workspace?: string;
@@ -1529,6 +1579,8 @@ export interface RigSpecPodMember {
   processLimits?: import("./process-limits.js").SpecProcessLimits;
   /** #3416 (3): Claude members only, the status line throttle in seconds (`statusline_throttle`); 0 explicitly clears. */
   statuslineThrottle?: number;
+  /** #3871: Claude members only, `remoteControlAtStartup` in the launch's --settings (`claude_remote_control`). */
+  claudeRemoteControl?: boolean;
   /** #3395: the seat pool this member is the model of (`pool:`), stored on its node; `null` is `pool: {}`, which
    *  clears a stored block on re-apply; absent leaves it unchanged. */
   pool?: import("./seat-pool-spec.js").SeatPoolSpec | null;
@@ -1657,8 +1709,21 @@ export interface RigSpec {
   services?: RigServicesSpec;
   /** PL-007 Workspace Primitive — optional typed workspace declaration. */
   workspace?: WorkspaceSpec;
+  /** #4398: recurring watchdog jobs the rig owns (spec `watchdogs:`); see rigspec-watchdogs.ts. */
+  watchdogs?: RigSpecWatchdog[];
   pods: RigSpecPod[];
   edges: RigSpecCrossPodEdge[];
+}
+
+/** #4398: one entry of a rig's `watchdogs:` list. Only `periodic-reminder` can be declared in this version. */
+export interface RigSpecWatchdog {
+  /** Stable within the rig: the rig's name and this id are the job's identity across applies. */
+  id: string;
+  policy: "periodic-reminder";
+  /** `pod.member` in the same rig. */
+  target: string;
+  intervalSeconds: number;
+  message: string;
 }
 
 /** The validated source needed to recreate a fresh pod-aware seat. */
@@ -1912,6 +1977,7 @@ export type ContextUnknownReason =
   | "stale"
   | "session_mismatch"
   | "stale_generation"
+  | "ownership_unknown"
   | "no_data";
 
 /** Display-only configured budget. This is not an observed native compaction trigger. */
@@ -1920,6 +1986,20 @@ export interface ConfiguredContextBudget {
   usedPercentage: number | null;
   source: "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
 }
+
+/** The outcome of composing the settings actually sent to Claude. */
+export type StatusLineDecision = {
+  decision: "kept_custom";
+  layer?: "user" | "project" | "local" | "--settings";
+  collectorAdded: false;
+} | {
+  decision: "collector_added";
+  collectorAdded: true;
+} | {
+  decision: "unknown";
+  reason: "settings_unreadable" | "private_staging_failed" | "collector_unavailable" | "settings_disabled";
+  collectorAdded: false;
+};
 
 export interface ContextUsage {
   availability: ContextAvailability;

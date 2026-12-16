@@ -53,7 +53,10 @@ falls back to a desktop window or an SSH recipe.
 What an open does, in order:
 
 1. Each viewer is recorded first (`$OPENRIG_HOME/private/herdr-app/clients/`), then started by herdr-core outside
-   every tab (`hc run --bg --no-parent`, labelled `openrig.*`). A local viewer runs the view's tile for its seat, as in
+   every tab (`hc run --bg --no-parent --keep`, labelled `openrig.*`). It runs from its own small file in
+   `$OPENRIG_HOME/private/herdr-app/tiles/`, which tells herdr-core how to start it again (an OSC 7577 resume record),
+   so when herdr-core loses it (a core restart, a reboot, a signal other than `hc kill`), the same viewer comes back in
+   the same cell. A local viewer runs the view's tile for its seat, as in
    [terminal sessions](terminal-sessions.md): it shows the seat. An interactive cell starts with the read-only tile and
    takes no input until herdr-app has shown the view (step 3); then its writable tile takes over and attaches to the
    seat with plain tmux. A read-only cell only shows. A seat on another host opens as its own ssh attachment, writable
@@ -73,7 +76,21 @@ What an open does, in order:
    reports a view herdr-app hasn't confirmed as unconfirmed, not opened; its viewers keep running and it stays in the
    Rig layout, and its local interactive cells take input once herdr-app shows it. OpenRig keeps watching for 10
    minutes, across a daemon restart; if herdr-app hasn't shown it by then, each local interactive cell says so, takes
-   no input, and names the command that opens the view again (`rig terminal open <view> --provider herdr-app`).
+   no input, and names the command that opens the view again (`rig terminal open <view> --provider herdr-app`). A cell
+   whose window ends while the open waits for herdr-app stays closed too: the open reports that seat as unconfirmed,
+   and opening the view again replaces it. When herdr-app shows the view just as a cell's window ends, OpenRig may
+   finish writing that cell's gate file only after the deadline. The cell may have seen the file in time and started
+   taking input, and removing the file wouldn't undo that, so the file stays and whether the cell takes input is
+   unknown. The open reports that seat as unconfirmed with that reason, never as opened or as closed. OpenRig records
+   it the same way when herdr-app shows the view later, and opening the view again replaces it.
+
+Opening the same view again shows the view it opened before, and starts nothing, while each of its viewers still runs
+and shows the same seats in the same order. A viewer OpenRig can't verify at that moment (herdr-core doesn't answer,
+or a viewer herdr-core restarted can't be told apart yet) is left as it is, and the open reports its seat as
+unconfirmed, not opened. Otherwise (a viewer ended, a seat joined or left, a cell gave up waiting for herdr-app), the
+open starts a new view and, once that shows, closes the earlier one as a close does. If herdr-app hasn't shown the new
+view by the end of the open, the earlier one stays, and OpenRig closes it at its first reconcile after herdr-app shows
+the new one (a live viewer on any of its pages). Only the earlier opens of that same view are reused or closed this way.
 
 Other layouts and other herdr-app windows don't show Rig views. Each window (app home) has its own.
 
@@ -117,11 +134,24 @@ rig terminal close <rv-id> [--app-home <dir>]     # the id is in the open result
 
 The view's cells leave `rig.json` first. A viewer ends only after herdr-app confirms it shows a layout without it, or
 when the Rig layout isn't shown (herdr-app then reads the new file when it is). Only viewers OpenRig started (its
-record, its labels and its exact command all match) are ended. Seats are never touched. Anything uncertain is left
-running and named in the result.
+record, its labels and its exact command all match, or, for a viewer herdr-core restarted, its process, below) are
+ended. Seats are never touched. Anything uncertain is left running and named in the result. A viewer herdr-core
+restarted that can't be told apart yet (below) stays on OpenRig's list to end: a later reconcile ends it once it's
+verifiably the viewer, and never ends anything else.
 
-If a viewer ends some other way (killed outside OpenRig, herdr-core restarted), OpenRig rewrites its cell as an
-ended cell straight away. Views OpenRig recorded keep that owner across a daemon restart: when the daemon starts, it
+If a viewer ends some other way (killed outside OpenRig), OpenRig rewrites its cell as an ended cell straight away. A
+viewer herdr-core restarts comes back by itself. herdr-core then reports the terminal's command as its shell, whether
+the viewer came back or a plain shell did, so OpenRig looks at the process itself: a viewer's wrapper is its terminal's
+own process until the terminal ends, with the viewer's id on its command line, also while it waits after its tile ends or
+its gate's window does (that wait is the wrapper's child). So OpenRig reads the process at the pid herdr-core reports
+from the OS process table. A program that was given the same pid number later isn't the viewer. If the viewer's file
+in `tiles/` was removed, herdr-core 0.1.23 still runs the recorded resume, which fails, and the terminal ends: OpenRig
+records the viewer as ended, its cell says so, and opening the view again starts a new one. A herdr-core that brings
+back a plain shell in that case instead is shown no longer in the cell; OpenRig leaves the shell running in herdr-core
+and says so. Any other terminal OpenRig can't recognise as its
+viewer yet (a resume still on its way to the viewer, a process table that can't be read, or a herdr-core that doesn't
+read OSC 7577 resume records; 0.1.23 does) keeps its cell, is said once, and is looked at again at the next reconcile.
+Views OpenRig recorded keep that owner across a daemon restart: when the daemon starts, it
 reconciles each app home it has views in (a viewer that ended while it was down is rewritten then) and finishes any
 pending ends. If `hc events` can't run (herdr-core missing or down), the watcher tries again after 5 s, then waits
 twice as long each time, up to 5 minutes. Stopping the daemon ends only its own `hc events` watcher and timers; viewers
@@ -158,12 +188,12 @@ markers): its preview says "Opens in this machine's herdr-core (<host>)".
 Limits:
 - Nothing on the daemon's machine can see the window, so OpenRig never reports a view as seen.
 - herdr's labels give each seat a tab, with no split direction, sizes or order of OpenRig's choosing.
-- Once a window adopts a viewer, herdr-core keeps it. If herdr-core then loses the viewer's program (a core restart, a
-  reboot, or a signal other than `hc kill`, such as an out-of-memory kill), it brings the terminal back as a plain
-  shell in the same tab. The daemon logs that as soon as it notices, or at its next start if it was down ("<seat>:
-  viewer <t> came back as a plain shell after herdr-core lost its program …"), leaves the shell running and never types
-  into it. Close its tab.
-- Before any window has adopted a view, keep isn't on, so a reboot then doesn't bring its viewers back.
+- Each viewer is kept from its start, so if herdr-core loses its program (a core restart, a reboot, or a signal other
+  than `hc kill`, such as an out-of-memory kill), the same viewer starts again in the same tab. Without its file in
+  `tiles/`, herdr-core 0.1.23 ends the terminal, and the viewer is recorded as ended (as above). If a herdr-core brings the
+  terminal back as a plain shell instead, the daemon logs that as soon as it notices, or at its next start
+  if it was down ("<seat>: viewer <t> came back as a plain shell after herdr-core lost its program …"), leaves the shell
+  running and never types into it. Close its tab.
 - A window that is there but doesn't answer isn't placed past: the open fails, as before.
 
 ## Which herdr-core

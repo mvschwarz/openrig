@@ -5,6 +5,7 @@ import { usableCommunityNativeRef } from "./community-harness-launch-result.js";
 import { isCommunityHarnessRuntime } from "./built-in-runtimes.js";
 import { validateSessionFileFormat } from "./resume-token-validation.js";
 import { parseSqliteUtcMs } from "./sqlite-time.js";
+import { eventsRewriteCount } from "./event-rewrites.js";
 import { AGENT_RUNNER_HOSTED_PI_RPC, SessionRegistry, physicalSessionName, recordedRunner, sessionCommunityRunnerSelect } from "./session-registry.js";
 import { claudeProviderFailureReason, isClaudeRateLimitHook } from "./provider/claude-interruption.js";
 import type Database from "better-sqlite3";
@@ -88,24 +89,41 @@ interface EventPayloadRow {
 
 /** How many of a node's newest hook records a restart-restore orders by the emitter's own sequence. */
 const SOURCE_ORDER_WINDOW = 200;
-const MAX_READ_CACHE_ENTRIES = 2048;
+/** How far back an answered-wait read goes at most, in hook records from the newest, and one page of that read. A wait
+ *  that started more records back than the cap counts as none, as an unreadable one. */
+const PERSON_WAIT_READ_CAP = 10_000;
+const PERSON_WAIT_PAGE = 500;
 
-type CachedActivityRecord = { seq: number; payload: ReturnType<typeof parseActivityPayload> } | null;
-
-function setBoundedCache<K, V>(cache: Map<K, V>, key: K, value: V): void {
-  if (!cache.has(key) && cache.size >= MAX_READ_CACHE_ENTRIES) {
-    const oldest = cache.keys().next().value;
-    if (oldest !== undefined) cache.delete(oldest);
-  }
-  cache.set(key, value);
-}
+/** The identity of a node's window of newest hook records: how many there are and the seqs at its two ends, read from
+ *  idx_events_node_type_seq alone (no payload is read), plus the count of event rewrites. A node's hook records are
+ *  only appended (which moves the newest end) or rewritten and removed by queue erasure (which notes it). */
+export const WINDOW_KEY_SQL = `SELECT count(*) AS n, min(seq) AS lo, max(seq) AS hi FROM (
+    SELECT seq FROM events WHERE node_id = ? AND type = 'agent.activity' ORDER BY seq DESC LIMIT ${SOURCE_ORDER_WINDOW})`;
+/** Past this many remembered window reads the memo starts over. There is one entry per node, session and read; a
+ *  session entry holds at most SOURCE_ORDER_WINDOW payloads, so this also bounds the memory it can hold. */
+const WINDOW_MEMO_MAX = 512;
+/** The newest record of the window by the emitter's order, for one session when named. */
+const LATEST_BY_SOURCE_ORDER_SQL = `
+        SELECT payload, seq FROM (
+          SELECT payload, seq FROM events
+          WHERE node_id = ? AND type = 'agent.activity'
+          ORDER BY seq DESC LIMIT ${SOURCE_ORDER_WINDOW})
+        WHERE (? IS NULL OR json_extract(payload, '$.sessionName') = ?)
+        ORDER BY json_extract(payload, '$.activity.eventAt') DESC,
+          COALESCE(json_extract(payload, '$.activity.sourceSequence'), 0) DESC, seq DESC`;
+/** One session's records of the window, newest first by the emitter's order. */
+const SESSION_WINDOW_SQL = `
+      SELECT payload FROM (
+        SELECT payload, seq FROM events
+        WHERE node_id = ? AND type = 'agent.activity'
+        ORDER BY seq DESC LIMIT ${SOURCE_ORDER_WINDOW})
+      WHERE json_extract(payload, '$.sessionName') = ?
+      ORDER BY json_extract(payload, '$.activity.eventAt') DESC,
+        COALESCE(json_extract(payload, '$.activity.sourceSequence'), 0) DESC, seq DESC`;
 
 export class AgentActivityStore {
   private readonly permissionStops: PermissionStopObservations;
   private readonly elicitations: PermissionStopObservations;
-  private readonly sourceOrderCache = new Map<string, { maxSeq: number | null; record: CachedActivityRecord }>();
-  private readonly arrivalCache = new Map<string, { maxSeq: number | null; record: CachedActivityRecord }>();
-  private readonly providerFailureCache = new Map<string, { maxSeq: number | null; activity: AgentActivity | null }>();
   readonly db: Database.Database;
   private readonly eventBus: EventBus;
   private readonly now: () => Date;
@@ -114,6 +132,9 @@ export class AgentActivityStore {
   private readonly resolveOccupantGeneration?: (nodeId: string) => string | null;
   private readonly isRegisteredOccupantGeneration?: (nodeId: string, generation: string) => boolean;
   private readonly isOccupantContinuedByAdoption?: (nodeId: string, generation: string) => boolean;
+  /** Rows of window reads by read and node, with the window key they were read under. Only rows are kept: occupant,
+   *  freshness and time decisions are made from them on every call. */
+  private readonly windowMemo = new Map<string, { key: string; rows: unknown[] }>();
 
   constructor(deps: AgentActivityStoreDeps) {
     this.db = deps.db;
@@ -282,7 +303,6 @@ export class AgentActivityStore {
       runtime: activity.runtime ?? session.runtime,
       activity,
     });
-    this.invalidateNodeReadCache(session.node_id);
 
     // #4219: the readings around a compaction the seat's session reported (the event is the record; the count is derived).
     // A report from a session known to be another seat's is not this seat's compaction.
@@ -446,8 +466,9 @@ export class AgentActivityStore {
    *  prompt hook: then one prompt can't be told from the next. Read in the emitter's order, as the latest hook is. */
   findPermissionPromptStart(input: { sessionName: string; generation: string }): string | null {
     if (!input.generation) return null;
-    const nodeId = this._resolveSession({ sessionName: physicalSessionName(this.db, input.sessionName) })?.node_id;
-    if (!nodeId) return null;
+    const session = this._resolveSession({ sessionName: physicalSessionName(this.db, input.sessionName) });
+    if (!session) return null;
+    const nodeId = session.node_id;
     const rows = this.db.prepare(`
       SELECT payload FROM (
         SELECT payload, seq FROM events
@@ -458,18 +479,98 @@ export class AgentActivityStore {
     let start: AgentActivity | null = null;
     for (const row of rows) {
       const activity = parseActivityPayload(row.payload)?.activity;
-      if (!activity || activity.generation !== input.generation) break;
-      const request = activity.rawEvent === "PermissionRequest";
-      if (!request && !(activity.rawEvent === "Notification" && activity.rawSubtype === "permission_prompt")) {
-        if (activity.rawEvent === "PermissionPromptConfirmed") continue;
-        break;
-      }
+      if (!activity || activity.generation !== input.generation || !permissionPromptHook(activity, session.runtime)) break;
+      // A confirmation read from the pane joins the run without starting a prompt.
+      if (activity.rawEvent === "PermissionPromptConfirmed") continue;
       // The nearest request owns every notification after it in the run, however many; with no request before the run's
       // boundary, the newest notification stands for the prompt, so notification-only prompts stay apart.
-      if (request) { start = activity; break; }
+      if (activity.rawEvent === "PermissionRequest") { start = activity; break; }
       start ??= activity;
     }
     return start?.eventAt ?? null;
+  }
+
+  /** How long the seat waited at permission prompts the person has since answered, counting only the part inside
+   *  [sinceMs, untilMs], and when the latest of those waits ended. A wait starts at a hook that shows the seat at a
+   *  permission prompt (permissionPromptHook, as the ladder's "blocked" reads it) and ends at the same occupant's next hook
+   *  that shows it running or idle, or that clears the prompt. A wait still open, one another occupant's hook ends, and a
+   *  request no prompt hook confirmed aren't counted: not knowing isn't an answer. The read covers the whole range, however
+   *  many hooks followed the wait, up to PERSON_WAIT_READ_CAP records back. Null when no answered wait falls inside it. */
+  endedPersonWaits(input: { sessionName: string; sinceMs: number; untilMs: number }): { waitedMs: number; lastEndedAt: string } | null {
+    if (!(input.untilMs > input.sinceMs)) return null;
+    const session = this._resolveSession({ sessionName: physicalSessionName(this.db, input.sessionName) });
+    if (!session) return null;
+    // The waits are reused while the node's window is unchanged (windowRows): a claim that reads stalled is read on every
+    // view. Each call counts them up to its own end.
+    const waits = this.windowRows(`answered-waits:${input.sinceMs}`, session.node_id, null,
+      () => this.answeredWaits(session.node_id, session.runtime, input.sinceMs));
+    let waitedMs = 0;
+    let lastEndedAt: string | null = null;
+    for (const wait of waits) {
+      const counted = Math.min(wait.endMs, input.untilMs) - Math.max(wait.startMs, input.sinceMs);
+      if (counted > 0) { waitedMs += counted; lastEndedAt = wait.endedAt; }
+    }
+    return waitedMs > 0 && lastEndedAt ? { waitedMs, lastEndedAt } : null;
+  }
+
+  /** The node's answered waits that end after sinceMs, in the emitter's order (endedPersonWaits). Read back from the newest
+   *  record past sinceMs, then SOURCE_ORDER_WINDOW records more: a prompt already open there, and records that arrived out
+   *  of order. Not a fixed count of recent records: a claim's anchor stays put while later hooks arrive, and a count would
+   *  let them push an answered wait out of the read. */
+  private answeredWaits(nodeId: string, runtime: string | null, sinceMs: number): Array<{ startMs: number; endMs: number; endedAt: string }> {
+    const page = this.db.prepare(`SELECT seq, payload FROM events WHERE node_id = ? AND type = 'agent.activity' AND seq < ?
+      ORDER BY seq DESC LIMIT ${PERSON_WAIT_PAGE}`);
+    const hooks: Array<{ activity: AgentActivity; generation: string; at: number; order: number; seq: number }> = [];
+    let before = 0, read = 0, cursor = Number.MAX_SAFE_INTEGER;
+    while (before < SOURCE_ORDER_WINDOW && read < PERSON_WAIT_READ_CAP) {
+      const rows = page.all(nodeId, cursor) as Array<{ seq: number; payload: string }>;
+      if (!rows.length) break;
+      for (const row of rows) {
+        cursor = row.seq;
+        read++;
+        const activity = parseActivityPayload(row.payload)?.activity;
+        // As the prompt start reads it: a stored hook with the generation it carried. A record without one can't be tied
+        // to an occupant, so it neither starts nor ends a wait.
+        if (!activity || typeof activity.generation !== "string" || !activity.generation || !activity.eventAt) continue;
+        const at = Date.parse(activity.eventAt);
+        if (!Number.isFinite(at)) continue;
+        if (at < sinceMs) before++;
+        const order = Number(activity.sourceSequence ?? 0);
+        hooks.push({ activity, generation: activity.generation, at, order: Number.isFinite(order) ? order : 0, seq: row.seq });
+      }
+    }
+    // In the emitter's order: its time, then its own sequence, then arrival.
+    hooks.sort((a, b) => a.at - b.at || a.order - b.order || a.seq - b.seq);
+    const waits: Array<{ startMs: number; endMs: number; endedAt: string }> = [];
+    // An open wait: the segments the pane showed, and the one still accruing (`since`, null while the pane can't be read).
+    // It's an answered wait only once the same occupant's clear, running or idle hook ends it; that hook is when it was answered.
+    let open: { generation: string; segments: Array<[number, number]>; since: number | null } | null = null;
+    for (const { activity, generation, at } of hooks) {
+      const state = hookEventState(activity.rawEvent, activity.rawSubtype, runtime, activity.communityRunner === true, activity.piRpc === true);
+      // A Codex request confirmed only because its pane couldn't be read (subtype "unverified") still reads "blocked" to the
+      // ladder, which holds input on unknown. For credit, unknown counts as no wait: it never opens one, and in an open one it
+      // stops the credit without answering it (the seen part counts, the unknown part doesn't). A later shown confirmation
+      // resumes the credit in the same wait.
+      const unverified = activity.rawEvent === "PermissionPromptConfirmed" && activity.rawSubtype === "unverified";
+      if (state === "needs_input" && permissionPromptHook(activity, runtime) === "prompt" && !unverified) {
+        if (!open || open.generation !== generation) open = { generation, segments: [], since: at };
+        else if (open.since === null) open.since = at;
+        continue;
+      }
+      if (!open) continue;
+      if (generation !== open.generation) { open = null; continue; }
+      if (unverified) {
+        if (open.since !== null) { open.segments.push([open.since, at]); open.since = null; }
+        continue;
+      }
+      if (activity.rawEvent !== "PermissionPromptCleared" && state !== "running" && state !== "idle") continue;
+      if (open.since !== null) open.segments.push([open.since, at]);
+      if (at > sinceMs) {
+        for (const [startMs, endMs] of open.segments) if (endMs > startMs) waits.push({ startMs, endMs, endedAt: activity.eventAt! });
+      }
+      open = null;
+    }
+    return waits;
   }
 
   getLatestForNode(input: {
@@ -484,7 +585,12 @@ export class AgentActivityStore {
     const nodeId = input.nodeId ?? (input.sessionName ? this._resolveSession({ sessionName: input.sessionName })?.node_id : null);
     if (!nodeId) return null;
 
-    const record = input.order === "source" ? this.latestBySourceOrder(nodeId, input.sessionName ?? null) : this.latestByArrival(nodeId);
+    const record = input.order === "source" ? this.latestBySourceOrder(nodeId, input.sessionName ?? null) : (() => {
+      const row = this.db.prepare(
+        "SELECT payload, seq FROM events WHERE node_id = ? AND type = 'agent.activity' ORDER BY seq DESC LIMIT 1"
+      ).get(nodeId) as (EventPayloadRow & { seq: number }) | undefined;
+      return row ? { seq: row.seq, payload: parseActivityPayload(row.payload) } : null;
+    })();
     if (!record?.payload?.activity) return null;
     const payload = record.payload;
     const activity = { ...record.payload.activity, eventSeq: record.seq };
@@ -577,14 +683,7 @@ export class AgentActivityStore {
    *  skipped, never deciding this one's hold. Throws when the store can't be read, or when a limit may still be in force
    *  but a record that would decide it can't be shown to be this occupant's; the caller reads the seat as unknown then. */
   latestHeldUsageLimit(input: { nodeId: string; sessionName: string; runtime: string }): AgentActivity | null {
-    const rows = this.db.prepare(`
-      SELECT payload FROM (
-        SELECT payload, seq FROM events
-        WHERE node_id = ? AND type = 'agent.activity'
-        ORDER BY seq DESC LIMIT ${SOURCE_ORDER_WINDOW})
-      WHERE json_extract(payload, '$.sessionName') = ?
-      ORDER BY json_extract(payload, '$.activity.eventAt') DESC,
-        COALESCE(json_extract(payload, '$.activity.sourceSequence'), 0) DESC, seq DESC`).all(input.nodeId, input.sessionName) as EventPayloadRow[];
+    const rows = this.sessionWindow(input.nodeId, input.sessionName);
     let live: string | null = null;
     try { live = this.resolveOccupantGeneration?.(input.nodeId) ?? null; } catch { /* unknown: no record can be shown to be this occupant's */ }
     let uncertain = false;
@@ -636,36 +735,6 @@ export class AgentActivityStore {
     }
   }
 
-  private latestActivitySeq(nodeId: string): number | null {
-    const row = this.db.prepare(
-      "SELECT seq FROM events WHERE node_id = ? AND type = 'agent.activity' ORDER BY seq DESC LIMIT 1",
-    ).get(nodeId) as { seq: number } | undefined;
-    return row?.seq ?? null;
-  }
-
-  private invalidateNodeReadCache(nodeId: string): void {
-    this.arrivalCache.delete(nodeId);
-    const prefix = `${nodeId}\0`;
-    for (const key of this.sourceOrderCache.keys()) {
-      if (key.startsWith(prefix)) this.sourceOrderCache.delete(key);
-    }
-    for (const key of this.providerFailureCache.keys()) {
-      if (key.startsWith(prefix)) this.providerFailureCache.delete(key);
-    }
-  }
-
-  private latestByArrival(nodeId: string): CachedActivityRecord {
-    const maxSeq = this.latestActivitySeq(nodeId);
-    const cached = this.arrivalCache.get(nodeId);
-    if (cached && cached.maxSeq === maxSeq) return cached.record;
-    const row = maxSeq === null ? undefined : this.db.prepare(
-      "SELECT payload, seq FROM events WHERE node_id = ? AND type = 'agent.activity' ORDER BY seq DESC LIMIT 1",
-    ).get(nodeId) as (EventPayloadRow & { seq: number }) | undefined;
-    const record: CachedActivityRecord = row ? { seq: row.seq, payload: parseActivityPayload(row.payload) } : null;
-    setBoundedCache(this.arrivalCache, nodeId, { maxSeq, record });
-    return record;
-  }
-
   /** The newest of a node's hook records by the emitter's order (time, then its sequence), for one session when named.
    *  Not by arrival: a runner's posts aren't awaited, so older ones can land after a newer one. Only the node's newest
    *  SOURCE_ORDER_WINDOW records to arrive are ordered, and the session is chosen from those: a runner's heartbeat grows
@@ -674,43 +743,42 @@ export class AgentActivityStore {
   private latestBySourceOrder(nodeId: string, sessionName: string | null,
     accept?: (payload: ReturnType<typeof parseActivityPayload>) => boolean): { seq: number; payload: ReturnType<typeof parseActivityPayload> } | null {
     try {
-      if (!accept) {
-        const maxSeq = this.latestActivitySeq(nodeId);
-        // Keep null (node-wide read) distinct from "" (empty sessionName filter).
-        const cacheKey = sessionName === null ? `${nodeId}\0` : `${nodeId}\0${sessionName}\0`;
-        const cached = this.sourceOrderCache.get(cacheKey);
-        if (cached && cached.maxSeq === maxSeq) return cached.record;
-        if (maxSeq === null) {
-          setBoundedCache(this.sourceOrderCache, cacheKey, { maxSeq, record: null });
-          return null;
-        }
-        const row = this.db.prepare(`
-          SELECT payload, seq FROM (
-            SELECT payload, seq FROM events
-            WHERE node_id = ? AND type = 'agent.activity'
-            ORDER BY seq DESC LIMIT ${SOURCE_ORDER_WINDOW})
-          WHERE (? IS NULL OR json_extract(payload, '$.sessionName') = ?)
-          ORDER BY json_extract(payload, '$.activity.eventAt') DESC,
-            COALESCE(json_extract(payload, '$.activity.sourceSequence'), 0) DESC, seq DESC
-          LIMIT 1`).get(nodeId, sessionName, sessionName) as (EventPayloadRow & { seq: number }) | undefined;
-        const record: CachedActivityRecord = row ? { seq: row.seq, payload: parseActivityPayload(row.payload) } : null;
-        setBoundedCache(this.sourceOrderCache, cacheKey, { maxSeq, record });
-        return record;
-      }
-      const rows = this.db.prepare(`
-        SELECT payload, seq FROM (
-          SELECT payload, seq FROM events
-          WHERE node_id = ? AND type = 'agent.activity'
-          ORDER BY seq DESC LIMIT ${SOURCE_ORDER_WINDOW})
-        WHERE (? IS NULL OR json_extract(payload, '$.sessionName') = ?)
-        ORDER BY json_extract(payload, '$.activity.eventAt') DESC,
-          COALESCE(json_extract(payload, '$.activity.sourceSequence'), 0) DESC, seq DESC`).iterate(nodeId, sessionName, sessionName) as IterableIterator<EventPayloadRow & { seq: number }>;
+      const rows = accept
+        ? this.db.prepare(LATEST_BY_SOURCE_ORDER_SQL).iterate(nodeId, sessionName, sessionName) as IterableIterator<EventPayloadRow & { seq: number }>
+        : this.windowRows("latest", nodeId, sessionName, () =>
+          this.db.prepare(`${LATEST_BY_SOURCE_ORDER_SQL} LIMIT 1`).all(nodeId, sessionName, sessionName) as Array<EventPayloadRow & { seq: number }>);
       for (const row of rows) {
         const payload = parseActivityPayload(row.payload);
-        if (accept(payload)) return { seq: row.seq, payload };
+        if (!accept || accept(payload)) return { seq: row.seq, payload };
       }
       return null;
     } catch { return null; } // An unreadable window cannot prove which activity is current.
+  }
+
+  /** One session's records of a node's window, newest first by the emitter's order (SESSION_WINDOW_SQL), remembered
+   *  while the window is unchanged. */
+  private sessionWindow(nodeId: string, sessionName: string): EventPayloadRow[] {
+    return this.windowRows("session", nodeId, sessionName, () =>
+      this.db.prepare(SESSION_WINDOW_SQL).all(nodeId, sessionName) as EventPayloadRow[]);
+  }
+
+  /** The rows `read` returns for a node's window, reused while the window key (WINDOW_KEY_SQL) is unchanged. The key is
+   *  one bounded read of the seq index; the window read it saves reads and orders up to SOURCE_ORDER_WINDOW payloads. */
+  private windowRows<T>(read: string, nodeId: string, sessionName: string | null, load: () => T[]): T[] {
+    // Inside an open transaction a read can see rows a rollback takes back, and a later insert can reuse their seqs.
+    if (this.db.inTransaction) return load();
+    let k: { n: number; lo: number | null; hi: number | null };
+    // A key that can't be read proves nothing about a remembered window: read the window itself, and keep nothing.
+    try { k = this.db.prepare(WINDOW_KEY_SQL).get(nodeId) as typeof k; } catch { return load(); }
+    const key = `${k.n}:${k.lo}:${k.hi}:${eventsRewriteCount()}`;
+    // No session filter and an empty one read differently, so they keep different slots.
+    const slot = `${read}\u0000${nodeId}\u0000${sessionName === null ? "*" : `=${sessionName}`}`;
+    const memo = this.windowMemo.get(slot);
+    if (memo && memo.key === key) return memo.rows as T[];
+    const rows = load();
+    if (this.windowMemo.size >= WINDOW_MEMO_MAX) this.windowMemo.clear();
+    this.windowMemo.set(slot, { key, rows });
+    return rows;
   }
 
   /** The occupant verdict getLatestForNode gives a record (W2a-1, above): a demoted row when the record isn't the
@@ -775,43 +843,22 @@ export class AgentActivityStore {
     const sessionName = physicalSessionName(this.db, input.sessionName);
     const nodeId = input.nodeId ?? this._resolveSession({ sessionName })?.node_id;
     if (!nodeId) return null;
-    const maxSeq = this.latestActivitySeq(nodeId);
-    const cacheKey = `${nodeId}\0${sessionName}`;
-    const cached = this.providerFailureCache.get(cacheKey);
-    let candidate: AgentActivity | null;
-    if (cached && cached.maxSeq === maxSeq) {
-      candidate = cached.activity;
-    } else {
-      candidate = null;
-      if (maxSeq !== null) {
-        const rows = this.db.prepare(`
-          SELECT payload FROM (
-            SELECT payload, seq FROM events
-            WHERE node_id = ? AND type = 'agent.activity'
-            ORDER BY seq DESC LIMIT ${SOURCE_ORDER_WINDOW})
-          WHERE json_extract(payload, '$.sessionName') = ?
-          ORDER BY json_extract(payload, '$.activity.eventAt') DESC,
-            COALESCE(json_extract(payload, '$.activity.sourceSequence'), 0) DESC, seq DESC`).iterate(nodeId, sessionName) as IterableIterator<EventPayloadRow>;
-        for (const row of rows) {
-          const activity = parseActivityPayload(row.payload)?.activity;
-          if (!activity) continue;
-          if (activity.state === "running" || activity.state === "needs_input"
-            || activity.rawEvent === "Stop" || activity.rawEvent === "PostToolBatch") break;
-          if (activity.rawEvent !== "StopFailure") continue;
-          const reason = claudeProviderFailureReason(activity.runtime, activity.rawEvent, activity.rawSubtype);
-          if ((reason !== "provider_auth_error" && reason !== "provider_billing_error") || activity.reason !== reason) break;
-          candidate = activity;
-          break;
-        }
-      }
-      setBoundedCache(this.providerFailureCache, cacheKey, { maxSeq, activity: candidate });
+    const rows = this.sessionWindow(nodeId, sessionName);
+    for (const row of rows) {
+      const activity = parseActivityPayload(row.payload)?.activity;
+      if (!activity) continue;
+      if (activity.state === "running" || activity.state === "needs_input"
+        || activity.rawEvent === "Stop" || activity.rawEvent === "PostToolBatch") return null;
+      if (activity.rawEvent !== "StopFailure") continue;
+      const reason = claudeProviderFailureReason(activity.runtime, activity.rawEvent, activity.rawSubtype);
+      if ((reason !== "provider_auth_error" && reason !== "provider_billing_error") || activity.reason !== reason) return null;
+      const referenceTime = input.now ?? this.now();
+      const verdict = this.occupantVerdict(nodeId, activity, referenceTime);
+      if ("demoted" in verdict) return null;
+      return { ...activity, sampledAt: referenceTime.toISOString(), fallback: false, stale: false,
+        generationProvenance: verdict.provenance };
     }
-    if (!candidate) return null;
-    const referenceTime = input.now ?? this.now();
-    const verdict = this.occupantVerdict(nodeId, candidate, referenceTime);
-    if ("demoted" in verdict) return null;
-    return { ...candidate, sampledAt: referenceTime.toISOString(), fallback: false, stale: false,
-      generationProvenance: verdict.provenance };
+    return null;
   }
 
   /** W2a-1 — the dead-tenure verdict: the claim's occupant generation is REGISTERED FOR THIS NODE and
@@ -917,18 +964,43 @@ export class AgentActivityStore {
 
 /** Whether this occupant's runtime hooks have already reported, read from the node's retained activity. Only a hook
  *  stamped with a generation `fromThisOccupant` accepts counts: an unstamped one can't be told from a previous
- *  occupant's. The source-ordering window doesn't apply: later historical hooks must not hide this occupant's report. */
+ *  occupant's. The source-ordering window doesn't apply: later historical hooks must not hide this occupant's report.
+ *
+ *  Each distinct text generation the node's runtime hooks reported is offered to `fromThisOccupant`, in generation
+ *  order, until one is accepted. idx_events_runtime_hook_generation (migration 222) holds exactly those rows keyed by
+ *  generation, so each step is one index seek: a node with a long history and no accepted generation costs a few
+ *  seeks rather than a walk of every activity row it ever recorded. */
 export function occupantRuntimeHookRecorded(db: Database.Database, nodeId: string, fromThisOccupant: (generation: string) => boolean): boolean {
-  // SQLite streams DISTINCT generations in seq order through the existing node/type/seq index, so a match can stop early.
-  const rows = db.prepare(`SELECT DISTINCT json_extract(payload, '$.activity.generation') AS generation
-    FROM events WHERE node_id = ? AND type = 'agent.activity'
-      AND json_valid(payload) AND json_extract(payload, '$.activity.evidenceSource') = 'runtime_hook'
-      AND json_type(payload, '$.activity.generation') = 'text'
-    ORDER BY seq DESC`).iterate(nodeId) as IterableIterator<{ generation: string }>;
-  for (const row of rows) {
+  const first = db.prepare(RUNTIME_HOOK_FIRST_GENERATION_SQL);
+  const next = db.prepare(RUNTIME_HOOK_NEXT_GENERATION_SQL);
+  for (let row = first.get(nodeId) as { generation: string | null } | undefined; row?.generation != null;
+    row = next.get(nodeId, row.generation) as { generation: string | null } | undefined) {
     if (fromThisOccupant(row.generation)) return true;
   }
   return false;
+}
+
+// The WHERE terms repeat the index's own, so SQLite can use the partial index; INDEXED BY holds it there, since the
+// planner otherwise prefers the node/type/seq index's two equality terms.
+const RUNTIME_HOOK_GENERATION = `json_extract(payload, '$.activity.generation')`;
+const RUNTIME_HOOK_ROWS = `FROM events INDEXED BY idx_events_runtime_hook_generation
+  WHERE node_id = ? AND type = 'agent.activity' AND json_valid(payload)
+    AND json_extract(payload, '$.activity.evidenceSource') = 'runtime_hook'
+    AND json_type(payload, '$.activity.generation') = 'text'`;
+const RUNTIME_HOOK_FIRST_GENERATION_SQL = `SELECT MIN(${RUNTIME_HOOK_GENERATION}) AS generation ${RUNTIME_HOOK_ROWS}`;
+const RUNTIME_HOOK_NEXT_GENERATION_SQL = `SELECT MIN(${RUNTIME_HOOK_GENERATION}) AS generation ${RUNTIME_HOOK_ROWS}
+    AND ${RUNTIME_HOOK_GENERATION} > ?`;
+
+/** What a hook says about a permission prompt: the one reading behind the wake ladder's "blocked", the prompt's start and
+ *  the person's answered waits, so the three can't drift apart. "prompt": the hook shows the seat at a permission prompt
+ *  (a `permission_prompt` notification, a prompt confirmed from the pane, or Claude Code's PermissionRequest, which is
+ *  its prompt). "request": another runtime's PermissionRequest, such as Codex's, which is a prompt only once the pane
+ *  confirms it, and which starts the prompt that confirmation joins. Null: not a permission-prompt hook. */
+export function permissionPromptHook(hook: { rawEvent?: string | null; rawSubtype?: string | null } | null | undefined,
+  runtime: string | null | undefined): "prompt" | "request" | null {
+  if (hook?.rawSubtype === "permission_prompt" || hook?.rawEvent === "PermissionPromptConfirmed") return "prompt";
+  if (hook?.rawEvent === "PermissionRequest") return runtime === "claude-code" ? "prompt" : "request";
+  return null;
 }
 
 /** The activity a runtime hook event means, before freshness or generation checks. The one mapping behind
@@ -989,6 +1061,13 @@ export function latestHookState(activity: AgentActivity | null | undefined, seat
  *  answered it. Shared by the send gate and the wake ladder. */
 export function latestHookWaitsOnPerson(activity: AgentActivity | null | undefined, seatRuntime: string | null): boolean {
   return latestHookState(activity, seatRuntime) === "needs_input";
+}
+
+/** The seat's live occupant ended its latest turn on a sign-in failure (provider_auth_error) that nothing newer superseded:
+ *  it can't act on work until someone signs it in. False when that can't be read: not knowing delivers and reports as
+ *  before. Shared by the stuck sweep and the parked-owner reminder, so neither hands work to a seat that can only fail. */
+export function seatSignedOut(store: Pick<AgentActivityStore, "latestUnsupersededProviderFailure"> | null | undefined, sessionName: string): boolean {
+  try { return store?.latestUnsupersededProviderFailure({ sessionName })?.reason === "provider_auth_error"; } catch { return false; }
 }
 
 export function latestHookPermissionPending(activity: AgentActivity | null | undefined, seatRuntime: string | null): boolean {

@@ -38,7 +38,7 @@ function toggleableTerminal(sessions: string[] = []) {
     if (denied) throw new Error(`Command failed: ${command}\nerror connecting to ${SOCKET} (Permission denied)`);
     if (!up) throw new Error(`Command failed: ${command}\n${NO_SERVER}`);
     if (command.startsWith("tmux has-session")) {
-      const name = /-t '?=([^' ]+)/.exec(command)?.[1] ?? "";
+      const name = /-t '?=([^' :]+)/.exec(command)?.[1] ?? "";
       if (live.has(name)) return "";
       throw new Error(`can't find session: ${name}`);
     }

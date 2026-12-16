@@ -19,7 +19,7 @@ export interface PaneCutoverTiming {
  *  was seen in another tmux session or on another server (#3901), `pane_not_empty` when an `onlyIdleShell` pane no longer
  *  held only its shell before any signal was sent (#888), and absent otherwise. */
 export type PaneTerminationResult = { ok: true; path: "graceful" | "forced"; detail: string }
-  | { ok: false; message: string; code?: "guard_target_changed" | "pane_not_empty" };
+  | { ok: false; message: string; code?: "guard_target_changed" | "pane_not_empty"; processExit?: { path: "graceful" | "forced"; detail: string } };
 
 /** The occupant whose own exit comes before the pane's retirement: its runtime, and (tests) the process table it is read from.
  *  `terminal` is the pane's terminal as the caller read it when it resolved the pane (null: unreadable); without it, it's
@@ -78,7 +78,7 @@ export async function terminatePaneInPlace(
   if (standby && !remain.ok) return { ok: false, message: remain.message };
   if (!remain.ok) failures.push(`remain-on-exit: ${remain.message}`);
   const detail = () => failures.length > 0 ? ` Tmux failures: ${failures.join("; ")}.` : "";
-  const changed = (): PaneTerminationResult => ({ ok: false, code: "guard_target_changed", message: `${label} in pane "${paneId}" was left `
+  const changed = (): Extract<PaneTerminationResult, { ok: false }> => ({ ok: false, code: "guard_target_changed", message: `${label} in pane "${paneId}" was left `
     + `alone: the pane is no longer in the tmux session and server it was first read in (the server may have been replaced), so nothing more was sent to it.${detail()}` });
 
   // #888: the agent already exited into its shell, so there's nothing to exit through its own shutdown: an agent found in
@@ -121,11 +121,12 @@ export async function terminatePaneInPlace(
   }
   if (exited?.state === "exited" || exited?.state === "no_runtime") {
     // The agent is gone; its shell (when it was typed into one) still holds the pane, which the respawn needs dead.
+    const processExit = { path: exited.state === "exited" ? exited.path : "graceful" as const, detail: exited.detail };
     if (!await retirePane(tmux, paneId, timing, failures, () => !!pin?.changed, paneSignal(tmux, inputTarget, pin))) {
-      if (pin?.changed) return changed();
-      return { ok: false, message: `${label} in pane "${paneId}" ended (${exited.detail}), but the pane's shell did not exit after HUP + KILL.${detail()}` };
+      if (pin?.changed) return { ...changed(), processExit };
+      return { ok: false, message: `${label} in pane "${paneId}" ended (${exited.detail}), but the pane's shell did not exit after HUP + KILL.${detail()}`, processExit };
     }
-    return { ok: true, path: exited.state === "exited" ? exited.path : "graceful", detail: exited.detail };
+    return { ok: true, ...processExit };
   }
 
   // Not identified, or its exit not verified (unknown, never "still running"): the pane-level stop, as before.

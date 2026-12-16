@@ -2,13 +2,14 @@
 // Queue receipts are the durable backlog; successful edits alone get an edited receipt.
 import { humanAnswerId, type QueueRepository } from "../../queue-repository.js";
 import type { QueueTransition } from "../../queue-transition-log.js";
+import { keptHandoffRecordOf } from "../../queue-erasure.js";
 import { createHash } from "node:crypto";
 import { resolveRegisteredHumanAddress } from "../human-registry.js";
 import { callWebApi, type FetchImpl, type WebApiResult } from "./slack-api.js";
 import { budgetLeft, HISTORY, REPLIES, MethodBackoff, newRecoveryBudget } from "./recovery-budget.js";
 import { parsePostedStamp } from "./thread-seat-map.js";
 import { TYPED_REPLY_HINT, CHANNEL_REPLY_HINT, HUMAN_REQUIRED_REPLY_HINT, QUESTION_BLOCK_PREFIX, SLACK_SECTION_CAP, recommendationLabel, escapeSlackText, redactSecrets } from "./message.js";
-import { chosenAnswers, type HumanAnswers, type HumanQuestion } from "../../human-questions.js";
+import { chosenAnswers, type HumanAnswers, type HumanQuestion } from "@openrig/work-rules/human-questions";
 import { askedAgainUnanswered } from "./queue-access.js";
 
 const UPDATE = "chat.update";
@@ -205,7 +206,8 @@ export class SlackAskSettlement {
   private desired(id: string, episode: QueueTransition, recipient: string, transitions: QueueTransition[]) {
     const item = this.opts.queue.getById(id);
     if (!item) return undefined;
-    const after = transitions.filter((t) => t.transitionId > episode.transitionId && ![
+    // A cross-host handoff's delivery record is the daemon's note on the row, not the closer's decision: it never names who settled the ask.
+    const after = transitions.filter((t) => t.transitionId > episode.transitionId && !keptHandoffRecordOf(t) && ![
       "slack-posted ", "slack-owner-notification-posted ", EDITED + " ", RATE_LIMIT + " ", UNAVAILABLE + " ",
     ].some((prefix) => (t.transitionNote ?? "").startsWith(prefix)));
     const chosen = episodeChoices(item.humanQuestions ?? [], item.humanAnswers ?? {}, episode, transitions);

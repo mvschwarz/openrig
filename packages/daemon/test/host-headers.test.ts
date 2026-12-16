@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { readHostHeaders, redirectWithHeaders } from "../src/domain/hosts/host-headers.js";
 import { remoteJsonRequest, remoteRawRequest } from "../src/domain/hosts/remote-daemon-http.js";
 import { remoteTerminalReach } from "../src/domain/hosts/remote-terminal.js";
@@ -49,6 +49,24 @@ describe("readHostHeaders: the headers file's grammar", () => {
     expect(result.detail).not.toContain(CANARY);
   });
 
+  it("a reverse host's file still sends the door's pass; another name is left out and said once, by file, line and header, never the value; an http host keeps every header", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const reverse = { id: "mini", headers_file: FILE, headers_carried: ["Openrig-Door-Pass"] };
+      expect(readHostHeaders(reverse, files("openrig-door-pass: p1\n"))).toEqual({ ok: true, headers: { "openrig-door-pass": "p1" } });
+      const note = `headers file ${FILE} line 2 sets X-Access-Token, which doesn't reach host mini: its channel carries only Openrig-Door-Pass from this file, so X-Access-Token is left out`;
+      const kept = readHostHeaders(reverse, files(`Openrig-Door-Pass: p1\nX-Access-Token: ${CANARY}\n`));
+      expect(kept).toEqual({ ok: true, headers: { "Openrig-Door-Pass": "p1" }, ignored: [note] });
+      // Read again for the next request: the pass still goes, and the warning isn't repeated.
+      expect(readHostHeaders(reverse, files(`Openrig-Door-Pass: p1\nX-Access-Token: ${CANARY}\n`))).toEqual(kept);
+      expect(warn.mock.calls).toEqual([[`warning: ${note}`]]);
+      expect(JSON.stringify([kept, warn.mock.calls])).not.toContain(CANARY);
+      // With no pass in it, the file goes on as before this check: nothing the channel carries is sent, and nothing is refused.
+      expect(readHostHeaders(reverse, files(`X-Other: ${CANARY}\n`))).toMatchObject({ ok: true, headers: {} });
+      expect(readHostHeaders({ id: "gw", headers_file: FILE }, files(`X-Access-Token: ${CANARY}\n`)).ok).toBe(true);
+    } finally { warn.mockRestore(); }
+  });
+
   it("a file it can't read fails, naming the path", () => {
     expect(readHostHeaders({ id: "gw", headers_file: "/missing" }, files(""))).toEqual({ ok: false, detail: "headers file /missing not readable for host gw" });
   });
@@ -59,6 +77,9 @@ describe("readHostHeaders: the headers file's grammar", () => {
     expect(redirectWithHeaders({ A: "1" }, undefined)).toBe("manual");
     expect(redirectWithHeaders({ A: "1" }, "follow")).toBe("manual");
     expect(redirectWithHeaders({ A: "1" }, "error")).toBe("error");
+    // A configured file that was read keeps a redirect unfollowed even when nothing from it is sent (a reverse host's file with no pass).
+    expect(redirectWithHeaders({}, undefined, true)).toBe("manual");
+    expect(redirectWithHeaders({}, "error", true)).toBe("error");
   });
 });
 
@@ -98,6 +119,35 @@ describe("the daemon's requests to a host send its headers there, and follow no 
     expect(calls[0]!.init.redirect).toBeUndefined();
   });
 
+  // A reverse host's file is read for each request; with no door pass in it the filter leaves nothing to send, and a door's 302 to its
+  // login page must still come back unfollowed, never followed into a 200 (A9QPS).
+  it("a reverse host's file with no pass still follows no redirect; with the pass, and with no file, as before", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const reverse: HttpHostEntry = { ...HOST, id: "mini", headers_carried: ["Openrig-Door-Pass"] };
+      const noPass: Captured[] = [];
+      const res = await remoteJsonRequest(reverse, "/api/ps", { method: "GET", timeoutMs: 1000, env: ENV, readFile: files(`X-Other: ${CANARY}\n`),
+        fetchImpl: fetchStub(302, noPass, "https://login.example/") });
+      expect(noPass[0]!.init.redirect).toBe("manual");
+      expect(Object.keys(sentHeaders(noPass[0]!))).toEqual(["Authorization"]);
+      expect(res).toMatchObject({ ok: false, kind: "http", status: 302 });
+      const raw: Captured[] = [];
+      await remoteRawRequest(reverse, "/api/transcripts/s/tail", { timeoutMs: 1000, env: ENV, readFile: files(`X-Other: ${CANARY}\n`),
+        fetchImpl: fetchStub(302, raw, "https://login.example/") });
+      expect(raw[0]!.init.redirect).toBe("manual");
+      const withPass: Captured[] = [];
+      await remoteJsonRequest(reverse, "/api/ps", { method: "GET", timeoutMs: 1000, env: ENV, readFile: files(`Openrig-Door-Pass: p1\nX-Other: ${CANARY}\n`),
+        fetchImpl: fetchStub(200, withPass) });
+      expect(sentHeaders(withPass[0]!)).toMatchObject({ "Openrig-Door-Pass": "p1" });
+      expect(sentHeaders(withPass[0]!)).not.toHaveProperty("X-Other");
+      expect(withPass[0]!.init.redirect).toBe("manual");
+      const { headers_file: _none, ...plain } = reverse;
+      const none: Captured[] = [];
+      await remoteJsonRequest(plain, "/api/ps", { method: "GET", timeoutMs: 1000, env: ENV, fetchImpl: fetchStub(200, none) });
+      expect(none[0]!.init.redirect).toBeUndefined();
+    } finally { warn.mockRestore(); }
+  });
+
   it("a raw read carries the headers, and passes a redirect through as the origin answered, unfollowed", async () => {
     const calls: Captured[] = [];
     const res = await remoteRawRequest(HOST, "/api/transcripts/s/tail", { timeoutMs: 1000, env: ENV, readFile: files(HEADERS_TEXT), fetchImpl: fetchStub(302, calls, "https://login.example/") });
@@ -126,6 +176,24 @@ describe("a terminal on that host: the check and the socket's handshake carry it
     expect(calls).toHaveLength(1);
     expect(reach).toMatchObject({ ok: false, why: "unavailable" });
     expect(JSON.stringify({ ...reach, open: undefined })).not.toContain(CANARY);
+  });
+
+  // A projected reverse host's file that holds no pass: the filter leaves no header, but the file was read, so the check still follows
+  // no redirect and reports the door's 302 rather than reading its login page as the terminal route.
+  it("a reverse host's file with no pass: the check still follows no redirect and reports it", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const reverse: HttpHostEntry = { ...HOST, id: "mini", headers_carried: ["Openrig-Door-Pass"] };
+      const reverseRegistry = () => ({ ok: true as const, registry: { hosts: [reverse], pullReceivers: [] } });
+      const calls: Captured[] = [];
+      const reach = await remoteTerminalReach("mini", "dev-impl@lab", { loadRegistry: reverseRegistry, env: ENV, readFile: files(`X-Other: ${CANARY}\n`),
+        fetchImpl: fetchStub(302, calls, "https://login.example/") });
+      expect(calls[0]!.init.redirect).toBe("manual");
+      expect(Object.keys(sentHeaders(calls[0]!))).toEqual(["Authorization"]);
+      expect(reach).toMatchObject({ ok: false, why: "unavailable" });
+      expect(reach).not.toHaveProperty("headers");
+      expect(JSON.stringify(reach)).not.toContain(CANARY);
+    } finally { warn.mockRestore(); }
   });
 
   it("a headers file that can't be used is a credential problem, naming no value", async () => {

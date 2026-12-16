@@ -74,7 +74,7 @@ OpenRig says the request isn't the seat's current occupant's (for example, after
 ## Before you declare resume
 
 The preset leaves `resume` out, so a restore stops and asks, and a fresh launch starts a new conversation.
-`rig seat restart --keep-conversation` is for Codex seats only. The runner reopens a conversation by the method dsh
+`rig seat restart --keep-conversation` is for Codex and Claude Code seats only. The runner reopens a conversation by the method dsh
 advertises: `session/resume`, or `session/load`. When dsh advertises neither, it tries `session/resume`. It never starts
 a new conversation on a resume.
 

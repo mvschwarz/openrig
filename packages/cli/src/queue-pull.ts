@@ -21,7 +21,9 @@ import { getDefaultOpenRigPath } from "./openrig-compat.js";
  * refused. A pull from an unknown sender can page within the run but cannot save a cursor for a later pull.
  *
  * Every item is accepted into the daemon this command reached, so a pull runs only when that daemon is this home's
- * own: the registry and the receiver name come from this home, and a sender clears what that daemon accepted.
+ * own: the registry and the receiver name come from this home, and a sender clears what that daemon accepted. Each
+ * accept carries the host id that check found (#4345), so a daemon of another home that takes over the address while
+ * the pull waits on a sender refuses the item, and it stays staged there.
  */
 
 /** v2: the acknowledgement carries the listing's sender id and the sender checks it before clearing anything. A listing in
@@ -104,8 +106,9 @@ export interface QueuePullDeps {
   selfHostId: () => Promise<string | undefined>;
   /** POST /api/queue/pull/accept on this host's daemon. */
   accept: (body: Record<string, unknown>) => Promise<{ status: number; data: unknown }>;
-  /** Whether the daemon `accept` reaches is this home's own (DaemonClient.isLocalInstance). Checked before anything else. */
-  isLocalDaemon: () => Promise<boolean>;
+  /** This home's host id, when the daemon `accept` reaches answers as this home's own (DaemonClient.localInstanceId);
+   *  undefined when it doesn't. Checked before anything else, and each accept carries the id it found. */
+  localDaemonHostId: () => Promise<string | undefined>;
   /** That daemon's URL, for the refusal message. */
   daemonUrl?: string;
   /** Where each entry's last pull stopped. */
@@ -142,6 +145,9 @@ export interface PullEntryReport {
   senderHostId: string | null;
   /** The entry declares a hostId the sender didn't report: delivery goes on; the entry needs checking. */
   configFinding?: string;
+  /** This home's daemon accepted items without confirming the home the start check found (an older OpenRig): delivery
+   *  went on as before, with the start check only. */
+  homeCheckFinding?: string;
   listed: number;
   accepted: number;
   alreadyAccepted: number;
@@ -208,10 +214,14 @@ function classifyRemoteFailure(result: CrossHostResult): { outcome: PullEntryOut
   return { outcome: "failed", error: `${result.failedStep}: ${failureText(result)}` };
 }
 
+const HOME_UNCHECKED_FINDING = "this home's daemon accepted without confirming that it is the home the pull checked at its start, so the "
+  + "receiving home could not be checked on each accept (an older OpenRig); items were delivered as before, with the start check only, so an item "
+  + "may have gone to another home's daemon if one took over the address during the pull";
+
 const UNKNOWN_SENDER_NOTE = "the sender reports no host id, so its identity is unknown: each item listed was delivered here as its own row and not acknowledged, "
   + "and the sender keeps it staged, so each later pull delivers it again (reported as a possible duplicate) until the sender reports its id";
 
-async function pullEntry(deps: QueuePullDeps, entry: SshHostEntry, selfId: string | undefined): Promise<PullEntryReport> {
+async function pullEntry(deps: QueuePullDeps, entry: SshHostEntry, selfId: string | undefined, checkedHostId: string): Promise<PullEntryReport> {
   const report: PullEntryReport = {
     entry: entry.id, target: entry.target, receiver: entry.queue_pull_as ?? selfId ?? null, outcome: "pulled",
     senderHostId: null, listed: 0, accepted: 0, alreadyAccepted: 0, acked: 0, items: [],
@@ -311,7 +321,7 @@ async function pullEntry(deps: QueuePullDeps, entry: SshHostEntry, selfId: strin
     }
     const listed = parsed!.items as unknown[];
     report.listed += listed.length;
-    const ackFailure = await acceptPage(deps, entry, report, listed);
+    const ackFailure = await acceptPage(deps, entry, report, listed, checkedHostId);
     if (ackFailure !== undefined) {
       // Paging stops here: the next pull lists this page again and acknowledges it without a second row.
       return fail("failed", `accepted here, but ${ackFailure}; the next pull acknowledges again what the sender still lists, without a second row`);
@@ -343,7 +353,7 @@ async function pullEntry(deps: QueuePullDeps, entry: SshHostEntry, selfId: strin
 
 /** Accepts one listed page here, then acknowledges that page's accepted items to the sender. Returns what went wrong
  *  with the acknowledgement, or undefined when it was sent or there was nothing to acknowledge. */
-async function acceptPage(deps: QueuePullDeps, entry: SshHostEntry, report: PullEntryReport, listed: unknown[]): Promise<string | undefined> {
+async function acceptPage(deps: QueuePullDeps, entry: SshHostEntry, report: PullEntryReport, listed: unknown[], checkedHostId: string): Promise<string | undefined> {
   const wellFormed = (i: unknown): i is ListedItem => !!i && typeof i === "object"
     && typeof (i as ListedItem).qitemId === "string" && typeof (i as ListedItem).digest === "string";
   // An item without an id or digest can't be accepted or acknowledged: it's reported, never dropped quietly.
@@ -357,7 +367,8 @@ async function acceptPage(deps: QueuePullDeps, entry: SshHostEntry, report: Pull
   for (const item of listed.filter(wellFormed)) {
     let res: { status: number; data: unknown };
     try {
-      res = await deps.accept({ entry: entry.id, senderHostId: report.senderHostId, item: { qitemId: item.qitemId, digest: item.digest, payload: item.payload } });
+      res = await deps.accept({ entry: entry.id, senderHostId: report.senderHostId, checkedHostId,
+        item: { qitemId: item.qitemId, digest: item.digest, payload: item.payload } });
     } catch (err) {
       // No answer from the local daemon: the accept may have committed. It isn't acknowledged, so it stays staged, and the
       // next pull's accept matches the same receipt (already here) or makes the row.
@@ -367,9 +378,12 @@ async function acceptPage(deps: QueuePullDeps, entry: SshHostEntry, report: Pull
             : "a later pull can't tell it from that earlier delivery (the sender reports no host id), so it may arrive again"), acked: false });
       continue;
     }
-    const data = (res.data ?? {}) as { outcome?: unknown; localQitemId?: unknown; message?: unknown; error?: unknown; possibleDuplicateOf?: unknown; possibleMatchOf?: unknown };
+    const data = (res.data ?? {}) as { outcome?: unknown; localQitemId?: unknown; message?: unknown; error?: unknown; possibleDuplicateOf?: unknown; possibleMatchOf?: unknown;
+      checkedHostMatched?: unknown };
     const localQitemId = typeof data.localQitemId === "string" ? data.localQitemId : undefined;
     if (res.status < 300 && (data.outcome === "accepted" || data.outcome === "already-accepted") && localQitemId) {
+      // A daemon that reads the checked id says so; an older one accepts without it, as every accept did before.
+      if (data.checkedHostMatched !== true) report.homeCheckFinding = HOME_UNCHECKED_FINDING;
       if (data.outcome === "accepted") report.accepted += 1;
       else report.alreadyAccepted += 1;
       const duplicates = Array.isArray(data.possibleDuplicateOf) ? data.possibleDuplicateOf.filter((v): v is string => typeof v === "string") : [];
@@ -427,7 +441,8 @@ async function acceptPage(deps: QueuePullDeps, entry: SshHostEntry, report: Pull
 
 export async function runQueuePull(deps: QueuePullDeps, opts: { hosts?: readonly string[] } = {}): Promise<QueuePullReport | { ok: false; error: string }> {
   // Accepting into another instance would let its commit clear the sender while this host's queue has no row.
-  if (!await deps.isLocalDaemon().catch(() => false)) {
+  const checkedHostId = await deps.localDaemonHostId().catch(() => undefined);
+  if (!checkedHostId) {
     return { ok: false, error: `the daemon${deps.daemonUrl ? ` at ${deps.daemonUrl}` : " this command reached"} isn't confirmed as this home's own daemon: it answered as another instance, or didn't answer /healthz within 1 s. ` +
       "A pull writes this host's queue, so it lists and clears nothing. Check OPENRIG_URL and this home's daemon, then run the pull again." };
   }
@@ -447,7 +462,7 @@ export async function runQueuePull(deps: QueuePullDeps, opts: { hosts?: readonly
   }
   const selfId = selected.every((h) => h.queue_pull_as) ? undefined : await deps.selfHostId().catch(() => undefined);
   // pullEntry reports its own failures; this catch is a last resort.
-  const entries = await Promise.all(selected.map((entry) => pullEntry(deps, entry, selfId).catch((err: unknown): PullEntryReport => ({
+  const entries = await Promise.all(selected.map((entry) => pullEntry(deps, entry, selfId, checkedHostId).catch((err: unknown): PullEntryReport => ({
     entry: entry.id, target: entry.target, receiver: entry.queue_pull_as ?? selfId ?? null, outcome: "failed", senderHostId: null,
     listed: 0, accepted: 0, alreadyAccepted: 0, acked: 0, items: [], error: (err as Error).message,
   }))));
@@ -474,6 +489,7 @@ export function formatQueuePullReport(report: QueuePullReport): string {
       : `${e.entry}: ${e.outcome}`;
     lines.push(e.error ? `${head} (${e.error})` : head);
     if (e.configFinding) lines.push(`  configuration: ${e.configFinding}`);
+    if (e.homeCheckFinding) lines.push(`  home check: ${e.homeCheckFinding}`);
     for (const i of e.items) {
       if (i.outcome === "accepted" || i.outcome === "already-accepted") {
         const unacked = e.senderHostId === null ? ", not acknowledged (the sender's identity is unknown)" : ", not acknowledged yet";

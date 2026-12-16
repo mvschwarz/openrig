@@ -1,4 +1,5 @@
 import { RunnerChannel } from "../domain/runner-channel.js";
+import { parseSessionName } from "../domain/session-name.js";
 import type { ClaudeCompactionEnforcer } from "../domain/claude-compaction-enforcer.js";
 import { OutboxHandler, heldMessagesNotice } from "../domain/outbox-handler.js";
 import { Hono, type Context } from "hono";
@@ -10,7 +11,7 @@ import type { TmuxAdapter } from "../adapters/tmux.js";
 import { observeClaudePaneStartedAt } from "../domain/native-process-lineage.js";
 import { SeatStatusService } from "../domain/seat-status-service.js";
 import { SeatHandoverService } from "../domain/seat-handover-service.js";
-import { SeatRuntimeSwitchService, runtimeSwitchSummary } from "../domain/seat-runtime-switch-service.js";
+import { SeatRuntimeSwitchService, askedPlace, runtimeSwitchSummary, type RuntimeSwitchWaiting } from "../domain/seat-runtime-switch-service.js";
 import type { QueueRepository } from "../domain/queue-repository.js";
 import { OCCUPANT_GENERATION_HEADER, runtimeSwitchCustodyRefusal } from "./runtime-switch-custody.js";
 import { SeatSwitchClientService } from "../domain/seat-switch-client-service.js";
@@ -21,7 +22,7 @@ import { makePredecessorRecapResolver } from "../domain/predecessor-recap-resolv
 import type { ContextUsageStore } from "../domain/context-usage-store.js";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { resolveAuthoredRecapPointer } from "../domain/context-packs/seat-recap-store.js";
+import { resolveAuthoredRecapPointer, resolveSeatRecapDirectory, retireRebuildRecapHistory } from "../domain/context-packs/seat-recap-store.js";
 import { buildRebuildPrimingChain } from "../domain/rebuild-priming-chain.js";
 import { OPENRIG_HOME } from "../openrig-compat.js";
 import { SettingsStore } from "../domain/user-settings/settings-store.js";
@@ -349,11 +350,19 @@ function handoverDeps(c: Context): ConstructorParameters<typeof SeatHandoverServ
     // OPR.0.5.5.5 (fix B3) — the ONE production rebuild priming chain builder
     // (rebuild-priming-chain.ts): RECAP.md, LEARNED.md, latest restore packet
     // when the seat's restore-pending marker names one, superseded recaps
-    // newest-first. Declares only; the service existence-filters (named gaps).
-    rebuildPrimingResolver: (seatRef: string) => buildRebuildPrimingChain(seatRef, {
+    // newest-first from the rebuild's snapshot. The service existence-filters (named gaps).
+    rebuildPrimingResolver: (seatRef, generation, predecessor) => buildRebuildPrimingChain(seatRef, {
       topologyRoot: String(new SettingsStore().resolveOne("topology.root").value),
       openrigHome: OPENRIG_HOME,
-    }),
+    }, generation, predecessor),
+    retireRebuildHistory: (seatRef, generation) => {
+      const parsed = parseSessionName(seatRef);
+      if (parsed.kind !== "canonical") return [`Rebuild recap history retained: invalid seat ref ${seatRef}`];
+      const seatDir = resolveSeatRecapDirectory({
+        topologyRoot: String(new SettingsStore().resolveOne("topology.root").value), rig: parsed.rig, seat: parsed.member,
+      });
+      return retireRebuildRecapHistory(seatDir, generation);
+    },
     // OPR.0.4.6.PI1 FR-6 — the Pi adapter in the runtime-adapter map exposes
     // the pi-runner sidecar reader; reuse it structurally (no new context var).
     piRunnerStateStore: (() => {
@@ -420,7 +429,13 @@ seatRoutes.post("/set-runtime/:seatRef", async (c) => {
   if (timeout !== undefined && (typeof timeout !== "number" || !Number.isInteger(timeout) || timeout < 10 || timeout > 3600)) {
     return c.json({ ok: false, code: "invalid_runtime_settings", message: "confirmTimeoutSeconds must be a whole number from 10 to 3600." }, 400);
   }
-  const result = await runtimeSwitchService(c).setRuntime({
+  // The staged successor's own permission question can wait on a person for up to an hour from the switch's start, then the
+  // successor gets its usual time to confirm: the switch keeps waiting in the daemon, and this call answers at once, naming the
+  // question and where it went.
+  let announce: (waiting: RuntimeSwitchWaiting) => void = () => {};
+  const waitingOnPerson = new Promise<RuntimeSwitchWaiting>((resolve) => { announce = resolve; });
+  const run = runtimeSwitchService(c).setRuntime({
+    onWaitingForPerson: (waiting) => announce(waiting),
     seatRef: c.req.param("seatRef")!, runtime: fields.runtime ?? "", reason: fields.reason ?? "",
     requestedBy: transportSenderSession(c) ?? null, dryRun: body["dryRun"] === true,
     ...(fields.model ? { model: fields.model } : {}), ...(fields.effort ? { effort: fields.effort } : {}),
@@ -431,6 +446,21 @@ seatRoutes.post("/set-runtime/:seatRef", async (c) => {
     ...(fields.tokenFile !== undefined ? { accountToken: { label: fields.accountLabel ?? "selected-account", tokenFile: fields.tokenFile! } } : {}),
     ...(typeof timeout === "number" ? { confirmTimeoutMs: timeout * 1000 } : {}),
   });
+  const first = await Promise.race([run.then((result) => ({ result })), waitingOnPerson.then((waiting) => ({ waiting }))]);
+  if ("waiting" in first) {
+    const w = first.waiting;
+    // The switch goes on here; its outcome is recorded on the switch, shown by rig seat status.
+    run.catch((error: unknown) => console.warn(`[seat] runtime switch ${w.switchId} for ${w.seat} ended with an error: ${(error as Error).message}`));
+    return c.json({ ok: true, waiting: true, switchId: w.switchId, seat: { ref: w.seat }, to: fields.runtime,
+      ask: { id: w.askId, askedOf: w.askedOf, answerBy: w.answerBy },
+      ...(w.warnings?.length ? { warnings: w.warnings } : {}),
+      message: `Waiting on a person: the ${fields.runtime} successor asked a permission question (${w.askId}); it's ${askedPlace(w.askedOf)}. `
+        + `The switch waits in the daemon up to an hour from its start for the person, then gives the successor its usual time to confirm, `
+        + `and the seat moves when it confirms. Until the switch ends, messages and queue wakes to ${w.seat} are held, not typed. If the `
+        + `question is still open at the hour, the switch stops, withdraws it, and the current occupant keeps the seat. `
+        + `rig seat status ${w.seat} shows the switch and how it ended.` }, 202);
+  }
+  const result = first.result;
   if (result.ok) return c.json(result, "recoveryPending" in result && result.recoveryPending ? 202 : 200);
   return c.json(result, (RUNTIME_SWITCH_STATUS[result.code] ?? 409) as 400);
 });
@@ -577,14 +607,15 @@ function seatLifecycleStatus(code: string): 400 | 404 | 409 | 422 | 500 | 502 {
     || code === "missing_cwd" || code === "invalid_cwd" || code === "invalid_launch_wrapper" || code === "invalid_expectation" || code === "invalid_stop_precondition"
     || code === "missing_permissions_to" || code === "permissions_to_not_a_person"
     || code === "missing_home" || code === "invalid_home" || code === "missing_expectation" || code === "invalid_operation_id"
-    || code === "plan_required") return 400;
+    || code === "plan_required" || code === "missing_env" || code === "invalid_env") return 400;
   if (code === "seat_not_found") return 404;
   if (code === "tmux_probe_failed") return 502;
   // #3253: a seat whose process limit can't be applied; only an unverified check may pass on retry (409).
   if (code === "process_limits_unsupported" || code === "process_limits_setup" || code === "process_limits_invalid") return 422;
   if (code === "launch_unavailable" || code === "runtime_adapter_missing" || code === "launch_failed" || code === "startup_failed"
     || code === "effort_unavailable" || code === "statusline_throttle_unavailable" || code === "cwd_check_failed" || code === "cwd_persistence_failed"
-    || code === "permissions_to_unavailable" || code === "runtime_home_unavailable" || code === "launch_wrapper_persistence_failed") return 500;
+    || code === "permissions_to_unavailable" || code === "runtime_home_unavailable" || code === "launch_wrapper_persistence_failed"
+    || code === "env_unavailable") return 500;
   // seat_ambiguous / session_live / session_not_live / no_session / claimed_session /
   // nothing_to_clean — state conflicts, not client syntax errors.
   return 409;
@@ -626,6 +657,48 @@ const setPermissionsHandler = async (c: Context) => {
   return c.json(result, result.ok ? 200 : seatLifecycleStatus(result.code));
 };
 seatRoutes.post("/set-permissions/:seatRef", setPermissionsHandler);
+
+// #4420 `rig seat move-work`: move a seat's open queue rows and eligible recipient watchdog jobs to a differently named seat on this daemon.
+// A dry run reads only; an apply needs the move id the CLI minted, and a retry with that id works on the accepted manifest only.
+seatRoutes.post("/move-work", async (c) => {
+  const body = await c.req.json<Record<string, unknown>>().catch(() => ({} as Record<string, unknown>));
+  const actor = transportSenderSession(c) ?? (typeof body?.operator === "string" ? body.operator.trim() : undefined);
+  if (!actor) return c.json({ ok: false, code: "actor_required", message: "Sender identity is required; pass --operator <address> when running outside a managed seat." }, 400);
+  if (typeof body.source !== "string" || typeof body.destination !== "string") {
+    return c.json({ ok: false, code: "seats_required", message: "source and destination are required" }, 400);
+  }
+  // A control that isn't true or false is refused, not read as false: that would run an apply or a lenient move.
+  for (const control of ["dryRun", "strict"] as const) {
+    if (body[control] !== undefined && typeof body[control] !== "boolean") {
+      return c.json({ ok: false, code: "invalid_request", message: `${control} must be true or false` }, 400);
+    }
+  }
+  const queueRepo = c.get("queueRepo" as never) as import("../domain/queue-repository.js").QueueRepository | undefined;
+  if (!queueRepo) return c.json({ ok: false, code: "queue_unavailable", message: "the queue isn't available on this daemon" }, 503);
+  const plan = body.plan as { sourceNodeId?: unknown; destinationNodeId?: unknown; members?: unknown; jobs?: unknown } | undefined;
+  if (plan !== undefined && (typeof plan !== "object" || plan === null || typeof plan.sourceNodeId !== "string"
+    || typeof plan.destinationNodeId !== "string" || !Array.isArray(plan.members) || (plan.jobs !== undefined && !Array.isArray(plan.jobs)))) {
+    return c.json({ ok: false, code: "invalid_plan", message: "plan must be a dry run's sourceNodeId, destinationNodeId, members, and optional jobs" }, 400);
+  }
+  const lifecycle = seatLifecycleService(c);
+  const { SeatMoveWorkService } = await import("../domain/seat-move-work.js");
+  const registry = c.get("sessionRegistry" as never) as SessionRegistry | undefined;
+  const service = new SeatMoveWorkService({ db: queueRepo.db, queueRepo, resolveSeat: (ref) => lifecycle.resolveSeatForMove(ref),
+    ...(registry ? { admitAddress: (nodeId: string, sessionName: string) => registry.assertAddressAvailable(nodeId, sessionName, true) } : {}) });
+  const result = service.run({
+    source: body.source, destination: body.destination, actor,
+    reason: typeof body.reason === "string" && body.reason.trim() ? body.reason.trim() : "seat move",
+    dryRun: body.dryRun === true,
+    ...(typeof body.moveId === "string" ? { moveId: body.moveId } : {}),
+    ...(plan !== undefined ? { plan: plan as import("../domain/seat-move-work.js").SeatMovePlan } : {}),
+    strict: body.strict === true,
+  });
+  if (result.ok) return c.json(result, 200);
+  const status = result.code === "seat_not_found" ? 404
+    : result.code === "move_id_reused" || result.code === "plan_changed" || result.code === "plan_seats_mismatch"
+      || result.code === "seat_address_conflict" ? 409 : 400;
+  return c.json(result, status);
+});
 seatRoutes.post("/set-permissions/node/:nodeId", setPermissionsHandler);
 
 // `rig policy apply <name> --seat`: re-point an existing seat's stored permission_policy; the running process is unchanged.
@@ -762,6 +835,30 @@ const setStatuslineThrottleHandler = async (c: Context) => {
 };
 seatRoutes.post("/set-statusline-throttle/:seatRef", setStatuslineThrottleHandler);
 seatRoutes.post("/set-statusline-throttle/node/:nodeId", setStatuslineThrottleHandler);
+
+// #4273: save KEY=VALUE assignments in (and remove names from) one seat's launch environment for its next launch.
+// A distinct route fails closed against daemons without it.
+const setEnvHandler = async (c: Context) => {
+  const parsed: unknown = await c.req.json().catch(() => ({}));
+  const body: Record<string, unknown> = typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+    ? parsed as Record<string, unknown> : {};
+  const list = (value: unknown): string[] | null =>
+    value === undefined ? [] : Array.isArray(value) && value.every(entry => typeof entry === "string") ? value : null;
+  const assignments = list(body["set"]);
+  const unset = list(body["unset"]);
+  if (!assignments || !unset) return c.json({ ok: false, code: "invalid_env", message: "set and unset must be lists of strings." }, 400);
+  const result = await seatLifecycleService(c).setEnv({
+    ...settingTarget(c),
+    assignments,
+    unset,
+    reason: typeof body["reason"] === "string" ? body["reason"] : "",
+    operator: transportSenderSession(c) ?? (typeof body["operator"] === "string" ? body["operator"] : null),
+  });
+  if (result.ok) return c.json(result);
+  return c.json(result, seatLifecycleStatus(result.code));
+};
+seatRoutes.post("/set-env/:seatRef", setEnvHandler);
+seatRoutes.post("/set-env/node/:nodeId", setEnvHandler);
 
 // Choose (or, with clear: true, remove) the registered person who answers this seat's runner permission requests.
 // Audited; like set-permissions, the actor is required.

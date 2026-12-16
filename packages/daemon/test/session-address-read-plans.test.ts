@@ -39,13 +39,38 @@ describe("current session address read cost", () => {
     // One statement for both alternatives (one snapshot, no transaction), compiled once and reused.
     const lookups = [...new Set(sql.filter(s => s.includes("AS senderAddress") && s.includes("NOT EXISTS (SELECT 1 FROM exact)")))];
     expect(lookups).toHaveLength(1);
-    const plan = (db.prepare(`EXPLAIN QUERY PLAN ${lookups[0]}`).all("native-0@team", "native-0@team") as { detail: string }[]).map(p => p.detail).join("\n");
+    const plan = (db.prepare(`EXPLAIN QUERY PLAN ${lookups[0]}`).all("native-0@team", JSON.stringify(["team"]), "native-0@team") as { detail: string }[]).map(p => p.detail).join("\n");
     expect(plan).toMatch(/SEARCH b USING INDEX idx_bindings_tmux_session/);
     expect(plan).not.toMatch(/SCAN s\b/);
     // The exact rows aren't built into a table on every call.
     expect(plan).not.toMatch(/MATERIALIZE/);
     const latest = db.prepare("EXPLAIN QUERY PLAN SELECT id FROM sessions WHERE node_id=? ORDER BY id DESC LIMIT 1").all("n0") as { detail: string }[];
     expect(latest.map(p => p.detail).join("\n")).not.toContain("TEMP B-TREE");
+  });
+
+  it("reads only the rigs an address could name when the exact name misses", () => {
+    const db = fixture(), sql: string[] = [], prepare = db.prepare;
+    db.prepare = function (text: string) { sql.push(text); return prepare.call(this, text); } as typeof db.prepare;
+    try { expect(resolveCurrentSessionAddress(db, "pod-gone@deleted-rig")).toBeNull(); }
+    finally { db.prepare = prepare; }
+    const lookup = sql.find(s => s.includes("NOT EXISTS (SELECT 1 FROM exact)"))!;
+    const plan = (db.prepare(`EXPLAIN QUERY PLAN ${lookup}`).all("x@y", JSON.stringify(["y"]), "x@y") as { detail: string }[])
+      .map(p => p.detail);
+    const derived = plan.slice(plan.indexOf("UNION ALL")).join("\n");
+    // Not a walk of every binding ever recorded: the rigs come first, then each one's seats by rig.
+    expect(derived).not.toMatch(/tmux_session>\?/);
+    expect(derived).toMatch(/SEARCH n USING INDEX sqlite_autoindex_nodes_2 \(rig_id=\?\)/);
+    expect(derived).toMatch(/SEARCH b USING INDEX sqlite_autoindex_bindings_2 \(node_id=\?\)/);
+  });
+
+  it("resolves a derived alias whose rig name or logical id holds an '@'", () => {
+    const db = fixture();
+    db.exec(`INSERT INTO rigs(id,name) VALUES('at','team@east');
+      INSERT INTO nodes(id,rig_id,logical_id,runtime) VALUES('na','at','ops.a@b','claude-code');
+      INSERT INTO sessions(id,node_id,session_name,status,created_at) VALUES('na-1','na','native-a','running','2026-01-01');
+      INSERT INTO bindings(id,node_id,tmux_session,attachment_type) VALUES('ba','na','native-a','tmux');`);
+    expect(resolveCurrentSessionAddress(db, "ops-a@b@team@east")?.sessionName).toBe("native-a");
+    expect(resolveCurrentSessionAddress(db, "ops-a@b@team@west")).toBeNull();
   });
 
   it("keeps exact-name priority, derived aliases, and fresh binding changes", () => {

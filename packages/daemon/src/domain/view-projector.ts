@@ -4,7 +4,7 @@ import { lastInboxCheckInAt, lastMeaningfulTransition } from "./queue-waiting.js
 import { derivePickup, readPickupCompaction } from "./queue-pickup.js";
 import { ACTIVE_QUEUE_STATES } from "./queue-repository.js";
 import { ulid } from "ulid";
-import { replyLinkedNoteSqlFor } from "./queue-transition-log.js";
+import { keptHandoffRecordSqlFor, replyLinkedNoteSqlFor } from "./queue-transition-log.js";
 import type { EventBus } from "./event-bus.js";
 import { buildExecutionView, type ExecutionViewDeps } from "./execution-view.js";
 
@@ -225,6 +225,7 @@ export class ViewProjector {
           backgroundWork: activity?.backgroundWork ?? null,
           compaction: readPickupCompaction(this.executionDeps?.pickupCompaction, String(r.destination_session)),
           inboxCheckInAt: () => lastInboxCheckInAt(this.db, String(r.destination_session)),
+          personWait: (sinceMs, untilMs) => this.executionDeps?.personWait?.(String(r.destination_session), sinceMs, untilMs) ?? null,
           state: String(r.state),
           claimedAt: (r.claimed_at as string | null) ?? null,
           lastHeartbeat: (r.last_heartbeat as string | null) ?? null,
@@ -344,6 +345,7 @@ export class ViewProjector {
           JOIN queue_items q ON t.qitem_id = q.qitem_id
           WHERE ${fixtureClauseQI}
             ${rigClauseQI}
+            AND NOT ${keptHandoffRecordSqlFor(this.db, "queue_transitions", "t")}
             AND NOT ${replyLinkedNoteSqlFor(this.db, "queue_transitions", "t")}
           ORDER BY t.ts DESC
           LIMIT ?

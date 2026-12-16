@@ -1462,7 +1462,7 @@ describe("Claude Desktop's own OpenRig servers, named on a chat's first prompt",
   it("reads Desktop's config where Desktop keeps it", () => {
     expect(bridge.desktopConfigPath({ platform: "darwin", home: "/Users/person" })).toBe("/Users/person/Library/Application Support/Claude/claude_desktop_config.json");
     expect(bridge.desktopConfigPath({ platform: "win32", env: { APPDATA: "C:\\Users\\person\\AppData\\Roaming" }, home: "C:\\Users\\person" }))
-      .toBe(join("C:\\Users\\person\\AppData\\Roaming", "Claude", "claude_desktop_config.json"));
+      .toBe("C:\\Users\\person\\AppData\\Roaming\\Claude\\claude_desktop_config.json");
     expect(bridge.desktopConfigPath({ platform: "win32", env: {} })).toBeNull();
     expect(bridge.desktopConfigPath({ platform: "linux", env: {}, home: "/home/person" })).toBe("/home/person/.config/Claude/claude_desktop_config.json");
     expect(bridge.desktopConfigPath({ platform: "linux", env: { XDG_CONFIG_HOME: "/x" }, home: "/home/person" })).toBe("/x/Claude/claude_desktop_config.json");

@@ -17,7 +17,7 @@ import { isShellForeground } from "./shell-classifier.js";
 import { resolveSeatEffort } from "./seat-effort.js";
 import { SeatIdentityStore } from "./seat-identity-store.js";
 import { buildOrientedMap } from "./startup-proof.js";
-import { getLatestStartupFailedEvent } from "./startup-orchestrator.js";
+import { getLatestStartupFailedEvent, readPendingStartupContext } from "./startup-orchestrator.js";
 import type { RuntimeAdapter } from "./runtime-adapter.js";
 import type { ContextUsageStore } from "./context-usage-store.js";
 import type { TranscriptStore } from "./transcript-store.js";
@@ -46,16 +46,18 @@ import {
   resolvePersistedRestorePosture,
 } from "./permission-policy/persisted-restore-posture.js";
 import { readReadyFreshLaunchFences } from "./fresh-occupant-relation.js";
-import { daemonTmuxServerArgs, daemonTmuxServerInfo, tmuxAttachCommand } from "../adapters/tmux-server.js";
+import { daemonTmuxAttachCommand, daemonTmuxServerArgs, daemonTmuxServerInfo, tmuxAttachCommand } from "../adapters/tmux-server.js";
 import { communityHarnessLabel } from "./community-harness-presets.js";
 import { communityHarnessOf } from "./built-in-runtimes.js";
 import { sessionCommunityHarnessSelect } from "./session-registry.js";
 import { claudeMcpArgs, readSeatClaudeMcp, type ClaudeMcp } from "./claude-mcp.js";
 import { isLaunchWrapperRuntime, parseStoredLaunchWrapper } from "./launch-wrapper.js";
-import { shellQuote } from "../adapters/shell-quote.js";
+import { operatorShellWord, shellQuote } from "../adapters/shell-quote.js";
 import { readStandbyStop } from "./seat-standby.js";
 import { stopBeforeStart } from "./seat-stop-before-start.js";
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
+import { powershellQuote } from "../adapters/windows-launch.js";
+import { providerRecoveryCommand } from "./provider-recovery-command.js";
 
 // -- Row types for SQL results --
 
@@ -101,6 +103,8 @@ interface InventoryRow {
   resolved_spec_name: string | null;
   resolved_spec_version: string | null;
   resolved_spec_hash: string | null;
+  agent_summary: string | null;
+  label: string | null;
   occupant_lifecycle: string | null;
   continuity_outcome: string | null;
   handover_result: string | null;
@@ -126,6 +130,7 @@ interface InventoryRow {
   binding_attachment_type: string | null;
   binding_id: string | null;
   binding_tmux_pane: string | null;
+  binding_tmux_session: string | null;
 }
 
 interface EventRow {
@@ -227,7 +232,7 @@ function resolveBasePolicyPosture(
 }
 
 type PermissionSelectionsLookup =
-  | { state: "available"; byNodeId: Map<string, { runtime: string; mode: string }> }
+  | { state: "available"; byNodeId: Map<string, { runtime: string; mode: string; actor?: string; reason?: string }> }
   | { state: "unavailable"; error: unknown };
 
 type CodexResumeResolution =
@@ -286,14 +291,16 @@ function resolveCodexResumeResolution(
 
 function readPermissionSelectionsMap(db: Database.Database): PermissionSelectionsLookup {
   try {
-    const rows = db.prepare("SELECT node_id, runtime, mode FROM node_permission_selections").all() as Array<{
+    const rows = db.prepare("SELECT node_id, runtime, mode, actor, reason FROM node_permission_selections").all() as Array<{
       node_id: string;
       runtime: string;
       mode: string;
+      actor: string;
+      reason: string;
     }>;
     return {
       state: "available",
-      byNodeId: new Map(rows.map((row) => [row.node_id, { runtime: row.runtime, mode: row.mode }])),
+      byNodeId: new Map(rows.map((row) => [row.node_id, { runtime: row.runtime, mode: row.mode, actor: row.actor, reason: row.reason }])),
     };
   } catch (error) {
     return { state: "unavailable", error };
@@ -302,6 +309,10 @@ function readPermissionSelectionsMap(db: Database.Database): PermissionSelection
 
 const CODEX_DAEMON_CHOICE_NOT_RECORDED = "Not recorded whether this seat's last managed launch used --no-daemon. If `codex --help` lists --no-daemon, "
   + "add it right after `codex`, as the managed launch does.";
+
+function recoveryDirectoryCommand(cwd: string): string {
+  return process.platform === "win32" ? `Set-Location -LiteralPath ${powershellQuote(cwd)}` : `cd ${operatorShellWord(cwd)}`;
+}
 
 function computeRecoveryGuidance(input: {
   runtime: string | null;
@@ -325,7 +336,7 @@ function computeRecoveryGuidance(input: {
       if (cmd) commands.push(cmd);
     }
     if (cwd) {
-      commands.push(`cd ${cwd}`);
+      commands.push(recoveryDirectoryCommand(cwd));
     }
     commands.push(["claude --resume", ...claudeMcpArgs(claudeMcp).map(shellQuote)].join(" "));
 
@@ -338,7 +349,7 @@ function computeRecoveryGuidance(input: {
       summary: resumeToken
         ? "Try native Claude resume first, then fall back to the workspace-local picker if needed."
         : "No stored Claude resume token. Use the workspace-local Claude picker fallback.",
-      commands,
+      commands: commands.map(command => providerRecoveryCommand(command)!),
       notes,
     };
   }
@@ -368,7 +379,7 @@ function computeRecoveryGuidance(input: {
       commands.push(primaryDisplay.command);
     }
     if (cwd) {
-      commands.push(`cd ${cwd}`);
+      commands.push(recoveryDirectoryCommand(cwd));
     }
     if (!resumeToken) {
       commands.push(primaryDisplay.command);
@@ -392,7 +403,7 @@ function computeRecoveryGuidance(input: {
       summary: resumeToken
         ? `Try native Codex resume first (${primaryDisplay.command}).`
         : `No stored Codex resume token. Try ${primaryDisplay.command} from the seat workspace.`,
-      commands,
+      commands: commands.map(command => providerRecoveryCommand(command)!),
       notes,
     };
   }
@@ -788,6 +799,32 @@ function deriveHeldReason(db: Database.Database, rigId: string, nodeId: string, 
   }
 }
 
+/** SQLite's `YYYY-MM-DD HH:MM:SS` (UTC) as ISO; anything else as given. */
+function isoUtc(value: string): string {
+  const ms = Date.parse(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(value) ? `${value.replace(" ", "T")}Z` : value);
+  return Number.isNaN(ms) ? value : new Date(ms).toISOString();
+}
+
+/** A session that has ended (the vocabulary seat-lifecycle-service's clean verb and the watchdog share). */
+const ENDED_SESSION_STATUSES = new Set(["superseded", "detached", "exited"]);
+
+/** Whether this session's owed startup can be continued: the continue route's first check (a binding with a tmux session, and Core
+ *  holding its startup context for `rig seat continue`), and a session that hasn't ended, which the route's live pane check would
+ *  refuse. The route then checks the seat is ready, signed in included. A stop or clean removes the binding and leaves the startup
+ *  record as it was, so that record alone isn't enough. Null when no startup is owed; false with the reason Core recorded, or a
+ *  plain one. */
+function startupContinue(db: Database.Database, row: { node_id: string; session_id: string | null; startup_status: string | null;
+  session_status: string | null; binding_tmux_session: string | null }): { startupContinuable: boolean | null; startupContinuableReason?: string } {
+  if (!row.session_id || (row.startup_status !== "attention_required" && row.startup_status !== "failed")) return { startupContinuable: null };
+  if (!row.binding_tmux_session || ENDED_SESSION_STATUSES.has(row.session_status ?? "")) {
+    return { startupContinuable: false, startupContinuableReason: "the seat's session has ended, so its startup can't be continued; launch the seat to start it again" };
+  }
+  if (readPendingStartupContext(db, row.node_id, row.session_id)) return { startupContinuable: true };
+  const event = getLatestStartupFailedEvent(db, row.node_id, row.session_id);
+  return { startupContinuable: false, startupContinuableReason: event?.notContinuable
+    ?? (event ? "this start didn't keep its startup context for continuing" : "this session has no startup failure of its own on record") };
+}
+
 function getLatestError(db: Database.Database, rigId: string, nodeId: string): string | null {
   const row = db.prepare(
     "SELECT payload FROM events WHERE rig_id = ? AND node_id = ? AND type = 'node.startup_failed' ORDER BY seq DESC LIMIT 1"
@@ -1047,6 +1084,8 @@ function runInventoryRowQuery(db: Database.Database, whereClause: string, orderC
       n.resolved_spec_name,
       n.resolved_spec_version,
       n.resolved_spec_hash,
+      ${nodeColumnOrNull("agent_summary")} as agent_summary,
+      ${nodeColumnOrNull("label")} as label,
       n.occupant_lifecycle,
       n.continuity_outcome,
       n.handover_result,
@@ -1070,7 +1109,8 @@ function runInventoryRowQuery(db: Database.Database, whereClause: string, orderC
       s.startup_completed_at,
       b.attachment_type as binding_attachment_type,
       b.id as binding_id,
-      b.tmux_pane as binding_tmux_pane
+      b.tmux_pane as binding_tmux_pane,
+      b.tmux_session as binding_tmux_session
     FROM nodes n
     JOIN rigs r ON r.id = n.rig_id
     LEFT JOIN pods p ON p.id = n.pod_id
@@ -1240,6 +1280,8 @@ function buildInventoryItem(
   const conversationUnverified = deriveConversationUnverified(db, row, sessionStatus, startupStatus, restore);
   const entry: NodeInventoryEntry = {
     nodeId: row.node_id,
+    ...(row.runtime === "claude-code" && recordedLaunch?.statusLineDecision
+      ? { statusLineDecision: recordedLaunch.statusLineDecision } : {}),
     rigId: row.rig_id,
     rigName: row.rig_name,
     logicalId: row.logical_id,
@@ -1284,6 +1326,8 @@ function buildInventoryItem(
     handoverResult: row.handover_result as NodeInventoryEntry["handoverResult"] ?? null,
     previousOccupant: row.previous_occupant,
     handoverAt: row.handover_at,
+    ...(row.binding_attachment_type === "tmux" && row.session_name
+      ? { tmuxCommand: daemonTmuxAttachCommand() } : {}),
     tmuxAttachCommand: row.binding_attachment_type === "tmux" && row.session_name ? tmuxAttachCommand(row.session_name) : null,
     ...(row.binding_attachment_type === "tmux" && row.session_name && daemonTmuxServerArgs().length
       ? { tmuxServerArgs: [...daemonTmuxServerArgs()] } : {}),
@@ -1302,6 +1346,10 @@ function buildInventoryItem(
     // attention never inherits an earlier session's stage.
     latestErrorStage: row.startup_status === "attention_required" && row.session_id
       ? getLatestStartupFailedEvent(db, row.node_id, row.session_id)?.stage ?? null : null,
+    sessionStartedAt: row.session_created_at ? isoUtc(row.session_created_at) : null,
+    // The effective session status, as reported above: a stored running whose tmux session the identity check found
+    // missing reads detached, and an exited pane reads exited, so neither is offered as continuable.
+    ...startupContinue(db, { ...row, session_status: sessionStatus }),
     // Extended fields
     model: row.model,
     // Configured launch effort only; an observed level is reported by the
@@ -1314,6 +1362,8 @@ function buildInventoryItem(
     resolvedSpecName: row.resolved_spec_name,
     resolvedSpecVersion: row.resolved_spec_version,
     resolvedSpecHash: row.resolved_spec_hash,
+    agentSummary: row.agent_summary ?? null,
+    label: row.label ?? null,
     cwd: row.cwd,
     restorePolicy: row.restore_policy,
     resumeType: row.resume_type,
@@ -2051,7 +2101,8 @@ export function deriveCanonicalFromEntry(entry: NodeInventoryEntry): string | nu
 }
 
 export function readAssignedWorkBySession(db: Database.Database): Map<string, AssignedWorkCounts> {
-  // The aggregate and notice subtraction must observe one snapshot, including with another connection writing.
+  // The aggregate and notice subtraction must observe one snapshot, including with another connection writing. A read
+  // only, so deferred: it takes no writer.
   return db.transaction(() => {
     const rows = db.prepare(`
       SELECT destination_session,
@@ -2097,7 +2148,7 @@ export function readAssignedWorkBySession(db: Database.Database): Map<string, As
       });
     }
     return out;
-  })();
+  }).deferred();
 }
 
 /**

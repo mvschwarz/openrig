@@ -23,7 +23,8 @@ const cleanup: Array<() => void> = [];
 afterEach(() => cleanup.splice(0).reverse().forEach((f) => f()));
 
 function setup(migrations = ALL_MIGRATIONS) {
-  const db = createDb(); migrate(db, migrations); cleanup.push(() => db.close());
+  const db = migrations === ALL_MIGRATIONS ? createAllMigrationsTestDb() : createDb(); cleanup.push(() => db.close());
+  if (migrations !== ALL_MIGRATIONS) migrate(db, migrations);
   let tick = 0;
   // A strictly later clock per write, so "latest set" is unambiguous unless a test pins a tie.
   const modes = new RigModeStore(db, { now: () => new Date(Date.UTC(2026, 9, 14, 18, 0, tick++)) });

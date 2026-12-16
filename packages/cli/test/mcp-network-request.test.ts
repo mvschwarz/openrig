@@ -109,23 +109,21 @@ describe("MCP network request through the existing daemon route", () => {
     const tools = (await client.listTools()).tools;
     const tool = tools.find((t) => t.name === "rig_network_request")!;
     expect(tool.inputSchema.required).toEqual(expect.arrayContaining(["peer", "requestId", "body"]));
-    expect(tool.description).toContain("rig_queue_update");
-    expect(tool.description).toContain("external MCP client must check");
+    expect(tool.description).toContain("continuationQitemId");
+    expect(tool.description).toContain("external MCP conversation is not promised a wake");
     const sent = await call("rig_network_request", request);
     expect(sent.error).toBe(false);
     expect(sent.data).toMatchObject({ localQitemId: request.requestId, state: "sent", sourceSession: SEAT });
-    expect(sent.data.followUp).toContain("blockedOn");
+    expect(sent.data.followUp).toContain(sent.data.continuationQitemId);
+    expect(sent.data.followUp).not.toContain("claim a separate");
+    expect(queue.getById(sent.data.continuationQitemId)).toMatchObject({ destinationSession: SEAT, state: "blocked", blockedOn: request.requestId });
     expect(queue.getById(request.requestId)).toMatchObject({ sourceSession: SEAT, destinationSession: "daemon@kernel", state: "blocked" });
     expect(queue.listTransitions(request.requestId)[0]).toMatchObject({ identityProvenance: "transport:v1" });
     expect((await call("rig_network_request", request)).data.hubQitemId).toBe(sent.data.hubQitemId);
     expect(creates).toBe(1); expect(items.size).toBe(1);
-    expect((await call("rig_queue_create", { qitemId: "qitem-wait", destination: SEAT, body: "Report the peer answer" })).error).toBe(false);
-    expect((await call("rig_queue_claim", { qitemId: "qitem-wait" })).error).toBe(false);
-    expect((await call("rig_queue_update", { qitemId: "qitem-wait", state: "blocked", blockedOn: request.requestId, wakeAfterSeconds: 3600 })).error).toBe(false);
-    expect(queue.getById("qitem-wait")?.state).toBe("blocked");
     Object.assign(items.get(sent.data.hubQitemId)!, { state: "done", resolution: "The release notes are accurate.", closureReason: "no-follow-on" });
     await reconcileNetworkRequests({ db, queueRepo: queue, bindings, home }, binding, hub);
-    expect(queue.getById("qitem-wait")).toMatchObject({ state: "pending", blockedOn: null });
+    expect(queue.getById(sent.data.continuationQitemId)).toMatchObject({ state: "pending", blockedOn: null });
     const read = await call("rig_queue_show", { qitemId: request.requestId });
     expect(read.error).toBe(false);
     expect(read.data.item).toMatchObject({ state: "done", resolution: "The release notes are accurate.", destinationSession: "daemon@kernel" });
@@ -140,6 +138,7 @@ describe("MCP network request through the existing daemon route", () => {
     const result = await call("rig_network_request", { ...request, binding: binding.id });
     expect(result.error).toBe(false);
     expect(queue.getById(request.requestId)?.sourceSession).toBe("caller@lab");
+    expect(queue.getById(result.data.continuationQitemId)?.destinationSession).toBe(SEAT);
   });
 
   it("reuses an issued conversation address and lets that conversation claim a question sent there (#4059)", async () => {
@@ -175,6 +174,56 @@ describe("MCP network request through the existing daemon route", () => {
     expect(queue.getById(request.requestId)?.sourceSession).toBe(seat);
     expect(queue.listTransitions(request.requestId)[0]).toMatchObject({ identityProvenance: "principal:v1", identityPrincipal: JSON.stringify(principal) });
     expect((await call("rig_queue_show", { qitemId: request.requestId })).error).toBe(false);
+  });
+
+
+  it.each(["scoped", "owner", "unscoped"] as const)("r3 ambiguous hub id keeps candidate visibility for %s MCP", async mode => {
+    const hubId = "shared-hub-alias";
+    const ids = ["qitem-visible", "qitem-outside-one", "qitem-outside-two"];
+    for (const [index, id] of ids.entries()) {
+      await queue.create({ qitemId: id, sourceSession: index === 0 ? SEAT : "agent@other",
+        destinationSession: "daemon@kernel", body: "Fixture task", tags: ["network-hub-item:" + hubId], nudge: false });
+    }
+    const access = { principal: "scoped", owner: mode === "owner", rigs: ["lab"], roots: [], workspace: false };
+    const { call } = await connect(mode === "unscoped" ? {} : { access });
+    const result = await call("rig_queue_show", { qitemId: hubId });
+    expect(result.error).toBe(true);
+    expect(result.data.code).toBe("network_hub_item_ambiguous");
+    if (mode === "scoped") {
+      for (const id of [ids[1], ids[2], ids[0]]) expect(JSON.stringify(result)).not.toContain(id);
+      expect((await call("rig_queue_show", { qitemId: ids[0] })).error).toBe(false);
+      expect((await call("rig_queue_show", { qitemId: ids[1] })).data.code).toBe("out_of_scope");
+    } else {
+      expect(JSON.parse(result.text).localQitemIds).toEqual(expect.arrayContaining(ids));
+      expect(JSON.parse(result.text).localQitemIds).toHaveLength(ids.length);
+    }
+  });
+
+  it("r3 scoped wait error omits unchecked alias candidates after the exact row disappears", async () => {
+    const id = "qitem-readable-before-wait";
+    const outside = ["qitem-wait-outside-one", "qitem-wait-outside-two"];
+    await queue.create({ qitemId: id, sourceSession: SEAT, destinationSession: "daemon@kernel", body: "Visible task", nudge: false });
+    for (const qitemId of outside) {
+      await queue.create({ qitemId, sourceSession: "agent@other", destinationSession: "daemon@kernel",
+        body: "Other task", tags: ["network-hub-item:" + id], nudge: false });
+    }
+    const daemon = new DaemonClient(url);
+    const get = daemon.get.bind(daemon);
+    let removed = false;
+    vi.spyOn(daemon, "get").mockImplementation(<T = unknown>(route: string, options?: Parameters<DaemonClient["get"]>[1]) => {
+      if (route === "/api/queue/" + id + "?waitSeconds=1") {
+        db.prepare("DELETE FROM queue_items WHERE qitem_id = ?").run(id);
+        removed = true;
+      }
+      return get<T>(route, options);
+    });
+    const access = { principal: "scoped", owner: false, rigs: ["lab"], roots: [], workspace: false };
+    const { call } = await connect({ access }, daemon);
+    const result = await call("rig_queue_show", { qitemId: id, waitSeconds: 1 });
+    expect(removed).toBe(true);
+    expect(result.error).toBe(true);
+    expect(result.data.code).toBe("network_hub_item_ambiguous");
+    for (const candidate of outside) expect(JSON.stringify(result)).not.toContain(candidate);
   });
 
   it("keeps existing binding scope and read-only tool availability", async () => {

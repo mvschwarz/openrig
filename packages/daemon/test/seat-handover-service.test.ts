@@ -29,7 +29,7 @@ import { makeIdleGateQitemPolicy } from "../src/domain/policies/idle-gate-qitem.
 import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
 import { watchdogHistorySchema } from "../src/db/migrations/032_watchdog_history.js";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
-import type { PreparedInput, RuntimeAdapter } from "../src/domain/runtime-adapter.js";
+import type { NodeBinding, PreparedInput, RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 import { observeCodexSandbox } from "../src/domain/permission-drift.js";
 import { AppliedLaunchObservationStore } from "../src/domain/applied-launch-observation-store.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
@@ -49,6 +49,7 @@ import { SnapshotRepository } from "../src/domain/snapshot-repository.js";
 import { CheckpointStore } from "../src/domain/checkpoint-store.js";
 import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
 import { getNodeInventory } from "../src/domain/node-inventory.js";
+import { ResumeMetadataRefresher } from "../src/domain/resume-metadata-refresher.js";
 
 describe("SeatHandoverService", () => {
   let db: Database.Database;
@@ -80,7 +81,6 @@ describe("SeatHandoverService", () => {
   let getPaneCommand: ReturnType<typeof vi.fn>;
   let service: SeatHandoverService;
   let currentCodexPermissions: ReturnType<typeof vi.fn>;
-
   beforeEach(() => {
     db = createFullTestDb();
     rigRepo = new RigRepository(db);
@@ -215,6 +215,23 @@ describe("SeatHandoverService", () => {
       .toEqual({ origin: "launched", launched_cwd: "/project" });
   });
 
+  it("carries a dynamically added member's logical ID through handover, not just one declared in the original spec", async () => {
+    // "worker.dynamic" is added via addNode directly in this test, the same way a rig adds a member at
+    // runtime that was never in the RigSpec the rig booted from - the handover must still read this
+    // node's own logical_id (not a spec-time default) and pass it to the successor's launch.
+    const rig = rigRepo.createRig("dynamic-rig");
+    const node = rigRepo.addNode(rig.id, "worker.dynamic", { runtime: "codex", cwd: "/project" });
+    const session = sessionRegistry.registerSession(node.id, `worker-dynamic@${rig.name}`);
+    sessionRegistry.updateStatus(session.id, "running");
+    sessionRegistry.updateStartupStatus(session.id, "ready", "2026-04-20T12:00:00Z");
+    sessionRegistry.updateBinding(node.id, { tmuxSession: `worker-dynamic@${rig.name}`, tmuxPane: "%0" });
+
+    const result = await service.handover({ seatRef: `worker-dynamic@${rig.name}`, reason: "replace occupant", source: "fresh" });
+
+    expect(result).toMatchObject({ ok: true });
+    expect(respawnPane.mock.calls[0]![2]!.env).toMatchObject({ OPENRIG_AGENT_LOGICAL_ID: "worker.dynamic" });
+  });
+
   describe("#4265 expected occupant", () => {
     function checkedService() {
       listPanes.mockResolvedValue([{ id: "%0", index: 0, cwd: "/project", width: 80, height: 24, active: true }]);
@@ -300,6 +317,32 @@ describe("SeatHandoverService", () => {
         const replacement = sessionRegistry.registerClaimedSession(node.id, seatRef, "handover");
         const replacementTime = timing === "same-second" ? registrationSecond : "2026-04-24 18:30:01";
         db.prepare("UPDATE sessions SET created_at = ? WHERE id = ?").run(replacementTime, replacement.id);
+        // #4405: after the failed mint the current generation is unknown (null), not the previous occupant's.
+        expect(sessionRegistry.currentOccupantTenure(node.id)).toBeNull();
+        const checked = checkedService().service;
+        const before = durableRows();
+        const input = { seatRef, reason, expectOccupant: expected };
+        const result = mode === "recover" ? await checked.recover(input)
+          : await checked.handover({ ...input, dryRun: mode === "dry-run" });
+        expect(result).toMatchObject({ ok: false, code: "occupant_check_unavailable", noEffect: true });
+        noEffects(before);
+      },
+    );
+    // #4405: when the reader still returns the older tenure (the replacement's row unmarked, as after a failed late mark),
+    // #4284's id-order guard is what refuses it.
+    it.each((["handover", "dry-run", "recover"] as const).flatMap(mode =>
+      (["later", "same-second"] as const).map(timing => ({ mode, timing }))))(
+      "refuses the previous generation by id order when the reader returns the older tenure after a $timing replacement ($mode)", async ({ mode, timing }) => {
+        const { node, sessionId } = seedSeat();
+        const tenure = sessionRegistry.currentOccupantTenure(node.id)!;
+        const expected = tenure.generationUuid;
+        db.prepare("UPDATE occupant_tenures SET boot_at = ? WHERE id = ?").run(registrationSecond, tenure.id);
+        db.prepare("UPDATE sessions SET created_at = ? WHERE id = ?").run(registrationSecond, sessionId);
+        db.exec(`CREATE TRIGGER fail_replacement_tenure BEFORE INSERT ON occupant_tenures
+          BEGIN SELECT RAISE(ABORT, 'occupant tenure write failed'); END`);
+        const replacement = sessionRegistry.registerClaimedSession(node.id, seatRef, "handover");
+        const replacementTime = timing === "same-second" ? registrationSecond : "2026-04-24 18:30:01";
+        db.prepare("UPDATE sessions SET created_at = ?, occupant_tenure_unknown = 0 WHERE id = ?").run(replacementTime, replacement.id);
         expect(sessionRegistry.currentOccupantTenure(node.id)).toMatchObject({ generationUuid: expected, bootAt: registrationSecond });
         const checked = checkedService().service;
         const before = durableRows();
@@ -429,17 +472,21 @@ describe("SeatHandoverService", () => {
       db.prepare("UPDATE nodes SET cwd = ? WHERE id = ?").run(root, node.id);
       const culture = path.join(root, "spec", "culture.md");
       fs.mkdirSync(path.dirname(culture), { recursive: true });
-      fs.writeFileSync(culture, "Team culture.\n");
+      fs.writeFileSync(culture, "Team culture. 📚\n");
       db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, '[]', '[]', 'codex')")
         .run(node.id, JSON.stringify([{ category: "guidance", effectiveId: "culture.md", sourceSpec: "base", sourcePath: path.dirname(culture),
           resourcePath: "culture.md", absolutePath: culture, mergeStrategy: "managed_block", target: "AGENTS.md" }]));
       const agents = path.join(root, "AGENTS.md");
       let atLaunch: string | null = null;
-      launchHarness.mockImplementation(async () => {
+      launchHarness.mockImplementation(async (binding: NodeBinding) => {
         atLaunch = fs.existsSync(agents) ? fs.readFileSync(agents, "utf8") : null;
+        if (binding.codexGuidance) binding.codexGuidance.configuration = { settings: { limit: 1, fallbacks: [], rootMarkers: [".git"] } };
         return { ok: true, resumeToken: "codex-launch-tok", resumeType: "codex_id", appliedLaunch: observeCodexSandbox(" -s workspace-write") };
       });
-      expect(await service.handover({ seatRef: "dev-impl@seat-rig", reason: "replace occupant", source })).toMatchObject({ ok: true });
+      const handover = await service.handover({ seatRef: "dev-impl@seat-rig", reason: "replace occupant", source });
+      expect(handover).toMatchObject({ ok: true, result: { warnings: expect.arrayContaining([
+        expect.stringContaining(`${node.id}: ${agents} is ${fs.statSync(agents).size} bytes`),
+      ]) } });
       expect(atLaunch).toContain("Team culture.");
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
   });
@@ -835,6 +882,21 @@ describe("SeatHandoverService", () => {
       }
     },
   );
+
+  // #4692 r3: another seat's tmux session can hold this seat's dotted logical-id spelling, and seat status then finds that seat by
+  // that name, as delivery does. The handover reads its own seat back by node, never by a rebuilt name.
+  it("reports the handed-over seat's own status, even when another seat's tmux session holds its dotted spelling", async () => {
+    const { rig } = seedSeat();
+    const other = rigRepo.addNode(rig.id, "other.seat", { runtime: "codex", cwd: "/project" });
+    const otherSession = sessionRegistry.registerSession(other.id, "dev.impl@seat-rig");
+    sessionRegistry.updateStatus(otherSession.id, "running");
+    sessionRegistry.updateBinding(other.id, { tmuxSession: "dev.impl@seat-rig", tmuxPane: "%5" });
+    const discovered = seedDiscovery();
+    const result = await service.handover({ seatRef: "dev-impl@seat-rig", reason: "identity check", source: `discovered:${discovered.id}`, operator: "lead@seat-rig" });
+    if (!result.ok || !("result" in result)) throw new Error("expected handover result");
+    expect(result.result.currentStatus).toMatchObject({ handoverResult: "complete", previousOccupant: "dev-impl@seat-rig", startupStatus: "ready",
+      handoverAt: "2026-04-24T18:30:00.000Z" });
+  });
 
   it("neutralizes the retired watchdog when a real handover admits a noncanonical discovered successor", async () => {
     const now = new Date("2026-04-24T18:30:00.000Z");
@@ -1301,6 +1363,21 @@ describe("SeatHandoverService", () => {
     expect(packet).toContain("--- Predecessor recap unavailable: no resume token recorded for the departing codex session ---");
     // the base packet still delivers the captured predecessor terminal.
     expect(packet).toContain("predecessor screen tail");
+  });
+
+  it("the captured predecessor terminal leaves out Claude's faint prompt suggestion, which nobody typed", async () => {
+    seedSeat({ runtime: "codex" });
+    // Claude draws its suggested next prompt faint in the input box; a plain capture can't tell it from typed text.
+    const screen = (prompt: string) => ["● Appended step-1 to notes.md.", "", "─".repeat(40), prompt, "─".repeat(40), "  ⏵⏵ accept edits on (shift+tab to cycle)"].join("\n");
+    capturePaneScreen.mockImplementation(async (_target: string, opts?: { escapeSequences?: boolean }) =>
+      opts?.escapeSequences ? screen("\x1b[39m❯ \x1b[2mappend step-2\x1b[0m") : screen("❯ append step-2"));
+
+    const result = await service.handover({ seatRef: "dev-impl@seat-rig", reason: "context-wall", source: "fresh" });
+
+    expect(result.ok).toBe(true);
+    const [, packet] = sendText.mock.calls[0]!;
+    expect(packet).toContain("● Appended step-1 to notes.md.");
+    expect(packet).not.toContain("append step-2");
   });
 
   it("B16 rework: packet delivery uses the shared paste-then-submit sequencing — a settle sleep BETWEEN send_text and Enter (r2 live: without it the packet sat staged-unsent 46s)", async () => {
@@ -2441,6 +2518,25 @@ describe("SeatHandoverService", () => {
     expect(await noReason.json()).toMatchObject({ ok: false, code: "missing_reason" });
   });
 
+  it.each(["ready", "not-ready", "throws"])("carries the automatic Auto fallback through a fresh Claude handover (%s)", async readiness => {
+    const { node } = seedSeat({ runtime: "claude-code" });
+    new NativePermissionStore(db).recordNewTeamDefault(node.id);
+    capturePaneScreen.mockResolvedValue("Claude Code v2.1.303\n❯ \n────────────────────\n  ⏵⏵ accept edits on (shift+tab to cycle)");
+    const warning = "Native Auto default unavailable; the earlier permission defaults were used.";
+    launchHarness.mockResolvedValue({ ok: true, resumeToken: "claude-successor", resumeType: "claude_id", warnings: [warning] });
+    if (readiness === "not-ready") checkReady.mockResolvedValue({ ready: false, code: "login_required", reason: "Login required" });
+    if (readiness === "throws") checkReady.mockRejectedValue(new Error("readiness unavailable"));
+    const claudeService = new SeatHandoverService({ db, rigRepo, sessionRegistry, discoveryRepo, eventBus,
+      tmuxAdapter: tmux(), runtimeAdapters: { "claude-code": { runtime: "claude-code", launchHarness, checkReady } as unknown as RuntimeAdapter },
+      predecessorRecapResolver: resolvePredecessorRecap as never, readinessTimeoutMs: 50, sleep: async () => {} });
+    const result = await claudeService.handover({ seatRef: "dev-impl@seat-rig", reason: "context-wall", source: "fresh", operator: "orch-lead@seat-rig" });
+    expect(result, JSON.stringify(result)).toMatchObject(readiness === "ready"
+      ? { ok: true, result: { warnings: [warning] } } : { ok: false, warnings: [warning] });
+    expect(launchHarness.mock.calls[0]![0]).toMatchObject({ permissionMode: "auto",
+      automaticPermissionFallback: { kernelAuthority: false, teamPermissionDefault: true } });
+    expect(new NativePermissionStore(db).read(node.id)).toMatchObject({ actor: "openrig" });
+  });
+
   it.each([undefined, "none"] as const)("carries current rules, model, Advisor and MCP selection (%s) to the successor", async claudeMcp => {
     const { node } = seedSeat({ runtime: "claude-code", model: "claude-sonnet-5-5", advisor: "opus" });
     rigRepo.setNodeClaudeMcp(node.id, claudeMcp ?? null);
@@ -2875,6 +2971,45 @@ describe("SeatHandoverService", () => {
       expect(restored.result.nodes.find(entry => entry.nodeId === node.id)).toMatchObject({ status: "resumed" });
       expect(harnessTmux.sendShellCommand).toHaveBeenCalledTimes(1);
       expect(harnessTmux.sendShellCommand.mock.calls[0]![1]).toContain(`OPENRIG_RESUME_REF=${shellQuote(successor["resume_token"] as string)}`);
+    });
+
+    it("keeps the successor's launch attempt, so a record its launcher writes after the launch wait fills its empty token (#4551)", async () => {
+      install(BASE + "launch_result: true\nresume: true\n");
+      const { rig, node } = seedHarnessSeat();
+      harnessTmux.sendShellCommand.mockImplementation(async (_session: string, _command: string, beforeInput?: () => void) => { beforeInput?.(); return { ok: true as const }; });
+      const result = await harnessService(harnessAdapters({ launchResultRoot: undefined })).handover({ seatRef: SEAT, reason: "replace occupant", source: "fresh" });
+      expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
+      expect(latest(node.id)).toMatchObject({ agent_app: "synth", resume_token: null });
+      const command = harnessTmux.sendShellCommand.mock.calls[0]![1] as string;
+      fs.writeFileSync(/OPENRIG_LAUNCH_RESULT='([^']+)'/.exec(command)![1]!, JSON.stringify({ format: 1,
+        attempt: /OPENRIG_LAUNCH_ATTEMPT=(\S+)/.exec(command)![1], harness: "synth", nativeRef: "chat-late", producer: "synth-seat 1.0" }));
+      await new ResumeMetadataRefresher({ sessionRegistry, tmuxAdapter: tmux() }).refresh(sessionRegistry.getLatestLiveSessions(rig.id), { fillNullOnly: true });
+      expect(latest(node.id)).toMatchObject({ resume_type: "community:synth", resume_token: "chat-late", resume_provenance: "launcher" });
+    });
+
+    it.each([
+      ["the successor's own record", "synth", "chat-late"],
+      ["a record naming another harness", "other", null],
+    ] as const)("reads %s, written after the launch wait, into the handover's snapshot only when it's the attempt's (#4551)", async (_case, harness, expected) => {
+      install(BASE + "launch_result: true\nresume: true\n");
+      const { rig, node } = seedHarnessSeat();
+      harnessTmux.sendShellCommand.mockImplementation(async (_session: string, _command: string, beforeInput?: () => void) => { beforeInput?.(); return { ok: true as const }; });
+      // The launcher names its conversation at its first prompt: after the launch wait, before the handover commits.
+      let written = false;
+      const sleep = async () => {
+        const command = harnessTmux.sendShellCommand.mock.calls[0]?.[1] as string | undefined;
+        if (written || !command) return;
+        fs.writeFileSync(/OPENRIG_LAUNCH_RESULT='([^']+)'/.exec(command)![1]!, JSON.stringify({ format: 1,
+          attempt: /OPENRIG_LAUNCH_ATTEMPT=(\S+)/.exec(command)![1], harness, nativeRef: "chat-late", producer: "synth-seat 1.0" }));
+        written = true;
+      };
+      const result = await harnessService(harnessAdapters({ launchResultRoot: undefined }), { sleep })
+        .handover({ seatRef: SEAT, reason: "replace occupant", source: "fresh" });
+      expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
+      expect(written).toBe(true);
+      const snapshot = new SnapshotRepository(db).findLatestRestoreUsable(rig.id);
+      expect(snapshot?.kind).toBe("handover");
+      expect(snapshot?.data.sessions.filter(row => row.nodeId === node.id).at(-1)?.resumeToken ?? null).toBe(expected);
     });
 
     it("keeps the hooks a plain preset declares: the successor's session records them as its launch read them", async () => {

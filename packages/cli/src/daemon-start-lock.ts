@@ -61,6 +61,7 @@ export function observeStartReservation(deps: {
   // takeover, only a complete launcher-and-child pair can establish that the start is gone.
   return { ...result, liveness: launcherPid !== undefined && childPid !== undefined && !incomplete ? "dead" : "unknown" };
 }
+import { readWindowsProcessStartToken } from "@openrig/daemon/windows-launch";
 
 /** #3315 — what the child record carries so a later stop can confirm the reservation still names that process. */
 export interface ReservedChildIdentity {
@@ -439,7 +440,7 @@ export function processStartToken(pid: number): string | undefined {
       const ticks = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
       return ticks && /^\d+$/.test(ticks) ? `linux:${ticks}` : undefined;
     }
-    if (process.platform === "win32") return undefined;
+    if (process.platform === "win32") return readWindowsProcessStartToken(pid);
     const start = execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 2_000, env: { ...process.env, LC_ALL: "C" } })
       .trim().replace(/\s+/g, " ");
     return start ? `lstart:${start}` : undefined;

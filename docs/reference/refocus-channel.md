@@ -186,8 +186,10 @@ With the switch on:
   as `--work-root` so it runs on its own; otherwise they are workspace.root's.
   The project-level chain appears only as labelled orientation.
 - A tag that does not resolve on this host is named, never replaced. A
-  retargeted handoff or a remote ancestor gives no assumed mission. A mission
-  named only in body text is not evidence.
+  retargeted handoff, a remote ancestor or a lineage id kept qualified by its
+  sender (`pushed:<host>:<id>`, `pulled:<entry>:<id>`) gives no assumed
+  mission, even when a local row has that id. A mission named only in body
+  text is not evidence.
 - A row that names a mission but no `project:` is read in the catalog project
   whose entry lists the seat's rig, when that project is healthy, and its label
   says the project was inferred from the seat's rig. A row whose mission

@@ -29,6 +29,11 @@ it("reads configured local sources with the HTTP reader's containment, binary an
   expect(read("large.md")).toMatchObject({ truncated: true, truncatedAtBytes: 1_048_576, totalBytes: 1_048_577 });
   for (const name of ["escape.md", "../outside.md", "absent.md"]) expect(() => read(name)).toThrow();
   expect(() => localRead({ op: "list", root: "workspace", path: "../" })).toThrow();
+  const volume = path.parse(fs.realpathSync(workspace)).root;
+  vi.stubEnv("OPENRIG_FILES_ALLOWLIST", `volume:${volume}`);
+  const intent = (localRead({ op: "roots" }) as any).entries[0];
+  expect(intent.root).toBe("volume");
+  expect(localRead({ op: "read", root: intent.root, path: intent.path })).toMatchObject({ content: "# Project\r\nCurrent local intent\n" });
   vi.stubEnv("OPENRIG_FILES_ALLOWLIST", `other:${path.join(home, "elsewhere")}`);
   expect((localRead({ op: "roots" }) as any).entries[0].error).toContain("outside files.allowlist");
 });

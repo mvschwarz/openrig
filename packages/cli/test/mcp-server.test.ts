@@ -788,7 +788,7 @@ describe("MCP Server", () => {
   it("rig_queue_show names where a handed-on item went, and says when it can't tell", async () => {
     const lists: string[] = [];
     const getFn = vi.fn(async (path: string) => {
-      if (path === "/api/queue/qitem-remote") return { status: 200, data: { qitemId: "qitem-remote", state: "handed-off", closureReason: "handed_off_to", closureTarget: "qitem-remote-successor@mm2-host" } };
+      if (path === "/api/queue/qitem-remote") return { status: 200, data: { qitemId: "qitem-remote", state: "handed-off", closureReason: "handed_off_to", closureTarget: "qitem-remote-successor@mock-host" } };
       if (path === "/api/queue/qitem-done") return { status: 200, data: { qitemId: "qitem-done", state: "done", closureReason: "handed_off_to", closureTarget: "qa@team" } };
       if (path === "/api/queue/qitem-old") return { status: 200, data: { qitemId: "qitem-old", state: "handed-off", closureReason: "handed_off_to", closureTarget: "qa@team" } };
       if (path.endsWith("/transitions")) return { status: 200, data: [] };
@@ -807,7 +807,7 @@ describe("MCP Server", () => {
     const successor = async (qitemId: string) => ((await mcpClient.callTool({ name: "rig_queue_show", arguments: { qitemId } })).structuredContent as { successor: unknown }).successor;
 
     // A cross-host handoff is named from its closure target, not fetched.
-    expect(await successor("qitem-remote")).toEqual({ qitemId: "qitem-remote-successor", host: "mm2-host" });
+    expect(await successor("qitem-remote")).toEqual({ qitemId: "qitem-remote-successor", host: "mock-host" });
     expect(lists).toEqual([]);
     // A handoff-and-complete closes the source done, and it still has a successor: the newest, with the others named.
     expect(await successor("qitem-done")).toEqual({ qitemId: "qitem-next", destinationSession: "qa@team", state: "pending", otherSuccessors: ["qitem-earlier"] });
@@ -1402,6 +1402,25 @@ describe("MCP Server", () => {
     await cleanup();
   });
 
+  it.each([
+    ["unknown resolution", 200, null, "unknown", false],
+    ["known invalid spec", 200, false, "not_resolvable", true],
+    ["HTTP client failure", 400, null, "unknown", true],
+    ["HTTP server failure", 500, null, "unknown", true],
+  ] as const)("rig_agent_validate preserves %s without mistaking uncertainty for failure", async (_case, status, valid, resolution, isError) => {
+    const data = { valid, resolution, errors: ["The source location is unavailable."] };
+    await setup({ postText: vi.fn(async () => ({ status, data })) });
+    try {
+      const result = await mcpClient.callTool({
+        name: "rig_agent_validate",
+        arguments: { yaml: 'name: wrapper\nversion: "1.0"\nwraps: { ref: "local:../base" }\nprofiles: {}\n' },
+      });
+      expect(Boolean(result.isError)).toBe(isError);
+      const content = result.content as Array<{ type: string; text: string }>;
+      expect(JSON.parse(content[0].text)).toEqual(data);
+    } finally { await cleanup(); }
+  });
+
   // T11: MCP tools URL-encode path parameters
   it("snapshot_create URL-encodes rigId in path", async () => {
     const postFn = vi.fn(async () => ({
@@ -1791,8 +1810,8 @@ describe("MCP Server", () => {
     it("rig_queue_create sends humanAlert only when alert is set, so an MCP-only agent can still raise a sign-in", async () => {
       const postFn = vi.fn(async () => ({ status: 201, data: { qitemId: "qitem-1" } }));
       await setup({ post: postFn });
-      await mcpClient.callTool({ name: "rig_queue_create", arguments: { destination: "human-founder@external", body: "Sign in again?", alert: true } });
-      await mcpClient.callTool({ name: "rig_queue_create", arguments: { destination: "human-founder@external", body: "Which name?" } });
+      await mcpClient.callTool({ name: "rig_queue_create", arguments: { destination: "human-owner@external", body: "Sign in again?", alert: true } });
+      await mcpClient.callTool({ name: "rig_queue_create", arguments: { destination: "human-owner@external", body: "Which name?" } });
       const bodies = postFn.mock.calls.map((call) => (call as unknown as [string, Record<string, unknown>])[1]);
       expect(bodies[0]).toMatchObject({ humanAlert: true });
       expect(bodies[1]).not.toHaveProperty("humanAlert");

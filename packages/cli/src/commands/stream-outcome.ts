@@ -31,7 +31,7 @@ async function work(client: Get, qitemId: string): Promise<Work> {
   const via: string[] = [];
   for (let id = qitemId; ;) {
     const trail = via.length ? { handedOnFrom: [...via] } : {};
-    const res = await client.get<QueueRow>(`/api/queue/${encodeURIComponent(id)}`);
+    const res = await client.get<QueueRow>(`/api/queue/${encodeURIComponent(id)}`).catch(() => ({ status: 0, data: null }));
     if (res.status >= 400 || !object(res.data))
       return { qitemId: id, state: res.status === 404 ? "missing" : "unavailable", ...trail, unknown: res.status === 404 ? "row_missing" : "row_read_failed" };
     const r = res.data;
@@ -41,7 +41,7 @@ async function work(client: Get, qitemId: string): Promise<Work> {
     if (r.state !== "handed-off" && r.closureReason !== "handed_off_to" && r.closureReason !== "superseded") return closed;
     if (via.length >= HOPS) return { ...closed, unknown: "too_many_handoffs" };
     // An older daemon ignores the filter and lists other rows; only a row naming this one as its origin counts.
-    const next = await client.get<unknown>(`/api/queue/list?handedOffFrom=${encodeURIComponent(id)}&limit=5&compact=1`);
+    const next = await client.get<unknown>(`/api/queue/list?handedOffFrom=${encodeURIComponent(id)}&limit=5&compact=1`).catch(() => ({ status: 0, data: null }));
     const successor = next.status === 200 && Array.isArray(next.data) ? next.data.find(x => object(x) && x.handedOffFrom === id) : undefined;
     if (!successor || typeof successor.qitemId !== "string")
       return { ...closed, unknown: next.status === 200 ? "successor_not_recorded" : "successor_read_failed" };

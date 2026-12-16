@@ -3,6 +3,7 @@ import { hasOtherSeatHistory, isStoppedSeatPredecessor, resolveCurrentSessionAdd
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
+import { reusedStatement } from "../db/reused-statement.js";
 import { COMPOSER_COLLAPSED_PASTE_PATTERN, composerPasteUncertainty, composerContainsOwnedText, ownCollapsedPaste, type ComposerInput, type ComposerOwnership } from "./composer-prompts.js";
 
 /** A binding is captured before waiting. Never rebind an old operation to a new occupant. */
@@ -29,6 +30,7 @@ interface Lease {
   ownLeftover?: "recognized" | "submitted";
   /** A lifecycle lease at queue-only: each write is checked as draft-aware, without draft-aware's lifecycle refusal. */
   queueOnlyLifecycle?: boolean;
+  deliverNowOrNotAtAll?: boolean;
 }
 
 export class DeliveryGuardError extends Error {
@@ -153,6 +155,8 @@ export class SeatDeliveryGuard {
   private readonly humanEpochs = new Map<string, number>();
   /** A paste this guard kept from being submitted because it couldn't read the input, per node (#2429). */
   private readonly leftovers = new Map<string, { target: GuardTarget; humanEpoch: number; text: string; collapsedPaste: string | null }>();
+
+  forgetLeftover(nodeId: string): void { this.leftovers.delete(nodeId); }
   private inspectInput?: (target: GuardTarget, owned?: ComposerOwnership) => Promise<ComposerInput | null>;
   /** When a writable tmux client of the seat last had activity (epoch ms, whole seconds); null when no writable client
    *  is attached; a rejection when that can't be known. */
@@ -339,19 +343,22 @@ export class SeatDeliveryGuard {
 
   /** fn must include lifecycle preflight, effects and last write. Retention callbacks
    * execute under this same lease, before any pane capture/paste/submit branch. */
-  operation<T>(name: string, fn: () => Promise<T>, held?: (target: GuardTarget) => Promise<T>, input?: AdmissionInput): Promise<T> {
-    return this.leased(name, fn, held, input, false);
+  operation<T>(name: string, fn: () => Promise<T>, held?: (target: GuardTarget) => Promise<T>, input?: AdmissionInput,
+    opts?: { deliverNowOrNotAtAll?: boolean }): Promise<T> {
+    return this.leased(name, fn, held, input, false, opts?.deliverNowOrNotAtAll);
   }
 
   /** `lifecycle`: the lease is lifecycle()'s own, for a writing lifecycle operation. */
   private async leased<T>(name: string, fn: () => Promise<T>, held: ((target: GuardTarget) => Promise<T>) | undefined,
-    input: AdmissionInput | undefined, lifecycle: boolean): Promise<T> {
+    input: AdmissionInput | undefined, lifecycle: boolean, deliverNowOrNotAtAll = false): Promise<T> {
     const bound = this.target(name);
     const inherited = this.scope.getStore()?.get(bound.nodeId);
     if (inherited?.active && inherited.target.nodeId === bound.nodeId) {
       this.checkInput(name);
       return fn();
     }
+    if (deliverNowOrNotAtAll && this.tails.has(bound.nodeId))
+      throw new DeliveryGuardError("delivery_in_progress", "Another operation holds this seat's input lease. This send would have to wait; no input was written or retained.");
     return this.serial(bound.nodeId, async () => {
       const current = this.target(name);
       if (!this.same(bound, current)) throw new DeliveryGuardError("guard_target_changed", "Input target changed while waiting; no input written.");
@@ -369,6 +376,7 @@ export class SeatDeliveryGuard {
       const queueOnlyLifecycle = lifecycle && !input && (config.desired.level === "queue-only" || config.effective.level === "queue-only")
         && config.desired.mode !== "draft-aware" && config.effective.mode !== "draft-aware";
       const lease: Lease = { target: bound, active: true, origin: "automatic", humanEpoch: this.humanEpochs.get(bound.nodeId) ?? 0,
+        deliverNowOrNotAtAll,
         // Explicit interaction keeps serialization/binding checks; its own last-paste reader replaces automatic draft retention.
         config: input?.override ? DEFAULT_GUARD : admittedByLevel || queueOnlyLifecycle ? { mode: "draft-aware", revision: config.desired.revision }
           : config.desired.mode === "draft-aware" ? config.desired : config.effective,
@@ -572,7 +580,7 @@ export class SeatDeliveryGuard {
     // Claude may still be redrawing this lease's own paste, or showing its paste hint: bounded re-reads before refusing
     // its Enter. Each read checks this lease again, so input from a person through OpenRig still ends the wait.
     let rereads = 0;
-    for (let waited = 0; submit && lease.staged && (!input || input.state === "unknown") && waited < OWN_PASTE_REREAD_LIMIT_MS; waited += OWN_INPUT_REREAD_MS) {
+    for (let waited = 0; !lease.deliverNowOrNotAtAll && submit && lease.staged && (!input || input.state === "unknown") && waited < OWN_PASTE_REREAD_LIMIT_MS; waited += OWN_INPUT_REREAD_MS) {
       await this.sleep(OWN_INPUT_REREAD_MS); input = await read(); rereads++;
     }
     if (!input || input.state === "unknown") {
@@ -698,10 +706,10 @@ export class SeatDeliveryGuard {
     return !!target && this.scope.getStore()?.get(target.nodeId)?.ownLeftover === "submitted";
   }
 
-  expectStagedInput(name: string, text: string): void {
+  expectStagedInput(name: string, text: string, noAutomaticResubmit?: boolean): void {
     if (!this.needsInputCheck(name)) return;
     const target = this.target(name);
-    this.scope.getStore()!.get(target.nodeId)!.staged = { text, collapsedPaste: null };
+    this.scope.getStore()!.get(target.nodeId)!.staged = { text, collapsedPaste: null, noAutomaticResubmit };
   }
 
   async notePasted(name: string, text: string, noAutomaticResubmit?: boolean): Promise<void> {
@@ -766,7 +774,8 @@ export class SeatDeliveryGuard {
  * seat, so unarchived matches win; archived ones count only when nothing else
  * matches. Exactly one match is still required. */
 export function resolveGuardTarget(db: Database.Database, name: string): GuardTarget | null {
-  const rows = db.prepare(`SELECT n.id AS nodeId,
+  // Reuse the plan, not its rows: each input check must still see a changed binding or occupant.
+  const rows = reusedStatement(db, `SELECT n.id AS nodeId,
       coalesce(b.tmux_session, replace(n.logical_id,'.','-') || '@' || r.name) AS session,
       b.tmux_pane AS pane,
       (SELECT generation_uuid FROM occupant_tenures t WHERE t.node_id=n.id ORDER BY generation_ordinal DESC LIMIT 1) AS occupant,
@@ -797,11 +806,16 @@ export function resolveGuardTarget(db: Database.Database, name: string): GuardTa
   return target;
 }
 
-/** An external-CLI seat's newest occupant generation by its external session name, which resolveGuardTarget's address
- *  rules don't match: the one unarchived external_cli binding with that name, else null (none or several). */
-export function resolveExternalCliOccupant(db: Database.Database, name: string): string | null {
-  const rows = db.prepare(`SELECT (SELECT generation_uuid FROM occupant_tenures t WHERE t.node_id=b.node_id ORDER BY generation_ordinal DESC LIMIT 1) AS occupant
+/** An external-CLI seat by its external session name, which resolveGuardTarget's address rules don't match: the one
+ *  unarchived external_cli binding with that name (its node and newest occupant generation), else null (none or several). */
+export function resolveExternalCliNode(db: Database.Database, name: string): { nodeId: string; occupant: string | null } | null {
+  const rows = db.prepare(`SELECT b.node_id AS nodeId, (SELECT generation_uuid FROM occupant_tenures t WHERE t.node_id=b.node_id ORDER BY generation_ordinal DESC LIMIT 1) AS occupant
     FROM bindings b JOIN nodes n ON n.id=b.node_id JOIN rigs r ON r.id=n.rig_id
-    WHERE b.attachment_type='external_cli' AND b.external_session_name=? AND r.archived_at IS NULL`).all(name) as Array<{ occupant: string | null }>;
-  return rows.length === 1 ? rows[0]!.occupant : null;
+    WHERE b.attachment_type='external_cli' AND b.external_session_name=? AND r.archived_at IS NULL`).all(name) as Array<{ nodeId: string; occupant: string | null }>;
+  return rows.length === 1 ? rows[0]! : null;
+}
+
+/** An external-CLI seat's newest occupant generation by its external session name (see resolveExternalCliNode). */
+export function resolveExternalCliOccupant(db: Database.Database, name: string): string | null {
+  return resolveExternalCliNode(db, name)?.occupant ?? null;
 }

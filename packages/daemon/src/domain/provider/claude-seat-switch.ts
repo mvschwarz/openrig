@@ -1,4 +1,5 @@
 import { shellQuote } from "../../adapters/shell-quote.js";
+import { powershellQuote } from "../../adapters/windows-launch.js";
 import { claudeSeatTokenFileProblem, claudeSeatTokenRefProblem, claudeSeatTokenStepForecastNotice, claudeSeatTokenStepUncheckedNotice, isClaudeSeatTokenFallback, isClaudeSeatTokenUnknown, type ClaudeSeatTokenRef } from "../claude-seat-token.js";
 import type { ClaudeSwitchView, PrecheckReason, PrecheckResult } from "./provider-types.js";
 import type { ClaudeCredentialPrecedence, ClaudeSeatRelaunch, ProviderPrecheckInput, ProviderSwitchInput, ProviderSwitchResult, SeatSwitchReport } from "./provider-service.js";
@@ -118,7 +119,7 @@ async function switchHeld(input: ProviderSwitchInput, relaunch: ClaudeSeatRelaun
     ...(checked.ref ? { tokenFile: checked.ref.tokenFile } : {}), conversation, loginChanged: false, peers: [],
     // The label's characters are limited; a path can hold any but a newline, so it's quoted.
     undo: before
-      ? `rig provider switch --seat ${input.seat} --to-account ${before.label} ${before.kind === "api-key" ? "--api-key-file" : "--token-file"} ${shellQuote(before.tokenFile)}`
+      ? `rig provider switch --seat ${input.seat} --to-account ${before.label} ${before.kind === "api-key" ? "--api-key-file" : "--token-file"} ${(process.platform === "win32" ? powershellQuote : shellQuote)(before.tokenFile)}`
       : `rig provider switch --seat ${input.seat} --stored-login` });
   const uses = checked.ref ? `its token reference "${account}"`
     : checked.instead ? `${checked.instead}, which Claude Code ranks above its config dir's stored login` : "its config dir's stored login";
@@ -194,6 +195,8 @@ async function switchHeld(input: ProviderSwitchInput, relaunch: ClaudeSeatRelaun
   let relaunched: Awaited<ReturnType<ClaudeSeatRelaunch["relaunchInPane"]>>;
   try { relaunched = await relaunch.relaunchInPane(rigId, logicalId, snapshot.snapshotId, keepEffort ? { effort: keepEffort } : undefined); }
   catch (err) { relaunched = { ok: false, effect: "unknown", code: "relaunch_threw", message: err instanceof Error ? err.message : String(err) }; }
+  // A launch can report a fallback and then need attention without resuming. Keep that report alongside the forecast.
+  if (!relaunched.ok && relaunched.warnings?.length) report.warnings = [...forecast, ...relaunched.warnings];
   if (!relaunched.ok && relaunched.effect === "none") {
     relaunch.setTokenRef(nodeId, before);
     return { outcome: "failed_safely", reasons: [`relaunch_${relaunched.code.replace(/-/g, "_")}`], seat: report,

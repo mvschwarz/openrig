@@ -441,6 +441,8 @@ describe("runStuckSweep: batched reads and a yielding loop", () => {
   });
 
   it("drops its indexes at every yield, and creates nothing for a source whose successor landed during the pass", async () => {
+    // Count the fast-index path; slow-build fallback has separate controlled-clock coverage.
+    vi.spyOn(performance, "now").mockReturnValue(0);
     custodyRows(120);
     setImmediate(() => {
       for (let i = 0; i < 120; i++) row(`s-${i}`, { handedOffFrom: `qitem-c${String(i).padStart(4, "0")}`, destination: `seat-${i % 7}@r` });

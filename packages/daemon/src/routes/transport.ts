@@ -15,10 +15,12 @@ import { isBoundTerminalSeat } from "../domain/terminal-seat.js";
 import { physicalSessionName } from "../domain/session-registry.js";
 import { isIssuedConversationAddress } from "../domain/issued-conversation-address.js";
 import { getSelfHostId, resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
-import { captureRemoteSeat, sendToRemoteSeat, type TalkDeps } from "../domain/hosts/remote-talk.js";
+import { broadcastToRemoteHost, captureRemoteSeat, sendToRemoteSeat, UNKNOWN_SENDER_RELAYED_NOTICE, type TalkDeps } from "../domain/hosts/remote-talk.js";
+import { broadcastTargetOf } from "../domain/hosts/typing-off.js";
 import { loadHostRegistry, type HostRegistryLoadResult } from "../domain/hosts/hosts-registry-reader.js";
 import { loadLearnedHostBindings, type LearnedHostBindingsFile } from "../domain/hosts/learned-host-bindings.js";
 import { correctReplyRouteHint } from "../domain/hosts/reply-route-hint.js";
+import { loadDialHomeConfig, type DialHomeConfig } from "../domain/hosts/home-dialer.js";
 
 /** A registered machine a request names with `host`, other than this one; null for this machine or none. */
 function remoteHost(value: unknown): string | null {
@@ -42,10 +44,6 @@ function talkDeps(c: Context): TalkDeps {
 const UNKNOWN_SENDER_NOTICE =
   "Delivered without sender identity: this request carried no X-OpenRig-Session header, so your recipient has no way of knowing who sent it. Follow up and sign it: from a seat shell the header stamps automatically; from anywhere else, send it as a declared sender, `rig queue create --source <you>@external --destination <seat> --summary \"<one line>\" --body-file <file>` (recorded as declared; a registered human gets a reply route), or join this shell to a seat, `eval \"$(rig attach --self --rig <rigId> --node <logicalId> --print-env)\"`, so its sends carry that seat's name (`rig attach --help` covers adding a new member).";
 
-// The sign-it notice for a send relayed from another host leaves out the declared-sender queue create: run where the notice is
-// read, it would make the task on the caller's host, not the recipient's.
-const UNKNOWN_SENDER_RELAYED_NOTICE =
-  "Delivered without sender identity: this request carried no X-OpenRig-Session header, so your recipient has no way of knowing who sent it. Follow up and sign it: from a seat shell the header stamps automatically, or join this shell to a seat, `eval \"$(rig attach --self --rig <rigId> --node <logicalId> --print-env)\"`, so its sends carry that seat's name (`rig attach --help` covers adding a new member).";
 
 // A fan-out where every recipient holds the text hasn't delivered yet, but the text still arrives unsigned.
 const UNKNOWN_SENDER_HELD_NOTICE = UNKNOWN_SENDER_NOTICE.replace(/^Delivered/, "Held for delivery");
@@ -89,6 +87,7 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       deliveryId?: string;
       expectedIdentity?: unknown;
       expectedActivity?: unknown;
+      deliverNowOrNotAtAll?: boolean;
       text: string;
       verify?: boolean;
       force?: boolean;
@@ -109,6 +108,9 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       /** A registered machine whose seat this send is for (Talk): this daemon sends it there as `rig send --host` would.
        *  Absent, or naming this machine, it's an ordinary local send. */
       host?: string;
+      /** The sending client shows the sender this seat's conversation (Talk reads it back), so an answer there reaches
+       *  them. Set by that client, carried with a host send, and read with fromAnotherHost by the receiving machine. */
+      readsBack?: boolean;
     }>();
 
     let expectedIdentity: ExpectedConversation | undefined;
@@ -195,7 +197,7 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       const reply = await sendToRemoteSeat({ host, session: body.session, text: body.text, sender: derivedActor,
         senderIssuedConversation: !!db && !!derivedActor && isIssuedConversationAddress(db, derivedActor), verify: body.verify,
         force: body.force, waitForIdleMs: body.waitForIdleMs, dangerouslyInteract: body.dangerouslyInteract,
-        typeWithoutChecking: body.typeWithoutChecking, reason: body.reason, urgent: body.urgent === true }, talkDeps(c));
+        typeWithoutChecking: body.typeWithoutChecking, reason: body.reason, urgent: body.urgent === true, readsBack: body.readsBack === true }, talkDeps(c));
       return c.json(reply.body, reply.status);
     }
 
@@ -261,14 +263,16 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
     // A message from another machine: its reply line was rendered there. When this machine knows it has no route for
     // the command that line shows, only that line changes to say so (reply-route-hint.ts); the rest is delivered as sent.
     const text = correctReplyRouteHint({
-      text: body.text ?? "", exactText, sender: derivedActor, fromAnotherHost: body.fromAnotherHost, selfHostId: getSelfHostId(),
+      text: body.text ?? "", exactText, sender: derivedActor, fromAnotherHost: body.fromAnotherHost, readsBack: body.readsBack === true, selfHostId: getSelfHostId(),
       loadRegistry: (c.get("hostRegistryLoader" as never) as (() => HostRegistryLoadResult) | undefined) ?? loadHostRegistry,
       loadBindings: (c.get("hostBindingsLoader" as never) as (() => LearnedHostBindingsFile) | undefined) ?? loadLearnedHostBindings,
+      loadDialHome: (c.get("dialHomeLoader" as never) as (() => DialHomeConfig | null) | undefined) ?? (() => loadDialHomeConfig()),
     });
 
     const result = await transport.send(body.session, text, {
       deliveryId: body.deliveryId,
       expectedIdentity,
+      ...(expectedIdentity && body.deliverNowOrNotAtAll === true ? { deliverNowOrNotAtAll: true } : {}),
       ...(activity ? { expectedActivity: activity } : {}),
       verify: body.verify,
       force: body.force,
@@ -310,11 +314,13 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
         retained_quota_full: 409,
         delivery_already_attempted: 409,
         delivery_in_progress: 409,
+        native_input_pending: 409,
         delivery_indeterminate: 409,
         override_input_present: 409,
         draft_input_busy: 409,
         draft_input_unknown: 409,
         draft_input_changed: 409,
+        draft_held_behind_earlier: 409,
         draft_hold_expired: 409,
         draft_wake_superseded: 409,
         session_missing: 404,
@@ -498,6 +504,8 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       // OPR.0.4.3.30 — when set, the fan-out wraps each recipient in its own From/To envelope.
       // `rig broadcast` never sets it (raw-to-all, unchanged).
       envelopeSender?: string | null;
+      /** A registered machine to broadcast on: that machine's own broadcast route resolves the target and sends. */
+      host?: string;
     }>();
 
     if (!body.text) {
@@ -528,14 +536,20 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       envelopeSender = derivedActor ?? UNKNOWN_SENDER_MARKER;
     }
 
-    const target: TargetSpec =
-      body.sessions && body.sessions.length > 0
-        ? { sessions: body.sessions }
-        : body.pod
-          ? { pod: body.pod, rig: body.rig }
-          : body.rig
-            ? { rig: body.rig }
-            : { global: true };
+    // Read as the relay's typing_off check reads a forwarded broadcast (one reading for both).
+    const target: Exclude<TargetSpec, { session: string }> = broadcastTargetOf(body);
+
+    // A broadcast naming another registered machine is that machine's to resolve and send, with this relay's typing_off
+    // list held. It never falls through to a rig of the same name on this machine.
+    const host = remoteHost(body.host);
+    if (host) {
+      const reply = await broadcastToRemoteHost({ host, target, text: body.text, sender: derivedActor, enveloped: envelopeSender !== undefined,
+        verify: body.verify, force: body.force, waitForIdleMs: body.waitForIdleMs, dangerouslyInteract: body.dangerouslyInteract,
+        typeWithoutChecking: body.typeWithoutChecking, reason: body.reason, urgent: body.urgent === true,
+        // As for the local fan-out below: with a wait, a caller that goes away stops it there too; without one, it runs on.
+        ...(body.waitForIdleMs !== undefined ? { signal: c.req.raw.signal } : {}) }, talkDeps(c));
+      return c.json(reply.body, reply.status);
+    }
 
     const result = await transport.broadcast(target, body.text, {
       verify: body.verify,

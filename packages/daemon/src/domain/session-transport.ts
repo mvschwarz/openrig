@@ -1,8 +1,11 @@
 import { isIssuedConversationAddress } from "./return-route.js";
 import { inputReadDiagnostic, type InputReadDiagnostic } from "./input-read-diagnostic.js";
 import { RunnerChannel, RunnerChannelError } from "./runner-channel.js";
+import { readNamedSessionPid, captureNamedSessionContent, captureNamedSessionScreen } from "../adapters/session-pane-lookup.js";
+import { listNamedSessionPanes } from "../adapters/session-pane-lookup.js";
 import { expectedActivity, expectedConversation, sameConversation, sameExpectedActivity, resolveExpectedConversation,
   EXPECTED_ACTIVITY_SUPERSEDED, type ActivityCondition, type ExpectedActivity, type ExpectedConversation } from "./expected-conversation.js";
+import { restoreSessionUserHome } from "./managed-restore-read-access.js";
 import type { ContextUsageStore } from "./context-usage-store.js";
 import { physicalSessionName } from "./session-registry.js";
 import { currentClaudeMcpMenu } from "./claude-mcp-menu.js";
@@ -37,8 +40,9 @@ import {
 export { inspectStartupStagedText } from "./startup-submission-evidence.js";
 import { HELD_RETRY_NOT_ADMITTED, OutboxHandler, OutboxHandlerError } from "./outbox-handler.js";
 import { declaredCapabilities, readSendOutcome, type WrittenFact } from "./connection-contract.js";
-import { DraftAwareDelivery, type GuardedDeliverySummary, type QueueWakeFacts } from "./draft-aware-delivery.js";
+import { confirmedUnwrittenRetry, DraftAwareDelivery, type GuardedDeliverySummary, type QueueWakeFacts } from "./draft-aware-delivery.js";
 import type Database from "better-sqlite3";
+import { reusedStatement } from "../db/reused-statement.js";
 import type { RigRepository } from "./rig-repository.js";
 import { communityHarnessOf, isCommunityHarnessRuntime } from "./built-in-runtimes.js";
 import { claudeResumeRotation, codexResumeRotation, sessionCommunityHarnessSelect, type SessionRegistry } from "./session-registry.js";
@@ -54,7 +58,8 @@ import { wrapPaneEnvelope, appendDeliveredSegment, type EnvelopeScope } from "..
 import { isBoundTerminalSeat } from "./terminal-seat.js";
 import { getSelfHostId } from "./hosts/fanout-contract.js";
 import { SeatIdentityStore } from "./seat-identity-store.js";
-import { isShellForeground } from "./shell-classifier.js";
+import { isShellForeground, isWindowsShellHost } from "./shell-classifier.js";
+import { verifyWindowsPaneReceiver } from "./windows-pane-receiver.js";
 import { explainNativeRejection, listNativeProcesses, observeClaudeDelivery, verifyCodexPaneProcess, type ClaudeDeliveryObservation, type ClaudeResumeRotation, type NativeProcessLister } from "./native-process-lineage.js";
 import type { SlowOperationInstrumentation } from "./slow-op-recorder.js";
 import { hashSentText, type CaptureObserverSink, type CaptureSlot, type ObservationInput, type ObservedBinding } from "./capture-observer.js";
@@ -203,6 +208,14 @@ const PERMISSION_PROMPT_PATTERNS = [
   /\bAllow Codex to run\b/i,
 ];
 
+// Claude Code's tool permission dialog (Bash, Write, Edit, Read) ends with this footer row whatever its question ("Do you want to
+// proceed?", "Allow this read outside the working directories?"): "Esc to cancel · Tab to amend" on 2.1.300 and 2.1.330,
+// "Tab to amend · ctrl+x r to report unwanted prompt · Esc to cancel" on 2.1.339. AskUserQuestion, the plan approval and the
+// program's own menus don't offer to amend. The whole row, not text that mentions it.
+const CLAUDE_PERMISSION_FOOTER = /^(?:Esc to cancel · Tab to amend|Tab to amend · (?:[^·]+ · )*Esc to cancel)$/;
+// The divider OpenRig draws under a seat's pane, with the seat's name.
+const NAMED_SEAT_DIVIDER = /^─{3,} \S+ ─$/;
+
 // OPR.0.4.1.10 — how many trailing non-blank lines to scan for an interactive-prompt SIGNATURE (the
 // numbered selector / permission question). Wider than the generic activity window (8) because a real
 // prompt's selector can be pushed UP past the bottom few lines by a tall persistent footer — Claude
@@ -216,6 +229,12 @@ const PROMPT_SCAN_LINES = 12;
 // bundle also draws "Tab/Arrow keys to navigate" for several questions and adds chords such as "ctrl+g to edit in <editor>",
 // always from "Enter to select" to "Esc to cancel".
 const CLAUDE_QUESTION_FOOTER = /^Enter to select · .+ · Esc to cancel$/;
+// Claude Code 2.1.339 leads the same footer with its navigation hint ("↑/↓ to navigate · Enter to select · Esc to cancel")
+// and draws the whole question two columns in.
+const CLAUDE_QUESTION_FOOTER_NAVIGATION_FIRST = /^↑\/↓ to navigate · Enter to select · (?:.+ · )?Esc to cancel$/;
+// The plan approval (ExitPlanMode) draws its numbered choices as a question does, above "ctrl+g to edit in <editor> · <plan
+// file>": one column in on Claude Code 2.1.330, three on 2.1.339, which clips the file name and ends "· Esc to cancel".
+const CLAUDE_PLAN_APPROVAL_FOOTER = /^ctrl\+g to edit in \S[^·]* · \S/;
 
 export interface PaneActivityClassification {
   state: "agent_active" | "agent_idle" | "attention" | "unknown";
@@ -302,18 +321,6 @@ function findPatternEvidence(lines: string[], patterns: RegExp[]): string | null
   return null;
 }
 
-/** A numbered choice, with or without the selector a platform draws before it (`❯`, `›`, or ASCII `>` on Windows). */
-const PROMPT_CHOICE_LINE = /^(?:[❯›>]\s*)?\d+\.\s+\S/;
-
-/** The last permission question with a numbered choice after it, as every native menu draws one. */
-function findPermissionQuestionWithChoices(lines: string[]): string | null {
-  for (let i = lines.length - 1; i >= 0; i--) {
-    if (PERMISSION_PROMPT_PATTERNS.some((pattern) => pattern.test(lines[i]!))
-        && lines.slice(i + 1).some((line) => PROMPT_CHOICE_LINE.test(line))) return truncateEvidence(lines[i]!);
-  }
-  return null;
-}
-
 const PI_DIALOG_HINTS = [
   /^↑↓ navigate\s+\S.* select\s+\S.* cancel$/,
   /^\S+ submit\s+\S+ cancel$/,
@@ -359,18 +366,46 @@ function findCurrentPiDialog(paneContent: string): string | null {
   return null;
 }
 
+/** A current Claude permission dialog, as Claude Code 2.1.300, 2.1.330 and 2.1.339 draw it: its footer is the pane's last row
+ *  (or the row above the named-seat divider), whole, at column 1, and its numbered answers adjoin it at that margin up to the
+ *  pointer row. Text that mentions the footer (a reply, a quote, a draft in the input box) isn't one: it's elsewhere, at
+ *  another column, or not the whole row, and the reading falls to the other readers, as before. */
+function currentClaudePermissionDialog(paneContent: string): string | null {
+  const lines = paneContent.split("\n").map(line => line.trimEnd()).filter(line => line.length > 0);
+  const end = NAMED_SEAT_DIVIDER.test(lines.at(-1) ?? "") ? lines.length - 2 : lines.length - 1;
+  const footer = lines[end] ?? "";
+  if (!footer.startsWith(" ") || footer.startsWith("  ") || !CLAUDE_PERMISSION_FOOTER.test(footer.slice(1))) return null;
+  for (let i = end - 1; i >= 0; i--) {
+    const row = lines[i]!;
+    if (!row.startsWith(" ")) return null;
+    if (/^ [❯>] \d+\.\s+\S/.test(row)) return truncateEvidence(footer);
+    // The other answers, and the continuation rows of a wrapped one.
+    if (!/^ {3}\d+\.\s+\S/.test(row) && !/^ {4,}\S/.test(row)) return null;
+  }
+  return null;
+}
+
 function findCurrentClaudeQuestion(paneContent: string): string | null {
   // Claude 2.1.289 can wrap a current choice beyond the general prompt window.
-  // Anchor at its terminal footer, then follow only the adjoining choice block.
-  // Preserve columns so indented draft/quoted text does not gain new authority.
+  // Anchor at its terminal footer, then follow only the adjoining choice block. AskUserQuestion and the plan approval
+  // draw the same block, so both are read here.
+  // Preserve columns so indented draft/quoted text does not gain new authority: each footer counts only at the column
+  // Claude draws it at, and the choice block above it is read from that same column.
   const lines = paneContent.split("\n").map(line => line.trimEnd()).filter(line => line.length > 0);
-  if (!CLAUDE_QUESTION_FOOTER.test(lines.at(-1) ?? "")) return null;
+  const footer = lines.at(-1) ?? "";
+  const indent = footer.length - footer.trimStart().length;
+  const footerText = footer.slice(indent);
+  if (!((indent === 0 && CLAUDE_QUESTION_FOOTER.test(footerText))
+    || (indent <= 2 && CLAUDE_QUESTION_FOOTER_NAVIGATION_FIRST.test(footerText))
+    || (indent <= 3 && CLAUDE_PLAN_APPROVAL_FOOTER.test(footerText)))) return null;
+  const margin = " ".repeat(indent);
   // The preview layout (Claude Code 2.1.282's bundle) adds an unnumbered "Chat about this" row before the footer, which
   // can hold the pointer itself, and rows under the options that carry only the preview column: options are 30 wide,
   // then a 4-column gap. A pointer on that row still needs the numbered choices adjoining it.
   let chat: string | null = null;
   for (let i = lines.length - 2; i >= 0; i--) {
-    const line = lines[i]!;
+    if (!lines[i]!.startsWith(margin)) break;
+    const line = lines[i]!.slice(indent);
     if (/^❯ \d+\.\s+\S/.test(line)) return truncateEvidence(line);
     if (/^(?:❯ | {2})Chat about this$/.test(line)) {
       if (line.startsWith("❯")) chat = line;
@@ -811,6 +846,17 @@ export function promptTextIsFaint(styledPane: string): boolean {
   return text.length > 0 && text.every((cell) => cell.faint);
 }
 
+/** A captured screen without Claude's faint prompt suggestion, which nobody typed: when a styled capture of the same
+ *  screen shows the last prompt line's text all faint, that line keeps only its prompt glyph. Otherwise the plain capture,
+ *  unchanged. For a screen an agent reads as what the person left, such as a handover's captured context. */
+export function screenWithoutPromptSuggestion(plain: string, styled: string | null): string {
+  if (!styled || !promptTextIsFaint(styled)) return plain;
+  const lines = styledLines(styled).map((cells) => cells.map((cell) => cell.ch).join(""));
+  const last = lastPromptLine(lines);
+  lines[last] = /^\s*[❯›]/.exec(lines[last]!)![0];
+  return lines.join("\n");
+}
+
 /** Classifies one Claude capture taken with escape sequences, as a single frame. `suggestion` is set
  *  only when that frame's own draft is its last prompt line and all of that text is faint: it's then
  *  the frame classified as an empty composer. */
@@ -932,15 +978,15 @@ export function classifyPaneActivity(paneContent: string, options: ClassifyPaneO
 
   const recentLines = lastNonBlank.slice(-8);
   const claudeComposer = findClaudeComposer(paneContent, options);
-  // Claude's own timer row above its complete, empty input box means the turn is running, not waiting at a dialogue,
-  // so for a Claude read, prompt-looking text above that box is quoted output or history. Only the timer row counts,
-  // never a selector-shaped "mid-work" line. A prompt drawn above the box shows no timer row, so it's still caught.
-  // This rests on where Claude draws a dialogue. A native check on Claude Code 2.1.309 saw the MCP menu, a Read
-  // permission and AskUserQuestion each replace the input box, including with two Read calls issued in parallel, and
-  // never drawn beside a timer row. That covers the layouts exercised, not every Claude version.
+  // Claude draws a dialogue in place of its input box, so for a Claude read, prompt-looking text above a complete, empty,
+  // framed input box with its mode bar is history: a reply quoting a prompt, or a dialogue already answered, whether the
+  // turn is running or finished (#4648; #1955 first applied this only beside a running timer row). Native checks: on Claude
+  // Code 2.1.309 the MCP menu, a Read permission and AskUserQuestion, including two Reads issued in parallel; on 2.1.330
+  // and 2.1.339 the Bash, Write and Edit permissions, AskUserQuestion and the plan approval. Each replaced the input box.
+  // That covers the layouts exercised, not every Claude version. The current-dialogue readers below still read the
+  // whole pane, and without this box (a draft, an unrecognized mode bar) the scan reads as before.
   const historyAboveInput = options.runtime === "claude-code" && claudeComposer?.framed === true &&
-    CLAUDE_ANCHORED_MODE_FOOTER.test(claudeComposer.bar) && IDLE_PROMPT_PATTERNS.some(pattern => pattern.test(claudeComposer.text)) &&
-    !!claudeComposer.liveStatus && CLAUDE_LIVE_STATUS_PATTERN.test(claudeComposer.liveStatus);
+    CLAUDE_ANCHORED_MODE_FOOTER.test(claudeComposer.bar) && IDLE_PROMPT_PATTERNS.some(pattern => pattern.test(claudeComposer.text));
   // Wider window for prompt SIGNATURES so a tall footer can't push a real prompt out of view (see
   // PROMPT_SCAN_LINES). The generic activity checks below keep the tighter 8-line window.
   const promptScanLines = historyAboveInput ? [] : currentPromptRegion(lastNonBlank.slice(-PROMPT_SCAN_LINES), options.runtime);
@@ -953,15 +999,9 @@ export function classifyPaneActivity(paneContent: string, options: ClassifyPaneO
     ? lastLine
     : null;
   const oldQuestionEnd = promptScanLines.map(line => CLAUDE_QUESTION_FOOTER.test(line)).lastIndexOf(true);
-  // Above Claude's complete, empty input box with its mode bar, a permission question counts only with its numbered
-  // choices after it, as every native menu draws them: a bare question there is a finished reply quoting one, and
-  // refusing on it held wakes until the line scrolled out of the scan. Without that box, or on another runtime, any
-  // listed question line counts, as before.
-  const emptyClaudeInputBelow = options.runtime === "claude-code" && claudeComposer?.framed === true &&
-    CLAUDE_ANCHORED_MODE_FOOTER.test(claudeComposer.bar) && IDLE_PROMPT_PATTERNS.some(pattern => pattern.test(claudeComposer.text));
-  const permissionPromptEvidence = emptyClaudeInputBelow
-    ? findPermissionQuestionWithChoices(promptScanLines)
-    : findPatternEvidence(promptScanLines, PERMISSION_PROMPT_PATTERNS);
+  // Above Claude's complete, empty input box the scan is empty (historyAboveInput), so a question a finished reply quotes
+  // there no longer counts (#2520 first did this for a question with no numbered choices after it).
+  const permissionPromptEvidence = findPatternEvidence(promptScanLines, PERMISSION_PROMPT_PATTERNS);
   // A complete later empty composer with a recognized Claude bar makes the preceding question history.
   // Keep draft handling and selectors without this dialog boundary unchanged.
   const selectionLines = claudeComposer?.framed &&
@@ -988,7 +1028,17 @@ export function classifyPaneActivity(paneContent: string, options: ClassifyPaneO
   // The program's own /model picker: its highlighted row can sit above the scan window, and Enter there confirms it.
   const modelPicker = options.runtime === "codex" ? currentCodexModelPicker(paneContent)
     : options.runtime === undefined || options.runtime === "claude-code" ? currentClaudeModelMenu(paneContent) : null;
-  const selectionPromptEvidence = modelPicker ?? themeMenu ?? claudePicker ?? currentClaudeMcpMenu(paneContent) ?? findCurrentClaudeQuestion(paneContent) ??
+  const programSelection = modelPicker ?? themeMenu ?? claudePicker ?? currentClaudeMcpMenu(paneContent) ?? findCurrentClaudeQuestion(paneContent);
+  // A Claude permission dialog draws its answers as numbered rows (`❯ 1. Yes`), which the generic selector below reads as a
+  // choice, and the wake ladder then routes as one. Its footer names it, so it's read as the permission prompt it is. The
+  // program's own menus and AskUserQuestion above stay choices; either way nothing is typed into it. Only the current
+  // dialog's own footer row counts (currentClaudePermissionDialog), not text that mentions it.
+  const claudePermissionDialog = options.runtime === undefined || options.runtime === "claude-code"
+    ? currentClaudePermissionDialog(paneContent) : null;
+  if (!programSelection && claudePermissionDialog) {
+    return { state: "attention", reason: "permission_prompt", evidence: permissionPromptEvidence ?? claudePermissionDialog };
+  }
+  const selectionPromptEvidence = programSelection ??
     currentComposerSelection ?? (options.currentClaudeDialogueOnly ? null
       : findPatternEvidence(selectionLines, [COMPOSER_SELECTION_SCAN_PATTERN]));
   if (selectionPromptEvidence) {
@@ -1173,7 +1223,12 @@ export async function probeSessionActivity(input: {
   if (runtime === "terminal") {
     try {
       const paneCommand = await tmuxAdapter.getPaneCommand(readTarget);
-      if (paneCommand && !IDLE_TERMINAL_COMMANDS.has(paneCommand)) {
+      // A native pane reports its hosting shell even when no command is
+      // running. Its name alone proves neither an active receiver nor idle.
+      const nativeShell = tmuxAdapter.isNativeWindows && isWindowsShellHost(paneCommand ?? "");
+      const active = nativeShell ? await verifyWindowsPaneReceiver({ target: readTarget, getPanePid: target => tmuxAdapter.getPanePid(target) })
+        : paneCommand && !IDLE_TERMINAL_COMMANDS.has(paneCommand);
+      if (active) {
         return {
           state: "running",
           reason: "foreground_command",
@@ -1619,10 +1674,14 @@ function currentMenuKeyHint(lines: string[]): boolean {
 
 // Codex 0.160 input box: the last prompt line plus indented continuation rows, one blank row, then a footer
 // of at most two rows: the `<model> · <~ or /path>` status line, optionally followed by one known hint row.
-// While a turn runs and the box holds text, Codex 0.167 draws its queue hint on that row instead ("tab to queue
-// message", or "tab to queue" when narrow, optionally followed by a mode label or the right-side context).
-const CODEX_STATUS_LINE = /^ {2}[^\s·][^·]* · [~/]/;
-const CODEX_NATIVE_STATUS_LINE = /^ {2}[^\s·][^·]* · [A-Za-z]:[\\/]/;
+function hasTuiPathPrefix(value: string): boolean {
+  return /^[~/]/.test(value) || /^[A-Za-z]:[\\/]/.test(value)
+    || /^\\\\[^\\\s]+\\[^\\\r\n]+(?:\\|$)/.test(value);
+}
+function codexStatusLine(line: string, allowNativePath = true): boolean {
+  const location = /^ {2}[^\s·][^·]* · (.+)/.exec(line)?.[1];
+  return location !== undefined && (/^[~/]/.test(location) || (allowNativePath && hasTuiPathPrefix(location)));
+}
 const CODEX_HINT_ROW = /(?:^|\s)\? for shortcuts(?:\s|$)|⚠ \d+ warnings? · f2 to view\s*$|^\s*tab to queue(?: message)?(?:\s*$|\s{2,}| · )/;
 // A person can choose the status line's items with Codex's `/statusline` (0.170.0: model, approval mode, context,
 // limits, version and more; its default is model, current dir and thread name, which CODEX_STATUS_LINE matches), so a
@@ -1639,7 +1698,7 @@ const CODEX_STATUS_LINE_WRAPPED_ROWS = 2;
 
 /** The supported status/path + optional hint footer ends at the visible bottom.
  * Share only its boundary: capture's placeholder heuristic is not close authority. */
-function codexFooterSeparator(lines: string[], allowNativePath = false): number {
+function codexFooterSeparator(lines: string[], allowNativePath = true): number {
   let last = lines.length - 1;
   while (last >= 0 && !lines[last]!.trim()) last--;
   let footerStart = last;
@@ -1656,7 +1715,7 @@ function codexFooterSeparator(lines: string[], allowNativePath = false): number 
     && !CODEX_HINT_ROW.test(footer[0]!) && !numbered.test(footer[0]!.trimStart());
   if (last < 0 || hints > 1 || wrapped.length > CODEX_STATUS_LINE_WRAPPED_ROWS || (wrapped.length > 0 && hints !== 1)
     || !wrapped.every((row) => CODEX_STATUS_CONTINUATION_ROW.test(row) && !numbered.test(row.trimStart()))
-    || !(CODEX_STATUS_LINE.test(footer[0]!) || (allowNativePath && CODEX_NATIVE_STATUS_LINE.test(footer[0]!)) || chosenStatusLine)) return -1;
+    || !(codexStatusLine(footer[0]!, allowNativePath) || chosenStatusLine)) return -1;
   const separator = footerStart - 1;
   return separator >= 1 && !lines[separator]!.trim() ? separator : -1;
 }
@@ -1664,7 +1723,7 @@ function codexFooterSeparator(lines: string[], allowNativePath = false): number 
 /** The current Codex input box: its normalized text ("" when empty), its rows as drawn (the prompt glyph removed)
  *  and where its prompt row is, or null when the layout is not the recognized one (another footer, a selector, no
  *  blank separator, an older TUI). */
-function codexInputBox(pane: string, allowNativePath = false): { text: string; rows: string[]; lines: string[]; inputAt: number } | null {
+function codexInputBox(pane: string, allowNativePath = true): { text: string; rows: string[]; lines: string[]; inputAt: number } | null {
   const lines = pane.split("\n");
   const separator = codexFooterSeparator(lines, allowNativePath);
   if (separator < 0) return null;
@@ -2000,7 +2059,7 @@ const SEAT_IDLE_SHAPES: {
     // Any other row reads unknown.
     statusSlot: {
       finishedTurn: (lines: string[], at: number) => CLAUDE_COMPLETION_ROW.test(lines[at] ?? ""),
-      freshSession: (lines: string[], at: number) => at >= 2 && /^ ▝▝ {3}▝▝ {3}[~/]/.test(lines[at]!)
+      freshSession: (lines: string[], at: number) => at >= 2 && hasTuiPathPrefix(/^ ▝▝ {3}▝▝ {3}(.*)$/.exec(lines[at]!)?.[1] ?? "")
         && /^▝▜██████▀ {2}\S/.test(lines[at - 1]!) && /^ ▐▛███▛█ {3}Claude Code v2\.1\.296$/.test(lines[at - 2]!),
     },
   },
@@ -2018,7 +2077,7 @@ const SEAT_IDLE_SHAPES: {
         if (!/^ {2}\S/.test(lines[at] ?? "")) return false;
         let i = at - 1;
         while (i >= 0 && !lines[i]!.trim()) i--;
-        return i >= 2 && i < at - 1 && /^ {2}permissions: \S/.test(lines[i]!) && /^ {5}[~/]/.test(lines[i - 1]!)
+        return i >= 2 && i < at - 1 && /^ {2}permissions: \S/.test(lines[i]!) && hasTuiPathPrefix(/^ {5}(.*)$/.exec(lines[i - 1]!)?.[1] ?? "")
           && /^ {2}>_ OpenAI Codex \(v0\.160\.0\)$/.test(lines[i - 2]!);
       },
     },
@@ -2145,9 +2204,15 @@ export interface SendOpts {
   /** Internal dedicated native wake, never accepted by the transport HTTP route. */
   nativeWake?: true;
   expectedIdentity?: ExpectedConversation;
+  /** Deliver this request now, without retaining it or retrying its input later. */
+  deliverNowOrNotAtAll?: boolean;
   /** Null means a retained activity condition exists but could not be read. */
   expectedActivity?: ExpectedActivity | null;
   checkExpectedActivity?: (generation: string) => void;
+  /** Internal: activity claims owned by this attempt, including whether each row was already held before admission.
+   *  Never accepted from the public transport route. */
+  activityDeliveryClaims?: ReadonlyMap<string, "retained" | "other">;
+  deliveryStateAtAdmission?: ReadonlyMap<string, "pending" | "retained" | "sending">;
   /** Internal: a message the seat's hook bridge couldn't deliver, typed under its own outbox id (sent as its committed
    *  id) with the admission it was queued with, taken back from the bridge under the seat's lease. Never accepted from the
    *  public transport route. */
@@ -2273,7 +2338,7 @@ const evidenceOnlyObservers = new WeakSet<NonNullable<SendOpts["onInputEffect"]>
  *  queued message, are typed as today. */
 function bridgeable(text: string, opts?: SendOpts): boolean {
   if (!opts) return !/^\s*\/[A-Za-z]/.test(text);
-  return !opts.hookBridgeFallback && !opts.noHookBridge && !opts.expectedIdentity && !opts.submitOnly && !opts.dangerouslyInteract
+  return !opts.hookBridgeFallback && !opts.noHookBridge && !opts.expectedIdentity && !opts.deliverNowOrNotAtAll && !opts.submitOnly && !opts.dangerouslyInteract
     && !opts.beforeWrite && (!opts.onInputEffect || evidenceOnlyObservers.has(opts.onInputEffect)) && !opts.postCompactTurnBoundary && !opts.readinessFromPaneOnly && !opts.preserveInput
     && !opts.allowDraftWhileIdle && !opts.allowUnknownWhileIdle && !opts.typeWithoutChecking && opts.exactText === undefined && !opts.typedExactly
     && opts.expectedStagedText === undefined && !opts.requireFullStagedText && !opts.onStartupMismatch
@@ -2570,6 +2635,8 @@ export class SessionTransport {
    *  lost, by node, so the next send to the same occupant can recognize it and submit it, not take it for a person's
    *  draft. Process memory only: after a daemon restart, such text is unattributed. */
   private readonly ownLeftovers = new Map<string, { occupant: string | null; text: string; pastedAt: number }>();
+  // Equivalent concurrent requests can share one conditional receipt. Its creator may finish before the last attempt.
+  private readonly activeDeliveryAttempts = new Map<string, { count: number; created: boolean; mayHaveWritten?: boolean; settlementLost?: boolean; inputAttempts?: Map<symbol, boolean> }>();
 
   constructor(deps: SessionTransportDeps) {
     this.runnerChannel = deps.runnerChannel;
@@ -2597,8 +2664,12 @@ export class SessionTransport {
       (session, text, opts) => this.sendUnguarded(session, text, opts));
   }
 
+  async restoreUserHome(session: string): Promise<string | undefined> {
+    return restoreSessionUserHome(this.tmuxAdapter, physicalSessionName(this.db, session));
+  }
+
   configureGuardedWakes(applicable: (entries: readonly QueueWakeFacts[]) => boolean, fenced?: (qitemId: string) => boolean): void {
-    this.guardedDelivery?.configureWakes(applicable);
+    this.guardedDelivery?.configureWakes(applicable, fenced ? (entry) => !!entry.auditPointer && fenced(entry.auditPointer) : undefined);
     // The hook bridge checks the same predicate before it queues an automatic wake and before it hands one over.
     this.queueWakeApplicable = applicable;
     if (this.hookBridge) {
@@ -2657,7 +2728,7 @@ export class SessionTransport {
     sessionName = physicalSessionName(this.db, sessionName);
     // One existing statement; P2 reads the binding columns it already joins plus the
     // same current-occupant subselect the delivery guard uses. No extra query.
-    const row = this.db.prepare(`
+    const row = reusedStatement(this.db, `
       SELECT
         n.runtime AS runtime,
         ${sessionCommunityHarnessSelect(this.db)} AS community_harness,
@@ -3017,9 +3088,19 @@ export class SessionTransport {
     // Only the caller's own input-effect callback is a write-time contract; this observer alone isn't (bridgeable).
     if (!opts?.onInputEffect) evidenceOnlyObservers.add(observer);
     let bridgeUnavailable: string | null = null;
-    const observed: SendOpts | undefined = seat ? { ...opts, onInputEffect: observer, onHookBridgeUnavailable: (reason) => { bridgeUnavailable = reason; } } : opts;
+    // A combined wake's recheck can drop members before anything is written: the evidence admits only those it kept.
+    let members: string[] | null = null;
+    const recheck = opts?.recheckMembers;
+    const tracked: Pick<SendOpts, "recheckMembers"> = recheck ? { recheckMembers: (holds, held) => {
+      const kept = recheck(holds, held);
+      members = kept === false ? [] : kept.outboxIds;
+      return kept;
+    } } : {};
+    const observed: SendOpts | undefined = seat
+      ? { ...opts, ...tracked, onInputEffect: observer, onHookBridgeUnavailable: (reason) => { bridgeUnavailable = reason; } } : opts;
     const result = await this.sendMarkingUrgent(sessionName, text, observed);
-    this.recordDeliveryEvidence(sessionName, seat, opts, result, wire, bridgeUnavailable, limit && reachedInput(result) ? limit : null);
+    this.recordDeliveryEvidence(sessionName, seat, members ? { ...opts, committedOutboxIds: members } : opts, result, wire, bridgeUnavailable,
+      limit && reachedInput(result) ? limit : null);
     return result;
   }
 
@@ -3078,6 +3159,10 @@ export class SessionTransport {
     return { ...result, urgent: opts.urgent };
   }
 
+  private hasOtherActiveDeliveryAttempt(id: string): boolean {
+    return (this.activeDeliveryAttempts.get(id)?.count ?? 0) > 1;
+  }
+
   private async sendClassified(sessionName: string, text: string, opts?: SendOpts): Promise<SendResult> {
     // Ordinary sends without an input ID have no stored constraint to hydrate.
     if (!opts?.expectedIdentity && !opts?.deliveryId && !opts?.committedOutboxIds?.length) return this.sendClassifiedInput(sessionName, text, opts);
@@ -3085,10 +3170,31 @@ export class SessionTransport {
     const outbox = new OutboxHandler(this.db);
     let ids = opts?.committedOutboxIds ?? (opts?.deliveryId ? [opts.deliveryId] : []);
     let admitted = false;
+    const createdIds = new Set<string>();
+    const activityDeliveryClaims = new Map<string, "retained" | "other">();
+    const deliveryStateAtAdmission = new Map<string, "pending" | "retained" | "sending">();
+    const overlappingIdsAtAdmission = new Set<string>();
+    const inputAttempt = Symbol();
+    let inputWritten = false;
     let activity = opts?.expectedActivity;
     let activityCondition: ActivityCondition | undefined;
-    const finishInput = (id: string, state: "delivered" | "indeterminate" | "failed") => {
-      if (activity !== undefined) outbox.finalizeDelivery(id, state);
+    const inputInProgress = (id: string) => {
+      const attempts = this.activeDeliveryAttempts.get(id)?.inputAttempts;
+      return !!attempts?.size && (opts?.deliverNowOrNotAtAll || [...attempts.values()].some(optedIn => optedIn));
+    };
+    const finishInput = (id: string, state: "delivered" | "indeterminate" | "failed", result: SendResult) => {
+      // Only settle a shared receipt when every attempt was unwritten and recorded.
+      if (overlappingIdsAtAdmission.has(id) && !(opts?.deliverNowOrNotAtAll && state === "failed"
+        && activity === undefined && !this.hasOtherActiveDeliveryAttempt(id)
+        && this.activeDeliveryAttempts.get(id)?.created && !this.activeDeliveryAttempts.get(id)?.mayHaveWritten
+        && !this.activeDeliveryAttempts.get(id)?.settlementLost && outbox.getById(id)?.deliveryState === "pending")) return;
+      const joinedState = deliveryStateAtAdmission.get(id);
+      if (opts?.deliverNowOrNotAtAll && joinedState && !activityDeliveryClaims.has(id)
+        && (joinedState !== "pending" || outbox.getById(id)?.deliveryState !== "pending")) return;
+      if (state === "failed" && this.hasOtherActiveDeliveryAttempt(id)) return;
+      if (state === "failed" && opts?.deliverNowOrNotAtAll && activityDeliveryClaims.get(id) === "retained"
+        && confirmedUnwrittenRetry(result, inputWritten)) outbox.retainUnwritten(id);
+      else if (activity !== undefined) outbox.finalizeDelivery(id, state);
       else if (state === "delivered") outbox.markDelivered(id);
       else if (state === "indeterminate") outbox.markIndeterminate(id);
       else outbox.markFailed(id);
@@ -3098,6 +3204,29 @@ export class SessionTransport {
       if (activityCondition !== "unchecked") return { ...result, activityCondition };
       const warning = "The activity condition could not be checked. The ordinary conditional-send checks still apply.";
       return { ...result, activityCondition, warning: [result.warning, warning].filter(Boolean).join(" ") };
+    };
+    // A new conditional receipt is only history once input may have started. A before-input refusal under this
+    // option leaves neither a message nor its constraint to re-offer. Existing IDs keep their original history.
+    const forgetUnwritten = (result: SendResult): SendResult => {
+      if (!opts?.deliverNowOrNotAtAll || result.runnerReceipt || result.inputPhase === "attempted" || result.inputPhase === "written"
+        || result.ok || !(result.sent === false || result.inputPhase === "not_reached")) return result;
+      // The final attempt can forget a receipt created by an earlier participant in this same fan-out.
+      if (admitted) for (const id of ids) {
+        const active = this.activeDeliveryAttempts.get(id);
+        if (active?.created && active.count === 1) createdIds.add(id);
+      }
+      const removed = new Set<string>();
+      try {
+        this.db.transaction(() => {
+          for (const id of createdIds) if (!this.hasOtherActiveDeliveryAttempt(id)) {
+            const deleted = this.db.prepare("DELETE FROM outbox_entries WHERE outbox_id=? AND delivery_state='failed'").run(id);
+            if (deleted.changes) removed.add(id);
+          }
+        })();
+      } catch {
+        return { ...result, warning: [result.warning, "The unwritten receipt could not be removed."].filter(Boolean).join(" ") };
+      }
+      return { ...result, outboxIds: result.outboxIds?.filter(id => !removed.has(id)) };
     };
     try {
       let expected = opts?.expectedIdentity ? expectedConversation(opts.expectedIdentity) : undefined;
@@ -3123,17 +3252,35 @@ export class SessionTransport {
       if (!ids.length) ids = [`expected-send-${randomUUID()}`];
       this.db.transaction(() => {
         for (const id of ids) {
+          const existed = outbox.getById(id);
+          // Remember active custody before identity resolution, including a receipt created by this request.
+          if (opts?.deliverNowOrNotAtAll && (existed?.deliveryState === "pending" || existed?.deliveryState === "retained" || existed?.deliveryState === "sending"))
+            deliveryStateAtAdmission.set(id, existed.deliveryState);
           const prior = opts?.committedOutboxIds ? outbox.getById(id) : null;
           if (opts?.committedOutboxIds && !prior) throw new DeliveryGuardError("delivery_identity_conflict", "Committed input ID is missing.");
           outbox.bindExpectedIdentity(prior ? { ...prior, outboxId: id, tags: prior.tags ?? undefined, auditPointer: prior.auditPointer ?? undefined } : {
             outboxId: id, senderSession: opts?.actorSession ?? "unknown", destinationSession: sessionName, body: text,
             identityProvenance: opts?.identityProvenance, identityPrincipal: opts?.identityPrincipal,
           }, expected!, activity ?? undefined);
-          if (activity !== undefined && !opts?.committedOutboxIds && !outbox.claimExpectedActivityDelivery(id))
-            throw new DeliveryGuardError("delivery_already_attempted", "This activity-bound input may already have been written. Inspect its receipt and the seat before taking further action.");
+          if (activity !== undefined && !opts?.committedOutboxIds) {
+            if (!outbox.claimExpectedActivityDelivery(id))
+              throw new DeliveryGuardError("delivery_already_attempted", "This activity-bound input may already have been written. Inspect its receipt and the seat before taking further action.");
+            activityDeliveryClaims.set(id, existed?.deliveryState === "retained" ? "retained" : "other");
+          }
+          if (!existed) {
+            createdIds.add(id);
+            if (opts?.deliverNowOrNotAtAll) deliveryStateAtAdmission.set(id, "pending");
+          }
         }
       })();
       admitted = true;
+      for (const id of ids) {
+        const active = this.activeDeliveryAttempts.get(id);
+        if (active) active.count++;
+        else this.activeDeliveryAttempts.set(id, { count: 1, created: createdIds.has(id) });
+        // Identity lookup can outlast the owner. This join must still refuse and leave that owner's receipt intact.
+        if (inputInProgress(id)) overlappingIdsAtAdmission.add(id);
+      }
       await resolveExpectedConversation(expected, this.sessionRegistry, this.tmuxAdapter, this.contextUsageStore);
       const checkExpectedActivity = activity === undefined ? undefined : (generation: string) => {
         let check: ActivityCondition | "occupant_changed" = "unchecked";
@@ -3148,37 +3295,63 @@ export class SessionTransport {
         }
         if (activityCondition !== "unchecked") activityCondition = check;
       };
-      const result = await this.sendClassifiedInput(sessionName, text, { ...opts, expectedIdentity: expected, expectedActivity: activity, checkExpectedActivity,
-        ...(opts?.committedOutboxIds ? {} : { deliveryId: ids[0] }) });
+      const inputOpts: SendOpts = { ...opts, expectedIdentity: expected, expectedActivity: activity, checkExpectedActivity,
+        ...(opts?.committedOutboxIds ? {} : { deliveryId: ids[0] }) };
+      if (opts?.deliverNowOrNotAtAll) {
+        inputOpts.activityDeliveryClaims = activityDeliveryClaims;
+        inputOpts.deliveryStateAtAdmission = deliveryStateAtAdmission;
+        if ([...activityDeliveryClaims.values()].includes("retained"))
+          inputOpts.onInputEffect = (phase, written) => { inputWritten = true; opts.onInputEffect?.(phase, written); };
+      }
+      // Keep opted-in IDs claimed against either path through settlement, including readiness after the input lease releases.
+      if (overlappingIdsAtAdmission.size || ids.some(inputInProgress))
+        throw new DeliveryGuardError("delivery_in_progress", "Another attempt owns this input ID until its result settles. No input was written.");
+      for (const id of ids) (this.activeDeliveryAttempts.get(id)!.inputAttempts ??= new Map()).set(inputAttempt, opts?.deliverNowOrNotAtAll === true);
+      const result = await this.sendClassifiedInput(sessionName, text, inputOpts);
+      if (inputWritten || result.runnerReceipt || result.ok || result.inputPhase === "attempted" || result.inputPhase === "written"
+        || !(result.sent === false || result.inputPhase === "not_reached"))
+        for (const id of ids) this.activeDeliveryAttempts.get(id)!.mayHaveWritten = true;
       // A native-channel admission is asynchronous. There is no last tmux input check on that route.
       if (activity !== undefined && result.runnerReceipt) activityCondition = "unchecked";
       if (result.outcome !== "retained" && result.outcome !== "bridged" && !(activity !== undefined && result.runnerReceipt)) {
         try {
           for (const id of ids) {
             if (result.ok) {
-              finishInput(id, result.outcome === "rendered-unconfirmed" || (opts?.verify && result.verified !== true) ? "indeterminate" : "delivered");
-            } else if (result.inputPhase === "attempted" || result.inputPhase === "written") finishInput(id, "indeterminate");
-            else finishInput(id, result.sent === false || result.inputPhase === "not_reached" ? "failed" : "indeterminate");
+              finishInput(id, result.outcome === "rendered-unconfirmed" || (opts?.verify && result.verified !== true) ? "indeterminate" : "delivered", result);
+            } else if (result.inputPhase === "attempted" || result.inputPhase === "written") finishInput(id, "indeterminate", result);
+            else finishInput(id, result.sent === false || result.inputPhase === "not_reached" ? "failed" : "indeterminate", result);
           }
-        } catch { result.warning = [result.warning, "Conditional input receipt could not be finalized; inspect before retrying."].filter(Boolean).join(" "); }
+        } catch {
+          for (const id of ids) this.activeDeliveryAttempts.get(id)!.settlementLost = true;
+          result.warning = [result.warning, "Conditional input receipt could not be finalized; inspect before retrying."].filter(Boolean).join(" ");
+        }
       }
-      return withActivity({ ...result, identityContract: 1, outboxIds: result.outboxIds ?? ids });
+      return withActivity(forgetUnwritten({ ...result, identityContract: 1, outboxIds: result.outboxIds ?? ids }));
     } catch (error) {
       // Before-input conditional failures never fall back to an ordinary send.
-      const written = (error as { inputWritten?: boolean }).inputWritten;
+      const written = inputWritten || (error as { inputWritten?: boolean }).inputWritten;
       const attempted = (error as { inputAttempted?: boolean }).inputAttempted;
-      let receiptUnconfirmed = false;
-      if (admitted) for (const id of ids) {
-        try {
-          if (outbox.getById(id)) finishInput(id, written || attempted ? "indeterminate" : "failed");
-        } catch { receiptUnconfirmed = true; }
-      }
-      return withActivity({ ok: false, sessionName, identityContract: 1, outboxIds: ids,
+      if (admitted && (written || attempted)) for (const id of ids) this.activeDeliveryAttempts.get(id)!.mayHaveWritten = true;
+      const result: SendResult = { ok: false, sessionName, identityContract: 1, outboxIds: ids,
         sent: written ? true : attempted ? undefined : false,
         inputPhase: written ? "written" : attempted ? "attempted" : "not_reached",
         reason: (error as { code?: string }).code ?? "expected_identity_unavailable", error: (error as Error).message,
-        ...(error instanceof DeliveryGuardError && error.inputReadFailure ? { inputReadFailure: error.inputReadFailure } : {}),
-        ...(receiptUnconfirmed ? { warning: "Conditional input receipt could not be finalized; inspect before retrying." } : {}) });
+        ...(error instanceof DeliveryGuardError && error.inputReadFailure ? { inputReadFailure: error.inputReadFailure } : {}) };
+      let receiptUnconfirmed = false;
+      if (admitted) for (const id of ids) {
+        try {
+          if (outbox.getById(id)) finishInput(id, written || attempted ? "indeterminate" : "failed", result);
+        } catch { this.activeDeliveryAttempts.get(id)!.settlementLost = true; receiptUnconfirmed = true; }
+      }
+      return withActivity(forgetUnwritten({ ...result,
+        ...(receiptUnconfirmed ? { warning: "Conditional input receipt could not be finalized; inspect before retrying." } : {}) }));
+    } finally {
+      if (admitted) for (const id of ids) {
+        const active = this.activeDeliveryAttempts.get(id)!;
+        active.inputAttempts?.delete(inputAttempt);
+        active.count--;
+        if (!active.count) this.activeDeliveryAttempts.delete(id);
+      }
     }
   }
 
@@ -3419,6 +3592,7 @@ export class SessionTransport {
               ok: false,
               sessionName,
               sent: false,
+              inputPhase: "not_reached",
               reason: "guard_target_changed",
               error: "Input target/occupant changed; no input written.",
               activity: pre.evidence.activity,
@@ -3430,7 +3604,7 @@ export class SessionTransport {
         }
       }
       let bridgeWarning: string | undefined;
-      const result = await guard.operation(sessionName, async () => {
+      const result = await guard.operation<SendResult>(sessionName, async () => {
         // A held message's retry re-reads its own admission here, under the lease, before any route is chosen.
         if (opts?.retryAdmission) {
           let admitted = false;
@@ -3454,6 +3628,8 @@ export class SessionTransport {
             original.assertCurrent();
           }
           if (callerSignal(memberOpts)?.aborted) return callerCancelled(sessionName);
+          if (memberOpts?.deliverNowOrNotAtAll) return { ok: false, sessionName, sent: false, inputPhase: "not_reached",
+            reason: "native_input_pending", error: "Native input would have to wait for the runner to take it. No input was offered or retained." };
           return this.admitNative(sessionName, memberText, memberOpts, currentIds);
         }
         // Same-sender order before the hook bridge can take this send: while the sender's earlier message is still owed to
@@ -3518,9 +3694,20 @@ export class SessionTransport {
           return this.guardedDelivery.send(sessionName, memberText, memberOpts ?? {},
             memberOpts?.committedOutboxIds ?? [memberOpts?.expectedIdentity && memberOpts.deliveryId ? memberOpts.deliveryId : `guard-send-${randomUUID()}`]);
         }
+        // An overlapping opted-in retry still checks custody with the guard off. Skip composer checks here;
+        // fresh requests (including this attempt's fresh activity claims) keep the ordinary unguarded path.
+        if (this.guardedDelivery && memberOpts?.deliverNowOrNotAtAll && !guard.needsInputCheck(sessionName) && currentIds.some(id => {
+          const state = outbox.getById(id)?.deliveryState;
+          const admittedState = memberOpts.deliveryStateAtAdmission?.get(id);
+          return !!admittedState && (admittedState !== "pending" || state !== "pending")
+            || memberOpts.activityDeliveryClaims?.get(id) === "retained" || state === "retained"
+            || state === "sending" && !memberOpts.activityDeliveryClaims?.has(id);
+        })) return this.guardedDelivery.send(sessionName, memberText, memberOpts, currentIds, false);
         return this.sendUnguarded(sessionName, memberText, memberOpts);
       }, async target => {
         if (opts?.submitOnly) return { ok: false, sessionName, sent: false, reason: "typing_guard_enabled", error: "Typing guard prevents submit-only; no Enter was sent." };
+        if (opts?.deliverNowOrNotAtAll) return { ok: false, sessionName, sent: false, inputPhase: "not_reached",
+          reason: "typing_guard_enabled", error: "Typing guard requires this send to wait. No input or expected-identity constraint was retained." };
         // Nothing is retained yet: a caller that went away while this send waited for the lease ends it here.
         if (callerSignal(opts)?.aborted) return callerCancelled(sessionName);
         const taken = this.takeFromHookBridge(sessionName, ids, opts);
@@ -3560,7 +3747,7 @@ export class SessionTransport {
           });
         }
         return retainedResult();
-      }, admission);
+      }, admission, { deliverNowOrNotAtAll: opts?.deliverNowOrNotAtAll });
       if (bridgeWarning) result.warning = [bridgeWarning, result.warning].filter(Boolean).join(" ");
       if (result.ok && result.sent !== false) {
         await this.reconcileStartupReadiness(sessionName).catch(() => {});
@@ -3585,6 +3772,7 @@ export class SessionTransport {
         : error instanceof DeliveryGuardError && error.code === "terminal_seat" ? "terminal_seat" as const : undefined;
       return { ok: false, sessionName, sent: false, reason: (error as { code?: string }).code ?? "guard_unavailable", error: (error as Error).message,
         ...(error instanceof DeliveryGuardError && error.inputReadFailure ? { inputReadFailure: error.inputReadFailure } : {}),
+        ...(opts?.deliverNowOrNotAtAll && error instanceof DeliveryGuardError && error.code === "delivery_in_progress" ? { inputPhase: "not_reached" as const } : {}),
         ...(noInputCode ? { noInputCode, inputPhase: "not_reached" as const } : {}) };
     }
   }
@@ -3650,6 +3838,7 @@ export class SessionTransport {
           ok: false,
           sessionName,
           sent: false,
+          inputPhase: "not_reached",
           reason: "target_runtime_unverified",
           error: `Refused: '${sessionName}' reports ${unverified} as the foreground command, but OpenRig could not verify its expected ${runtime} agent in the bound pane. The agent may still be running behind a wrapper. No text was sent. Delivery depends on verifying the bound pane and its input-owning agent; a live process alone is insufficient. Check what is running in the pane with rig capture <session>; if the agent has exited to its shell, start it again before resending.${runtime === "codex" ? await this.codexRefusalDetail(sessionName, meta.pane, meta.resumeToken, meta.rotation) : ""}`,
         } };
@@ -3718,6 +3907,7 @@ export class SessionTransport {
       allowDraft: opts.allowDraftWhileIdle === true,
       allowUnknown: opts.allowUnknownWhileIdle === true,
       signal: callerSignal(opts), cancelledBy: "caller",
+      deliverNowOrNotAtAll: opts.deliverNowOrNotAtAll,
     });
     if (!preWait.ok) {
       return { ok: false, failure: {
@@ -3764,7 +3954,7 @@ export class SessionTransport {
     const beforeEnter = rotationAdmitted ? () => {
       if (bindingChanged()) throw new DeliveryGuardError("recipient_binding_changed", "the recipient's binding changed");
     } : undefined;
-    const changedRecipient = (sent = false): SendResult => ({ ok: false, sessionName, sent, reason: "target_runtime_conflict",
+    const changedRecipient = (sent = false): SendResult => ({ ok: false, sessionName, sent, ...(opts?.deliverNowOrNotAtAll ? { inputPhase: sent ? "written" as const : "not_reached" as const } : {}), reason: "target_runtime_conflict",
       error: sent ? "Recipient binding changed after paste; Enter was not sent." : "Recipient binding changed; no text was sent." });
     const checkClaudeTarget = async (): Promise<SendResult | null> => {
       if (runtime !== "claude-code") return null;
@@ -3772,7 +3962,7 @@ export class SessionTransport {
       const observation = await this.claudeDeliveryObservation(sessionName, sessionMeta.pane, sessionMeta.resumeToken, sessionMeta.rotation);
       if (bindingChanged()) return changedRecipient();
       if (observation.state === "idle_shell" || observation.state === "conflict") {
-        return { ok: false, sessionName, sent: false, reason: observation.state === "idle_shell" ? "target_runtime_not_running" : "target_runtime_conflict",
+        return { ok: false, sessionName, sent: false, inputPhase: "not_reached", reason: observation.state === "idle_shell" ? "target_runtime_not_running" : "target_runtime_conflict",
           error: `Refused: ${observation.detail}. No text was sent.${observation.detail === STALE_BOUND_PANE
             ? ` If the seat was resumed by hand in its session, run: rig reconcile-session ${sessionName}` : ""}` };
       }
@@ -3878,7 +4068,7 @@ export class SessionTransport {
     let ownLeftoverStillStaged = false;
     const submitOwnLeftover = async (): Promise<boolean> => {
       ownLeftoverStillStaged = false;
-      if (opts?.expectedActivity !== undefined) return false;
+      if (opts?.expectedActivity !== undefined || opts?.deliverNowOrNotAtAll) return false;
       const nodeId = sessionMeta.nodeId;
       const left = (runtime === "claude-code" || runtime === "codex") && nodeId ? this.ownLeftovers.get(nodeId) : undefined;
       const cancel = callerSignal(opts);
@@ -3959,6 +4149,7 @@ export class SessionTransport {
         ok: false,
         sessionName,
         sent: false,
+        inputPhase: "not_reached",
         reason: "target_runtime_unverified",
         error: `Refused: '${sessionName}' reports ${unverifiedShell} as the foreground command, but OpenRig could not verify its expected ${runtime} agent in the bound pane. The agent may still be running behind a wrapper. No text was sent. Delivery depends on verifying the bound pane and its input-owning agent; a live process alone is insufficient. Check what is running in the pane with rig capture <session>; if the agent has exited to its shell, start it again before resending.${runtime === "codex" ? await this.codexRefusalDetail(sessionName, sessionMeta.pane, sessionMeta.resumeToken, sessionMeta.rotation) : ""}`,
       });
@@ -4061,7 +4252,7 @@ export class SessionTransport {
           error: `submitOnly refused: the pane of '${sessionName}' does not show the expected staged text — pressing Enter here could drive something else entirely. Nothing was submitted.`,
         };
       }
-      this.tmuxAdapter.deliveryGuard?.expectStagedInput(sessionName, expected);
+      this.tmuxAdapter.deliveryGuard?.expectStagedInput(sessionName, expected, opts.deliverNowOrNotAtAll);
       // This Enter is the request's first input, so a caller that has gone ends it here, before any key, as for a paste.
       const cancel = callerSignal(opts);
       if (cancel?.aborted) return callerCancelled(sessionName);
@@ -4118,6 +4309,7 @@ export class SessionTransport {
         allowDraft: opts?.allowDraftWhileIdle === true,
         allowUnknown: opts?.allowUnknownWhileIdle === true,
         signal: callerSignal(opts), cancelledBy: "caller",
+        deliverNowOrNotAtAll: opts?.deliverNowOrNotAtAll,
       });
       waitEvidence = {
         activity: waitResult.activity,
@@ -4180,6 +4372,7 @@ export class SessionTransport {
           allowDraft: opts.allowDraftWhileIdle === true,
           allowUnknown: opts.allowUnknownWhileIdle === true,
           signal: callerSignal(opts), cancelledBy: "caller",
+          deliverNowOrNotAtAll: opts.deliverNowOrNotAtAll,
         });
         waitEvidence = {
           activity: rewait.activity,
@@ -4410,7 +4603,7 @@ export class SessionTransport {
     const targetFailure = await checkClaudeTarget();
     if (targetFailure) return observe(targetFailure);
     const copyModeFailure = await leavePaneMode("No text was sent.");
-    if (copyModeFailure) return observe({ ...copyModeFailure, ...(waitMode ? waitEvidence : {}) });
+    if (copyModeFailure) return observe({ ...copyModeFailure, inputPhase: "not_reached", ...(waitMode ? waitEvidence : {}) });
 
     // transport.draft_delivery for the drafts the pane classifier misses (framed Claude composers read as idle): the
     // input-box reader sees them. Under an explicit refuse, a typed box refuses as a recognized draft does, before any
@@ -4419,10 +4612,10 @@ export class SessionTransport {
     const boxRuntime = runtime === "claude-code" || runtime === "codex" ? runtime : null;
     const draftChoice = boxRuntime && !opts?.preserveInput && !promptOverride && !(draftAdvised) ? this.draftDeliveryChoice() : undefined;
     if (boxRuntime && draftChoice) {
-      let box = await this.captureInputBox(readTarget, boxRuntime, { remainingMs: INPUT_BOX_READ_DEADLINE_MS });
+      let box = await this.captureInputBox(readTarget, boxRuntime, { remainingMs: INPUT_BOX_READ_DEADLINE_MS }, readTarget !== sessionName);
       // OpenRig's own earlier message in the box isn't a person's draft (#14): submitted first, then the box is read again.
       if ((box.status === "typed" || box.status === "typed-with-suggestion") && !ownLeftoverSubmitted && await submitOwnLeftover()) {
-        box = await this.captureInputBox(readTarget, boxRuntime, { remainingMs: INPUT_BOX_READ_DEADLINE_MS });
+        box = await this.captureInputBox(readTarget, boxRuntime, { remainingMs: INPUT_BOX_READ_DEADLINE_MS }, readTarget !== sessionName);
       }
       if (box.status === "typed" || box.status === "typed-with-suggestion") {
         if (draftChoice === "refuse") {
@@ -4470,7 +4663,7 @@ export class SessionTransport {
     } : opts?.beforeWrite;
     const preserveInput = opts?.preserveInput ? async () => {
       const readBox = async () => runtime === "claude-code" || runtime === "codex"
-        ? this.captureInputBox(readTarget, runtime, { remainingMs: INPUT_BOX_READ_DEADLINE_MS }) : null;
+        ? this.captureInputBox(readTarget, runtime, { remainingMs: INPUT_BOX_READ_DEADLINE_MS }, readTarget !== sessionName) : null;
       const box = opts?.readinessFromPaneOnly && runtime === "claude-code"
         ? (await this.readAtReadableSize(sessionName, { width: 120, height: 40 }, { remainingMs: CAPTURE_READABLE_BUDGET_MS }, readBox)).value
         : await readBox();
@@ -4516,7 +4709,7 @@ export class SessionTransport {
           beforePaste?.();
         }, { beforeKeys: async () => { await checkOriginal?.(); await preserveInput?.(); } });
         if (checkOriginal) return this.tmuxAdapter.sendText(sessionName, text, () => { beforeOriginalInput(); beforePaste?.(); }, {
-          ...(promptOverride ? { bracketed: false } : {}), ...(opts?.expectedActivity !== undefined ? { noAutomaticResubmit: true } : {}),
+          ...(promptOverride ? { bracketed: false } : {}), ...(opts?.expectedActivity !== undefined || opts?.deliverNowOrNotAtAll ? { noAutomaticResubmit: true } : {}),
           beforePaste: async () => { await overrideBeforePaste?.(); await checkOriginal(); if (preserveInput) await preserveInput(); },
         });
         if (promptOverride) return this.tmuxAdapter.sendText(sessionName, text, beforePaste, { bracketed: false,
@@ -4525,7 +4718,11 @@ export class SessionTransport {
         return beforePaste ? this.tmuxAdapter.sendText(sessionName, text, beforePaste) : this.tmuxAdapter.sendText(sessionName, text);
       },
       (result) => result.ok ? "ok" : "failed",
-    ).catch(error => { inputReceived?.cancel?.(); return tagIssued(error); });
+    ).catch(error => {
+      if (opts?.deliverNowOrNotAtAll && writeIssued) this.invalidateStaleOwnLeftover(sessionMeta.nodeId);
+      inputReceived?.cancel?.(); return tagIssued(error);
+    });
+    if (textResult.ok && opts?.deliverNowOrNotAtAll) this.invalidateStaleOwnLeftover(sessionMeta.nodeId);
     if (!textResult.ok) inputReceived?.cancel?.();
     if (!textResult.ok && textResult.code === CALLER_CANCELLED && cancel?.aborted) {
       return observe({ ...cancelledSend(), ...(waitMode ? waitEvidence : {}) });
@@ -4535,6 +4732,8 @@ export class SessionTransport {
       // A draft refusal is the guard holding the write before any input; it is not an attempted write.
       const policyRefusal = typeof textResult.code === "string" && (enterWithheld(textResult.code) || textResult.code.startsWith("override_input_")
         || textResult.code === HELD_RETRY_NOT_ADMITTED);
+      if (opts?.deliverNowOrNotAtAll && !policyRefusal && textResult.inputIssued !== false) this.invalidateStaleOwnLeftover(sessionMeta.nodeId);
+      const noInput = policyRefusal || textResult.inputIssued === false;
       return observe({
         ok: false,
         sessionName,
@@ -4543,12 +4742,12 @@ export class SessionTransport {
         outcome: "failed",
         // The adapter's draft checks run before the paste (only file/buffer preparation precedes them), and its
         // after-paste observation cannot fail the write, so a draft_* receipt proves the target input was never reached.
-        inputPhase: policyRefusal ? "not_reached" as const : "attempted" as const,
-        error: !policyRefusal && opts?.expectedActivity !== undefined
+        inputPhase: noInput ? "not_reached" as const : "attempted" as const,
+        error: !noInput && (opts?.expectedActivity !== undefined || opts?.deliverNowOrNotAtAll)
           ? `The paste outcome for '${sessionName}' is unconfirmed. Enter was not sent. Inspect the input before taking further action.`
           : `Failed to send ${arrowKey ?? "text"} to '${sessionName}': ${textResult.message}`,
         ...(waitMode ? waitEvidence : {}),
-        ...(policyRefusal || (waitMode && opts?.expectedActivity === undefined) ? { sent: false } : {}),
+        ...(noInput || (waitMode && opts?.expectedActivity === undefined && !opts?.deliverNowOrNotAtAll) ? { sent: false } : {}),
       });
     }
     if (arrowKey) return observe({ ok: true, sessionName, sent: true, verified: false,
@@ -4662,14 +4861,14 @@ export class SessionTransport {
     if (promptSubmit) {
       try {
         submission = await this.confirmTypedSubmission({ sessionName, readTarget, runtime: runtime === "codex" ? "codex" : "claude-code", text, pastedAt, watch: promptSubmit,
-          ...(opts?.expectedActivity === undefined ? { enter: guardedEnter } : {}) });
+          ...(opts?.expectedActivity === undefined && !opts?.deliverNowOrNotAtAll ? { enter: guardedEnter } : {}) });
       } catch (error) {
         submission = { state: "unconfirmed", retries: 0, staged: false, reason: `OpenRig couldn't observe it (${error instanceof Error ? error.message : String(error)})` };
       } finally {
         promptSubmit.stop();
       }
-      if (opts?.expectedActivity === undefined) this.noteOwnLeftover(sessionMeta.nodeId!, text, pastedAt, submission, runtime === "codex" ? "codex" : "claude-code");
-      const note = typedSubmissionNote(sessionName, { ...submission, harness: runtime === "codex" ? "Codex" : "Claude" }, opts?.expectedActivity === undefined);
+      if (opts?.expectedActivity === undefined && !opts?.deliverNowOrNotAtAll) this.noteOwnLeftover(sessionMeta.nodeId!, text, pastedAt, submission, runtime === "codex" ? "codex" : "claude-code");
+      const note = typedSubmissionNote(sessionName, { ...submission, harness: runtime === "codex" ? "Codex" : "Claude" }, opts?.expectedActivity === undefined && !opts?.deliverNowOrNotAtAll);
       if (note) sendAdvisory = [sendAdvisory, note].filter(Boolean).join(" ");
     }
     if (ownLeftoverSubmitted) sendAdvisory = ["OpenRig first submitted its own earlier message, which was still in the seat's input box; this one went after it.", sendAdvisory].filter(Boolean).join(" ");
@@ -4845,6 +5044,11 @@ export class SessionTransport {
     }
   }
 
+  private invalidateStaleOwnLeftover(nodeId: string | null | undefined): void {
+    // A partial write can leave the old text visible, and recovery ignores whitespace. Neither proves old ownership.
+    if (nodeId) { this.ownLeftovers.delete(nodeId); this.tmuxAdapter.deliveryGuard?.forgetLeftover(nodeId); }
+  }
+
   /** #14: retain an unconfirmed paste for the next send to this occupant. A Codex read that couldn't identify the box
    *  doesn't prove submission; recovery still requires a later owned-text read and the client-activity check. */
   private noteOwnLeftover(nodeId: string, text: string, pastedAt: number, submission: TypedSubmission,
@@ -4961,6 +5165,7 @@ export class SessionTransport {
     allowUnknown?: boolean;
     /** One observation only: a reading that isn't idle ends the wait at once. */
     singleObservation?: boolean;
+    deliverNowOrNotAtAll?: boolean;
     /** Called with each observation that completes in time, so a caller can report the seat's state while it waits. */
     onObservation?: (activity: AgentActivity) => void;
     // Optional display value for timeout messages. The deadline always comes
@@ -5051,6 +5256,9 @@ export class SessionTransport {
         };
       }
 
+      if (input.deliverNowOrNotAtAll) return { ok: false,
+        reason: activity.state === "unknown" ? "target_activity_unknown" : "mid_work",
+        error: `Delivery would have to wait for idle (${activity.reason}). No text was sent or retained.`, activity, waitedMs, attempts };
       const remainingMs = deadline - Date.now();
       if (remainingMs <= 0 || input.singleObservation) return expire();
       await this.sleep(Math.min(this.waitForIdlePollMs, remainingMs));
@@ -5085,7 +5293,7 @@ export class SessionTransport {
   private async claudeDeliveryObservation(sessionName: string, pane: string | null, resumeToken: string | null, rotation: ClaudeResumeRotation | null = null): Promise<ClaudeDeliveryObservation> {
     const unknown = { state: "unknown" as const, detail: "Claude runtime observation or older launch binding is unavailable" };
     try {
-      const panes = await this.tmuxAdapter.listPanes(sessionName);
+      const panes = await listNamedSessionPanes(this.tmuxAdapter, sessionName);
       if (!pane && panes.length > 1) {
         return { state: "conflict", detail: "The session has several panes but no recorded bound pane" };
       }
@@ -5095,7 +5303,7 @@ export class SessionTransport {
       if (!pane || panes.length === 0) return unknown;
       let panePid: number | null;
       if (panes.length === 1) {
-        const [sessionPid, observedPanePid] = await Promise.all([this.tmuxAdapter.getPanePid(sessionName), this.tmuxAdapter.getPanePid(pane)]);
+        const [sessionPid, observedPanePid] = await Promise.all([readNamedSessionPid(this.tmuxAdapter, sessionName), this.tmuxAdapter.getPanePid(pane)]);
         if (sessionPid && observedPanePid && sessionPid !== observedPanePid) return { state: "conflict", detail: "The session and bound pane name different processes" };
         panePid = observedPanePid;
       } else {
@@ -5107,7 +5315,7 @@ export class SessionTransport {
       const observation = await observeClaudeDelivery({ target: pane, tmux: this.tmuxAdapter, listProcesses: this.listProcesses, expectedToken: resumeToken, rotation });
       // Refusal already has positive evidence; a later failed read cannot erase it.
       if (observation.state === "conflict" || observation.state === "idle_shell") return observation;
-      const after = await this.tmuxAdapter.listPanes(sessionName);
+      const after = await listNamedSessionPanes(this.tmuxAdapter, sessionName);
       if (after.length > 0 && !after.some(candidate => candidate.id === pane)) return { state: "conflict", detail: "The bound pane changed during delivery verification" };
       const currentPid = await this.tmuxAdapter.getPanePid(pane);
       if (panePid && currentPid && panePid !== currentPid) return { state: "conflict", detail: "The bound pane process changed during delivery verification" };
@@ -5126,7 +5334,9 @@ export class SessionTransport {
     } catch {
       return null;
     }
-    if (!paneCommand || !isShellForeground(paneCommand)) return null;
+    const nativeCodexHost = runtime === "codex" && (this.tmuxAdapter.isNativeWindows || process.platform === "win32")
+      && isWindowsShellHost(paneCommand ?? "");
+    if (!paneCommand || (!isShellForeground(paneCommand) && !nativeCodexHost)) return null;
     if (runtime === "codex" && pane) {
       // Reuse stable, foreground, pane-descendant Codex proof. A resumed process
       // must name this session's token. Stale UI, a Node
@@ -5399,8 +5609,9 @@ export class SessionTransport {
     const runtimeNames = ["OPENRIG_RUNTIME", "RIGGED_RUNTIME"];
     const inspected = typeof this.tmuxAdapter?.hasSessionEnvBatch === "function" || typeof this.tmuxAdapter?.hasSessionEnv === "function";
     if (typeof this.tmuxAdapter?.hasSessionEnvBatch === "function") {
-      // One fresh listing for every name, read once per diagnosis: all aliases see the same moment. A failed listing
-      // leaves every name unknown (never absent) and is not retried name by name.
+      // One batch API call per diagnosis. The adapter may need independent
+      // native selectors or lossless decoding, so this is not an atomic snapshot.
+      // Unknown entries stay unknown; this layer never retries them individually.
       let presence: Record<string, boolean | null> = {};
       try {
         presence = await this.tmuxAdapter.hasSessionEnvBatch(sessionName, [...urlNames, ...tokenNames, ...runtimeNames]);
@@ -5588,7 +5799,7 @@ export class SessionTransport {
 
     const lines = opts?.lines ?? 20;
     const read = async (): Promise<CaptureResult> => {
-      const content = await this.tmuxAdapter.capturePaneContent(sessionName, lines);
+      const content = await captureNamedSessionContent(this.tmuxAdapter, sessionName, lines);
       if (content === null) {
         return {
           ok: false,
@@ -5708,7 +5919,7 @@ export class SessionTransport {
     let last: string | null = null;
     for (let look = 0; look < 12 && this.now().getTime() + 150 <= deadline; look++) {
       await this.sleep(150);
-      const screen = await this.tmuxAdapter.capturePaneScreen(sessionName).catch(() => null);
+      const screen = await captureNamedSessionScreen(this.tmuxAdapter, sessionName).catch(() => null);
       if (screen !== null && screen === last) return;
       last = screen;
     }
@@ -5719,7 +5930,7 @@ export class SessionTransport {
   private async capturePromptPane(sessionName: string, content: string, runtime: string | null | undefined): Promise<CaptureResult["promptPane"]> {
     const prompt = classifyPaneActivity(content, { runtime });
     if (prompt.reason !== "permission_prompt" && prompt.reason !== "selection_prompt" && prompt.reason !== "hook_trust_gate") return undefined;
-    const panes = await this.tmuxAdapter.listPanes(sessionName).catch(() => []);
+    const panes = await listNamedSessionPanes(this.tmuxAdapter, sessionName).catch(() => []);
     const pane = panes.find(entry => entry.active) ?? panes[0];
     if (!pane || (pane.width >= 80 && pane.height >= 24)) return undefined;
     return { width: pane.width, height: pane.height,
@@ -5729,7 +5940,7 @@ export class SessionTransport {
   /** The input box, or unknown when its reads don't finish within the budget's remaining time (or none is left): the
    *  pane text is already in hand, so a slow read never holds the capture. The time spent comes off the budget. A read
    *  still pending then settles on its own, unused. */
-  private async captureInputBox(sessionName: string, runtime: "claude-code" | "codex", budget: InputBoxBudget): Promise<InputBoxAnnotation> {
+  private async captureInputBox(target: string, runtime: "claude-code" | "codex", budget: InputBoxBudget, bound = false): Promise<InputBoxAnnotation> {
     if (budget.remainingMs <= 0) return annotateInputBox(null, null, runtime, { budgetSpent: true });
     const started = this.now().getTime();
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -5737,7 +5948,7 @@ export class SessionTransport {
       timer = setTimeout(() => resolve(annotateInputBox(null, null, runtime, { timedOut: true })), budget.remainingMs);
     });
     try {
-      return await Promise.race([this.readInputBoxAnnotation(sessionName, runtime), late]);
+      return await Promise.race([this.readInputBoxAnnotation(target, runtime, bound), late]);
     } finally {
       clearTimeout(timer);
       budget.remainingMs -= this.now().getTime() - started;
@@ -5746,12 +5957,15 @@ export class SessionTransport {
 
   /** One styled read of the visible screen with the cursor read before and after it: a cursor that moved, or a pane
    *  that resized, in between is reported as moved; when only one read succeeds, its reading is passed on as seen once.
-   *  Never throws. */
-  private async readInputBoxAnnotation(sessionName: string, runtime: "claude-code" | "codex"): Promise<InputBoxAnnotation> {
+   *  `bound` means the target is an exact pane selector (a bound pane), not a literal session name, so the screen is
+   *  read from that pane. Never throws. */
+  private async readInputBoxAnnotation(target: string, runtime: "claude-code" | "codex", bound: boolean): Promise<InputBoxAnnotation> {
     try {
-      const before = await this.tmuxAdapter.getPaneCursorPosition(sessionName);
-      const screen = await this.tmuxAdapter.capturePaneContent(sessionName, 0, { escapeSequences: true });
-      const after = await this.tmuxAdapter.getPaneCursorPosition(sessionName);
+      const before = await this.tmuxAdapter.getPaneCursorPosition(target);
+      const screen = bound
+        ? await this.tmuxAdapter.capturePaneContent(target, 0, { escapeSequences: true })
+        : await captureNamedSessionContent(this.tmuxAdapter, target, 0, { escapeSequences: true });
+      const after = await this.tmuxAdapter.getPaneCursorPosition(target);
       const steady = before && after && before.x === after.x && before.y === after.y
         && before.width === after.width && before.height === after.height ? after : null;
       const cursorSeenOnce = (before === null) !== (after === null) ? before ?? after : null;
@@ -6050,14 +6264,22 @@ function fleetComposerReading(pane: string | null): InputBoxReading | "text_abov
   const { markerLine, closingRuleLine } = composerRegion(pane, "claude-code");
   if (markerLine === null || closingRuleLine === null) return "unrecognized";
   const lines = pane!.split("\n");
-  const indent = /^[ \t]*/.exec(lines[closingRuleLine - 1]!)![0];
+  const { indent, isFrameRule } = claudeFrameOf(lines[closingRuleLine - 1]!);
   if (/^[ \t]*/.exec(lines[markerLine - 1]!)![0] !== indent) return "text_above_input_row";
   for (let i = markerLine - 2; i >= 0; i--) {
     const row = lines[i]!;
-    if (row.startsWith(indent) && CLAUDE_FRAME_RULE.test(row.slice(indent.length).trimEnd())) return "empty";
+    if (isFrameRule(row)) return "empty";
     if (row.trim()) return "text_above_input_row";
   }
   return "unrecognized";
+}
+
+/** Claude Code's composer frame from its closing rule, as the fleet's empty-box check and capture read it (#4488, #4630):
+ *  the frame is at that rule's indent, and a rule at that indent is the frame's. A rule or prompt row nested in a draft,
+ *  deeper in, never opens or closes it. */
+function claudeFrameOf(closingRule: string): { indent: string; isFrameRule: (line: string) => boolean } {
+  const indent = /^[ \t]*/.exec(closingRule)![0];
+  return { indent, isFrameRule: (line) => line.startsWith(indent) && CLAUDE_FRAME_RULE.test(line.slice(indent.length).trimEnd()) };
 }
 
 /** The input box's rows on the screen: Claude Code's prompt row inside its frame (the opening rule directly above it,
@@ -6071,15 +6293,27 @@ function inputBoxRows(lines: string[], runtime: "claude-code" | "codex"): { firs
     return { first: box.inputAt, last: box.inputAt + Math.max(box.rows.length, 1) - 1, empty: box.text === "" };
   }
   const promptClass = composerPromptClassForRuntime("claude-code");
-  const first = findComposerInputLineIndex(lines, promptClass);
-  if (first < 1 || composerNumberedChoicePattern(promptClass).test(lines[first]!.trimStart())) return null;
-  // A rule at the prompt's own indent: an input's later rows are indented, so a rule typed inside it never closes it.
-  const indent = /^[ \t]*/.exec(lines[first]!)![0];
-  const frame = (line: string) => line.startsWith(indent) && CLAUDE_FRAME_RULE.test(line.slice(indent.length).trimEnd());
-  if (!frame(lines[first - 1]!)) return null;
-  let close = first + 1;
-  while (close < lines.length && !frame(lines[close]!)) close++;
-  return close < lines.length ? { first, last: close - 1 } : null;
+  // The composer's outer frame (#4630), as the fleet's check reads it: at the indent of its closing rule. Rules are tried
+  // from the bottom up, and the first that frames a box is its closing rule: no footer is needed under it (a menu or output
+  // can sit below a box), and a rule drawn below the box (a statusLine's, say) frames none. The input row is the one under
+  // the opening rule at that indent; a rule or prompt row nested in a draft, deeper in, is the draft's text. A span that
+  // crosses a shallower rule isn't a box: that rule is another frame's, as when an indented rule below the box pairs with
+  // one in earlier output across the box's own frame.
+  const isRule = (line: string) => CLAUDE_FRAME_RULE.test(line.trim());
+  for (let close = lines.length - 1; close >= 2; close--) {
+    if (!isRule(lines[close]!)) continue;
+    const { indent, isFrameRule } = claudeFrameOf(lines[close]!);
+    const shallower = (line: string) => isRule(line) && /^[ \t]*/.exec(line)![0].length < indent.length;
+    let open = close - 1;
+    while (open >= 0 && !isFrameRule(lines[open]!) && !shallower(lines[open]!)) open--;
+    const first = open + 1;
+    if (open < 0 || !isFrameRule(lines[open]!) || first >= close || !lines[first]!.startsWith(indent)) continue;
+    const input = lines[first]!.slice(indent.length);
+    if (/^\s/.test(input) || findComposerInputLineIndex([input], promptClass) !== 0
+      || composerNumberedChoicePattern(promptClass).test(input)) continue;
+    return { first, last: close - 1 };
+  }
+  return null;
 }
 
 export function annotateInputBox(

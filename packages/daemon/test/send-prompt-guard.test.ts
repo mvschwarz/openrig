@@ -1588,14 +1588,16 @@ describe("OPR.0.4.1.10 rig send prompt/permission guard (keystone)", () => {
     expect(c.reason).toBe("selection_prompt");
   });
 
-  it("FORWARD-FIX 1: a default send to a footer-pushed prompt is refused (no false-idle send)", async () => {
+  // This layout came from other projects' research: a prompt with Claude's empty input box drawn under it. Native checks on
+  // Claude Code 2.1.309, 2.1.330 and 2.1.339 saw every dialogue drawn in place of the input box instead, so to a Claude
+  // seat's send it is a reply quoting a prompt, and it is delivered (#4648). The read without a runtime above still
+  // catches it in the 12-line window; real Claude dialogues stay refused (claude-quoted-prompt-veto.test.ts).
+  it("FORWARD-FIX 1: a default send to a Claude seat whose empty input box sits under the constructed prompt is delivered (#4648)", async () => {
     const { sendText, sendKeys } = spies();
     const t = makeTransport(mockTmux({ capturePaneContent: async () => FOOTER_PUSHED_PROMPT, sendText, sendKeys }));
     const r = await t.send("dev-impl@my-rig", "looks good");
-    expect(r.ok).toBe(false);
-    expect(r.reason).toBe("target_needs_input");
-    expect(sendText).not.toHaveBeenCalled();
-    expect(sendKeys).not.toHaveBeenCalled();
+    expect(r.ok, JSON.stringify(r)).toBe(true);
+    expect(sendText).toHaveBeenCalledTimes(1);
   });
 
   // Idle/busy activity does not establish native identity: this fixture has no bound pane or PID.

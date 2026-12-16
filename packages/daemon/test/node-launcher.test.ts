@@ -212,10 +212,42 @@ describe("NodeLauncher", () => {
       OPENRIG_NODE_ID: expect.any(String),
       OPENRIG_SESSION_NAME: "r00-test-rig-dev-qa",
       OPENRIG_RUNTIME: "codex",
+      OPENRIG_AGENT_LOGICAL_ID: "dev-qa",
       OPENRIG_OCCUPANT_GENERATION: expect.any(String),
       OPENRIG_URL: "http://127.0.0.1:7644",
       OPENRIG_ACTIVITY_HOOK_TOKEN: "secret-token",
     });
+  });
+
+  it("passes a dynamically added node's logicalId and permissionPolicy to its launch", async () => {
+    const rig = rigRepo.createRig("r03");
+    rigRepo.addNode(rig.id, "investigator", {
+      role: "worker",
+      runtime: "kimchi-tui",
+      permissionPolicy: "builtin:auto",
+    });
+    const createSpy = vi.fn<(name: string, cwd?: string, env?: Record<string, string>) => Promise<TmuxResult>>()
+      .mockResolvedValue({ ok: true });
+    const launcher = createLauncher(mockTmuxAdapter({ createSession: createSpy }));
+
+    await launcher.launchNode(rig.id, "investigator");
+
+    expect(createSpy.mock.calls[0]![2]).toMatchObject({
+      OPENRIG_AGENT_LOGICAL_ID: "investigator",
+      OPENRIG_PERMISSION_POLICY: "builtin:auto",
+    });
+  });
+
+  it("omits OPENRIG_PERMISSION_POLICY (not an empty string) when the node has no member-level override", async () => {
+    const { rig } = seedRigWithNode(); // seeded with no permissionPolicy
+    const createSpy = vi.fn<(name: string, cwd?: string, env?: Record<string, string>) => Promise<TmuxResult>>()
+      .mockResolvedValue({ ok: true });
+    const launcher = createLauncher(mockTmuxAdapter({ createSession: createSpy }));
+
+    await launcher.launchNode(rig.id, "dev1-impl");
+
+    expect(createSpy.mock.calls[0]![2]).toMatchObject({ OPENRIG_AGENT_LOGICAL_ID: "dev1-impl" });
+    expect(createSpy.mock.calls[0]![2]).not.toHaveProperty("OPENRIG_PERMISSION_POLICY");
   });
 
   it("carries the exact prelaunch reservation into tmux and registers that same generation", async () => {

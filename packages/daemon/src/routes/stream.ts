@@ -1,4 +1,4 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { streamSSE } from "hono/streaming";
 import type { EventBus } from "../domain/event-bus.js";
 import { StreamCursorExpiredError, type StreamStore } from "../domain/stream-store.js";
@@ -91,8 +91,9 @@ export function streamRoutes(): Hono {
     return c.json(item, 201);
   });
 
-  // GET /list — paginated list with filters
-  app.get("/list", (c) => {
+  // Both representations share filtering, ordering, pagination and errors. A separate two-segment
+  // path makes metadata reads safe on older daemons: neither /list nor /:streamItemId can match it.
+  const listItems = (metadataOnly: boolean) => (c: Context) => {
     const parsed = queryLimit(c);
     if (!parsed.ok) return parsed.response;
     const limit = parsed.limit;
@@ -144,7 +145,21 @@ export function streamRoutes(): Hono {
         includeArchived,
         ...(parsedDirection ? { direction: parsedDirection } : {}),
       });
-      return c.json(items);
+      if (!metadataOnly) return c.json(items);
+      // Select fields explicitly: a future body-derived field must not silently enter this response.
+      return c.json(items.map((item) => ({
+        streamItemId: item.streamItemId,
+        tsEmitted: item.tsEmitted,
+        streamSortKey: item.streamSortKey,
+        sourceSession: item.sourceSession,
+        format: item.format,
+        hintType: item.hintType,
+        hintUrgency: item.hintUrgency,
+        hintDestination: item.hintDestination,
+        hintTags: item.hintTags,
+        interrupt: item.interrupt,
+        archivedAt: item.archivedAt,
+      })));
     } catch (err) {
       if (!(err instanceof StreamCursorExpiredError)) throw err;
       let prunedThrough: string | null = null;
@@ -156,7 +171,9 @@ export function streamRoutes(): Hono {
           (prunedThrough ? `--since ${prunedThrough} resumes after the pruned region. ` : "") +
           "Items kept for their references can be older than that, so for all retained history use your own last seen time or an earlier --since." }, 410);
     }
-  });
+  };
+  app.get("/list", listItems(false));
+  app.get("/list/metadata", listItems(true));
 
   // GET /watch — SSE for new stream.emitted events.
   // MUST precede /:streamItemId so the literal `watch` and `sse` paths

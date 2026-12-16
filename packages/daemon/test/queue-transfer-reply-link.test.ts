@@ -1,11 +1,9 @@
-import Database from "better-sqlite3";
+import type Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
-import { eraseQueue } from "../src/domain/queue-erasure.js";
+import { eraseQueue, keptHandoffNote } from "../src/domain/queue-erasure.js";
 import { REPLY_LINKED_NOTE_ACTOR, REPLY_LINKED_NOTE_PREFIX } from "../src/domain/queue-transition-log.js";
 import { buildQueueTransfer } from "../src/domain/queue-transfer-export.js";
 import { parseQueueTransfer } from "../src/domain/queue-transfer-parse.js";
@@ -14,6 +12,8 @@ import { QueueTransferStaging } from "../src/domain/queue-transfer-staging.js";
 import { QueueTransferActivation } from "../src/domain/queue-transfer-activation.js";
 import { AUTHORIZATION_KIND, parseAuthorization } from "../src/domain/queue-transfer-records.js";
 import { ViewProjector } from "../src/domain/view-projector.js";
+import { REPLY_TO_CHOICE_ACTOR } from "../src/domain/reply-to-choice.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // A reply whose link to a parent that arrived later left a note in its history (the daemon's own, in the state the reply already had).
 // A scrub keeps only that note's fixed text. The same must hold for what a transfer carries, or the destination lists the note as a
@@ -22,9 +22,8 @@ const LINKED = `${REPLY_LINKED_NOTE_PREFIX} qitem-parent, which arrived after it
 let source: Database.Database;
 let destination: Database.Database;
 beforeEach(() => {
-  source = new Database(":memory:");
-  destination = new Database(":memory:");
-  for (const db of [source, destination]) migrate(db, ALL_MIGRATIONS);
+  source = cloneAllMigrationsTestDb();
+  destination = cloneAllMigrationsTestDb();
   source.exec("INSERT INTO self_host_identity VALUES (1, 'origin', 'minted', 'reconciled')");
   destination.exec("INSERT INTO self_host_identity VALUES (1, 'target', 'minted', 'reconciled')");
   source.exec(`INSERT INTO queue_items (qitem_id, ts_created, ts_updated, source_session, destination_session, state, body)
@@ -71,6 +70,28 @@ describe("a scrubbed reply with a reply-link note in its history, carried to ano
     if (table === "queue_transitions") expect(closes()).toEqual(["closer@old"]);
     else expect(destination.prepare("SELECT actor_session, transition_note FROM queue_transitions_archive WHERE qitem_id = 'qitem-reply' ORDER BY transition_id").all())
       .toEqual([{ actor_session: "closer@old", transition_note: null }, { actor_session: REPLY_LINKED_NOTE_ACTOR, transition_note: REPLY_LINKED_NOTE_PREFIX }]);
+  });
+
+  // A cross-host handoff's delivery record (#4345) is the other note a scrub keeps. Both in one history: each keeps what the scrub leaves of it,
+  // the export carries exactly that, and the destination lists neither as a close.
+  it.each(["queue_transitions", "queue_transitions_archive"])("a delivery record and a reply-link note in one history each keep what a scrub leaves (%s)", async (table) => {
+    const record = keptHandoffNote({ toSession: "worker@vps-b", hostId: "vps-b", successor: "qitem-xh-0123456789abcdef", late: false, receiver: "entry:vps-b" })!;
+    transition(table, 1, "closer@old", "withdrawn", "2026-12-01T00:00:01Z");
+    transition(table, 2, REPLY_TO_CHOICE_ACTOR, record, "2026-12-01T00:00:02Z");
+    transition(table, 3, REPLY_LINKED_NOTE_ACTOR, LINKED, "2026-12-01T00:00:03Z");
+    await scrub();
+    const kept = [["closer@old", null], [REPLY_TO_CHOICE_ACTOR, record], [REPLY_LINKED_NOTE_ACTOR, REPLY_LINKED_NOTE_PREFIX]];
+    expect(source.prepare(`SELECT actor_session, transition_note FROM ${table} WHERE qitem_id = 'qitem-reply' ORDER BY transition_id`).all()
+      .map((row) => Object.values(row as object))).toEqual(kept);
+    const exported = carry().rows[0]!.transitions;
+    expect(exported.map((t) => [t.actorSession, t.transitionNote])).toEqual(expect.arrayContaining(kept));
+    if (table === "queue_transitions") {
+      // Both notes are stored at the destination (the activation's own line aside), so the view's one close isn't a lost note.
+      expect(destination.prepare("SELECT actor_session, transition_note FROM queue_transitions WHERE qitem_id = 'qitem-reply' AND actor_session != 'operator' ORDER BY transition_id").all()
+        .map((row) => Object.values(row as object))).toEqual(kept);
+      expect(closes()).toEqual(["closer@old"]);
+    } else expect(destination.prepare("SELECT actor_session, transition_note FROM queue_transitions_archive WHERE qitem_id = 'qitem-reply' ORDER BY transition_id").all()
+      .map((row) => Object.values(row as object))).toEqual(kept);
   });
 
   it("a note written after the scrub is exported as its fixed text only, with none of its ids", async () => {

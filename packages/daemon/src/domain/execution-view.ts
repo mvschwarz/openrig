@@ -76,6 +76,9 @@ export interface ExecutionViewDeps {
     } | null;
   };
   pickupCompaction?: PickupCompactionReader;
+  /** The owner's answered permission-prompt waits (AgentActivityStore.endedPersonWaits), the reader the queue's own pickup
+   *  reading uses, so a row reads the same here as through the queue. Absent, the wait counts as none. */
+  personWait?: (session: string, sinceMs: number, untilMs: number) => { waitedMs: number; lastEndedAt: string } | null;
   now?: () => Date;
   buildInfo?: BuildInfo;
   /** Injectable for tests; synchronous fakes are also accepted. */
@@ -968,6 +971,7 @@ export async function buildExecutionView(deps: ExecutionViewDeps, opts?: {
       activity: arbitrated?.activity, needsInput: arbitrated?.needsInput.count, needsInputReason: arbitrated?.needsInput.reason,
       backgroundWork: arbitrated?.backgroundWork ?? null, compaction: readPickupCompaction(deps.pickupCompaction, r.destination_session),
       inboxCheckInAt: () => lastInboxCheckInAt(deps.db, r.destination_session),
+      personWait: (sinceMs, untilMs) => deps.personWait?.(r.destination_session, sinceMs, untilMs) ?? null,
       claimedAt: r.claimed_at,
       lastHeartbeat: r.last_heartbeat,
       postClaimMotionCount: Number(r.post_claim_motion ?? 0),
@@ -1349,6 +1353,7 @@ export async function buildExecutionView(deps: ExecutionViewDeps, opts?: {
       activity: activity?.activity, needsInput: activity?.needsInput.count, needsInputReason: activity?.needsInput.reason,
       backgroundWork: activity?.backgroundWork ?? null, compaction: readPickupCompaction(deps.pickupCompaction, r.destination_session),
       inboxCheckInAt: () => lastInboxCheckInAt(deps.db, r.destination_session),
+      personWait: (sinceMs, untilMs) => deps.personWait?.(r.destination_session, sinceMs, untilMs) ?? null,
       state: r.state,
       claimedAt: r.claimed_at,
       lastHeartbeat: r.last_heartbeat,

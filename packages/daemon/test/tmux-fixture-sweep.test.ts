@@ -1,0 +1,326 @@
+import { afterEach, beforeEach, describe, it, expect } from "vitest";
+import { promisify } from "node:util";
+import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { fixtureWorkerPid, killOwnTmuxServers, killServer, sweepStaleTmuxServers, tmuxFixtureName, tmuxFixtureNameFor, tmuxSocketDirs } from "../../../test/tmux-fixture-sweep.js";
+
+// The sweep keeps the native suites from leaking tmux servers: every test-spawned server is named
+// `openrig-fx-<worker pid>-<suffix>` (tmuxFixtureName), the worker's exit sweep kills the fixtures named
+// for it, and the startup reap kills fixtures whose worker pid is dead. These tests prove the properties
+// that safety rests on: dead-worker fixtures die, live-worker fixtures survive, and servers without the
+// fixture prefix — including numbered personal names like `work-2024` — are never touched. The killServer
+// cases pin the unlink rule: the socket file goes only when the kill or the probe establishes the endpoint
+// is gone; a probe that timed out, failed to start, or found the server alive leaves it in place.
+
+const pexec = promisify(execFile);
+const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
+delete cleanEnv.TMUX;
+const q = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
+const exec = async (cmd: string): Promise<string> => (await pexec("sh", ["-c", cmd], { env: cleanEnv, timeout: 10_000 })).stdout;
+const available = (() => { try { execFileSync("sh", ["-c", "command -v tmux"], { env: cleanEnv, stdio: "ignore" }); return true; } catch { return false; } })();
+const posix = process.platform === "linux" || process.platform === "darwin";
+
+// A pid in the token range that no process holds: verified dead before use.
+const deadPid = (() => {
+  for (let pid = 4_194_000; pid < 4_194_304; pid++) {
+    try { process.kill(pid, 0); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") return pid; }
+  }
+  return undefined;
+})();
+
+const tmux = (name: string, ...args: string[]) => pexec("tmux", ["-L", name, ...args], { env: cleanEnv, timeout: 5_000 });
+const startServer = async (name: string): Promise<void> => {
+  await tmux(name, "new-session", "-d", "-x", "80", "-y", "24", "sleep 300");
+};
+const serverGone = (error: unknown): boolean => {
+  const failure = error as { code?: unknown; stderr?: unknown };
+  return failure?.code === 1 && /no server running|No such file or directory/i.test(String(failure.stderr));
+};
+const serverAlive = async (name: string): Promise<boolean> => {
+  try { await tmux(name, "list-sessions"); return true; }
+  catch (error) { if (serverGone(error)) return false; throw error; }
+};
+const cleanup = async (...names: string[]): Promise<void> => {
+  const results = await Promise.allSettled(names.map(name => tmux(name, "kill-server")));
+  for (const result of results) {
+    if (result.status === "rejected" && !serverGone(result.reason)) throw result.reason;
+  }
+};
+
+// GitHub macOS runners confine the suite with sandbox-exec: unix-socket connects are allowed only
+// under the run's IPC root (where TMUX_TMPDIR points), so a server planted in the real fallback
+// root /tmp/tmux-<uid> — exactly what the fallback-dir test below does — is unreachable by any
+// client: tmux answers "error connecting to ... (Operation not permitted)". Probe that capability
+// before the suite runs: spawn a throwaway server in the fallback root and connect a client to it.
+// An environment that cannot exercise the fallback root skips that one test, with the reason logged
+// below; the test's own assertions are untouched.
+const fallbackProbeName = tmuxFixtureNameFor(process.pid, "fb-probe");
+let fallbackProbeReason: string | undefined;
+const fallbackRootUsable = (() => {
+  if (!available || process.getuid === undefined) return false;
+  const dir = path.join("/tmp", `tmux-${process.getuid()}`);
+  const socketPath = path.join(dir, fallbackProbeName);
+  try { fs.mkdirSync(dir, { recursive: true, mode: 0o700 }); }
+  catch (error) { fallbackProbeReason = `cannot create the fallback root ${dir}: ${String(error)}`; return false; }
+  try {
+    // The probe session self-terminates (short sleep): a sandbox that denies client connects also
+    // denies kill-server, so an unkillable probe server must not outlive its own session.
+    const start = spawnSync("sh", ["-c", `tmux -S ${q(socketPath)} new-session -d -x 80 -y 24 ${q("sleep 30")}`], { env: cleanEnv, timeout: 15_000 });
+    if (start.error !== undefined) { fallbackProbeReason = `new-session in the fallback root failed to start: ${String(start.error)}`; return false; }
+    if (start.status !== 0) { fallbackProbeReason = `new-session in the fallback root failed: ${String(start.stderr ?? "").trim()}`; return false; }
+    const connect = spawnSync("sh", ["-c", `tmux -S ${q(socketPath)} list-sessions`], { env: cleanEnv, timeout: 10_000 });
+    if (connect.error !== undefined) { fallbackProbeReason = `a client cannot reach a server in the fallback root: ${String(connect.error)}`; return false; }
+    if (connect.status !== 0) { fallbackProbeReason = `a client cannot reach a server in the fallback root: ${String(connect.stderr ?? "").trim()}`; return false; }
+    return true;
+  } finally {
+    // Full teardown on every path: kill the probe server, wait out the server's trailing socket
+    // unlink, and clear residue the kill could not remove (the server self-terminates otherwise).
+    spawnSync("sh", ["-c", `tmux -S ${q(socketPath)} kill-server 2>/dev/null || true`], { env: cleanEnv, timeout: 10_000 });
+    for (let i = 0; i < 20 && fs.existsSync(socketPath); i++) spawnSync("sleep", ["0.1"], { timeout: 1_000 });
+    try { fs.rmSync(socketPath, { force: true }); } catch { /* leave it */ }
+  }
+})();
+if (fallbackProbeReason !== undefined) {
+  console.warn(`tmux-fixture-sweep: skipping "stops a live fallback-dir fixture under a TMUX_TMPDIR override" — this environment cannot exercise the real fallback root: ${fallbackProbeReason}`);
+}
+
+describe("tmux fixture sweep naming", () => {
+  it("attributes a fixture to the one worker pid in its fixed position, never to numbers in the suffix", () => {
+    expect(tmuxFixtureName("pin-a-1234")).toBe(`openrig-fx-${process.pid}-pin-a-1234`);
+    expect(fixtureWorkerPid(tmuxFixtureNameFor(12345, "j14-6789"))).toBe(12345);
+    expect(fixtureWorkerPid(tmuxFixtureNameFor(12345, ""))).toBe(12345);
+    // Non-fixture names — including numbered personal ones — are never attributed.
+    expect(fixtureWorkerPid("work-2024")).toBeUndefined();
+    expect(fixtureWorkerPid("openrig-sweeptest-4194000-12345")).toBeUndefined();
+    expect(fixtureWorkerPid("default")).toBeUndefined();
+    // The parser reads the pid only at the fixed position: a pid further in never overrides it.
+    expect(fixtureWorkerPid(tmuxFixtureNameFor(4194000, "12345"))).toBe(4194000);
+  });
+});
+
+describe("tmux fixture sweep", () => {
+  let socketRoot: string;
+  let previousTmuxTmpdir: string | undefined;
+  beforeEach(() => {
+    // Other workers sweep the shared socket directory, not subdirectories of TMUX_TMPDIR.
+    // Stay under CI's permitted IPC root while keeping the deliberately dead fixtures private.
+    previousTmuxTmpdir = process.env.TMUX_TMPDIR;
+    const base = previousTmuxTmpdir && fs.existsSync(previousTmuxTmpdir) ? previousTmuxTmpdir : "/tmp";
+    socketRoot = fs.mkdtempSync(path.join(base, "s-"));
+    process.env.TMUX_TMPDIR = cleanEnv.TMUX_TMPDIR = socketRoot;
+  });
+  afterEach(() => {
+    if (previousTmuxTmpdir === undefined) {
+      delete process.env.TMUX_TMPDIR;
+      delete cleanEnv.TMUX_TMPDIR;
+    } else {
+      process.env.TMUX_TMPDIR = cleanEnv.TMUX_TMPDIR = previousTmuxTmpdir;
+    }
+    fs.rmSync(socketRoot, { recursive: true, force: true });
+  });
+
+  it.runIf(available && deadPid !== undefined)("kills a fixture whose worker pid is dead", async () => {
+    const name = tmuxFixtureNameFor(deadPid!, "sweeptest");
+    try {
+      await startServer(name);
+      expect(await serverAlive(name)).toBe(true);
+      sweepStaleTmuxServers();
+      expect(await serverAlive(name)).toBe(false);
+      expect(tmuxSocketDirs().every((dir) => !fs.existsSync(path.join(dir, name)))).toBe(true);
+    } finally {
+      await cleanup(name);
+    }
+  });
+
+  it.runIf(available)("leaves a fixture whose worker pid is live", async () => {
+    const holder = spawn("sleep", ["300"], { stdio: "ignore" });
+    const name = tmuxFixtureNameFor(holder.pid, "sweeptest");
+    try {
+      await startServer(name);
+      sweepStaleTmuxServers();
+      expect(await serverAlive(name)).toBe(true);
+    } finally {
+      holder.kill("SIGKILL");
+      await cleanup(name);
+    }
+  });
+
+  it.runIf(available && deadPid !== undefined)("leaves a numbered non-fixture server alone in both cleanup paths", async () => {
+    // The pre-explicit-naming failures: `work-2024` with pid 2024 absent was reaped at
+    // startup, and an unrelated name containing the exiting worker's pid was killed at exit.
+    const name = `work-${deadPid}`;
+    const mine = `personal-${process.pid}-misc`;
+    try {
+      await startServer(name);
+      await startServer(mine);
+      sweepStaleTmuxServers();
+      killOwnTmuxServers(process.pid);
+      expect(await serverAlive(name)).toBe(true);
+      expect(await serverAlive(mine)).toBe(true);
+      expect(tmuxSocketDirs().some((dir) => fs.existsSync(path.join(dir, name)))).toBe(true);
+    } finally {
+      await cleanup(name, mine);
+    }
+  });
+
+  it.runIf(available && deadPid !== undefined)("checks the one pid it relies on: a dead token in the suffix does not doom a live worker's fixture, and a live token does not save a dead worker's", async () => {
+    const holder = spawn("sleep", ["300"], { stdio: "ignore" });
+    const liveWorker = tmuxFixtureNameFor(holder.pid, `${deadPid}`); // suffix carries a dead pid
+    const deadWorker = tmuxFixtureNameFor(deadPid!, `${holder.pid}`); // suffix carries a live pid
+    try {
+      await startServer(liveWorker);
+      await startServer(deadWorker);
+      expect(fs.statSync(path.join(socketRoot, `tmux-${process.getuid?.()}`, deadWorker)).isSocket()).toBe(true);
+      expect(await serverAlive(deadWorker)).toBe(true);
+      sweepStaleTmuxServers();
+      expect(await serverAlive(liveWorker)).toBe(true);
+      expect(await serverAlive(deadWorker)).toBe(false);
+    } finally {
+      holder.kill("SIGKILL");
+      await cleanup(liveWorker, deadWorker);
+    }
+  });
+
+  it.runIf(available)("leaves another worker's live fixture alone when this worker exits", async () => {
+    const holder = spawn("sleep", ["300"], { stdio: "ignore" });
+    const other = tmuxFixtureNameFor(holder.pid, "other");
+    const own = tmuxFixtureName("own");
+    try {
+      await startServer(other);
+      await startServer(own);
+      expect(await serverAlive(own)).toBe(true);
+      killOwnTmuxServers(process.pid);
+      // The exit sweep takes only this worker's fixtures; the other worker's survive.
+      expect(await serverAlive(other)).toBe(true);
+      expect(await serverAlive(own)).toBe(false);
+    } finally {
+      holder.kill("SIGKILL");
+      await cleanup(other, own);
+    }
+  });
+
+  it.runIf(available)("kills the worker's own fixture on demand", async () => {
+    const name = tmuxFixtureName("own");
+    try {
+      await startServer(name);
+      expect(await serverAlive(name)).toBe(true);
+      killOwnTmuxServers(process.pid);
+      expect(await serverAlive(name)).toBe(false);
+    } finally {
+      await cleanup(name);
+    }
+  });
+
+  it.runIf(available && process.getuid !== undefined && fallbackRootUsable)("stops a live fallback-dir fixture under a TMUX_TMPDIR override", async () => {
+    const fallbackDir = path.join("/tmp", `tmux-${process.getuid?.()}`);
+    fs.mkdirSync(fallbackDir, { recursive: true, mode: 0o700 });
+    const overrideDir = fs.mkdtempSync("/tmp/or-sweep-");
+    // The fixture's worker is held LIVE until this test's own sweep: concurrent workers
+    // run startup sweeps while this file runs, and a dead worker would let them reap the
+    // fixture mid-setup.
+    const holder = spawn("sleep", ["300"], { stdio: "ignore" });
+    const name = tmuxFixtureNameFor(holder.pid, `fb-${overrideDir.slice(-6)}`);
+    const socketPath = path.join(fallbackDir, name);
+    const previous = process.env.TMUX_TMPDIR;
+    let panePid: number | undefined;
+    try {
+      await exec(`tmux -S ${q(socketPath)} new-session -d -x 80 -y 24 ${q("sleep 300")}`);
+      // The pane process is the server's child: the server process ended iff it is dead.
+      panePid = Number((await exec(`tmux -S ${q(socketPath)} list-panes -a -F '#{pane_pid}'`)).trim());
+      expect(Number.isInteger(panePid) && panePid > 0).toBe(true);
+      holder.kill("SIGKILL");
+      await expect.poll(() => { try { process.kill(holder.pid, 0); return "alive"; } catch { return "dead"; } }, { timeout: 5_000 }).toBe("dead");
+      process.env.TMUX_TMPDIR = overrideDir;
+      sweepStaleTmuxServers();
+      expect(tmuxSocketDirs().every((dir) => !fs.existsSync(path.join(dir, name)))).toBe(true);
+      // Process death, not just socket removal: an unlink alone would leave the server —
+      // and this pane, its child — running on a destroyed socket path.
+      await expect.poll(() => { try { process.kill(panePid!, 0); return "alive"; } catch { return "dead"; } }, { timeout: 10_000 }).toBe("dead");
+    } finally {
+      if (previous === undefined) delete process.env.TMUX_TMPDIR;
+      else process.env.TMUX_TMPDIR = previous;
+      holder.kill("SIGKILL");
+      if (panePid !== undefined) { try { process.kill(panePid, "SIGKILL"); } catch { /* already dead */ } }
+      await exec(`tmux -S ${q(socketPath)} kill-server 2>/dev/null || true`);
+      fs.rmSync(overrideDir, { recursive: true, force: true });
+      fs.rmSync(socketPath, { force: true });
+    }
+  });
+});
+
+// killServer's unlink rule, driven through a stub tmux on PATH so each probe outcome is exact.
+// The "socket" is a plain file: killServer only spawns tmux against the path and unlinks it.
+describe("tmux fixture sweep keeps the socket when the probe cannot tell", () => {
+  const withStubPath = async (script: string | null, run: () => void | Promise<void>): Promise<void> => {
+    const previous = process.env.PATH;
+    const stubDir = fs.mkdtempSync("/tmp/or-fx-stub-");
+    try {
+      if (script !== null) {
+        fs.writeFileSync(path.join(stubDir, "tmux"), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+        process.env.PATH = `${stubDir}:${previous ?? ""}`;
+      } else {
+        process.env.PATH = stubDir; // no tmux anywhere: every spawn fails to start
+      }
+      await run();
+    } finally {
+      process.env.PATH = previous;
+      fs.rmSync(stubDir, { recursive: true, force: true });
+    }
+  };
+  const socketFile = (): { dir: string; name: string; socketPath: string } => {
+    const dir = fs.mkdtempSync("/tmp/or-fx-probe-");
+    const name = tmuxFixtureNameFor(4_194_303, "probe"); // dead pid: a real sweep would target it
+    const socketPath = path.join(dir, name);
+    fs.writeFileSync(socketPath, "residue");
+    return { dir, name, socketPath };
+  };
+
+  it.runIf(posix)("keeps the socket when the probe times out", async () => {
+    const { dir, name, socketPath } = socketFile();
+    try {
+      await withStubPath('case "$3" in kill-server) exit 1;; list-sessions) sleep 60;; esac', () => {
+        killServer(name, dir);
+      });
+      expect(fs.existsSync(socketPath)).toBe(true);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it.runIf(posix)("keeps the socket when the probe fails to start", async () => {
+    const { dir, name, socketPath } = socketFile();
+    try {
+      await withStubPath(null, () => { killServer(name, dir); });
+      expect(fs.existsSync(socketPath)).toBe(true);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it.runIf(posix)("keeps the socket when the probe finds the server running", async () => {
+    const { dir, name, socketPath } = socketFile();
+    try {
+      await withStubPath('case "$3" in kill-server) exit 1;; list-sessions) exit 0;; esac', () => {
+        killServer(name, dir);
+      });
+      expect(fs.existsSync(socketPath)).toBe(true);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it.runIf(posix)("unlinks the residue when the probe reports no server running", async () => {
+    const { dir, name, socketPath } = socketFile();
+    try {
+      await withStubPath('case "$3" in kill-server) exit 1;; list-sessions) echo "no server running on $2" >&2; exit 1;; esac', () => {
+        killServer(name, dir);
+      });
+      expect(fs.existsSync(socketPath)).toBe(false);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it.runIf(posix)("unlinks the residue after a clean kill-server exit", async () => {
+    const { dir, name, socketPath } = socketFile();
+    try {
+      await withStubPath('case "$3" in kill-server) exit 0;; *) exit 1;; esac', () => {
+        killServer(name, dir);
+      });
+      expect(fs.existsSync(socketPath)).toBe(false);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+});

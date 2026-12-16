@@ -1,10 +1,10 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type Database from "better-sqlite3";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { SessionRegistry } from "../src/domain/session-registry.js";
-import { nativeSessionsForNode } from "../src/domain/native-session-history.js";
+import { findNativeRecord, nativeSessionsForNode } from "../src/domain/native-session-history.js";
 import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
 
 // A seat's earlier native sessions, by its node, with what started each (migration 210).
@@ -324,5 +324,30 @@ describe("native session history", () => {
       expect(res.status).toBe(200);
       expect(await res.json()).toMatchObject({ sessionId: "thread-1", runtime: "codex", suffix: first });
     });
+  });
+});
+
+describe("findNativeRecord: a Codex walk", () => {
+  let home: string;
+  beforeEach(() => { home = fs.mkdtempSync(path.join(os.tmpdir(), "codex-walk-")); });
+  afterEach(() => { vi.restoreAllMocks(); fs.rmSync(home, { recursive: true, force: true }); });
+  const day = () => path.join(home, "sessions", "2026", "12", "06");
+
+  it("reads absent only when the whole sessions folder was walked, or isn't there at all", () => {
+    expect(findNativeRecord(home, "codex", "thread-1")).toBe("absent");
+    fs.mkdirSync(day(), { recursive: true });
+    expect(findNativeRecord(home, "codex", "thread-1")).toBe("absent");
+    fs.writeFileSync(path.join(day(), "rollout-2026-12-06T00-00-00-thread-1.jsonl"), "{}\n");
+    expect(findNativeRecord(home, "codex", "thread-1")).toBe(path.join(day(), "rollout-2026-12-06T00-00-00-thread-1.jsonl"));
+  });
+
+  it("reads unknown when a folder inside sessions goes away during the walk, so later folders went unexamined", () => {
+    fs.mkdirSync(day(), { recursive: true });
+    const readdir = fs.readdirSync;
+    vi.spyOn(fs, "readdirSync").mockImplementation(((dir: fs.PathLike, opts?: unknown) => {
+      if (String(dir) === path.join(home, "sessions", "2026")) throw Object.assign(new Error("ENOENT: no such file or directory"), { code: "ENOENT" });
+      return (readdir as (d: fs.PathLike, o?: unknown) => unknown)(dir, opts);
+    }) as typeof fs.readdirSync);
+    expect(findNativeRecord(home, "codex", "thread-1")).toBe("unknown");
   });
 });

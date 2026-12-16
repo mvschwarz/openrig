@@ -15,7 +15,7 @@ import { displayTime } from "../src/time.js";
 // strings — fixture realism is the point (a text-only stub would false-green).
 
 const FIXTURES: Record<string, unknown> = {
-  "/healthz": { ok: true, selfHostId: "mm2-openrig1" },
+  "/healthz": { ok: true, selfHostId: "mock-vm-self" },
   "/api/hosts": { ownName: "localhost", selected: "local", hosts: [] },
   "/api/health?limit=200": {
     schema: "openrig.health-list/v0alpha1",
@@ -138,7 +138,7 @@ const FIXTURES: Record<string, unknown> = {
     needsYou: {
       items: [
         { source: "agent", identity: "qitem-2026080201", summary: "approve slice 11 proof", leg: "human-routed", where: "human@kernel", ageIso: "2026-08-02T08:40:00.000Z", priority: "high", tier: "human-gate", evidenceRef: "proof/qa.md", unblocks: null, qitemId: "qitem-2026080201", destinationSession: "human@kernel", derived: null, hostId: "local" },
-        { source: "agent", identity: "qitem-remote", summary: "remote founder gate", leg: "human-routed", where: "human@kernel", ageIso: "2026-08-02T08:41:00.000Z", priority: "high", tier: "human-gate", evidenceRef: null, unblocks: null, qitemId: "qitem-remote", destinationSession: "human@kernel", derived: null, hostId: "mm2-host" },
+        { source: "agent", identity: "qitem-remote", summary: "remote approval gate", leg: "human-routed", where: "human@kernel", ageIso: "2026-08-02T08:41:00.000Z", priority: "high", tier: "human-gate", evidenceRef: null, unblocks: null, qitemId: "qitem-remote", destinationSession: "human@kernel", derived: null, hostId: "mock-host" },
         { source: "derived", identity: "dev-impl@myrig|stuck|2026-08-02T08:43:00.000Z", summary: "impl looks stuck", leg: "stuck", where: "rig", ageIso: null, priority: null, tier: null, evidenceRef: null, unblocks: null, qitemId: null, destinationSession: null, derived: { kind: "stuck", evidence: "idle 47m >= 30m default · holds 2", threshold: "idle-with-work >= 30m" }, hostId: "local" },
         { source: "derived", identity: "dev-qa@myrig|too-long-in-state|2026-08-02T05:00:00.000Z", summary: "qa has not transitioned in 180m", leg: "stuck", where: "rig", ageIso: null, priority: null, tier: null, evidenceRef: null, unblocks: null, qitemId: null, destinationSession: null, derived: { kind: "stuck", evidence: "no transition for 180m >= 120m default · holds 2", threshold: "too-long-in-state >= 120m" }, hostId: "local" },
       ],
@@ -146,7 +146,7 @@ const FIXTURES: Record<string, unknown> = {
     },
     agents: { scope: "rig", rows: [], provenance: "computed", coordinationHealth: null },
     settled: [], settledProvenance: "computed", composedAt: "2026-08-02T09:30:00.000Z",
-    hosts: [{ hostId: "local", status: { hostId: "local", status: "ok" } }, { hostId: "mm2-host", status: { hostId: "mm2-host", status: "ok" } }],
+    hosts: [{ hostId: "local", status: { hostId: "local", status: "ok" } }, { hostId: "mock-host", status: { hostId: "mock-host", status: "ok" } }],
   },
   "/api/stream/list?limit=5&direction=latest": [
     { streamItemId: "si-1", tsEmitted: "2026-08-02T10:00:00.000Z", streamSortKey: "k1", sourceSession: "dev-guard@myrig", body: "gate cleared: slice-11", format: "text", hintType: null, hintUrgency: null, hintDestination: null, hintTags: null, interrupt: false, archivedAt: null },
@@ -155,7 +155,7 @@ const FIXTURES: Record<string, unknown> = {
     items: [],
     hosts: [
       { hostId: "local", status: "ok" },
-      { hostId: "mm2-host", status: "unreachable", error: "read timed out after 5000ms", failedStep: "remote-daemon-unreachable" },
+      { hostId: "mock-host", status: "unreachable", error: "read timed out after 5000ms", failedStep: "remote-daemon-unreachable" },
     ],
   },
   // PULSE exception joins (increment 2) — default empty; per-test responses override
@@ -170,7 +170,7 @@ const FIXTURES: Record<string, unknown> = {
   "/api/queue/list?state=pending&limit=50": [],
   "/api/queue/list?state=done,handed-off&sort=updated&limit=20": [],
   "/api/queue/recent-transitions?scope=rig&rig=myrig&limit=20": [],
-  "/api/queue/hosted-members": { hostId: "mm2-openrig1", members: [] },
+  "/api/queue/hosted-members": { hostId: "mock-vm-self", members: [] },
 };
 
 function fixtureClient(
@@ -333,7 +333,7 @@ describe("snapshot hydration over the §4.A reads (Phase 2)", () => {
 
   it.each([
     { alias: "laptop", navigationName: "pull:laptop", label: "laptop (pull receiver)" },
-    { alias: "mm2-openrig1", navigationName: "pull:mm2-openrig1", label: "mm2-openrig1 (pull)" },
+    { alias: "mock-vm-self", navigationName: "pull:mock-vm-self", label: "mock-vm-self (pull)" },
   ])("shows pull receiver $alias without probing its rigs or showing it as reachable", async ({ alias, navigationName, label }) => {
     const responses = {
       "/api/hosts": {
@@ -352,7 +352,7 @@ describe("snapshot hydration over the §4.A reads (Phase 2)", () => {
     expect(snap.hosts.filter((host) => host.name === navigationName)).toEqual([
       { id: alias, name: navigationName, reachable: null, pullReceiver: true, rigs: [] },
     ]);
-    expect(snap.hosts.find((host) => host.id === "local")).toMatchObject({ name: "mm2-openrig1", reachable: true });
+    expect(snap.hosts.find((host) => host.id === "local")).toMatchObject({ name: "mock-vm-self", reachable: true });
     expect(snap.hosts.find((host) => host.name === "team")?.reachable).toBe(true);
     expect(screen).toContain(label);
     expect(screen).toContain(`${alias} · pull receiver`);
@@ -391,7 +391,7 @@ describe("snapshot hydration over the §4.A reads (Phase 2)", () => {
   });
 
   it.each([
-    { selfHostId: "mm2-openrig1", typedKey: "pull:laptop", candidates: ["laptop", "mm2-openrig1"] },
+    { selfHostId: "mock-vm-self", typedKey: "pull:laptop", candidates: ["laptop", "mock-vm-self"] },
     { selfHostId: "laptop", typedKey: "laptop", candidates: ["laptop", "pull:laptop"] },
   ])("preserves host command aliases with local ID $selfHostId", async ({ selfHostId, typedKey, candidates }) => {
     const snap = await hydrateSnapshot(fixtureClient({}, {
@@ -479,7 +479,7 @@ describe("snapshot hydration over the §4.A reads (Phase 2)", () => {
     const agent = myrig(snap).pods[0]!.agents[0]!;
     expect(agent.status).toBe("needs_input");
     const view = createViewState({ instanceId: "t", getSnapshot: () => snap });
-    view.dispatch({ type: "drill", resource: "agent", name: agent.name, target: { host: "mm2-openrig1", rig: "myrig" } });
+    view.dispatch({ type: "drill", resource: "agent", name: agent.name, target: { host: "mock-vm-self", rig: "myrig" } });
     expect(renderScreen(view.get(), snap, { cols: 180, rows: 60 }).lines.join("\n")).toContain(`needs-input evidence ${label}`);
   });
   it("leaves health unassessed when a focused view skips the projection read", async () => {
@@ -499,12 +499,12 @@ describe("snapshot hydration over the §4.A reads (Phase 2)", () => {
   });
   // The focused views that render the HEALTH summary line must hydrate the projection they read.
   const focusedHealthViews = [
-    ["instance Table", { resource: "host", name: "mm2-openrig1" }, "table"],
-    ["rig Table", { resource: "rig", name: "myrig", target: { host: "mm2-openrig1" } }, "table"],
-    ["rig Overview", { resource: "rig", name: "myrig", target: { host: "mm2-openrig1" } }, "overview"],
-    ["pod Table", { resource: "pod", name: "dev", target: { host: "mm2-openrig1", rig: "myrig" } }, "table"],
-    ["pod Overview", { resource: "pod", name: "dev", target: { host: "mm2-openrig1", rig: "myrig" } }, "overview"],
-    ["agent detail", { resource: "agent", name: "dev.impl", target: { host: "mm2-openrig1", rig: "myrig", pod: "dev" } }, "table"],
+    ["instance Table", { resource: "host", name: "mock-vm-self" }, "table"],
+    ["rig Table", { resource: "rig", name: "myrig", target: { host: "mock-vm-self" } }, "table"],
+    ["rig Overview", { resource: "rig", name: "myrig", target: { host: "mock-vm-self" } }, "overview"],
+    ["pod Table", { resource: "pod", name: "dev", target: { host: "mock-vm-self", rig: "myrig" } }, "table"],
+    ["pod Overview", { resource: "pod", name: "dev", target: { host: "mock-vm-self", rig: "myrig" } }, "overview"],
+    ["agent detail", { resource: "agent", name: "dev.impl", target: { host: "mock-vm-self", rig: "myrig", pod: "dev" } }, "table"],
   ] as const;
   it.each(focusedHealthViews)("loads health for the focused %s so its summary reports the served findings", async (_label, drill, tab) => {
     const calls: string[] = [];
@@ -545,7 +545,7 @@ describe("snapshot hydration over the §4.A reads (Phase 2)", () => {
       "/api/seat/effort/dev.impl%40myrig": { ok: true, saved: { effective: "high", source: "seat_choice" } },
     }, calls), undefined, undefined, undefined, segments.find((part) => part.kind === "rig")?.name, { section, viewTab, drill: segments });
     expect(calls.filter(route => route === "/api/health?limit=200")).toEqual(["/api/health?limit=200"]);
-    expect(snap.controlPlane).toMatchObject({ ok: true, selfHostId: "mm2-openrig1" });
+    expect(snap.controlPlane).toMatchObject({ ok: true, selfHostId: "mock-vm-self" });
     expect(snap.health).toMatchObject({ availability: "unavailable", records: [] });
     expect(snap.readErrors.join("\n")).toMatch(/health-findings:.*503/);
     const text = renderScreen(view.get(), snap, { cols: 220, rows: 60 }).lines.join("\n");
@@ -555,10 +555,10 @@ describe("snapshot hydration over the §4.A reads (Phase 2)", () => {
   });
   // Views that do not render the summary stay lazy: no health request, nothing to assess.
   it.each([
-    ["instance Overview", { resource: "host", name: "mm2-openrig1" }, "overview"],
-    ["instance Graph", { resource: "host", name: "mm2-openrig1" }, "graph"],
-    ["rig Graph", { resource: "rig", name: "myrig", target: { host: "mm2-openrig1" } }, "graph"],
-    ["rig Recent", { resource: "rig", name: "myrig", target: { host: "mm2-openrig1" } }, "recent"],
+    ["instance Overview", { resource: "host", name: "mock-vm-self" }, "overview"],
+    ["instance Graph", { resource: "host", name: "mock-vm-self" }, "graph"],
+    ["rig Graph", { resource: "rig", name: "myrig", target: { host: "mock-vm-self" } }, "graph"],
+    ["rig Recent", { resource: "rig", name: "myrig", target: { host: "mock-vm-self" } }, "recent"],
   ] as const)("does not read health for the focused %s", async (_label, drill, tab) => {
     const calls: string[] = [];
     const full = await hydrateSnapshot(fixtureClient());
@@ -580,7 +580,7 @@ describe("snapshot hydration over the §4.A reads (Phase 2)", () => {
       const calls: string[] = [];
       const full = await hydrateSnapshot(fixtureClient());
       const view = createViewState({ instanceId: "t", getSnapshot: () => full });
-      view.dispatch({ type: "drill", resource: "pod", name: "dev", target: { host: "mm2-openrig1", rig: "myrig" } } as never);
+      view.dispatch({ type: "drill", resource: "pod", name: "dev", target: { host: "mock-vm-self", rig: "myrig" } } as never);
       view.dispatch({ type: "tab", tab });
       const { section, viewTab, drill: segments } = view.get();
       const snap = await hydrateSnapshot(fixtureClient({}, { [route]: transitions }, calls), undefined, undefined, undefined, "myrig", { section, viewTab, drill: segments });
@@ -621,7 +621,7 @@ describe("snapshot hydration over the §4.A reads (Phase 2)", () => {
       const snap = await hydrateSnapshot(fixtureClient({}, finished, calls), undefined, undefined, undefined, "myrig", { section, viewTab, drill: segments });
       return { calls, snap, text: renderScreen(view.get(), snap, { cols: 220, rows: 120 }).lines.join("\n") };
     };
-    const agent = await page({ resource: "agent", name: "dev.impl", target: { host: "mm2-openrig1", rig: "myrig", pod: "dev" } });
+    const agent = await page({ resource: "agent", name: "dev.impl", target: { host: "mock-vm-self", rig: "myrig", pod: "dev" } });
     expect(agent.calls).toContain(seatRead);
     expect(agent.calls).not.toContain(instanceRead);
     expect(agent.snap.recentlyFinished.map((q) => q.qitemId)).toEqual(["qd1"]);
@@ -630,7 +630,7 @@ describe("snapshot hydration over the §4.A reads (Phase 2)", () => {
     expect(agent.text).not.toContain("qd2");
     // The rig table and graph draw no finished items, so they keep that read off.
     for (const tab of ["table", "graph"] as const) {
-      const rig = await page({ resource: "rig", name: "myrig", target: { host: "mm2-openrig1" } }, tab);
+      const rig = await page({ resource: "rig", name: "myrig", target: { host: "mock-vm-self" } }, tab);
       expect(rig.calls).not.toContain(instanceRead);
       expect(rig.calls).not.toContain(seatRead);
     }
@@ -697,12 +697,12 @@ describe("snapshot hydration over the §4.A reads (Phase 2)", () => {
   it("composes host-down AND rig-down BESIDE the items, never into the item shape (PIN 3)", async () => {
     const snap = await hydrateSnapshot(fixtureClient());
     expect(snap.hostsDown).toEqual([
-      { hostId: "mm2-host", status: "unreachable", error: "read timed out after 5000ms" },
+      { hostId: "mock-host", status: "unreachable", error: "read timed out after 5000ms" },
       { hostId: "rig:downrig", status: "recoverable (down)", error: "0/2 seats running" },
     ]);
-    expect(snap.needs.some((n) => n.target === "mm2-host" || n.target.includes("downrig"))).toBe(false);
+    expect(snap.needs.some((n) => n.target === "mock-host" || n.target.includes("downrig"))).toBe(false);
     // and the unreachable host appears in topology with honest reachability
-    expect(snap.hosts.find((h) => h.name === "mm2-host")?.reachable).toBe(false);
+    expect(snap.hosts.find((h) => h.name === "mock-host")?.reachable).toBe(false);
     // the non-running rig carries its served lifecycleState verbatim (QA blocker 3)
     expect(snap.hosts.find((h) => h.id === "local")?.rigs.find((r) => r.name === "downrig")?.lifecycleState).toBe("recoverable");
   });
@@ -756,7 +756,7 @@ describe("snapshot hydration over the §4.A reads (Phase 2)", () => {
     expect(snap.humanQueueProbed).toBe(true);
     expect(snap.needs.filter((item) => item.source === "agent")).toEqual([
       { source: "agent", kind: "human-routed", target: "human@kernel", detail: "approve slice 11 proof", hostId: "local", qitemId: "qitem-2026080201", evidenceRef: "proof/qa.md", unblocks: null },
-      { source: "agent", kind: "human-routed", target: "human@kernel", detail: "remote founder gate", hostId: "mm2-host", qitemId: "qitem-remote", evidenceRef: null, unblocks: null },
+      { source: "agent", kind: "human-routed", target: "human@kernel", detail: "remote approval gate", hostId: "mock-host", qitemId: "qitem-remote", evidenceRef: null, unblocks: null },
     ]);
   });
 
@@ -813,7 +813,7 @@ describe("snapshot hydration over the §4.A reads (Phase 2)", () => {
         needsYou: { items: [] },
         hosts: [
           { hostId: "local", status: { hostId: "local", status: "ok" } },
-          { hostId: "mm2-host", status: { hostId: "mm2-host", status: "unreachable" } },
+          { hostId: "mock-host", status: { hostId: "mock-host", status: "unreachable" } },
         ],
       },
     }));
@@ -1025,7 +1025,7 @@ describe("snapshot hydration over the §4.A reads (Phase 2)", () => {
   });
 
   it("lists connected assistants and their check-in under the seat tables, one rig's in the rig view", async () => {
-    const hosted = { hostId: "mm2-openrig1", members: [
+    const hosted = { hostId: "mock-vm-self", members: [
       { seat: "chat@myrig", rung: false, status: "check-in-overdue", lastCheckInAt: "2026-11-12T13:05:00.000Z", expectedMinutes: 60, onRequest: false, reporter: "openrig-observed" },
       { seat: "desk@myrig", rung: false, status: "on-request", lastCheckInAt: "2026-11-12T12:00:00.000Z", expectedMinutes: null, onRequest: true, reporter: "openrig-observed" },
       { seat: "bot@downrig", rung: false, status: "a-newer-status", lastCheckInAt: null, expectedMinutes: null, onRequest: false, reporter: "openrig-observed", reason: "not shown" },
@@ -1091,7 +1091,7 @@ describe("snapshot hydration over the §4.A reads (Phase 2)", () => {
     ["an older daemon without the route", { overrides: { "/api/queue/hosted-members": { status: 404 } } }, "this daemon doesn't serve it"],
     ["a failed read", { overrides: { "/api/queue/hosted-members": { status: 500 } } }, "the read failed: HTTP 500"],
     ["a dropped connection", { overrides: { "/api/queue/hosted-members": { status: 0 } } }, "the read failed: fetch failed"],
-    ["an answer without a members list", { responses: { "/api/queue/hosted-members": { hostId: "mm2-openrig1" } } }, "the daemon's answer couldn't be read"],
+    ["an answer without a members list", { responses: { "/api/queue/hosted-members": { hostId: "mock-vm-self" } } }, "the daemon's answer couldn't be read"],
   ])("%s says check-in is unavailable, not that there are none", async (_case, setup, reason) => {
     const snap = await hydrateSnapshot(fixtureClient("overrides" in setup ? setup.overrides : {}, "responses" in setup ? setup.responses : {}));
     expect(snap.hosts[0]!.connectedAssistants).toBeUndefined();
@@ -1327,7 +1327,7 @@ describe("S05 authored source and observed consumers", () => {
     const snap = await hydrateSnapshot(fixtureClient({}, { "/api/specs/library/a1/review": { ...(FIXTURES["/api/specs/library/a1/review"] as object), raw: "name: myrig\ndescription: Build and review software" } }));
     const rig = snap.specs.find((s) => s.name === "myrig")!;
     expect(rig.description).toBe("Build and review software");
-    expect(rig.consumers).toContainEqual(expect.objectContaining({ rig: "myrig", host: "mm2-openrig1" }));
+    expect(rig.consumers).toContainEqual(expect.objectContaining({ rig: "myrig", host: "mock-vm-self" }));
     const agent = snap.specs.find((s) => s.name === "implementer")!;
     expect(agent.consumers).toEqual([expect.objectContaining({ agent: "dev.impl", rig: "myrig", runtime: "claude-code" })]);
     const view = createViewState({ instanceId: "proof", getSnapshot: () => snap });
@@ -1337,7 +1337,7 @@ describe("S05 authored source and observed consumers", () => {
     view.dispatch({ type: "layout", contentMaxOffset: 60, contentTargetCount: 2 });
     view.dispatch({ type: "content-scroll", delta: 6 });
     const origin = view.get();
-    view.dispatch({ type: "drill", resource: "agent", name: "dev.impl", target: { host: "mm2-openrig1", rig: "myrig" } });
+    view.dispatch({ type: "drill", resource: "agent", name: "dev.impl", target: { host: "mock-vm-self", rig: "myrig" } });
     expect(view.get().lastError).toBeNull();
     expect(view.get().filter).toBe("");
     view.dispatch({ type: "back" });

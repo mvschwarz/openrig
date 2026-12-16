@@ -1,0 +1,9 @@
+name: stock-worker
+version: "1.0.0"
+resources:
+  skills:
+    - { id: base, path: skills/base }
+profiles:
+  default:
+    uses:
+      skills: [base]
