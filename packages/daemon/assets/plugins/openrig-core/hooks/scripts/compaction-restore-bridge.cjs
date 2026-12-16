@@ -15,6 +15,7 @@
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { boundForClaude } = require("./context-output.cjs");
 
 async function readStdin() {
   return new Promise((resolve) => {
@@ -247,14 +248,24 @@ function buildRestoreContext(marker) {
     // OPR.0.4.1.09: the per-seat restore-map pointer the marker carries.
     pieces.push(`Per-seat restore map: ${restoreMapPath} — read it during restore.`);
   }
-  if (postInstruction) {
-    pieces.push(`Operator post-compaction context: ${postInstruction}`);
-  }
   if (claim) {
     // The restore skill runs this after its last read of the packet and its post-restore audit; until then the packet is held.
     pieces.push(`When the restore and its audit are done, release this packet: ${require("./packet-retention.cjs").releaseCommand(claim)}`);
   }
+  // The operator's text has no length limit, so it goes last: when the context is shortened, only it can be cut.
+  if (postInstruction) {
+    pieces.push(`Operator post-compaction context: ${postInstruction}`);
+  }
   return pieces.join("\n");
+}
+
+// The restore context within Claude's hook field. Longer context is saved beside the marker; the notice keeps this hook's
+// meaning: informational, with the restore itself still a later ordinary user message.
+function boundRestoreContext(text, marker) {
+  return boundForClaude(text, {
+    base: marker.filePath,
+    notice: ({ originalChars, location, saved }) => `[OpenRig compaction restore context shortened: this context (${originalChars} characters) is too long to pass to Claude whole through a hook, so only its beginning follows. ${location} This hook output is informational context, not the action request.${saved ? " When OpenRig asks you to restore, read the complete text there." : ""}]`,
+  });
 }
 
 // R5 marker-lifecycle (stale-firing-premise-false): a marker records the identity of
@@ -362,9 +373,12 @@ async function main() {
   // A matching build whose result is still pending stays retryable: no delivery is counted, the marker is not rewritten and the
   // sentinel stays, so a later prompt delivers it.
   if (claim && claim.refused === "pending") return;
+  const context = boundRestoreContext(buildRestoreContext({ ...marker, claim }), marker);
   marker.data.deliveredAt = nowIso();
   marker.data.deliveryCount = Number(marker.data.deliveryCount || 0) + 1;
   if (claim && !claim.refused) marker.data.packetClaim = { claimId: claim.claimId, attemptId: claim.attemptId, occupant: claim.occupant };
+  // What this hook wrote, not what the model received.
+  marker.data.contextOutput = context.output;
   writeMarker(marker);
   removeSentinel(payload); // R5: expectation fulfilled — clear the sentinel so it can't false-loud later
 
@@ -372,7 +386,7 @@ async function main() {
     continue: true,
     hookSpecificOutput: {
       hookEventName: eventName,
-      additionalContext: buildRestoreContext({ ...marker, claim }),
+      additionalContext: context.text,
     },
   })}\n`);
 }
@@ -382,6 +396,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+  boundRestoreContext,
   buildRestoreContext,
   findMarker,
   hookEventName,
