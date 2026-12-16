@@ -284,6 +284,7 @@ async function windowsTerminalWindow(composed: Preview["composed"], deps: Window
       row.forEach((tile, column) => { if (column) args.push(";", "split-pane", "-V", "--size", String((row.length - column) / (row.length - column + 1)), ...pane(tile)); });
       if (index) args.push(";", "move-focus", "up");
     }
+    if (page.length > 1) args.push(";", "move-focus", "first");
   }
   if (pages.length > 1) args.push(";", "focus-tab", "--target", "0");
   return { args, opened: pages.flatMap(page => page.map(tile => tile.seat)), degraded, pages: pages.length };
