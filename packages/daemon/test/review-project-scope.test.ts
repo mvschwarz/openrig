@@ -324,6 +324,27 @@ describe("GET /api/review/slice?project= — scoped predicate isolation (workflo
     db.close();
   });
 
+  it("uses a failed workflow's stored scope when its exception item is closed and its frontier is empty", async () => {
+    const { app, db, insertQitem } = makeApp({ mirrorBetaInDefault: true });
+    db.prepare("ALTER TABLE workflow_instances ADD COLUMN scope_json TEXT").run();
+    const insertInstance = (id: string, project: string) =>
+      db.prepare(
+        `INSERT INTO workflow_instances (instance_id, workflow_name, workflow_version, created_by_session, created_at, status, current_frontier_json, scope_json)
+         VALUES (?, 'review-flow', '1', 'src@test', ?, 'failed', '[]', ?)`,
+      ).run(id, NOW, JSON.stringify({ project }));
+    insertInstance("wf-alpha-stale", "alpha");
+    insertInstance("wf-beta-stale", "beta");
+    insertQitem({ id: "wx-alpha-closed", dest: "lead@rig", tags: ["workflow-exception", "instance:wf-alpha-stale", "project:alpha"], state: "done" });
+
+    const scoped = await (await app.request("/api/review/slice/01-beta-only?project=beta")).json();
+    const instanceIds = scoped.needsYou.items
+      .map((i: { workflow?: { instanceId?: string } }) => i.workflow?.instanceId)
+      .filter((v: unknown): v is string => typeof v === "string");
+    expect(instanceIds).toEqual(["wf-beta-stale"]);
+
+    db.close();
+  });
+
   it("does not let a foreign project's active row on a colliding slice name flip the scoped phase to building", async () => {
     const { app, db, insertQitem } = makeApp({ mirrorBetaInDefault: true });
     insertQitem({ id: "q-alpha-collide", dest: "worker@seat", tags: ["project:alpha", "slice:01-beta-only"] });
@@ -475,6 +496,33 @@ describe("scoped approval audit — exact decoded identity match", () => {
     insertAudit(db, "audit-good", auditJson({ scope_id: "OPR.BETA.1", scope_path: "beta-m/slices/01-beta-only", missions_root: betaRoot }));
     const withGood = await (await app.request("/api/review/slice/01-beta-only?project=beta")).json();
     expect(withGood.plan.lock.auditVerified).toBe(true);
+
+    db.close();
+  });
+
+  it("rejects a prior attestation for the same subject in both scoped and legacy reads", async () => {
+    const { app, db, catalogRoot } = makeApp({ mirrorBetaInDefault: true });
+    insertAudit(db, "audit-prior", auditJson({
+      scope_id: "OPR.BETA.1",
+      scope_path: "beta-m/slices/01-beta-only",
+      missions_root: join(catalogRoot, "beta", "missions"),
+    }));
+    const setAttestation = (actor: string, at: string) =>
+      db.prepare("UPDATE mission_control_actions SET actor_session = ?, acted_at = ? WHERE action_id = 'audit-prior'").run(actor, at);
+
+    for (const [actor, at] of [["replacement@rig", NOW], ["lead@rig", "2026-07-04T12:00:01.000Z"]]) {
+      setAttestation(actor, at);
+      const scoped = await (await app.request("/api/review/slice/01-beta-only?project=beta")).json();
+      expect(scoped.plan.lock.auditVerified).toBe(false);
+      const legacy = await (await app.request("/api/review/slice/01-beta-only")).json();
+      expect(legacy.plan.lock.auditVerified).toBe(false);
+    }
+
+    setAttestation("lead@rig", NOW);
+    const scopedCurrent = await (await app.request("/api/review/slice/01-beta-only?project=beta")).json();
+    expect(scopedCurrent.plan.lock.auditVerified).toBe(true);
+    const legacyCurrent = await (await app.request("/api/review/slice/01-beta-only")).json();
+    expect(legacyCurrent.plan.lock.auditVerified).toBe(true);
 
     db.close();
   });

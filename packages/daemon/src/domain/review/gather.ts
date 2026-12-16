@@ -19,6 +19,7 @@ import type { SliceIndexer, SliceRecord } from "../slices/slice-indexer.js";
 import { canonicalDirectory } from "../scope/scope-approve.js";
 import { parseScopeTags } from "../slices/qitem-membership.js";
 import { projectTagIds } from "../workspace/project-catalog.js";
+import type { WorkflowScope } from "../workflow-scope.js";
 import {
   composeMissionReview,
   composeRecordedGreenForSlice,
@@ -442,9 +443,10 @@ export class ReviewGatherer {
    *  absent tables (pre-workflow DBs) return []. */
   private gatherWorkflowExceptions(nowIso: string): WorkflowExceptionInput[] {
     try {
+      const hasScopeColumn = this.columnExists("workflow_instances", "scope_json");
       const instances = this.db
         .prepare(
-          `SELECT instance_id, workflow_name, status, current_step_id, current_frontier_json
+          `SELECT instance_id, workflow_name, status, current_step_id, current_frontier_json${hasScopeColumn ? ", scope_json" : ""}
            FROM workflow_instances WHERE status IN ('failed','active','waiting')`,
         )
         .all() as Array<{
@@ -453,6 +455,7 @@ export class ReviewGatherer {
         status: string;
         current_step_id: string | null;
         current_frontier_json: string;
+        scope_json: string | null;
       }>;
       const now = new Date(nowIso);
       const out: WorkflowExceptionInput[] = [];
@@ -510,10 +513,14 @@ export class ReviewGatherer {
           .get(`%"instance:${row.instance_id}"%`, `%"workflow-exception"%`) as
           | { qitem_id: string; destination_session: string; tier: string | null; ts_created: string; summary: string | null; state: string; blocked_on: string | null; tags: string | null }
           | undefined;
-        const scopeTagSets: Array<string | null> = [
+        const scopeTagSets = [
           item?.tags ?? null,
           ...packets.filter((p) => p !== undefined).map((p) => p!.tags),
-        ];
+        ].filter((tags) => projectTagIds(tags).length > 0);
+        if (scopeTagSets.length === 0 && row.scope_json) {
+          const scope = JSON.parse(row.scope_json) as WorkflowScope;
+          if (scope.project) scopeTagSets.push(JSON.stringify([`project:${scope.project}`]));
+        }
         if (!scopeTagSets.every((tags) => this.rowProjectMatches(tags))) continue;
         out.push({
           instanceId: row.instance_id,
@@ -955,7 +962,7 @@ export class ReviewGatherer {
     };
     const sliceId = str("id");
 
-    const auditRowPresent = (approvalScope: "spec" | "delivery"): boolean => {
+    const auditRowPresent = (approvalScope: "spec" | "delivery", approvedBy: string, approvedAt: string): boolean => {
       if (!this.tableExists("mission_control_actions")) return false;
       try {
         if (this.acceptedProjectIds !== null) {
@@ -967,11 +974,13 @@ export class ReviewGatherer {
           const auditRoot = canonicalDirectory(this.indexer.slicesRoot);
           const rows = this.db
             .prepare(
-              `SELECT audit_notes_json FROM mission_control_actions
+              `SELECT actor_session, acted_at, audit_notes_json FROM mission_control_actions
                WHERE action_verb='approve' AND audit_notes_json LIKE ?`,
             )
-            .all(`%"approval_scope":"${approvalScope}"%`) as Array<{ audit_notes_json: string | null }>;
+            .all(`%"approval_scope":"${approvalScope}"%`) as Array<{ actor_session: string; acted_at: string; audit_notes_json: string | null }>;
           for (const row of rows) {
+            // Subject matching alone can use a prior audit for a replacement stamp whose append was interrupted.
+            if (row.actor_session !== approvedBy || row.acted_at !== approvedAt) continue;
             let notes: Record<string, unknown> | null = null;
             try {
               notes = JSON.parse(row.audit_notes_json ?? "") as Record<string, unknown>;
@@ -999,11 +1008,14 @@ export class ReviewGatherer {
             .prepare(
               `SELECT 1 FROM mission_control_actions
                WHERE action_verb='approve'
+                 AND actor_session = ? AND acted_at = ?
                  AND audit_notes_json LIKE ?
                  AND (audit_notes_json LIKE ? OR audit_notes_json LIKE ?)
                LIMIT 1`,
             )
             .get(
+              approvedBy,
+              approvedAt,
               `%"approval_scope":"${approvalScope}"%`,
               // A null slice id must never match an empty scope_id row.
               sliceId ? `%"scope_id":"${sliceId}"%` : `%"scope_id":"${slice.name}"%`,
@@ -1019,7 +1031,7 @@ export class ReviewGatherer {
       const by = str(byKey);
       const at = str(atKey);
       if (!by || !at) return null;
-      return { by, at, auditRowPresent: auditRowPresent(approvalScope) };
+      return { by, at, auditRowPresent: auditRowPresent(approvalScope, by, at) };
     };
 
     return {
