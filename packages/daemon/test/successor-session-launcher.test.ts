@@ -27,6 +27,8 @@ describe("SuccessorSessionLauncher", () => {
   let getDefaultShell: ReturnType<typeof vi.fn>;
   let getPaneCommand: ReturnType<typeof vi.fn>;
   let getSessionEnv: ReturnType<typeof vi.fn>;
+  let setSessionEnv: ReturnType<typeof vi.fn>;
+  let unsetSessionEnv: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
     db = createFullTestDb();
@@ -41,6 +43,8 @@ describe("SuccessorSessionLauncher", () => {
     getDefaultShell = vi.fn(async () => "/bin/zsh");
     getPaneCommand = vi.fn(async () => "zsh");
     getSessionEnv = vi.fn(async () => undefined);
+    setSessionEnv = vi.fn(async () => {});
+    unsetSessionEnv = vi.fn(async () => {});
     // Cutover: default = retiree exits gracefully (dead right after SIGTERM), so no forced fallback.
     isPaneDead = vi.fn(async () => true);
     // A live successor is launched via the runtime adapter (launchHarness + readiness), not left as a
@@ -56,7 +60,7 @@ describe("SuccessorSessionLauncher", () => {
   }
 
   function launcher(tmuxOptionDefaults?: TmuxOptionDefaultsApplier): SuccessorSessionLauncher {
-    const tmux = { createSession, listPanes, killSession, respawnPane, setRemainOnExit, signalPaneProcess, isPaneDead, getDefaultShell, getPaneCommand, getSessionEnv, setSessionEnv: vi.fn(async () => {}), unsetSessionEnv: vi.fn(async () => {}) } as unknown as TmuxAdapter;
+    const tmux = { createSession, listPanes, killSession, respawnPane, setRemainOnExit, signalPaneProcess, isPaneDead, getDefaultShell, getPaneCommand, getSessionEnv, setSessionEnv, unsetSessionEnv } as unknown as TmuxAdapter;
     return new SuccessorSessionLauncher(tmux, discoveryRepo, {
       sessionEnv: { OPENRIG_HOME: "/home", HOME: "/daemon-home", CODEX_HOME: "/daemon-codex" },
       newId: () => "01ABCDEFG",
@@ -236,6 +240,48 @@ describe("SuccessorSessionLauncher", () => {
     expect(res).toMatchObject({ ok: true, warnings: [expect.stringMatching(/dev-impl@rig.*dropped environment keys may remain/)] });
     expect(signalPaneProcess).toHaveBeenCalled();
     expect(respawnPane.mock.calls[0]![2].seatEnvironment).toEqual({ set: {}, remove: [] });
+  });
+
+  it("a handover carries the member's permission policy forward, not just the launch's folder vars", async () => {
+    // SEAT_FOLDER_ENV_NAMES includes OPENRIG_PERMISSION_POLICY, and recordSeatFolderEnvInSession
+    // unsets any name the launch env omits - so createSuccessor must carry the policy, or a handover clears it.
+    const res = await launcher().createSuccessor({
+      node: { id: "node-1", runtime: "codex", cwd: "/w", permissionPolicy: "builtin:locked" },
+      departingSessionName: "dev-impl@rig",
+    });
+    expect(res.ok).toBe(true);
+    expect(respawnPane.mock.calls[0]![2].env).toMatchObject({ OPENRIG_PERMISSION_POLICY: "builtin:locked" });
+    expect(setSessionEnv).toHaveBeenCalledWith("dev-impl@rig", "OPENRIG_PERMISSION_POLICY", "builtin:locked");
+    expect(unsetSessionEnv).not.toHaveBeenCalledWith("dev-impl@rig", "OPENRIG_PERMISSION_POLICY");
+  });
+
+  it("a staged runtime-switch successor's env carries the member's permission policy too", async () => {
+    const res = await launcher().stageSuccessor({
+      node: { id: "node-1", runtime: "codex", cwd: "/w", permissionPolicy: "builtin:locked" },
+      canonicalSession: "dev-impl@rig", stagingSession: "openrig-switch-1", occupantGeneration: "gen-1",
+      onPaneCreated: () => {}, staged: { prepare: async () => [] },
+    });
+    expect(res.ok).toBe(true);
+    expect(createSession.mock.calls[0]![2]).toMatchObject({ OPENRIG_PERMISSION_POLICY: "builtin:locked" });
+  });
+
+  it("a handover carries the member's logical ID forward too - the scoped tmux launch clears env, so it cannot rely on inheriting it", async () => {
+    const res = await launcher().createSuccessor({
+      node: { id: "node-1", runtime: "codex", cwd: "/w", logicalId: "dev1-impl" },
+      departingSessionName: "dev-impl@rig",
+    });
+    expect(res.ok).toBe(true);
+    expect(respawnPane.mock.calls[0]![2].env).toMatchObject({ OPENRIG_AGENT_LOGICAL_ID: "dev1-impl" });
+  });
+
+  it("a staged runtime-switch successor's env carries the member's logical ID too", async () => {
+    const res = await launcher().stageSuccessor({
+      node: { id: "node-1", runtime: "codex", cwd: "/w", logicalId: "dev1-impl" },
+      canonicalSession: "dev-impl@rig", stagingSession: "openrig-switch-1", occupantGeneration: "gen-1",
+      onPaneCreated: () => {}, staged: { prepare: async () => [] },
+    });
+    expect(res.ok).toBe(true);
+    expect(createSession.mock.calls[0]![2]).toMatchObject({ OPENRIG_AGENT_LOGICAL_ID: "dev1-impl" });
   });
 
   it("MONEY PROOF (0.5.2-07): the successor's launch binding carries the SPEC-pinned model, not the runtime default", async () => {

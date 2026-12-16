@@ -268,6 +268,10 @@ export class NodeLauncher {
       OPENRIG_NODE_ID: node.id,
       OPENRIG_SESSION_NAME: sessionName,
       OPENRIG_RUNTIME: node.runtime ?? undefined,
+      // A dynamically rig-add/grow'd member never gets written back into rig.yaml (OPR.0.3.3.24
+      // dropped that round-trip), so a launcher reading the DB record is the only reliable source.
+      OPENRIG_AGENT_LOGICAL_ID: logicalId,
+      OPENRIG_PERMISSION_POLICY: node.permissionPolicy ?? undefined,
       ...this.sessionEnv,
       ...(node.runtime ? this.runtimeSessionEnv[node.runtime] : undefined),
       // A one-off CLAUDE_CONFIG_DIR or CODEX_HOME is left out: a seat's home comes from its stored env: alone.
