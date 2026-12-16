@@ -2183,6 +2183,7 @@ describe("network connector", () => {
           const retry = await askWindow(binding);
           expect(retry.state).toBe("unknown");
           expect(retry.message).toContain("can't tell this request from another one");
+          expect(retry.message).toContain("is unknown. Nothing new was sent by this retry.");
           expect(hub.creates).toBe(1);
         });
 

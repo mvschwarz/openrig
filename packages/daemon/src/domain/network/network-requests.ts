@@ -639,7 +639,7 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
     // Matched by the untagged hash alone, with no readable local item: the receipt could be another request's, without
     // options, so it isn't reported as this one, sent or refused.
     if (existing.body_sha256 !== bodySha && !recorded && (existing.outcome === "refused" || existing.hub_created_at)) {
-      return reply(existing, "unknown", `${requestId}'s local item is gone, and its receipt alone can't tell this request from another one sent under the same id, so whether this request was ${existing.hub_created_at ? "sent" : "refused"} is unknown. Nothing was sent.`);
+      return reply(existing, "unknown", `${requestId}'s local item is gone, and its receipt alone can't tell this request from another one sent under the same id, so whether this request was ${existing.hub_created_at ? "sent" : "refused"} is unknown. Nothing new was sent by this retry.`);
     }
     if (existing.outcome === "refused") return reply(existing, "refused", `The hub refused this request earlier: ${existing.last_error ?? "no reason recorded"}. ${requestId} is closed failed.`);
     if (existing.hub_created_at) {
