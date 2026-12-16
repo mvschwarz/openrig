@@ -64,29 +64,40 @@ describe("GET /api/context/craft-refresh", () => {
     return { ...setup, topologyRoot };
   }
 
+  const operator = { headers: { Authorization: "Bearer preview-test" } };
+
+  it("offers only status summaries without configured operator authentication", async () => {
+    const { app } = setup();
+    const url = "/api/context/craft-refresh?rig=factory";
+    const summary = await app.request(url);
+    expect(summary.status).toBe(200);
+    expect((await summary.json()).files.every((file: { diff?: string }) => file.diff === undefined)).toBe(true);
+    expect((await app.request(url + "&diff=true")).status).toBe(403);
+  });
+
   it("uses the configured operator policy for craft previews", async () => {
     const { app } = setup("builtin", "preview-test");
     const url = "/api/context/craft-refresh?rig=factory&diff=true";
     expect((await app.request(url)).status).toBe(401);
-    const response = await app.request(url, { headers: { Authorization: "Bearer preview-test" } });
+    const response = await app.request(url, operator);
     expect(response.status).toBe(200);
   });
 
   it("keeps the byte comparison when a text diff cannot be rendered", async () => {
-    const { app, topologyRoot } = setup();
+    const { app, topologyRoot } = setup("builtin", "preview-test");
     writeFileSync(join(topologyRoot, "CRAFT.md"), Buffer.from([0xff]));
     const url = "/api/context/craft-refresh?rig=factory";
     for (const suffix of ["", "&diff=true"]) {
-      const response = await app.request(url + suffix);
+      const response = await app.request(url + suffix, operator);
       expect((await response.json()).files[0]).toEqual({ path: "CRAFT.md", status: "differs" });
     }
   });
 
   it("compares only shipped craft across all four levels and leaves the topology untouched", async () => {
-    const { app, topologyRoot } = setup();
+    const { app, topologyRoot } = setup("builtin", "preview-test");
     const url = "/api/context/craft-refresh?rig=factory";
     const before = readdirSync(topologyRoot, { recursive: true }).sort();
-    const response = await app.request(url + "&diff=true");
+    const response = await app.request(url + "&diff=true", operator);
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({
       status: "comparable", template: "factory",
@@ -101,7 +112,7 @@ describe("GET /api/context/craft-refresh", () => {
           + "@@ -0,0 +1,1 @@\n+seat\n\\ No newline at end of file\n" },
       ],
     });
-    const summary = await (await app.request(url)).json();
+    const summary = await (await app.request(url, operator)).json();
     expect(summary.files.every((file: { diff?: string }) => file.diff === undefined)).toBe(true);
     expect(readdirSync(topologyRoot, { recursive: true }).sort()).toEqual(before);
     expect(readFileSync(join(topologyRoot, "rigs/factory/ORCHESTRATION-CRAFT.md"), "utf8")).toBe("intro\nlocal edit\n");

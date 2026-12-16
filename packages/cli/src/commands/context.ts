@@ -619,7 +619,7 @@ Examples:
     .description("Compare a rig's craft files with the installed built-in defaults")
     .requiredOption("--rig <name>", "Name of the rig whose template supplies the defaults")
     .option("--host <id>", "Use a registered HTTP host and its headers for previews requiring operator authentication")
-    .option("--diff", "Show a unified diff from local to shipped")
+    .option("--diff", "Show a unified diff from local to shipped (requires operator authentication)")
     .option("--json", "JSON output")
     .action(async (opts: { rig: string; host?: string; diff?: boolean; json?: boolean }) => {
       try {

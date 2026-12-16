@@ -942,8 +942,13 @@ export function createApp(deps: AppDeps): Hono {
   app.route("/api/rigs/import", rigspecImportRoutes);
   app.get("/api/rigs/:rigId/spec", handleExportYaml);
   app.get("/api/rigs/:rigId/spec.json", handleExportJson);
-  const craftOperator = authBearerTokenMiddleware({ expectedToken: deps.missionControlBearerToken ?? null });
+  const craftToken = deps.missionControlBearerToken ?? null;
+  const craftOperator = authBearerTokenMiddleware({ expectedToken: craftToken });
   app.get("/api/context/craft-refresh", craftOperator, async (c) => {
+    const diff = c.req.query("diff") === "true";
+    if (diff && !craftToken) {
+      return c.json({ error: "Craft diffs require configured operator authentication. Omit --diff for a status summary." }, 403);
+    }
     const name = c.req.query("rig");
     if (!name) return c.json({ error: "A rig name is required" }, 400);
     const rigs = deps.rigRepo.findUnarchivedRigsByName(name);
@@ -957,7 +962,7 @@ export function createApp(deps: AppDeps): Hono {
       library: deps.specLibraryService,
       rig: rigs[0]!,
       topologyRoot: String(deps.settingsStore.resolveOne("topology.root").value),
-      diff: c.req.query("diff") === "true",
+      diff,
     }));
   });
   app.route("/api/packages", packagesRoutes);
