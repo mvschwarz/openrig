@@ -162,6 +162,8 @@ interface PreparedCodexLaunch {
   gitDirArg: string;
   /** The seat's own topology folder (its LEARNED.md and recap) as an `--add-dir`, under the same rules as the git dirs. */
   seatFolderArg: string;
+  /** Codex >= 0.178.0 restores each thread's saved writable roots on resume and refuses `--add-dir` (#5016). */
+  omitResumeAddDirs: boolean;
   daemonOptOut: boolean;
   daemonArg: string;
   networkArg: string;
@@ -1819,14 +1821,20 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     const postureArg = posture + operationalLaunchArg(this.runtime, memberChoice ? { ...binding, kernelAuthority: false, launchPosture: undefined } : binding)
       + conversationPlugin.arg;
 
+    let codexVersion: string | undefined;
+    try { codexVersion = (await this.resolveManagedConfigSettings?.())?.codexVersion; } catch { codexVersion = undefined; }
+    const omitResumeAddDirs = codexResumeKeepsSavedRoots(codexVersion);
+
     if (running) {
       // The running Codex already loaded its profile; drift in -p is the caller's to compare.
       // Its own --add-dirs, git dirs included, carry over as they ran; none are resolved again. They follow the
       // conversation id, as on every resume, so the resume proof reads the id even when a dir has a space.
+      // Codex >= 0.178.0 restores saved roots itself and refuses `--add-dir` on resume (#5016).
       return { ok: true, model, modelArg, effort, effortArg, profile, appliedLaunch, postureArg,
         queueStateDirArg: "",
-        gitDirArg: (filesystemPermissions ? [] : running.addDirs).map((dir) => ` --add-dir ${shellQuote(dir)}`).join(""),
+        gitDirArg: (filesystemPermissions || omitResumeAddDirs ? [] : running.addDirs).map((dir) => ` --add-dir ${shellQuote(dir)}`).join(""),
         seatFolderArg: "",
+        omitResumeAddDirs,
         daemonOptOut: running.daemonOptOut, daemonArg: running.daemonOptOut ? " --no-daemon" : "",
         networkArg: !filesystemPermissions && running.networkOverride ? ` -c ${shellQuote(CODEX_NETWORK_DEFAULT_OVERRIDE)}` : "",
         loginShellArg: running.nonLoginShell ? codexNonLoginShellArg : "", warnings, pluginNotes: conversationPlugin.notes };
@@ -1872,18 +1880,21 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
 
     // The launch facts keep the probed daemon choice, so a printed recovery command can repeat it; no probe, no fact.
     const launchFacts = daemonSupport ? { ...appliedLaunch, daemonOptOut } : appliedLaunch;
-    return { ok: true, model, modelArg, effort, effortArg, profile, appliedLaunch: launchFacts, postureArg, queueStateDirArg, gitDirArg, seatFolderArg, daemonOptOut, daemonArg, networkArg,
+    return { ok: true, model, modelArg, effort, effortArg, profile, appliedLaunch: launchFacts, postureArg, queueStateDirArg, gitDirArg, seatFolderArg, omitResumeAddDirs, daemonOptOut, daemonArg, networkArg,
       loginShellArg: this.codexLoginShell?.() ? "" : codexNonLoginShellArg, warnings, pluginNotes: conversationPlugin.notes };
   }
 
   private resumeCore(prepared: PreparedCodexLaunch, resumeToken: string, binding: NodeBinding): string {
-    const { profile, queueStateDirArg, gitDirArg, seatFolderArg, model, postureArg, networkArg, loginShellArg, daemonOptOut, effort } = prepared;
+    const { profile, queueStateDirArg, gitDirArg, seatFolderArg, omitResumeAddDirs, model, postureArg, networkArg, loginShellArg, daemonOptOut, effort } = prepared;
     // The git dirs and the seat folder follow the conversation id, as on a fork, so the resume proof reads the id even
     // from a path with a space. -C names the seat's directory, as a fresh launch does: without it, a conversation recorded in
     // another directory makes Codex ask which one to use.
     // A resume whose startup queued the managed guidance carries it as developer instructions, as a fresh launch does.
-    return buildCodexResumeCore(resumeToken, profile, false, queueStateDirArg.trim() || undefined, binding.launchPosture, model, `${postureArg}${networkArg}${loginShellArg}`, daemonOptOut, effort)
-      + ` -C ${shellQuote(binding.cwd)}` + gitDirArg + seatFolderArg + (binding.guidanceLaunchInstructions && binding.tmuxSession ? this.developerInstructionsArg(binding, binding.tmuxSession) : "");
+    // Codex >= 0.178.0 restores each thread's saved workspace roots on resume and refuses `--add-dir` (#5016).
+    const extraArgs = omitResumeAddDirs ? undefined : queueStateDirArg.trim() || undefined;
+    const trailingRoots = omitResumeAddDirs ? "" : gitDirArg + seatFolderArg;
+    return buildCodexResumeCore(resumeToken, profile, false, extraArgs, binding.launchPosture, model, `${postureArg}${networkArg}${loginShellArg}`, daemonOptOut, effort)
+      + ` -C ${shellQuote(binding.cwd)}` + trailingRoots + (binding.guidanceLaunchInstructions && binding.tmuxSession ? this.developerInstructionsArg(binding, binding.tmuxSession) : "");
   }
 
   private async seatCommand(binding: NodeBinding, cmd: string, launchShell?: string): Promise<string> {
@@ -3136,6 +3147,14 @@ export function codexAcceptsDeveloperInstructions(version: string): boolean {
   const match = /^(\d+)\.(\d+)/.exec(version);
   if (!match) return false;
   return parseInt(match[1]!, 10) > 0 || parseInt(match[2]!, 10) >= 164;
+}
+
+/** Codex 0.178.0 or later restores each thread's saved workspace roots on resume and refuses `--add-dir` (#5016). */
+export function codexResumeKeepsSavedRoots(version?: string): boolean {
+  if (!version) return false;
+  const match = /^(\d+)\.(\d+)/.exec(version);
+  if (!match) return false;
+  return parseInt(match[1]!, 10) > 0 || parseInt(match[2]!, 10) >= 178;
 }
 
 function holdsKey(value: unknown, key: string): boolean {

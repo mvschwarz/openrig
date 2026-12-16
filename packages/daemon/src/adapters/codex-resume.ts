@@ -16,6 +16,7 @@ import { codexPolicyWarning, resolveCodexFilesystemHome, verifyCodexFilesystemPo
 import { unknownDaemonSupportMessage, type CodexDaemonSupportDetector } from "../domain/codex-daemon-support.js";
 import { codexNetworkDefaultArg, readCodexGuidanceIfNeeded, type CodexNetworkDefaultReader } from "../domain/codex-network-default.js";
 import type { CodexGuidanceObservation } from "../domain/codex-guidance-budget.js";
+import { codexResumeKeepsSavedRoots } from "./codex-runtime-adapter.js";
 
 const CODEX_TYPES = new Set(["codex_id", "codex_last"]);
 const SHELL_COMMANDS = new Set(["bash", "fish", "nu", "sh", "tmux", "zsh"]);
@@ -53,6 +54,8 @@ interface CodexResumeOptions {
   /** The launch override that leaves the person's conversation plugin out of the resumed seat, for the Codex home it
    *  resumes in (`CodexRuntimeAdapter.conversationPluginOff`). Absent: none is added. */
   conversationPluginOff?: (codexHome: string | undefined, seat: { cwd: string; profile?: string }) => Promise<{ arg: string; notes: string[] }>;
+  /** Installed Codex version, used to omit `--add-dir` on resume for Codex >= 0.178.0 (#5016). */
+  codexVersion?: () => Promise<string | undefined>;
 }
 
 export class CodexResumeAdapter {
@@ -176,17 +179,20 @@ export class CodexResumeAdapter {
     const plainFloor = !codexConfigProfile?.trim() && appliedLaunch.state === "observed" && appliedLaunch.value === "workspace-write";
     const ownRoots = plainFloor
       ? [...(await this.options.resolveGitAddDirs?.(cwd) ?? []), this.options.prepareSeatFolder?.(tmuxSessionName)] : [];
+    let codexVersion: string | undefined;
+    try { codexVersion = await this.options.codexVersion?.(); } catch { codexVersion = undefined; }
+    const omitResumeAddDirs = codexResumeKeepsSavedRoots(codexVersion);
     const cmd = buildCodexResumeCore(
       resumeToken ?? "",
       codexConfigProfile,
       resumeType === "codex_last",
-      workspaceArg.trim() || undefined,
+      omitResumeAddDirs ? undefined : workspaceArg.trim() || undefined,
       resolvedPosture,
       model,
       `${postureArg}${networkArg}${this.options.codexLoginShell?.() ? "" : codexNonLoginShellArg}`,
       daemonSupport?.kind === "supported",
       effort,
-    ) + ` -C ${shellQuote(cwd)}` + ownRoots.filter((root): root is string => !!root).map((root) => ` --add-dir ${shellQuote(root)}`).join("");
+    ) + ` -C ${shellQuote(cwd)}` + (omitResumeAddDirs ? "" : ownRoots.filter((root): root is string => !!root).map((root) => ` --add-dir ${shellQuote(root)}`).join(""));
 
     const launchEnv = [this.options.launchPath !== undefined ? `PATH=${shellQuote(this.options.launchPath)}` : "", codexHome ? `CODEX_HOME=${shellQuote(codexHome)}` : ""].filter(Boolean);
     let correctionWarning: string | undefined;

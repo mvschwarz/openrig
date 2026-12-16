@@ -235,7 +235,10 @@ rules (`kernel-authority.ts:46`). A Codex seat launching at
 and its pod's state directory, each created first and skipped with a warning if
 it is the home directory or an ancestor of it
 (`packages/daemon/src/domain/codex-team-workspace.ts:18`), on fresh, fork and
-resume launches (`codex-runtime-adapter.ts:378`, `codex-resume.ts:103`).
+resume launches (`codex-runtime-adapter.ts:378`, `codex-resume.ts:103`) when
+Codex is older than `0.178.0` (or its version is unknown); Codex `>= 0.178.0`
+preserves each thread's saved workspace roots on resume and refuses `--add-dir`,
+so resume omits `--add-dir` while fresh and fork launches keep it.
 
 ### ClaudeCodeAdapter (`claude-code-adapter.ts:55`)
 

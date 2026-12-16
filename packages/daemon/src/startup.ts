@@ -1098,7 +1098,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       await codexAdapter.upgradeCorePluginForResume(row?.node_id, home);
     } catch (err) { console.error(`[openrig] runtime setup warning: ${(err as Error).message}`); }
   };
-  const codexResume = new CodexResumeAdapter(tmuxAdapter, { ensureManagedConfig: async (home?: string) => { await codexAdapter.ensureManagedConfig(home); }, conversationPluginOff: (home, seat) => codexAdapter.conversationPluginOff(home, seat), upgradeCorePlugin: upgradeCorePluginForRestore, prepareTeamWorkspace, prepareSeatFolder, resolveGitAddDirs: resolveCodexGitAddDirs, seatLaunchEnvironment, codexHome: configuredCodexHome, launchPath: process.env.PATH, detectDaemonSupport: codexDaemonSupportProbe(process.env.PATH, undefined, configuredCodexHome), readNetworkDefault: readCodexNetworkDefault, codexLoginShell: readCodexLoginShell });
+  const codexResume = new CodexResumeAdapter(tmuxAdapter, { ensureManagedConfig: async (home?: string) => { await codexAdapter.ensureManagedConfig(home); }, conversationPluginOff: (home, seat) => codexAdapter.conversationPluginOff(home, seat), upgradeCorePlugin: upgradeCorePluginForRestore, prepareTeamWorkspace, prepareSeatFolder, resolveGitAddDirs: resolveCodexGitAddDirs, seatLaunchEnvironment, codexHome: configuredCodexHome, launchPath: process.env.PATH, detectDaemonSupport: codexDaemonSupportProbe(process.env.PATH, undefined, configuredCodexHome), readNetworkDefault: readCodexNetworkDefault, codexLoginShell: readCodexLoginShell, codexVersion: () => resolveCodexVersion() });
   // OPR.0.4.6.PI1 — the Pi seat-state root + the compiled runner entry (daemon
   // dist). Shared by the Pi runtime adapter, the resume adapter, and the
   // resume-token capture sidecar reader.
@@ -1337,6 +1337,11 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // Runtime --version/--help probes are bounded and end their process group: startup awaits the Codex probe
   // before it listens (fresh DB), so a hung binary must not hold it. An injected test exec keeps probing as given.
   const runtimeVerifier = new RuntimeVerifier({ exec, db, ...(opts?.tmuxExec ? {} : { probeExec: boundedProbeExec() }) });
+  const resolveCodexVersion = async (): Promise<string | undefined> => {
+    const row = db.prepare("SELECT version FROM runtime_verifications WHERE runtime = 'codex' ORDER BY verified_at DESC LIMIT 1").get() as { version: string | null } | undefined;
+    if (row?.version) return row.version;
+    try { return (await runtimeVerifier.verifyCodex()).version ?? undefined; } catch { return undefined; }
+  };
   const probeRegistry = new RequirementsProbeRegistry(exec);
   if (process.platform === "win32" && !opts?.tmuxExec && !opts?.argvExec) {
     try {
@@ -1441,11 +1446,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   }, resolveManagedConfigSettings: async () => {
     const { SettingsStore } = await import("./domain/user-settings/settings-store.js");
     const enabled = new SettingsStore().resolveOne("runtime.codex.hooks_enabled").value as boolean;
-    const row = db.prepare("SELECT version FROM runtime_verifications WHERE runtime = 'codex' ORDER BY verified_at DESC LIMIT 1").get() as { version: string | null } | undefined;
-    if (row?.version) return { enabled, codexVersion: row.version };
-    try {
-      return { enabled, codexVersion: (await runtimeVerifier.verifyCodex()).version ?? undefined };
-    } catch { return { enabled }; /* codex not available — skip feature flag */ }
+    return { enabled, codexVersion: await resolveCodexVersion() };
   } });
   // Readiness and model readers share one bounded census, not one OS spawn per seat.
   const { ProcessCensus: ModelProcessCensus } = await import("./domain/process-census.js");
