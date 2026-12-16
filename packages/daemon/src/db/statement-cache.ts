@@ -1,4 +1,5 @@
 import type Database from "better-sqlite3";
+import { compilingUnplanned } from "./bound-limit.js";
 
 /** How many compiled statements a connection keeps, least recently prepared first out. */
 export const STATEMENT_CACHE_MAX = 512;
@@ -90,7 +91,8 @@ export function withStatementCache(db: Database.Database): Database.Database {
     if (shared) {
       cache.delete(source); // most recently prepared last
     } else {
-      shared = compile(source);
+      // A bound LIMIT doesn't recompile the shared statement on each run (bound-limit.ts).
+      shared = compilingUnplanned(() => compile(source));
       // Texts are looked at when first compiled; one that attaches is the driver's own from then on.
       notice(source);
       if (attached) return shared;

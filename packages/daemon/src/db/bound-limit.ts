@@ -79,13 +79,28 @@ export function boundLimitsUnplanned(sql: string): string {
   return from === 0 ? sql : out + sql.slice(from);
 }
 
-/** The connection's `prepare` compiles `boundLimitsUnplanned` of the text it is given. Wrappers outside this one
- *  (timing tags, the statement cache) see and key on the text as written. As in sqlite-timing.ts, the driver's
- *  `prepare` is looked up on the prototype at each call, so a spy on it still sees every prepare. */
+let unplanned = false;
+
+/** Runs `compile` with the connection's prepare (below) compiling `boundLimitsUnplanned` of its text. The statement
+ *  cache compiles its shared statements this way: no caller sees a shared statement's own source or string, only the
+ *  handle's, which give the text as written. A statement handed to a caller (a handle's own, or one the cache doesn't
+ *  keep) is compiled from the text as written, so its `source` and `toString()` are the driver's. */
+export function compilingUnplanned<T>(compile: () => T): T {
+  const outer = unplanned;
+  unplanned = true;
+  try { return compile(); } finally { unplanned = outer; }
+}
+
+/** The connection's `prepare` compiles `boundLimitsUnplanned` of its text inside `compilingUnplanned`, and the text as
+ *  given otherwise. Wrappers outside this one (timing tags, the statement cache) see and key on the text as written. A
+ *  text that isn't a string goes to the driver untouched, which refuses it as before. As in sqlite-timing.ts, the
+ *  driver's `prepare` is looked up on the prototype at each call, so a spy on it still sees every prepare. */
 export function withUnplannedBoundLimits(db: Database.Database): Database.Database {
   type Prepare = (this: Database.Database, source: string) => Database.Statement;
   const own = Object.hasOwn(db, "prepare") ? (db.prepare as Prepare) : undefined;
-  db.prepare = ((source: string) =>
-    (own ?? (Object.getPrototypeOf(db) as { prepare: Prepare }).prepare).call(db, boundLimitsUnplanned(source))) as typeof db.prepare;
+  db.prepare = ((source: string) => {
+    const text = unplanned && typeof source === "string" ? boundLimitsUnplanned(source) : source;
+    return (own ?? (Object.getPrototypeOf(db) as { prepare: Prepare }).prepare).call(db, text);
+  }) as typeof db.prepare;
   return db;
 }
