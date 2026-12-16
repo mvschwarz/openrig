@@ -10,13 +10,13 @@ import { ContextUsageStore } from "../src/domain/context-usage-store.js";
 const roots: string[] = [];
 afterEach(() => { vi.restoreAllMocks(); for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 
-/** The read before any windowing: decode the whole 4 MB tail, scan it newest first. */
+/** The read before any windowing: decode the whole 4 MB tail, scan it newest first. It keeps the tail's first line
+ *  even when the tail starts mid-file, as the production read's final window always has. */
 function wholeTailRead(file: string): unknown {
   const size = statSync(file).size, start = Math.max(0, size - 4_000_000);
   const buffer = Buffer.alloc(size - start), fd = openSync(file, "r");
   try { readSync(fd, buffer, 0, buffer.length, start); } finally { closeSync(fd); }
   const lines = buffer.toString("utf-8").trimEnd().split("\n");
-  if (start > 0) lines.shift();
   for (const line of lines.reverse()) {
     if (!line.includes("\"token_count\"")) continue;
     try {
@@ -71,6 +71,19 @@ describe("the Codex token read decodes only token_count lines", () => {
       writeFileSync(file, lines.join("\n") + ending);
       expect(read(file), `seed ${seed}`).toEqual(wholeTailRead(file));
     }
+  });
+
+  it("keeps the 4 MB tail's first line when the tail starts exactly at a token line", () => {
+    const { root, read } = reader();
+    const first = token(4321, 0), rest: string[] = [];
+    let bytes = Buffer.byteLength(first) + 1, i = 1;
+    while (bytes < 4_000_000 - 100_000) { const line = filler(60_000, i++); rest.push(line); bytes += Buffer.byteLength(line) + 1; }
+    const pad = "x".repeat(4_000_000 - bytes - 1);
+    const file = join(root, "rollout-cap-start.jsonl");
+    writeFileSync(file, [filler(50_000, 999), first, ...rest, pad].join("\n") + "\n");
+    expect(statSync(file).size - 4_000_000).toBe(Buffer.byteLength(filler(50_000, 999)) + 1);
+    expect(read(file)).toEqual(JSON.parse(first));
+    expect(wholeTailRead(file)).toEqual(JSON.parse(first));
   });
 
   it("trims the window's end as the whole-window read did, and only there", () => {
