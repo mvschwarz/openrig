@@ -97,17 +97,17 @@ describe("agent names shared by different source folders", () => {
   it("keeps a shared base's imports apart when two wrappers use it", () => {
     const spec = makeRigSpec();
     const member = spec.pods[0]!.members[0]!;
-    spec.pods[0]!.members = ["worker", "one", "two"].map(id => ({ ...member, id, agentRef: `local:agents/${id}` }));
+    spec.pods[0]!.members = ["worker", "one", "two"].map(id => ({ ...member, id, agentRef: `local:sources/${id}` }));
     const wrapper = (name: string) => `name: ${name}\nversion: "1.0"\nwraps:\n  ref: local:../stock\nprofiles: {}\n`;
     const fs = mockFs({
       [`${RIG_ROOT}/rig.yaml`]: rigSpecYaml(spec),
-      [`${RIG_ROOT}/agents/worker/agent.yaml`]: validAgentYaml("worker"),
-      [`${RIG_ROOT}/agents/one/agent.yaml`]: wrapper("one"),
-      [`${RIG_ROOT}/agents/two/agent.yaml`]: wrapper("two"),
+      [`${RIG_ROOT}/sources/worker/agent.yaml`]: validAgentYaml("worker"),
+      [`${RIG_ROOT}/sources/one/agent.yaml`]: wrapper("one"),
+      [`${RIG_ROOT}/sources/two/agent.yaml`]: wrapper("two"),
       // "first" is packaged as agents/worker-2, which is also how stock spells its other import.
-      [`${RIG_ROOT}/agents/stock/agent.yaml`]: validAgentYaml("stock", { imports: "imports:\n  - ref: local:../first\n  - ref: local:../worker-2\n" }),
-      [`${RIG_ROOT}/agents/first/agent.yaml`]: validAgentYaml("worker"),
-      [`${RIG_ROOT}/agents/worker-2/agent.yaml`]: validAgentYaml("other"),
+      [`${RIG_ROOT}/sources/stock/agent.yaml`]: validAgentYaml("stock", { imports: "imports:\n  - ref: local:../first\n  - ref: local:../worker-2\n" }),
+      [`${RIG_ROOT}/sources/first/agent.yaml`]: validAgentYaml("worker"),
+      [`${RIG_ROOT}/sources/worker-2/agent.yaml`]: validAgentYaml("other"),
     });
     const outputDir = "/tmp/shared-wrapped-base";
     new PodBundleAssembler({ fsOps: fs }).assemble({
