@@ -262,6 +262,8 @@ address (with the fix); `rig doctor`'s `daemon_exposure` check gives the same pu
 |---|---|---|
 | `rig parked [seat]` | — | `--rig <rig>`<br>`--json` |
 
+For each displayed HELD item, `rig parked` shows its recorded blocker alongside its wake status when available. The diagnosis is a snapshot; inspect the item for its current waiting state.
+
 ### export
 
 | Invocation | Aliases | Declared options |

@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { createServer, type Server } from "node:http";
 import { createProgram } from "../src/index.js";
+import { allowFetchTarget, resetFetchAllowlist } from "./fetch-guard.js";
 
 // OPR.0.5.5.19 A7 — `rig parked [seat]` verb wiring. RED at base: no command answers
 // "are we parked?" at all. The diagnosis itself is pinned daemon-side; these pins cover
@@ -17,7 +18,9 @@ function stubParkedDaemon(payload: unknown): Promise<{ server: Server; url: stri
       res.end(JSON.stringify(payload));
     });
     server.listen(0, "127.0.0.1", () => {
-      resolve({ server, url: `http://127.0.0.1:${(server.address() as { port: number }).port}`, urls });
+      const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+      allowFetchTarget(url);
+      resolve({ server, url, urls });
     });
   });
 }
@@ -54,6 +57,7 @@ describe("rig parked (S19 A7)", () => {
   afterEach(() => {
     logSpy.mockRestore();
     errSpy.mockRestore();
+    resetFetchAllowlist();
     if (prevUrl === undefined) delete process.env.OPENRIG_URL; else process.env.OPENRIG_URL = prevUrl;
     process.exitCode = undefined;
   });
@@ -95,6 +99,24 @@ describe("rig parked (S19 A7)", () => {
       const out = JSON.parse(logSpy.mock.calls.at(-1)![0] as string) as { seat: typeof SEAT_DIAG };
       expect(out.seat.confidence).toEqual({ activity: "high", obligations: "complete" });
       expect(out.seat.obligations.scope).toContain("destination=");
+    } finally {
+      server.close();
+    }
+  });
+
+  it("shows a held item's blocker alongside its timer", async () => {
+    const seat = { ...SEAT_DIAG, obligations: { ...SEAT_DIAG.obligations,
+      held: [{ qitemId: "qitem-held", state: "blocked", summary: "waiting", blockedOn: "qitem-dependency",
+        healthy: true, wake: { kind: "timer", ref: "timer-1", live: true } }] } };
+    const { server, url } = await stubParkedDaemon({ ok: true, seat });
+    process.env.OPENRIG_URL = url;
+    try {
+      const p = createProgram();
+      p.exitOverride();
+      await p.parseAsync(["node", "rig", "parked", "node-1"]);
+      const out = logSpy.mock.calls.map((c) => String(c[0])).join("\n");
+      expect(out).toContain("HELD qitem-held — waiting [timer timer-1: live]");
+      expect(out).toContain("blocked on: qitem-dependency");
     } finally {
       server.close();
     }
