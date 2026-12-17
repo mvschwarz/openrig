@@ -34,7 +34,8 @@ resolve on the runner's PATH to an absolute executable. Remote entries accept
 `type: http` or `type: sse`, an HTTP(S) `url`, `headers`, and an optional
 `headersHelper`. The runner expands `${VAR}` and `${VAR:-fallback}` only in
 `command`, `args`, `env` values, `url`, and `headers` values, using its own
-environment variables. `headersHelper` is passed unchanged to the shell, which
+environment variables except `OPENRIG_ACTIVITY_HOOK_TOKEN`, which is treated as
+unset so the runner's reporting credential cannot enter the map. `headersHelper` is passed unchanged to the shell, which
 uses the limited helper environment described below. The fallback applies when
 the variable is unset or empty; plain `${VAR}` preserves a defined empty string. Missing variables
 without a fallback leave that entry out. Empty PATH segments are ignored, and

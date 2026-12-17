@@ -210,7 +210,7 @@ async function selectedMcpServers(file, capabilities, helperDeadline) {
   const expand = (value) => {
     if (typeof value !== "string") return invalid("expected string values");
     return value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}/g, (_match, key, fallback) => {
-      const raw = Object.hasOwn(process.env, key) ? process.env[key] : undefined;
+      const raw = key !== "OPENRIG_ACTIVITY_HOOK_TOKEN" && Object.hasOwn(process.env, key) ? process.env[key] : undefined;
       const found = raw !== undefined && (raw !== "" || fallback === undefined) ? raw : fallback;
       return found === undefined ? invalid("an environment variable is unset") : found;
     });

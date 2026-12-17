@@ -265,6 +265,30 @@ describe("the documented agy example runner", () => {
     ] });
   });
 
+  it("withholds the runner activity credential from MCP expansion while preserving ordinary variables and fallbacks", async () => {
+    const grant = "${OPENRIG_ACTIVITY_HOOK_TOKEN}";
+    const seat = start(await fakeOpenRig(), { env: {
+      FAKE_CAPS: JSON.stringify({ mcpCapabilities: { http: true } }), MCP_VISIBLE_VALUE: "ordinary-value",
+    }, mcp: () => ({ mcpServers: {
+      command: { command: grant },
+      argument: { command: process.execPath, args: [grant] },
+      environment: { command: process.execPath, env: { VALUE: grant } },
+      url: { type: "http", url: `https://example.com/${grant}` },
+      header: { type: "http", url: "https://example.com", headers: { Authorization: grant } },
+      fallback: { command: "${OPENRIG_ACTIVITY_HOOK_TOKEN:-" + process.execPath + "}",
+        args: ["${OPENRIG_ACTIVITY_HOOK_TOKEN:-public-fallback}", "${MCP_VISIBLE_VALUE}"] },
+    } }) });
+    await waitFor(seat.launch, "the activity credential expansion boundary");
+    const opened = requests(seat.log(), "session/new");
+    expect(JSON.stringify(opened)).not.toContain("test-token");
+    expect(opened[0]?.params).toMatchObject({ mcpServers: [
+      { name: "fallback", command: process.execPath, args: ["public-fallback", "ordinary-value"] },
+    ] });
+    for (const name of ["command", "argument", "environment", "url", "header"]) expect(seat.out()).toContain(`MCP left out "${name}"`);
+    expect(seat.out()).not.toContain("test-token");
+    expect(seat.launchText()).not.toContain("test-token");
+  });
+
   it("checks transports, restrictions and disabled entries before running helpers", async () => {
     const seat = start(await fakeOpenRig(), { mcp: (dir) => {
       const helper = `touch ${JSON.stringify(join(dir, "helper-ran"))}`;
