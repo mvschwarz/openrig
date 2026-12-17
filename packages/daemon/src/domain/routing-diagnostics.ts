@@ -3,6 +3,7 @@ import type Database from "better-sqlite3";
 import { resolveDefaultReceiver } from "./default-receiver.js";
 import { resolveEscalationOwnerOfNode } from "./escalation-owner.js";
 import { handedOnRoutedRow, HANDED_ON_ROUTE_MINUTES, HANDED_ON_STATE_SQL, routeOnThisHost } from "./return-route.js";
+import { stopBeforeStart } from "./seat-stop-before-start.js";
 
 interface Seat {
   id: string;
@@ -29,8 +30,11 @@ export function readRoutingDiagnostics(db: Database.Database, rigId?: string, no
     LEFT JOIN sessions s ON s.id = (SELECT id FROM sessions WHERE node_id = n.id ORDER BY created_at DESC, id DESC LIMIT 1)
     WHERE ${rigId === undefined ? "r.archived_at IS NULL" : "r.id = ?"}
     ORDER BY r.name, n.logical_id`).all(...(rigId === undefined ? [] : [rigId])) as Seat[];
+  for (const seat of seats) {
+    if (!seat.intentionallyStopped && stopBeforeStart(db, seat.id)) seat.intentionallyStopped = 1;
+  }
   const affected = new Set(seats.filter(seat => rigId !== undefined || seat.intentionallyStopped ||
-    seat.status === "exited" || seat.status === "superseded").map(seat => seat.address));
+    seat.status === "exited" || seat.status === "superseded" || seat.status === "detached").map(seat => seat.address));
   const receiver = resolveDefaultReceiver(db);
   if (receiver.note) throw new Error(receiver.note);
   const findings: Finding[] = [];

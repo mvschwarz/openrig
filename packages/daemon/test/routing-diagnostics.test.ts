@@ -43,6 +43,22 @@ describe("routing diagnostics", () => {
     expect(db.serialize()).toEqual(before);
   });
 
+  it("treats a detached receiver and a stop recorded before first start as stopped", async () => {
+    const operator = seat("kernel", "operator-agent", "detached");
+    const worker = seat("work", "worker");
+    const row = await queue.create({ sourceSession: worker.session, destinationSession: operator.session, body: "Review", nudge: false });
+    db.prepare("UPDATE queue_items SET return_route = ? WHERE qitem_id = ?").run(operator.session, row.qitemId);
+    expect(readRoutingDiagnostics(db).filter(f => f.seat === operator.session && f.kind === "dependency").map(f => f.message))
+      .toEqual([expect.stringContaining("effective default receiver"), expect.stringContaining("1 open row(s) return"), expect.stringContaining("1 open row(s) are addressed")]);
+
+    const rig = rigs.createRig("fresh");
+    const node = rigs.addNode(rig.id, "lead", { runtime: "claude-code" });
+    db.prepare("INSERT INTO seat_stops_before_start (node_id, reason, operator) VALUES (?, 'hold', NULL)").run(node.id);
+    const stopped = { kind: "state", seat: "lead@fresh", message: "Recorded as intentionally stopped." };
+    expect(readRoutingDiagnostics(db)).toContainEqual(stopped);
+    expect(readRoutingDiagnostics(db, rig.id)).toContainEqual(stopped);
+  });
+
   it("uses the existing hand-on window and ignores stale routes", async () => {
     const target = seat("owner", "lead", "exited");
     const sender = seat("sender", "worker");
