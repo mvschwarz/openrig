@@ -694,9 +694,10 @@ agent@rig@host is sugar for --host when the suffix is a REGISTERED host id
           console.log(`Verified: ${verified ? "yes" : "no"}`);
           const outcome = res.data["outcome"] as string | undefined;
           if (outcome === "delivered") {
-            // Only a screen check confirms the render. When the agent's own report settled it, --verify skipped that check.
+            // The agent's own report settled it, so --verify skipped its screen check (the Note below says so). Whether the
+            // daemon checked the screen or the input box depends on its settings, so the line names only the report.
             console.log(effect.checked && effect.state === "agent-reported"
-              ? "Delivery: delivered (the agent reported taking it; its screen wasn't checked)"
+              ? "Delivery: delivered (the agent reported taking it)"
               : "Delivery: delivered (message landed; render confirmed)");
           } else if (outcome === "rendered-unconfirmed") {
             console.log(`Delivery: rendered-unconfirmed (landed; pane re-render not confirmed - confirm with: rig capture ${session})`);
@@ -1125,7 +1126,10 @@ async function runHttpHostSend(
     console.log(`Verified: ${verified ? "yes" : "no"}`);
     const outcome = data["outcome"] as string | undefined;
     if (outcome === "delivered") {
-      console.log("Delivery: delivered (message landed; render confirmed)");
+      // The remote daemon's own word: a send its agent reported taking says so, as the local line does.
+      console.log(data["submission"] === "reported"
+        ? "Delivery: delivered (the agent reported taking it)"
+        : "Delivery: delivered (message landed; render confirmed)");
     } else if (outcome === "rendered-unconfirmed") {
       console.log(`Delivery: rendered-unconfirmed (landed; pane re-render not confirmed - confirm with: rig capture ${session})`);
     }
