@@ -421,8 +421,9 @@ function PeersSection({ data }: { data: NodeDetailData }) {
   );
 }
 
-function ContextUsageSection({ data }: { data: NodeDetailData }) {
+export function ContextUsageSection({ data }: { data: NodeDetailData }) {
   const contextUsage = data.contextUsage;
+  const reportedUsage = contextUsage?.source === "runner_reported" ? contextUsage.currentUsage : null;
   return (
     <section data-testid="detail-context-usage" className={SECTION_CLASS}>
       <div className="font-mono text-[8px] text-on-surface-variant uppercase tracking-wider mb-2">Context</div>
@@ -430,6 +431,7 @@ function ContextUsageSection({ data }: { data: NodeDetailData }) {
         <div className="space-y-0.5 font-mono text-[10px]">
           {contextUsage.source === "runner_reported" && <InfoRow label="Source" value={contextUsage.reporter === "harness" ? "harness-reported" : "runner-reported"} />}
           <InfoRow label="Used" value={contextUsage.usedPercentage != null ? `${contextUsage.usedPercentage}%` : null} />
+          <InfoRow label="Reported usage" value={reportedUsage} />
           {contextUsage.source === "claude_statusline_json" && <InfoRow label="Configured budget" value={configuredBudgetLabel(contextUsage.configuredBudget)} />}
           {typeof contextUsage.compactionUsedPercentage === "number" && <InfoRow label="Claude compaction" value={`${contextUsage.compactionUsedPercentage}% of Claude's auto-compact window`} />}
           <InfoRow label="Remaining" value={contextUsage.remainingPercentage != null ? `${contextUsage.remainingPercentage}%` : null} />
@@ -447,6 +449,7 @@ function ContextUsageSection({ data }: { data: NodeDetailData }) {
             unknown{contextUsage?.reason ? ` (${contextUsage.reason})` : ""}
           </div>
           {contextUsage?.source === "runner_reported" && <InfoRow label="Source" value={contextUsage.reporter === "harness" ? "harness-reported" : "runner-reported"} />}
+          <InfoRow label="Reported usage" value={reportedUsage} />
           <InfoRow label="Input tokens" value={contextUsage?.totalInputTokens?.toLocaleString()} />
           <InfoRow label="Output tokens" value={contextUsage?.totalOutputTokens?.toLocaleString()} />
           <InfoRow label="Sampled" value={contextUsage?.sampledAt} />

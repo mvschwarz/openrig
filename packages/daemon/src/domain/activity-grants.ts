@@ -111,6 +111,12 @@ export class ActivityGrantStore {
     return row ? toGrant(row) : null;
   }
 
+  revokeContextScopeForNode(nodeId: string, reason: string): void {
+    if (!hasActivityGrantsTable(this.db)) return;
+    this.db.prepare("UPDATE activity_grants SET revoked_at = ?, revoke_reason = ? WHERE node_id = ? AND scope = 'context_report' AND revoked_at IS NULL")
+      .run(this.now().toISOString(), reason, nodeId);
+  }
+
   /** Activate only against the committed Core binding. Staged launches remain pending until cutover. */
   activate(grantId: string): boolean {
     return this.db.transaction(() => {

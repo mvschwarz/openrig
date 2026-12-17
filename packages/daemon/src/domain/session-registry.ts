@@ -926,11 +926,19 @@ export class SessionRegistry {
 
   /** #4551: this session's own late launcher record, read through the launch-result checks into an empty token only: the
    *  snapshot refresher's read, and a handover's or fresh launch's before its snapshot. False when there's no record file,
-   *  the record is another attempt's or another harness's, or the session already has a token. */
+   *  the record is another attempt's or another harness's, or the session already has a token. A filled record binds the
+   *  late identity, which is when a pending run-bound context credential activates. */
   fillLateLaunchRecord(sessionId: string, harness: string): boolean {
     const file = this.getLaunchResultFile(sessionId);
     const read = file ? readLaunchResult(launchAttemptAt(file), harness) : undefined;
-    return read?.ok === true && this.fillLauncherReportedToken(sessionId, `community:${harness}`, read.nativeRef);
+    const filled = read?.ok === true && this.fillLauncherReportedToken(sessionId, `community:${harness}`, read.nativeRef);
+    if (filled) {
+      try {
+        const row = this.db.prepare("SELECT node_id FROM sessions WHERE id = ?").get(sessionId) as { node_id: string } | undefined;
+        if (row) new ActivityGrantStore(this.db).reconcileBinding(row.node_id);
+      } catch { /* optional run attribution must not fail the late-identity fill */ }
+    }
+    return filled;
   }
 
   /** The launch result file kept for this session, or null. */
