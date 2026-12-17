@@ -665,7 +665,22 @@ Detail reads remain separate; clients need not fetch every body just to label co
       before sending again;
     - `unavailable` (the machine wasn't reached), `auth-failed`, or `refused` (the machine's own error).
   - **Refused before any connection:** an unknown host (404) or an ssh-registered one (409), and on a send to another
-    machine `expectedIdentity`, `submitOnly` and `deliveryId` (400).
+    machine `submitOnly` and `expectedActivity` (400).
+  - **A checked send** (`expectedIdentity`, with a `deliveryId`) goes to that machine's `/api/transport/send-expected`,
+    which checks the conversation and gives the id one effect as it does for its own seats. That one effect needs this
+    version of OpenRig on that machine: an older one with the route also answers `identityContract: 1` but can type a
+    repeat under the id again, and neither the route nor `identityContract` tells the two apart. A machine without that
+    route answers 404, nothing is sent, and the outcome is `unsupported`. `deliverNowOrNotAtAll` goes with a checked
+    send. If a machine whose OpenRig doesn't apply it keeps the message, the answer adds `deliverNowApplied: false` and a
+    `warning` saying so; that machine's own answer (`remote.warning`) says whether and when it will type the message.
+    The option answers for this request only: an earlier send under the same id that's already held there can still be
+    typed later. `identityContract`, `checkedIdentity` and `outboxIds`
+    come back at the top level. When that machine refuses a checked send before any input (its 409, with `sent:false` and
+    `inputPhase:"not_reached"` under `remote`), the answer here is 409 too, `outcome: "refused"` with `remoteStatus: 409`.
+    Its other refusals answer 502, an answer that may have reached the seat is 202 `unconfirmed`, and a machine without the
+    route is 409 `unsupported`: branch on `outcome`. A refused repeat (`refused`, with that machine's `reason` under `remote`) carries
+    `guidance`; its `sent:false` and `inputPhase` describe this request, not the earlier send under the id, so branch on
+    `reason` and never make a fresh id from them. A `deliveryId` without `expectedIdentity` is forwarded but not claimed.
   - **The seat's reply:** read `GET /api/transcripts/<session>/tail?host=<id>`, which the read-through passes to that
     machine.
   - Without `host`, or with one naming this machine, both routes work as before.

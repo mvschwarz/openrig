@@ -94,6 +94,11 @@ export const READ_THROUGH_ALLOWLIST = [
   // session's raw record. The record is terminal-class, so the forwarding entry keeps its terminal guard (below).
   "/api/rigs/:rigId/nodes/:logicalId/native-sessions",
   "/api/sessions/:sessionName/generation-record-session",
+  // A paired seat's current conversation, read the way its own machine's Conversation reads it: the plain record names the
+  // bound conversation (its native id, runtime and generation), and the expected-identity record is read only while that
+  // conversation is still the seat's. The seat's own machine checks the identity. Both are terminal-class too.
+  "/api/sessions/:sessionName/generation-record",
+  "/api/sessions/:sessionName/generation-record-expected",
   // A paired machine's shared folders, read only: its roots, a folder's entries
   // and a text file. The origin stays the authority — its own
   // OPENRIG_FILES_ALLOWLIST and path checks answer each read, verbatim (no
@@ -106,7 +111,7 @@ export const READ_THROUGH_ALLOWLIST = [
 
 /** Allowlisted reads that serve raw native records: terminal-class at their route, so forwarding them needs the same
  *  terminal credential here, before anything is dialed (this edge runs before the route table and its guard). */
-const TERMINAL_CLASS_READS = [/^\/api\/sessions\/[^/]+\/generation-record-session$/];
+const TERMINAL_CLASS_READS = [/^\/api\/sessions\/[^/]+\/generation-record(-session|-expected)?$/];
 
 /** Exact paths an allowlist pattern's `:seg` would otherwise match: the queue router's other single-segment GETs. A
  *  test reads the router's source so a new one can't forward by accident. */
@@ -181,7 +186,10 @@ export function hostReadThrough() {
       );
     }
 
-    if (TERMINAL_CLASS_READS.some((shape) => shape.test(path))) {
+    // The allowlist reads a path without its empty segments (isReadThroughPath). The credential check and the dial read that
+    // same path, so a doubled or trailing slash names the same read, under the same guard.
+    const canonical = `/${path.split("/").filter((s) => s !== "").join("/")}`;
+    if (TERMINAL_CLASS_READS.some((shape) => shape.test(canonical))) {
       let admitted = false;
       const refused = await authBearerTokenMiddleware({
         expectedToken: (c.get("terminalBearerToken" as never) as string | null | undefined) ?? null, diagnosticContext: "terminal",
@@ -212,7 +220,7 @@ export function hostReadThrough() {
     // param rides through untouched (e.g. the slices filter).
     const url = new URL(c.req.url);
     url.searchParams.delete("host");
-    const forwardPath = `${path}${url.searchParams.size > 0 ? `?${url.searchParams.toString()}` : ""}`;
+    const forwardPath = `${canonical}${url.searchParams.size > 0 ? `?${url.searchParams.toString()}` : ""}`;
 
     const res = await remoteRawRequest(resolved.host, forwardPath, {
       timeoutMs: READ_THROUGH_TIMEOUT_MS,

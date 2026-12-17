@@ -794,7 +794,14 @@ Send `POST /api/transport/send-expected` with the ordinary send body and a requi
 buffer preparation immediately before paste, and before Enter after any wait.
 A retained input stores the constraint in its outbox receipt; committed dispatch
 and reuse of its delivery ID cannot select a different original conversation or
-omit the stored constraint. Delivery IDs still do not deduplicate explicit input.
+omit the stored constraint. A delivery ID sent with the expectation names one input:
+once it may have been typed, a repeat returns 409 (`delivery_already_attempted`)
+and types nothing, and a retry after a positive no-input failure goes once. If that
+failure's own result also warned that its receipt couldn't be updated, the ID stays
+refused instead: that result established that nothing was typed, so send the message
+again under a new ID, as its warning says. On a `delivery_already_attempted` refusal, `sent:false` and `inputPhase:"not_reached"` describe the refused
+request, not the earlier send under the ID: branch on `reason`, and don't make a
+fresh ID from those two fields. A new ID is a separate, second input, not a retry.
 Success adds `identityContract:1` and `checkedIdentity`. Retained is not sent;
 `checkedIdentity` is an observation at an input boundary, not model consumption.
 If replacement is observed after paste, the result reports `inputPhase:"written"`

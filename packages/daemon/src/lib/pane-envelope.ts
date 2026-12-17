@@ -112,6 +112,28 @@ export function appendDeliveredSegment(envelope: string, deltaMs: number): strin
  *  and a row there asks no one (it waits on Steering and in the Feed, and OpenRig reports it as undeliverable), so a reply hint never points at it. */
 const UNATTRIBUTED_PERSON = "human@host";
 
+const ENVELOPE_DIVIDER = "\n---\n";
+/** The message an OpenRig envelope holds, or null when `text` isn't one. An envelope is what wrapPaneEnvelope and the CLI's
+ *  wrapSendBody write: its From and To lines, then a Requester and a Sent line when present, `---`, the message, `---`, and
+ *  one reply line starting with ↩ (a receiving machine's reply-route correction replaces only that line, with another). */
+export function envelopeMessage(text: string): string | null {
+  const head = text.indexOf(ENVELOPE_DIVIDER), tail = text.lastIndexOf(ENVELOPE_DIVIDER);
+  if (head < 0 || tail <= head) return null;
+  const reply = text.slice(tail + ENVELOPE_DIVIDER.length);
+  if (!reply.startsWith("↩ ") || reply.includes("\n")) return null;
+  const header = text.slice(0, head).split("\n");
+  if (!header[0]?.startsWith("From: ") || !header[1]?.startsWith("To: ")) return null;
+  let at = 2;
+  if (header[at]?.startsWith("Requester: ")) at++;
+  if (header[at]?.startsWith("Sent: ")) at++;
+  return at === header.length ? text.slice(head + ENVELOPE_DIVIDER.length, tail) : null;
+}
+
+/** Whether `text` is `message` itself, or an OpenRig envelope around exactly `message`. */
+export function envelopeCarries(text: string, message: string): boolean {
+  return text === message || envelopeMessage(text) === message;
+}
+
 /** Wrap a tmux-pane body with the canonical From/To envelope. The
  *  recipient pane sees both the sender's identity and a reply hint.
  *  Cross-host nudges should NOT double-wrap: the remote rig wraps
