@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { processStartToken } from "../../cli/src/daemon-start-lock.js";
 import type { HermeticScaffold } from "./helpers/hermetic-env.js";
-import { endStart, reapScenarioDaemon, spawnScenarioDaemon } from "./helpers/scenario-daemon.js";
+import { endStart, publishedDaemon, readReservation, reapScenarioDaemon, spawnScenarioDaemon, watchReservation } from "./helpers/scenario-daemon.js";
 
 // A run that's stopped skips afterAll. The scenario daemon and its tmux server are detached, so unless the helper ends
 // them they outlive the run, with every agent started in them.
@@ -231,5 +231,48 @@ describe.skipIf(!hasTmux || process.platform === "win32")("scenario daemon teard
       process.env.PATH = path;
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  // The reservation is the CLI's own word for the child it spawned. daemon.json is read after the start, when a
+  // process that has taken the PID since reads as itself.
+  describe("the daemon a start published", () => {
+    const withHome = <T>(run: (root: string) => T): T => {
+      const root = mkdtempSync(join(tmpdir(), "sd-"));
+      try { return run(root); } finally { rmSync(root, { recursive: true, force: true }); }
+    };
+    const lock = (pid: number, startToken: string) => `{}\n${JSON.stringify({ childPid: pid, startToken, pidNamespace: pidNamespace() })}\n`;
+
+    it("is enrolled with the start token the reservation recorded", () => withHome((root) => {
+      writeFileSync(join(root, "daemon-start.lock"), lock(4242, "lstart:recorded"));
+      writeFileSync(join(root, "daemon.json"), JSON.stringify({ pid: 4242 }));
+      expect(publishedDaemon(root, readReservation(root))).toEqual({ pid: 4242, startToken: "lstart:recorded" });
+    }));
+
+    it.each([
+      ["daemon.json names another process than the reserved child", JSON.stringify({ pid: 4243 })],
+      ["daemon.json isn't readable", "{"],
+    ])("is not enrolled when %s", (_name, daemonJson) => withHome((root) => {
+      writeFileSync(join(root, "daemon-start.lock"), lock(4242, "lstart:recorded"));
+      writeFileSync(join(root, "daemon.json"), daemonJson);
+      expect(publishedDaemon(root, readReservation(root))).toBeUndefined();
+    }));
+
+    it("is not enrolled when no reservation was seen", () => withHome((root) => {
+      writeFileSync(join(root, "daemon.json"), JSON.stringify({ pid: 4242 }));
+      expect(publishedDaemon(root, undefined)).toBeUndefined();
+    }));
+
+    it("is read from the reservation while the start runs, though it's gone when the start ends", async () => {
+      const root = mkdtempSync(join(tmpdir(), "sd-"));
+      const seen: { reservation?: ReturnType<typeof readReservation> } = {};
+      const unwatch = watchReservation(root, seen);
+      try {
+        writeFileSync(join(root, "daemon-start.lock"), lock(4242, "lstart:recorded"));
+        for (let i = 0; i < 100 && !seen.reservation; i++) await sleep(25);
+        rmSync(join(root, "daemon-start.lock"));
+        await sleep(100);
+        expect(seen.reservation).toEqual({ pid: 4242, startToken: "lstart:recorded" });
+      } finally { unwatch(); rmSync(root, { recursive: true, force: true }); }
+    });
   });
 });

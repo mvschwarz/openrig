@@ -17,14 +17,17 @@ export const hasTmux = spawnSync("tmux", ["-V"]).status === 0;
 // A test that times out leaves its check running, and a stopped run would leave it too. Stopping it by SIGTERM lets the
 // check end its tmux server and the runners in it: after each test file, and when the worker itself ends.
 const liveChecks = new Set<ChildProcess>();
-export async function stopLiveChecks(): Promise<void> {
+// A check ends its own tmux calls within seconds. One that hasn't gone by `escalateAfterMs` is stuck, and is killed: its
+// tmux server is then ended by the next test setup's sweep, which names it for the check's pid.
+export async function stopLiveChecks(escalateAfterMs = 10_000): Promise<void> {
   await Promise.all([...liveChecks].map((child) => new Promise<void>((done) => {
     if (child.exitCode !== null || child.signalCode !== null) return done();
-    child.once("exit", () => done());
+    const escalate = setTimeout(() => child.kill("SIGKILL"), escalateAfterMs);
+    child.once("exit", () => { clearTimeout(escalate); done(); });
     child.kill("SIGTERM");
   })));
 }
-afterAll(stopLiveChecks);
+afterAll(() => stopLiveChecks());
 const signalLiveChecks = () => { for (const child of liveChecks) child.kill("SIGTERM"); };
 process.once("exit", signalLiveChecks);
 for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"] as const) {

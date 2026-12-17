@@ -206,18 +206,28 @@ const base = `http://127.0.0.1:${server.address().port}`;
 const launches = [];
 // The tmux server outlives this process, and every runner in it with it, so a check that's stopped (Ctrl-C, a
 // caller's timeout) ends the server before it goes. A stubborn agent ignores the hangup, so its pane's process group
-// is killed first, and by the pid it logged. A launch tmux still has in hand can reach a server after this process has
-// gone, so its launch script finds the mark left here and ends at once. Nothing is waited for: a caller may not wait.
+// is killed first, and the agent itself by the pid it logged, but only while that pid still reads as the process the
+// check identified (a pid can be another process's by now). A launch tmux still has in hand can reach a server after
+// this process has gone, so its launch script finds the mark left here and ends at once. Nothing is waited for: a
+// caller may not wait, so each tmux call is bounded, and one that fails never keeps the server from being ended.
 // The listeners stay until that's done: a second signal mustn't cut it short.
 const stopSignals = ["SIGINT", "SIGTERM", "SIGHUP"];
+const TMUX_STOP_MS = 2000;
+const startOf = (pid) => {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return undefined;
+  const out = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: TMUX_STOP_MS, env: { ...process.env, LC_ALL: "C" } }).stdout ?? "";
+  return out.trim().replace(/\s+/g, " ") || undefined;
+};
 for (const signal of stopSignals) process.on(signal, () => {
   for (const h of launches) try { writeFileSync(join(h.dir, "stopped"), ""); } catch { /* the folder is already gone */ }
-  const stubborn = launches.filter((h) => h.stubborn);
-  const panes = spawnSync("tmux", ["-L", socket, "list-panes", "-a", "-F", "#{session_name} #{pane_pid}"], { encoding: "utf8" }).stdout ?? "";
-  const groups = panes.split("\n").map((line) => line.split(" ")).filter(([name]) => stubborn.some((h) => h.target === name)).map(([, pid]) => -Number(pid));
-  const pids = stubborn.flatMap((h) => h.events("started").map((e) => e.pid));
-  for (const pid of [...groups, ...pids]) try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
-  spawnSync("tmux", ["-L", socket, "kill-server"]);
+  try {
+    const stubborn = launches.filter((h) => h.stubborn);
+    const panes = spawnSync("tmux", ["-L", socket, "list-panes", "-a", "-F", "#{session_name} #{pane_pid}"], { encoding: "utf8", timeout: TMUX_STOP_MS }).stdout ?? "";
+    const groups = panes.split("\n").map((line) => line.split(" ")).filter(([name]) => stubborn.some((h) => h.target === name)).map(([, pid]) => -Number(pid));
+    const pids = stubborn.filter((h) => h.agentProcess?.start && startOf(h.agentProcess.pid) === h.agentProcess.start).map((h) => h.agentProcess.pid);
+    for (const pid of [...groups, ...pids]) try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
+  } catch { /* nothing learned here may keep the server from being ended */ }
+  spawnSync("tmux", ["-L", socket, "kill-server"], { timeout: TMUX_STOP_MS });
   if (!opts.keep) for (const h of launches) try { rmSync(h.dir, { recursive: true, force: true }); } catch { /* left in the temp folder */ }
   for (const each of stopSignals) process.removeAllListeners(each);
   process.kill(process.pid, signal);
@@ -838,6 +848,8 @@ const cases = {
     const h = await launch("7c", { scenario: { stubborn: true } });
     if (!r.check("the runner opens its conversation", await ready(h), "no launch record")) return r;
     const pid = h.events("started")[0]?.pid;
+    // Identified while it is known to be the agent this launch started, for a stop that comes later.
+    h.agentProcess = { pid, start: startOf(pid) };
     await h.stop();
     const gone = await waitFor(() => { try { process.kill(pid, 0); return false; } catch { return true; } }, scale(5000));
     r.check("closing the pane ends the agent process", gone, `agent pid ${pid} still running ${scale(5000) / 1000} s later; list it in limits if that's expected`);

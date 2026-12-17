@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
+import { sweepStaleTmuxServers } from "../../../test/tmux-fixture-sweep.js";
 import { CHECK, check, hasTmux, stopLiveChecks } from "./helpers/runner-conformance.js";
 
 // The check runs each runner in a private tmux server, which outlives the check unless the check ends it. A test that
@@ -107,4 +108,66 @@ describe.skipIf(!hasTmux || process.platform === "win32")("runner conformance ch
     await stopLiveChecks();
     await rejected;
   });
+
+  // The agent log is the agent's own word for its pid, and a pid can be another process's by the time a stop lands.
+  it("a stop signals no logged pid it hasn't identified, and a bad agent log doesn't keep the server from ending", async () => {
+    const bystander = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    // Logs a started event naming the bystander, after a line that isn't JSON, then never opens a conversation.
+    const runner = `/bin/sh -c 'echo not-json >> ../agent.jsonl; echo \'{"dir":"event","event":"started","pid":${bystander.pid}}\' >> ../agent.jsonl; exec sleep 60' # {agent}`;
+    const child = spawn(process.execPath, [CHECK, "--runner", runner, "--name", "minimal", "--cases", "7c", "--launch-wait-ms", "60000"], { stdio: "ignore" });
+    const socket = `openrig-runner-check-${child.pid}`;
+    let pids: number[] = [];
+    try {
+      expect(await until(async () => (pids = await panes(socket)).length > 0)).toBe(true);
+      await sleep(1000);
+      const exited = new Promise((resolve) => child.once("exit", resolve));
+      child.kill("SIGTERM");
+      await exited;
+      expect(await until(async () => (await panes(socket)).length === 0 && !pids.some(alive))).toBe(true);
+      expect(alive(bystander.pid!)).toBe(true);
+    } finally {
+      bystander.kill("SIGKILL");
+      child.kill("SIGKILL");
+      spawnSync("tmux", ["-L", socket, "kill-server"]);
+    }
+  });
+
+  // A tmux that stalls at shutdown mustn't leave the check stuck.
+  it("a check stopped while tmux stalls still ends, within its bounds", async () => {
+    const bin = mkdtempSync(join(tmpdir(), "stalled-tmux-"));
+    const real = execFileSync("/bin/sh", ["-c", "command -v tmux"], { encoding: "utf8" }).trim();
+    writeFileSync(join(bin, "tmux"), `#!/bin/sh\ncase "$*" in *list-panes*|*kill-server*) exec sleep 60;; esac\nexec '${real}' "$@"\n`, { mode: 0o755 });
+    const child = spawn(process.execPath, [CHECK, "--runner", HANGING, "--name", "minimal", "--cases", "1", "--launch-wait-ms", "60000"],
+      { stdio: "ignore", env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } });
+    const socket = `openrig-runner-check-${child.pid}`;
+    try {
+      expect(await until(async () => (await panes(socket)).length > 0)).toBe(true);
+      const exited = new Promise((resolve) => child.once("exit", resolve));
+      child.kill("SIGTERM");
+      expect(await Promise.race([exited.then(() => "exited"), sleep(9_000).then(() => "stuck")])).toBe("exited");
+    } finally {
+      child.kill("SIGKILL");
+      spawnSync("tmux", ["-L", socket, "kill-server"]);
+      rmSync(bin, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("stopping live checks kills a check that won't end", async () => {
+    const bin = mkdtempSync(join(tmpdir(), "stuck-check-"));
+    // Runs ahead of the check's own handler and never returns, as a check stuck in shutdown would.
+    const preload = join(bin, "stuck.cjs");
+    writeFileSync(preload, `process.on("SIGTERM", () => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60000); });`);
+    try {
+      const running = check(["--cases", "1", "--launch-wait-ms", "60000"], "", ["-r", preload], 90_000, undefined, "exec sleep 60 # ");
+      const rejected = expect(running).rejects.toThrow();
+      await sleep(1000);
+      const started = Date.now();
+      await stopLiveChecks(1_500);
+      expect(Date.now() - started).toBeLessThan(8_000);
+      await rejected;
+    } finally {
+      sweepStaleTmuxServers(); // the killed check couldn't end its server: the next test setup's sweep does, and so does this
+      rmSync(bin, { recursive: true, force: true });
+    }
+  }, 30_000);
 });
