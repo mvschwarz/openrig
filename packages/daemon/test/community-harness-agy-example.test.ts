@@ -265,18 +265,20 @@ describe("the documented agy example runner", () => {
     ] });
   });
 
-  it("withholds the runner activity credential from MCP expansion while preserving ordinary variables and fallbacks", async () => {
-    const grant = "${OPENRIG_ACTIVITY_HOOK_TOKEN}";
+  it.each(["OPENRIG_ACTIVITY_HOOK_TOKEN", "openrig_activity_hook_token", "OpenRig_Activity_Hook_Token"])("withholds %s from MCP expansion while preserving ordinary variables and fallbacks", async (key) => {
+    const grant = "${" + key + "}";
     const seat = start(await fakeOpenRig(), { env: {
       FAKE_CAPS: JSON.stringify({ mcpCapabilities: { http: true } }), MCP_VISIBLE_VALUE: "ordinary-value",
+      // Supply the same synthetic value under each spelling so non-Windows runs exercise the lookup too.
+      [key]: "test-token",
     }, mcp: () => ({ mcpServers: {
       command: { command: grant },
       argument: { command: process.execPath, args: [grant] },
       environment: { command: process.execPath, env: { VALUE: grant } },
       url: { type: "http", url: `https://example.com/${grant}` },
       header: { type: "http", url: "https://example.com", headers: { Authorization: grant } },
-      fallback: { command: "${OPENRIG_ACTIVITY_HOOK_TOKEN:-" + process.execPath + "}",
-        args: ["${OPENRIG_ACTIVITY_HOOK_TOKEN:-public-fallback}", "${MCP_VISIBLE_VALUE}"] },
+      fallback: { command: "${" + key + ":-" + process.execPath + "}",
+        args: ["${" + key + ":-public-fallback}", "${MCP_VISIBLE_VALUE}"] },
     } }) });
     await waitFor(seat.launch, "the activity credential expansion boundary");
     const opened = requests(seat.log(), "session/new");
