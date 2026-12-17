@@ -151,6 +151,21 @@ it('a seat that compacts on its own while the /compact waits for idle gets no /c
   expect(e.getPreparationState(seat)).toMatchObject({status: 'stopped', reason: 'seat_compacted_on_its_own', compact: 'not_sent'});
 });
 
+it('a report that lands after /compact was pasted does not withhold its Enter: no command is left in the input box', async () => {
+  const f = fixture(); const e = f.daemon();
+  await e.maybeAutoCompact(high); completeMap(e);
+  const tmux = (f.transport as any).tmuxAdapter;
+  const paste = tmux.sendText;
+  tmux.sendText = async (session: string, text: string, ...rest: unknown[]) => {
+    const pasted = await paste(session, text, ...rest);
+    if (text.startsWith('/compact')) f.signals.push({observedAt: f.now(), generation: 'generation-one'});
+    return pasted;
+  };
+  await e.maybeAutoCompact(high);
+  expect(compacts(f)).toHaveLength(1);
+  expect(e.getPreparationState(seat)).toMatchObject({status: 'compact-sent'});
+});
+
 it('a manual request whose seat compacts on its own before the send reports that, and writes no /compact', async () => {
   const f = fixture(); const e = f.daemon();
   f.signals.push({observedAt: f.now(), generation: 'generation-one'});

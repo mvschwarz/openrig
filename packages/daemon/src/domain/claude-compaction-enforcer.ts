@@ -2342,6 +2342,10 @@ export class ClaudeCompactionEnforcer {
       if (this.pendingPreCompactPrep.get(input.sessionName) !== attempt || attempt.status !== "waiting" || attempt.controller.signal.aborted)
         throw new DeliveryGuardError(attempt.reason ?? "preparation_stopped", "Compaction preparation ended; no further input is authorized.");
       if (!skipMap && !this.mapReady(attempt, true)) throw new DeliveryGuardError("preparation_incomplete", "This attempt's restore map is incomplete; /compact was not submitted.");
+    };
+    // Asked before any of /compact is written, never between its paste and its Enter: withholding the Enter then would
+    // leave the command in the seat's input box with no owner to clear it.
+    const checkNotCompacted = () => {
       if (attempt.startedAt !== undefined
         && this.matchingCompactSignal(input.sessionName, { attemptId: attempt.attemptId, writeAt: attempt.startedAt, generation: attempt.occupantGeneration }))
         throw new DeliveryGuardError("seat_compacted_on_its_own", "The seat compacted on its own after this attempt began; /compact was not submitted.");
@@ -2361,6 +2365,7 @@ export class ClaudeCompactionEnforcer {
     const beforeWrite = () => {
       check();
       if (!marked) {
+        checkNotCompacted();
         marked = true; attempt.compactInFlight = true;
         // #3389: the write's start, before it: a seat that compacts at once reports a time no earlier than this.
         attempt.compactWriteAt = this.now();
@@ -2369,6 +2374,7 @@ export class ClaudeCompactionEnforcer {
     };
     const send = async () => {
       check();
+      checkNotCompacted();
       // Both paths send only to an idle seat. Include the readable observation's budget in the wait,
       // still bounded by the attempt's existing deadline, except for a held attempt: its deadline has no effect
       // any more, and a capped wait would discard every idle read that ends after it, so the window would never open.
