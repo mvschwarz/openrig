@@ -6,6 +6,8 @@ import { randomUUID } from "node:crypto";
 import Database from "better-sqlite3";
 import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
 import { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
+import { CodexResumeAdapter } from "../src/adapters/codex-resume.js";
+import { ProcessCensus } from "../src/domain/process-census.js";
 import { deriveSessionName } from "../src/domain/session-name.js";
 const live = vi.hoisted(() => ({ original: false, reason: "The exact current native identity is unavailable", code: undefined as string | undefined, afterResolve: undefined as (() => void) | undefined }));
 vi.mock("../src/domain/expected-conversation.js", async original => ({
@@ -23,13 +25,16 @@ describe("opt-in original conversation resume", () => {
   let db: ReturnType<typeof createFullTestDb>;
   let setup: ReturnType<typeof createTestApp>;
   const token = "banked-private-native-original";
+  // The processes in the seat's pane; a fixture that resumes another conversation or runtime replaces them.
+  let paneProcesses: Array<Record<string, unknown>>;
   beforeEach(() => {
     live.original = false; live.afterResolve = undefined; live.reason = "The exact current native identity is unavailable"; live.code = undefined;
     db = createFullTestDb();
-    setup = createTestApp(db, { listProcesses: async () => [
+    paneProcesses = [
       { pid: 1234, ppid: 1, command: "zsh" },
       { pid: 1235, ppid: 1234, command: `claude --resume ${token}` },
-    ], appDeps: { terminalBearerToken: "terminal-test-token" } });
+    ];
+    setup = createTestApp(db, { listProcesses: async () => paneProcesses as never, appDeps: { terminalBearerToken: "terminal-test-token" } });
     setup.tmuxAdapter.probeSession = vi.fn(async () => ({ state: "absent" as const }));
     setup.tmuxAdapter.listPanes = vi.fn(async () => [{ id: "%1", index: 0, cwd: "/", width: 80, height: 24, active: true }]);
     setup.tmuxAdapter.getPanePid = vi.fn(async () => 1234);
@@ -345,4 +350,230 @@ describe("opt-in original conversation resume", () => {
     expect(JSON.stringify(out)).not.toContain(token);
   });
 
+  // After a reboot no row is running, so the capture can't tell which of a seat's conversations was its occupant and
+  // saves them all as candidates. The person who knows which one it was names it here; nothing else picks one.
+  describe("an original named among the candidates a snapshot saved for its seat", () => {
+    const natives = ["1a1a1a1a-1a1a-4a1a-8a1a-000000000001", "1a1a1a1a-1a1a-4a1a-8a1a-000000000002", "1a1a1a1a-1a1a-4a1a-8a1a-000000000003"];
+    const ended = "1a1a1a1a-1a1a-4a1a-8a1a-000000000000";
+    // Where each runtime's resume adapter takes the model and the effort.
+    const at = { codex: { model: 6, effort: 7 }, "claude-code": { model: 5, effort: 8 } } as const;
+    function candidates(runtime: "codex" | "claude-code" = "codex", withCwd = true) {
+      const rig = setup.rigRepo.createRig("original-candidates");
+      const savedCwd = withCwd ? mkdtempSync(join(tmpdir(), "original-candidates-cwd-")) : null;
+      const node = setup.rigRepo.addNode(rig.id, "lead", { runtime, model: "saved-model", ...(savedCwd ? { cwd: savedCwd } : {}) });
+      const sibling = setup.rigRepo.addNode(rig.id, "other", { runtime });
+      const type = runtime === "codex" ? "codex_id" : "claude_id";
+      const row = (nodeId: string, sessionName: string, nativeId: string, status: string) => {
+        const session = setup.sessionRegistry.registerSession(nodeId, sessionName);
+        setup.sessionRegistry.updateStatus(session.id, status);
+        db.prepare("UPDATE sessions SET resume_type=?, resume_token=? WHERE id=?").run(type, nativeId, session.id);
+        return session;
+      };
+      const name = deriveSessionName(rig.name, node.logicalId);
+      // An earlier conversation that ended before the capture: saved in the snapshot, but not one of its candidates.
+      const exited = row(node.id, name, ended, "exited");
+      const rows = natives.map(nativeId => row(node.id, name, nativeId, "detached"));
+      const foreign = ["2b2b2b2b-2b2b-4b2b-8b2b-000000000001", "2b2b2b2b-2b2b-4b2b-8b2b-000000000002"]
+        .map(nativeId => row(sibling.id, deriveSessionName(rig.name, sibling.logicalId), nativeId, "detached"));
+      db.prepare("UPDATE nodes SET effort='medium' WHERE id=?").run(node.id);
+      const snapshot = setup.snapshotCapture.captureSnapshot(rig.id, "auto-rehydrate");
+      expect(snapshot.data.activeOccupantsByNode?.[node.id]).toEqual({ kind: "ambiguous", candidateIds: rows.map(entry => entry.id) });
+      expect(snapshot.data.activeOccupantsByNode?.[sibling.id]).toEqual({ kind: "ambiguous", candidateIds: foreign.map(entry => entry.id) });
+      const chosen = rows[1]!; // neither the newest row nor the oldest
+      // What the seat's pane runs once the named conversation is resumed.
+      const command = runtime === "codex" ? "codex" : "claude";
+      const startedAt = "Sun Sep  6 23:52:32 2026";
+      const argv = runtime === "codex" ? ["/opt/native/codex", "resume", natives[1]!] : ["claude", "--resume", natives[1]!];
+      paneProcesses = [{ pid: 1234, ppid: 1, pgid: 1234, tpgid: 1235, executableName: "zsh", command: "zsh", startedAt },
+        { pid: 1235, ppid: 1234, pgid: 1235, tpgid: 1235, executableName: command, command: argv.join(" "), argv, startedAt }];
+      vi.spyOn(ProcessCensus.prototype, "list").mockImplementation(async () => paneProcesses as never);
+      setup.tmuxAdapter.getPaneCommand = vi.fn(async () => command);
+      const path = `/api/startup/${rig.id}/nodes/${node.id}/original`;
+      const reviewPath = (historySessionId: string = chosen.id, extra = "") => `${path}?snapshotId=${snapshot.id}&historySessionId=${historySessionId}${extra}`;
+      const apply = (revision: string, changes: Record<string, unknown> = {}) => ({ action: "resume", snapshotId: snapshot.id, historySessionId: chosen.id,
+        revision, operationId: randomUUID(), expectedOriginal: { nodeId: node.id, sessionName: chosen.sessionName, runtime, nativeId: natives[1] }, ...changes });
+      const resume = () => vi.spyOn((runtime === "codex" ? CodexResumeAdapter : ClaudeResumeAdapter).prototype as { resume: (...args: unknown[]) => Promise<unknown> }, "resume")
+        .mockImplementation(async () => { live.original = true; return { ok: true }; });
+      const snapshotBytes = () => db.prepare("SELECT data FROM snapshots WHERE id=?").get(snapshot.id);
+      return { rig, node, sibling, exited, rows, foreign, snapshot, chosen, savedCwd, path, reviewPath, apply, resume, snapshotBytes, at: at[runtime] };
+    }
+    async function reviewed(f: ReturnType<typeof candidates>, extra = "") {
+      const r = await request(f.reviewPath(f.chosen.id, extra));
+      const body = await r.json() as Record<string, any>;
+      expect(r.status, JSON.stringify(body)).toBe(200);
+      return body;
+    }
+    const writes = () => (db.prepare("SELECT total_changes() AS n").get() as { n: number }).n;
+
+    it("still refuses to pick one by itself, and reviews only the candidate the original-only review names", async () => {
+      const f = candidates(); const before = writes(); const bytes = f.snapshotBytes();
+      const seat = `/api/startup/${f.rig.id}/nodes/${f.node.id}`;
+      const list = await request(`${seat}/history`);
+      expect(list.status).toBe(409); expect(await list.json()).toMatchObject({ ok: false, code: "source_unavailable" });
+      const validated = await request(`${seat}/history/validate`, { snapshotId: f.snapshot.id, historySessionId: f.chosen.id });
+      expect(validated.status).toBe(409); expect(await validated.json()).toMatchObject({ ok: false, code: "source_unavailable" });
+      const ordinary = await request(`${seat}?snapshotId=${f.snapshot.id}&historySessionId=${f.chosen.id}`);
+      expect(ordinary.status).toBe(409); expect(await ordinary.json()).toMatchObject({ ok: false, code: "source_unavailable" });
+      const body = await reviewed(f);
+      expect(body).toMatchObject({ ok: true, intent: "resume-original", snapshotId: f.snapshot.id, historySessionId: f.chosen.id,
+        history: { historySessionId: f.chosen.id }, mutated: false,
+        currentConversation: { state: "unknown", reason: expect.stringContaining("more than one current session") } });
+      for (const nativeId of natives) expect(JSON.stringify(body)).not.toContain(nativeId);
+      expect(writes()).toBe(before);
+      // A launch from this exact snapshot, with no history named, still refuses newest-row-wins.
+      const launched = await setup.restoreOrchestrator.launchSingleNode(f.rig.id, f.node.logicalId, { snapshotId: f.snapshot.id });
+      expect(launched.launched?.[0]).toMatchObject({ status: "failed", error: expect.stringContaining("Active-occupant ambiguity") });
+      expect(f.snapshotBytes()).toEqual(bytes);
+    });
+
+    it.each(["codex", "claude-code"] as const)("resumes exactly the named %s candidate once and leaves the snapshot and the other rows as they were", async runtime => {
+      const f = candidates(runtime); const body = await reviewed(f);
+      const bytes = f.snapshotBytes();
+      const others = () => db.prepare("SELECT id, resume_type, resume_token FROM sessions WHERE id IN (?,?,?) ORDER BY id")
+        .all(f.rows[0]!.id, f.rows[2]!.id, f.exited.id);
+      const othersBefore = others();
+      const native = f.resume();
+      const args = f.apply(body.revision);
+      const r = await request(f.path, args); const out = await r.json() as Record<string, any>;
+      expect(r.status, JSON.stringify(out)).toBe(200);
+      expect(out).toMatchObject({ ok: true, code: "resumed", historySessionId: f.chosen.id, sourceSessionId: f.chosen.id, operationId: args.operationId });
+      expect(native).toHaveBeenCalledOnce(); expect(native.mock.calls[0]![2]).toBe(natives[1]);
+      const repeat = await request(f.path, args);
+      expect(await repeat.json()).toMatchObject({ ok: true, code: "already_running_original", operationId: args.operationId, nativeEffect: false });
+      expect(native).toHaveBeenCalledOnce();
+      expect(f.snapshotBytes()).toEqual(bytes);
+      expect(others()).toEqual(othersBefore);
+      for (const nativeId of natives) expect(JSON.stringify(out)).not.toContain(nativeId);
+    });
+
+    it("refuses another row, another seat's candidate, a stale revision or another expected original before any launch", async () => {
+      const f = candidates(); const body = await reviewed(f);
+      const native = f.resume(); const launch = vi.spyOn(setup.restoreOrchestrator, "launchSingleNode");
+      // An ended row this snapshot saved, the other seat's candidate, and a row id the snapshot doesn't hold.
+      for (const id of [f.exited.id, f.foreign[0]!.id, "01ARZ3NDEKTSV4RRFFQ69G5FAV"]) {
+        const r = await request(f.reviewPath(id)); const out = await r.json() as Record<string, any>;
+        expect(r.status).toBe(409);
+        expect(out).toMatchObject({ ok: false, code: "history_not_candidate" });
+        expect(out.message).toContain(`Choose one of: ${f.rows.map(entry => entry.id).join(", ")}.`);
+        for (const nativeId of [...natives, ended]) expect(JSON.stringify(out)).not.toContain(nativeId);
+        const applied = await request(f.path, f.apply(body.revision, { historySessionId: id }));
+        expect(applied.status).toBe(409);
+        expect(await applied.json()).toMatchObject({ ok: false, partial: true, code: "history_not_candidate", historySessionId: id });
+      }
+      // The revision reviewed for another candidate doesn't stand for this one.
+      const otherReview = await request(f.reviewPath(f.rows[0]!.id)); expect(otherReview.status).toBe(200);
+      const crossed = await request(f.path, f.apply((await otherReview.json() as { revision: string }).revision));
+      expect(await crossed.json()).toMatchObject({ ok: false, partial: true, code: "selection_changed" });
+      // An expected original that is another candidate's conversation, or another seat's.
+      const wrongNative = await request(f.path, f.apply(body.revision, { expectedOriginal: { nodeId: f.node.id, sessionName: f.chosen.sessionName, runtime: "codex", nativeId: natives[0] } }));
+      expect(await wrongNative.json()).toMatchObject({ ok: false, partial: true, code: "original_changed" });
+      const wrongSeat = await request(f.path, f.apply(body.revision, { expectedOriginal: { nodeId: f.sibling.id, sessionName: f.chosen.sessionName, runtime: "codex", nativeId: natives[1] } }));
+      expect(await wrongSeat.json()).toMatchObject({ ok: false, partial: true, code: "original_changed" });
+      // The seat changed after the review.
+      db.prepare("UPDATE nodes SET model='changed-after-review' WHERE id=?").run(f.node.id);
+      const stale = await request(f.path, f.apply(body.revision));
+      expect(await stale.json()).toMatchObject({ ok: false, partial: true, code: "selection_changed" });
+      expect(native).not.toHaveBeenCalled(); expect(launch).not.toHaveBeenCalled();
+    });
+
+    it("spends an operation id even when its request is refused, and never dispatches a reserved one later", async () => {
+      const f = candidates(); const body = await reviewed(f);
+      const native = f.resume();
+      // A refused request still reserved its id, so the same id with corrected input is a conflict, not a second try.
+      const refused = f.apply(body.revision, { historySessionId: f.foreign[0]!.id });
+      expect(await (await request(f.path, refused)).json()).toMatchObject({ ok: false, partial: true, code: "history_not_candidate" });
+      const corrected = { ...f.apply(body.revision), operationId: refused.operationId };
+      expect(await (await request(f.path, corrected)).json()).toMatchObject({ ok: false, partial: true, code: "operation_conflict" });
+      // Refused after its checks passed (the seat's terminal was present), the same request isn't launched later under its id.
+      setup.tmuxAdapter.probeSession = vi.fn(async () => ({ state: "present" as const }));
+      const held = f.apply(body.revision);
+      expect(await (await request(f.path, held)).json()).toMatchObject({ ok: false, partial: true });
+      setup.tmuxAdapter.probeSession = vi.fn(async () => ({ state: "absent" as const }));
+      expect(await (await request(f.path, held)).json()).toMatchObject({ ok: false, partial: true, code: "operation_unconfirmed" });
+      expect(native).not.toHaveBeenCalled();
+      // A new operation id with the reviewed input resumes the named candidate, once.
+      const fresh = f.apply(body.revision);
+      expect(await (await request(f.path, fresh)).json()).toMatchObject({ ok: true, code: "resumed", sourceSessionId: f.chosen.id });
+      expect(native).toHaveBeenCalledOnce(); expect(native.mock.calls[0]![2]).toBe(natives[1]);
+    });
+
+    it("says the saved settings match what the resume passes, and launches them", async () => {
+      const f = candidates(); const body = await reviewed(f);
+      expect(body.savedSettings).toEqual({ basis: "snapshot_seat_record", allMatch: true,
+        model: { saved: "saved-model", applied: "saved-model", matches: true },
+        effort: { saved: "medium", applied: "medium", matches: true },
+        cwd: { saved: f.savedCwd, applied: f.savedCwd, matches: true },
+        codexProfile: { saved: null, applied: null, matches: true } });
+      const native = f.resume();
+      const out = await (await request(f.path, f.apply(body.revision))).json() as Record<string, any>;
+      expect(out).toMatchObject({ ok: true, code: "resumed" }); expect(out.keptModel).toBeUndefined();
+      expect(native.mock.calls[0]![f.at.model]).toBe("saved-model");
+      expect(native.mock.calls[0]![3]).toBe(f.savedCwd);
+      expect(native.mock.calls[0]![f.at.effort]).toBe("medium");
+    });
+
+    it("says which saved settings differ, and keeps a reviewed model for this launch only without changing the seat", async () => {
+      const f = candidates();
+      const currentCwd = mkdtempSync(join(tmpdir(), "original-candidates-now-"));
+      db.prepare("UPDATE nodes SET model='current-model', effort='high', cwd=? WHERE id=?").run(currentCwd, f.node.id);
+      const plain = await reviewed(f);
+      expect(plain.savedSettings).toMatchObject({ basis: "snapshot_seat_record", allMatch: false,
+        model: { saved: "saved-model", applied: "current-model", matches: false },
+        effort: { saved: "medium", applied: "high", matches: false },
+        cwd: { saved: f.savedCwd, applied: currentCwd, matches: false },
+        codexProfile: { saved: null, applied: null, matches: true } });
+      const kept = await reviewed(f, "&keepModel=saved-model");
+      expect(kept.settingsSource.model).toEqual({ value: "saved-model", source: "kept_for_this_launch", insteadOf: "current-model" });
+      expect(kept.savedSettings.model).toEqual({ saved: "saved-model", applied: "saved-model", matches: true });
+      expect(kept.revision).not.toBe(plain.revision);
+      const native = f.resume();
+      // Each revision binds what it reviewed: a kept model needs its own review, and its review needs the kept model.
+      expect(await (await request(f.path, f.apply(plain.revision, { keepModel: "saved-model" }))).json()).toMatchObject({ ok: false, partial: true, code: "selection_changed" });
+      expect(await (await request(f.path, f.apply(kept.revision))).json()).toMatchObject({ ok: false, partial: true, code: "selection_changed" });
+      expect(native).not.toHaveBeenCalled();
+      const out = await (await request(f.path, f.apply(kept.revision, { keepModel: "saved-model" }))).json() as Record<string, any>;
+      expect(out).toMatchObject({ ok: true, code: "resumed", sourceSessionId: f.chosen.id, keptModel: { model: "saved-model", insteadOf: "current-model" } });
+      expect(native.mock.calls[0]![f.at.model]).toBe("saved-model");
+      expect(native.mock.calls[0]![3]).toBe(currentCwd);
+      expect(native.mock.calls[0]![f.at.effort]).toBe("high");
+      expect(db.prepare("SELECT model, effort, cwd FROM nodes WHERE id=?").get(f.node.id)).toEqual({ model: "current-model", effort: "high", cwd: currentCwd });
+    });
+
+    // The cwd the review says this resume applies is the one the launch passes the runtime (Codex's -C). A seat with no
+    // cwd, never or no longer, resumes in ".", the daemon's own working directory, which its terminal starts in. It matches
+    // by what each value resolves to: no cwd saved and none now is no change; a saved cwd cleared since is one.
+    it.each([
+      { runtime: "codex", saved: "none" }, { runtime: "claude-code", saved: "none" }, { runtime: "codex", saved: "cleared since" },
+    ] as const)("reports the cwd a $runtime resume passes for a seat with no cwd (saved: $saved)", async ({ runtime, saved }) => {
+      const cleared = saved !== "none";
+      const f = candidates(runtime, cleared);
+      db.prepare("UPDATE nodes SET cwd=NULL WHERE id=?").run(f.node.id);
+      const body = await reviewed(f);
+      const native = f.resume();
+      expect(await (await request(f.path, f.apply(body.revision))).json()).toMatchObject({ ok: true, code: "resumed" });
+      expect(native.mock.calls[0]![3]).toBe(".");
+      expect(body.savedSettings.cwd).toEqual({ saved: f.savedCwd, applied: native.mock.calls[0]![3], matches: !cleared });
+      expect(body.savedSettings.allMatch).toBe(!cleared);
+    });
+
+    it.each(["codex", "claude-code"] as const)("reports the cwd a %s resume passes for a seat with a cwd", async runtime => {
+      const f = candidates(runtime); const body = await reviewed(f);
+      const native = f.resume();
+      expect(await (await request(f.path, f.apply(body.revision))).json()).toMatchObject({ ok: true, code: "resumed" });
+      expect(native.mock.calls[0]![3]).toBe(f.savedCwd);
+      expect(body.savedSettings.cwd).toEqual({ saved: f.savedCwd, applied: native.mock.calls[0]![3], matches: true });
+    });
+
+    it("refuses a kept model that names nothing, is given twice, or is sent to the ordinary review", async () => {
+      const f = candidates(); const body = await reviewed(f);
+      const launch = vi.spyOn(setup.restoreOrchestrator, "launchSingleNode");
+      for (const extra of ["&keepModel=", "&keepModel=%20", "&keepModel=a&keepModel=b"]) expect((await request(f.reviewPath(f.chosen.id, extra))).status).toBe(400);
+      expect((await request(`/api/startup/${f.rig.id}/nodes/${f.node.id}?snapshotId=${f.snapshot.id}&historySessionId=${f.chosen.id}&keepModel=saved-model`)).status).toBe(400);
+      for (const keepModel of ["", "  ", 7, null]) {
+        const r = await request(f.path, f.apply(body.revision, { keepModel }));
+        expect(r.status).toBe(400); expect(await r.json()).toMatchObject({ ok: false, code: "invalid_request" });
+      }
+      expect(launch).not.toHaveBeenCalled();
+    });
+  });
 });
