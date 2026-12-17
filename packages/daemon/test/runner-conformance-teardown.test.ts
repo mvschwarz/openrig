@@ -1,0 +1,185 @@
+import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
+import { promisify } from "node:util";
+import { describe, expect, it } from "vitest";
+import { sweepStaleTmuxServers } from "../../../test/tmux-fixture-sweep.js";
+import { CHECK, check, hasTmux, stopLiveChecks } from "./helpers/runner-conformance.js";
+
+// The check runs each runner in a private tmux server, which outlives the check unless the check ends it. A test that
+// times out, or a run that's stopped, ends the check by signal; the server and every runner in it must end with it.
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const panes = async (socket: string): Promise<number[]> => {
+  try { return (await promisify(execFile)("tmux", ["-L", socket, "list-panes", "-a", "-F", "#{pane_pid}"])).stdout.trim().split("\n").map(Number); }
+  catch { return []; }
+};
+const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+async function until(ok: () => Promise<boolean> | boolean, ms = 10_000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) { if (await ok()) return true; await sleep(100); }
+  return false;
+}
+// A runner that never opens a conversation, so the check is still waiting on it when it's stopped.
+const HANGING = `${JSON.stringify(process.execPath)} -e 'setInterval(() => {}, 1000)' {agent}`;
+
+describe.skipIf(!hasTmux || process.platform === "win32")("runner conformance check teardown", () => {
+  it.each(["SIGTERM", "SIGINT", "SIGHUP"] as const)("a check ended by %s leaves no tmux server or runner behind", async (signal) => {
+    const child = spawn(process.execPath, [CHECK, "--runner", HANGING, "--name", "minimal", "--cases", "1", "--launch-wait-ms", "60000"], { stdio: "ignore" });
+    const socket = `openrig-runner-check-${child.pid}`;
+    let pids: number[] = [];
+    try {
+      expect(await until(async () => (pids = await panes(socket)).length > 0)).toBe(true);
+      const exited = new Promise((resolve) => child.once("exit", resolve));
+      child.kill(signal);
+      await exited;
+      expect(await until(async () => (await panes(socket)).length === 0 && !pids.some(alive))).toBe(true);
+    } finally {
+      child.kill("SIGKILL");
+      spawnSync("tmux", ["-L", socket, "kill-server"]);
+    }
+  });
+
+  // A stopped run signals the check's process group, and the helper signals it again while it's still cleaning up.
+  it("a second signal doesn't cut the check's own cleanup short", async () => {
+    const bin = mkdtempSync(join(tmpdir(), "slow-tmux-"));
+    const real = execFileSync("/bin/sh", ["-c", "command -v tmux"], { encoding: "utf8" }).trim();
+    writeFileSync(join(bin, "tmux"), `#!/bin/sh\ncase "$*" in *kill-server*) sleep 1; kill -0 $PPID 2>/dev/null || exit 0;; esac\nexec '${real}' "$@"\n`, { mode: 0o755 });
+    const child = spawn(process.execPath, [CHECK, "--runner", HANGING, "--name", "minimal", "--cases", "1", "--launch-wait-ms", "60000"],
+      { stdio: "ignore", env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } });
+    const socket = `openrig-runner-check-${child.pid}`;
+    let pids: number[] = [];
+    try {
+      expect(await until(async () => (pids = await panes(socket)).length > 0)).toBe(true);
+      const exited = new Promise((resolve) => child.once("exit", resolve));
+      child.kill("SIGTERM");
+      await sleep(300);
+      child.kill("SIGTERM");
+      await exited;
+      expect(await until(async () => (await panes(socket)).length === 0 && !pids.some(alive), 3_000)).toBe(true);
+    } finally {
+      child.kill("SIGKILL");
+      spawnSync("tmux", ["-L", socket, "kill-server"]);
+      rmSync(bin, { recursive: true, force: true });
+    }
+  });
+
+  // A stubborn agent ignores the hangup, so a stop that lands while its launch is still starting has to end it.
+  it.each([
+    ["is about to reach the server", [], `touch "$MARK"; sleep 1; 'TMUX_BIN' "$@"`],
+    ["has started its agent and not returned", [], `'TMUX_BIN' "$@"; sleep 1; touch "$MARK"; sleep 1`],
+    ["reaches the server long after the stop, with its files kept", ["--keep"], `touch "$MARK"; sleep 6; 'TMUX_BIN' "$@"`],
+  ])("a check stopped while a launch %s leaves no agent behind", async (_when, args, launch) => {
+    const bin = mkdtempSync(join(tmpdir(), "slow-tmux-"));
+    const mark = join(bin, "mark");
+    const real = execFileSync("/bin/sh", ["-c", "command -v tmux"], { encoding: "utf8" }).trim();
+    // The first mark says where the launch is when the check is stopped, the second that tmux has had its call.
+    const script = `${launch.replaceAll("TMUX_BIN", real)}; touch "$MARK.ran"`;
+    writeFileSync(join(bin, "tmux"), `#!/bin/sh\nMARK='${mark}'\ncase "$*" in *new-session*) ${script};; *) exec '${real}' "$@";; esac\n`, { mode: 0o755 });
+    // The check gets its own temp folder, so the agent looked for below can't be another check's.
+    const child = spawn(process.execPath, [CHECK, "--runner", "{agent}", "--name", "minimal", "--cases", "7c", "--launch-wait-ms", "60000", ...args],
+      { stdio: "ignore", env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, TMPDIR: bin } });
+    const agents = () => spawnSync("pgrep", ["-f", `${basename(bin)}/runner-check-7c-.*scenario.json`], { encoding: "utf8" })
+      .stdout.split("\n").filter(Boolean).map(Number);
+    const socket = `openrig-runner-check-${child.pid}`;
+    let pids: number[] = [];
+    try {
+      expect(await until(() => existsSync(mark))).toBe(true);
+      const exited = new Promise((resolve) => child.once("exit", resolve));
+      child.kill("SIGTERM");
+      await exited;
+      expect(await until(() => existsSync(`${mark}.ran`))).toBe(true);
+      await sleep(1500);
+      pids = await panes(socket);
+      expect(pids).toEqual([]);
+      expect(agents()).toEqual([]);
+    } finally {
+      child.kill("SIGKILL");
+      for (const pid of [...await panes(socket), ...agents()]) try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+      spawnSync("tmux", ["-L", socket, "kill-server"]);
+      rmSync(bin, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("stopping live checks ends a check a test left running", async () => {
+    const running = check(["--cases", "1", "--launch-wait-ms", "60000"], "", [], 90_000, undefined, "exec sleep 60 # ");
+    const rejected = expect(running).rejects.toThrow("didn't report");
+    await sleep(1000);
+    await stopLiveChecks();
+    await rejected;
+  });
+
+  // The agent log is the agent's own word for its pid, and a pid can be another process's by the time a stop lands.
+  it("a stop signals no logged pid it hasn't identified, and a bad agent log doesn't keep the server from ending", async () => {
+    const bystander = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    // Logs a started event naming the bystander, after a line that isn't JSON, then never opens a conversation.
+    const runner = `/bin/sh -c 'echo not-json >> ../agent.jsonl; echo \'{"dir":"event","event":"started","pid":${bystander.pid}}\' >> ../agent.jsonl; exec sleep 60' # {agent}`;
+    const child = spawn(process.execPath, [CHECK, "--runner", runner, "--name", "minimal", "--cases", "7c", "--launch-wait-ms", "60000"], { stdio: "ignore" });
+    const socket = `openrig-runner-check-${child.pid}`;
+    let pids: number[] = [];
+    try {
+      expect(await until(async () => (pids = await panes(socket)).length > 0)).toBe(true);
+      await sleep(1000);
+      const exited = new Promise((resolve) => child.once("exit", resolve));
+      child.kill("SIGTERM");
+      await exited;
+      expect(await until(async () => (await panes(socket)).length === 0 && !pids.some(alive))).toBe(true);
+      expect(alive(bystander.pid!)).toBe(true);
+    } finally {
+      bystander.kill("SIGKILL");
+      child.kill("SIGKILL");
+      spawnSync("tmux", ["-L", socket, "kill-server"]);
+    }
+  });
+
+  // The pid an agent logs can be another process's by the time the check reads it: only one in the launch's own pane is the agent.
+  it("a check that reaches its shutdown case signals no logged pid that isn't in the launch's own pane", async () => {
+    const bystander = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    // The log names the bystander first; the real (stubborn) agent then starts, so the launch is ready and the case runs.
+    const prefix = `echo '{"dir":"event","event":"started","pid":${bystander.pid}}' >> ../agent.jsonl; exec `;
+    try {
+      const { report } = await check(["--cases", "7c"], "", [], 90_000, undefined, prefix);
+      expect(JSON.stringify(report)).toContain("couldn't be identified");
+      expect(alive(bystander.pid!)).toBe(true);
+    } finally { bystander.kill("SIGKILL"); }
+  }, 90_000);
+
+  // A tmux that stalls at shutdown mustn't leave the check stuck.
+  it("a check stopped while tmux stalls still ends, within its bounds", async () => {
+    const bin = mkdtempSync(join(tmpdir(), "stalled-tmux-"));
+    const real = execFileSync("/bin/sh", ["-c", "command -v tmux"], { encoding: "utf8" }).trim();
+    writeFileSync(join(bin, "tmux"), `#!/bin/sh\ncase "$*" in *list-panes*|*kill-server*) exec sleep 60;; esac\nexec '${real}' "$@"\n`, { mode: 0o755 });
+    const child = spawn(process.execPath, [CHECK, "--runner", HANGING, "--name", "minimal", "--cases", "1", "--launch-wait-ms", "60000"],
+      { stdio: "ignore", env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } });
+    const socket = `openrig-runner-check-${child.pid}`;
+    try {
+      expect(await until(async () => (await panes(socket)).length > 0)).toBe(true);
+      const exited = new Promise((resolve) => child.once("exit", resolve));
+      child.kill("SIGTERM");
+      expect(await Promise.race([exited.then(() => "exited"), sleep(9_000).then(() => "stuck")])).toBe("exited");
+    } finally {
+      child.kill("SIGKILL");
+      spawnSync("tmux", ["-L", socket, "kill-server"]);
+      rmSync(bin, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("stopping live checks kills a check that won't end", async () => {
+    const bin = mkdtempSync(join(tmpdir(), "stuck-check-"));
+    // Runs ahead of the check's own handler and never returns, as a check stuck in shutdown would.
+    const preload = join(bin, "stuck.cjs");
+    writeFileSync(preload, `process.on("SIGTERM", () => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60000); });`);
+    try {
+      const running = check(["--cases", "1", "--launch-wait-ms", "60000"], "", ["-r", preload], 90_000, undefined, "exec sleep 60 # ");
+      const rejected = expect(running).rejects.toThrow();
+      await sleep(1000);
+      const started = Date.now();
+      await stopLiveChecks(1_500);
+      expect(Date.now() - started).toBeLessThan(8_000);
+      await rejected;
+    } finally {
+      sweepStaleTmuxServers(); // the killed check couldn't end its server: the next test setup's sweep does, and so does this
+      rmSync(bin, { recursive: true, force: true });
+    }
+  }, 90_000); // the sweep ends the servers of every check this stops, at a couple of seconds each
+});
