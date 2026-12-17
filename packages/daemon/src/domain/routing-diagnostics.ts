@@ -39,7 +39,7 @@ export function readRoutingDiagnostics(db: Database.Database, rigId?: string, no
     seat.status === "exited" || seat.status === "superseded" || seat.status === "detached").map(seat => seat.address));
   const receiver = resolveDefaultReceiver(db);
   const findings: RoutingFinding[] = [];
-  if (receiver.note) findings.push({
+  if (receiver.note && (rigId === undefined || (receiver.session !== null && affected.has(receiver.session)))) findings.push({
     kind: "dependency",
     seat: "Default receiver",
     message: describeDefaultReceiver({ ...receiver, note: "agents.operator_session could not be used; inspect the setting at its source" }),

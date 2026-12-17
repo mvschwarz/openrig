@@ -51,20 +51,29 @@ describe("routing diagnostics", () => {
       const app = new Hono<{ Variables: { rigRepo: { db: { name: string } } } }>();
       app.use("*", (c, next) => { c.set("rigRepo", { db: { name: filename } }); return next(); });
       app.route("/api/rigs", rigsRoutes);
-      const path = "/api/rigs/routing-diagnostics?rig=" + operator.rig.id;
+      const hostPath = "/api/rigs/routing-diagnostics";
+      const path = hostPath + "?rig=" + operator.rig.id;
       const controller = new AbortController();
       controller.abort();
       expect((await app.request(path, { signal: controller.signal })).status).toBe(503);
       // The source reader starts through tsx in Vitest. Test the route and IPC
       // without making a cold loader startup a wall-clock assertion.
-      const deadline = vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(new AbortController().signal);
+      const deadline = vi.spyOn(AbortSignal, "timeout")
+        .mockReturnValueOnce(new AbortController().signal)
+        .mockReturnValueOnce(new AbortController().signal);
+      const hostReport = Promise.resolve(app.request(hostPath));
       const report = Promise.resolve(app.request(path));
-      expect(deadline).toHaveBeenCalledWith(850);
+      expect(deadline.mock.calls).toEqual([[850], [850]]);
       deadline.mockRestore();
       const projected = projectionLane.run(() => "projected");
+      expect((await app.request(hostPath)).status).toBe(503);
       expect((await app.request(path)).status).toBe(503);
       expect(await Promise.race([report, projected])).toBe("projected");
-      const response = await report;
+      const [response, hostResponse] = await Promise.all([report, hostReport]);
+      expect(hostResponse.status).toBe(200);
+      expect(await hostResponse.json()).toContainEqual(
+        expect.objectContaining({ message: expect.stringContaining("agents.operator_session could not be used") }),
+      );
       expect(response.status).toBe(200);
       expect(await response.json()).toEqual(expect.arrayContaining([
         expect.objectContaining({ message: expect.stringContaining("agents.operator_session could not be used") }),
@@ -73,6 +82,13 @@ describe("routing diagnostics", () => {
         expect.objectContaining({ seat: operator.session, message: expect.stringContaining("1 open row(s) are addressed") }),
         expect.objectContaining({ seat: operator.session, message: expect.stringContaining("1 recently handed-on row(s) return") }),
       ]));
+      vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(new AbortController().signal);
+      const unrelated = await app.request(hostPath + "?rig=" + worker.rig.id);
+      vi.restoreAllMocks();
+      expect(unrelated.status).toBe(200);
+      expect(await unrelated.json()).toEqual([
+        expect.objectContaining({ kind: "state", seat: worker.session, message: expect.stringContaining("Top-level") }),
+      ]);
       const disconnect = new AbortController();
       const cancelled = Promise.resolve(app.request(path, { signal: disconnect.signal }));
       expect((await app.request(path)).status).toBe(503);
