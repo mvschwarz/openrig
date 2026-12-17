@@ -6,10 +6,15 @@ import type { RoutingDiagnosticRequest } from "./routing-diagnostics-process.js"
 process.once("message", ({ filename, rigId, selfHostId }: RoutingDiagnosticRequest) => {
   setSelfHostId(selfHostId);
   const db = new Database(filename, { readonly: true, fileMustExist: true, timeout: 0 });
+  let report: ReturnType<typeof readRoutingDiagnostics>;
   try {
-    process.send!(db.transaction(() => readRoutingDiagnostics(db, rigId))());
+    report = db.transaction(() => readRoutingDiagnostics(db, rigId))();
   } finally {
     db.close();
   }
-  process.disconnect();
+  // Node may still be draining queued IPC messages during this handler.
+  process.send!(report, (error) => {
+    if (error) throw error;
+    process.disconnect();
+  });
 });
