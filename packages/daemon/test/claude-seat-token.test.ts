@@ -720,6 +720,29 @@ printf '%s|%s' "\${CLAUDE_CONFIG_DIR-}" "\${CLAUDE_CODE_OAUTH_TOKEN-absent}"
     expect(without.stdout).toBe("absent|fixture-key|fixture-auth|1");
   });
 
+  // NixOS, for one, has no /bin/cat. The step reads the file as the API-key step does: the daemon's own Node under
+  // `env -i`, so neither the pane's PATH, its shell functions nor its NODE_OPTIONS take part, in any POSIX pane shell.
+  it.each(["/bin/sh", "/bin/bash", "/bin/zsh"].filter(existsSync))("reads the file without /bin/cat, the pane's PATH or its shell functions (%s)", async shell => {
+    const root = mkdtempSync(path.join(tmpdir(), "claude-seat-token-read-")); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+    const bin = path.join(root, "bin"), calls = path.join(root, "calls"); mkdirSync(bin);
+    for (const name of ["cat", "head", "node", "read"]) writeFileSync(path.join(bin, name), `#!/bin/sh\nprintf '%s ' ${name} >> ${shellQuote(calls)}\n`, { mode: 0o700 });
+    const report = `printf '%s' "\${CLAUDE_CODE_OAUTH_TOKEN-absent}"`;
+    const functions = "cat() { printf shell-function; }; read() { __openrig_token=shell-function; }; node() { printf shell-function; };";
+    const run = (tokenFile: string) => exec(shell, ["-c", `${functions} ${claudeSeatTokenStep({ label: "work", tokenFile }, shellQuote)} && ${report}`],
+      { env: { PATH: bin, HOME: root, ZDOTDIR: root, NODE_OPTIONS: "--require /no-such-dir-openrig/preload.js" }, timeout: 5000 });
+
+    expect(claudeSeatTokenStep({ label: "work", tokenFile: "/x" }, shellQuote)).not.toMatch(/\bcat\b/);
+    for (const contents of [SYNTHETIC, `${SYNTHETIC}\n`]) {
+      const tokenFile = path.join(root, "claude-work.token"); writeFileSync(tokenFile, contents, { mode: 0o600 });
+      expect((await run(tokenFile)).stdout).toBe(SYNTHETIC);
+    }
+    expect(existsSync(calls)).toBe(false);
+    // A missing file falls back as before: only the notice on stderr, no shell or Node error.
+    const none = await run(path.join(root, "missing.token"));
+    expect(none.stdout).toBe("absent");
+    expect(none.stderr.trim().split("\n")).toEqual([expect.stringContaining("wasn't applied")]);
+  });
+
   // Each token here is named by where it comes from. A seat on its default login has no token of its own, and the daemon
   // forwards none here, so the only token is one its pane shell exports (its startup files, for example after
   // `claude setup-token`). That is its login, as on a launch without an explicit permission mode.
