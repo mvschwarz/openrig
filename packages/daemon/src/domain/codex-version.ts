@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { withoutTmuxCredentialEnv } from "../adapters/tmux-credential-env.js";
 import { readPlatformEnv } from "./platform-env.js";
@@ -8,11 +8,15 @@ import {
   resolveLaunchWrapperArgv,
   type SeatLaunchEnvironment,
 } from "./seat-launch-environment.js";
+import { ACCOUNT_HOME_PROVIDER_ENV } from "./seat-runtime-home.js";
 import { prepareWindowsJobProcess } from "./windows-job-process.js";
 import { resolveWindowsProviderCommand } from "./windows-provider-command.js";
 
 const DEFAULT_VERSION_TIMEOUT_MS = 10_000;
-const VERSION_PATTERN = /(\d+\.\d+(?:\.\d+)?(?:[a-z])?)/;
+const MAX_PROBE_OUTPUT_BYTES = 1024 * 1024;
+const CODEX_VERSION_LINE_PATTERN = /^codex(?:-cli)?\s+v?(\d+\.\d+(?:\.\d+)?(?:[a-z]|-[0-9A-Za-z.-]+)?)(?:\s|$)/i;
+const PROVIDER_CREDENTIAL_ENV = new Set<string>(ACCOUNT_HOME_PROVIDER_ENV);
+const PROVIDER_CREDENTIAL_ENV_UPPER = new Set(ACCOUNT_HOME_PROVIDER_ENV.map((key) => key.toUpperCase()));
 
 export interface CodexVersionProbeResult {
   value?: string;
@@ -52,11 +56,16 @@ export function codexResumeKeepsSavedRoots(version?: string): boolean {
 function parseCodexVersionOutput(output: string): { version?: string; rawValue?: string } {
   const trimmed = output.trim();
   if (!trimmed) return {};
-  const match = VERSION_PATTERN.exec(trimmed);
-  return match ? { version: match[1] } : { rawValue: trimmed };
+  const versions = new Set<string>();
+  for (const line of trimmed.split(/\r?\n/)) {
+    const match = CODEX_VERSION_LINE_PATTERN.exec(line.trim());
+    if (match?.[1]) versions.add(match[1]);
+  }
+  if (versions.size === 1) return { version: [...versions][0] };
+  return { rawValue: trimmed };
 }
 
-/** Build the scrubbed environment for probing `codex --version`, matching `codexPluginChildEnv` credential boundaries. */
+/** Build the scrubbed environment for probing `codex --version`, matching `codexPluginChildEnv` and isolated-account credential boundaries. */
 export function buildProbeEnv(
   baseEnv: Readonly<Record<string, string | undefined>> | undefined,
   searchPath: string | undefined,
@@ -70,6 +79,11 @@ export function buildProbeEnv(
     }
   }
   const env: NodeJS.ProcessEnv = { ...withoutTmuxCredentialEnv(merged) };
+  for (const key of Object.keys(env)) {
+    if (platform === "win32" ? PROVIDER_CREDENTIAL_ENV_UPPER.has(key.toUpperCase()) : PROVIDER_CREDENTIAL_ENV.has(key)) {
+      delete env[key];
+    }
+  }
   if (searchPath !== undefined) {
     if (platform === "win32") {
       for (const key of Object.keys(env)) {
@@ -145,39 +159,113 @@ export async function probeCodexVersion(query: CodexVersionQuery): Promise<Codex
   }
 
   let deadline: ReturnType<typeof setTimeout> | undefined;
+  let posixPid: number | undefined;
+  let timedOut = false;
+  let closed = false;
+  const killPosixGroup = () => {
+    if (platform === "win32" || posixPid === undefined) return;
+    try { process.kill(-posixPid, "SIGKILL"); } catch { /* already exited */ }
+  };
   try {
     const stdout = await new Promise<string>((resolve, reject) => {
-      deadline = setTimeout(() => reject(new Error(`codex --version timed out after ${timeoutMs} ms`)), timeoutMs);
-      const child = execFile(
-        job?.file ?? file,
-        job?.args ?? args,
-        {
-          env,
-          cwd,
-          ...job?.options,
-          timeout: timeoutMs,
-          killSignal: "SIGKILL",
-          windowsHide: true,
-          encoding: "utf-8",
-          maxBuffer: 1024 * 1024,
-        },
-        (error, out) => {
-          const missingCwd = ((error as NodeJS.ErrnoException | null)?.code === "ENOENT" || /\bENOENT\b/.test(String(error?.message)))
-            && !existsSync(cwd);
-          if (error) {
-            reject(
-              error.killed
-                ? new Error(`codex --version timed out after ${timeoutMs} ms`)
-                : missingCwd
-                  ? new Error(`the seat's working directory ${cwd} doesn't exist`)
-                  : error,
-            );
-          } else {
-            resolve(String(out ?? ""));
-          }
-        },
-      );
-      child?.once("close", () => job?.dispose());
+      let settled = false;
+      const finishResolve = (out: string) => {
+        if (settled) return;
+        settled = true;
+        resolve(out);
+      };
+      const finishReject = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      };
+      deadline = setTimeout(() => {
+        timedOut = true;
+        killPosixGroup();
+        finishReject(new Error(`codex --version timed out after ${timeoutMs} ms`));
+      }, timeoutMs);
+      if (platform === "win32") {
+        const child = execFile(
+          job?.file ?? file,
+          job?.args ?? args,
+          {
+            env,
+            cwd,
+            ...job?.options,
+            timeout: timeoutMs,
+            killSignal: "SIGKILL",
+            windowsHide: true,
+            encoding: "utf-8",
+            maxBuffer: MAX_PROBE_OUTPUT_BYTES,
+          },
+          (error, out) => {
+            closed = true;
+            const missingCwd = ((error as NodeJS.ErrnoException | null)?.code === "ENOENT" || /\bENOENT\b/.test(String(error?.message)))
+              && !existsSync(cwd);
+            if (error) {
+              finishReject(
+                error.killed
+                  ? new Error(`codex --version timed out after ${timeoutMs} ms`)
+                  : missingCwd
+                    ? new Error(`the seat's working directory ${cwd} doesn't exist`)
+                    : error,
+              );
+            } else {
+              finishResolve(String(out ?? ""));
+            }
+          },
+        );
+        child?.once("close", () => {
+          closed = true;
+          job?.dispose();
+        });
+        return;
+      }
+
+      const child = spawn(file, args, {
+        env,
+        cwd,
+        stdio: ["ignore", "pipe", "pipe"],
+        detached: true,
+        windowsHide: true,
+      });
+      posixPid = child.pid;
+      let stdoutText = "";
+      let stderrText = "";
+      let outputBytes = 0;
+      const appendChunk = (chunk: string, isStdout: boolean) => {
+        outputBytes += Buffer.byteLength(chunk);
+        if (outputBytes > MAX_PROBE_OUTPUT_BYTES) {
+          killPosixGroup();
+          finishReject(new Error("codex --version output exceeded maxBuffer"));
+          return;
+        }
+        if (isStdout) stdoutText += chunk;
+        else stderrText += chunk;
+      };
+      child.stdout?.setEncoding("utf8");
+      child.stderr?.setEncoding("utf8");
+      child.stdout?.on("data", (chunk: string) => appendChunk(chunk, true));
+      child.stderr?.on("data", (chunk: string) => appendChunk(chunk, false));
+      child.once("error", (error) => {
+        closed = true;
+        killPosixGroup();
+        const missingCwd = ((error as NodeJS.ErrnoException).code === "ENOENT" || /\bENOENT\b/.test(String(error.message)))
+          && !existsSync(cwd);
+        finishReject(missingCwd ? new Error(`the seat's working directory ${cwd} doesn't exist`) : error);
+      });
+      child.once("close", (code, signal) => {
+        closed = true;
+        if (timedOut) return;
+        if (code === 0 && signal === null) {
+          finishResolve(stdoutText);
+          return;
+        }
+        const detail = [stderrText.trim(), stdoutText.trim()].filter(Boolean).join("\n");
+        finishReject(new Error(
+          `codex --version failed (${signal ? `signal ${signal}` : `exit ${code}`})${detail ? `: ${detail}` : ""}`,
+        ));
+      });
     });
     const parsed = parseCodexVersionOutput(stdout);
     if (parsed.version) return { value: parsed.version };
@@ -191,6 +279,7 @@ export async function probeCodexVersion(query: CodexVersionQuery): Promise<Codex
     return { error: firstLine(error) };
   } finally {
     clearTimeout(deadline);
+    if (timedOut || !closed) killPosixGroup();
     job?.dispose();
   }
 }

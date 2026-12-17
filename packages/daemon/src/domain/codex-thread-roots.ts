@@ -1,14 +1,24 @@
 import fs from "node:fs";
 import nodePath from "node:path";
 import Database from "better-sqlite3";
+import { shellQuote } from "../adapters/shell-quote.js";
+import {
+  codexEnvelopeArgs,
+  parseCodexPermissionEnvelope,
+  type CodexPermissionEnvelope,
+} from "./codex-rebuild-permissions.js";
 import { resolveCodexDbPaths } from "./codex-thread-id.js";
 import { findNativeRecord } from "./native-session-history.js";
 
 const MAX_SCAN_BYTES = 1024 * 1024;
 
 export type CodexThreadSavedRoots =
-  | { state: "explicit"; roots: string[]; cwd?: string }
+  | { state: "explicit"; roots: string[]; cwd?: string; fromOverride?: boolean }
   | { state: "missing_metadata"; roots: string[]; cwd?: string }
+  | { state: "unavailable"; reason: string };
+
+export type CodexThreadSavedPolicy =
+  | { state: "observed"; envelope: CodexPermissionEnvelope }
   | { state: "unavailable"; reason: string };
 
 function parseStringArray(value: unknown): string[] | undefined {
@@ -95,19 +105,16 @@ function readRolloutSavedRoots(
   }
 }
 
-/**
- * Inspect what workspace roots Codex >= 0.178.0 will restore for `threadId` from its saved state/rollout
- * in `codexHome`. Explicit arrays (including `[]`) are preserved; missing root metadata falls back to `cwd`.
- */
-export function inspectCodexThreadSavedRoots(
-  threadId: string | undefined,
-  codexHome: string | undefined,
-  fallbackCwd: string,
-): CodexThreadSavedRoots {
-  const id = threadId?.trim();
-  if (!id) return { state: "unavailable", reason: "no thread id was given" };
-  if (!codexHome?.trim()) return { state: "unavailable", reason: "Codex home is unknown" };
-
+function locateCodexThreadRecord(
+  id: string,
+  codexHome: string,
+): {
+  dbRowFound: boolean;
+  dbCwd?: string;
+  dbRoots?: string[];
+  rolloutPath?: string;
+  recordLookup: string | "absent" | "unknown";
+} {
   let dbRowFound = false;
   let dbRolloutPath: string | undefined;
   let dbCwd: string | undefined;
@@ -152,6 +159,23 @@ export function inspectCodexThreadSavedRoots(
     recordLookup = findNativeRecord(codexHome, "codex", id);
     if (recordLookup !== "absent" && recordLookup !== "unknown") rolloutPath = recordLookup;
   }
+  return { dbRowFound, dbCwd, dbRoots, rolloutPath, recordLookup };
+}
+
+/**
+ * Inspect what workspace roots Codex >= 0.178.0 will restore for `threadId` from its saved state/rollout
+ * in `codexHome`. Explicit arrays (including `[]`) are preserved; missing root metadata falls back to `cwd`.
+ */
+export function inspectCodexThreadSavedRoots(
+  threadId: string | undefined,
+  codexHome: string | undefined,
+  fallbackCwd: string,
+): CodexThreadSavedRoots {
+  const id = threadId?.trim();
+  if (!id) return { state: "unavailable", reason: "no thread id was given" };
+  if (!codexHome?.trim()) return { state: "unavailable", reason: "Codex home is unknown" };
+
+  const { dbRowFound, dbCwd, dbRoots, rolloutPath, recordLookup } = locateCodexThreadRecord(id, codexHome);
 
   let metaFound = false;
   let metaCwd: string | undefined;
@@ -173,6 +197,12 @@ export function inspectCodexThreadSavedRoots(
   if (explicitRoots !== undefined) {
     return { state: "explicit", roots: explicitRoots, cwd: metaCwd ?? dbCwd };
   }
+  if (rolloutError || (!metaFound && recordLookup === "unknown")) {
+    return {
+      state: "unavailable",
+      reason: rolloutError ?? "sessions directory could not be read",
+    };
+  }
   if (metaFound || dbRowFound) {
     const effectiveCwd = metaCwd ?? dbCwd ?? fallbackCwd;
     return {
@@ -183,8 +213,134 @@ export function inspectCodexThreadSavedRoots(
   }
   return {
     state: "unavailable",
-    reason: rolloutError ?? (recordLookup === "unknown" ? "sessions directory could not be read" : "saved thread record was not found"),
+    reason: "saved thread record was not found",
   };
+}
+
+function readRolloutSavedPolicy(rolloutPath: string, threadId: string): CodexThreadSavedPolicy {
+  let fd: number;
+  try {
+    fd = fs.openSync(rolloutPath, "r");
+  } catch (error) {
+    return { state: "unavailable", reason: (error as Error).message.split("\n")[0] ?? "rollout could not be opened" };
+  }
+  try {
+    const size = fs.fstatSync(fd).size;
+    const headBuf = Buffer.alloc(Math.min(size, MAX_SCAN_BYTES));
+    if (headBuf.length > 0) fs.readSync(fd, headBuf, 0, headBuf.length, 0);
+    const rawHeadLines = headBuf.toString("utf8").split("\n");
+    if (size > MAX_SCAN_BYTES && rawHeadLines.length > 1) rawHeadLines.pop();
+    const headLines = rawHeadLines.filter((line) => line.trim().length > 0);
+    if (headLines.length > 0) {
+      try {
+        const first = JSON.parse(headLines[0]!) as { type?: unknown; payload?: Record<string, unknown> };
+        if (first?.type === "session_meta") {
+          const payloadId = typeof first.payload?.id === "string" ? first.payload.id : undefined;
+          if (payloadId && payloadId !== threadId) {
+            return { state: "unavailable", reason: `rollout metadata belongs to thread ${payloadId}, not ${threadId}` };
+          }
+        }
+      } catch (error) {
+        return { state: "unavailable", reason: (error as Error).message.split("\n")[0] ?? "rollout header could not be parsed" };
+      }
+    }
+
+    const scanTurnContext = (lines: readonly string[]): CodexThreadSavedPolicy | undefined => {
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const line = lines[i]!;
+        if (!line.includes('"turn_context"')) continue;
+        let entry: { type?: unknown; payload?: unknown };
+        try {
+          entry = JSON.parse(line) as { type?: unknown; payload?: unknown };
+        } catch {
+          continue;
+        }
+        if (entry?.type !== "turn_context") continue;
+        const envelope = parseCodexPermissionEnvelope(entry.payload);
+        if (!envelope) {
+          return { state: "unavailable", reason: "parent thread turn_context uses an unsupported or incomplete permission policy" };
+        }
+        return { state: "observed", envelope };
+      }
+      return undefined;
+    };
+
+    if (size > MAX_SCAN_BYTES) {
+      const start = Math.max(0, size - MAX_SCAN_BYTES);
+      const tailBuf = Buffer.alloc(size - start);
+      fs.readSync(fd, tailBuf, 0, tailBuf.length, start);
+      const lines = tailBuf.toString("utf8").split("\n");
+      if (start > 0) lines.shift();
+      const tailResult = scanTurnContext(lines.filter((line) => line.trim().length > 0));
+      if (tailResult) return tailResult;
+    }
+
+    const headResult = scanTurnContext(headLines);
+    if (headResult) return headResult;
+    return { state: "unavailable", reason: "parent thread has no saved turn_context permission policy" };
+  } catch (error) {
+    return { state: "unavailable", reason: (error as Error).message.split("\n")[0] ?? "rollout could not be read" };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** Inspect the saved `turn_context` permission policy of `threadId` in `codexHome`. */
+export function inspectCodexThreadSavedPolicy(
+  threadId: string | undefined,
+  codexHome: string | undefined,
+): CodexThreadSavedPolicy {
+  const id = threadId?.trim();
+  if (!id) return { state: "unavailable", reason: "no parent thread id was given" };
+  if (!codexHome?.trim()) return { state: "unavailable", reason: "Codex home is unknown" };
+  const { rolloutPath, recordLookup } = locateCodexThreadRecord(id, codexHome);
+  if (!rolloutPath) {
+    return {
+      state: "unavailable",
+      reason: recordLookup === "unknown" ? "sessions directory could not be read" : "saved thread record was not found",
+    };
+  }
+  return readRolloutSavedPolicy(rolloutPath, id);
+}
+
+type WorkspaceWritePolicy = Extract<CodexPermissionEnvelope["sandboxPolicy"], { type: "workspace-write" }>;
+
+/** Return the `sandbox_workspace_write` fields that differ between `saved` and `requested`. */
+export function codexWorkspaceWritePolicyMismatches(
+  saved: WorkspaceWritePolicy,
+  requested: WorkspaceWritePolicy,
+): string[] {
+  const mismatches: string[] = [];
+  if (saved.network_access !== requested.network_access) mismatches.push("network_access");
+  if (saved.exclude_tmpdir_env_var !== requested.exclude_tmpdir_env_var) mismatches.push("exclude_tmpdir_env_var");
+  if (saved.exclude_slash_tmp !== requested.exclude_slash_tmp) mismatches.push("exclude_slash_tmp");
+  const savedSet = new Set((saved.writable_roots ?? []).map(canonicalRoot));
+  const reqSet = new Set((requested.writable_roots ?? []).map(canonicalRoot));
+  if (savedSet.size !== reqSet.size || [...reqSet].some((root) => !savedSet.has(root))) {
+    mismatches.push("writable_roots");
+  }
+  return mismatches;
+}
+
+/** Format envelope arguments, optionally omitting `writable_roots` or the entire `sandbox_workspace_write` table on Codex >= 0.178.0. */
+export function codexEnvelopeArgsForPolicy(
+  envelope: CodexPermissionEnvelope,
+  workspaceTable: "all" | "without_writable_roots" | "none",
+): string {
+  if (workspaceTable === "all") return codexEnvelopeArgs(envelope);
+  const policy = envelope.sandboxPolicy;
+  let args = ` -s ${policy.type} -a ${envelope.approvalPolicy}`;
+  if (policy.type === "workspace-write" && workspaceTable === "without_writable_roots") {
+    const fields = {
+      network_access: policy.network_access,
+      exclude_tmpdir_env_var: policy.exclude_tmpdir_env_var,
+      exclude_slash_tmp: policy.exclude_slash_tmp,
+    };
+    for (const [key, value] of Object.entries(fields)) {
+      args += ` -c ${shellQuote(`sandbox_workspace_write.${key}=${JSON.stringify(value)}`)}`;
+    }
+  }
+  return args;
 }
 
 /** Return unique `expectedRoots` that are absent from `restoredRoots` (comparing canonical paths). */
@@ -219,6 +375,12 @@ export function codexOmittedRootsWarning(opts: {
   const missing = findMissingCodexRoots(uniqueExpected, opts.saved.roots);
   if (missing.length === 0) return undefined;
   if (opts.saved.state === "explicit") {
+    if (opts.saved.fromOverride) {
+      if (opts.saved.roots.length === 0) {
+        return `Codex ${opts.codexVersion} omits --add-dir on ${opts.action}, and this launch sets sandbox_workspace_write.writable_roots=[], so Codex will restore no extra writable roots instead of: ${missing.join(", ")}.`;
+      }
+      return `Codex ${opts.codexVersion} omits --add-dir on ${opts.action}, and this launch sets sandbox_workspace_write.writable_roots=${JSON.stringify(opts.saved.roots)}, which does not include: ${missing.join(", ")}.`;
+    }
     if (opts.saved.roots.length === 0) {
       return `Codex ${opts.codexVersion} omits --add-dir on ${opts.action}, and thread ${threadLabel} has an empty saved runtime_workspace_roots list ([]), so Codex will restore no roots instead of: ${missing.join(", ")}.`;
     }

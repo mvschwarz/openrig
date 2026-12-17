@@ -11,7 +11,7 @@ import { execRuntimeProbe } from "./runtime-probe-exec.js";
 import { shellQuote } from "./shell-quote.js";
 import { codexPostureArg } from "./yolo-mode.js";
 import { observeCodexSandbox } from "../domain/permission-drift.js";
-import { codexMemberLaunch, withSeatGitDirs, type CodexMemberPermissions } from "../domain/codex-member-permissions.js";
+import { codexMemberEnvelope, codexMemberLaunch, withSeatGitDirs, type CodexMemberPermissions } from "../domain/codex-member-permissions.js";
 import { codexPolicyWarning, resolveCodexFilesystemHome, verifyCodexFilesystemPolicy, type CodexFilesystemVerifier } from "../domain/codex-filesystem-preflight.js";
 import { unknownDaemonSupportMessage, type CodexDaemonSupportDetector } from "../domain/codex-daemon-support.js";
 import { codexNetworkDefaultArg, readCodexGuidanceIfNeeded, type CodexNetworkDefaultReader } from "../domain/codex-network-default.js";
@@ -21,7 +21,12 @@ import {
   unknownCodexVersionAddDirWarning,
   type CodexVersionProbeResult,
 } from "../domain/codex-version.js";
-import { codexOmittedRootsWarning, inspectCodexThreadSavedRoots } from "../domain/codex-thread-roots.js";
+import {
+  codexEnvelopeArgsForPolicy,
+  codexOmittedRootsWarning,
+  inspectCodexThreadSavedRoots,
+  type CodexThreadSavedRoots,
+} from "../domain/codex-thread-roots.js";
 
 const CODEX_TYPES = new Set(["codex_id", "codex_last"]);
 const SHELL_COMMANDS = new Set(["bash", "fish", "nu", "sh", "tmux", "zsh"]);
@@ -163,12 +168,12 @@ export class CodexResumeAdapter {
 
     const profileArg = codexConfigProfile ? ` -p ${shellQuote(codexConfigProfile)}` : "";
     const choice = permissions ? codexMemberLaunch(permissions) : undefined;
-    const posture = choice ? profileArg + choice.args : codexPostureArg(profileArg, process.env, resolvedPosture);
+    const rawPosture = choice ? profileArg + choice.args : codexPostureArg(profileArg, process.env, resolvedPosture);
     const unverifiedGuidance = wrapped ? "the launch wrapper can change the effective configuration"
-      : profileArg && (choice || posture === profileArg) ? `the launch selects Codex profile ${codexConfigProfile}`
+      : profileArg && (choice || rawPosture === profileArg) ? `the launch selects Codex profile ${codexConfigProfile}`
       : undefined;
     if (codexGuidance && unverifiedGuidance) codexGuidance.configuration = { reason: unverifiedGuidance };
-    const appliedLaunch = choice ? choice.observation : observeCodexSandbox(posture);
+    const appliedLaunch = choice ? choice.observation : observeCodexSandbox(rawPosture);
     if (policyWarning) appliedLaunch.reason = policyWarning;
     const resolvedAccountHome = (accountHome || undefined)
       ?? (nodeId ? this.options.seatLaunchEnvironment?.accountHome?.(nodeId, "codex") : undefined);
@@ -185,6 +190,19 @@ export class CodexResumeAdapter {
     const codexVersionResult: CodexVersionProbeResult = typeof rawVersion === "string"
       ? { value: rawVersion }
       : (rawVersion ?? {});
+    const omitResumeAddDirs = codexResumeKeepsSavedRoots(codexVersionResult.value);
+    const workspaceWriteMember = permissions && !("filesystem" in permissions) && permissions.sandbox === "workspace-write"
+      ? permissions : undefined;
+    let posture = rawPosture;
+    let explicitResumeRoots: string[] | undefined;
+    if (omitResumeAddDirs && workspaceWriteMember) {
+      const requestedRoots = workspaceWriteMember.writable_roots ?? [];
+      if (requestedRoots.length === 0) {
+        posture = profileArg + codexEnvelopeArgsForPolicy(codexMemberEnvelope(workspaceWriteMember), "without_writable_roots");
+      } else {
+        explicitResumeRoots = [...requestedRoots];
+      }
+    }
     const conversationPlugin = await this.options.conversationPluginOff?.(
       codexHome,
       { cwd, ...(codexConfigProfile ? { profile: codexConfigProfile } : {}) },
@@ -216,19 +234,23 @@ export class CodexResumeAdapter {
     const ownRoots = plainFloor
       ? [...(await this.options.resolveGitAddDirs?.(cwd) ?? []), this.options.prepareSeatFolder?.(tmuxSessionName)] : [];
     const expectedAddDirs = [...teamWorkspaceRoots, ...ownRoots].filter((root): root is string => !!root);
-    const omitResumeAddDirs = codexResumeKeepsSavedRoots(codexVersionResult.value);
     const resumeWarnings: string[] = [];
     if (omitResumeAddDirs) {
+      const saved: CodexThreadSavedRoots = explicitResumeRoots !== undefined
+        ? { state: "explicit", roots: explicitResumeRoots, cwd, fromOverride: true }
+        : wrapped
+          ? { state: "unavailable", reason: "launch_wrapper may change the effective CODEX_HOME" }
+          : inspectCodexThreadSavedRoots(
+              resumeType === "codex_id" ? resumeToken ?? undefined : undefined,
+              effectiveCodexHome ?? this.options.seatLaunchEnvironment?.codexProbeContext?.().codexHome ?? resolveCodexFilesystemHome(),
+              cwd,
+            );
       const missingRootsNote = codexOmittedRootsWarning({
         action: "resume",
         codexVersion: codexVersionResult.value ?? "0.178.0",
         threadId: resumeType === "codex_id" ? resumeToken ?? undefined : undefined,
         expectedRoots: expectedAddDirs,
-        saved: inspectCodexThreadSavedRoots(
-          resumeType === "codex_id" ? resumeToken ?? undefined : undefined,
-          effectiveCodexHome ?? this.options.seatLaunchEnvironment?.codexProbeContext?.().codexHome ?? resolveCodexFilesystemHome(),
-          cwd,
-        ),
+        saved,
       });
       if (missingRootsNote) resumeWarnings.push(missingRootsNote);
     } else if (this.options.codexVersion) {

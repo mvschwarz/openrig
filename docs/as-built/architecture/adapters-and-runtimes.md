@@ -240,17 +240,25 @@ Codex is older than `0.178.0` (or its version is unknown, in which case resume
 and fork emit a warning naming the unknown version when `--add-dir` is kept).
 Codex `>= 0.178.0` preserves each thread's saved workspace roots on resume and
 refuses `--add-dir` on both `resume` and `fork` (and refuses
-`-c sandbox_workspace_write.network_access=true` on `fork`), so on `>= 0.178.0`
-resume omits `--add-dir`, fork omits both `--add-dir` and
-`-c sandbox_workspace_write.network_access=true`, and fresh launches keep them.
+`sandbox_workspace_write` overrides on `fork`), so on `>= 0.178.0`
+resume omits `--add-dir` (and omits `sandbox_workspace_write.writable_roots=[]`
+when inheriting saved roots), fork omits `--add-dir`,
+`-c sandbox_workspace_write.network_access=true`, and legacy `workspace-write`
+envelope overrides when the parent thread's saved `turn_context` policy
+preserves them (refusing incompatible or unverified policies before dispatch),
+and fresh launches keep them.
 Codex version is resolved for the seat's own launch binary, `launch_wrapper`,
 `PATH`, `CODEX_HOME`, and working directory (`packages/daemon/src/domain/codex-version.ts`)
+with provider credentials scrubbed and POSIX process-group cleanup on timeout,
 rather than running `codex --version` in the daemon's environment or on every
 hooks-settings read. When `--add-dir` is omitted on `>= 0.178.0`, OpenRig
-compares expected roots against what the thread will restore
-(`packages/daemon/src/domain/codex-thread-roots.ts`: `runtime_workspace_roots`,
-with missing metadata falling back to `cwd` and an explicitly empty `[]` staying
-empty) and warns about any missing roots rather than silently dropping them.
+compares expected roots (re-derived from seat policy on flagless restarts)
+against what the launch or thread will restore
+(`packages/daemon/src/domain/codex-thread-roots.ts`: explicit `writable_roots`
+override when emitted, otherwise saved `runtime_workspace_roots` with readable
+missing metadata falling back to `cwd` and unreadable rollouts or
+`launch_wrapper` homes reported as unverified) and warns about any missing roots
+rather than silently dropping them.
 
 ### ClaudeCodeAdapter (`claude-code-adapter.ts:55`)
 

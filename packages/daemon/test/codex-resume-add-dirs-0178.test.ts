@@ -6,7 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CodexResumeAdapter } from "../src/adapters/codex-resume.js";
 import { CodexRuntimeAdapter, type CodexAdapterFsOps } from "../src/adapters/codex-runtime-adapter.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
-import { buildProbeEnv, createCodexVersionDetector } from "../src/domain/codex-version.js";
+import { buildProbeEnv, createCodexVersionDetector, probeCodexVersion } from "../src/domain/codex-version.js";
+import { inspectCodexThreadSavedRoots } from "../src/domain/codex-thread-roots.js";
 import type { NodeBinding } from "../src/domain/runtime-adapter.js";
 import { SeatLaunchEnvironment } from "../src/domain/seat-launch-environment.js";
 import { provenCodexResume } from "./helpers/codex-resume-proof.js";
@@ -1051,4 +1052,450 @@ describe("mvschwarz/openrig#5016: daemon startup refreshes cached Codex version 
       await closeComposedDaemon(daemon);
     }
   }, 60000);
+});
+
+describe("mvschwarz/openrig#5052: review remediation regression tests", () => {
+  function writeRolloutWithTurnContext(
+    codexHome: string,
+    threadId: string,
+    sessionMetaPayload: Record<string, unknown>,
+    turnContextPayload: Record<string, unknown> | null,
+  ): string {
+    const rolloutPath = writeRollout(codexHome, threadId, sessionMetaPayload);
+    if (turnContextPayload !== null) {
+      fs.appendFileSync(
+        rolloutPath,
+        JSON.stringify({ timestamp: "2026-04-01T00:00:05.000Z", type: "turn_context", payload: turnContextPayload }) + "\n",
+      );
+    }
+    return rolloutPath;
+  }
+
+  it("handles authored and carried workspace-write envelopes on Codex 0.178.0 forks while preserving 0.177.4", async () => {
+    const codexHome = nodePath.join(tmpDir, "fork-env-home");
+    const cwd = nodePath.join(tmpDir, "fork-env-cwd");
+    fs.mkdirSync(cwd, { recursive: true });
+    const matchingPolicy = {
+      type: "workspace-write",
+      writable_roots: [],
+      network_access: false,
+      exclude_tmpdir_env_var: false,
+      exclude_slash_tmp: false,
+    };
+    writeRolloutWithTurnContext(
+      codexHome,
+      "parent-match",
+      { cwd, runtime_workspace_roots: [cwd, GIT_DIR_ROOT, SEAT_FOLDER_ROOT, QUEUE_STATE_ROOT] },
+      { cwd, approval_policy: "never", sandbox_policy: matchingPolicy },
+    );
+    writeRolloutWithTurnContext(
+      codexHome,
+      "parent-mismatch",
+      { cwd, runtime_workspace_roots: [cwd] },
+      { cwd, approval_policy: "never", sandbox_policy: { ...matchingPolicy, network_access: true } },
+    );
+
+    const authoredPerms = {
+      sandbox: "workspace-write" as const,
+      approval: "never" as const,
+      network_access: false,
+      writable_roots: [],
+      exclude_tmpdir_env_var: false,
+      exclude_slash_tmp: false,
+    };
+    const v0178 = makeAdapter("0.178.0", undefined, { codexHome });
+
+    // Matching saved policy omits -c sandbox_workspace_write.* on 0.178.0 fork.
+    const okAuthored = await v0178.adapter.launchHarness(
+      { ...makeBinding(), cwd, codexPermissions: authoredPerms },
+      { name: "dev-impl@demo", forkSource: { kind: "native_id", value: "parent-match", pendingIdAllowed: true } },
+    );
+    expect(okAuthored.ok).toBe(true);
+    const cmdAuthored = v0178.sentCommands()[0]!;
+    expect(cmdAuthored).toContain(" -s workspace-write -a never");
+    expect(cmdAuthored).toContain(" fork 'parent-match'");
+    expect(cmdAuthored).not.toContain("sandbox_workspace_write.");
+    expect(cmdAuthored).not.toContain("--add-dir");
+
+    // Handover carrying codexRebuildPermissions also omits sandbox_workspace_write.* when saved policy matches.
+    const carriedEnvelope = { approvalPolicy: "never" as const, sandboxPolicy: matchingPolicy };
+    const v0178Carried = makeAdapter("0.178.0", undefined, { codexHome });
+    const okCarried = await v0178Carried.adapter.launchHarness(
+      { ...makeBinding(), cwd, codexRebuildPermissions: carriedEnvelope },
+      { name: "dev-impl@demo", forkSource: { kind: "native_id", value: "parent-match", pendingIdAllowed: true } },
+    );
+    expect(okCarried.ok).toBe(true);
+    expect(v0178Carried.sentCommands()[0]).not.toContain("sandbox_workspace_write.");
+
+    // Mismatched saved policy refuses before dispatch without sending anything to tmux.
+    const v0178Mismatch = makeAdapter("0.178.0", undefined, { codexHome });
+    const refused = await v0178Mismatch.adapter.launchHarness(
+      { ...makeBinding(), cwd, codexPermissions: authoredPerms },
+      { name: "dev-impl@demo", forkSource: { kind: "native_id", value: "parent-mismatch", pendingIdAllowed: true } },
+    );
+    expect(refused.ok).toBe(false);
+    if (!refused.ok) expect(refused.error).toContain("network_access");
+    expect(v0178Mismatch.sentCommands()).toHaveLength(0);
+
+    // Unreadable/missing parent thread policy also refuses before dispatch.
+    const refusedMissing = await v0178Mismatch.adapter.launchHarness(
+      { ...makeBinding(), cwd, codexRebuildPermissions: carriedEnvelope },
+      { name: "dev-impl@demo", forkSource: { kind: "native_id", value: "parent-absent", pendingIdAllowed: true } },
+    );
+    expect(refusedMissing.ok).toBe(false);
+    expect(v0178Mismatch.sentCommands()).toHaveLength(0);
+
+    // Older Codex 0.177.4 keeps the existing envelope arguments unchanged.
+    const v0177 = makeAdapter("0.177.4", undefined, { codexHome });
+    const okOlder = await v0177.adapter.launchHarness(
+      { ...makeBinding(), cwd, codexPermissions: authoredPerms },
+      { name: "dev-impl@demo", forkSource: { kind: "native_id", value: "parent-mismatch", pendingIdAllowed: true } },
+    );
+    expect(okOlder.ok).toBe(true);
+    expect(v0177.sentCommands()[0]).toContain("sandbox_workspace_write.network_access=false");
+    expect(v0177.sentCommands()[0]).toContain("--add-dir");
+  });
+
+  it("accounts for writable_roots overrides on 0.178.0 resume and omits empty default replacement list", async () => {
+    vi.stubEnv("OPENRIG_SHARED_DOCS_ROOT", "/shared");
+    const codexHome = nodePath.join(tmpDir, "resume-roots-home");
+    const cwd = nodePath.join(tmpDir, "resume-roots-cwd");
+    fs.mkdirSync(cwd, { recursive: true });
+    writeRollout(codexHome, "thread-full", {
+      cwd,
+      runtime_workspace_roots: [cwd, GIT_DIR_ROOT, SEAT_FOLDER_ROOT, QUEUE_STATE_ROOT],
+    });
+
+    const emptyDefaultPerms = {
+      sandbox: "workspace-write" as const,
+      approval: "never" as const,
+      network_access: false,
+      writable_roots: [],
+      exclude_tmpdir_env_var: false,
+      exclude_slash_tmp: false,
+    };
+
+    // 1. Authored workspace-write with empty writable_roots inherits saved roots instead of replacing with [].
+    const v0178 = makeAdapter("0.178.0", "thread-full", {
+      codexHome,
+    });
+    const inherited = await v0178.adapter.launchHarness(
+      { ...makeBinding(), cwd, teamPermissionDefault: false, codexPermissions: emptyDefaultPerms },
+      { name: "dev-impl@demo", resumeToken: "thread-full" },
+    );
+    expect(inherited.ok).toBe(true);
+    expect(v0178.sentCommands()[0]).not.toContain("sandbox_workspace_write.writable_roots");
+    expect(v0178.sentCommands()[0]).toContain("sandbox_workspace_write.network_access=false");
+    if (inherited.ok) expect(inherited.warnings).toBeUndefined();
+
+    // 2. Authored non-empty writable_roots emits the explicit override and warns using that list, not rollout roots.
+    const explicitPerms = { ...emptyDefaultPerms, writable_roots: ["/custom/only"] };
+    const explicitRes = await v0178.adapter.launchHarness(
+      { ...makeBinding(), cwd, codexPermissions: explicitPerms },
+      { name: "dev-impl@demo", resumeToken: "thread-full" },
+    );
+    expect(explicitRes.ok).toBe(true);
+    expect(v0178.sentCommands()[1]).toContain('sandbox_workspace_write.writable_roots=["/custom/only"]');
+    if (explicitRes.ok) {
+      expect(explicitRes.warnings).toEqual([
+        expect.stringContaining('sandbox_workspace_write.writable_roots=["/custom/only"]'),
+      ]);
+      expect(explicitRes.warnings![0]).toContain(GIT_DIR_ROOT);
+      expect(explicitRes.warnings![0]).toContain(SEAT_FOLDER_ROOT);
+    }
+
+    // 3. Carried codexRebuildPermissions with writable_roots: [] on buildResumeCommand warns using [] even if rollout has roots.
+    const carriedEmpty = await v0178.adapter.buildResumeCommand(
+      {
+        ...makeBinding(),
+        cwd,
+        codexRebuildPermissions: {
+          approvalPolicy: "never",
+          sandboxPolicy: {
+            type: "workspace-write",
+            writable_roots: [],
+            network_access: false,
+            exclude_tmpdir_env_var: false,
+            exclude_slash_tmp: false,
+          },
+        },
+      },
+      {
+        name: "dev-impl@demo",
+        resumeToken: "thread-full",
+        running: { networkOverride: false, daemonOptOut: true, nonLoginShell: true, addDirs: [GIT_DIR_ROOT] },
+      },
+    );
+    expect(carriedEmpty.ok).toBe(true);
+    if (carriedEmpty.ok) {
+      expect(carriedEmpty.core).toContain("sandbox_workspace_write.writable_roots=[]");
+      expect(carriedEmpty.warnings).toEqual([
+        expect.stringContaining("sandbox_workspace_write.writable_roots=[]"),
+      ]);
+      expect(carriedEmpty.warnings![0]).toContain(GIT_DIR_ROOT);
+    }
+
+    // 4. CodexResumeAdapter mirrors both behaviors (inherits saved roots when [], warns against explicit override).
+    const { tmux, sentCommands } = makeTmux();
+    const resume = new CodexResumeAdapter(tmux, {
+      codexHome,
+      codexVersion: async () => "0.178.0",
+      resolveGitAddDirs: async () => [GIT_DIR_ROOT],
+      prepareSeatFolder: () => SEAT_FOLDER_ROOT,
+      pollMs: 1,
+      maxWaitMs: 1,
+      sleep: async () => {},
+      listProcesses: () => [],
+    });
+    const legacyInherited = await resume.resume(
+      "dev-impl@demo", "codex_id", "thread-full", cwd, null, undefined, undefined, undefined, undefined, undefined, false, undefined, emptyDefaultPerms,
+    );
+    expect(legacyInherited.ok).toBe(true);
+    expect(sentCommands()[0]).not.toContain("sandbox_workspace_write.writable_roots");
+    if (legacyInherited.ok) expect(legacyInherited.warnings).toBeUndefined();
+
+    const legacyExplicit = await resume.resume(
+      "dev-impl@demo", "codex_id", "thread-full", cwd, null, undefined, undefined, undefined, undefined, undefined, false, undefined, explicitPerms,
+    );
+    expect(legacyExplicit.ok).toBe(true);
+    expect(sentCommands()[1]).toContain('sandbox_workspace_write.writable_roots=["/custom/only"]');
+    if (legacyExplicit.ok) {
+      expect(legacyExplicit.warnings).toEqual([
+        expect.stringContaining('sandbox_workspace_write.writable_roots=["/custom/only"]'),
+      ]);
+      expect(legacyExplicit.warnings![0]).toContain(GIT_DIR_ROOT);
+    }
+  });
+
+  it("retains expected policy roots after flagless 0.178.0 restarts and re-emits them on rollback to 0.177.4", async () => {
+    const codexHome = nodePath.join(tmpDir, "restart-roots-home");
+    const cwd = nodePath.join(tmpDir, "restart-roots-cwd");
+    fs.mkdirSync(cwd, { recursive: true });
+    writeRollout(codexHome, "thread-missing", { cwd, runtime_workspace_roots: [cwd] });
+
+    // Second restart after a flagless 0.178.0 process (running.addDirs = []) still warns about missing policy roots.
+    const v0178 = makeAdapter("0.178.0", "thread-missing", {
+      codexHome,
+      prepareTeamWorkspace: () => [WORKSPACE_ROOT, QUEUE_STATE_ROOT],
+    });
+    const secondRestart = await v0178.adapter.buildResumeCommand(
+      { ...makeBinding(), cwd },
+      {
+        name: "dev-impl@demo",
+        resumeToken: "thread-missing",
+        running: { networkOverride: false, daemonOptOut: true, nonLoginShell: true, addDirs: [] },
+      },
+    );
+    expect(secondRestart.ok).toBe(true);
+    if (secondRestart.ok) {
+      expect(secondRestart.core).not.toContain("--add-dir");
+      expect(secondRestart.warnings).toHaveLength(1);
+      expect(secondRestart.warnings![0]).toContain(GIT_DIR_ROOT);
+      expect(secondRestart.warnings![0]).toContain(SEAT_FOLDER_ROOT);
+      expect(secondRestart.warnings![0]).toContain(WORKSPACE_ROOT);
+    }
+
+    // Rollback to 0.177.4 against the flagless running process re-emits the seat's policy roots.
+    const v0177 = makeAdapter("0.177.4", "thread-missing", {
+      codexHome,
+      prepareTeamWorkspace: () => [WORKSPACE_ROOT, QUEUE_STATE_ROOT],
+    });
+    const rolledBack = await v0177.adapter.buildResumeCommand(
+      { ...makeBinding(), cwd },
+      {
+        name: "dev-impl@demo",
+        resumeToken: "thread-missing",
+        running: { networkOverride: false, daemonOptOut: true, nonLoginShell: true, addDirs: [] },
+      },
+    );
+    expect(rolledBack.ok).toBe(true);
+    if (rolledBack.ok) {
+      for (const dir of ALL_ADD_DIRS) expect(rolledBack.core).toContain(`--add-dir '${dir}'`);
+    }
+  });
+
+  it("reports saved roots as unverified when launch_wrapper can replace CODEX_HOME", async () => {
+    const configuredHome = nodePath.join(tmpDir, "configured-home");
+    const wrapperHome = nodePath.join(tmpDir, "wrapper-home");
+    const binDir = nodePath.join(tmpDir, "wrapper-bin");
+    const cwd = nodePath.join(tmpDir, "wrapper-cwd");
+    const openrigHome = nodePath.join(tmpDir, "wrapper-openrig");
+    for (const dir of [configuredHome, wrapperHome, binDir, cwd, openrigHome]) fs.mkdirSync(dir, { recursive: true });
+
+    // Configured home has all expected roots, while wrapper sets CODEX_HOME to wrapperHome.
+    writeRollout(configuredHome, "thread-wrap", { cwd, runtime_workspace_roots: [cwd, ...ALL_ADD_DIRS] });
+    writeRollout(wrapperHome, "thread-wrap", { cwd, runtime_workspace_roots: [cwd] });
+    writeFakeCodexBin(binDir, "0.178.0");
+    fs.writeFileSync(
+      nodePath.join(binDir, "home-swap"),
+      `#!/bin/sh\nexport CODEX_HOME=${JSON.stringify(wrapperHome)}\nexec "$@"\n`,
+      { mode: 0o755 },
+    );
+
+    const cliPath = nodePath.join(tmpDir, "wrapper-fake-rig");
+    fs.writeFileSync(cliPath, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const envTmux = mockShellCommand({
+      getPaneCommand: vi.fn(async () => "bash"),
+      getSessionEnv: vi.fn(async (session: string, key: string) => (
+        key === "OPENRIG_NODE_ID" ? "n1"
+          : key === "OPENRIG_SESSION_NAME" ? session
+          : key === "OPENRIG_RUNTIME" ? "codex"
+          : "gen-1"
+      )),
+      sendText: vi.fn(async () => ({ ok: true as const })),
+      sendKeys: vi.fn(async () => ({ ok: true as const })),
+      hasSession: vi.fn(async () => true),
+      capturePaneContent: vi.fn(async () => "OpenAI Codex (v0.178.0)\n› Ask Codex to do anything"),
+      getPanePid: vi.fn(async () => null),
+    } as unknown as TmuxAdapter);
+    const env = new SeatLaunchEnvironment(
+      envTmux,
+      { PATH: `${binDir}:${nodePath.dirname(process.execPath)}:/usr/bin:/bin`, OPENRIG_HOME: openrigHome, CODEX_HOME: configuredHome },
+      tmpDir,
+      cliPath,
+      configuredHome,
+    );
+    const detector = createCodexVersionDetector({ seatLaunchEnvironment: env });
+
+    const adapter = new CodexRuntimeAdapter({
+      tmux: makeTmux().tmux,
+      fsOps: makeFsOps(),
+      sleep: async () => {},
+      codexHome: configuredHome,
+      seatLaunchEnvironment: env,
+      detectCodexVersion: detector,
+      resolveGitAddDirs: async () => [GIT_DIR_ROOT],
+      prepareSeatFolder: () => SEAT_FOLDER_ROOT,
+      prepareTeamWorkspace: () => [WORKSPACE_ROOT, QUEUE_STATE_ROOT],
+    });
+    const built = await adapter.buildResumeCommand(
+      { ...makeBinding(), cwd, launchWrapper: ["home-swap"] },
+      {
+        name: "dev-impl@demo",
+        resumeToken: "thread-wrap",
+        running: { networkOverride: false, daemonOptOut: false, nonLoginShell: true, addDirs: ALL_ADD_DIRS },
+        launchShell: "bash",
+      },
+    );
+    expect(built.ok).toBe(true);
+    if (built.ok) {
+      expect(built.warnings).toEqual([expect.stringContaining("launch_wrapper may change the effective CODEX_HOME")]);
+    }
+
+    const { tmux: resumeTmux } = makeTmux();
+    const resume = new CodexResumeAdapter(resumeTmux, {
+      codexHome: configuredHome,
+      seatLaunchEnvironment: env,
+      codexVersion: (seat) => detector(seat ?? {}),
+      resolveGitAddDirs: async () => [GIT_DIR_ROOT],
+      prepareSeatFolder: () => SEAT_FOLDER_ROOT,
+      pollMs: 1,
+      maxWaitMs: 1,
+      sleep: async () => {},
+      listProcesses: () => [],
+    });
+    const resumed = await resume.resume(
+      "dev-impl@demo", "codex_id", "thread-wrap", cwd, null, undefined, undefined, undefined, undefined, undefined, false, undefined, undefined, undefined, ["home-swap"],
+    );
+    expect(resumed.ok).toBe(true);
+    if (resumed.ok) {
+      expect(resumed.warnings).toEqual([expect.stringContaining("launch_wrapper may change the effective CODEX_HOME")]);
+    }
+  });
+
+  it("returns unavailable rather than cwd fallback when rollout cannot be parsed alongside a DB row", () => {
+    const codexHome = nodePath.join(tmpDir, "oversized-rollout-home");
+    const cwd = nodePath.join(tmpDir, "oversized-cwd");
+    fs.mkdirSync(cwd, { recursive: true });
+    const rolloutPath = writeRollout(codexHome, "thread-big-meta", { cwd }, { registerSqlite: true, cwd });
+    // Overwrite with a > 1 MiB first JSONL record so the 1 MiB head read fails to parse.
+    const bigPad = "x".repeat(1024 * 1024 + 64);
+    fs.writeFileSync(
+      rolloutPath,
+      JSON.stringify({ type: "session_meta", payload: { id: "thread-big-meta", cwd, pad: bigPad } }) + "\n",
+    );
+
+    const saved = inspectCodexThreadSavedRoots("thread-big-meta", codexHome, cwd);
+    expect(saved.state).toBe("unavailable");
+  });
+
+  it("parses the codex version line rather than wrapper output, scrubs provider keys, and kills timed-out POSIX descendants", async () => {
+    const binDir = nodePath.join(tmpDir, "probe-bin");
+    fs.mkdirSync(binDir, { recursive: true });
+    writeFakeCodexBin(binDir, "0.177.4");
+
+    // 1. Wrapper printing its own version before codex-cli 0.177.4 must resolve 0.177.4 (not 2.4.0).
+    fs.writeFileSync(
+      nodePath.join(binDir, "banner-wrapper"),
+      "#!/bin/sh\necho 'wrapper 2.4.0'\nexec \"$@\"\n",
+      { mode: 0o755 },
+    );
+    const searchPath = `${binDir}:${nodePath.dirname(process.execPath)}:/usr/bin:/bin`;
+    const bannerProbe = await probeCodexVersion({
+      cwd: tmpDir,
+      launchPath: searchPath,
+      launchWrapper: ["banner-wrapper"],
+    });
+    expect(bannerProbe).toEqual({ value: "0.177.4" });
+
+    // Wrapper printing a version without any codex version line must be treated as unknown.
+    fs.writeFileSync(
+      nodePath.join(binDir, "no-codex-ver"),
+      "#!/bin/sh\necho 'wrapper 2.4.0'\nexit 0\n",
+      { mode: 0o755 },
+    );
+    const unknownProbe = await probeCodexVersion({
+      cwd: tmpDir,
+      launchPath: searchPath,
+      launchWrapper: ["no-codex-ver"],
+    });
+    expect(unknownProbe.value).toBeUndefined();
+    expect(unknownProbe.rawValue).toBe("wrapper 2.4.0");
+
+    // 2. Daemon provider credentials (OPENAI_API_KEY, CODEX_API_KEY, etc.) are scrubbed from probe env.
+    vi.stubEnv("OPENAI_API_KEY", "sk-daemon-secret");
+    vi.stubEnv("CODEX_API_KEY", "codex-daemon-secret");
+    const scrubbed = buildProbeEnv(
+      { OPENAI_API_KEY: "sk-base", CODEX_ACCESS_TOKEN: "tok-base", PATH: searchPath },
+      searchPath,
+      tmpDir,
+    );
+    expect(scrubbed.OPENAI_API_KEY).toBeUndefined();
+    expect(scrubbed.CODEX_API_KEY).toBeUndefined();
+    expect(scrubbed.CODEX_ACCESS_TOKEN).toBeUndefined();
+
+    // 3. Timed-out POSIX wrapper kills its descendant process group.
+    if (process.platform !== "win32") {
+      const pidFile = nodePath.join(tmpDir, "descendant.pid");
+      fs.writeFileSync(
+        nodePath.join(binDir, "hang-wrapper"),
+        [
+          "#!/bin/sh",
+          "sleep 30 &",
+          `echo "$!" > ${JSON.stringify(pidFile)}`,
+          "wait",
+        ].join("\n"),
+        { mode: 0o755 },
+      );
+      const timedOut = await probeCodexVersion({
+        cwd: tmpDir,
+        launchPath: searchPath,
+        launchWrapper: ["hang-wrapper"],
+        timeoutMs: 250,
+      });
+      expect(timedOut.value).toBeUndefined();
+      expect(timedOut.error).toContain("timed out");
+      const descendantPid = Number(fs.readFileSync(pidFile, "utf8").trim());
+      expect(Number.isInteger(descendantPid) && descendantPid > 0).toBe(true);
+      // Give the kernel a brief moment to finish reaping, then verify the descendant process is gone.
+      await new Promise((r) => setTimeout(r, 100));
+      let alive = true;
+      try {
+        process.kill(descendantPid, 0);
+      } catch {
+        alive = false;
+      }
+      expect(alive).toBe(false);
+    }
+  });
 });

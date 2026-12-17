@@ -1,6 +1,6 @@
 import { readNamedSessionCommand } from "./session-pane-lookup.js";
-import { codexEnvelopeArgs } from "../domain/codex-rebuild-permissions.js";
-import { codexMemberLaunch, observeCodexEnvelope, readProfileFingerprint, runningSeatPermissions, withSeatGitDirs, type CodexMemberPermissions, type CodexProfileObservation, type ProfileFingerprint } from "../domain/codex-member-permissions.js";
+import { type CodexPermissionEnvelope } from "../domain/codex-rebuild-permissions.js";
+import { codexMemberEnvelope, codexMemberLaunch, observeCodexEnvelope, readProfileFingerprint, runningSeatPermissions, withSeatGitDirs, type CodexMemberPermissions, type CodexProfileObservation, type ProfileFingerprint } from "../domain/codex-member-permissions.js";
 import { codexPolicyWarning, resolveCodexFilesystemHome, verifyCodexFilesystemPolicy, type CodexFilesystemDecision, type CodexFilesystemVerifier } from "../domain/codex-filesystem-preflight.js";
 import { operationalLaunchArg } from "./kernel-authority.js";
 import nodePath from "node:path";
@@ -53,11 +53,19 @@ import { excludeNewGeneratedFiles } from "../domain/generated-file-hygiene.js";
 import { codexQueueStateRoot, type PrepareCodexSeatFolder, type PrepareCodexTeamWorkspace } from "../domain/codex-team-workspace.js";
 import {
   codexResumeKeepsSavedRoots,
+  hasParseableCodexVersion,
   unknownCodexVersionAddDirWarning,
   type CodexVersionDetector,
   type CodexVersionProbeResult,
 } from "../domain/codex-version.js";
-import { codexOmittedRootsWarning, inspectCodexThreadSavedRoots } from "../domain/codex-thread-roots.js";
+import {
+  codexEnvelopeArgsForPolicy,
+  codexOmittedRootsWarning,
+  codexWorkspaceWritePolicyMismatches,
+  inspectCodexThreadSavedPolicy,
+  inspectCodexThreadSavedRoots,
+  type CodexThreadSavedRoots,
+} from "../domain/codex-thread-roots.js";
 import { shellQuote } from "./shell-quote.js";
 import { readOwnedCodexRecord, writeOwnedCodexRecord } from "../domain/codex-owned-plugin-trust.js";
 import { resourceDirectoryPath, resourceIdFromDirectoryName } from "../domain/resource-directory-name.js";
@@ -175,6 +183,8 @@ interface PreparedCodexLaunch {
   codexVersionResult: CodexVersionProbeResult;
   /** Expected `--add-dir` roots for this launch, before any >= 0.178.0 omission. */
   expectedAddDirs: string[];
+  /** Explicit `sandbox_workspace_write.writable_roots` list emitted on a >= 0.178.0 resume, when set. */
+  explicitResumeRoots?: string[];
   /** Whether `-c sandbox_workspace_write.network_access=true` was emitted for this launch. */
   keptNetworkArg: boolean;
   daemonOptOut: boolean;
@@ -270,6 +280,8 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
   private resolveManagedConfigSettings?: () => Promise<{ enabled: boolean; codexVersion?: string }>;
   private resolveHooksEnabled?: () => Promise<boolean>;
   private detectCodexVersion?: CodexVersionDetector;
+  /** Expected `--add-dir` roots retained per seat across flagless Codex >= 0.178.0 restarts (#5016). */
+  private retainedExpectedAddDirs = new Map<string, string[]>();
   // OPR.0.4.1.10 FR-B — absolute path to the daemon's own staged activity-relay.cjs,
   // resolved by startup under OPENRIG_HOME. Used by ensureCodexActivityHooks
   // (FR-A) to write config-layer [hooks] command entries that are cwd-independent and
@@ -1595,13 +1607,32 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       return { ok: false, error: "resumeToken and forkSource are mutually exclusive — pick one" };
     }
 
+    let forkParentId: string | undefined;
+    if (opts.forkSource) {
+      if (opts.forkSource.kind !== "native_id") {
+        return {
+          ok: false,
+          error: `codex fork: ref.kind="${opts.forkSource.kind}" is not supported in v1; use ref.kind="native_id" with the prior conversation's thread id`,
+        };
+      }
+      forkParentId = opts.forkSource.value?.trim();
+      if (!forkParentId) {
+        return { ok: false, error: "codex fork: forkSource.value is required (parent native_id)" };
+      }
+    }
+
     const updatePrompt: UpdatePromptAttempt = { handled: false };
     // Only a launch that starts a conversation may install the core plugin; a resume only completes a waiting upgrade.
-    const prepared = await this.prepareLaunch(binding, opts.name, undefined, { corePlugin: opts.resumeToken ? "upgrade" : "install", forFork: Boolean(opts.forkSource) });
+    const mode = opts.forkSource ? "fork" : opts.resumeToken ? "resume" : "fresh";
+    const prepared = await this.prepareLaunch(binding, opts.name, undefined, {
+      corePlugin: opts.resumeToken ? "upgrade" : "install",
+      mode,
+      forkParentId,
+    });
     if (!prepared.ok) return prepared;
     const { modelArg, effortArg, appliedLaunch, postureArg, queueStateDirArg, gitDirArg, seatFolderArg, omitResumeAddDirs, daemonArg, networkArg, loginShellArg } = prepared;
     const actionWarnings = opts.forkSource
-      ? this.codexRootAndVersionWarnings("fork", opts.forkSource.kind === "native_id" ? opts.forkSource.value?.trim() : undefined, binding, prepared)
+      ? this.codexRootAndVersionWarnings("fork", forkParentId, binding, prepared)
       : opts.resumeToken
         ? this.codexRootAndVersionWarnings("resume", opts.resumeToken, binding, prepared)
         : [];
@@ -1612,16 +1643,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     // post-fork. Parent thread id is NOT persisted onto the new seat record
     // (identity-honesty bedrock).
     if (opts.forkSource) {
-      if (opts.forkSource.kind !== "native_id") {
-        return {
-          ok: false,
-          error: `codex fork: ref.kind="${opts.forkSource.kind}" is not supported in v1; use ref.kind="native_id" with the prior conversation's thread id`,
-        };
-      }
-      const parentId = opts.forkSource.value?.trim();
-      if (!parentId) {
-        return { ok: false, error: "codex fork: forkSource.value is required (parent native_id)" };
-      }
+      const parentId = forkParentId!;
       // OPR.0.4.8.2: the FORK path uses the SAME posture decision (codexPostureArg) — YOLO forces
       // -s danger-full-access on every seat; otherwise the named profile, or OpenRig's explicit
       // -s workspace-write floor flag.
@@ -1730,7 +1752,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     if (!binding.tmuxSession) return { ok: false, error: "No tmux session bound — cannot build a Codex resume command" };
     // Building a resume command (the in-place restart's) never installs the core plugin: the restart completes a waiting
     // upgrade once its old Codex has stopped (upgradeCorePluginForResume). A preview leaves the Codex config alone.
-    const prepared = await this.prepareLaunch(binding, opts.name, opts.running, { corePlugin: "none", preview: opts.preview === true });
+    const prepared = await this.prepareLaunch(binding, opts.name, opts.running, { corePlugin: "none", preview: opts.preview === true, mode: "resume" });
     if (!prepared.ok) return prepared;
     const core = this.resumeCore(prepared, opts.resumeToken, binding);
     let command: string;
@@ -1791,7 +1813,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
   /** Launch flags shared by fresh, fork and resume, decided once per launch. With `running`, the probed and
    *  prepared parts come from the running Codex instead, and no Codex process is started to decide them. */
   private async prepareLaunch(binding: NodeBinding, name: string, running: RunningCodexLaunch | undefined,
-    opts: { corePlugin: "install" | "upgrade" | "none"; preview?: boolean; forFork?: boolean }): Promise<PreparedCodexLaunch | { ok: false; error: string }> {
+    opts: { corePlugin: "install" | "upgrade" | "none"; preview?: boolean; mode: "fresh" | "resume" | "fork"; forkParentId?: string }): Promise<PreparedCodexLaunch | { ok: false; error: string }> {
     // One policy for the preflight and the launch: an in-place restart checks the override it will carry.
     const codexPermissions = await this.seatPermissions(binding, running);
     const checkedBeforeCutover = running ? undefined : this.filesystemPreflight.get(binding);
@@ -1833,9 +1855,67 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     // An authored filesystem policy always wins over a stale observed legacy envelope. Legacy rebuilds keep their carry behavior.
     const memberChoice = codexPermissions && (!binding.codexRebuildPermissions || filesystemPermissions) ? codexMemberLaunch(codexPermissions) : undefined;
     const envelope = memberChoice ? undefined : binding.codexRebuildPermissions;
-    const posture = memberChoice ? profileArg + memberChoice.args : envelope
-      ? profileArg + codexEnvelopeArgs(envelope)
-      : codexPostureArg(profileArg, process.env, binding.launchPosture);
+    const codexVersionResult = await this.resolveSeatCodexVersion(binding, home);
+    const omitResumeAddDirs = codexResumeKeepsSavedRoots(codexVersionResult.value);
+
+    const legacyMemberEnvelope = !filesystemPermissions && codexPermissions && !("filesystem" in codexPermissions) && !envelope
+      ? codexMemberEnvelope(codexPermissions)
+      : undefined;
+    const workspaceWriteEnvelope = (legacyMemberEnvelope ?? envelope)?.sandboxPolicy.type === "workspace-write"
+      ? (legacyMemberEnvelope ?? envelope)
+      : undefined;
+
+    let envelopeTableMode: "all" | "without_writable_roots" | "none" = "all";
+    if (opts.mode === "fork" && omitResumeAddDirs && workspaceWriteEnvelope) {
+      const versionLabel = codexVersionResult.value ?? "0.178.0";
+      const parentLabel = opts.forkParentId ?? "(unknown)";
+      if (binding.launchWrapper?.length) {
+        return {
+          ok: false,
+          error: `Codex ${versionLabel} rejects sandbox_workspace_write overrides on fork, and OpenRig couldn't verify parent thread ${parentLabel}'s saved policy because launch_wrapper may change the effective CODEX_HOME.`,
+        };
+      }
+      const savedPolicy = inspectCodexThreadSavedPolicy(opts.forkParentId, this.rootsHomeFor(binding));
+      if (savedPolicy.state !== "observed") {
+        return {
+          ok: false,
+          error: `Codex ${versionLabel} rejects sandbox_workspace_write overrides on fork, and OpenRig couldn't verify whether parent thread ${parentLabel} preserves the requested workspace-write policy: ${savedPolicy.reason}.`,
+        };
+      }
+      if (savedPolicy.envelope.sandboxPolicy.type !== "workspace-write") {
+        return {
+          ok: false,
+          error: `Codex ${versionLabel} rejects sandbox_workspace_write overrides on fork, and parent thread ${parentLabel}'s saved sandbox policy (${savedPolicy.envelope.sandboxPolicy.type}) does not match the requested workspace-write policy.`,
+        };
+      }
+      const mismatches = codexWorkspaceWritePolicyMismatches(
+        savedPolicy.envelope.sandboxPolicy,
+        workspaceWriteEnvelope.sandboxPolicy as Extract<CodexPermissionEnvelope["sandboxPolicy"], { type: "workspace-write" }>,
+      );
+      if (mismatches.length > 0) {
+        return {
+          ok: false,
+          error: `Codex ${versionLabel} rejects sandbox_workspace_write overrides on fork, and parent thread ${parentLabel}'s saved policy differs from the requested workspace-write policy (${mismatches.join(", ")}).`,
+        };
+      }
+      envelopeTableMode = "none";
+    }
+
+    let explicitResumeRoots: string[] | undefined;
+    if (opts.mode === "resume" && omitResumeAddDirs && workspaceWriteEnvelope) {
+      const requestedRoots = (workspaceWriteEnvelope.sandboxPolicy as Extract<CodexPermissionEnvelope["sandboxPolicy"], { type: "workspace-write" }>).writable_roots ?? [];
+      if (legacyMemberEnvelope && requestedRoots.length === 0) {
+        envelopeTableMode = "without_writable_roots";
+      } else {
+        explicitResumeRoots = [...requestedRoots];
+      }
+    }
+
+    const posture = memberChoice
+      ? profileArg + (legacyMemberEnvelope ? codexEnvelopeArgsForPolicy(legacyMemberEnvelope, envelopeTableMode) : memberChoice.args)
+      : envelope
+        ? profileArg + codexEnvelopeArgsForPolicy(envelope, envelopeTableMode)
+        : codexPostureArg(profileArg, process.env, binding.launchPosture);
     const unverifiedGuidance = binding.launchWrapper?.length ? "the launch wrapper can change the effective configuration"
       : profile && (memberChoice || envelope || posture === profileArg) ? `the launch selects Codex profile ${profile}`
       : undefined;
@@ -1846,20 +1926,40 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     // The seat's envelope is not full access, so a policy's full_bypass extras don't follow it.
     // The person's conversation plugin stays out of this seat's process (fresh, fork and resume alike).
     // An in-place restart reads the same files: it keeps the running `-p` (a profile change is drift it refuses).
-    const codexVersionResult = await this.resolveSeatCodexVersion(binding, home);
     const conversationPlugin = await this.conversationPluginOff(home, { cwd: binding.cwd, profile, launchWrapper: binding.launchWrapper }, codexVersionResult);
     warnings.push(...conversationPlugin.notes);
     const postureArg = posture + operationalLaunchArg(this.runtime, memberChoice ? { ...binding, kernelAuthority: false, launchPosture: undefined } : binding)
       + conversationPlugin.arg;
 
-    const omitResumeAddDirs = codexResumeKeepsSavedRoots(codexVersionResult.value);
-
+    const seatKey = binding.nodeId || name;
     if (running) {
       // The running Codex already loaded its profile; drift in -p is the caller's to compare.
       // Its own --add-dirs, git dirs included, carry over as they ran; none are resolved again. They follow the
       // conversation id, as on every resume, so the resume proof reads the id even when a dir has a space.
-      // Codex >= 0.178.0 restores saved roots itself and refuses `--add-dir` on resume (#5016).
-      const expectedAddDirs = filesystemPermissions ? [] : running.addDirs;
+      // When the running Codex had no `--add-dir` flags (e.g. a flagless >= 0.178.0 resume), derive or reuse the
+      // seat's expected policy roots so repeated restarts and rollbacks to < 0.178.0 retain them (#5016).
+      let expectedAddDirs: string[];
+      if (filesystemPermissions) {
+        expectedAddDirs = [];
+      } else if (running.addDirs.length > 0) {
+        expectedAddDirs = running.addDirs;
+      } else if (
+        omitResumeAddDirs
+        || hasParseableCodexVersion(codexVersionResult.value)
+        || this.retainedExpectedAddDirs.has(seatKey)
+      ) {
+        const policyDirs = await this.resolvePolicyAddDirs(
+          binding, name, home, profile, profileArg, posture, appliedLaunch, memberChoice, envelope, !opts.preview,
+        );
+        expectedAddDirs = policyDirs.expectedAddDirs.length > 0
+          ? policyDirs.expectedAddDirs
+          : (this.retainedExpectedAddDirs.get(seatKey) ?? []);
+      } else {
+        expectedAddDirs = [];
+      }
+      if (!opts.preview && omitResumeAddDirs && expectedAddDirs.length > 0) {
+        this.retainedExpectedAddDirs.set(seatKey, expectedAddDirs);
+      }
       const networkOverrideArg = !filesystemPermissions && running.networkOverride ? ` -c ${shellQuote(CODEX_NETWORK_DEFAULT_OVERRIDE)}` : "";
       return { ok: true, model, modelArg, effort, effortArg, profile, appliedLaunch, postureArg,
         queueStateDirArg: "",
@@ -1868,6 +1968,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
         omitResumeAddDirs,
         codexVersionResult,
         expectedAddDirs,
+        ...(explicitResumeRoots !== undefined ? { explicitResumeRoots } : {}),
         keptNetworkArg: Boolean(networkOverrideArg),
         daemonOptOut: running.daemonOptOut, daemonArg: running.daemonOptOut ? " --no-daemon" : "",
         networkArg: networkOverrideArg,
@@ -1882,26 +1983,15 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       const loaded = await this.checkProfileLoad(binding);
       if (!loaded.ok) return loaded;
     }
-    // Codex rejects writable --add-dir roots under a read-only sandbox. Only
-    // suppress OpenRig's generated roots when later project layers cannot make it writable.
-    // A seat envelope states its sandbox: read-only gets no generated roots; workspace-write keeps them.
-    const suppressAutoAddDirs = memberChoice ? memberChoice.suppressAutoAddDirs
-      : Boolean(!binding.codexRebuildPermissions && profile && posture === profileArg && this.profileRemainsReadOnly(profile, binding.cwd, home));
-    // Issue #121: fresh, resume and fork get the same git metadata dirs, so a restored or forked seat can still commit.
-    // A rebuild keeps the writable roots its observed envelope names instead.
-    const gitDirs = binding.codexRebuildPermissions || suppressAutoAddDirs
-      ? [] : await this.resolveGitAddDirs(binding.cwd);
+    const { gitDirs, seatFolder, queueStateRoots, expectedAddDirs } = await this.resolvePolicyAddDirs(
+      binding, name, home, profile, profileArg, posture, appliedLaunch, memberChoice, envelope, !opts.preview,
+    );
+    if (!opts.preview && omitResumeAddDirs && (opts.mode === "resume" || opts.mode === "fork") && expectedAddDirs.length > 0) {
+      this.retainedExpectedAddDirs.set(seatKey, expectedAddDirs);
+    }
     const gitDirArg = gitDirs.map((dir) => ` --add-dir ${shellQuote(dir)}`).join("");
-    // The seat's own topology folder, so it can keep its LEARNED.md and recap: the same launches and the same suppression.
-    const seatFolder = binding.codexRebuildPermissions || suppressAutoAddDirs ? undefined : this.prepareSeatFolder?.(name);
     const seatFolderArg = seatFolder ? ` --add-dir ${shellQuote(seatFolder)}` : "";
-    const teamWorkspaceRoots = !memberChoice && !envelope && binding.teamPermissionDefault && !profile
-      && appliedLaunch.state === "observed" && appliedLaunch.value === "workspace-write"
-      ? this.resolveTeamWorkspaceRoots(name) : [];
-    const queueStateRoots = binding.codexRebuildPermissions || suppressAutoAddDirs
-      ? [] : teamWorkspaceRoots.length > 0 ? teamWorkspaceRoots : this.prepareQueueStateRoots(name);
     const queueStateDirArg = queueStateRoots.map((root) => ` --add-dir ${shellQuote(root)}`).join("");
-    const expectedAddDirs = [...queueStateRoots, ...gitDirs, ...(seatFolder ? [seatFolder] : [])];
     // #69: one daemon-support decision for this launch, for the Codex the seat pane runs
     // (its cwd, the launch PATH), applied to fresh, fork and resume.
     const daemonSupport = this.detectDaemonSupport ? await (own ? this.detectDaemonSupport(binding.cwd, own) : this.detectDaemonSupport(binding.cwd)) : undefined;
@@ -1912,15 +2002,46 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     const daemonArg = daemonOptOut ? " --no-daemon" : "";
     // #275: on the plain floor, network access unless Codex reports an opt-out or policy. An envelope states its own.
     // Codex >= 0.178.0 refuses `-c sandbox_workspace_write.network_access=true` on `codex fork` (#5016).
-    const networkArg = memberChoice || envelope || (opts.forFork && omitResumeAddDirs) ? ""
+    const networkArg = memberChoice || envelope || (opts.mode === "fork" && omitResumeAddDirs) ? ""
       : await codexNetworkDefaultArg(this.readNetworkDefault, appliedLaunch, binding.cwd, name, guidance?.written ? guidance : undefined, own);
     if (!opts.preview) await readCodexGuidanceIfNeeded(guidance, { cwd: binding.cwd, codexHome: home, launchPath: this.launchPath });
 
     // The launch facts keep the probed daemon choice, so a printed recovery command can repeat it; no probe, no fact.
     const launchFacts = daemonSupport ? { ...appliedLaunch, daemonOptOut } : appliedLaunch;
     return { ok: true, model, modelArg, effort, effortArg, profile, appliedLaunch: launchFacts, postureArg, queueStateDirArg, gitDirArg, seatFolderArg, omitResumeAddDirs,
-      codexVersionResult, expectedAddDirs, keptNetworkArg: Boolean(networkArg), daemonOptOut, daemonArg, networkArg,
+      codexVersionResult, expectedAddDirs, ...(explicitResumeRoots !== undefined ? { explicitResumeRoots } : {}), keptNetworkArg: Boolean(networkArg), daemonOptOut, daemonArg, networkArg,
       loginShellArg: this.codexLoginShell?.() ? "" : codexNonLoginShellArg, warnings, pluginNotes: conversationPlugin.notes };
+  }
+
+  private async resolvePolicyAddDirs(
+    binding: NodeBinding,
+    name: string,
+    home: string | undefined,
+    profile: string | undefined,
+    profileArg: string,
+    posture: string,
+    appliedLaunch: AppliedLaunchObservation,
+    memberChoice: ReturnType<typeof codexMemberLaunch> | undefined,
+    envelope: CodexPermissionEnvelope | undefined,
+    createDirs: boolean,
+  ): Promise<{ gitDirs: string[]; seatFolder?: string; queueStateRoots: string[]; expectedAddDirs: string[] }> {
+    // Codex rejects writable --add-dir roots under a read-only sandbox. Only
+    // suppress OpenRig's generated roots when later project layers cannot make it writable.
+    // A seat envelope states its sandbox: read-only gets no generated roots; workspace-write keeps them.
+    const suppressAutoAddDirs = memberChoice ? memberChoice.suppressAutoAddDirs
+      : Boolean(!binding.codexRebuildPermissions && profile && posture === profileArg && this.profileRemainsReadOnly(profile, binding.cwd, home));
+    // Issue #121: fresh, resume and fork get the same git metadata dirs, so a restored or forked seat can still commit.
+    // A rebuild keeps the writable roots its observed envelope names instead.
+    const gitDirs = binding.codexRebuildPermissions || suppressAutoAddDirs
+      ? [] : await this.resolveGitAddDirs(binding.cwd);
+    const seatFolder = binding.codexRebuildPermissions || suppressAutoAddDirs ? undefined : this.prepareSeatFolder?.(name);
+    const teamWorkspaceRoots = !memberChoice && !envelope && binding.teamPermissionDefault && !profile
+      && appliedLaunch.state === "observed" && appliedLaunch.value === "workspace-write"
+      ? this.resolveTeamWorkspaceRoots(name) : [];
+    const queueStateRoots = binding.codexRebuildPermissions || suppressAutoAddDirs
+      ? [] : teamWorkspaceRoots.length > 0 ? teamWorkspaceRoots : this.prepareQueueStateRoots(name, createDirs);
+    const expectedAddDirs = [...queueStateRoots, ...gitDirs, ...(seatFolder ? [seatFolder] : [])];
+    return { gitDirs, seatFolder, queueStateRoots, expectedAddDirs };
   }
 
   private resumeCore(prepared: PreparedCodexLaunch, resumeToken: string, binding: NodeBinding): string {
@@ -1978,12 +2099,17 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     prepared: PreparedCodexLaunch,
   ): string[] {
     if (prepared.omitResumeAddDirs) {
+      const saved: CodexThreadSavedRoots = prepared.explicitResumeRoots !== undefined
+        ? { state: "explicit", roots: prepared.explicitResumeRoots, cwd: binding.cwd, fromOverride: true }
+        : binding.launchWrapper?.length
+          ? { state: "unavailable", reason: "launch_wrapper may change the effective CODEX_HOME" }
+          : inspectCodexThreadSavedRoots(threadId, this.rootsHomeFor(binding), binding.cwd);
       const warning = codexOmittedRootsWarning({
         action,
         codexVersion: prepared.codexVersionResult.value ?? "0.178.0",
         threadId,
         expectedRoots: prepared.expectedAddDirs,
-        saved: inspectCodexThreadSavedRoots(threadId, this.rootsHomeFor(binding), binding.cwd),
+        saved,
       });
       return warning ? [warning] : [];
     }
@@ -2004,11 +2130,12 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     }
   }
 
-  private prepareQueueStateRoots(sessionName: string): string[] {
+  private prepareQueueStateRoots(sessionName: string, create = true): string[] {
     const sharedDocsRoot = process.env.OPENRIG_SHARED_DOCS_ROOT?.trim()
       || nodePath.join(this.fs.homedir ?? os.homedir(), ".openrig", "shared-docs");
     const root = codexQueueStateRoot(sessionName, sharedDocsRoot);
     if (!root) return [];
+    if (!create) return [root];
     try {
       // Named profiles skip the team-default workspace preparation, but Codex still
       // needs its generated pod-state root to exist before it can use --add-dir.
