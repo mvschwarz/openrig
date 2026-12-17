@@ -49,7 +49,7 @@ import type { SelfAttachService } from "../domain/self-attach-service.js";
 import { reserveOperation, validOperationId } from "../domain/operation-correlation.js";
 import { projectRigNodesPayload } from "./sessions.js";
 
-import { readRoutingDiagnostics } from "../domain/routing-diagnostics.js";
+import { runRoutingDiagnostics } from "../domain/routing-diagnostics-process.js";
 
 export const rigsRoutes = new Hono();
 
@@ -133,10 +133,11 @@ function getSelfAttachService(c: { get: (key: string) => unknown }): SelfAttachS
   return c.get("selfAttachService" as never) as SelfAttachService | undefined;
 }
 
-rigsRoutes.get("/routing-diagnostics", (c) => {
+rigsRoutes.get("/routing-diagnostics", async (c) => {
   const repo = getRepo(c);
   const rigId = c.req.query("rig");
-  return projectionLane.run(() => c.json(readRoutingDiagnostics(repo.db, rigId)));
+  const report = await runRoutingDiagnostics(repo.db.name, rigId, c.req.raw.signal);
+  return report === null ? c.json({ error: "Routing diagnostics unavailable" }, 503) : c.json(report);
 });
 
 // GET /api/rigs/summary — MUST be registered before /:id to avoid Hono resolving "summary" as a rig ID

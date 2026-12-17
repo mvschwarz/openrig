@@ -1,7 +1,15 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Hono } from "hono";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
+import { SettingsStore } from "../src/domain/user-settings/settings-store.js";
+import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
+import { projectionLane } from "../src/domain/projection-lane.js";
+import { rigsRoutes } from "../src/routes/rigs.js";
 import { readRoutingDiagnostics } from "../src/domain/routing-diagnostics.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
@@ -24,6 +32,53 @@ describe("routing diagnostics", () => {
       .run(session, node.id, session, status, Number(intentional));
     return { rig, node, session };
   }
+
+  it("serves cross-rig dependencies with an invalid receiver setting and keeps the projection lane free", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "openrig-routing-"));
+    vi.stubEnv("OPENRIG_HOME", directory);
+    setSelfHostId("this-host");
+    try {
+      new SettingsStore(join(directory, "config.json")).set("agents.operator_session", "alex@external");
+      const operator = seat("kernel", "operator-agent");
+      const worker = seat("work", "worker");
+      const open = await queue.create({ sourceSession: worker.session, destinationSession: operator.session, body: "Open", nudge: false });
+      const handed = await queue.create({ sourceSession: operator.session, destinationSession: worker.session, body: "Handed", nudge: false });
+      db.prepare("UPDATE queue_items SET return_route = ? WHERE qitem_id = ?").run(operator.session, open.qitemId);
+      db.prepare("UPDATE queue_items SET state = 'done', closure_reason = 'handed_off_to', return_route = ?, ts_updated = ? WHERE qitem_id = ?")
+        .run(operator.session + "@this-host", new Date().toISOString(), handed.qitemId);
+      const filename = join(directory, "rig.db");
+      writeFileSync(filename, db.serialize());
+      const app = new Hono<{ Variables: { rigRepo: { db: { name: string } } } }>();
+      app.use("*", (c, next) => { c.set("rigRepo", { db: { name: filename } }); return next(); });
+      app.route("/api/rigs", rigsRoutes);
+      const path = "/api/rigs/routing-diagnostics?rig=" + operator.rig.id;
+      const controller = new AbortController();
+      controller.abort();
+      expect((await app.request(path, { signal: controller.signal })).status).toBe(503);
+      const report = Promise.resolve(app.request(path));
+      const projected = projectionLane.run(() => "projected");
+      expect((await app.request(path)).status).toBe(503);
+      expect(await Promise.race([report, projected])).toBe("projected");
+      const response = await report;
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual(expect.arrayContaining([
+        expect.objectContaining({ message: expect.stringContaining("agents.operator_session could not be used") }),
+        expect.objectContaining({ seat: operator.session, message: expect.stringContaining("effective default receiver") }),
+        expect.objectContaining({ seat: operator.session, message: expect.stringContaining("1 open row(s) return") }),
+        expect.objectContaining({ seat: operator.session, message: expect.stringContaining("1 open row(s) are addressed") }),
+        expect.objectContaining({ seat: operator.session, message: expect.stringContaining("1 recently handed-on row(s) return") }),
+      ]));
+      const disconnect = new AbortController();
+      const cancelled = Promise.resolve(app.request(path, { signal: disconnect.signal }));
+      expect((await app.request(path)).status).toBe(503);
+      disconnect.abort();
+      expect((await cancelled).status).toBe(503);
+    } finally {
+      vi.unstubAllEnvs();
+      setSelfHostId(null);
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
 
   it("reports a fallback receiver before down and keeps intentional stop and dependency findings separate", async () => {
     const operator = seat("kernel", "operator-agent");
@@ -69,6 +124,10 @@ describe("routing diagnostics", () => {
     const recent = (time: number) => readRoutingDiagnostics(db, undefined, time).filter(f => f.message.includes("recently handed-on"));
     expect(recent(now)).toEqual([expect.objectContaining({ kind: "dependency", seat: target.session })]);
     expect(recent(now + 51 * 60_000)).toEqual([]);
+    const newer = await queue.create({ sourceSession: target.session, destinationSession: sender.session, body: "Newer", nudge: false });
+    db.prepare("UPDATE queue_items SET state = 'done', closure_reason = 'handed_off_to', return_route = ?, ts_updated = ? WHERE qitem_id = ?")
+      .run("lead@elsewhere", new Date(now - 5 * 60_000).toISOString(), newer.qitemId);
+    expect(readRoutingDiagnostics(db, target.rig.id, now).filter(f => f.message.includes("recently handed-on"))).toEqual([]);
   });
 
   it("distinguishes top-level seats from declared escalation edges", () => {
