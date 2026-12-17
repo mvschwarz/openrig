@@ -117,7 +117,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 });
 `;
 
-type Permissions = "uncorrelated" | "turn_withdrawn" | "runner_turn_unbound" | "absent" | "deny" | "stale" | "revoked" | "broken" | "permitted" | "answer" | "words" | "saidno" | "unknown" | "readfail" | "pending" | "lost" | "late" | "two" | "twoslow";
+type Permissions = "policy" | "uncorrelated" | "turn_withdrawn" | "runner_turn_unbound" | "absent" | "deny" | "stale" | "revoked" | "broken" | "permitted" | "answer" | "words" | "saidno" | "unknown" | "readfail" | "pending" | "lost" | "late" | "two" | "twoslow";
 interface Hook { auth: string | undefined; body: Record<string, unknown>; at: number }
 
 const cleanups: Array<() => void | Promise<unknown>> = [];
@@ -154,6 +154,7 @@ async function fakeOpenRig(permissions: Permissions, turnReportingUnavailable = 
         submits.push({ auth: req.headers.authorization, body, at: Date.now() });
         if (["turn_withdrawn", "runner_turn_unbound"].includes(permissions)) return json(409, { ok: false, code: permissions });
         if (permissions === "deny") return json(409, { ok: false, code: "denied_by_seat", error: "This seat's operator chose to refuse its runner's permission requests." });
+        if (permissions === "policy") return json(409, { ok: false, code: "denied_by_policy", error: "The saved seat policy refused this input." });
         if (permissions === "stale") return json(409, { ok: false, code: "stale_generation", error: "This request isn't from the seat's current occupant." });
         if (permissions === "broken") return json(500, { ok: false, code: "internal_error", error: "Something went wrong." });
         if (permissions === "revoked") return json(401, { ok: false, code: "activity_grant_revoked", error: "This activity grant was revoked; nothing was asked." });
@@ -500,6 +501,17 @@ process.stdout.write(JSON.stringify(chunks.map((chunk) => framer.push(chunk).fil
     const after = seen(openrig.hooks).slice(seen(openrig.hooks).indexOf("Notification/permission_prompt"));
     expect(after[0]).toBe("Notification/permission_prompt");
     expect(after.filter((event) => event.startsWith("Stop/"))).toEqual([]);
+  });
+
+  it("refuses a daemon policy denial even without policy-aware runner mode", async () => {
+    const openrig = await fakeOpenRig("policy");
+    const seat = start(openrig);
+    await waitFor(seat.launch, "the launch record");
+    seat.type("PERMIT an edit");
+    const answer = await waitFor(() => responseTo(seat.log(), "perm-1"), "the permission answer");
+    expect(answer.result).toEqual({ outcome: { outcome: "cancelled" } });
+    await waitFor(() => has(openrig.hooks, "Notification/permission_prompt"), "held refusal");
+    expect(seat.out()).not.toContain("permitted:");
   });
 
   it("releases the hold when the turn ends with a person's ask still pending, and withdraws the ask", async () => {

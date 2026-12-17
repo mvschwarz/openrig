@@ -1,4 +1,5 @@
 import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
+import { createHash } from "node:crypto";
 // A runner seat's answered permission path, through the real activity routes, queue, Mission Control answer route,
 // activity store and seat grant. The chosen person's one offered option reaches only that live request; nothing else
 // ever reads as an answer. No model, Slack or terminal is involved.
@@ -36,7 +37,7 @@ const OPTIONS = [
 const cleanups: Array<() => void> = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0)) cleanup(); });
 
-function fixture(options: { owner?: string | null; guest?: boolean; realGuest?: boolean; people?: string[]; brokenStream?: boolean; decider?: string | null; deciderOf?: (requester: string) => string | null; receiver?: string | null } = {}) {
+function fixture(options: { policy?: string; owner?: string | null; guest?: boolean; realGuest?: boolean; people?: string[]; brokenStream?: boolean; decider?: string | null; deciderOf?: (requester: string) => string | null; receiver?: string | null } = {}) {
   const people = options.people ? { ok: true as const, entities: options.people.map(person) } : registry;
   const db = createAllMigrationsTestDb();
   cleanups.push(() => db.close());
@@ -44,6 +45,7 @@ function fixture(options: { owner?: string | null; guest?: boolean; realGuest?: 
   const rigs = new RigRepository(db);
   const rig = rigs.createRig("perm-rig");
   const runner = rigs.addNode(rig.id, "dev.runner", { runtime: "synth" });
+  if (options.policy !== undefined) rigs.setNodeEnv(runner.id, { RUNNER_PERMISSION_POLICY: options.policy });
   const other = rigs.addNode(rig.id, "dev.other", { runtime: "synth" });
   const sessions = new SessionRegistry(db);
   const occupy = (nodeId: string, name: string, kind?: "handover") => {
@@ -134,6 +136,83 @@ function fixture(options: { owner?: string | null; guest?: boolean; realGuest?: 
 }
 
 describe("a runner seat's answered permission path", () => {
+  const policy = JSON.stringify({ version: 1, rules: [
+    { effect: "allow", kind: "execute", rawInput: { command: "printf policy-ok", cwd: "/fixture" } },
+    { effect: "allow", kind: "read", rawInput: { path: "/fixture/public.txt" } },
+    { effect: "deny", kind: "read", rawInput: { path: "/fixture/protected.txt" } },
+  ] });
+  const digest = createHash("sha256").update(policy).digest("hex");
+  const toolCall = { toolCallId: "call-1", kind: "execute", title: "Agent-authored title is not authority",
+    rawInput: { command: "printf policy-ok", cwd: "/fixture" } };
+
+  it("uses the saved seat policy on the real permission route and grants only its offered once option", async () => {
+    const f = fixture({ policy });
+    expect(await f.submit({ policyDigest: digest, toolCall })).toMatchObject({ status: 200,
+      body: { ok: true, state: "permitted", optionId: "allow", policyDigest: digest } });
+    expect(f.queueRepo.list({ limit: 100 }).filter((row) => row.destinationSession === PERSON)).toHaveLength(0);
+    expect(f.permits()).toHaveLength(1);
+    await f.submit({ policyDigest: digest, toolCall });
+    expect(f.permits()).toHaveLength(1);
+  });
+
+  it("matches complete JSON objects independent of key order and permits an explicit public read", async () => {
+    const f = fixture({ policy });
+    for (const call of [{ ...toolCall, rawInput: { cwd: "/fixture", command: "printf policy-ok" } },
+      { toolCallId: "read-1", kind: "read", rawInput: { path: "/fixture/public.txt" } }]) {
+      expect(await f.submit({ policyDigest: digest, toolCall: call })).toMatchObject({ status: 200, body: { state: "permitted", optionId: "allow" } });
+    }
+  });
+
+  it.each([
+    ["an unmatched command", { ...toolCall, rawInput: { command: "printf policy-no", cwd: "/fixture" } }],
+    ["a protected synthetic read", { toolCallId: "read-1", kind: "read", rawInput: { path: "/fixture/protected.txt" } }],
+    ["missing structured input", { toolCallId: "call-1", kind: "execute", title: "printf policy-ok" }],
+    ["null structured input", { ...toolCall, rawInput: null }],
+    ["missing call identity", { kind: "execute", rawInput: toolCall.rawInput }],
+    ["additional operands", { ...toolCall, rawInput: { ...toolCall.rawInput, extra: true } }],
+    ["a different working directory", { ...toolCall, rawInput: { ...toolCall.rawInput, cwd: "/other" } }],
+    ["a partial input", { ...toolCall, rawInput: { command: "printf policy-ok" } }],
+  ])("refuses %s without falling through to a human or default permit", async (_case, call) => {
+    const f = fixture({ policy, owner: null, people: [] });
+    expect(await f.submit({ policyDigest: digest, toolCall: call })).toMatchObject({ status: 409, body: { ok: false, code: "denied_by_seat" } });
+    expect(f.permits()).toHaveLength(0);
+  });
+
+  it.each(["not-json", JSON.stringify({ version: 2, rules: [] }), JSON.stringify({ version: 1, rule: [] })])("refuses an invalid selected policy", async (raw) => {
+    const f = fixture({ policy: raw });
+    expect(await f.submit({ policyDigest: createHash("sha256").update(raw).digest("hex"), toolCall }))
+      .toMatchObject({ status: 409, body: { code: "denied_by_seat" } });
+  });
+
+  it("lets an exact deny win over an exact allow regardless of rule order", async () => {
+    const raw = JSON.stringify({ version: 1, rules: [
+      { effect: "allow", kind: "execute", rawInput: toolCall.rawInput }, { effect: "deny", kind: "execute", rawInput: toolCall.rawInput },
+    ] });
+    const f = fixture({ policy: raw });
+    expect(await f.submit({ policyDigest: createHash("sha256").update(raw).digest("hex"), toolCall }))
+      .toMatchObject({ status: 409, body: { code: "denied_by_seat" } });
+  });
+
+  it("does not promote an exact allow to allow_always, or accept duplicate option ids", async () => {
+    const f = fixture({ policy });
+    for (const options of [OPTIONS.filter((option) => option.kind !== "allow_once"), [...OPTIONS, OPTIONS[0]],
+      [...OPTIONS, { optionId: "another", name: "Another once", kind: "allow_once" }]]) {
+      expect(await f.submit({ policyDigest: digest, toolCall, options })).toMatchObject({ status: 409, body: { code: "denied_by_seat" } });
+    }
+  });
+
+  it("refuses a missing, changed or runner-only policy selection rather than trusting the caller", async () => {
+    const f = fixture({ policy });
+    for (const policyDigest of [undefined, "different"]) expect(await f.submit({ policyDigest, toolCall }))
+      .toMatchObject({ status: 409, body: { code: "denied_by_seat" } });
+    expect(await fixture().submit({ policyDigest: digest, toolCall })).toMatchObject({ status: 409, body: { code: "denied_by_seat" } });
+  });
+
+  it("keeps blanket --deny ahead of a matching selected policy", async () => {
+    expect(await fixture({ policy, owner: "deny" }).submit({ policyDigest: digest, toolCall }))
+      .toMatchObject({ status: 409, body: { code: "denied_by_seat" } });
+  });
+
   it("with no override, asks the default person through the ordinary ask", async () => {
     const f = fixture({ owner: null, people: ["mike"] });
     const submitted = await f.submit();

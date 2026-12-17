@@ -648,6 +648,7 @@ async function main() {
     };
     if (!askId) {
       if (submitted.body?.code === "denied_by_seat") return refuse("the seat's operator chose to refuse its permission requests");
+      if (submitted.body?.code === "denied_by_policy") return refuse("the saved runner permission policy refused the request");
       if (NOT_LIVE.includes(submitted.body?.code)) {
         say(`[permission] cancelled: OpenRig says this isn't the seat's current request (${submitted.body.code})`);
         return CANCELLED;
