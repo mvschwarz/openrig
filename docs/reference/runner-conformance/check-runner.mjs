@@ -218,13 +218,27 @@ const startOf = (pid) => {
   const out = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: TMUX_STOP_MS, env: { ...process.env, LC_ALL: "C" } }).stdout ?? "";
   return out.trim().replace(/\s+/g, " ") || undefined;
 };
+// The agent a stubborn launch logged, taken as that launch's own only if it sits in its pane's process group.
+function identifyAgent(h) {
+  if (h.agentProcess) return true;
+  const pid = h.events("started")[0]?.pid;
+  if (!Number.isSafeInteger(pid) || pid <= 1) return false;
+  const panes = spawnSync("tmux", ["-L", socket, "list-panes", "-a", "-F", "#{session_name} #{pane_pid}"], { encoding: "utf8", timeout: TMUX_STOP_MS }).stdout ?? "";
+  const pane = panes.split("\n").map((line) => line.split(" ")).find(([name]) => name === h.target)?.[1];
+  const group = spawnSync("ps", ["-o", "pgid=", "-p", String(pid)], { encoding: "utf8", timeout: TMUX_STOP_MS }).stdout?.trim();
+  const start = startOf(pid);
+  if (!pane || !start || group !== pane) return false;
+  h.agentProcess = { pid, start };
+  return true;
+}
+const agentRuns = (h) => Boolean(h.agentProcess) && startOf(h.agentProcess.pid) === h.agentProcess.start;
 for (const signal of stopSignals) process.on(signal, () => {
   for (const h of launches) try { writeFileSync(join(h.dir, "stopped"), ""); } catch { /* the folder is already gone */ }
   try {
     const stubborn = launches.filter((h) => h.stubborn);
     const panes = spawnSync("tmux", ["-L", socket, "list-panes", "-a", "-F", "#{session_name} #{pane_pid}"], { encoding: "utf8", timeout: TMUX_STOP_MS }).stdout ?? "";
     const groups = panes.split("\n").map((line) => line.split(" ")).filter(([name]) => stubborn.some((h) => h.target === name)).map(([, pid]) => -Number(pid));
-    const pids = stubborn.filter((h) => h.agentProcess?.start && startOf(h.agentProcess.pid) === h.agentProcess.start).map((h) => h.agentProcess.pid);
+    const pids = stubborn.filter(agentRuns).map((h) => h.agentProcess.pid);
     for (const pid of [...groups, ...pids]) try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
   } catch { /* nothing learned here may keep the server from being ended */ }
   spawnSync("tmux", ["-L", socket, "kill-server"], { timeout: TMUX_STOP_MS });
@@ -294,6 +308,15 @@ async function launch(label, { scenario = {}, env = {}, asks, launchWrapper = fa
     stop: () => tmux("kill-session", "-t", h.target),
     screen: async () => (await tmux("capture-pane", "-p", "-t", h.target)).stdout ?? "",
   });
+  // A stubborn agent is identified as soon as it logs its pid: while it runs, and only if it is in its pane's own process
+  // group, so a pid another process holds later can't be taken for it. Without that identity, no pid is ever signalled.
+  if (h.stubborn) {
+    let tries = 0;
+    const timer = setInterval(() => {
+      try { if (identifyAgent(h) || ++tries > 1200) clearInterval(timer); } catch { /* no usable log yet */ }
+    }, 50);
+    timer.unref();
+  }
   launches.push(h); // before tmux has it, so a stop knows of a launch that's still starting
   const started = await tmux("new-session", "-d", "-s", h.target, "-x", "200", "-y", "50", join(dir, "launch.sh"));
   if (started.status !== 0) throw new Error(`tmux couldn't start the runner: ${started.stderr.trim()}`);
@@ -847,13 +870,18 @@ const cases = {
     const r = result("7c", "Shutdown: closing the pane ends the agent (proposed in section 9; advisory)", { proposed: true });
     const h = await launch("7c", { scenario: { stubborn: true } });
     if (!r.check("the runner opens its conversation", await ready(h), "no launch record")) return r;
-    const pid = h.events("started")[0]?.pid;
-    // Identified while it is known to be the agent this launch started, for a stop that comes later.
-    h.agentProcess = { pid, start: startOf(pid) };
+    const known = await waitFor(() => h.agentProcess, scale(2000));
+    // The pane's process group, taken while the pane is there: what a stubborn agent left in it can be ended by it.
+    const paneGroup = Number((spawnSync("tmux", ["-L", socket, "list-panes", "-a", "-F", "#{session_name} #{pane_pid}"], { encoding: "utf8", timeout: 2000 }).stdout ?? "")
+      .split("\n").map((line) => line.split(" ")).find(([name]) => name === h.target)?.[1]);
     await h.stop();
-    const gone = await waitFor(() => { try { process.kill(pid, 0); return false; } catch { return true; } }, scale(5000));
-    r.check("closing the pane ends the agent process", gone, `agent pid ${pid} still running ${scale(5000) / 1000} s later; list it in limits if that's expected`);
-    if (!gone) try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
+    // Judged by the process this launch identified, never by the logged pid's current holder.
+    const gone = known ? await waitFor(() => !agentRuns(h), scale(5000)) : false;
+    r.check("closing the pane ends the agent process", gone, known
+      ? `agent pid ${known.pid} still running ${scale(5000) / 1000} s later; list it in limits if that's expected`
+      : "the agent process couldn't be identified as this launch's own, so it was left alone");
+    if (known && !gone && agentRuns(h)) try { process.kill(known.pid, "SIGKILL"); } catch { /* already gone */ }
+    if (!known && paneGroup > 1) try { process.kill(-paneGroup, "SIGKILL"); } catch { /* nothing left in the group */ }
     h.stubborn = false; // ended: a later stop mustn't signal a pid another process may now hold
     return r;
   },

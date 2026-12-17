@@ -132,6 +132,18 @@ describe.skipIf(!hasTmux || process.platform === "win32")("runner conformance ch
     }
   });
 
+  // The pid an agent logs can be another process's by the time the check reads it: only one in the launch's own pane is the agent.
+  it("a check that reaches its shutdown case signals no logged pid that isn't in the launch's own pane", async () => {
+    const bystander = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    // The log names the bystander first; the real (stubborn) agent then starts, so the launch is ready and the case runs.
+    const prefix = `echo '{"dir":"event","event":"started","pid":${bystander.pid}}' >> ../agent.jsonl; exec `;
+    try {
+      const { report } = await check(["--cases", "7c"], "", [], 90_000, undefined, prefix);
+      expect(JSON.stringify(report)).toContain("couldn't be identified");
+      expect(alive(bystander.pid!)).toBe(true);
+    } finally { bystander.kill("SIGKILL"); }
+  }, 90_000);
+
   // A tmux that stalls at shutdown mustn't leave the check stuck.
   it("a check stopped while tmux stalls still ends, within its bounds", async () => {
     const bin = mkdtempSync(join(tmpdir(), "stalled-tmux-"));
@@ -169,5 +181,5 @@ describe.skipIf(!hasTmux || process.platform === "win32")("runner conformance ch
       sweepStaleTmuxServers(); // the killed check couldn't end its server: the next test setup's sweep does, and so does this
       rmSync(bin, { recursive: true, force: true });
     }
-  }, 30_000);
+  }, 90_000); // the sweep ends the servers of every check this stops, at a couple of seconds each
 });
