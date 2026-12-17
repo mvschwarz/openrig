@@ -241,12 +241,13 @@ and fork emit a warning naming the unknown version when `--add-dir` is kept).
 Codex `>= 0.178.0` preserves each thread's saved workspace roots on resume and
 refuses `--add-dir` on both `resume` and `fork` (and refuses
 `sandbox_workspace_write` overrides on `fork`), so on `>= 0.178.0`
-resume omits `--add-dir` (and omits `sandbox_workspace_write.writable_roots=[]`
-when inheriting saved roots), fork omits `--add-dir`,
+resume omits `--add-dir` (and omits `sandbox_workspace_write.writable_roots`
+when the field was not explicitly authored, while keeping an explicit
+`writable_roots: []` override), fork omits `--add-dir`,
 `-c sandbox_workspace_write.network_access=true`, and legacy `workspace-write`
 envelope overrides when the parent thread's saved `turn_context` policy
-preserves them (refusing incompatible or unverified policies before dispatch),
-and fresh launches keep them.
+preserves them (refusing incompatible or unverified policies in pre-cutover
+preflight and before dispatch), and fresh launches keep them.
 Codex version is resolved for the seat's own launch binary, `launch_wrapper`,
 `PATH`, `CODEX_HOME`, and working directory (`packages/daemon/src/domain/codex-version.ts`)
 with provider credentials scrubbed and POSIX process-group cleanup on timeout,

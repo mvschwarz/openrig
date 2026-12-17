@@ -196,11 +196,10 @@ export class CodexResumeAdapter {
     let posture = rawPosture;
     let explicitResumeRoots: string[] | undefined;
     if (omitResumeAddDirs && workspaceWriteMember) {
-      const requestedRoots = workspaceWriteMember.writable_roots ?? [];
-      if (requestedRoots.length === 0) {
+      if (workspaceWriteMember.writable_roots === undefined) {
         posture = profileArg + codexEnvelopeArgsForPolicy(codexMemberEnvelope(workspaceWriteMember), "without_writable_roots");
       } else {
-        explicitResumeRoots = [...requestedRoots];
+        explicitResumeRoots = [...workspaceWriteMember.writable_roots];
       }
     }
     const conversationPlugin = await this.options.conversationPluginOff?.(

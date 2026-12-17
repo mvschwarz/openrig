@@ -217,6 +217,17 @@ export function inspectCodexThreadSavedRoots(
   };
 }
 
+function readFullySync(fd: number, length: number, position: number): Buffer {
+  const buf = Buffer.alloc(length);
+  let offset = 0;
+  while (offset < length) {
+    const bytesRead = fs.readSync(fd, buf, offset, length - offset, position + offset);
+    if (bytesRead === 0) break;
+    offset += bytesRead;
+  }
+  return offset === length ? buf : buf.subarray(0, offset);
+}
+
 function readRolloutSavedPolicy(rolloutPath: string, threadId: string): CodexThreadSavedPolicy {
   let fd: number;
   try {
@@ -226,14 +237,14 @@ function readRolloutSavedPolicy(rolloutPath: string, threadId: string): CodexThr
   }
   try {
     const size = fs.fstatSync(fd).size;
-    const headBuf = Buffer.alloc(Math.min(size, MAX_SCAN_BYTES));
-    if (headBuf.length > 0) fs.readSync(fd, headBuf, 0, headBuf.length, 0);
-    const rawHeadLines = headBuf.toString("utf8").split("\n");
-    if (size > MAX_SCAN_BYTES && rawHeadLines.length > 1) rawHeadLines.pop();
-    const headLines = rawHeadLines.filter((line) => line.trim().length > 0);
-    if (headLines.length > 0) {
+    if (size === 0) {
+      return { state: "unavailable", reason: "parent thread has no saved turn_context permission policy" };
+    }
+
+    const validateHeader = (firstLine: string | undefined): CodexThreadSavedPolicy | undefined => {
+      if (!firstLine) return { state: "unavailable", reason: "rollout header could not be parsed" };
       try {
-        const first = JSON.parse(headLines[0]!) as { type?: unknown; payload?: Record<string, unknown> };
+        const first = JSON.parse(firstLine) as { type?: unknown; payload?: Record<string, unknown> };
         if (first?.type === "session_meta") {
           const payloadId = typeof first.payload?.id === "string" ? first.payload.id : undefined;
           if (payloadId && payloadId !== threadId) {
@@ -243,7 +254,8 @@ function readRolloutSavedPolicy(rolloutPath: string, threadId: string): CodexThr
       } catch (error) {
         return { state: "unavailable", reason: (error as Error).message.split("\n")[0] ?? "rollout header could not be parsed" };
       }
-    }
+      return undefined;
+    };
 
     const scanTurnContext = (lines: readonly string[]): CodexThreadSavedPolicy | undefined => {
       for (let i = lines.length - 1; i >= 0; i--) {
@@ -252,8 +264,11 @@ function readRolloutSavedPolicy(rolloutPath: string, threadId: string): CodexThr
         let entry: { type?: unknown; payload?: unknown };
         try {
           entry = JSON.parse(line) as { type?: unknown; payload?: unknown };
-        } catch {
-          continue;
+        } catch (error) {
+          return {
+            state: "unavailable",
+            reason: (error as Error).message.split("\n")[0] ?? "rollout turn_context line could not be parsed",
+          };
         }
         if (entry?.type !== "turn_context") continue;
         const envelope = parseCodexPermissionEnvelope(entry.payload);
@@ -265,19 +280,27 @@ function readRolloutSavedPolicy(rolloutPath: string, threadId: string): CodexThr
       return undefined;
     };
 
-    if (size > MAX_SCAN_BYTES) {
-      const start = Math.max(0, size - MAX_SCAN_BYTES);
-      const tailBuf = Buffer.alloc(size - start);
-      fs.readSync(fd, tailBuf, 0, tailBuf.length, start);
-      const lines = tailBuf.toString("utf8").split("\n");
-      if (start > 0) lines.shift();
-      const tailResult = scanTurnContext(lines.filter((line) => line.trim().length > 0));
-      if (tailResult) return tailResult;
+    if (size <= MAX_SCAN_BYTES * 2) {
+      const lines = readFullySync(fd, size, 0).toString("utf8").split("\n").filter((line) => line.trim().length > 0);
+      const headerFailure = validateHeader(lines[0]);
+      if (headerFailure) return headerFailure;
+      return scanTurnContext(lines)
+        ?? { state: "unavailable", reason: "parent thread has no saved turn_context permission policy" };
     }
 
-    const headResult = scanTurnContext(headLines);
-    if (headResult) return headResult;
-    return { state: "unavailable", reason: "parent thread has no saved turn_context permission policy" };
+    // For files larger than 2 * MAX_SCAN_BYTES, only inspect the 1 MiB header (for session_meta) and
+    // 1 MiB tail (for latest turn_context); never fall back to headLines across an unscanned middle gap.
+    const rawHeadLines = readFullySync(fd, MAX_SCAN_BYTES, 0).toString("utf8").split("\n");
+    if (rawHeadLines.length > 1) rawHeadLines.pop();
+    const headLines = rawHeadLines.filter((line) => line.trim().length > 0);
+    const headerFailure = validateHeader(headLines[0]);
+    if (headerFailure) return headerFailure;
+
+    const tailLines = readFullySync(fd, MAX_SCAN_BYTES, size - MAX_SCAN_BYTES).toString("utf8").split("\n");
+    tailLines.shift();
+    const tailResult = scanTurnContext(tailLines.filter((line) => line.trim().length > 0));
+    if (tailResult) return tailResult;
+    return { state: "unavailable", reason: "parent thread has no saved turn_context permission policy within the bounded rollout tail" };
   } catch (error) {
     return { state: "unavailable", reason: (error as Error).message.split("\n")[0] ?? "rollout could not be read" };
   } finally {
