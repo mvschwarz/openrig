@@ -55,6 +55,14 @@ in the case named:
 
 `GET /api/rigs/<rigId>/nodes/<logicalId>` includes `latestHookActivity` when the runtime hook store is available and the seat has a canonical session. The field keeps the accepted event sequence and occupant provenance independently of the pane and motion projection in `agentActivity`. A missing hook reads `null`. The [browser access boundary](browser-access.md) applies to this read.
 
+## Bulk rig nodes
+
+`GET /api/rigs/nodes` returns `{ rigs: Record<string, NodeInventoryEntry[]> }`, projecting the same per-rig payload as `GET /api/rigs/<rigId>/nodes` for each selected rig. It accepts `?full=true`, `?refresh=true`, `?model=false`, `?includeArchived=true`, and `?ids=...`:
+
+- Omitted `ids` or empty/whitespace-only `ids` (`?ids=`): selects all non-archived rigs (or includes archived rigs when `?includeArchived=true`).
+- Non-empty `ids` (`?ids=a,b`): splits on `,`, trims each token, drops empty tokens, and deduplicates preserving first-seen order. `?ids=,` has no non-empty tokens and selects no rigs (`{ rigs: {} }`).
+- Unknown rig IDs in `ids` are omitted from `rigs`; existing rigs with no nodes are included with `[]`; explicit `ids` can select archived rigs even without `?includeArchived=true`.
+
 ## Bearer tokens
 
 `OPENRIG_AUTH_BEARER_TOKEN` is not a global authentication layer. Only routes that explicitly apply a bearer
