@@ -644,7 +644,7 @@ describe("Send CLI", () => {
       expect(logs).toContain(`Sent to ${session}`);
       expect(logs).toContain("Verified: yes");
       // The agent's report settled it, not a screen check: the Delivery line says so, never "render confirmed".
-      expect(logs).toContain("Delivery: delivered (the agent reported taking it; its screen wasn't checked)");
+      expect(logs).toContain("Delivery: delivered (the agent reported taking it)");
       expect(logs.join("\n")).not.toContain("render confirmed");
       expect(logs).toContain(`Note: ${session} reported that it took the message, so --verify skipped its own screen check and extra Enter.`);
     }
