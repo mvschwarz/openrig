@@ -679,6 +679,38 @@ export interface MirrorAndActivity {
   streaming?: boolean;
   /** A typed terminal failure; the core coalesces its exhausted-retry notice. */
   errorNotice?: string;
+  /** The failure is one the runtime typed as the provider's usage limit (OMP's `errorId`), not an ordinary model error. */
+  usageLimit?: RunnerUsageLimit;
+}
+
+/** A provider usage limit as the runner reports it (the runner contract's `at_limit` / `usage_limit` post): the provider
+ *  that refused, and the reset only when the provider stated one. */
+export interface RunnerUsageLimit {
+  provider: string;
+  resetsAt?: string;
+}
+
+/** OMP's error flags on an assistant message's `errorId` (OMP's packages/ai/src/error/flags.ts): `Class` marks a
+ *  classified id, `UsageLimit` the provider's usage or rate limit. */
+const OMP_ERROR_CLASS = 0x1000;
+const OMP_ERROR_USAGE_LIMIT = 0x80000;
+/** The provider's own wait, as OMP appends it to the error text when the provider sent Retry-After or a rate-limit reset
+ *  header (OMP's packages/ai/src/utils/retry-after.ts, which reads the same token back). OMP's own backoff, used when the
+ *  provider states nothing, is never written there. */
+const OMP_PROVIDER_WAIT = /(?:^|\s)retry-after-ms=(\d+(?:\.\d+)?)(?=\s|$)/;
+
+/** The usage limit OMP typed on a failed assistant message, or undefined for any other failure. The reset is the
+ *  provider's stated wait from when the response ended; without one there is none. */
+function ompUsageLimit(message: Record<string, unknown>): RunnerUsageLimit | undefined {
+  const id = message.errorId;
+  if (typeof id !== "number" || !Number.isSafeInteger(id) || (id & OMP_ERROR_CLASS) === 0 || (id & OMP_ERROR_USAGE_LIMIT) === 0) return undefined;
+  const provider = typeof message.provider === "string" ? displayLine(message.provider).slice(0, 100) : "";
+  if (!provider) return undefined;
+  const wait = OMP_PROVIDER_WAIT.exec(typeof message.errorMessage === "string" ? message.errorMessage : "");
+  const endedAt = typeof message.completedAt === "number" ? message.completedAt
+    : typeof message.timestamp === "number" && typeof message.duration === "number" ? message.timestamp + message.duration : NaN;
+  const resetMs = wait ? endedAt + Number(wait[1]) : NaN;
+  return { provider, ...(Number.isFinite(resetMs) && resetMs > endedAt ? { resetsAt: new Date(Math.ceil(resetMs)).toISOString() } : {}) };
 }
 
 // Pi reports missing credentials through RPC errors and terminal model failures.
@@ -716,13 +748,14 @@ function errorNotice(details: unknown[], runtime: RunnerRuntime | string): strin
  *  turn normally; OMP repeats the message on turn_end, and either runtime can
  *  announce it again when automatic retries exhaust. The core coalesces the
  *  repeats into one notice per failure. */
-function modelErrorNotice(event: Record<string, unknown>, runtime: RunnerRuntime | string): { errorNotice?: string } {
+function modelErrorNotice(event: Record<string, unknown>, runtime: RunnerRuntime | string): { errorNotice?: string; usageLimit?: RunnerUsageLimit } {
   if (event.type === "auto_retry_end") {
     return event.success === false ? { errorNotice: errorNotice([event.finalError, event.error], runtime) } : {};
   }
   const message = event.message as Record<string, unknown> | undefined;
   if (message?.role === "assistant" && message.stopReason === "error") {
-    return { errorNotice: errorNotice([message.errorMessage, message.error, event.error], runtime) };
+    const usageLimit = runtime === "omp" ? ompUsageLimit(message) : undefined;
+    return { errorNotice: errorNotice([message.errorMessage, message.error, event.error], runtime), ...(usageLimit ? { usageLimit } : {}) };
   }
   return {};
 }
@@ -1089,6 +1122,9 @@ export class RunnerCore {
    *  Pi 0.87.1 emits the exhausted-retry summary AFTER agent_end, so the
    *  correlation must survive the run boundary on forks. */
   private runEnded = false;
+  /** This run's latest assistant failure, when OMP typed it as the provider's usage limit. A later assistant message or
+   *  a new run supersedes it; a run that ends on it reports the limit in place of its Stop. */
+  private runUsageLimit: RunnerUsageLimit | null = null;
   /** Set at a fork's auto_retry_start and consumed by the NEXT agent_start:
    *  the retry's opening is exactly one run-opening, so a later new user run
    *  is never mistaken for it (forks that omit agent_settled included). */
@@ -2502,6 +2538,7 @@ export class RunnerCore {
       this.runOpenedAsRetry = retryOpening;
       if (!(retryOpening && this.attentionOwner !== null && this.attentionOwner !== "assistant")) this.clearAttention();
       this.runEnded = false;
+      this.runUsageLimit = null;
       this.io.clearStatus?.();
       this.paneError = false;
       this.paneRetrying = false;
@@ -2562,6 +2599,11 @@ export class RunnerCore {
       }
     }
     const mapped = mapPiEvent(event, this.runtime, this.style);
+    if ((event.type === "message_end" || event.type === "turn_end") && message?.role === "assistant") {
+      // OMP repeats the failed message on turn_end: its first report stands.
+      const repeat = event.type === "turn_end" && this.runUsageLimit !== null && mapped.usageLimit !== undefined;
+      if (!repeat) this.runUsageLimit = message.stopReason === "error" ? mapped.usageLimit ?? null : null;
+    }
     // A working beat counts only for the latest accepted turn. Pi's runs start from this runner's prompts, so the run
     // that opens is posted as one, before its first event; a prompt Pi handles without a run opens none. A prompt sent
     // into an open run is accepted as it's sent (acceptIntoOpenRun).
@@ -2699,7 +2741,10 @@ export class RunnerCore {
           this.retryFailure = null;
           return;
         }
-        this.raiseAttention(kind, "assistant");
+        // A usage limit OMP typed is not an ordinary model error, and neither is OMP's summary of not retrying it: no
+        // attention. If the run ends on it, agent_end reports the limit.
+        const limited = mapped.usageLimit !== undefined || (event.type === "auto_retry_end" && this.runUsageLimit !== null);
+        if (!limited) this.raiseAttention(kind, "assistant");
       }
     }
     if (this.runtime === "omp" && (event.type === "auto_retry_end" && event.success === true
@@ -2717,6 +2762,18 @@ export class RunnerCore {
     }
     if (!mapped.activity) return;
     if (event.type === "agent_end" && this.attention === "transient_turn_error") this.clearAttention();
+    // A run that ends on a usage limit OMP typed ends at that limit, not idle: the runner contract's `at_limit` /
+    // `usage_limit` post takes the Stop's place, unless the operator still has to act.
+    if (event.type === "agent_end" && mapped.activity.hookEvent === "Stop" && this.runUsageLimit) {
+      const limit = this.runUsageLimit;
+      this.runUsageLimit = null;
+      if (!this.attention) {
+        this.attentionIsLatest = false;
+        this.io.postActivity(this.activityPayload("at_limit", "usage_limit",
+          { provider: limit.provider, ...(limit.resetsAt ? { resetsAt: limit.resetsAt } : {}) }));
+        return;
+      }
+    }
     const compactionBeat = this.runtime === "pi" && mapped.activity.subtype === "compaction";
     try {
       if (mapped.activity.hookEvent === "Stop" && this.attention) {

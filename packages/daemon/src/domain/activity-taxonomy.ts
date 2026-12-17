@@ -119,6 +119,12 @@ export interface AdapterRungInventory {
   activityHooks?: readonly string[];
 }
 
+/** Who a runner's typed usage limit names: the provider that refused, and its account when the runner knows which. */
+export interface UsageLimitSource {
+  provider?: string;
+  account?: string;
+}
+
 /** One piece of evidence an adapter reports into the oracle. Every rung's evidence is
  *  SELF-DATED except historically the hook rung — which is exactly why hook authority is
  *  time-bounded (AM-1): observedAt here is the ingest clock for hooks. */
@@ -143,8 +149,9 @@ export interface ActivityEvidence {
   /** The turn is over but a background shell lives (Claude Code's self-report status `shell`). Orthogonal to
    *  `activity`, never an ActivityValue: the seat still reads idle-at-prompt. */
   backgroundWork?: boolean;
-  /** A typed provider usage limit ended the turn (Claude's StopFailure/rate_limit), with the reset it stated, or null. */
-  usageLimit?: { resetsAt: string | null };
+  /** A typed provider usage limit ended the turn (Claude's StopFailure/rate_limit, a runner's at_limit), with the reset it
+   *  stated, or null. */
+  usageLimit?: { resetsAt: string | null } & UsageLimitSource;
   needsInput?: NeedsInput;
   permissionRequest?: { id: string; hookAgentId?: string | null };
   permissionResolved?: boolean;
@@ -185,7 +192,7 @@ export interface ArbitratedSeatState {
   backgroundWork?: { rung: EvidenceRungId; observedAt: string } | null;
   /** A typed usage limit ended the seat's last turn and no newer turn has started, so `activity` is unknown, never
    *  working or idle: the rung, when the limit was seen, and the reset it stated (null when it stated none). */
-  usageLimit?: { rung: EvidenceRungId; observedAt: string; resetsAt: string | null } | null;
+  usageLimit?: ({ rung: EvidenceRungId; observedAt: string; resetsAt: string | null } & UsageLimitSource) | null;
   /** Which rung decided `activity` — confidence made visible. */
   decidedBy: EvidenceRungId | null;
   /** Monotonic arbitrated-state sequence (wait-after-seq consumes it). */

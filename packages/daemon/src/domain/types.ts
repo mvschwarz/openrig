@@ -820,8 +820,12 @@ export interface AgentActivity {
   /** How often the emitter promises to report while idle; an idle report older than two of these no longer holds. */
   livenessSeconds?: number | null;
   /** #99: when a Claude usage limit (StopFailure/rate_limit) says it resets, read by the relay from Claude's own
-   *  message. Only the instant is kept, never the message. */
+   *  message, or the reset a runner's typed usage limit says its provider stated. Only the instant is kept, never the
+   *  message. */
   resetsAt?: string | null;
+  /** The provider and account a runner's typed usage limit (`at_limit` / `usage_limit`) names, when it names them. */
+  limitProvider?: string | null;
+  limitAccount?: string | null;
   rawEvent?: string | null;
   rawSubtype?: string | null;
   runtime?: string | null;
@@ -1095,8 +1099,9 @@ export interface NodeInventoryEntry {
     decidedBy: string | null;
     seq: number;
     lastSwap: { generation: string; at: string } | null;
-    /** A typed usage limit ended the last turn (the activity reads unknown): when it was seen and its stated reset. */
-    usageLimit?: { rung: string; observedAt: string; resetsAt: string | null };
+    /** A typed usage limit ended the last turn (the activity reads unknown): when it was seen and its stated reset, and
+     *  for a runner's limit the provider and account it names. */
+    usageLimit?: { rung: string; observedAt: string; resetsAt: string | null; provider?: string; account?: string };
   } | null;
   /**
    * ARCH RULING 3a947fb1 (FR-7 additive) — the seat's RAW `lastActivityAt`

@@ -144,6 +144,39 @@ it.each([false, true])("reconsiders the same owed occurrence on a newer working 
   expect(f.errors).toEqual([]);
 });
 
+it.each([["a stated reset", "2026-01-01T03:00:00.000Z"], ["no stated reset", null]] as const)(
+  "holds a refused wake to an OMP seat's runner-reported usage limit with %s, through the real reader", async (_kind, resetsAt) => {
+  const send = vi.fn(async () => interactive);
+  let read = (_session: string): WatchdogUsageLimitState | null => null;
+  const f = fixture(send, undefined, false, session => read(session));
+  const rigs = new RigRepository(f.db), node = rigs.addNode(rigs.createRig("test").id, "worker", { runtime: "omp" });
+  const sessions = new SessionRegistry(f.db), session = sessions.registerSession(node.id, seat);
+  sessions.updateStatus(session.id, "running");
+  const generation = sessions.currentOccupantTenure(node.id)!.generationUuid;
+  const activity = new AgentActivityStore({ db: f.db, eventBus: f.bus, now: () => new Date(),
+    resolveOccupantGeneration: id => sessions.currentOccupantTenure(id)?.generationUuid ?? null,
+    isRegisteredOccupantGeneration: (id, gen) => sessions.isOccupantGenerationRegistered(id, gen) });
+  read = name => readWatchdogUsageLimitState({ db: f.db, activity }, name);
+  const row = await f.park(); later(3599);
+  // What OpenRig's runner posts when OMP ends a run on a usage limit (pi-runner.ts).
+  expect(activity.recordHookEvent({ sessionName: seat, runtime: "omp", generation, hookEvent: "at_limit", subtype: "usage_limit",
+    occurredAt: new Date().toISOString(), resetsAt, limitProvider: "anthropic" }).ok).toBe(true);
+  later(1); await f.scheduler.runTickNow();
+  const ordinary = new Date(Date.now() + 300_000).toISOString();
+  // A stated reset holds the wake until then; without one the ordinary failed-wake retry stands.
+  expect(f.history.listForJob(row.jobId)[0]?.evaluationNotes?.retryAt).toBe(resetsAt ?? ordinary);
+  later(300); await f.scheduler.runTickNow();
+  expect(send).toHaveBeenCalledTimes(resetsAt ? 1 : 2);
+  // The seat's next working turn ends the limit: the wake is retried on the ordinary schedule, not at the reset.
+  if (resetsAt) {
+    expect(activity.recordHookEvent({ sessionName: seat, runtime: "omp", generation, hookEvent: "active", subtype: "agent_start",
+      occurredAt: new Date().toISOString() }).ok).toBe(true);
+    later(1); await f.scheduler.runTickNow();
+    expect(send).toHaveBeenCalledTimes(2);
+  }
+  expect(f.errors).toEqual([]);
+});
+
 it.each(["occupant", "account", "activity", "clear"])("retries on positive %s evidence before reset, without reusing the old limit", async recovery => {
   let state = limitState(), result = interactive;
   const send = vi.fn(async () => result), f = fixture(send, undefined, false, () => state), row = await f.park();

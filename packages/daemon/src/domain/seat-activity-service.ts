@@ -11,6 +11,7 @@ import type {
   EvidenceRungId,
   RungHealthEvent,
   RungTrust,
+  UsageLimitSource,
 } from "./activity-taxonomy.js";
 import { COMMUNITY_HARNESS_RUNG_INVENTORY, COMMUNITY_RUNNER_RUNG_INVENTORY, EVIDENCE_RUNG_RANK, runtimeRungInventory } from "./activity-taxonomy.js";
 import { recordedActivityHooks, recordedRunner, sessionActivityHooksSelect, sessionCommunityHarnessSelect, sessionCommunityRunnerSelect } from "./session-registry.js";
@@ -128,6 +129,11 @@ export interface SeatActivityServiceDeps {
 
 export interface PollSeatOptions {
   silenceWindowSeconds?: number;
+}
+
+/** The provider and account a held limit names, present only when named. */
+function limitSource(limit: UsageLimitSource): UsageLimitSource {
+  return { ...(limit.provider ? { provider: limit.provider } : {}), ...(limit.account ? { account: limit.account } : {}) };
 }
 
 export class SeatActivityService {
@@ -532,7 +538,7 @@ export class SeatActivityService {
           this.restoreDurableHook({ seatNodeId: r.node_id, sessionName: r.session_name }, inventory, r.runtime);
         }
         // Once per current occupant, whichever path declared its inventory (a hook can arrive before the first sweep).
-        this.restoreUsageLimit({ seatNodeId: r.node_id, sessionName: r.session_name }, r.runtime);
+        this.restoreUsageLimit({ seatNodeId: r.node_id, sessionName: r.session_name }, r.runtime, recordedRunner(r.community_runner));
         if (r.runtime === "codex" || inventory.activityHooks) {
           // The occupant as OpenRig records it, from the identity reconciler's last verdict for this session: the
           // binding's pane it checked, and the pane process it verified as this session's Codex there. It follows
@@ -696,7 +702,8 @@ export class SeatActivityService {
       const held = seat.usageLimit;
       const older = held !== null && !held.unread && Date.parse(evidence.observedAt) < Date.parse(held.observedAt);
       if (!this.newerWorkSeen(seat, evidence.observedAt) && !older) {
-        seat.usageLimit = { rung: evidence.rung, observedAt: evidence.observedAt, resetsAt: evidence.usageLimit.resetsAt };
+        seat.usageLimit = { rung: evidence.rung, observedAt: evidence.observedAt, resetsAt: evidence.usageLimit.resetsAt,
+          ...limitSource(evidence.usageLimit) };
       }
     } else if (evidence.activity === "working" && (evidence.rung === "lifecycle-hooks" || evidence.rung === "self-report")) {
       if (!seat.lastWorkAt || Date.parse(evidence.observedAt) > Date.parse(seat.lastWorkAt)) seat.lastWorkAt = evidence.observedAt;
@@ -993,11 +1000,13 @@ export class SeatActivityService {
   /** After a daemon restart, a typed usage limit still in force holds again, as it did live. It's read once per seat,
    *  whichever path declared its inventory, and held directly unless a strictly newer working boundary was already seen. A
    *  store that can't be read, or a limit whose occupant can't be shown, leaves the seat unknown until a newer turn, never
-   *  working on an older report. Only Claude and Codex seats post a typed limit, and only they have a newer turn or a
-   *  banner to end that hold, so no other seat reads the store for one. */
-  private restoreUsageLimit(seat: { seatNodeId: string; sessionName: string }, seatRuntime: string | null): void {
+   *  working on an older report. Only Claude, Codex and runner seats (Pi, OMP, a community runner) post a typed limit,
+   *  and only they have a newer turn or a banner to end that hold, so no other seat reads the store for one. */
+  private restoreUsageLimit(seat: { seatNodeId: string; sessionName: string }, seatRuntime: string | null, communityRunner: boolean): void {
     const ladder = this.ladder.get(seat.seatNodeId);
-    if (!this.restoreUsageLimitEvidence || (seatRuntime !== "claude-code" && seatRuntime !== "codex") || !ladder
+    const posts = seatRuntime === "claude-code" || seatRuntime === "codex" || seatRuntime === "pi" || seatRuntime === "omp"
+      || (communityRunner && !!seatRuntime);
+    if (!this.restoreUsageLimitEvidence || !seatRuntime || !posts || !ladder
         || ladder.retired || ladder.sessionName !== seat.sessionName || ladder.usageLimitRestored) return;
     ladder.usageLimitRestored = true;
     if (ladder.usageLimit) return; // a live limit already arrived
@@ -1013,7 +1022,8 @@ export class SeatActivityService {
     // Held directly, as a live limit is, unless a strictly newer working boundary has already been seen; a newer idle hook
     // isn't recovery. (Reporting it as seq-0 hook evidence would be dropped behind any live hook.)
     if (this.newerWorkSeen(ladder, evidence.observedAt)) return;
-    ladder.usageLimit = { rung: evidence.rung, observedAt: evidence.observedAt, resetsAt: evidence.usageLimit.resetsAt };
+    ladder.usageLimit = { rung: evidence.rung, observedAt: evidence.observedAt, resetsAt: evidence.usageLimit.resetsAt,
+      ...limitSource(evidence.usageLimit) };
     this.arbitrate(ladder);
   }
 
@@ -1197,7 +1207,8 @@ export class SeatActivityService {
     const held = seat.usageLimit && (seat.usageLimit.unread || this.rungTrust(seat, seat.usageLimit.rung) === "authoritative"
       || (limitRung === "lifecycle-hooks" && seat.hooksContradicted === true))
       ? seat.usageLimit : null;
-    const usageLimit = held && !held.unread ? { rung: held.rung, observedAt: held.observedAt, resetsAt: held.resetsAt } : null;
+    const usageLimit = held && !held.unread
+      ? { rung: held.rung, observedAt: held.observedAt, resetsAt: held.resetsAt, ...limitSource(held) } : null;
     if (held) {
       nextActivity = "unknown";
       decidedBy = usageLimit ? held.rung : null;
@@ -1352,7 +1363,7 @@ interface SeatLadderState {
   permissionPolling: boolean;
   permissionEvidence: ArbitratedSeatState["needsInputEvidence"];
   /** The typed usage limit that ended the last turn, held until a newer turn starts (see reportEvidence). */
-  usageLimit: { rung: EvidenceRungId; observedAt: string; resetsAt: string | null; unread?: true } | null;
+  usageLimit: ({ rung: EvidenceRungId; observedAt: string; resetsAt: string | null; unread?: true } & UsageLimitSource) | null;
   /** The newest working boundary accepted from the hooks or the seat's own status: a limit older than it never arms. */
   lastWorkAt: string | null;
   /** Whether the current occupant's held limit has been read back after a restart (once, whoever declared first). */
