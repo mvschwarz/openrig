@@ -319,6 +319,13 @@
       ],
       "category": "core"
     },
+    "setting-up-urgent-texts": {
+      "edges": [
+        "canonical",
+        "spec"
+      ],
+      "category": "core"
+    },
     "software-for-agents": {
       "edges": [
         "plugin"

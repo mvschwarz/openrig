@@ -150,7 +150,9 @@ Both endpoints require a direct loopback TCP peer (`127.0.0.1/8` or `::1`), reje
 
 - `eventId`: Bridge-assigned identifier (`1..256` chars, matching `/^[A-Za-z0-9._:-]{1,256}$/`).
 - `sender.handle`: Sender's alias, matching `/^[A-Za-z0-9._-]+$/`. Must match a human fragment bound to the authenticated connector. Harmless extra fields inside `sender` or on the top-level JSON object are ignored and never override `sender.handle` resolution or affect the event fingerprint.
-- `replyRef`: Exact fixed-size opaque base64url token copied from the outbound envelope (maximum 4,096 characters). Bridges must not parse or alter `replyRef`.
+- `replyRef`: Exact fixed-size opaque base64url token copied from the outbound envelope (maximum 4,096 characters). Bridges must not parse or alter `replyRef`. Required, except on a connector that is someone's urgent text route (section 7), where a phone conversation carries no reference and the daemon correlates the reply itself.
+- `inReplyTo`: Optional, text routes only: `{ "deliveryId": "<the outbound envelope's deliveryId>" }` when the platform names the message being replied to (for example an inline reply).
+- `sentAt`: Optional ISO time the phone or network reports the reply was sent. Shown with words that land as a row.
 - `text`: Plain text response (maximum 32,768 characters, non-empty after trim, no NUL bytes). Processed as unstructured text without automatic natural-language approval parsing.
 - `ordering`: Optional enum (`"after-question"` | `"uncertain"`, default `"uncertain"`). When `"uncertain"`, text is accepted as recorded context rather than verified sequence relative to the question.
 
@@ -215,7 +217,7 @@ rig gateway human set alice binding.0 "relay:local-bridge:file:$HOME/.config/ope
 ```
 
 > [!NOTE]
-> `rig gateway human set alice binding.<n>` accepts either a full binding specification string or `unset` to remove that binding slot:
+> `rig gateway human set alice binding.<n>` accepts either a full binding specification string or `unset` to remove that binding slot. With `n` equal to the number of bindings the person has now (the next free slot), a specification adds a binding beside the others and leaves their other settings as they are:
 > - **One-primary rule:** No replacement primary is chosen silently. If removing a `primary` binding would leave other bindings, the command refuses. To replace the primary in place, set its slot to the new primary spec; to promote an existing secondary binding, first save that binding's full spec (`kind:connectorRef:secretsRef:role[:handle=<id>]`) from `rig gateway human show <entityId> --json`, then unset that secondary slot, then find the primary's current slot in `remainingBindings` (or `rig gateway human show <entityId> --json`, since the primary's slot shifts down when a lower-index secondary is removed) and set it to the saved spec with role `primary` (promotion replaces the former primary binding; its connector reference and inbound handle are not retained as a secondary); to remove every binding, unset the secondary bindings first using their current slot indexes from `remainingBindings` or `rig gateway human show <entityId>`, then finish at `binding.0` (once all secondaries are gone, the primary is at `binding.0`).
 > - **Shifted slot indexes:** Removal returns `remainingBindings` with their new `binding.<n>` slot numbers (the primary's slot shifts down too when a lower-index secondary is removed). Because indexes shift down after removal, do not blindly retry `binding.0 unset`; inspect `remainingBindings`, the operation receipt, or `rig gateway human show <entityId>` before retrying.
 > - **What removal does:** Removing a binding keeps the person, their preferences, their other bindings, and their open questions. Removing the last binding makes the current delivery episode inactive, so new missing-post findings stop (an already-open recovery item for an undelivered notice may remain); the current delivery-outcome display may disappear too, while historical receipt notes remain. It does not answer, close, or cancel open questions, cancel or reroute already-prepared deliveries, or retract anything a bridge has already accepted. A person with no binding needs a daemon from the release that accepts one (v0.7.9+); do not roll back past it while any fragment has `connectorBindings: []`.
@@ -287,3 +289,53 @@ When `POST /api/gateway/relay/inbound` returns `503` with `error: "seen_store_un
 5. **Resume and retry**: After a verified, history-preserving repair is saved at `<seenPath>`, start the daemon (`rig daemon start`), resume the loopback bridge, and retry the original inbound delivery with the same `eventId`.
 
 For automated loopback bridge test reference, see `packages/daemon/test/fixtures/recording-relay.ts`.
+
+---
+
+## 7. Urgent text routes (SMS beside your primary channel)
+
+A person can add **one urgent text route** beside their unchanged primary channel (normally Slack). Asks marked `--alert`, and escalations, then also reach their phone as a short text with a **reply code**, and their reply, prefixed with that code, answers exactly that question. Everything else stays where it is today.
+
+To set one up, have an agent follow the `setting-up-urgent-texts` skill (`rig context get skills/core/setting-up-urgent-texts/SKILL.md`). It runs the shipped reference bridge, `rig gateway text-bridge`, with its router backend. This section is the protocol behind it, for anyone writing another bridge.
+
+A text route is a relay binding, so everything in sections 1-6 applies to it. What's different:
+
+- **It's a secondary binding.** Slack, or whatever the primary is, stays primary and unchanged. Add the text bridge's relay as a second binding with an alias handle, then turn the route on:
+  ```bash
+  rig gateway human set <id> binding.1 "relay:phone-text:file:/abs/path/relay.env:secondary:handle=<alias>"
+  rig gateway human set <id> text-route phone-text
+  ```
+  `text-route.filter` is `urgent-only` (the default: `--alert` asks and escalations) or `every-interrupt` (anything the delivery rules decide should interrupt them). `text-route.content` is `summary` (the default: who asks, one line, the code) or `full`. `text-route.paused true` pauses it, and `text-route none` removes it. The route lives in `<openrig-home>/gateway/text-routes.yaml`. Older daemons don't read that file, and the person's record keeps its fields, so a rollback still loads everyone and Slack works.
+- **The phone number never reaches OpenRig.** The bridge keeps it, mapped to the alias, in its own private config. Rows, receipts, logs and commands carry only the alias.
+- **It sends nothing until it's verified, in both directions.**
+  1. The bridge sees the person text a one-time join phrase from their phone, and calls `POST /api/gateway/relay/text-route/joined` with the relay's inbound bearer and `{ "handle": "<alias>" }`.
+  2. The daemon records the join and returns a test text with a reply code (`{ joined, deliveryId, replyCode, text }`). The bridge sends it to that phone. A repeated join before the reply gets the same test text; a verified route answers `{ alreadyVerified: true }`.
+  3. The person's reply that starts with the code verifies the route.
+- **Which items text.** The delivery rules still decide once per item per person. A text goes only when that decision is to interrupt now, or when a deferred interrupt fires, and the item matches the route's filter. Quiet hours, focus, away and off apply to texts exactly as they apply to Slack mentions. An update, a quiet-hours release and a digest never text.
+- **Each text is its own delivery.** It has its own `deliveryId` (`text:<notificationKey>#<connectorRef>`) and its own `notificationKey` (`<notificationKey>#text:<connectorRef>`). So its acceptance never reads as the Slack post, or the other way round, and a replay of one never re-sends the other. Its reply code is stored before it's buffered, and a replay keeps the same code.
+- **The text says:** `[A7] <asker> asks: <one line>`, then `Reply A7 and your answer. The full ask is in Slack.` With `content: full`, the whole ask follows. Codes never repeat for a person, and they never use I, L, O, 0 or 1.
+
+### Replies from a phone
+
+The bridge posts an inbound envelope **without** `replyRef`. With `inReplyTo` it can name the message being answered. The daemon then decides:
+
+| The reply | What happens |
+|---|---|
+| Starts with one of this person's codes on this route (`A7 yes`, `a7: no`), or names the text with `inReplyTo`, and names no other code of theirs | It answers that text's question, with the revision frozen when the text went out, attributed to the person with provenance `gateway:text:v1`. Their words are kept whole. |
+| The same, but that question has since been answered, closed, re-parked or revised | **Nothing is answered.** The words land as a row on the asking seat, saying what the code was for and that whatever is on record stands. Response `200 { landed: "stale" }`. |
+| No code, an unknown code, someone else's code, or more than one code | **Nothing is answered.** The words land as a row, with the asks that were texted to the person and are still open. With exactly one such ask, the row goes to that ask's seat; otherwise it goes to the configured inbound seat (as a top-level Slack message does). Response `200 { landed: "uncorrelated" }`. The agent decides what the words mean: `rig queue relay-answer <qitemId> --attributed-to <person> --channel text --text "<their words>"`, or an ask back. |
+| The test text's code | Verifies the route: `200 { verified: true }`. |
+
+The same `eventId` with the same words is de-duplicated; with different words it is a `409 event_conflict`. A sender whose handle isn't bound to this connector gets `403 sender_not_bound`: the bridge keeps an unknown number in its own log and never forwards it. On a connector that is nobody's text route, a missing `replyRef` is still `400`.
+
+**Permission prompts.** A reply that came by text never takes the plain yes/no shortcut on a harness's own permission prompt, even an exact `A9 yes`: the words go to the receiving agent to judge, or are kept on the ask, and the prompt stays open until someone decides explicitly. Slack and the TUI keep today's behaviour.
+
+### Readiness
+
+`rig gateway human show <id>` prints the route and its state: `not-configured`, `paused`, `not-ready` (with the reason), `awaiting-join`, `awaiting-reply` or `verified`. It also prints when it was joined and verified, the last text, and the last time the bridge accepted one. Accepted by the bridge is custody, never arrival or reading. Whether the bridge is reachable isn't measured. The route's readiness is a report only: it never holds up the primary channel.
+
+### Limits
+
+- Push mode is the tested path. Pull mode for a text route's connector isn't verified yet.
+- Order is per question, not across people: two people texting about the same ask follow the existing one-answer rule (the first committed answer stands, and a later one lands as words).
+- No rate limit and no global one-question lock are applied. A person controls their own route (filter, pause, remove).
