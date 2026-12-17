@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { parseDocument, stringify } from "yaml";
 import { ulid } from "ulid";
 import { readCompactionCondition, type CompactionCondition } from "./compaction-observations.js";
+import { readRunnerObservation } from "./agent-activity-store.js";
 import { resolveExternalCliNode, resolveGuardTarget } from "./seat-delivery-guard.js";
 import { LAST_DATE_MS } from "./watchdog-due.js";
 import { RIG_DOWN_STOP_REASON } from "./declared-watchdogs.js";
@@ -373,6 +374,24 @@ export class WatchdogJobsRepository {
     fresh: boolean;
   } | null {
     if (!occupantGeneration) return null;
+    const seat = this.db.prepare(`SELECT s.node_id AS nodeId, n.runtime AS runtime
+      FROM sessions s JOIN nodes n ON n.id = s.node_id
+      WHERE s.session_name = ? ORDER BY s.id DESC LIMIT 1`).get(targetSession) as
+      { nodeId: string; runtime: string | null } | undefined;
+    if (seat) {
+      const read = readRunnerObservation(this.db, new Date(), seat.nodeId, "context",
+        { freshnessMs: Number.POSITIVE_INFINITY, ...(seat.runtime ? { runtime: seat.runtime } : {}) });
+      if (read.report?.generation === occupantGeneration) {
+        const context = read.report.observations.context!;
+        const contextWindowSize = context.windowTokens ?? null;
+        const usedPercentage = context.usedPercentage ?? (context.usedTokens !== undefined && contextWindowSize != null && contextWindowSize > 0
+          ? context.usedTokens / contextWindowSize * 100 : null);
+        const sampledAt = read.report.occurredAt;
+        const sampledMs = Date.parse(sampledAt), now = Date.now();
+        return { usedPercentage, contextWindowSize, usedTokens: context.usedTokens ?? null, sampledAt,
+          fresh: Number.isFinite(sampledMs) && sampledMs <= now && now - sampledMs < CONTEXT_SAMPLE_FRESHNESS_MS };
+      }
+    }
     const row = this.db
       .prepare(
         `SELECT usage.*

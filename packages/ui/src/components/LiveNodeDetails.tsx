@@ -428,7 +428,7 @@ function ContextUsageSection({ data }: { data: NodeDetailData }) {
       <div className="font-mono text-[8px] text-on-surface-variant uppercase tracking-wider mb-2">Context</div>
       {contextUsage?.availability === "known" ? (
         <div className="space-y-0.5 font-mono text-[10px]">
-          {contextUsage.source === "runner_reported" && <InfoRow label="Source" value="runner-reported" />}
+          {contextUsage.source === "runner_reported" && <InfoRow label="Source" value={contextUsage.reporter === "harness" ? "harness-reported" : "runner-reported"} />}
           <InfoRow label="Used" value={contextUsage.usedPercentage != null ? `${contextUsage.usedPercentage}%` : null} />
           {contextUsage.source === "claude_statusline_json" && <InfoRow label="Configured budget" value={configuredBudgetLabel(contextUsage.configuredBudget)} />}
           {typeof contextUsage.compactionUsedPercentage === "number" && <InfoRow label="Claude compaction" value={`${contextUsage.compactionUsedPercentage}% of Claude's auto-compact window`} />}
@@ -446,7 +446,7 @@ function ContextUsageSection({ data }: { data: NodeDetailData }) {
           <div className="text-on-surface-variant">
             unknown{contextUsage?.reason ? ` (${contextUsage.reason})` : ""}
           </div>
-          {contextUsage?.source === "runner_reported" && <InfoRow label="Source" value="runner-reported" />}
+          {contextUsage?.source === "runner_reported" && <InfoRow label="Source" value={contextUsage.reporter === "harness" ? "harness-reported" : "runner-reported"} />}
           <InfoRow label="Input tokens" value={contextUsage?.totalInputTokens?.toLocaleString()} />
           <InfoRow label="Output tokens" value={contextUsage?.totalOutputTokens?.toLocaleString()} />
           <InfoRow label="Sampled" value={contextUsage?.sampledAt} />

@@ -74,6 +74,9 @@ async function waiter(c: Context, pendingEvent?: "arm" | "prompt"): Promise<{ br
   if (!bridge || !store || !registry || !guard) return unavailable(c);
   const principal = activityPrincipal(c, store, c.get("activityHookToken" as never) as string | undefined);
   if ("refused" in principal) return principal.refused;
+  if (principal.grant?.scope === "context_report") {
+    return c.json({ ok: false, code: "grant_scope_insufficient", error: "This credential can only file context observations." }, 403);
+  }
   // A body that isn't a JSON object (null, an array, a number) names no seat: it's refused below, never a crash.
   const parsed = await c.req.json<unknown>().catch(() => null);
   const raw = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
