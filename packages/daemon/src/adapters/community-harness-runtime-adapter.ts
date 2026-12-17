@@ -283,7 +283,10 @@ export class CommunityHarnessRuntimeAdapter implements RuntimeAdapter {
       // A launcher that names its conversation only later (at its first prompt) writes after the wait, or is still writing
       // when it ends: the seat keeps this attempt's file, and the refresh before a snapshot reads it then (#4551).
       identityUnconfirmed = true;
-      return { ok: true, warnings: [unavailable], launchResultFile: attempt.file };
+      // The kept credential stays alive for the late identity, but its ID still has to reach the caller: every context grant
+      // must be revocable by its own launch's cleanup, and an ID nobody holds is a grant nobody can revoke.
+      return { ok: true, warnings: [unavailable], launchResultFile: attempt.file,
+        ...(authority ? { activityGrantId: authority.grantId } : {}) };
 
     } finally {
       try {
