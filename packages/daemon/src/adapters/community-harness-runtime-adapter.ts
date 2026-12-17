@@ -251,7 +251,7 @@ export class CommunityHarnessRuntimeAdapter implements RuntimeAdapter {
       if (!sent.ok) return { ok: false, error: `Couldn't start community harness "${this.runtime}": ${sent.message}` };
       onSent?.();
       // A refused dispatch doesn't retire the previous run's credential.
-      if (!preset.runner && !preset.contextReports) this.deps.revokeUnoptedContextGrants?.(binding.nodeId, "preset_opt_out");
+      if (!preset.runner && !preset.contextReports && !binding.runtimeSwitchFrom) this.deps.revokeUnoptedContextGrants?.(binding.nodeId, "preset_opt_out");
       // A runner reports its conversation in this record; without one, its seat needs a person rather than reading ready.
       if (!attempt && storageNote && preset.runner) return { ok: false, recovery: "attention_required", error: storageNote };
       if (!attempt) { launchSucceeded = true; return storageNote ? { ok: true, warnings: [storageNote] } : { ok: true }; }
@@ -286,7 +286,10 @@ export class CommunityHarnessRuntimeAdapter implements RuntimeAdapter {
       return { ok: true, warnings: [unavailable], launchResultFile: attempt.file };
 
     } finally {
-      try { await authority?.finish(launchSucceeded, identityUnconfirmed ? { identityUnconfirmed: true } : undefined); } catch { /* optional reporting cannot change a native launch outcome */ }
+      try {
+        if (identityUnconfirmed) await authority?.finish(launchSucceeded, { identityUnconfirmed: true });
+        else await authority?.finish(launchSucceeded);
+      } catch { /* optional reporting cannot change a native launch outcome */ }
     }
   }
 

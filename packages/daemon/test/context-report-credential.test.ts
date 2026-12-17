@@ -332,8 +332,27 @@ describe("context-report grant scope", () => {
     expect(grant?.revokeReason).toBe("preset_opt_out");
   });
 
-  it("keeps the context credential through a late identity so the seat can still report", async () => {
+  it("preserves the incumbent's credential when a staged successor may still be abandoned", async () => {
     const f = grantFixture("zero");
+    expect(f.grants.activate(f.issued.grantId)).toBe(true);
+    const dir = presetDir("launch_result: true\n");
+    const adapter = new CommunityHarnessRuntimeAdapter("ctx", {
+      tmux: { sendShellCommand: async () => ({ ok: true }) } as never,
+      presetsDir: () => dir, launchResultRoot: () => join(dir, "results"),
+      launchResultWait: { timeoutMs: 40, intervalMs: 10 },
+      revokeUnoptedContextGrants: (nodeId: string, reason: string) => f.grants.revokeContextScopeForNode(nodeId, reason),
+    });
+    const result = await adapter.launchHarness({
+      nodeId: f.issued.nodeId, tmuxSession: "staging-ctx@ctx-rig", tmuxPane: "%2", launchGeneration: "successor-generation",
+      runtimeSwitchFrom: { runtime: "synth", session: "dev-ctx@ctx-rig", pane: "%1", generation: f.issued.generation },
+    } as never, { name: "staging-ctx@ctx-rig" });
+    expect(result.ok).toBe(true);
+    expect(f.grants.get(f.issued.grantId)?.revokedAt).toBeNull();
+  });
+
+  it("keeps this launch's context credential through a late identity so the seat can report", async () => {
+    const f = grantFixture("null");
+    f.db.prepare("UPDATE nodes SET runtime='ctx' WHERE id=?").run(f.node.id);
     const home = mkdtempSync(join(tmpdir(), "ctx-late-home-"));
     cleanups.push(() => rmSync(home, { recursive: true, force: true }));
     const previousHome = process.env.OPENRIG_HOME;
@@ -341,7 +360,7 @@ describe("context-report grant scope", () => {
     cleanups.push(() => { if (previousHome === undefined) delete process.env.OPENRIG_HOME; else process.env.OPENRIG_HOME = previousHome; });
     const dir = presetDir("launch_result: true\ncontext_reports: true\n");
     const resultsRoot = join(home, "state", "launch-results");
-    const captured: { file?: string; attempt?: string } = {};
+    const captured: { file?: string; attempt?: string; grantId?: string; token?: string } = {};
     const env = new Map<string, string>();
     const tmux = { getPanePid: async () => 101,
       setSessionEnv: async (_s: string, key: string, value: string) => { env.set(key, value); },
@@ -352,28 +371,39 @@ describe("context-report grant scope", () => {
         captured.attempt = /OPENRIG_LAUNCH_ATTEMPT=(\S+)/.exec(command)?.[1];
         return { ok: true };
       } };
+    const issuer = runnerGrantIssuer(f.db, tmux as never);
     const adapter = new CommunityHarnessRuntimeAdapter("ctx", { tmux: tmux as never, presetsDir: () => dir,
       launchResultRoot: () => resultsRoot, launchResultWait: { timeoutMs: 40, intervalMs: 10 },
-      runnerGrants: runnerGrantIssuer(f.db, tmux as never) });
+      runnerGrants: async (...args) => {
+        const launch = await issuer(...args);
+        captured.grantId = launch.grantId;
+        captured.token = env.values().next().value;
+        return launch;
+      } });
     const result = await adapter.launchHarness({ nodeId: f.issued.nodeId, tmuxSession: "dev-ctx@ctx-rig", tmuxPane: "%1",
       launchGeneration: f.issued.generation } as never, { name: "dev-ctx@ctx-rig" });
     expect(result.ok).toBe(true);
     const keptFile = (result as { launchResultFile?: string }).launchResultFile;
     expect(keptFile).toBeTruthy();
-    const kept = f.grants.get(f.issued.grantId);
-    expect(kept?.revokedAt).toBeNull();
-    expect(kept?.scope).toBe("context_report");
+    const launchGrant = captured.grantId ? f.grants.get(captured.grantId) : null;
+    expect(launchGrant?.grantId).not.toBe(f.issued.grantId);
+    expect(launchGrant).toMatchObject({ nodeId: f.node.id, scope: "context_report",
+      runId: captured.attempt, revokedAt: null, binding: { runtime: "ctx", runner: 0, pane: "%1" } });
+    expect(launchGrant?.activatedAt).toBeTruthy();
     f.sessions.recordLaunchResultFile(f.session.id, keptFile!);
     writeFileSync(keptFile!, JSON.stringify({ format: 1, attempt: captured.attempt, harness: "ctx", nativeRef: "ctx-late", producer: "test" }));
     expect(f.sessions.fillLateLaunchRecord(f.session.id, "ctx")).toBe(true);
-    expect(f.grants.activeForNode(f.issued.nodeId)?.scope).toBe("context_report");
+    expect(f.grants.activeForNode(f.issued.nodeId)?.grantId).toBe(captured.grantId);
+    const reported = await f.app.request("/api/activity/hooks", { method: "POST",
+      headers: { authorization: `Bearer ${captured.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ runId: launchGrant!.runId, sequence: 1,
+        occurredAt: new Date().toISOString(), observations: { context: { usedTokens: 1234, windowTokens: 1_000_000 } } }) });
+    expect(reported.status).toBe(200);
     const store = new AgentActivityStore({ db: f.db, eventBus: new EventBus(f.db) });
-    const recorded = store.recordRunnerObservation(f.issued, { runId: "run-1", sequence: 1,
-      occurredAt: new Date().toISOString(), observations: { context: { usedTokens: 1234, windowTokens: 1_000_000 } } });
-    expect(recorded.ok).toBe(true);
     const usage = new ContextUsageStore(f.db, { stateDir: "/unused", runnerObservations: store })
       .getForNode(f.issued.nodeId, "dev-ctx@ctx-rig");
-    expect(usage.availability).toBe("known");
+    expect(usage).toMatchObject({ availability: "known", source: "runner_reported", reporter: "harness",
+      currentUsage: "1234", contextWindowSize: 1_000_000, sampledAt: launchGrant!.runId ? expect.any(String) : null });
   });
 
   it("keeps the launch successful and names context reporting when grant issuance fails", async () => {
