@@ -694,6 +694,19 @@ describe("rig seat set-env (#4273)", () => {
     expect(errors.join("\n")).toMatch(/does not support compare-and-set/);
   });
 
+  it("does not claim a missing route when a 404 has an empty/unreadable body; the error propagates generically", async () => {
+    const deps: StatusDeps = {
+      lifecycleDeps: mockLifecycleDeps(),
+      clientFactory: () => ({
+        post: vi.fn(async () => { throw new DaemonResponseError(404, ""); }),
+      }) as unknown as ReturnType<StatusDeps["clientFactory"]>,
+    };
+    await expect(
+      makeCommand(deps).parseAsync(["node", "rig", "seat", "set-env", "dev.impl", "A=1",
+        "--expect", "A=2", "--reason", "x"]),
+    ).rejects.toBeInstanceOf(DaemonResponseError);
+  });
+
   it("prints a conflict and exits non-zero without retrying when the CAS expectation mismatches", async () => {
     const calls: Array<{ path: string; body: unknown }> = [];
     const deps = makeDeps({ status: 409, data: { ok: false, code: "env_expectation_conflict",

@@ -1117,8 +1117,11 @@ identity remains unverified; a version number alone cannot clear it.
       }
     } catch (err) {
       // #5036: a daemon older than compare-and-set has no /set-env-cas route and answers 404. Refuse loudly; never fall
-      // back to the unconditional /set-env route, which would apply the write without the expectation.
-      if (path === "set-env-cas" && err instanceof DaemonResponseError && err.status === 404) {
+      // back to the unconditional /set-env route, which would apply the write without the expectation. Only affirmative
+      // framework-level 404 plain text counts as a missing route; an empty/unreadable body may be a current daemon's
+      // business 404 whose answer was lost, so let it reach the generic handler instead of blaming an old daemon.
+      if (path === "set-env-cas" && err instanceof DaemonResponseError && err.status === 404
+        && /^(?:404\s+)?not\s*found$/i.test(err.bodySnippet.trim())) {
         const unsupported = {
           ok: false as const, code: "env_cas_unsupported", status: 404,
           message: "The daemon does not support compare-and-set for set-env (the /api/seat/set-env-cas endpoint is missing; it may be older than this CLI).",
