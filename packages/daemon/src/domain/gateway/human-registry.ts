@@ -851,9 +851,13 @@ export function setHumanField(
     const idxRaw = field.slice("binding.".length);
     const idx = /^\d+$/.test(idxRaw) ? Number.parseInt(idxRaw, 10) : NaN;
     const bindings = Array.isArray(raw.connectorBindings) ? [...(raw.connectorBindings as unknown[])] : [];
-    if (!Number.isInteger(idx) || idx < 0 || idx >= bindings.length) {
+    // The next free slot adds a binding beside the person's existing ones (an urgent text route's relay, say), so their
+    // other settings stay as they are. A person with no binding yet gets one through add --replace, as before.
+    const adds = idx === bindings.length && bindings.length > 0 && value !== "unset";
+    if (!Number.isInteger(idx) || idx < 0 || (idx >= bindings.length && !adds)) {
       const valid = bindings.map((_, i) => `binding.${i}`).join(", ");
-      return { ok: false, error: `"${field}" is out of range — this human has ${bindings.length} binding(s): ${valid || "(none)"}` };
+      const next = bindings.length > 0 ? `; binding.${bindings.length} adds one beside them` : "";
+      return { ok: false, error: `"${field}" is out of range — this human has ${bindings.length} binding(s): ${valid || "(none)"}${next}` };
     }
     if (value === "unset") {
       const remaining = bindings.filter((_, i) => i !== idx);

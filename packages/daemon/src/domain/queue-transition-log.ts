@@ -489,8 +489,9 @@ export class QueueTransitionLog {
       input.closureReason ?? null,
       input.closureTarget ?? null,
     ];
-    // Preserve the recorded caller or mapped Slack person; this attribution grants no permission.
-    const principal = (input.identityProvenance === "principal:v1" || input.identityProvenance === "gateway:slack:v1")
+    // Preserve the recorded caller, or the person a Slack reply or a text was mapped to; this attribution grants no permission.
+    const principal = (input.identityProvenance === "principal:v1" || input.identityProvenance === "gateway:slack:v1"
+      || input.identityProvenance === "gateway:text:v1")
       && this.hasIdentityPrincipalColumn ? input.identityPrincipal ?? null : null;
     if (this.hasIdentityProvenanceColumn) {
       columns.push("identity_provenance");

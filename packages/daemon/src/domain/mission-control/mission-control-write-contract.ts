@@ -55,6 +55,7 @@ import {
 import { isHumanSeatSessionRef } from "../session-name.js";
 import { humanAnswerText, formatHumanAnswers, unansweredQuestions, type HumanAnswers } from "@openrig/work-rules/human-questions";
 import { nativeAnswerReach, nativePermissionHook, runnerPermissionOrigin } from "../runner-permissions.js";
+import { TEXT_PROVENANCE } from "../gateway/text-route-store.js";
 
 /** The terminal's act, which names no responder: the generic human seat the web UI also records, read as explicitly
  *  unattributed, never a person. */
@@ -833,6 +834,8 @@ export class MissionControlWriteContract {
         ],
         ...(input.appSubmission ? { verifyBeforeCreate: () => input.appSubmission!.verify() } : {}),
         inboundReplyTo: input.qitemId, ...(input.notify === false ? { nudge: false } : {}),
+        // An answer that came by text records that, and the person it was mapped to, on the answer and its close.
+        ...(input.identityProvenance === TEXT_PROVENANCE ? { identityProvenance: TEXT_PROVENANCE, identityPrincipal: input.actorSession } : {}),
       });
     } catch (error) {
       throw new MissionControlWriteContractError("answer_not_closed",
@@ -973,6 +976,8 @@ export class MissionControlWriteContract {
             actorSession: input.actorSession,
             decision: reason,
             primaryUser: closePending.primaryUser,
+            // A person's words by text never take a permission ask's plain yes/no shortcut (passRunnerAnswerToDecider).
+            ...(input.identityProvenance === TEXT_PROVENANCE ? { identityProvenance: TEXT_PROVENANCE } : {}),
           });
           if (!closed && (!closePending.allowAlreadyDone || this.queueRepo.getById(input.qitemId)?.state !== "done")) {
             throw closePending.onUnclosed();

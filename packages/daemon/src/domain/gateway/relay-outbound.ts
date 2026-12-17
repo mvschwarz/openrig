@@ -84,6 +84,30 @@ export interface RelayPayloadCarry extends OutboundPostPayload {
   }>;
   quietRelease?: boolean;
   deliveryDeferralFire?: boolean;
+  /** A decision for the person's urgent text route (text-routes.ts), delivered to that relay binding beside their
+   *  primary channel. Its own `notificationKey` is the base key plus `#text:<connectorRef>`, so its seen mark, receipt
+   *  and release never stand in for the primary channel's; the question is looked up by `baseNotificationKey`. It is
+   *  decided once (by the primary decision that minted it) and never decided again. `replyCode` is set when prepared. */
+  textRoute?: TextRouteCarry;
+}
+
+export interface TextRouteCarry {
+  entityId: string;
+  connectorRef: string;
+  baseNotificationKey: string;
+  content: "summary" | "full";
+  replyCode?: string;
+}
+
+/** The text a phone shows: the code first (the person replies with it), who asks, one line, how to answer. The full
+ *  ask follows only when the person chose `content: full` (SMS crosses the carrier in plain text). */
+export function renderTextRouteMessage(p: OutboundPostPayload, code: string, content: "summary" | "full"): { summary: string; body: string } {
+  const asker = String(p.sourceSession ?? "").split("@")[0] || "OpenRig";
+  const line = renderPlainTextSummary(p.summary, p.qitemId || "an ask");
+  const summary = `[${code}] ${asker} asks: ${line}`;
+  const howTo = `Reply ${code} and your answer. The full ask is in Slack.`;
+  const full = content === "full" ? renderPlainTextBody(p) : "";
+  return { summary, body: full ? `${summary}\n\n${full}\n\n${howTo}` : `${summary}\n${howTo}` };
 }
 
 function asRelayPayloadCarry(v: unknown): RelayPayloadCarry | null {
@@ -331,6 +355,22 @@ export interface PrepareRelayDecisionOpts {
   queueRepo?: Pick<QueueRepository, "getById" | "decisionRevision" | "currentHumanRequiredEpisode">;
   lookupQuestionState?: (qitemId: string, fallbackKey?: string | null) => RelayQuestionState | null;
   resolveOutcome?: (payload: OutboundPostPayload) => RelayDeliveryOutcome;
+  /** A text route decision's reply code, stored with the decision before it is buffered (TextRouteStore). Without it
+   *  a text decision isn't prepared, so it can't be sent without its correlation identity. */
+  allocateReplyCode?: (input: { entityId: string; connectorRef: string; deliveryId: string; notificationKey: string; qitemId: string | null; replyRef: string | null }) => string;
+}
+
+/** The person's relay binding by connectorRef, any role (a text route's binding is secondary). */
+function resolveRelayBindingByRef(
+  entityId: string,
+  connectorRef: string,
+  reg: LoadResult | { ok: boolean; entities?: readonly HumanFragment[] },
+): { entity: HumanFragment; connectorRef: string; handle: string; secretsRef: string } | null {
+  if (!reg.ok || !reg.entities) return null;
+  const human = reg.entities.find((e) => e.entityId === entityId);
+  const binding = human?.connectorBindings.find((b) => b.kind === "relay" && b.connectorRef === connectorRef);
+  if (!human || !binding?.handle) return null;
+  return { entity: human, connectorRef: binding.connectorRef, handle: binding.handle, secretsRef: binding.secretsRef };
 }
 
 /** Look up actual current question state from QueueRepository. Never mints synthetic state when row or current episode is missing. */
@@ -422,10 +462,19 @@ export function prepareRelayDecision(decision: OutboundDecision, opts: PrepareRe
   if (p.relayEnvelope && p.relayConnectorRef) return decision;
 
   const reg = opts.loadHumanRegistry();
-  const binding = resolvePrimaryRelayBinding(p.destinationSession ?? decision.entityBindingRef, reg);
-  if (!binding) return decision;
+  const text = p.textRoute;
+  if (text && !opts.allocateReplyCode) throw new Error("a text route decision needs its reply code store");
+  const binding = text
+    ? resolveRelayBindingByRef(text.entityId, text.connectorRef, reg)
+    : resolvePrimaryRelayBinding(p.destinationSession ?? decision.entityBindingRef, reg);
+  if (!binding) {
+    if (text) throw new Error(`the text route's relay binding '${text.connectorRef}' is gone or has no handle`);
+    return decision;
+  }
 
-  const outcome: RelayDeliveryOutcome = p.deliveryDigestPost
+  const outcome: RelayDeliveryOutcome = text
+    ? "interrupt"
+    : p.deliveryDigestPost
     ? "digest"
     : p.quietRelease
       ? "notify"
@@ -491,7 +540,8 @@ export function prepareRelayDecision(decision: OutboundDecision, opts: PrepareRe
         (p.humanIntent === "decision" && p.ownerNotificationKind !== "human-decision-resolved"));
     intent = isDecision ? "decision" : "update";
     if (isDecision && p.qitemId) {
-      const qState = lookup(p.qitemId, p.notificationKey);
+      // A text route decision's own key is route-scoped; the question is found by the episode it was minted for.
+      const qState = lookup(p.qitemId, text ? text.baseNotificationKey : p.notificationKey);
       if (qState) {
         relayRevision = qState.decisionRevision;
         const askPayload: RelayReplyRefPayload = {
@@ -510,6 +560,14 @@ export function prepareRelayDecision(decision: OutboundDecision, opts: PrepareRe
     }
   }
 
+  // A text carries a reply code, stored with this decision before the decision is buffered, so a reply that names it
+  // resolves to exactly this delivered version of this question, however fast it comes back.
+  const textCarry: TextRouteCarry | undefined = text
+    ? { ...text, replyCode: opts.allocateReplyCode!({ entityId: text.entityId, connectorRef: binding.connectorRef, deliveryId: decision.decisionId,
+        notificationKey: text.baseNotificationKey, qitemId: p.qitemId || null, replyRef }) }
+    : undefined;
+  const rendered = textCarry ? renderTextRouteMessage(p, textCarry.replyCode!, textCarry.content) : null;
+
   const envelope: RelayOutboundEnvelope = {
     v: RELAY_PROTOCOL_VERSION,
     deliveryId: decision.decisionId,
@@ -518,8 +576,8 @@ export function prepareRelayDecision(decision: OutboundDecision, opts: PrepareRe
     recipient: { handle: binding.handle },
     intent,
     outcome,
-    summary: renderPlainTextSummary(p.summary, p.qitemId || decision.decisionId),
-    body: renderPlainTextBody(p),
+    summary: rendered ? rendered.summary : renderPlainTextSummary(p.summary, p.qitemId || decision.decisionId),
+    body: rendered ? rendered.body : renderPlainTextBody(p),
     replyRef,
     ...(items ? { items } : {}),
   };
@@ -528,6 +586,7 @@ export function prepareRelayDecision(decision: OutboundDecision, opts: PrepareRe
     ...decision,
     payload: {
       ...p,
+      ...(textCarry ? { textRoute: textCarry } : {}),
       relayConnectorRef: binding.connectorRef,
       relayEnvelope: envelope,
       ...(relayRevision ? { relayRevision } : {}),
