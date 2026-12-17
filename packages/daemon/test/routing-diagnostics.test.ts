@@ -55,7 +55,12 @@ describe("routing diagnostics", () => {
       const controller = new AbortController();
       controller.abort();
       expect((await app.request(path, { signal: controller.signal })).status).toBe(503);
+      // The source reader starts through tsx in Vitest. Test the route and IPC
+      // without making a cold loader startup a wall-clock assertion.
+      const deadline = vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(new AbortController().signal);
       const report = Promise.resolve(app.request(path));
+      expect(deadline).toHaveBeenCalledWith(850);
+      deadline.mockRestore();
       const projected = projectionLane.run(() => "projected");
       expect((await app.request(path)).status).toBe(503);
       expect(await Promise.race([report, projected])).toBe("projected");
@@ -74,6 +79,7 @@ describe("routing diagnostics", () => {
       disconnect.abort();
       expect((await cancelled).status).toBe(503);
     } finally {
+      vi.restoreAllMocks();
       vi.unstubAllEnvs();
       setSelfHostId(null);
       rmSync(directory, { recursive: true, force: true });
