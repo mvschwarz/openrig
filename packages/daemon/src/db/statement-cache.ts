@@ -92,7 +92,7 @@ export function withStatementCache(db: Database.Database): Database.Database {
       cache.delete(source); // most recently prepared last
     } else {
       // A bound LIMIT doesn't recompile the shared statement on each run (bound-limit.ts).
-      shared = compilingUnplanned(() => compile(source));
+      shared = compilingUnplanned(db, () => compile(source));
       // Texts are looked at when first compiled; one that attaches is the driver's own from then on.
       notice(source);
       if (attached) return shared;
@@ -178,6 +178,10 @@ function handle(source: string, shared: Statement, compile: () => Statement, fai
   // checked at the call and errors come there. When that statement can't be compiled now (its table dropped or the
   // connection closed since the prepare), the statement compiled at the prepare is taken as the handle's own, as the
   // driver's handle would hold it; only if another handle has taken it, or it is busy, does the compile error stand.
+  // An adopted statement was compiled for sharing, from the unplanned text (bound-limit.ts); unbound, its string is the
+  // source as written, as the driver's would be.
+  let adopted = false;
+  let bound = false;
   const configure = (method: string) => function (this: Statement, ...args: unknown[]) {
     if (!own) {
       try {
@@ -186,9 +190,11 @@ function handle(source: string, shared: Statement, compile: () => Statement, fai
         const kept = adopt();
         if (!kept) throw error;
         own = kept;
+        adopted = true;
       }
     }
     (own as unknown as Methods)[method]!(...args);
+    if (method === "bind") bound = true;
     return this;
   };
   const value = (v: unknown) => ({ value: v, enumerable: true, writable: true, configurable: true });
@@ -208,7 +214,7 @@ function handle(source: string, shared: Statement, compile: () => Statement, fai
   // toString is the driver's text of the handle's statement: with its bound values once it has its own statement,
   // otherwise the source as written, since a handle without its own statement has no parameters bound (the shared
   // statement may be another handle's, bound, once taken).
-  Object.defineProperty(members, "toString", { value: value(() => (own ? String(own) : source)), enumerable: true });
+  Object.defineProperty(members, "toString", { value: value(() => (own && !(adopted && !bound) ? String(own) : source)), enumerable: true });
   // Any other function of the driver's Statement runs on the statement this handle stands for (none at 13.0.3).
   for (const name of Object.getOwnPropertyNames(proto)) {
     if (name === "constructor" || Object.hasOwn(members, name) || typeof proto[name] !== "function") continue;

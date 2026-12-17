@@ -1,5 +1,8 @@
 import { describe, it, expect } from "vitest";
 import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import Database from "better-sqlite3";
 import { createDb } from "../src/db/connection.js";
 import { configureSyncSiteRecorder } from "../src/domain/sync-site-wrap.js";
@@ -76,6 +79,53 @@ describe("the daemon connection's statements with a bound LIMIT", () => {
     } finally {
       configureSyncSiteRecorder(undefined);
       db.close();
+    }
+  });
+  it("keep their source as written when a handle adopts the shared statement", () => {
+    const db = createDb();
+    try {
+      const text = "SELECT v FROM t LIMIT ?";
+      db.exec("CREATE TABLE t (v); INSERT INTO t VALUES (3)");
+      const statement = db.prepare(text);
+      db.exec("DROP TABLE t");
+      statement.pluck(); // its own compile fails, so it takes the statement compiled at the prepare
+      expect(statement.source).toBe(text);
+      expect(String(statement)).toBe(text);
+      db.exec("CREATE TABLE t (v); INSERT INTO t VALUES (5)");
+      expect(statement.all(1)).toEqual([5]);
+    } finally { db.close(); }
+  });
+
+  it("keep their source when prepared while the cache compiles another text", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bound-limit-"));
+    const file = path.join(dir, "v.sqlite");
+    const rows = () => ({ columns: ["v"], *rows() { yield [1]; } });
+    const seed = createDb(file);
+    seed.table("mod", rows);
+    seed.exec("CREATE VIRTUAL TABLE vtab USING mod");
+    seed.close();
+    const outer = createDb(file);
+    const other = createDb();
+    other.exec("ATTACH ':memory:' AS aux"); // its prepares are the driver's, uncached
+    const held: Array<{ source: string; string: string }> = [];
+    try {
+      // The module's constructor runs while the outer prepare compiles, and prepares on both connections.
+      outer.table("mod", () => {
+        for (const d of [other, outer]) {
+          const statement = d.prepare("SELECT 1 AS v LIMIT ?").pluck();
+          held.push({ source: statement.source, string: String(statement) });
+        }
+        return rows();
+      });
+      expect(outer.prepare("SELECT * FROM vtab LIMIT ?").all(1)).toEqual([{ v: 1 }]);
+      expect(held).toEqual([
+        { source: "SELECT 1 AS v LIMIT ?", string: "SELECT 1 AS v LIMIT ?" },
+        { source: "SELECT 1 AS v LIMIT ?", string: "SELECT 1 AS v LIMIT ?" },
+      ]);
+    } finally {
+      outer.close();
+      other.close();
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });
