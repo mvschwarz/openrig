@@ -1044,6 +1044,89 @@ describe("transport routes", () => {
     }
   });
 
+  // Raw JSON, so a number too large for a double (1e999, read as Infinity) reaches the route as sent.
+  it.each([
+    ['"waitForIdleMs": -5'],
+    ['"waitForIdleMs": 0'],
+    ['"waitForIdleMs": "soon"'],
+    ['"waitForIdleMs": null'],
+    ['"waitForIdleMs": 1e999'],
+    ['"waitForIdleMs": 1000, "force": true'],
+  ])("POST /broadcast answers {%s} the way /send does, once, before any seat is sent to", async (wait) => {
+    seedRig();
+    const sendText = vi.fn(async () => ({ ok: true as const }));
+    const transport = new SessionTransport({ db, rigRepo, sessionRegistry, tmuxAdapter: mockTmux({ sendText }) });
+    const broadcastSpy = vi.spyOn(transport, "broadcast");
+    const sendSpy = vi.spyOn(transport, "send");
+    const app = createApp({ sessionTransport: transport });
+    const post = (path: string, target: string) => app.request(`/api/transport/${path}`, {
+      method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "orch@my-rig" }, body: `{${target}, "text": "hello", ${wait}}` });
+
+    const single = await post("send", '"session": "dev-impl@my-rig"');
+    const fanOut = await post("broadcast", '"sessions": ["dev-impl@my-rig", "dev-qa@my-rig"]');
+
+    expect(single.status).toBe(400);
+    expect(fanOut.status).toBe(400);
+    const answer = await fanOut.json();
+    expect(answer).toMatchObject({ ok: false, reason: "invalid_wait_for_idle" });
+    expect(answer).toEqual(await single.json());
+    expect(broadcastSpy).not.toHaveBeenCalled();
+    expect(sendSpy).not.toHaveBeenCalled();
+    expect(sendText).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["no reason", {}],
+    ["a blank reason", { reason: "   " }],
+    ["a reason that is not text", { reason: 42 }],
+  ])("POST /broadcast with dangerouslyInteract and %s still sends, and records and reports that no reason was given", async (_label, given) => {
+    seedRig();
+    const eventBus = new EventBus(db);
+    const agentActivityStore = new AgentActivityStore({ db, eventBus });
+    agentActivityStore.recordHookEvent({ runtime: "claude-code", sessionName: "dev-impl@my-rig", hookEvent: "Stop" });
+    const typed: string[] = [];
+    const tmux = mockTmux({ sendText: async (_target, text) => { typed.push(text); return { ok: true }; } });
+    const app = createApp({ sessionTransport: new SessionTransport({ db, rigRepo, sessionRegistry, tmuxAdapter: tmux, eventBus, agentActivityStore }) });
+
+    const res = await app.request("/api/transport/broadcast", {
+      method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "orch@my-rig" },
+      body: JSON.stringify({ sessions: ["dev-impl@my-rig", "dev-qa@my-rig"], text: "hello", dangerouslyInteract: true, ...given }),
+    });
+
+    expect(res.status).toBe(200);
+    const body = await res.json() as { sent: number; results: Array<{ sessionName: string; warning?: string }> };
+    expect(body.sent).toBe(2);
+    expect(typed).toEqual(["hello", "hello"]);
+    for (const result of body.results) expect(result.warning).toContain("No reason was given for --dangerously-interact.");
+    const audit = (db.prepare("SELECT payload FROM events WHERE type = 'transport.prompt_override'").all() as Array<{ payload: string }>)
+      .map((row) => JSON.parse(row.payload) as Record<string, unknown>);
+    expect(audit).toHaveLength(2);
+    for (const row of audit) expect(row).toMatchObject({ actorSession: "orch@my-rig", noReasonGiven: true });
+  });
+
+  it("POST /broadcast with dangerouslyInteract and a reason records the reason and reports no missing one", async () => {
+    seedRig();
+    const eventBus = new EventBus(db);
+    const agentActivityStore = new AgentActivityStore({ db, eventBus });
+    agentActivityStore.recordHookEvent({ runtime: "claude-code", sessionName: "dev-impl@my-rig", hookEvent: "Stop" });
+    const app = createApp({ sessionTransport: new SessionTransport({ db, rigRepo, sessionRegistry, tmuxAdapter: mockTmux(), eventBus, agentActivityStore }) });
+
+    const res = await app.request("/api/transport/broadcast", {
+      method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "orch@my-rig" },
+      body: JSON.stringify({ sessions: ["dev-impl@my-rig"], text: "hello", dangerouslyInteract: true, reason: "drive the stuck prompt" }),
+    });
+
+    expect(res.status).toBe(200);
+    const body = await res.json() as { sent: number; results: Array<{ warning?: string }> };
+    expect(body.sent).toBe(1);
+    expect(body.results[0]!.warning ?? "").not.toContain("No reason was given");
+    const audit = (db.prepare("SELECT payload FROM events WHERE type = 'transport.prompt_override'").all() as Array<{ payload: string }>)
+      .map((row) => JSON.parse(row.payload) as Record<string, unknown>);
+    expect(audit).toHaveLength(1);
+    expect(audit[0]).toMatchObject({ overrideReason: "drive the stuck prompt" });
+    expect(audit[0]).not.toHaveProperty("noReasonGiven");
+  });
+
   it("POST /broadcast includes external_cli targets as explicit transport_unavailable failures", async () => {
     seedExternalCliRig();
     const tmux = mockTmux();
