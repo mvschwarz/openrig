@@ -92,13 +92,14 @@ describe("StoryGraph", () => {
       qitem({
         qitemId: "art",
         chainOfRecord: null,
-        body: "shipped /Users/x/proof.png alongside packages/ui/rel.ts",
+        body: 'shipped /Users/x/proof.png alongside packages/ui/rel.ts. "Created /work/proof.png"',
       }),
     ]);
     const { getByTestId, queryByTestId } = render(<StoryGraph forest={forest} />);
     fireEvent.click(getByTestId("story-row-art"));
     // absolute path -> clickable FileLink open trigger
     expect(getByTestId("story-artifact-/Users/x/proof.png")).toBeTruthy();
+    expect(getByTestId("story-artifact-/work/proof.png")).toBeTruthy();
     // repo-relative path -> inert (no open trigger)
     expect(queryByTestId("story-artifact-packages/ui/rel.ts")).toBeNull();
   });

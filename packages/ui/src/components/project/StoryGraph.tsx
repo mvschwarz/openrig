@@ -65,7 +65,7 @@ function nodeStroke(node: StoryNode): string {
  *  band when none are present (never fabricate outputs). */
 function extractArtifacts(body: string): string[] {
   const refs = new Set<string>();
-  const pattern = /(["'`])([^"'`\r\n]+\.(?:ts|tsx|js|jsx|md|png|jpg|gif|mp4|patch|diff|json|yaml|yml|sql|css|html))\1|[\p{L}\p{N}_./\\:-]+\.(?:ts|tsx|js|jsx|md|png|jpg|gif|mp4|patch|diff|json|yaml|yml|sql|css|html)\b/gu;
+  const pattern = /(["'`])((?:\/|[A-Za-z]:[\\/]|\\\\)[^"'`\r\n]+\.(?:ts|tsx|js|jsx|md|png|jpg|gif|mp4|patch|diff|json|yaml|yml|sql|css|html))\1|[\p{L}\p{N}_./\\:-]+\.(?:ts|tsx|js|jsx|md|png|jpg|gif|mp4|patch|diff|json|yaml|yml|sql|css|html)\b/gu;
   for (const match of body.matchAll(pattern)) {
     const ref = match[2] ?? match[0];
     if (/^(?:https?|file):\/\//i.test(ref)) continue;

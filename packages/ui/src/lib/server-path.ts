@@ -1,5 +1,6 @@
 /** Paths belong to the daemon host, regardless of the browser's operating system. */
 function windowsRoot(value: string): { root: string; rest: string } | null {
+  if (value.startsWith("/\\")) return null;
   let path = value.replaceAll("\\", "/");
   if (/^\/\/(?:\?\/UNC\/)?[^/?]+\/[^/]+$/i.test(path)) path += "/";
   const match = /^(\/\/\?\/UNC\/[^/]+\/[^/]+\/|\/\/\?\/[A-Za-z]:\/|\/\/[^/?]+\/[^/]+\/|[A-Za-z]:\/)(.*)$/i.exec(path);
@@ -38,8 +39,8 @@ export function resolveServerFileReference(source: string | null | undefined, re
     const parent = sourceRoot.rest.slice(0, sourceRoot.rest.lastIndexOf("/") + 1);
     return normalized(sourceRoot.root, value.startsWith("/") ? value.slice(1) : parent + value, true);
   }
-  if (!source.startsWith("/")) return null;
   if (ref.startsWith("/")) return normalized("/", ref.slice(1), false);
+  if (!source.startsWith("/")) return null;
   return normalized("/", source.slice(1, source.lastIndexOf("/") + 1) + ref, false);
 }
 
@@ -50,7 +51,9 @@ export function relativeServerPath(candidate: string, directory: string): string
   const canonical = (value: string) => {
     const root = windowsRoot(value);
     if (!root) return value.startsWith("/") ? normalized("/", value.slice(1), false) : null;
-    const identity = /^[A-Za-z]:\/$/.test(root.root) ? root.root.toUpperCase() : root.root;
+    // Compare equivalent Windows roots without rewriting the path sent to the daemon.
+    const plain = root.root.replace(/^\/\/\?\/UNC\//i, "//").replace(/^\/\/\?\//, "");
+    const identity = /^[A-Za-z]:\/$/.test(plain) ? plain.toUpperCase() : plain;
     return normalized(identity, root.rest, true);
   };
   const child = canonical(candidate), parent = canonical(directory);

@@ -1,5 +1,15 @@
 import { expect, it } from "vitest";
-import { resolveServerFileReference, serverPathIsWithin, serverPathBasename } from "../src/lib/server-path.js";
+import { relativeServerPath, resolveServerFileReference, serverPathIsWithin, serverPathBasename } from "../src/lib/server-path.js";
+
+it.each([
+  ["/\\work/docs/note.md", "/\\work", "docs/note.md"],
+  ["\\\\?\\c:\\work\\docs\\note.md", "\\\\?\\C:\\work", "docs/note.md"],
+  ["\\\\?\\c:\\work", "C:\\work", ""],
+  ["C:\\work\\note.md", "\\\\?\\C:\\work", "note.md"],
+  ["\\\\?\\UNC\\host\\share\\note.md", "\\\\host\\share", "note.md"],
+])("relativizes %s against %s", (path, root, expected) => {
+  expect(relativeServerPath(path, root)).toBe(expected);
+});
 
 it.each([
   ["C:\\books\\workspace\\", "workspace"],
@@ -20,6 +30,7 @@ it.each([
   ["\\\\?\\UNC\\host\\share\\agent.yaml", "guide.md", "\\\\?\\UNC\\host\\share\\guide.md"],
   ["C:/specs/agent.yaml", "C:guide.md", null],
   ["relative/agent.yaml", "guide.md", null],
+  ["relative/agent.yaml", "/work/guide.md", "/work/guide.md"],
   ["/specs/agent.yaml", "bad\0.md", null],
 ])("resolves host path %s + %s", (source, ref, expected) => {
   expect(resolveServerFileReference(source, ref)).toBe(expected);
