@@ -5,6 +5,7 @@
 // that across a daemon restart. The real enforcer, delivery guard and session transport over a fake tmux; the report is
 // the injected `compactSignalSince`, which production reads from the persisted SessionStart hook events.
 import {afterEach, expect, it, vi} from 'vitest';
+import {Hono} from 'hono';
 import {mkdirSync, writeFileSync, rmSync, mkdtempSync, readFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join, dirname} from 'node:path';
@@ -24,6 +25,7 @@ import {ALL_MIGRATIONS} from '../src/db/all-migrations.js';
 import {reportRestoreDeliveryFailure} from '../src/domain/compaction-restore-notice.js';
 import type {RestoreDeliveryFailure} from '../src/domain/claude-compaction-enforcer.js';
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import {compactionRoutes} from '../src/routes/compaction.js';
 
 const seat = 'writer@demo', high = {sessionName: seat, runtime: 'claude-code', usedPercentage: 90};
 const POLL = 30_000;
@@ -121,6 +123,78 @@ it('a report older than the /compact write, or from another occupant, releases n
   f.signals.push({observedAt: f.now(), generation: null});                  // a report that names no occupant
   for (let i = 0; i < 3; i++) { f.advance(POLL); expect(await tick(e)).toMatchObject({reason: 'awaiting_compact_signal'}); }
   expect(sequences(f)).toEqual({boundaries: 0, restores: 0, audits: 0});
+});
+
+it('a seat that compacts on its own after the attempt began gets no /compact: the attempt ends with that reason', async () => {
+  const f = fixture(); const e = f.daemon();
+  await e.maybeAutoCompact(high); completeMap(e);
+  f.advance(POLL);
+  f.signals.push({observedAt: f.now(), generation: 'generation-one'});
+  await e.maybeAutoCompact(high);
+  for (let i = 0; i < 3; i++) await tick(e);
+  expect(compacts(f)).toHaveLength(0);
+  expect(sequences(f)).toEqual({boundaries: 0, restores: 0, audits: 0});
+  expect(e.getPreparationState(seat)).toMatchObject({status: 'stopped', reason: 'seat_compacted_on_its_own', compact: 'not_sent'});
+});
+
+it('a seat that compacts on its own while the /compact waits for idle gets no /compact', async () => {
+  const f = fixture(); const e = f.daemon();
+  await e.maybeAutoCompact(high); completeMap(e);
+  // The report lands after the send's first check, while the transport waits for the seat to be idle.
+  const ready = (f.transport as any).classifySendReadiness;
+  (f.transport as any).classifySendReadiness = async (...args: unknown[]) => {
+    if (!f.signals.length) f.signals.push({observedAt: f.now(), generation: 'generation-one'});
+    return ready(...args);
+  };
+  await e.maybeAutoCompact(high);
+  expect(compacts(f)).toHaveLength(0);
+  expect(e.getPreparationState(seat)).toMatchObject({status: 'stopped', reason: 'seat_compacted_on_its_own', compact: 'not_sent'});
+});
+
+it('a manual request whose seat compacts on its own before the send reports that, and writes no /compact', async () => {
+  const f = fixture(); const e = f.daemon();
+  f.signals.push({observedAt: f.now(), generation: 'generation-one'});
+  expect(await e.triggerManualCompact(high, {operatorInitiated: true, skipMap: true}))
+    .toMatchObject({triggered: false, reason: 'seat_compacted_on_its_own', preparation: {compact: 'not_sent'}});
+  for (let i = 0; i < 3; i++) await tick(e);
+  expect(compacts(f)).toHaveLength(0);
+  expect(sequences(f)).toEqual({boundaries: 0, restores: 0, audits: 0});
+});
+
+it('rig compact tells the caller /compact was not sent because the seat compacted on its own', async () => {
+  const f = fixture(); const e = f.daemon();
+  f.signals.push({observedAt: f.now(), generation: 'generation-one'});
+  vi.spyOn(f.transport, 'resolveSessions').mockResolvedValue({ok: true, sessions: [seat]} as any);
+  const app = new Hono();
+  app.use('*', async (c, next) => {
+    c.set('compactionEnforcer' as never, e);
+    c.set('sessionTransport' as never, f.transport);
+    c.set('contextUsageStore' as never, {getForNode: () => ({availability: 'known', usedPercentage: 90})});
+    c.set('db' as never, {prepare: (sql: string) => ({get: () => sql.includes('sqlite_master') ? undefined : ({node_id: 'node-one', runtime: 'claude-code'})})});
+    await next();
+  });
+  app.route('/api/compaction', compactionRoutes());
+  const response = await app.request('/api/compaction/trigger', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({session: seat, skipMap: true})});
+  const body = await response.json();
+  expect(body.reason).toBe('seat_compacted_on_its_own');
+  expect(body.error).toContain('compacted on its own after this attempt began, so /compact was not sent');
+  expect(compacts(f)).toHaveLength(0);
+});
+
+it('a compaction reported before the attempt began does not stop the /compact', async () => {
+  const f = fixture(); f.advance(5 * POLL);
+  f.signals.push({observedAt: f.now() - 1, generation: 'generation-one'});
+  const e = f.daemon(); await e.maybeAutoCompact(high); completeMap(e);
+  await e.maybeAutoCompact(high);
+  expect(compacts(f)).toHaveLength(1);
+});
+
+it('a compaction reported by another occupant does not stop the /compact', async () => {
+  const f = fixture(); const e = f.daemon();
+  await e.maybeAutoCompact(high); completeMap(e);
+  f.signals.push({observedAt: f.now(), generation: 'generation-two'});
+  await e.maybeAutoCompact(high);
+  expect(compacts(f)).toHaveLength(1);
 });
 
 it('no report at all: after the bound the steps go ahead as before (fail open), once each', async () => {
