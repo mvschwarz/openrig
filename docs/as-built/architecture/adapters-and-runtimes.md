@@ -236,9 +236,21 @@ and its pod's state directory, each created first and skipped with a warning if
 it is the home directory or an ancestor of it
 (`packages/daemon/src/domain/codex-team-workspace.ts:18`), on fresh, fork and
 resume launches (`codex-runtime-adapter.ts:378`, `codex-resume.ts:103`) when
-Codex is older than `0.178.0` (or its version is unknown); Codex `>= 0.178.0`
-preserves each thread's saved workspace roots on resume and refuses `--add-dir`,
-so resume omits `--add-dir` while fresh and fork launches keep it.
+Codex is older than `0.178.0` (or its version is unknown, in which case resume
+and fork emit a warning naming the unknown version when `--add-dir` is kept).
+Codex `>= 0.178.0` preserves each thread's saved workspace roots on resume and
+refuses `--add-dir` on both `resume` and `fork` (and refuses
+`-c sandbox_workspace_write.network_access=true` on `fork`), so on `>= 0.178.0`
+resume omits `--add-dir`, fork omits both `--add-dir` and
+`-c sandbox_workspace_write.network_access=true`, and fresh launches keep them.
+Codex version is resolved for the seat's own launch binary, `launch_wrapper`,
+`PATH`, `CODEX_HOME`, and working directory (`packages/daemon/src/domain/codex-version.ts`)
+rather than running `codex --version` in the daemon's environment or on every
+hooks-settings read. When `--add-dir` is omitted on `>= 0.178.0`, OpenRig
+compares expected roots against what the thread will restore
+(`packages/daemon/src/domain/codex-thread-roots.ts`: `runtime_workspace_roots`,
+with missing metadata falling back to `cwd` and an explicitly empty `[]` staying
+empty) and warns about any missing roots rather than silently dropping them.
 
 ### ClaudeCodeAdapter (`claude-code-adapter.ts:55`)
 
