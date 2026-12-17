@@ -65,10 +65,12 @@ function nodeStroke(node: StoryNode): string {
  *  band when none are present (never fabricate outputs). */
 function extractArtifacts(body: string): string[] {
   const refs = new Set<string>();
-  const pattern = /(["'`])((?:\/|[A-Za-z]:[\\/]|\\\\)[^"'`\r\n]+\.(?:ts|tsx|js|jsx|md|png|jpg|gif|mp4|patch|diff|json|yaml|yml|sql|css|html))\1|[\p{L}\p{N}_./\\:-]+\.(?:ts|tsx|js|jsx|md|png|jpg|gif|mp4|patch|diff|json|yaml|yml|sql|css|html)\b/gu;
+  // A URL is consumed whole and skipped. An unquoted path may start with a device (\\?\C:\, \\?\UNC\) or drive
+  // prefix; a drive letter must start a word, so a prose label such as "Artifact:" stays out of the path.
+  const pattern = /(["'`])((?:\/|[A-Za-z]:[\\/]|\\\\)[^"'`\r\n]+\.(?:ts|tsx|js|jsx|md|png|jpg|gif|mp4|patch|diff|json|yaml|yml|sql|css|html))\1|(?<![\p{L}\p{N}_])[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s"'`]*|(?:\\\\\?\\(?:[A-Za-z]:|UNC)\\|(?<![\p{L}\p{N}_])[A-Za-z]:[\\/])?[\p{L}\p{N}_./\\-]+\.(?:ts|tsx|js|jsx|md|png|jpg|gif|mp4|patch|diff|json|yaml|yml|sql|css|html)\b/gu;
   for (const match of body.matchAll(pattern)) {
     const ref = match[2] ?? match[0];
-    if (/^(?:https?|file):\/\//i.test(ref)) continue;
+    if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(ref)) continue;
     refs.add(ref);
     if (refs.size === 6) break;
   }

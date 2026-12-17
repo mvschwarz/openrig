@@ -104,7 +104,7 @@ describe("StoryGraph", () => {
     expect(queryByTestId("story-artifact-packages/ui/rel.ts")).toBeNull();
   });
 
-  it.each(["C:\\work\\proof.png", "\\\\host\\share\\proof.png", "C:\\工作 目录\\proof.png", "/books/with spaces/proof.png"])("opens the exact native artifact path %s", artifact => {
+  it.each(["C:\\work\\proof.png", "\\\\host\\share\\proof.png", "\\\\?\\C:\\work\\proof.png", "\\\\?\\UNC\\host\\share\\proof.png", "C:\\工作 目录\\proof.png", "/books/with spaces/proof.png"])("opens the exact native artifact path %s", artifact => {
     const setSelection = vi.fn();
     const reference = artifact.includes(" ") ? `"${artifact}"` : artifact;
     const forest = buildStoryForest([qitem({ qitemId: "native-art", body: `Created ${reference} alongside C:relative.md and https://example.invalid/proof.png` })]);
@@ -114,6 +114,15 @@ describe("StoryGraph", () => {
     expect(setSelection).toHaveBeenCalledWith({ type: "file", data: { path: artifact, absolutePath: artifact } });
     expect(queryByTestId("story-artifact-C:relative.md")).toBeNull();
     expect(queryByTestId("story-artifact-https://example.invalid/proof.png")).toBeNull();
+  });
+
+  it.each([["Artifact:/work/proof.png", "/work/proof.png"], ["Artifact: C:\\work\\proof.png", "C:\\work\\proof.png"]])("keeps the prose label out of %s", (body, artifact) => {
+    const setSelection = vi.fn();
+    const forest = buildStoryForest([qitem({ qitemId: "label-art", body })]);
+    const { getByTestId } = render(<DrawerSelectionContext.Provider value={{ selection: null, setSelection }}><StoryGraph forest={forest} /></DrawerSelectionContext.Provider>);
+    fireEvent.click(getByTestId("story-row-label-art"));
+    fireEvent.click(getByTestId(`story-artifact-${artifact}`));
+    expect(setSelection).toHaveBeenCalledWith({ type: "file", data: { path: artifact, absolutePath: artifact } });
   });
 
   // Guard B2 (round 2) — through the DRAWER PATH: "Open full queue item" must carry
