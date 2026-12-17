@@ -1,13 +1,11 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
-import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { processStartToken } from "../../cli/src/daemon-start-lock.js";
 import type { HermeticScaffold } from "./helpers/hermetic-env.js";
-import { endStart, listeningOn, publishedDaemon, readReservation, reapScenarioDaemon, spawnScenarioDaemon, watchReservation } from "./helpers/scenario-daemon.js";
+import { endStart, publishedDaemon, RUN_MARKER, startedWith, readReservation, reapScenarioDaemon, spawnScenarioDaemon, watchReservation } from "./helpers/scenario-daemon.js";
 
 // A run that's stopped skips afterAll. The scenario daemon and its tmux server are detached, so unless the helper ends
 // them they outlive the run, with every agent started in them.
@@ -265,38 +263,37 @@ describe.skipIf(!hasTmux || process.platform === "win32")("scenario daemon teard
     }));
 
     describe("when the poll missed the reservation", () => {
-      const missed = (daemonPid: number, listening: number[], port = 4555) => withHome((root) => {
+      const missed = (daemonPid: number, carries: boolean, marker = "run-1") => withHome((root) => {
         writeFileSync(join(root, "daemon.json"), JSON.stringify({ pid: daemonPid }));
-        return publishedDaemon(root, undefined, port, () => listening);
+        return publishedDaemon(root, undefined, marker, () => carries);
       });
 
-      it("enrols the process listening on the run's port, with a token read now", () => {
+      it("enrols the process that carries the run's marker, with a token read now", () => {
         const daemon = idle();
         try {
-          expect(missed(daemon.pid!, [daemon.pid!])).toEqual({ pid: daemon.pid, startToken: processStartToken(daemon.pid!) });
+          expect(missed(daemon.pid!, true)).toEqual({ pid: daemon.pid, startToken: processStartToken(daemon.pid!) });
         } finally { daemon.kill("SIGKILL"); }
       });
 
-      it("doesn't enrol a pid that isn't listening on it", () => {
+      it("doesn't enrol a pid without the marker, whatever it listens on", () => {
         const bystander = idle();
-        try {
-          expect(missed(bystander.pid!, [])).toBeUndefined();
-          expect(missed(bystander.pid!, [bystander.pid! + 1])).toBeUndefined();
-        } finally { bystander.kill("SIGKILL"); }
+        try { expect(missed(bystander.pid!, false)).toBeUndefined(); } finally { bystander.kill("SIGKILL"); }
       });
 
-      it("enrols nothing without a port to check", () => withHome((root) => {
-        writeFileSync(join(root, "daemon.json"), JSON.stringify({ pid: process.pid }));
-        expect(publishedDaemon(root, undefined)).toBeUndefined();
-      }));
+      it("enrols nothing without a marker", () => {
+        const daemon = idle();
+        try { expect(missed(daemon.pid!, true, "")).toBeUndefined(); } finally { daemon.kill("SIGKILL"); }
+      });
 
-      it("finds a real listener by its port", async () => {
-        const server = createServer();
-        await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      it("reads the marker from a real process's environment, and only that process's", () => {
+        const marked = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", env: { ...process.env, [RUN_MARKER]: "run-1" } });
+        const other = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", env: { ...process.env, [RUN_MARKER]: "run-2" } });
+        const plain = idle();
         try {
-          const { port } = server.address() as AddressInfo;
-          expect(listeningOn(port)).toContain(process.pid);
-        } finally { server.close(); }
+          expect(startedWith(marked.pid!, RUN_MARKER, "run-1")).toBe(true);
+          expect(startedWith(other.pid!, RUN_MARKER, "run-1")).toBe(false);
+          expect(startedWith(plain.pid!, RUN_MARKER, "run-1")).toBe(false);
+        } finally { marked.kill("SIGKILL"); other.kill("SIGKILL"); plain.kill("SIGKILL"); }
       });
     });
 

@@ -15,6 +15,7 @@
 import { execFile, execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, readFileSync, readlinkSync } from "node:fs";
 import net from "node:net";
+import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { processStartToken } from "../../../cli/src/daemon-start-lock.js";
 import { DAEMON_START_COMMAND_TIMEOUT_MS, DAEMON_STOP_WAIT_MS } from "../../src/daemon-shutdown.js";
@@ -173,29 +174,34 @@ export function watchReservation(openrigHome: string, into: { reservation?: Rese
   return () => clearInterval(timer);
 }
 
-/** The pids listening on a TCP port on this machine (`lsof`; none where it isn't there). */
-export function listeningOn(port: number): number[] {
+/** Whether a process was started with `name=value` in its environment (`/proc` on Linux, `ps eww` elsewhere). A process
+ *  that has only taken a recycled PID, or a port, can't carry the value a run put in its own start's environment. */
+export function startedWith(pid: number, name: string, value: string): boolean {
   try {
-    return execFileSync("lsof", ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN", "-Fp"], { encoding: "utf8", timeout: 3_000, stdio: ["ignore", "pipe", "ignore"] })
-      .split("\n").filter((line) => line.startsWith("p")).map((line) => Number(line.slice(1))).filter((pid) => pid > 1);
-  } catch { return []; }
+    const entry = `${name}=${value}`;
+    if (process.platform === "linux") return readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").includes(entry);
+    return execFileSync("ps", ["eww", "-ww", "-p", String(pid), "-o", "command="], { encoding: "utf8", timeout: 3_000, stdio: ["ignore", "pipe", "ignore"] })
+      .split(/\s+/).includes(entry);
+  } catch { return false; }
 }
+
+/** The environment entry a run puts in its start command, which the daemon it starts inherits. */
+export const RUN_MARKER = "OPENRIG_SCENARIO_RUN";
 
 /** The daemon this start published. The reservation identified it while the start ran, so the token is the one the CLI
  *  recorded for it, never one read from whichever process holds the PID now. If the poll never caught the reservation
- *  (the CLI removes it when the start returns), the daemon is taken only if daemon.json's pid is the process listening
- *  on this run's own port: a bystander that has since taken a recycled PID can't be that, and the token is read now,
- *  while the daemon is up. */
+ *  (the CLI removes it when the start returns), the daemon is taken only if daemon.json's pid carries the marker this
+ *  run put in its start's environment: provenance from the launch itself. The token is read then, while it's up. */
 export function publishedDaemon(
   openrigHome: string,
   reserved: Reservation | undefined,
-  port?: number,
-  listeners: (port: number) => number[] = listeningOn,
+  marker?: string,
+  carries: (pid: number, name: string, value: string) => boolean = startedWith,
 ): OwnedProcesses["daemon"] {
   try {
     const { pid } = JSON.parse(readFileSync(join(openrigHome, "daemon.json"), "utf8"));
     if (reserved) return pid === reserved.pid ? { pid, startToken: reserved.startToken } : undefined;
-    if (port === undefined || !Number.isSafeInteger(pid) || !listeners(port).includes(pid)) return undefined;
+    if (!marker || !Number.isSafeInteger(pid) || pid <= 1 || !carries(pid, RUN_MARKER, marker)) return undefined;
     const startToken = processStartToken(pid);
     return startToken ? { pid, startToken } : undefined;
   } catch { return undefined; }
@@ -352,11 +358,12 @@ export async function spawnScenarioDaemon(
   const owned: OwnedProcesses = {};
   const startProc = async () => {
     const seen: { reservation?: Reservation } = {};
+    const marker = randomUUID();
     let unwatch = () => {};
     try {
       const start = await runRig(
         ["daemon", "start", "--port", String(port), "--db", db, "--no-kernel"],
-        scaffold.env,
+        { ...scaffold.env, [RUN_MARKER]: marker },
         rigBin,
         DAEMON_START_COMMAND_TIMEOUT_MS,
         (child) => { owned.launcher = child; unwatch = watchReservation(scaffold.openrigHome, seen); },
@@ -367,7 +374,7 @@ export async function spawnScenarioDaemon(
         );
       }
     } finally { unwatch(); }
-    owned.daemon = publishedDaemon(scaffold.openrigHome, seen.reservation, port);
+    owned.daemon = publishedDaemon(scaffold.openrigHome, seen.reservation, marker);
   };
   const baseUrl = `http://127.0.0.1:${port}`;
   const killProc = async () => {
