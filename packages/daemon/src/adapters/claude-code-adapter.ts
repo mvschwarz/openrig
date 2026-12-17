@@ -7,6 +7,7 @@ import { operationalLaunchArgs, teamRosterEditRules, replacedTeamRosterEditRules
 import { readSettingsFile, transportClaudeSettings } from "./claude-settings-transport.js";
 import type { ClaudeLaunchTelemetry, ClaudeLocalSettingsCleanup } from "./claude-launch-telemetry.js";
 import { claudeMcpArgs } from "../domain/claude-mcp.js";
+import { ROLE_MCP_RESOURCE, type RoleMcpReader } from "../domain/role-mcp.js";
 import { claudeSeatTokenFallbackNotice } from "../domain/claude-seat-token.js";
 import nodePath from "node:path";
 import fs from "node:fs";
@@ -165,6 +166,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
   readonly runtime = "claude-code";
   private tmux: TmuxAdapter;
   private seatLaunchEnvironment?: SeatLaunchEnvironment;
+  private roleMcp?: RoleMcpReader;
   private fs: ClaudeAdapterFsOps;
   private sessionIdFactory: () => string;
   private sleep: (ms: number) => Promise<void>;
@@ -195,6 +197,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
   constructor(deps: {
     tmux: TmuxAdapter;
     seatLaunchEnvironment?: SeatLaunchEnvironment;
+    roleMcp?: RoleMcpReader;
     fsOps: ClaudeAdapterFsOps;
     sessionIdFactory?: () => string;
     sleep?: (ms: number) => Promise<void>;
@@ -234,6 +237,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
   }) {
     this.tmux = deps.tmux;
     this.seatLaunchEnvironment = deps.seatLaunchEnvironment;
+    this.roleMcp = deps.roleMcp;
     this.fs = deps.fsOps;
     this.sessionIdFactory = deps.sessionIdFactory ?? randomUUID;
     this.sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
@@ -275,6 +279,11 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const failed: Array<{ effectiveId: string; error: string }> = [];
     const subagentContents = this.distinctSubagentNames(plan.entries, warnings);
     for (const entry of plan.entries) {
+      if (entry.category === "runtime_resource" && entry.resourceType === ROLE_MCP_RESOURCE) {
+        // The native launch reads this selection; never merge it into a shared cwd/account.
+        skipped.push(entry.effectiveId);
+        continue;
+      }
       try {
         if (entry.classification === "no_op") {
           if (entry.category === "skill" && binding.seatSkillsRoot && !binding.seatSkillsRefused) {
@@ -674,7 +683,10 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const effortArg = effort ? ` --effort ${shellQuote(effort)}` : "";
     const advisor = binding.advisor?.trim();
     const advisorArg = advisor ? ` --advisor ${shellQuote(advisor)}` : "";
-    const mcpArgs = claudeMcpArgs(binding.claudeMcp);
+    const roleMcp = this.roleMcp?.(binding.nodeId, "claude-code") ?? { args: [], warnings: [] };
+    if (!binding.claudeMcp) tokenWarnings.push(...roleMcp.warnings);
+    if (binding.claudeMcp && roleMcp.args.length) tokenWarnings.push("Role MCP servers were not loaded because this seat explicitly selects claude_mcp: none.");
+    const mcpArgs = [...claudeMcpArgs(binding.claudeMcp), ...(binding.claudeMcp ? [] : roleMcp.args)];
     const mcpArg = mcpArgs.map(arg => ` ${shellQuote(arg)}`).join("");
     // OPR.0.7.0.9: the seat's own additions, after the model, effort and Advisor and before the identity options.
     const additionArgs = seatLaunchAdditionArgs(binding.launchAdditions);

@@ -7,6 +7,7 @@ import path from "node:path";
 import { ClaudeManagedLaunch } from "../src/domain/claude-managed-launch.js";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
+import { compileRoleMcp, type RoleMcpReader } from "../src/domain/role-mcp.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import type { NodeBinding } from "../src/domain/runtime-adapter.js";
 import { claudeCommandSessionToken, verifyClaudePaneProcess, observeClaudeDelivery, type NativeProcessRow } from "../src/domain/native-process-lineage.js";
@@ -25,7 +26,7 @@ function rows(args: string[]): NativeProcessRow[] {
 
 // Execute the generated shell against a private argv-printing fake. This verifies quoting and command
 // plumbing, not the installed provider's MCP enforcement; readiness uses a simulated process table.
-function fixture(managed: boolean) {
+function fixture(managed: boolean, roleMcp?: RoleMcpReader) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "claude-mcp-argv-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const cwd = path.join(root, "seat's workspace"), bin = path.join(root, "bin"), home = path.join(root, "home");
@@ -51,14 +52,50 @@ function fixture(managed: boolean) {
     getPaneCommand: async () => "claude", capturePaneContent: async () => "Claude Code\n>", getPanePid: async () => 100,
     hasSession: async () => true } as unknown as TmuxAdapter;
   const listProcesses = async () => rows(args);
-  const adapter = new ClaudeCodeAdapter({ tmux, fsOps, claudeManagedLaunch: launcher, sessionIdFactory: () => "fresh-id", listProcesses, sleep: async () => {} });
-  const resume = new ClaudeResumeAdapter(tmux, { claudeManagedLaunch: launcher, listProcesses, sleep: async () => {} });
+  const adapter = new ClaudeCodeAdapter({ tmux, fsOps, roleMcp, claudeManagedLaunch: launcher, sessionIdFactory: () => "fresh-id", listProcesses, sleep: async () => {} });
+  const resume = new ClaudeResumeAdapter(tmux, { roleMcp, claudeManagedLaunch: launcher, listProcesses, sleep: async () => {} });
   const binding: NodeBinding = { id: "binding", nodeId: "node", cwd, tmuxSession: "seat", tmuxPane: "%1", tmuxWindow: null,
     cmuxWorkspace: null, cmuxSurface: null, updatedAt: "", ...(managed ? { permissionMode: "auto" } : {}) };
   return { adapter, resume, binding, args: () => args, tmux, db };
 }
 
 describe("Claude MCP launch and identity", () => {
+  it.skipIf(process.platform === "win32").each(["fresh", "legacy"])("explicit MCP opt-out suppresses selected role servers on %s without claiming delivery", async mode => {
+    const roleMcp: RoleMcpReader = (_node, runtime) => compileRoleMcp({
+      text: JSON.stringify({ mcpServers: { docs: { type: "stdio", command: "fixture-docs" } } }), resourceId: "role:lead", runtime,
+    });
+    const f = fixture(true, roleMcp);
+    const result = mode === "legacy"
+      ? await f.resume.resume("seat", "claude_id", "history-id", f.binding.cwd, undefined, undefined, f.binding.permissionMode, "node",
+        undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, "none")
+      : await f.adapter.launchHarness({ ...f.binding, claudeMcp: "none" }, { name: "seat" });
+    expect(result.ok).toBe(true);
+    const args = f.args();
+    expect(args[args.indexOf("--mcp-config") + 1]).toBe(EMPTY);
+    expect(args.join(" ")).not.toContain("fixture-docs");
+    expect(result.warnings?.join(" ")).toContain("not loaded");
+    expect(result.warnings?.join(" ")).not.toContain("declared as");
+  });
+  for (const managed of [false, true]) {
+    it.skipIf(process.platform === "win32").each(["fresh", "resume", "fork", "legacy"])("the role declaration reaches the native %s argv (managed=" + managed + ")", async mode => {
+      const roleMcp: RoleMcpReader = (node, runtime) => {
+        expect(node).toBe("node");
+        return compileRoleMcp({ text: JSON.stringify({ mcpServers: { docs: { type: "stdio", command: "fixture", env_vars: ["DOCS_TOKEN"] } } }),
+          resourceId: "role:lead", runtime });
+      };
+      const f = fixture(managed, roleMcp);
+      const result = mode === "legacy"
+        ? await f.resume.resume("seat", "claude_id", "history-id", f.binding.cwd, undefined, undefined, f.binding.permissionMode, "node")
+        : await f.adapter.launchHarness(f.binding, { name: "seat", ...(mode === "resume" ? { resumeToken: "history-id" } : {}),
+          ...(mode === "fork" ? { forkSource: { kind: "native_id" as const, value: "parent-id" } } : {}) });
+      expect(result).toMatchObject({ ok: true });
+      const args = f.args();
+      expect(args.filter(arg => arg === "--mcp-config")).toHaveLength(1);
+      expect(args[args.indexOf("--mcp-config") + 1]).toContain('"env":{"DOCS_TOKEN":"${DOCS_TOKEN}"}');
+      expect(args).not.toContain("--strict-mcp-config"); // Native account/project settings remain available.
+      expect(result.warnings?.join(" ")).toContain("not verified");
+    });
+  }
   for (const managed of [false, true]) for (const selection of [undefined, "none"] as const) for (const channels of [undefined, CHANNELS]) {
     it.skipIf(process.platform === "win32").each(["fresh", "resume", "fork", "legacy"])(`executes %s argv (managed=${managed}, claude_mcp=${selection ?? "omitted"}, channels=${channels ? "selected" : "omitted"})`, async mode => {
       const f = fixture(managed), binding = { ...f.binding, claudeMcp: selection,

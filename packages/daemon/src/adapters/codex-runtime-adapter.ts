@@ -1,5 +1,6 @@
 import { readNamedSessionCommand } from "./session-pane-lookup.js";
 import { codexEnvelopeArgs } from "../domain/codex-rebuild-permissions.js";
+import { ROLE_MCP_RESOURCE, type RoleMcpReader } from "../domain/role-mcp.js";
 import { codexMemberLaunch, observeCodexEnvelope, readProfileFingerprint, runningSeatPermissions, withSeatGitDirs, type CodexMemberPermissions, type CodexProfileObservation, type ProfileFingerprint } from "../domain/codex-member-permissions.js";
 import { codexPolicyWarning, resolveCodexFilesystemHome, verifyCodexFilesystemPolicy, type CodexFilesystemDecision, type CodexFilesystemVerifier } from "../domain/codex-filesystem-preflight.js";
 import { operationalLaunchArg } from "./kernel-authority.js";
@@ -280,11 +281,13 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
   private managedBlockRecords: ManagedBlockRecords | undefined;
   /** What OpenRig writes to a Codex config, held for the person's conversation (startup wires the daemon's). */
   private configChanges?: CodexConfigChanges;
+  private roleMcp?: RoleMcpReader;
 
   /** Build the Codex launch adapter with injectable filesystem, process, and CLI seams for isolated checks. */
   constructor(deps: {
     tmux: TmuxAdapter;
     seatLaunchEnvironment?: SeatLaunchEnvironment;
+    roleMcp?: RoleMcpReader;
     fsOps: CodexAdapterFsOps;
     listProcesses?: () => CodexProcess[] | Promise<CodexProcess[]>;
     readThreadIdByPid?: (pid: number, identity?: string, home?: string) => Promise<string | undefined> | string | undefined;
@@ -349,6 +352,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     this.prepareTeamWorkspace = deps.prepareTeamWorkspace;
     this.prepareSeatFolder = deps.prepareSeatFolder;
     this.seatLaunchEnvironment = deps.seatLaunchEnvironment;
+    this.roleMcp = deps.roleMcp;
     this.fs = deps.fsOps;
     this.codexHome = deps.codexHome;
     this.seatHome = deps.seatHome;
@@ -1418,6 +1422,11 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     const failed: Array<{ effectiveId: string; error: string }> = [];
 
     for (const entry of plan.entries) {
+      if (entry.category === "runtime_resource" && entry.resourceType === ROLE_MCP_RESOURCE) {
+        // Delivered as native launch overrides, never written into the account's config.
+        skipped.push(entry.effectiveId);
+        continue;
+      }
       try {
         if (entry.classification === "no_op") {
           if (entry.category === "skill" && binding.seatSkillsRoot && !binding.seatSkillsRefused) {
@@ -1568,7 +1577,9 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     const prepared = await this.prepareLaunch(binding, opts.name, undefined, { corePlugin: opts.resumeToken ? "upgrade" : "install" });
     if (!prepared.ok) return prepared;
     const { modelArg, effortArg, appliedLaunch, postureArg, queueStateDirArg, gitDirArg, seatFolderArg, daemonArg, networkArg, loginShellArg } = prepared;
-    const notices = [...(appliedLaunch.reason?.startsWith("policy not verified:") ? [appliedLaunch.reason] : []), ...prepared.warnings];
+    const roleMcp = this.roleMcp?.(binding.nodeId, "codex") ?? { args: [], warnings: [] };
+    const roleArg = roleMcp.args.map(arg => ` ${shellQuote(arg)}`).join("");
+    const notices = [...(appliedLaunch.reason?.startsWith("policy not verified:") ? [appliedLaunch.reason] : []), ...prepared.warnings, ...roleMcp.warnings];
     const policyNotice = notices.length > 0 ? { warnings: notices } : {};
 
     // Fork branch: `codex fork <parent_thread_id>`. Captures the NEW thread id
@@ -1593,7 +1604,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       // id would be read as the id when the fork is verified. -C names the seat's directory, as on a fresh launch and a
       // resume: without it, a parent recorded in another directory makes Codex ask which one to use.
       const cmd = `codex${daemonArg}${postureArg}${networkArg}${loginShellArg}${modelArg}${effortArg} fork${queueStateDirArg} ${shellQuote(parentId)} -C ${shellQuote(binding.cwd)}${gitDirArg}${seatFolderArg}`;
-      const staged = await this.seatCommand(binding, cmd);
+      const staged = await this.seatCommand(binding, cmd + roleArg);
       if (opts.beforeNativeDispatch && !opts.beforeNativeDispatch()) return { ok: false, error: "Selected history changed during Codex launch preparation; no native command was sent.", recovery: "attention_required" };
       const textResult = opts.beforeNativeDispatch
         ? await this.tmux.sendShellCommand(binding.tmuxSession, staged, () => { if (!opts.beforeNativeDispatch!()) throw new Error("Selected history changed before Codex input"); }, { execInScript: true })
@@ -1639,7 +1650,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       ? this.resumeCore(prepared, opts.resumeToken, binding)
       : `codex${daemonArg}${postureArg}${networkArg}${loginShellArg} -C ${shellQuote(binding.cwd)}${gitDirArg}${seatFolderArg}${queueStateDirArg}${modelArg}${effortArg}${binding.guidanceLaunchInstructions ? this.developerInstructionsArg(binding, binding.tmuxSession) : ""}`;
 
-    const staged = await this.seatCommand(binding, cmd);
+    const staged = await this.seatCommand(binding, cmd + roleArg);
     if (opts.beforeNativeDispatch && !opts.beforeNativeDispatch()) return { ok: false, error: "Selected history changed during Codex launch preparation; no native command was sent.", recovery: "attention_required" };
     // The staged script execs Codex, as for Pi and the community harnesses, so Codex replaces the staging shell. Left as
     // its child, the pane's foreground reads as that shell, and delivery refuses to type into a seat it can't verify (#4731).
@@ -1688,14 +1699,15 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     // upgrade once its old Codex has stopped (upgradeCorePluginForResume). A preview leaves the Codex config alone.
     const prepared = await this.prepareLaunch(binding, opts.name, opts.running, { corePlugin: "none", preview: opts.preview === true });
     if (!prepared.ok) return prepared;
-    const core = this.resumeCore(prepared, opts.resumeToken, binding);
+    const roleMcp = this.roleMcp?.(binding.nodeId, "codex") ?? { args: [], warnings: [] };
+    const core = this.resumeCore(prepared, opts.resumeToken, binding) + roleMcp.args.map(arg => ` ${shellQuote(arg)}`).join("");
     let command: string;
     try {
       command = await this.seatCommand(binding, core, opts.launchShell);
     } catch {
       return { ok: false, error: "launch_wrapper unavailable; no agent started." };
     }
-    const notes = [...(prepared.appliedLaunch.reason?.startsWith("policy not verified:") ? [prepared.appliedLaunch.reason] : []), ...prepared.pluginNotes];
+    const notes = [...(prepared.appliedLaunch.reason?.startsWith("policy not verified:") ? [prepared.appliedLaunch.reason] : []), ...prepared.pluginNotes, ...roleMcp.warnings];
     return { ok: true, command, core, appliedLaunch: prepared.appliedLaunch, ...(notes.length ? { warnings: notes } : {}) };
   }
 

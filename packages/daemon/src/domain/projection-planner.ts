@@ -1,6 +1,7 @@
 import nodePath from "node:path";
 import * as os from "node:os";
 import { OPENRIG_HOME } from "../openrig-compat.js";
+import { ROLE_MCP_RESOURCE } from "./role-mcp.js";
 import { isClaudeJsonFragmentType, type ClaudeJsonFragmentType, type RuntimeResource, type SkillOnRestore, type SkillResource, type StartupBlock } from "./types.js";
 import { classifyResourceProjection } from "./conflict-detector.js";
 import type { ResolvedNodeConfig, QualifiedResource, ResolvedResources } from "./profile-resolver.js";
@@ -130,7 +131,12 @@ export function planProjection(input: ProjectionInput): PlanResult {
       // Runtime resource filtering
       if (catKey === "runtimeResources") {
         const rr = qr.resource as { runtime: string; type?: string };
-        if (rr.runtime !== config.runtime) continue;
+        if (rr.runtime === "*" && rr.type === ROLE_MCP_RESOURCE) {
+          if (config.runtime !== "claude-code" && config.runtime !== "codex") {
+            diagnostics.push(`${qr.effectiveId}: role MCP declarations are not supported by ${config.runtime}; no role servers configured.`);
+            continue;
+          }
+        } else if (rr.runtime !== config.runtime) continue;
       }
 
       // Plugins use a different shape: { id, source: { kind, path } } — extract path from source.

@@ -6,6 +6,7 @@ import { operationalLaunchArgs, teamRosterEditRules, replacedTeamRosterEditRules
 import { transportClaudeSettings } from "./claude-settings-transport.js";
 import type { ClaudeLaunchTelemetry } from "./claude-launch-telemetry.js";
 import { claudeMcpArgs, type ClaudeMcp } from "../domain/claude-mcp.js";
+import type { RoleMcpReader } from "../domain/role-mcp.js";
 import { claudeSeatTokenFallbackNotice, claudeSeatTokenUnknownNotice, isClaudeSeatTokenFallback } from "../domain/claude-seat-token.js";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { TmuxAdapter } from "./tmux.js";
@@ -43,6 +44,7 @@ export function isClaudeResumeType(resumeType: string | null | undefined): boole
 }
 
 interface ClaudeResumeOptions {
+  roleMcp?: RoleMcpReader;
   openrigHome?: string;
   /** The compaction settings the restore reads from, so the launch grants those files too. */
   restoreReadPolicy?: () => RestoreReadPolicy | null;
@@ -116,11 +118,13 @@ export class ClaudeResumeAdapter {
     const effortArg = effort ? ` --effort ${shellQuote(effort)}` : "";
     advisor = advisor?.trim();
     const advisorArg = advisor ? ` --advisor ${shellQuote(advisor)}` : "";
-    const mcpArgs = claudeMcpArgs(claudeMcp);
+    const roleMcp = this.options.roleMcp?.(nodeId, "claude-code") ?? { args: [], warnings: [] };
+    const mcpArgs = [...claudeMcpArgs(claudeMcp), ...(claudeMcp ? [] : roleMcp.args)];
     const mcpArg = mcpArgs.map(arg => ` ${shellQuote(arg)}`).join("");
     const additionArgs = seatLaunchAdditionArgs(launchAdditions);
     const additionArg = seatLaunchAdditionShellArgs(launchAdditions, shellQuote); // each flag bare, each value quoted
-    const defaultWarnings: string[] = [];
+    const defaultWarnings: string[] = claudeMcp ? [] : [...roleMcp.warnings];
+    if (claudeMcp && roleMcp.args.length) defaultWarnings.push("Role MCP servers were not loaded because this seat explicitly selects claude_mcp: none.");
     let managed: Awaited<ReturnType<ClaudeManagedLaunch["prepare"]>> | undefined;
     if (selectedPermissionMode !== undefined) {
       try {
