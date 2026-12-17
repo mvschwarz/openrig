@@ -720,14 +720,16 @@ printf '%s|%s' "\${CLAUDE_CONFIG_DIR-}" "\${CLAUDE_CODE_OAUTH_TOKEN-absent}"
     expect(without.stdout).toBe("absent|fixture-key|fixture-auth|1");
   });
 
-  // NixOS, for one, has no /bin/cat. The step reads the file with the shell's own `read`, so no program at a fixed path
-  // or on the pane's PATH ever sees the token.
-  it("reads the file with no program, from a fixed path or PATH, so it works where there is no /bin/cat", async () => {
+  // NixOS, for one, has no /bin/cat. The step reads the file as the API-key step does: the daemon's own Node under
+  // `env -i`, so neither the pane's PATH, its shell functions nor its NODE_OPTIONS take part, in any POSIX pane shell.
+  it.each(["/bin/sh", "/bin/bash", "/bin/zsh"].filter(existsSync))("reads the file without /bin/cat, the pane's PATH or its shell functions (%s)", async shell => {
     const root = mkdtempSync(path.join(tmpdir(), "claude-seat-token-read-")); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
     const bin = path.join(root, "bin"), calls = path.join(root, "calls"); mkdirSync(bin);
-    for (const name of ["cat", "head", "sed"]) writeFileSync(path.join(bin, name), `#!/bin/sh\nprintf '%s ' ${name} >> ${shellQuote(calls)}\n`, { mode: 0o700 });
+    for (const name of ["cat", "head", "node", "read"]) writeFileSync(path.join(bin, name), `#!/bin/sh\nprintf '%s ' ${name} >> ${shellQuote(calls)}\n`, { mode: 0o700 });
     const report = `printf '%s' "\${CLAUDE_CODE_OAUTH_TOKEN-absent}"`;
-    const run = (tokenFile: string) => exec("/bin/sh", ["-c", `cat() { printf shell-function; }; ${claudeSeatTokenStep({ label: "work", tokenFile }, shellQuote)} && ${report}`], { env: { PATH: bin }, timeout: 5000 });
+    const functions = "cat() { printf shell-function; }; read() { __openrig_token=shell-function; }; node() { printf shell-function; };";
+    const run = (tokenFile: string) => exec(shell, ["-c", `${functions} ${claudeSeatTokenStep({ label: "work", tokenFile }, shellQuote)} && ${report}`],
+      { env: { PATH: bin, HOME: root, ZDOTDIR: root, NODE_OPTIONS: "--require /no-such-dir-openrig/preload.js" }, timeout: 5000 });
 
     expect(claudeSeatTokenStep({ label: "work", tokenFile: "/x" }, shellQuote)).not.toMatch(/\bcat\b/);
     for (const contents of [SYNTHETIC, `${SYNTHETIC}\n`]) {
@@ -735,7 +737,7 @@ printf '%s|%s' "\${CLAUDE_CONFIG_DIR-}" "\${CLAUDE_CODE_OAUTH_TOKEN-absent}"
       expect((await run(tokenFile)).stdout).toBe(SYNTHETIC);
     }
     expect(existsSync(calls)).toBe(false);
-    // A missing file falls back as before: only the notice on stderr, no shell error.
+    // A missing file falls back as before: only the notice on stderr, no shell or Node error.
     const none = await run(path.join(root, "missing.token"));
     expect(none.stdout).toBe("absent");
     expect(none.stderr.trim().split("\n")).toEqual([expect.stringContaining("wasn't applied")]);
