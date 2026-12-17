@@ -631,6 +631,81 @@ describe("rig seat set-env (#4273)", () => {
     expect(refused.exitCode).toBe(1);
     expect(refused.errors.join("\n")).toContain("runtime home");
   });
+
+  it("posts expectations to the distinct /set-env-cas route with expect and expectAbsent", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const deps = makeDeps({ status: 200, data: { ok: true, seat, changed: true,
+      from: { RESOURCE_DIGEST: "B" }, saved: { RESOURCE_DIGEST: "A" }, nextLaunch: { RESOURCE_DIGEST: "A" }, running: "yes", effect: "Saved." } }, calls);
+    const { exitCode } = await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "set-env", "dev-impl@seat-rig", "RESOURCE_DIGEST=A",
+        "--expect", "RESOURCE_DIGEST=B", "--expect-absent", "NEW_KEY", "--reason", "rollback"]);
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.path).toBe("/api/seat/set-env-cas/dev-impl%40seat-rig");
+    expect(calls[0]!.body).toEqual({
+      set: ["RESOURCE_DIGEST=A"], unset: [], reason: "rollback",
+      expect: ["RESOURCE_DIGEST=B"], expectAbsent: ["NEW_KEY"],
+    });
+    expect(exitCode).toBeUndefined();
+  });
+
+  it("on a 404 from the CAS route reports an old daemon and never falls back to the unconditional route", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const deps = makeDeps({ status: 404, data: {} }, calls);
+    const { logs, errors, exitCode } = await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "set-env", "dev.impl", "A=1",
+        "--expect", "A=2", "--reason", "x"]);
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.path).toBe("/api/seat/set-env-cas/dev.impl");
+    expect(exitCode).toBe(1);
+    const out = [...logs, ...errors].join("\n");
+    expect(out).toMatch(/does not support compare-and-set|set-env-cas/);
+    expect(out).toContain("Nothing was saved");
+  });
+
+  it("does not misclassify a current daemon's business 404 (seat_not_found) as a missing CAS route", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const deps = makeDeps({ status: 404, data: { ok: false, code: "seat_not_found", message: 'Seat "nope" not found.' } }, calls);
+    const { logs, errors, exitCode } = await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "set-env", "nope", "A=1",
+        "--expect", "A=2", "--reason", "x"]);
+    });
+    expect(calls).toHaveLength(1);
+    expect(exitCode).toBe(1);
+    const out = [...logs, ...errors].join("\n");
+    expect(out).toContain("Seat \"nope\" not found.");
+    expect(out).not.toContain("env_cas_unsupported");
+    expect(out).not.toMatch(/does not support compare-and-set/);
+  });
+
+  it("treats a non-JSON 404 thrown by the client as the missing-route signal", async () => {
+    const deps: StatusDeps = {
+      lifecycleDeps: mockLifecycleDeps(),
+      clientFactory: () => ({
+        post: vi.fn(async () => { throw new DaemonResponseError(404, "404 Not Found"); }),
+      }) as unknown as ReturnType<StatusDeps["clientFactory"]>,
+    };
+    const { errors, exitCode } = await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "set-env", "dev.impl", "A=1",
+        "--expect", "A=2", "--reason", "x"]);
+    });
+    expect(exitCode).toBe(1);
+    expect(errors.join("\n")).toMatch(/does not support compare-and-set/);
+  });
+
+  it("prints a conflict and exits non-zero without retrying when the CAS expectation mismatches", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const deps = makeDeps({ status: 409, data: { ok: false, code: "env_expectation_conflict",
+      conflictingKeys: ["RESOURCE_DIGEST"], message: "Compare-and-set refused: ... keys RESOURCE_DIGEST ... Nothing was saved." } }, calls);
+    const { errors, exitCode } = await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "set-env", "dev.impl", "RESOURCE_DIGEST=A",
+        "--expect", "RESOURCE_DIGEST=B", "--reason", "rollback"]);
+    });
+    expect(calls).toHaveLength(1);
+    expect(exitCode).toBe(1);
+    expect(errors.join("\n")).toContain("RESOURCE_DIGEST");
+  });
 });
 
 describe("rig seat set-effort", () => {
