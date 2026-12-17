@@ -1,0 +1,119 @@
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import type Database from "better-sqlite3";
+import { z } from "zod";
+
+/** A profile selects this resource once, with runtime: "*". Native-only resources remain independent. */
+export const ROLE_MCP_RESOURCE = "mcp_servers";
+export type RoleMcpRuntime = "claude-code" | "codex";
+export interface RoleMcpLaunch { args: string[]; warnings: string[] }
+export type RoleMcpReader = (nodeId: string | undefined, runtime: RoleMcpRuntime) => RoleMcpLaunch;
+
+const envName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/);
+const serverSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("stdio"), command: z.string().min(1), args: z.array(z.string()).optional(),
+    env_vars: z.array(envName).optional() }).strict(),
+  z.object({ type: z.literal("http"), url: z.string().url().regex(/^https?:\/\//), bearer_token_env_var: envName.optional(),
+    headers_env: z.record(z.string().min(1), envName).optional() }).strict(),
+]);
+type Server = z.infer<typeof serverSchema>;
+const documentSchema = z.object({ mcpServers: z.record(z.string(), z.unknown()) }).strict();
+const entrySchema = z.object({ category: z.literal("runtime_resource"), resourceType: z.literal(ROLE_MCP_RESOURCE),
+  effectiveId: z.string(), absolutePath: z.string() }).passthrough();
+const roleSelection = z.object({ category: z.literal("runtime_resource"), resourceType: z.literal(ROLE_MCP_RESOURCE) }).passthrough();
+
+/** Only configuration and environment-variable names cross this boundary; no environment or auth record is read. */
+function nativeServer(server: Server, runtime: RoleMcpRuntime): Record<string, unknown> {
+  if (server.type === "stdio") {
+    if (runtime === "codex") return { command: server.command, ...(server.args && { args: server.args }),
+      ...(server.env_vars && { env_vars: server.env_vars }), enabled: true };
+    return { type: "stdio", command: server.command, ...(server.args && { args: server.args }),
+      ...(server.env_vars && { env: Object.fromEntries(server.env_vars.map(name => [name, `\${${name}}`])) }) };
+  }
+  if (runtime === "codex") return { url: server.url, enabled: true,
+    ...(server.bearer_token_env_var && { bearer_token_env_var: server.bearer_token_env_var }),
+    ...(server.headers_env && { env_http_headers: server.headers_env }) };
+  const headers = Object.fromEntries(Object.entries(server.headers_env ?? {}).map(([key, name]) => [key, `\${${name}}`]));
+  if (server.bearer_token_env_var) headers.Authorization = `Bearer \${${server.bearer_token_env_var}}`;
+  return { type: "http", url: server.url, ...(Object.keys(headers).length && { headers }) };
+}
+
+function tomlValue(value: unknown): string {
+  if (typeof value === "string" || typeof value === "boolean") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(tomlValue).join(",")}]`;
+  if (typeof value === "object" && value !== null) return `{${Object.entries(value).map(([key, item]) => `${JSON.stringify(key)}=${tomlValue(item)}`).join(",")}}`;
+  throw new Error("Unsupported native MCP configuration value");
+}
+
+/** Compile one explicitly selected declaration. Unsupported entries are named, never silently weakened. */
+export function compileRoleMcp(input: { text: string; resourceId: string; runtime: RoleMcpRuntime }): RoleMcpLaunch {
+  const warnings: string[] = [];
+  let parsed: unknown;
+  try { parsed = JSON.parse(input.text); }
+  catch { return { args: [], warnings: [`${input.resourceId}: role MCP declaration is not valid JSON; no servers configured.`] }; }
+  const document = documentSchema.safeParse(parsed);
+  if (!document.success) return { args: [], warnings: [`${input.resourceId}: expected an object with mcpServers; no servers configured.`] };
+  const servers: Record<string, Record<string, unknown>> = {};
+  // The reserved resource namespace avoids merging role data into an owner's same-named native server table.
+  const namespace = `openrig_${createHash("sha256").update(input.resourceId).digest("hex").slice(0, 12)}_`;
+  for (const [name, value] of Object.entries(document.data.mcpServers)) {
+    if (!/^[A-Za-z0-9_-]+$/.test(name)) {
+      warnings.push(`${input.resourceId}: a server name is unsupported; use letters, digits, underscores or hyphens.`);
+      continue;
+    }
+    const result = serverSchema.safeParse(value);
+    if (!result.success) {
+      // Report field names, never supplied values or the parser's raw diagnostic.
+      const fields = [...new Set(result.error.issues.flatMap(issue => issue.code === "unrecognized_keys"
+        ? issue.keys : [String(issue.path[0] ?? "server")]))];
+      warnings.push(`${input.resourceId}/${name}: unsupported or invalid role MCP setting (${fields.join(", ")}); server not configured. Use the runtime's own settings for native-only options.`);
+      continue;
+    }
+    const alias = namespace + name;
+    if (result.data.type === "http" && result.data.bearer_token_env_var
+      && Object.keys(result.data.headers_env ?? {}).some(key => key.toLowerCase() === "authorization")) {
+      warnings.push(`${input.resourceId}/${name}: conflicting authorization references; server not configured.`);
+      continue;
+    }
+    servers[alias] = nativeServer(result.data, input.runtime);
+    warnings.push(`${input.resourceId}/${name}: declared as ${alias} for ${input.runtime}; connection and authentication are not verified by configuration delivery.`);
+  }
+  if (!Object.keys(servers).length) return { args: [], warnings };
+  const args = input.runtime === "claude-code"
+    ? ["--mcp-config", JSON.stringify({ mcpServers: servers })]
+    : Object.entries(servers).flatMap(([name, server]) => ["-c", `mcp_servers.${name}=${tomlValue(server)}`]);
+  return { args, warnings };
+}
+
+/** The existing saved startup selection is the authority on every fresh, fork and resume launch. */
+export function roleMcpReader(db: Database.Database): RoleMcpReader {
+  return (nodeId, runtime) => {
+    if (!nodeId) return { args: [], warnings: [] };
+    const row: unknown = db.prepare("SELECT projection_entries_json FROM node_startup_context WHERE node_id = ?").get(nodeId);
+    const saved = z.object({ projection_entries_json: z.string() }).safeParse(row);
+    if (row === undefined) return { args: [], warnings: [] };
+    let entries: unknown;
+    try { entries = saved.success ? JSON.parse(saved.data.projection_entries_json) : null; }
+    catch { entries = null; }
+    const selection = z.array(z.unknown()).safeParse(entries);
+    if (!selection.success) return { args: [], warnings: ["Role MCP selection could not be read; no role servers configured."] };
+    const args: string[] = [], warnings: string[] = [];
+    for (const value of selection.data) {
+      if (!roleSelection.safeParse(value).success) continue;
+      const selected = entrySchema.safeParse(value);
+      if (!selected.success) { warnings.push("A selected role MCP declaration is malformed; no servers configured for it."); continue; }
+      const entry = selected.data;
+      let text: string;
+      try { text = readFileSync(entry.absolutePath, "utf8"); }
+      catch { warnings.push(`${entry.effectiveId}: role MCP declaration is unreadable; no servers configured.`); continue; }
+      const compiled = compileRoleMcp({ text, resourceId: entry.effectiveId, runtime });
+      // Claude's option is variadic. One option carries every selected map, rather than relying on repeated-option precedence.
+      if (runtime === "claude-code" && compiled.args.length) {
+        if (!args.length) args.push("--mcp-config");
+        args.push(...compiled.args.slice(1));
+      } else args.push(...compiled.args);
+      warnings.push(...compiled.warnings);
+    }
+    return { args, warnings };
+  };
+}

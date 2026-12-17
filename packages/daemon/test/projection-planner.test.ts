@@ -54,6 +54,19 @@ function mockFs(files?: Record<string, string>): ProjectionFsOps {
 }
 
 describe("Projection planner", () => {
+  it.each(["claude-code", "codex", "pi"])("one selected role MCP resource is resolved explicitly for %s", runtime => {
+    const config = makeConfig({ runtime, selectedResources: { ...emptyResources(), runtimeResources: [
+      makeRuntimeResourceQR("role-tools", "role-tools.json", "*", "mcp_servers"),
+      makeRuntimeResourceQR("claude-native", "native.json", "claude-code", "claude_settings_fragment"),
+    ] } });
+    const result = planProjection({ config, collisions: [], fsOps: mockFs() });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.plan.entries.map(entry => entry.effectiveId).sort()).toEqual(runtime === "claude-code"
+      ? ["claude-native", "role-tools"] : runtime === "codex" ? ["role-tools"] : []);
+    expect(result.plan.diagnostics.join(" ")).toBe(runtime === "pi"
+      ? "role-tools: role MCP declarations are not supported by pi; no role servers configured." : "");
+  });
   // T1: resolved node produces plan with selected resources only
   it("produces plan with selected resources only", () => {
     const config = makeConfig({
