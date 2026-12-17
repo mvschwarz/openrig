@@ -39,7 +39,7 @@ import { seatLifecycleService } from "./seat.js";
 import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
 import { readFreshOccupantRelations } from "../domain/fresh-occupant-relation.js";
 import { NativePermissionStore } from "../domain/native-permission-store.js";
-import { readSeatEffort } from "../domain/seat-effort.js";
+import { readSeatEffort, resolveSeatEffort } from "../domain/seat-effort.js";
 
 export const startupRoutes = new Hono();
 startupRoutes.use("*", async (c, next) => {
@@ -82,7 +82,8 @@ function sharedHistoryDeps(c: Context) {
     restoreOrchestrator: dep<RestoreOrchestrator>(c, "restoreOrchestrator") };
 }
 
-type HistoryRefs = { snapshotId: string; historySessionId: string; retained?: true };
+/** `keepModel`, original-only: a model for this launch only (the one the original ran), bound by the review's revision. */
+type HistoryRefs = { snapshotId: string; historySessionId: string; retained?: true; keepModel?: string };
 type SelectedState = { review: string; native: string } | { permissionUnavailable: true };
 
 /** The captured locator must still name the registry's same native history.
@@ -148,7 +149,9 @@ function selectedState(c: Context, rigId: string, nodeId: string, refs: HistoryR
     activeOccupant: data.activeOccupantsByNode?.[nodeId] ?? null,
     legacyOccupant: data.activeSessionIdByNode?.[nodeId] ?? null,
     rosterIncludes: data.topologyRoster?.intendedNodeIds.includes(nodeId) ?? null };
-  const { status: _status, last_seen_at: _seen, startup_status: _startup, ...stableSource } = source;
+  // ended_at moves with status: a trigger sets it when this launch supersedes a selected row that hadn't ended (a detached
+  // row after a reboot), so it isn't a change to the selected source either.
+  const { status: _status, last_seen_at: _seen, startup_status: _startup, ended_at: _ended, ...stableSource } = source;
   const context = one("SELECT * FROM node_startup_context WHERE node_id = ?", nodeId);
   const permissions = one("SELECT * FROM node_permission_selections WHERE node_id = ?", nodeId);
   let permissionPlan: ReturnType<typeof selectedPermissionFacts>;
@@ -165,8 +168,9 @@ function selectedState(c: Context, rigId: string, nodeId: string, refs: HistoryR
   const histories = db.prepare("SELECT id, status, resume_type, resume_token, restore_policy FROM sessions WHERE node_id = ? ORDER BY id").all(nodeId);
   const binding = one("SELECT * FROM bindings WHERE node_id = ?", nodeId);
   const occupancy = readFreshOccupantRelations(db, rigId)[nodeId] ?? null;
+  // A kept model is part of what was reviewed; without one, nothing is added.
   const review = createHash("sha256").update(JSON.stringify({ stable, histories, binding, occupancy,
-    snapshotId: snapshot.id, historySessionId: refs.historySessionId })).digest("hex");
+    snapshotId: snapshot.id, historySessionId: refs.historySessionId, ...(refs.keepModel ? { keepModel: refs.keepModel } : {}) })).digest("hex");
   return { review, native };
 }
 
@@ -330,16 +334,20 @@ startupRoutes.post("/:rigId/nodes/:nodeId/history/validate", async (c) => {
     snapshotId: result.snapshotId, history: result.histories[0], eligibleForAttempt: true, mutated: false });
 });
 
-function selectedRefs(value: unknown, apply = false): (HistoryRefs & { revision?: string }) | null {
+/** `original`: the original-only routes also take an optional `keepModel`, a model id for this launch only. */
+function selectedRefs(value: unknown, apply = false, original = false): (HistoryRefs & { revision?: string }) | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const body = value as Record<string, unknown>;
-  const keys = Object.keys(body).sort().join(",");
+  const kept = original && "keepModel" in body;
+  const keys = Object.keys(body).filter((key) => !kept || key !== "keepModel").sort().join(",");
   if (keys !== (apply ? "action,historySessionId,revision,snapshotId" : "historySessionId,snapshotId")
     || !HISTORY_REF_RE.test(String(body.snapshotId)) || !HISTORY_REF_RE.test(String(body.historySessionId))
     || typeof body.snapshotId !== "string" || typeof body.historySessionId !== "string") return null;
   if (apply && (body.action !== "resume" || typeof body.revision !== "string" || !/^[a-f0-9]{64}$/.test(body.revision))) return null;
+  const keepModel = kept && typeof body.keepModel === "string" ? body.keepModel.trim() : undefined;
+  if (kept && !keepModel) return null;
   return { snapshotId: body.snapshotId, historySessionId: body.historySessionId,
-    ...(apply ? { revision: body.revision as string } : {}) };
+    ...(keepModel ? { keepModel } : {}), ...(apply ? { revision: body.revision as string } : {}) };
 }
 
 function redactDiagnostic(value: string | null | undefined, tokens: readonly string[]): string | null {
@@ -391,12 +399,25 @@ function recordChanged(rigName: string): string {
   return `This seat's record changed since it was saved (most often a /clear, /resume or new conversation; also a changed resume type or restore policy), so the saved conversation can't be resumed from here. To save the current one, run rig snapshot ${rigName}; to start the seat blank, run rig seat launch <seat> --fresh --reason <why>.`;
 }
 
+/** Original-only: each launch setting this resume passes, beside the one the snapshot saved for the seat. It compares
+ *  OpenRig's saved records, not the original process (a seat's saved model can differ from the one its process ran);
+ *  null passes none, so the runtime's own default applies. The runtime home and its sign-in are under settingsSource. */
+function savedSettingsComparison(saved: Node, applied: { model: string | null; effort: string | null; cwd: string | null; codexProfile: string | null }) {
+  const pair = (was: string | null | undefined, now: string | null) => ({ saved: was ?? null, applied: now, matches: (was ?? null) === now });
+  const fields = { model: pair(saved.model, applied.model), effort: pair(resolveSeatEffort(saved).effective, applied.effort),
+    cwd: pair(saved.cwd, applied.cwd), codexProfile: pair(saved.codexConfigProfile, applied.codexProfile) };
+  return { basis: "snapshot_seat_record" as const, allMatch: Object.values(fields).every((field) => field.matches), ...fields };
+}
+
 // The list/validate contract supplies both references. This review adds the
 // consent revision for precisely one captured row, without native preparation.
 async function reviewSelectedHistory(c: Context, retained = false) {
   const query = new URL(c.req.url).searchParams;
-  const refs = selectedRefs(Object.fromEntries(query.entries()));
-  if (!refs || [...query.keys()].length !== 2) return c.json({ ok: false, code: "invalid_request", message: "Supply snapshotId and historySessionId from the history list." }, 400);
+  const fields = Object.fromEntries(query.entries());
+  const refs = selectedRefs(fields, false, retained);
+  if (!refs || [...query.keys()].length !== Object.keys(fields).length) return c.json({ ok: false, code: "invalid_request", message: retained
+    ? "Supply snapshotId and historySessionId from the history list, and keepModel only once, naming a model."
+    : "Supply snapshotId and historySessionId from the history list." }, 400);
   if (retained) refs.retained = true;
   const rigId = c.req.param("rigId")!, nodeId = c.req.param("nodeId")!;
   const selection = listSharedHistories(sharedHistoryDeps(c), rigId, nodeId, refs);
@@ -435,7 +456,8 @@ async function reviewSelectedHistory(c: Context, retained = false) {
   return c.json({ ok: true, contract: "startup-history.v1", ...(retained ? { intent: "resume-original" } : {}), rigId, nodeId, logicalId: facts.node.logicalId,
     snapshotId: refs.snapshotId, historySessionId: refs.historySessionId, history: selection.histories[0],
     forecast, observed: { state: observed.state, sessionName: observed.sessionName },
-    settingsSource: { model: { value: retained ? facts.node.model : capturedNode?.model ?? null, source: retained ? "current_node" : "snapshot" },
+    settingsSource: { model: refs.keepModel ? { value: refs.keepModel, source: "kept_for_this_launch", insteadOf: facts.node.model ?? null }
+      : { value: retained ? facts.node.model : capturedNode?.model ?? null, source: retained ? "current_node" : "snapshot" },
       ...(retained ? { cwd: { value: facts.node.cwd, source: "current_node" },
         accountHome: { value: home.home ?? (facts.node.runtime === "codex" ? process.env.CODEX_HOME : process.env.CLAUDE_CONFIG_DIR) ?? null,
           source: home.source ?? ((facts.node.runtime === "codex" ? process.env.CODEX_HOME : process.env.CLAUDE_CONFIG_DIR) ? "daemon_environment" : "native_default"), authentication: "unconfirmed" } } : {}),
@@ -444,6 +466,8 @@ async function reviewSelectedHistory(c: Context, retained = false) {
       permission,
       codexProfile: { value: facts.node.codexConfigProfile ?? null, source: "current_node" },
       ...(runtimeHome ? { runtimeHome } : {}) },
+    ...(retained && capturedNode ? { savedSettings: savedSettingsComparison(capturedNode, { model: refs.keepModel ?? facts.node.model ?? null,
+      effort: effort?.effective ?? null, cwd: facts.node.cwd ?? null, codexProfile: facts.node.codexConfigProfile ?? null }) } : {}),
     ...(current ? { currentConversation: current } : {}),
     revision: state.review, mutated: false });
  }
@@ -461,8 +485,9 @@ async function applySelectedHistory(c: Context, original = false) {
     catch { return c.json({ ok: false, code: "invalid_request", message: "Supply the banked expectedOriginal identity." }, 400); }
   }
   const refs = selectedRefs(original && body ? { action: body.action, snapshotId: body.snapshotId,
-    historySessionId: body.historySessionId, revision: body.revision } : body, true);
-  if (!refs) return c.json({ ok: false, code: "invalid_request", message: "Apply requires action resume, snapshotId, historySessionId and the selected review revision." }, 400);
+    historySessionId: body.historySessionId, revision: body.revision, ...("keepModel" in body ? { keepModel: body.keepModel } : {}) } : body, true, original);
+  if (!refs) return c.json({ ok: false, code: "invalid_request", message: "Apply requires action resume, snapshotId, historySessionId and the selected review revision"
+    + (original ? ", and a keepModel only as reviewed, naming a model." : ".") }, 400);
   const rigId = c.req.param("rigId")!, nodeId = c.req.param("nodeId")!;
   if (original) refs.retained = true;
   return exclusive(c, nodeId, async () => {
@@ -592,6 +617,7 @@ async function applySelectedHistory(c: Context, original = false) {
       result = await dep<RestoreOrchestrator>(c, "restoreOrchestrator").launchSingleNode(rigId, facts.node.logicalId, {
         snapshotId: refs.snapshotId, adapters: dep<Record<string, RuntimeAdapter>>(c, "runtimeAdapters"), fsOps: { exists: existsSync },
         selectedHistory: { nodeId, historySessionId: refs.historySessionId, beforeEffect, beforeRegistration, beforeNative, ...(original ? { currentChoices: true as const } : {}) },
+        ...(refs.keepModel ? { keepModel: refs.keepModel } : {}),
       });
     } catch (error) {
       // An error out of the launch can come before or after the terminal or the native resume, so what it left is
@@ -632,6 +658,8 @@ async function applySelectedHistory(c: Context, original = false) {
       warnings: result.warnings?.map(warning => redactDiagnostic(warning, tokens)),
       attentionEvidence: redactDiagnostic(outcome?.attentionEvidence, tokens),
       ...(outcome?.processLimits ? { processLimits: outcome.processLimits } : {}),
+      // The kept model selected for this launch and the one it replaced; selected isn't proof that the agent started.
+      ...(outcome?.keptModel ? { keptModel: outcome.keptModel } : {}),
       // The home this resume was bound to and attempted, and whether OpenRig registered a terminal session for it. That's
       // not the native resume: whether that ran and took is `ok` and `code`. A written-back home's put-back, or why it
       // stayed. The conversation id itself isn't repeated.
