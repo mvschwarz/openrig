@@ -276,12 +276,16 @@ export function compactionRoutes(opts?: { bearerToken?: string | null; home?: st
     const stranded = enforcer.getStrandedCompaction(session);
     const owedRestore = enforcer.getOwedRestore(session);
     const preparationNotice = enforcer.getPreparationNotice(session);
+    // #5053: a /compact with no confirmed compaction, which no preparation or owed restore shows any more.
+    // Keyed, like the context monitor's attempts, by the physical session name.
+    const unconfirmedCompaction = enforcer.getUnconfirmedCompaction(physical);
     // #4839: why a new automatic preparation is waiting and until when, or that its maximum delay expired.
     const liveConversationDelay = enforcer.getLiveConversationDelay(physical);
     return c.json({ ok: true, session, automaticThresholdLatched: enforcer.getAutomaticThresholdLatch(physical), state: enforcer.getManualCompactionState(session), preparation,
       ...(liveConversationDelay ? { liveConversationDelay } : {}),
       ...(owedRestore ? { owedRestore } : {}),
       ...(preparationNotice ? { preparationNotice } : {}),
+      ...(unconfirmedCompaction ? { unconfirmedCompaction } : {}),
       ...(preparation ? { compact: compactResultText(preparation.compact) } : {}),
       ...(preparation?.reason === "occupant_generation_unavailable"
         ? { guidance: manualReasonMessage(session, preparation.reason) } : {}),
