@@ -357,10 +357,10 @@ describe("opt-in original conversation resume", () => {
     const ended = "1a1a1a1a-1a1a-4a1a-8a1a-000000000000";
     // Where each runtime's resume adapter takes the model and the effort.
     const at = { codex: { model: 6, effort: 7 }, "claude-code": { model: 5, effort: 8 } } as const;
-    function candidates(runtime: "codex" | "claude-code" = "codex") {
+    function candidates(runtime: "codex" | "claude-code" = "codex", withCwd = true) {
       const rig = setup.rigRepo.createRig("original-candidates");
-      const savedCwd = mkdtempSync(join(tmpdir(), "original-candidates-cwd-"));
-      const node = setup.rigRepo.addNode(rig.id, "lead", { runtime, model: "saved-model", cwd: savedCwd });
+      const savedCwd = withCwd ? mkdtempSync(join(tmpdir(), "original-candidates-cwd-")) : null;
+      const node = setup.rigRepo.addNode(rig.id, "lead", { runtime, model: "saved-model", ...(savedCwd ? { cwd: savedCwd } : {}) });
       const sibling = setup.rigRepo.addNode(rig.id, "other", { runtime });
       const type = runtime === "codex" ? "codex_id" : "claude_id";
       const row = (nodeId: string, sessionName: string, nativeId: string, status: string) => {
@@ -537,6 +537,31 @@ describe("opt-in original conversation resume", () => {
       expect(native.mock.calls[0]![3]).toBe(currentCwd);
       expect(native.mock.calls[0]![f.at.effort]).toBe("high");
       expect(db.prepare("SELECT model, effort, cwd FROM nodes WHERE id=?").get(f.node.id)).toEqual({ model: "current-model", effort: "high", cwd: currentCwd });
+    });
+
+    // The cwd the review says this resume applies is the one the launch passes the runtime (Codex's -C). A seat with no
+    // cwd, never or no longer, resumes in ".", the daemon's own working directory, which its terminal starts in. It matches
+    // by what each value resolves to: no cwd saved and none now is no change; a saved cwd cleared since is one.
+    it.each([
+      { runtime: "codex", saved: "none" }, { runtime: "claude-code", saved: "none" }, { runtime: "codex", saved: "cleared since" },
+    ] as const)("reports the cwd a $runtime resume passes for a seat with no cwd (saved: $saved)", async ({ runtime, saved }) => {
+      const cleared = saved !== "none";
+      const f = candidates(runtime, cleared);
+      db.prepare("UPDATE nodes SET cwd=NULL WHERE id=?").run(f.node.id);
+      const body = await reviewed(f);
+      const native = f.resume();
+      expect(await (await request(f.path, f.apply(body.revision))).json()).toMatchObject({ ok: true, code: "resumed" });
+      expect(native.mock.calls[0]![3]).toBe(".");
+      expect(body.savedSettings.cwd).toEqual({ saved: f.savedCwd, applied: native.mock.calls[0]![3], matches: !cleared });
+      expect(body.savedSettings.allMatch).toBe(!cleared);
+    });
+
+    it.each(["codex", "claude-code"] as const)("reports the cwd a %s resume passes for a seat with a cwd", async runtime => {
+      const f = candidates(runtime); const body = await reviewed(f);
+      const native = f.resume();
+      expect(await (await request(f.path, f.apply(body.revision))).json()).toMatchObject({ ok: true, code: "resumed" });
+      expect(native.mock.calls[0]![3]).toBe(f.savedCwd);
+      expect(body.savedSettings.cwd).toEqual({ saved: f.savedCwd, applied: native.mock.calls[0]![3], matches: true });
     });
 
     it("refuses a kept model that names nothing, is given twice, or is sent to the ordinary review", async () => {

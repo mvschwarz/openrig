@@ -197,6 +197,13 @@ export function launchStatusIsRunning(status: string): boolean {
   return !NON_RUNNING_LAUNCH_STATUSES.has(status);
 }
 
+/** The folder a restore resumes a seat in, as passed to its runtime (Codex's -C): the planned node's cwd, else the live
+ *  seat's, else "." for the daemon's own working directory, which the seat's terminal, started with no folder, inherits.
+ *  The original-only review reports this same value as the cwd its resume applies. */
+export function restoreLaunchCwd(planned: string | null | undefined, live?: string | null): string {
+  return planned ?? live ?? ".";
+}
+
 /** The facts effectiveRestorePolicy reads for one saved seat: its saved runtime, the runtime it has now, and its recorded sessions. */
 function seatFacts(data: SnapshotData, nodeId: string, savedRuntime: string | null, currentRuntime: string | null, declaredRestorePolicy?: string | null): RestoreSeatFacts {
   return { declaredRestorePolicy: declaredRestorePolicy ?? data.nodes.find(node => node.id === nodeId)?.restorePolicy, savedRuntime, currentRuntime, recordedSessions: data.sessions.filter((session) => session.nodeId === nodeId) };
@@ -2686,11 +2693,8 @@ export class RestoreOrchestrator {
     // directory when neither is set (tmux new-session without -c inherits it;
     // "." is the codebase-wide convention for that case). Projecting hooks
     // with the snapshot cwd alone would write another project's settings when
-    // the live node moved the seat.
-    const launchCwd = node.cwd
-      ?? this.rigRepo.getRig(rigId)?.nodes.find(current => current.logicalId === node.logicalId
-        && (!selected || current.id === node.id))?.cwd
-      ?? ".";
+    // the live node moved the seat. currentNode is that live node, read just above.
+    const launchCwd = restoreLaunchCwd(node.cwd, currentNode?.cwd);
     const restorePolicy = effectiveRestorePolicy(seatFacts(data, node.id, node.runtime, liveRuntime, currentNode?.restorePolicy), session?.restorePolicy);
     const noConversation = isOrdinaryTerminalSeat(seatFacts(data, node.id, node.runtime, liveRuntime));
     // A terminal's restore is its shell and its saved startup: one whose startup failed wasn't restored whole.

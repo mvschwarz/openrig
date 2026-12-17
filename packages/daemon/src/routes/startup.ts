@@ -14,7 +14,7 @@ import type { RigRepository } from "../domain/rig-repository.js";
 import type { SessionRegistry } from "../domain/session-registry.js";
 import type { SnapshotRepository } from "../domain/snapshot-repository.js";
 import type { SnapshotCapture } from "../domain/snapshot-capture.js";
-import type { RestoreOrchestrator } from "../domain/restore-orchestrator.js";
+import { restoreLaunchCwd, type RestoreOrchestrator } from "../domain/restore-orchestrator.js";
 import type { RuntimeAdapter } from "../domain/runtime-adapter.js";
 import type { PodRigInstantiator } from "../domain/rigspec-instantiator.js";
 import type { ResumeMetadataRefresher } from "../domain/resume-metadata-refresher.js";
@@ -401,11 +401,14 @@ function recordChanged(rigName: string): string {
 
 /** Original-only: each launch setting this resume passes, beside the one the snapshot saved for the seat. It compares
  *  OpenRig's saved records, not the original process (a seat's saved model can differ from the one its process ran);
- *  null passes none, so the runtime's own default applies. The runtime home and its sign-in are under settingsSource. */
-function savedSettingsComparison(saved: Node, applied: { model: string | null; effort: string | null; cwd: string | null; codexProfile: string | null }) {
+ *  a null model, effort or profile passes none, so the runtime's own default applies. The cwd is never null: a seat
+ *  with none resumes in "." (restoreLaunchCwd), and the cwd matches by what each value resolves to, so a seat with no
+ *  cwd saved and none now matches. The runtime home and its sign-in are under settingsSource. */
+function savedSettingsComparison(saved: Node, applied: { model: string | null; effort: string | null; cwd: string; codexProfile: string | null }) {
   const pair = (was: string | null | undefined, now: string | null) => ({ saved: was ?? null, applied: now, matches: (was ?? null) === now });
   const fields = { model: pair(saved.model, applied.model), effort: pair(resolveSeatEffort(saved).effective, applied.effort),
-    cwd: pair(saved.cwd, applied.cwd), codexProfile: pair(saved.codexConfigProfile, applied.codexProfile) };
+    cwd: { ...pair(saved.cwd, applied.cwd), matches: restoreLaunchCwd(saved.cwd) === applied.cwd },
+    codexProfile: pair(saved.codexConfigProfile, applied.codexProfile) };
   return { basis: "snapshot_seat_record" as const, allMatch: Object.values(fields).every((field) => field.matches), ...fields };
 }
 
@@ -466,8 +469,10 @@ async function reviewSelectedHistory(c: Context, retained = false) {
       permission,
       codexProfile: { value: facts.node.codexConfigProfile ?? null, source: "current_node" },
       ...(runtimeHome ? { runtimeHome } : {}) },
+    // The cwd by the launch's own rule: an original-only launch plans the seat with its current cwd, and its live seat is
+    // this same node, so one with no cwd resumes in ".".
     ...(retained && capturedNode ? { savedSettings: savedSettingsComparison(capturedNode, { model: refs.keepModel ?? facts.node.model ?? null,
-      effort: effort?.effective ?? null, cwd: facts.node.cwd ?? null, codexProfile: facts.node.codexConfigProfile ?? null }) } : {}),
+      effort: effort?.effective ?? null, cwd: restoreLaunchCwd(facts.node.cwd), codexProfile: facts.node.codexConfigProfile ?? null }) } : {}),
     ...(current ? { currentConversation: current } : {}),
     revision: state.review, mutated: false });
  }
