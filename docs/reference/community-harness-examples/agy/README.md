@@ -32,9 +32,11 @@ The root must contain only `mcpServers`. Stdio accepts `command`, `args` and
 `env`; relative commands resolve beside the selected file, and bare commands
 resolve on the runner's PATH to an absolute executable. Remote entries accept
 `type: http` or `type: sse`, an HTTP(S) `url`, `headers`, and an optional
-`headersHelper`. String values support `${VAR}` and `${VAR:-fallback}` from the
-runner's own environment variables. The fallback applies when the variable is
-unset or empty; plain `${VAR}` preserves a defined empty string. Missing variables
+`headersHelper`. The runner expands `${VAR}` and `${VAR:-fallback}` only in
+`command`, `args`, `env` values, `url`, and `headers` values, using its own
+environment variables. `headersHelper` is passed unchanged to the shell, which
+uses the limited helper environment described below. The fallback applies when
+the variable is unset or empty; plain `${VAR}` preserves a defined empty string. Missing variables
 without a fallback leave that entry out. Empty PATH segments are ignored, and
 stdio commands must resolve to executable regular files. An absent type
 means stdio. These fields plus `disabled` are the supported input contract.
@@ -66,7 +68,11 @@ provider keys or shell/Node startup options. Use the operator's chosen credentia
 source inside the helper when needed. The command itself still has the runner's
 filesystem access.
 
-Helpers have a ten-second deadline and a one-MiB stdout limit. Stderr is discarded.
+All helpers share a ten-second preparation budget measured from runner startup,
+leaving time in OpenRig's twenty-second launch wait for session setup and its
+record. Each helper gets only the remaining time. Completed entries survive;
+over-budget helper entries are named and omitted, and static entries still work.
+Each helper has a one-MiB stdout limit. Stderr is discarded.
 On POSIX the runner creates a separate process group and kills only that helper
 group after success, failure, timeout or overflow, including children retaining
 stdout after the shell exits. A descendant that deliberately creates a different

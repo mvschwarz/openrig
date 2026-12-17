@@ -203,7 +203,7 @@ const seatHome = () => argValue("--agy-home") || process.env.AGY_HOME || homedir
 
 /** Only an explicitly selected, operator-approved Claude-style MCP config is read. No config discovery or login reads.
  * Plan the entire import before helpers run; omit declarations ACP cannot faithfully represent, naming each reason. */
-async function selectedMcpServers(file, capabilities) {
+async function selectedMcpServers(file, capabilities, helperDeadline) {
   const invalid = (reason) => { throw new Error(`MCP config: ${reason}`); };
   const object = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
   const only = (value, fields) => Object.keys(value).every((key) => fields.includes(key));
@@ -265,10 +265,16 @@ async function selectedMcpServers(file, capabilities) {
     // This dependency-free example uses POSIX process groups to bound helper descendants. Do not run a helper on a
     // platform where that cleanup cannot be honored; static remote and stdio declarations remain usable there.
     if (process.platform === "win32") { omit(server.name, "headersHelper requires POSIX process-group cleanup"); continue; }
+    const remaining = Math.ceil(helperDeadline - performance.now());
+    const exhausted = "headersHelper preparation budget exhausted (output withheld)";
+    if (remaining <= 0) { omit(server.name, exhausted); continue; }
     let generated;
     try {
-      generated = pairs(JSON.parse(await helperHeaders(helper, dirname(file), server)), false);
-    } catch { omit(server.name, "headersHelper failed or returned invalid headers (output withheld)"); continue; }
+      generated = pairs(JSON.parse(await helperHeaders(helper, dirname(file), server, remaining)), false);
+    } catch {
+      omit(server.name, performance.now() >= helperDeadline ? exhausted : "headersHelper failed or returned invalid headers (output withheld)");
+      continue;
+    }
     // Header names are case-insensitive. Dynamic values replace static ones.
     const headers = new Map(server.headers.map((header) => [header.name.toLowerCase(), header]));
     for (const header of generated) headers.set(header.name.toLowerCase(), header);
@@ -281,10 +287,12 @@ async function selectedMcpServers(file, capabilities) {
 // arbitrary environment (activity grants, provider keys, NODE_OPTIONS, shell startup variables, etc.). A helper that
 // needs credentials should read them through its operator-chosen mechanism instead of inheriting the runner's grants.
 const HELPER_ENV = ["PATH", "HOME", "USER", "LOGNAME", "LANG", "TMPDIR", "TMP", "TEMP", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"];
-const HELPER_TIMEOUT_MS = 10_000;
+// One preparation budget from runner startup, leaving the rest of OpenRig's 20-second launch wait for the session/record.
+const HELPER_BUDGET_MS = 10_000;
 const HELPER_MAX_BYTES = 1024 * 1024;
+const MCP_DIAGNOSTICS = "MCP session diagnostics withheld; rerun without --mcp-config to see agy's output";
 
-function helperHeaders(command, cwd, server) {
+function helperHeaders(command, cwd, server, timeoutMs) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => HELPER_ENV.includes(name) || /^LC_[A-Z_]+$/.test(name)));
   env.CLAUDE_CODE_MCP_SERVER_NAME = server.name;
   env.CLAUDE_CODE_MCP_SERVER_URL = server.url;
@@ -312,7 +320,7 @@ function helperHeaders(command, cwd, server) {
     let bytes = 0;
     const chunks = [];
     const fail = () => { failed = true; cleanup(); child.stdout.destroy(); };
-    const timer = setTimeout(fail, HELPER_TIMEOUT_MS);
+    const timer = setTimeout(fail, timeoutMs);
     child.stdout.on("data", (chunk) => {
       bytes += chunk.length;
       if (bytes > HELPER_MAX_BYTES) fail();
@@ -358,6 +366,7 @@ const firstLine = (text) => {
 };
 
 async function main() {
+  const helperDeadline = performance.now() + HELPER_BUDGET_MS;
   const env = process.env;
   const cwd = process.cwd();
   let firstInput = null;
@@ -693,7 +702,7 @@ async function main() {
   if (mcpSelected) {
     try {
       if (init?.protocolVersion !== 1) throw new Error("MCP config: agent did not negotiate ACP v1");
-      const selection = await selectedMcpServers(resolve(mcpFile), capabilities);
+      const selection = await selectedMcpServers(resolve(mcpFile), capabilities, helperDeadline);
       mcpServers = selection.servers;
       say(`[openrig-agy] MCP selected: ${JSON.stringify(selection.selected)}`);
       for (const { name, reason } of selection.omitted) say(`[openrig-agy] MCP left out ${JSON.stringify(name)}: ${reason}`);
@@ -734,9 +743,9 @@ async function main() {
       const listed = capabilities.sessionCapabilities?.list ? await listsConversation(resumeRef) : undefined;
       if (listed === false) {
         writeLaunchRecord({ error: "missing", producer });
-        return fatal(`agy holds no conversation ${resumeRef} (${mcpSelected ? "MCP session diagnostics withheld" : error.message}); no new one was started`, 3);
+        return fatal(`agy holds no conversation ${resumeRef} (${mcpSelected ? MCP_DIAGNOSTICS : error.message}); no new one was started`, 3);
       }
-      return fatal(`agy couldn't reopen conversation ${resumeRef} (${method}: ${mcpSelected ? "MCP session diagnostics withheld" : error.message}); the resume is unconfirmed and no new conversation was started`, 4);
+      return fatal(`agy couldn't reopen conversation ${resumeRef} (${method}: ${mcpSelected ? MCP_DIAGNOSTICS : error.message}); the resume is unconfirmed and no new conversation was started`, 4);
     }
     state.sessionId = resumeRef;
   } else {
@@ -745,7 +754,7 @@ async function main() {
       state.sessionId = created?.sessionId ?? null;
       state.model = created?.models?.currentModelId ?? null;
     } catch (error) {
-      return fatal(`agy couldn't open a conversation (${mcpSelected ? "MCP session diagnostics withheld" : error.message})`, 1);
+      return fatal(`agy couldn't open a conversation (${mcpSelected ? MCP_DIAGNOSTICS : error.message})`, 1);
     }
     if (!state.sessionId) return fatal("agy opened a conversation without naming it", 1);
   }

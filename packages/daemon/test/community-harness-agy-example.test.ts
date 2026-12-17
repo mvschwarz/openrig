@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { loadCommunityHarnessPreset } from "../src/domain/community-harness-presets.js";
 import { deriveCanonicalSessionName } from "../src/domain/session-name.js";
+import { waitForLaunchResult } from "../src/domain/community-harness-launch-result.js";
 
 // The documented agy example: its runner, run against a stand-in `agy acp` (an ACP agent on stdio, no model) and a
 // stand-in OpenRig, and its fallback launcher's missing-conversation report. Input arrives without a TTY, so one line is
@@ -314,6 +315,34 @@ describe("the documented agy example runner", () => {
     expect(requests(seat.log(), "session/new")[0]?.params).toMatchObject({ mcpServers: [{ name: "good" }] });
   });
 
+  it.skipIf(process.platform === "win32")("reports within the native launch wait when several MCP helpers are slow", async () => {
+    const seat = start(await fakeOpenRig(), { env: { FAKE_CAPS: JSON.stringify({ mcpCapabilities: { http: true } }) }, mcp: (dir) => {
+      const helper = join(dir, "slow-helper.mjs");
+      writeFileSync(helper, `setTimeout(() => process.stdout.write(JSON.stringify({"X-Server":process.env.CLAUDE_CODE_MCP_SERVER_NAME})), 8000);`);
+      const headersHelper = `${JSON.stringify(process.execPath)} ${JSON.stringify(helper)}`;
+      return { mcpServers: {
+        first: { type: "http", url: "https://first.example/mcp", headersHelper },
+        second: { type: "http", url: "https://second.example/mcp", headersHelper },
+        third: { type: "http", url: "https://third.example/mcp", headersHelper },
+        static: { command: process.execPath },
+      } };
+    } });
+    // A RED timeout must still clean only this runner's helper/agent process groups.
+    cleanups.push(async () => {
+      seat.stop("SIGTERM");
+      await Promise.race([seat.exited, new Promise((done) => setTimeout(done, 2_000))]);
+    });
+    const started = performance.now();
+    const launchDir = join(seat.dir, "launch");
+    const result = await waitForLaunchResult({ attempt: "attempt-1", dir: launchDir, file: join(launchDir, "result.json") }, "agy", { root: seat.dir });
+    expect(result).toMatchObject({ ok: true, nativeRef: "sess-new-1" });
+    expect(performance.now() - started).toBeLessThan(20_000);
+    expect(requests(seat.log(), "session/new")[0]?.params).toMatchObject({ mcpServers: [
+      { name: "first", headers: [{ name: "X-Server", value: "first" }] }, { name: "static" },
+    ] });
+    for (const name of ["second", "third"]) expect(seat.out()).toContain(`MCP left out "${name}": headersHelper preparation budget exhausted`);
+  }, 30_000);
+
   it.skipIf(process.platform === "win32")("withholds parent credentials from the MCP helper environment", async () => {
     const seat = start(await fakeOpenRig(), { env: { GEMINI_API_KEY: "fake-parent-provider-key", UNRELATED_SECRET: "fake-unrelated-key", LANG: "C" , FAKE_CAPS: JSON.stringify({ mcpCapabilities: { http: true } }) }, mcp: (dir) => {
       const helper = join(dir, "env-helper.mjs");
@@ -390,6 +419,7 @@ describe("the documented agy example runner", () => {
       mcp: () => ({ mcpServers: { docs: { type: "http", url: "https://example.com", headers: { Authorization: secret } } } }) });
     expect(await seat.exited).toBe(1);
     expect(seat.out()).toContain("diagnostics withheld");
+    expect(seat.out()).toContain("rerun without --mcp-config to see agy's output");
     expect(seat.out()).not.toContain(secret);
     expect(seat.launch()).toBeUndefined();
   });
