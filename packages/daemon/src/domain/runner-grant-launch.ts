@@ -44,7 +44,7 @@ export interface RunnerGrantLaunch {
   readonly scope: ActivityGrantScope;
   wrap(command: string): string;
   dispatched(): void;
-  finish(ok: boolean): Promise<void>;
+  finish(ok: boolean, opts?: { identityUnconfirmed?: boolean }): Promise<void>;
 }
 export type RunnerGrantIssuer = (binding: NodeBinding, runtime: string, runId: string, runner: number, scope?: ActivityGrantScope) => Promise<RunnerGrantLaunch>;
 
@@ -113,11 +113,13 @@ export function runnerGrantIssuer(db: Database.Database, tmux: Pick<TmuxAdapter,
           throw new Error("Runner launch binding changed during dispatch; authority was refused.");
         }
       },
-      async finish(ok) {
+      async finish(ok, opts) {
         // A staged readiness result can arrive after another cutover. It owns only this issued grant.
         try {
           const currentGeneration = ok ? registry.currentOccupantTenure(binding.nodeId)?.generationUuid : undefined;
-          if (!ok || (currentGeneration !== predecessorGeneration && currentGeneration !== generation)) {
+          // A late identity (#4551) can still bind a running harness's credential.
+          const keepForLateIdentity = !ok && opts?.identityUnconfirmed === true && scope === "context_report";
+          if (!keepForLateIdentity && (!ok || (currentGeneration !== predecessorGeneration && currentGeneration !== generation))) {
             grants.revoke({ grantId: grant.grantId }, "launch_failed_or_uncertain");
           }
         } finally {

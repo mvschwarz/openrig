@@ -31,6 +31,7 @@ import { PiCommunityRuntimeAdapter } from "./pi-community-runtime-adapter.js";
 export interface CommunityHarnessAdapterDeps {
   environmentStartup?: EnvironmentStartup;
   runnerGrants?: RunnerGrantIssuer;
+  revokeUnoptedContextGrants?: (nodeId: string, reason: string) => void;
   tmux: Pick<TmuxAdapter, "hasSession" | "getPaneCommand" | "sendShellCommand"> & Partial<Pick<TmuxAdapter, "capturePaneContent" | "listPanes">>;
   seatLaunchEnvironment?: Pick<SeatLaunchEnvironment, "command" | "resolveLaunchWrapper">;
   presetsDir?: () => string;
@@ -192,6 +193,7 @@ export class CommunityHarnessRuntimeAdapter implements RuntimeAdapter {
     let attempt: LaunchAttempt | undefined;
     let authority: RunnerGrantLaunch | undefined;
     let launchSucceeded = false;
+    let identityUnconfirmed = false;
     // The record is optional: a folder that can't be made leaves the identity unavailable, and the harness still launches.
     let storageNote: string | undefined;
     if (preset.launchResult) {
@@ -248,6 +250,8 @@ export class CommunityHarnessRuntimeAdapter implements RuntimeAdapter {
       }
       if (!sent.ok) return { ok: false, error: `Couldn't start community harness "${this.runtime}": ${sent.message}` };
       onSent?.();
+      // A refused dispatch doesn't retire the previous run's credential.
+      if (!preset.runner && !preset.contextReports) this.deps.revokeUnoptedContextGrants?.(binding.nodeId, "preset_opt_out");
       // A runner reports its conversation in this record; without one, its seat needs a person rather than reading ready.
       if (!attempt && storageNote && preset.runner) return { ok: false, recovery: "attention_required", error: storageNote };
       if (!attempt) { launchSucceeded = true; return storageNote ? { ok: true, warnings: [storageNote] } : { ok: true }; }
@@ -278,10 +282,11 @@ export class CommunityHarnessRuntimeAdapter implements RuntimeAdapter {
       if (preset.runner) return { ok: false, recovery: "attention_required", error: unavailable };
       // A launcher that names its conversation only later (at its first prompt) writes after the wait, or is still writing
       // when it ends: the seat keeps this attempt's file, and the refresh before a snapshot reads it then (#4551).
+      identityUnconfirmed = true;
       return { ok: true, warnings: [unavailable], launchResultFile: attempt.file };
 
     } finally {
-      try { await authority?.finish(launchSucceeded); } catch { /* optional reporting cannot change a native launch outcome */ }
+      try { await authority?.finish(launchSucceeded, identityUnconfirmed ? { identityUnconfirmed: true } : undefined); } catch { /* optional reporting cannot change a native launch outcome */ }
     }
   }
 
