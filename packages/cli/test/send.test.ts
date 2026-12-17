@@ -643,6 +643,9 @@ describe("Send CLI", () => {
     } else {
       expect(logs).toContain(`Sent to ${session}`);
       expect(logs).toContain("Verified: yes");
+      // The agent's report settled it, not a screen check: the Delivery line says so, never "render confirmed".
+      expect(logs).toContain("Delivery: delivered (the agent reported taking it; its screen wasn't checked)");
+      expect(logs.join("\n")).not.toContain("render confirmed");
       expect(logs).toContain(`Note: ${session} reported that it took the message, so --verify skipped its own screen check and extra Enter.`);
     }
   });
@@ -676,6 +679,9 @@ describe("Send CLI", () => {
       });
     } else {
       expect(logs).toContain("worker@test: sent");
+      // The reporting recipient gets the same note a single send prints; the screen-checked one gets none.
+      expect(logs).toContain("Note: worker@test reported that it took the message, so --verify skipped its own screen check and extra Enter.");
+      expect(logs.join("\n")).not.toContain("Note: sibling@test reported");
       expect(logs).toContain("2/2 delivered");
     }
   });
