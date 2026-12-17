@@ -694,7 +694,10 @@ agent@rig@host is sugar for --host when the suffix is a REGISTERED host id
           console.log(`Verified: ${verified ? "yes" : "no"}`);
           const outcome = res.data["outcome"] as string | undefined;
           if (outcome === "delivered") {
-            console.log("Delivery: delivered (message landed; render confirmed)");
+            // Only a screen check confirms the render. When the agent's own report settled it, --verify skipped that check.
+            console.log(effect.checked && effect.state === "agent-reported"
+              ? "Delivery: delivered (the agent reported taking it; its screen wasn't checked)"
+              : "Delivery: delivered (message landed; render confirmed)");
           } else if (outcome === "rendered-unconfirmed") {
             console.log(`Delivery: rendered-unconfirmed (landed; pane re-render not confirmed - confirm with: rig capture ${session})`);
           }
@@ -1333,6 +1336,8 @@ async function runFanOutSend(params: {
     } else {
       const detail = ec && !ec.checked ? ` (effect UNCHECKED: ${ec.why} — transport verdict only)` : "";
       console.log(submissionReceipt(r.sessionName, r.submission, `${r.sessionName}: sent`) + detail);
+      // The same note a single send prints for a recipient whose own report settled it, so its "sent" isn't read as screen-checked.
+      if (ec?.checked && ec.state === "agent-reported") for (const line of effectHumanLines(ec, r.sessionName)) console.log(line);
       if (r.envelopeOmitted) console.log(exactTextNote(r.sessionName));
       if (r.submission === "unconfirmed") typedUnconfirmedCount++;
     }
