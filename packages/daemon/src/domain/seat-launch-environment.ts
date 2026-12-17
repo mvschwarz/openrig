@@ -24,6 +24,8 @@ export const SEAT_PUBLIC_ENV_KEYS = [
   "OPENRIG_NODE_ID", "OPENRIG_SESSION_NAME", "OPENRIG_RUNTIME",
   "OPENRIG_OCCUPANT_GENERATION", "OPENRIG_TRANSCRIPTS_LINES",
   "OPENRIG_TRANSCRIPTS_POLL_INTERVAL_SECONDS",
+  // When Core runs Studio: its UI folder and config (studioSeatEnvironment), for skills that check work with Studio's own rules.
+  "OPENRIG_STUDIO_UI_DIR", "OPENRIG_STUDIO_UI_CONFIG",
 ] as const;
 
 /** The absolute working directory a seat's launch used (#3328): launch metadata for seat-scoped tools such as an MCP

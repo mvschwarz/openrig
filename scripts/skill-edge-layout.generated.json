@@ -105,6 +105,12 @@
       ],
       "category": "pods"
     },
+    "digests": {
+      "edges": [
+        "plugin"
+      ],
+      "category": null
+    },
     "dogfood": {
       "edges": [
         "canonical",

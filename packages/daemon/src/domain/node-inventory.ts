@@ -27,6 +27,7 @@ import type { SeatActivityService } from "./seat-activity-service.js";
 import { deriveDisplayActivity, type ArbitratedSeatState, type EvidenceRungId } from "./activity-taxonomy.js";
 import type { TmuxAdapter } from "../adapters/tmux.js";
 import { probeSessionActivity, mapPaneState } from "./session-transport.js";
+import { isCodexCommandApprovalEvidence } from "./codex-command-approval.js";
 import { DEFAULT_STRUCTURAL_STALE_MS, type StructuralObservation } from "./seat-structural-activity-service.js";
 import { RigRepository, findLatestUsableSnapshot, findLatestUsableSnapshotsForAllRigs } from "./rig-repository.js";
 import { hasCompleteGuidanceBlock, seatGuidanceFile } from "./restore-guidance.js";
@@ -2168,7 +2169,7 @@ export function hookOrPaneActivity(
   const newerHookReview = runtime === "codex" && structural?.state === "attention" && structural.reason === "hook_trust_gate"
     && Date.parse(structural.captureStartedAt ?? "") > Date.parse(hookActivity?.eventAt ?? "");
   if (hookActivity && hookActivity.state !== "unknown" && !(hookActivity.state === "idle" && (idleYieldsToFrame || newerHookReview))) {
-    return { source: "hook", activity: hookActivity };
+    return { source: "hook", activity: withCodexApprovalCommand(hookActivity, structural, runtime) };
   }
 
   // A typed provider-interruption row (Codex at_limit or Claude StopFailure/rate_limit) is positive evidence
@@ -2210,6 +2211,16 @@ export function hookOrPaneActivity(
     };
   }
   return null;
+}
+
+/** A Codex seat's pane-confirmed permission names the command it asks about, as the pane reading does: the confirmation
+ *  records only that a prompt is on screen. Only a pane reading taken at or after the confirmation, recognized in full as
+ *  Codex's command approval, lends its evidence; an earlier one may be an earlier prompt. */
+function withCodexApprovalCommand(hook: AgentActivity, structural: StructuralObservation | null, runtime?: string | null): AgentActivity {
+  if (runtime !== "codex" || hook.rawEvent !== "PermissionPromptConfirmed" || structural?.state !== "attention"
+    || structural.reason !== "permission_prompt" || !isCodexCommandApprovalEvidence(structural.evidence)
+    || !(Date.parse(structural.observedAt) >= Date.parse(hook.eventAt ?? hook.sampledAt))) return hook;
+  return { ...hook, evidence: structural.evidence };
 }
 
 /** A seat's activity now from a live hook, else the cached pane reading (hookOrPaneActivity), without terminal motion.

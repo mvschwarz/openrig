@@ -1,6 +1,6 @@
 {
   "name": "@openrig/cli",
-  "version": "0.7.32",
+  "version": "0.8.0",
   "type": "module",
   "description": "Build your own network of agents from Claude Code, Codex and Pi: persistent teams with roles, shared context and owned work.",
   "keywords": [
@@ -34,6 +34,7 @@
     "dist",
     "daemon",
     "ui",
+    "studio",
     "tui",
     "work-rules",
     "scripts",
@@ -72,6 +73,8 @@
   },
   "devDependencies": {
     "@modelcontextprotocol/client": "^2.4.0",
+    "@openrig/studio": "0.9.0-pre.5",
+    "@openrig/studio-apps": "0.3.0-pre.3",
     "@types/node": "^22.0.0",
     "typescript": "^5.7.0",
     "vitest": "5.1.2"

@@ -201,7 +201,7 @@ describe("the read in the exporter's rounds", () => {
     expect(read.headers.Authorization).toBe(`Bearer ${KEY}`);
     expect(read.headers["X-OpenRig-Core-Version"]).toBe("0.7.53");
     expect(read.headers["X-OpenRig-Capabilities"]).toBe(CORE_CAPABILITIES.join(","));
-    expect(CORE_CAPABILITIES).toEqual(["files-read-through", "native-sessions", "terminal-geometry", "terminal-relay", "terminal-ws"]);
+    expect(CORE_CAPABILITIES).toEqual(["files-read-through", "files-write-through", "native-sessions", "terminal-geometry", "terminal-relay", "terminal-ws"]);
     expect(exp.directoryNetworks()).toMatchObject([{ networkId: "net-1", state: "fresh", machines: [{ id: SELF, self: true }, { id: "host-b" }] }]);
   });
 

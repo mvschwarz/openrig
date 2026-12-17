@@ -96,6 +96,9 @@ export function observeClaudePermission(flag: string): AppliedLaunchObservation 
   if (flag.trim() === "--dangerously-skip-permissions") {
     return { runtime: "claude-code", axis: "permission", state: "observed", value: "bypassPermissions", reason: "emitted_launch_arguments" };
   }
+  // No flag is a seat on Claude's own mode (claudePostureFlag): the launch chose nothing, so the mode Claude started in
+  // is known only from the seat itself (its hooks' permission_mode).
+  if (flag.trim() === "") return { runtime: "claude-code", axis: "permission", state: "unknown", value: null, reason: "claude_own_mode" };
   return { runtime: "claude-code", axis: "permission", state: "unknown", value: null, reason: "unrecognized_launch_argument" };
 }
 

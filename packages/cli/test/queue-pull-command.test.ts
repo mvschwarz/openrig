@@ -169,7 +169,7 @@ describe("rig queue pull", () => {
     await rig(deps, ["pull", "--host", "vm-a", "--host", "vm-z", "--json"]);
 
     expect(process.exitCode).toBe(1);
-    expect(JSON.parse(stdout.join("\n"))).toEqual({ ok: false, error: "not an ssh entry with queue_pull: true: vm-z. Opt an entry in with: rig host edit <id> --queue-pull" });
+    expect(JSON.parse(stdout.join("\n"))).toEqual({ ok: false, error: "not an ssh or http entry with queue_pull: true: vm-z. Opt an entry in with: rig host edit <id> --queue-pull" });
     expect(remote).toEqual([]);
     expect(calls.filter((c) => c.method === "POST")).toEqual([]);
   });

@@ -2278,6 +2278,45 @@ export function skippedKernelMessage(detail: string | null): string {
       : "Kernel auto-boot skipped (--no-kernel or test mode), including the operator that helps you start a team. To start it later, run rig, set up or select kernel, then start its operator seat.";
 }
 
+export type StudioReadiness = {
+  state: "not-configured" | "starting" | "ready" | "failed" | "stopping" | "unknown"; url?: string;
+  /** What Core changed to get Studio ready; on failure, the real reason and the command that fixes it. */
+  notice?: string; reason?: string; command?: string;
+};
+
+/** Core stays available while Studio starts; the command waits for the UI's actual readiness. */
+export async function waitForStudioReady(
+  baseUrl: string,
+  deps: Pick<LifecycleDeps, "fetch">,
+  timeoutMs = 120_000,
+  pollIntervalMs = 250,
+): Promise<StudioReadiness> {
+  const deadline = Date.now() + timeoutMs;
+  let last: StudioReadiness = { state: "unknown" };
+  while (Date.now() < deadline) {
+    try {
+      const response = await deps.fetch(`${baseUrl}/healthz`, {
+        signal: AbortSignal.timeout(Math.max(1, Math.min(1_500, deadline - Date.now()))),
+      });
+      if (response.ok) {
+        const body = await response.json?.() as { studio?: Record<string, unknown> } | undefined;
+        // Legacy/disabled daemons have no Studio projection; their startup behavior is unchanged.
+        if (!body?.studio) return { state: "not-configured" };
+        const studio = body.studio, { state, url } = studio;
+        const said: Pick<StudioReadiness, "notice" | "reason" | "command"> = Object.fromEntries(["notice", "reason", "command"]
+          .filter(key => typeof studio[key] === "string" && studio[key]).map(key => [key, studio[key]]));
+        if (state === "ready" && typeof url === "string" && url) return { state, url, ...said };
+        if (state === "failed" || state === "stopping") return { state, ...said };
+        // A Studio still starting after a rollback says so, as failed and ready do.
+        last = state === "starting" ? { state, ...said } : { state: "unknown" };
+      }
+    } catch { last = { state: "unknown" }; }
+    const remaining = deadline - Date.now();
+    if (remaining > 0) await new Promise(resolve => setTimeout(resolve, Math.min(pollIntervalMs, remaining)));
+  }
+  return last;
+}
+
 export function kernelStartupFailed(state: string | null | undefined): boolean {
   return state === "auth_blocked" || state === "spec_missing" || state === "bootstrap_failed";
 }
