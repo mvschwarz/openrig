@@ -210,8 +210,9 @@ export class CommunityHarnessRuntimeAdapter implements RuntimeAdapter {
     const runId = attempt?.attempt ?? randomUUID();
     let authorityUnavailable = false;
     let dispatchedWithoutAuthority = false;
-    if (preset.runner) {
-      try { authority = await this.deps.runnerGrants?.(binding, this.runtime, runId, 1); }
+    if (preset.runner || preset.contextReports) {
+      try { authority = await this.deps.runnerGrants?.(binding, this.runtime, runId, preset.contextReports ? 0 : 1,
+        preset.contextReports ? "context_report" : "runner"); }
       catch { authorityUnavailable = true; }
     }
     try {
@@ -219,7 +220,7 @@ export class CommunityHarnessRuntimeAdapter implements RuntimeAdapter {
       try {
         // A handover's successor reuses the pane, whose tmux environment still names the predecessor's generation: the
         // successor takes its own reserved one (a runner's grant names it), so its own hook posts count for it.
-        const generation = authority?.generation ?? binding.launchGeneration;
+        const generation = authority?.scope === "context_report" ? binding.launchGeneration : authority?.generation ?? binding.launchGeneration;
         command = this.deps.seatLaunchEnvironment
           ? await this.deps.seatLaunchEnvironment.command(session, preset.command, { runtime: this.runtime, nodeId: binding.nodeId, launcherPrefix, ...(generation ? { generation } : {}),
             ...(binding.launchWrapper?.length ? { failClosed: true, ...(!preset.runner ? { launchWrapper: binding.launchWrapper } : {}) } : {}) })
@@ -268,9 +269,11 @@ export class CommunityHarnessRuntimeAdapter implements RuntimeAdapter {
       }
       if (read.ok) { launchSucceeded = true; return { ok: true, resumeToken: read.nativeRef, resumeType: `community:${this.runtime}`, resumeProvenance: "launcher",
         ...(authority ? { activityGrantId: authority.grantId } : {}),
-        ...(authorityUnavailable ? { warnings: [dispatchedWithoutAuthority
-          ? "Native command dispatched; run-bound reporting could not be confirmed. Cleanup of its grant was attempted; nothing was replayed."
-          : "Run-bound reporting unavailable; using existing unbound install-token reporting."] } : {}) }; }
+        ...(authorityUnavailable ? { warnings: [preset.contextReports
+          ? (dispatchedWithoutAuthority ? "Native command dispatched; context reporting could not be confirmed. Cleanup of its grant was attempted; nothing was replayed." : "Context reporting unavailable for this launch.")
+          : (dispatchedWithoutAuthority
+            ? "Native command dispatched; run-bound reporting could not be confirmed. Cleanup of its grant was attempted; nothing was replayed."
+            : "Run-bound reporting unavailable; using existing unbound install-token reporting.")] } : {}) }; }
       const unavailable = `community harness "${this.runtime}": its launch identity is unavailable: ${read.reason}`;
       if (preset.runner) return { ok: false, recovery: "attention_required", error: unavailable };
       // A launcher that names its conversation only later (at its first prompt) writes after the wait, or is still writing
