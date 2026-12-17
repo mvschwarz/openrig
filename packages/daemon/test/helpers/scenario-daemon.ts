@@ -115,21 +115,28 @@ const send = (pid: number, signal: NodeJS.Signals) => { try { process.kill(pid, 
 
 /**
  * Ends a start command that's still running, with what it has spawned. A daemon it hasn't recorded yet is found by
- * parentage, so each process is frozen before its children are listed: nothing is spawned behind the list.
+ * parentage, so each process is frozen before its children are listed: nothing is spawned behind the list. Each process
+ * is identified when it's listed and signalled only while it still reads as that process: a child can exit between
+ * the listing and the signal, and its PID can then belong to another process.
  */
-function endStart(launcher: ChildProcess | undefined): void {
+export function endStart(
+  launcher: ChildProcess | undefined,
+  identify: (pid: number) => string | undefined = processStartToken,
+  signal: (pid: number, signal: NodeJS.Signals) => void = send,
+): void {
   if (!launcher?.pid || launcher.exitCode !== null || launcher.signalCode !== null) return;
-  const tree = [launcher.pid];
+  const tree: Array<{ pid: number; token: string | undefined }> = [{ pid: launcher.pid, token: identify(launcher.pid) }];
+  const still = ({ pid, token }: { pid: number; token: string | undefined }) => token !== undefined && identify(pid) === token;
   try {
     for (let i = 0; i < tree.length; i++) {
-      send(tree[i]!, "SIGSTOP");
+      if (still(tree[i]!)) signal(tree[i]!.pid, "SIGSTOP");
       for (const line of execFileSync("ps", ["-A", "-o", "pid=,ppid="], { encoding: "utf8", timeout: 2_000 }).split("\n")) {
         const [pid, parent] = line.trim().split(/\s+/).map(Number);
-        if (parent === tree[i] && pid) tree.push(pid);
+        if (parent === tree[i]!.pid && pid) tree.push({ pid, token: identify(pid) });
       }
     }
   } catch { /* no ps: the start command itself is still ended */ }
-  for (const pid of tree.reverse()) send(pid, "SIGKILL");
+  for (const each of tree.reverse()) if (still(each)) signal(each.pid, "SIGKILL");
 }
 
 /** The child a pending start's reservation names, if its start token and pid namespace still read as recorded. */
@@ -143,26 +150,37 @@ function reservedChild(openrigHome: string): number | undefined {
   } catch { return undefined; } // not there, or half written
 }
 
+/** Whether a `tmux kill-server` left no server on the socket: it ran and succeeded, or found no server to end. */
+function serverEnded(result: ReturnType<typeof spawnSync>): boolean {
+  if (result.error || result.signal) return false; // didn't start, timed out or was cut off: the server may still be up
+  return result.status === 0 || /no server running|error connecting to|No such file or directory/i.test(String(result.stderr ?? ""));
+}
+
 /**
  * End a scenario daemon and its tmux server, with every agent in it, for a worker that's going away: a stopped run skips
  * afterAll, and both are detached, so nothing else ends them. Only processes shown to be this run's are signalled: a
  * recorded PID alone may belong to another process by now. The daemon is signalled first. The tmux kill is waited for,
- * briefly: the test setup removes the temp home, and the tmux socket in it, as soon as this returns.
+ * briefly: the test setup removes the temp home, and the tmux socket in it, as soon as this returns. Returns false when
+ * the tmux server isn't confirmed ended: removing its socket path then would leave a server nothing can reach.
  */
 export function reapScenarioDaemon(
   { openrigHome, tmuxSocketPath }: Pick<HermeticScaffold, "openrigHome" | "tmuxSocketPath">,
   { launcher, daemon }: OwnedProcesses,
-): void {
+): boolean {
   endStart(launcher);
   if (daemon && processStartToken(daemon.pid) === daemon.startToken) send(daemon.pid, "SIGTERM");
   const reserved = reservedChild(openrigHome);
   if (reserved) send(reserved, "SIGTERM");
-  if (existsSync(tmuxSocketPath)) spawnSync("tmux", ["-S", tmuxSocketPath, "kill-server"], { stdio: "ignore", timeout: 2_000 });
+  if (!existsSync(tmuxSocketPath)) return true;
+  return serverEnded(spawnSync("tmux", ["-S", tmuxSocketPath, "kill-server"], { encoding: "utf8", stdio: ["ignore", "ignore", "pipe"], timeout: 2_000 }));
 }
 
 /** Reaps the daemon if this worker ends before stop(). Returns what stop() calls to let go. */
 function reapOnWorkerEnd(scaffold: HermeticScaffold, owned: OwnedProcesses): () => void {
-  const reap = () => reapScenarioDaemon(scaffold, owned);
+  // Where the tmux server isn't confirmed ended, the temp home stays: the test setup's remover keeps a retained root.
+  const reap = () => {
+    if (!reapScenarioDaemon(scaffold, owned)) scaffold.retain(new Error(`tmux server on ${scaffold.tmuxSocketPath} not confirmed ended; scratch evidence retained`));
+  };
   const signals = (["SIGTERM", "SIGINT", "SIGHUP"] as const).map((signal) => {
     // Ahead of the test setup's handlers, which delete the temp home these read.
     const onSignal = () => { reap(); process.kill(process.pid, signal); };

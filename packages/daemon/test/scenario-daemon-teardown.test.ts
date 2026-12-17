@@ -1,11 +1,11 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { processStartToken } from "../../cli/src/daemon-start-lock.js";
 import type { HermeticScaffold } from "./helpers/hermetic-env.js";
-import { reapScenarioDaemon, spawnScenarioDaemon } from "./helpers/scenario-daemon.js";
+import { endStart, reapScenarioDaemon, spawnScenarioDaemon } from "./helpers/scenario-daemon.js";
 
 // A run that's stopped skips afterAll. The scenario daemon and its tmux server are detached, so unless the helper ends
 // them they outlive the run, with every agent started in them.
@@ -142,4 +142,72 @@ describe.skipIf(!hasTmux || process.platform === "win32")("scenario daemon teard
       rmSync(root, { recursive: true, force: true });
     }
   }, 20_000);
+
+  // A listed process can exit, and its PID go to another process, before the signal is sent.
+  it("signals a listed child only while it still reads as the process that was listed", async () => {
+    const launcher = spawn("sh", ["-c", "sleep 60 & wait"], { stdio: "ignore" });
+    const sent: Array<[number, string]> = [];
+    let sleeper = 0;
+    try {
+      await sleep(500);
+      sleeper = Number(spawnSync("pgrep", ["-P", String(launcher.pid)], { encoding: "utf8" }).stdout.split("\n")[0]);
+      const reads = new Map<number, number>();
+      // A process other than the launcher reads differently each time it's identified: it has changed since it was listed.
+      const identify = (pid: number) => {
+        const count = (reads.get(pid) ?? 0) + 1;
+        reads.set(pid, count);
+        return pid === launcher.pid ? "launcher" : `token-${count}`;
+      };
+      endStart(launcher, identify, (pid, name) => { sent.push([pid, name]); });
+      expect(sent.filter(([pid]) => pid === launcher.pid).map(([, name]) => name)).toEqual(["SIGSTOP", "SIGKILL"]);
+      expect(sent.filter(([pid]) => pid !== launcher.pid)).toEqual([]);
+      expect(sleeper).toBeGreaterThan(0);
+      expect(reads.size).toBeGreaterThan(1); // the child was listed, so it was the identity that kept it from being signalled
+    } finally {
+      if (sleeper) try { process.kill(sleeper, "SIGKILL"); } catch { /* gone */ } // left alone on purpose, so ended here
+      launcher.kill("SIGKILL");
+    }
+  });
+
+  // The tmux cleanup client can fail or run out of time. The socket path then stays, for what it still names.
+  describe.each([
+    ["a client that fails", "echo 'tmux: unexpected failure' >&2\nexit 3"],
+    ["a delayed client", "sleep 6"],
+  ])("with %s", (_name, script) => {
+    it("does not report the tmux server ended", () => {
+      const root = mkdtempSync(join(tmpdir(), "sd-"));
+      const stubDir = join(root, "bin");
+      const socket = join(root, "s");
+      const path = process.env.PATH;
+      try {
+        mkdirSync(stubDir);
+        writeFileSync(join(stubDir, "tmux"), `#!/bin/sh\n${script}\n`);
+        chmodSync(join(stubDir, "tmux"), 0o755);
+        writeFileSync(socket, "");
+        process.env.PATH = `${stubDir}:${path}`;
+        expect(reapScenarioDaemon({ openrigHome: root, tmuxSocketPath: socket }, {})).toBe(false);
+      } finally {
+        process.env.PATH = path;
+        rmSync(root, { recursive: true, force: true });
+      }
+    }, 15_000);
+  });
+
+  it("reports the tmux server ended when none was running", () => {
+    const root = mkdtempSync(join(tmpdir(), "sd-"));
+    const stubDir = join(root, "bin");
+    const socket = join(root, "s");
+    const path = process.env.PATH;
+    try {
+      mkdirSync(stubDir);
+      writeFileSync(join(stubDir, "tmux"), "#!/bin/sh\necho 'no server running on x' >&2\nexit 1\n");
+      chmodSync(join(stubDir, "tmux"), 0o755);
+      writeFileSync(socket, "");
+      process.env.PATH = `${stubDir}:${path}`;
+      expect(reapScenarioDaemon({ openrigHome: root, tmuxSocketPath: socket }, {})).toBe(true);
+    } finally {
+      process.env.PATH = path;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
