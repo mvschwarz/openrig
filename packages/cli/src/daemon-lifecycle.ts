@@ -760,20 +760,19 @@ export async function daemonBearerChecks(env: Record<string, string>): Promise<B
 
 /** Resolve OPERATOR BIND INTENT from the dedicated surfaces ONLY: the --host flag, the
  *  daemon.host config key read from the FILE, or the dedicated OPENRIG_BIND_HOST env.
- *  A daemon.host value resolved from ENV is the overloaded routing channel
+ *  Read the file layer directly so an injected OPENRIG_HOST cannot hide a declaration
+ *  (#5009). Env-only daemon.host is the overloaded routing channel
  *  (ENV_MAP maps daemon.host ← OPENRIG_HOST) and NEVER creates intent. */
 export function resolveBindIntent(input: {
   flagHost: string | undefined;
   envBindHost: string | undefined;
-  configSource: string;
-  configHost: string;
+  fileConfigHost: string | undefined;
 }): { explicit: boolean; host: string | undefined } {
   if (input.flagHost !== undefined) return { explicit: true, host: input.flagHost };
   const envBind = input.envBindHost?.trim() || undefined;
   if (envBind) return { explicit: true, host: envBind };
-  if (input.configSource === "file") return { explicit: true, host: input.configHost };
-  // "env"-sourced daemon.host is the overloaded routing channel — never intent;
-  // "default" is no declaration at all.
+  const fileHost = typeof input.fileConfigHost === "string" ? input.fileConfigHost.trim() || undefined : undefined;
+  if (fileHost) return { explicit: true, host: fileHost };
   return { explicit: false, host: undefined };
 }
 

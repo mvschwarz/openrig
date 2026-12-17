@@ -264,19 +264,17 @@ ever run). Left-out rigs don't change the exit code.
           const { ConfigStore } = await import("../config-store.js");
           const configStore = new ConfigStore();
           const resolvedConfig = configStore.resolve();
-          const hostResolution = configStore.resolveWithSource("daemon.host");
           const { SystemPreflight } = await import("../system-preflight.js");
           const { execSync } = await import("node:child_process");
           const { OPENRIG_DIR, resolveBindIntent } = await import("../daemon-lifecycle.js");
-          // S20 (r2 repair): the SHARED dedicated-intent seam — an env-sourced
-          // daemon.host (ENV_MAP ← OPENRIG_HOST, the injected routing channel) never
-          // creates bind intent through auto-start; flag-less auto-start honors only a
-          // FILE-sourced daemon.host or OPENRIG_BIND_HOST.
+          // S20 (r2 repair): the SHARED dedicated-intent seam reads daemon.host from
+          // the FILE layer so injected OPENRIG_HOST cannot hide it (#5009). Env-only
+          // routing never creates bind intent; flag-less auto-start honors only the
+          // file declaration or OPENRIG_BIND_HOST.
           const hostForDaemon = resolveBindIntent({
             flagHost: undefined,
             envBindHost: process.env["OPENRIG_BIND_HOST"],
-            configSource: hostResolution.source,
-            configHost: resolvedConfig.daemon.host,
+            fileConfigHost: configStore.resolveFileValue("daemon.host") as string | undefined,
           }).host;
           const preflight = new SystemPreflight({
             exec: depsOverride?.preflightExec ?? (async (cmd: string) =>
@@ -285,7 +283,7 @@ ever run). Left-out rigs don't change the exit code.
             getDaemonStatus: () => getDaemonStatus(deps.lifecycleDeps),
             openrigHome: OPENRIG_DIR,
           });
-          const preflightResult = await preflight.run();
+          const preflightResult = await preflight.run({ host: hostForDaemon });
           if (!preflightResult.ready) {
             for (const check of preflightResult.checks.filter((c) => !c.ok)) {
               console.error(`  ${check.name}: ${check.error}`);

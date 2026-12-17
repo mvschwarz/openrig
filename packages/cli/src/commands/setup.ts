@@ -191,8 +191,7 @@ function readDaemonBindFacts(): { explicit: boolean; tailscaleIp: string | null 
   const intent = resolveBindIntent({
     flagHost: undefined,
     envBindHost: process.env["OPENRIG_BIND_HOST"],
-    configSource: store.resolveWithSource("daemon.host").source,
-    configHost: store.resolve().daemon.host,
+    fileConfigHost: store.resolveFileValue("daemon.host") as string | undefined,
   });
   return { explicit: intent.explicit, tailscaleIp: intent.explicit ? null : detectTailscaleInterface() };
 }
