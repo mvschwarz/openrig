@@ -1,0 +1,167 @@
+// #5053 follow-up: an attempt that ended boundary-unconfirmed (no_compact_boundary) keeps exactly the recovery it owes, across
+// a restart, an unreadable occupant, a later attempt that stopped before sending anything, and a cancel. The real enforcer,
+// delivery guard and session transport over a fake tmux; the seat's report is the injected `compactSignalSince`.
+import {afterEach, expect, it, vi} from 'vitest';
+import {mkdirSync, writeFileSync, rmSync, mkdtempSync, readFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join, dirname} from 'node:path';
+import {randomUUID} from 'node:crypto';
+import {ClaudeCompactionEnforcer, COMPACT_SIGNAL_WAIT_MS_DEFAULT, buildPostCompactTurnBoundaryPrompt, type CompactSignal} from '../src/domain/claude-compaction-enforcer.js';
+import {SessionTransport} from '../src/domain/session-transport.js';
+import {SeatDeliveryGuard} from '../src/domain/seat-delivery-guard.js';
+
+const seat = 'writer@demo', high = {sessionName: seat, runtime: 'claude-code', usedPercentage: 90};
+const conv = {...high, sessionId: 'native-one', transcriptPath: '/transcripts/native-one.jsonl'};
+const homes: string[] = [];
+afterEach(() => { vi.restoreAllMocks(); for (const h of homes.splice(0)) rmSync(h, {recursive: true, force: true}); });
+
+function fixture() {
+  const home = mkdtempSync(join(tmpdir(), 'compaction-unconfirmed-')); homes.push(home);
+  let clock = 10_000, generation: string | null = 'generation-one', body = '';
+  vi.spyOn(Date, 'now').mockImplementation(() => clock);
+  const db = {prepare: () => ({get: () => undefined, all: () => []})} as any;
+  const writes: string[] = [];
+  const policy = {preparationRoot: '', enabled: true, thresholdPercent: 80, preCompactInstruction: 'Write a restore map.', compactInstruction: '', messageInline: '', messageFilePath: '', postRestoreAuditInstruction: ''};
+  const tmux = {
+    probeSession: vi.fn(async () => ({state: 'present'})),
+    sendKeys: vi.fn(async (_: string, keys: string[]) => { if (keys.includes('Enter')) body = ''; return {ok: true}; }),
+    sendText: vi.fn(async (_: string, text: string) => { writes.push(text); body += text; return {ok: true}; }),
+  };
+  const guard = new SeatDeliveryGuard(db, () => ({nodeId: 'node-one', session: seat, pane: '%1', occupant: generation}) as any);
+  Object.assign(tmux, {deliveryGuard: guard});
+  const transport = new SessionTransport({db, rigRepo: {} as any, sessionRegistry: {} as any, tmuxAdapter: tmux as any, sleep: async (ms) => { clock += ms; }, now: () => new Date(clock), waitForIdlePollMs: 5});
+  (transport as any).getSessionMeta = () => ({runtime: 'claude-code', attachmentType: 'tmux', nodeId: 'node-one', pane: '%1', occupant: generation, resumeToken: 'native-one'});
+  (transport as any).claudeDeliveryObservation = async () => ({state: 'unknown', detail: 'injected process observation'});
+  (transport as any).classifySendReadiness = async () => ({state: 'idle', reason: 'fixture', evidenceSource: 'fixture'});
+  (transport as any).diagnoseProducerLink = async () => 'fixture';
+  (transport as any).capture = async () => ({ok: true, sessionName: seat, content: body, inputBox: {status: body ? 'typed' : 'empty'}});
+  const settings = {resolveClaudeCompactionPolicy: () => policy};
+  const signals: CompactSignal[] = [];
+  const since = vi.fn((_session: string, sinceMs: number, gen: string): CompactSignal | null =>
+    signals.filter((s) => s.observedAt >= sinceMs && s.generation === gen).sort((a, b) => a.observedAt - b.observedAt)[0] ?? null);
+  // A daemon process: a new one shares the instance home, the seat, the clock and the recorded reports, and nothing in memory.
+  const daemon = () => new ClaudeCompactionEnforcer(settings as any, transport, {openrigHome: home, daemonInstance: randomUUID(), now: () => clock,
+    sleep: async (ms) => { clock += ms; }, resolveOccupantGeneration: () => generation, compactSignalSince: since});
+  return {daemon, transport, writes, signals, now: () => clock, advance: (ms: number) => { clock += ms; }, generation: (g: string | null) => { generation = g; }};
+}
+type F = ReturnType<typeof fixture>;
+const compacts = (f: F) => f.writes.filter((t) => t.startsWith('/compact'));
+const sequences = (f: F) => ({boundaries: f.writes.filter((t) => t === buildPostCompactTurnBoundaryPrompt()).length,
+  restores: f.writes.filter((t) => t.includes('restoring this Claude session after compaction')).length,
+  audits: f.writes.filter((t) => t.startsWith('Now audit your compaction restore')).length});
+const normalRequests = (f: F) => f.writes.filter((t) => t.startsWith('Please restore using'));
+function completeMap(e: ClaudeCompactionEnforcer) {
+  const a = e.getPreparationState(seat)!; mkdirSync(dirname(a.mapPath), {recursive: true});
+  writeFileSync(a.mapPath + '.tmp', `# Restore map\nCurrent work and next step.\n${a.marker}\n`);
+  return a;
+}
+/** What the context monitor does for a seat whose sample is stale (a seat in a turn that has not ended). */
+async function tick(e: ClaudeCompactionEnforcer) {
+  if (e.hasPendingPostCompactStage(seat, {cwd: null, runtime: 'claude-code'})) await e.drainPendingPostCompactStage({sessionName: seat, runtime: 'claude-code'});
+  else await e.drainPendingPreparedCompact({sessionName: seat, runtime: 'claude-code'});
+  e.reconcilePreparations();
+}
+const recordFiles = new WeakMap<ClaudeCompactionEnforcer, string>();
+async function compact(f: F) {
+  const e = f.daemon(); await e.maybeAutoCompact(conv); const map = completeMap(e); await e.maybeAutoCompact(conv);
+  expect(compacts(f)).toHaveLength(1);
+  recordFiles.set(e, join(dirname(map.mapPath), 'COMPACTION-STATE.json'));
+  return e;
+}
+const recordOf = (e: ClaudeCompactionEnforcer) => JSON.parse(readFileSync(recordFiles.get(e)!, 'utf8'));
+/** An attempt whose /compact went out and that ended boundary-unconfirmed, its late-report watch armed. */
+async function ended(f: F) {
+  const e = await compact(f);
+  f.advance(COMPACT_SIGNAL_WAIT_MS_DEFAULT); await tick(e);
+  expect(recordOf(e)).toMatchObject({phase: 'ended', reason: 'no_compact_boundary'});
+  return e;
+}
+const report = (f: F) => f.signals.push({observedAt: f.now(), generation: 'generation-one'});
+
+it('control: an attempt held while the occupant could not be read recovers once when the same occupant reads again', async () => {
+  const f = fixture(); await ended(f);
+  f.generation(null); const e = f.daemon(); await tick(e);
+  f.generation('generation-one'); report(f);
+  for (let i = 0; i < 6; i++) await tick(e);
+  expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
+});
+
+it('a later attempt that stopped before sending anything does not block the held attempt\'s late restore, and goes', async () => {
+  const f = fixture(); await ended(f);
+  f.generation(null); const e = f.daemon();
+  // The seat is still high, so a fresh sample starts a new attempt; with no readable occupant it stops at once, sending nothing.
+  await e.maybeAutoCompact(conv);
+  expect(e.getPreparationState(seat)).toMatchObject({status: 'stopped', reason: 'occupant_generation_unavailable', compact: 'not_sent'});
+  f.generation('generation-one'); report(f);
+  for (let i = 0; i < 6; i++) await tick(e);
+  expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
+  expect(compacts(f)).toHaveLength(1);
+});
+
+it.each([false, true])('a cancel of an attempt held while the occupant could not be read stays cancelled; another restart=%s', async (restartAgain) => {
+  const f = fixture(); const first = await ended(f);
+  f.generation(null); let e = f.daemon(); await tick(e);
+  expect(e.getUnconfirmedCompaction(seat)).toBeNull();
+  expect(e.getPreparationState(seat)).toBeNull();
+  e.cancelPreparation(seat);
+  expect(recordOf(first)).toMatchObject({phase: 'ended', reason: 'compaction_cancelled'});
+  expect(recordOf(first).lateSignalWatchUntil).toBeUndefined();
+  if (restartAgain) e = f.daemon();
+  f.generation('generation-one'); report(f);
+  for (let i = 0; i < 6; i++) await tick(e);
+  expect(sequences(f)).toEqual({boundaries: 0, restores: 0, audits: 0});
+  expect(f.writes.filter((t) => !t.startsWith('/compact') && !t.includes('restore map'))).toEqual([]);
+});
+
+it('a restart right after the first durable write of the end keeps the notice, the retry spacing and the late restore', async () => {
+  const f = fixture(); const e = await compact(f);
+  let firstEndedWrite: string | undefined;
+  const persist = (e as any).persist.bind(e);
+  (e as any).persist = (...args: unknown[]) => {
+    persist(...args);
+    if (firstEndedWrite !== undefined) return;
+    const record = recordOf(e);
+    if (record.phase === 'ended' && record.reason === 'no_compact_boundary') firstEndedWrite = readFileSync(recordFiles.get(e)!, 'utf8');
+  };
+  f.advance(COMPACT_SIGNAL_WAIT_MS_DEFAULT); await tick(e);
+  expect(firstEndedWrite).toBeDefined();
+  const watchUntil = recordOf(e).lateSignalWatchUntil;
+  // The process stops right after that write: the next daemon finds exactly those bytes.
+  writeFileSync(recordFiles.get(e)!, firstEndedWrite!);
+  expect(JSON.parse(firstEndedWrite!).lateSignalWatchUntil).toBe(watchUntil);
+  const restarted = f.daemon(); await tick(restarted);
+  expect(restarted.getUnconfirmedCompaction(seat)).toMatchObject({reason: 'no_compact_boundary', attemptId: recordOf(e).attemptId,
+    lateWatchUntil: new Date(watchUntil).toISOString()});
+  report(f);
+  for (let i = 0; i < 6; i++) await tick(restarted);
+  expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
+});
+
+it('an acknowledged attempt that times out unconfirmed is found by its id in unconfirmedCompaction, as documented', async () => {
+  const f = fixture(); const e = f.daemon();
+  const admitted = e.startManualCompact(conv, {operatorInitiated: true, skipMap: true});
+  if (!('completion' in admitted)) throw new Error('not admitted');
+  await admitted.completion;
+  expect(e.getPreparationState(seat)).toMatchObject({attemptId: admitted.attemptId, compact: 'submitted_unconfirmed'});
+  f.advance(COMPACT_SIGNAL_WAIT_MS_DEFAULT); await tick(e);
+  // The ended attempt leaves the live preparation; its id and outcome are in unconfirmedCompaction.
+  expect(e.getPreparationState(seat)).toBeNull();
+  expect(e.getUnconfirmedCompaction(seat)).toMatchObject({attemptId: admitted.attemptId, reason: 'no_compact_boundary'});
+});
+
+it.each([true, false])('the recovery steps cancel the armed watch before the normal restore request; followed=%s', async (followed) => {
+  const f = fixture(); const e = await ended(f);
+  const notice = e.getUnconfirmedCompaction(seat)!;
+  expect(notice.lateWatchUntil).toBeDefined();
+  expect(notice.recovery).toContain(`rig compact ${seat} --cancel`);
+  expect(notice.recovery.indexOf('--cancel')).toBeLessThan(notice.recovery.indexOf('normal restore request'));
+  expect(notice.recovery).toContain(`naming this restore map: ${notice.mapPath}`);
+  if (followed) e.cancelPreparation(seat);
+  await f.transport.send(seat, `Please restore using ${notice.mapPath}; skip reading if you did not compact.`);
+  report(f);
+  for (let i = 0; i < 6; i++) await tick(e);
+  expect(normalRequests(f)).toHaveLength(1);
+  // Without the cancel, a late report also sends the managed restore: the reason the steps cancel first.
+  expect(sequences(f).restores).toBe(followed ? 0 : 1);
+  expect(readFileSync(notice.mapPath!, 'utf8')).toContain('Current work and next step.');
+});
