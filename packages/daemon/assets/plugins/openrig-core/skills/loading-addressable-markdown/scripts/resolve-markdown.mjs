@@ -60,7 +60,7 @@ function scanHeaders(lines) {
     }
     if (fence) continue;
 
-    const heading = line.match(/^(#{1,6})\s+(.*\S)\s*$/);
+    const heading = line.match(/^ {0,3}(#{1,6})\s+(.*\S)\s*$/);
     if (heading) hits.push({ level: heading[1].length, title: heading[2], line: lineNumber });
   }
   return hits;

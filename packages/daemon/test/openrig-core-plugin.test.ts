@@ -251,6 +251,24 @@ describe("openrig-core plugin — skills (HG-2.1 skill content per agentskills.i
     }
   });
 
+  it("ends a shipped Markdown address at a heading indented up to three spaces, like the core reader", () => {
+    const root = fs.mkdtempSync(nodePath.join(fs.realpathSync("/tmp"), "openrig-loader-indent-"));
+    const script = nodePath.join(PLUGIN_ROOT, "skills", "loading-addressable-markdown", "scripts", "resolve-markdown.mjs");
+    const text = "## Ship\nKeep.\n  ## Archive\nOld.\n    ## Code\nStill archive.\n";
+    try {
+      fs.writeFileSync(nodePath.join(root, "guide.md"), text);
+      for (const slug of ["ship", "archive"]) {
+        const result = spawnSync(process.execPath, [script, "--root", root, `guide.md#${slug}`], { encoding: "utf8" });
+        expect(result.status, result.stderr).toBe(0);
+        expect(result.stdout).toBe(resolveAddress(text, [slug]).text);
+      }
+      const code = spawnSync(process.execPath, [script, "--root", root, "guide.md#code"], { encoding: "utf8" });
+      expect(code.status).toBe(1);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("keeps the addressable-Markdown resolver importable with a non-path argv[1]", () => {
     const scriptUrl = pathToFileURL(nodePath.join(
       PLUGIN_ROOT,
