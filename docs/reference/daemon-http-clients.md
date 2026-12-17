@@ -51,9 +51,128 @@ in the case named:
 | `terminals` | Whether the daemon reaches its tmux server, from what it last observed (healthz doesn't call tmux). `state` is `ok`, `degraded` (a server doesn't answer) or `unknown` (none observed yet, or a server's last reading couldn't be made); each entry of `servers` has `socket`, `state` (`reachable`, `unreachable`, or `unknown` when the return probe couldn't be read: not held, with the loss it was watching in `lastLoss`), `since` (when that state began), `lastCheckedAt`, `transitions`, and in `cause` the tmux diagnostic while unreachable or why the reading is unknown. `status` stays `"ok"`: the daemon is up even when its terminals can't be reached. |
 | `backgroundWork` | Running seats with a positively observed missing pane or session. Each entry has `nodeId`, `rigId`, `sessionName`, `state: "unknown"`, `reason`, `observedAt`, and `processes`: previously sampled descendants still matching their process identity, with PID, start time and executable name only. Arguments and paths are omitted. The list is not exhaustive: sampling gaps, unavailable process information, unobserved descendants, restarts and reparenting can leave it empty even when work remains. No process is stopped. `backgroundWorkUnavailable: true` means the diagnostic itself could not be read. |
 
-## Node detail
+## Rig summary, node inventory and node detail
 
-`GET /api/rigs/<rigId>/nodes/<logicalId>` includes `latestHookActivity` when the runtime hook store is available and the seat has a canonical session. The field keeps the accepted event sequence and occupant provenance independently of the pane and motion projection in `agentActivity`. A missing hook reads `null`. The [browser access boundary](browser-access.md) applies to this read.
+Three reads give a program outside OpenRig its rigs and their seats: `GET /api/rigs/summary`, `GET
+/api/rigs/<rigId>/nodes` and `GET /api/rigs/<rigId>/nodes/<logicalId>`. They are operational projections, not a
+versioned contract: they carry no `schemaVersion`, and a release can add fields and values (see
+[Telemetry](telemetry.md) for the versioned reads). The fields this section describes are the ones a reader can rely
+on to mean what it says here; the answers carry many more, which are diagnostics and can change without notice.
+Ignore fields you don't know, and read a value you don't know as unknown. The
+[browser access boundary](browser-access.md) applies to all three.
+
+### `GET /api/rigs/summary`
+
+An array with one entry per rig, oldest rig first, computed from the database on each request (no cache). Archived
+rigs are left out; `?includeArchived=true` adds them and `?archived=only` returns only them.
+
+| Field | Meaning |
+| --- | --- |
+| `id`, `name` | The rig's id (use it in the node routes) and its name. |
+| `nodeCount` | How many seats the rig has. |
+| `lifecycleState` | `running`, `degraded`, `recoverable`, `stopped` or `attention_required`, folded from the seats' `lifecycleState` (below). Seats that are intentionally stopped or on standby aren't counted, and neither is a seat held before its first launch with no assigned work and nothing needing attention, so a rig whose every seat was stopped on purpose reads `stopped`, not `degraded`. A seat attached from an outside program counts as running. |
+| `restoreLifecycleState` | The same fold over every seat, intentional stops included: what a restore would have to bring back. |
+| `hasLiveAgents` | `true` when an agent seat's `sessionStatus` is `running` or `idle`; `false` when every agent seat's is `null`, `stopped` or `exited` (or the rig has none); `null` otherwise (a `detached` or `attached` seat, say). |
+| `archivedAt` | When the rig was archived, else `null`. |
+| `latestSnapshotAt`, `latestSnapshotId` | The newest snapshot, `null` when there is none. |
+| `hasServices` | Whether the rig declares services. |
+
+### `GET /api/rigs/<rigId>/nodes`
+
+An array with one entry per seat, or 404 with `error` when no rig has that id. It is built on each request from the
+daemon's records and from observations the daemon already holds; by default no seat's pane is captured for it.
+`?full=true` also captures the pane of a seat that has no other activity reading, `?refresh=true` first re-samples
+context usage (and implies `full`; it answers 502 `context_refresh_failed` when that fails), and `?model=false` skips
+the model observation. `GET /api/rigs/nodes` returns the same entries for several rigs (below).
+
+Identity: `nodeId` (stable across handovers), `rigId`, `rigName`, `logicalId` (the seat's address in the rig),
+`podId`, `canonicalSessionName` (`null` before the seat has a session), `runtime` (`null` for a seat with none) and
+`nodeKind` (`agent` or `infrastructure`). `hostSelfId` is this host's id, `null` until the daemon's boot reconcile
+has set it.
+
+Whether the seat runs, and whether that was meant:
+
+- **`sessionStatus`**: the current session's recorded status (`running`, `detached`, `exited`, `superseded`, and
+  others), `null` when the seat has no session. A running session confirmed missing reads `detached`, and one whose
+  pane exited reads `exited`. A seat attached from an outside program (`rig attach`) reads `attached`; OpenRig can't
+  see that seat's process.
+- **`lifecycleState`**: `running`, `detached`, `recoverable`, `attention_required`, or `unknown` for a seat attached
+  from an outside program, whose liveness OpenRig can't see (its `externalAttachment.liveness` is `unknown`).
+  [Agent state taxonomy](agent-state-taxonomy.md) describes these values.
+- **`intentionallyStopped`**: `true` when the seat was stopped on purpose and the stop is confirmed (its session has
+  ended and it has no binding), or when a stop was recorded before the seat's first start (`stoppedBeforeFirstStart`
+  then says when and why). A seat that is down and not intentionally stopped reads `false`. While a requested stop
+  isn't confirmed yet, `stopRequested: true` is present instead; a seat stopped to standby has `standbyStopped: true`
+  instead of `stopRequested` (its `intentionallyStopped` can still read `false`). `stopRequested` and `standbyStopped`
+  are omitted when they don't apply.
+- **`startupStatus`**: `pending`, `ready`, `attention_required`, `failed`, or `null`. **`startupCompletedAt`** is
+  when the current session's startup completed, `null` until it has. **`sessionStartedAt`** is when the current
+  session began, `null` without one. **`latestError`** is the message of the seat's newest recorded startup failure,
+  `null` when the recorded startup status is `ready` or none is recorded; it can come from an earlier session than
+  `sessionStartedAt`'s.
+
+What the seat is doing:
+
+- **`agentActivity`**: `state` (`running`, `needs_input`, `idle` or `unknown`), `reason`, `evidenceSource`,
+  `sampledAt`, `evidence`, and on some readings `eventAt`, `stale` and `fallback`. Its freshness is below.
+- **`activityState`**: the arbitrated state from [Agent state taxonomy](agent-state-taxonomy.md) (`activity`,
+  `display`, `needsInput` and the rest); `null` when the daemon has no state for the seat or its session is confirmed
+  gone, and omitted when the seat has no session name or the daemon doesn't compute it.
+- **`needsAttention`** (`true` or `false`) is the daemon's attention predicate, the one the rig's attention count
+  uses. **`arbitratedNeedsInput`** is `true` when input is observed to be needed, `false` when observed not to be,
+  and `null` when there is no authoritative answer; never read `null` as `false`.
+- **`lastActivityAt`**: when the seat's tmux pane last produced output, as tmux reported it at the daemon's last
+  poll. `null` when there is no observation (never polled, or not in tmux) or its session is confirmed gone; omitted
+  when the seat has no session name (and none is confirmed gone) or the daemon doesn't observe terminal activity.
+  Output is bytes on the pane, not proof the agent is working. **`terminalActive`** is that poll's verdict (`true`,
+  `false` or `null`), `false` with no poll when the session is confirmed gone, and omitted as `lastActivityAt` is. It
+  is computed at poll time and is not re-aged: if the daemon's tmux reads start failing, the last `true` can stay.
+  Read `lastActivityAt` against your own clock instead.
+- **`hasAssignedWork`**, **`assignedWorkCount`**, `pendingWorkCount`, `inProgressWorkCount`, `blockedWorkCount`: the
+  queue items addressed to the seat that are pending, in progress or blocked. They come from the queue only and say
+  nothing about whether the seat is working.
+
+### Freshness, and reading `agentActivity`
+
+`agentActivity` is the best reading the daemon has when it answers, and it says when it can't tell. `sampledAt` is
+the time the reading applies to, which depends on where it came from:
+
+| `evidenceSource` | Reading | `sampledAt` |
+| --- | --- | --- |
+| `runtime_hook` | The agent's own newest hook. It counts for 5 minutes after the hook's `eventAt`; older, it reads `state: "unknown"`, `reason: "stale_runtime_hook"`, `stale: true`. A hook from another occupant of the seat, or one whose occupant can't be established, reads `unknown` with `stale: true` and a `generation_…` reason. | The time of the request. The hook's own time is `eventAt`. |
+| `pane_heuristic` | The daemon's latest classification of the pane's text, used only while the daemon checked it less than 5 seconds ago. | When the pane was captured. |
+| `terminal_activity` | `running`, `reason: "window_activity_motion"`: the pane produced output within the seat's silence window, measured against the request's clock. It lifts an `idle` or `unknown` reading, never a `needs_input` one; silence never makes a seat idle. `evidence` is the raw output time. | The daemon's last poll of the pane. |
+| `session_registry` | `state: "unknown"`, `reason: "no_runtime_hook"`, `fallback: true`: no other reading exists (on the default path, without `?full=true`). | The time of the request. |
+| `tmux_session`, `pane_process` | `state: "unknown"` with `reason` `session_missing`, `session_missing_tmux_unavailable` or `pane_exited`: the session or pane is confirmed gone. When the daemon couldn't reach tmux on its last check, an `idle` reading reads `unknown`, `reason: "tmux_unavailable"`. | When the absence, or tmux's unavailability, was observed. |
+
+A pane capture (`?full=true`, and the detail route) can give other readings with its own `evidenceSource`.
+`sampledAt` is not when the agent last did something: for a hook reading it is the request time even when the hook
+is minutes old. To age a hook reading use `eventAt`; to age terminal output use `lastActivityAt`.
+
+An unavailable or stale reading isn't idle, stopped or working:
+
+- `state: "unknown"`, `stale: true`, a missing `agentActivity`, and a `null` `activityState`, `terminalActive`,
+  `lastActivityAt` or `arbitratedNeedsInput` each mean the daemon doesn't know. Show them as unknown.
+- `idle` and `running` hold only for the reading's own time. A reader that keeps a reading must age it itself.
+- Whether a seat is stopped, and whether on purpose, is `sessionStatus`, `lifecycleState` and `intentionallyStopped`,
+  never `agentActivity`. A seat just stopped can keep its last hook's `idle` or `running` for up to 5 minutes, until
+  the hook ages out or the daemon confirms its session gone; after that its activity reads `unknown`.
+
+### `GET /api/rigs/<rigId>/nodes/<logicalId>`
+
+One seat, by its `logicalId`; 404 with `error` when the rig or the seat isn't found. It has the fields above, with
+these differences:
+
+- Its `agentActivity` captures the pane of a seat with no hook reading, as `?full=true` does, and doesn't use the
+  daemon's cached pane classification.
+- It has no `activityState`, `assignedWorkCount`, `inProgressWorkCount`, `blockedWorkCount`, `modelObservation`,
+  `turnResults` or `remoteControl`. `hasAssignedWork` and `pendingWorkCount` are present.
+- It adds seat details the list leaves out, such as `binding`, `startupFiles`, `recentEvents`, `peers`, `edges` and,
+  for a seat with a session, `currentQitems` (up to three items in progress). These are diagnostics, as above.
+- `latestHookActivity` is present when the runtime hook store is available and the seat has a canonical session. The
+  field keeps the accepted event sequence and occupant provenance independently of the pane and motion projection in
+  `agentActivity`. A missing hook reads `null`. It is aged as `agentActivity`'s hook readings are, so check `stale`
+  and `eventAt` before use.
 
 ## Bulk rig nodes
 
