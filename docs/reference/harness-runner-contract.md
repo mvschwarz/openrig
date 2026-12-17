@@ -247,11 +247,19 @@ verify the native conversation.
 | Optional idle heartbeat | `Stop` / `idle_heartbeat`, with `livenessSeconds` | idle while beats keep coming |
 | The agent process ended | `Stop` / `<preset name>_exited` | unknown, **never idle** |
 | Your runner or the agent hit an error | `Notification` / `runtime_error` | recorded, but not used as activity: the prior activity evidence keeps its usual lifetime. It doesn't itself request or clear attention |
+| The provider refused the turn at its usage limit, and the agent ends the turn without getting past it | `at_limit` / `usage_limit`, with `provider`, and `account` and `resetsAt` when known | at its usage limit: unknown, never idle or needs input, until a later working post |
 
 - **Liveness:** state `livenessSeconds` (a whole number of seconds from 1 to 3600; any other value is ignored) on every
   idle `Stop`, the turn's end as well as each beat. OpenRig stops reading the seat idle after 2 × `livenessSeconds` without
   a newer idle report. Without it, an idle report holds until your next post, even if your runner has died. Never send a
   non-exit `Stop` or a beat while holding permission attention.
+- **A usage limit** is a turn's end: post it in place of that turn's `Stop`, and only for a refusal the agent itself
+  reports as the provider's usage limit. Every other model error stays `Notification` / `runtime_error`. `provider` is
+  the provider's short name (`anthropic`); `account` is a label for the login it used, when the agent says which, and
+  never a credential. `resetsAt` (RFC 3339) is only for a reset the provider stated, never an estimate or the agent's
+  own backoff; OpenRig keeps it only when it falls after the post and within eight days. With it, a parked row's wake
+  the seat refuses retries at that reset; without it, the wake keeps its ordinary retry schedule. A later working post
+  (`UserPromptSubmit`, `active`, `PreToolUse`) ends the limit; an idle post doesn't.
 - **Working evidence lasts 15 seconds.** A working post (`UserPromptSubmit`, `active`, `PreToolUse`) decides the seat's
   activity for 15 s. After that the seat reads from its other evidence: the screen can still show work, but it never
   reads a runner seat idle, so with nothing else the seat reads unknown.

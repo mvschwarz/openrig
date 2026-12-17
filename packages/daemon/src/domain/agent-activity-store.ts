@@ -35,8 +35,12 @@ export interface HookActivityInput {
   sourceSequence?: number | null;
   /** How often the emitter promises to report while it stays idle (OpenRig's pi runner). */
   livenessSeconds?: number | null;
-  /** #99: the reset instant a Claude usage limit stated; kept only on that typed failure. */
+  /** #99: the reset instant a Claude usage limit stated; kept only on that typed failure, and on a runner's typed
+   *  usage limit (isRunnerUsageLimit). */
   resetsAt?: string | null;
+  /** The provider and account a runner's typed usage limit names; kept only on that post. */
+  limitProvider?: string | null;
+  limitAccount?: string | null;
   /** The provider's own session id the hook reports (Claude's session_id). A stated reset is kept only when this is
    *  the seat's own Claude session (its resume token), so a helper on another login can't park the seat's pool. */
   sessionId?: string | null;
@@ -293,6 +297,13 @@ export class AgentActivityStore {
     if (input.resetsAt && isClaudeRateLimitHook(activity.runtime, input.hookEvent, input.subtype)
       && this.isSeatOwnClaudeSession(session.node_id, input.sessionId)) {
       activity.resetsAt = input.resetsAt;
+    }
+    // A runner's typed usage limit keeps the provider and account that refused, and a reset only when the provider stated
+    // one after the failure.
+    if (isRunnerUsageLimit(activity, session.runtime)) {
+      if (input.limitProvider) activity.limitProvider = input.limitProvider;
+      if (input.limitAccount) activity.limitAccount = input.limitAccount;
+      if (input.resetsAt && Date.parse(input.resetsAt) > Date.parse(eventAt)) activity.resetsAt = input.resetsAt;
     }
 
     const event = this.eventBus.emit({
@@ -695,7 +706,7 @@ export class AgentActivityStore {
       if (!activity) continue;
       const clears = activity.state === "running" || (activity.rawEvent === "Notification" && activity.rawSubtype === "usage_limit_cleared");
       const typed = input.runtime === "codex" ? activity.rawEvent === "at_limit"
-        : isClaudeRateLimitHook(input.runtime, activity.rawEvent, activity.rawSubtype);
+        : isClaudeRateLimitHook(input.runtime, activity.rawEvent, activity.rawSubtype) || isRunnerUsageLimit(activity, input.runtime);
       if (!clears && !typed) continue;
       if (clearedAt !== null && Date.parse(activity.eventAt ?? "") !== clearedAt) return null;
       const occupant = this.occupantOf(input.nodeId, activity.generation, live);
@@ -1041,6 +1052,14 @@ export function hookPrecedes(a: { eventAt?: string | null; sourceSequence?: numb
 export function isRunnerExit(rawSubtype: string | null | undefined, seatRuntime: string | null, communityRunner = false): boolean {
   return (seatRuntime === "pi" || seatRuntime === "omp" || seatRuntime === "omp-tui" || (communityRunner && !!seatRuntime))
     && rawSubtype === `${seatRuntime}_exited`;
+}
+
+/** A runner's typed provider usage limit (the runner contract's `at_limit` / `usage_limit` post), on a Pi, OMP or
+ *  community runner seat, from that seat's own runtime. Codex's `at_limit` is its banner's, read on its own lane. */
+export function isRunnerUsageLimit(activity: Pick<AgentActivity, "rawEvent" | "rawSubtype" | "runtime" | "communityRunner">,
+  seatRuntime: string | null): boolean {
+  return activity.rawEvent === "at_limit" && activity.rawSubtype === "usage_limit" && !!seatRuntime
+    && activity.runtime === seatRuntime && (seatRuntime === "pi" || seatRuntime === "omp" || activity.communityRunner === true);
 }
 
 /** A runtime hook that leaves the agent waiting on a person: an approval, a picker or an elicitation. */

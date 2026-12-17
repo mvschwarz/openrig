@@ -12,7 +12,7 @@ import { existsSync } from "node:fs";
 import { Hono, type Context } from "hono";
 import { streamSSE } from "hono/streaming";
 import type { AgentActivityStore } from "../domain/agent-activity-store.js";
-import { hookEventState, isRunnerExit } from "../domain/agent-activity-store.js";
+import { hookEventState, isRunnerExit, isRunnerUsageLimit } from "../domain/agent-activity-store.js";
 import { RemoteControlObservationStore, parseRemoteControlReport } from "../domain/remote-control-observations.js";
 import { WorkingLivenessGate, isWorkingLivenessBeat, workingLivenessSeconds, type WorkingLivenessIgnored } from "../domain/working-liveness.js";
 import type { EventBus } from "../domain/event-bus.js";
@@ -85,11 +85,17 @@ export function evidenceFromHookActivity(input: {
   if (input.activity.rawEvent === "Stop" && isRunnerExit(input.activity.rawSubtype, input.runtime, input.activity.communityRunner === true)) {
     return { ...base, activity: "unknown", needsInput: { count: 0, reason: null } };
   }
-  // A typed usage limit (#2917, #99) is evidence, not noise: it ends the turn, and it never counts as waiting on a person.
-  // The oracle holds it until a newer turn starts, so an older working report can't outlast it.
+  // A typed usage limit (#2917, #99, a runner's at_limit) is evidence, not noise: it ends the turn, and it never counts as
+  // waiting on a person. The oracle holds it until a newer turn starts, so an older working report can't outlast it.
   if (isClaudeRateLimitHook(input.runtime, input.activity.rawEvent, input.activity.rawSubtype)) {
     return { ...base, activity: "unknown", needsInput: { count: 0, reason: null },
       usageLimit: { resetsAt: input.activity.resetsAt ?? null } };
+  }
+  if (isRunnerUsageLimit(input.activity, input.runtime)) {
+    return { ...base, activity: "unknown", needsInput: { count: 0, reason: null },
+      usageLimit: { resetsAt: input.activity.resetsAt ?? null,
+        ...(input.activity.limitProvider ? { provider: input.activity.limitProvider } : {}),
+        ...(input.activity.limitAccount ? { account: input.activity.limitAccount } : {}) } };
   }
   switch (input.activity.state) {
     case "running":
@@ -153,13 +159,20 @@ export function hookRelayRoute(value: unknown): EvidenceRoute | undefined {
 const hookEvidenceSeq = new Map<string, number>();
 // What each seat's runner has said about its turns, for deciding whether a working beat counts (the runner contract §4).
 const workingLiveness = new WorkingLivenessGate();
-/** #99: the reset instant the relay read from a Claude usage limit, as a canonical ISO timestamp, or null. The store
- *  keeps it only on the typed StopFailure/rate_limit row; the provider lane decides whether it is still ahead. */
+/** #99: the reset instant the relay read from a Claude usage limit, or a runner's provider stated, as a canonical ISO
+ *  timestamp, or null. The store keeps it only on a typed usage limit; the provider lane decides whether it is still
+ *  ahead. */
 function limitResetsAt(body: Record<string, unknown>): string | null {
   if (typeof body.resetsAt !== "string" || body.resetsAt.length > 40) return null;
   const ms = Date.parse(body.resetsAt);
   // The relay's eight-day horizon, enforced at ingress too: no sender can park a pool for longer than the relay could.
   return Number.isFinite(ms) && ms <= Date.now() + LIMIT_RESET_MAX_MS ? new Date(ms).toISOString() : null;
+}
+/** A provider or account name a runner's usage limit carries: one line of at most 200 characters, else null. */
+function limitLabel(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const label = value.trim();
+  return label.length > 0 && label.length <= 200 && !/[\p{Cc}\p{Cf}]/u.test(label) ? label : null;
 }
 const LIMIT_RESET_MAX_MS = 8 * 24 * 3600 * 1000;
 
@@ -1134,6 +1147,8 @@ function recordHookActivity(c: Context, store: AgentActivityStore, body: Record<
       : typeof body.livenessSeconds === "number" && Number.isSafeInteger(body.livenessSeconds)
         && body.livenessSeconds > 0 && body.livenessSeconds <= 3600 ? body.livenessSeconds : null,
     resetsAt: limitResetsAt(body),
+    limitProvider: limitLabel(body.provider),
+    limitAccount: limitLabel(body.account),
     sessionId: stringOrNull(body.sessionId),
   });
 

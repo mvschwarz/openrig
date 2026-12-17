@@ -71,15 +71,18 @@ Both herdr and omnigent converged on this exclusion, with warning comments on th
 collision in both codebases.
 
 The legacy `agentActivity` field distinguishes a typed provider interruption from
-a request for a person: fresh Codex `at_limit` and Claude `StopFailure/rate_limit`
+a request for a person: fresh Codex `at_limit`, Claude `StopFailure/rate_limit` and a
+runner's `at_limit/usage_limit` ([the runner contract](harness-runner-contract.md); OpenRig's own runner posts it for OMP)
 events carry `state: unknown` and `reason: usage_limit`, never a `needs_input`
 hook. A permission prompt can independently supply human-input evidence. See
 [Claude usage-limit detection](claude-status-line.md#claude-usage-limit-detection)
 for the separate provider signal and queue timer.
 
-The arbitrated state holds Claude's typed limit too. After `StopFailure/rate_limit`, `activity` reads `unknown`, never
-working or idle, and `usageLimit` carries when the limit was seen and the reset it stated. Both hold until a strictly
-newer turn starts, from a hook or Claude's own status. An idle prompt, a redraw or the limit's menu doesn't clear them.
+The arbitrated state holds Claude's and a runner's typed limit too. After `StopFailure/rate_limit` or a runner's
+`at_limit/usage_limit`, `activity` reads `unknown`, never working or idle, and `usageLimit` carries when the limit was
+seen and the reset it stated; a runner's also names the `provider` and `account` it reported. Both hold until a
+strictly newer turn starts, from a hook or Claude's own status. An idle prompt, a redraw or the limit's menu doesn't
+clear them.
 
 ### Per-seat attention in the node inventory
 
