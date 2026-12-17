@@ -687,7 +687,7 @@ function restoreMapOf(record: CompactionRecord): string | undefined {
   return (skipMap ? completedSkippedMap(skipMap) : record.mapPath) ?? undefined;
 }
 
-function unconfirmedCompaction(input: { attemptId: string; mode: "automatic" | "manual"; writeAt: number; endedAt: number;
+function unconfirmedCompaction(input: { session: string; attemptId: string; mode: "automatic" | "manual"; writeAt: number; endedAt: number;
   evidence: CompactTranscriptEvidence["state"]; evidenceDetail?: string; lateWatchUntil?: number; retryAfter?: number;
   mapPath?: string }): UnconfirmedCompaction {
   const at = (ms: number) => new Date(ms).toISOString();
@@ -701,15 +701,26 @@ function unconfirmedCompaction(input: { attemptId: string; mode: "automatic" | "
     input.mode === "automatic" && input.retryAfter !== undefined ? `A new automatic attempt can start from ${at(input.retryAfter)} if the seat is still above its threshold.` : "",
   ].filter(Boolean).join(" ");
   // #5053: the way back for a seat that did compact although nothing confirmed it. A person checks the seat first; OpenRig
-  // sends nothing on unknown evidence.
+  // sends nothing on unknown evidence. While the late-report watch is armed, a report arriving after the person's own
+  // request would send the managed restore too, so the steps cancel management first (the existing cancel, which sends
+  // nothing and keeps the map). Cancelling clears this notice, so the map path is kept first.
+  const cancelFirst = input.lateWatchUntil === undefined ? ""
+    : `first run rig compact ${input.session} --cancel so a late report doesn't send a second restore${input.mapPath
+      ? " (cancelling clears this notice, so keep the map path below first)" : ""}, then `;
   const recovery = input.mapPath
-    ? `If the seat did compact (check it with rig capture), send it a normal restore request naming this restore map: ${input.mapPath}, asking it to skip reading if it did not compact. If it didn't compact, nothing is owed.`
-    : "If the seat did compact (check it with rig capture), send it a normal restore request asking it to restore from its own transcript, and to skip reading if it did not compact. If it didn't compact, nothing is owed.";
+    ? `If the seat did compact (check it with rig capture), ${cancelFirst}send it a normal restore request naming this restore map: ${input.mapPath}, asking it to skip reading if it did not compact. If it didn't compact, nothing is owed.`
+    : `If the seat did compact (check it with rig capture), ${cancelFirst}send it a normal restore request asking it to restore from its own transcript, and to skip reading if it did not compact. If it didn't compact, nothing is owed.`;
   return { attemptId: input.attemptId, mode: input.mode, reason: "no_compact_boundary", compactWriteAt: at(input.writeAt), endedAt: at(input.endedAt),
     transcript: input.evidence, ...(input.evidenceDetail ? { transcriptDetail: input.evidenceDetail } : {}),
     ...(input.mapPath ? { mapPath: input.mapPath } : {}), recovery,
     ...(input.lateWatchUntil !== undefined ? { lateWatchUntil: at(input.lateWatchUntil) } : {}),
     ...(input.mode === "automatic" && input.retryAfter !== undefined ? { retryAfter: at(input.retryAfter) } : {}), detail };
+}
+/** An attempt that stopped before it sent the seat anything: no preparation request went out (or began to), and no /compact.
+ *  An explicit cancel is excluded; it is a decision about the seat and stays. */
+function stoppedBeforeSending(attempt: PreparationAttempt): boolean {
+  return attempt.status === "stopped" && !attempt.cancelled && attempt.compact === "not_sent" && !attempt.compactInFlight
+    && attempt.sends === 0 && (attempt.delivery === "pending" || attempt.delivery === "not_sent");
 }
 interface PreparationAttempt extends PreparationState {
   /** Older recovered attempts may have no recorded start. */
@@ -2642,8 +2653,10 @@ export class ClaudeCompactionEnforcer {
     const until = wait.writeAt + this.lateCompactSignalWatchMs;
     const holder = this.records.get(session);
     if (now < until) this.lateCompactSignal.set(session, { ...wait, until, carry: this.restoreCarry.get(session), record: holder });
-    this.persistStage(session, "ended", "no_compact_boundary");
-    this.persistStageFields(session, { compactSignalFellBackAt: now, lateSignalWatchUntil: now < until ? until : undefined, compactEvidence: evidence.state,
+    // One record write: a restart never finds the attempt ended without the fall-back time, evidence and watch deadline it
+    // recovers the notice, the retry spacing and the late-report watch from.
+    this.persistStageFields(session, { phase: "ended", reason: "no_compact_boundary", lastDelivery: undefined, compactSignalFellBackAt: now,
+      lateSignalWatchUntil: now < until ? until : undefined, compactEvidence: evidence.state,
       compactEvidenceDetail: evidence.state === "unknown" ? evidence.detail : undefined });
     this.pendingPostCompactRestore.delete(session);
     this.pendingStageGeneration.delete(session);
@@ -2656,7 +2669,7 @@ export class ClaudeCompactionEnforcer {
     if (manual?.stage === "compact-sent") this.setManualStage(session, "skipped-or-failed", "no_compact_boundary", manual.operatorInitiated);
     this.triggeredAboveThreshold.delete(session);
     this.postCompactRestoreCooldownUntil.set(session, now + this.postCompactRestoreCooldownMs);
-    this.unconfirmed.set(session, unconfirmedCompaction({ attemptId: wait.attemptId, mode: holder?.record.mode ?? "automatic", writeAt: wait.writeAt,
+    this.unconfirmed.set(session, unconfirmedCompaction({ session, attemptId: wait.attemptId, mode: holder?.record.mode ?? "automatic", writeAt: wait.writeAt,
       endedAt: now, evidence: evidence.state, evidenceDetail: evidence.state === "unknown" ? evidence.detail : undefined,
       lateWatchUntil: now < until ? until : undefined, retryAfter: now + this.postCompactRestoreCooldownMs,
       mapPath: holder ? restoreMapOf(holder.record) : undefined }));
@@ -2678,7 +2691,7 @@ export class ClaudeCompactionEnforcer {
     if (typeof record.compactSignalFellBackAt !== "number" || !Number.isFinite(record.compactSignalFellBackAt)) return;
     const until = record.compactSignalFellBackAt + this.postCompactRestoreCooldownMs;
     if (this.now() < until) this.postCompactRestoreCooldownUntil.set(session, until);
-    if (record.compactWriteAt !== undefined) this.unconfirmed.set(session, unconfirmedCompaction({ attemptId: record.attemptId, mode: record.mode,
+    if (record.compactWriteAt !== undefined) this.unconfirmed.set(session, unconfirmedCompaction({ session, attemptId: record.attemptId, mode: record.mode,
       writeAt: record.compactWriteAt, endedAt: record.compactSignalFellBackAt, evidence: record.compactEvidence ?? "unknown",
       evidenceDetail: record.compactEvidence === undefined ? "not recorded" : record.compactEvidenceDetail,
       lateWatchUntil: record.lateSignalWatchUntil !== undefined && this.now() < record.lateSignalWatchUntil ? record.lateSignalWatchUntil : undefined,
@@ -2718,12 +2731,16 @@ export class ClaudeCompactionEnforcer {
       this.lateCompactSignal.delete(session);
       return;
     }
-    if (this.pendingPostCompactRestore.has(session) || this.pendingPreCompactPrep.has(session)) return;
+    // A preparation under way holds the late sequence back. A later attempt that stopped before sending the seat anything
+    // (no preparation request, no /compact) holds nothing back: it goes when this attempt's owed sequence starts.
+    const later = this.pendingPreCompactPrep.get(session);
+    if (this.pendingPostCompactRestore.has(session) || (later && !stoppedBeforeSending(later))) return;
     const signal = this.matchingCompactSignal(session, watch);
     // #5053: a seat whose report never comes can still show its boundary in the transcript.
     const transcript = signal ? undefined : this.transcriptEvidence(session, watch);
     const seenAt = signal?.observedAt ?? (transcript?.state === "compacted" ? transcript.observedAt : undefined);
     if (seenAt === undefined) return;
+    if (later) this.pendingPreCompactPrep.delete(session);
     this.lateCompactSignal.delete(session);
     this.unconfirmed.delete(session);
     // #5053: a manual request that ended boundary-unconfirmed is confirmed after all: its stage follows the steps again.
@@ -2766,17 +2783,22 @@ export class ClaudeCompactionEnforcer {
     if (enabled || this.manualCompactionState.get(session)?.operatorInitiated === true) this.reseedFromLateCompactSignal(session);
   }
 
-  /** A cancel ends the late-report watch, and the record it was kept under says so, so a restart does not bring it back. */
+  /** A cancel ends the late-report watch, and the record it was kept under says so, so a restart does not bring it back.
+   *  That includes a watch still held after a restart because the occupant couldn't be read yet: it is ended on its own
+   *  attempt's record, so neither the occupant reading again nor another restart brings it back. */
   private endLateCompactSignalWatch(session: string): void {
     const watch = this.lateCompactSignal.get(session);
+    const deferred = this.deferredUnconfirmed.get(session);
     this.awaitingCompactSignal.delete(session);
     this.lateCompactSignal.delete(session);
+    this.deferredUnconfirmed.delete(session);
     this.unconfirmed.delete(session);
-    if (!watch?.record) return;
+    const holder = watch?.record ?? deferred;
+    if (!holder) return;
     const held = this.records.get(session);
-    this.records.set(session, watch.record);
-    this.persistStage(session, "ended", "compaction_cancelled");
-    this.persistStageFields(session, { lateSignalWatchUntil: undefined });
+    this.records.set(session, holder);
+    // One record write: the cancellation and the closed watch go together.
+    this.persistStageFields(session, { phase: "ended", reason: "compaction_cancelled", lastDelivery: undefined, lateSignalWatchUntil: undefined });
     if (held) this.records.set(session, held); else this.records.delete(session);
   }
 

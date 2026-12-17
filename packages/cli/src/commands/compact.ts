@@ -58,7 +58,8 @@ the automatic policy, cooldown, deduplication window and idle checks still apply
 An already submitted /compact stays unconfirmed: cancellation cannot undo it or prove
 it never ran. No restore request follows cancellation: check the pane before retrying.
 If it compacted or you cannot tell, send a normal restore request naming preparation.mapPath
-(or unconfirmedCompaction.mapPath) from --state, asking it to skip reading if it did not compact; a retry would compact it again.
+(or unconfirmedCompaction.mapPath, read from --state before --cancel, which clears it), asking it to skip reading
+if it did not compact; a retry would compact it again.
 An explicit retry still waits for the live pane to be idle; no automatic retry follows
 cancellation. --skip-map skips only the map requirement for this one
 manual request. Cancel an active preparation before retrying or using --skip-map.
