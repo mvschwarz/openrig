@@ -10,6 +10,8 @@ import { createStuckSweepStatus, runStuckSweep, STUCK_SWEEP_FINDING_TAG } from "
 import { makeParkedOwnerConsumerPolicy, makeRigAnchor, PARKED_OWNER_POLICY_NAME } from "../src/domain/policies/parked-owner-consumer.js";
 import type { PolicyJob } from "../src/domain/policies/types.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
+import { WatchdogHistoryLog } from "../src/domain/watchdog-history-log.js";
+import { watchdogHistorySchema } from "../src/db/migrations/032_watchdog_history.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 let db: Database.Database;
@@ -215,6 +217,29 @@ describe("#4712 blocker loops", () => {
     repo.recordWatchdogWakeAttempt(wake.ref, "verified");
     expect(repo.getParkWakeStatus(z)).toMatchObject({ kind: "timer", live: false, blockerLoop: [x, y, x] });
     expect(await loopFindings()).toEqual([{ kind: "blocker-loop", qitemId: z, findingQitemId: expect.any(String), action: "created" }]);
+  });
+
+  it("the stuck sweep leaves out a waiting row its own repeating reminder still serves after a delivered fire", async () => {
+    db.exec(watchdogHistorySchema.sql);
+    const x = await claimed("a@rig");
+    const y = await claimed("b@rig");
+    const z = await claimed("c@rig");
+    const job = new WatchdogJobsRepository(db).register({ policy: "periodic-reminder",
+      specYaml: "policy: periodic-reminder\nmessage: resume\n", targetSession: "c@rig", intervalSeconds: 600, registeredBySession: "c@rig" });
+    park(x, "a@rig", y);
+    park(y, "b@rig", x);
+    repo.update({ qitemId: z, actorSession: "c@rig", state: "blocked", blockedOn: x, wakeWatchdogId: job.jobId, transitionNote: "wait" });
+    // The reminder fires and reaches c@rig, as the engine records it: the wake reads spent, the job stays active.
+    new WatchdogHistoryLog(db).record({ jobId: job.jobId, evaluatedAt: new Date().toISOString(), outcome: "sent",
+      deliveryStatus: "ok", deliveryTargetSession: "c@rig" } as never);
+    repo.recordWatchdogWakeAttempt(job.jobId, "ok");
+    expect(repo.getParkWakeStatus(z)).toMatchObject({ kind: "watchdog", live: false, blockerLoop: [x, y, x] });
+    expect(repo.parkWakeServedByOwnReminder(z)).toBe(true);
+    const findings = await runStuckSweep({
+      db, queueRepo: repo, status: createStuckSweepStatus(), now: new Date(Date.now() + 6 * 60 * 60_000), unclaimedAgeMinutes: 60,
+      log: () => {}, isRegisteredHost: () => false, resolveRecoveryAgentSeat: () => null, resolveOperatorSeat: () => null,
+    });
+    expect(findings.findings.filter((f) => f.kind === "blocker-loop")).toEqual([]);
   });
 
   it("keeps an open blocker-loop finding while the waiting row's destination is held and the loop still holds", async () => {

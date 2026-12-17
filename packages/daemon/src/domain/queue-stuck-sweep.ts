@@ -1427,6 +1427,9 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       const wake = deps.queueRepo.getParkWakeStatus(qitemId);
       const loop = wake?.blockerLoop;
       if (!wake || wake.live || !loop || loop.includes(row.qitemId)) return null;
+      // An active repeating reminder of its own that last reached the owner still wakes it, as parked diagnosis counts
+      // it; a spent one-shot timer doesn't, so that row stays reportable.
+      if (deps.queueRepo.parkWakeServedByOwnReminder(qitemId)) return null;
       const evidenceAt = latestIso(lastMeaningfulTransition(deps.db, row.qitemId)?.at, row.tsUpdated,
         ...(wake.blockerPath ?? loop).map((id) => lastMeaningfulTransition(deps.db, id)?.at));
       if (initialReport && now.getTime() - Date.parse(evidenceAt) <= resolvePickupThresholdMinutes() * 60_000) return null;
