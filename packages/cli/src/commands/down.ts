@@ -7,6 +7,7 @@ import type { StatusDeps } from "./status.js";
 import { resolveRigHandle } from "../rig-handle.js";
 import { shellQuote } from "../cross-host-executor.js";
 import { resolveIdentitySource } from "./whoami.js";
+import { printRoutingDiagnostics, readRoutingDiagnostics } from "../routing-diagnostics.js";
 
 interface DownOptions {
   delete?: boolean;
@@ -203,9 +204,15 @@ the command warns and exits without stopping; re-run with --yes to confirm expli
           return identity.ok ? identity.data : undefined;
         });
         if (warning === false) return;
+        const routing = await readRoutingDiagnostics(async (path, timeoutMs) => {
+          const diagnostic = await runRemoteHttpOp(opts.host!, "GET", path, undefined, deps, { timeoutMs, retry: false });
+          return diagnostic.ok ? diagnostic.data : undefined;
+        }, rigIdResult.rigId);
+        if (!opts.json && (routing === null || routing.length > 0)) printRoutingDiagnostics(routing, console.error);
         const result = await runRemoteHttpOp(opts.host, "POST", `/api/down`, { rigId: rigIdResult.rigId, delete: opts.delete, force: opts.force, snapshot: opts.snapshot }, deps, opts);
         if (opts.json) {
-          console.log(JSON.stringify(warning ? { ...result, warning } : result));
+          const output = warning ? { ...result, warning } : result;
+          console.log(JSON.stringify(routing?.length && result.ok ? { ...output, routingDiagnostics: routing } : output));
           if (!result.ok) process.exitCode = 1;
         } else if (result.ok) {
           console.log(JSON.stringify(result.data, null, 2));
@@ -277,6 +284,11 @@ the command warns and exits without stopping; re-run with --yes to confirm expli
         return identity.status === 200 ? identity.data : undefined;
       });
       if (warning === false) return;
+      const routing = await readRoutingDiagnostics(async (path, timeoutMs) => {
+        const diagnostic = await client.get(path, { timeoutMs, retry: false });
+        return diagnostic.status === 200 ? diagnostic.data : undefined;
+      }, rigId);
+      if (!opts.json && (routing === null || routing.length > 0)) printRoutingDiagnostics(routing, console.error);
       const res = await client.post<TeardownResult | { error: string }>("/api/down", {
         rigId,
         delete: opts.delete ?? false,
@@ -285,7 +297,8 @@ the command warns and exits without stopping; re-run with --yes to confirm expli
       }, { timeoutMs: LONG_RUNNING_TIMEOUT_MS });
 
       if (opts.json) {
-        console.log(JSON.stringify(warning ? { ...res.data, warning } : res.data));
+        const output = warning ? { ...res.data, warning } : res.data;
+        console.log(JSON.stringify(routing?.length && res.status < 400 ? { ...output, routingDiagnostics: routing } : output));
         if (res.status >= 400) {
           process.exitCode = 2;
         } else {

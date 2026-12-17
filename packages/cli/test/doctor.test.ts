@@ -840,6 +840,20 @@ describe("rig doctor", () => {
     expect(parsed.checks.length).toBeGreaterThan(0);
   });
 
+  it("adds routing diagnostics to JSON without changing health or check results", async () => {
+    const finding = { kind: "dependency", seat: "operator@kernel", message: "Effective default receiver" };
+    const readRoutingReport = vi.fn().mockResolvedValueOnce([finding]).mockRejectedValueOnce(new Error("unavailable"));
+    const run = async () => {
+      const program = new Command().addCommand(doctorCommand(makeDeps({ readRoutingReport })));
+      const { logs, exitCode } = await captureLogs(() => program.parseAsync(["node", "rig", "doctor", "--json"]));
+      return { output: JSON.parse(logs.join("\n")), exitCode };
+    };
+    const reported = await run();
+    const unavailable = await run();
+    expect(readRoutingReport).toHaveBeenCalledWith("/api/rigs/routing-diagnostics", 1_000);
+    expect(reported).toEqual({ output: { ...unavailable.output, routingDiagnostics: [finding] }, exitCode: unavailable.exitCode });
+  });
+
   it("--json stays healthy when cmux is only a warning", async () => {
     const deps = makeDeps({
       exec: (cmd: string) => {

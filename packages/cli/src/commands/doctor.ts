@@ -8,6 +8,7 @@ import { daemonExposure, daemonListenerLines, interfacesWhenLocal, readDaemonLis
 import { networkInterfaces, type NetworkInterfaceInfo } from "node:os";
 import { DaemonClient, ForeignLocalDaemonError, formatDaemonHostForUrl } from "../client.js";
 import { ConfigStore } from "../config-store.js";
+import { printRoutingDiagnostics, readRoutingDiagnostics } from "../routing-diagnostics.js";
 import { fetchWithTimeout } from "../fetch-with-timeout.js";
 import { buildWritableHomeCheck } from "../system-preflight.js";
 import {
@@ -49,6 +50,7 @@ export interface DoctorDeps {
   mkdirp?: (path: string) => void;
   checkWritable?: (path: string) => void;
   fetch?: (url: string, init?: { signal?: AbortSignal }) => Promise<{ ok: boolean; json?: () => Promise<unknown> }>;
+  readRoutingReport?: (path: string, timeoutMs: number) => Promise<unknown>;
   /** The caller's effective user id, compared with the one the port's daemon reports. Absent: this process's own;
    *  null: this platform has none. */
   callerUid?: number | null;
@@ -931,9 +933,16 @@ export function doctorCommand(depsOverride?: DoctorDeps): Command {
       const resolvedAsync = await Promise.all(asyncChecks);
       const allChecks = [...checks, ...resolvedAsync];
       const healthy = allChecks.every((c) => c.status !== "fail");
+      const { daemon } = deps.configStore.resolve();
+      const base = `http://${formatDaemonHostForUrl(daemon.host ?? "127.0.0.1")}:${daemon.port ?? DEFAULT_PORT}`;
+      const readReport = deps.readRoutingReport ?? (async (path: string, timeoutMs: number) => {
+        const result = await new DaemonClient(base).get(path, { timeoutMs, retry: false });
+        return result.status === 200 ? result.data : undefined;
+      });
+      const routing = depsOverride && !deps.readRoutingReport ? null : await readRoutingDiagnostics(readReport);
 
       if (opts.json) {
-        console.log(JSON.stringify({ healthy, checks: allChecks }, null, 2));
+        console.log(JSON.stringify({ healthy, checks: allChecks, ...(routing && { routingDiagnostics: routing }) }, null, 2));
         if (!healthy) process.exitCode = 1;
         return;
       }
@@ -945,6 +954,7 @@ export function doctorCommand(depsOverride?: DoctorDeps): Command {
         if (check.fix) console.log(`       Fix: ${check.fix}`);
       }
 
+      printRoutingDiagnostics(routing, console.log);
       console.log("");
       console.log(healthy ? "No failures in the checks above. Review any WARN or SKIP rows." : "Some checks failed. Review the FAIL rows and their fixes above.");
       console.log("Authentication checks report local provider facts; no agent task or provider request was tested.");
