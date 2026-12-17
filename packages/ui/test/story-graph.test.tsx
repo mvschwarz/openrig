@@ -145,6 +145,14 @@ describe("StoryGraph", () => {
     expect(getAllByTestId(/^story-artifact-/)).toEqual([getByTestId("story-artifact-/work/real.md")]);
   });
 
+  it("finds the real artifact after repeated scheme characters and skips URLs", () => {
+    const body = "a+".repeat(16_000) + " /work/real.md (git+ssh://host/work/remote.md)";
+    const forest = buildStoryForest([qitem({ qitemId: "scheme-prose", body })]);
+    const { getByTestId, getAllByTestId } = render(<StoryGraph forest={forest} />);
+    fireEvent.click(getByTestId("story-row-scheme-prose"));
+    expect(getAllByTestId(/^story-artifact-/)).toEqual([getByTestId("story-artifact-/work/real.md")]);
+  });
+
   // Guard B2 (round 2) — through the DRAWER PATH: "Open full queue item" must carry
   // the full detail (chain + the omitted non-row fields claimedAt/targetRepo + fullDetail).
   it("Open full queue item carries the full detail into the drawer selection", () => {

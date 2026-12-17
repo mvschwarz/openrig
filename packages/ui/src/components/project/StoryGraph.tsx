@@ -67,9 +67,28 @@ function extractArtifacts(body: string): string[] {
   const refs = new Set<string>();
   const extension = /\.(?:tsx?|jsx?|md|png|jpg|gif|mp4|patch|diff|json|ya?ml|sql|css|html)\b/g;
   const absoluteStart = /^(?:\/|[A-Za-z]:[\\/]|\\\\)/;
-  // Consume each candidate once, then look for its last supported extension.
-  // Consume URLs whole, and keep a prose label out of a drive-letter prefix.
-  const candidates = /(?<![\p{L}\p{N}_])([A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s"'\x60]*)|(?:\\\\\?\\(?:[A-Za-z]:|UNC)\\|(?<![\p{L}\p{N}_])[A-Za-z]:[\\/])?[\p{L}\p{N}_./\\-]+/gu;
+  function* pathCandidates(text: string) {
+    // Keep a prose label out of a drive-letter prefix.
+    const paths = /(?:\\\\\?\\(?:[A-Za-z]:|UNC)\\|(?<![\p{L}\p{N}_])[A-Za-z]:[\\/])?[\p{L}\p{N}_./\\-]+/gu;
+    const scheme = /(?<![\p{L}\p{N}_])[A-Za-z][A-Za-z0-9+.-]*/uy;
+    const urlTail = /:\/\/[^\s"'\x60]*/y;
+    let schemeEnd = 0;
+    for (let path = paths.exec(text); path; path = paths.exec(text)) {
+      if (path.index >= schemeEnd) {
+        scheme.lastIndex = path.index;
+        if (scheme.test(text)) {
+          // Every later scheme start inside this run has the same end.
+          schemeEnd = scheme.lastIndex;
+          urlTail.lastIndex = schemeEnd;
+          if (urlTail.test(text)) {
+            paths.lastIndex = urlTail.lastIndex;
+            continue;
+          }
+        }
+      }
+      yield path;
+    }
+  }
   const artifactEnd = (text: string) => {
     let end = 0;
     for (const suffix of text.matchAll(extension)) {
@@ -78,8 +97,7 @@ function extractArtifacts(body: string): string[] {
     return end;
   };
   const recordCandidates = (text: string) => {
-    for (const [candidate, url] of text.matchAll(candidates)) {
-      if (url) continue;
+    for (const [candidate] of pathCandidates(text)) {
       const end = artifactEnd(candidate);
       if (end) refs.add(candidate.slice(0, end));
     }
@@ -93,7 +111,7 @@ function extractArtifacts(body: string): string[] {
     // A whole quoted absolute path can contain spaces. A second absolute file
     // token inside the quote makes the span prose, so scan it as separate paths.
     const singlePath = absoluteStart.test(quoted) && artifactEnd(quoted) === quoted.length &&
-      !Array.from(quoted.matchAll(candidates)).some(path =>
+      !Array.from(pathCandidates(quoted)).some(path =>
         path.index > 0 && /[\s,;]/.test(quoted[path.index - 1]!) && absoluteStart.test(path[0]) &&
         artifactEnd(path[0]) > 0 && artifactEnd(quoted.slice(0, path.index)) > 0,
       );
