@@ -1,6 +1,6 @@
 import type Database from "better-sqlite3";
 import { isMissingTmuxServer, probeShowsNoServer, type SessionProbe } from "../adapters/tmux.js";
-import { readProcessTable, type ProcessTableRow } from "./process-table.js";
+import { readProcessTableCensusNow, type ProcessTableCensus } from "./process-table.js";
 import { noTmuxServerRunning } from "./reconciler.js";
 
 /**
@@ -88,20 +88,25 @@ export type StoppedGenerationsVerdict =
  * generation-management rule for the daemon's own tmux namespace, not proof that no process is alive.
  * `probe` is undefined when the adapter cannot probe; the caller then keeps its existing behavior.
  * With `startServer`, a missing socket file (a reboot's /tmp cleanup removes it) gets the keep_alive reconcile's answer:
- * when the process table shows no tmux server, start only an empty server on the launch socket and probe again for
- * positive absence. A server that only lost its socket keeps running seats, and an empty server beside it would
- * "prove" them absent; a refused connection may be a server in trouble. Both keep refusing.
+ * when a fresh process census shows no tmux server and hides no process from this user, start only an empty server on
+ * the launch socket and probe again for positive absence. A server that only lost its socket keeps running seats, and
+ * an empty server beside it would "prove" them absent; a refused connection may be a server in trouble. Both keep
+ * refusing.
  */
 export async function confirmStoppedGenerations(
   db: Database.Database,
   unarchivedRigIds: string[],
   probe: (sessionName: string) => Promise<SessionProbe>,
   startServer?: () => Promise<{ ok: boolean }>,
-  readProcesses: () => Promise<ProcessTableRow[]> = readProcessTable,
+  readProcessCensus: () => Promise<ProcessTableCensus> = readProcessTableCensusNow,
 ): Promise<StoppedGenerationsVerdict> {
   const running = makeRunningSessionCounter(db);
   const socketFileMissing = (probe: SessionProbe) =>
     probe.state === "transport_unavailable" && isMissingTmuxServer(probe) && /No such file or directory/.test(probe.cause);
+  const noTmuxServerProcess = async () => {
+    const census = await readProcessCensus().catch(() => null);
+    return !!census && census.permissionHiddenPids.length === 0 && await noTmuxServerRunning(async () => census.rows);
+  };
   for (const rigId of unarchivedRigIds) {
     if (running(rigId) > 0) return { ok: false, rigId, reason: "it has a running session" };
     const names = (db.prepare(`
@@ -113,7 +118,7 @@ export async function confirmStoppedGenerations(
       try {
         result = await probe(name);
         if (startServer && socketFileMissing(result)
-          && await noTmuxServerRunning(() => readProcesses().catch(() => null)) && (await startServer()).ok) {
+          && await noTmuxServerProcess() && (await startServer()).ok) {
           result = await probe(name);
         }
       } catch (err) {

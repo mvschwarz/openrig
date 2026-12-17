@@ -36,7 +36,8 @@ function runtimeAdapter(launchOk = true): RuntimeAdapter {
 
 function setup(probe: Probe | undefined, opts: {
   launchOk?: boolean; attention?: boolean;
-  startServer?: () => Promise<{ ok: boolean }>; processes?: Array<{ pid: number; executableName: string }> | null;
+  startServer?: () => Promise<{ ok: boolean }>;
+  processes?: Array<{ pid: number; executableName: string }> | null; hiddenPids?: number[];
 } = {}) {
   const db = createFullTestDb();
   const rigRepo = new RigRepository(db);
@@ -55,9 +56,9 @@ function setup(probe: Probe | undefined, opts: {
     ...(probe ? { probeSession: vi.fn(probe) } : {}),
     ...(opts.startServer ? { startServer: vi.fn(opts.startServer) } : {}),
   } as unknown as TmuxAdapter;
-  const readProcesses = vi.fn(async () => {
+  const readProcessCensus = vi.fn(async () => {
     if (opts.processes === null) throw new Error("ps failed");
-    return opts.processes ?? [];
+    return { rows: opts.processes ?? [], permissionHiddenPids: opts.hiddenPids ?? [] };
   });
   const startupOrchestrator = new StartupOrchestrator({ db, sessionRegistry, eventBus, tmuxAdapter: tmux, sleep: async () => {} });
   if (opts.attention) {
@@ -76,7 +77,7 @@ function setup(probe: Probe | undefined, opts: {
     },
     adapters: { "claude-code": runtimeAdapter(opts.launchOk ?? true) },
     tmuxAdapter: tmux,
-    readProcesses,
+    readProcessCensus,
   } as never);
   /** The first `rig up`, then the seats' server died and reconcile marked the session detached. */
   const priorGeneration = (status: "detached" | "running" = "detached") => {
@@ -163,10 +164,11 @@ describe("#141 explicit YAML import over a stopped same-name generation", () => 
   it.each([
     ["a tmux server still runs without its socket", socketGone, [tmuxServer]],
     ["the process table cannot be read", socketGone, null],
+    ["the census hides a process from this user", socketGone, [], [4711]],
     ["the connection is refused", { state: "transport_unavailable", cause: "error connecting to /tmp/tmux-1001/default (Connection refused)" }, []],
     ["permission is denied", { state: "transport_unavailable", cause: "error connecting to /tmp/tmux-1001/default (Permission denied)" }, []],
-  ] as Array<[string, { state: string; cause?: string }, Array<{ pid: number; executableName: string }> | null]>)("starts no server and keeps the prior generation when %s", async (_label, answer, processes) => {
-    const f = setup(async () => answer, { startServer: async () => ({ ok: true }), processes });
+  ] as Array<[string, { state: string; cause?: string }, Array<{ pid: number; executableName: string }> | null, number[]?]>)("starts no server and keeps the prior generation when %s", async (_label, answer, processes, hiddenPids) => {
+    const f = setup(async () => answer, { startServer: async () => ({ ok: true }), processes, hiddenPids });
     const oldId = f.priorGeneration();
     const result = await f.inst.instantiate(f.yaml, RIG_ROOT);
 
