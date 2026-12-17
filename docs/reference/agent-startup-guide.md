@@ -267,7 +267,7 @@ Restore uses the seat's saved guidance selection, including its onboarding pages
 | Delivery Hint | When | How | Use For |
 |---------------|------|-----|---------|
 | `auto` | Depends on the file | Resolved per file: a `SKILL.md` (or content starting `# SKILL`) is `skill_install`, any other `.md` is `guidance_merge`, and any other file is `send_text` | Default — let OpenRig decide |
-| `guidance_merge` | Before harness boot | Merged as a managed block into the repository `AGENTS.md` (Codex, OMP), a fresh Pi seat's own agent-directory `AGENTS.md` (see [Runtime Differences](#runtime-differences)), or `CLAUDE.md` (Claude; `CLAUDE.local.md` with the rig's `managed_blocks: { claude-code: CLAUDE.local.md }`). A fresh launch of Codex 0.164.0 or later can carry it as launch developer instructions instead (see [Codex guidance at launch](#codex-guidance-at-launch)) | Role guidance, culture, project context |
+| `guidance_merge` | Before harness boot | Merged as a managed block into the repository `AGENTS.md` (Codex), a fresh Pi or OMP seat's own agent-directory `AGENTS.md` (see [Runtime Differences](#runtime-differences)), or `CLAUDE.md` (Claude; `CLAUDE.local.md` with the rig's `managed_blocks: { claude-code: CLAUDE.local.md }`). A fresh launch of Codex 0.164.0 or later can carry it as launch developer instructions instead (see [Codex guidance at launch](#codex-guidance-at-launch)) | Role guidance, culture, project context |
 | `skill_install` | Before harness boot | Copied to runtime's skill directory | Skills |
 | `send_text` | After harness is ready | Sent as text to agent's terminal via tmux | Boot-time grounding, identity hints, instructions to read skills |
 
@@ -880,10 +880,10 @@ Codex 0.164.0 alone, on fresh launches without tools.
 - Can self-install dependencies from instructions but timer/recurring behavior is not reliably available
 
 **Pi and OMP:**
-- Read `AGENTS.md` in the working directory, added to Pi's own system prompt. Pi also reads the one in its agent
-  directory: on a fresh launch, a Pi seat's guidance is merged there, under OpenRig's state, not into the
+- Read `AGENTS.md` in the working directory, added to Pi's own system prompt. Pi and OMP also read the one in their
+  agent directory: on a fresh launch, a Pi or OMP seat's guidance is merged there, under OpenRig's state, not into the
   repository's. When that file or its directory is a link, the repository `AGENTS.md` is used instead. A restore keeps
-  the file the seat launched with. OMP keeps its guidance in the repository `AGENTS.md`
+  the file the seat launched with
 - Selected skills are projected into the seat's own agent directory under OpenRig's state, not into a shared
   workspace folder
 
