@@ -804,10 +804,27 @@ These routes use the existing terminal bearer token.
    Neither home selection proves an authenticated account; `accountHome.authentication` remains
    `"unconfirmed"`. A `daemon_environment` home is the daemon fallback, not a seat setting;
    `native_default` means the runtime default.
+
+   When the snapshot saved more than one possible conversation for the seat (a capture after a reboot, when
+   none was running), name one of them. `historySessionId` must be one of the candidates it saved for this seat,
+   the same session-row IDs a launch plan lists for it; any other row answers `history_not_candidate`, naming the
+   candidates. Nothing else picks one: the history list, its validation and the ordinary review still answer
+   `source_unavailable`. The ID is OpenRig's saved session row, not the native conversation ID.
+
+   The preview also returns `savedSettings`: for `model`, `effort`, `cwd` and `codexProfile`, the value the
+   snapshot saved for the seat (`saved`), the value this resume passes (`applied`) and whether they match (`matches`), with
+   `allMatch`. It compares OpenRig's saved records (`basis: "snapshot_seat_record"`), not what the original
+   process ran; `null` passes none, so the runtime's default applies. The runtime home stays under `settingsSource`.
+
+   Add `keepModel=<model>` to launch a model for this attempt only, such as the one the original process ran. The
+   preview then reports `settingsSource.model` as `{ "value": <model>, "source": "kept_for_this_launch",
+   "insteadOf": <seat's model> }`, and its `revision` covers it.
 2. POST to the same `/original` path, without query fields, with `action: "resume"`, `snapshotId`,
    `historySessionId`, that `revision`, an `operationId` UUID, and `expectedOriginal` containing the banked
    `nodeId`, `sessionName`, `runtime` (`claude-code` or `codex`) and `nativeId`.
    Keep native conversation IDs in the private bank and request body. They are not returned in diagnostics.
+   Send the same `keepModel` the preview had. A revision reviewed without it doesn't stand for a request with it,
+   or the other way round. The result reports `keptModel: { model, insteadOf }`; the seat's saved model doesn't change.
 
 It resumes only while the seat's recorded session still names the banked conversation. A `/clear`, `/resume`
 or new conversation in that seat normally records a different one, and so does a changed resume type or
@@ -822,7 +839,8 @@ present agent. An unknown one is reported, not refused, and its diagnostics carr
 `source_unavailable`, also naming `rig snapshot <rig>`, and a resume request returns a partial
 `original_changed` result.
 
-The operation keeps the current model, cwd, effort and permission choices. The reviewed
+The operation keeps the current model (or the reviewed `keepModel`, for this attempt only), cwd, effort and
+permission choices. The reviewed
 `settingsSource.runtimeHome.uses` plan can first apply the selected original's recorded home as a new
 revision before launch, rather than using the current home reported by `settingsSource.accountHome`.
 Its original-only native effect uses the retained history and existing selected-history ownership checks.
@@ -845,6 +863,10 @@ Retain the operation ID after a timeout. Repeating that same request first recon
 it reports a matching running original or `operation_unconfirmed`, and never dispatches that operation again.
 The correlation survives daemon restart. An operation ID reused with different input returns
 `operation_conflict`. Inspect the recorded operation and seat before selecting any new attempt.
+A request that gets as far as reserving its operation ID keeps that ID, even if a later check refuses it. Different
+input under a reserved ID returns `operation_conflict`. Repeating the same input never starts a second launch: it may
+repeat the earlier selection or identity refusal, find the original already running, or return `operation_unconfirmed`.
+Inspect the operation and the seat before choosing a new attempt with a new UUID.
 
 A source-level fixture pass establishes the tested ownership, selection and reporting paths. Actual native
 conversation usefulness and authenticated-account continuity need a qualified runtime observation.
