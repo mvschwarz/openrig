@@ -204,7 +204,7 @@ export function claudeSeatTokenStep(ref: ClaudeSeatTokenRef, quote: (value: stri
     ? `{ printf '%s\\n' ${quote(JSON.stringify({ format: LAUNCH_RESULT_FORMAT, attempt: opts.record.attempt, claudeToken: outcome }))} >${quote(opts.record.file)}; } 2>/dev/null || :; `
     : "";
   return `{ case $- in *x*) __openrig_x=1; set +x;; *) __openrig_x=;; esac; `
-    + `__openrig_token=$(if [ -x /bin/cat ]; then /bin/cat -- ${quote(ref.tokenFile)}; else command cat -- ${quote(ref.tokenFile)}; fi 2>/dev/null); if [ -n "$__openrig_token" ]; `
+    + `__openrig_token=; { IFS= read -r __openrig_token || :; } 2>/dev/null <${quote(ref.tokenFile)}; if [ -n "$__openrig_token" ]; `
     + `then unset ${OUTRANKING_TOKEN_ENV.join(" ")}; CLAUDE_CODE_OAUTH_TOKEN=$__openrig_token; export CLAUDE_CODE_OAUTH_TOKEN; unset __openrig_token; ${record("applied")}${restore}`
     + `else ${opts.removeOnFailure || opts.required ? "unset CLAUDE_CODE_OAUTH_TOKEN; " : ""}printf '%s\\n' ${quote(notice)} >&2; unset __openrig_token; ${record(opts.required ? "aborted" : "fallback")}${restore}${opts.required ? "false;" : ""} fi; }`;
 

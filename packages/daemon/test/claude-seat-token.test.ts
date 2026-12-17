@@ -1,7 +1,7 @@
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
@@ -720,30 +720,25 @@ printf '%s|%s' "\${CLAUDE_CONFIG_DIR-}" "\${CLAUDE_CODE_OAUTH_TOKEN-absent}"
     expect(without.stdout).toBe("absent|fixture-key|fixture-auth|1");
   });
 
-  // NixOS, for one, has no /bin/cat. The step there reads the file with the pane's PATH `cat`. A step whose /bin/cat is
-  // renamed to a path that doesn't exist stands in for such a host wherever this test runs.
-  it("reads the file once with the cat on PATH where there is no /bin/cat, never with a shell function named cat", async () => {
-    const root = mkdtempSync(path.join(tmpdir(), "claude-seat-token-path-cat-")); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
-    const tokenFile = path.join(root, "claude-work.token"); writeFileSync(tokenFile, SYNTHETIC, { mode: 0o600 });
-    const bin = path.join(root, "bin"), empty = path.join(root, "empty"), calls = path.join(root, "cat-calls");
-    mkdirSync(bin); mkdirSync(empty);
-    writeFileSync(path.join(bin, "cat"), `#!/bin/sh\nprintf x >> ${shellQuote(calls)}\nPATH=${shellQuote(process.env.PATH ?? "/usr/bin:/bin")} exec cat "$@"\n`, { mode: 0o700 });
+  // NixOS, for one, has no /bin/cat. The step reads the file with the shell's own `read`, so no program at a fixed path
+  // or on the pane's PATH ever sees the token.
+  it("reads the file with no program, from a fixed path or PATH, so it works where there is no /bin/cat", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "claude-seat-token-read-")); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+    const bin = path.join(root, "bin"), calls = path.join(root, "calls"); mkdirSync(bin);
+    for (const name of ["cat", "head", "sed"]) writeFileSync(path.join(bin, name), `#!/bin/sh\nprintf '%s ' ${name} >> ${shellQuote(calls)}\n`, { mode: 0o700 });
     const report = `printf '%s' "\${CLAUDE_CODE_OAUTH_TOKEN-absent}"`;
-    const step = claudeSeatTokenStep({ label: "work", tokenFile }, shellQuote);
-    const noBinCat = step.replaceAll("/bin/cat", "/no-such-dir-openrig/cat");
-    expect(noBinCat).not.toBe(step);
-    const run = (command: string, pathDir: string) => exec("/bin/sh", ["-c", `cat() { printf shell-function; }; ${command} && ${report}`], { env: { PATH: pathDir }, timeout: 5000 });
+    const run = (tokenFile: string) => exec("/bin/sh", ["-c", `cat() { printf shell-function; }; ${claudeSeatTokenStep({ label: "work", tokenFile }, shellQuote)} && ${report}`], { env: { PATH: bin }, timeout: 5000 });
 
-    expect((await run(noBinCat, bin)).stdout).toBe(SYNTHETIC);
-    expect(readFileSync(calls, "utf8")).toBe("x");
-    // With no cat anywhere, Claude starts on its stored login and the pane says so, as before, with no shell error.
-    const none = await run(noBinCat, empty);
+    expect(claudeSeatTokenStep({ label: "work", tokenFile: "/x" }, shellQuote)).not.toMatch(/\bcat\b/);
+    for (const contents of [SYNTHETIC, `${SYNTHETIC}\n`]) {
+      const tokenFile = path.join(root, "claude-work.token"); writeFileSync(tokenFile, contents, { mode: 0o600 });
+      expect((await run(tokenFile)).stdout).toBe(SYNTHETIC);
+    }
+    expect(existsSync(calls)).toBe(false);
+    // A missing file falls back as before: only the notice on stderr, no shell error.
+    const none = await run(path.join(root, "missing.token"));
     expect(none.stdout).toBe("absent");
     expect(none.stderr.trim().split("\n")).toEqual([expect.stringContaining("wasn't applied")]);
-    // Where /bin/cat exists, it is still the one that reads the file.
-    rmSync(calls, { force: true });
-    expect((await run(step, bin)).stdout).toBe(SYNTHETIC);
-    expect(existsSync(calls)).toBe(!existsSync("/bin/cat"));
   });
 
   // Each token here is named by where it comes from. A seat on its default login has no token of its own, and the daemon
