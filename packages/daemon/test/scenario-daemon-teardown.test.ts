@@ -169,10 +169,32 @@ describe.skipIf(!hasTmux || process.platform === "win32")("scenario daemon teard
     }
   });
 
+  // A changed process takes its branch with it: what runs under it isn't known to be this run's, whatever its own identity.
+  it("does not signal what runs under a listed process that has changed", async () => {
+    const launcher = spawn("sh", ["-c", "sh -c 'sleep 60 & wait' & wait"], { stdio: "ignore" });
+    const sent: number[] = [];
+    const found: number[] = [];
+    try {
+      await sleep(500);
+      const middle = Number(spawnSync("pgrep", ["-P", String(launcher.pid)], { encoding: "utf8" }).stdout.split("\n")[0]);
+      found.push(middle, Number(spawnSync("pgrep", ["-P", String(middle)], { encoding: "utf8" }).stdout.split("\n")[0]));
+      let reads = 0;
+      // Only the middle process changes. Its child keeps a stable identity.
+      const identify = (pid: number) => pid === middle ? `token-${++reads}` : `stable-${pid}`;
+      endStart(launcher, identify, (pid) => { sent.push(pid); });
+      expect(found.every((pid) => pid > 0)).toBe(true);
+      expect(sent).toEqual([launcher.pid, launcher.pid]);
+    } finally {
+      for (const pid of found) if (pid) try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+      launcher.kill("SIGKILL");
+    }
+  });
+
   // The tmux cleanup client can fail or run out of time. The socket path then stays, for what it still names.
   describe.each([
     ["a client that fails", "echo 'tmux: unexpected failure' >&2\nexit 3"],
     ["a delayed client", "sleep 6"],
+    ["a client refused the socket", "echo 'error connecting to /x/s (Permission denied)' >&2\nexit 1"],
   ])("with %s", (_name, script) => {
     it("does not report the tmux server ended", () => {
       const root = mkdtempSync(join(tmpdir(), "sd-"));

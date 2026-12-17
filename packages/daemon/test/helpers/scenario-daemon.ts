@@ -125,18 +125,26 @@ export function endStart(
   signal: (pid: number, signal: NodeJS.Signals) => void = send,
 ): void {
   if (!launcher?.pid || launcher.exitCode !== null || launcher.signalCode !== null) return;
-  const tree: Array<{ pid: number; token: string | undefined }> = [{ pid: launcher.pid, token: identify(launcher.pid) }];
-  const still = ({ pid, token }: { pid: number; token: string | undefined }) => token !== undefined && identify(pid) === token;
+  // The launcher is this process's own child object, so it's trusted; every other process must read as it was listed.
+  const tree: Array<{ pid: number; token: string | undefined; own?: boolean }> = [
+    { pid: launcher.pid, token: identify(launcher.pid), own: true },
+  ];
+  const still = ({ pid, token, own }: { pid: number; token: string | undefined; own?: boolean }) =>
+    own || (token !== undefined && identify(pid) === token);
+  const confirmed: typeof tree = [];
   try {
     for (let i = 0; i < tree.length; i++) {
-      if (still(tree[i]!)) signal(tree[i]!.pid, "SIGSTOP");
+      // A process that no longer reads as listed is dropped with its whole branch: what's under it isn't this run's.
+      if (!still(tree[i]!)) continue;
+      confirmed.push(tree[i]!);
+      signal(tree[i]!.pid, "SIGSTOP");
       for (const line of execFileSync("ps", ["-A", "-o", "pid=,ppid="], { encoding: "utf8", timeout: 2_000 }).split("\n")) {
         const [pid, parent] = line.trim().split(/\s+/).map(Number);
         if (parent === tree[i]!.pid && pid) tree.push({ pid, token: identify(pid) });
       }
     }
   } catch { /* no ps: the start command itself is still ended */ }
-  for (const each of tree.reverse()) if (still(each)) signal(each.pid, "SIGKILL");
+  for (const each of confirmed.reverse()) if (still(each)) signal(each.pid, "SIGKILL");
 }
 
 /** The child a pending start's reservation names, if its start token and pid namespace still read as recorded. */
@@ -153,7 +161,7 @@ function reservedChild(openrigHome: string): number | undefined {
 /** Whether a `tmux kill-server` left no server on the socket: it ran and succeeded, or found no server to end. */
 function serverEnded(result: ReturnType<typeof spawnSync>): boolean {
   if (result.error || result.signal) return false; // didn't start, timed out or was cut off: the server may still be up
-  return result.status === 0 || /no server running|error connecting to|No such file or directory/i.test(String(result.stderr ?? ""));
+  return result.status === 0 || /no server running|\(No such file or directory\)/i.test(String(result.stderr ?? ""));
 }
 
 /**
