@@ -173,12 +173,31 @@ export function watchReservation(openrigHome: string, into: { reservation?: Rese
   return () => clearInterval(timer);
 }
 
-/** The daemon this start published, as the reservation identified it: daemon.json must name the reserved child. The
- *  token is the one the CLI recorded for it, never one read from whichever process holds the PID now. */
-export function publishedDaemon(openrigHome: string, reserved: Reservation | undefined): OwnedProcesses["daemon"] {
+/** The pids listening on a TCP port on this machine (`lsof`; none where it isn't there). */
+export function listeningOn(port: number): number[] {
+  try {
+    return execFileSync("lsof", ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN", "-Fp"], { encoding: "utf8", timeout: 3_000, stdio: ["ignore", "pipe", "ignore"] })
+      .split("\n").filter((line) => line.startsWith("p")).map((line) => Number(line.slice(1))).filter((pid) => pid > 1);
+  } catch { return []; }
+}
+
+/** The daemon this start published. The reservation identified it while the start ran, so the token is the one the CLI
+ *  recorded for it, never one read from whichever process holds the PID now. If the poll never caught the reservation
+ *  (the CLI removes it when the start returns), the daemon is taken only if daemon.json's pid is the process listening
+ *  on this run's own port: a bystander that has since taken a recycled PID can't be that, and the token is read now,
+ *  while the daemon is up. */
+export function publishedDaemon(
+  openrigHome: string,
+  reserved: Reservation | undefined,
+  port?: number,
+  listeners: (port: number) => number[] = listeningOn,
+): OwnedProcesses["daemon"] {
   try {
     const { pid } = JSON.parse(readFileSync(join(openrigHome, "daemon.json"), "utf8"));
-    return reserved && pid === reserved.pid ? { pid, startToken: reserved.startToken } : undefined;
+    if (reserved) return pid === reserved.pid ? { pid, startToken: reserved.startToken } : undefined;
+    if (port === undefined || !Number.isSafeInteger(pid) || !listeners(port).includes(pid)) return undefined;
+    const startToken = processStartToken(pid);
+    return startToken ? { pid, startToken } : undefined;
   } catch { return undefined; }
 }
 
@@ -348,7 +367,7 @@ export async function spawnScenarioDaemon(
         );
       }
     } finally { unwatch(); }
-    owned.daemon = publishedDaemon(scaffold.openrigHome, seen.reservation);
+    owned.daemon = publishedDaemon(scaffold.openrigHome, seen.reservation, port);
   };
   const baseUrl = `http://127.0.0.1:${port}`;
   const killProc = async () => {
