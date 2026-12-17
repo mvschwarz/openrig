@@ -276,7 +276,8 @@ export class BootstrapOrchestrator {
               if (replacingOwnTarget && tmux?.probeSession) {
                 // The instantiator repeats this under its name lock. This early
                 // read keeps a known-live or uncertain old session's files intact.
-                const stopped = await confirmStoppedGenerations(this.deps.db, context.existing.map(rig => rig.rigId), tmux.probeSession.bind(tmux));
+                const stopped = await confirmStoppedGenerations(this.deps.db, context.existing.map(rig => rig.rigId), tmux.probeSession.bind(tmux),
+                  opts.mode === "apply" ? tmux.startServer?.bind(tmux) : undefined);
                 if (!stopped.ok) {
                   const message = `Could not confirm the existing team is stopped: ${stopped.reason}. No target files were written and no team was created.`;
                   stages.push({ stage: "import_rig", status: "failed", detail: { code: "generation_unconfirmed", message } });

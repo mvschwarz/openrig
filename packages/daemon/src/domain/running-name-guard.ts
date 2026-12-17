@@ -1,5 +1,7 @@
 import type Database from "better-sqlite3";
-import { probeShowsNoServer } from "../adapters/tmux.js";
+import { isMissingTmuxServer, probeShowsNoServer, type SessionProbe } from "../adapters/tmux.js";
+import { readProcessTable, type ProcessTableRow } from "./process-table.js";
+import { noTmuxServerRunning } from "./reconciler.js";
 
 /**
  * S5b (OPR.0.5.4.11) — the running-name guard, the FLOOR against duplicate rig
@@ -85,13 +87,21 @@ export type StoppedGenerationsVerdict =
  * launch uses, "no server running". Any other probe result is uncertainty, not absence. This is a
  * generation-management rule for the daemon's own tmux namespace, not proof that no process is alive.
  * `probe` is undefined when the adapter cannot probe; the caller then keeps its existing behavior.
+ * With `startServer`, a missing socket file (a reboot's /tmp cleanup removes it) gets the keep_alive reconcile's answer:
+ * when the process table shows no tmux server, start only an empty server on the launch socket and probe again for
+ * positive absence. A server that only lost its socket keeps running seats, and an empty server beside it would
+ * "prove" them absent; a refused connection may be a server in trouble. Both keep refusing.
  */
 export async function confirmStoppedGenerations(
   db: Database.Database,
   unarchivedRigIds: string[],
-  probe: (sessionName: string) => Promise<{ state: string; cause?: string }>,
+  probe: (sessionName: string) => Promise<SessionProbe>,
+  startServer?: () => Promise<{ ok: boolean }>,
+  readProcesses: () => Promise<ProcessTableRow[]> = readProcessTable,
 ): Promise<StoppedGenerationsVerdict> {
   const running = makeRunningSessionCounter(db);
+  const socketFileMissing = (probe: SessionProbe) =>
+    probe.state === "transport_unavailable" && isMissingTmuxServer(probe) && /No such file or directory/.test(probe.cause);
   for (const rigId of unarchivedRigIds) {
     if (running(rigId) > 0) return { ok: false, rigId, reason: "it has a running session" };
     const names = (db.prepare(`
@@ -99,9 +109,13 @@ export async function confirmStoppedGenerations(
       UNION SELECT s.session_name FROM sessions s JOIN nodes n ON n.id = s.node_id WHERE n.rig_id = ?
     `).all(rigId, rigId) as Array<{ name: string }>).map((row) => row.name);
     for (const name of names) {
-      let result: { state: string; cause?: string };
+      let result: SessionProbe;
       try {
         result = await probe(name);
+        if (startServer && socketFileMissing(result)
+          && await noTmuxServerRunning(() => readProcesses().catch(() => null)) && (await startServer()).ok) {
+          result = await probe(name);
+        }
       } catch (err) {
         return { ok: false, rigId, reason: `tmux could not check session ${name}: ${(err as Error).message}` };
       }

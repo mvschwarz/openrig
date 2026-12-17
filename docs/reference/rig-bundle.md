@@ -424,8 +424,10 @@ Each error lists its fixes; the compatibility error also names `--skip-version-c
 For a pod-aware (schema version 2) bundle, installing a team whose rig name matches a stopped team replaces it: the
 earlier team is archived when the new one is created, and the result gives the `rig unarchive <id>` command that
 restores it. If OpenRig cannot confirm the earlier team is stopped, install refuses with `generation_unconfirmed` and
-creates no replacement team. For an install into that team's own install folder, OpenRig makes this check before
-writing any files; for any other target, bundle files already copied there stay.
+creates no replacement team. When tmux's socket file is gone (a reboot cleared `/tmp`) and no tmux server process
+is running, an install that applies first starts an empty tmux server and confirms from it that the earlier team's
+sessions are gone. For an install into that team's own install folder, OpenRig makes this check before writing any
+files; for any other target, bundle files already copied there stay.
 
 A legacy (schema version 1) bundle does not replace a stopped team. Its approved external and package install steps run
 first, and then its rig-name check fails preflight with "Rig name '<name>' already exists".

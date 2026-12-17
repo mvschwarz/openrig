@@ -34,7 +34,10 @@ function runtimeAdapter(launchOk = true): RuntimeAdapter {
   } as unknown as RuntimeAdapter;
 }
 
-function setup(probe: Probe | undefined, opts: { launchOk?: boolean; attention?: boolean } = {}) {
+function setup(probe: Probe | undefined, opts: {
+  launchOk?: boolean; attention?: boolean;
+  startServer?: () => Promise<{ ok: boolean }>; processes?: Array<{ pid: number; executableName: string }> | null;
+} = {}) {
   const db = createFullTestDb();
   const rigRepo = new RigRepository(db);
   const sessionRegistry = new SessionRegistry(db);
@@ -50,7 +53,12 @@ function setup(probe: Probe | undefined, opts: { launchOk?: boolean; attention?:
     getPanePid: vi.fn(async () => 4242), getPaneCommand: vi.fn(async () => "claude"),
     sendKeys: vi.fn(async () => ({ ok: true as const })),
     ...(probe ? { probeSession: vi.fn(probe) } : {}),
+    ...(opts.startServer ? { startServer: vi.fn(opts.startServer) } : {}),
   } as unknown as TmuxAdapter;
+  const readProcesses = vi.fn(async () => {
+    if (opts.processes === null) throw new Error("ps failed");
+    return opts.processes ?? [];
+  });
   const startupOrchestrator = new StartupOrchestrator({ db, sessionRegistry, eventBus, tmuxAdapter: tmux, sleep: async () => {} });
   if (opts.attention) {
     startupOrchestrator.startNode = async (input) => {
@@ -68,6 +76,7 @@ function setup(probe: Probe | undefined, opts: { launchOk?: boolean; attention?:
     },
     adapters: { "claude-code": runtimeAdapter(opts.launchOk ?? true) },
     tmuxAdapter: tmux,
+    readProcesses,
   } as never);
   /** The first `rig up`, then the seats' server died and reconcile marked the session detached. */
   const priorGeneration = (status: "detached" | "running" = "detached") => {
@@ -85,7 +94,7 @@ function setup(probe: Probe | undefined, opts: { launchOk?: boolean; attention?:
   } as RigSpec);
   const archivedAt = (id: string) => (db.prepare("SELECT archived_at FROM rigs WHERE id = ?").get(id) as { archived_at: string | null } | undefined)?.archived_at;
   const rigsNamed = () => (db.prepare("SELECT id, archived_at FROM rigs WHERE name = 'test-rig' ORDER BY created_at").all() as Array<{ id: string; archived_at: string | null }>);
-  return { db, rigRepo, inst, tmux, priorGeneration, yaml, archivedAt, rigsNamed };
+  return { db, rigRepo, inst, tmux, priorGeneration, yaml, archivedAt, rigsNamed, startServer: (tmux as { startServer?: unknown }).startServer };
 }
 
 describe("#141 explicit YAML import over a stopped same-name generation", () => {
@@ -118,6 +127,51 @@ describe("#141 explicit YAML import over a stopped same-name generation", () => 
 
     expect(result).toMatchObject({ ok: false, code: "generation_unconfirmed" });
     expect(!result.ok && "message" in result && result.message).toContain(oldId);
+    expect(f.rigsNamed()).toEqual([{ id: oldId, archived_at: null }]);
+    f.db.close();
+  });
+
+  const socketGone = { state: "transport_unavailable", cause: "error connecting to /tmp/tmux-1001/default (No such file or directory)" };
+  const tmuxServer = { pid: 812, executableName: "tmux: server" };
+
+  it("after a reboot removed the socket, with no tmux server running, starts an empty one and archives on positive absence", async () => {
+    const answers = [socketGone, { state: "absent" }];
+    const f = setup(async () => answers.shift() ?? socketGone, { startServer: async () => ({ ok: true }) });
+    const oldId = f.priorGeneration();
+    const result = await f.inst.instantiate(f.yaml, RIG_ROOT);
+
+    expect(result.ok).toBe(true);
+    expect(f.archivedAt(oldId)).not.toBeNull();
+    expect(f.startServer).toHaveBeenCalledTimes(1);
+    f.db.close();
+  });
+
+  it.each([
+    ["the server does not start", [socketGone], { ok: false }],
+    ["the session is there once the server answers", [socketGone, { state: "present" }], { ok: true }],
+    ["the socket still cannot be reached", [socketGone, socketGone], { ok: true }],
+  ] as Array<[string, Array<{ state: string; cause?: string }>, { ok: boolean }]>)("after a reboot removed the socket, keeps the prior generation when %s", async (_label, answers, started) => {
+    const f = setup(async () => answers.shift() ?? socketGone, { startServer: async () => started });
+    const oldId = f.priorGeneration();
+    const result = await f.inst.instantiate(f.yaml, RIG_ROOT);
+
+    expect(result).toMatchObject({ ok: false, code: "generation_unconfirmed" });
+    expect(f.rigsNamed()).toEqual([{ id: oldId, archived_at: null }]);
+    f.db.close();
+  });
+
+  it.each([
+    ["a tmux server still runs without its socket", socketGone, [tmuxServer]],
+    ["the process table cannot be read", socketGone, null],
+    ["the connection is refused", { state: "transport_unavailable", cause: "error connecting to /tmp/tmux-1001/default (Connection refused)" }, []],
+    ["permission is denied", { state: "transport_unavailable", cause: "error connecting to /tmp/tmux-1001/default (Permission denied)" }, []],
+  ] as Array<[string, { state: string; cause?: string }, Array<{ pid: number; executableName: string }> | null]>)("starts no server and keeps the prior generation when %s", async (_label, answer, processes) => {
+    const f = setup(async () => answer, { startServer: async () => ({ ok: true }), processes });
+    const oldId = f.priorGeneration();
+    const result = await f.inst.instantiate(f.yaml, RIG_ROOT);
+
+    expect(f.startServer).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ ok: false, code: "generation_unconfirmed" });
     expect(f.rigsNamed()).toEqual([{ id: oldId, archived_at: null }]);
     f.db.close();
   });
