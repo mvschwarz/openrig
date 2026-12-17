@@ -1415,17 +1415,20 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
     };
 
     // #4712: a blocked row that waits on a loop of rows blocked on each other, without being in it. No row in the loop
-    // releases another, so this row never resumes. The evidence is the latest change on this row or on any row from its
-    // blocker through the loop, so a loop that clears and forms again downstream of an unchanged row is newer evidence.
+    // releases another, so this row never resumes. The evidence is the latest change on this row or on any row of its
+    // whole dependency path (from its blocker, through the rows leading into the loop, round the loop), so a loop that
+    // clears and forms again downstream of an unchanged row, or through an intermediate row re-parked back into it, is
+    // newer evidence. A row whose own timer or watchdog is still live has a backstop that wakes its owner: not reported.
     // Same age floor as an unconsumed wait, so a loop that one of its owners breaks at once is not reported; the floor
     // gates only a first report: an open finding stays while the loop does (a note on a row doesn't lift it).
     const loopCandidate = (qitemId: string, initialReport = true): Candidate | null => {
       const row = indexed(() => deps.queueRepo.getById(qitemId, { waiting: false }));
       if (!row || isSweepExempt(row) || row.state !== "blocked") return null;
-      const loop = deps.queueRepo.getParkWakeStatus(qitemId)?.blockerLoop;
-      if (!loop || loop.includes(row.qitemId)) return null;
+      const wake = deps.queueRepo.getParkWakeStatus(qitemId);
+      const loop = wake?.blockerLoop;
+      if (!wake || wake.live || !loop || loop.includes(row.qitemId)) return null;
       const evidenceAt = latestIso(lastMeaningfulTransition(deps.db, row.qitemId)?.at, row.tsUpdated,
-        ...[...new Set(loop)].map((id) => lastMeaningfulTransition(deps.db, id)?.at));
+        ...(wake.blockerPath ?? loop).map((id) => lastMeaningfulTransition(deps.db, id)?.at));
       if (initialReport && now.getTime() - Date.parse(evidenceAt) <= resolvePickupThresholdMinutes() * 60_000) return null;
       return { kind: "blocker-loop", row, route: resolveOrch(row.destinationSession, row) ?? row.sourceSession,
         ageMinutes: wholeMinutesSince(evidenceAt, now), evidenceAt,
