@@ -814,7 +814,12 @@ These routes use the existing terminal bearer token.
    The preview also returns `savedSettings`: for `model`, `effort`, `cwd` and `codexProfile`, the value the
    snapshot saved for the seat (`saved`), the value this resume passes (`applied`) and whether they match (`matches`), with
    `allMatch`. It compares OpenRig's saved records (`basis: "snapshot_seat_record"`), not what the original
-   process ran; `null` passes none, so the runtime's default applies. The runtime home stays under `settingsSource`.
+   process ran. For `model`, `effort` and `codexProfile`, `null` passes none, so the runtime's default applies.
+   The applied `cwd` is never `null`. A seat with no cwd resumes in `"."`, the daemon's own working directory, which the
+   seat's terminal starts in, and the resume passes `"."` to the runtime. `cwd.saved` stays the saved record, `null`
+   when the snapshot saved none. `cwd.matches` treats an absent cwd as `"."` and otherwise compares the recorded folder
+   strings, so a seat with no cwd saved and none now matches, and a different saved folder cleared since doesn't.
+   `settingsSource.cwd` names the seat's own cwd, `null` when it has none. The runtime home stays under `settingsSource`.
 
    Add `keepModel=<model>` to launch a model for this attempt only, such as the one the original process ran. The
    preview then reports `settingsSource.model` as `{ "value": <model>, "source": "kept_for_this_launch",
