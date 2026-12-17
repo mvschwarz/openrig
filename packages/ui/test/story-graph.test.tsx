@@ -125,6 +125,26 @@ describe("StoryGraph", () => {
     expect(setSelection).toHaveBeenCalledWith({ type: "file", data: { path: artifact, absolutePath: artifact } });
   });
 
+  it("opens each path in quoted prose separately", () => {
+    const setSelection = vi.fn();
+    const paths = ["/work/a.md", "/work/b.md", "C:\\work\\c.png", "\\\\?\\UNC\\host\\share\\d.png"];
+    const body = `"${paths[0]} and ${paths[1]}" '${paths[2]}, ${paths[3]}'`;
+    const forest = buildStoryForest([qitem({ qitemId: "quoted-prose", body })]);
+    const { getByTestId, getAllByTestId } = render(<DrawerSelectionContext.Provider value={{ selection: null, setSelection }}><StoryGraph forest={forest} /></DrawerSelectionContext.Provider>);
+    fireEvent.click(getByTestId("story-row-quoted-prose"));
+    expect(getAllByTestId(/^story-artifact-/)).toHaveLength(paths.length);
+    for (const path of paths) fireEvent.click(getByTestId(`story-artifact-${path}`));
+    expect(setSelection.mock.calls).toEqual(paths.map(path => [{ type: "file", data: { path, absolutePath: path } }]));
+  });
+
+  it("finds the real artifact after an extensionless Unicode run", () => {
+    const body = "中".repeat(8_000) + " /work/real.md";
+    const forest = buildStoryForest([qitem({ qitemId: "long-prose", body })]);
+    const { getByTestId, getAllByTestId } = render(<StoryGraph forest={forest} />);
+    fireEvent.click(getByTestId("story-row-long-prose"));
+    expect(getAllByTestId(/^story-artifact-/)).toEqual([getByTestId("story-artifact-/work/real.md")]);
+  });
+
   // Guard B2 (round 2) — through the DRAWER PATH: "Open full queue item" must carry
   // the full detail (chain + the omitted non-row fields claimedAt/targetRepo + fullDetail).
   it("Open full queue item carries the full detail into the drawer selection", () => {

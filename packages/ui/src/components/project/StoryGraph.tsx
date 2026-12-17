@@ -65,15 +65,43 @@ function nodeStroke(node: StoryNode): string {
  *  band when none are present (never fabricate outputs). */
 function extractArtifacts(body: string): string[] {
   const refs = new Set<string>();
-  // A URL is consumed whole and skipped. An unquoted path may start with a device (\\?\C:\, \\?\UNC\) or drive
-  // prefix; a drive letter must start a word, so a prose label such as "Artifact:" stays out of the path.
-  const pattern = /(["'`])((?:\/|[A-Za-z]:[\\/]|\\\\)[^"'`\r\n]+\.(?:ts|tsx|js|jsx|md|png|jpg|gif|mp4|patch|diff|json|yaml|yml|sql|css|html))\1|(?<![\p{L}\p{N}_])[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s"'`]*|(?:\\\\\?\\(?:[A-Za-z]:|UNC)\\|(?<![\p{L}\p{N}_])[A-Za-z]:[\\/])?[\p{L}\p{N}_./\\-]+\.(?:ts|tsx|js|jsx|md|png|jpg|gif|mp4|patch|diff|json|yaml|yml|sql|css|html)\b/gu;
-  for (const match of body.matchAll(pattern)) {
-    const ref = match[2] ?? match[0];
-    if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(ref)) continue;
-    refs.add(ref);
-    if (refs.size === 6) break;
+  const extension = /\.(?:tsx?|jsx?|md|png|jpg|gif|mp4|patch|diff|json|ya?ml|sql|css|html)\b/g;
+  const absoluteStart = /^(?:\/|[A-Za-z]:[\\/]|\\\\)/;
+  // Consume each candidate once, then look for its last supported extension.
+  // Consume URLs whole, and keep a prose label out of a drive-letter prefix.
+  const candidates = /(?<![\p{L}\p{N}_])([A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s"'\x60]*)|(?:\\\\\?\\(?:[A-Za-z]:|UNC)\\|(?<![\p{L}\p{N}_])[A-Za-z]:[\\/])?[\p{L}\p{N}_./\\-]+/gu;
+  const artifactEnd = (text: string) => {
+    let end = 0;
+    for (const suffix of text.matchAll(extension)) {
+      if (suffix.index > 0) end = suffix.index + suffix[0].length;
+    }
+    return end;
+  };
+  const recordCandidates = (text: string) => {
+    for (const [candidate, url] of text.matchAll(candidates)) {
+      if (url) continue;
+      const end = artifactEnd(candidate);
+      if (end) refs.add(candidate.slice(0, end));
+    }
+  };
+
+  const quotes = /(["'\x60])([^"'\x60\r\n]*)\1/g;
+  let offset = 0;
+  for (const match of body.matchAll(quotes)) {
+    recordCandidates(body.slice(offset, match.index));
+    const quoted = match[2]!;
+    // A whole quoted absolute path can contain spaces. A second absolute file
+    // token inside the quote makes the span prose, so scan it as separate paths.
+    const singlePath = absoluteStart.test(quoted) && artifactEnd(quoted) === quoted.length &&
+      !Array.from(quoted.matchAll(candidates)).some(path =>
+        path.index > 0 && /[\s,;]/.test(quoted[path.index - 1]!) && absoluteStart.test(path[0]) &&
+        artifactEnd(path[0]) > 0 && artifactEnd(quoted.slice(0, path.index)) > 0,
+      );
+    if (singlePath) refs.add(quoted);
+    else recordCandidates(quoted);
+    offset = match.index + match[0].length;
   }
+  recordCandidates(body.slice(offset));
   return [...refs];
 }
 
@@ -140,13 +168,13 @@ export function StoryGraph({ forest }: { forest: StoryForest }) {
   // (54px) plus, when expanded, a detail panel. Heights drive the gutter SVG so
   // the continuous lanes reflow on expand/collapse.
   const layout = useMemo(() => {
-    const rows: { node: StoryNode; topY: number; centerY: number; height: number; isExpanded: boolean }[] = [];
+    const rows: { node: StoryNode; topY: number; centerY: number; height: number; artifacts: string[] | null }[] = [];
     let y = 0;
     for (const node of forest.nodes) {
-      const isExpanded = expanded.has(node.qitemId);
-      const detailH = isExpanded ? estimateDetailHeight(node) : 0;
+      const artifacts = expanded.has(node.qitemId) ? extractArtifacts(node.body) : null;
+      const detailH = artifacts ? estimateDetailHeight(artifacts.length > 0) : 0;
       const height = TOPLINE_H + detailH;
-      rows.push({ node, topY: y, centerY: y + TOPLINE_H / 2, height, isExpanded });
+      rows.push({ node, topY: y, centerY: y + TOPLINE_H / 2, height, artifacts });
       y += height;
     }
     return { rows, totalH: y };
@@ -231,7 +259,8 @@ export function StoryGraph({ forest }: { forest: StoryForest }) {
             </svg>
           </div>
           <div className="sg-rows">
-            {layout.rows.map(({ node, isExpanded }) => {
+            {layout.rows.map(({ node, artifacts }) => {
+              const isExpanded = artifacts !== null;
               const badge = stateBadge(node);
               const ownerLabel = node.isHumanOrigin
                 ? `${shortSeat(node.sourceSession)} → ${shortSeat(node.destinationSession)}`
@@ -257,7 +286,7 @@ export function StoryGraph({ forest }: { forest: StoryForest }) {
                     <span className="sg-cell sg-date">{formatStoryDate(node.tsCreated)}</span>
                     <span className="sg-cell sg-qid">{node.qitemId}</span>
                   </button>
-                  {isExpanded ? <StoryDetail node={node} forest={forest} /> : null}
+                  {artifacts ? <StoryDetail node={node} forest={forest} artifacts={artifacts} /> : null}
                 </div>
               );
             })}
@@ -272,14 +301,12 @@ export function StoryGraph({ forest }: { forest: StoryForest }) {
  *  estimate is intentionally generous; the real DOM height may differ slightly
  *  but the lane geometry stays continuous because every node's centerY is on its
  *  54px topline. */
-function estimateDetailHeight(node: StoryNode): number {
-  const hasArtifacts = extractArtifacts(node.body).length > 0;
+function estimateDetailHeight(hasArtifacts: boolean): number {
   // context (~36) + lineage band (~34) + optional artifacts (~34) + meta (~40) + padding
   return 36 + 34 + (hasArtifacts ? 34 : 0) + 40 + 22;
 }
 
-function StoryDetail({ node, forest }: { node: StoryNode; forest: StoryForest }) {
-  const artifacts = extractArtifacts(node.body);
+function StoryDetail({ node, forest, artifacts }: { node: StoryNode; forest: StoryForest; artifacts: string[] }) {
   const byId = useMemo(() => new Map(forest.nodes.map((n) => [n.qitemId, n])), [forest.nodes]);
   // Lineage chain: resolved ancestors (root->parent) -> self -> forward (handedOffTo / children).
   const ancestors = node.chain.filter((id) => byId.has(id));
