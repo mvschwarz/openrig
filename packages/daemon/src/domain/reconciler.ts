@@ -347,7 +347,7 @@ function isRecordedProcess(row: Pick<ProcessTableRow, "startedAt">, observedAt: 
 /** #2940: positive proof that no tmux server runs: the process table can be read and shows none. Conservative: any
  *  server counts, whatever its socket or user (on Linux tmux names it `tmux: server`; elsewhere it keeps the name
  *  `tmux`, which a client has too). */
-export async function noTmuxServerRunning(processes: () => Promise<ProcessTableRow[] | null>): Promise<boolean> {
+async function noTmuxServerRunning(processes: () => Promise<ProcessTableRow[] | null>): Promise<boolean> {
   const rows = await processes();
   return !!rows && !rows.some((row) => row.executableName === "tmux: server" || row.executableName === "tmux");
 }

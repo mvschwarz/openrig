@@ -37,7 +37,7 @@ function runtimeAdapter(launchOk = true): RuntimeAdapter {
 function setup(probe: Probe | undefined, opts: {
   launchOk?: boolean; attention?: boolean;
   startServer?: () => Promise<{ ok: boolean }>;
-  processes?: Array<{ pid: number; executableName: string }> | null; hiddenPids?: number[];
+  processes?: Array<{ pid: number; executableName: string }> | null | "incomplete"; hiddenPids?: number[];
 } = {}) {
   const db = createFullTestDb();
   const rigRepo = new RigRepository(db);
@@ -58,6 +58,7 @@ function setup(probe: Probe | undefined, opts: {
   } as unknown as TmuxAdapter;
   const readProcessCensus = vi.fn(async () => {
     if (opts.processes === null) throw new Error("ps failed");
+    if (opts.processes === "incomplete") return null;
     return { rows: opts.processes ?? [], permissionHiddenPids: opts.hiddenPids ?? [] };
   });
   const startupOrchestrator = new StartupOrchestrator({ db, sessionRegistry, eventBus, tmuxAdapter: tmux, sleep: async () => {} });
@@ -165,9 +166,11 @@ describe("#141 explicit YAML import over a stopped same-name generation", () => 
     ["a tmux server still runs without its socket", socketGone, [tmuxServer]],
     ["the process table cannot be read", socketGone, null],
     ["the census hides a process from this user", socketGone, [], [4711]],
+    ["the census cannot show every process (hidepid)", socketGone, "incomplete"],
+    ["a tmux client still runs", socketGone, [{ pid: 813, executableName: "tmux: client" }]],
     ["the connection is refused", { state: "transport_unavailable", cause: "error connecting to /tmp/tmux-1001/default (Connection refused)" }, []],
     ["permission is denied", { state: "transport_unavailable", cause: "error connecting to /tmp/tmux-1001/default (Permission denied)" }, []],
-  ] as Array<[string, { state: string; cause?: string }, Array<{ pid: number; executableName: string }> | null, number[]?]>)("starts no server and keeps the prior generation when %s", async (_label, answer, processes, hiddenPids) => {
+  ] as Array<[string, { state: string; cause?: string }, Array<{ pid: number; executableName: string }> | null | "incomplete", number[]?]>)("starts no server and keeps the prior generation when %s", async (_label, answer, processes, hiddenPids) => {
     const f = setup(async () => answer, { startServer: async () => ({ ok: true }), processes, hiddenPids });
     const oldId = f.priorGeneration();
     const result = await f.inst.instantiate(f.yaml, RIG_ROOT);
