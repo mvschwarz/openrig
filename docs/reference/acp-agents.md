@@ -161,6 +161,7 @@ rig exec run <row> --harness claude --plan       # what would run, with versions
 rig exec run <row> --harness claude [--wait]     # start it; --wait waits here for the outcome
 rig exec run <row> --cwd /workspace -- cursor-agent acp
 rig exec status <runId|row>                      # state, outcome, usage and cost, and what still runs
+rig exec status <runId> <otherRunId> --json       # status records in argument order
 rig exec history --json                         # this rig's exec runs, newest first
 rig exec run <row> --from-run <runId> --wait       # another turn in the recorded native session
 rig exec cancel <runId>
@@ -171,6 +172,10 @@ rig exec cancel <runId>
   The row gets the same notes as with `rig acp run`.
 - **One run per row.** Running it again returns the row's run, still going or ended, instead of sending the task
   twice. `--again` starts another turn once that run has ended.
+- **Check several runs.** Pass run IDs, row IDs, or a mix to `rig exec status`. With `--json`, one argument
+  returns one record and multiple arguments return an array in argument order. An unknown ID or a failure
+  to reconcile a run is reported on stderr and gives exit code 1. In a batch its array entry is `null`
+  and the other results are still printed.
 - **Interrupted.** A run whose connector died without recording an outcome reads `interrupted`, outcome unknown, with
   one note on the row, the next time `status`, `run` or `--wait` looks at it. Whether any of the agent's processes
   remain is said there too.
