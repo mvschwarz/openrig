@@ -2061,6 +2061,13 @@ A seat can switch itself (its CLI may end when it retires; the daemon finishes).
       if (data["dryRun"]) {
         console.log("Costs:");
         for (const cost of (data["costs"] as string[] | undefined) ?? []) console.log(`  - ${cost}`);
+        const children = data["retiringChildProcesses"] as Array<{ pid: number; name: string }> | null | undefined;
+        if (children === null) console.log("Child processes could not be verified. Retiring the old occupant can stop running work.");
+        else if (children?.length === 0) console.log("No child processes were observed under the verified occupant.");
+        else if (children?.length) {
+          console.log("Retiring the old occupant can stop these child processes:");
+          for (const child of children) console.log(`  - ${child.name} (PID ${child.pid})`);
+        }
       } else {
         for (const line of switchOutcomeLines(data)) console.log(line);
       }

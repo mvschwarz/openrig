@@ -49,6 +49,9 @@ import { seatCodexCorePluginDir, seatCorePluginDir, withPluginDirs } from "./cla
 import { retireSeatCoreSkillCopies } from "./seat-skill-storage.js";
 import { savedProjectionEntry } from "./projection-planner.js";
 import { planRuntimeSwitchMaterials, type RuntimeSwitchMaterials, type RuntimeSwitchMaterialsInput, type SwitchRuntime } from "./runtime-switch-materials.js";
+import { listNativeProcessCensus, retiringRuntimeProcess, verifyClaudePaneRuntime, verifyCodexPaneProcess, type NativeProcessRow } from "./native-process-lineage.js";
+import { readProcessChildrenNow } from "./process-table.js";
+import { descendants } from "./seat-restart-in-place.js";
 import { terminatePaneInPlace } from "./pane-cutover.js";
 import { inspectStartupStagedText, settleOwnStartupPaste, STARTUP_SUBMIT_CAPTURE_LINES, STARTUP_SUBMIT_RETRIES, waitForClaudeInputBox } from "./startup-submission-evidence.js";
 import { SEAT_FOLDER_ENV_NAMES, recordSeatFolderEnvInSession, seatFolderEnvWarning, seatFolderEnvWarningIn } from "./seat-launch-environment.js";
@@ -90,6 +93,8 @@ export interface SeatRuntimeSwitchDeps {
   discoveryRepo: DiscoveryRepository;
   eventBus: EventBus;
   tmuxAdapter: TmuxAdapter;
+  readProcessCensus?: typeof listNativeProcessCensus;
+  readProcessChildren?: typeof readProcessChildrenNow;
   queueRepo?: Pick<QueueRepository, "transferClaimsByGeneration" | "update">;
   runtimeAdapters?: Record<string, RuntimeAdapter>;
   sessionEnv?: Record<string, string | undefined>;
@@ -182,7 +187,9 @@ type RuntimeSwitchPermissionCheck =
 
 export type SetRuntimeResult =
   | RuntimeSwitchRefusal
-  | ({ ok: true; dryRun: true; changed: true; permissionCheck?: RuntimeSwitchPermissionCheck } & RuntimeSwitchPlan)
+  | ({ ok: true; dryRun: true; changed: true; permissionCheck?: RuntimeSwitchPermissionCheck;
+      /** Null when the old occupant or its process table could not be verified. */
+      retiringChildProcesses: Array<{ pid: number; name: string }> | null } & RuntimeSwitchPlan)
   /** The seat already runs that runtime and no settings were given: nothing to do. */
   | ({ ok: true; dryRun: boolean; changed: false } & Pick<RuntimeSwitchPlan, "seat" | "from" | "to">)
   | ({ ok: true; dryRun: false; changed: true; switchId: string; generation: string; previousGeneration: string;
@@ -448,10 +455,43 @@ export class SeatRuntimeSwitchService {
       const permissionCheck = target === "claude-code"
         ? await this.previewClaudePermission(node, sourceRuntime, selection, materials.settings.codexConfigProfile.value, accountBinding.accountHome)
         : undefined;
-      return { ok: true, dryRun: true, changed: true, ...plan, ...(permissionCheck ? { permissionCheck } : {}) };
+      const retiringChildProcesses = await this.previewRetiringChildren(node.id, sourceRuntime, sessionName!, binding!.tmuxPane!, predecessorGeneration!);
+      return { ok: true, dryRun: true, changed: true, ...plan, retiringChildProcesses, ...(permissionCheck ? { permissionCheck } : {}) };
     }
     return this.execute({ input: { ...input, reason }, node, seatRef, sessionName: sessionName!, predecessorPane: binding!.tmuxPane!,
       predecessorGeneration: predecessorGeneration!, target, materials, selection, plan, accountBinding, changesPiRuntime });
+  }
+
+  private async previewRetiringChildren(nodeId: string, runtime: string, session: string, pane: string, generation: string) {
+    if (runtime !== "codex" && runtime !== "claude-code") return null;
+    const { tmuxAdapter: tmux, sessionRegistry } = this.deps;
+    let rows: NativeProcessRow[] = [];
+    const read = { target: pane, tmux, listProcesses: async () => {
+      const sample = await (this.deps.readProcessCensus ?? listNativeProcessCensus)();
+      if (sample.permissionHiddenPids.length) throw new Error("Some processes are hidden from the daemon.");
+      rows = sample.rows;
+      return rows;
+    } };
+    const occupant = runtime === "codex"
+      ? await verifyCodexPaneProcess({ ...read, requireArgv: true })
+      : await verifyClaudePaneRuntime(read);
+    const root = occupant && retiringRuntimeProcess(rows, occupant, runtime);
+    if (!root) return null;
+    const children = descendants(rows, root.pid, []).filter(child => child.state !== "Z");
+    if (children.some(child => child.identityReadable === false)) return null;
+    const readChildren = this.deps.readProcessChildren ?? (process.platform === "linux" ? readProcessChildrenNow : undefined);
+    if (readChildren) {
+      const observed = new Map(rows.map(row => [row.pid, row.ppid]));
+      for (const parent of [root, ...children]) {
+        const pids = await readChildren(parent.pid).catch(() => null);
+        if (!pids || pids.some(pid => observed.get(pid) !== parent.pid)) return null;
+      }
+    }
+    const panes = await tmux.listPanes(session).catch(() => []);
+    const binding = sessionRegistry.getBindingForNode(nodeId);
+    if (panes.length !== 1 || panes[0]?.id !== pane || binding?.tmuxPane !== pane || binding.tmuxSession !== session
+      || sessionRegistry.currentOccupantTenure(nodeId)?.generationUuid !== generation) return null;
+    return children.map(child => ({ pid: child.pid, name: child.executableName || "unknown process" }));
   }
 
   private launchPermission(node: Pick<Node, "id" | "rigId">, target: SwitchRuntime, override: ReturnType<NativePermissionStore["launchOverride"]>) {
