@@ -11,11 +11,11 @@
   autocomplete GHOST TEXT in the input box, and a capture cannot show font
   color. Discriminators: cursor at the END of the text → possibly
   typed-and-left (staged); cursor at the BEGINNING → ghost text.
-  Behaviorally: an Enter that does not consume it → ghost. Misreading ghost
-  as staged (or vice versa) has caused real misdiagnoses — check the cursor
-  before you conclude anything about an un-submitted line.
-- **Text sitting AT the prompt = staged, not consumed.** The fix is one
-  Enter, never a re-send (a re-send delivers twice).
+  The cursor alone can't identify the active prompt. Never press Enter to
+  find out because you could approve a permission request.
+- **Confirmed staged text.** Send one Enter only when the pane clearly
+  shows the staged message at the input prompt and no permission or choice
+  prompt is open. Never re-send the text (a re-send delivers twice).
 - **The spinner renders ABOVE the input box.** A capture of fewer than ~20
   lines shows a bare prompt for a seat deep in work; never lower the line
   count to "simplify" a liveness read.
