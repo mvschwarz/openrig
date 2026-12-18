@@ -46,6 +46,13 @@ describe("normalizeCodexUsage (Codex 0.153.4 shapes)", () => {
     expect(r.readings[0]!.windows[0]).toEqual({ window: "primary", durationMins: 300, usedPercent: 41, resetsAt: at(120) });
   });
 
+  it("reports out-of-range reset timestamps as an unrecognized window", () => {
+    for (const reset of [1e20, -1e20]) {
+      const result = normalizeCodexUsage(ACCOUNT_ANSWER, rateLimitsAnswer({ primaryResets: reset }), T0);
+      expect(result).toEqual({ ok: false, detail: "bucket codex primary window has an unrecognized shape" });
+    }
+  });
+
   it("falls back to the single-bucket view when rateLimitsByLimitId is null", () => {
     const r = normalizeCodexUsage(ACCOUNT_ANSWER, rateLimitsAnswer({ byLimitId: false }), T0);
     expect(r.ok && r.readings.map((x) => x.identity.limitId)).toEqual(["codex"]);
@@ -139,6 +146,13 @@ describe("CodexUsageWindows: rows, failed refresh, identity, coalescing", () => 
     expect(row!.windows.every((x) => x.observedAt === T0 && x.freshness === "stale" && x.freshnessReason === `refresh failed at ${at(5)}; this reading is older`)).toBe(true);
     expect(row!.lastRefresh).toEqual({ at: at(5), outcome: "failed", reason: "timeout", detail: "codex app-server did not answer within 35000 ms" });
     expect(row!.currentAvailability).toBe("unknown");
+  });
+
+  it("keeps the prior reading when a reset timestamp is outside the Date range", async () => {
+    const s = scripted([okRead(rateLimitsAnswer({})), okRead(rateLimitsAnswer({ primaryResets: 1e20 }), at(2))]);
+    await s.windows.refresh();
+    expect((await s.windows.refresh()).refresh).toMatchObject({ outcome: "failed", reason: "unrecognized_shape" });
+    expect(s.windows.project(at(3))[0]!.observedAt).toBe(T0);
   });
 
   it("an unrecognized answer is a failed refresh too, and keeps the reading", async () => {
