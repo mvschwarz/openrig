@@ -350,7 +350,9 @@ Unknown: not said yet.
   allowance: its transcript bytes, or the tokens or percent of its context window in its usage samples
   (`--threshold-tokens`, `--threshold-percent`); it can also fire on the occupant's observed compaction count or on the floor in tokens after its latest compaction (`--threshold-compactions`, `--threshold-floor-tokens`), which read the observed compactions, not the current usage sample, and which need a recorded OpenRig launch of the seat (a seat adopted or attached without a recorded OpenRig launch has none: its watch says so once per occupant and doesn't act). On Claude Code 2.1.336 and later the percent is a share of the
   model's full window, so where Claude's auto-compact window is smaller it reads lower, and fires later, than Claude's
-  own compaction figure. For an allowance, see "A usage warning" above.
+  own compaction figure. The watchdog reads a current runner- or harness-reported context observation for the current
+  generation; a stale observation is reported as stale, not silently discarded, and a count without a known window
+  stays a token count. For an allowance, see "A usage warning" above.
 
 ## Recurring reminders for agents
 

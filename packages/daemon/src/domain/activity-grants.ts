@@ -16,11 +16,13 @@ const ulid = monotonicFactory();
 const TOKEN_PREFIX = "oag_";
 
 export type RunGrantBinding = { runtime: string; runner: number; pane: string; panePid: number };
+export type ActivityGrantScope = "runner" | "context_report";
 export type ActivityGrant = {
   runId: string | null;
   sessionId: string | null;
   activatedAt: string | null;
   binding: RunGrantBinding | null;
+  scope: ActivityGrantScope;
   grantId: string;
   nodeId: string;
   generation: string;
@@ -37,6 +39,7 @@ export class ActivityGrantError extends Error {
 }
 
 type Row = { grant_id: string; node_id: string; generation: string; issued_at: string; issued_by: string;
+  scope?: string | null;
   revoked_at: string | null; revoke_reason: string | null; run_id?: string | null; session_id?: string | null;
   activated_at?: string | null; binding_json?: string | null };
 
@@ -45,7 +48,7 @@ const sha256 = (token: string): string => createHash("sha256").update(token).dig
 function toGrant(row: Row): ActivityGrant {
   let binding: RunGrantBinding | null = null;
   try { binding = row.binding_json ? JSON.parse(row.binding_json) : null; } catch { /* unavailable */ }
-  return { runId: row.run_id ?? null, sessionId: row.session_id ?? null, activatedAt: row.activated_at ?? null, binding, grantId: row.grant_id, nodeId: row.node_id, generation: row.generation, issuedAt: row.issued_at,
+  return { runId: row.run_id ?? null, sessionId: row.session_id ?? null, activatedAt: row.activated_at ?? null, binding, scope: row.scope === "context_report" ? "context_report" : "runner", grantId: row.grant_id, nodeId: row.node_id, generation: row.generation, issuedAt: row.issued_at,
     issuedBy: row.issued_by, revokedAt: row.revoked_at, revokeReason: row.revoke_reason };
 }
 
@@ -60,7 +63,7 @@ export class ActivityGrantStore {
   /** Legacy issuance revokes earlier grants as before. An actual-run issuance stays pending and preserves
    * the active predecessor; only another pending credential for this same run is superseded. Activation owns cutover.
    * The token is returned once; only its sha256 is stored. */
-  issue(input: { nodeId: string; generation: string; issuedBy: string; run?: { runId: string; sessionId?: string; binding: RunGrantBinding } }): ActivityGrant & { token: string } {
+  issue(input: { nodeId: string; generation: string; issuedBy: string; scope?: ActivityGrantScope; run?: { runId: string; sessionId?: string; binding: RunGrantBinding } }): ActivityGrant & { token: string } {
     if (!input.nodeId.trim() || !input.generation.trim() || !input.issuedBy.trim()) {
       throw new ActivityGrantError("invalid_grant_input", "An activity grant needs a node, a launch generation and who issued it.");
     }
@@ -71,6 +74,7 @@ export class ActivityGrantStore {
     const token = `${TOKEN_PREFIX}${randomBytes(32).toString("hex")}`;
     const grantId = `agrant-${ulid()}`;
     const issuedAt = this.now().toISOString();
+    const scope: ActivityGrantScope = input.scope === "context_report" ? "context_report" : "runner";
     this.db.transaction(() => {
       if (!this.db.prepare("SELECT 1 FROM nodes WHERE id = ?").get(input.nodeId)) {
         throw new ActivityGrantError("node_not_found", `No seat with node ${input.nodeId}.`);
@@ -79,8 +83,8 @@ export class ActivityGrantStore {
         this.db.prepare("UPDATE activity_grants SET revoked_at = ?, revoke_reason = 'reissued' WHERE node_id = ? AND run_id = ? AND activated_at IS NULL AND revoked_at IS NULL")
           .run(issuedAt, input.nodeId, input.run.runId);
       } else this.revokeActive(input.nodeId, "reissued", issuedAt);
-      this.db.prepare(`INSERT INTO activity_grants (grant_id, node_id, generation, token_sha256, issued_by, issued_at)
-        VALUES (?, ?, ?, ?, ?, ?)`).run(grantId, input.nodeId, input.generation, sha256(token), input.issuedBy, issuedAt);
+      this.db.prepare(`INSERT INTO activity_grants (grant_id, node_id, generation, token_sha256, issued_by, issued_at, scope)
+        VALUES (?, ?, ?, ?, ?, ?, ?)`).run(grantId, input.nodeId, input.generation, sha256(token), input.issuedBy, issuedAt, scope);
       if (input.run) this.db.prepare("UPDATE activity_grants SET run_id = ?, session_id = ?, binding_json = ? WHERE grant_id = ?")
         .run(input.run.runId, input.run.sessionId ?? null, JSON.stringify(input.run.binding), grantId);
     })();
@@ -105,6 +109,12 @@ export class ActivityGrantStore {
       ? "SELECT * FROM activity_grants WHERE node_id = ? AND revoked_at IS NULL AND (run_id IS NULL OR activated_at IS NOT NULL) ORDER BY activated_at DESC LIMIT 1"
       : "SELECT * FROM activity_grants WHERE node_id = ? AND revoked_at IS NULL").get(nodeId) as Row | undefined;
     return row ? toGrant(row) : null;
+  }
+
+  revokeContextScopeForNode(nodeId: string, reason: string): void {
+    if (!hasActivityGrantsTable(this.db)) return;
+    this.db.prepare("UPDATE activity_grants SET revoked_at = ?, revoke_reason = ? WHERE node_id = ? AND scope = 'context_report' AND revoked_at IS NULL")
+      .run(this.now().toISOString(), reason, nodeId);
   }
 
   /** Activate only against the committed Core binding. Staged launches remain pending until cutover. */
@@ -168,6 +178,20 @@ export class ActivityGrantStore {
       AND run_id IS NOT NULL AND activated_at IS NULL AND revoked_at IS NULL`).all(nodeId, generation) as Row[]).map(toGrant);
   }
 
+  /** The context credentials of a node whose delivery is still open: unrevoked, with a run. The launch shell's
+   *  acknowledgement is the durable record of delivery, so an already-activated grant is still judged - a
+   *  successful launch keeps its acknowledgement, and only a credential that delivered has one. */
+  pendingContextGrantsForNode(nodeId: string): ActivityGrant[] {
+    if (!hasActivityGrantsTable(this.db) || !this.hasRunColumns()) return [];
+    return (this.db.prepare(`SELECT * FROM activity_grants WHERE node_id = ? AND scope = 'context_report'
+      AND run_id IS NOT NULL AND revoked_at IS NULL`).all(nodeId) as Row[]).map(toGrant);
+  }
+
+  /** The tmux session name a node's current session runs in. */
+  sessionNameForNode(nodeId: string): string | undefined {
+    return this.currentSession(nodeId)?.session_name;
+  }
+
   /** A status observation for an old row cannot revoke the replacement's run. */
   revokeForSession(sessionId: string, reason: string): void {
     if (!hasActivityGrantsTable(this.db) || !this.hasRunColumns()) return;
@@ -217,7 +241,8 @@ export class ActivityGrantStore {
       if (anchor.runtime !== "pi" && anchor.runtime !== "omp" && ((session.agent_app != null && session.agent_app !== anchor.runtime)
         || (session.agent_runner != null && session.agent_runner !== anchor.runner))) return false;
       const declarationMissing = anchor.runtime !== "pi" && anchor.runtime !== "omp" && (session.agent_app == null || session.agent_runner == null)
-        && !(allowUnrecorded && session.agent_app == null && session.agent_runner == null && [1, 2].includes(anchor.runner));
+        && !(allowUnrecorded && session.agent_app == null && session.agent_runner == null
+          && ([1, 2].includes(anchor.runner) || (grant.scope === "context_report" && anchor.runner === 0)));
       const registry = new SessionRegistry(this.db);
       const current = registry.currentOccupantTenure(grant.nodeId)?.generationUuid;
       if (!current) return null;

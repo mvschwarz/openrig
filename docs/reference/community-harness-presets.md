@@ -20,6 +20,7 @@ it never reads an unsupported capability as idle, working, ready or verified.
 | Identity | when declared | With `launch_result`, the conversation is shown as reported by its launcher; with `names_conversation`, as named by OpenRig. Neither is observed by OpenRig. Without either, the identity is unavailable. |
 | Resume | when declared | `resume: true` with one of the two above (see [Reopening a conversation](#reopening-a-conversation-resume-true)). Without it, a resume says `Resume is unsupported: community harness "<name>" is launch-only`, and a restore stops and asks; a seat the snapshot recorded with no occupant (detached when it was taken, as after a reboot) starts fresh with the harness its newest saved session names instead. |
 | Activity | partly | Read from the screen only, unless the preset declares hooks. Work and attention the screen shows are kept, but a screen that looks idle reads `unknown`, never idle, because a quiet prompt can be an approval or a pause. A preset that declares the hooks its own script posts ([`activity_hooks`](#hook-reporting-presets-activity_hooks)) has them decide it instead, as a [runner preset](#runner-presets-runner-true)'s own reports do. |
+| Context reporting | when declared | With `launch_result` and `context_reports`, OpenRig issues a context-only credential; the harness reports context usage to `/api/activity/hooks`, and the seat reads harness-reported. That credential cannot use the runner channel, permission requests, Pi usage, or the hook bridge. |
 | Attention | partly | Read from the screen: a permission question or numbered choice that OpenRig recognizes reads as needing attention, and `rig send` won't type into it. Once the harness prints its next empty prompt (a line holding only `❯`, `›` or `»`) below an answered one, the answered one is history, even while it stays on screen. A prompt it doesn't recognize reads `unknown`. With [declared hooks](#hook-reporting-presets-activity_hooks), a screen reading counts only while it's newer than the latest hook. |
 | Approval | no | Approvals stay in the harness's own pane. OpenRig relays none, so a person answers them there. A [runner preset](#runner-presets-runner-true) is the exception: its runner submits the agent's permission requests to OpenRig, which asks a person, and the default is permit (section 7 of the [harness and runner contract](harness-runner-contract.md)). |
 | Cancel | no | A plain preset has no live native cancellation consumer. Its own manual controls remain available; `/abort` is ordinary input unless that program defines it. An implemented runner can support the [named native command](harness-runner-contract.md#optional-run-bound-native-input-and-wake-version-1), subject to its own capability and turn mapping. `rig seat stop` and `rig down` end the seat's tmux session; work outside that pane, such as a gateway, has separate custody and lifecycle. List those limits in the preset. Restarting in place and switching harness are refused. |
@@ -57,6 +58,7 @@ first_input: true                # optional: launcher takes the first turn, with
 # passes_model: true            # optional: the launcher takes the seat's declared model from OPENRIG_MODEL (below)
 # launch_wrapper: true          # optional: a runner applies OPENRIG_LAUNCH_WRAPPER to its native child (below)
 # activity_hooks: [PreToolUse, PostToolUse, Stop]   # optional: the hooks the harness's own hook script posts (below)
+# context_reports: true         # optional, needs launch_result: a context-only run-bound credential (below)
 ```
 
 - **`command`** is a single program and its arguments. Shell syntax such as `|`, `&&`, `;`, redirections or `$(…)`
@@ -213,6 +215,23 @@ one at a time and in order, without making the agent wait. It finds the address 
   [harness and runner contract](harness-runner-contract.md).
 
 A runner declaration is not a native-input or wake declaration. The optional [run-bound channel](harness-runner-contract.md#optional-run-bound-native-input-and-wake-version-1) advertises implemented operations through an authenticated live hello; Core supports preset-owned consumers plus input-only managed OMP and hosted Pi-RPC consumers. The dsh example implements input, dedicated wake and named cancellation using its own invocation mapping. Typed remains every program's default, native selection is explicit per seat, and a Pi-compatible wrapper does not qualify or adopt another program's native operations.
+
+## Context-reporting presets (`context_reports`)
+
+A plain preset that declares `launch_result: true` can opt in with `context_reports: true`. OpenRig then issues a
+run-bound credential for that launch with the normal grant, binding, reissue and revoke rules, but the credential may
+file **context observations only**. It cannot report turns, results or completions, cannot read or answer permission
+requests, and cannot use the runner channel or Pi usage routes. A plain activity hook post is refused too.
+
+The launcher receives the credential in `OPENRIG_CONTEXT_REPORT_TOKEN` and the scoped run id in
+`OPENRIG_CONTEXT_REPORT_RUN_ID`; `OPENRIG_ACTIVITY_HOOK_TOKEN` and `OPENRIG_OCCUPANT_GENERATION` keep their existing
+values, and `OPENRIG_RUN_ID` is not added. Post an observation as the runner contract describes, with `observations`
+containing only `context`. `context_reports` requires `launch_result`, is refused with `runner: true`, and is not
+available to `pi-rpc`.
+
+Its reading appears on the fleet table as **harness-reported** (not independently measured). With no window it stays a
+count (`window_capacity_unknown`), and the context-usage watchdog reads the current accepted reading for the current
+generation, including a stale one as `context_sample_stale`.
 
 ## Hook-reporting presets (`activity_hooks`)
 

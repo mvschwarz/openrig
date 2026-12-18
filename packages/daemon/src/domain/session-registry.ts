@@ -304,6 +304,9 @@ export class SessionRegistry {
   /** #3634: fired after a session of a node is recorded as running, so a daemon-owned per-rig job that archive
    *  retired comes back when a seat of that rig runs again (restore or launch without unarchive). */
   onSessionRunning?: (nodeId: string) => void;
+  /** Judges whether a kept run-bound context credential was actually delivered to the runner. Set by the owner
+   *  that holds the tmux adapter; absent means the delivery cannot be judged, and a late bind proceeds. */
+  judgeContextGrantDelivery?: (nodeId: string) => Promise<void> | void;
   private watchdogRegistrationObserver?: WatchdogRegistrationObserver;
   constructor(db: Database.Database, watchdogRegistrationObserver?: WatchdogRegistrationObserver) {
     this.db = db;
@@ -926,11 +929,28 @@ export class SessionRegistry {
 
   /** #4551: this session's own late launcher record, read through the launch-result checks into an empty token only: the
    *  snapshot refresher's read, and a handover's or fresh launch's before its snapshot. False when there's no record file,
-   *  the record is another attempt's or another harness's, or the session already has a token. */
-  fillLateLaunchRecord(sessionId: string, harness: string): boolean {
+   *  the record is another attempt's or another harness's, or the session already has a token. A filled record binds the
+   *  late identity, which is when a pending run-bound context credential activates. */
+  fillLateLaunchRecord(sessionId: string, harness: string): Promise<boolean> {
     const file = this.getLaunchResultFile(sessionId);
     const read = file ? readLaunchResult(launchAttemptAt(file), harness) : undefined;
-    return read?.ok === true && this.fillLauncherReportedToken(sessionId, `community:${harness}`, read.nativeRef);
+    const filled = read?.ok === true && this.fillLauncherReportedToken(sessionId, `community:${harness}`, read.nativeRef);
+    if (!filled) return Promise.resolve(false);
+    return this.bindLateIdentity(sessionId);
+  }
+
+  /** A filled record binds the late identity, which is when a kept run-bound context credential activates.
+   *  The credential's delivery is judged first and awaited: binding first would activate a credential that
+   *  never reached the runner, and a seat that cannot report cannot then be corrected. */
+  private async bindLateIdentity(sessionId: string): Promise<boolean> {
+    try {
+      const row = this.db.prepare("SELECT node_id FROM sessions WHERE id = ?").get(sessionId) as { node_id: string } | undefined;
+      if (row) {
+        await this.judgeContextGrantDelivery?.(row.node_id);
+        new ActivityGrantStore(this.db).reconcileBinding(row.node_id);
+      }
+    } catch { /* optional run attribution must not fail the late-identity fill */ }
+    return true;
   }
 
   /** The launch result file kept for this session, or null. */
