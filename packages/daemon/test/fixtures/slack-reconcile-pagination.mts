@@ -6,28 +6,28 @@ import { pathToFileURL, fileURLToPath } from "node:url";
 
 const [group, home, sourceRoot] = process.argv.slice(2);
 const moduleRoot = sourceRoot ? join(sourceRoot, "packages/daemon/src") : fileURLToPath(new URL("../../dist/", import.meta.url));
-const load = (path) => import(pathToFileURL(join(moduleRoot, path + (sourceRoot ? ".ts" : ".js"))));
-const { subsystemSlackDeliver } = await load("domain/gateway/slack/slack-delivery");
-const { SeenStore } = await load("domain/gateway/slack/state-store");
-const { fetchRecentMessageTexts } = await load("domain/gateway/slack/slack-api");
-const { reconcileToken } = await load("domain/gateway/slack/message");
+const load = <Module,>(path: string): Promise<Module> => import(pathToFileURL(join(moduleRoot, path + (sourceRoot ? ".ts" : ".js"))).href);
+const { subsystemSlackDeliver } = await load<typeof import("../../src/domain/gateway/slack/slack-delivery.js")>("domain/gateway/slack/slack-delivery");
+const { SeenStore } = await load<typeof import("../../src/domain/gateway/slack/state-store.js")>("domain/gateway/slack/state-store");
+const { fetchRecentMessageTexts } = await load<typeof import("../../src/domain/gateway/slack/slack-api.js")>("domain/gateway/slack/slack-api");
+const { reconcileToken } = await load<typeof import("../../src/domain/gateway/slack/message.js")>("domain/gateway/slack/message");
 const scenarios = group === "recovery" ? ["root", "thread", "found-first", "absent", "deep-absent-root", "deep-absent-thread", "receipt-retry", "pending-receipt"] : ["api-error", "initial-api-error", "cursor-loop", "missing-cursor", "page-bound", "deadline"];
 const results = [];
 for (const scenario of scenarios) {
-  const posted = [];
+  const posted: Array<{ text: string; ts: string }> = [];
   let postRequests = 0;
   let reads = 0;
   let deadlineProbed = false;
-  const logs = [];
-  const receipts = [];
+  const logs: string[] = [];
+  const receipts: Array<{ ts: string; threadTs?: string }> = [];
   let receiptMaySucceed = false;
   let failedReceiptMaySucceed = false;
   const isAbsent = scenario === "absent" || scenario.startsWith("deep-absent");
   const isThread = scenario === "thread" || scenario === "deep-absent-thread";
-  const queried = [];
-  const timers = new Set();
+  const queried: Array<{ method: string; cursor: string | null }> = [];
+  const timers = new Set<NodeJS.Timeout>();
   const server = createServer((request, response) => {
-    const url = new URL(request.url, "http://fixture");
+    const url = new URL(request.url!, "http://fixture");
     if (url.pathname === "/api/chat.postMessage") {
       let body = "";
       request.on("data", (chunk) => { body += chunk; });
@@ -43,15 +43,15 @@ for (const scenario of scenarios) {
     reads++;
     const cursor = url.searchParams.get("cursor");
     queried.push({ method: url.pathname, cursor });
-    let json = { ok: true, messages: [{ text: "newer unrelated coordination", ts: "1001.1" }], has_more: true, response_metadata: { next_cursor: "older" } };
+    let json: { ok: boolean; messages?: typeof posted; has_more?: boolean; response_metadata?: { next_cursor: string }; error?: string } = { ok: true, messages: [{ text: "newer unrelated coordination", ts: "1001.1" }], has_more: true, response_metadata: { next_cursor: "older" } };
     if (scenario === "found-first") json = { ok: true, messages: posted, has_more: true, response_metadata: { next_cursor: "unread" } };
     else if (scenario === "absent") json = { ok: true, messages: [], has_more: false, response_metadata: { next_cursor: "" } };
     else if ((scenario === "root" || scenario === "thread" || scenario === "receipt-retry" || scenario === "pending-receipt") && cursor === "older") json = { ok: true, messages: posted, has_more: true, response_metadata: { next_cursor: "unread" } };
     else if (scenario === "initial-api-error" || (scenario === "api-error" && cursor)) json = { ok: false, error: "synthetic unreadable history" };
     else if (scenario.startsWith("deep-absent")) json = { ok: true, messages: [{ text: "history predating the attempt", ts: "1.1" }], has_more: reads < 4, response_metadata: { next_cursor: reads < 4 ? `page-${reads}` : "" } };
     else if (scenario === "deadline") json = cursor ? { ok: true, messages: posted, has_more: false, response_metadata: { next_cursor: "" } } : json;
-    else if (scenario === "missing-cursor") json.response_metadata.next_cursor = "";
-    else if (scenario === "page-bound") json.response_metadata.next_cursor = `page-${reads}`;
+    else if (scenario === "missing-cursor") json.response_metadata!.next_cursor = "";
+    else if (scenario === "page-bound") json.response_metadata!.next_cursor = `page-${reads}`;
     const send = () => { response.setHeader("content-type", "application/json"); response.end(JSON.stringify(json)); };
     if (scenario === "deadline" && (!deadlineProbed || cursor)) {
       const timer = setTimeout(() => { timers.delete(timer); send(); }, deadlineProbed ? 16_000 : 700);
@@ -64,8 +64,8 @@ for (const scenario of scenarios) {
     const attempted = new SeenStore(join(home, scenario, "attempted.jsonl"));
     const delivered = new SeenStore(join(home, scenario, "delivered.jsonl"));
     const seen = new SeenStore(join(home, scenario, "seen.jsonl"));
-    const fetchImpl = (url, init) => fetch(`http://127.0.0.1:${server.address().port}${new URL(url).pathname}${new URL(url).search}`, init);
-    const opts = { botToken: "synthetic-bot-token", channel: "C-FIXTURE", sourceLabel: "fixture", fetchImpl, attempted, delivered, outboundSeen: seen,
+    const fetchImpl: typeof fetch = (url, init) => fetch(`http://127.0.0.1:${(server.address() as import("node:net").AddressInfo).port}${new URL(String(url)).pathname}${new URL(String(url)).search}`, init);
+    const opts: Parameters<typeof subsystemSlackDeliver>[0] = { botToken: "synthetic-bot-token", channel: "C-FIXTURE", sourceLabel: "fixture", fetchImpl, attempted, delivered, outboundSeen: seen,
       log: (message) => logs.push(message), onPosted: (_payload, ts, threadTs) => {
         assert.equal(delivered.load().has(decision.decisionId), false, "receipt precedes delivered");
         assert.equal(seen.load().has(decision.payload.qitemId), false, "receipt precedes seen");
@@ -73,7 +73,7 @@ for (const scenario of scenarios) {
         receipts.push({ ts, threadTs });
       }, ...(scenario === "pending-receipt" ? { onTransportFailed: () => { if (!failedReceiptMaySucceed) throw new Error("synthetic failure receipt unavailable"); } } : {}), ...(isThread ? { resolveThreadTs: () => "900.1" } : {}) };
     const decision = { kind: "outbound_decision", decisionId: `d-pagination-${scenario}`, op: "queue-notification", entityBindingRef: "human#slack",
-      payload: { qitemId: `q-pagination-${scenario}`, summary: "Decide X", body: "native recovery", destinationSession: "human@external", sourceSession: "fixture@kernel" } };
+      payload: { qitemId: `q-pagination-${scenario}`, summary: "Decide X", body: "native recovery", destinationSession: "human@external", sourceSession: "fixture@kernel" } } satisfies Parameters<ReturnType<typeof subsystemSlackDeliver>>[0];
     assert.equal((await subsystemSlackDeliver(opts)(decision)).ok, false);
     assert.ok(attempted.load().has(decision.decisionId));
     if (scenario === "deadline") {

@@ -12,20 +12,23 @@ if (factor > 1 && Number.isFinite(epoch)) {
   const RealDate = Date;
   const scaledNow = () => Math.floor(epoch + (RealDate.now() - epoch) * factor);
   globalThis.Date = class extends RealDate {
-    constructor(...args) { if (args.length === 0) super(scaledNow()); else super(...args); }
+    constructor(...args: [] | [number]) { if (args.length === 0) super(scaledNow()); else super(...args); }
     static now() { return scaledNow(); }
-  };
-  const fs = require("node:fs");
+  } as DateConstructor;
+  const fs = require("node:fs") as { statSync: typeof import("node:fs").statSync };
   const realStatSync = fs.statSync;
-  fs.statSync = function (...args) {
-    const stats = realStatSync.apply(this, args);
+  fs.statSync = (function (...args: Parameters<typeof realStatSync>) {
+    const stats = realStatSync(...args);
     if (stats && typeof stats.mtimeMs === "number") {
-      for (const key of ["atimeMs", "mtimeMs", "ctimeMs", "birthtimeMs"]) stats[key] = epoch + (stats[key] - epoch) * factor;
+      const numericStats = stats as import("node:fs").Stats;
+      for (const key of ["atimeMs", "mtimeMs", "ctimeMs", "birthtimeMs"] as const) numericStats[key] = epoch + (numericStats[key] - epoch) * factor;
     }
     return stats;
-  };
-  const shrink = (ms) => (typeof ms === "number" && ms > 0 ? ms / factor : ms);
+  }) as typeof realStatSync;
+  const shrink = (ms?: number) => (typeof ms === "number" && ms > 0 ? ms / factor : ms);
   const { setTimeout: realSetTimeout, setInterval: realSetInterval } = globalThis;
-  globalThis.setTimeout = (fn, ms, ...rest) => realSetTimeout(fn, shrink(ms), ...rest);
-  globalThis.setInterval = (fn, ms, ...rest) => realSetInterval(fn, shrink(ms), ...rest);
+  globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...rest: unknown[]) =>
+    realSetTimeout(fn, shrink(ms), ...rest)) as typeof setTimeout;
+  globalThis.setInterval = ((fn: (...args: unknown[]) => void, ms?: number, ...rest: unknown[]) =>
+    realSetInterval(fn, shrink(ms), ...rest)) as typeof setInterval;
 }

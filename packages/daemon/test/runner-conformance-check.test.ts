@@ -10,7 +10,7 @@ import { CHECK, LATE_TIMERS, check, failing, hasTmux, scaledClock } from "./help
 // in cases 1-9 is in runner-conformance-breaks, case 3b is in runner-conformance-beat, and case 4b's breaks and passing
 // variants are in runner-conformance-ask-*.
 // The full passing run and the late-timers run stay at real speed, the default-path controls. The other cases run on a
-// clock 4 times faster that the check, the double and its fake agent all read (scaled-clock.cjs), so each window and bound
+// clock 4 times faster that the check, the double and its fake agent all read (scaled-clock.cts), so each window and bound
 // keeps its value in scaled time.
 describe.skipIf(!hasTmux)("the runner conformance check", () => {
   it("passes every case for a runner that keeps the contract", async () => {
@@ -116,7 +116,7 @@ describe.skipIf(!hasTmux)("the runner conformance check", () => {
   // A busy machine delays the check's own timers. Case 1 must still pass a runner that writes its record only after the
   // answer: whether a record came early is read against the fake agent's log, not against a fixed settle.
   it("passes case 1 for a runner that keeps the contract when the check's own timers run late", async () => {
-    const { code, report } = await check(["--cases", "1"], "", ["--require", LATE_TIMERS]);
+    const { code, report } = await check(["--cases", "1"], "", ["--experimental-strip-types", "--require", LATE_TIMERS]);
     expect(failing(report)).toEqual([]);
     expect(report.results.map((r) => [r.id, r.status])).toEqual([["1", "pass"]]);
     expect(code).toBe(0);

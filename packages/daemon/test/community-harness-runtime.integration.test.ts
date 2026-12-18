@@ -12,7 +12,7 @@ import { runRig, spawnScenarioDaemon, type ScenarioDaemon } from "./helpers/scen
 // preset and a built-in name collision. Nothing here runs a real community harness or touches a real home.
 const here = dirname(fileURLToPath(import.meta.url));
 const rigBin = resolve(here, "../../cli/dist/bin-wrapper.js");
-const appFixture = resolve(here, "fixtures/community-harness/synth-harness.mjs");
+const appFixture = resolve(here, "fixtures/community-harness/synth-harness.mts");
 const agents = resolve(here, "../../test-system/scenarios/agents");
 const session = "work-worker@community-harness-rig";
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
@@ -55,11 +55,11 @@ describe("a community harness from a data preset", () => {
     scaffold = prepareHermeticEnv({ baseEnv: { PATH: process.env.PATH, TERM: "xterm-256color" } });
     rigRoot = join(scaffold.root, "rig");
     mkdirSync(rigRoot);
-    appScript = join(rigRoot, "synth #harness.mjs");
+    appScript = join(rigRoot, "synth #harness.mts");
     cpSync(appFixture, appScript);
     cpSync(agents, join(rigRoot, "agents"), { recursive: true });
     writePreset("synth-harness.yaml", [
-      "format: 1", "name: synth-harness", `command: ${JSON.stringify(`node ${shellQuote(appScript)}`)}`, "maintainer: Example Maintainer",
+      "format: 1", "name: synth-harness", `command: ${JSON.stringify(`node --experimental-strip-types ${shellQuote(appScript)}`)}`, "maintainer: Example Maintainer",
       "limits:", "  - resume unsupported", "  - fork unsupported", "  - no approval-prompt detection", "",
     ].join("\n"));
     const previousDir = join(scaffold.env.OPENRIG_HOME!, ["agent", "apps"].join("-"));
@@ -94,18 +94,18 @@ exec "$@"
   }
 
   it("prefixes a runner-less preset with resolved literal wrapper argv", async () => {
-    writePreset("wrapped-plain.yaml", `format: 1\nname: wrapped-plain\ncommand: ${JSON.stringify(`node ${shellQuote(appScript)}`)}\nmaintainer: Example\n`);
+    writePreset("wrapped-plain.yaml", `format: 1\nname: wrapped-plain\ncommand: ${JSON.stringify(`node --experimental-strip-types ${shellQuote(appScript)}`)}\nmaintainer: Example\n`);
     const wrapper = recordingWrapper("plain");
     const up = await rig(["up", specFor("wrapped-plain-rig", "wrapped-plain", wrapper.argv), "--cwd", rigRoot, "--json", "--yes"], 120_000);
     expect(up.code, JSON.stringify(up)).toBe(0);
     const text = await until(async () => { try { return readFileSync(wrapper.record, "utf8"); } catch { return ""; } }, Boolean);
-    expect(JSON.parse(text)).toEqual({ argv: ["node", appScript], tag: "literal ' $ ; space", separator: "--", wrapper: null });
+    expect(JSON.parse(text)).toEqual({ argv: ["node", "--experimental-strip-types", appScript], tag: "literal ' $ ; space", separator: "--", wrapper: null });
   }, 150_000);
 
   it("keeps a capable runner outside the wrapper and wraps its real native child", async () => {
-    const runner = resolve(here, "fixtures/runner-conformance/minimal-acp-runner.mjs");
+    const runner = resolve(here, "fixtures/runner-conformance/minimal-acp-runner.mts");
     const agent = resolve(here, "../../../docs/reference/runner-conformance/fake-acp-agent.mjs");
-    writePreset("wrapped-runner.yaml", `format: 1\nname: wrapped-runner\ncommand: ${JSON.stringify(`node ${shellQuote(runner)} --agent ${shellQuote(`node ${shellQuote(agent)}`)}`)}\nmaintainer: Example\nrunner: true\nlaunch_result: true\nlaunch_wrapper: true\n`);
+    writePreset("wrapped-runner.yaml", `format: 1\nname: wrapped-runner\ncommand: ${JSON.stringify(`node --experimental-strip-types ${shellQuote(runner)} --agent ${shellQuote(`node ${shellQuote(agent)}`)}`)}\nmaintainer: Example\nrunner: true\nlaunch_result: true\nlaunch_wrapper: true\n`);
     const wrapper = recordingWrapper("runner");
     const up = await rig(["up", specFor("wrapped-runner-rig", "wrapped-runner", wrapper.argv), "--cwd", rigRoot, "--json", "--yes"], 120_000);
     expect(up.code, JSON.stringify(up)).toBe(0);
@@ -158,7 +158,7 @@ exec "$@"
   });
 
   it("hands the composed first turn to a real launcher without typing it into its pane", async () => {
-    writePreset("synth-first.yaml", `format: 1\nname: synth-first\ncommand: ${JSON.stringify(`node ${shellQuote(appScript)}`)}\nmaintainer: Example\nfirst_input: true\n`);
+    writePreset("synth-first.yaml", `format: 1\nname: synth-first\ncommand: ${JSON.stringify(`node --experimental-strip-types ${shellQuote(appScript)}`)}\nmaintainer: Example\nfirst_input: true\n`);
     const up = await rig(["up", specFor("first-input-rig", "synth-first"), "--cwd", rigRoot, "--json", "--yes"], 120_000);
     expect(up.code, JSON.stringify(up)).toBe(0);
     const inputDir = join(scaffold.env.OPENRIG_HOME!, "state", "first-input", "work-worker%40first-input-rig");
@@ -344,7 +344,7 @@ exec "$@"
       expect(seat).not.toHaveProperty("communityHarness");
     };
     await check();
-    writePreset("free-harness.yaml", ["format: 1", "name: free-harness", `command: ${JSON.stringify(`node ${shellQuote(appScript)}`)}`, "maintainer: Example Maintainer", ""].join("\n"));
+    writePreset("free-harness.yaml", ["format: 1", "name: free-harness", `command: ${JSON.stringify(`node --experimental-strip-types ${shellQuote(appScript)}`)}`, "maintainer: Example Maintainer", ""].join("\n"));
     await sleep(4_000);
     await check();
     // A relaunch doesn't start the same-named app in its place. The self-attached session is the person's own terminal,

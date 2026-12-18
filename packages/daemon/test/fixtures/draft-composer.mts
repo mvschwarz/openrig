@@ -5,7 +5,7 @@ import { StringDecoder } from "node:string_decoder";
 import stringWidth from "string-width";
 
 const [runtime, stateFile, footerVariant] = process.argv.slice(2);
-const footerRows = {
+const footerRows: Record<string, string> = {
   "context-hint": "~66k uncached · /clear to start fresh",
   "auto-update-short": "✘ Auto-update failed · Run claude doctor",
   "auto-update-reason": "✘ Auto-update failed: no write permission to npm prefix · Run claude doctor",
@@ -17,7 +17,7 @@ const cursorBlock = footerVariant === "cursor-block" || Boolean(footerRow);
 const frameWidth = footerVariant?.startsWith("auto-update-") && footerVariant !== "auto-update-short" ? 120 : 68;
 const rule = cursorBlock ? `\x1b[38;5;244m${"─".repeat(frameWidth)}\x1b[39m` : "────────────────────────────────────────";
 let input = "", pending = "", pasting = false, cursor = 0, ghost = false;
-const submissions = [];
+const submissions: string[] = [];
 const decoder = new StringDecoder("utf8");
 
 function render() {
@@ -44,7 +44,7 @@ function render() {
     if (!input) rows.push(banner);
   }
   const beforeCursor = input.slice(0, cursor).split("\n");
-  process.stdout.write(`\x1b[2J\x1b[H${rows.join("\r\n")}\x1b[${start + beforeCursor.length};${3 + stringWidth(beforeCursor.at(-1))}H`);
+  process.stdout.write(`\x1b[2J\x1b[H${rows.join("\r\n")}\x1b[${start + beforeCursor.length};${3 + stringWidth(beforeCursor[beforeCursor.length - 1])}H`);
   writeFileSync(`${stateFile}.tmp`, JSON.stringify({ input, submissions }));
   renameSync(`${stateFile}.tmp`, stateFile);
 }

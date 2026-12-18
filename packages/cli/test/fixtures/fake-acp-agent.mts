@@ -1,4 +1,3 @@
-#!/usr/bin/env node
 // A fake ACP v1 agent for tests: newline-delimited JSON-RPC on stdio, no model, no network.
 // Each prompt picks its behaviour with a leading "scenario:<name> <arg>" line:
 //   reply <text>   progress, then <text>, a usage_update, end_turn
@@ -17,18 +16,28 @@ import { spawn } from "node:child_process";
 import { existsSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
-const sessions = new Map(); // sessionId -> { cancelled: boolean }
-const waiting = new Map(); // our outgoing request id -> resolve
+type RpcId = number | string;
+type AgentParams = {
+  sessionId?: string;
+  prompt?: Array<{ type: string; text?: string }>;
+};
+type PermissionAnswer = {
+  result?: { outcome?: { outcome: "cancelled" | "selected"; optionId?: string } };
+};
+type RpcPacket = PermissionAnswer & { id?: RpcId; method?: string; params?: AgentParams };
+
+const sessions = new Map<string | undefined, { cancelled: boolean }>();
+const waiting = new Map<RpcId | undefined, (answer: PermissionAnswer) => void>();
 let nextSession = 0;
 let nextRequest = 1000;
 
-const send = (packet) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...packet })}\n`);
-const update = (sessionId, update) => send({ method: "session/update", params: { sessionId, update } });
-const chunk = (sessionId, text) => update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
-const ask = (method, params) => new Promise((resolve) => { const id = ++nextRequest; waiting.set(id, resolve); send({ id, method, params }); });
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const send = (packet: Record<string, unknown>) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...packet })}\n`);
+const update = (sessionId: string | undefined, update: Record<string, unknown>) => send({ method: "session/update", params: { sessionId, update } });
+const chunk = (sessionId: string | undefined, text: string) => update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+const ask = (method: string, params: Record<string, unknown>) => new Promise<PermissionAnswer>((resolve) => { const id = ++nextRequest; waiting.set(id, resolve); send({ id, method, params }); });
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function prompt(id, { sessionId, prompt }) {
+async function prompt(id: RpcId | undefined, { sessionId, prompt }: AgentParams) {
   const session = sessions.get(sessionId);
   if (!session) return send({ id, error: { code: -32002, message: `Unknown session ${sessionId}` } });
   session.cancelled = false;
@@ -74,7 +83,7 @@ async function prompt(id, { sessionId, prompt }) {
   return send({ id, result: { stopReason: "end_turn", ...usage } });
 }
 
-function handle(packet) {
+function handle(packet: RpcPacket) {
   const { id, method, params } = packet;
   if (method === undefined) { waiting.get(id)?.(packet); waiting.delete(id); return; }
   switch (method) {
@@ -99,7 +108,7 @@ function handle(packet) {
     case "session/load":
       if (process.env.FAKE_ACP_LOAD !== "1") return send({ id, error: { code: -32601, message: "Method not found" } });
       if (process.env.FAKE_ACP_EXISTING_SESSION && params?.sessionId === process.env.FAKE_ACP_EXISTING_SESSION) {
-        sessions.set(params.sessionId, { cancelled: false });
+        sessions.set(params?.sessionId, { cancelled: false });
       }
       if (sessions.has(params?.sessionId)) return send({ id, result: null });
       if (process.env.FAKE_ACP_MISSING === "claude") return send({ id, error: { code: -32002, message: "Resource not found", data: { sessionId: params?.sessionId } } });

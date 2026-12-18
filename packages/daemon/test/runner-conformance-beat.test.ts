@@ -5,13 +5,13 @@ describe.skipIf(!hasTmux)("the runner conformance check", () => {
   // The optional working beat (section 4): a runner that beats in a quiet turn keeps 3b's promises, and each way of
   // breaking one is caught by the check that names it. Case 3b's three launches take about 90 s, so it gets a longer bound.
   // The real-speed passing control lives in runner-conformance-beat-real.test.ts, in the parallel pool. These run on a clock
-  // 4 times faster that the check, the double and its fake agent all read (scaled-clock.cjs), so each window, beat and bound
+  // 4 times faster that the check, the double and its fake agent all read (scaled-clock.cts), so each window, beat and bound
   // keeps its value in scaled time; a passing run on that clock shows it fails nothing a good runner does. They run together
   // in this file's own group so no other file's CPU work lands inside their timing windows.
   const CASE_3B_MS = 170_000;
   const scaled = () => ({
     args: ["--pass-env", "NODE_OPTIONS", "--pass-env", "OPENRIG_TEST_CLOCK_SCALE", "--pass-env", "OPENRIG_TEST_CLOCK_EPOCH"],
-    env: { ...process.env, NODE_OPTIONS: `--require=${SCALED_CLOCK}`, OPENRIG_TEST_CLOCK_SCALE: "4", OPENRIG_TEST_CLOCK_EPOCH: String(Date.now()) },
+    env: { ...process.env, NODE_OPTIONS: `--experimental-strip-types --require ${JSON.stringify(SCALED_CLOCK)}`, OPENRIG_TEST_CLOCK_SCALE: "4", OPENRIG_TEST_CLOCK_EPOCH: String(Date.now()) },
   });
   it.concurrent("passes 3b on the scaled clock for the same runner", async () => {
     const clock = scaled();

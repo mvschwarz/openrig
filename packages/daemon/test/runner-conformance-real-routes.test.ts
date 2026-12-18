@@ -23,7 +23,7 @@ import { missionControlRoutes } from "../src/routes/mission-control.js";
 import { activityRoutes, RUNNER_STREAM_KEEPALIVE_MS } from "../src/routes/activity.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
-const RUNNER = resolve(__dirname, "fixtures/runner-conformance/minimal-acp-runner.mjs");
+const RUNNER = resolve(__dirname, "fixtures/runner-conformance/minimal-acp-runner.mts");
 const AGENT = resolve(__dirname, "../../../docs/reference/runner-conformance/fake-acp-agent.mjs");
 const PERSON = "mike@external", SEAT = "dev-runner@perm-rig", INSTALL = "install-token";
 const person = (id: string) => ({ entityId: id, class: "human" as const, displayName: id, address: `${id}@external`,
@@ -115,7 +115,7 @@ async function launchRunner(d: Awaited<ReturnType<typeof daemon>>, scenario: obj
   const agent = join(dir, "agent");
   writeFileSync(agent, `#!/bin/sh\nexec '${process.execPath}' '${AGENT}' --scenario '${join(dir, "scenario.json")}' --log '${log}' "$@"\n`);
   chmodSync(agent, 0o755);
-  const child = spawn(process.execPath, [RUNNER, "--agent", agent], { cwd: dir, stdio: ["pipe", "pipe", "pipe"], env: {
+  const child = spawn(process.execPath, ["--experimental-strip-types", RUNNER, "--agent", agent], { cwd: dir, stdio: ["pipe", "pipe", "pipe"], env: {
     PATH: process.env.PATH, HOME: process.env.HOME, OPENRIG_URL: d.base, OPENRIG_ACTIVITY_HOOK_TOKEN: INSTALL, OPENRIG_SESSION_NAME: SEAT,
     OPENRIG_NODE_ID: d.nodeId, OPENRIG_RUNTIME: "synth", OPENRIG_OCCUPANT_GENERATION: d.generation(),
     OPENRIG_LAUNCH_RESULT: record, OPENRIG_LAUNCH_ATTEMPT: "attempt-1" } });
