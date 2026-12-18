@@ -428,14 +428,15 @@ Pi never clears queued words for managed cancellation. Unknown or person-owned n
 ### Optional fail-closed runner policy (agy example)
 
 The updated [agy runner example](community-harness-examples/agy/openrig-agy-runner.mjs) supports an opt-in policy on the
-existing permission-request endpoint. Select it in that member's existing, persisted `env:` block in `rig.yaml`:
+existing permission-request endpoint. It checks only callbacks the agent emits; it does not make every tool ask for
+permission. Select it in that member's existing, persisted `env:` block in `rig.yaml`:
 
 ```yaml
 env:
   RUNNER_PERMISSION_POLICY: >-
     {"version":1,"rules":[
       {"effect":"allow","kind":"execute","rawInput":{"command":"printf policy-ok","cwd":"/fixture"}},
-      {"effect":"deny","kind":"read","rawInput":{"path":"/fixture/protected.txt"}}
+      {"effect":"deny","kind":"execute","rawInput":{"command":"printf blocked","cwd":"/fixture"}}
     ]}
 ```
 
@@ -479,7 +480,13 @@ current behavior. The plain agy terminal launcher and other runners do not imple
 **Boundary:** this checks only permission requests the agent sends to the runner, using the inputs it reports. It
 does not constrain tools run without asking, verify the agent's account of its execution, resolve filesystem aliases,
 or provide process isolation. Use a separate isolation layer where that is needed. Protocol-fixture tests prove
-transport and decisions; a real agy refusal and its subsequent behavior require separate native qualification.
+transport and decisions, not every native tool's permission behavior.
+
+In a native check with agy 1.5.25 using its subscription login, an exact permitted shell write created its marker;
+a selected-policy command was refused when the permission endpoint was unavailable and created no marker. The agent
+ended its refused turn without retrying, and a new plain prompt received a response. An in-workspace `read_file`
+operation returned a synthetic canary without emitting a permission callback. Read refusal was therefore not
+qualified: this mode is not general read enforcement, including for paths named in a deny rule.
 
 ### The first version: refuse every request (history; still what `--deny` does)
 
