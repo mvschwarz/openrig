@@ -304,6 +304,9 @@ export class SessionRegistry {
   /** #3634: fired after a session of a node is recorded as running, so a daemon-owned per-rig job that archive
    *  retired comes back when a seat of that rig runs again (restore or launch without unarchive). */
   onSessionRunning?: (nodeId: string) => void;
+  /** Judges whether a kept run-bound context credential was actually delivered to the runner. Set by the owner
+   *  that holds the tmux adapter; absent means the delivery cannot be judged, and a late bind proceeds. */
+  judgeContextGrantDelivery?: (nodeId: string) => void;
   private watchdogRegistrationObserver?: WatchdogRegistrationObserver;
   constructor(db: Database.Database, watchdogRegistrationObserver?: WatchdogRegistrationObserver) {
     this.db = db;
@@ -935,7 +938,12 @@ export class SessionRegistry {
     if (filled) {
       try {
         const row = this.db.prepare("SELECT node_id FROM sessions WHERE id = ?").get(sessionId) as { node_id: string } | undefined;
-        if (row) new ActivityGrantStore(this.db).reconcileBinding(row.node_id);
+        if (row) {
+          // A late identity binds a kept context credential. The delivery must be judged first:
+          // a credential that never reached the runner cannot be bound to a seat that cannot report.
+          this.judgeContextGrantDelivery?.(row.node_id);
+          new ActivityGrantStore(this.db).reconcileBinding(row.node_id);
+        }
       } catch { /* optional run attribution must not fail the late-identity fill */ }
     }
     return filled;
