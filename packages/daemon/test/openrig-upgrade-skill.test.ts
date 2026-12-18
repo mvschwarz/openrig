@@ -844,7 +844,7 @@ exit 7
     const lateDirectory = path.join(prepared.fixture.home, "context-packs", "operator-pack", "late-empty-directory");
     const helperPath = path.join(skillRoot, "scripts", helper);
     const interposedHelperPath = path.join(root, "migrate-directory-drift.mjs");
-    const seam = `  try {\n    assertTreeSnapshot(library.sourceRoot, sourceTreeSnapshot);\n    fs.mkdirSync(library.targetRoot, { recursive: true });`;
+    const seam = /try \{\s+assertTreeSnapshot\(library\.sourceRoot, sourceTreeSnapshot\);\s+fs\.mkdirSync\(library\.targetRoot, \{ recursive: true \}\);/;
     const source = fs.readFileSync(helperPath, "utf8");
     expect(source.split(seam)).toHaveLength(2);
     fs.writeFileSync(interposedHelperPath, source.replace(seam, `  try {\n    fs.mkdirSync(${JSON.stringify(lateDirectory)});\n    assertTreeSnapshot(library.sourceRoot, sourceTreeSnapshot);\n    fs.mkdirSync(library.targetRoot, { recursive: true });`));
@@ -872,7 +872,7 @@ exit 7
     });
     const helperPath = path.join(skillRoot, "scripts", helper);
     const interposedHelperPath = path.join(root, "migrate-interrupted-copy.mjs");
-    const seam = `function copyEntryOpaque(source, destination) {\n  const stat = fs.lstatSync(source);`;
+    const seam = /function copyEntryOpaque\(source, destination\) \{\s+const stat = fs\.lstatSync\(source\);/;
     const source = fs.readFileSync(helperPath, "utf8");
     expect(source.split(seam)).toHaveLength(2);
     fs.writeFileSync(interposedHelperPath, source.replace(seam, `function copyEntryOpaque(source, destination) {\n  if (source.endsWith(${JSON.stringify(`${path.sep}b.txt`)})) throw new Error("injected mid-root copy interruption");\n  const stat = fs.lstatSync(source);`));
@@ -1025,7 +1025,7 @@ exit 7
       const providerBefore = fs.readFileSync(legacyProviderPath);
       const helperPath = path.join(skillRoot, "scripts", helper);
       const interposedHelperPath = path.join(root, `migrate-${change}.mjs`);
-      const seam = `  try {\n    assertTreeSnapshot(library.sourceRoot, sourceTreeSnapshot);\n    fs.mkdirSync(library.targetRoot, { recursive: true });`;
+      const seam = /try \{\s+assertTreeSnapshot\(library\.sourceRoot, sourceTreeSnapshot\);\s+fs\.mkdirSync\(library\.targetRoot, \{ recursive: true \}\);/;
       const source = fs.readFileSync(helperPath, "utf8");
       expect(source.split(seam), change).toHaveLength(2);
       // Move the observed entry OUT of the library instead of deleting it: while its inode stays
@@ -1401,7 +1401,7 @@ exit 7
     const verificationPath = path.join(root, "verification.json");
     fs.writeFileSync(verificationPath, JSON.stringify(verification));
 
-    const seam = "    assertLegacySourcesStillVerified(\n";
+    const seam = /^\s+assertLegacySourcesStillVerified\(/m;
     const helperPath = path.join(skillRoot, "scripts", helper);
     const interposedHelperPath = path.join(root, helper);
     const source = fs.readFileSync(helperPath, "utf8");
@@ -1410,7 +1410,7 @@ exit 7
       const target = ${JSON.stringify(contextPath)};
       fs.writeFileSync(target, "resumed legacy writer", { mode: 0o600 });
     }
-${seam}`));
+$&`));
 
     const result = runJsonFileResult(interposedHelperPath, [
       "--home", fixture.home,
