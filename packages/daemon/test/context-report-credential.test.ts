@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { Hono } from "hono";
 import { loadCommunityHarnessPreset } from "../src/domain/community-harness-presets.js";
 import { ActivityGrantStore } from "../src/domain/activity-grants.js";
-import { runnerGrantIssuer } from "../src/domain/runner-grant-launch.js";
+import { contextGrantReceivedKey, judgeContextGrantDelivery, runnerGrantIssuer } from "../src/domain/runner-grant-launch.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
@@ -444,15 +444,13 @@ describe("context-report grant scope", () => {
     const issuer = runnerGrantIssuer(f.db, tmux as never);
     const launch = await issuer({ nodeId: f.issued.nodeId, tmuxSession: "dev-ctx@ctx-rig", tmuxPane: "%1",
       launchGeneration: f.issued.generation } as never, "ctx", "run-1", 0, "context_report");
-    const marker = `OPENRIG_CONTEXT_GRANT_UNRECEIVED_${launch.grantId.replace(/[^A-Za-z0-9]/g, "_").toUpperCase()}`;
-    env.set(marker, "1");
+    // No delivery acknowledgement: the shell never read the private value.
     launch.dispatched();
     await launch.finish(true);
     const grant = f.grants.get(launch.grantId);
     expect(grant?.revokedAt).toBeTruthy();
     expect(grant?.revokeReason).toBe("credential_not_received");
     expect(f.grants.activeForNode(f.node.id)).toBeNull();
-    expect(env.has(marker)).toBe(false);
     const store = new ContextUsageStore(f.db, { stateDir: "/unused",
       runnerObservations: { getRunnerObservation: () => ({ report: null, reason: "no_data" }) } });
     expect(store.getForNode(f.node.id, "dev-ctx@ctx-rig").reason).toBe("credential_unavailable");
@@ -470,12 +468,109 @@ describe("context-report grant scope", () => {
     const issuer = runnerGrantIssuer(f.db, tmux as never);
     const launch = await issuer({ nodeId: f.issued.nodeId, tmuxSession: "dev-ctx@ctx-rig", tmuxPane: "%1",
       launchGeneration: f.issued.generation } as never, "ctx", "run-1", 0, "context_report");
+    const marker = `OPENRIG_CONTEXT_GRANT_RECEIVED_${launch.grantId.replace(/[^A-Za-z0-9]/g, "_").toUpperCase()}`;
+    // The launch shell read the private value and acknowledged the delivery.
+    env.set(marker, "1");
     launch.dispatched();
     await launch.finish(true);
-    const marker = `OPENRIG_CONTEXT_GRANT_UNRECEIVED_${launch.grantId.replace(/[^A-Za-z0-9]/g, "_").toUpperCase()}`;
     expect(f.grants.get(launch.grantId)?.revokedAt).toBeNull();
     expect(f.grants.activeForNode(f.node.id)?.grantId).toBe(launch.grantId);
     expect(env.has(marker)).toBe(false);
+  });
+
+  it("revokes the grant when the launch succeeded but no delivery was acknowledged", async () => {
+    // A harness that is ready implies its launch shell ran, so the acknowledgement must be
+    // present. Its absence means the credential never reached the runner, whatever the
+    // shell reported.
+    const f = grantFixture("null");
+    f.db.prepare("UPDATE nodes SET runtime='ctx' WHERE id=?").run(f.node.id);
+    const env = new Map<string, string>();
+    const tmux = { getPanePid: async () => 101,
+      setSessionEnv: async (_session: string, key: string, value: string) => { env.set(key, value); },
+      unsetSessionEnv: async (_session: string, key: string) => { env.delete(key); },
+      getSessionEnv: async (_session: string, key: string) => env.get(key),
+      isNativeWindows: false };
+    const issuer = runnerGrantIssuer(f.db, tmux as never);
+    const launch = await issuer({ nodeId: f.issued.nodeId, tmuxSession: "dev-ctx@ctx-rig", tmuxPane: "%1",
+      launchGeneration: f.issued.generation } as never, "ctx", "run-1", 0, "context_report");
+    launch.dispatched();
+    await launch.finish(true);
+    expect(f.grants.get(launch.grantId)?.revokedAt).toBeTruthy();
+    expect(f.grants.get(launch.grantId)?.revokeReason).toBe("credential_not_received");
+    expect(f.grants.activeForNode(f.node.id)).toBeNull();
+  });
+
+  it("keeps the grant and leaves the acknowledgement in place when the identity is still unconfirmed", async () => {
+    // Delivery is undecided: the shell may not have run yet. The grant stays, and the
+    // acknowledgement state is left alone so a late identity can still judge it.
+    const f = grantFixture("null");
+    f.db.prepare("UPDATE nodes SET runtime='ctx' WHERE id=?").run(f.node.id);
+    const env = new Map<string, string>();
+    const tmux = { getPanePid: async () => 101,
+      setSessionEnv: async (_session: string, key: string, value: string) => { env.set(key, value); },
+      unsetSessionEnv: async (_session: string, key: string) => { env.delete(key); },
+      getSessionEnv: async (_session: string, key: string) => env.get(key),
+      isNativeWindows: false };
+    const issuer = runnerGrantIssuer(f.db, tmux as never);
+    const launch = await issuer({ nodeId: f.issued.nodeId, tmuxSession: "dev-ctx@ctx-rig", tmuxPane: "%1",
+      launchGeneration: f.issued.generation } as never, "ctx", "run-1", 0, "context_report");
+    launch.dispatched();
+    await launch.finish(false, { identityUnconfirmed: true });
+    expect(f.grants.get(launch.grantId)?.revokedAt).toBeNull();
+    expect(f.grants.activeForNode(f.node.id)?.grantId).toBe(launch.grantId);
+  });
+
+  it("binds a late identity when the credential was acknowledged, and revokes it when it was not", async () => {
+    // The late identity is where a kept context credential activates. An acknowledgement
+    // present means the credential arrived, so it binds; an absent one means it never did,
+    // and the grant is revoked rather than bound to a seat that cannot report.
+    const f = grantFixture("null");
+    f.db.prepare("UPDATE nodes SET runtime='ctx' WHERE id=?").run(f.node.id);
+    const env = new Map<string, string>();
+    const tmux = { getPanePid: async () => 101,
+      setSessionEnv: async (_session: string, key: string, value: string) => { env.set(key, value); },
+      unsetSessionEnv: async (_session: string, key: string) => { env.delete(key); },
+      getSessionEnv: async (_session: string, key: string) => env.get(key),
+      isNativeWindows: false };
+    const issuer = runnerGrantIssuer(f.db, tmux as never);
+    const launch = await issuer({ nodeId: f.issued.nodeId, tmuxSession: "dev-ctx@ctx-rig", tmuxPane: "%1",
+      launchGeneration: f.issued.generation } as never, "ctx", "run-1", 0, "context_report");
+    const ack = contextGrantReceivedKey(launch.grantId);
+    launch.dispatched();
+    await launch.finish(false, { identityUnconfirmed: true });
+    expect(f.grants.get(launch.grantId)?.revokedAt).toBeNull();
+
+    // The acknowledgement arrives after the unconfirmed finish.
+    env.set(ack, "1");
+    const judge = async () => { await judgeContextGrantDelivery(f.db, tmux as never, f.node.id, "dev-ctx@ctx-rig"); };
+    await judge();
+    expect(f.grants.get(launch.grantId)?.revokedAt).toBeNull();
+    expect(f.grants.activeForNode(f.node.id)?.grantId).toBe(launch.grantId);
+  });
+
+  it("revokes a kept context credential at the late bind when it was never delivered", async () => {
+    // No acknowledgement: the credential never reached the runner. A late identity must not
+    // bind it to a seat that cannot report.
+    const f = grantFixture("null");
+    f.db.prepare("UPDATE nodes SET runtime='ctx' WHERE id=?").run(f.node.id);
+    const env = new Map<string, string>();
+    const tmux = { getPanePid: async () => 101,
+      setSessionEnv: async (_session: string, key: string, value: string) => { env.set(key, value); },
+      unsetSessionEnv: async (_session: string, key: string) => { env.delete(key); },
+      getSessionEnv: async (_session: string, key: string) => env.get(key),
+      isNativeWindows: false };
+    const issuer = runnerGrantIssuer(f.db, tmux as never);
+    const launch = await issuer({ nodeId: f.issued.nodeId, tmuxSession: "dev-ctx@ctx-rig", tmuxPane: "%1",
+      launchGeneration: f.issued.generation } as never, "ctx", "run-1", 0, "context_report");
+    launch.dispatched();
+    await launch.finish(false, { identityUnconfirmed: true });
+    expect(f.grants.get(launch.grantId)?.revokedAt).toBeNull();
+
+    // No acknowledgement ever arrives.
+    await judgeContextGrantDelivery(f.db, tmux as never, f.node.id, "dev-ctx@ctx-rig");
+    expect(f.grants.get(launch.grantId)?.revokedAt).toBeTruthy();
+    expect(f.grants.get(launch.grantId)?.revokeReason).toBe("credential_not_received");
+    expect(f.grants.activeForNode(f.node.id)).toBeNull();
   });
 
   it("writes the unreceived marker in the POSIX context script when the private value is absent", async () => {
@@ -489,16 +584,16 @@ describe("context-report grant scope", () => {
     const issuer = runnerGrantIssuer(f.db, tmux as never);
     const launch = await issuer({ nodeId: f.issued.nodeId, tmuxSession: "dev-ctx@ctx-rig", tmuxPane: "%1",
       launchGeneration: f.issued.generation } as never, "ctx", "run-1", 0, "context_report");
-    const marker = `OPENRIG_CONTEXT_GRANT_UNRECEIVED_${launch.grantId.replace(/[^A-Za-z0-9]/g, "_").toUpperCase()}`;
-    // The launch side is what writes the marker: the script must name it in the
-    // branch that could not read the private value.
+    const marker = `OPENRIG_CONTEXT_GRANT_RECEIVED_${launch.grantId.replace(/[^A-Za-z0-9]/g, "_").toUpperCase()}`;
+    // The launch side is what writes the acknowledgement: after a successful read and
+    // removal, the credential is delivered, and the shell says so before exec.
     const wrapped = launch.wrap("ctx-launch");
     expect(wrapped).toContain(marker);
-    // The marker write belongs to the failure branch, not the success path.
-    const failureBranch = wrapped.slice(wrapped.indexOf("else tmux set-environment"));
-    expect(failureBranch).toContain(`${marker} 1`);
-    // And the success branch must not write it.
-    expect(wrapped.slice(0, wrapped.indexOf("else tmux set-environment"))).not.toContain(marker);
+    // The acknowledgement write belongs to the SUCCESS branch.
+    const successBranch = wrapped.slice(0, wrapped.indexOf("else tmux set-environment"));
+    expect(successBranch).toContain(`${marker} 1`);
+    // The failure branch must not claim a delivery.
+    expect(wrapped.slice(wrapped.indexOf("else tmux set-environment"))).not.toContain(marker);
   });
 
   it("writes the unreceived marker in the native-Windows context step when the private value is absent", async () => {
@@ -512,15 +607,45 @@ describe("context-report grant scope", () => {
     const issuer = runnerGrantIssuer(f.db, tmux as never);
     const launch = await issuer({ nodeId: f.issued.nodeId, tmuxSession: "dev-ctx@ctx-rig", tmuxPane: "%1",
       launchGeneration: f.issued.generation } as never, "ctx", "run-1", 0, "context_report");
-    const marker = `OPENRIG_CONTEXT_GRANT_UNRECEIVED_${launch.grantId.replace(/[^A-Za-z0-9]/g, "_").toUpperCase()}`;
-    // The native path has its own context-report step, and it must set the
-    // same marker: otherwise a Windows launch that never received the
+    const marker = `OPENRIG_CONTEXT_GRANT_RECEIVED_${launch.grantId.replace(/[^A-Za-z0-9]/g, "_").toUpperCase()}`;
+    // The native path has its own context-report step, and it must acknowledge the
+    // delivery the same way: otherwise a Windows launch that never received the
     // credential leaves the grant standing.
     const wrapped = launch.wrap(renderWindowsLaunchArgv([process.execPath, "-e", "process.stdout.write('ok')"]));
     expect(wrapped).toContain(marker);
-    const failureBranch = wrapped.slice(wrapped.indexOf("} else {"));
-    expect(failureBranch).toContain(marker);
-    expect(failureBranch).toContain("set-environment");
-    expect(failureBranch).toContain("1");
+    const successBranch = wrapped.slice(0, wrapped.indexOf("} else {"));
+    expect(successBranch).toContain(marker);
+    expect(wrapped.slice(wrapped.indexOf("} else {"))).not.toContain(marker);
+  });
+
+  it("keeps the native context step's error preference from aborting the launch", async () => {
+    const f = grantFixture("null");
+    const env = new Map<string, string>();
+    const tmux = { getPanePid: async () => 101,
+      setSessionEnv: async (_session: string, key: string, value: string) => { env.set(key, value); },
+      unsetSessionEnv: async (_session: string, key: string) => { env.delete(key); },
+      getSessionEnv: async (_session: string, key: string) => env.get(key),
+      isNativeWindows: true };
+    const issuer = runnerGrantIssuer(f.db, tmux as never);
+    const launch = await issuer({ nodeId: f.issued.nodeId, tmuxSession: "dev-ctx@ctx-rig", tmuxPane: "%1",
+      launchGeneration: f.issued.generation } as never, "ctx", "run-1", 0, "context_report");
+    const wrapped = launch.wrap(renderWindowsLaunchArgv([process.execPath, "-e", "process.stdout.write('ok')"]));
+    // Native stderr under 'Stop' aborts the launch, so the acknowledgement write and the
+    // key cleanup run with 'Continue' and the prior value is restored right after.
+    const ackWrite = wrapped.indexOf("OPENRIG_CONTEXT_GRANT_RECEIVED_");
+    expect(ackWrite).toBeGreaterThan(-1);
+    // The scope around the acknowledgement write is 'Continue', and 'Stop' is restored
+    // right after it, so a native command's stderr cannot abort the launch.
+    const scopeBefore = wrapped.lastIndexOf("$ErrorActionPreference = 'Continue'", ackWrite);
+    const scopeAfter = wrapped.indexOf("$ErrorActionPreference = 'Stop'", ackWrite);
+    expect(scopeBefore).toBeGreaterThan(-1);
+    expect(scopeAfter).toBeGreaterThan(ackWrite);
+    // And the key cleanup is inside a 'Continue' scope too: native stderr while removing
+    // the private key must not abort the launch.
+    const cleanup = wrapped.indexOf("'-r'");
+    expect(cleanup).toBeGreaterThan(-1);
+    const cleanupScope = wrapped.lastIndexOf("$ErrorActionPreference = 'Continue'", cleanup);
+    expect(cleanupScope).toBeGreaterThan(-1);
+    expect(wrapped.lastIndexOf("$ErrorActionPreference = 'Stop'", cleanup)).toBeLessThan(cleanup);
   });
 });

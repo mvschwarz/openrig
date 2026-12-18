@@ -178,6 +178,19 @@ export class ActivityGrantStore {
       AND run_id IS NOT NULL AND activated_at IS NULL AND revoked_at IS NULL`).all(nodeId, generation) as Row[]).map(toGrant);
   }
 
+  /** The kept context credentials of a node. A late identity binds one of these, so the delivery of each has to
+   *  be judged before it is bound. A kept grant is one that was neither revoked nor already bound elsewhere. */
+  pendingContextGrantsForNode(nodeId: string): ActivityGrant[] {
+    if (!hasActivityGrantsTable(this.db) || !this.hasRunColumns()) return [];
+    return (this.db.prepare(`SELECT * FROM activity_grants WHERE node_id = ? AND scope = 'context_report'
+      AND run_id IS NOT NULL AND revoked_at IS NULL`).all(nodeId) as Row[]).map(toGrant);
+  }
+
+  /** The tmux session name a node's current session runs in. */
+  sessionNameForNode(nodeId: string): string | undefined {
+    return this.currentSession(nodeId)?.session_name;
+  }
+
   /** A status observation for an old row cannot revoke the replacement's run. */
   revokeForSession(sessionId: string, reason: string): void {
     if (!hasActivityGrantsTable(this.db) || !this.hasRunColumns()) return;

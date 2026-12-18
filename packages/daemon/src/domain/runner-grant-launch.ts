@@ -11,7 +11,7 @@ import { bindNativeSessionName } from "./terminal/native-session-name.js";
 /** The native counterpart of wrap's shell step, run by the pane's PowerShell inside the structured launch: read and
  *  remove the private key through psmux, then put the token into the runner's environment only. The step names the
  *  key, never the token; a failed read or removal starts the runner with its existing reporting, as on POSIX. */
-function nativeGrantStep(session: string, key: string, unreceivedKey: string, runId: string, generation: string, scope: ActivityGrantScope): string {
+function nativeGrantStep(session: string, key: string, receivedKey: string, runId: string, generation: string, scope: ActivityGrantScope): string {
   const target = `=${bindNativeSessionName(session).physical}:`;
   const psmux = (args: string[]) => "& " + [...daemonTmuxAttachCommand(), ...daemonTmuxServerArgs(), ...args].map(powershellQuote).join(" ");
   if (scope === "context_report") {
@@ -22,8 +22,10 @@ function nativeGrantStep(session: string, key: string, unreceivedKey: string, ru
       + `if ($openrigGrantRead -eq 0 -and $openrigGrantRemoved -eq 0 -and $openrigGrant.Count -eq 1 -and ([string]$openrigGrant[0]).StartsWith(${powershellQuote(`${key}=oag_`)})) {\n`
       + `$openrigStart.EnvironmentVariables['OPENRIG_CONTEXT_REPORT_TOKEN'] = ([string]$openrigGrant[0]).Substring(${key.length + 1})\n`
       + `$openrigStart.EnvironmentVariables['OPENRIG_CONTEXT_REPORT_RUN_ID'] = ${powershellQuote(runId)}\n`
-      + `} else { ${psmux(["set-environment", "-t", target, unreceivedKey, "1"])} 2>$null\n`
-      + `[Console]::Error.WriteLine('Context reporting unavailable for this launch.') }\n`
+      + `$ErrorActionPreference = 'Continue'\n`
+      + `${psmux(["set-environment", "-t", target, receivedKey, "1"])} 2>$null\n`
+      + `$ErrorActionPreference = 'Stop'\n`
+      + `} else { [Console]::Error.WriteLine('Context reporting unavailable for this launch.') }\n`
       + `Remove-Variable openrigGrant`;
   }
   // Windows PowerShell stops on a native command's stderr under 'Stop'; these reads report through their exit codes.
@@ -49,6 +51,39 @@ export interface RunnerGrantLaunch {
 }
 export type RunnerGrantIssuer = (binding: NodeBinding, runtime: string, runId: string, runner: number, scope?: ActivityGrantScope) => Promise<RunnerGrantLaunch>;
 
+/** The session environment name that acknowledges a context credential's delivery. */
+export function contextGrantReceivedKey(grantId: string): string {
+  return `OPENRIG_CONTEXT_GRANT_RECEIVED_${grantId.replace(/[^A-Za-z0-9]/g, "_").toUpperCase()}`;
+}
+
+/** Judge a kept context credential's delivery before a late identity binds it.
+ *
+ *  A late identity binds a grant that was kept because the launch's own readiness result did not decide it.
+ *  The acknowledgement the launch shell writes is the only positive evidence that the credential reached the
+ *  runner: present means it was delivered, absent means it never was, and a grant that never delivered cannot
+ *  be bound to a seat that cannot report. An unreadable acknowledgement is not evidence either way, so the
+ *  grant is kept. */
+export async function judgeContextGrantDelivery(db: Database.Database, tmux: Pick<TmuxAdapter, "getSessionEnv" | "unsetSessionEnv">,
+  nodeId: string, session?: string): Promise<"delivered" | "not_delivered" | "unknown"> {
+  const grants = new ActivityGrantStore(db);
+  const pending = grants.pendingContextGrantsForNode(nodeId);
+  if (pending.length === 0) return "delivered";
+  const sessionName = session ?? grants.sessionNameForNode(nodeId);
+  if (!sessionName) return "unknown";
+  for (const grant of pending) {
+    const key = contextGrantReceivedKey(grant.grantId);
+    let acknowledged: string | undefined;
+    try { acknowledged = await tmux.getSessionEnv(sessionName, key); }
+    catch { return "unknown"; }
+    if (acknowledged === undefined) {
+      grants.revoke({ grantId: grant.grantId }, "credential_not_received");
+      continue;
+    }
+    try { await tmux.unsetSessionEnv(sessionName, key); } catch { /* optional cleanup cannot undo the judgment */ }
+  }
+  return "delivered";
+}
+
 /** Shared by actual Pi/community launch owners. The token crosses only tmux's private environment channel;
  * the typed command carries an unpredictable environment KEY, never its value. The runner's shell consumes and
  * removes that key before exec. Neither a failed await nor a later readiness result may revoke a successor. */
@@ -71,9 +106,10 @@ export function runnerGrantIssuer(db: Database.Database, tmux: Pick<TmuxAdapter,
       run: { runId, ...(registry.currentOccupantTenure(binding.nodeId)?.generationUuid === generation && row ? { sessionId: row.id } : {}),
         binding: { runtime, runner, pane, panePid } } });
     const key = `OPENRIG_RUN_GRANT_${grant.grantId.replace(/[^A-Za-z0-9]/g, "_").toUpperCase()}`;
-    // The launch shell sets this when it could not read the private value. A credential that never arrived cannot be
-    // bound later, so the marker outlives the grant's own key and is read once, at finish().
-    const unreceivedKey = `OPENRIG_CONTEXT_GRANT_UNRECEIVED_${grant.grantId.replace(/[^A-Za-z0-9]/g, "_").toUpperCase()}`;
+    // The launch shell acknowledges the delivery once it has read and removed the private
+    // value. A credential that never arrived cannot be bound later, so the acknowledgement
+    // is positive evidence: its absence, once the harness is ready, means it never arrived.
+    const receivedKey = contextGrantReceivedKey(grant.grantId);
     try { await tmux.setSessionEnv(session, key, grant.token); }
     catch {
       try { grants.revoke({ grantId: grant.grantId }, "credential_distribution_failed"); }
@@ -87,7 +123,7 @@ export function runnerGrantIssuer(db: Database.Database, tmux: Pick<TmuxAdapter,
       generation: grant.generation,
       scope,
       wrap(command) {
-        if (tmux.isNativeWindows) return prepareWindowsLaunch(command, nativeGrantStep(session, key, unreceivedKey, runId, grant.generation, scope));
+        if (tmux.isNativeWindows) return prepareWindowsLaunch(command, nativeGrantStep(session, key, receivedKey, runId, grant.generation, scope));
         // The exact session, with a final ":" so tmux doesn't split a name at a "." (adapters/tmux-server.ts exactTarget).
         const target = shellQuote(`=${session}:`);
         // No eval: token text is treated only as data. Disable tracing before reading the private value.
@@ -96,7 +132,8 @@ export function runnerGrantIssuer(db: Database.Database, tmux: Pick<TmuxAdapter,
             + `case "$_openrig_grant" in ${key}=oag_*) true;; *) false;; esac && tmux set-environment -t ${target} -r ${key} 2>/dev/null; then `
             + `OPENRIG_CONTEXT_REPORT_TOKEN=\${_openrig_grant#*=}; OPENRIG_CONTEXT_REPORT_RUN_ID=${shellQuote(runId)}; `
             + `export OPENRIG_CONTEXT_REPORT_TOKEN OPENRIG_CONTEXT_REPORT_RUN_ID; `
-            + `else tmux set-environment -t ${target} ${unreceivedKey} 1 2>/dev/null || :; tmux set-environment -t ${target} -r ${key} 2>/dev/null || :; printf '%s\\n' 'Context reporting unavailable for this launch.' >&2; fi; `
+            + `tmux set-environment -t ${target} ${receivedKey} 1 2>/dev/null || :; `
+            + `else printf '%s\\n' 'Context reporting unavailable for this launch.' >&2; fi; `
             + `unset _openrig_grant; exec ${command}`;
           return `/bin/sh -c ${shellQuote(contextScript)}`;
         }
@@ -119,25 +156,28 @@ export function runnerGrantIssuer(db: Database.Database, tmux: Pick<TmuxAdapter,
       },
       async finish(ok, opts) {
         // A staged readiness result can arrive after another cutover. It owns only this issued grant.
+        // A late identity (#4551) means the delivery is still undecided: the shell may not have run
+        // yet. The grant stays, and the acknowledgement is left in place for the late bind to judge.
+        const keepForLateIdentity = !ok && opts?.identityUnconfirmed === true && scope === "context_report";
         try {
           const currentGeneration = ok ? registry.currentOccupantTenure(binding.nodeId)?.generationUuid : undefined;
-          // The launch shell could not read the private value: the credential never arrived, so there is nothing to
-          // bind later and no reason to keep the grant standing.
-          let unreceived = false;
-          try { unreceived = (await tmux.getSessionEnv(session, unreceivedKey)) !== undefined; } catch { /* an unreadable marker is not evidence of a failure */ }
-          if (unreceived) {
+          // A ready harness implies its launch shell ran, so the delivery acknowledgement is
+          // positive evidence: present means the credential arrived, absent means it never did.
+          let acknowledged = false;
+          try { acknowledged = (await tmux.getSessionEnv(session, receivedKey)) !== undefined; } catch { /* an unreadable marker is not evidence of a delivery */ }
+          if (keepForLateIdentity) {
+            // Nothing is decided here; the late-identity bind judges the acknowledgement.
+          } else if (!acknowledged && scope === "context_report") {
             grants.revoke({ grantId: grant.grantId }, "credential_not_received");
-          } else {
-            // A late identity (#4551) can still bind a running harness's credential.
-            const keepForLateIdentity = !ok && opts?.identityUnconfirmed === true && scope === "context_report";
-            if (!keepForLateIdentity && (!ok || (currentGeneration !== predecessorGeneration && currentGeneration !== generation))) {
-              grants.revoke({ grantId: grant.grantId }, "launch_failed_or_uncertain");
-            }
+          } else if (!ok || (currentGeneration !== predecessorGeneration && currentGeneration !== generation)) {
+            grants.revoke({ grantId: grant.grantId }, "launch_failed_or_uncertain");
           }
         } finally {
           // Also retry cleanup when the launch shell continued without the private value.
           try { await tmux.unsetSessionEnv(session, key); } catch { /* optional cleanup cannot undo dispatch */ }
-          try { await tmux.unsetSessionEnv(session, unreceivedKey); } catch { /* optional cleanup cannot undo dispatch */ }
+          if (!keepForLateIdentity) {
+            try { await tmux.unsetSessionEnv(session, receivedKey); } catch { /* optional cleanup cannot undo dispatch */ }
+          }
         }
       },
     };
