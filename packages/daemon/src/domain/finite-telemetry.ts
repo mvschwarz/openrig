@@ -96,6 +96,83 @@ function utc(value: string | null): string | null {
     const time = Date.parse(explicit);
     return Number.isFinite(time) ? new Date(time).toISOString() : null;
 }
+const TIMELINE_SCAN_LIMIT = 2048;
+const TIMELINE_TYPES = new Set([
+    "node.launched", "node.startup_ready", "node.startup_failed", "session.stopped",
+    "seat.fresh_launched", "seat.fresh_launch_failed", "seat.handover_completed",
+    "seat.restart_in_place_started", "seat.restart_in_place_finished",
+    "seat.keep_alive.attempted", "seat.keep_alive.recovered", "seat.keep_alive.exhausted",
+    "restore.started", "restore.completed", "restore.subset_completed", "restore.outcome_reconciled",
+]);
+
+function timelineBound(name: string, value?: string): string | null {
+    if (value === undefined)
+        return null;
+    const normalized = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?(?:Z|[+-]\d\d:\d\d)$/.test(value) ? utc(value) : null;
+    // Check the written calendar date before applying the timezone offset.
+    // Date.parse otherwise rolls dates such as February 30 into March.
+    const date = value.slice(0, 10);
+    if (normalized === null || new Date(date).toISOString().slice(0, 10) !== date)
+        throw new TelemetryInputError(`${name} must be an ISO timestamp with an explicit timezone`);
+    return normalized;
+}
+
+/** Inspect the rig's newest retained append records using its existing sequence index. */
+export function readTelemetryTimeline(db: Database.Database, source: TelemetrySource, input: {
+    rigId?: string; nodeId?: string; since?: string; until?: string; limit?: string;
+}, observedAt: string) {
+    const rigId = boundedFilter(input.rigId);
+    if (rigId === null)
+        throw new TelemetryInputError("A rig ID is required");
+    const nodeId = boundedFilter(input.nodeId);
+    const since = timelineBound("since", input.since), until = timelineBound("until", input.until);
+    const lower = since === null ? -Infinity : Date.parse(since);
+    const upper = until === null ? Infinity : Date.parse(until);
+    if (lower > upper)
+        throw new TelemetryInputError("since must be at or before until");
+    const limit = Number(input.limit ?? "50");
+    if (!/^[0-9]+$/.test(input.limit ?? "50") || limit < 1 || limit > TELEMETRY_LIMITS.rows)
+        throw new TelemetryInputError("limit must be an integer from 1 to 128");
+    if (!source.bootEpoch || Buffer.byteLength(source.bootEpoch) > 128)
+        throw new Error("telemetry_source_unavailable");
+    const candidates = db.prepare(`SELECT CAST(seq AS TEXT) AS _id, ${eventFields}
+        FROM events WHERE rig_id = ? ORDER BY seq DESC LIMIT ?`).all(rigId, TIMELINE_SCAN_LIMIT + 1) as Row[];
+    const scanTruncated = candidates.length > TIMELINE_SCAN_LIMIT;
+    const scanned = candidates.slice(0, TIMELINE_SCAN_LIMIT);
+    let undated = 0;
+    let nodeIdentityUnavailable = 0;
+    const matches = scanned.flatMap((event) => {
+        if (!event.type || !TIMELINE_TYPES.has(event.type))
+            return [];
+        if (event._gap_nodeId)
+            nodeIdentityUnavailable++;
+        if (nodeId !== null && event.nodeId !== nodeId)
+            return [];
+        const createdAt = utc(event.originalTimestamp ?? null);
+        if (createdAt === null) {
+            undated++;
+            return [];
+        }
+        const time = Date.parse(createdAt);
+        if (time < lower || time > upper)
+            return [];
+        return [{ seq: event._id, nodeId: event.nodeId, type: event.type, createdAt }];
+    });
+    // The initial sequence-descending order supplies a stable tie-break for equal timestamps.
+    matches.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+    const rows = matches.slice(0, limit).reverse();
+    return {
+        schemaVersion: 1, stream: "timeline", observedAt,
+        source: { stream: "events", hostId: source.hostId && Buffer.byteLength(source.hostId) <= 256 ? source.hostId : null,
+            bootEpoch: source.bootEpoch, sequenceSpaceId: null },
+        filters: { rigId, nodeId, since, until, limit },
+        rows,
+        coverage: {
+            historyCompleteness: "unknown", scanned: scanned.length, scanLimit: TIMELINE_SCAN_LIMIT,
+            scanTruncated, resultTruncated: matches.length > limit, undated, nodeIdentityUnavailable,
+        },
+    };
+}
 function bounds(db: Database.Database, table: string, key: string, nodeId?: string): {
     low: string | null;
     high: string;
