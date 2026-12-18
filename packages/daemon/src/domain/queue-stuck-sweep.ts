@@ -142,7 +142,10 @@ export type StuckFindingKind =
   /** #3269: one notice per (source seat, pull receiver) while rows staged for that receiver wait past the unclaimed age. */
   | "pull-wait"
   /** #3269: rows staged for a receiver this host's registry no longer names as receiving by pull: nothing will collect them. */
-  | "pull-receiver-missing";
+  | "pull-receiver-missing"
+  /** #4712: a held row that waits on a blocker loop without being in it: nothing will ever resume it. The rows in the
+   *  loop are their owners' unhealthy held rows (parked-owner); this finding is for the row outside it. */
+  | "blocker-loop";
 
 /** Idempotency key: one open finding row per (stuck row, finding kind). */
 export function findingDedupTag(kind: StuckFindingKind, qitemId: string): string {
@@ -167,6 +170,7 @@ export function findingTitle(kind: StuckFindingKind, rowId: string, ageMinutes: 
     case "unroutable-notice": return `Unreachable destination ${rowId}: unclaimed work waiting`;
     case "pull-wait": return `Waiting for pull ${rowId}: staged work not yet pulled (${minutes})`;
     case "pull-receiver-missing": return `No pull receiver ${rowId}: staged work nothing will collect (${minutes})`;
+    case "blocker-loop": return `Checked on ${rowId}: it waits on a blocker loop and won't resume (${minutes})`;
   }
 }
 
@@ -1420,6 +1424,31 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         why: `Automated parked-owner reminder refused before input (${failure.code}); repeated input stopped. Inspect the retained quota/guard or route terminal work to an agent. Original blocker remains ${row.blockedOn}` };
     };
 
+    // #4712: a blocked row that waits on a loop of rows blocked on each other, without being in it. No row in the loop
+    // releases another, so this row never resumes. The evidence is the latest change on this row or on any row of its
+    // whole dependency path (from its blocker, through the rows leading into the loop, round the loop), so a loop that
+    // clears and forms again downstream of an unchanged row, or through an intermediate row re-parked back into it, is
+    // newer evidence. A row whose own timer or watchdog is still live has a backstop that wakes its owner: not reported.
+    // Same age floor as an unconsumed wait, so a loop that one of its owners breaks at once is not reported; the floor
+    // gates only a first report: an open finding stays while the loop does (a note on a row doesn't lift it).
+    const loopCandidate = (qitemId: string, initialReport = true): Candidate | null => {
+      const row = indexed(() => deps.queueRepo.getById(qitemId, { waiting: false }));
+      if (!row || isSweepExempt(row) || row.state !== "blocked") return null;
+      const wake = deps.queueRepo.getParkWakeStatus(qitemId);
+      const loop = wake?.blockerLoop;
+      if (!wake || wake.live || !loop || loop.includes(row.qitemId)) return null;
+      // An active repeating reminder of its own that last reached the owner still wakes it, as parked diagnosis counts
+      // it; a spent one-shot timer doesn't, so that row stays reportable.
+      if (deps.queueRepo.parkWakeServedByOwnReminder(qitemId)) return null;
+      const evidenceAt = latestIso(lastMeaningfulTransition(deps.db, row.qitemId)?.at, row.tsUpdated,
+        ...(wake.blockerPath ?? loop).map((id) => lastMeaningfulTransition(deps.db, id)?.at));
+      if (initialReport && now.getTime() - Date.parse(evidenceAt) <= resolvePickupThresholdMinutes() * 60_000) return null;
+      return { kind: "blocker-loop", row, route: resolveOrch(row.destinationSession, row) ?? row.sourceSession,
+        ageMinutes: wholeMinutesSince(evidenceAt, now), evidenceAt,
+        why: `blocked on ${row.blockedOn}, which leads into a blocker loop (${loop.join(" -> ")}): no row in the loop releases ` +
+          `the next, so ${row.qitemId} never resumes. Close or re-park one row in the loop, or re-park ${row.qitemId} on other work.` };
+    };
+
     // Half 2 — sender-believed-delivered-never-woken. Nobody holds it (the wake failed),
     // so it routes to the destination's orchestrator when one is derivable. Rows with a
     // live S01 ladder are S01's territory; an exhausted ladder is the handback and lands
@@ -1679,7 +1708,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
     ).get(qitemId) as { wake_ref: string } | undefined)?.wake_ref;
     /** A kind's rule, again, on the row as it is now (read live, without the lent indexes): the candidate it makes now,
      *  with its current route, reason and targets, or null when it no longer holds. */
-    const candidateNow = (kind: StuckFindingKind, id: string, jobId?: string): Candidate | null => {
+    const candidateNow = (kind: StuckFindingKind, id: string, jobId?: string, keepingOpen = false): Candidate | null => {
       switch (kind) {
         case "overdue-claim": {
           const row = deps.queueRepo.findOverdue({ now: nowIso, qitemId: id, waiting: false })[0];
@@ -1692,6 +1721,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
           return c?.row.qitemId === id ? c : null;
         }
         case "parked-owner-no-input": return parkedCandidate(id);
+        case "blocker-loop": return loopCandidate(id, !keepingOpen);
         case "undelivered-wake":
         case "undelivered-human-notice": {
           const row = undeliveredNow(id);
@@ -1708,12 +1738,13 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       const candidate = candidateNow(kind, id, jobId);
       return candidate && !deliveryHeld(candidate.row) ? candidate : null;
     };
-    /** Whether a kind's rule still holds now, leaving the routing notes (routeNotes, routed) as they were. */
+    /** Whether a kind's rule still holds now, leaving the routing notes (routeNotes, routed) as they were. With
+     *  includeDrained (the resolution's recheck of an open finding), a blocker loop holds past its first-report age floor. */
     const ruleHolds = (kind: StuckFindingKind, id: string, jobId?: string, includeDrained = true): boolean => {
       const notes = new Map(routeNotes);
       const wasRouted = new Set(routed);
       try {
-        return !!(includeDrained ? candidateNow(kind, id, jobId) : freshCandidate(kind, id, jobId));
+        return !!(includeDrained ? candidateNow(kind, id, jobId, true) : freshCandidate(kind, id, jobId));
       } finally {
         routeNotes.clear();
         for (const [k, v] of notes) routeNotes.set(k, v);
@@ -1723,7 +1754,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
     };
     const stillStuck = (c: Candidate): boolean => ruleHolds(c.kind, c.row.qitemId, c.jobId, false);
     /** The kinds the resolution closes on "no longer detected" alone (the others need source evidence). */
-    const resolvedByRule = new Set<string>(["overdue-claim", "stalled-after-claim", "unconsumed-wait", "parked-owner-no-input", "dangling-closure"]);
+    const resolvedByRule = new Set<string>(["overdue-claim", "stalled-after-claim", "unconsumed-wait", "parked-owner-no-input", "dangling-closure", "blocker-loop"]);
 
     // Reuse the closure loop's row revisions and routing fingerprint for an already unreported group.
     // Check once per group per uninterrupted stretch, then discard the reading after any yield/write.
@@ -1860,6 +1891,13 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       .all() as Array<{ qitem_id: string }>) {
       if (dueToYield()) await yieldLoop();
       const c = parkedCandidate(qitem_id);
+      if (c && !deliveryHeld(c.row)) candidates.push(c);
+    }
+
+    for (const { qitem_id } of deps.db.prepare("SELECT qitem_id FROM queue_items WHERE state='blocked' AND blocked_on IS NOT NULL")
+      .all() as Array<{ qitem_id: string }>) {
+      if (dueToYield()) await yieldLoop();
+      const c = loopCandidate(qitem_id);
       if (c && !deliveryHeld(c.row)) candidates.push(c);
     }
 
@@ -2378,7 +2416,14 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         && Date.parse(c.row.closureRequiredAt ?? "") <= now.getTime()
         && !["pending", "in-progress", "blocked"].includes(sharedRow.state)
         && evidenceIsNewer(c.row.closureRequiredAt ?? "", sharedRow.tsUpdated);
-      if (shared && !renewedDeadline) {
+      // #4712: a closed blocker-loop finding is renewed only by evidence newer than its closure: a loop that formed again
+      // (downstream of a waiting row that never changed) is a new episode. With no newer evidence, whoever closed it (the
+      // sweep or its owner) stays closed.
+      const renewedLoop = c.kind === "blocker-loop" && !!sharedRow
+        && !["pending", "in-progress", "blocked"].includes(sharedRow.state)
+        && evidenceIsNewer(c.evidenceAt, sharedRow.tsUpdated);
+      const renewed = renewedDeadline || renewedLoop;
+      if (shared && !renewed) {
         if (keptOnBoundedRead(c) && ["pending", "in-progress", "blocked"].includes(shared.state)) continue;
         const existingTags = sharedRow?.tags ?? [];
         for (const tag of existingTags) if (tag.startsWith("stuck-sweep:")) liveDedupTags.add(tag);
@@ -2437,7 +2482,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         if (keptOnBoundedRead(c)) { liveDedupTags.delete(dedupTag); continue; }
         // Age is derived at read time; an unchanged scan is not a transition.
         findings.push({ kind: c.kind, qitemId: c.row.qitemId, findingQitemId: existing.qitem_id, action: "refreshed" });
-      } else if (renewedDeadline || !existing || evidenceIsNewer(c.evidenceAt, existing.ts_updated)) {
+      } else if (renewed || !existing || evidenceIsNewer(c.evidenceAt, existing.ts_updated)) {
         // The row was found stuck before the pass's later yields and awaited writes: its rule runs again on the row as
         // it is now, and a row that no longer qualifies gets no new finding (its dedup tag stays live this pass).
         // the escalation note and hop recorded at listing belong to that route; keep only what this run records
@@ -2465,7 +2510,8 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         const personNotice = noticeTo !== null;
         const input = {
           // A finding folded into a parent's notice (#2988) holds its id without owning the row: a new one gets its own.
-          qitemId: freshRecoveryId(deps.db, c.row.qitemId, renewedDeadline ? c.row.closureRequiredAt! : undefined),
+          qitemId: freshRecoveryId(deps.db, c.row.qitemId, renewedDeadline ? c.row.closureRequiredAt! : undefined,
+            renewedLoop ? c.evidenceAt : undefined),
           // The detector is machinery, not a seat: the obligation's own creator is the
           // finding's source (the workflow-exception precedent), except on a person's notice about their own row.
           sourceSession: personNotice ? STUCK_SWEEP_SESSION : c.row.sourceSession,

@@ -47,6 +47,11 @@ export interface ParkWakeDiagnosis {
   unconsumed: boolean;
   recoveryOwner?: "queue-stuck-sweep";
   expiresAt?: string;
+  /** #4712: the row's blocker waits in a loop of rows blocked on each other (first row repeated at the end). A blocker
+   *  wake in a loop is never live; a timer or watchdog keeps its own liveness. */
+  blockerLoop?: string[];
+  /** #4712: with `blockerLoop`, every row from the blocker through the loop, each once. */
+  blockerPath?: string[];
 }
 
 export interface HeldObligation extends ObligationRow {
@@ -135,8 +140,27 @@ function parseWake(value: unknown): ParkWakeDiagnosis | null {
     unconsumed: wake.unconsumed === true,
     ...(wake.recoveryOwner === "queue-stuck-sweep" ? { recoveryOwner: "queue-stuck-sweep" as const } : {}),
     ...(typeof wake.expiresAt === "string" ? { expiresAt: wake.expiresAt } : {}),
+    ...(Array.isArray(wake.blockerLoop) && wake.blockerLoop.every((id) => typeof id === "string")
+      ? { blockerLoop: wake.blockerLoop as string[] } : {}),
+    ...(Array.isArray(wake.blockerPath) && wake.blockerPath.every((id) => typeof id === "string")
+      ? { blockerPath: wake.blockerPath as string[] } : {}),
   };
 }
+
+/** #4712: one line per held row whose blocker waits in a loop, naming the loop; empty when there is none. */
+export function blockerLoopLines(held: Array<{ qitemId: string; blockedOn?: string | null; wake: ParkWakeDiagnosis | null }>): string[] {
+  return held.filter((row) => row.wake?.blockerLoop).map((row) => {
+    const wake = row.wake!;
+    const loop = wake.blockerLoop!;
+    // A timer or watchdog still wakes the owner; only the blocker never releases the row.
+    const backstop = wake.kind !== "blocker" && wake.live ? ` Its ${wake.kind} ${wake.ref} still wakes the owner.` : "";
+    return loop.includes(row.qitemId)
+      ? `${row.qitemId} is in a blocker loop (${loop.join(" -> ")}): no row in it can release the next.${backstop}`
+      : `${row.qitemId} waits on ${row.blockedOn ?? wake.blockerPath?.[0] ?? wake.ref}, which leads into a blocker loop (${loop.join(" -> ")}): its blocker will not release it.${backstop}`;
+  });
+}
+
+const LOOP_REMEDY = "Break the loop: close one row in it, or re-park it on the work the loop is waiting for.";
 
 export function diagnoseSeatParked(
   deps: ParkedQueryDeps,
@@ -211,15 +235,20 @@ export function diagnoseSeatParked(
   const unconsumed = unhealthyHeld.filter((row) => row.wake?.unconsumed);
   const served = held.filter((row) => row.servedByOwnReminder).length;
   const eventOnlyCount = held.filter((row) => row.eventOnly).length;
+  // A held row kept healthy by a live timer or watchdog can still wait on a loop: its loop is named too.
+  const loops = blockerLoopLines(held);
+  const loopNote = loops.length > 0 ? `${loops.join(" ")} ${LOOP_REMEDY}` : "";
+  const remedy = loopNote ? `${loopNote} ${HELD_REMEDY}` : HELD_REMEDY;
+  const healthyLoopNote = loopNote ? `. ${loopNote}` : "";
   const reason = parked
     ? state.needsInput.count > 0
-      ? `needs-input (${state.needsInput.reason ?? "unanswered block"}) with ${open.length} open obligation(s) and ${unhealthyHeld.length} unhealthy HELD row(s) — ${unconsumed.length > 0 ? `${unconsumed.length} wake(s) fired but remain unconsumed. ` : ""}${HELD_REMEDY}`
-      : `${limit ? `at its usage limit (${limit.resetsAt ? `resets ${limit.resetsAt}` : "no reset stated"})` : "idle-at-prompt"} with ${open.length} open obligation(s) and ${unhealthyHeld.length} unhealthy HELD row(s) — ${unconsumed.length > 0 ? `${unconsumed.length} wake(s) fired but remain unconsumed. ` : ""}${HELD_REMEDY}`
+      ? `needs-input (${state.needsInput.reason ?? "unanswered block"}) with ${open.length} open obligation(s) and ${unhealthyHeld.length} unhealthy HELD row(s) — ${unconsumed.length > 0 ? `${unconsumed.length} wake(s) fired but remain unconsumed. ` : ""}${remedy}`
+      : `${limit ? `at its usage limit (${limit.resetsAt ? `resets ${limit.resetsAt}` : "no reset stated"})` : "idle-at-prompt"} with ${open.length} open obligation(s) and ${unhealthyHeld.length} unhealthy HELD row(s) — ${unconsumed.length > 0 ? `${unconsumed.length} wake(s) fired but remain unconsumed. ` : ""}${remedy}`
     : stopped
       ? held.length > 0
         ? served > 0 || eventOnlyCount > 0
-          ? `stopped with ${held.length} HELD row(s), all healthy: ${held.length - served - eventOnlyCount} with a live wake${served > 0 ? `, ${served} served by its own repeating reminder` : ""}${eventOnlyCount > 0 ? `, ${eventOnlyCount} waiting on an external event (shown, not reminded)` : ""} — not parked`
-          : `stopped with ${held.length} HELD row(s), all healthy with a live wake — not parked`
+          ? `stopped with ${held.length} HELD row(s), all healthy: ${held.length - served - eventOnlyCount} with a live wake${served > 0 ? `, ${served} served by its own repeating reminder` : ""}${eventOnlyCount > 0 ? `, ${eventOnlyCount} waiting on an external event (shown, not reminded)` : ""} — not parked${healthyLoopNote}`
+          : `stopped with ${held.length} HELD row(s), all healthy with a live wake — not parked${healthyLoopNote}`
         : "stopped but the board is clean"
       : `working — not parked`;
 
