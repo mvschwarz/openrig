@@ -1504,7 +1504,13 @@ async function handleNodes(
   // per-node tmux capture) — `rig ps --nodes` gets snapshot-based activity. Pass
   // ?full=true only when the operator asks for --full, which opts into the
   // per-node pane-heuristic (freshest needs_input) at the fan-out's cost.
-  const nodesQuery = opts.full ? "?full=true" : "";
+  // --json --fields without modelObservation never reads the model observation, so the daemon is told to skip it
+  // (the largest part of a nodes read). Every other call asks for it, as before.
+  const nodesParams = [
+    ...(opts.full ? ["full=true"] : []),
+    ...(opts.json && fields && !fields.includes("modelObservation") ? ["model=false"] : []),
+  ];
+  const nodesQuery = nodesParams.length > 0 ? `?${nodesParams.join("&")}` : "";
   const allNodes: NodeEntry[] = [];
   // A rig whose seats couldn't be read is a partial result, not an empty rig: it exits 3 (as a failed host does
   // for --all-hosts) and --json names it, so a script doesn't read the rest as the whole fleet.

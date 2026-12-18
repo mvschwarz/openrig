@@ -237,7 +237,7 @@ describe("rig ps --host HTTP", () => {
     vi.stubEnv("HOST_B_TOKEN", "tok");
     const client = mockClient({
       "/api/ps": { status: 200, data: [{ rigId: "r1", name: "alpha" }] },
-      "/api/rigs/r1/nodes": { status: 200, data: [
+      "/api/rigs/r1/nodes?model=false": { status: 200, data: [
         { logicalId: "dev.a", rigName: "alpha", runtime: "claude-code" },
         { logicalId: "dev.b", rigName: "alpha", runtime: "codex" },
         { logicalId: "dev.c", rigName: "alpha", runtime: "claude-code" },

@@ -890,7 +890,7 @@ describe("Ps CLI", () => {
           { canonicalSessionName: "dev-worker3@test-rig" },
         ], totalNodes: 4, truncated: false,
       });
-      expect(requests.filter((path) => path.includes("/nodes"))).toEqual(["/api/rigs/rig-1/nodes"]);
+      expect(requests.filter((path) => path.includes("/nodes"))).toEqual(["/api/rigs/rig-1/nodes?model=false"]);
       expect(logs.join("")).not.toContain("DO-NOT-PROJECT");
     });
 
