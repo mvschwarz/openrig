@@ -1,0 +1,3 @@
+# Pack the generated host JavaScript and omit its build inputs.
+/asset-src/
+/tsconfig.assets.json
