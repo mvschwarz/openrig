@@ -70,7 +70,9 @@ moment with an empty box, with the same map and no new preparation prompt. A hel
 attempt stops on a fresh sample below the threshold or from another conversation
 (below_threshold_while_prepared), once usage has risen 15 points since its request
 or two hours after its map was ready (prepared_map_stale), or when its map no longer
-reads ready (preparation_incomplete).
+reads ready (preparation_incomplete). Any attempt, held or not, sends no /compact once
+the seat reports it compacted on its own since the attempt began
+(seat_compacted_on_its_own).
 After an attempt stops with its request delivered, the next automatic request for the
 same conversation waits for an idle seat, across a daemon restart too, for up to the
 restart-recovery window (6 hours by default) after that attempt stopped. An unfinished
