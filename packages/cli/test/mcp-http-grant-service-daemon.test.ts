@@ -1342,6 +1342,25 @@ describe("rig mcp serve --http --grant-service on the daemon's routes", () => {
     });
   });
 
+  it("projects the nested conversation question through the external grant just like a single-item read", async () => {
+    thisHostsDaemon();
+    seat("team-a", "lead");
+    const asExternal = await connect((await listen()).url);
+    const created = await asExternal("rig_queue_create", {
+      qitemId: "qitem-external-answer-call", destination: "lead@team-a", body: "Question",
+      answerConversation: { id: "external-call", position: 0 },
+    });
+    expect(created.isError).toBe(false);
+    const hidden = await create("lead@team-b", "impl@team-b", "Hidden dependency");
+    repo.update({ qitemId: created.structured.qitemId, actorSession: "lead@team-a", state: "blocked", blockedOn: hidden.qitemId });
+    // The existing single-question projection is the control for a referenced row outside the grant.
+    const single = await asExternal("rig_queue_show", { qitemId: created.structured.qitemId });
+    expect(single.structured.item.blockedOn).toBeNull();
+    const grouped = await asExternal("rig_queue_show", { conversationId: "external-call" });
+    expect(grouped.structured).toMatchObject({ outcome: "attention", item: { qitemId: created.structured.qitemId, blockedOn: null } });
+    expect(JSON.stringify(grouped.structured)).not.toContain(hidden.qitemId);
+  });
+
   it("reaches only the external caller's own items and the team's questions to it: never team-internal, another caller's, another rig's or a person's", async () => {
     const served = await listen();
     const asExternal = await connect(served.url);

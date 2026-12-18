@@ -117,6 +117,7 @@ export const PRUNABLE_EVENT_TYPES = [
   "queue.unclaimed",
   "queue.handed_off",
   "queue.answer_recorded",
+  "queue.answer_conversation_stopped",
   // #3728: refusals and unknown remote outcomes, kept as long as the other high-volume history.
   "queue.create_refused",
   "queue.create_remote_unknown",
