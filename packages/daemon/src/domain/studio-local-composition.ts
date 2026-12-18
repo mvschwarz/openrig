@@ -164,14 +164,16 @@ export function studioOwnerTimeZone(store: Pick<SettingsStore, "resolveOne" | "c
   }
 }
 
-/** The UI config keys an environment file adds: its door, then each setting it names (host.mjs loadConfig reads each). */
+/** The UI config keys an environment file adds: its door, then each setting it names (host.mjs loadConfig reads each).
+ *  Behind a door the shell Terminal is always off: the SDK serves it there only through a terminal socket, which Core doesn't run, so
+ *  it would be listed and answer 503. noShell lists no Terminal and says plainly that a shell isn't available on this machine. */
 export function environmentFileUiConfig(env: StudioEnvironment): Record<string, unknown> {
   return {
     door: env.door,
     ...(env.account ? { account: env.account } : {}),
     ...(env.machinePage ? { machinePage: env.machinePage } : {}),
     ...(env.network !== undefined ? { network: env.network } : {}),
-    ...(env.noShell === true ? { noShell: true } : {}),
+    noShell: true,
   };
 }
 

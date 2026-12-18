@@ -24,8 +24,7 @@ rig config set studio.environment_file /absolute/path/studio-environment.json
 {
   "door": "/absolute/path/door.mjs",
   "port": 24440,
-  "origins": ["https://studio.example.net"],
-  "noShell": true
+  "origins": ["https://studio.example.net"]
 }
 ```
 
@@ -35,7 +34,6 @@ rig config set studio.environment_file /absolute/path/studio-environment.json
 | `port` | Optional. A stable loopback port for the UI, from 1024 to 65535: the endpoint your tunnel or proxy points at. Without it OpenRig chooses a port, saves it and keeps it while it's free, but moves it if it's taken; a declared port never moves, and if it's taken Studio stays off and says so. Studio still listens on 127.0.0.1 only. |
 | `origins` | Optional. The https addresses people open Studio at, each exactly `https://host` or `https://host:port`. Studio accepts them as Host and Origin. |
 | `account`, `machinePage`, `network` | Optional. Passed into the UI's config as the UI reads them. |
-| `noShell` | Optional. `true` turns off the shell Terminal: its app isn't listed, and `/terminal/` answers that it isn't available on this machine. The agents' own terminals are unaffected. |
 
 Other keys are ignored, with one log line each. OpenRig reads and checks the file every time it starts Studio. If the
 file can't be read, isn't JSON, names no door, or fails any check, **Studio stays off** and its status says why. It
@@ -54,13 +52,13 @@ export default async function install(ctx) {
     admission: {
       async http(req, res, next) {
         const person = await whoIs(req.headers.cookie);
-        if (person) return next({ email: person.email, exp: person.expiresAtSeconds });
+        if (person) return next({ person: person.openrigId, email: person.email, exp: person.expiresAtSeconds });
         res.writeHead(302, { location: "/sign-in" });
         res.end();
       },
       async upgrade(req, socket, head, next) {
         const person = await whoIs(req.headers.cookie);
-        if (person) return next({ email: person.email, exp: person.expiresAtSeconds });
+        if (person) return next({ person: person.openrigId, email: person.email, exp: person.expiresAtSeconds });
         socket.end("HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n");
       },
     },
@@ -72,7 +70,8 @@ export default async function install(ctx) {
 - **Admit** by calling `next(principal)` with an object. `next()` or `next(null)` admits no one: `403`.
 - **Refuse or redirect** by answering yourself: write the response (a `302` to your sign-in, a `401`) or end the socket.
 - **Fail closed.** If admission throws, rejects, or neither admits nor answers within 2 seconds, the request gets `503`
-  and the upgrade a `503` and a closed socket. Nothing is served on a failure.
+  and the upgrade a `503` and a closed socket. Nothing is served on a failure. The 2-second bound is the UI host's, the
+  public entry; on the SDK's own loopback port a door that never answers leaves that request waiting.
 - **Every request** goes through admission, static files and API included, except `GET`/`HEAD /healthz`, which a
   supervisor must always be able to ask.
 - **Cookies and renewal are yours.** Studio keeps no session of its own. Headers you set on `res` before calling
@@ -83,11 +82,13 @@ export default async function install(ctx) {
 
 ### The principal
 
-The principal is the contract's: `{ email?, workspace?, access?, exp?, session?, sessions? }`.
+The principal is the contract's, `{ email?, workspace?, access?, exp?, session?, sessions? }`, plus an optional `person`.
 
-- **`email`** is who acts. In the UI host, every write is made as the person registered with OpenRig under that email
-  (`rig gateway human`). An admitted principal with no email, or one no registered person has, is admitted but acts as
-  no one: its writes name no person, and never the machine's configured person instead.
+- **`person`** is who acts: the id of a person registered with OpenRig on this machine (`rig gateway human`), as the
+  people list shows it. Your door maps its own sign-in to that id. In the UI host, every write is made as that person.
+- **`email`** is for log lines. It names who acts only when no `person` is given and a registered person carries that
+  email. A principal that names no registered person is admitted but acts as no one: its writes name no person, and
+  never the machine's configured person instead.
 - **`exp`** (seconds since the epoch) closes the principal's open live connections when it passes.
 - **`sessions`** `{ register(session, onClose) -> unregister }` lets your door end a live connection when a sign-in
   ends: call `onClose()`. Every later request is asked again, so a door that starts refusing refuses the next one too.
@@ -103,3 +104,9 @@ The principal is the contract's: `{ email?, workspace?, access?, exp?, session?,
 The UI host forwards the apps' requests and sockets to the SDK on loopback. Those reach your door a second time with a
 loopback `Host` and the browser's `Origin`, `Cookie` and `Authorization`, so decide by the credentials, not the
 `Host`. A `Set-Cookie` from the SDK's answer isn't passed on; set cookies from the UI host's call.
+
+### No shell Terminal behind a door
+
+Behind a door the shell Terminal is off: its app isn't listed, and `/terminal/` answers that a shell isn't available
+on this machine. Behind server hooks the SDK serves the Terminal only through a terminal socket, which OpenRig doesn't
+run. The agents' own terminals are unaffected.

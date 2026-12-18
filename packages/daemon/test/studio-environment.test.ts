@@ -37,7 +37,7 @@ describe("no environment file: the composition is 0.8.0's", () => {
 
 describe("with an environment file", () => {
   const env: StudioEnvironment = { file: "/etc/studio-environment.json", door: "/opt/door/door.mjs", port: 24440,
-    origins: ["https://studio.example.test"], noShell: true, account: { url: "https://account.example.test/a" },
+    origins: ["https://studio.example.test"], account: { url: "https://account.example.test/a" },
     machinePage: { studio: "https://studio.example.test/" }, network: false };
   it("the UI gets the door and settings; the SDK gets the same door as its server hooks", () => {
     const { uiConfig, runtime } = localStudioComposition({ ...options(), environmentFile: env });
@@ -49,10 +49,11 @@ describe("with an environment file", () => {
     // The Apps' sign-in provider takes only loopback here while STUDIO_LOCAL_OWNER=1; it stays as it was.
     expect(runtime.sdkEnvironment!.SIGNIN_ORIGINS).toBe("http://127.0.0.1:24440,http://localhost:24440");
   });
-  it("only the keys it names are added", () => {
+  it("only the keys it names are added, plus noShell: behind a door the shell Terminal is always off", () => {
     const { uiConfig } = localStudioComposition({ ...options(), environmentFile: { file: "/e.json", door: "/d.mjs", origins: [] } });
     const base = localStudioComposition(options()).uiConfig as Record<string, unknown>;
-    expect(Object.keys(uiConfig).filter((k) => !(k in base))).toEqual(["door"]);
+    expect(Object.keys(uiConfig).filter((k) => !(k in base))).toEqual(["door", "noShell"]);
+    expect(uiConfig).toMatchObject({ noShell: true });
   });
 });
 
@@ -77,8 +78,8 @@ describe("reading the environment file", () => {
     const { dir, doorFile, write } = setup();
     const link = join(dir, "door-link.mjs"); symlinkSync(doorFile, link);
     const lines: string[] = [];
-    const env = await readStudioEnvironment(write({ door: link, port: 24440, origins: ["https://studio.example.test", "https://studio.example.test:8443"], noShell: true, extra: 1 }), { log: (l) => lines.push(l) });
-    expect(env).toMatchObject({ door: realpathSync(doorFile), port: 24440, origins: ["https://studio.example.test", "https://studio.example.test:8443"], noShell: true });
+    const env = await readStudioEnvironment(write({ door: link, port: 24440, origins: ["https://studio.example.test", "https://studio.example.test:8443"], extra: 1 }), { log: (l) => lines.push(l) });
+    expect(env).toMatchObject({ door: realpathSync(doorFile), port: 24440, origins: ["https://studio.example.test", "https://studio.example.test:8443"] });
     expect(lines).toEqual([expect.stringContaining('ignoring unknown key "extra"')]);
   });
 
@@ -112,7 +113,6 @@ describe("reading the environment file", () => {
     for (const origin of ["http://studio.example.test", "https://studio.example.test/", "https://studio.example.test/path", "https://user@studio.example.test", "studio.example.test"])
       await refused(write({ door: doorFile, origins: [origin] }), "origin");
     await refused(write({ door: doorFile, origins: "https://studio.example.test" }), "origins that aren't a list");
-    await refused(write({ door: doorFile, noShell: "yes" }), "noShell");
     await refused(write({ door: doorFile, machinePage: { studio: "http://studio.example.test" } }), "machinePage");
     await refused(write({ door: doorFile, account: { url: "javascript:alert(1)" } }), "account");
     await refused(write({ door: doorFile, network: { module: "../x.mjs" } }), "network");

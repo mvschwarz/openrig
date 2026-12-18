@@ -437,7 +437,7 @@ describe("a configured studio.environment_file", () => {
   it("a good file: Studio starts with its door in the UI's config, and the SDK gets the same module", async () => {
     const dir = tempRoot(), door = path.join(dir, "door.mjs"), file = path.join(dir, "studio-door.json");
     fs.writeFileSync(door, "export default () => ({ admission: { http() {}, upgrade() {} } });\n", { mode: 0o644 });
-    fs.writeFileSync(file, JSON.stringify({ door, origins: ["https://studio.example.test"], noShell: true }), { mode: 0o600 });
+    fs.writeFileSync(file, JSON.stringify({ door, origins: ["https://studio.example.test"] }), { mode: 0o600 });
     restoreEnv("OPENRIG_STUDIO_ENVIRONMENT_FILE", file);
     mocks.startManagedStudio.mockClear();
     const configs: Array<Record<string, unknown>> = [];

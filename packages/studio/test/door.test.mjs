@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { createHost, attachHost, loadConfig, loadDoor, checkDoorFile, doorOf, holdSession, registeredApps, NO_SHELL, DOOR_TIMEOUT_MS } from "../server/host.mjs";
+import { createHost, attachHost, loadConfig, loadDoor, checkDoorFile, doorOf, holdSession, registeredApps, principalPerson, NO_SHELL, DOOR_TIMEOUT_MS } from "../server/host.mjs";
 import { loadServerHooks } from "@openrig/studio/tools/server-hooks.mjs";
 
 const HOST = fileURLToPath(new URL("../server/host.mjs", import.meta.url));
@@ -23,7 +23,7 @@ test.after(() => { for (const c of sockets) c.destroy(); });
 // Doors, as a self-hoster would write them. A cookie s=ada is Ada's sign-in; the test flips globalThis.__door to change its mind.
 const DOORS = {
   cookie: `
-    const who = (req) => /(?:^|;\\s*)s=ada(?:;|$)/.test(String(req.headers.cookie ?? "")) && !globalThis.__door?.ended ? { email: "Ada@Example.test", ...(globalThis.__door?.principal ?? {}) } : null;
+    const who = (req) => /(?:^|;\\s*)s=ada(?:;|$)/.test(String(req.headers.cookie ?? "")) && !globalThis.__door?.ended ? { person: "ada", email: "Ada@Example.test", ...(globalThis.__door?.principal ?? {}) } : null;
     export default async function install(ctx) {
       (globalThis.__doorInstalls ??= []).push(ctx);
       return {
@@ -59,7 +59,7 @@ function fakeCore() {
     const p = String(u).replace("http://daemon.invalid", "").split("?")[0], method = init.method ?? "GET";
     if (method !== "GET") writes.push({ p, body: init.body ? JSON.parse(init.body) : null });
     const ok = (b) => new Response(JSON.stringify(b), { status: 200 });
-    if (p === "/api/gateway/connections") return ok({ humans: [{ entityId: "ada", displayName: "Ada", email: "ada@example.test" }, { entityId: "owner", displayName: "Owner", email: "owner@example.test" }] });
+    if (p === "/api/gateway/connections") return ok({ humans: [{ entityId: "ada", displayName: "Ada" }, { entityId: "owner", displayName: "Owner" }] });   // Core's list carries no email
     if (p === "/api/ps") return ok([{ rigId: "rig-1", name: "team" }]);
     if (p === "/api/rigs/rig-1/nodes") return ok([{ rigName: "team", logicalId: "build.qa", canonicalSessionName: "dev-qa@team", nodeKind: "agent", runtime: "codex", sessionStatus: "running" }]);
     if (p.startsWith("/api/seat/stop/")) return ok({ ok: true });
@@ -107,7 +107,7 @@ test("a door that admits: pages, Studio's API and the apps are served, and write
   const r = await s.restart(SIGNED_IN);
   assert.equal(r.status, 200, await r.clone().text());
   const stop = s.core.writes.find((w) => w.p.startsWith("/api/seat/stop/"));
-  assert.equal(stop.body.operator, "ada@external", "acted as Ada (matched by her email), not the configured person");
+  assert.equal(stop.body.operator, "ada@external", "acted as Ada (the person the door named), not the configured person");
   // The apps: forwarded to the SDK with the credentials its own copy of the door reads, and the SDK's Set-Cookie isn't passed on.
   const app = await s.get("/vendor/x.js", SIGNED_IN);
   assert.equal(await app.text(), "from the apps");
@@ -115,14 +115,24 @@ test("a door that admits: pages, Studio's API and the apps are served, and write
   assert.equal(s.sdk.seen.at(-1).headers.cookie, "s=ada");
 });
 
-test("an admitted principal no registered person has is served but acts as no one, never as the configured person", async (t) => {
-  globalThis.__door = { principal: { email: "stranger@example.test" } };
-  const s = await studio(t, { door: doorFile("cookie") });
-  await (await s.get("/api/studio/agents", SIGNED_IN)).json();
-  assert.equal((await s.restart(SIGNED_IN)).status, 200);
-  const stop = s.core.writes.find((w) => w.p.startsWith("/api/seat/stop/"));
-  assert.equal(stop.body.operator, undefined);
+test("an admitted principal that names no registered person is served but acts as no one, never as the configured person", async (t) => {
+  // An unregistered id, an id that isn't one, an email alone (Core's people carry none), and nothing at all.
+  for (const principal of [{ person: "stranger" }, { person: "Ada@x" }, { person: undefined, email: "ada@example.test" }, { person: undefined, email: undefined }]) {
+    globalThis.__door = { principal };
+    const s = await studio(t, { door: doorFile("cookie") });
+    await (await s.get("/api/studio/agents", SIGNED_IN)).json();
+    assert.equal((await s.restart(SIGNED_IN)).status, 200);
+    const stop = s.core.writes.find((w) => w.p.startsWith("/api/seat/stop/"));
+    assert.equal(stop.body.operator, undefined, JSON.stringify(principal));
+  }
   globalThis.__door = {};
+});
+
+test("principalPerson takes only a person id in the people list's shape", () => {
+  assert.equal(principalPerson({ person: "ada" }), "ada");
+  assert.equal(principalPerson({ person: "a.b_c-1" }), "a.b_c-1");
+  for (const p of [null, "ada", {}, { person: "" }, { person: "Ada" }, { person: "ada@external" }, { person: "-ada" }, { person: "a/../b" }, { person: 1 }, { person: "a".repeat(161) }])
+    assert.equal(principalPerson(p), null, JSON.stringify(p));
 });
 
 test("a door's redirect is a 302, for pages, static files and the API alike", async (t) => {
@@ -218,7 +228,7 @@ test("the SDK loads the same door through its own server hooks loader, and it de
     const res = { writeHead: (code, h) => resolve({ code, location: h.location }), end: () => {} };
     hooks.admission.http({ url: "/", headers: { cookie, host: "127.0.0.1:1" } }, res, (principal) => resolve({ principal }));
   });
-  assert.deepEqual(await ask("s=ada"), { principal: { email: "Ada@Example.test" } });
+  assert.deepEqual(await ask("s=ada"), { principal: { person: "ada", email: "Ada@Example.test" } });
   assert.deepEqual(await ask(""), { code: 302, location: "/sign-in?next=%2F" });
   // The UI host loads the very same file the same way.
   const ui = await loadDoor(file, { log: () => {} });

@@ -414,6 +414,9 @@ export async function loadDoor(file, ctx, { check = checkDoorFile } = {}) {
 }
 /** A principal is any object (the SDK's isPrincipal): next(), next(null) or a non-object admits no one. */
 export const isPrincipal = (p) => p !== null && typeof p === "object";
+/** The registered Core person a principal names, for acting as them: its `person` (a Core person id, the people list's entityId shape;
+ *  optional), or null. The door maps its own sign-in to a person; this host only checks the id is registered. */
+export const principalPerson = (p) => (isPrincipal(p) && typeof p.person === "string" && p.person.length <= 160 && /^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/.test(p.person) ? p.person : null);
 /** The person a principal names, for acting as them: its email (contract: optional), trimmed and lowercased, or null. */
 export const principalEmail = (p) => (isPrincipal(p) && typeof p.email === "string" && /^[^\s@]{1,200}@[^\s@]{1,200}$/.test(p.email.trim()) ? p.email.trim().toLowerCase() : null);
 const DOOR_WORDS = { 403: "This machine isn't open to you.", 503: "This machine's sign-in isn't answering just now. Try again in a moment." };
@@ -1979,11 +1982,14 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // e-mail; the configured person or Core's only person stands for them.
   // personOf: who this request is shown as (the person pick is a VIEW and may set it). actorOf: who it acts as.
   const actorOf = async (req) => {
-    // Behind a door, the acting person is the one it admitted, never the configured one: the registered person whose email is the
-    // principal's (Core's people list), else no one (the request is still admitted; its writes name no person).
+    // Behind a door, the acting person is the one it admitted, never the configured one: the registered person the principal names
+    // (`person`, checked against Core's people list), else the registered person whose email is the principal's, else no one (the
+    // request is still admitted; its writes name no person).
     if (theDoor) {
-      const email = principalEmail(req?.openrigPrincipal);
-      const h = email ? (await humans())?.find((x) => typeof x.email === "string" && x.email.trim().toLowerCase() === email) : null;
+      const principal = req?.openrigPrincipal, person = principalPerson(principal), email = principalEmail(principal);
+      const list = person || email ? await humans() : null;
+      const h = (person ? list?.find((x) => x.id === person) : null)
+        ?? (email ? list?.find((x) => typeof x.email === "string" && x.email.trim().toLowerCase() === email) : null);
       return { id: h?.id ?? null, source: "door" };
     }
     const list = await humans();

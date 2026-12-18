@@ -16,14 +16,14 @@ export interface StudioEnvironment {
   port?: number;
   /** Extra https origins the UI accepts as Host and Origin, each exactly `https://host[:port]`. */
   origins: string[];
-  /** Passed into the UI's config as the UI reads them (host.mjs accountLink, machinePageOf, network, noShell). */
+  /** Passed into the UI's config as the UI reads them (host.mjs accountLink, machinePageOf, network). Behind a door the shell
+   *  Terminal is always off (environmentFileUiConfig), so there's no setting for it. */
   account?: { url: string; workspace?: string };
   machinePage?: { studio: string };
   network?: false | { module: string; binding?: string };
-  noShell?: boolean;
 }
 
-export const STUDIO_ENVIRONMENT_KEYS = ["door", "port", "origins", "account", "machinePage", "network", "noShell"] as const;
+export const STUDIO_ENVIRONMENT_KEYS = ["door", "port", "origins", "account", "machinePage", "network"] as const;
 const MAX_FILE_BYTES = 64 * 1024;
 const UNSET = 'rig config set studio.environment_file ""';
 
@@ -113,10 +113,6 @@ export async function readStudioEnvironment(file: string, { uid = process.getuid
     else if (isObject(n) && typeof n.module === "string" && /^modules\/[a-z0-9/_-]+\.mjs$/.test(n.module) && !n.module.includes("..")
       && (n.binding === undefined || typeof n.binding === "string")) env.network = { module: n.module, ...(typeof n.binding === "string" ? { binding: n.binding } : {}) };
     else throw off("has a network that isn't false or { module: \"modules/….mjs\", binding? }");
-  }
-  if (raw.noShell !== undefined) {
-    if (typeof raw.noShell !== "boolean") throw off("has a noShell that isn't true or false");
-    env.noShell = raw.noShell;
   }
   return env;
 }
