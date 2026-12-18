@@ -14,7 +14,7 @@ Studio has no sign-in in this release. If `studio.environment_file` is set, Stud
 
 ## What Studio needs
 
-Studio runs on the Node.js that runs OpenRig. Three parts of it need more on this computer: Sign-ins needs Python 3 to sign agents in to Claude and Codex, the Terminal app's Shell tab needs ttyd, and Herdr in the browser needs ttyd and Herdr. Each is described below.
+Studio runs on the Node.js that runs OpenRig. Three parts of it need more on this computer: Sign-ins needs Python 3 to sign agents in to Claude and Codex, the Terminal app's Shell tab needs ttyd, and Herdr in the browser needs ttyd and Herdr. A later release moves the Claude and Codex sign-ins to Node, so Studio won't need Python 3. Each is described below.
 
 Studio comes with three apps: Files, Writing and Terminal. A new Studio starts with those and a folder for Writing; a Studio you already set up keeps its own choices. Apps can also show a local preview of your own project, under Your product.
 
@@ -39,9 +39,11 @@ This needs two programs on the PATH the daemon starts with, ttyd (installed as a
 
 To install Herdr, run `curl -fsSL https://herdr.dev/install.sh | sh`, which `rig setup` also offers. Herdr in the browser works on Linux and macOS, not Windows.
 
+**A known issue on macOS in 0.8.0:** if the process Studio runs for Herdr in the browser ends while its ttyd keeps running, Studio stops that ttyd before starting a new one. On macOS, Studio can report that stop as unconfirmed even after ttyd has exited, and then doesn't start a new one, so Herdr in the browser stays unavailable until Studio restarts, for example when you restart OpenRig. Studio uses the same stop when it shuts down, and when its web page restarts after a change to its own settings, such as the people it's set up for, so those can hit the same error if one of Studio's helpers is running a command at that moment. We found those two cases by reading the code and haven't reproduced them or what follows.
+
 ### Sign-ins
 
-Sign-ins is where you sign this computer's agents in to Claude, Codex, GitHub, Vercel and Tailscale, and connect 1Password. Signing in to Claude and Codex needs Python 3 (the `python3` command), and each sign-in needs the command-line tool the agents use, on their PATH: `claude` and `codex`, and `gh` and `vercel` for GitHub and Vercel. Without Python 3, Sign-ins says it needs it, and the Claude and Codex cards say the agents keep their own sign-in. GitHub's sign-in doesn't need Python. To check for it, run `python3 --version`, and if it's missing, install Python 3 from your system's packages. Tailscale stays off unless the computer's owner sets it up. Sign-ins looks for those tools once, when the daemon starts: after installing one, run `rig daemon stop && rig daemon start`. Until then, starting that tool's sign-in says it isn't installed, and the other sign-ins keep working.
+Sign-ins is where you sign this computer's agents in to Claude, Codex, GitHub, Vercel and Tailscale, and connect 1Password. Signing in to Claude and Codex needs Python 3 (the `python3` command), and each sign-in needs the command-line tool the agents use, on their PATH: `claude` and `codex`, and `gh` and `vercel` for GitHub and Vercel. A later release moves the Claude and Codex sign-ins to Node, so Studio won't need Python 3. Without Python 3, Sign-ins says it needs it, and the Claude and Codex cards say the agents keep their own sign-in. GitHub's sign-in doesn't need Python. To check for it, run `python3 --version`, and if it's missing, install Python 3 from your system's packages. Tailscale stays off unless the computer's owner sets it up. Sign-ins looks for those tools once, when the daemon starts: after installing one, run `rig daemon stop && rig daemon start`. Until then, starting that tool's sign-in says it isn't installed, and the other sign-ins keep working.
 
 To sign in, open Sign-ins in Studio, choose the service's card and select Sign in:
 
