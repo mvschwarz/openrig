@@ -102,6 +102,12 @@ export function isStagedSendScriptPath(path: string): boolean {
   return pathIsAbsolute(path) && isStagedSendName(pathBaseName(path));
 }
 
+/** The command by which a staged file removes itself: /bin/rm where there is one, else `rm` from the shell's PATH
+ *  (`command` passes over a function of that name), and never a failure that stops what follows (#1310). */
+function selfRemoval(path: string): string {
+  return `/bin/rm -f -- ${shellQuote(path)} 2>/dev/null || command rm -f -- ${shellQuote(path)} || true`;
+}
+
 /** Where the files tmux and a pane's shell later read or run (launch scripts, environment files, buffers) are staged:
  *  `run/tmux-staging` in the OpenRig home, created with mode 0700 when a file is written. A relative home is resolved
  *  against the daemon's cwd, as `run/seat-bin` is, because tmux and the pane's shell read the path from their own cwd. */
@@ -1410,11 +1416,13 @@ export class TmuxAdapter {
           return `export ${key}=${shellQuote(value)}`;
         });
       const file = this.fileOps.tmpName();
-      // Builtin exports keep values off env/sh argv; the pane owns removal once started.
-      await this.fileOps.writeFile(file, `/bin/rm -f -- ${shellQuote(file)}\n${values.join("\n")}\nexec "$@"\n`, { mode: 0o600, flag: "wx" });
+      // Builtin exports keep values off env/sh argv; the pane owns removal once started. The removal comes after the
+      // exports: `env -i` below starts this sh with no PATH, so its fallback to `rm` needs the seat's PATH, where there
+      // is no /bin/rm (NixOS).
+      await this.fileOps.writeFile(file, `${values.join("\n")}\n${selfRemoval(file)}\nexec "$@"\n`, { mode: 0o600, flag: "wx" });
       // tmux supplies its terminal identity per pane; the daemon's terminal may be different.
       const reset = 'exec /usr/bin/env -i -- TMUX="$TMUX" TMUX_PANE="$TMUX_PANE" TERM="$TERM" TERM_PROGRAM="${TERM_PROGRAM-}" TERM_PROGRAM_VERSION="${TERM_PROGRAM_VERSION-}" SHELL="$SHELL" /bin/sh "$@"';
-      // #3253: a seat with a limit enters its scope only after this file has run (its /bin/rm forks, outside the scope),
+      // #3253: a seat with a limit enters its scope only after this file has run (its rm forks, outside the scope),
       // marks that its command started there, and gets back its own bus and runtime directory, which systemd-run's call
       // needed set otherwise.
       const marker = seatScope.length ? await this.scopeMarker() : undefined;
@@ -2623,7 +2631,7 @@ export class TmuxAdapter {
     let created = false;
     try {
       if (path) {
-        await this.fileOps.writeFile(path, `/bin/rm -f -- ${shellQuote(path)} 2>/dev/null || command rm -f -- ${shellQuote(path)} || true\n${options.execInScript ? "exec " : ""}${command}\n`, { mode: 0o600, flag: "wx" });
+        await this.fileOps.writeFile(path, `${selfRemoval(path)}\n${options.execInScript ? "exec " : ""}${command}\n`, { mode: 0o600, flag: "wx" });
         created = true;
       }
       options.onInvocation?.(invocation);
