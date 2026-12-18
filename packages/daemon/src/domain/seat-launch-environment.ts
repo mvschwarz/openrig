@@ -158,6 +158,22 @@ function rigAliasDirectory(home: string, cli: string, cwd = process.cwd(), platf
   return path.resolve(cwd, home, "run", "seat-bin", identity.digest("hex"));
 }
 
+/** Resolve Codex's POSIX executable (and pinned Node interpreter for `#!/usr/bin/env node`) on `searchPath`. */
+export function resolveCodexPosixArgv(searchPath: string, cwd: string): string[] {
+  const executable = launchExecutable("codex", searchPath, cwd, false);
+  const fd = openSync(executable, "r");
+  let firstLine: string;
+  try {
+    const bytes = Buffer.alloc(512);
+    firstLine = bytes.subarray(0, readSync(fd, bytes, 0, bytes.length, 0)).toString("utf8").split("\n")[0]!;
+  } finally { closeSync(fd); }
+  if (/^#!\s*\/usr\/bin\/env(?:\s|$)/.test(firstLine)) {
+    if (!/^#![ \t]*\/usr\/bin\/env[ \t]+node[ \t]*\r?$/.test(firstLine)) throw new Error("Unsupported env shebang");
+    return [launchExecutable("node", searchPath, cwd), executable];
+  }
+  return [executable];
+}
+
 /** Pin npm Codex's interpreter as well as its entry file to the probe PATH.
  * Child tools still inherit the pane PATH. Unrecognised env shebang syntax
  * falls back to the old literal-PATH command instead of guessing its meaning.
@@ -167,18 +183,7 @@ function codexEntry(searchPath: string, cwd: string, windows = false, env: Reado
     const selected = resolveWindowsProviderCommand("codex", { ...env, PATH: searchPath }, cwd);
     return [selected.command, ...selected.prefix].map(shellQuote).join(" ");
   }
-  const executable = launchExecutable("codex", searchPath, cwd, windows);
-  const fd = openSync(executable, "r");
-  let firstLine: string;
-  try {
-    const bytes = Buffer.alloc(512);
-    firstLine = bytes.subarray(0, readSync(fd, bytes, 0, bytes.length, 0)).toString("utf8").split("\n")[0]!;
-  } finally { closeSync(fd); }
-  if (/^#!\s*\/usr\/bin\/env(?:\s|$)/.test(firstLine)) {
-    if (!/^#![ \t]*\/usr\/bin\/env[ \t]+node[ \t]*\r?$/.test(firstLine)) throw new Error("Unsupported env shebang");
-    return `${shellQuote(launchExecutable("node", searchPath, cwd))} ${shellQuote(executable)}`;
-  }
-  return shellQuote(executable);
+  return resolveCodexPosixArgv(searchPath, cwd).map(shellQuote).join(" ");
 }
 
 /** Resolve exactly on the daemon launch PATH, without consulting the pane rc. */
@@ -278,6 +283,18 @@ export class SeatLaunchEnvironment {
   resolveLaunchWrapper(wrapper: readonly string[]): string[] {
     const platform = this.launchPlatform === "win32" ? "win32" : "linux";
     return resolveLaunchWrapperArgv(wrapper, readPlatformEnv(this.sessionEnv, "PATH", platform) ?? "", this.daemonCwd, platform);
+  }
+
+  /** Launch environment defaults for probing the Codex binary this seat launches (#5016). */
+  codexProbeContext(): { searchPath?: string; daemonCwd: string; codexHome?: string; platform: NodeJS.Platform; baseEnv: Readonly<Record<string, string | undefined>> } {
+    const platform: NodeJS.Platform = this.launchPlatform === "win32" ? "win32" : "linux";
+    return {
+      searchPath: readPlatformEnv(this.sessionEnv, "PATH", platform),
+      daemonCwd: this.daemonCwd,
+      codexHome: this.codexHome,
+      platform,
+      baseEnv: this.sessionEnv,
+    };
   }
 
   /** The persisted account selection, also used to decide whether a bare launch fallback is safe. */
