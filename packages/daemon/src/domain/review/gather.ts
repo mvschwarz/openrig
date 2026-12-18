@@ -16,7 +16,10 @@ import { findFrontmatterBlock } from "../frontmatter.js";
 import type Database from "better-sqlite3";
 import { isHumanSeatSessionRef, sessionMemberLabel } from "../session-name.js";
 import type { SliceIndexer, SliceRecord } from "../slices/slice-indexer.js";
+import { canonicalDirectory } from "../scope/scope-approve.js";
 import { parseScopeTags } from "../slices/qitem-membership.js";
+import { projectTagIds } from "../workspace/project-catalog.js";
+import type { WorkflowScope } from "../workflow-scope.js";
 import {
   composeMissionReview,
   composeRecordedGreenForSlice,
@@ -57,6 +60,10 @@ export interface ReviewGathererDeps {
    *  registered shared channel, as the queue knows them. A shared channel takes correspondence, so its rows never need
    *  anyone in NEEDS YOU. Absent: a person is the lexical human-class form and no address is a shared channel. */
   participants?: ReviewParticipants;
+  /** Catalog id whose own queue rows may join this read; null preserves legacy all-project visibility. */
+  projectId?: string | null;
+  /** Former ids already validated by the catalog resolver, never raw or ambiguous declarations. */
+  acceptedAliases?: readonly string[];
 }
 
 export interface ReviewParticipants {
@@ -130,6 +137,7 @@ export class ReviewGatherer {
   private readonly activityStore: AgentActivityStore | null;
   private readonly now: () => string;
   private readonly participants: ReviewParticipants;
+  private readonly acceptedProjectIds: ReadonlySet<string> | null;
 
   constructor(deps: ReviewGathererDeps) {
     this.db = deps.db;
@@ -138,6 +146,27 @@ export class ReviewGatherer {
     this.activityStore = deps.activityStore ?? null;
     this.now = deps.now ?? (() => new Date().toISOString());
     this.participants = deps.participants ?? LEXICAL_PARTICIPANTS;
+    const projectId = deps.projectId ?? null;
+    this.acceptedProjectIds = projectId === null ? null : new Set([projectId, ...(deps.acceptedAliases ?? [])]);
+  }
+
+  projectScoped(indexer: SliceIndexer, projectId: string, acceptedAliases: readonly string[] = []): ReviewGatherer {
+    return new ReviewGatherer({
+      db: this.db,
+      indexer,
+      gitRepoPath: null,
+      now: this.now,
+      participants: this.participants,
+      projectId,
+      acceptedAliases,
+    });
+  }
+
+  private rowProjectMatches(rawTags: string | null): boolean {
+    const accepted = this.acceptedProjectIds;
+    if (accepted === null) return true;
+    const tags = projectTagIds(rawTags);
+    return tags.length === 0 || tags.some((id) => accepted.has(id));
   }
 
   /** One read's view of who the queue's addresses are, each address asked once. A shared channel is never a person. */
@@ -414,9 +443,10 @@ export class ReviewGatherer {
    *  absent tables (pre-workflow DBs) return []. */
   private gatherWorkflowExceptions(nowIso: string): WorkflowExceptionInput[] {
     try {
+      const hasScopeColumn = this.columnExists("workflow_instances", "scope_json");
       const instances = this.db
         .prepare(
-          `SELECT instance_id, workflow_name, status, current_step_id, current_frontier_json
+          `SELECT instance_id, workflow_name, status, current_step_id, current_frontier_json${hasScopeColumn ? ", scope_json" : ""}
            FROM workflow_instances WHERE status IN ('failed','active','waiting')`,
         )
         .all() as Array<{
@@ -425,6 +455,7 @@ export class ReviewGatherer {
         status: string;
         current_step_id: string | null;
         current_frontier_json: string;
+        scope_json: string | null;
       }>;
       const now = new Date(nowIso);
       const out: WorkflowExceptionInput[] = [];
@@ -440,11 +471,11 @@ export class ReviewGatherer {
           (id) =>
             this.db
               .prepare(
-                `SELECT qitem_id, state, destination_session, ts_created, claimed_at, closure_required_at
+                `SELECT qitem_id, state, destination_session, ts_created, claimed_at, closure_required_at, tags
                  FROM queue_items WHERE qitem_id = ?`,
               )
               .get(id) as
-              | { qitem_id: string; state: string; destination_session: string; ts_created: string; claimed_at: string | null; closure_required_at: string | null }
+              | { qitem_id: string; state: string; destination_session: string; ts_created: string; claimed_at: string | null; closure_required_at: string | null; tags: string | null }
               | undefined,
         );
         const frontierRefsNonOpenPacket =
@@ -473,15 +504,24 @@ export class ReviewGatherer {
         );
         const item = this.db
           .prepare(
-            `SELECT qitem_id, destination_session, tier, ts_created, summary, state, blocked_on
+            `SELECT qitem_id, destination_session, tier, ts_created, summary, state, blocked_on, tags
              FROM queue_items
              WHERE state IN ('pending','in-progress','blocked')
                AND tags LIKE ? AND tags LIKE ?
              ORDER BY ts_created DESC LIMIT 1`,
           )
           .get(`%"instance:${row.instance_id}"%`, `%"workflow-exception"%`) as
-          | { qitem_id: string; destination_session: string; tier: string | null; ts_created: string; summary: string | null; state: string; blocked_on: string | null }
+          | { qitem_id: string; destination_session: string; tier: string | null; ts_created: string; summary: string | null; state: string; blocked_on: string | null; tags: string | null }
           | undefined;
+        const scopeTagSets = [
+          item?.tags ?? null,
+          ...packets.filter((p) => p !== undefined).map((p) => p!.tags),
+        ].filter((tags) => projectTagIds(tags).length > 0);
+        if (scopeTagSets.length === 0 && row.scope_json) {
+          const scope = JSON.parse(row.scope_json) as WorkflowScope;
+          if (scope.project) scopeTagSets.push(JSON.stringify([`project:${scope.project}`]));
+        }
+        if (!scopeTagSets.every((tags) => this.rowProjectMatches(tags))) continue;
         out.push({
           instanceId: row.instance_id,
           workflowName: row.workflow_name,
@@ -549,6 +589,7 @@ export class ReviewGatherer {
         if (!needsPerson(view, r)) return false;
         // Row-level canonical confirm (authoritative over the prefilter).
         const scopes = parseScopeTags(r.tags);
+        if (!this.rowProjectMatches(r.tags)) return false;
         if (tagIsSlice && !sliceKeys.some((key) => scopes.slices.has(key))) return false;
         if (tagIsMission && !scopes.missions.has(tagName!)) return false;
         // d2: excludeTagPrefix aligned to the canonical set (its documented
@@ -610,6 +651,7 @@ export class ReviewGatherer {
     for (const r of rows) {
       if (view.person(r.destination_session) || view.channel(r.destination_session)) continue;
       const scopes = parseScopeTags(r.tags);
+      if (!this.rowProjectMatches(r.tags)) continue;
       const rowSlices = [...scopes.slices];
       // Membership (canonical): a row belongs when it carries one of the
       // named slices OR — for the mission band (C3, pm ruling i) — the
@@ -899,6 +941,7 @@ export class ReviewGatherer {
       `SELECT tags FROM queue_items WHERE state IN (${ACTIVE_STATES.map(() => "?").join(",")}) AND (${keys.map(() => "tags LIKE ?").join(" OR ")})`,
     );
     for (const r of stmt.iterate(...ACTIVE_STATES, ...keys.map((key) => `%slice:${key}%`)) as Iterable<{ tags: string | null }>) {
+      if (!this.rowProjectMatches(r.tags)) continue;
       const tagged = parseScopeTags(r.tags).slices;
       if (keys.some((key) => tagged.has(key))) return true;
     }
@@ -919,19 +962,60 @@ export class ReviewGatherer {
     };
     const sliceId = str("id");
 
-    const auditRowPresent = (approvalScope: "spec" | "delivery"): boolean => {
+    const auditRowPresent = (approvalScope: "spec" | "delivery", approvedBy: string, approvedAt: string): boolean => {
       if (!this.tableExists("mission_control_actions")) return false;
       try {
+        if (this.acceptedProjectIds !== null) {
+          // Scoped reads verify by decoded exact identity: a fixed-literal SQL prefilter (no
+          // path/id values in LIKE - they are wildcard-prone and JSON-escape-fragile), then
+          // JSON equality on every binding field. No name-substring alternative.
+          // The writer stamps the canonical directory; comparing the configured spelling here
+          // would read a symlinked missions dir as a false UNVERIFIED.
+          const auditRoot = canonicalDirectory(this.indexer.slicesRoot);
+          const rows = this.db
+            .prepare(
+              `SELECT actor_session, acted_at, audit_notes_json FROM mission_control_actions
+               WHERE action_verb='approve' AND audit_notes_json LIKE ?`,
+            )
+            .all(`%"approval_scope":"${approvalScope}"%`) as Array<{ actor_session: string; acted_at: string; audit_notes_json: string | null }>;
+          for (const row of rows) {
+            // Subject matching alone can use a prior audit for a replacement stamp whose append was interrupted.
+            if (row.actor_session !== approvedBy || row.acted_at !== approvedAt) continue;
+            let notes: Record<string, unknown> | null = null;
+            try {
+              notes = JSON.parse(row.audit_notes_json ?? "") as Record<string, unknown>;
+            } catch {
+              continue;
+            }
+            if (!notes || typeof notes !== "object") continue;
+            if (notes.kind !== "scope-approval") continue;
+            if (notes.approval_scope !== approvalScope) continue;
+            if (notes.scope_tier !== "slice") continue;
+            if (notes.missions_root !== auditRoot) continue;
+            if (sliceId) {
+              if (notes.scope_id !== sliceId) continue;
+            } else {
+              const open = `${slice.missionId}/slices/${slice.name}`;
+              const closed = `${slice.missionId}/closed/${slice.name}`;
+              if (notes.scope_path !== open && notes.scope_path !== closed) continue;
+            }
+            return true;
+          }
+          return false;
+        }
         return (
           this.db
             .prepare(
               `SELECT 1 FROM mission_control_actions
                WHERE action_verb='approve'
+                 AND actor_session = ? AND acted_at = ?
                  AND audit_notes_json LIKE ?
                  AND (audit_notes_json LIKE ? OR audit_notes_json LIKE ?)
                LIMIT 1`,
             )
             .get(
+              approvedBy,
+              approvedAt,
               `%"approval_scope":"${approvalScope}"%`,
               // A null slice id must never match an empty scope_id row.
               sliceId ? `%"scope_id":"${sliceId}"%` : `%"scope_id":"${slice.name}"%`,
@@ -947,7 +1031,7 @@ export class ReviewGatherer {
       const by = str(byKey);
       const at = str(atKey);
       if (!by || !at) return null;
-      return { by, at, auditRowPresent: auditRowPresent(approvalScope) };
+      return { by, at, auditRowPresent: auditRowPresent(approvalScope, by, at) };
     };
 
     return {
