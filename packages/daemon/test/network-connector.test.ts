@@ -37,6 +37,11 @@ class FakeHub {
   down = false;
   settingUp = false;
   requesterQuestions = false;
+  /** The tool list offers humanQuestions on rig_queue_create; `dropQuestions`: it does, but the create drops them unread. */
+  humanQuestions = false;
+  dropQuestions = false;
+  /** Every create's arguments, as the hub received them. */
+  readonly createInputs: Array<Record<string, unknown>> = [];
   readonly beforeBlocks = new Map<string, string>();
   /** The next claim or close of these ids takes effect, then its answer is lost. */
   readonly loseClaimAnswer = new Set<string>();
@@ -129,22 +134,25 @@ class FakeHub {
         return { rig: rigId, seats: [...this.seats].map((seat) => ({ session: seat })) };
       },
       // As the hub's create does: the same id with the same parties returns the stored item (with a warning when the body
-      // differs), other parties are refused, and an unknown seat is refused.
+      // or, on a hub that keeps options, the options differ), other parties are refused, and an unknown seat is refused.
       create: async (input) => {
         const destination = input.requesterOf ? get(input.requesterOf).sourceSession : input.destination!;
         this.creates++;
+        this.createInputs.push({ ...input });
         const refusal = this.refuseCreate?.(input);
         if (refusal) throw refusal;
         const existing = this.items.get(input.qitemId);
         if (existing) {
           if (existing.destinationSession !== destination || existing.sourceSession !== PARTICIPANT) throw new HubError("refused", `qitemId ${input.qitemId} is already taken.`, "qitem_id_reuse");
           const { notes: _notes, ...stored } = existing;
-          return existing.body === input.body ? { ...stored } : { ...stored, createWarning: "qitem_body_not_saved" };
+          const sameOptions = this.dropQuestions
+            || JSON.stringify(existing.humanQuestions ?? null) === JSON.stringify(input.humanQuestions?.length ? input.humanQuestions : null);
+          return existing.body === input.body && sameOptions ? { ...stored } : { ...stored, createWarning: "qitem_body_not_saved" };
         }
         if (!this.seats.has(destination)) throw new HubError("refused", `No seat here is named '${destination}', so nothing was written.`, input.requesterOf ? "requester_unreachable" : "destination_not_found");
         this.items.set(input.qitemId, { qitemId: input.qitemId, sourceSession: PARTICIPANT, state: "pending",
           body: input.body, summary: input.summary ?? null, resolution: null, closureReason: null, notes: [], requesterOf: input.requesterOf ?? null,
-          destinationSession: destination });
+          destinationSession: destination, humanQuestions: input.humanQuestions && !this.dropQuestions ? input.humanQuestions : null });
         this.afterCreate?.(input.qitemId);
         if (this.loseCreateAnswer.delete(input.qitemId)) throw new HubError("unavailable", "The hub couldn't be reached: socket hang up");
         const { notes: _createdNotes, ...created } = this.items.get(input.qitemId)!;
@@ -152,7 +160,7 @@ class FakeHub {
       },
       offers: async (_tool, property) => {
         if (this.failToolList) throw new HubError("unavailable", "The hub couldn't be reached: tools/list failed");
-        return property === undefined || (property === "requesterOf" && this.requesterQuestions);
+        return property === undefined || (property === "requesterOf" && this.requesterQuestions) || (property === "humanQuestions" && this.humanQuestions);
       },
       end: async () => {},
     };
@@ -1756,6 +1764,489 @@ describe("network connector", () => {
       expect(response.status).toBe(409);
       expect(await response.json()).toMatchObject({ error: "network_hub_item_ambiguous",
         localQitemIds: expect.arrayContaining(["qitem-one", "qitem-two", "qitem-three"]) });
+    });
+  });
+
+  describe("a question's options for a person", () => {
+    const SHIP = [{ id: "ship", question: "Ship the draft?", options: [{ id: "yes", label: "Yes", recommended: true }, { id: "no", label: "No" }] }];
+    // The options in words after the request's own, on every hub.
+    const IN_WORDS = "\n\nOptions:\nShip the draft?\n- Yes (recommended)\n- No";
+    const CHECK = "needs-you:check-week1";
+    const PERSON = "pat-person@team";
+    const ask = (binding: ReturnType<typeof bind>, extra: Record<string, unknown> = {}) =>
+      originateNetworkRequest(deps, binding, { peer: CHECK, requestId: "check-q", body: "Ship the draft? Yes or no.", humanQuestions: SHIP, ...extra });
+    const notes = (id: string) => repo.listTransitions(id).map((t) => t.transitionNote ?? "");
+    beforeEach(() => { hub.seats.add(CHECK); });
+
+    it("go to the hub with a check's question when this connection's tool list offers them, and stay with the local request", async () => {
+      hub.humanQuestions = true;
+      const binding = bind();
+      const sent = await ask(binding);
+      expect(sent.state).toBe("sent");
+      expect(sent.message).not.toContain("comes back in words");
+      expect(hub.createInputs.at(-1)).toMatchObject({ destination: CHECK, body: `Ship the draft? Yes or no.${IN_WORDS}`, humanQuestions: SHIP });
+      expect(hub.items.get(sent.hubQitemId)!.humanQuestions).toEqual(SHIP);
+      expect(repo.getById("check-q")!.body).toContain(`Options for the person to click (humanQuestions): ${JSON.stringify(SHIP)}`);
+      // The same request again is the same one; other options under the same id are another request.
+      expect((await ask(binding)).message).toContain("was already sent");
+      await expect(ask(binding, { humanQuestions: [{ ...SHIP[0], question: "Ship it now?" }] })).rejects.toMatchObject({ code: "request_id_reused" });
+      expect(hub.creates).toBe(1);
+    });
+
+    it("ride a requester question on a check's work, the route the hub turns into a question to the person", async () => {
+      hub.requesterQuestions = true; hub.humanQuestions = true;
+      const binding = bind();
+      hub.add("hub-check", "Weekly check: ask your person if anything needs them.");
+      hub.items.get("hub-check")!.sourceSession = PEER;
+      await runNetworkBindingPass(deps, bindings.get(binding.id)!);
+      const work = runs("hub-check")[0]!;
+      repo.claim({ qitemId: work.qitemId, destinationSession: work.destinationSession });
+      const sent = await originateNetworkRequest(deps, bindings.get(binding.id)!, { requesterOf: work.qitemId, requestId: "check-ask", body: "Ship the draft?", humanQuestions: SHIP });
+      expect(sent.state).toBe("sent");
+      expect(hub.createInputs.at(-1)).toMatchObject({ requesterOf: "hub-check", humanQuestions: SHIP });
+      expect(repo.getById(work.qitemId)).toMatchObject({ state: "blocked", blockedOn: "check-ask" });
+    });
+
+    it("bring the person's choice back: words in the resolution, the chosen ids in the note, answered by the person", async () => {
+      hub.humanQuestions = true;
+      const binding = bind();
+      const sent = await ask(binding);
+      // The hub routes a check's question to the person's own seat, and their click closes it with both forms of the answer.
+      Object.assign(hub.items.get(sent.hubQitemId)!, { destinationSession: PERSON, state: "done", closureReason: "no-follow-on",
+        resolution: "Ship the draft?: Yes", humanAnswers: { ship: "yes" } });
+      await pass(binding.id);
+      expect(repo.getById("check-q")).toMatchObject({ state: "done", closureReason: "no-follow-on", resolution: "Ship the draft?: Yes" });
+      expect(notes("check-q").at(-1)).toBe(`Answered by ${PERSON} via network hub https://hub.example/mcp (hub item ${sent.hubQitemId}); options chosen (humanAnswers): {"ship":"yes"}.`);
+    });
+
+    it("an older hub that doesn't offer them gets the question as words, and the request says so", async () => {
+      const binding = bind();
+      const sent = await ask(binding);
+      expect(sent.state).toBe("sent");
+      expect(hub.createInputs.at(-1)).not.toHaveProperty("humanQuestions");
+      expect(hub.items.get(sent.hubQitemId)!.body).toBe(`Ship the draft? Yes or no.${IN_WORDS}`);
+      const said = "This hub doesn't offer options to click, so the options went in the request's words; the answer comes back in words.";
+      expect(sent.message).toContain(said);
+      expect(notes("check-q")).toContain(said);
+    });
+
+    it("a hub that offers them but drops them unread is said truthfully too", async () => {
+      hub.humanQuestions = true; hub.dropQuestions = true;
+      const sent = await ask(bind());
+      expect(hub.createInputs.at(-1)).toMatchObject({ humanQuestions: SHIP });
+      expect(sent.message).toContain("The hub didn't keep the options to click; they're in the request's words, and the answer comes back in words.");
+    });
+
+    it("a pass sends the same options for a request the hub didn't get the first time", async () => {
+      hub.humanQuestions = true;
+      const binding = bind();
+      hub.down = true;
+      expect((await ask(binding)).state).toBe("unknown");
+      hub.down = false;
+      await pass(binding.id);
+      const hubId = networkHubRequestId(binding, "check-q");
+      expect(hub.items.get(hubId)!.humanQuestions).toEqual(SHIP);
+      expect(hub.createInputs).toHaveLength(1);
+    });
+
+    it("a hub's refusal of options on another route closes the request with the hub's own words", async () => {
+      hub.humanQuestions = true;
+      hub.refuseCreate = (input) => "humanQuestions" in input ? new HubError("refused", "humanQuestions go with personOf: ask a person about one of your requests (personOf, and person to name who). Nothing was sent.", "bad_request") : null;
+      const sent = await originateNetworkRequest(deps, bind(), { peer: PEER, requestId: "peer-q", body: "Ship it?", humanQuestions: SHIP });
+      expect(sent.state).toBe("refused");
+      expect(repo.getById("peer-q")).toMatchObject({ state: "failed" });
+      expect(repo.getById("peer-q")!.resolution).toContain("humanQuestions go with personOf");
+    });
+
+    it("refuses options Core's own rules refuse, before anything is recorded or sent", async () => {
+      await expect(ask(bind(), { humanQuestions: [{ id: "ship", question: "Ship?", options: [{ id: "yes", label: "Yes" }] }] }))
+        .rejects.toMatchObject({ code: "invalid_human_questions" });
+      expect(repo.getById("check-q")).toBeNull();
+      expect(hub.creates).toBe(0);
+    });
+
+    describe("while a request is sent, and when its attempts overlap", () => {
+      const WINDOW = [{ id: "window", question: "Which deployment window?", options: [{ id: "early", label: "Tuesday 09:00 UTC" }, { id: "late", label: "Thursday 17:00 UTC" }] }];
+      const WINDOW_IN_WORDS = "Which deployment window?\n\nOptions:\nWhich deployment window?\n- Tuesday 09:00 UTC\n- Thursday 17:00 UTC";
+      const askWindow = (binding: ReturnType<typeof bind>, extra: Record<string, unknown> = {}) =>
+        originateNetworkRequest(deps, binding, { peer: CHECK, requestId: "window-q", body: WINDOW[0].question, humanQuestions: WINDOW, ...extra });
+      /** Each connection's tool list answers `offered(n)` for options (n counts connections from 0), after `hold(n)` resolves. */
+      const catalogs = (offered: (n: number) => boolean, hold: (n: number) => Promise<void> = async () => {}) => {
+        const connect = deps.connect!; let connections = 0;
+        deps.connect = async (...args) => {
+          const session = await connect(...args); const n = connections++;
+          const offers = session.offers.bind(session);
+          session.offers = async (tool, property) => property === "humanQuestions" ? (await hold(n), offered(n)) : offers(tool, property);
+          return session;
+        };
+      };
+      const answer = async (binding: ReturnType<typeof bind>, hubQitemId: string) => {
+        Object.assign(hub.items.get(hubQitemId)!, { destinationSession: PERSON, state: "done", closureReason: "no-follow-on",
+          resolution: "Which deployment window?: Thursday 17:00 UTC", humanAnswers: { window: "late" } });
+        await pass(binding.id);
+        expect(repo.getById("window-q")).toMatchObject({ state: "done", resolution: "Which deployment window?: Thursday 17:00 UTC" });
+        expect(notes("window-q").at(-1)).toContain(`Answered by ${PERSON}`);
+      };
+
+      it.each(["not offered", "dropped"])("the options are in the request's words when they're %s, the same bytes as when they're kept", async (mode) => {
+        hub.humanQuestions = mode === "dropped"; hub.dropQuestions = mode === "dropped";
+        const sent = await askWindow(bind());
+        expect(hub.items.get(sent.hubQitemId)!.body).toBe(WINDOW_IN_WORDS);
+        expect(hub.items.get(sent.hubQitemId)!.humanQuestions).toBeNull();
+        expect(repo.getById("window-q")!.body).not.toContain("Options:\nWhich deployment window?");
+      });
+
+      it.each(["closed", "erased", "disconnected"])("a request %s while the tool list is read starts no create", async (what) => {
+        hub.humanQuestions = true; const binding = bind();
+        const connect = deps.connect!;
+        deps.connect = async (...args) => {
+          const session = await connect(...args); const offers = session.offers.bind(session);
+          session.offers = async (tool, property) => {
+            const offered = await offers(tool, property);
+            if (property === "humanQuestions") {
+              if (what === "closed") repo.update({ qitemId: "window-q", actorSession: binding.localSession, state: "done", closureReason: "canceled" });
+              if (what === "erased") db.prepare("UPDATE queue_items SET body = '', summary = NULL WHERE qitem_id = ?").run("window-q");
+              if (what === "disconnected") bindings.disconnect(binding.id);
+            }
+            return offered;
+          };
+          return session;
+        };
+        const sent = await askWindow(binding);
+        expect(hub.creates).toBe(0);
+        expect(sent.state).not.toBe("sent");
+      });
+
+      it.each(["command", "pass"])("a lost create on an older hub, then a hub that offers options: the %s finds the original once", async (recovery) => {
+        const binding = bind(); const id = networkHubRequestId(binding, "window-q");
+        hub.loseCreateAnswer.add(id);
+        expect((await askWindow(binding)).state).toBe("unknown");
+        hub.humanQuestions = true;
+        if (recovery === "command") expect((await askWindow(binding)).state).toBe("sent"); else await pass(binding.id);
+        expect(hub.creates).toBe(1);
+        expect(repo.getById("window-q")?.state).toBe("blocked");
+        expect(notes("window-q").join(" ")).toContain("the answer comes back in words");
+      });
+
+      it.each([
+        ["the first sees no options and the second does", (n: number) => n !== 0, undefined],
+        ["the first sees options and the second doesn't", (n: number) => n === 0, "not-kept"],
+      ])("overlapping attempts, %s: the hub's item is the request, found, and its answer comes back", async (_name, offered, lost) => {
+        const binding = bind();
+        let release!: () => void, entered!: () => void;
+        const hold = new Promise<void>((r) => { release = r; }), waiting = new Promise<void>((r) => { entered = r; });
+        catalogs(offered, async (n) => { if (n === 0) { entered(); await hold; } });
+        const first = askWindow(binding); await waiting;
+        const second = await askWindow(binding); release(); const original = await first;
+        expect(second.state).toBe("sent");
+        expect(original.state).toBe("sent");
+        expect(hub.creates).toBe(2);
+        expect(repo.getById("window-q")?.state).toBe("blocked");
+        if (lost) expect(original.message).toContain("they're in the request's words");
+        await answer(binding, original.hubQitemId);
+      });
+
+      it("a hub item sent before the options went in words is still this request", async () => {
+        hub.humanQuestions = true; const binding = bind(); const id = networkHubRequestId(binding, "window-q");
+        hub.items.set(id, { qitemId: id, sourceSession: PARTICIPANT, state: "pending", body: WINDOW[0].question, summary: null, resolution: null,
+          closureReason: null, notes: [], requesterOf: null, destinationSession: CHECK, humanQuestions: WINDOW });
+        const sent = await askWindow(binding);
+        expect(sent.state).toBe("sent");
+        expect(repo.getById("window-q")?.state).toBe("blocked");
+        expect(hub.items.get(id)!.body).toBe(WINDOW[0].question);
+      });
+
+      it.each(["read back after a lost create", "answered to a create"])(
+        "an older hub item with the question's words only, %s, is this request; the note says no options to click, not that labels are there", async (path) => {
+        const binding = bind(); const id = networkHubRequestId(binding, "window-q");
+        const older = () => hub.items.set(id, { qitemId: id, sourceSession: PARTICIPANT, state: "pending", body: WINDOW[0].question, summary: null,
+          resolution: null, closureReason: null, notes: [], requesterOf: null, destinationSession: CHECK, humanQuestions: null });
+        let sent: Awaited<ReturnType<typeof askWindow>>;
+        if (path === "read back after a lost create") {
+          hub.down = true; expect((await askWindow(binding)).state).toBe("unknown"); hub.down = false;
+          older(); hub.humanQuestions = true;
+          sent = await askWindow(binding);
+          expect(hub.creates).toBe(0);
+        } else {
+          older(); hub.humanQuestions = true;
+          sent = await askWindow(binding);
+          expect(hub.creates).toBe(1);
+        }
+        expect(sent.state).toBe("sent");
+        expect(hub.items.get(id)!.body).toBe(WINDOW[0].question);
+        const said = notes("window-q").join(" ") + " " + sent.message;
+        expect(said).toContain("The hub's item has no options to click; the answer comes back in words.");
+        expect(said).not.toContain("they're in the request's words");
+        expect(said).not.toContain("the options went in the request's words");
+        await answer(binding, id);
+      });
+
+      it.each([
+        ["other options", { body: WINDOW_IN_WORDS, humanQuestions: [{ ...WINDOW[0], options: [{ id: "early", label: "Friday" }, WINDOW[0].options[1]] }] }],
+        ["other words", { body: "Which release window?", humanQuestions: null }],
+      ])("the hub holding %s under the id is another request, refused", async (_name, held) => {
+        hub.humanQuestions = true; const binding = bind(); const id = networkHubRequestId(binding, "window-q");
+        hub.items.set(id, { qitemId: id, sourceSession: PARTICIPANT, state: "pending", summary: null, resolution: null,
+          closureReason: null, notes: [], requesterOf: null, destinationSession: CHECK, ...held });
+        const sent = await askWindow(binding);
+        expect(sent.state).toBe("refused");
+        expect(repo.getById("window-q")?.state).toBe("failed");
+      });
+
+      // Review 4938109400: a body can end in the same text another request's options are hashed with. A request sent without
+      // options under the same id isn't that request.
+      it("a request without options whose words end in another request's options isn't taken for it", async () => {
+        hub.humanQuestions = true; const binding = bind();
+        await askWindow(binding);
+        const local = repo.getById("window-q")!.body!;
+        const lead = "Options for the person to click (humanQuestions): ";
+        const json = local.slice(local.indexOf(lead) + lead.length).split("\n")[0]!;
+        await expect(originateNetworkRequest(deps, binding, { peer: CHECK, requestId: "window-q", body: `${WINDOW[0].question}\n${json}` }))
+          .rejects.toMatchObject({ code: "request_id_reused" });
+        expect(hub.creates).toBe(1);
+      });
+
+      it("a request without options keeps its plain body hash; one with options is tagged", async () => {
+        const binding = bind();
+        await originateNetworkRequest(deps, binding, { peer: CHECK, requestId: "plain-q", body: "Ship it?" });
+        await askWindow(binding);
+        const hash = (id: string) => (db.prepare("SELECT body_sha256 FROM network_requests WHERE local_qitem_id = ?").get(id) as { body_sha256: string }).body_sha256;
+        expect(hash("plain-q")).toBe(createHash("sha256").update("Ship it?").digest("hex"));
+        expect(hash("window-q")).toMatch(/^options:[0-9a-f]{64}$/);
+      });
+
+      // Review 4938109424: a lost create's first read-back, the hub holding another request's words under the id, isn't adopted.
+      it.each(["command", "pass"])("a lost create read back by the %s, the hub holding other words under the id, is another request, refused", async (recovery) => {
+        const binding = bind(); const id = networkHubRequestId(binding, "window-q");
+        hub.down = true; expect((await askWindow(binding)).state).toBe("unknown"); hub.down = false;
+        hub.items.set(id, { qitemId: id, sourceSession: PARTICIPANT, state: "pending", body: "Which release window?", summary: null, resolution: null,
+          closureReason: null, notes: [], requesterOf: null, destinationSession: CHECK, humanQuestions: null });
+        if (recovery === "command") expect((await askWindow(binding)).state).toBe("refused"); else await pass(binding.id);
+        expect(hub.creates).toBe(0);
+        expect(repo.getById("window-q")?.state).toBe("failed");
+      });
+
+      // Review 6361712409 (outside the diff): a create refused as a reused id, read back without the options, says so too.
+      it("a create refused as a reused id, read back without the options, says the answer comes back in words", async () => {
+        hub.humanQuestions = true; const binding = bind(); const id = networkHubRequestId(binding, "window-q");
+        hub.items.set(id, { qitemId: id, sourceSession: PARTICIPANT, state: "pending", body: WINDOW_IN_WORDS, summary: null, resolution: null,
+          closureReason: null, notes: [], requesterOf: null, destinationSession: CHECK, humanQuestions: null });
+        hub.refuseCreate = (input) => input.qitemId === id ? new HubError("refused", `qitemId ${id} is already taken.`, "qitem_id_reuse") : null;
+        const sent = await askWindow(binding);
+        expect(sent.state).toBe("sent");
+        const said = "The hub didn't keep the options to click; they're in the request's words, and the answer comes back in words.";
+        expect(sent.message).toContain(said);
+        expect(notes("window-q")).toContain(said);
+      });
+
+      // Review 6364223025: the notice is written before the receipt is confirmed, which is never read for it again. A write
+      // that fails between them leaves the request to be read again, and the notice is written then.
+      it.each([["command", "command"], ["command", "pass"], ["pass", "pass"]])("a notice whose write fails in the %s is written when the %s reads the request again", async (failsIn, recovery) => {
+        const binding = bind();
+        const update = repo.update.bind(repo); let failed = false;
+        vi.spyOn(repo, "update").mockImplementation((input) => {
+          if (!failed && input.transitionNote?.includes("the answer comes back in words")) { failed = true; throw Object.assign(new Error("disk I/O error"), { code: "SQLITE_IOERR" }); }
+          return update(input);
+        });
+        if (failsIn === "command") await expect(askWindow(binding)).rejects.toThrow("disk I/O error");
+        else {
+          hub.down = true; expect((await askWindow(binding)).state).toBe("unknown"); hub.down = false;
+          expect(await pass(binding.id)).toMatchObject({ error: "local" });
+        }
+        expect(failed).toBe(true);
+        if (recovery === "command") expect((await askWindow(binding)).message).toContain("the answer comes back in words");
+        else await pass(binding.id);
+        expect(notes("window-q").join(" ")).toContain("the answer comes back in words");
+        expect(hub.creates).toBe(1);
+        await answer(binding, networkHubRequestId(binding, "window-q"));
+      });
+
+      // The queue can refuse the notice's write (a handled refusal) while the item stays open. The request isn't confirmed
+      // without it: the next command retry or pass reads it again and writes the notice, and nothing is sent again.
+      it.each([["command", "command"], ["command", "pass"], ["pass", "pass"]])("a notice the queue refuses in the %s, the item still open, is written when the %s reads the request again", async (refusedIn, recovery) => {
+        const binding = bind();
+        const update = repo.update.bind(repo); let refused = false;
+        vi.spyOn(repo, "update").mockImplementation((input) => {
+          if (!refused && input.transitionNote?.includes("the answer comes back in words")) { refused = true; throw new QueueRepositoryError("fixture_refused", "fixture note refusal"); }
+          return update(input);
+        });
+        if (refusedIn === "command") expect((await askWindow(binding)).state).toBe("sent");
+        else {
+          hub.down = true; expect((await askWindow(binding)).state).toBe("unknown"); hub.down = false;
+          await pass(binding.id);
+        }
+        expect(refused).toBe(true);
+        expect(notes("window-q").join(" ")).not.toContain("the answer comes back in words");
+        expect(repo.getById("window-q")?.state).toBe("blocked");
+        if (recovery === "command") expect((await askWindow(binding)).message).toContain("the answer comes back in words");
+        else await pass(binding.id);
+        expect(notes("window-q").join(" ")).toContain("the answer comes back in words");
+        expect(hub.creates).toBe(1);
+        await answer(binding, networkHubRequestId(binding, "window-q"));
+      });
+
+      // The id taken on the hub and read back after a create refused as a reused id: the item read back is kept only when it's
+      // this request, by the matching a create's own answer gets.
+      const takenBy = (binding: ReturnType<typeof bind>, sourceSession: string, destinationSession: string, held: Partial<HubItem>) => {
+        const id = networkHubRequestId(binding, "window-q");
+        hub.items.set(id, { qitemId: id, sourceSession, destinationSession, state: "pending", body: "", summary: null, resolution: null,
+          closureReason: null, notes: [], requesterOf: null, humanQuestions: null, ...held });
+        return id;
+      };
+      const askReused = (binding: ReturnType<typeof bind>, plain: boolean) => plain
+        ? originateNetworkRequest(deps, binding, { peer: CHECK, requestId: "window-q", body: "Ship it?" }) : askWindow(binding);
+      const OTHER_OPTIONS = [{ ...WINDOW[0], options: [{ id: "early", label: "Friday" }, WINDOW[0].options[1]] }];
+
+      it.each([
+        ["other words", false, { body: "Which release window?" }],
+        ["other options", false, { body: WINDOW_IN_WORDS, humanQuestions: OTHER_OPTIONS }],
+        ["other words, for a request without options", true, { body: "Ship the other build?" }],
+      ])("a create refused as a reused id, the hub holding %s there, is another request, refused", async (_name, plain, held) => {
+        hub.humanQuestions = true; const binding = bind();
+        // Another seat's item under the id: the hub refuses this create as a reused id.
+        const id = takenBy(binding, "sender-a@team", CHECK, held);
+        const sent = await askReused(binding, plain);
+        expect(sent.state).toBe("refused");
+        expect(repo.getById("window-q")?.state).toBe("failed");
+        expect(hub.creates).toBe(1);
+        expect(hub.items.get(id)).toMatchObject({ sourceSession: "sender-a@team", ...held });
+      });
+
+      it.each([
+        ["the options kept", false, { body: WINDOW_IN_WORDS, humanQuestions: WINDOW }, null],
+        ["the options, sent before they went in words", false, { body: WINDOW[0].question, humanQuestions: WINDOW }, null],
+        ["the options in its words only", false, { body: WINDOW_IN_WORDS },
+          "The hub didn't keep the options to click; they're in the request's words, and the answer comes back in words."],
+        ["the question's words only", false, { body: WINDOW[0].question }, "The hub's item has no options to click; the answer comes back in words."],
+        ["the words of a request without options", true, { body: "Ship it?" }, null],
+      ])("a create refused as a reused id, this request read back moved on there with %s, is found, and its answer comes back", async (_name, plain, held, said) => {
+        hub.humanQuestions = true; const binding = bind();
+        // An earlier attempt's item, handed to the person since: the hub refuses this create as a reused id.
+        const id = takenBy(binding, PARTICIPANT, PERSON, held);
+        const sent = await askReused(binding, plain);
+        expect(sent.state).toBe("sent");
+        expect(hub.creates).toBe(1);
+        if (said) { expect(sent.message).toContain(said); expect(notes("window-q")).toContain(said); }
+        else { expect(sent.message).not.toContain("the answer comes back in words"); expect(notes("window-q").join(" ")).not.toContain("the answer comes back in words"); }
+        await answer(binding, id);
+      });
+
+      describe("a question recorded before option hashes were tagged", () => {
+        // What the sender wrote then: the same local item, and the untagged hash of the words and options on the receipt and on
+        // its wait. The request is recorded with the hub down, so its create is still to come.
+        const recordedBefore = async (binding: ReturnType<typeof bind>) => {
+          hub.down = true; expect((await askWindow(binding)).state).toBe("unknown"); hub.down = false;
+          const { body_sha256: tagged } = db.prepare("SELECT body_sha256 FROM network_requests WHERE local_qitem_id = ?").get("window-q") as { body_sha256: string };
+          const untagged = createHash("sha256").update(`${WINDOW[0].question}\n${JSON.stringify(WINDOW)}`).digest("hex");
+          db.prepare("UPDATE network_requests SET body_sha256 = ? WHERE local_qitem_id = ?").run(untagged, "window-q");
+          db.prepare("UPDATE queue_items SET tags = replace(tags, ?, ?)").run(`network-request-body:${tagged}`, `network-request-body:${untagged}`);
+          return networkHubRequestId(binding, "window-q");
+        };
+
+        it.each(["command", "pass"])("the %s sends it with its options, and its answer comes back", async (recovery) => {
+          hub.humanQuestions = true; const binding = bind(); const id = await recordedBefore(binding);
+          if (recovery === "command") expect((await askWindow(binding)).state).toBe("sent"); else await pass(binding.id);
+          expect(hub.items.get(id)).toMatchObject({ body: WINDOW_IN_WORDS, humanQuestions: WINDOW });
+          await answer(binding, id);
+        });
+
+        it.each([
+          ["the options kept", { body: WINDOW_IN_WORDS, humanQuestions: WINDOW }, null],
+          ["the options, sent before they went in words", { body: WINDOW[0].question, humanQuestions: WINDOW }, null],
+          ["the options in its words only", { body: WINDOW_IN_WORDS },
+            "The hub didn't keep the options to click; they're in the request's words, and the answer comes back in words."],
+          ["the question's words only", { body: WINDOW[0].question }, "The hub's item has no options to click; the answer comes back in words."],
+        ])("an earlier create of it on the hub with %s is found by the pass, and its answer comes back", async (_name, held, said) => {
+          hub.humanQuestions = true; const binding = bind(); const id = await recordedBefore(binding);
+          takenBy(binding, PARTICIPANT, CHECK, held);
+          await pass(binding.id);
+          expect(hub.creates).toBe(0);
+          const told = notes("window-q").join(" ");
+          if (said) expect(told).toContain(said); else expect(told).not.toContain("the answer comes back in words");
+          await answer(binding, id);
+        });
+
+        it.each(["command", "pass"])("another request's answered item under its id isn't its answer: the %s refuses it", async (recovery) => {
+          hub.humanQuestions = true; const binding = bind(); const id = await recordedBefore(binding);
+          takenBy(binding, PARTICIPANT, CHECK, { body: "A different request", state: "done", resolution: "Another request's answer", closureReason: "no-follow-on" });
+          if (recovery === "command") expect((await askWindow(binding)).state).toBe("refused"); else await pass(binding.id);
+          expect(repo.getById("window-q")?.state).toBe("failed");
+          expect(repo.getById("window-q")?.resolution ?? "").not.toContain("Another request's answer");
+          expect(hub.items.get(id)?.resolution).toBe("Another request's answer");
+        });
+
+        it("a retry with other options under its id is another request, refused", async () => {
+          hub.humanQuestions = true; const binding = bind(); await recordedBefore(binding);
+          await expect(askWindow(binding, { humanQuestions: OTHER_OPTIONS })).rejects.toMatchObject({ code: "request_id_reused" });
+          expect(hub.creates).toBe(0);
+        });
+
+        it("a request without options whose words are its words and options isn't taken for it", async () => {
+          hub.humanQuestions = true; const binding = bind(); await recordedBefore(binding);
+          await expect(originateNetworkRequest(deps, binding, { peer: CHECK, requestId: "window-q", body: `${WINDOW[0].question}\n${JSON.stringify(WINDOW)}` }))
+            .rejects.toMatchObject({ code: "request_id_reused" });
+          expect(hub.creates).toBe(0);
+        });
+
+        it("nor is it taken for a request without options recorded under that hash: options asked under that id are refused", async () => {
+          hub.humanQuestions = true; const binding = bind();
+          hub.down = true;
+          expect((await originateNetworkRequest(deps, binding, { peer: CHECK, requestId: "window-q", body: `${WINDOW[0].question}\n${JSON.stringify(WINDOW)}` })).state).toBe("unknown");
+          hub.down = false;
+          await expect(askWindow(binding)).rejects.toMatchObject({ code: "request_id_reused" });
+          expect(hub.creates).toBe(0);
+        });
+
+        // Review 4940247550: the untagged hash is also that request without options. With the local item erased, nothing
+        // says which request the receipt holds, so a retry matched by that hash alone isn't reported as sent.
+        const eraseWindow = async (action: "scrub" | "delete") =>
+          expect((await eraseQueue(db, { scope: { kind: "ids", entries: [{ qitemId: "window-q", action }] }, apply: true, nowIso: new Date().toISOString() })).complete).toBe(true);
+        it.each(["scrub", "delete"] as const)("with the local item erased (%s), a sent request without options under that hash isn't reported as this one", async (action) => {
+          hub.humanQuestions = true; const binding = bind();
+          expect((await originateNetworkRequest(deps, binding, { peer: CHECK, requestId: "window-q", body: `${WINDOW[0].question}\n${JSON.stringify(WINDOW)}` })).state).toBe("sent");
+          await eraseWindow(action);
+          const retry = await askWindow(binding);
+          expect(retry.state).toBe("unknown");
+          expect(retry.message).toContain("can't tell this request from another one");
+          expect(retry.message).toContain("is unknown. Nothing new was sent by this retry.");
+          expect(hub.creates).toBe(1);
+        });
+
+        it("with the local item erased, a request read by its own hash still reads sent: with options (tagged) or without", async () => {
+          hub.humanQuestions = true; const binding = bind();
+          await askWindow(binding);
+          await eraseWindow("delete");
+          expect((await askWindow(binding)).state).toBe("sent");
+          await originateNetworkRequest(deps, binding, { peer: CHECK, requestId: "plain-q", body: "Ship it?" });
+          expect((await eraseQueue(db, { scope: { kind: "ids", entries: [{ qitemId: "plain-q", action: "delete" }] }, apply: true, nowIso: new Date().toISOString() })).complete).toBe(true);
+          expect((await originateNetworkRequest(deps, binding, { peer: CHECK, requestId: "plain-q", body: "Ship it?" })).state).toBe("sent");
+          expect(hub.creates).toBe(2);
+        });
+      });
+
+      it("other options under the same id are refused here, and the original stays", async () => {
+        hub.humanQuestions = true; const binding = bind(); const first = await askWindow(binding);
+        const before = repo.getById("window-q")!.body;
+        await expect(askWindow(binding, { humanQuestions: [{ ...WINDOW[0], options: [{ id: "early", label: "Friday" }, WINDOW[0].options[1]] }] }))
+          .rejects.toMatchObject({ code: "request_id_reused" });
+        expect(hub.creates).toBe(1); expect(repo.getById("window-q")!.body).toBe(before);
+        expect(hub.items.get(first.hubQitemId)!.humanQuestions).toEqual(WINDOW);
+      });
+
+      it("a requester question on a check's work brings the chosen words and who chose back, and releases the work", async () => {
+        hub.requesterQuestions = true; hub.humanQuestions = true; const binding = bind();
+        hub.add("window-check", "Check the deployment window");
+        hub.items.get("window-check")!.sourceSession = PEER;
+        await pass(binding.id); const work = runs("window-check")[0]!;
+        repo.claim({ qitemId: work.qitemId, destinationSession: work.destinationSession });
+        const sent = await originateNetworkRequest(deps, bindings.get(binding.id)!, {
+          requesterOf: work.qitemId, requestId: "window-q", body: WINDOW[0].question, humanQuestions: WINDOW });
+        // The hub stores the check as the question's requester_of and routes it to the person's own seat.
+        Object.assign(hub.items.get(sent.hubQitemId)!, { requesterOf: "window-check" });
+        await answer(binding, sent.hubQitemId);
+        expect(notes("window-q").at(-1)).toContain('"window":"late"');
+        expect(repo.getById(work.qitemId)?.state).not.toBe("blocked");
+      });
     });
   });
 

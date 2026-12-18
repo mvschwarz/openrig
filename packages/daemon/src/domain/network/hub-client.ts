@@ -20,7 +20,15 @@ export interface HubItem {
   requesterOf?: string | null;
   /** For an item handed on there: the next item, when the hub names one this participant can read on the hub itself. */
   successor?: string | null;
+  /** A question to a person with options to click, as the hub stored them (Core's humanQuestions shape). */
+  humanQuestions?: unknown[] | null;
+  /** The person's answer on the close that answered it: each question's id to the chosen option's id, or to the words they
+   *  typed under it instead (Core's typed reply, with where it was placed when the hub says). */
+  humanAnswers?: Record<string, string | HubTypedAnswer> | null;
 }
+
+/** Words a person typed as a question's answer instead of clicking an option, as the hub recorded them. */
+export type HubTypedAnswer = { kind: "typed-reply"; text: string; placement?: "explicit" | "first-unanswered" };
 
 /** The hub's own answer to rig_team, passed through: the seats and members this participant may address. */
 export type HubTeam = Record<string, unknown>;
@@ -53,8 +61,8 @@ export interface HubSession {
   /** The team this participant may address. A member grant names its rig; an external grant may omit it. */
   team(rigId?: string): Promise<HubTeam>;
   /** Create an item for a peer under an id the caller chose. The hub answers a retry of one that landed with the stored
-   *  item, and `createWarning` when the retry's body wasn't saved. */
-  create(input: { qitemId: string; body: string; summary?: string | null } &
+   *  item, and `createWarning` when the retry's body wasn't saved. `humanQuestions` goes only when given. */
+  create(input: { qitemId: string; body: string; summary?: string | null; humanQuestions?: unknown[] } &
     ({ destination: string; requesterOf?: never } | { requesterOf: string; destination?: never })): Promise<HubItem & { createWarning?: string }>;
   /** Reflect one explicit requester-question dependency; the hub owns its eventual release. */
   block(qitemId: string, blockedOn: string): Promise<void>;
@@ -119,6 +127,19 @@ export function parseHubToolResult(result: { isError?: boolean; content?: unknow
   try { return JSON.parse(text); } catch { throw new HubError("refused", "The hub answered with something that isn't JSON."); }
 }
 
+/** A person's answers as the hub recorded them: a clicked option's id, or a typed reply's own words. One click and one typed
+ *  reply in the same answer are both kept; an entry that's neither is left out, and nothing is made up for it. */
+const answers = (value: unknown): HubItem["humanAnswers"] => {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const kept = Object.entries(value).flatMap(([questionId, answer]): Array<[string, string | HubTypedAnswer]> => {
+    if (typeof answer === "string") return [[questionId, answer]];
+    const { kind, text, placement } = (answer ?? {}) as { kind?: unknown; text?: unknown; placement?: unknown };
+    if (kind !== "typed-reply" || typeof text !== "string") return [];
+    return [[questionId, { kind, text, ...(placement === "explicit" || placement === "first-unanswered" ? { placement } : {}) }]];
+  });
+  return kept.length ? Object.fromEntries(kept) : null;
+};
+
 const item = (value: unknown): HubItem => {
   const row = (value ?? {}) as Record<string, unknown>;
   if (typeof row.qitemId !== "string") throw new HubError("refused", "The hub answered without an item id.");
@@ -133,6 +154,8 @@ const item = (value: unknown): HubItem => {
     closureReason: typeof row.closureReason === "string" ? row.closureReason : null,
     blockedOn: typeof row.blockedOn === "string" ? row.blockedOn : null,
     requesterOf: typeof row.requesterOf === "string" ? row.requesterOf : null,
+    humanQuestions: Array.isArray(row.humanQuestions) ? row.humanQuestions : null,
+    humanAnswers: answers(row.humanAnswers),
   };
 };
 
@@ -198,7 +221,7 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
     create: async (input) => {
       const created = await call("rig_queue_create", { qitemId: input.qitemId,
         ...(input.requesterOf !== undefined ? { requesterOf: input.requesterOf } : { destination: input.destination }), body: input.body,
-        ...(input.summary ? { summary: input.summary } : {}) }) as Record<string, unknown>;
+        ...(input.summary ? { summary: input.summary } : {}), ...(input.humanQuestions ? { humanQuestions: input.humanQuestions } : {}) }) as Record<string, unknown>;
       const warning = (created?.createWarning ?? null) as { code?: unknown } | null;
       return { ...item(created), ...(typeof warning?.code === "string" ? { createWarning: warning.code } : {}) };
     },

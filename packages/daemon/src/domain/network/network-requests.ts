@@ -10,6 +10,7 @@
 // not an answer.
 import type Database from "better-sqlite3";
 import { createHash } from "node:crypto";
+import { parseHumanQuestions, type HumanQuestion } from "@openrig/work-rules/human-questions";
 import { QueueRepositoryError, type QueueItem, type QueueRepository } from "../queue-repository.js";
 import { OPENRIG_SENDER } from "../../lib/pane-envelope.js";
 import { NetworkBindingError, readNetworkCredential, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
@@ -225,43 +226,120 @@ const requestHead = (r: Pick<RequestRow, "peer" | "hub_url" | "hub_seat" | "hub_
 const requestFoot = (requestId: string): string =>
   `\n\n---\nWhen the hub item closes, OpenRig closes this item with its answer and says who gave it. Read it with rig queue show ${requestId}.`;
 const summaryLead = (peer: string): string => `To ${peer} via network hub`;
+/** A question's options for the person, kept on the local item after the request's words, so a retry or a pass sends the
+ *  same ones and erasing the item erases them; the receipt keeps only their hash, with the body's (requestHash). */
+const CHOICES_LEAD = "\n\n---\nOptions for the person to click (humanQuestions): ";
+const requestChoices = (questions: readonly HumanQuestion[] | null): string => questions ? `${CHOICES_LEAD}${JSON.stringify(questions)}` : "";
+/** The receipt's hash of a request: its body, or its body and options. A request without options hashes as before. One with
+ *  options is tagged: a body can end in the same text as another request's options, and a body-only hash is never tagged, so
+ *  the two can't be taken for the same request. */
+const requestHash = (body: string, questions: readonly HumanQuestion[] | null): string =>
+  questions ? `options:${sha256(`${body}\n${JSON.stringify(questions)}`)}` : sha256(body);
+/** The hash a request with options was recorded under before that tag: its body, a newline and the options. It's read only
+ *  with the local item holding those options after the request's words, which a request without options doesn't hold even
+ *  when its words end in the same text. So a question recorded then still sends and reads its own answer. */
+const untaggedOptionsHash = (body: string, questions: readonly HumanQuestion[]): string => sha256(`${body}\n${JSON.stringify(questions)}`);
+/** Whether a request read from its local item (requestPayload) is this one: the same words and the same options or none. */
+const sameRequest = (recorded: RequestPayload, body: string, questions: readonly HumanQuestion[] | null): boolean =>
+  recorded.body === body && JSON.stringify(recorded.humanQuestions) === JSON.stringify(questions);
 
-/** What a create sends: the request's body and summary, read from its local item. Null when that text is gone (the item
- *  was erased) or isn't the request the receipt names; such a request is never sent. */
-function requestPayload(local: QueueItem, receipt: RequestRow): { body: string; summary: string | null } | null {
+type RequestPayload = { body: string; summary: string | null; humanQuestions: HumanQuestion[] | null };
+
+/** A request's options in words, after its own words on the hub. They go the same way whether this hub takes options to
+ *  click, doesn't offer them, or drops them, so a retry sends the bytes an earlier attempt sent and any reader sees the
+ *  choices. Only the hub's copy carries them: the local item and the receipt's hash keep the request as recorded. */
+const choicesInWords = (questions: readonly HumanQuestion[]): string => `\n\nOptions:\n${questions.map((q) =>
+  `${q.question}\n${q.options.map((o) => `- ${o.label}${o.recommended ? " (recommended)" : ""}`).join("\n")}`).join("\n\n")}`;
+const hubBody = (payload: RequestPayload): string =>
+  payload.humanQuestions ? `${payload.body}${choicesInWords(payload.humanQuestions)}` : payload.body;
+
+/** Whether the hub's item under this request's id is this request: its words, as sent now or (before the options went in
+ *  words) the request's own words with options asked for, and either this request's options or none (an attempt whose
+ *  connection didn't offer them, or a hub that dropped them). Other words, or other options, are another request. */
+function holdsThisRequest(item: HubItem, payload: RequestPayload): boolean {
+  const words = item.body === hubBody(payload) || (payload.humanQuestions !== null && item.body === payload.body);
+  if (!words || !item.humanQuestions?.length) return words;
+  const held = parseHumanQuestions(item.humanQuestions);
+  return payload.humanQuestions !== null && held.ok && JSON.stringify(held.questions) === JSON.stringify(payload.humanQuestions);
+}
+
+/** What a create sends: the request's body, summary and any options, read from its local item. Null when that text is gone
+ *  (the item was erased) or isn't the request the receipt names; such a request is never sent. */
+function requestPayload(local: QueueItem, receipt: RequestRow): RequestPayload | null {
   const foot = requestFoot(receipt.local_qitem_id), all = local.body ?? "";
   // Today's head, or the one written before fragments were hidden (the same text for a URL without a fragment).
   const head = [requestHead(receipt), requestHead(receipt, priorShownHubUrl)].find((h) => all.startsWith(h));
   if (!head || all.length < head.length + foot.length || !all.endsWith(foot)) return null;
-  const body = all.slice(head.length, all.length - foot.length);
-  if (sha256(body) !== receipt.body_sha256) return null;
+  let body = all.slice(head.length, all.length - foot.length);
+  let humanQuestions: HumanQuestion[] | null = null;
+  if (sha256(body) !== receipt.body_sha256) {
+    const at = body.lastIndexOf(CHOICES_LEAD);
+    let parsed: unknown;
+    try { parsed = at < 0 ? null : JSON.parse(body.slice(at + CHOICES_LEAD.length)); } catch { return null; }
+    const checked = parseHumanQuestions(parsed);
+    if (!checked.ok) return null;
+    const words = body.slice(0, at);
+    // A question recorded before option hashes were tagged has the untagged hash of these same words and options.
+    if (requestHash(words, checked.questions) !== receipt.body_sha256 && untaggedOptionsHash(words, checked.questions) !== receipt.body_sha256) return null;
+    body = words;
+    humanQuestions = checked.questions;
+  }
   const lead = `${summaryLead(receipt.peer)}: `;
-  return { body, summary: local.summary?.startsWith(lead) ? local.summary.slice(lead.length) : null };
+  return { body, summary: local.summary?.startsWith(lead) ? local.summary.slice(lead.length) : null, humanQuestions };
 }
 
 /** A hub item that was handed on there: handed off, or closed done by a handoff-and-complete. Its answer is its successor's. */
 const handedOn = (item: HubItem): boolean => item.state === "handed-off" || (item.state === "done" && item.closureReason === "handed_off_to");
 
-type CreateOutcome = { kind: "created"; item: HubItem } | { kind: "found"; item: HubItem } | { kind: "refused"; error: HubError }
-  | { kind: "unknown"; error: HubError };
+/** For a request with options: `not-offered`, this hub's tool list doesn't offer them, so only the words went; `not-kept`,
+ *  they went but the hub's item doesn't hold them (an older hub can drop an argument it doesn't know); `none-to-click`, the
+ *  hub's item holds neither the options nor them in its words (one made before the options went in words). */
+type ChoicesLost = "not-offered" | "not-kept" | "none-to-click";
+type CreateOutcome = { kind: "created"; item: HubItem; choicesLost?: ChoicesLost } | { kind: "found"; item: HubItem; choicesLost?: ChoicesLost }
+  | { kind: "refused"; error: HubError } | { kind: "unknown"; error: HubError };
 
 /** A requester question is confirmed only with the hub's persisted relation, including on same-id readback. */
-function confirmedQuestion(receipt: RequestRow, item: HubItem, kind: "created" | "found"): CreateOutcome {
+function confirmedQuestion(receipt: RequestRow, item: HubItem, kind: "created" | "found", choicesLost?: ChoicesLost): CreateOutcome {
   if (receipt.requester_hub_qitem_id && item.requesterOf !== receipt.requester_hub_qitem_id) {
     return { kind: "unknown", error: new HubError("unavailable", "The hub did not confirm the question's original-work relation. No name-based fallback was sent.") };
   }
-  return { kind, item };
+  return { kind, item, ...(choicesLost ? { choicesLost } : {}) };
+}
+
+/** What the person is told to expect when the options didn't reach the hub's item: the question still stands, in words. */
+const CHOICES_LOST: Record<ChoicesLost, string> = {
+  "not-offered": "This hub doesn't offer options to click, so the options went in the request's words; the answer comes back in words.",
+  "not-kept": "The hub didn't keep the options to click; they're in the request's words, and the answer comes back in words.",
+  "none-to-click": "The hub's item has no options to click; the answer comes back in words.",
+};
+
+/** What's said when the hub's item doesn't hold this request's options: that they're in its words only when its words are
+ *  the ones sent with them (`hubBody`); otherwise only that it has none to click. Undefined when nothing is missing. */
+function choicesLostOn(item: HubItem, payload: RequestPayload, offered: boolean): ChoicesLost | undefined {
+  if (payload.humanQuestions === null || item.humanQuestions?.length) return undefined;
+  if (item.body !== hubBody(payload)) return "none-to-click";
+  return offered ? "not-kept" : "not-offered";
 }
 
 /** Create the request on the hub under its derived id. A refusal with the hub's own code, or the hub holding a different
  *  request under that id, is definite; anything else (a timeout, a lost connection, an answer that can't be read) leaves
- *  the outcome unknown. A revoked credential is thrown, for the caller to handle. */
-async function createOnHub(hub: HubSession, receipt: RequestRow, payload: { body: string; summary: string | null }): Promise<CreateOutcome> {
+ *  the outcome unknown. A revoked credential is thrown, for the caller to handle. Options go when `optionsOffered`: this
+ *  connection's own tool list offers them now (the caller asks before its last check, so nothing waits between that
+ *  check and this create). */
+async function createOnHub(hub: HubSession, receipt: RequestRow, payload: RequestPayload, optionsOffered: boolean): Promise<CreateOutcome> {
+  const offered = payload.humanQuestions !== null && optionsOffered;
   try {
     const route = receipt.requester_hub_qitem_id ? { requesterOf: receipt.requester_hub_qitem_id } : { destination: receipt.peer };
-    const created = await hub.create({ qitemId: receipt.hub_qitem_id, ...route, body: payload.body, summary: payload.summary });
-    if (created.createWarning) return { kind: "refused", error: new HubError("refused", "The hub already holds a different request under this id.", created.createWarning) };
-    return confirmedQuestion(receipt, created, "created");
+    const created = await hub.create({ qitemId: receipt.hub_qitem_id, ...route, body: hubBody(payload), summary: payload.summary,
+      ...(offered ? { humanQuestions: payload.humanQuestions! } : {}) });
+    const lost = choicesLostOn(created, payload, offered);
+    // The hub returned the item it already holds under this id. Two attempts of this request can overlap, their connections
+    // disagreeing about options: the item one of them created is this request, found, not a refusal. Its answer still comes back.
+    if (created.createWarning) {
+      if (!holdsThisRequest(created, payload)) return { kind: "refused", error: new HubError("refused", "The hub already holds a different request under this id.", created.createWarning) };
+      return confirmedQuestion(receipt, created, "found", lost);
+    }
+    return confirmedQuestion(receipt, created, "created", lost);
   } catch (error) {
     if (!(error instanceof HubError) || error.kind === "revoked") throw error;
     // The id is taken: another create of this request (a command retry and a pass can overlap) may have landed first and
@@ -269,7 +347,13 @@ async function createOnHub(hub: HubSession, receipt: RequestRow, payload: { body
     // read, the outcome stays unknown, a refused credential included: the hub may hold the request all the same.
     if (error.kind === "refused" && error.code === "qitem_id_reuse") {
       try {
-        return confirmedQuestion(receipt, await hub.show(receipt.hub_qitem_id), "found");
+        // The item read back must be this request, by the matching a create's answer gets (holdsThisRequest); another
+        // request under the id is refused, not adopted. Options asked for that it doesn't hold are said, as on a create's answer.
+        const shown = await hub.show(receipt.hub_qitem_id);
+        if (!holdsThisRequest(shown, payload)) {
+          return { kind: "refused", error: new HubError("refused", "The hub already holds a different request under this id.", "qitem_id_reuse") };
+        }
+        return confirmedQuestion(receipt, shown, "found", choicesLostOn(shown, payload, offered));
       } catch (shown) {
         if (!(shown instanceof HubError)) throw shown;
         return { kind: "unknown", error: shown };
@@ -281,7 +365,7 @@ async function createOnHub(hub: HubSession, receipt: RequestRow, payload: { body
 
 /** What stops a create just before it starts: the binding no longer active, or the local item closed or erased here. */
 type CreateStop = "binding" | "closed" | "erased" | "requester";
-type BeforeCreate = { kind: "ready"; payload: { body: string; summary: string | null } } | { kind: "stopped"; stop: CreateStop };
+type BeforeCreate = { kind: "ready"; payload: RequestPayload } | { kind: "stopped"; stop: CreateStop };
 
 /** Read right before a remote create, never from a copy taken before an await: the binding the create goes through and the
  *  local item, with the request's payload from that item as it is now. A close, erasure or disconnect here meanwhile
@@ -311,7 +395,16 @@ async function reachOnHub(deps: NetworkRequestDeps, hub: HubSession, bindingId: 
   live: () => boolean = () => true): Promise<Reached> {
   if (showFirst) {
     try {
-      return confirmedQuestion(receipt, await hub.show(receipt.hub_qitem_id), "found");
+      const shown = await hub.show(receipt.hub_qitem_id);
+      // First confirmed by this read (its create's answer was lost): the hub's item under this id must be this request, by the
+      // matching a create's answer gets (holdsThisRequest); another request there is refused, as a create's would be. Options
+      // asked for that the hub's item doesn't hold are said.
+      const local = !receipt.hub_created_at ? deps.queueRepo.getById(receipt.local_qitem_id) : null;
+      const asked = local ? requestPayload(local, receipt) : null;
+      if (asked && !holdsThisRequest(shown, asked)) {
+        return { kind: "refused", error: new HubError("refused", "The hub already holds a different request under this id.", "qitem_id_reuse") };
+      }
+      return confirmedQuestion(receipt, shown, "found", asked ? choicesLostOn(shown, asked, true) : undefined);
     } catch (error) {
       if (!(error instanceof HubError) || error.kind === "revoked") throw error;
       if (receipt.hub_created_at || error.kind !== "refused" || error.code !== "qitem_not_found") return { kind: "unknown", error };
@@ -320,9 +413,20 @@ async function reachOnHub(deps: NetworkRequestDeps, hub: HubSession, bindingId: 
   if (receipt.requester_hub_qitem_id && !await hub.offers("rig_queue_create", "requesterOf")) {
     return { kind: "unknown", error: new HubError("unavailable", "This hub no longer advertises requester questions; no create or name-based fallback was sent.") };
   }
+  // Options go only when this connection's own tool list offers them now: a cached answer could be an older hub's. It's
+  // asked before the last check, so a close, erasure or disconnect while the tool list is read stops the create.
+  const local = deps.queueRepo.getById(receipt.local_qitem_id);
+  let optionsOffered = false;
+  if (local && requestPayload(local, receipt)?.humanQuestions) {
+    try { optionsOffered = await hub.offers("rig_queue_create", "humanQuestions"); }
+    catch (error) {
+      if (!(error instanceof HubError) || error.kind === "revoked") throw error;
+      return { kind: "unknown", error };
+    }
+  }
   const ready = beforeCreate(deps, bindingId, receipt, live);
   if (ready.kind === "stopped") return ready;
-  return createOnHub(hub, receipt, ready.payload);
+  return createOnHub(hub, receipt, ready.payload, optionsOffered);
 }
 
 /** Why a create didn't start, on the receipt. A close or erasure here settles the request; an ended binding leaves it open
@@ -341,6 +445,9 @@ function stopBeforeCreate(deps: NetworkRequestDeps, receipt: RequestRow, stop: C
  *  item closed or erased here since it was recorded starts no peer work. */
 export async function originateNetworkRequest(deps: NetworkRequestDeps, binding: NetworkBinding,
   input: { peer?: unknown; requesterOf?: unknown; requestId: unknown; body: unknown; summary?: unknown;
+    /** Options for the person to click (Core's humanQuestions shape). The hub takes them on a question to a person; the
+     *  words stay in `body` for every reader. */
+    humanQuestions?: unknown;
     /** The route records the actual caller; direct/internal callers keep the binding seat as before. */
     caller?: Pick<Parameters<QueueRepository["create"]>[0], "sourceSession" | "identityProvenance" | "identityPrincipal" | "writerRuntime" | "returnRoute" | "returnRouteBasis" | "tags"> }): Promise<NetworkRequestResult> {
   const now = deps.now ?? (() => new Date());
@@ -356,11 +463,17 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
   if (requesterLocal && text(input.peer)) throw new NetworkBindingError("invalid_request_route", "Choose a peer or --requester-of, not both.");
   if (!requestId || /\s/.test(requestId)) throw new NetworkBindingError("invalid_request_id", "Give the request an id of your own with no spaces, unique to this request; retry only with the same id.");
   if (!body.trim()) throw new NetworkBindingError("invalid_body", "The request needs a body: what to do and what to return.");
+  let humanQuestions: HumanQuestion[] | null = null;
+  if (input.humanQuestions !== undefined && input.humanQuestions !== null) {
+    const parsed = parseHumanQuestions(input.humanQuestions);
+    if (!parsed.ok) throw new NetworkBindingError("invalid_human_questions", `${parsed.error} Nothing was recorded or sent.`);
+    humanQuestions = parsed.questions;
+  }
   const token = usableToken(deps, binding);
   const session = currentSession(deps.db, binding.nodeId);
   if (!session) throw new NetworkBindingError("no_session", `${binding.localSession} has no session here, so there's no seat to record the request for.`, 409);
   const hubId = networkHubRequestId(binding, requestId);
-  const bodySha = sha256(body);
+  const bodySha = requestHash(body, humanQuestions);
   const reused = () => new NetworkBindingError("request_id_reused",
     `${requestId} already names another request or item here. Use a new id for a new request; the same id retries only the same request.`, 409);
 
@@ -421,8 +534,8 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
       }
       const source = input.caller?.sourceSession ?? session;
       const request = { peer, hub_url: binding.hubUrl, hub_seat: binding.hubSeat, hub_qitem_id: hubId };
-      const localBody = `${requestHead(request)}${body}${requestFoot(requestId)}`;
-      const priorLocalBody = `${requestHead(request, priorShownHubUrl)}${body}${requestFoot(requestId)}`;
+      const localBody = `${requestHead(request)}${body}${requestChoices(humanQuestions)}${requestFoot(requestId)}`;
+      const priorLocalBody = `${requestHead(request, priorShownHubUrl)}${body}${requestChoices(humanQuestions)}${requestFoot(requestId)}`;
       let local = deps.queueRepo.getById(requestId);
       // Keep create()'s source/destination/body absorption rules when repairing an item written before this atomic path.
       if (local && (local.sourceSession !== source || local.destinationSession !== OPENRIG_SENDER
@@ -514,8 +627,20 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
     }
   }
   if (existing) {
+    // A question recorded before option hashes were tagged has the untagged hash (untaggedOptionsHash), which a request
+    // without options whose words end in the same text also has. Its local item says which request it is: the request read
+    // from there has to be this one, words and options. With the local item gone there's nothing to send either way.
+    const held = deps.queueRepo.getById(requestId);
+    const recorded = held ? requestPayload(held, existing) : null;
+    const digest = existing.body_sha256 === bodySha || (humanQuestions !== null && existing.body_sha256 === untaggedOptionsHash(body, humanQuestions));
     if (existing.node_id !== binding.nodeId || existing.hub_url !== binding.hubUrl || existing.hub_seat !== binding.hubSeat
-      || existing.peer !== peer || existing.body_sha256 !== bodySha || (existing.requester_local_qitem_id ?? null) !== requesterLocal) throw reused();
+      || existing.peer !== peer || !digest || (existing.requester_local_qitem_id ?? null) !== requesterLocal
+      || (recorded && !sameRequest(recorded, body, humanQuestions))) throw reused();
+    // Matched by the untagged hash alone, with no readable local item: the receipt could be another request's, without
+    // options, so it isn't reported as this one, sent or refused.
+    if (existing.body_sha256 !== bodySha && !recorded && (existing.outcome === "refused" || existing.hub_created_at)) {
+      return reply(existing, "unknown", `${requestId}'s local item is gone, and its receipt alone can't tell this request from another one sent under the same id, so whether this request was ${existing.hub_created_at ? "sent" : "refused"} is unknown. Nothing new was sent by this retry.`);
+    }
     if (existing.outcome === "refused") return reply(existing, "refused", `The hub refused this request earlier: ${existing.last_error ?? "no reason recorded"}. ${requestId} is closed failed.`);
     if (existing.hub_created_at) {
       // Report the actual local disposition and the separately recorded continuation.
@@ -574,9 +699,24 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
     deps.db.prepare("UPDATE network_requests SET last_error = ? WHERE local_qitem_id = ?").run(outcome.error.message.slice(0, 500), requestId);
     return reply(receipt, "unknown", `${requestId} is recorded, and whether the hub has it yet is unknown (${outcome.error.message}). The connector checks hub item ${hubId} on its next pass and creates it there under the same id if it's missing. Retry only with the same --id.`);
   }
-  deps.db.prepare("UPDATE network_requests SET hub_created_at = ?, last_error = NULL WHERE local_qitem_id = ?").run(now().toISOString(), requestId);
+  const lost = noteChoicesLost(deps, receipt, now, outcome.choicesLost);
+  if (lost !== null) deps.db.prepare("UPDATE network_requests SET hub_created_at = ?, last_error = NULL WHERE local_qitem_id = ?").run(now().toISOString(), requestId);
   return reply(receipt, "sent", `${outcome.kind === "found" ? `${requestId} is already on the hub as hub item ${hubId}` : `Sent to ${peer} as hub item ${hubId}`}. `
-    + `Its answer comes back to ${requestId}: read it with rig queue show ${requestId}.`);
+    + `Its answer comes back to ${requestId}: read it with rig queue show ${requestId}.${lost
+      ?? ` ${CHOICES_LOST[outcome.choicesLost!]} That isn't noted on ${requestId} yet; the connector's next pass notes it.`}`);
+}
+
+/** Said on the local item when a request's options didn't reach the hub's item; returns the words for the caller. It's
+ *  written before the receipt is confirmed, which is never read for it again: a write that fails or stops between the two
+ *  leaves the request to be read and said again, not confirmed without it. Null when the queue refused the note and the
+ *  item is still open: the caller leaves the receipt unconfirmed, so the next retry or pass reads it and says it then. */
+function noteChoicesLost(deps: NetworkRequestDeps, receipt: RequestRow, now: () => Date, lost: ChoicesLost | undefined): string | null {
+  if (!lost) return "";
+  if (!writeLocal(deps, receipt, now, () => deps.queueRepo.update({ qitemId: receipt.local_qitem_id, actorSession: OPENRIG_SENDER, transitionNote: CHOICES_LOST[lost] }))) {
+    const local = deps.queueRepo.getById(receipt.local_qitem_id);
+    if (local && !LOCAL_CLOSED.has(local.state)) return null;
+  }
+  return ` ${CHOICES_LOST[lost]}`;
 }
 
 function result(receipt: RequestRow, state: NetworkRequestState, message: string): NetworkRequestResult {
@@ -789,6 +929,8 @@ export async function reconcileNetworkRequests(deps: NetworkRequestDeps, binding
     }
     const shown = reached.item;
     if (!receipt.hub_created_at) {
+      // A notice the queue refused, the item still open: unconfirmed, so the next pass reads the request and says it.
+      if (noteChoicesLost(deps, receipt, now, reached.choicesLost) === null) continue;
       deps.db.prepare("UPDATE network_requests SET hub_created_at = ?, last_error = NULL WHERE local_qitem_id = ?").run(now().toISOString(), receipt.local_qitem_id);
     }
     // A hub item handed on there: its answer is its successor's, followed while this participant can read it.
@@ -820,13 +962,15 @@ export async function reconcileNetworkRequests(deps: NetworkRequestDeps, binding
     const closureReason = end.state === "canceled" ? "canceled" : end.state === "denied" ? "denied"
       : end.closureReason && CLOSURE_REASONS.has(end.closureReason) ? end.closureReason : "no-follow-on";
     const named = state === "done" && end.closureReason && end.closureReason !== closureReason ? `; closed there as ${end.closureReason}` : "";
+    // A person's click on the question's options: the resolution carries it in words, and the note the ids chosen.
+    const chosen = end.humanAnswers && Object.keys(end.humanAnswers).length ? `; options chosen (humanAnswers): ${JSON.stringify(end.humanAnswers)}` : "";
     const answeredBy = end.destinationSession || receipt.peer, endItem = end;
     const disposition = state === "failed" ? "Failed" : closureReason === "canceled" ? "Canceled"
       : closureReason === "denied" ? "Refused" : "Answered";
     if (writeLocal(deps, receipt, now, () => deps.queueRepo.update({ qitemId: local.qitemId, actorSession: OPENRIG_SENDER, expectState: local.state,
       state, ...(state === "done" ? { closureReason } : {}),
       summary: `${disposition}: ${local.summary || local.qitemId}`, resolution: endItem.resolution || "Closed without a stated result.",
-      transitionNote: `${disposition} ${disposition === "Failed" ? "at" : "by"} ${answeredBy} via network hub ${shownHubUrl(receipt.hub_url)} (hub item ${endItem.qitemId})${named}.` }))) {
+      transitionNote: `${disposition} ${disposition === "Failed" ? "at" : "by"} ${answeredBy} via network hub ${shownHubUrl(receipt.hub_url)} (hub item ${endItem.qitemId})${named}${chosen}.` }))) {
       settle(deps, receipt, end.state, now);
     }
   }
