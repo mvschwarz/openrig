@@ -86,7 +86,9 @@ function recoveryRecipient(db: Database.Database, queue: QueueRepository, sessio
     if (escalation.outcome === "routed" && escalation.owner) {
       // The routed owner was rejected by capable(); its precise reason is already in `reasons`.
       escalationDetail = `the escalated owner ${escalation.owner} could not take the notice`;
-    } else if (escalation.outcome !== "none" && escalation.outcome !== "parent") {
+    } else if (escalation.reason.startsWith("escalates_to")) {
+      // Only a declared escalates_to leg's failure is escalation detail. A multi-delegates ambiguity reason is a
+      // pre-existing parent condition and must not alter the note when no escalates_to edge exists.
       escalationDetail = escalation.reason.replace(/; existing fallback retained$/, "");
     }
   } catch (error) {
@@ -94,6 +96,7 @@ function recoveryRecipient(db: Database.Database, queue: QueueRepository, sessio
     console.warn("[compaction] escalation owner resolution failed; using the person route", {
       session, error: error instanceof Error ? error.message : String(error),
     });
+    escalationDetail = "escalation owner lookup failed and was skipped";
   }
   let person: string;
   try { person = workflowHumanDestination(); }
