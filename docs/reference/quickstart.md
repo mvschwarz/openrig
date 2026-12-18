@@ -179,10 +179,12 @@ Codex. With only one of them, ask the Operator to adapt it.
 By hand, from your repository (the first command shows what it would start, and starts nothing):
 
 ```sh
-rig up starter --cwd . --plan
-rig up starter --cwd .
+rig up starter --plan
+rig up starter
 rig ps --nodes --rig starter
 ```
+
+The team starts in the folder you run `rig up` from; add `--cwd <folder>` to start it in another.
 
 If an agent stops at a sign-in, trust or permission prompt, `rig up` reports `Status: partial` and names the prompt.
 Answer it in that agent's terminal, then run the `rig seat continue <seat>` command it prints. The team is ready
