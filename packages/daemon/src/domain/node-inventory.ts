@@ -945,7 +945,7 @@ export function nodeExecutorConfirmedStopped(db: Database.Database, nodeId: stri
 
 // -- Public API --
 
-function projectRigInventoryItems(db: Database.Database, rigId: string): ProjectedNodeInventoryItem[] {
+function projectRigInventoryItems(db: Database.Database, rigId: string, nodeId?: string): ProjectedNodeInventoryItem[] {
   // Resolve the rig's latest usable snapshot once for the whole projection so per-node
   // recoverability checks share the same source of truth without N extra queries.
   const usableSnapshot = findLatestUsableSnapshot(db, rigId);
@@ -966,7 +966,9 @@ function projectRigInventoryItems(db: Database.Database, rigId: string): Project
   const customPolicyCache = new Map<string, string | null>();
   const launchSnapshotByRig = new Map<string, Snapshot | null>();
 
-  const rows = queryInventoryRows(db, rigId);
+  const rows = nodeId === undefined
+    ? queryInventoryRows(db, rigId)
+    : runInventoryRowQuery(db, "WHERE n.rig_id = ? AND n.id = ?", "n.created_at", [rigId, nodeId]);
 
   return rows.map((row) =>
     buildInventoryItem(db, row, {
@@ -989,6 +991,11 @@ function projectRigInventoryItems(db: Database.Database, rigId: string): Project
  */
 export function getNodeInventory(db: Database.Database, rigId: string): NodeInventoryEntry[] {
   return projectRigInventoryItems(db, rigId).map((item) => item.entry);
+}
+
+/** Project a seat whose node identity is already known, using the same rig context as the inventory. */
+export function getNodeInventoryEntry(db: Database.Database, rigId: string, nodeId: string): NodeInventoryEntry | undefined {
+  return projectRigInventoryItems(db, rigId, nodeId)[0]?.entry;
 }
 
 /**
