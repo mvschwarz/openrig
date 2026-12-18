@@ -227,6 +227,28 @@ describe("resolveLiveCodexThreadId", () => {
     const chain = JSON.parse(verifiedPaneProcessChain(rows, 10, "codex")) as Array<Array<[number, number, string | null, string]>>;
     expect(chain.flat().map(([pid]) => pid).sort((a, b) => a - b)).toEqual([10, 31]);
   });
+
+  it("recognises a Windows codex.exe by its executable, whether or not its folder has a space", async () => {
+    const startedAt = "2026-12-15T04:00:00.0000000Z";
+    const windowsRow = (pid: number, ppid: number, executablePath: string, args: string): ProcessRow => ({
+      platform: "win32", pid, ppid, executablePath, executableName: executablePath.split("\\").pop()!, startedAt,
+      command: `${executablePath.includes(" ") ? `"${executablePath}"` : executablePath} ${args}`,
+    });
+    const rows: ProcessRow[] = [
+      windowsRow(10, 1, "C:\\Program Files\\PowerShell\\7\\pwsh.exe", "-NoLogo"),
+      windowsRow(31, 10, "C:\\Program Files\\Codex\\codex.exe", "resume 019f6343-aaaa-bbbb-cccc-ddddeeeeffff"),
+      // A space-split first word naming codex is not a Codex process.
+      windowsRow(32, 10, "C:\\Users\\me\\codex tools\\rg.exe", "codex src"),
+    ];
+    const readPids: number[] = [];
+    const out = await resolveLiveCodexThreadId("s", {
+      getPanePid: async () => 10,
+      listProcesses: async () => rows,
+      readThreadIdByPid: (pid) => { readPids.push(pid); return pid === 31 ? "thread-windows" : "wrong-thread"; },
+    });
+    expect(out).toEqual({ ok: true, id: "thread-windows" });
+    expect(readPids).toEqual([31]);
+  });
 });
 
 describe("resolveIdentityVerifiedClaudeRecord — occupant boot_at is a SQLite UTC stamp", () => {
