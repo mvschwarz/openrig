@@ -49,6 +49,8 @@ import type { SelfAttachService } from "../domain/self-attach-service.js";
 import { reserveOperation, validOperationId } from "../domain/operation-correlation.js";
 import { projectRigNodesPayload } from "./sessions.js";
 
+import { runRoutingDiagnostics } from "../domain/routing-diagnostics-process.js";
+
 export const rigsRoutes = new Hono();
 
 // PL-019 item 5: read-side join helper. Returns map of
@@ -130,6 +132,13 @@ function getRigLifecycleService(c: { get: (key: string) => unknown }): RigLifecy
 function getSelfAttachService(c: { get: (key: string) => unknown }): SelfAttachService | undefined {
   return c.get("selfAttachService" as never) as SelfAttachService | undefined;
 }
+
+rigsRoutes.get("/routing-diagnostics", async (c) => {
+  const repo = getRepo(c);
+  const rigId = c.req.query("rig");
+  const report = await runRoutingDiagnostics(repo.db.name, rigId, c.req.raw.signal);
+  return report === null ? c.json({ error: "Routing diagnostics unavailable" }, 503) : c.json(report);
+});
 
 // GET /api/rigs/summary — MUST be registered before /:id to avoid Hono resolving "summary" as a rig ID
 rigsRoutes.get("/summary", (c) => {

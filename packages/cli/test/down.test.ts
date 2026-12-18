@@ -5,6 +5,7 @@ import { downCommand } from "../src/commands/down.js";
 import { DaemonClient } from "../src/client.js";
 import { STATE_FILE, type LifecycleDeps, type DaemonState } from "../src/daemon-lifecycle.js";
 import type { StatusDeps } from "../src/commands/status.js";
+import { allowFetchTarget } from "./fetch-guard.js";
 
 function mockLifecycleDeps(overrides?: Partial<LifecycleDeps>): LifecycleDeps {
   return {
@@ -65,6 +66,7 @@ describe("Down CLI", () => {
   // ambiguous name reaches teardown ZERO times (fail-safe).
   let downCallCount: number;
   let inventory: { status: number; data: unknown } | null;
+  let routingResponse: { status: number; data: unknown } | null;
   let events: string[];
   let callerIdentity: { rigId: string; attachmentType?: string } | null = null;
   const stdinTTY = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
@@ -102,6 +104,13 @@ describe("Down CLI", () => {
         res.end(JSON.stringify(inventory?.data ?? { error: "not found" }));
         return;
       }
+      if (req.url === "/api/rigs/routing-diagnostics?rig=rig-1" && routingResponse) {
+        events.push("routing");
+        if (routingResponse.status === 0) return;
+        res.writeHead(routingResponse.status, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(routingResponse.data));
+        return;
+      }
       if (req.url === "/api/down" && req.method === "POST") {
         events.push("down");
         downCallCount += 1;
@@ -126,6 +135,7 @@ describe("Down CLI", () => {
     });
     await new Promise<void>((resolve) => { server.listen(0, "127.0.0.1", resolve); });
     port = (server.address() as { port: number }).port;
+    allowFetchTarget(`http://127.0.0.1:${port}`);
   });
 
   afterAll(() => {
@@ -141,6 +151,7 @@ describe("Down CLI", () => {
     downCallCount = 0;
     lastBody = undefined;
     inventory = null;
+    routingResponse = null;
     events = [];
     callerIdentity = null;
   });
@@ -161,6 +172,19 @@ describe("Down CLI", () => {
     vi.stubEnv("OPENRIG_SESSION_NAME", "lead@team");
     callerIdentity = { rigId, attachmentType };
   }
+
+  it.each([200, 500, 0])("makes routing diagnostics additive and continues with teardown (diagnostic HTTP %s)", async status => {
+    const data = [{ kind: "dependency", seat: "lead@team", message: "Effective default receiver" }];
+    routingResponse = { status, data };
+    responseOverride = {
+      status: 200,
+      body: { rigId: "rig-1", sessionsKilled: 1, snapshotId: null, deleted: false, deleteBlocked: false, alreadyStopped: false, errors: [] },
+    };
+    const { logs, exitCode } = await captureLogs(() => makeCmd().parseAsync(["down", "rig-1", "--json"], { from: "user" }).then(() => {}));
+    expect(events).toEqual(["routing", "down"]);
+    expect(exitCode).toBeUndefined();
+    expect(JSON.parse(logs[0]!)).toEqual(status === 200 ? { ...responseOverride.body, routingDiagnostics: data } : responseOverride.body);
+  });
 
   it.each([{ flags: [] }, { flags: ["--force"] }])("warns without stopping its caller's rig when headless ($flags)", async ({ flags }) => {
     insideRig();
