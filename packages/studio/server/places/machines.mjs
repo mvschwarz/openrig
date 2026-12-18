@@ -260,7 +260,12 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
         // A Core name that's only the entry's own id (Core fell back to it) is no name: the note's name wins then (a machine
         // read "Unnamed machine" though its note named it).
         const coreName = typeof h.name === "string" ? h.name.replace(/[\x00-\x1f\x7f]/g, "").trim().slice(0, 60) : "";
-        const name = coreName && coreName !== h.id ? coreName : nameOf(h.notes) ?? (coreName || null);
+        // Core's name is authoritative when it reports one: /api/info resolves the name
+        // from the host.name setting, then the hostname, then a single rig, then null —
+        // never the id. A name equal to the entry's id is therefore a real name (the
+        // setting was chosen, or the hostname is the name), not a Core fallback signal.
+        // The entry note only wins when Core reports no name at all.
+        const name = coreName ? coreName : nameOf(h.notes) ?? null;
         // The same Core added twice (one address under two entries) is one machine: listed once, under its first entry.
         const at = h.transport === "http" ? addressKey(h.url) : null;
         if (at && seenAt.has(at)) continue;
