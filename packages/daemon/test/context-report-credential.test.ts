@@ -422,4 +422,58 @@ describe("context-report grant scope", () => {
     expect(result.warnings).toEqual(["Context reporting unavailable for this launch."]);
     expect(JSON.stringify(result)).not.toContain("install-token");
   });
+
+  it("revokes the grant and reports credential_unavailable when the credential never arrived", async () => {
+    const f = grantFixture("null");
+    f.db.prepare("UPDATE nodes SET runtime='ctx' WHERE id=?").run(f.node.id);
+    const home = mkdtempSync(join(tmpdir(), "ctx-unreceived-home-"));
+    cleanups.push(() => rmSync(home, { recursive: true, force: true }));
+    const presets = join(home, "community-harnesses");
+    mkdirSync(presets);
+    writeFileSync(join(presets, "ctx.yaml"), "format: 1\nname: ctx\ncommand: ctx-launch\nmaintainer: Example\nlimits: []\nlaunch_result: true\ncontext_reports: true\n");
+    const previousHome = process.env.OPENRIG_HOME;
+    process.env.OPENRIG_HOME = home;
+    cleanups.push(() => { if (previousHome === undefined) delete process.env.OPENRIG_HOME; else process.env.OPENRIG_HOME = previousHome; });
+    const env = new Map<string, string>();
+    const tmux = { getPanePid: async () => 101,
+      setSessionEnv: async (_session: string, key: string, value: string) => { env.set(key, value); },
+      unsetSessionEnv: async (_session: string, key: string) => { env.delete(key); },
+      getSessionEnv: async (_session: string, key: string) => env.get(key),
+      isNativeWindows: false };
+    const issuer = runnerGrantIssuer(f.db, tmux as never);
+    const launch = await issuer({ nodeId: f.issued.nodeId, tmuxSession: "dev-ctx@ctx-rig", tmuxPane: "%1",
+      launchGeneration: f.issued.generation } as never, "ctx", "run-1", 0, "context_report");
+    const marker = `OPENRIG_CONTEXT_GRANT_UNRECEIVED_${launch.grantId.replace(/[^A-Za-z0-9]/g, "_").toUpperCase()}`;
+    env.set(marker, "1");
+    launch.dispatched();
+    await launch.finish(true);
+    const grant = f.grants.get(launch.grantId);
+    expect(grant?.revokedAt).toBeTruthy();
+    expect(grant?.revokeReason).toBe("credential_not_received");
+    expect(f.grants.activeForNode(f.node.id)).toBeNull();
+    expect(env.has(marker)).toBe(false);
+    const store = new ContextUsageStore(f.db, { stateDir: "/unused",
+      runnerObservations: { getRunnerObservation: () => ({ report: null, reason: "no_data" }) } });
+    expect(store.getForNode(f.node.id, "dev-ctx@ctx-rig").reason).toBe("credential_unavailable");
+  });
+
+  it("keeps the grant and leaves no marker when the credential arrived", async () => {
+    const f = grantFixture("null");
+    f.db.prepare("UPDATE nodes SET runtime='ctx' WHERE id=?").run(f.node.id);
+    const env = new Map<string, string>();
+    const tmux = { getPanePid: async () => 101,
+      setSessionEnv: async (_session: string, key: string, value: string) => { env.set(key, value); },
+      unsetSessionEnv: async (_session: string, key: string) => { env.delete(key); },
+      getSessionEnv: async (_session: string, key: string) => env.get(key),
+      isNativeWindows: false };
+    const issuer = runnerGrantIssuer(f.db, tmux as never);
+    const launch = await issuer({ nodeId: f.issued.nodeId, tmuxSession: "dev-ctx@ctx-rig", tmuxPane: "%1",
+      launchGeneration: f.issued.generation } as never, "ctx", "run-1", 0, "context_report");
+    launch.dispatched();
+    await launch.finish(true);
+    const marker = `OPENRIG_CONTEXT_GRANT_UNRECEIVED_${launch.grantId.replace(/[^A-Za-z0-9]/g, "_").toUpperCase()}`;
+    expect(f.grants.get(launch.grantId)?.revokedAt).toBeNull();
+    expect(f.grants.activeForNode(f.node.id)?.grantId).toBe(launch.grantId);
+    expect(env.has(marker)).toBe(false);
+  });
 });
