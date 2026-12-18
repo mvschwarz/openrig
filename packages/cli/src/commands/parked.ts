@@ -52,6 +52,7 @@ function renderSeat(d: SeatDiagnosis): void {
         ? `${wake.kind} ${wake.ref}: ${wake.unconsumed ? `FIRED but unconsumed${wake.deliveryStatus ? ` (${wake.deliveryStatus})` : ""}` : wake.live ? "live" : "not live"}`
         : "no recorded wake";
     console.log(`    - HELD ${item.qitemId}${item.summary ? ` — ${item.summary}` : ""} [${wakeText}]`);
+    if (!item.eventOnly && item.blockedOn) console.log(`      blocked on: ${item.blockedOn}`);
     if (item.eventOnly) console.log(`      Ends when its event is recorded: rig queue resolve ${item.qitemId} --decision "<what happened>"`);
     if (!item.healthy && !(wake?.live && !wake.unconsumed)) {
       console.log("      Remedy: attach a live watchdog id, arm an atomic timer, or name a live blocker qitem; deferred/not-imminent work with a workspace home belongs in its mission/slice.");
