@@ -6,6 +6,7 @@ import { COMPACTION_RECORD_FILE, type ClaudeCompactionEnforcer, type CompactionD
 import type { EventBus } from "./event-bus.js";
 import type { QueueItem, QueueRepository } from "./queue-repository.js";
 import { defaultResolveOrchestrator } from "./queue-owner.js";
+import { resolveEscalationOwner } from "./escalation-owner.js";
 import { describeDefaultReceiver, resolveDefaultReceiver } from "./default-receiver.js";
 import { WorkflowHumanDestinationError, workflowHumanDestination } from "./workflow-human-destination.js";
 import { physicalSessionName } from "./session-registry.js";
@@ -70,10 +71,38 @@ function recoveryRecipient(db: Database.Database, queue: QueueRepository, sessio
     const receiver = resolveDefaultReceiver(db, () => parent);
     return { session: parent, kind: "agent", note: `Recovery owner: delegating parent ${parent}; recorded state ${receiver.state}${receiver.recorded && receiver.recorded !== receiver.state ? ` (${receiver.recorded})` : ""}. Notices may wait; ownership does not establish delivery or pickup.` };
   }
+  // A declared escalates_to edge can cross rigs where delegates_to cannot. Honor it like the stuck-sweep and
+  // parked-owner paths before falling through to the person. The opt-in lets a single declared parent that this
+  // capability filter rejected also yield to the escalation leg; every other outcome keeps the existing route.
+  let escalationDetail = "";
+  try {
+    const escalation = resolveEscalationOwner(db, session,
+      (candidate) => queue.acceptsDestination(candidate),
+      { escalateAfterRejectedParent: true });
+    if (escalation.owner && escalation.outcome === "routed" && capable(escalation.owner)) {
+      return { session: escalation.owner, kind: "agent",
+        note: `Recovery owner: ${escalation.reason}. Notices may wait; ownership does not establish delivery or pickup.` };
+    }
+    if (escalation.outcome === "routed" && escalation.owner) {
+      // The routed owner was rejected by capable(); its precise reason is already in `reasons`.
+      escalationDetail = `the escalated owner ${escalation.owner} could not take the notice`;
+    } else if (escalation.reason.startsWith("escalates_to")) {
+      // Only a declared escalates_to leg's failure is escalation detail. A multi-delegates ambiguity reason is a
+      // pre-existing parent condition and must not alter the note when no escalates_to edge exists.
+      escalationDetail = escalation.reason.replace(/; existing fallback retained$/, "");
+    }
+  } catch (error) {
+    // why: a topology or human-registry read failure here must not bypass the established person route.
+    console.warn("[compaction] escalation owner resolution failed; using the person route", {
+      session, error: error instanceof Error ? error.message : String(error),
+    });
+    escalationDetail = "escalation owner lookup failed and was skipped";
+  }
   let person: string;
   try { person = workflowHumanDestination(); }
   catch (error) {
     reasons.push(`The registered person could not be resolved: ${error instanceof Error ? error.message : String(error)}`);
+    if (escalationDetail) reasons.push(escalationDetail);
     let receiver = resolveDefaultReceiver(db);
     if (receiver.session && !capable(receiver.session)) {
       const first = receiver.session;
@@ -86,8 +115,12 @@ function recoveryRecipient(db: Database.Database, queue: QueueRepository, sessio
       note: `No capable recovery recipient could be established: ${reasons.join("; ")}. This notice stays addressed to ${unableAgent} only so it remains visible. That is not acceptance: nobody able to act on it has been reached.` };
     throw error;
   }
+  const parentClause = parentUnable()
+    ? `The delegating parent ${parent} can't act now`
+    : "No eligible independent delegating parent could be resolved";
+  const escalationClause = escalationDetail ? `; ${escalationDetail}` : "";
   return { session: person, kind: "human",
-    note: `${reasons.length ? `${reasons.join("; ")}. ` : ""}${parentUnable() ? `The delegating parent ${parent} can't act now` : "No eligible independent delegating parent could be resolved"}, so this notice goes to the registered person.` };
+    note: `${reasons.length ? `${reasons.join("; ")}. ` : ""}${parentClause}${escalationClause}, so this notice goes to the registered person.` };
 }
 
 /** The newest restore map under the seat's preparation folder that ends with its own attempt's completion marker (from
