@@ -695,6 +695,37 @@ describe("OPR.0.4.1.10 rig send prompt/permission guard (keystone)", () => {
     expect(sendText).not.toHaveBeenCalled();
   });
 
+  // Reconstructed from #5071. These choices have no numbers and the mode bar can still be visible.
+  const heldMessage = "Held message from another session\nFrom: worker@demo-rig\nSynthetic greeting.\n\n❯ Deny\n  Deliver this message to Claude";
+  const modeBar = "⏵⏵ bypass permissions on (shift+tab to cycle)";
+  it.each([
+    ["after the permission hook ages out", true, heldMessage + "\n" + modeBar],
+    ["without a hook or mode bar", false, heldMessage],
+  ] as const)("refuses a send at Claude's held message question %s", async (_label, withHook, pane) => {
+    const seat = "dev-impl@my-rig";
+    if (withHook) {
+      agentActivityStore.recordHookEvent({ runtime: "claude-code", sessionName: seat, hookEvent: "Notification", subtype: "permission_prompt" });
+    }
+    const { sendText, sendKeys } = spies();
+    const transport = makeTransport(mockTmux({ capturePaneContent: async () => pane, sendText, sendKeys }),
+      { now: () => new Date(Date.now() + 36_000) });
+    expect(await transport.send(seat, "Status update")).toMatchObject({
+      ok: false, reason: "target_needs_input", activity: { state: "needs_input", reason: "permission_prompt" },
+    });
+    expect(sendText).not.toHaveBeenCalled();
+    expect(sendKeys).not.toHaveBeenCalled();
+  });
+
+  it("recognizes either highlighted answer but not a quoted or incomplete held message menu", () => {
+    const deliver = heldMessage.replace("❯ Deny\n  Deliver", "  Deny — drop it and tell the sender it was declined\n❯ Deliver");
+    expect(classifyPaneActivity(deliver + "\n" + modeBar + "\n──── worker@demo-rig ─", { runtime: "claude-code" }))
+      .toMatchObject({ state: "attention", reason: "permission_prompt" });
+    const idle = heldMessage + "\n──────────\n❯ \n──────────\n" + modeBar;
+    expect(classifyPaneActivity(idle, { runtime: "claude-code" }).state).toBe("agent_idle");
+    expect(classifyPaneActivity(heldMessage.replace("❯ ", "  "), { runtime: "claude-code" }).state).not.toBe("attention");
+    expect(classifyPaneActivity(heldMessage, { runtime: "codex" }).state).not.toBe("attention");
+  });
+
   // K-3 (footgun separation): --force does NOT bypass the prompt guard.
   it("K-3: --force to an interactive prompt is STILL refused (force does not bypass the prompt guard)", async () => {
     const { sendText, sendKeys } = spies();
