@@ -137,6 +137,7 @@
   },
   "scripts": {
     "build": "node -e \"require('node:fs').rmSync('dist/db/migrations', { recursive: true, force: true })\" && tsc && node scripts/copy-workflow-specs.mjs",
+    "build:script-entrypoints": "tsc -p scripts-src",
     "gen:control-plane-json": "node scripts/gen-control-plane-json.mjs",
     "test": "vitest run",
     "eval": "node --import tsx scripts/run-evals.mjs",
