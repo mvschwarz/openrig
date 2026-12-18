@@ -104,6 +104,51 @@ describe("RigChatPanel", () => {
     });
   });
 
+  it("keeps the draft while sending and clears it only after acknowledgement", async () => {
+    let acknowledge!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => { acknowledge = resolve; });
+    mockFetch.mockImplementation((url: string) => url.includes("/chat/history")
+      ? Promise.resolve({ ok: true, json: async () => [] }) : pending);
+    renderPanel("rig-1");
+    const input = screen.getByTestId("chat-input") as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "wait for acknowledgement" } });
+    fireEvent.submit(screen.getByTestId("chat-send-form"));
+    await waitFor(() => expect(input.disabled).toBe(true));
+    expect(input.value).toBe("wait for acknowledgement");
+    fireEvent.submit(screen.getByTestId("chat-send-form"));
+    expect(mockFetch.mock.calls.filter(([url]) => String(url).includes("/chat/send"))).toHaveLength(1);
+    acknowledge(new Response(JSON.stringify({ ...chatMessages[0], body: input.value }), { status: 201 }));
+    await waitFor(() => expect(input.value).toBe(""));
+    expect(input.disabled).toBe(false);
+  });
+
+  it.each(["HTTP", "network"])("keeps the draft after a %s send failure and clears it after retry succeeds", async (failure) => {
+    let failSend = true;
+    mockFetch.mockImplementation((url: string) => {
+      if (url.includes("/chat/history")) return Promise.resolve({ ok: true, json: async () => [] });
+      if (failSend) {
+        return failure === "network" ? Promise.reject(new Error("Network unavailable"))
+          : Promise.resolve({ ok: false, status: 503 });
+      }
+      return Promise.resolve({ ok: true, json: async () => ({ ...chatMessages[0], body: "keep this draft" }) });
+    });
+    renderPanel("rig-1");
+    const input = screen.getByTestId("chat-input") as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "keep this draft" } });
+    fireEvent.submit(screen.getByTestId("chat-send-form"));
+    await waitFor(() => expect(mockFetch.mock.calls.some(([url]) => String(url).includes("/chat/send"))).toBe(true));
+    await waitFor(() => expect(input.disabled).toBe(false));
+    expect(input.value).toBe("keep this draft");
+    expect(screen.getByRole("alert").textContent).toContain("Send not confirmed");
+    failSend = false;
+    fireEvent.submit(screen.getByTestId("chat-send-form"));
+    await waitFor(() => expect(input.value).toBe(""));
+    expect(screen.queryByRole("alert")).toBeNull();
+    const sends = mockFetch.mock.calls.filter(([url]) => String(url).includes("/chat/send"));
+    expect(sends).toHaveLength(2);
+    for (const [, options] of sends) expect(JSON.parse(options.body).body).toBe("keep this draft");
+  });
+
   it("renders topic markers as visually distinct blocks", async () => {
     const messagesWithTopic = [
       { id: "msg-t1", rigId: "rig-1", sender: "host", kind: "topic", body: "", topic: "review", createdAt: "2026-03-31T10:00:00Z" },

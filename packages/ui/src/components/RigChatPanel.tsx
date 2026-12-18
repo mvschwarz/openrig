@@ -6,15 +6,14 @@ interface RigChatPanelProps {
 }
 
 export function RigChatPanel({ rigId }: RigChatPanelProps) {
-  const { messages, isLoading, send, isSending } = useRigChat(rigId);
+  const { messages, isLoading, send, isSending, sendError } = useRigChat(rigId);
   const [input, setInput] = useState("");
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const text = input.trim();
-    if (!text) return;
-    send({ body: text, sender: "ui" });
-    setInput("");
+    if (!text || isSending) return;
+    send({ body: text, sender: "ui" }, { onSuccess: () => setInput("") });
   };
 
   return (
@@ -70,6 +69,11 @@ export function RigChatPanel({ rigId }: RigChatPanelProps) {
           Send
         </button>
       </form>
+      {sendError && (
+        <div role="alert" className="px-3 pb-2 font-mono text-[10px] text-destructive">
+          Send not confirmed ({sendError.message}). Your draft is kept; try again.
+        </div>
+      )}
     </div>
   );
 }

@@ -66,5 +66,6 @@ export function useRigChat(rigId: string) {
     error: historyQuery.error,
     send: sendMutation.mutate,
     isSending: sendMutation.isPending,
+    sendError: sendMutation.error,
   };
 }
