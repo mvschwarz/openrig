@@ -51,7 +51,7 @@ export type RunnerGrantIssuer = (binding: NodeBinding, runtime: string, runId: s
 /** Shared by actual Pi/community launch owners. The token crosses only tmux's private environment channel;
  * the typed command carries an unpredictable environment KEY, never its value. The runner's shell consumes and
  * removes that key before exec. Neither a failed await nor a later readiness result may revoke a successor. */
-export function runnerGrantIssuer(db: Database.Database, tmux: Pick<TmuxAdapter, "getPanePid" | "setSessionEnv" | "unsetSessionEnv" | "isNativeWindows">): RunnerGrantIssuer {
+export function runnerGrantIssuer(db: Database.Database, tmux: Pick<TmuxAdapter, "getPanePid" | "setSessionEnv" | "unsetSessionEnv" | "getSessionEnv" | "isNativeWindows">): RunnerGrantIssuer {
   return async (binding, runtime, runId, runner, scope = "runner") => {
     const session = binding.tmuxSession, pane = binding.tmuxPane;
     if (!session || !pane) throw new Error("Runner authority needs a concrete launch pane.");
@@ -70,6 +70,9 @@ export function runnerGrantIssuer(db: Database.Database, tmux: Pick<TmuxAdapter,
       run: { runId, ...(registry.currentOccupantTenure(binding.nodeId)?.generationUuid === generation && row ? { sessionId: row.id } : {}),
         binding: { runtime, runner, pane, panePid } } });
     const key = `OPENRIG_RUN_GRANT_${grant.grantId.replace(/[^A-Za-z0-9]/g, "_").toUpperCase()}`;
+    // The launch shell sets this when it could not read the private value. A credential that never arrived cannot be
+    // bound later, so the marker outlives the grant's own key and is read once, at finish().
+    const unreceivedKey = `OPENRIG_CONTEXT_GRANT_UNRECEIVED_${grant.grantId.replace(/[^A-Za-z0-9]/g, "_").toUpperCase()}`;
     try { await tmux.setSessionEnv(session, key, grant.token); }
     catch {
       try { grants.revoke({ grantId: grant.grantId }, "credential_distribution_failed"); }
@@ -92,7 +95,7 @@ export function runnerGrantIssuer(db: Database.Database, tmux: Pick<TmuxAdapter,
             + `case "$_openrig_grant" in ${key}=oag_*) true;; *) false;; esac && tmux set-environment -t ${target} -r ${key} 2>/dev/null; then `
             + `OPENRIG_CONTEXT_REPORT_TOKEN=\${_openrig_grant#*=}; OPENRIG_CONTEXT_REPORT_RUN_ID=${shellQuote(runId)}; `
             + `export OPENRIG_CONTEXT_REPORT_TOKEN OPENRIG_CONTEXT_REPORT_RUN_ID; `
-            + `else tmux set-environment -t ${target} -r ${key} 2>/dev/null || :; printf '%s\\n' 'Context reporting unavailable for this launch.' >&2; fi; `
+            + `else tmux set-environment -t ${target} ${unreceivedKey} 1 2>/dev/null || :; tmux set-environment -t ${target} -r ${key} 2>/dev/null || :; printf '%s\\n' 'Context reporting unavailable for this launch.' >&2; fi; `
             + `unset _openrig_grant; exec ${command}`;
           return `/bin/sh -c ${shellQuote(contextScript)}`;
         }
@@ -117,14 +120,23 @@ export function runnerGrantIssuer(db: Database.Database, tmux: Pick<TmuxAdapter,
         // A staged readiness result can arrive after another cutover. It owns only this issued grant.
         try {
           const currentGeneration = ok ? registry.currentOccupantTenure(binding.nodeId)?.generationUuid : undefined;
-          // A late identity (#4551) can still bind a running harness's credential.
-          const keepForLateIdentity = !ok && opts?.identityUnconfirmed === true && scope === "context_report";
-          if (!keepForLateIdentity && (!ok || (currentGeneration !== predecessorGeneration && currentGeneration !== generation))) {
-            grants.revoke({ grantId: grant.grantId }, "launch_failed_or_uncertain");
+          // The launch shell could not read the private value: the credential never arrived, so there is nothing to
+          // bind later and no reason to keep the grant standing.
+          let unreceived = false;
+          try { unreceived = (await tmux.getSessionEnv(session, unreceivedKey)) !== undefined; } catch { /* an unreadable marker is not evidence of a failure */ }
+          if (unreceived) {
+            grants.revoke({ grantId: grant.grantId }, "credential_not_received");
+          } else {
+            // A late identity (#4551) can still bind a running harness's credential.
+            const keepForLateIdentity = !ok && opts?.identityUnconfirmed === true && scope === "context_report";
+            if (!keepForLateIdentity && (!ok || (currentGeneration !== predecessorGeneration && currentGeneration !== generation))) {
+              grants.revoke({ grantId: grant.grantId }, "launch_failed_or_uncertain");
+            }
           }
         } finally {
           // Also retry cleanup when the launch shell continued without the private value.
           try { await tmux.unsetSessionEnv(session, key); } catch { /* optional cleanup cannot undo dispatch */ }
+          try { await tmux.unsetSessionEnv(session, unreceivedKey); } catch { /* optional cleanup cannot undo dispatch */ }
         }
       },
     };
