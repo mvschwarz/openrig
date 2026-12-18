@@ -21,24 +21,34 @@ export interface EscalationOwner {
 interface Seat { id: string; address: string; session_name: string | null; status: string | null }
 interface Arc { source_id: string; target_id: string | null; target_ref: string | null; kind: string }
 
+export interface EscalationOwnerOptions {
+  /**
+   * The caller already applied its own capability filter and the single declared `delegates_to` parent is unavailable
+   * (missing or unreachable, the seat itself, a registered person, ineligible, or recorded unable). Instead of the
+   * default one-parent-wins short circuit, continue to a declared `escalates_to` leg. Defaults to false, so every
+   * existing caller keeps the established parent precedence.
+   */
+  escalateAfterRejectedParent?: boolean;
+}
+
 /** Resolve one delivery hop. Graph inspection is topology-only, including stopped seats;
  * runtime status is consulted only after proving the selected target isn't in a cycle. */
-export function resolveEscalationOwner(db: Database.Database, session: string, acceptsDestination?: (destination: string) => boolean): EscalationOwner {
+export function resolveEscalationOwner(db: Database.Database, session: string, acceptsDestination?: (destination: string) => boolean, options?: EscalationOwnerOptions): EscalationOwner {
   const source = resolveSessionNodeId(db, session);
   if (!source) return { owner: null, outcome: "none", reason: "no recorded source topology" };
-  return resolveEscalationOwnerOfNode(db, source, session, acceptsDestination);
+  return resolveEscalationOwnerOfNode(db, source, session, acceptsDestination, options);
 }
 
 /** resolveEscalationOwner from a known node rather than a session name: for a seat with no recorded session left, such as
  *  one whose rolled-back resume removed the only session it had. `label` names the seat in the reasons. */
-export function resolveEscalationOwnerOfNode(db: Database.Database, source: string, label: string, acceptsDestination?: (destination: string) => boolean): EscalationOwner {
+export function resolveEscalationOwnerOfNode(db: Database.Database, source: string, label: string, acceptsDestination?: (destination: string) => boolean, options?: EscalationOwnerOptions): EscalationOwner {
   const session = label;
   const parent = orchestratorOfNode(db, source);
   // One declared parent, even without a session, still wins over a newly declared fallback. Several parents name no
   // single owner (#2840): a declared escalates_to decides, and without one the caller keeps its own fallback.
   const parents = (db.prepare("SELECT COUNT(DISTINCT source_id) AS n FROM edges WHERE target_id=? AND kind='delegates_to'")
     .get(source) as { n: number }).n;
-  if (parents === 1) {
+  if (parents === 1 && !options?.escalateAfterRejectedParent) {
     return { owner: parent, outcome: "parent", reason: "declared delegation parent retained" };
   }
   if (!db.prepare("SELECT 1 FROM edges WHERE source_id=? AND kind='escalates_to'").get(source)) {
