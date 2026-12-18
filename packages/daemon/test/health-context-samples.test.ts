@@ -227,7 +227,7 @@ describe("the writer invariant the memo relies on", () => {
     const tableLists: string[] = [];
     for (const file of files) {
       const source = readFileSync(file, "utf8");
-      const where = (index: number) => `${file.slice(root.length + 1)}:${source.slice(0, index).split("\n").length}`;
+      const where = (index: number) => `${file.slice(root.length + 1).replaceAll("\\", "/")}:${source.slice(0, index).split("\n").length}`;
       for (const m of source.matchAll(/\bUPDATE\s+(?:OR\s+\w+\s+)?usage_samples\b|\b(?:REPLACE|INSERT\s+OR\s+\w+)\s+INTO\s+usage_samples\b/gi)) rewrites.push(where(m.index!));
       for (const m of source.matchAll(/INSERT\s+INTO\s+usage_samples\b[\s\S]{0,600}?\bON\s+CONFLICT\b/gi)) rewrites.push(where(m.index!));
       // A table list that a loop writes generically (erasure's): it must be the delete list.

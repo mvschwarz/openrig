@@ -9,6 +9,7 @@ import { usageCommand } from "../src/commands/usage.js";
 import { DaemonClient } from "../src/client.js";
 import { STATE_FILE, type LifecycleDeps, type DaemonState } from "../src/daemon-lifecycle.js";
 import type { StatusDeps } from "../src/commands/status.js";
+import { allowFetchTarget, resetFetchAllowlist } from "./fetch-guard.js";
 
 function mockLifecycleDeps(overrides?: Partial<LifecycleDeps>): LifecycleDeps {
   return {
@@ -75,8 +76,9 @@ describe("rig usage CLI grammar (daemon-backed)", () => {
   let port: number;
   const seen: Array<{ url: string }> = [];
   let failure: { status: number; data: Record<string, unknown> } | undefined;
+  let contextRows: Array<Record<string, unknown>> | undefined;
 
-  beforeEach(() => { failure = undefined; });
+  beforeEach(() => { failure = undefined; contextRows = undefined; });
 
   beforeAll(async () => {
     server = http.createServer((req, res) => {
@@ -89,12 +91,23 @@ describe("rig usage CLI grammar (daemon-backed)", () => {
       }
       if ((req.url ?? "").includes("/usage/top")) res.end(JSON.stringify(TOP_PAYLOAD));
       else if ((req.url ?? "").includes("since=garbage")) res.end(JSON.stringify(ADVISED_PAYLOAD));
+      else if (contextRows) {
+        const query = new URL(req.url!, "http://localhost").searchParams;
+        const rows = contextRows.filter((row) => String(row.capturedAt) >= query.get("since")!
+          && String(row.capturedAt) < query.get("until")!
+          && (!query.has("seat") || row.seatSession === query.get("seat")));
+        res.end(JSON.stringify({ rows: rows.slice(0, Number(query.get("limit"))) }));
+      }
       else res.end(JSON.stringify(SERIES_PAYLOAD));
     });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
     port = (server.address() as { port: number }).port;
+    allowFetchTarget(`http://127.0.0.1:${port}`);
   });
-  afterAll(() => server.close());
+  afterAll(() => {
+    resetFetchAllowlist();
+    server.close();
+  });
 
   it("usage top --window 90m --top 5 --json: the parsed window ARRIVES as window_hours=1.5 and --json is verbatim", async () => {
     seen.length = 0;
@@ -156,7 +169,138 @@ describe("rig usage CLI grammar (daemon-backed)", () => {
     expect(seen.length).toBe(0);
   });
 
-  describe.each(["top", "series"])("usage %s HTTP errors", (command) => {
+  describe("usage compare", () => {
+    const end = Date.parse("2026-08-07T12:00:00.000Z");
+    const sample = (seatSession: string, minute: number, input: number | null, output = 0, nativeSessionId = "s1") => ({
+      seatSession, capturedAt: new Date(end + minute * 60_000).toISOString(),
+      nodeId: seatSession, source: "fixture", nativeSessionId, totalInputTokens: input, totalOutputTokens: output, currentRig: null,
+    });
+    async function compare(args: string[] = []) {
+      const clock = vi.spyOn(Date, "now").mockReturnValue(end);
+      try {
+        return await run(["compare", ...args], runningDeps(port));
+      } finally {
+        clock.mockRestore();
+      }
+    }
+
+    it("requests consecutive equal windows and compares same-history pairs within each boundary", async () => {
+      seen.length = 0;
+      contextRows = [
+        sample("a@r", -121, 0), sample("a@r", -120, 100), sample("a@r", -90, 120),
+        sample("a@r", -60, 1000), sample("a@r", -40, null), sample("a@r", -30, 1010),
+        sample("a@r", 0, 99999), sample("other@r", -20, 1),
+      ];
+      const { logs, exitCode } = await compare(["--seat", "a@r", "--json"]);
+      expect(exitCode).toBeUndefined();
+      const request = new URL(seen[0]!.url, "http://localhost");
+      expect(request.pathname).toBe("/api/telemetry/usage/series");
+      expect(Object.fromEntries(request.searchParams)).toMatchObject({
+        lane: "context", since: "2026-08-07T10:00:00.000Z", until: "2026-08-07T12:00:00.000Z", seat: "a@r", include_rig: "true",
+      });
+      expect(JSON.parse(logs[0]!)).toEqual({
+        previous: { since: "2026-08-07T10:00:00.000Z", until: "2026-08-07T11:00:00.000Z" },
+        current: { since: "2026-08-07T11:00:00.000Z", until: "2026-08-07T12:00:00.000Z" },
+        attribution: "current_registry", groups: [],
+        seats: [{
+          seatSession: "a@r", nodeId: "a@r", currentRig: null,
+          previous: { status: "observed", tokens: 20, samples: 2, pairs: 1, resets: 0 },
+          current: { status: "observed", tokens: 10, samples: 3, pairs: 1, resets: 0 },
+          deltaTokens: -10, percentChange: -50,
+        }],
+      });
+    });
+
+    it("summarizes contributions by registry ID, preserving partial coverage and unassigned seats", async () => {
+      const a = { id: "rig-a", name: "workers" }, b = { id: "rig-b", name: "workers" };
+      const member = (nodeId: string, currentRig: typeof a | null, seat = "worker") =>
+        (minute: number, input: number) => ({ ...sample(seat, minute, input), nodeId, currentRig });
+      const first = member("a1", a), second = member("a2", a, "helper"), other = member("b1", b), unassigned = member("gone", null);
+      contextRows = [
+        first(-115, 10), first(-70, 15), first(-55, 10), first(-30, 15),
+        second(-115, 10), second(-70, 15), second(-55, 90), second(-40, 1), second(-20, 11),
+        other(-115, 3), other(-70, 4), other(-55, 5),
+        unassigned(-115, 1), unassigned(-70, 100), unassigned(-55, 1), unassigned(-10, 100),
+      ].sort((x, y) => x.capturedAt.localeCompare(y.capturedAt));
+      const payload = JSON.parse((await compare(["--json"])).logs[0]!);
+      expect(payload.groups).toMatchObject([
+        { rig: a, previous: { observedTokens: 10, observedMembers: 2, resets: 0 },
+          current: { observedTokens: 15, observedMembers: 2, resets: 1 }, deltaTokens: 5, percentChange: 50,
+          members: [
+            { nodeId: "a2", deltaTokens: 5, currentRank: 1, previousSharePercent: 50, currentSharePercent: (10 / 15) * 100 },
+            { nodeId: "a1", deltaTokens: 0, currentRank: 2, previousSharePercent: 50, currentSharePercent: (5 / 15) * 100 },
+          ] },
+        { rig: b, previous: { observedTokens: 1, observedMembers: 1 },
+          current: { observedTokens: null, observedMembers: 0 }, deltaTokens: null, percentChange: null,
+          members: [{ nodeId: "b1", deltaTokens: null, currentRank: null, previousSharePercent: 100, currentSharePercent: null }] },
+      ]);
+      expect(payload.seats).toContainEqual(expect.objectContaining({ nodeId: "gone", currentRig: null, deltaTokens: 0 }));
+      const out = (await compare()).logs.join("\n");
+      expect(out).toContain("workers [rig-a]");
+      expect(out).toContain("workers [rig-b]");
+      expect(out).toContain("15 observed tokens [2/2 members observed, 1 resets]");
+      expect(out).toContain("share of observed tokens: 50.0% → 66.7%");
+      expect(out).toContain("unknown [0/1 members observed, 0 resets]");
+      expect(out).toContain("worker [unassigned, gone]");
+    });
+
+    it("counts ordered counter growth at the same capture timestamp", async () => {
+      contextRows = [sample("a", -30, 10), sample("a", -30, 20), sample("a", -20, 30)];
+      const payload = JSON.parse((await compare(["--json"])).logs[0]!);
+      expect(payload.seats[0].current).toMatchObject({ tokens: 20, pairs: 2, resets: 0 });
+    });
+
+    it("keeps seat results when an older daemon cannot report rig attribution", async () => {
+      contextRows = [{ ...sample("a", -15, 10), currentRig: undefined }];
+      const payload = JSON.parse((await compare(["--json"])).logs[0]!);
+      expect(payload).toMatchObject({ attribution: "unavailable", groups: [], seats: [{ seatSession: "a" }] });
+      expect((await compare()).logs.join("\n")).toContain("Rig attribution unavailable");
+    });
+
+    it("keeps absent, insufficient, zero and reset-only evidence distinct", async () => {
+      contextRows = [
+        sample("zero", -119, 10), sample("zero", -100, 10), sample("zero", -50, 12), sample("zero", -30, 17),
+        sample("new", -50, 100), sample("new", -10, 120),
+        sample("old", -119, 0), sample("old", -70, 20),
+        sample("reset", -119, 10), sample("reset", -100, 20),
+        sample("reset", -55, 10, 4), sample("reset", -50, 5, 20), sample("reset", -10, 500, 0, "s2"),
+        sample("mixed", -119, 10), sample("mixed", -70, 20),
+        sample("mixed", -55, 100), sample("mixed", -50, 10), sample("mixed", -10, 30),
+      ];
+      contextRows.sort((a, b) => String(a.capturedAt).localeCompare(String(b.capturedAt)));
+      const { logs } = await compare(["--json"]);
+      expect(JSON.parse(logs[0]!).seats).toMatchObject([
+        { seatSession: "mixed", current: { tokens: 20, resets: 1 }, deltaTokens: 10, percentChange: 100 },
+        { seatSession: "new", previous: { status: "no_samples", tokens: null }, current: { tokens: 20 }, deltaTokens: null, percentChange: null },
+        { seatSession: "old", previous: { tokens: 20 }, current: { status: "no_samples", tokens: null }, deltaTokens: null, percentChange: null },
+        { seatSession: "reset", current: { status: "insufficient_samples", tokens: null, resets: 1 }, deltaTokens: null, percentChange: null },
+        { seatSession: "zero", previous: { tokens: 0 }, current: { tokens: 5 }, deltaTokens: 5, percentChange: null },
+      ]);
+      const out = (await compare()).logs.join("\n");
+      expect(out).toContain("change: +5 tokens (% unavailable: zero previous burn)");
+      expect(out).toContain("unknown (no samples)");
+      expect(out).toContain("unknown (no comparable samples)");
+    });
+
+    it("rejects an unsupported duration before contacting the daemon", async () => {
+      seen.length = 0;
+      const { errors, exitCode } = await compare(["--window", "0.00000001m"]);
+      expect(exitCode).toBe(1);
+      expect(errors[0]).toContain("invalid --window");
+      expect(seen).toEqual([]);
+    });
+
+    it("reports empty windows and refuses to compare truncated samples", async () => {
+      contextRows = [];
+      expect(JSON.parse((await compare(["--json"])).logs[0]!).seats).toEqual([]);
+      contextRows = Array.from({ length: 20_001 }, () => sample("busy", -30, 1));
+      const { exitCode, logs } = await compare(["--json"]);
+      expect(exitCode).toBe(1);
+      expect(JSON.parse(logs[0]!).error).toContain("more than 20000 samples");
+    });
+  });
+
+  describe.each(["top", "series", "compare"])("usage %s HTTP errors", (command) => {
     it.each([400, 503])("keeps an HTTP %s response intact on stdout with --json", async (status) => {
       failure = { status, data: { error: "usage query failed", detail: "fixture error detail" } };
       const { logs, errors, exitCode } = await run([command, "--json"], runningDeps(port));
