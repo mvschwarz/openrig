@@ -9,15 +9,15 @@ import type { RigRepository } from "./rig-repository.js";
 import { attachTerminalActivityAndWork, deriveCanonicalFromEntry, getNodeInventory } from "./node-inventory.js";
 import type { SeatActivityService } from "./seat-activity-service.js";
 import { parseSessionName } from "./session-name.js";
-import { recordedRunner, sessionCommunityRunnerSelect } from "./session-registry.js";
+import { recordedRunner, resolveCurrentSessionAddress, sessionCommunityRunnerSelect } from "./session-registry.js";
 import type { NodeInventoryEntry, SeatIdentityVerdict } from "./types.js";
-import { NativePermissionStore, type StoredNativePermissionSelection, type ResolvedSeatPermission } from "./native-permission-store.js";
+import { isNewTeamAutoDefault, NativePermissionStore, type StoredNativePermissionSelection, type ResolvedSeatPermission } from "./native-permission-store.js";
 import { AppliedLaunchObservationStore, type StoredAppliedLaunchObservation } from "./applied-launch-observation-store.js";
 import { planPermissionAccount, type PermissionAccount } from "./permission-account.js";
 import { seatAccountHome, RUNTIME_HOME_VAR, seatRuntimeHome, type HomeRuntime } from "./seat-runtime-home.js";
 import { claudeSeatTokenFallbackNotice, claudeSeatTokenFileProblem, readClaudeSeatTokenRef } from "./claude-seat-token.js";
 import { unavailablePermissionStop, type PermissionStopStatus } from "./permission-stop-observation.js";
-import type { AgentActivityStore } from "./agent-activity-store.js";
+import { latestClaudePermissionMode, type AgentActivityStore } from "./agent-activity-store.js";
 import { readRefocusRecord, type RefocusRecord } from "./refocus-record.js";
 import { readGuidanceProjection, type GuidanceProjection, type GuidanceSession } from "./guidance-projection.js";
 import { readNodeStartupSnapshot, seatGuidanceFile } from "./restore-guidance.js";
@@ -97,7 +97,7 @@ export interface SeatStatus {
   guidance?: GuidanceProjection;
   terminalPolicy: ReturnType<TerminalPolicyStore["account"]> | { state: "unknown"; error: string };
   permissions: {
-    selectionState: "explicit" | "inherit" | "unknown";
+    selectionState: "explicit" | "automatic" | "inherit" | "unknown";
     desired: StoredNativePermissionSelection | null;
     lastLaunchArguments: StoredAppliedLaunchObservation | null;
     nativeEffect: "unverified";
@@ -178,6 +178,16 @@ export class SeatStatusService {
   }
 
   private findMatches(ref: string): SeatMatch[] {
+    // A name delivery resolves is the seat delivery reaches. Delivery tries a current binding's exact tmux session first, then
+    // the derived address (session-registry.ts resolveCurrentSessionAddress, used by session-transport's resolveSessions). An
+    // attached tmux session can keep a name whose "@" part isn't its rig (self-attach keeps the session's own name), which the
+    // member@rig parse below can't place. Registration refuses a tmux name that is another seat's address (pod-member@rig),
+    // but not one spelled like another seat's dotted logical id (pod.member@rig): when a seat's tmux session holds that exact
+    // name, this finds that seat, as delivery does, where the parse found the dotted id's owner. A caller that has already
+    // chosen a node reads it by id (getStatusByNodeId) or names it by its address. No single current match leaves the parse
+    // to decide, as before.
+    const current = this.currentSeat(ref);
+    if (current) return [{ entry: current }];
     // OPR.0.4.6.MH1 FR-8: the shared parse contract (greedy first-@ rig).
     const parsed = parseSessionName(ref);
     if (parsed.kind === "canonical") {
@@ -196,6 +206,16 @@ export class SeatStatusService {
         entry.canonicalSessionName === ref || entry.logicalId === ref
       ).map((entry) => ({ entry }))
     );
+  }
+
+  private currentSeat(ref: string): NodeInventoryEntry | null {
+    let current: ReturnType<typeof resolveCurrentSessionAddress>;
+    // A read model without bindings or sessions has no current binding to resolve.
+    try { current = resolveCurrentSessionAddress(this.rigRepo.db, ref); } catch { return null; }
+    if (!current) return null;
+    const row = this.rigRepo.db.prepare(`SELECT n.rig_id FROM nodes n JOIN rigs r ON r.id = n.rig_id
+      WHERE n.id = ? AND r.archived_at IS NULL`).get(current.nodeId) as { rig_id: string } | undefined;
+    return (row && this.entriesForRig(row.rig_id).find((entry) => entry.nodeId === current!.nodeId)) ?? null;
   }
 
   private entriesForRig(rigId: string): NodeInventoryEntry[] {
@@ -359,8 +379,11 @@ export class SeatStatusService {
     try { desired = store.read(nodeId); } catch (error) { errors.push((error as Error).message); }
     try { if (runtime) effective = store.resolve(nodeId, runtime); } catch (error) { errors.push((error as Error).message); }
     try { account = planPermissionAccount(this.rigRepo.db, nodeId, seat, runtime ?? null); } catch (error) { errors.push((error as Error).message); }
-    return { selectionState: desired === undefined ? "unknown" : desired ? "explicit" : "inherit", desired: desired ?? null, lastLaunchArguments,
+    // The mode Claude itself reports from this occupant's hooks: what the seat runs in, not what its launch asked for.
+    const claudeModeNow = runtime === "claude-code" ? latestClaudePermissionMode(this.rigRepo.db, nodeId) : null;
+    return { selectionState: desired === undefined ? "unknown" : isNewTeamAutoDefault(desired) ? "automatic" : desired ? "explicit" : "inherit", desired: desired ?? null, lastLaunchArguments,
       nativeEffect: "unverified", ...(effective ? { effective } : {}), ...(account ? { account } : {}),
+      ...(claudeModeNow ? { claudeModeNow } : {}),
       ...(errors.length ? { error: errors.join("; ") } : {}), ...autoModeStatus(account) };
   }
 

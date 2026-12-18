@@ -20,6 +20,11 @@ interface Binding {
   lastContactAt: string | null; lastError: string | null; unencrypted?: boolean;
   /** Hub items someone else closed before this binding's result reached them. */
   closedElsewhere?: Array<{ hubItem: string; localItem: string }>;
+  nodeId?: string;
+  createdAt?: string;
+  installationId?: string | null;
+  accountInstallationId?: string | null;
+  provider?: { id: string; installation: string; participant: string; remoteInstallation?: string } | null;
   participantName?: string | null;
   credentialCleanup?: "pending" | "complete";
   providerRemoval?: "pending" | "confirmed" | "unconfirmed" | "superseded" | null;
@@ -147,6 +152,41 @@ function line(b: Binding): string {
   const conflicts = (b.closedElsewhere ?? []).map((c) => `\n  hub item ${c.hubItem} was closed elsewhere before its result arrived; the result stays on ${c.localItem}`).join("");
   const through = b.network?.network ? `  in ${networkName(b.network.network)}` : "";
   return `${b.id}  ${b.localSession} -> ${b.hubSeat} at ${shownHubUrl(b.hubUrl)}${through}${plain}  ${state}${b.lastError && b.state === "active" ? `  last error: ${b.lastError}` : ""}${conflicts}${accountNote(b)}${cleanup}`;
+}
+
+/** An exact local connection identity, never a display name or a claim about the hub's thread. Older daemons can
+ *  omit these fields; keep those rows separate. A replaced enrollment can keep its local id but change its account id. */
+function connectionIdentity(b: Binding): string | null {
+  if (!b.nodeId || b.installationId === undefined || b.accountInstallationId === undefined || b.provider === undefined
+    || (b.installationId && !b.accountInstallationId)) return null;
+  return JSON.stringify([b.nodeId, b.hubUrl, b.hubSeat, b.installationId, b.accountInstallationId,
+    b.provider ? [b.provider.id, b.provider.installation, b.provider.participant, b.provider.remoteInstallation ?? null] : null]);
+}
+
+/** Human status leads each connection with its current binding. Only strictly older ended rows with one exact match become
+ *  history; every row and its cleanup/conflict notes remain visible. JSON and storage use the original list. */
+function statusLines(bindings: Binding[]): string[] {
+  const active = bindings.filter(b => b.state === "active");
+  const currentByIdentity = new Map<string, Binding | null>();
+  for (const b of active) {
+    const key = connectionIdentity(b);
+    if (key !== null) currentByIdentity.set(key, currentByIdentity.has(key) ? null : b);
+  }
+  const history = new Map<Binding, Binding[]>(), separate: Binding[] = [];
+  for (const b of bindings) {
+    if (b.state === "active") continue;
+    const key = connectionIdentity(b), current = key === null ? null : currentByIdentity.get(key);
+    if ((b.state === "revoked" || b.state === "disconnected") && current
+      && Date.parse(b.createdAt ?? "") < Date.parse(current.createdAt ?? "")) {
+      const previous = history.get(current) ?? [];
+      previous.push(b);
+      history.set(current, previous);
+    } else separate.push(b);
+  }
+  return [...active.map(b => {
+    const previous = history.get(b);
+    return line(b) + (previous?.length ? `\n  Previous local connections:\n${previous.map(old => line(old).split("\n").map(part => `    ${part}`).join("\n")).join("\n")}` : "");
+  }), ...separate.map(line)];
 }
 
 /** `rig network`: connect a selected local seat to a participant of a remote hub (an account's network rig, or
@@ -305,7 +345,7 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
         const inventory = ((d.inventory as { installations?: InventoryStatus[] } | null | undefined)?.installations ?? []);
         // The choice as it is now, then what the account last did, which can predate a change.
         const withInventory = (i: Installation) => `${enrolled(i)}\n  ${sharingLine(i)}${inventoryLine(inventory.find((s) => s.installation === i.id))}`;
-        return [...installations.map(withInventory), ...(bindings.length ? bindings.map(line) : ["No seats are connected to a hub."])].join("\n");
+        return [...installations.map(withInventory), ...(bindings.length ? statusLines(bindings) : ["No seats are connected to a hub."])].join("\n");
       });
     });
 
@@ -423,27 +463,48 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
     // and one argument given is the peer.
     .usage("[options] [binding-or-seat] [peer]")
     .argument("[binding-or-seat]", "The binding id, or the connected seat's address. Left out, your own seat")
-    .argument("[peer]", "The peer's address in the hub, as rig network peers lists it")
+    .argument("[peer]", "The peer's short name or full address in your network; rig network peers lists them")
     .requiredOption("--id <request-id>", "Your own id for this request, unique to it: the local item's id. Retry only with the same id")
     .requiredOption("--body-file <path>", "A file holding the request: what to do and what to return")
     .option("--summary <text>", "One-line summary")
     .option("--requester-of <qitemId>", "Ask the original requester of this seat's imported network work; excludes a peer argument and blocks that work on the question receipt")
     .option("--json", "Print JSON")
     .addHelpText("after", `
-Waiting for the answer: the local item <request-id> belongs to OpenRig, so nothing
-wakes you when it closes. To be woken, park a row of your own on it:
-  rig queue create --id <request-id>-wait --destination <your seat> --summary "Report <request-id>'s answer" --body "..."
+From a connected seat:
+  rig network peers
+  rig network request <peer> --id <request-id> --body-file <file>
+The hub resolves a short peer name inside your network. Use the full address when
+names match more than one peer. The binding defaults to your own seat; name
+[binding-or-seat] before the peer to select it explicitly, or when outside a seat.
+
+Before sending a new request, OpenRig creates one waiting task for the local seat
+selected by the binding. Its id is continuationQitemId in JSON. That seat can end
+its turn. OpenRig attempts to wake it when the local request finishes; a full
+held-message quota can prevent the wake even though the result is saved. If no wake
+arrives, check rig queue show <continuation-id> directly; operators can inspect
+rig queue undelivered. Read rig queue show <request-id> for the recorded outcome
+before resuming. Retry with the same request id; the same continuation is reused,
+and a closed one is never reopened.
+A wake can mean an answer, failure or local cancellation. Local cancellation does
+not cancel the hub task. A disconnected or unreadable hub stays unknown and open.
+The continuation keeps the seat address recorded when you asked; a later rename
+does not move it. Existing delivery holds and seat activation rules still apply.
+
+Older requests have no automatic continuation. To wait deliberately on one:
+  rig queue create --id <request-id>-wait --destination <your seat> --summary "Resume <request-id>" --body "Read its actual disposition, then resume the original purpose."
   rig queue claim <request-id>-wait
-  rig queue block <request-id>-wait --on <request-id> --continuation "read <request-id> and report its answer"
-Then check once: rig queue show <request-id>. If it already reads closed (done, failed,
-canceled or denied), or isn't found, nothing will wake you for it: read the answer now
-and close your own row. (For a request id starting qitem-, block itself refuses a
-closed item.) Otherwise, when <request-id> closes, your row returns to pending and
-you're woken. A request whose binding ends, or that the hub never answers, stays open:
-add --wake-after 4h (your choice) to the block to be woken anyway.
-A request id starting fold:, auth: or external: is read by block as a gate, not as
-this item, so nothing wakes the row for it: give a request you'll wait on another id.
-rig whoami names your binding.`)
+  rig queue block <request-id>-wait --on <request-id>
+Check rig queue show <request-id> once after attempting the block. If it is closed,
+read its outcome and close your wait. If it is missing, the outcome is unknown;
+close your wait and resume with that limit. For an ordinary item id, block checks
+the full id: it refuses a closed item and a missing id starting qitem-, and warns
+when another untyped id names no local item to resume the wait automatically.
+For this manual path, fold:, auth: and external: ids, or a person address, are read
+as gates or people instead: block does not check them as items or give that warning,
+and the request closing does not wake the wait. Use another id for a manual wait.
+Add --wake-after 4h (your choice) to the block as a backstop for a request that never
+closes.
+rig whoami names your connection.`)
     .addHelpText("after", `
 For a question about imported work:
   rig network request --requester-of <work-id> --id <question-id> --body-file <question-file>

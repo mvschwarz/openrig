@@ -1,6 +1,8 @@
 import { Command } from "commander";
 import { ConfigStore, ENV_MAP, VALID_KEYS, ignoredOriginEntries, type ResolvedSetting, type ValidKey } from "../config-store.js";
 import { initWorkspaceCommand } from "./config-init-workspace.js";
+import { readOpenRigUrl } from "../openrig-compat.js";
+import { DAEMON_RESTART_HINT } from "../daemon-restart-hint.js";
 
 function formatRow(key: string, value: unknown): string {
   const hint = key === "daemon.host" ? " — daemon.host is a configuration value, not a listener list. See rig daemon status." : "";
@@ -45,8 +47,10 @@ function getContextPressureFallbackInfo(store: ConfigStore, key: string): Contex
   return { effectiveValue, explanation };
 }
 
-// These settings remain boot-only; capture interval/line settings reload live.
-const BOOT_ONLY_KEYS = ["daemon.port", "daemon.host", "daemon.db_conflict", "daemon.seat_poll_interval_ms", "daemon.identity_poll_interval_ms", "db.path", "terminal.tmux_server"];
+// These settings remain boot-only; capture interval/line settings and the two poll intervals reload live.
+const BOOT_ONLY_KEYS = ["daemon.port", "daemon.host", "daemon.db_conflict", "db.path", "terminal.tmux_server"];
+// The running daemon checks config.json about once a second and moves its pollers to a changed value.
+const LIVE_POLL_KEYS = ["daemon.seat_poll_interval_ms", "daemon.identity_poll_interval_ms"];
 const BOOT_ONLY_PREFIXES = ["transcripts.enabled", "transcripts.path"];
 
 function isBootOnlyKey(key: string): boolean {
@@ -113,17 +117,24 @@ Keys:
   specs.builtins_visible show built-ins in spec inventory (default true)
   skills.root            versioned skill catalog (default $OPENRIG_HOME/skills)
   skills.router_line.enabled  the person's yes to the seat-skills line (one line plus OpenRig's markers) in AGENTS.md / CLAUDE.md (default false)
+  skills.core_leave_out  openrig-core skills this machine leaves out of its plugin copy, e.g. digests when another copy is
+                         installed (default none; applied at each daemon start; a skill taken off the list returns with the
+                         next openrig-core version, or at once after removing $OPENRIG_HOME/plugins/openrig-core and restarting)
   onboarding.default_pack.enabled  deliver the two-part fresh-seat mental-model pack (default on)
   health.context_pressure.*        context-pressure warning/critical percentages (defaults 95/99)
   files.allowlist        name:/abs/path,name:/abs/path
+  files.studio_socket    absolute path of this machine's Studio Files socket: the roots Studio serves are saved and
+                         versioned through it (default empty: Core saves every root; restart the daemon)
   progress.scan_roots    name:/abs/path,name:/abs/path
   ui.timezone            IANA timezone for the TUI's times, the Feed's included (default America/Los_Angeles; reopen TUI after changing)
-  ui.enabled             serve the web UI and its terminal WebSocket (default off; restart the daemon)
+  ui.enabled             serve the web UI: the Studio when this install ships it (default on; restart the daemon)
   ui.topology_remote_seats  TUI topology: read a remote rig's seats through this daemon inside a reachable
                          http-transport host, instead of the rig ps pointer (default off; reopen the TUI after changing)
   ui.preview.*           refresh_interval_seconds, max_pins, default_lines
   ui.terminal.max_live_terminals
                          cap on simultaneously-live web-client terminals (effective default 2)
+  studio.environment_file  a sign-in door's settings file for Studio; this release has no sign-in door, so a set value
+                         keeps Studio off (with the reason); "" (default) serves the ordinary local Studio
   recovery.*             auto_drive_provider_prompts, provider_auth_env_allowlist
   agents.*               advisor_session, operator_session
   feed.subscriptions.*   action_required, approvals, shipped, progress, audit_log
@@ -152,6 +163,8 @@ Keys:
                            an unreadable registry does not suppress eligibility; delivery still needs a ready route)
   retention.*            enabled, transitions_days, watchdog_days, usage_samples_days,
                          watchdog_keep_per_job, batch_size
+  retention.recaps_keep  keep this many superseded recaps per seat after each successful recap-write.
+                         0 keeps all (default). The current RECAP.md is separate. Removed recaps can't be recovered.
   retention.events_days  delete the history-only event types (views, snapshots, watchdog firings, queue events) older
                          than N days; 0 keeps them (default). Removed events no longer replay from /api/events, leave
                          the telemetry export, the log and the feed, and can't be brought back. Read at the next sweep
@@ -282,12 +295,24 @@ Precedence: CLI flag > environment variable > config file > default`)
               : `${key} = ${resolved.value}`);
         }
         if (key === "daemon.allowed_origins") for (const note of ignoredOriginEntries(value)) console.error(`warning: ${note}`);
+        // OPENRIG_URL names the daemon this shell's commands reach, which reads its own machine's config.json: this command
+        // saved only the file named here, so the notices below can't say that daemon applies it.
+        const target = isBootOnlyKey(key) || LIVE_POLL_KEYS.includes(key) ? readOpenRigUrl() : undefined;
         // SWEEP-c: boot-only key + running daemon = stale-until-restart; say so loudly.
         if (isBootOnlyKey(key) && (await probeDaemonRunning())) {
-          console.error(resolved.source === "env"
-            ? `note: '${key}' is read at daemon BOOT — the running daemon keeps its current value; the saved value remains masked after restart while the environment override is set.`
-            : `note: '${key}' is read at daemon BOOT — the running daemon keeps its current value; this takes effect on the next daemon restart (rig daemon stop && rig daemon start).`);
+          console.error(target
+            ? `note: this saved '${key}' in ${store.configPath}; '${key}' is read at daemon boot, so the daemon at ${target} (OPENRIG_URL) uses it after its next restart only if that is the config.json it reads and its own environment doesn't set it; for a daemon on another machine, set it there and restart it there.`
+            : resolved.source === "env"
+              ? `note: '${key}' is read at daemon BOOT — the running daemon keeps its current value; the saved value remains masked after restart while the environment override is set.`
+              : `note: '${key}' is read at daemon BOOT — the running daemon keeps its current value; this takes effect on the next daemon restart (${DAEMON_RESTART_HINT}).`);
           if (key === "terminal.tmux_server") console.error("note: surviving sessions keep their previous server until deliberately stopped; rig terminal status shows the effective selection and any pending migration.");
+        }
+        if (LIVE_POLL_KEYS.includes(key) && (await probeDaemonRunning())) {
+          console.error(target
+            ? `note: this saved '${key}' in ${store.configPath}; the daemon at ${target} (OPENRIG_URL) applies it within about a second only if that is the config.json it reads and its own environment doesn't set it, so for a daemon on another machine, set it there. rig ps --resources shows the cadence it is using.`
+            : resolved.source === "env"
+              ? `note: the running daemon applies '${key}' within about a second unless its own environment sets it, as this shell's does; rig ps --resources shows the cadence it is using.`
+              : `note: the running daemon applies '${key}' within about a second unless its own environment sets it; rig ps --resources shows the cadence it is using.`);
         }
       } catch (err) {
         console.error((err as Error).message);

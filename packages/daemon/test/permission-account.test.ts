@@ -5,7 +5,7 @@ import { NativePermissionStore } from "../src/domain/native-permission-store.js"
 import { planPermissionAccount, planRestorePermission } from "../src/domain/permission-account.js";
 import { claudePostureFlag } from "../src/adapters/yolo-mode.js";
 import { SeatStatusService } from "../src/domain/seat-status-service.js";
-import { KERNEL_CLAUDE_ALLOW, TEAM_CLAUDE_ALLOW, TEAM_CLAUDE_ASK } from "../src/adapters/kernel-authority.js";
+import { KERNEL_CLAUDE_ALLOW, TEAM_CLAUDE_ASK, teamClaudeAllow } from "../src/adapters/kernel-authority.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { readReceivingAgentSetting } from "../src/domain/queue-owner.js";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
@@ -38,14 +38,32 @@ function attach(rigRepo: RigRepository, db: ReturnType<typeof createFullTestDb>,
 }
 
 describe("the planned permission account", () => {
+  it.each([false, true])("describes automatic Auto without claiming a person's override (later policy=%s)", policy => {
+    const { db, rigRepo, node } = seat("claude-code");
+    new NativePermissionStore(db).recordNewTeamDefault(node.id);
+    if (policy) attach(rigRepo, db, node.id, "builtin:locked", "floor");
+    const account = planPermissionAccount(db, node.id, "dev-builder@workshop", "claude-code", env);
+    expect(account).toMatchObject({ source: policy ? "member_policy" : "team_default",
+      nativeArgument: policy ? "--permission-mode acceptEdits" : "--permission-mode auto", overrides: [] });
+    expect(account).not.toHaveProperty("explicit");
+    expect(account.summary).not.toContain("this seat's own choice");
+    expect(account.summary).toContain(policy ? "member's policy" : "automatic native Auto default");
+    const status = new SeatStatusService({ rigRepo }).getStatus("dev.builder");
+    expect(status).toMatchObject({ ok: true, status: { permissions: { selectionState: "automatic" } } });
+  });
+
   it("names OpenRig's team default and its lists for a Claude seat with no policy or seat choice, not 'OpenRig default'", () => {
     const { db, node } = seat("claude-code");
     const account = planPermissionAccount(db, node.id, "dev-builder@workshop", "claude-code", env);
     expect(account).toMatchObject({ basis: "planned", source: "team_default", nativeArgument: "--permission-mode acceptEdits", overrides: [] });
-    expect(account.openRigAdds.claudeAllow).toEqual(TEAM_CLAUDE_ALLOW);
+    // The team default's list (TEAM_CLAUDE_ALLOW, plus this line's Press rules when the digests script is vendored), then its one
+    // write outside the project, the team's roster file under workspace.root.
+    expect(account.openRigAdds.claudeAllow.slice(0, teamClaudeAllow().length)).toEqual(teamClaudeAllow());
+    const roster = account.openRigAdds.claudeAllow.slice(teamClaudeAllow().length);
+    for (const rule of roster) expect(rule).toMatch(/^Edit\(\/\/.+\/rosters\/\*\.json\)$/);
     expect(account.openRigAdds.claudeAsk).toEqual(TEAM_CLAUDE_ASK);
     expect(account.summary).toContain("OpenRig's team default");
-    expect(account.summary).toContain(`OpenRig adds ${TEAM_CLAUDE_ALLOW.length} allowances and asks before ${TEAM_CLAUDE_ASK.length} lifecycle commands`);
+    expect(account.summary).toContain(`OpenRig adds ${account.openRigAdds.claudeAllow.length} allowances and asks before ${TEAM_CLAUDE_ASK.length} lifecycle commands`);
     expect(account.unknown.join(" ")).toContain("aren't read here");
     expect(account.controls[0]).toBe('rig seat set-permissions dev-builder@workshop --mode <mode> --reason "<why>"');
   });

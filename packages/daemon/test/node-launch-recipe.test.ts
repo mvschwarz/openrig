@@ -252,6 +252,29 @@ describe("persisted pod-aware launch recipes", () => {
     expect(setup.rigRepo.getNodeLaunchRecipe(node.id)).toBeNull();
   });
 
+  it("reads a stored spec that declares an empty pod beside the seat's own", () => {
+    db = createFullTestDb();
+    const setup = createTestApp(db);
+    const rig = setup.rigRepo.createRig("empty-pod-rig");
+    const node = setup.rigRepo.addNode(rig.id, "dev.impl", { runtime: "codex" });
+    db.prepare("UPDATE nodes SET launch_recipe_json = ? WHERE id = ?").run(JSON.stringify({
+      version: 1,
+      rigRoot: "/workspace",
+      rigSpec: {
+        version: "0.2",
+        name: "empty-pod-rig",
+        pods: [
+          { id: "dev", label: "Dev", members: [{ id: "impl", agentRef: "local:agents/impl", profile: "default", runtime: "codex", cwd: "." }], edges: [] },
+          { id: "ops", label: "Ops", coldStart: true, members: [], edges: [] },
+        ],
+        edges: [],
+      },
+    }), node.id);
+
+    expect(setup.rigRepo.getNodeLaunchRecipe(node.id)?.rigSpec.pods.map((pod) => [pod.id, pod.members.length, pod.coldStart]))
+      .toEqual([["dev", 1, undefined], ["ops", 0, true]]);
+  });
+
   it("returns no recipe for a node that has never been materialized", () => {
     db = createFullTestDb();
     const setup = createTestApp(db);

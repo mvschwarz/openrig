@@ -13,6 +13,8 @@ vi.mock("../src/daemon-lifecycle.js", async (original) => {
     getDaemonStatus: vi.fn(async () => ({ state: "stopped" })),
     startDaemon: vi.fn(async () => ({ pid: 4242, port: 7433, host: "127.0.0.1" })),
     waitForKernelReady: vi.fn(),
+    // The start reports its Studio after the daemon binds; no daemon runs here, so these cases see none configured.
+    waitForStudioReady: vi.fn(async () => ({ state: "not-configured" as const })),
   };
 });
 // The held-seat read goes to the daemon this start reports; never a real one from a test.
@@ -56,6 +58,20 @@ it("a kernel skipped on purpose: names the opt-out, not a timeout or an auth fix
   expect(out).toContain("Kernel auto-boot skipped (--no-kernel or test mode)");
   expect(out).not.toContain("did not reach ready");
   expect(out).not.toContain("auth status");
+  expect(process.exitCode).toBe(1);
+});
+
+it("reports a degraded kernel as not ready", async () => {
+  const out = await startWaiting({ kernelState: "degraded" });
+  expect(out).toContain("did not reach ready");
+  expect(out).toContain("kernel_state=degraded");
+});
+
+it.each(["auth_blocked", "spec_missing", "bootstrap_failed"])("reports the observed %s failure without claiming the wait expired", async kernelState => {
+  const out = await startWaiting({ kernelState, detail: "fixture detail" });
+  expect(out).toContain("Error: kernel failed to start.");
+  expect(out).toContain(`kernel_state=${kernelState}; fixture detail`);
+  expect(out).not.toContain("60000ms");
   expect(process.exitCode).toBe(1);
 });
 

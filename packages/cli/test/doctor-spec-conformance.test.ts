@@ -8,7 +8,7 @@
 // and stays quiet is indistinguishable from one that looked and found nothing wrong.
 
 import { describe, it, expect, vi } from "vitest";
-import { readLiveLogicalIds, runDoctorChecks, type DoctorDeps } from "../src/commands/doctor.js";
+import { readLiveSpecNodes, runDoctorChecks, type DoctorDeps } from "../src/commands/doctor.js";
 
 const SPEC_3_8 = `version: "0.2"
 name: v-openrig-build
@@ -60,7 +60,7 @@ describe("rig doctor — spec vs live conformance", () => {
     try {
       const owner = { assertLocalOwner: async () => {} };
       const check = await conformanceCheck(baseDeps({ specPath: "/spec", readFile: () => SPEC_3_8,
-        fetchLiveLogicalIds: name => readLiveLogicalIds("http://fixture", name, owner as never) }));
+        fetchLiveSpecNodes: name => readLiveSpecNodes("http://fixture", name, owner as never) }));
       expect(check!.status).toBe("skipped");
       expect(check!.message).toContain("first, second");
       expect(check!.fix).toContain("rig ps --json");
@@ -81,20 +81,53 @@ describe("rig doctor — spec vs live conformance", () => {
     const check = await conformanceCheck(baseDeps({
       specPath: "/specs/rig.yaml",
       readFile: () => SPEC_3_8,
-      fetchLiveLogicalIds: async () => ["orch.lead", "orch.advisor", "dev.driver", "dev.guard"],
+      fetchLiveSpecNodes: async () => ["orch.lead", "orch.advisor", "dev.driver", "dev.guard"]
+        .map(logicalId => ({ logicalId })),
     }));
     expect(check!.status).toBe("pass");
     expect(check!.message).not.toMatch(/absent|WARNING/i);
+  });
+
+  it.each(["claude-code", "codex"])("compares the declared runtime with live %s", async (liveRuntime) => {
+    const spec = SPEC_3_8.replace("- id: driver", "- id: driver\n        runtime: claude-code");
+    const nodes = [
+      { logicalId: "orch.lead" },
+      { logicalId: "orch.advisor" },
+      { logicalId: "dev.driver", runtime: liveRuntime },
+      { logicalId: "dev.guard" },
+    ];
+    const fetch = vi.fn(async (url: string) => {
+      if (url === "http://fixture/api/rigs") {
+        return Response.json([{ id: "rig-id", name: "v-openrig-build" }]);
+      }
+      if (url === "http://fixture/api/rigs/rig-id/nodes") return Response.json(nodes);
+      return new Response(null, { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetch);
+    try {
+      const owner = { assertLocalOwner: async () => {} };
+      const check = await conformanceCheck(baseDeps({
+        specPath: "/specs/rig.yaml",
+        readFile: () => spec,
+        fetchLiveSpecNodes: name => readLiveSpecNodes("http://fixture", name, owner as never),
+      }));
+      if (liveRuntime === "claude-code") {
+        expect(check?.status).toBe("pass");
+      } else {
+        expect(check?.status).toBe("warn");
+        expect(check?.message).toContain("dev.driver: spec claude-code, live codex");
+      }
+    } finally { vi.unstubAllGlobals(); }
   });
 
   it("WARNS and names the real delta when the live rig has undeclared pods", async () => {
     const check = await conformanceCheck(baseDeps({
       specPath: "/specs/rig.yaml",
       readFile: () => SPEC_3_8,
-      fetchLiveLogicalIds: async () => [
+      fetchLiveSpecNodes: async () => [
         "orch.lead", "orch.advisor", "dev.driver", "dev.guard",
         "dev50.driver", "dev50.guard", "review50.r1",
-      ],
+      ].map(logicalId => ({ logicalId })),
     }));
     expect(check!.status).toBe("warn");
     expect(check!.message).toContain("dev50");
@@ -107,7 +140,7 @@ describe("rig doctor — spec vs live conformance", () => {
     const check = await conformanceCheck(baseDeps({
       specPath: "/specs/rig.yaml",
       readFile: () => SPEC_3_8,
-      fetchLiveLogicalIds: async () => null,
+      fetchLiveSpecNodes: async () => null,
     }));
     expect(check!.status).toBe("skipped");
   });
@@ -116,7 +149,7 @@ describe("rig doctor — spec vs live conformance", () => {
     const check = await conformanceCheck(baseDeps({
       specPath: "/specs/missing.yaml",
       readFile: () => null,
-      fetchLiveLogicalIds: async () => ["orch.lead"],
+      fetchLiveSpecNodes: async () => [{ logicalId: "orch.lead" }],
     }));
     expect(check!.status).toBe("fail");
   });

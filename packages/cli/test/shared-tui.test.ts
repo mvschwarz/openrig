@@ -29,6 +29,13 @@ describe("shared kernel TUI", () => {
     await expect(sharedTuiTarget(client(kernel, [{ ...terminal, tmuxServerArgs: ["kill-server"] }])))
       .rejects.toThrow("invalid tmux server options");
   });
+  it("uses the daemon's structured executable and validates it", async () => {
+    const command = ["C:\\Program Files\\psmux\\psmux.exe", "--prefix"];
+    expect(await sharedTuiTarget(client(kernel, [{ ...terminal, tmuxCommand: command }])))
+      .toEqual({ session: "actual-terminal", serverArgs: [], command });
+    await expect(sharedTuiTarget(client(kernel, [{ ...terminal, tmuxCommand: [] }])))
+      .rejects.toThrow("invalid tmux executable metadata");
+  });
   it("distinguishes no kernel, no terminal, and a failed read", async () => {
     await expect(sharedTuiTarget(client([], []))).rejects.toThrow("No kernel");
     await expect(sharedTuiTarget(client(kernel, [{ ...terminal, runtime: "codex" }]))).rejects.toThrow("no bound shared terminal");

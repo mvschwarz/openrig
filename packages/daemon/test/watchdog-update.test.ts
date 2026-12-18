@@ -236,6 +236,41 @@ describe("watchdog update", () => {
       expect(jobs.getByIdOrThrow(jobId).intervalSeconds).toBe(900);
     });
 
+    it("an interval too long for a timer to hold is refused before anything is stored, as a park with it already fails", async () => {
+      const TOO_LONG = 9_000_000_000_000;
+      const row = await queue.create({ sourceSession: "orch@rig", destinationSession: OWNER, body: "work", nudge: false });
+      queue.update({ qitemId: row.qitemId, actorSession: OWNER, state: "blocked", blockedOn: "external:vendor-window",
+        transitionNote: "continuation: resume when the window opens", wakeAfterSeconds: 60 } as never);
+      const jobId = queue.getParkWakeStatus(row.qitemId)!.ref;
+      const before = jobs.getByIdOrThrow(jobId);
+      const res = await update(jobId, { intervalSeconds: TOO_LONG });
+      expect(res.status).toBe(400);
+      expect(JSON.stringify(res.body)).toContain("interval_invalid");
+      expect(JSON.stringify(res.body)).toContain("too long to schedule");
+      expect(jobs.getByIdOrThrow(jobId)).toMatchObject({ intervalSeconds: before.intervalSeconds, specYaml: before.specYaml });
+      expect(queue.waitingView(row.qitemId)?.nextBackstop).toMatchObject({ mechanism: `watchdog:${jobId}`, dueAt: expect.any(String) });
+      // The control: a park asking for the same interval fails, and nothing of it stays.
+      const other = await queue.create({ sourceSession: "orch@rig", destinationSession: OWNER, body: "other work", nudge: false });
+      expect(() => queue.update({ qitemId: other.qitemId, actorSession: OWNER, state: "blocked", blockedOn: "external:vendor-window",
+        transitionNote: "continuation: later", wakeAfterSeconds: TOO_LONG } as never)).toThrow();
+      expect(queue.getParkWakeStatus(other.qitemId)).toBeNull();
+      // Just inside the limit still schedules.
+      const fits = Math.floor((8.64e15 - Date.now()) / 1000) - 86_400;
+      expect((await update(jobId, { intervalSeconds: fits })).status).toBe(200);
+    });
+
+    it("a cadence an earlier build stored too long reads as an unknown due time in the waiting view, never a RangeError", async () => {
+      const row = await queue.create({ sourceSession: "orch@rig", destinationSession: OWNER, body: "work", nudge: false });
+      queue.update({ qitemId: row.qitemId, actorSession: OWNER, state: "blocked", blockedOn: "external:vendor-window",
+        transitionNote: "continuation: resume when the window opens", wakeAfterSeconds: 60 } as never);
+      const jobId = queue.getParkWakeStatus(row.qitemId)!.ref;
+      db.prepare("UPDATE watchdog_jobs SET interval_seconds = ? WHERE job_id = ?").run(9_000_000_000_000, jobId);
+      const view = queue.waitingView(row.qitemId)!;
+      expect(view.nextBackstop).toMatchObject({ dueAt: null, intervalSeconds: 9_000_000_000_000,
+        mechanism: `watchdog:${jobId} (due time unknown: its 9000000000000s cadence reaches past the latest date a timer can hold)` });
+      expect(() => queue.getParkWakeStatus(row.qitemId)).not.toThrow();
+    });
+
     it("an update to the interval the wait already has still retunes its own settings", async () => {
       const row = await queue.create({ sourceSession: "orch@rig", destinationSession: OWNER, body: "work", nudge: false });
       queue.update({

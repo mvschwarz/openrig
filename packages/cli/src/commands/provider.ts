@@ -1,8 +1,8 @@
-import { accountHomePlanMatches } from "../lib/account-home-switch.js";
+import { accountHomePlanMatches, switchOutcomeLines, switchPlanSettingLines } from "../lib/account-home-switch.js";
 import fs from "node:fs";
 import { Command } from "commander";
 import { DaemonClient, DaemonConnectionError, DaemonTimeoutError } from "../client.js";
-import { shellQuote } from "../cross-host-executor.js";
+import { localCommandWord } from "../local-command-word.js";
 import { requestMayHaveArrived } from "../remote-host-ops.js";
 import { getDaemonStatus, getDaemonUrl , daemonStatusGuard} from "../daemon-lifecycle.js";
 import { realDeps } from "./daemon.js";
@@ -763,11 +763,8 @@ CLAUDE_CONFIG_DIR and are not isolated by an account home; check them before rel
           if (opts.json) console.log(JSON.stringify(preview.data));
           else {
             console.log(`Account-home plan for ${opts.seat}: ${opts.accountHome ?? "configured defaults"}. Nothing changed.`);
-            const settings = (preview.data["settings"] ?? {}) as Record<string, { value: string | null; source: string }>;
             console.log(`Settings on ${String(preview.data["to"])}:`);
-            for (const [name, setting] of Object.entries(settings)) console.log(`  ${name}: ${setting.value ?? "none"} (${setting.source})`);
-            const permission = preview.data["permission"] as { mode: string; source: string } | undefined;
-            if (permission) console.log(`  permissions: ${permission.mode} (${permission.source})`);
+            for (const line of switchPlanSettingLines(preview.data)) console.log(line);
             const dropped = (preview.data["dropped"] as Array<{ setting: string; value: string }> | undefined) ?? [];
             if (dropped.length) console.log(`Cleared from ${String(preview.data["from"])}: ${dropped.map(choice => `${choice.setting} ${choice.value}`).join("; ")}.`);
             console.log("Costs:");
@@ -792,10 +789,17 @@ CLAUDE_CONFIG_DIR and are not isolated by an account home; check them before rel
           console.error(`Recovery is still pending for ${opts.seat}; the account-home switch is not complete.`);
           if (typeof result.data["message"] === "string") console.error(result.data["message"]);
           if (typeof result.data["guidance"] === "string") console.error(result.data["guidance"]);
+        }
+        else if (result.data["ok"] === true) {
+          console.log(`Account-home switch for ${opts.seat}: ${opts.accountHome ?? "configured defaults"}.`);
+          // An older daemon's result carries no confirmation: say what is known instead.
+          if (!result.data["confirmation"]) console.log("A fresh conversation carries the handover; the account is not verified until a real tool turn.");
+          for (const line of switchOutcomeLines(result.data)) console.log(line);
+        }
+        else console.error(result.data["message"] ?? "The account-home switch did not complete.");
+        if (!opts.json) {
           for (const warning of (result.data["warnings"] as string[] | undefined) ?? []) console.error(`Warning: ${warning}`);
         }
-        else if (result.data["ok"] === true) console.log(`Account-home switch for ${opts.seat}: ${opts.accountHome ?? "configured defaults"}. A fresh conversation carries the handover; the account is not verified until a real tool turn.`);
-        else console.error(result.data["message"] ?? "The account-home switch did not complete.");
         process.exitCode = result.status >= 400 || result.data["ok"] !== true || result.data["recoveryPending"] === true ? 1 : 0;
         return;
       }
@@ -1181,19 +1185,17 @@ status shows each seat against it. It exits 1 when any seat failed or is unknown
         ?? (opts.plan !== undefined && !opts.apply ? "--plan names the plan to apply: add --apply." : null)
         ?? (opts.plan !== undefined && !/^[0-9a-f]{12}$/.test(opts.plan) ? "--plan is the 12-character digest the plan showed." : null);
       if (problem) return refusal(`${problem} Nothing changed.`);
-      // The printed command is copied into a shell: a value with a space or a quote in it is quoted.
-      const arg = (value: string) => /^[\w@%+=:,./-]+$/.test(value) ? value : shellQuote(value);
-      const again = `rig provider assign ${arg(rig)} --provider ${arg(opts.provider!)} --account ${arg(opts.account!)}${opts.includeOverrides ? " --include-overrides" : ""}`
-        + `${opts.accountHome !== undefined ? ` --account-home ${arg(opts.accountHome)}` : ""}`;
+      const again = `rig provider assign ${localCommandWord(rig)} --provider ${localCommandWord(opts.provider!)} --account ${localCommandWord(opts.account!)}${opts.includeOverrides ? " --include-overrides" : ""}`
+        + `${opts.accountHome !== undefined ? ` --account-home ${localCommandWord(opts.accountHome)}` : ""}`;
       if (opts.host) {
         const host = opts.host;
         await onHost(host, ["provider", "assign", rig, "--provider", opts.provider!, "--account", opts.account!,
           ...(opts.includeOverrides ? ["--include-overrides"] : []), ...(opts.accountHome !== undefined ? ["--account-home", opts.accountHome] : []),
           ...(opts.apply ? ["--apply", "--plan", opts.plan!] : []), ...(opts.json ? ["--json"] : [])],
-        { json: opts.json, ...(opts.apply ? { changes: `${again} --host ${arg(host)} (its plan shows each seat's last result)` } : {}) });
+        { json: opts.json, ...(opts.apply ? { changes: `${again} --host ${localCommandWord(host)} (its plan shows each seat's last result)` } : {}) });
         // The plan printed there names its apply command as that machine runs it; from here it needs --host too.
         if (!opts.apply && !opts.json && !process.exitCode) {
-          console.log(`This plan is on ${host}. To apply it from this machine: ${again} --host ${arg(host)} --apply --plan <the digest above>`);
+          console.log(`This plan is on ${host}. To apply it from this machine: ${again} --host ${localCommandWord(host)} --apply --plan <the digest above>`);
         }
         return;
       }

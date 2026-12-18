@@ -1,12 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
 import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { destinationReachability, LISTENING_GRACE_MS, readInboxWork, waitForInboxWork } from "../src/domain/queue-inbox-wait.js";
 import { queueRoutes } from "../src/routes/queue.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // New work addressed to a seat, waited for: rig queue wait and the MCP wait tool. It subscribes before it reads, returns
 // work already waiting on a call with no cursor, and carries a cursor so a row is never returned twice unless it changes.
@@ -21,8 +20,7 @@ describe("waiting for new work addressed to a seat", () => {
     waitForInboxWork(repo, bus, SEAT, since, seconds, signal);
 
   beforeEach(() => {
-    db = createDb(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     bus = new EventBus(db);
     repo = new QueueRepository(db, bus, { validateRig: () => true });
   });
@@ -114,6 +112,17 @@ describe("waiting for new work addressed to a seat", () => {
     const result = await wait(cursor, 5);
     expect(Date.now() - started).toBeLessThan(4000);
     expect(result.items.map((item) => [item.qitemId, item.summary])).toEqual([[mine.qitemId, "my work"]]);
+  });
+
+  it("with the cursor it gave, OpenRig's own record of a wake attempt doesn't make unchanged work new again", async () => {
+    const row = await create(SEAT, "already seen");
+    const { cursor } = await wait(null, 0);
+    // A wake that reached the seat at its usage limit writes a daemon note on the row (#4756): bookkeeping, not a change.
+    repo.recordNudgeAttempt(row.qitemId, "sent", { asOf: "2026-12-11T00:00:00.000Z", resetsAt: "2026-12-11T05:00:00.000Z" });
+    expect((db.prepare("SELECT MAX(transition_id) AS id FROM queue_transitions WHERE qitem_id = ?").get(row.qitemId) as { id: number }).id)
+      .toBeGreaterThan(cursor);
+    expect(readInboxWork(repo, SEAT, cursor).items).toEqual([]);
+    expect(readInboxWork(repo, SEAT, null).items.map((item) => item.qitemId)).toEqual([row.qitemId]);
   });
 
   describe("GET /api/queue/wait", () => {

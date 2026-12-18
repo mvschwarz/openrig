@@ -6,6 +6,7 @@ import type Database from "better-sqlite3";
 import { isOpenRigSender, OPENRIG_SENDER } from "../lib/pane-envelope.js";
 import { KEPT_HANDOFF_NOTE_PREFIX } from "./queue-transition-log.js";
 import { REPLY_TO_CHOICE_ACTOR } from "./reply-to-choice.js";
+import { noteEventsRewritten } from "./event-rewrites.js";
 import { awaitingStagedPulls, awaitingStagedPullsOf, removeAwaitingStagedPulls, selfHostIdOf } from "./queue-pull.js";
 import { REPLY_LINKED_NOTE_PREFIX, replyLinkedNoteSqlFor } from "./queue-transition-log.js";
 
@@ -142,6 +143,15 @@ export function keptHandoffRecordOf(t: KeptHandoffCandidate): KeptHandoffFields 
     const fields = { toSession: body.toSession, hostId: body.hostId, successor: body.successor, late: body.late, receiver: body.receiver };
     return keptHandoffNote(fields) === note ? fields : null;
   } catch { return null; }
+}
+
+/** Whether this transition is one the daemon wrote as a delivery record (its actor, no identity provenance, no closure reason, the record's
+ *  note prefix) whose note can't be read as one: the JSON doesn't parse, a required field is missing or of the wrong type, or the note isn't
+ *  the record's exact form. Such a transition is not a record (`keptHandoffRecordOf` is null for it), but it is not an absent one either. A
+ *  caller's own transition that only looks like one fails the first test, so it is neither. */
+export function keptHandoffRecordUnreadable(t: KeptHandoffCandidate): boolean {
+  return t.actorSession === REPLY_TO_CHOICE_ACTOR && (t.identityProvenance ?? null) === null && (t.closureReason ?? null) === null
+    && !!t.transitionNote?.startsWith(KEPT_HANDOFF_NOTE_PREFIX) && keptHandoffRecordOf(t) === null;
 }
 
 /** The note a scrub (and a transfer export of a scrubbed row) leaves on a transition: a delivery record's own note, with its destination as
@@ -1213,6 +1223,7 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
             keeps: row.action === "scrub" || (goneBeforeBatch.has(row.qitemId) && !carried.has(row.qitemId)) })), batch);
         for (const [payload, seq] of planned.events.rewrite) rewriteEvent.run(payload, seq);
         for (const seq of planned.events.remove) removeEvent.run(seq);
+        if (planned.events.rewrite.length || planned.events.remove.length) noteEventsRewritten();
         eraseCopies(st, planned.owned.scrub, "scrub", erasureOutbox, opts.nowIso);
         eraseCopies(st, planned.owned.delete, "delete", erasureOutbox, opts.nowIso);
         const scrub = planned.rows.filter((row) => row.action === "scrub").map((row) => row.qitemId);

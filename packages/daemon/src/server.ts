@@ -1,3 +1,7 @@
+import { html } from "hono/html";
+import { studioEntryLocation } from "./domain/studio-startup.js";
+import { fromThisComputer } from "./routes/require-sender-identity.js";
+import type { ServeConfigState, ServedOrigins } from "./domain/studio-origins.js";
 import { hookBridgeRoutes } from "./routes/hook-bridge.js";
 import type { RunnerChannel } from "./domain/runner-channel.js";
 import { CoreAppJob } from "./domain/core-app-job.js";
@@ -355,6 +359,8 @@ export interface AppDeps {
   filesAllowlist?: import("./domain/files/path-safety.js").AllowlistRoot[];
   /** UI Enhancement Pack v0 — atomic write service (item 4). */
   fileWriteService?: import("./domain/files/file-write-service.js").FileWriteService | null;
+  /** The local Studio Files service (`files.studio_socket`): the roots it serves are saved and versioned through it. */
+  studioFiles?: import("./domain/files/studio-files.js").StudioFilesClient | null;
   /** UI Enhancement Pack v0 — workspace PROGRESS.md indexer (item 1B). */
   progressIndexer?: import("./domain/progress/progress-indexer.js").ProgressIndexer;
   /** Operator Surface Reconciliation v0 — steering composer (item 1). */
@@ -371,6 +377,17 @@ export interface AppDeps {
   enableNodeWebSocket?: boolean;
   /** `ui.enabled`: serve the web UI pages and assets. Off unless true; terminal API routes are independent. */
   webUiEnabled?: boolean;
+  /** Managed local Studio is a separate browser origin; API routes stay on this daemon. */
+  studioEntry?: { state: "starting" | "ready" | "failed" | "stopping"; url?: string; notice?: string; reason?: string; command?: string;
+    /** Ready only: the running UI's loopback address, which a sign-in door forwards to; `url` stays where a person opens Studio. */
+    upstream?: string;
+    /** Ready only: "door" when a sign-in door's settings composed it (studio.environment_file), else "local"; and the launched Apps version. */
+    mode?: "local" | "door"; apps?: { version: string | null } };
+  /** What Core last learned about the owner's Tailscale Serve config for Studio (studio-origins.ts serveWatch); health shows it. */
+  studioServeConfig?: () => ServeConfigState | undefined;
+  /** Addresses already used by the running Studio; health exposes only its UI, never preview slots. */
+  studioServed?: () => ServedOrigins;
+  disableStudioExtension?: (kind: "app" | "provider", id: string) => Promise<{ archived: string; ready: boolean; url?: string }>;
   /** This machine's own extra names for the /api browser boundary (createDaemon wires the
    *  Tailscale MagicDNS self-name lookup). Absent: loopback, IP literals and OS names only. */
   selfNameDiscovery?: () => Promise<string[]>;
@@ -494,6 +511,15 @@ function resolveDefaultUiDistDir(): string {
 export const WEB_UI_OFF_MESSAGE =
   "The OpenRig web UI is off. To turn it on, run `rig config set ui.enabled true`, then stop and start the daemon (`rig daemon stop`, `rig daemon start`).\n";
 
+/** The answer to another computer asking for the classic UI, which is served only on loopback at this address. */
+export function classicUiLocalOnlyMessage(port: string | number): string {
+  return `The classic UI is available only on this computer: open http://127.0.0.1:${port}/classic/ there.\n`;
+}
+
+/** The answer to another computer asking for any other page: no web UI is served to it here. */
+export const WEB_UI_NOT_SERVED_HERE_MESSAGE =
+  "OpenRig's web UI isn't served on this address. Open Studio from this computer, or through your Tailscale Serve address.\n";
+
 function safeResolveUiPath(uiDistDir: string, requestPath: string): string | null {
   const relativePath = requestPath.replace(/^\/+/, "") || "index.html";
   const resolvedPath = nodePath.resolve(uiDistDir, relativePath);
@@ -537,6 +563,8 @@ export function createGuestActivityApp(deps: AppDeps): Hono {
     c.set("queueRepo" as never, deps.queueRepo);
     c.set("rigRepo" as never, deps.rigRepo);
     c.set("streamStore" as never, deps.streamStore);
+    // Studio's address while it's ready: a seat's permission ask then points to the prompt's card in Needs you.
+    c.set("studioUrl" as never, () => deps.studioEntry?.state === "ready" ? deps.studioEntry.url : undefined);
     await next();
   });
   app.route("/api/activity", guestActivityRoutes);
@@ -691,6 +719,8 @@ export function createApp(deps: AppDeps): Hono {
     c.set("wakeResolveService" as never, deps.wakeResolveService);
     c.set("chatRepo" as never, deps.chatRepo);
     c.set("streamStore" as never, deps.streamStore);
+    // Studio's address while it's ready: a seat's permission ask then points to the prompt's card in Needs you.
+    c.set("studioUrl" as never, () => deps.studioEntry?.state === "ready" ? deps.studioEntry.url : undefined);
     c.set("queueRepo" as never, deps.queueRepo);
     c.set("inboxHandler" as never, deps.inboxHandler);
     c.set("outboxHandler" as never, deps.outboxHandler);
@@ -724,6 +754,7 @@ export function createApp(deps: AppDeps): Hono {
     c.set("settingsStore" as never, deps.settingsStore);
     c.set("previewRateLimiter" as never, deps.previewRateLimiter);
     c.set("fileWriteService" as never, deps.fileWriteService);
+    c.set("studioFiles" as never, deps.studioFiles);
     c.set("progressIndexer" as never, deps.progressIndexer);
     c.set("steeringComposer" as never, deps.steeringComposer);
     c.set("missionControlAuditBrowse" as never, deps.missionControlAuditBrowse);
@@ -756,6 +787,7 @@ export function createApp(deps: AppDeps): Hono {
     // hasAssignedWork via attachTerminalActivityAndWork.
     c.set("seatActivityService" as never, deps.seatActivityService);
     c.set("seatStructuralActivityService" as never, deps.seatStructuralActivityService);
+    c.set("seatIdentityReconciler" as never, deps.seatIdentityReconciler);
     c.set("activityHookToken" as never, deps.activityHookToken);
     c.set("hookBridge" as never, deps.hookBridge);
     c.set("serviceOrchestrator" as never, deps.serviceOrchestrator);
@@ -896,8 +928,12 @@ export function createApp(deps: AppDeps): Hono {
         return { backgroundWorkUnavailable: true };
       }
     })();
+    const serveConfig = deps.studioServeConfig?.();
+    const served = deps.studioEntry?.state === "ready" ? deps.studioServed?.() : undefined;
+    const studio = deps.studioEntry ? { studio: { ...deps.studioEntry, ...(serveConfig ? { serveConfig } : {}),
+      ...(served ? { served: { origins: served.origins, publicOrigins: served.publicOrigins } } : {}) } } : {};
     if (!monitor) {
-      return c.json({ status: "ok", ...processIdentity, ...stamp, ...selfHost, ...slowOperations, ...bind, ...stuckSweep, ...wakeLadder, ...terminals, ...backgroundWork });
+      return c.json({ status: "ok", ...processIdentity, ...stamp, ...selfHost, ...slowOperations, ...bind, ...stuckSweep, ...wakeLadder, ...terminals, ...backgroundWork, ...studio });
     }
     const eventLoop = monitor.snapshot();
     return c.json({
@@ -913,10 +949,28 @@ export function createApp(deps: AppDeps): Hono {
       ...wakeLadder,
       ...backgroundWork,
       ...terminals,
+      ...studio,
     });
   });
 
   app.route("/api/rigs", rigsRoutes);
+  app.post("/api/studio/extensions/:kind/:id/disable",
+    authBearerTokenMiddleware({ expectedToken: deps.missionControlBearerToken ?? null }), async c => {
+      const { kind, id } = c.req.param();
+      // The route accepts one extension name, never a path outside its workspace.
+      if ((kind !== "app" && kind !== "provider") || !id || id === "." || id === ".." || /[\\/\0]/.test(id)) {
+        return c.json({ error: "invalid_extension", message: "Use an app or provider and its extension name." }, 400);
+      }
+      if (!deps.disableStudioExtension) return c.json({ error: "studio_not_configured", message: "Managed Studio is not configured on this daemon." }, 503);
+      try { return c.json(await deps.disableStudioExtension(kind, id)); }
+      catch (error) {
+        const missing = (error as NodeJS.ErrnoException).code === "ENOENT";
+        return c.json({ error: "studio_extension_recovery_failed",
+          message: missing ? `This Studio has no ${kind} extension named "${id}".` : error instanceof Error ? error.message : String(error) },
+          missing ? 404 : 500);
+      }
+    });
+
   app.route("/api/rigs/:rigId/delivery-drain", rigDeliveryDrainRoutes);
   app.get("/api/operations/capabilities", (c) => c.json({ contract: OPERATION_CONTRACT, kinds: OPERATION_KINDS }));
   app.get("/api/team-operations/capabilities", (c) => c.json(teamOperationsCapabilities()));
@@ -998,7 +1052,7 @@ export function createApp(deps: AppDeps): Hono {
   app.route("/api/hook-bridge", hookBridgeRoutes);
   app.route("/api/rigs/:rigId/chat", chatRoutes());
   app.route("/api/stream", streamRoutes());
-  app.route("/api/queue", queueRoutes());
+  app.route("/api/queue", queueRoutes({ operatorToken: deps.missionControlBearerToken ?? null }));
   app.route("/api/queue-transfer", queueTransferRoutes({ db: deps.rigRepo.db, repo: deps.queueRepo,
     bearerToken: deps.missionControlBearerToken ?? null }));
   app.route("/api/workspace", workspaceRoutes());
@@ -1080,8 +1134,9 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   const uiDistDir = deps.uiDistDir ?? resolveDefaultUiDistDir();
-  const uiIndexPath = nodePath.join(uiDistDir, "index.html");
+  const uiIndexPath = nodePath.resolve(uiDistDir, "index.html");
   const hasUiBundle = !!uiDistDir && fs.existsSync(uiIndexPath);
+  let studioNoticeShown: AppDeps["studioEntry"];
 
   app.get("*", (c) => {
     const requestPath = c.req.path;
@@ -1095,26 +1150,65 @@ export function createApp(deps: AppDeps): Hono {
       return c.text(WEB_UI_OFF_MESSAGE, 404);
     }
 
-    if (!hasUiBundle) {
-      return c.notFound();
+    // Whether this computer asked: the request's TCP peer, never its Host header, which the client writes. A local proxy
+    // relaying someone else's request adds a forwarding header, so it isn't this computer. Nor is an in-process request,
+    // which has no socket.
+    const socket = (c.env as { incoming?: { socket?: { remoteAddress?: string; localPort?: number } } } | undefined)?.incoming?.socket;
+    const thisComputer = fromThisComputer(c);
+    const { search, port } = new URL(c.req.url);
+
+    // The classic UI has its own address and is served only to this computer.
+    if (requestPath === "/classic" || requestPath.startsWith("/classic/")) {
+      if (!thisComputer) return c.text(classicUiLocalOnlyMessage(socket?.localPort ?? port), 403);
+      if (requestPath === "/classic") return c.redirect(`/classic/${search}`, 302);
+      if (!hasUiBundle) return c.notFound();
+      const filePath = requestPath.slice("/classic".length);
+      const requestedFile = safeResolveUiPath(uiDistDir, filePath);
+      // index.html goes out below, with the token, whichever address names it.
+      if (requestedFile && requestedFile !== uiIndexPath && fs.existsSync(requestedFile) && fs.statSync(requestedFile).isFile()) {
+        return fileResponse(requestedFile);
+      }
+      if (isUiAssetRequestPath(filePath)) return c.notFound();
+      return c.html(classicUiIndex());
     }
 
-    const requestedFile = safeResolveUiPath(uiDistDir, requestPath);
-    if (requestedFile && fs.existsSync(requestedFile) && fs.statSync(requestedFile).isFile()) {
-      return fileResponse(requestedFile);
+    if (!thisComputer) return c.text(WEB_UI_NOT_SERVED_HERE_MESSAGE, 404);
+
+    if (deps.studioEntry) {
+      const location = deps.studioEntry.url && studioEntryLocation(c.req.url, deps.studioEntry.url);
+      const local = ["127.0.0.1", "localhost", "[::1]"].includes(new URL(c.req.url).hostname);
+      if (local) {
+        if (deps.studioEntry.state === "ready" && location) {
+          // What Core changed to get Studio ready is shown once, with a link on; later visits go straight there. /healthz keeps it.
+          if (!deps.studioEntry.notice || studioNoticeShown === deps.studioEntry) return c.redirect(location, 302);
+          studioNoticeShown = deps.studioEntry;
+          return c.html(html`<!doctype html><meta charset="utf-8"><title>OpenRig Studio</title><p>${deps.studioEntry.notice}</p><p><a href="${location}">Open Studio</a></p>`);
+        }
+        // A retry's start still carrying the last failure's reason shows that failure, so the page doesn't flip between tries.
+        return c.text(deps.studioEntry.state === "stopping"
+          ? "Studio is stopping. Reload after OpenRig starts again."
+          : deps.studioEntry.state === "failed" || deps.studioEntry.reason
+          ? (deps.studioEntry.notice ? `${deps.studioEntry.notice}\n` : "") + (deps.studioEntry.reason
+            ? `Studio is unavailable. ${deps.studioEntry.reason}${deps.studioEntry.command ? `\nRun: ${deps.studioEntry.command}` : ""}`
+            : "Studio is unavailable. See the daemon log.")
+          : (deps.studioEntry.notice ? `${deps.studioEntry.notice}\n` : "") + "Studio is starting. Reload this page shortly.", 503);
+      }
+      // A loopback peer naming another host (something in between forwarded it) isn't sent on to Studio and gets no page here.
+      return c.text(WEB_UI_NOT_SERVED_HERE_MESSAGE, 404);
     }
 
-    if (isUiAssetRequestPath(requestPath)) {
-      return c.notFound();
-    }
+    // No packaged Studio (a source checkout, say): the classic UI at the same path.
+    return hasUiBundle ? c.redirect(`/classic${requestPath}${search}`, 302) : c.notFound();
+  });
 
+  /** The classic UI's index.html with the terminal token added, as the UI expects. */
+  function classicUiIndex(): string {
     const indexHtml = fs.readFileSync(uiIndexPath, "utf-8");
     const tokenScript = deps.terminalBearerToken
       ? `<script>if(!window.localStorage.getItem("openrig.terminalBearerToken"))window.localStorage.setItem("openrig.terminalBearerToken",${JSON.stringify(deps.terminalBearerToken)})</script>`
       : "";
-    const injected = tokenScript ? indexHtml.replace("</head>", `${tokenScript}</head>`) : indexHtml;
-    return c.html(injected);
-  });
+    return tokenScript ? indexHtml.replace("</head>", `${tokenScript}</head>`) : indexHtml;
+  }
 
   return app;
 }

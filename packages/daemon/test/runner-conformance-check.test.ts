@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
+import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
+import { shellQuote } from "../src/adapters/shell-quote.js";
 import { CHECK, LATE_TIMERS, check, failing, hasTmux, scaledClock } from "./helpers/runner-conformance.js";
 
 // The contract as a whole, wrapper support, advisory results, declared skips and tolerance of slow machines. Each break
@@ -125,6 +129,89 @@ describe.skipIf(!hasTmux)("the runner conformance check", () => {
     const { code, report } = await check(["--cases", "2", ...clock.args], " --interrupt-delay 4000", [], 90_000, clock.env);
     expect(failing(report)).toEqual([]);
     expect(report.results.map((r) => [r.id, r.status])).toEqual([["2", "pass"]]);
+    expect(code).toBe(0);
+  }, 90_000);
+
+  // A refusal's Notification/permission_prompt may arrive late in the window case 4 accepts it in (the per-step bound,
+  // 8 s here). This runner sends it 6 s after the refusal, past the 4 s the /abort cell's turn used to stay open, so the
+  // cell must still reach a live turn and check that /abort sends session/cancel.
+  it("passes case 4 for a runner whose permission_prompt arrives late in its window, and still checks the cancellation", async () => {
+    const clock = scaledClock();
+    const { code, report } = await check(["--cases", "4", ...clock.args], " --notify-delay 6000", [], 90_000, clock.env);
+    expect(failing(report)).toEqual([]);
+    const cancel = report.results[0]?.checks.find((c) => c.name === "denied_by_seat, then /abort: /abort sends session/cancel");
+    expect(cancel?.ok).toBe(true);
+    expect(report.results.map((r) => [r.id, r.status])).toEqual([["4", "pass"]]);
+    expect(code).toBe(0);
+  }, 90_000);
+
+  // The refusal is held from the moment it's answered. A runner that posts its turn's Stop and only then, late, the
+  // permission_prompt broke that hold before the notification arrived, so the hold check must still catch it.
+  it("catches a turn-end Stop sent before a late permission_prompt in case 4", async () => {
+    const clock = scaledClock();
+    const { code, report } = await check(["--cases", "4", ...clock.args], " --break stop-before-late-notification --notify-delay 6000", [], 90_000, clock.env);
+    const result = report.results.find((r) => r.id === "4")!;
+    expect(result.status).toBe("fail");
+    expect(result.checks.filter((c) => !c.ok).map((c) => c.name)).toContainEqual("denied_by_seat: no idle Stop or beat while holding that attention");
+    expect(code).toBe(1);
+  }, 90_000);
+
+  it("keeps answering permissions and observing withdrawal while tmux commands are slow", async () => {
+    const bin = mkdtempSync(join(tmpdir(), "runner-check-slow-tmux-"));
+    const realTmux = spawnSync("sh", ["-c", "command -v tmux"], { encoding: "utf8" }).stdout.trim();
+    expect(realTmux).not.toBe("");
+    // Delayed process completion must not block the check's own HTTP stand-in. The scaled clock and every bound stay
+    // unchanged, including case 4's 2 s response limit and case 4b's late-answer/withdrawal checks.
+    writeFileSync(join(bin, "tmux"), `#!/bin/sh\nsleep 0.12\nexec ${shellQuote(realTmux)} "$@"\n`, { mode: 0o755 });
+    const clock = scaledClock();
+    try {
+      const { code, report } = await check(["--cases", "4,4b", ...clock.args], " --startup-idle 0 --accepted-delay 4000", [], 90_000,
+        { ...clock.env, PATH: `${bin}${delimiter}${process.env.PATH ?? ""}` });
+      expect(failing(report)).toEqual([]);
+      expect(report.results.map(r => [r.id, r.status])).toEqual([["4", "pass"], ["4b", "pass"]]);
+      expect(code).toBe(0);
+    } finally { rmSync(bin, { recursive: true, force: true }); }
+  }, 90_000);
+
+  it("keeps long reads awake when a scripted answer timer fires before its deadline", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "runner-check-early-answer-"));
+    const timers = join(dir, "early-timers.cjs");
+    // Fire the stand-in's 300 ms answer timers early. A pending reply must not consume the only wake for that answer.
+    writeFileSync(timers, "const original = setTimeout;\nglobalThis.setTimeout = (fn, ms, ...rest) => original(fn, ms === 300 ? 100 : ms, ...rest);\n");
+    try {
+      const { code, report } = await check(["--cases", "4b"], "", ["--require", timers]);
+      expect(failing(report)).toEqual([]);
+      expect(report.results.map(r => [r.id, r.status])).toEqual([["4b", "pass"]]);
+      expect(code).toBe(0);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }, 90_000);
+
+  it("still rejects an answer slower than 2 s when the per-step wait is longer", async () => {
+    const { code, report } = await check(["--cases", "4", "--wait-ms", "16000"], " --permission-delay 2500");
+    expect(report.results[0]?.status).toBe("fail");
+    expect(report.results[0]?.checks.filter(c => !c.ok).map(c => c.name))
+      .toContain("404: it's answered at once (within 2 s)");
+    expect(code).toBe(1);
+  }, 90_000);
+
+  // A runner's startup idle report can arrive before its accepted post for the first prompt has. Case 4b's pending ask
+  // counts idle Stops from that accepted post, in the runner's order, so it waits for the post rather than counting the
+  // startup report as an idle Stop while the ask waits.
+  it("passes case 4b for a runner whose accepted post arrives after its startup idle report and the ask", async () => {
+    const clock = scaledClock();
+    const { code, report } = await check(["--cases", "4b", ...clock.args], " --startup-idle 0 --accepted-delay 4000", [], 90_000, clock.env);
+    expect(failing(report)).toEqual([]);
+    expect(report.results.map((r) => [r.id, r.status])).toEqual([["4b", "pass"]]);
+    expect(code).toBe(0);
+  }, 90_000);
+
+  // A runner may report idle at startup, and a slow first request can deliver that report after the refusal. It was made
+  // before the turn's prompt, not while holding the refusal, so case 4 must still pass.
+  it("passes case 4 for a runner whose startup idle report arrives after the refusal", async () => {
+    const clock = scaledClock();
+    const { code, report } = await check(["--cases", "4", ...clock.args], " --startup-idle 3000", [], 90_000, clock.env);
+    expect(failing(report)).toEqual([]);
+    expect(report.results.map((r) => [r.id, r.status])).toEqual([["4", "pass"]]);
     expect(code).toBe(0);
   }, 90_000);
 

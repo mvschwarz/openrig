@@ -12,10 +12,12 @@ import { fetchWithTimeout } from "../fetch-with-timeout.js";
 import { daemonFetch } from "../daemon-transport.js";
 import { personRegistrationOffer } from "../person-registration-offer.js";
 import { daemonExposure, daemonListenerBearerWarning, daemonListenerLines, interfacesWhenLocal } from "../daemon-listener-diagnostics.js";
+import { DAEMON_RESTART_HINT } from "../daemon-restart-hint.js";
 import { networkInterfaces } from "node:os";
 import { ensureDefaultWorkspace } from "@openrig/daemon/instance-initialization";
 import {
   startDaemon,
+  waitForStudioReady,
   stopDaemon,
   getDaemonStatus,
   pendingStartEndpoint,
@@ -144,8 +146,9 @@ export function realDeps(): LifecycleDeps {
         consumeResponse: async (response) => { body = await response.text(); },
       });
       // Read the finite health body inside the deadline, then expose its cached JSON to lifecycle evidence readers.
-      // The status too: an entrance's redirect (not followed) is told apart from the daemon's own failure.
-      return { ok: res.ok, status: res.status, json: async () => JSON.parse(body) as unknown };
+      // The status too: an entrance's redirect (not followed) is told apart from the daemon's own failure, and a sign-in door marks
+      // its own 401 (x-openrig-front-door).
+      return { ok: res.ok, status: res.status, frontDoor: res.headers.has("x-openrig-front-door"), json: async () => JSON.parse(body) as unknown };
     },
     isPortOccupied: (host, port) => new Promise((resolve) => {
       const server = createServer();
@@ -343,6 +346,19 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
           console.log(`Daemon started on port ${state.port} (pid ${state.pid})`);
           console.log(`Bearer checks, from this start's environment: ${bearerChecksPhrase(state.bearerChecks)}.`);
         }
+        // Either way a daemon is running: say whether its Studio is ready, and why not when it isn't.
+        const studio = await waitForStudioReady(
+          `http://${formatDaemonHostForUrl(state.host ?? "127.0.0.1")}:${state.port}`, getDeps(),
+        );
+        if (studio.state === "ready") console.log(`Studio ready at ${studio.url}${studio.notice ? `\n${studio.notice}` : ""}`);
+        else if (studio.state !== "not-configured") {
+          const what = studio.state === "starting" ? "is still starting" : studio.state === "failed" ? "could not start" : studio.state === "stopping" ? "is stopping" : "readiness could not be confirmed";
+          // What Core already changed (a rollback) comes first, then why Studio still can't start.
+          console.error((studio.notice ? `${studio.notice}\n` : "") + (studio.reason
+            ? `Core is running, but Studio ${what}. ${studio.reason}${studio.command ? `\nRun: ${studio.command}` : ""}\nCore remains available.`
+            : `Core is running, but Studio ${what}. See the daemon log for its result; Core remains available.`));
+          process.exitCode = 1;
+        }
         // The daemon leaves a workspace.root that holds a project of its own as it is, and its log says so; so does this
         // output, from the same read-only check.
         const workspace = ensureDefaultWorkspace({ root: config.workspace.root, dryRun: true });
@@ -356,7 +372,7 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
         // know whether the kernel itself reached ready. Operators who
         // need a kernel-ready signal opt in here.
         if (opts.waitForKernel) {
-          const { waitForKernelReady, skippedKernelMessage, kernelEntranceMessage } = await import("../daemon-lifecycle.js");
+          const { waitForKernelReady, skippedKernelMessage, kernelEntranceMessage, kernelStartupFailed } = await import("../daemon-lifecycle.js");
           const { attentionLines, checkKernelAttention } = await import("../seat-attention.js");
           const { DaemonClient } = await import("../client.js");
           const timeoutMs = opts.waitForKernelMs && /^\d+$/.test(opts.waitForKernelMs)
@@ -382,7 +398,7 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
           } else {
             // Honest 3-part error per banked discipline.
             console.error(
-              `Error: kernel did not reach ready / partial_ready within ${timeoutMs}ms.\n` +
+              (kernelStartupFailed(result.kernelState) ? "Error: kernel failed to start.\n" : `Error: kernel did not reach ready / partial_ready within ${timeoutMs}ms.\n`) +
                 `Reason: kernel_state=${result.kernelState ?? "unknown"}` +
                 (result.detail ? `; ${result.detail}` : "") +
                 "\n" +
@@ -438,7 +454,7 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
                 + `utilization ${(el.utilization * 100).toFixed(0)}%, last-tick age ${el.lastTickAgeMs.toFixed(0)}ms`,
               );
             }
-            console.log("  Recovery: restart the daemon only (`rig daemon stop && rig daemon start`) — this preserves the tmux seats.");
+            console.log(`  Recovery: restart the daemon only (${DAEMON_RESTART_HINT}) — this preserves the tmux seats.`);
           } else {
             console.log(`Daemon running on port ${status.port}${pidSuffix}`);
           }
@@ -478,6 +494,10 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
             // The entrance's own redirect (a sign-in for an expired pass, typically) says nothing about the daemon behind it.
             console.log(`Daemon state UNVERIFIED — OPENRIG_URL's entrance answered /healthz with a redirect (HTTP ${status.entranceRedirect}), not followed, so the daemon behind it wasn't checked (this is NOT evidence the daemon is down).`);
             console.log("  Fix: the pass in OPENRIG_HEADERS_FILE has likely expired. Renew it, then run rig daemon status again.");
+          } else if (status.entranceRefusal) {
+            // A 401 for /healthz isn't the daemon's (it doesn't refuse /healthz), so the daemon behind it wasn't checked: no restart advice.
+            console.log(`Daemon state UNVERIFIED — /healthz at OPENRIG_URL was ${status.entranceRefusal}. The daemon behind it wasn't checked (this is NOT evidence the daemon is down).`);
+            console.log("  Fix: renew the pass in OPENRIG_HEADERS_FILE, then run rig daemon status again.");
           } else if (status.headersFileProblem) {
             // OPENRIG_URL's entrance wasn't probed: its headers file couldn't be read, and a probe without them would mislead.
             console.log("Daemon state UNVERIFIED — OPENRIG_HEADERS_FILE couldn't be read, so OPENRIG_URL wasn't checked (this is NOT evidence the daemon is down).");

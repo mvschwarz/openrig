@@ -37,7 +37,8 @@ interface BrowserSource { id: string; state: State; path: string | null; detail:
 /** Names are presentation policy, never a second setting registry or resolver. */
 const PATHS = new Set(["db.path", "transcripts.path", "workspace.root", "workspace.slices_root",
   "workspace.steering_path", "workspace.specs_root", "workspace.projects_root", "workspace.catalog_path",
-  "topology.root", "context.root", "skills.root", "policies.claude_compaction.message_file_path", "policies.claude_compaction.preparation_root"]);
+  "topology.root", "context.root", "skills.root", "policies.claude_compaction.message_file_path", "policies.claude_compaction.preparation_root",
+  "files.studio_socket"]);
 const IDENTITIES = new Set(["daemon.host", "host.name", "host.selected", "context.system_world",
   "ui.timezone", "agents.advisor_session", "agents.operator_session", "workspace.operator_seat_name",
   "workflow.exception_routing", "policies.idle_gate_qitem.auto_register", "terminal.tmux_server"]);
@@ -98,12 +99,13 @@ function sourceFile(file: string): { state: State; bytes: string | null } {
 }
 /** The keys whose guidance below says a daemon restart or startup applies them. The browser test ties this to that text. */
 const DAEMON_RESTART_KEYS = new Set([
-  "terminal.tmux_server", "retention.enabled", "daemon.seat_poll_interval_ms", "daemon.identity_poll_interval_ms",
-  "daemon.allowed_hosts", "daemon.allowed_origins",
+  "terminal.tmux_server", "retention.enabled",
+  "daemon.allowed_hosts", "daemon.allowed_origins", "files.studio_socket",
 ]);
 function application(key: string): string {
-  if (key === "daemon.seat_poll_interval_ms" || key === "daemon.identity_poll_interval_ms") return "Read once at daemon startup; restart the daemon to apply.";
+  if (key === "daemon.seat_poll_interval_ms" || key === "daemon.identity_poll_interval_ms") return "Applied by the running daemon within about a second of a saved change, unless the daemon's environment sets it; rig ps --resources shows the cadence in use.";
   if (key === "daemon.allowed_hosts" || key === "daemon.allowed_origins") return "Read once at daemon startup; restart the daemon to apply. OPENRIG_ALLOWED_HOSTS / OPENRIG_ALLOWED_ORIGINS win whenever set, even empty.";
+  if (key === "files.studio_socket") return "Read once at daemon startup; restart the daemon to apply. Empty: no Studio Files service, so every root is saved by Core.";
   if (key === "daemon.start_readiness_wait_seconds") return "Read by each later daemon start (rig daemon start, rig start, rig up, the TUI); the running daemon doesn't use it.";
   if (key === "terminal.tmux_server") return "Selected at daemon restart; surviving sessions keep their previous server until deliberately stopped. See terminal status for the effective choice.";
   if (key === "ui.terminal.max_live_terminals") return "Legacy web client; unset resolver value, consumer fallback 2. No TUI limit implied.";

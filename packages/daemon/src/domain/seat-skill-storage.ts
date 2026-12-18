@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { resourceDirectoryPath, resourceIdFromDirectoryName } from "./resource-directory-name.js";
+import { isGitMetadataPath } from "./resource-file-path.js";
 import fs from "node:fs";
 import nodePath from "node:path";
 import { getOpenRigHome } from "../openrig-compat.js";
@@ -380,6 +381,7 @@ export function seatSkillDiffers(source: string, target: string): boolean {
     const walk = (dir: string) => {
       for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
         const full = nodePath.join(dir, entry.name);
+        if (isGitMetadataPath(nodePath.relative(root, full))) continue;
         if (entry.isDirectory()) walk(full);
         else if (entry.isFile()) out.set(nodePath.relative(root, full), sha256(fs.readFileSync(full)));
       }
@@ -964,7 +966,7 @@ export function followSeatSkills(paths: SeatSkillPaths, today: SeatSkillSelectio
       }
       let tree: Array<{ rel: string; bytes: Buffer; mode: number }>;
       try {
-        const sourceFiles = filesBelow(sourceDir);
+        const sourceFiles = filesBelow(sourceDir).filter(rel => !isGitMetadataPath(rel));
         if (!sourceFiles.includes("SKILL.md")) throw new Error("no SKILL.md");
         tree = sourceFiles.map((rel) => {
           const file = nodePath.join(sourceDir, rel);

@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { hostCommand } from "../src/commands/host.js";
 import { HomeDialer } from "../../daemon/src/domain/hosts/home-dialer.js";
 import { hostsRoutes } from "../../daemon/src/routes/hosts.js";
+import type { HumanFragment } from "../../daemon/src/domain/gateway/human-registry.js";
 
 it.each([0, -60_000])("prints this approved attempt with daemon clock offset %i ms", async offset => {
   const dir = mkdtempSync(join(tmpdir(), "dial-home-clock-"));
@@ -22,7 +23,9 @@ it.each([0, -60_000])("prints this approved attempt with daemon clock offset %i 
     dial: async () => {},
   });
   const app = new Hono();
-  app.route("/api/hosts", hostsRoutes({ bearerToken: "test-operator", homeDialer: dialer }));
+  app.route("/api/hosts", hostsRoutes({ bearerToken: "test-operator", homeDialer: dialer,
+    // A person here approves the pairing: linking checks for one before it dials.
+    humanRegistry: () => ({ ok: true, entities: [{ entityId: "ada", address: "ada@external", class: "human" } as HumanFragment] }) }));
   const server = serve({ fetch: app.fetch, hostname: "127.0.0.1", port: 0 });
   if (!server.listening) await new Promise<void>(resolve => server.once("listening", resolve));
   try {

@@ -1,11 +1,11 @@
 import { SessionRegistry } from "./session-registry.js";
 import { resolveEscalationOwner, hasConsumedEscalationHop } from "./escalation-owner.js";
-import { isTypedGateBlocker } from "./queue-blocker.js";
+import { isTypedGateBlocker } from "@openrig/work-rules/queue-blocker";
 import type Database from "better-sqlite3";
 import { resolvePickupThresholdMinutes } from "./queue-pickup.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
 import type { ArbitratedSeatState } from "./activity-taxonomy.js";
-import { nextDueAt } from "./watchdog-due.js";
+import { isoOrNull, nextDueAt } from "./watchdog-due.js";
 import { isQueueOnlyDeliveryCode } from "./watchdog-history-log.js";
 import type { WatchdogJob } from "./watchdog-jobs-repository.js";
 import { readWithCurrentParkBoundary } from "./current-park-arm.js";
@@ -20,11 +20,16 @@ export const NO_TIMED_BACKSTOP = "UNVERIFIED: no timed backstop";
 // This module's statements are prepared once per connection and reused (`db/reused-statement.ts`).
 export { reusedStatement };
 
-/** Keep both reads' meaning identical. Compare with the immediately preceding row, including fired wakes,
- * before excluding bookkeeping. The existing (qitem_id, transition_id) index serves both newest-first reads
+/** Compare with the immediately preceding row, including fired wakes, before excluding bookkeeping.
+ * Inbox scans can also see new observations on rows whose tag lets intake fold work into them.
+ * The existing (qitem_id, transition_id) index serves both newest-first reads
  * and predecessor lookups; no history-wide window is needed. A long excluded tail still has to be visited. */
-function meaningfulTransitionPredicate(hasWakes: boolean): string {
+function meaningfulTransitionPredicate(hasWakes: boolean, includeIntakeUpdates = false): string {
   return `(t.actor_session NOT IN ('watchdog@system', 'wake-ladder@system', 'daemon@kernel', 'daemon@system')
+    ${includeIntakeUpdates ? `OR (t.actor_session = 'daemon@kernel'
+      AND t.transition_note GLOB 'Stream observation added: *'
+      AND EXISTS (SELECT 1 FROM queue_items q, json_each(q.tags) tag
+        WHERE q.qitem_id = t.qitem_id AND tag.value = ?))` : ""}
     OR t.state IS NOT (SELECT p.state FROM queue_transitions p
       WHERE p.qitem_id = t.qitem_id AND p.transition_id < t.transition_id ORDER BY p.transition_id DESC LIMIT 1))
     ${hasWakes ? "AND NOT EXISTS (SELECT 1 FROM queue_transition_wakes w WHERE w.transition_id = t.transition_id AND w.phase = 'fired')" : ""}`;
@@ -59,7 +64,7 @@ export function lastInboxCheckInAt(db: Database.Database, session: string): stri
 
 /** lastMeaningfulTransition for many rows in one read: one indexed newest-first lookup per requested id.
  * Every requested id is a key of the result; an id without a meaningful transition maps to null. */
-export function lastMeaningfulTransitionMany(db: Database.Database, ids: readonly string[]): Map<string, { id: number; at: string } | null> {
+export function lastMeaningfulTransitionMany(db: Database.Database, ids: readonly string[], options?: { inboxIntakeTag: string }): Map<string, { id: number; at: string } | null> {
   const unique = [...new Set(ids)];
   const out = new Map<string, { id: number; at: string } | null>(unique.map((id) => [id, null]));
   if (unique.length === 0) return out;
@@ -68,9 +73,9 @@ export function lastMeaningfulTransitionMany(db: Database.Database, ids: readonl
   const rows = reusedStatement(db, `SELECT found.qitem_id, found.transition_id, found.ts
     FROM json_each(?) requested JOIN queue_transitions found ON found.transition_id = (
       SELECT t.transition_id FROM queue_transitions t
-      WHERE t.qitem_id = requested.value AND ${meaningfulTransitionPredicate(hasWakes)}
+      WHERE t.qitem_id = requested.value AND ${meaningfulTransitionPredicate(hasWakes, options !== undefined)}
       ORDER BY t.transition_id DESC LIMIT 1
-    )`).all(JSON.stringify(unique)) as Array<{ qitem_id: string; transition_id: number; ts: string }>;
+    )`).all(JSON.stringify(unique), ...(options ? [options.inboxIntakeTag] : [])) as Array<{ qitem_id: string; transition_id: number; ts: string }>;
   for (const row of rows) out.set(row.qitem_id, { id: row.transition_id, at: row.ts });
   return out;
 }
@@ -246,9 +251,14 @@ export function readWaitingView(db: Database.Database, id: string, readActivity?
     const timerDue = timer ? nextDueAt({ policy: timer.policy, specYaml: timer.spec_yaml, registeredAt: timer.registered_at,
       intervalSeconds: timer.interval_seconds, scanIntervalSeconds: timer.scan_interval_seconds, lastEvaluationAt: timer.last_evaluation_at }) : null;
     const liveBlocker = blocker && ["pending", "in-progress", "blocked"].includes(blocker.state);
+    // A cadence stored too long for a Date (written before updates were bounded) has no due time to show: it reads as
+    // unknown and says why, and the view stays readable.
+    const timerDueAt = timer ? isoOrNull(timerDue ?? Date.now()) : null;
     view.nextBackstop = timer ? {
-      owner: row.destination_session, mechanism: `watchdog:${timer.job_id}`, intervalSeconds: timer.interval_seconds,
-      dueAt: new Date(timerDue ?? Date.now()).toISOString(),
+      owner: row.destination_session, intervalSeconds: timer.interval_seconds, dueAt: timerDueAt,
+      mechanism: timerDueAt === null
+        ? `watchdog:${timer.job_id} (due time unknown: its ${timer.scan_interval_seconds ?? timer.interval_seconds}s cadence reaches past the latest date a timer can hold)`
+        : `watchdog:${timer.job_id}`,
     } :{ owner: liveBlocker ? blocker.destination_session : row.destination_session, mechanism: liveBlocker ? "blocker-transition / queue-stuck-sweep" : NO_TIMED_BACKSTOP, dueAt: null, intervalSeconds: liveBlocker ? sweepInterval : null };
     if (timer) {
       let notice: { at: string; deliveryStatus: string } | undefined;

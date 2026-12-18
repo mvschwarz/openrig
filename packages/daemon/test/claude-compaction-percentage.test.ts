@@ -7,6 +7,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ContextUsageStore } from "../src/domain/context-usage-store.js";
+import { SessionRegistry } from "../src/domain/session-registry.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
@@ -36,6 +37,7 @@ describe("Claude compaction percentage telemetry", () => {
     const repo = new RigRepository(db);
     const rig = repo.createRig("compaction-roundtrip");
     const node = repo.addNode(rig.id, "dev.lead", { runtime: "claude-code" });
+    new SessionRegistry(db).registerSession(node.id, "dev-lead@test", "initial", "generation-1");
     const sample = collect("2.1.336");
     // The sidecar stays Claude's own reading: the status line throttle compares against it.
     expect(sample.context_window.used_percentage).toBe(69);

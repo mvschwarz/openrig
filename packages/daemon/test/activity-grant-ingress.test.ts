@@ -565,6 +565,17 @@ describe("credential-bound observation-only reports", () => {
     expect(f.db.prepare("SELECT COUNT(*) AS n FROM events WHERE type='agent.session_identity'").get()).toEqual({ n: 1 });
   });
 
+  it.runIf(process.platform === "win32")("keeps Windows OMP observations with punctuation and an observation-only format character", async () => {
+    const f = runner("omp", 0);
+    const nativeRef = "C:\\Users\\O'Neil\\Program Files (x86)\\state+,\\sessions\\turn.jsonl";
+    const observations = { session: { nativeRef: nativeRef.replace("turn", "turn\u200D") }, model: { id: "reported-model" }, context: { inputTokens: 11 } };
+    expect((await f.post(f.grant.token, f.report(1, observations))).status).toBe(200);
+    expect(JSON.parse(f.reports()[0]!.payload).observations).toEqual(observations);
+    expect(f.db.prepare("SELECT resume_token FROM sessions WHERE id=?").get(f.row.id)).toEqual({ resume_token: null });
+    expect((await f.post(f.grant.token, f.report(2, { session: { nativeRef } }))).status).toBe(200);
+    expect(f.db.prepare("SELECT resume_token FROM sessions WHERE id=?").get(f.row.id)).toEqual({ resume_token: nativeRef });
+  });
+
   it("requires actual bound authority, run ID, sequence and time; preserves legacy hook behavior", async () => {
     const f = runner();
     const valid = f.report(1, { model: { id: "model" } });

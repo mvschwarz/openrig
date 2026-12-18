@@ -8,6 +8,7 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { createStuckSweepStatus, runStuckSweep, STUCK_SWEEP_FINDING_TAG } from "../src/domain/queue-stuck-sweep.js";
 import { seatEvidenceReader, type SeatEvidence } from "../src/domain/seat-evidence.js";
 import type { ContextUsage } from "../src/domain/types.js";
+import { SessionRegistry } from "../src/domain/session-registry.js";
 import { ContextUsageStore } from "../src/domain/context-usage-store.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
@@ -107,8 +108,9 @@ describe("#331: a stall finding names the evidence already held about its seat",
       ["other-seat", "retained", "node-2"], ["delivered", "delivered", "node-1"]]) {
       insert.run(id, physical, new Date().toISOString(), state, JSON.stringify({ nodeId }));
     }
+    new SessionRegistry(db).mintOccupantTenure("node-1", "initial", null, "live-generation");
     const store = new ContextUsageStore(db, { stateDir: "." });
-    store.persist("node-1", usage({ sessionName: physical, sampledAt: new Date().toISOString(), usedPercentage: 0,
+    store.persist("node-1", usage({ occupantGeneration: "live-generation", sessionName: physical, sampledAt: new Date().toISOString(), usedPercentage: 0,
       remainingPercentage: 100, transcriptPath: "PRIVATE_TRANSCRIPT_SENTINEL" }));
     const body = await stalledFindingBody(seatEvidenceReader(db, store));
     expect(body).toContain(`- messages held for it: 2 (rig seat held-messages ${SEAT})`);
@@ -121,11 +123,12 @@ describe("#331: a stall finding names the evidence already held about its seat",
     db.prepare("INSERT INTO rigs (id, name) VALUES ('rig-1', 'r')").run();
     db.prepare("INSERT INTO nodes (id, rig_id, logical_id) VALUES ('node-1', 'rig-1', 'worker')").run();
     db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES ('s-1', 'node-1', ?, 'running')").run(SEAT);
-    const store = new ContextUsageStore(db, { stateDir: ".", resolveOccupantBootAt: () => "2026-11-26T12:00:00Z" });
+    new SessionRegistry(db).mintOccupantTenure("node-1", "initial", null, "live-generation");
+    const store = new ContextUsageStore(db, { stateDir: "." });
     const read = seatEvidenceReader(db, store);
     store.persist("node-1", usage({ sessionName: "different@r", sampledAt: "2026-11-26T13:00:00Z", usedPercentage: 99 }));
     expect(read(SEAT)?.context).toMatchObject({ availability: "unknown", reason: "session_mismatch", usedPercentage: null });
-    store.persist("node-1", usage({ sampledAt: "2026-11-26T11:00:00Z", usedPercentage: 99 }));
+    store.persist("node-1", usage({ occupantGeneration: "retired-generation", sampledAt: "2026-11-26T11:00:00Z", usedPercentage: 99 }));
     expect(read(SEAT)?.context).toMatchObject({ availability: "unknown", reason: "stale_generation", usedPercentage: null });
   });
 

@@ -1,0 +1,17 @@
+{
+  "release": {
+    "upgradeFrom": [],
+    "customerOwned": ["studio.json", "extensions", "project", "data"]
+  },
+  "sdk": {
+    "package": "@openrig/studio",
+    "rev": "b4ed0938cf94b0e1bfaef1a794f6bb1ed069219f"
+  },
+  "apps": {
+    "package": "@openrig/studio-apps",
+    "rev": "e92b110874a886dd0699ed0bcd56a4e8e3e94502",
+    "apps": ["files", "content", "terminal", "accounts"],
+    "requires": { "studioSdk": ">=0.9.0-pre.5 <0.10.0" },
+    "runtime": { "openrigCore": ">=0.8.0" }
+  }
+}

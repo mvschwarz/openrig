@@ -6,6 +6,7 @@ import { Hono } from "hono";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
@@ -31,7 +32,7 @@ afterEach(() => {
 async function fixture() {
   const home = mkdtempSync(join(tmpdir(), "cross-answer-"));
   const dbPath = join(home, "queue.sqlite");
-  const db = new Database(dbPath); migrate(db, ALL_MIGRATIONS); const bus = new EventBus(db);
+  const db = createDb(dbPath); migrate(db, ALL_MIGRATIONS); const bus = new EventBus(db);
   const acknowledgements: string[] = [];
   const nudges: Array<{ session: string; text: string }> = [];
   const repo = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => registry,

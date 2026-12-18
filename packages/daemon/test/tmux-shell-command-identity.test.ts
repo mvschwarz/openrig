@@ -1,7 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import Database from "better-sqlite3";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import type Database from "better-sqlite3";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
@@ -9,6 +7,7 @@ import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { Reconciler } from "../src/domain/reconciler.js";
 import { NodeLauncher } from "../src/domain/node-launcher.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const databases: Database.Database[] = [];
 afterEach(() => { for (const db of databases.splice(0)) db.close(); });
@@ -16,7 +15,7 @@ afterEach(() => { for (const db of databases.splice(0)) db.close(); });
 // Actual registry, reconciliation, launch and guard code; all terminal/file I/O
 // is injected. No real tmux server, shell command or runtime is started.
 async function fixture() {
-  const db = new Database(":memory:"); databases.push(db); migrate(db, ALL_MIGRATIONS);
+  const db = cloneAllMigrationsTestDb(); databases.push(db);
   const rigRepo = new RigRepository(db), sessionRegistry = new SessionRegistry(db), eventBus = new EventBus(db);
   const rig = rigRepo.createRig("fixture");
   const nodes = Object.fromEntries(["old", "worker", "sibling"].map((name, i) => {

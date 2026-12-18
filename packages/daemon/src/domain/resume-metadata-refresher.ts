@@ -18,7 +18,7 @@ import {
 } from "./native-resume-probe.js";
 import { runAsyncSite } from "./sync-site-wrap.js";
 import { isClaudeSidecarFromEarlierProcess, type ResumeTokenCaptureDeps } from "./resume-token-capture.js";
-import { observeClaudePaneRuntime, listNativeProcessesOrThrow, listNativeProcesses, type NativeProcessLister } from "./native-process-lineage.js";
+import { mergeNativeProcessEvidence, nativeProcessEvidence, observeClaudePaneRuntime, listNativeProcessesOrThrow, listNativeProcesses, type NativeProcessLister } from "./native-process-lineage.js";
 import { validateResumeToken } from "./resume-token-validation.js";
 import { readProcessTable, readProcessTableCensusNow } from "./process-table.js";
 import type { HomeRuntime } from "./seat-runtime-home.js";
@@ -307,7 +307,7 @@ export class ResumeMetadataRefresher {
       const token = readClaudePidSessionId({ configDir, pid: first.process.pid, startedAt: first.process.startedAt });
       if (!token) return undefined;
       const final = await observeClaudePaneRuntime(input);
-      if (final?.fingerprint !== first.fingerprint) return undefined;
+      if (!final || !mergeNativeProcessEvidence(nativeProcessEvidence(first), nativeProcessEvidence(final))) return undefined;
       // A pane moved to another session mid-capture shows that session's process, so membership is read again last.
       return (await this.tmuxAdapter.listPanes(sessionName, true)).some(pane => pane.id === target) ? token : undefined;
     } catch { return undefined; }

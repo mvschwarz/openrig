@@ -1,12 +1,9 @@
 // The real managed-compaction state, parked-owner policy, queue and watchdog engine;
 // recording transport only. No tmux server or native Claude Code is exercised.
 import { afterEach, expect, it, vi } from "vitest";
-import Database from "better-sqlite3";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository, isBlockerLive } from "../src/domain/queue-repository.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
@@ -21,6 +18,7 @@ import {
   makeParkedOwnerConsumerPolicy, makeRigAnchor, RESERVE_PREFIX,
   type ParkedSeatDiagnosisView,
 } from "../src/domain/policies/parked-owner-consumer.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const seat = "worker@demo";
 const high = { sessionName: seat, runtime: "claude-code", usedPercentage: 90 };
@@ -29,9 +27,8 @@ afterEach(() => { for (const dispose of disposers.splice(0)) dispose(); });
 
 async function fixture() {
   const home = mkdtempSync(join(tmpdir(), "parked-compaction-"));
-  const db = new Database(":memory:");
+  const db = cloneAllMigrationsTestDb();
   disposers.push(() => { db.close(); rmSync(home, { recursive: true, force: true }); });
-  migrate(db, ALL_MIGRATIONS);
   const bus = new EventBus(db);
   const rows = new QueueRepository(db, bus, { validateRig: () => true } as never);
   const addSeat = async (sessionName: string) => {

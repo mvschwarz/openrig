@@ -1,3 +1,4 @@
+import { literalPath } from "../domain/managed-restore-read-access.js";
 import { validateClaudePermissionRules } from "../domain/claude-permission-rules.js";
 import { claudeAutoModeForLaunch, validateClaudeAutoMode } from "../domain/claude-auto-mode.js";
 import type { NodeBinding } from "../domain/runtime-adapter.js";
@@ -6,8 +7,10 @@ import { isValidThresholdPercent } from "../domain/claude-compaction-enforcer.js
 import { SettingsStore } from "../domain/user-settings/settings-store.js";
 import { shellQuote } from "./shell-quote.js";
 import { fileURLToPath } from "node:url";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
+import path from "node:path";
 import { HOOK_BRIDGE_TIMEOUT_SECONDS } from "../domain/hook-bridge.js";
+import { vendoredCorePluginDir } from "../domain/claude-core-plugin-env.js";
 import { durableNodeExecutable } from "../domain/durable-node-executable.js";
 
 import { KERNEL_CLAUDE_ALLOW, TEAM_CLAUDE_ALLOW, TEAM_CLAUDE_ASK, RECEIVING_AGENT_NO_ASK } from "../../assets/claude-permission-policies.cjs";
@@ -20,6 +23,8 @@ type LaunchChoice = Pick<NodeBinding, "kernelAuthority" | "teamPermissionDefault
   hookBridge?: boolean;
   /** #3416 (3): the throttled status line of a seat that opted in, set in this launch's --settings value. */
   statusLine?: Record<string, unknown>;
+  /** #3871: the seat's `claude_remote_control`, sent as `remoteControlAtStartup`; null/absent sends nothing. */
+  remoteControl?: boolean | null;
 };
 
 /** Slice 13: an opted-in Claude seat's hook bridge, merged into the session's one --settings value beside any hooks
@@ -67,13 +72,38 @@ function withIdleCompactionOff(args: string[], on: boolean): string[] {
   return [...args.slice(0, at + 1), JSON.stringify({ ...settings, idleCompaction: false }), ...args.slice(at + 2)];
 }
 
+/** The Press writer's own operations, so an installed Press duty (the daily post, a workstream's journal, the front page) runs
+ *  without asking each time: the bundled digests script's draft and write of each, by the vendored plugin's absolute path, as
+ *  the digests skill runs them (`node <skill folder>/scripts/digests.mjs draft post --out <absolute path>/draft.json`). Exactly
+ *  these, never node itself or a wildcard command. None when digests isn't vendored (left out), or when the path holds a
+ *  character that would change the rule's meaning. */
+const PRESS_OPERATIONS = ["draft post", "write post", "draft journal", "write journal", "draft front-page", "write front-page"];
+function teamPressAllow(): string[] {
+  const plugin = vendoredCorePluginDir();
+  const script = plugin && path.join(plugin, "skills", "digests", "scripts", "digests.mjs");
+  if (!script || !existsSync(script)) return [];
+  let real = script;
+  try { real = realpathSync(script); } catch { /* the path as vendored */ }
+  return [...new Set([script, real])].filter(at => !/[\s*()]/.test(at))
+    // Bare as well as with arguments: the duty passes --pod, and a lead running one by hand may pass nothing.
+    .flatMap(at => PRESS_OPERATIONS.flatMap(operation => [`Bash(node ${at} ${operation})`, `Bash(node ${at} ${operation} *)`]));
+}
+
+/** The team default's Claude allowances: the shared list, then the Press writer's operations. The team's roster file comes with
+ *  the launch itself (teamRosterEditRules), which replaced this line's earlier roster-folder rule. */
+export function teamClaudeAllow(): string[] {
+  return [...TEAM_CLAUDE_ALLOW, ...teamPressAllow()];
+}
+
 /** Selects a built-in hook policy; keeps native allow/ask settings when the optional hook is absent. */
 function claudeCommandSettings(kind: "kernel" | "team"): string[] {
-  const allow = kind === "kernel" ? KERNEL_CLAUDE_ALLOW : TEAM_CLAUDE_ALLOW;
+  // The hook's presence first: reading the roster folder's setting below reads files too.
+  const hook = fileURLToPath(new URL("../../assets/claude-team-permissions.cjs", import.meta.url));
+  const hookPresent = existsSync(hook);
+  const allow = kind === "kernel" ? KERNEL_CLAUDE_ALLOW : teamClaudeAllow();
   const ask = kind === "kernel" ? [] : TEAM_CLAUDE_ASK;
   const permissions = { allow, ...(ask.length ? { ask } : {}) };
-  const hook = fileURLToPath(new URL("../../assets/claude-team-permissions.cjs", import.meta.url));
-  if (!existsSync(hook)) return ["--settings", JSON.stringify({ permissions })];
+  if (!hookPresent) return ["--settings", JSON.stringify({ permissions })];
   const command = [durableNodeExecutable(), hook, kind].map(shellQuote).join(" ");
   return ["--settings", JSON.stringify({
     permissions: { allow },
@@ -105,6 +135,12 @@ export function operationalLaunchArgs(runtime: string, choice: LaunchChoice): st
       const statusLine = choice.statusLine;
       args = withSettings(args, settings => ({ ...settings, statusLine }));
     }
+    if (typeof choice.remoteControl === "boolean") {
+      // Claude Code (2.1.334) reads this key from policy, then --settings, then user settings. A project or local
+      // `false` still wins over the launch's `true`.
+      const remoteControlAtStartup = choice.remoteControl;
+      args = withSettings(args, settings => ({ ...settings, remoteControlAtStartup }));
+    }
     const { block } = claudeAutoModeForLaunch(choice.claudeAutoMode);
     if (block !== undefined) {
       const autoMode = validateClaudeAutoMode(block);
@@ -113,6 +149,43 @@ export function operationalLaunchArgs(runtime: string, choice: LaunchChoice): st
     return args;
   }
   return choice.kernelAuthority ? [] : nonInterruptiveArgs(runtime, choice);
+}
+
+/** The team default's one write outside the project: the team's roster, `<workspace.root>/rosters/<rig>.json`, which a starter
+ *  or factory lead writes on its first move. JSON files directly in that folder only, as an Edit rule (Claude's rule for every
+ *  file-writing tool), at the root as configured and where it resolves. Only a seat on the team default gets it; none
+ *  without an absolute workspace root. */
+export function teamRosterEditRules(choice: Pick<LaunchChoice, "teamPermissionDefault" | "kernelAuthority" | "permissionMode" | "launchPosture">,
+  workspaceRoot: string | null | undefined): string[] {
+  if (choice.kernelAuthority || !choice.teamPermissionDefault || choice.permissionMode
+    || (choice.launchPosture && choice.launchPosture !== "floor")) return [];
+  // `//` anchors a Claude path rule at the filesystem root. The directory is literal; only the JSON suffix is a glob.
+  return rosterDirectories(workspaceRoot).map(dir => `Edit(/${literalPath(path.join(dir, "rosters"))}/*.json)`);
+}
+
+function rosterDirectories(root: string | null | undefined): string[] {
+  if (!root || !path.isAbsolute(root)) return [];
+  let real = root;
+  try { real = realpathSync(root); } catch { /* not there yet: the configured spelling only */ }
+  return [...new Set([root, real])];
+}
+
+/** Exact automatic rules a captured launch may carry for this workspace. Reconcile them before applying the current
+ *  selection, including the earlier unescaped, trimmed spelling; unrelated authored rules are left alone. */
+export function replacedTeamRosterEditRules(workspaceRoot: string | null | undefined): string[] {
+  return [...new Set([
+    ...rosterDirectories(workspaceRoot).map(dir => `Edit(/${literalPath(path.join(dir, "rosters"))}/*.json)`),
+    ...rosterDirectories(workspaceRoot?.trim()).map(dir => `Edit(/${path.join(dir, "rosters")}/*.json)`),
+  ])];
+}
+
+/** Adds allow rules to the launch's one --settings value, beside any already there. Native deny and ask rules still win. */
+export function withAllowRules(args: string[], rules: readonly string[] | undefined): string[] {
+  if (!rules?.length) return args;
+  return withSettings(args, settings => {
+    const permissions = (settings.permissions ?? {}) as { allow?: string[] };
+    return { ...settings, permissions: { ...permissions, allow: [...new Set([...(permissions.allow ?? []), ...rules])] } };
+  });
 }
 
 /** Rewrites the launch's one --settings value, or adds it. */

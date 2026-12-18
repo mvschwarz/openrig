@@ -89,6 +89,19 @@ function fixture(runtime = "claude-code", permissionPromptReader?: (sessionName:
     changeGeneration: (g: string | null) => { currentGeneration = g; } };
 }
 
+// startup.ts attaches the shared reader before either scheduler starts.
+function fixtureScheduler(f: ReturnType<typeof fixture>, repo: QueueRepository, withActivity = false) {
+  repo.attachPermissionPromptReader(makePermissionPromptReader({ db: f.db,
+    getLatestHook: (sessionName, runtime) => f.store.getLatestForNode({ sessionName,
+      order: runtime === "claude-code" ? "source" : "arrival" }),
+    getPromptStart: (sessionName, generation) => f.store.findPermissionPromptStart({ sessionName, generation }),
+    getCodexPermissionState: (nodeId, raisedAt) => f.oracle().codexPermissionState(nodeId, raisedAt),
+    getSeatState: nodeId => f.oracle().getSeatState(nodeId),
+  }));
+  return startWakeLadderScheduler({ rigRepo: { db: f.db }, queueRepo: repo, agentActivityStore: f.store,
+    ...(withActivity ? { seatActivityService: f.oracle() } : {}) })!;
+}
+
 async function refuseAndClimb(f: ReturnType<typeof fixture>, oracleAlone?: "unknown" | "blocked") {
   await f.oracle().pollAllRunningTmuxSeats(f.db);
   const repo = new QueueRepository(f.db, f.bus, { validateRig: () => true });
@@ -182,8 +195,7 @@ it.each([["the idle composer", "./fixtures/input-box/codex-0.160.0/idle.txt", 0]
     await f.oracle().pollAllRunningTmuxSeats(f.db);
     expect(f.oracle().codexPermissionState(f.node.id, f.store.getLatestForNode({ sessionName: f.name })?.eventAt)).toBeNull();
     const repo = new QueueRepository(f.db, f.bus, { validateRig: () => true });
-    const scheduler = startWakeLadderScheduler({ rigRepo: { db: f.db }, queueRepo: repo, agentActivityStore: f.store,
-      seatActivityService: f.oracle() })!;
+    const scheduler = fixtureScheduler(f, repo, true);
     try {
       await scheduler.runTickNow();
       await scheduler.runTickNow();
@@ -336,7 +348,7 @@ it("the production scheduler keeps a current Claude prompt alert when an older S
   await f.hook("Stop", null, 1000);
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(f.clock.value);
-  const scheduler = startWakeLadderScheduler({ rigRepo: { db: f.db }, queueRepo: repo, agentActivityStore: f.store })!;
+  const scheduler = fixtureScheduler(f, repo);
   try {
     await scheduler.runTickNow();
     expect(alerts()).toHaveLength(1);
@@ -436,7 +448,7 @@ it.each(["running", "idle"])("a hook-only permission at a row-less %s seat alert
   const repo = new QueueRepository(f.db, f.bus, { validateRig: () => true });
   await f.hook("Notification", "permission_prompt", 0);
   expect(repo.list({ limit: 100 })).toEqual([]);
-  const scheduler = startWakeLadderScheduler({ rigRepo: { db: f.db }, queueRepo: repo, agentActivityStore: f.store })!;
+  const scheduler = fixtureScheduler(f, repo);
   try {
     await scheduler.runTickNow();
     const alerts = repo.list({ limit: 100 }).filter(r => r.tags?.includes("wake-prompt-refusal"));
@@ -463,7 +475,7 @@ it.each([false, true])("a hook-only operator permission alerts elsewhere, never 
     body: "Existing prompt alert", summary: "Operator needs an answer", nudge: false,
     tags: ["wake-escalation", "wake-prompt-refusal", `prompt-destination:${f.name}`] });
   await f.hook("Notification", "permission_prompt", 0);
-  const scheduler = startWakeLadderScheduler({ rigRepo: { db: f.db }, queueRepo: repo, agentActivityStore: f.store })!;
+  const scheduler = fixtureScheduler(f, repo);
   try {
     await scheduler.runTickNow();
     await scheduler.runTickNow();
@@ -484,7 +496,7 @@ it.each([null, "different-generation"])("a hook-only permission with unresolved 
   const repo = new QueueRepository(f.db, f.bus, { validateRig: () => true });
   await f.hook("Notification", "permission_prompt", 6 * 60_000);
   f.changeGeneration(generation);
-  const scheduler = startWakeLadderScheduler({ rigRepo: { db: f.db }, queueRepo: repo, agentActivityStore: f.store })!;
+  const scheduler = fixtureScheduler(f, repo);
   try {
     await scheduler.runTickNow();
     expect(repo.list({ limit: 100 })).toEqual([]);
@@ -497,7 +509,7 @@ it.each([null, "different-generation"])("a hook-only permission with unresolved 
 it("a later confirmation of the same hook-only permission does not reopen its owner's disposition", async () => {
   const f = permissionFixture(), repo = new QueueRepository(f.db, f.bus, { validateRig: () => true });
   await f.hook("Notification", "permission_prompt", 0);
-  const scheduler = startWakeLadderScheduler({ rigRepo: { db: f.db }, queueRepo: repo, agentActivityStore: f.store })!;
+  const scheduler = fixtureScheduler(f, repo);
   try {
     await scheduler.runTickNow();
     const alerts = repo.listAttention();
@@ -516,7 +528,7 @@ it("a later confirmation of the same hook-only permission does not reopen its ow
 it("a hook-only clear after the owner closes an alert gives a later prompt one new alert", async () => {
   const f = permissionFixture(), repo = new QueueRepository(f.db, f.bus, { validateRig: () => true });
   await f.hook("Notification", "permission_prompt", 0);
-  const scheduler = startWakeLadderScheduler({ rigRepo: { db: f.db }, queueRepo: repo, agentActivityStore: f.store })!;
+  const scheduler = fixtureScheduler(f, repo);
   try {
     await scheduler.runTickNow();
     const first = repo.listAttention()[0]!;
@@ -554,7 +566,7 @@ it("the timer sees a retained hook-only prompt arriving after its read, even whe
     }
     return result;
   });
-  const scheduler = startWakeLadderScheduler({ rigRepo: { db: f.db }, queueRepo: repo, agentActivityStore: f.store })!;
+  const scheduler = fixtureScheduler(f, repo);
   try {
     await vi.advanceTimersByTimeAsync(300_000);
     expect(posted).toBe(true);
@@ -614,7 +626,7 @@ it("a failed hook-only send-boundary re-read is contained and named", async () =
 it.each(["open", "closed"])("a mismatched hook-only clear preserves a %s alert without moving its boundary", async disposition => {
   const f = permissionFixture(), repo = new QueueRepository(f.db, f.bus, { validateRig: () => true });
   await f.hook("Notification", "permission_prompt", 0);
-  const scheduler = startWakeLadderScheduler({ rigRepo: { db: f.db }, queueRepo: repo, agentActivityStore: f.store })!;
+  const scheduler = fixtureScheduler(f, repo);
   try {
     await scheduler.runTickNow();
     const alert = repo.listAttention()[0]!;
@@ -639,7 +651,7 @@ it("a row-less Claude PermissionRequest raises one permission alert", async () =
   const f = permissionFixture(), repo = new QueueRepository(f.db, f.bus, { validateRig: () => true });
   await f.hook("PermissionRequest", null, 0);
   expect(repo.list({ limit: 100 })).toEqual([]);
-  const scheduler = startWakeLadderScheduler({ rigRepo: { db: f.db }, queueRepo: repo, agentActivityStore: f.store })!;
+  const scheduler = fixtureScheduler(f, repo);
   try {
     await scheduler.runTickNow();
     await scheduler.runTickNow();
@@ -656,7 +668,7 @@ it("a row-less Claude PermissionRequest raises one permission alert", async () =
 it("a later occupant's clear does not retire the earlier permission alert", async () => {
   const f = permissionFixture(), repo = new QueueRepository(f.db, f.bus, { validateRig: () => true });
   await f.hook("Notification", "permission_prompt", 0);
-  const scheduler = startWakeLadderScheduler({ rigRepo: { db: f.db }, queueRepo: repo, agentActivityStore: f.store })!;
+  const scheduler = fixtureScheduler(f, repo);
   try {
     await scheduler.runTickNow();
     const alert = repo.listAttention()[0]!;
@@ -672,7 +684,7 @@ it("a later occupant's clear does not retire the earlier permission alert", asyn
 it("an existing Feed permission carrier gains missing hook evidence", async () => {
   const f = permissionFixture(), repo = new QueueRepository(f.db, f.bus, { validateRig: () => true });
   await f.hook("Notification", "permission_prompt", 0);
-  const scheduler = startWakeLadderScheduler({ rigRepo: { db: f.db }, queueRepo: repo, agentActivityStore: f.store })!;
+  const scheduler = fixtureScheduler(f, repo);
   try {
     await scheduler.runTickNow();
     const alert = repo.listAttention()[0]!;
@@ -782,7 +794,7 @@ it("the production reader keys each prompt by its own start; an alert owner with
   const key = () => `prompt-episode:${f.name}|permission-hook:${f.generation}`
     + `|prompt:${f.store.findPermissionPromptStart({ sessionName: f.name, generation: f.generation })}|after:start`;
   await f.hook("Notification", "permission_prompt", 0);
-  const scheduler = startWakeLadderScheduler({ rigRepo: { db: f.db }, queueRepo: repo, agentActivityStore: f.store })!;
+  const scheduler = fixtureScheduler(f, repo);
   try {
     await scheduler.runTickNow();
     const alert = repo.listAttention()[0]!, first = key();

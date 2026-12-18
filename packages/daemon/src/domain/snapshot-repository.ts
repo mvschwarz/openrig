@@ -67,9 +67,13 @@ export function carriesDownSeatResumeSources(kind: string): boolean {
   return kind === "auto-periodic" || kind === "fresh-launch" || kind === "handover";
 }
 
-/** Snapshots taken at an event: a fresh launch, a handover commit, a runtime switch or a provider switch. Each is a whole rig
- *  snapshot, so they're kept by kind as periodic ones are, or a busy team's database grows with every launch. */
-export const EVENT_SNAPSHOT_KINDS: ReadonlySet<string> = new Set(["fresh-launch", "handover", "runtime-switch", "provider-switch"]);
+/** Snapshots taken at an event: a fresh launch, a handover commit, a runtime switch, a provider switch, a rehydrate at startup or
+ *  first start (`auto-rehydrate`), and the undo point a restore captures first (`pre_restore`, named in that restore's result).
+ *  Each is a whole rig snapshot, so they're kept by kind as periodic ones are, or a busy team's database grows with every
+ *  launch and restore. The newest of each kind stays, so the last ten restores can each still be undone. */
+export const EVENT_SNAPSHOT_KINDS: ReadonlySet<string> = new Set([
+  "fresh-launch", "handover", "runtime-switch", "provider-switch", "auto-rehydrate", "pre_restore",
+]);
 /** The newest of each event kind kept per rig: a restore takes the newest usable snapshot, and the rest stay for an explicit
  *  choice. The same as the periodic default (`snapshots.periodic.retention_keep`). */
 export const EVENT_SNAPSHOT_KEEP = 10;
@@ -287,6 +291,10 @@ export class SnapshotRepository {
         newerUsableAlternative: newer ? summarizeSnapshot(newer, nowMs) : null,
       },
     };
+  }
+
+  hasSnapshot(rigId: string): boolean {
+    return this.db.prepare("SELECT 1 FROM snapshots WHERE rig_id = ? LIMIT 1").get(rigId) !== undefined;
   }
 
   getLatestSnapshot(rigId: string): Snapshot | null {

@@ -18,13 +18,14 @@ import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.j
 import { WatchdogHistoryLog } from "../src/domain/watchdog-history-log.js";
 import {
   type DeliveryFn,
+  type ReminderPass,
   formatWatchdogDeliveryMessage,
   parseWatchdogSpec,
   WatchdogPolicyEngine,
 } from "../src/domain/watchdog-policy-engine.js";
 import { makeWatchdogDeliver } from "../src/domain/watchdog-delivery.js";
 import type { PersistedEvent } from "../src/domain/types.js";
-import type { PolicyEvaluation } from "../src/domain/policies/types.js";
+import type { Policy, PolicyEvaluation } from "../src/domain/policies/types.js";
 
 describe("WatchdogPolicyEngine (PL-004 Phase C R1)", () => {
   let db: Database.Database;
@@ -39,6 +40,10 @@ describe("WatchdogPolicyEngine (PL-004 Phase C R1)", () => {
     deliver?: DeliveryFn;
     now?: () => Date;
     onWakeAttempt?: (input: { jobId: string; deliveryStatus: string }) => void;
+    additionalPolicies?: Policy[];
+    resolveQueueWait?: (input: { jobId: string }) => PolicyEvaluation | null;
+    resolveDigestEntry?: (input: { jobId: string; message: string }) => { qitemId: string; summary: string | null; continuation?: string | null } | null;
+    deliveryDeferred?: (jobId: string, session: string) => boolean;
   }): WatchdogPolicyEngine {
     return new WatchdogPolicyEngine({
       jobsRepo,
@@ -47,6 +52,10 @@ describe("WatchdogPolicyEngine (PL-004 Phase C R1)", () => {
       deliver: opts?.deliver ?? deliver,
       now: opts?.now,
       onWakeAttempt: opts?.onWakeAttempt,
+      additionalPolicies: opts?.additionalPolicies,
+      resolveQueueWait: opts?.resolveQueueWait,
+      resolveDigestEntry: opts?.resolveDigestEntry,
+      deliveryDeferred: opts?.deliveryDeferred,
     } as never);
   }
 
@@ -66,6 +75,35 @@ describe("WatchdogPolicyEngine (PL-004 Phase C R1)", () => {
   });
 
   afterEach(() => db.close());
+
+  it("rechecks a delivery drain after an asynchronous dispatch wait and before the transport write", async () => {
+    let finish!: () => void;
+    let entered!: () => void;
+    const reached = new Promise<void>((resolve) => { entered = resolve; });
+    const wait = new Promise<void>((resolve) => { finish = resolve; });
+    let draining = false;
+    let targetAtWrite: string | null | undefined;
+    let writes = 0;
+    const delayed: DeliveryFn = async (_request, source) => {
+      entered();
+      await wait;
+      targetAtWrite = source.resolveTarget?.();
+      if (targetAtWrite) { writes++; return { status: "ok" }; }
+      return { status: "failed", sent: false, inputPhase: "not_reached", error: "delivery drain began" };
+    };
+    const engine = makeEngine({ deliver: delayed, deliveryDeferred: () => draining });
+    const job = jobsRepo.register({ policy: "periodic-reminder", specYaml: "target: { session: alice@rig }\nmessage: ping\n",
+      targetSession: "alice@rig", intervalSeconds: 60, registeredBySession: "ops@kernel" });
+    const evaluation = engine.evaluate(job);
+    await reached;
+    draining = true;
+    finish();
+    const result = await evaluation;
+
+    expect(targetAtWrite).toBeNull();
+    expect(writes).toBe(0);
+    expect(result.delivery).toMatchObject({ status: "failed", sent: false, inputPhase: "not_reached" });
+  });
 
   it.each(["stopped", "terminal"] as const)("does not evaluate a job made %s after the scheduler selected it", async (state) => {
     const engine = makeEngine();
@@ -323,6 +361,64 @@ describe("WatchdogPolicyEngine (PL-004 Phase C R1)", () => {
     expect(deliveryCalls).toEqual([{ targetSession: "fallback@rig", message: "ping" }]);
   });
 
+  it("re-reads a move-eligible recipient after policy evaluation and sends to the current target", async () => {
+    const engine = makeEngine();
+    const job = jobsRepo.register({ policy: "periodic-reminder", specYaml: "target: { session: old@rig }\nmessage: ping\n",
+      targetSession: "old@rig", intervalSeconds: 60, registeredBySession: "ops@kernel" });
+    const policy = engine.resolvePolicy("periodic-reminder")!;
+    vi.spyOn(policy, "evaluate").mockImplementationOnce(async () => {
+      db.prepare("UPDATE watchdog_jobs SET target_session = ?, spec_yaml = ? WHERE job_id = ?")
+        .run("new@rig", "target: { session: new@rig }\nmessage: ping\n", job.jobId);
+      return { action: "send", target: { session: "old@rig" }, message: "ping" };
+    });
+
+    const result = await engine.evaluate(job);
+    expect(deliveryCalls).toEqual([{ targetSession: "new@rig", message: "ping" }]);
+    expect(result.outcome).toMatchObject({ action: "send", target: { session: "new@rig" } });
+    expect(log.listForJob(job.jobId)[0]?.deliveryTargetSession).toBe("new@rig");
+  });
+
+  it("refreshes held reminders after a move, but keeps queue-wait and computed recipients", async () => {
+    const source = "old@rig", moved = "new@rig", frontier = "frontier@rig", owner = "live-owner@rig";
+    const setCurrentTarget = (jobId: string, target: string, spec: string) => db.prepare("UPDATE watchdog_jobs SET target_session = ?, spec_yaml = ? WHERE job_id = ?")
+      .run(target, spec, jobId);
+    const reminder = jobsRepo.register({ policy: "periodic-reminder", specYaml: `target: { session: ${source} }\nmessage: held\n`,
+      targetSession: source, intervalSeconds: 60, registeredBySession: "ops@kernel" });
+    const pass: ReminderPass = { held: [] };
+    const heldEngine = makeEngine({ resolveDigestEntry: () => ({ qitemId: "parked-row", summary: "parked" }) });
+    await heldEngine.evaluate(reminder, undefined, pass);
+    expect(pass.held).toHaveLength(1);
+    setCurrentTarget(reminder.jobId, moved, `target: { session: ${moved} }\nmessage: held\n`);
+    await heldEngine.deliverHeldReminders(pass);
+    expect(deliveryCalls[0]?.targetSession).toBe(moved);
+
+    deliveryCalls = [];
+    const queueWaitSpec = JSON.stringify({ policy: "periodic-reminder", target: { session: source }, message: "wait",
+      context: { queue_wait: { qitemId: "qitem-wait" } } });
+    const queueWait = jobsRepo.register({ policy: "periodic-reminder", specYaml: queueWaitSpec, targetSession: source,
+      intervalSeconds: 60, registeredBySession: "ops@kernel" });
+    const queueEngine = makeEngine({ resolveQueueWait: ({ jobId }) => {
+      setCurrentTarget(jobId, moved, JSON.stringify({ policy: "periodic-reminder", target: { session: moved }, message: "wait",
+        context: { queue_wait: { qitemId: "qitem-wait" } } }));
+      return { action: "send", target: { session: owner }, message: "live owner" };
+    } });
+    await queueEngine.evaluate(queueWait);
+    expect(deliveryCalls[0]?.targetSession).toBe(owner);
+
+    deliveryCalls = [];
+    let workflowJobId = "";
+    const workflowPolicy: Policy = { name: "workflow-keepalive", async evaluate() {
+      setCurrentTarget(workflowJobId, moved, `target: { session: ${moved} }\nmessage: workflow\n`);
+      return { action: "send", target: { session: frontier }, message: "frontier owner" };
+    } };
+    const workflowEngine = makeEngine({ additionalPolicies: [workflowPolicy] });
+    const workflow = jobsRepo.register({ policy: "workflow-keepalive", specYaml: `target: { session: ${source} }\nmessage: workflow\n`,
+      targetSession: source, intervalSeconds: 60, registeredBySession: "ops@kernel" });
+    workflowJobId = workflow.jobId;
+    await workflowEngine.evaluate(workflow);
+    expect(deliveryCalls[0]?.targetSession).toBe(frontier);
+  });
+
   it.each([
     {
       syntax: "folded block scalar",
@@ -565,6 +661,36 @@ describe("WatchdogPolicyEngine — fire-time target-generation gate (i-c)", () =
     await makeEngine().evaluate(armReminder("gen-A"));
     expect(deliveryCalls.length).toBe(1);
   });
+
+  it("rechecks a generation-bound recipient after dispatch waits and refuses a newly stale occupant", async () => {
+    liveGenBySession.set("alice@rig", "gen-A");
+    const job = armReminder("gen-A");
+    let finish!: () => void;
+    let entered!: () => void;
+    const reached = new Promise<void>((resolve) => { entered = resolve; });
+    const wait = new Promise<void>((resolve) => { finish = resolve; });
+    let targetAtWrite: string | null | undefined;
+    let writes = 0;
+    const delayed: DeliveryFn = async (_request, source) => {
+      entered();
+      await wait;
+      targetAtWrite = source.resolveTarget?.();
+      if (targetAtWrite) { writes++; return { status: "ok" }; }
+      return { status: "failed", sent: false, inputPhase: "not_reached", error: "target generation changed" };
+    };
+    const engine = new WatchdogPolicyEngine({ jobsRepo, historyLog: log, eventBus: bus, deliver: delayed,
+      resolveTargetGeneration: session => liveGenBySession.get(session) ?? null });
+    const evaluation = engine.evaluate(job);
+    await reached;
+    db.prepare("UPDATE watchdog_jobs SET target_generation_uuid = 'gen-B' WHERE job_id = ?").run(job.jobId);
+    liveGenBySession.set("alice@rig", "gen-C");
+    finish();
+    const result = await evaluation;
+
+    expect(targetAtWrite).toBeNull();
+    expect(writes).toBe(0);
+    expect(result.delivery).toMatchObject({ status: "failed", sent: false, inputPhase: "not_reached" });
+  });
 });
 
 // ─── OPR.0.5.6.24 F-14 — the two ruled shared-engine effects, pinned ──────────
@@ -739,5 +865,130 @@ describe("per-job quiet count (#3643)", () => {
       since: "2026-11-21T01:00:00.000Z", total: 0, byReason: {}, lastReason: null,
     });
     h.db.close();
+  });
+});
+
+// The #4420 follow-up: a skip or terminal outcome is deferred by the spec's own target, as the check before the policy
+// ran is, not by the job's stored target. The two differ when a spec names another seat than the stored target.
+describe("deferral after the policy, for a skip or terminal outcome", () => {
+  it.each([
+    { name: "a skip", outcome: { action: "skip", reason: "loud_reason_for_test" } },
+    { name: "a terminal", outcome: { action: "terminal", reason: "done" } },
+  ] as Array<{ name: string; outcome: PolicyEvaluation }>)("$name whose spec target starts draining during the policy is deferred", async ({ outcome }) => {
+    const db = createDb();
+    migrate(db, [coreSchema, eventsSchema, watchdogJobsSchema, watchdogHistorySchema]);
+    const jobsRepo = new WatchdogJobsRepository(db);
+    const log = new WatchdogHistoryLog(db);
+    const draining = new Set<string>();
+    const engine = new WatchdogPolicyEngine({
+      jobsRepo, historyLog: log, eventBus: new EventBus(db), deliver: async () => ({ status: "ok" as const }),
+      deliveryDeferred: (_jobId: string, session: string) => draining.has(session),
+      additionalPolicies: [{ name: "parked-owner-consumer", evaluate: async () => { draining.add("spec-seat@rig"); return outcome; } }],
+    } as never);
+    const job = jobsRepo.register({ policy: "parked-owner-consumer", specYaml: "policy: parked-owner-consumer\ntarget:\n  session: spec-seat@rig\n",
+      targetSession: "stored-seat@rig", intervalSeconds: 120, activeWakeIntervalSeconds: null, registeredBySession: "daemon@kernel" });
+
+    const result = await engine.evaluate(job);
+
+    expect(result.outcome).toEqual({ action: "skip", reason: "rig_delivery_drain" });
+    expect(jobsRepo.getByIdOrThrow(job.jobId)).toMatchObject({ state: "active", lastEvaluationAt: null });
+    expect(log.countForJob(job.jobId)).toBe(0);
+    db.close();
+  });
+
+  const reminderHarness = (evaluate: (jobsRepo: WatchdogJobsRepository, draining: Set<string>) => Promise<PolicyEvaluation>) => {
+    const db = createDb();
+    migrate(db, [coreSchema, eventsSchema, watchdogJobsSchema, watchdogHistorySchema, queueItemsSchema, occupantGenerationStampsSchema, watchdogTargetGenerationSchema]);
+    const jobsRepo = new WatchdogJobsRepository(db);
+    const log = new WatchdogHistoryLog(db);
+    const draining = new Set<string>();
+    const sends: string[] = [];
+    const engine = new WatchdogPolicyEngine({
+      jobsRepo, historyLog: log, eventBus: new EventBus(db),
+      deliver: async (request: { targetSession: string }) => { sends.push(request.targetSession); return { status: "ok" as const }; },
+      deliveryDeferred: (_jobId: string, session: string) => draining.has(session),
+      additionalPolicies: [{ name: "periodic-reminder", evaluate: () => evaluate(jobsRepo, draining) }],
+    } as never);
+    const job = jobsRepo.register({ policy: "periodic-reminder", specYaml: "target:\n  session: old-seat@rig\nmessage: check\n",
+      targetSession: "old-seat@rig", intervalSeconds: 600, registeredBySession: "lead@rig" });
+    return { db, jobsRepo, log, engine, job, sends };
+  };
+
+  // A reminder's recipient is read again after the policy: a seat move during the policy makes the new recipient's
+  // drain the one that defers the outcome.
+  it("a skip for a reminder that a move retargets during the policy is deferred by its new recipient's drain", async () => {
+    const h = reminderHarness(async (jobsRepo, draining) => {
+      const current = jobsRepo.getByIdOrThrow(h.job.jobId);
+      jobsRepo.retargetForMove({ jobId: current.jobId, expectedTargetSession: "old-seat@rig",
+        expectedSpecHash: createHash("sha256").update(current.specYaml).digest("hex"), destinationSession: "new-seat@rig" });
+      draining.add("new-seat@rig");
+      return { action: "skip", reason: "loud_reason_for_test" };
+    });
+
+    expect((await h.engine.evaluate(h.job)).outcome).toEqual({ action: "skip", reason: "rig_delivery_drain" });
+    expect(h.log.countForJob(h.job.jobId)).toBe(0);
+    h.db.close();
+  });
+
+  // A send whose job can't be read again for its recipient (here its policy changed during the policy) is deferred by
+  // the job's stored target, as since #4707, not by the target its spec names.
+  it("a send whose job can't be read again is deferred by the stored target's drain", async () => {
+    const h = reminderHarness(async (_jobsRepo, draining) => {
+      h.db.prepare("UPDATE watchdog_jobs SET policy = 'artifact-pool-ready' WHERE job_id = ?").run(h.job.jobId);
+      draining.add("old-seat@rig");
+      return { action: "send", target: { session: "spec-seat@rig" }, message: "check" };
+    });
+    h.db.prepare("UPDATE watchdog_jobs SET spec_yaml = ? WHERE job_id = ?").run("target:\n  session: spec-seat@rig\nmessage: check\n", h.job.jobId);
+
+    expect((await h.engine.evaluate(h.jobsRepo.getByIdOrThrow(h.job.jobId))).outcome).toEqual({ action: "skip", reason: "rig_delivery_drain" });
+    expect(h.sends).toEqual([]);
+    h.db.close();
+  });
+});
+
+// The #4420 follow-up: a held digest whose members no longer share one recipient when it goes out is not sent. Its
+// members stay due, and no delivery stays in flight for them: each schedule taken for a delivery is released.
+describe("a held digest whose members stop sharing a recipient", () => {
+  it("sends nothing, leaves its members due and holds no delivery in flight", async () => {
+    const db = createDb();
+    migrate(db, [coreSchema, eventsSchema, watchdogJobsSchema, watchdogHistorySchema, queueItemsSchema, occupantGenerationStampsSchema, watchdogTargetGenerationSchema]);
+    const jobsRepo = new WatchdogJobsRepository(db);
+    const log = new WatchdogHistoryLog(db);
+    const register = (message: string) => jobsRepo.register({ policy: "periodic-reminder", specYaml: `target:\n  session: a@rig\nmessage: ${message}\n`,
+      targetSession: "a@rig", intervalSeconds: 600, registeredBySession: "lead@rig" });
+    const [first, second] = [register("first wake"), register("second wake")];
+    let lookups = 0;
+    const sends: string[] = [];
+    const engine = new WatchdogPolicyEngine({
+      jobsRepo, historyLog: log, eventBus: new EventBus(db),
+      deliver: async (request: { targetSession: string }) => { sends.push(request.targetSession); return { status: "ok" as const }; },
+      // The pass's grouping reads each member's row; while it reads the second, a seat move retargets the first.
+      resolveDigestEntry: ({ jobId }: { jobId: string }) => {
+        if (++lookups === 4) {
+          const current = jobsRepo.getByIdOrThrow(first.jobId);
+          jobsRepo.retargetForMove({ jobId: first.jobId, expectedTargetSession: "a@rig",
+            expectedSpecHash: createHash("sha256").update(current.specYaml).digest("hex"), destinationSession: "b@rig" });
+        }
+        return { qitemId: `row-${jobId}`, summary: null };
+      },
+    } as never);
+    const scheduled = vi.spyOn(jobsRepo, "deliverySchedule");
+    const accounted = vi.spyOn(jobsRepo, "deliveryAccounted");
+    const pass = { held: [] };
+
+    for (const job of [first, second]) await engine.evaluate(jobsRepo.getByIdOrThrow(job.jobId), undefined, pass);
+    expect(pass.held).toHaveLength(2);
+    await engine.deliverHeldReminders(pass);
+
+    expect(lookups).toBe(4);
+    expect(jobsRepo.getByIdOrThrow(first.jobId).targetSession).toBe("b@rig");
+    expect(sends).toEqual([]);
+    const accountedIds = accounted.mock.calls.map(([jobId]) => jobId);
+    expect(scheduled.mock.calls.map(([jobId]) => jobId).filter((jobId) => !accountedIds.includes(jobId))).toEqual([]);
+    for (const job of [first, second]) {
+      expect(jobsRepo.getByIdOrThrow(job.jobId).lastFireAt).toBeNull();
+      expect(log.countForJob(job.jobId)).toBe(0);
+    }
+    db.close();
   });
 });

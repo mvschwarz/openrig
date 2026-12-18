@@ -1,24 +1,35 @@
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { queueCommand, type QueueDeps } from "../src/commands/queue.js";
 
 // `rig queue create --return-route`: a session with no address of its own can hand over a goal with `auto`, and the CLI prints
 // the address OpenRig issued and how to read the team's questions there. Without the flag, create is unchanged.
 describe("queue create --return-route", () => {
-  const saved = { session: process.env.OPENRIG_SESSION_NAME, rigged: process.env.RIGGED_SESSION_NAME, pane: process.env.TMUX_PANE };
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  const saved = { session: process.env.OPENRIG_SESSION_NAME, rigged: process.env.RIGGED_SESSION_NAME, pane: process.env.TMUX_PANE,
+    node: process.env.OPENRIG_NODE_ID, riggedNode: process.env.RIGGED_NODE_ID };
   let posted: Array<Record<string, unknown>>;
   let stderr: string[];
   let exit: typeof process.exitCode;
   beforeEach(() => {
+    // Keep asserting the exact POSIX receipt on all test hosts.
+    Object.defineProperty(process, "platform", { value: "linux" });
     delete process.env.OPENRIG_SESSION_NAME; delete process.env.RIGGED_SESSION_NAME; delete process.env.TMUX_PANE;
+    delete process.env.OPENRIG_NODE_ID; delete process.env.RIGGED_NODE_ID; // run from inside a seat, these would make every create a seat's
     posted = []; stderr = []; exit = process.exitCode;
     vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => { stderr.push(args.join(" ")); });
     vi.spyOn(console, "log").mockImplementation(() => {});
     vi.spyOn(process.stderr, "write").mockImplementation(() => true);
   });
   afterEach(() => {
+    Object.defineProperty(process, "platform", platform);
     vi.restoreAllMocks();
     process.exitCode = exit;
-    for (const [key, value] of [["OPENRIG_SESSION_NAME", saved.session], ["RIGGED_SESSION_NAME", saved.rigged], ["TMUX_PANE", saved.pane]] as const) {
+    for (const [key, value] of [["OPENRIG_SESSION_NAME", saved.session], ["RIGGED_SESSION_NAME", saved.rigged], ["TMUX_PANE", saved.pane],
+      ["OPENRIG_NODE_ID", saved.node], ["RIGGED_NODE_ID", saved.riggedNode]] as const) {
       if (value === undefined) delete process.env[key]; else process.env[key] = value;
     }
   });
@@ -40,6 +51,15 @@ describe("queue create --return-route", () => {
     + "same OPENRIG_SESSION_NAME in front (a seat's permission ask there is decided with rig seat decide-permission instead): rig queue update <id> "
     + "--state done --closure-reason no-follow-on --resolution '<their words>'";
   const routeLines = () => stderr.filter(l => l.startsWith("Return route: ") || l.startsWith("If this address is the person's conversation"));
+  // The background wait: rig queue wait naming this request, which ends on new work and when someone else closes a task taken
+  // or sent here (an answer given in Studio to a question this conversation claimed; a seat's answer closing this request),
+  // and prints the next wait naming those tasks.
+  const waitLine = " Where your app wakes you when a background command ends, start this wait in the background now. It ends on any "
+    + "pending task there, so claim each one it brings first (claiming isn't answering). It also ends when someone else closes a task you "
+    + "took or sent, this one included (a seat answers a request by closing it, and the person can answer a question in Studio): read "
+    + "that task with rig queue show <id> --full and tell them what was recorded "
+    + "there and by whom, instead of asking again. After you handle what it brought, start the next wait it printed, at the same address. "
+    + "Keep it with the openrig plugin too (its hooks check only for two hours after each Claude Code turn): ";
   // A conversation nothing wakes between turns hears that limit once, plainly, with no promise of delivery in the background.
   const noWakeLine = "If this is the person's conversation, your app doesn't wake you when a background command ends (Codex doesn't) and no "
     + "openrig plugin is working here, tell them once, now: you can collect the team's questions while you're working in a turn, but nothing "
@@ -63,12 +83,68 @@ describe("queue create --return-route", () => {
     expect(stderr.filter(l => l.startsWith("Return route: "))).toEqual(["Return route: conversation-3f2a9c1b7e44@kernel. This work's questions "
       + "and its seats' prompts (not choice dialogs) come there as tasks. At each wake, before anything else, check that address first: "
       + "OPENRIG_SESSION_NAME='conversation-3f2a9c1b7e44@kernel' rig queue list --owned --state pending,in-progress, and put "
-      + "OPENRIG_SESSION_NAME='conversation-3f2a9c1b7e44@kernel' in front of your other queue commands for this work. Where your app wakes you "
-      + "when a background command ends, start this wait in the background now, and again after you handle each task (it ends on any pending "
-      + "task there, so claim each one it brings first; claiming isn't answering), with the openrig plugin "
-      + "too (its hooks check only for two hours after each Claude Code turn): until "
-      + "OPENRIG_SESSION_NAME='conversation-3f2a9c1b7e44@kernel' rig queue list --owned --state pending --json 2>/dev/null | grep -q '\"qitemId\"'; do sleep 20; done"]);
+      + "OPENRIG_SESSION_NAME='conversation-3f2a9c1b7e44@kernel' in front of your other queue commands for this work." + waitLine
+      + `OPENRIG_SESSION_NAME='conversation-3f2a9c1b7e44@kernel' rig queue wait --claimed ${String(posted[0]!.qitemId)}`]);
     expect(routeLines().at(-1)).toBe(answerLine);
+  });
+
+  it.runIf(platform.value === "win32")("runs the receipt's commands in Windows PowerShell and restores the session", async () => {
+    Object.defineProperty(process, "platform", platform);
+    const route = "conversation-3f2a9c1b7e44@kernel";
+    await create(deps(route), ["--return-route", "auto"]);
+    const [routeLine, closeLine] = routeLines();
+    const check = routeLine!.split("check that address first: ")[1]!.split(". Use the same PowerShell wrapper")[0]!;
+    const wait = routeLine!.split("after each Claude Code turn): ")[1]!;
+    const close = closeLine!.split("instead): ")[1]!.replace("<id>", "qitem-answer").replace("<their words>", "Yes, proceed");
+    const script = [
+      "$ErrorActionPreference = 'Stop'",
+      "if ($PSVersionTable.PSVersion.ToString() -notlike '5.1.*') { throw 'Expected Windows PowerShell 5.1' }",
+      "$env:OPENRIG_SESSION_NAME = 'original@kernel'",
+      "function rig {",
+      "  [Console]::WriteLine((ConvertTo-Json -InputObject (@($env:OPENRIG_SESSION_NAME) + $args) -Compress))",
+      "  if ($env:OPENRIG_TEST_FAIL -eq '1') { rig-native.cmd; return }",
+      "  cmd.exe /d /c exit 0",
+      "}",
+      check,
+      "$env:OPENRIG_SESSION_NAME",
+      "Remove-Item Env:OPENRIG_SESSION_NAME",
+      wait,
+      "if (Test-Path Env:OPENRIG_SESSION_NAME) { throw 'Wait leaked its route' }",
+      close,
+      "if (Test-Path Env:OPENRIG_SESSION_NAME) { throw 'Close leaked its route' }",
+      "$env:OPENRIG_TEST_FAIL = '1'",
+      "$env:OPENRIG_SESSION_NAME = 'original@kernel'",
+      `try { ${close}; throw 'Close succeeded despite native failure' } catch { if ($_.Exception.Message -ne 'rig exited with code 7') { throw } }`,
+      "if ($env:OPENRIG_SESSION_NAME -ne 'original@kernel') { throw 'Failed close leaked its route' }",
+      "if ($ErrorActionPreference -ne 'Stop') { throw 'Caller preference changed' }",
+      "Remove-Item Env:OPENRIG_SESSION_NAME",
+      "function rig { throw 'Rig failed' }",
+      `try { ${check} } catch { if ($_.Exception.Message -ne 'Rig failed') { throw } }`,
+      "if (Test-Path Env:OPENRIG_SESSION_NAME) { throw 'Failed check leaked its route' }",
+    ].join("\n");
+    const fixture = mkdtempSync(join(tmpdir(), "openrig-return-route-"));
+    let lines: string[];
+    try {
+      writeFileSync(join(fixture, "rig-native.cmd"), "@echo off\r\nif \"%~1\"==\"stderr\" echo daemon unavailable 1>&2\r\nexit /b 7\r\n");
+      const result = spawnSync("powershell.exe", [
+        "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64"),
+      ], {
+        encoding: "utf8", timeout: 15000, env: { ...process.env, PATH: fixture + delimiter + process.env.PATH },
+      });
+      if (result.error) throw result.error;
+      expect(result.status, result.stderr).toBe(0);
+      lines = result.stdout.trim().split(/\r?\n/);
+    } finally {
+      rmSync(fixture, { recursive: true, force: true });
+    }
+    // The wait is one rig queue wait at the route: it waits and reads in rig itself, so the receipt's command has no loop.
+    expect(lines).toEqual([
+      JSON.stringify([route, "queue", "list", "--owned", "--state", "pending,in-progress"]),
+      "original@kernel",
+      JSON.stringify([route, "queue", "wait", "--claimed", String(posted[0]!.qitemId)]),
+      JSON.stringify([route, "queue", "update", "qitem-answer", "--state", "done", "--closure-reason", "no-follow-on", "--resolution", "Yes, proceed"]),
+      JSON.stringify([route, "queue", "update", "qitem-answer", "--state", "done", "--closure-reason", "no-follow-on", "--resolution", "Yes, proceed"]),
+    ]);
   });
 
   // Slice 15: the record the openrig plugin's hooks read. Only an issued address on this host's daemon is recorded with the
@@ -78,6 +154,34 @@ describe("queue create --return-route", () => {
     await create({ ...deps("conversation-3f2a9c1b7e44@kernel"), conversationKey: key }, ["--return-route", "auto", "--tags", "mission:m"]);
     expect(JSON.parse(JSON.stringify(posted[0])).tags).toEqual(["mission:m", "conversation-key:claude:1a2b3c4d.5000:4242"]);
     expect(key).toHaveBeenCalledTimes(1);
+  });
+
+  // An OpenRig seat that asks for auto (an operator handing a team its goal) would get an address no conversation reads: the openrig
+  // plugin's hooks exit in a seat, and nothing wakes a seat there, so the team's questions would wait unseen. The task goes without a
+  // route, and the seat is told where a question for the person goes.
+  it("in an OpenRig seat, auto sends no route and says where a question for the person goes", async () => {
+    for (const [session, node] of [["operator@kernel", "01NODE"], ["dev-build@starter", undefined]] as const) {
+      posted = []; stderr = [];
+      process.env.OPENRIG_SESSION_NAME = session;
+      if (node) process.env.OPENRIG_NODE_ID = node; else delete process.env.OPENRIG_NODE_ID;
+      const key = vi.fn(() => "claude:1a2b3c4d.5000:4242");
+      await create({ ...deps(null), conversationKey: key }, ["--return-route", "auto"]);
+      expect(posted, session).toHaveLength(1);
+      const wire = JSON.parse(JSON.stringify(posted[0]));
+      expect(wire, session).not.toHaveProperty("returnRoute");
+      expect(wire, session).not.toHaveProperty("tags");
+      expect(key).not.toHaveBeenCalled();
+      expect(stderr.filter(l => l.startsWith("Return route: ")), session).toEqual([]);
+      expect(stderr.find(l => l.startsWith("--return-route auto wasn't used")), session)
+        .toContain("rig queue create --destination <their id>@external --human-intent decision");
+    }
+    // A person's conversation that names its own issued address, as its route line says, isn't a seat: auto is kept.
+    posted = []; stderr = [];
+    delete process.env.OPENRIG_NODE_ID;
+    process.env.OPENRIG_SESSION_NAME = "conversation-3f2a9c1b7e44@kernel";
+    await create(deps("conversation-3f2a9c1b7e44@kernel"), ["--return-route", "auto"]);
+    expect(JSON.parse(JSON.stringify(posted[0]))).toMatchObject({ returnRoute: "auto" });
+    expect(stderr.some(l => l.startsWith("--return-route auto wasn't used"))).toBe(false);
   });
 
   // #3964 review F1: only OpenRig sets the key. One given with --tags (another conversation's, copied off a row) is dropped,
@@ -182,11 +286,8 @@ describe("queue create --return-route", () => {
     await run(respond("front@kernel"), []);
     expect(stderr.filter(l => l.startsWith("Return route: "))).toEqual(["Return route: front@kernel. This work's questions and its seats' prompts "
       + "(not choice dialogs) come there as tasks. At each wake, before anything else, check that address first: "
-      + "OPENRIG_SESSION_NAME='front@kernel' rig queue list --owned --state pending,in-progress. Where your app wakes you when a background "
-      + "command ends, start this wait in the background now, and again after you handle each task (it ends on any pending task there, so "
-      + "claim each one it brings first; claiming isn't answering), with the openrig plugin too (its hooks "
-      + "check only for two hours after each Claude Code turn): until OPENRIG_SESSION_NAME='front@kernel' "
-      + "rig queue list --owned --state pending --json 2>/dev/null | grep -q '\"qitemId\"'; do sleep 20; done"]);
+      + "OPENRIG_SESSION_NAME='front@kernel' rig queue list --owned --state pending,in-progress." + waitLine
+      + "OPENRIG_SESSION_NAME='front@kernel' rig queue wait --claimed qitem-x"]);
     // An ordinary seat naming itself gets the answer advice only under its condition: it isn't the person's conversation.
     expect(routeLines().slice(1)).toEqual([answerLine]);
   });
@@ -296,7 +397,7 @@ describe("queue create --return-route", () => {
     expect(stderr.filter((line) => line === noWakeLine)).toHaveLength(1);
   });
 
-  it("a route carried from the routed work you hold prints its own line and no answer advice", async () => {
+  it("an inherited route prints delegation advice and no answer instructions", async () => {
     const d: QueueDeps = { ...deps(null), clientFactory: () => ({
       post: async (_url: string, body: Record<string, unknown>) => {
         posted.push(body);
@@ -305,8 +406,8 @@ describe("queue create --return-route", () => {
       },
     }) as unknown as ReturnType<QueueDeps["clientFactory"]> };
     await create(d, ["--source", "dev-build@starter"]);
-    expect(routeLines()).toEqual(["Return route: conversation-5d1e8a2c9b30@team, carried from the routed work you hold. This work's questions "
-      + "and its seats' prompts (not choice dialogs) go to that conversation as tasks."]);
+    expect(routeLines()).toEqual(["Return route: conversation-5d1e8a2c9b30@team, inherited from work addressed to you. When delegating a goal, copy its recorded route "
+      + "with --return-route <address>, including after blocking it. Questions use that route; ask for results by handoff."]);
   });
 
   it("relay-answer's help sends an ordinary question at the person's own conversation to its close, and a permission ask to its decision", () => {

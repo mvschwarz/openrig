@@ -5,7 +5,7 @@
 // https://docs.slack.dev/reference/block-kit/blocks/section-block/ (3,000)
 // https://docs.slack.dev/reference/block-kit/blocks/ (50 blocks)
 import { createHash } from "node:crypto";
-import { MAX_OPTION_LABEL, type HumanQuestion } from "../../human-questions.js";
+import { MAX_OPTION_LABEL, type HumanQuestion } from "@openrig/work-rules/human-questions";
 
 export const SLACK_TEXT_CAP = 3900; // Our conservative complete-fallback budget, not Slack’s hard limit.
 export const SLACK_SECTION_CAP = 3000;

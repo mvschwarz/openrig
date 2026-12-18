@@ -1,5 +1,6 @@
 import { Command } from "commander";
 import fs from "node:fs";
+import path from "node:path";
 import { DaemonClient } from "../client.js";
 import { getDaemonStatus, getDaemonUrl , daemonStatusGuard} from "../daemon-lifecycle.js";
 import { realDeps } from "./daemon.js";
@@ -26,7 +27,7 @@ export function agentCommand(depsOverride?: AgentDeps): Command {
 
   cmd
     .command("validate <path>")
-    .description("Validate an agent spec (agent.yaml)")
+    .description("Validate an agent spec (agent.yaml). Wrapper references are read on the daemon's host; without a confirmed local daemon, resolution is unknown. Exit 0 for valid or unknown; 1 for a known failure.")
     .option("--json", "JSON output")
     .action(async (filePath: string, opts: { json?: boolean }) => {
       const deps = getDeps();
@@ -45,11 +46,19 @@ export function agentCommand(depsOverride?: AgentDeps): Command {
 
       const client = deps.clientFactory(getDaemonUrl(status));
 
-      const res = await client.postText<{ valid?: boolean; errors?: string[]; advisories?: string[] }>("/api/agents/validate", yaml);
+      // Status supplies a PID for the recorded local daemon, including a loopback URL whose port and health PID match.
+      // An unconfirmed override or discovered endpoint does not establish a shared filesystem.
+      const sourcePath = status.state === "running" && status.pid !== undefined && !status.explicitRemote
+        ? path.resolve(filePath) : undefined;
+      const route = "/api/agents/validate" + (sourcePath ? "?sourcePath=" + encodeURIComponent(sourcePath) : "");
+      const res = await client.postText<{ valid?: boolean | null; errors?: string[]; advisories?: string[]; resolution?: "not_resolvable" | "unknown" }>(route, yaml);
+      if (!sourcePath && res.status < 400 && res.data.resolution === "unknown") {
+        res.data.errors = ["The selected daemon is not known to share this CLI's filesystem; wraps references were not checked. Run validation on the spec's host and unset OPENRIG_URL to use its recorded daemon, or point OPENRIG_URL at that daemon's loopback address."];
+      }
 
       if (opts.json) {
         console.log(JSON.stringify(res.data));
-        if (res.status >= 400 || !res.data.valid) process.exitCode = 1;
+        if (res.status >= 400 || (!res.data.valid && res.data.resolution !== "unknown")) process.exitCode = 1;
         return;
       }
 
@@ -67,6 +76,12 @@ export function agentCommand(depsOverride?: AgentDeps): Command {
       const data = res.data;
       // Advisories are printed whether or not the spec is valid; they never make it invalid.
       for (const advisory of data.advisories ?? []) console.error(`⚠ agent spec advisory: ${advisory}`);
+      if (data.resolution) {
+        const label = data.resolution === "unknown" ? "resolution unknown" : "not resolvable";
+        console.error("Agent spec " + label + ":\n" + (data.errors ?? []).map((error) => "  " + error).join("\n"));
+        if (data.resolution === "not_resolvable") process.exitCode = 1;
+        return;
+      }
       if (data.valid) {
         const name = yamlScalar(yaml, "name") ?? "unknown";
         const version = yamlScalar(yaml, "version") ?? "unknown";

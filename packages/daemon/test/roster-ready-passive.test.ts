@@ -45,6 +45,26 @@ describe("passive roster-ready information", () => {
     } finally { await new Promise<void>(resolve => setImmediate(resolve)); db.close(); }
   });
 
+  // One rule at the wake send itself: whatever path asks (a retry of a recorded wake, a successor wake, a forced nudge),
+  // the notice is never typed into its seat; ordinary work still is.
+  it.each([true, false])("is never typed into its seat by a forced or successor wake (wake intents: %s); ordinary work still is", async withOutbox => {
+    const { db, repo } = fixture();
+    const send = vi.fn().mockResolvedValue({ ok: true, verified: true });
+    repo.attachTransport({ send });
+    if (withOutbox) repo.attachOutbox(new OutboxHandler(db));
+    try {
+      await noticeRosterReady(repo, "team-id", [seat]);
+      const notice = rosterReadyNoticeId("team-id", seat);
+      await repo.maybeNudge(notice, seat, true, OPENRIG_SENDER, undefined, "openrig");
+      await repo.deliverWakeForSuccessor(notice, seat, true, OPENRIG_SENDER);
+      expect(send).not.toHaveBeenCalled();
+      expect(repo.getById(notice)!.lastNudgeAttempt).toBeNull();
+      const work = await repo.create({ sourceSession: "person@team", destinationSession: seat, body: "Real work", nudge: false });
+      await repo.maybeNudge(work.qitemId, seat, true, "person@team");
+      expect(send).toHaveBeenCalledTimes(1);
+    } finally { await new Promise<void>(resolve => setImmediate(resolve)); db.close(); }
+  });
+
   it.each(["pending", "in-progress", "blocked"])("does not count a known %s notice as assigned work", async state => {
     const { db, repo } = fixture();
     try {

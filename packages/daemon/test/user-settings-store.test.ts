@@ -61,6 +61,7 @@ function clearEnv(): () => void {
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_MESSAGE_INLINE",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_MESSAGE_FILE_PATH",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION",
+    "OPENRIG_POLICIES_CLAUDE_COMPACTION_LIVE_CONVERSATION_MAX_DELAY_MINUTES",
     "OPENRIG_POLICIES_IDLE_GATE_QITEM_SCAN_INTERVAL_SECONDS",
     "OPENRIG_POLICIES_IDLE_GATE_QITEM_ACTIVE_WAKE_INTERVAL_SECONDS",
     "RIGGED_PORT", "RIGGED_HOST", "RIGGED_DB",
@@ -185,14 +186,20 @@ describe("SettingsStore (User Settings v0)", () => {
       "specs.builtins_visible",
       "skills.root",
       "skills.router_line.enabled",
+      "skills.core_leave_out",
       "onboarding.default_pack.enabled",
       "launch.non_interruptive",
       "launch.codex_login_shell",
       "health.context_pressure.warning_percent",
       "health.context_pressure.critical_percent",
-      "files.allowlist", "progress.scan_roots",
+      "files.allowlist",
+      // The local Studio Files service's socket (the roots it serves are saved through it).
+      "files.studio_socket",
+      "progress.scan_roots",
       "ui.preview.refresh_interval_seconds", "ui.preview.max_pins", "ui.preview.default_lines", "ui.timezone",
       "ui.enabled",
+      // Require sign-in: the managed Studio's environment file.
+      "studio.environment_file",
       "ui.topology_remote_seats",
       // OPR.0.4.0.1 — global live-terminal cap.
       "ui.terminal.max_live_terminals",
@@ -222,6 +229,7 @@ describe("SettingsStore (User Settings v0)", () => {
       "policies.claude_compaction.message_inline",
       "policies.claude_compaction.message_file_path",
       "policies.claude_compaction.post_restore_audit_instruction",
+      "policies.claude_compaction.live_conversation_max_delay_minutes",
       // OPR.0.5.1 51-06 W2c — tunable daemon auto-registration cadence.
       "policies.idle_gate_qitem.scan_interval_seconds",
       "policies.idle_gate_qitem.active_wake_interval_seconds",
@@ -269,6 +277,7 @@ describe("SettingsStore (User Settings v0)", () => {
       "acp.to",
       // OPR.0.4.6.FS-1 W2 — queue-retention maintenance knobs.
       "retention.enabled",
+      "retention.recaps_keep",
       "retention.transitions_days",
       "retention.watchdog_days",
       "retention.usage_samples_days", // 51-08 A2 (plan-lock rev-1): the PM-ruled 14d telemetry window
@@ -1176,3 +1185,35 @@ describe("compaction preparation root", () => {
 
 });
 
+describe("compaction live-conversation delay", () => {
+  let tmpDir: string, configPath: string;
+  let restoreEnv: () => void;
+  beforeEach(() => {
+    restoreEnv = clearEnv();
+    tmpDir = mkdtempSync(join(tmpdir(), "live-conversation-settings-"));
+    configPath = join(tmpDir, "config.json");
+  });
+  afterEach(() => { restoreEnv(); rmSync(tmpDir, { recursive: true, force: true }); });
+  const key = "policies.claude_compaction.live_conversation_max_delay_minutes";
+  it("is off (0) by default, round-trips through the file and the env, and resets to off", () => {
+    const store = new SettingsStore(configPath);
+    expect(store.resolveClaudeCompactionPolicy().liveConversationMaxDelayMinutes).toBe(0);
+    store.set(key, "20");
+    expect(store.resolveOne(key)).toMatchObject({ value: 20, source: "file" });
+    expect(new SettingsStore(configPath).resolveClaudeCompactionPolicy().liveConversationMaxDelayMinutes).toBe(20);
+    process.env.OPENRIG_POLICIES_CLAUDE_COMPACTION_LIVE_CONVERSATION_MAX_DELAY_MINUTES = "5";
+    try {
+      expect(store.resolveOne(key)).toMatchObject({ value: 5, source: "env" });
+    } finally { delete process.env.OPENRIG_POLICIES_CLAUDE_COMPACTION_LIVE_CONVERSATION_MAX_DELAY_MINUTES; }
+    store.reset(key);
+    expect(store.resolveClaudeCompactionPolicy().liveConversationMaxDelayMinutes).toBe(0);
+    store.set(key, "60");
+    expect(store.resolveClaudeCompactionPolicy().liveConversationMaxDelayMinutes).toBe(60);
+  });
+  it.each(["-1", "61", "1.5", "abc", "20m"])("rejects %j without replacing a valid delay", (value) => {
+    const store = new SettingsStore(configPath);
+    store.set(key, "15");
+    expect(() => store.set(key, value)).toThrow();
+    expect(store.resolveClaudeCompactionPolicy().liveConversationMaxDelayMinutes).toBe(15);
+  });
+});

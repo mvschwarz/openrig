@@ -19,7 +19,7 @@
 
 import type { WorkflowSpec, WorkflowStepSpec } from "./workflow-types.js";
 import { resolveNextStep } from "./workflow-projector.js";
-import { isHumanSeatSession } from "./human-route-enforcer.js";
+import { isHumanSeatSession } from "@openrig/work-rules/human-route-enforcer";
 import { isRigRelativeTarget } from "./workflow-rig-placeholder.js";
 
 export interface ValidationIssue {

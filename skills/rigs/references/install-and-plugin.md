@@ -20,14 +20,16 @@ SKILL.md step 1 has the install's short version, and step 2 the plugin offer's. 
   install with its Node instead; nvm refuses an npm `prefix` setting. Install inside the project only if neither is
   possible, or the person chooses it after hearing what it costs ([writes-and-scope.md](writes-and-scope.md)): Codex
   seats can then report `rig: command not found`. Setting and checking the login PATH: "Before you
-  start" in https://github.com/mvschwarz/openrig/blob/main/docs/reference/getting-started.md#before-you-start. Setup
+  start" in `rig context get reference/getting-started.md#before-you-start` when that command can retrieve it (it needs
+  OpenRig's daemon running and doesn't start it), or otherwise the same section in OpenRig's own repository:
+  https://github.com/mvschwarz/openrig/blob/main/docs/reference/getting-started.md#before-you-start. Setup
   checks Node, tmux and the logins. It installs tmux (with Homebrew, when present) or the chosen harness (with npm) if
   either is missing, installs Herdr for the OpenRig view unless they decline it (`--no-herdr`), and adds an OpenRig
   block to `~/.tmux.conf`, so say all of that first. It doesn't start the daemon. Then `rig doctor`. A login it reports
   missing isn't harmless: say which one, and that a team may need it (`starter` runs its reviewer on Codex). Pass it on
   in the handoff so the operator fits the team before anything starts.
 
-- **Then offer the openrig plugin for this app** (once, and once more only as below), unless this app already has it. **Ask it as its own question,
+- **Then offer the openrig plugin for this app** (once, and once more only as below), unless this app already has it, they've already said no, or they've said not to ask about it. **Ask it as its own question,
   once you've relayed the person's answers to the operator's first questions after the handover, or, at your first turn
   after the handover, if no question from the operator is waiting then (SKILL.md step 2), in a message of its own: not
   in a list of optional extras, and not together with joining, registering or the operator's questions.** If a
@@ -44,7 +46,9 @@ SKILL.md step 1 has the install's short version, and step 2 the plugin offer's. 
   relay any seat prompts that came in meanwhile first, in the same reply, and put the offer last, as its own question:
   that's the exception here to a message of its own with no other choice in it, so they don't wait for the person's
   next message. A bare yes to
-  that reply isn't a yes to the plugin: ask it once more, alone. Don't use a question tool for it:
+  that reply isn't a yes to the plugin: ask it once more, alone, unless they said "don't ask about the plugin",
+  "don't ask again" or "ask once". If so, skip the follow-up; the unanswered plugin question is neither permission
+  to install nor a denial. Don't use a question tool for it:
   Codex can keep that question in a list of pending questions the person may never open (seen with Codex 0.171). And
   don't let an approval prompt stand in for it: approving the install command isn't their answer to the offer, so run
   the command only after they answer.
@@ -62,7 +66,8 @@ SKILL.md step 1 has the install's short version, and step 2 the plugin offer's. 
 
   On their yes, use the commands below, with `<plugins>` from this install. The plugin's README
   (`<plugins>/openrig/README.md`) has more detail, but its `$(npm root -g)` path fits only an npm global install. This route uses the `rig` CLI, so leave out the README's
-  seat setting and `codex mcp add`: they're for the plugin's MCP tools. On no, install nothing. Offer it once more,
+  seat setting and `codex mcp add`: they're for the plugin's MCP tools. On no, install nothing. Unless they said
+  "don't ask about the plugin", "don't ask again" or "ask once", offer it once more,
   only when the team's first question reaches the person through your own check, once their answer to it is recorded:
   say the plugin would have brought it here by itself (in Claude Code, within two hours of a turn here; in an older
   Codex, such as 0.162.1, at their next message), and that the choice is still theirs. After a second no, don't offer
@@ -160,14 +165,14 @@ SKILL.md step 1 has the install's short version, and step 2 the plugin offer's. 
     offer the upgrade (Codex 0.171.0 starts the turn by itself).
     Unless they kept an `openrig` folder (above), offer the step that keeps this conversation, as its own short request
     soon after the install: before the handover if it hasn't happened yet, since the team's first questions follow it. They exit Codex, run `codex resume <id>` with this
-    conversation's id, and trust the hooks when Codex asks. Give them the exact command (the id is `$CODEX_SESSION_ID` in your shell):
-    `--last` can pick a newer session. The hooks use the home in `OPENRIG_HOME`, else `~/.openrig`, and find `rig` at
-    `OPENRIG_RIG_BIN`, on `PATH` (the app's or a login shell's), in `node_modules/.bin` of the folder Codex runs in, or
-    as that home records it. When this install's home or `rig` isn't found that way (OpenRig inside the project with
-    its own home folder, say), put both in front, each path shell-quoted:
-    `OPENRIG_HOME='<its home>' OPENRIG_RIG_BIN='<its rig>' codex resume <id>`, and tell them
-    Codex's own exit message will show a shorter `codex resume <id>`, which won't bring the team's replies here, so they
-    use yours. Its "Disconnected from this task" line is normal on exit, not a failure. Once back, they send any
+    conversation's id, and trust the hooks when Codex asks. Give them the exact command, `codex resume <id>` (the id is
+    `$CODEX_SESSION_ID` in your shell; `--last` can pick a newer session), with nothing in front of it when the defaults
+    find this install: the hooks use the home in `OPENRIG_HOME`, else `~/.openrig`, and find `rig` at `OPENRIG_RIG_BIN`,
+    on `PATH` (the app's or a login shell's), in `node_modules/.bin` of the folder Codex runs in, or as that home records
+    it. Only when this install's home or `rig` isn't found that way (OpenRig inside the project with its own home folder,
+    say), put both in front, each path shell-quoted, and say why:
+    `OPENRIG_HOME='<its home>' OPENRIG_RIG_BIN='<its rig>' codex resume <id>`. In that case only, tell them the
+    `codex resume <id>` that Codex's own exit message shows has no prefix, so it won't bring the team's replies here: they use yours. Its "Disconnected from this task" line is normal on exit, not a failure. Once back, they send any
     message: the hooks start with its first turn. Codex's background server (on by default in Codex 0.171.0) keeps the
     environment it started with, so if one was already running before this install, the hooks may not get these two
     values, and the team's results may not come back here by themselves: say so, and that you'll check when they next

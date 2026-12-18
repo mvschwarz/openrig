@@ -1,8 +1,10 @@
 import { DeliveryGuardError } from "../domain/seat-delivery-guard.js";
+import type Database from "better-sqlite3";
 import type { Context } from "hono";
 import { expectedConversation, resolveExpectedConversation, resolveVerifiedConversation, type ExpectedConversation } from "../domain/expected-conversation.js";
 import { unknownModelObservation, type CurrentModelReader } from "../domain/model-divergence/current-model-reader.js";
 import { RemoteControlObservationStore } from "../domain/remote-control-observations.js";
+import { currentTurnResults } from "../domain/recent-turn-results.js";
 import { inventoryCaptureOptions, type ShadowCapture } from "../domain/shadow-capture.js";
 import { Hono } from "hono";
 import { observeInventoryHandler } from "../domain/request-phase-observer.js";
@@ -26,6 +28,7 @@ import {
   getNodeInventoryWithContext,
   getNodeDetailWithContext,
   deriveCanonicalFromEntry,
+  type AssignedWorkCounts,
 } from "../domain/node-inventory.js";
 import type { ContextUsageStore } from "../domain/context-usage-store.js";
 import type { RigLifecycleService } from "../domain/rig-lifecycle-service.js";
@@ -40,7 +43,9 @@ import { launchStatusIsRunning } from "../domain/restore-orchestrator.js";
 import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
 import type { MiddlewareHandler } from "hono";
 import type { EventBus } from "../domain/event-bus.js";
-import { validateResumeToken } from "../domain/resume-token-validation.js";
+import { validateCommunityResumeToken, validateResumeToken, validateSessionFileFormat } from "../domain/resume-token-validation.js";
+import { isCommunityHarnessRuntime } from "../domain/built-in-runtimes.js";
+import { loadCommunityHarnessPreset } from "../domain/community-harness-presets.js";
 import type { PermissionDriftReader } from "../domain/permission-drift-observer.js";
 import { runSyncSiteWhenSlow } from "../domain/sync-site-wrap.js";
 
@@ -147,6 +152,81 @@ sessionsRoutes.get("/", (c) => {
   return c.json(sessionRegistry.getSessionsForRig(rigId));
 });
 
+export async function projectRigNodesPayload(
+  c: Context,
+  rigId: string,
+  opts: { full: boolean; skipModel: boolean; assignedByDest?: Map<string, AssignedWorkCounts> },
+): Promise<unknown[]> {
+  const deps = getDeps(c);
+  const contextUsageStore = c.get("contextUsageStore" as never) as ContextUsageStore | undefined;
+  const transcriptStore = c.get("transcriptStore" as never) as TranscriptStore | undefined;
+  const inventory = await inventoryStep("nodes.inventory.build", () => contextUsageStore
+    ? getNodeInventoryWithContext(deps.rigRepo.db, rigId, contextUsageStore, transcriptStore)
+    : getNodeInventory(deps.rigRepo.db, rigId));
+  // Slice 15 — enrich with the two new orthogonal primitives. Order is
+  // independent (each enrichment reads its own source), so the chain
+  // composes cleanly with attachAgentActivity. The non-inference
+  // contract is preserved at the data layer; this route is purely
+  // assembling the JSON response.
+  // OPR.0.4.3 healthz-wedge amplification fix: cheap by default (no per-node tmux
+  // capture). Opt into the per-node fallback with ?full=true / ?refresh=true — the
+  // latter already implies a fresh sweep before projection.
+  // The default path reads no pane, so it is one more synchronous step; a full read awaits pane captures, outside.
+  const attachActivity = () => attachAgentActivity(inventory, {
+    ...inventoryCaptureOptions(deps.rigRepo.db, deps.shadowCapture),
+    tmuxAdapter: deps.tmuxAdapter,
+    activityStore: deps.agentActivityStore,
+    structuralActivity: deps.seatStructuralActivityService,
+    // ACTIVITY D1+D2 — the SAME SeatActivityService instance `attachTerminalActivityAndWork` reads
+    // just below. One observation now feeds both the TERMINAL column and the ACTIVITY verdict.
+    //
+    // They can still DISAGREE, deliberately: TERMINAL projects the cached `isActiveWithinWindow`
+    // computed at POLL time, while ACTIVITY re-ages the raw `lastActivityAt` against the REQUEST
+    // clock. When the tmux read has been failing, `pollSeat` leaves the last record in place, so the
+    // cached boolean can stay `true` long after the pane went quiet — TERMINAL keeps reporting that
+    // stale `true` and ACTIVITY refuses it.
+    //
+    // That divergence IS the stale-cache protection working, not an inconsistency to reconcile. Do
+    // not "fix" it by making ACTIVITY trust the cached boolean again: the re-aging is the guard, and
+    // removing it restores a state where an unavailable observation reads as an affirmative liveness
+    // claim.
+    seatActivity: deps.seatActivityService,
+    captureFallback: opts.full,
+  });
+  const withActivity = opts.full ? await attachActivity() : await inventoryStep("nodes.inventory.activity_sync", attachActivity);
+  const withTerminalAndWork = await inventoryStep("nodes.inventory.terminal_work", () => attachTerminalActivityAndWork(withActivity, {
+    db: deps.rigRepo.db,
+    seatActivity: deps.seatActivityService,
+    agentActivity: deps.agentActivityStore,
+    assignedByDest: opts.assignedByDest,
+  }));
+  // Slice 13 fix 2 — HOST ATTRIBUTION AT THE SOURCE. A daemon only inventories its own seats, so
+  // every row it serves lives on THIS host; stamping the boot-reconciled self-id here means a
+  // merged multi-host roster stays attributable row-by-row (a roster missing a host is legible as
+  // partial instead of looking authoritative). Explicit null before the boot reconcile: the key is
+  // always present, so "not yet known" is a value, never an absence a consumer can misread.
+  // selfHostId ONLY — never host.name (display-only; the DP4 conflation healthz already refuses).
+  const hostSelfId = getSelfHostId();
+  const modelReader = opts.skipModel ? undefined : c.get("currentModelReader" as never) as CurrentModelReader | undefined;
+  const observations = modelReader ? await modelReader.observeInventory(withTerminalAndWork) : null;
+  // #3513: the Remote Control session the seat's own hooks last reported, for its current occupant and conversation;
+  // null when none applies. An observation with its time ("last seen"), not proof of a live connection.
+  const remoteControlStore = new RemoteControlObservationStore(deps.rigRepo.db);
+  const remoteControlOf = (nodeId: string) => {
+    try {
+      return remoteControlStore.current({ nodeId,
+        isCurrentOccupant: (generation) => deps.sessionRegistry.isOccupantContinuedByAdoption(nodeId, generation) });
+    } catch {
+      return null;
+    }
+  };
+  return withTerminalAndWork.map((n, i) => ({ ...n, hostSelfId,
+    modelObservation: observations?.[i] ?? unknownModelObservation(opts.skipModel ? "not-requested" : "observer-unavailable"),
+    turnResults: currentTurnResults(deps.rigRepo.db, n),
+    remoteControl: remoteControlOf(n.nodeId),
+  }));
+}
+
 // GET /api/rigs/:rigId/nodes — node inventory projection
 // ?refresh=true triggers a context-monitor re-sample before responding
 // ?model=false skips the model observation (each row reads it as not-requested), for a reader that discards it
@@ -173,73 +253,9 @@ nodesRoutes.get("/", observeInventoryHandler, async (c) => {
     }
   }
 
-  const contextUsageStore = c.get("contextUsageStore" as never) as ContextUsageStore | undefined;
-  const transcriptStore = c.get("transcriptStore" as never) as TranscriptStore | undefined;
-  const inventory = await inventoryStep("nodes.inventory.build", () => contextUsageStore
-    ? getNodeInventoryWithContext(deps.rigRepo.db, rigId, contextUsageStore, transcriptStore)
-    : getNodeInventory(deps.rigRepo.db, rigId));
-  // Slice 15 — enrich with the two new orthogonal primitives. Order is
-  // independent (each enrichment reads its own source), so the chain
-  // composes cleanly with attachAgentActivity. The non-inference
-  // contract is preserved at the data layer; this route is purely
-  // assembling the JSON response.
-  // OPR.0.4.3 healthz-wedge amplification fix: cheap by default (no per-node tmux
-  // capture). Opt into the per-node fallback with ?full=true / ?refresh=true — the
-  // latter already implies a fresh sweep above.
   const full = c.req.query("full") === "true" || refresh;
-  // The default path reads no pane, so it is one more synchronous step; a full read awaits pane captures, outside.
-  const attachActivity = () => attachAgentActivity(inventory, {
-    ...inventoryCaptureOptions(deps.rigRepo.db, deps.shadowCapture),
-    tmuxAdapter: deps.tmuxAdapter,
-    activityStore: deps.agentActivityStore,
-    structuralActivity: deps.seatStructuralActivityService,
-    // ACTIVITY D1+D2 — the SAME SeatActivityService instance `attachTerminalActivityAndWork` reads
-    // just below. One observation now feeds both the TERMINAL column and the ACTIVITY verdict.
-    //
-    // They can still DISAGREE, deliberately: TERMINAL projects the cached `isActiveWithinWindow`
-    // computed at POLL time, while ACTIVITY re-ages the raw `lastActivityAt` against the REQUEST
-    // clock. When the tmux read has been failing, `pollSeat` leaves the last record in place, so the
-    // cached boolean can stay `true` long after the pane went quiet — TERMINAL keeps reporting that
-    // stale `true` and ACTIVITY refuses it.
-    //
-    // That divergence IS the stale-cache protection working, not an inconsistency to reconcile. Do
-    // not "fix" it by making ACTIVITY trust the cached boolean again: the re-aging is the guard, and
-    // removing it restores a state where an unavailable observation reads as an affirmative liveness
-    // claim.
-    seatActivity: deps.seatActivityService,
-    captureFallback: full,
-  });
-  const withActivity = full ? await attachActivity() : await inventoryStep("nodes.inventory.activity_sync", attachActivity);
-  const withTerminalAndWork = await inventoryStep("nodes.inventory.terminal_work", () => attachTerminalActivityAndWork(withActivity, {
-    db: deps.rigRepo.db,
-    seatActivity: deps.seatActivityService,
-    agentActivity: deps.agentActivityStore,
-  }));
-  // Slice 13 fix 2 — HOST ATTRIBUTION AT THE SOURCE. A daemon only inventories its own seats, so
-  // every row it serves lives on THIS host; stamping the boot-reconciled self-id here means a
-  // merged multi-host roster stays attributable row-by-row (a roster missing a host is legible as
-  // partial instead of looking authoritative). Explicit null before the boot reconcile: the key is
-  // always present, so "not yet known" is a value, never an absence a consumer can misread.
-  // selfHostId ONLY — never host.name (display-only; the DP4 conflation healthz already refuses).
-  const hostSelfId = getSelfHostId();
   const skipModel = c.req.query("model") === "false";
-  const modelReader = skipModel ? undefined : c.get("currentModelReader" as never) as CurrentModelReader | undefined;
-  const observations = modelReader ? await modelReader.observeInventory(withTerminalAndWork) : null;
-  // #3513: the Remote Control session the seat's own hooks last reported, for its current occupant and conversation;
-  // null when none applies. An observation with its time ("last seen"), not proof of a live connection.
-  const remoteControlStore = new RemoteControlObservationStore(deps.rigRepo.db);
-  const remoteControlOf = (nodeId: string) => {
-    try {
-      return remoteControlStore.current({ nodeId,
-        isCurrentOccupant: (generation) => deps.sessionRegistry.isOccupantContinuedByAdoption(nodeId, generation) });
-    } catch {
-      return null;
-    }
-  };
-  const nodes = withTerminalAndWork.map((n, i) => ({ ...n, hostSelfId,
-    modelObservation: observations?.[i] ?? unknownModelObservation(skipModel ? "not-requested" : "observer-unavailable"),
-    remoteControl: remoteControlOf(n.nodeId),
-  }));
+  const nodes = await projectRigNodesPayload(c, rigId, { full, skipModel });
   return c.json(nodes);
 });
 
@@ -362,16 +378,22 @@ nodesRoutes.post("/:logicalId/launch", async (c) => {
   if (!seat.ok) return c.json({ ok: false, code: seat.code, error: seat.error }, seat.code === "seat_ambiguous" ? 409 : 404);
   const node = rig.nodes.find((entry) => entry.logicalId === seat.logicalId)!;
 
-  const body = await c.req.json().catch(() => ({})) as { snapshotId?: string; retryStartupFrom?: { member?: Record<string, unknown>; rigRoot?: string } };
+  const body = await c.req.json().catch(() => ({})) as { snapshotId?: string; keepModel?: unknown; retryStartupFrom?: { member?: Record<string, unknown>; rigRoot?: string } };
   if (body.retryStartupFrom !== undefined) {
     const retry = body.retryStartupFrom;
-    if (body.snapshotId || !retry || !retry.member || typeof retry.member !== "object" || Array.isArray(retry.member) || typeof retry.rigRoot !== "string") {
-      return c.json({ ok: false, code: "invalid_retry", message: "Supply retryStartupFrom.member and an absolute rigRoot, without snapshotId." }, 400);
+    if (body.snapshotId || body.keepModel !== undefined || !retry || !retry.member || typeof retry.member !== "object" || Array.isArray(retry.member) || typeof retry.rigRoot !== "string") {
+      return c.json({ ok: false, code: "invalid_retry", message: "Supply retryStartupFrom.member and an absolute rigRoot, without snapshotId or keepModel." }, 400);
     }
     const instantiator = c.get("podInstantiator" as never) as PodRigInstantiator | undefined;
     if (!instantiator) return c.json({ ok: false, code: "internal_error", message: "Pod instantiator unavailable" }, 500);
     const result = await instantiator.retryFirstStart(rigId, node.id, retry.member, retry.rigRoot);
     return c.json(result, result.ok ? 201 : processLimitsStatus(result.code) ?? (result.code === "failed" ? 500 : 409));
+  }
+
+  // A model the seat's original process ran, for this launch from that exact snapshot only.
+  const keepModel = typeof body.keepModel === "string" ? body.keepModel.trim() : undefined;
+  if (body.keepModel !== undefined && (!keepModel || typeof body.snapshotId !== "string" || !body.snapshotId.trim())) {
+    return c.json({ ok: false, code: "invalid_keep_model", message: "keepModel needs a model id and the snapshotId of the launch it applies to." }, 400);
   }
 
   if (node.podId || body.snapshotId !== undefined) {
@@ -388,7 +410,7 @@ nodesRoutes.post("/:logicalId/launch", async (c) => {
     if (!restoreOrchestrator) {
       return c.json({ ok: false, code: "internal_error", error: "Restore orchestrator not available" }, 500);
     }
-    const result = await restoreOrchestrator.launchSingleNode(rigId, node.logicalId, { snapshotId: body.snapshotId, ...(await resumeLaunchOpts(c)) });
+    const result = await restoreOrchestrator.launchSingleNode(rigId, node.logicalId, { snapshotId: body.snapshotId, ...(keepModel ? { keepModel } : {}), ...(await resumeLaunchOpts(c)) });
     if (!result.ok) {
       return c.json(result, narrowLaunchErrorStatus(result.code));
     }
@@ -803,8 +825,34 @@ sessionAdminRoutes.post("/:sessionName/resume-token", terminalAuthGuard(), async
   }
 
   // FR-2: validate per runtime; reject malformed. The error is redacted (it
-  // never contains the token value).
-  const validation = validateResumeToken(ctx.runtime, body["token"]);
+  // never contains the token value). Community harnesses with an installed
+  // preset declaring `resume: true` persist `community:<runtime>` (#4551).
+  let validation: { ok: true; resumeType: string; token: string } | { ok: false; error: string };
+  if (isCommunityHarnessRuntime(ctx.runtime)) {
+    const preset = loadCommunityHarnessPreset(ctx.runtime);
+    if (!preset.ok) {
+      return c.json({
+        error: "invalid_token",
+        message: `set-resume-token requires an installed community harness preset for "${ctx.runtime}" with resume enabled.`,
+      }, 422);
+    }
+    if (!preset.preset.resume) {
+      return c.json({
+        error: "invalid_token",
+        message: `Community harness "${ctx.runtime}" does not declare resume support (resume: true).`,
+      }, 422);
+    }
+    if (preset.preset.protocol === "pi-rpc") {
+      const fileValidation = validateSessionFileFormat(body["token"], ctx.runtime);
+      validation = fileValidation.ok
+        ? { ok: true, resumeType: `community:${ctx.runtime}`, token: fileValidation.token }
+        : fileValidation;
+    } else {
+      validation = validateCommunityResumeToken(ctx.runtime, body["token"]);
+    }
+  } else {
+    validation = validateResumeToken(ctx.runtime, body["token"]);
+  }
   if (!validation.ok) {
     return c.json({ error: "invalid_token", message: validation.error }, 422);
   }

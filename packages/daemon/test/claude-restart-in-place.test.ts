@@ -46,6 +46,7 @@ type Shape = "shell_backed" | "direct_native";
 
 interface WorldOptions {
   statusLineDecision?: StatusLineDecision | null;
+  appliedLaunch?: ReturnType<typeof observeClaudePermission>;
   shape?: Shape;
   /** Awaited as the restart sends Claude its TERM: the restart is under way (#4628). */
   onSignal?: () => Promise<void>;
@@ -371,7 +372,8 @@ function world(options: WorldOptions = {}) {
       builds.push({ ...opts, ...(binding.cwd !== "/work" ? { cwd: binding.cwd } : {}) });
       launchGenerations.push(["build", binding.launchGeneration]);
       return { ok: true as const, command: `exec ${opts.executable} ${opts.args.join(" ")} --resume ${opts.resumeToken}`, core: "core", posix: true, warnings: [],
-        ...(options.statusLineDecision === undefined ? {} : { statusLineDecision: options.statusLineDecision }) };
+        ...(options.statusLineDecision === undefined ? {} : { statusLineDecision: options.statusLineDecision }),
+        ...(options.appliedLaunch ? { appliedLaunch: options.appliedLaunch } : {}) };
     },
     async sendRestartCommand(binding: NodeBinding, built: { command: string }): Promise<HarnessLaunchResult> {
       calls.push(`send ${built.command}`);
@@ -479,6 +481,20 @@ describe("rig seat restart --keep-conversation, Claude: the plan", () => {
     expect(store.readCurrent(w.node.id)?.statusLineDecision).toEqual(custom ? decision : undefined);
   });
 
+  it.each(["restarted", "attention", "not-sent"])("records fallback permissions only for a dispatched replacement (%s)", async result => {
+    const fallback = { ...observeClaudePermission("--permission-mode acceptEdits"), claudeAutoMode: null };
+    const w = world({ appliedLaunch: fallback,
+      ...(result === "attention" ? { launch: { ok: false, error: "waiting", recovery: "attention_required" } as HarnessLaunchResult } : {}),
+      ...(result === "not-sent" ? { changesBeforeStop: "process" as const } : {}) });
+    const store = new AppliedLaunchObservationStore(w.db);
+    const generation = w.sessionRegistry.currentOccupantTenure(w.node.id)!.generationUuid;
+    store.recordGeneration(generation, observeClaudePermission("--permission-mode auto"));
+    await w.service.restartInPlace({ seatRef: SEAT, plan: true });
+    expect(store.readCurrent(w.node.id)?.value).toBe("auto");
+    await planThenRun(w);
+    expect(store.readCurrent(w.node.id)?.value).toBe(result === "not-sent" ? "auto" : "acceptEdits");
+  });
+
   it("creates no observation when the restart launches without a prior record", async () => {
     const decision = { decision: "kept_custom", layer: "local", collectorAdded: false } as const;
     const w = world({ statusLineDecision: decision });
@@ -516,10 +532,10 @@ describe("rig seat restart --keep-conversation, Claude: the plan", () => {
     expect(w.builds[0]!.args).toEqual(["--model", "opus", "--permission-mode", "auto"]);
   });
 
-  it("names a saved permission selection that differs from the running mode, and doesn't apply it", async () => {
+  it("names a saved permission selection that differs from the launch-time mode, and doesn't apply it", async () => {
     // The seat's saved selection is its rig's default posture, which launches in acceptEdits; the running Claude is on auto.
     const plan = await world().service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
-    expect(plan.savedNotApplied).toEqual(["The saved permission selection (acceptEdits) isn't applied; the running auto is kept."]);
+    expect(plan.savedNotApplied).toEqual(["The saved permission selection (acceptEdits) isn't applied; restart uses the launch-time arguments: permission flags apply again; with none, Claude's own resume decides the mode. The saved mode applies on the next managed launch, including a restore that resumes this conversation. A fresh launch starts a new conversation; preview it without changes: rig seat launch <seat> --fresh --plan."]);
     const same = await world({ runningOptions: ["--model", "opus", "--permission-mode", "acceptEdits"] }).service.restartInPlace({ seatRef: SEAT, plan: true });
     expect(same).toMatchObject({ savedNotApplied: [] });
   });
@@ -964,6 +980,39 @@ describe("rig seat restart --keep-conversation, Claude: the installed version (#
     const managed = world({ managedCwd: "/work" });
     await managed.service.restartInPlace({ seatRef: SEAT, plan: true });
     expect(managed.launcherInputs.map((input) => [input.typed, input.lookedUpBy])).toEqual([["claude", "managed"]]);
+  });
+
+  // #4488: with no record of this very process (a move's successor, a launch OpenRig didn't record), the seat's most
+  // recent record is its start path, before any reconstruction; its version belongs to another process.
+  it("with no record of this process, the seat's latest record is the launcher it restarts through", async () => {
+    const WRAP = "/opt/seat-wrapper/claude";
+    const w = world({ launcherNow: { [WRAP]: { target: CLAUDE, customScript: true } } });
+    w.sessionRegistry.recordClaudeLaunch(w.session.id, { pid: 999, startedAt: LSTART, launcher: WRAP, launcherHow: "the pane shell's `claude`, as it resolved it at this launch",
+      paneShell: "path", executable: WRAP, version: "2.1.299", by: "startup", recordedAt: "2026-10-12T18:00:00.000Z" });
+    const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true });
+    expect(plan, JSON.stringify(plan)).toMatchObject({ launcher: { launcher: WRAP, customScript: true }, versions: { runningBefore: { value: null } } });
+    expect(w.launcherInputs, "no lookup on the running Claude's PATH").toEqual([]);
+  });
+
+  // A seat record whose launcher was since removed isn't how this process started: the restart reconstructs, as before
+  // records. This process's own record still refuses when its launcher is gone.
+  it("a seat record whose launcher no longer resolves falls back to reconstruction; this process's own record still refuses", async () => {
+    const GONE = "/opt/removed-wrapper/claude";
+    const w = world({ launcherNow: { [GONE]: null } });
+    w.sessionRegistry.recordClaudeLaunch(w.session.id, { pid: 999, startedAt: LSTART, launcher: GONE, launcherHow: "the pane shell's `claude`, as it resolved it at this launch",
+      paneShell: "path", executable: GONE, version: "2.1.299", by: "startup", recordedAt: "2026-10-12T18:00:00.000Z" });
+    const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true });
+    expect(plan, JSON.stringify(plan)).toMatchObject({ launcher: { launcher: CLAUDE, retained: false } });
+    expect(w.launcherInputs.map((input) => input.typed)).toEqual(["claude"]);
+    const own = world({ launchRecord: { launcher: GONE }, launcherNow: { [GONE]: null } });
+    expect(await own.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: false, code: "launch_unreadable" });
+  });
+
+  it.each(["alias", "function"] as const)("a seat whose pane shell's `claude` was a shell %s: the plan names the file a restart relaunches instead", async (kind) => {
+    const w = world({ launchRecord: { launcher: null, launcherHow: `the pane shell's \`claude\` is an ${kind}; only that shell can run it again`, paneShell: kind } });
+    const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true });
+    expect(plan.change.unknown.join(" | "), JSON.stringify(plan.change))
+      .toContain(`a shell ${kind} in its pane, which a restart in place doesn't run; it relaunches ${plan.launcher.target} instead`);
   });
 
   it("--verify credits only the replacement's own record, not one for another process or another launch", async () => {

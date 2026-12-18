@@ -20,13 +20,14 @@ export function rexLabel(label: string, limit = REX_LABEL_LIMIT): string {
 const block = (label: string, options: { command: string[]; exit?: { quick_exit_threshold_ms: number } }): RexLayoutNode =>
   ({ block: { flavor: TERMINAL_FLAVOR, label: rexLabel(label), options } });
 
-/** Rex has no env option for a block, so the composed shell command runs through `sh -c` unchanged. */
-const REX_TILE_NODES: TileNodes<RexLayoutNode> = {
-  tile: (pane) => block(pane.label, { command: ["sh", "-c", pane.paneCommand], exit: { quick_exit_threshold_ms: FAILED_TILE_HOLD_MS } }),
+/** Rex has no env option for a block, so the composed shell command runs through `sh -c` unchanged, unless the tile has
+ *  a file (`rex-tile-files.ts`), which runs the same attach program and lets Rex restart it. */
+const rexTileNodes = (tileCommand?: (pane: ComposedPane) => string[] | undefined): TileNodes<RexLayoutNode> => ({
+  tile: (pane) => block(pane.label, { command: tileCommand?.(pane) ?? ["sh", "-c", pane.paneCommand], exit: { quick_exit_threshold_ms: FAILED_TILE_HOLD_MS } }),
   blank: () => block("", { command: blankShellArgv() }),
   split: (direction, ratio, before, after) => ({ split: { direction: direction === "across" ? "horizontal" : "vertical", ratio, before, after } }),
-};
+});
 
-export function buildRexGrid(panes: ComposedPane[], columns?: number): TileGrid<RexLayoutNode> {
-  return buildTileGrid(panes, columns, REX_TILE_NODES);
+export function buildRexGrid(panes: ComposedPane[], columns?: number, tileCommand?: (pane: ComposedPane) => string[] | undefined): TileGrid<RexLayoutNode> {
+  return buildTileGrid(panes, columns, rexTileNodes(tileCommand));
 }

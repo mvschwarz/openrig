@@ -434,6 +434,16 @@ describe("parked-owner-consumer policy — unit contract (OPR.0.5.6.24)", () => 
     expect(JSON.stringify((await makeParkedOwnerConsumerPolicy(makeDeps([bare], store)).evaluate(makeJob())).notes)).toMatch(/no[-_]park[-_]driving/);
   });
 
+  it("a seat signed out of its provider gets no reminder until it signs in; not knowing reminds as before", async () => {
+    const store = new RowStore();
+    const held = await makeParkedOwnerConsumerPolicy({ ...makeDeps([parkedSeat()], store), seatSignedOut: () => true }).evaluate(makeJob());
+    expect(held.action).not.toBe("send");
+    expect(JSON.stringify(held.notes)).toMatch(/signed-out-awaiting-sign-in/);
+    const unknown = await makeParkedOwnerConsumerPolicy({ ...makeDeps([parkedSeat()], store),
+      seatSignedOut: () => { throw new Error("activity store unreadable"); } }).evaluate(makeJob());
+    expect(unknown.action).toBe("send");
+  });
+
   it("refusal vs generic: reconciliation lands the refusal on the ROW (durable cell); a generic failure lands the ladder vocabulary instead", async () => {
     const store = new RowStore();
     const sent = await makeParkedOwnerConsumerPolicy(makeDeps([parkedSeat()], store)).evaluate(makeJob());

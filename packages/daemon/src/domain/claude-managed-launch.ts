@@ -14,7 +14,7 @@ import { seatSkillPluginDirForNode } from "./seat-skill-storage.js";
 import { shellQuote } from "../adapters/shell-quote.js";
 import { claudeClassicRendererEnvPrefix } from "../adapters/yolo-mode.js";
 import { parseClaudePermissionModes } from "./permission-drift.js";
-import { validateNativePermissionSelection } from "./native-permission-selection.js";
+import { NativePermissionSupportUnavailable, validateNativePermissionSelection } from "./native-permission-selection.js";
 import { seatLaunchAdditionsForLaunch } from "./seat-launch-additions.js";
 import { NO_SESSION_BUS } from "./seat-runtime-dir.js";
 import { ACCOUNT_HOME_PROVIDER_ENV, seatAccountHome, effectiveRuntimeHome } from "./seat-runtime-home.js";
@@ -80,6 +80,13 @@ export function fileStartsWithShebang(file: string): boolean {
  */
 const MANAGED_LAUNCH_KEYS = ["PATH", "HOME", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN"];
 
+/** Claude Code's optional session-quality survey asks for a rating in the terminal, where it can take input meant for an
+ *  unattended seat. OpenRig starts Claude with it off (`1`), or with the daemon's own value when OpenRig was started with
+ *  this variable set, unless the seat's environment names it: its rig or member `env:` or a one-off `rig up --env` name.
+ *  A named value is the seat's choice and is passed as any other, `0` included (Claude Code reads only 1, true, yes and on
+ *  as turning it off). */
+export const CLAUDE_FEEDBACK_SURVEY_ENV = "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY";
+
 const PANE_TERMINAL_KEYS = ["TERM", "COLORTERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES",
   "LC_COLLATE", "LC_NUMERIC", "LC_TIME", "LC_MONETARY"];
 
@@ -140,14 +147,36 @@ export class ClaudeManagedLaunch {
     return [...keys].filter(key => validateSeatEnvName(key) === null && !MANAGED_LAUNCH_KEYS.includes(key));
   }
 
+  /** Whether `names` holds the survey variable, by the platform's own name matching. */
+  private namesFeedbackSurvey(names: readonly string[]): boolean {
+    return names.some(key => (this.platform === "win32" ? key.toUpperCase() : key) === CLAUDE_FEEDBACK_SURVEY_ENV);
+  }
+
+  /** The value a launch gives the survey variable when the seat's environment doesn't name it: the daemon's own, when
+   *  OpenRig was started with it set (it arrives with the daemon's other Claude launch settings), else `1`. */
+  private feedbackSurveyValue(): string {
+    return readPlatformEnv(this.rendererEnv, CLAUDE_FEEDBACK_SURVEY_ENV, this.platform) ?? "1";
+  }
+
+  /** The survey default a classic launch adds as a command-scoped assignment, or nothing when the seat's environment
+   *  names the variable, so the pane's value reaches Claude as before. A managed launch decides it in `command`. */
+  async feedbackSurveyDefault(nodeId: string, session?: string | null): Promise<Record<string, string>> {
+    const launchNames = Object.keys(this.sessionEnv).filter(key => this.sessionEnv[key] !== undefined);
+    if (this.namesFeedbackSurvey(launchNames) || this.namesFeedbackSurvey(await this.seatEnvKeys(nodeId, session ?? undefined))) return {};
+    return { [CLAUDE_FEEDBACK_SURVEY_ENV]: this.feedbackSurveyValue() };
+  }
+
   private target(nodeId: string, runtime = "claude-code"): TargetSnapshot {
     const row = this.db.prepare(`SELECT n.id AS nodeId, n.runtime, n.cwd,
       b.id AS bindingId, b.tmux_session AS session, b.tmux_pane AS pane,
       (SELECT generation_uuid FROM occupant_tenures WHERE node_id=n.id
        ORDER BY generation_ordinal DESC LIMIT 1) AS generation
       FROM nodes n LEFT JOIN bindings b ON b.node_id=n.id WHERE n.id=?`).get(nodeId) as TargetSnapshot | undefined;
-    if (!row || row.runtime !== runtime || !row.cwd || !path.isAbsolute(row.cwd)) {
-      throw new Error("Claude managed launch context is unresolved: an absolute seat cwd and Claude node are required.");
+    if (row && row.runtime !== runtime) {
+      throw new Error("Claude managed launch target disagrees with the current runtime; no input or selection changed.");
+    }
+    if (!row || !row.cwd || !path.isAbsolute(row.cwd)) {
+      throw new NativePermissionSupportUnavailable("Claude managed launch context is unresolved: an absolute seat cwd and Claude node are required.");
     }
     return row;
   }
@@ -219,6 +248,13 @@ export class ClaudeManagedLaunch {
 
   /** Where a launch that didn't apply the seat's token is recorded (the daemon's event log); unset, it's only reported. */
   onTokenNotApplied?: (event: Extract<RigEvent, { type: "seat.claude_token_not_applied" }>) => void;
+  /** The executable the seat's next launch reuses from its recorded start path (#4488; startup wires seatStartExecutable),
+   *  with the script it runs when that's a Windows npm installation's entry under Node: a capability check that names no
+   *  executable checks that one, so it answers for the Claude the launch will run. */
+  seatStartExecutable?: (nodeId: string) => { executable: string; script?: string } | undefined;
+  private seatStart(nodeId: string): { executable?: string; script?: string } {
+    try { return this.seatStartExecutable?.(nodeId) ?? {}; } catch { return {}; }
+  }
 
   /** A launch is starting Claude without the seat's own token: record it, and return what the launch reports. */
   tokenNotApplied(nodeId: string, ref: ClaudeSeatTokenRef, reason: string): string {
@@ -257,7 +293,7 @@ export class ClaudeManagedLaunch {
     const checked: string[] = opts.settingsOnly ? [] : [opts.storedLogin ? "the launch environment"
       : "the launch environment (a pane shell's own exports are unset for Claude's process when the token applies)"];
     const notChecked = ["managed settings (a managed-settings.json file, MDM or the server)",
-      ...(opts.storedLogin ? ["the pane shell's own exports (its startup files), which a launch without an explicit permission mode keeps"] : [])];
+      ...(opts.storedLogin ? ["the pane shell's own exports (its startup files), whose CLAUDE_CODE_OAUTH_TOKEN a seat on its default login keeps"] : [])];
     const root = projectRootForLocalSettings(cwd);
     const files: Array<[string, string]> = [
       [path.join(this.configPaths(cwd, nodeId).configDir, "settings.json"), "user"],
@@ -308,7 +344,7 @@ export class ClaudeManagedLaunch {
   configPaths(cwd: string, nodeId?: string, accountHome?: string | null): { configDir: string; statePath: string } {
     const HOME = readPlatformEnv(this.sessionEnv, "HOME", this.platform);
     const CLAUDE_CONFIG_DIR = accountHome ?? this.selectedConfigDir(nodeId, accountHome === null);
-    if (!HOME || !path.isAbsolute(HOME)) throw new Error("Claude managed launch context is unresolved: absolute HOME is required.");
+    if (!HOME || !path.isAbsolute(HOME)) throw new NativePermissionSupportUnavailable("Claude managed launch context is unresolved: absolute HOME is required.");
     const configDir = path.resolve(cwd, CLAUDE_CONFIG_DIR ?? path.join(HOME, ".claude"));
     return { configDir, statePath: path.join(CLAUDE_CONFIG_DIR === undefined ? HOME : configDir, ".claude.json") };
   }
@@ -324,7 +360,7 @@ export class ClaudeManagedLaunch {
   private context(cwd: string, nodeId: string, accountHome?: string | null, selectedExecutable?: string, selectedScript?: string, continuationConfigDir?: string | null) {
     const PATH = readPlatformEnv(this.sessionEnv, "PATH", this.platform), HOME = readPlatformEnv(this.sessionEnv, "HOME", this.platform);
     const CLAUDE_CONFIG_DIR = continuationConfigDir !== undefined ? continuationConfigDir ?? undefined : accountHome ?? this.selectedConfigDir(nodeId, accountHome === null);
-    if (!PATH || !HOME || !path.isAbsolute(HOME)) throw new Error("Claude managed launch context is unresolved: managed PATH and absolute HOME are required.");
+    if (!PATH || !HOME || !path.isAbsolute(HOME)) throw new NativePermissionSupportUnavailable("Claude managed launch context is unresolved: managed PATH and absolute HOME are required.");
     // Relative/empty PATH entries are interpreted at the intended seat cwd,
     // including for /usr/bin/env shebangs inside the selected executable.
     const search = PATH.split(path.delimiter).map(p => path.resolve(cwd, this.platform === "win32" ? p.replace(/^"(.*)"$/, "$1") : p));
@@ -360,7 +396,7 @@ export class ClaudeManagedLaunch {
       try {
         const launch = resolveWindowsProviderCommand("claude", env, cwd, this.platform);
         candidates = [launch.command]; prefix = launch.prefix;
-      } catch { throw new Error("Claude managed launch executable is unavailable on the intended PATH; a native executable or recognized npm installation is required. No fallback was selected."); }
+      } catch { throw new NativePermissionSupportUnavailable("Claude managed launch executable is unavailable on the intended PATH; a native executable or recognized npm installation is required. No fallback was selected.", "the managed launch executable could not be found on the intended PATH"); }
     }
     for (const candidate of candidates) {
       if (!path.isAbsolute(candidate)) continue;
@@ -373,7 +409,7 @@ export class ClaudeManagedLaunch {
       }
       executable = realpathSync(candidate); launcher = selectedExecutable ? undefined : candidate; break;
     }
-    if (!executable) throw new Error("Claude managed launch executable is unavailable on the intended PATH; no fallback was selected.");
+    if (!executable) throw new NativePermissionSupportUnavailable("Claude managed launch executable is unavailable on the intended PATH; no fallback was selected.", "the managed launch executable could not be found on the intended PATH");
     const identity = (file: string) => {
       const s = statSync(file);
       return [realpathSync(file), s.dev, s.ino, s.mode, s.size, s.mtimeMs, s.ctimeMs];
@@ -391,7 +427,7 @@ export class ClaudeManagedLaunch {
         execFile(probe?.file ?? context.executable, probe?.args ?? helpArgs,
           { cwd, env: context.env, ...probe?.options, encoding: "utf8", timeout: 5000, maxBuffer: 1024 * 1024,
             ...(probe ? { killSignal: "SIGKILL" as const } : {}) },
-          (error, stdout) => error ? reject(new Error("Claude managed capability query failed; no fallback was selected.")) : resolve(stdout));
+          (error, stdout) => error ? reject(new NativePermissionSupportUnavailable("Claude managed capability query failed; no fallback was selected.", "the installed harness help could not be read")) : resolve(stdout));
       });
     } finally { probe?.dispose(); }
     return parseClaudePermissionModes(help);
@@ -401,7 +437,11 @@ export class ClaudeManagedLaunch {
   async runtimeSwitchPermissionModes(nodeId: string, fromRuntime: string, accountHome?: string | null): Promise<string[] | null> {
     const before = this.target(nodeId, fromRuntime);
     const cwd = before.cwd!;
-    const context = () => this.context(cwd, nodeId, accountHome === undefined ? this.accountHome(nodeId) : accountHome);
+    // Read again for the recheck, so a start path that changed during the query isn't compared with itself.
+    const context = () => {
+      const start = this.seatStart(nodeId);
+      return this.context(cwd, nodeId, accountHome === undefined ? this.accountHome(nodeId) : accountHome, start.executable, start.script);
+    };
     const launch = context();
     const modes = await this.readPermissionModes(cwd, launch);
     if (JSON.stringify(this.target(nodeId, fromRuntime)) !== JSON.stringify(before)
@@ -424,7 +464,7 @@ export class ClaudeManagedLaunch {
     const before = this.target(target.nodeId, switching?.fromRuntime);
     const cwd = before.cwd!;
     if (target.session !== undefined && (!before.pane || !before.generation)) {
-      throw new Error("Claude managed launch context is unresolved: a bound pane and current occupant are required.");
+      throw new NativePermissionSupportUnavailable("Claude managed launch context is unresolved: a bound pane and current occupant are required.");
     }
     const predecessor = switching ?? forking;
     const mayStage = switching ? !forking && (switching.fromRuntime !== "claude-code" || target.accountHome !== undefined)
@@ -443,7 +483,14 @@ export class ClaudeManagedLaunch {
     if (accountHome) this.assertAccountHome(target.nodeId, accountHome, target.accountHome ? target.accountToken ?? null : undefined);
     const credentialKeys: readonly string[] = accountHome ? ACCOUNT_HOME_PROVIDER_ENV : [];
     const isCredentialKey = (key: string) => credentialKeys.includes(this.platform === "win32" ? key.toUpperCase() : key);
-    const context = this.context(cwd, target.nodeId, accountHome, target.executable, target.script, target.continuationConfigDir);
+    // A target that names no executable (a permission-mode check) gets the one the seat's next launch runs, with its
+    // script; it's read again for the recheck, so a start path that changed meanwhile isn't compared with itself.
+    const selection = () => target.executable || target.script ? { executable: target.executable, script: target.script } : this.seatStart(target.nodeId);
+    const launchContext = () => {
+      const { executable, script } = selection();
+      return this.context(cwd, target.nodeId, accountHome, executable, script, target.continuationConfigDir);
+    };
+    const context = launchContext();
     // Resolved as the classic launch and preflight do (daemon PATH and daemon cwd). A missing or invalid wrapper refuses the launch; there is no unwrapped fallback.
     let wrapper: string[] = [];
     if (target.launchWrapper?.length) {
@@ -462,7 +509,7 @@ export class ClaudeManagedLaunch {
     const assertCurrent = () => {
       if (accountHome) this.assertAccountHome(target.nodeId, accountHome, target.accountHome ? target.accountToken ?? null : undefined);
       if (JSON.stringify(this.target(target.nodeId, switching?.fromRuntime)) !== JSON.stringify(before)
-        || JSON.stringify(this.context(cwd, target.nodeId, accountHome, target.executable, target.script, target.continuationConfigDir)) !== JSON.stringify(context)
+        || JSON.stringify(launchContext()) !== JSON.stringify(context)
         || JSON.stringify(inheritedKeys()) !== JSON.stringify(inherited)) {
         throw new Error("Claude managed launch context changed during capability discovery/input; retry explicitly.");
       }
@@ -518,6 +565,11 @@ export class ClaudeManagedLaunch {
       ...(target.recordToken && target.session ? { recordFor: target.session } : {}),
       ...(target.accountHome !== undefined ? { ref: target.accountHome === null ? target.accountToken : target.accountToken ?? null, required: !!target.accountHome } : {}) });
     const tokenStep = token ? `${token.step} && ` : "";
+    // A seat on its default login (no account home, no token of its own) keeps a CLAUDE_CODE_OAUTH_TOKEN its pane shell
+    // exports (for example from `claude setup-token` in its startup files), as a launch without an explicit permission mode
+    // does: that token is the login the seat had before it chose Manual or Auto. An account home or a seat token still
+    // decides the login, so neither keeps it.
+    const paneLogin = !accountHome && !token ? ["CLAUDE_CODE_OAUTH_TOKEN"] : [];
     const warnings = Object.freeze([...(token?.warnings ?? []), ...(token ? await this.tokenPrecedenceWarnings(target.nodeId, token.ref) : [])]);
     return Object.freeze({ assertCurrent, warnings, ...(token ? { seatToken: token } : {}), configDir: context.configDir, executable: context.executable, ...(context.launcher ? { launcher: context.launcher } : {}), executableIsScript: context.executableIsScript, selectedScript: context.prefix[0], command: (args: readonly string[], launchEnv: Readonly<Record<string, string>> = {}) => {
       assertCurrent();
@@ -528,11 +580,20 @@ export class ClaudeManagedLaunch {
           .filter(key => !boundNames.has(nativeName(key)));
         const terminalNames = [...PANE_TERMINAL_KEYS, "EDITOR", "VISUAL", ...SEAT_PROXY_CA_ENV_VARS];
         const allowedLaunchEnv = Object.fromEntries(Object.entries(launchEnv).filter(([key]) => !isCredentialKey(key)));
-        return renderWindowsManagedLaunch(wrapper[0] ?? context.executable, [...(wrapper.length ? [...wrapper.slice(1), context.executable] : []), ...context.prefix, ...args], cwd, { ...context.env, ...publicEnv, ...identity, ...allowedLaunchEnv }, [...forwardedNames, ...terminalNames, ...(loadsCorePlugin ? [SEAT_PROJECT_DIR_ENV, SEAT_NODE_ENV] : [])], token?.step, terminalNames);
+        // The survey default, for a seat whose environment doesn't name it (CLAUDE_FEEDBACK_SURVEY_ENV).
+        const survey: Record<string, string> = this.namesFeedbackSurvey([...selectedKeys, ...Object.keys(allowedLaunchEnv)]) ? {} : { [CLAUDE_FEEDBACK_SURVEY_ENV]: this.feedbackSurveyValue() };
+        return renderWindowsManagedLaunch(wrapper[0] ?? context.executable, [...(wrapper.length ? [...wrapper.slice(1), context.executable] : []), ...context.prefix, ...args], cwd, { ...context.env, ...publicEnv, ...identity, ...survey, ...allowedLaunchEnv }, [...forwardedNames, ...terminalNames, ...(loadsCorePlugin ? [SEAT_PROJECT_DIR_ENV, SEAT_NODE_ENV] : [])], token?.step, terminalNames,
+          // A terminal, proxy or CA name the seat selected stays even when empty, as `otherwise` keeps it on POSIX.
+          selectedKeys);
       }
       const launch = Object.entries(launchEnv).filter(([key]) => !credentialKeys.includes(key)).map(([key, value]) => `export ${shellQuote(`${key}=${value}`)}`);
-      const keep = [...selectedKeys, ...terminalKeys, "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
-        ...Object.keys(launchEnv).filter(key => !credentialKeys.includes(key)), ...(token ? [token.ref.kind === "api-key" ? "ANTHROPIC_API_KEY" : "CLAUDE_CODE_OAUTH_TOKEN"] : [])];
+      // The survey default (CLAUDE_FEEDBACK_SURVEY_ENV): a name this launch already forwards keeps its own value.
+      const survey = this.namesFeedbackSurvey([...selectedKeys, ...Object.keys(launchEnv).filter(key => !credentialKeys.includes(key))])
+        ? [] : [CLAUDE_FEEDBACK_SURVEY_ENV];
+      launch.push(...survey.map(key => `export ${shellQuote(`${key}=${this.feedbackSurveyValue()}`)}`));
+      const keep = [...selectedKeys, ...survey, ...terminalKeys, "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
+        ...Object.keys(launchEnv).filter(key => !credentialKeys.includes(key)), ...(token ? [token.ref.kind === "api-key" ? "ANTHROPIC_API_KEY" : "CLAUDE_CODE_OAUTH_TOKEN"] : []),
+        ...paneLogin];
       // env -0 keeps multiline values out of the name parser. The existing daemon's Node reads
       // that pipe with an empty environment (no pane NODE_OPTIONS); only removal names reach argv.
       const removalArgs = `const data=require("node:fs").readFileSync(0,"utf8"); if(!data.endsWith("\\0"))process.exit(1); `

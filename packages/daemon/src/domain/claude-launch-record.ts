@@ -27,6 +27,9 @@ export interface ClaudeLaunchRecord {
   launcherHow: string;
   /** The launcher was reconstructed from a running Claude (its command line and PATH), not named by a launch. */
   launcherReconstructed?: boolean;
+  /** A classic launch's pane shell looked `claude` up and found this kind of thing: a file (the launcher), or an alias or
+   *  function, which only that shell can run again. Absent when the shell's lookup wasn't recorded. */
+  paneShell?: "path" | "alias" | "function";
   /** The file the launcher selected at the launch. */
   executable: string | null;
   /** `<executable> --version`, read at the launch; null when it couldn't be read, or when the file couldn't be shown to be
@@ -47,6 +50,7 @@ export function parseClaudeLaunchRecord(json: string | null | undefined): Claude
       launcher: typeof value.launcher === "string" ? value.launcher : null,
       launcherHow: typeof value.launcherHow === "string" ? value.launcherHow : "",
       ...(value.launcherReconstructed === true ? { launcherReconstructed: true } : {}),
+      ...(value.paneShell === "path" || value.paneShell === "alias" || value.paneShell === "function" ? { paneShell: value.paneShell } : {}),
       executable: typeof value.executable === "string" ? value.executable : null,
       version: typeof value.version === "string" ? value.version : null,
       ...(typeof value.versionNote === "string" ? { versionNote: value.versionNote } : {}),
@@ -66,6 +70,24 @@ export function launcherTarget(launcher: string): string | null {
     if (!fs.statSync(launcher).isFile()) return null;
     return fs.realpathSync(launcher);
   } catch { return null; }
+}
+
+/** The seat's recorded start path as its next launch reuses it (#4488): the record's launcher and the file it selects
+ *  now (an update since is the Claude that starts), or null when the record names no launcher (a shell alias or function,
+ *  or only a version file) or that launcher no longer resolves. The launch and every check of what it can run (a
+ *  permission mode's capability, a switch preview) share this one selection. On Windows npm's launcher (`claude.cmd`)
+ *  selects its package's JS entry, which runs under Node, so the selection is Node with that entry as its script. */
+export function seatStartExecutable(record: ClaudeLaunchRecord | null | undefined, platform: NodeJS.Platform = process.platform,
+  nodeExecutable: string = process.execPath): { executable: string; script?: string; launcher: string } | null {
+  if (!record?.launcher || isVersionFile(record.launcher)) return null;
+  if (platform === "win32" && nodePath.extname(record.launcher).toLowerCase() === ".cmd") {
+    try {
+      const [node, script] = resolveWindowsCommand([record.launcher], "", undefined, undefined, { nodeExecutable, packageName: "@anthropic-ai/claude-code" });
+      return node && script && node !== record.launcher ? { executable: node, script, launcher: record.launcher } : null;
+    } catch { return null; }
+  }
+  const executable = launcherTarget(record.launcher);
+  return executable ? { executable, launcher: record.launcher } : null;
 }
 
 export const SCRIPT_RUNTIMES = /^(?:node|nodejs|bun)(?:\.exe)?$/i;
@@ -176,6 +198,15 @@ export function resolveClaudeLauncher(input: { argv: readonly string[]; env: Rea
     return { launcher: null, file: input.executablePath, how: "only the OS's name for its executable (the resolved file, not a launcher) was found" };
   }
   return { launcher: null, file: null, how: "neither its command line, its PATH nor the OS names it" };
+}
+
+/** The file a running Claude runs, from its executable and command line: the executable, or, when that is a script
+ *  runtime (an npm install's Claude run by node), the absolute script it runs; null when that script isn't named. Never
+ *  the runtime, whose version isn't Claude's. */
+export function runningClaudeFile(executablePath: string | null, argv: readonly string[]): string | null {
+  if (!executablePath || !SCRIPT_RUNTIMES.test(nodePath.basename(executablePath))) return executablePath;
+  const script = argv[1];
+  return script && nodePath.isAbsolute(script) ? script : null;
 }
 
 /** `name` looked up on a process's own PATH (relative entries against its folder), as its shell would. */

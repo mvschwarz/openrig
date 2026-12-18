@@ -67,6 +67,11 @@ describe("validateHostRegistry: queue delivery by pull", () => {
     expect(r.ok && r.registry.hosts[0]).toEqual({ id: "s", transport: "ssh", target: "s" });
   });
 
+  it("an http entry may pull too (over its url, with its bearer): queue_pull and queue_pull_as are kept", () => {
+    const r = validateHostRegistry({ hosts: [{ id: "h", transport: "http", url: "http://h", bearer_env: "H_TOKEN", queue_pull: true, queue_pull_as: "me" }] }, SRC);
+    expect(r.ok && r.registry.hosts[0]).toEqual({ id: "h", transport: "http", url: "http://h", bearer_env: "H_TOKEN", queue_pull: true, queue_pull_as: "me" });
+  });
+
   const REFUSALS: Array<{ label: string; entry: Record<string, unknown>; error: string }> = [
     ...["target", "url", "user", "bearer_env", "bearer_file"].map((key) => ({
       label: `pull receiver with an address field (${key})`,
@@ -74,11 +79,9 @@ describe("validateHostRegistry: queue delivery by pull", () => {
       error: `hosts[0].${key}: a pull receiver (queue_delivery: pull, no transport) has no address, because it is never called. An address belongs on an ssh or http entry.`,
     })),
     { label: "queue_pull on a pull receiver", entry: { id: "laptop", queue_delivery: "pull", queue_pull: true },
-      error: "hosts[0].queue_pull: only an ssh entry can pull queue rows from its host (the pull runs over ssh)" },
+      error: "hosts[0].queue_pull: only an ssh or http entry can pull queue rows from its host (the pull runs over ssh, or over http with the entry's bearer)" },
     { label: "queue_pull_as on a pull receiver", entry: { id: "laptop", queue_delivery: "pull", queue_pull_as: "me" },
-      error: "hosts[0].queue_pull_as: only an ssh entry can pull queue rows from its host (the pull runs over ssh)" },
-    { label: "queue_pull on an http entry", entry: { id: "h", transport: "http", url: "http://h", queue_pull: true },
-      error: "hosts[0].queue_pull: only an ssh entry can pull queue rows from its host (the pull runs over ssh)" },
+      error: "hosts[0].queue_pull_as: only an ssh or http entry can pull queue rows from its host (the pull runs over ssh, or over http with the entry's bearer)" },
     { label: "queue_pull_as without queue_pull", entry: { id: "s", transport: "ssh", target: "s", queue_pull_as: "me" },
       error: "hosts[0].queue_pull_as: needs queue_pull: true (it names this host on that host for the pull)" },
     { label: "queue_pull_as with queue_pull: false", entry: { id: "s", transport: "ssh", target: "s", queue_pull: false, queue_pull_as: "me" },
@@ -261,14 +264,14 @@ describe("registry writers keep pull receivers", () => {
     const cleared = updateHostEntry("sender", { queue_pull: "", queue_pull_as: "", queue_delivery: "" }, regPath);
     expect(cleared.ok && cleared.entry).toEqual({ id: "sender", transport: "ssh", target: "s" });
 
+    // An http entry may pull too: over its url, with its bearer (a paired machine's operator token).
     const httpPull = updateHostEntry("vps", { queue_pull: true }, regPath);
-    expect(httpPull.ok).toBe(false);
-    if (!httpPull.ok) expect(httpPull.error).toBe("field 'queue_pull' is not editable on an http host (editable fields: url, notes, queue_delivery, headers_file)");
+    expect(httpPull.ok).toBe(true);
 
     const loaded = loadHostRegistry(regPath);
     expect(loaded.ok && loaded.registry.hosts).toEqual([
       { id: "sender", transport: "ssh", target: "s" },
-      { id: "vps", transport: "http", url: "http://vps", queue_delivery: "pull" },
+      { id: "vps", transport: "http", url: "http://vps", queue_delivery: "pull", queue_pull: true },
     ]);
   });
 });

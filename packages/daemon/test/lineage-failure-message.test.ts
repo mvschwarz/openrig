@@ -256,10 +256,10 @@ describe("the explanation mirrors the check's own rejection (round 2)", () => {
 
 describe("exact-resume Claude and a passing re-read (round 3)", () => {
   it("claude --verbose --resume RUNNING (strict, token STORED) is not 'names no conversation'", async () => {
-    // The exact-resume matcher accepts unknown flags, but its membership failure is not a parsed contradictory token.
-    // The native single-process parser stops at --verbose, so this remains unconfirmed.
+    // --verbose is a known switch. A different resume token still cannot verify this seat, and the strict
+    // membership explanation does not claim that the process names no conversation.
     const row: NativeProcessRow = { pid: 100, ppid: 1, pgid: 100, tpgid: 100, executableName: "claude", startedAt, command: `claude --verbose --resume ${RUNNING}` };
-    const text = await detail("unconfirmed", "claude-code", [row], { command: "claude" });
+    const text = await detail("mismatch", "claude-code", [row], { command: "claude" });
     expect(text).not.toContain("names no conversation");
     expect(text).toContain("could not be verified against the stored conversation");
   });
@@ -321,12 +321,10 @@ describe("absence texts say only what the check examined (round 5)", () => {
 });
 
 describe("'names no conversation' is scoped to what the reader could read (verify finding)", () => {
-  it("claude --verbose --resume STORED on the wrapper path (seat records STORED) does not say the launch names no conversation", async () => {
-    // claudeSessionToken stops at the first flag it does not know, so it reads null although --resume STORED is there.
+  it("claude --verbose --resume STORED on the wrapper path verifies the recorded conversation", async () => {
+    // --verbose is a known no-value switch, so the shared reader can now verify the following resume token.
     const verbose: NativeProcessRow = { ...claude(null), command: `/home/u/.local/share/claude/versions/2.1.1 --verbose --resume ${STORED}` };
-    const text = await detail("unconfirmed", "claude-code", [shell, verbose]);
-    expect(text).toContain("The check could not read a conversation from the running Claude's launch");
-    expect(text).not.toContain("names no conversation");
+    expect((await check("claude-code", [shell, verbose])).result.ok).toBe(true);
   });
   it("Codex: a mismatching conversation after options is worded as what the check read", async () => {
     // The model value is skipped; the actual resumed conversation disagrees with the stored one.

@@ -85,7 +85,9 @@ function makeDeps(routes: Record<string, RouteEntry | RouteEntry[]>): QueueDeps 
           const row = Array.isArray(held) ? held[0] : held;
           if (!row || row instanceof Error || row.status !== 200) return { status: 404, data: { error: "qitem_not_found", rowUnderId: "none" } };
           const stored = Object.fromEntries(["summary", "priority", "tier", "humanIntent", "humanAlert", "humanDetail", "humanQuestions", "evidenceRef", "targetRepo"].flatMap((k) => lastCreate && lastCreate[k] !== undefined ? [[k, lastCreate[k]]] : []));
-          return { status: 200, data: { ...(row.data as Record<string, unknown>), ...stored, senderQitemId: decodeURIComponent(bySender[1]!) } };
+          // #4345 item 10: a current daemon says which side it read back.
+          const sideApplied = new URLSearchParams(p.split("?")[1]).get("side");
+          return { status: 200, data: { ...(row.data as Record<string, unknown>), ...stored, senderQitemId: decodeURIComponent(bySender[1]!), sideApplied } };
         }
         const update = routes[`POST ${p}/update`];
         if (update) {

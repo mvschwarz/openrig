@@ -16,6 +16,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { join, resolve, dirname } from "node:path";
 import { tmpdir } from "node:os";
@@ -44,7 +45,8 @@ const BRIDGE_SCRIPT = resolve(
 );
 const APPEND_MARKER = "Operator-configured post-compaction restore instruction";
 
-function runHook(openrigHome: string, withTranscript = true, extraEnv: NodeJS.ProcessEnv = {}, hook = HOOK_SCRIPT, transcriptSize = 0): { stdout: string; stderr: string; status: number | null } {
+function runHook(openrigHome: string, withTranscript = true, extraEnv: NodeJS.ProcessEnv = {}, hook = HOOK_SCRIPT, transcriptSize = 0,
+  eventIdentity: { session_id?: string } = {}): { stdout: string; stderr: string; status: number | null } {
   const fixtureRoot = dirname(openrigHome);
   const transcript = join(fixtureRoot, "transcript.jsonl");
   if (withTranscript) writeFileSync(transcript, `${JSON.stringify({
@@ -55,7 +57,7 @@ function runHook(openrigHome: string, withTranscript = true, extraEnv: NodeJS.Pr
   // A larger size extends the file without writing it (a sparse file): the hook only reads its size.
   if (withTranscript && transcriptSize) truncateSync(transcript, transcriptSize);
   const result = spawnSync(process.execPath, [hook], {
-    input: JSON.stringify({ cwd: fixtureRoot, ...(withTranscript ? { transcript_path: transcript } : {}) }),
+    input: JSON.stringify({ cwd: fixtureRoot, ...(withTranscript ? { transcript_path: transcript } : {}), ...eventIdentity }),
     encoding: "utf8",
     env: {
       ...process.env,
@@ -451,7 +453,7 @@ describe("precompact-hook.mjs (slice 27 custom message append)", () => {
   it("a packet that takes longer than the wait keeps building in the background; the hook says so, and the finisher writes the marker", async () => {
     const hook = slowSkill(`import fs from "node:fs"; import path from "node:path";
 const out = process.env.OPENRIG_COMPACTION_OUT_ROOT; // the hook passes no --out; the real script reads this first
-setTimeout(() => { const dir = path.join(out, "late-packet"); fs.mkdirSync(dir, { recursive: true }); process.stdout.write(JSON.stringify({ ok: true, outputDir: dir })); }, 2000);
+setTimeout(() => { const dir = path.join(out, "late-packet"); fs.mkdirSync(dir, { recursive: true }); for (const f of ["transcript.txt", "transcript-narrative.txt", "touched-files.md", "restore-instructions.md"]) fs.writeFileSync(path.join(dir, f), "x"); fs.writeFileSync(path.join(dir, "restore-summary.json"), JSON.stringify({ sessionId: null, records: 0 })); process.stdout.write(JSON.stringify({ ok: true, outputDir: dir })); }, 2000);
 `);
     const started = Date.now();
     const { stdout, status } = runHook(openrigHome, true, { OPENRIG_COMPACTION_RESTORE_TIMEOUT_MS: "300" }, hook);
@@ -530,7 +532,7 @@ setTimeout(() => { const dir = path.join(out, "late-packet"); fs.mkdirSync(dir, 
   it("an earlier compaction's undelivered marker isn't delivered for the new build and doesn't clear its sentinel; the new packet is delivered", async () => {
     const hook = slowSkill(`import fs from "node:fs"; import path from "node:path";
 const out = process.env.OPENRIG_COMPACTION_OUT_ROOT; // the hook passes no --out; the real script reads this first
-setTimeout(() => { const dir = path.join(out, "late-packet"); fs.mkdirSync(dir, { recursive: true }); process.stdout.write(JSON.stringify({ ok: true, outputDir: dir })); }, 1500);
+setTimeout(() => { const dir = path.join(out, "late-packet"); fs.mkdirSync(dir, { recursive: true }); for (const f of ["transcript.txt", "transcript-narrative.txt", "touched-files.md", "restore-instructions.md"]) fs.writeFileSync(path.join(dir, f), "x"); fs.writeFileSync(path.join(dir, "restore-summary.json"), JSON.stringify({ sessionId: null, records: 0 })); process.stdout.write(JSON.stringify({ ok: true, outputDir: dir })); }, 1500);
 `);
     runHook(openrigHome, true, { OPENRIG_COMPACTION_RESTORE_TIMEOUT_MS: "200" }, hook);
     writeEarlierMarker(false);
@@ -547,16 +549,49 @@ setTimeout(() => { const dir = path.join(out, "late-packet"); fs.mkdirSync(dir, 
     expect(existsSync(sentinelPath)).toBe(false);
   });
 
+  it("a prompt between the finisher's marker and its result leaves the delivery retryable: nothing is counted or cleared, and the next prompt delivers the packet (#4349)", async () => {
+    const release = join(tmpDir, "late-build.release");
+    const hook = slowSkill(`import fs from "node:fs"; import path from "node:path";
+const out = process.env.OPENRIG_COMPACTION_OUT_ROOT; // the hook passes no --out; the real script reads this first
+const publish = () => { const dir = path.join(out, "late-packet"); fs.mkdirSync(dir, { recursive: true }); for (const f of ["transcript.txt", "transcript-narrative.txt", "touched-files.md", "restore-instructions.md"]) fs.writeFileSync(path.join(dir, f), "x"); fs.writeFileSync(path.join(dir, "restore-summary.json"), JSON.stringify({ sessionId: null, records: 0 })); process.stdout.write(JSON.stringify({ ok: true, outputDir: dir })); };
+// The build is held until the test releases it, so the prompt in between happens while it runs because the test says so, not because of a timer.
+setTimeout(() => process.exit(1), 60000).unref(); /* never outlives a test that failed before releasing it */
+const wait = setInterval(() => { if (fs.existsSync(${JSON.stringify(release)})) { clearInterval(wait); publish(); } }, 20);
+`);
+    runHook(openrigHome, true, { OPENRIG_COMPACTION_RESTORE_TIMEOUT_MS: "200" }, hook);
+    const { jobId, resultPath } = sentinel().packetJob;
+    const [sentinelPath, markerPath] = [sentinelFile(), markerFile()];
+    // The finisher publishes the marker first and the result second; this is the moment between the two writes.
+    const early = { version: 1, jobId, createdAt: new Date().toISOString(), outputDir: join(tmpDir, "packets", "late-packet"), deliveredAt: null, deliveryCount: 0 };
+    writeFileSync(markerPath, JSON.stringify(early));
+    expect(existsSync(resultPath)).toBe(false);
+    const between = runBridge(openrigHome);
+    expect(between.status).toBe(0);
+    expect(between.stdout).toBe("");
+    expect(readJson(markerPath)).toMatchObject({ jobId, deliveryCount: 0, deliveredAt: null });
+    expect(existsSync(sentinelPath)).toBe(true);
+    writeFileSync(release, "go");   // now the build may finish
+    await vi.waitFor(() => expect(existsSync(resultPath)).toBe(true), { timeout: 15_000, interval: 100 });
+    const delivered = bridgeContext();
+    expect(delivered).toContain("OpenRig compaction restore packet is available");
+    expect(delivered).toContain(join(tmpDir, "packets", "late-packet"));
+    expect(readJson(markerPath)).toMatchObject({ jobId, deliveryCount: 1 });
+    expect(existsSync(sentinelPath)).toBe(false);
+  });
+
   it("two builds for one seat that finish out of order keep their own files, and the newer build's packet is the one delivered", async () => {
     // The first build to start (A) is slow; the second (B) is fast.
     const flag = join(tmpDir, "first-build-started");
     const hook = slowSkill(`import fs from "node:fs"; import path from "node:path";
 const out = process.env.OPENRIG_COMPACTION_OUT_ROOT; // the hook passes no --out; the real script reads this first
 const first = !fs.existsSync(${JSON.stringify(flag)}); fs.writeFileSync(${JSON.stringify(flag)}, "");
-setTimeout(() => { const dir = path.join(out, first ? "packet-a" : "packet-b"); fs.mkdirSync(dir, { recursive: true }); process.stdout.write(JSON.stringify({ ok: true, outputDir: dir })); }, first ? 2500 : 0);
+const publish = () => { const dir = path.join(out, first ? "packet-a" : "packet-b"); fs.mkdirSync(dir, { recursive: true }); for (const f of ["transcript.txt", "transcript-narrative.txt", "touched-files.md", "restore-instructions.md"]) fs.writeFileSync(path.join(dir, f), "x"); fs.writeFileSync(path.join(dir, "restore-summary.json"), JSON.stringify({ sessionId: null, records: 0 })); process.stdout.write(JSON.stringify({ ok: true, outputDir: dir })); };
+// The first build is held until the test releases it, so A finishes after B because the test says so, not because of a timer.
+if (first) { setTimeout(() => process.exit(1), 60000).unref(); /* never outlives a test that failed before releasing it */ const wait = setInterval(() => { if (fs.existsSync(${JSON.stringify(flag + ".release")})) { clearInterval(wait); publish(); } }, 20); } else publish();
 `);
     runHook(openrigHome, true, { OPENRIG_COMPACTION_RESTORE_TIMEOUT_MS: "200" }, hook);
     const a = sentinel().packetJob;
+    await vi.waitFor(() => expect(existsSync(flag)).toBe(true), { timeout: 15_000, interval: 20 });
     const { stdout } = runHook(openrigHome, true, { OPENRIG_COMPACTION_RESTORE_TIMEOUT_MS: "10000" }, hook);
     const b = sentinel().packetJob;
     expect(b.jobId).not.toBe(a.jobId);
@@ -565,6 +600,7 @@ setTimeout(() => { const dir = path.join(out, first ? "packet-a" : "packet-b"); 
     expect(JSON.parse(stdout).systemMessage).toContain(join(tmpDir, "packets", "packet-b"));
     expect(existsSync(a.resultPath)).toBe(false);
     expect(readJson(markerFile())).toMatchObject({ jobId: b.jobId, outputDir: join(tmpDir, "packets", "packet-b") });
+    writeFileSync(`${flag}.release`, "go");   // now A may finish, after B has published
     await vi.waitFor(() => expect(existsSync(a.resultPath)).toBe(true), { timeout: 15_000, interval: 100 });
     // A kept its packet but didn't publish over B; each removed only its own job.
     const resultA = readJson(a.resultPath);
@@ -589,7 +625,7 @@ setTimeout(() => { const dir = path.join(out, first ? "packet-a" : "packet-b"); 
     const earlier = readFileSync(marker, "utf8");
     const hook = slowSkill(`import fs from "node:fs"; import path from "node:path";
 const out = process.env.OPENRIG_COMPACTION_OUT_ROOT; // the hook passes no --out; the real script reads this first
-setTimeout(() => { const dir = path.join(out, "late-packet"); fs.mkdirSync(dir, { recursive: true }); process.stdout.write(JSON.stringify({ ok: true, outputDir: dir })); }, 1500);
+setTimeout(() => { const dir = path.join(out, "late-packet"); fs.mkdirSync(dir, { recursive: true }); for (const f of ["transcript.txt", "transcript-narrative.txt", "touched-files.md", "restore-instructions.md"]) fs.writeFileSync(path.join(dir, f), "x"); fs.writeFileSync(path.join(dir, "restore-summary.json"), JSON.stringify({ sessionId: null, records: 0 })); process.stdout.write(JSON.stringify({ ok: true, outputDir: dir })); }, 1500);
 `);
     runHook(openrigHome, true, { OPENRIG_COMPACTION_RESTORE_TIMEOUT_MS: "200" }, hook);
     expect(existsSync(marker)).toBe(false);
@@ -784,5 +820,156 @@ describe("OPR.0.4.1.09 (rev1-r2) — hook-path post-compact extra is seat-safe (
     const { status } = runHook(openrigHome);
     expect(status).toBe(0);
     expect(markerPostInstruction()).toContain("Still generic content.");
+  });
+});
+
+// #4249: the real hook, its detached finisher and the real bridge, over one fixture seat. The unit cases for claims and the
+// count limit are in compaction-packet-retention.test.ts; these prove the wiring in the two places the files are written and read.
+describe("restore-packet claims through the real hook and bridge (#4249)", () => {
+  let tmpDir: string;
+  let openrigHome: string;
+  const jobsDir = () => join(openrigHome, "compaction", "packet-jobs");
+
+  beforeEach(() => {
+    tmpDir = mkdtempSync(join(tmpdir(), "precompact-claims-"));
+    openrigHome = join(tmpDir, ".openrig");
+  });
+  afterEach(() => {
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const names = (kind: string) => (existsSync(jobsDir()) ? readdirSync(jobsDir()).filter(n => n.includes(`.${kind}`)) : []);
+  const bridgeContextOf = (stdout: string): string => JSON.parse(stdout).hookSpecificOutput.additionalContext;
+
+  it("the finisher gives a published packet its keep reason, beside its result", async () => {
+    expect(runHook(openrigHome).status).toBe(0);
+    await vi.waitFor(() => expect(names("keep.json")).toHaveLength(1), { timeout: 15_000, interval: 100 });
+    const keep = JSON.parse(readFileSync(join(jobsDir(), names("keep.json")[0]!), "utf8"));
+    expect(keep).toMatchObject({ session: "test-seat@kernel", reason: "latest-usable", supersededBy: null });
+    expect(names("result.json")).toHaveLength(1);
+    // What a later rebuild is checked against comes from what the build was handed, as the writer received it: the transcript
+    // path, the session id the writer found in it, and the --until-byte limit, which is the transcript's size at that moment.
+    const transcript = join(dirname(openrigHome), "transcript.jsonl");
+    expect(JSON.parse(readFileSync(pendingMarker(openrigHome), "utf8")).transcriptPath).toBe(transcript);
+    expect(keep.transcriptPath).toBe(transcript);
+    expect(keep.untilByte).toBe(statSync(transcript).size);
+    expect(keep).not.toHaveProperty("transcriptBytes");
+  });
+
+  it("a discovered transcript's keep record retains the writer's path and consumed bound before later growth", async () => {
+    const project = join(tmpDir, ".claude", "projects", tmpDir.replaceAll("/", "-"));
+    mkdirSync(project, { recursive: true });
+    const transcript = join(project, "discovered.jsonl");
+    const line = JSON.stringify({ sessionId: "discovered-session", type: "user", message: { role: "user", content: "original turn" } }) + "\n";
+    writeFileSync(transcript, line);
+    const consumed = Buffer.byteLength(line);
+    const preload = join(tmpDir, "append-discovered.mjs");
+    writeFileSync(preload, `import fs from "node:fs";
+const stream = fs.createReadStream;
+let done = false;
+fs.createReadStream = (target, ...args) => {
+  if (!done && target === ${JSON.stringify(transcript)}) {
+    done = true;
+    fs.appendFileSync(target, ${JSON.stringify(line.replace("original turn", "later turn"))});
+  }
+  return stream(target, ...args);
+};
+`);
+    expect(runHook(openrigHome, false, { NODE_OPTIONS: `--import=${preload}` }, HOOK_SCRIPT, 0,
+      { session_id: "discovered-session" }).status).toBe(0);
+    await vi.waitFor(() => expect(names("keep.json")).toHaveLength(1), { timeout: 15_000, interval: 100 });
+    const keep = JSON.parse(readFileSync(join(jobsDir(), names("keep.json")[0]!), "utf8"));
+    expect(keep).toMatchObject({ transcriptPath: transcript, untilByte: consumed, sessionId: "discovered-session" });
+    expect(statSync(transcript).size).toBeGreaterThan(consumed);
+    const result = JSON.parse(readFileSync(join(jobsDir(), names("result.json")[0]!), "utf8"));
+    expect(readFileSync(join(result.outputDir, "transcript-narrative.txt"), "utf8")).toContain("original turn");
+    expect(readFileSync(join(result.outputDir, "transcript-narrative.txt"), "utf8")).not.toContain("later turn");
+    // The writer's discovered source belongs to the result/keep record, not the hook event's identity.
+    const wrongSession = runBridge(openrigHome, {
+      hook_event_name: "UserPromptSubmit", transcript_path: undefined, session_id: "another-session",
+    });
+    expect(wrongSession.status).toBe(0);
+    expect(wrongSession.stdout).toBe("");
+    expect(JSON.parse(readFileSync(pendingMarker(openrigHome), "utf8")).deliveryCount).toBe(0);
+    const bridge = runBridge(openrigHome, {
+      hook_event_name: "UserPromptSubmit", transcript_path: undefined, session_id: "discovered-session",
+    });
+    expect(bridge.status).toBe(0);
+    expect(bridge.stdout.trim()).not.toBe("");
+    expect(bridgeContextOf(bridge.stdout)).toContain(`Restore packet: ${result.outputDir}`);
+    const marker = JSON.parse(readFileSync(pendingMarker(openrigHome), "utf8"));
+    expect(marker.transcriptPath).toBeNull();
+    expect(marker.sessionId).toBe("discovered-session");
+  });
+
+  it("the bridge takes a claim before it hands over the path, and tells the agent how to release exactly that claim", async () => {
+    expect(runHook(openrigHome).status).toBe(0);
+    await vi.waitFor(() => expect(names("keep.json")).toHaveLength(1), { timeout: 15_000, interval: 100 });
+    const bridge = runBridge(openrigHome, { hook_event_name: "UserPromptSubmit", session_id: "claude-session-1" });
+    const context = bridgeContextOf(bridge.stdout);
+    const marker = JSON.parse(readFileSync(pendingMarker(openrigHome), "utf8"));
+    expect(context).toContain(`Restore packet: ${marker.outputDir}`);
+    const [claimFile] = names("claim.");
+    expect(claimFile).toBeDefined();
+    const claim = JSON.parse(readFileSync(join(jobsDir(), claimFile!), "utf8"));
+    expect(claim).toMatchObject({ disposition: "open", reader: "bridge", jobId: marker.jobId, outputDir: marker.outputDir, occupant: "test-seat@kernel#claude-session-1" });
+    expect(marker.packetClaim).toMatchObject({ claimId: claim.claimId, attemptId: claim.attemptId, occupant: claim.occupant });
+    expect(context).toContain("rig compaction-packets release");
+    for (const part of [claim.session, claim.jobId, claim.claimId, claim.attemptId, claim.occupant]) expect(context).toContain(`'${part}'`);
+  });
+
+  it("a packet that cleanup already took is not handed over: the agent is sent to the transcript rebuild and no claim is made", async () => {
+    expect(runHook(openrigHome).status).toBe(0);
+    await vi.waitFor(() => expect(names("keep.json")).toHaveLength(1), { timeout: 15_000, interval: 100 });
+    const marker = JSON.parse(readFileSync(pendingMarker(openrigHome), "utf8"));
+    writeFileSync(join(jobsDir(), `${names("result.json")[0]!.replace(/\.result\.json$/, "")}.unavailable.json`), "{}\n");
+    const context = bridgeContextOf(runBridge(openrigHome, { hook_event_name: "UserPromptSubmit" }).stdout);
+    expect(context).not.toContain(`Restore packet: ${marker.outputDir}`);
+    expect(context).toContain("cleanup already removed it");
+    expect(context).toContain("fall back to the JSONL restore");
+    expect(names("claim.")).toHaveLength(0);
+  });
+
+  it("two sessions share one packet root: after a prune to one packet each, both still restore from their own newest packet", async () => {
+    const retention = createRequire(import.meta.url)(join(dirname(BRIDGE_SCRIPT), "packet-retention.cjs")) as {
+      apply(input: { home: string; limit: number }): { removed: Array<{ session: string; jobId: string }>; skipped: unknown[]; overLimit: string[] };
+    };
+    const seats = ["seat-a@kernel", "seat-b@kernel"];
+    const keepsFor = (seat: string) => (existsSync(jobsDir()) ? readdirSync(jobsDir()).filter(n => n.startsWith(`${seat}.`) && n.endsWith(".keep.json")) : []);
+    // seat A compacts twice, seat B once, all into the same packet folder.
+    for (const [seat, count] of [["seat-a@kernel", 1], ["seat-b@kernel", 1], ["seat-a@kernel", 2]] as const) {
+      expect(runHook(openrigHome, true, { OPENRIG_SESSION_NAME: seat }).status).toBe(0);
+      await vi.waitFor(() => expect(keepsFor(seat)).toHaveLength(count), { timeout: 15_000, interval: 100 });
+    }
+    const packetDirs = () => readdirSync(join(tmpDir, "packets")).filter(n => statSync(join(tmpDir, "packets", n)).isDirectory());
+    await vi.waitFor(() => {
+      const keeps = keepsFor("seat-a@kernel").map(file => JSON.parse(readFileSync(join(jobsDir(), file), "utf8")));
+      expect(keeps.some(old => keeps.some(newer => old.supersededBy === newer.jobId))).toBe(true);
+    }, { timeout: 15_000, interval: 20 });
+    expect(packetDirs()).toHaveLength(3);
+    const applied = retention.apply({ home: openrigHome, limit: 1 });
+    expect(applied.removed).toHaveLength(1);
+    expect(applied.removed[0]!.session).toBe("seat-a@kernel");
+    expect(packetDirs()).toHaveLength(2);
+    for (const seat of seats) {
+      const markerFile = join(openrigHome, "compaction", "restore-pending", `${seat}.json`);
+      const marker = JSON.parse(readFileSync(markerFile, "utf8"));
+      const context = bridgeContextOf(runBridge(openrigHome, { hook_event_name: "UserPromptSubmit" }, { OPENRIG_SESSION_NAME: seat }).stdout);
+      expect(context).toContain(`Restore packet: ${marker.outputDir}`);
+      expect(existsSync(join(marker.outputDir, "restore-instructions.md"))).toBe(true);
+    }
+    expect(names("claim.")).toHaveLength(2);
+    // Both are now held: nothing more is removable, and neither session loses its packet.
+    expect(retention.apply({ home: openrigHome, limit: 1 }).removed).toEqual([]);
+  });
+
+  it("a marker that is not a build the hook made (no job) is delivered as before and never claimed", () => {
+    const dir = join(openrigHome, "compaction", "restore-pending");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "test-seat@kernel.json"), `${JSON.stringify({ version: 1, sessionName: "test-seat@kernel", outputDir: "/tmp/manual-packet", deliveryCount: 0 })}\n`);
+    const context = bridgeContextOf(runBridge(openrigHome, { hook_event_name: "UserPromptSubmit" }).stdout);
+    expect(context).toContain("Restore packet: /tmp/manual-packet");
+    expect(context).not.toContain("compaction-packets release");
+    expect(names("claim.")).toHaveLength(0);
   });
 });

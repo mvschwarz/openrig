@@ -5,7 +5,7 @@ import { OWNER_MIN_INTERVAL_KEY, PARKED_OWNER_POLICY_NAME } from "./policies/par
 import { periodicReminderSpecProblem } from "./policies/periodic-reminder.js";
 import { workflowKeepaliveSpecProblem } from "./policies/workflow-keepalive.js";
 import { isQueueWait, retuneQueueWait } from "./queue-wait-backoff.js";
-import { nextDueAt } from "./watchdog-due.js";
+import { isoOrNull, nextDueAt } from "./watchdog-due.js";
 import {
   validateCadences,
   WatchdogJobsError,
@@ -88,7 +88,7 @@ function explainInterval(job: WatchdogJob, dueMs: number | null, nowMs: number):
   const basis = job.lastEvaluationAt
     ? `last evaluation ${job.lastEvaluationAt}`
     : `registration ${job.registeredAt} (it has not been evaluated yet)`;
-  const when = new Date(dueMs).toISOString();
+  const when = isoOrNull(dueMs) ?? "a time past the latest date a timer can hold";
   return `Takes effect now, measured from ${basis}: next evaluation ${when} (${job.intervalSeconds}s later)` +
     (dueMs <= nowMs ? "; that time has passed, so the scheduler evaluates it on its next pass." : ".");
 }
@@ -230,7 +230,7 @@ export function updateWatchdogJob(
   return {
     job: updated,
     changed,
-    nextDueAt: dueMs === null ? null : new Date(dueMs).toISOString(),
+    nextDueAt: dueMs === null ? null : isoOrNull(dueMs),
     dueNow: dueMs === null || dueMs <= nowMs,
     intervalEffect: intervalSeconds === undefined ? null : explainInterval(updated, dueMs, nowMs),
   };

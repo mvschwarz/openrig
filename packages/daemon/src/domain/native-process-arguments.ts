@@ -2,12 +2,14 @@ import { execFile } from "node:child_process";
 import { createReadStream } from "node:fs";
 import { promisify } from "node:util";
 import { readWindowsProcessFactsBatch } from "./windows-process-facts.js";
+import { PendingNativeReads } from "./pending-native-reads.js";
 
 const execFileAsync = promisify(execFile);
 const MAX_PIDS = 128;
 const MAX_BYTES = 1024 * 1024;
 const MAX_ARGS = 4096;
 const MAX_OUTPUT = 2 * MAX_BYTES;
+const pendingMacArguments = new PendingNativeReads<Map<number, string[]>>();
 
 // KERN_PROCARGS2 begins with argc and the executable path, followed by argc NUL-delimited
 // arguments and then the environment. Normal identity reads return only argv; an explicit
@@ -139,8 +141,16 @@ export async function parseMacProcessArgumentsForTest(bytes: Buffer): Promise<st
 /** Exact OS argv for bounded native Codex candidates. Unavailable or malformed reads have no witness. */
 export async function readNativeProcessArguments(requested: number[]): Promise<Map<number, string[]>> {
   const pids = [...new Set(requested.filter(pid => Number.isInteger(pid) && pid > 0 && pid <= 2147483647))].slice(0, MAX_PIDS);
+  if (pids.length === 0) return new Map();
+  if (process.platform === "darwin") {
+    const result = await pendingMacArguments.read(pids, () => readProcessArguments(pids));
+    return new Map([...result].map(([pid, argv]) => [pid, [...argv]]));
+  }
+  return readProcessArguments(pids);
+}
+
+async function readProcessArguments(pids: number[]): Promise<Map<number, string[]>> {
   const result = new Map<number, string[]>();
-  if (pids.length === 0) return result;
   let entries: unknown;
   try {
     if (process.platform === "win32") {
@@ -187,12 +197,21 @@ export async function readNativeProcessArguments(requested: number[]): Promise<M
 }
 
 export interface NativeProcessLaunch { argv: string[]; env: Record<string, string> }
+const pendingMacLaunches = new PendingNativeReads<Map<number, NativeProcessLaunch>>();
 
 /** Bounded transient launch captures. One macOS process handles the batch; environments are never persisted. */
 export async function readNativeProcessLaunches(requested: number[]): Promise<Map<number, NativeProcessLaunch>> {
   const pids = [...new Set(requested.filter(pid => Number.isInteger(pid) && pid > 0 && pid <= 2147483647))].slice(0, MAX_PIDS);
+  if (pids.length === 0) return new Map();
+  if (process.platform === "darwin") {
+    const result = await pendingMacLaunches.read(pids, () => readProcessLaunches(pids));
+    return new Map([...result].map(([pid, capture]) => [pid, { argv: [...capture.argv], env: { ...capture.env } }]));
+  }
+  return readProcessLaunches(pids);
+}
+
+async function readProcessLaunches(pids: number[]): Promise<Map<number, NativeProcessLaunch>> {
   const result = new Map<number, NativeProcessLaunch>();
-  if (pids.length === 0) return result;
   let entries: unknown;
   try {
     if (process.platform === "win32") {

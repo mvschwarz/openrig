@@ -111,6 +111,14 @@ export function connectionErrorCode(err: unknown): string | undefined {
   return typeof code === "string" && code ? code : undefined;
 }
 
+/** A complete, identified entrance refusal: the request did not reach the daemon. */
+export class DaemonHttpRefusalError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+    this.name = "DaemonHttpRefusalError";
+  }
+}
+
 export class DaemonConnectionError extends Error {
   /** A write caller cannot infer nondelivery from losing the response. */
   writeOutcome?: "unknown";
@@ -144,6 +152,7 @@ const NOT_CONNECTED_CODES = new Set([
 ]);
 
 export function requestMayHaveArrived(err: unknown): boolean {
+  if (err instanceof DaemonHttpRefusalError) return false;
   if (err instanceof DaemonTimeoutError) return true;
   if (err instanceof DaemonConnectionError) return err.causeCode === undefined || !NOT_CONNECTED_CODES.has(err.causeCode);
   return true;
@@ -295,6 +304,72 @@ export function openRigUrlRedirectProblem(headers: Record<string, string>, statu
     ? `${redirectNotFollowed(status)}; the pass in OPENRIG_HEADERS_FILE may need renewal` : undefined;
 }
 
+/** A 401 the daemon wrote: a JSON object with a string `error` or `code`. That's its bearer check's `unauthorized` body and each of its
+ *  routes' own 401s (startup's terminal-token refusal, activity's, the hosts'). Its reason, in the daemon's words: what to do, else the
+ *  message, hint, error or code. */
+function daemonRefusal(body: string | undefined): string | undefined {
+  try {
+    const o = JSON.parse(body ?? "") as Record<string, unknown> | null;
+    if (!o || typeof o !== "object" || Array.isArray(o) || (typeof o.error !== "string" && typeof o.code !== "string")) return undefined;
+    const words = [o.what_to_do, o.message, o.hint, o.error, o.code].find((w): w is string => typeof w === "string" && w.trim() !== "");
+    return words ?? "no reason given";
+  } catch { return undefined; }
+}
+
+/** Who refused a 401 that came back with OPENRIG_HEADERS_FILE's headers. A sign-in door marks its own refusal with x-openrig-front-door
+ *  (as the dial home reads it); the daemon's own is a JSON body with its error or code. With neither mark, either could have, so both
+ *  are said. Its unmarked expired-pass 403 is recognized only by the distinctive JSON body below. */
+function refusedBy(frontDoor: boolean, body: string | undefined, status = 401): string | undefined {
+  if (status === 403) {
+    // The door's naturally expired pass is unmarked: no front-door or WWW-Authenticate header.
+    // A different 403 remains the caller's ordinary HTTP failure.
+    try {
+      const answer = JSON.parse(body ?? "") as Record<string, unknown> | null;
+      if (answer && !Array.isArray(answer) && answer.ok === false && answer.why === "Sign in to this machine first.") {
+        return "refused (HTTP 403) by the sign-in door in front of it; the pass in OPENRIG_HEADERS_FILE may have expired; renew the pass and retry";
+      }
+    } catch { /* An unreadable body does not identify the door. */ }
+    return undefined;
+  }
+  if (status !== 401) return undefined;
+  if (frontDoor) return "refused (HTTP 401) by the sign-in door in front of it; the pass in OPENRIG_HEADERS_FILE may need renewal";
+  const own = daemonRefusal(body);
+  return own ? `refused (HTTP 401) by the daemon itself: ${own}`
+    : "refused (HTTP 401), by the sign-in door in front of it or by the daemon behind it; if by the door, the pass in OPENRIG_HEADERS_FILE may need renewal";
+}
+
+/** The raw carriers keep their existing 401 reading: marked by the door, else either side's. Only a 403 with the door's
+ *  distinctive body identifies its expired-pass response. Without applicable headers nothing changes. */
+export function openRigUrlRefusalProblem(headers: Record<string, string>, status: number, answer: { frontDoor?: boolean; body?: string } = {}): string | undefined {
+  return Object.keys(headers).length > 0 ? refusedBy(answer.frontDoor === true, status === 403 ? answer.body : undefined, status) : undefined;
+}
+
+/** A redirect not followed, or a sign-in refusal, from OPENRIG_URL's entrance. */
+export function openRigUrlEntranceProblem(headers: Record<string, string>, status: number, answer: { frontDoor?: boolean; body?: string } = {}): string | undefined {
+  return openRigUrlRedirectProblem(headers, status) ?? openRigUrlRefusalProblem(headers, status, answer);
+}
+
+/** Only the new 403 case needs a body from a raw carrier. Bound this diagnostic read (4 KiB / 1.5 s), including on watches
+ *  whose successful bodies are intentionally endless. An incomplete or oversized body leaves the ordinary HTTP failure. */
+export async function readOpenRigUrlRefusalBody(headers: Record<string, string>, response: Response): Promise<string | undefined> {
+  if (response.status !== 403 || Object.keys(headers).length === 0 || !response.body) return undefined;
+  const reader = response.body.getReader();
+  let timedOut = false;
+  const timeout = setTimeout(() => { timedOut = true; void reader.cancel().catch(() => {}); }, 1_500);
+  const decoder = new TextDecoder();
+  let text = "", bytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) return timedOut ? undefined : text + decoder.decode();
+      bytes += value.byteLength;
+      if (bytes > 4_096) return undefined;
+      text += decoder.decode(value, { stream: true });
+    }
+  } catch { return undefined; }
+  finally { clearTimeout(timeout); void reader.cancel().catch(() => {}); }
+}
+
 export class DaemonClient {
   readonly baseUrl: string;
   private fetchImpl: typeof fetch = fetch;
@@ -317,9 +392,14 @@ export class DaemonClient {
 
   /** Isolated terminal tools require this home's durable identity, even on loopback. */
   async isLocalInstance(): Promise<boolean> {
-    if (this.remoteTarget) return false;
+    return await this.localInstanceId() !== undefined;
+  }
+
+  /** This home's host id, when the daemon this client reaches answers /healthz with it; else undefined. */
+  async localInstanceId(): Promise<string | undefined> {
+    if (this.remoteTarget) return undefined;
     const origin = (await import("./local-origin.js")).readLocalOrigin();
-    return !!origin && await this.matchesInstanceIdentity(origin);
+    return origin && await this.matchesInstanceIdentity(origin) ? origin : undefined;
   }
 
   private async matchesInstanceIdentity(origin: string): Promise<boolean> {
@@ -675,16 +755,26 @@ export class DaemonClient {
 
   /** With OPENRIG_HEADERS_FILE's headers a redirect isn't followed: say so (an entrance redirecting is often asking for its
    *  credential again), rather than report an unreadable answer. */
-  private redirected(status: number): void {
+  private redirected(status: number, headers?: Headers, body?: string): void {
     if (this.headersFile && status >= 300 && status < 400) {
       throw new DaemonConnectionError(`The OpenRig daemon at ${this.baseUrl} ${redirectNotFollowed(status)} (the entrance in front of it may need OPENRIG_HEADERS_FILE's credential renewed)`);
+    }
+    // A 401 the door marked, or one with no daemon-shaped body, came from the entrance, or may have: name it, never as the daemon
+    // failing. Any other 401 is the daemon's own and goes to the caller as before, with the daemon's reason and repair.
+    const door = headers?.has("x-openrig-front-door") === true;
+    const refused = this.headersFile && (status !== 401 || door || !daemonRefusal(body)) ? refusedBy(door, body, status) : undefined;
+    if (refused) {
+      const message = `A request to the OpenRig daemon at ${this.baseUrl} was ${refused}`;
+      // Only the exact expired-pass 403 identifies a definite refusal here; keep the existing 401 handling.
+      if (status === 403) throw new DaemonHttpRefusalError(status, message);
+      throw new DaemonConnectionError(message);
     }
   }
 
   private async requestJson<T>(path: string, init: RequestInit, options?: DaemonRequestOptions): Promise<DaemonResponse<T>> {
     let text = "";
     const res = await this.fetch(path, init, options, async (response) => { text = await response.text(); });
-    this.redirected(res.status);
+    this.redirected(res.status, res.headers, text);
     // Read the raw body once, THEN parse — so a truncated / unparseable response
     // (a real symptom under daemon saturation) surfaces as a typed
     // DaemonResponseError carrying the status + a bounded snippet, instead of a
@@ -708,7 +798,7 @@ export class DaemonClient {
       headers = response.headers;
       data = await response.text();
     });
-    this.redirected(res.status);
+    this.redirected(res.status, headers, data);
     if (this.remoteTarget && res.status === 202) {
       let parsed: unknown = null; try { parsed = JSON.parse(data); } catch { /* a text answer */ }
       if (unconfirmedAnswer(res.status, parsed)) throw new RemoteOutcomeUnconfirmedError(parsed);
