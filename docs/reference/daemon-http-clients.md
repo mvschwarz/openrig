@@ -52,6 +52,14 @@ in the case named:
 | `studio` | While the web UI is on and the daemon manages Studio. `state` is `starting`, `ready`, `failed` or `stopping`. A ready Studio has `url`, the address a person opens, `upstream` (the running Studio page's own local address), `mode` (always `local`), `apps.version` and `served` (`origins` and `publicOrigins`). A failed one has `reason`, and `command` when there's a command to run. `notice` and `serveConfig` appear when Core has one. [Local Studio](studio-local-install.md#finding-the-address-for-another-computer) describes the address fields. |
 | `backgroundWork` | Running seats with a positively observed missing pane or session. Each entry has `nodeId`, `rigId`, `sessionName`, `state: "unknown"`, `reason`, `observedAt`, and `processes`: previously sampled descendants still matching their process identity, with PID, start time and executable name only. Arguments and paths are omitted. The list is not exhaustive: sampling gaps, unavailable process information, unobserved descendants, restarts and reparenting can leave it empty even when work remains. No process is stopped. `backgroundWorkUnavailable: true` means the diagnostic itself could not be read. |
 
+## Rig identities
+
+`GET /api/rigs` lists rig rows with `id`, `name`, timestamps, and `archivedAt`
+(`null` for active rigs). Use `?includeArchived=true` to include archived identities
+or `?archived=only` to list only archived rigs. This list reads the rigs table
+without building node inventory. Older daemons omit `archivedAt` from these rows.
+For those daemons, use `GET /api/rigs/summary` when archive status is required.
+
 ## Node detail
 
 `GET /api/rigs/<rigId>/nodes/<logicalId>` includes `latestHookActivity` when the runtime hook store is available and the seat has a canonical session. The field keeps the accepted event sequence and occupant provenance independently of the pane and motion projection in `agentActivity`. A missing hook reads `null`. The [browser access boundary](browser-access.md) applies to this read.

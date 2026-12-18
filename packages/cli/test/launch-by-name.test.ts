@@ -37,7 +37,7 @@ function daemon(lookup: Lookup, shape: "summary" | "ps") {
   const client = {
     get: vi.fn(async (path: string): Promise<Answer> => {
       gets.push(path);
-      if (path.startsWith("/api/rigs/summary") || path.startsWith("/api/ps")) {
+      if (path.startsWith("/api/rigs?includeArchived=true") || path.startsWith("/api/ps")) {
         if (lookup === "throws") throw new Error("connect ECONNREFUSED");
         if (lookup === "fail") return { status: 503, data: { error: "busy" } };
         if (lookup === "malformed") return { status: 200, data: { rigs: "not a list" } };
@@ -127,7 +127,7 @@ for (const where of ["local", "explicit --host", "selected host"] as const) {
           const d = daemon("rigs", shape);
           await launch(d, [h.handle, ...r.args, ...hostArgs]);
           expect(d.posts.map((p) => p.path)).toEqual([r.path(encodeURIComponent(h.reaches ?? h.handle))]);
-          expect(d.gets.filter((g) => g.startsWith(shape === "summary" ? "/api/rigs/summary" : "/api/ps"))).toHaveLength(1);
+          expect(d.gets.filter((g) => g.startsWith(shape === "summary" ? "/api/rigs?includeArchived=true" : "/api/ps"))).toHaveLength(1);
           expect(process.exitCode ?? 0).toBe(0);
         });
       }
@@ -185,7 +185,7 @@ function daemonWithRows(rows: unknown[]) {
   const d = daemon("rigs", "summary");
   const get = d.client.get;
   d.client.get = vi.fn(async (path: string) =>
-    path.startsWith("/api/rigs/summary") || path.startsWith("/api/ps") ? (d.gets.push(path), { status: 200, data: rows }) : get(path));
+    path.startsWith("/api/rigs?includeArchived=true") || path.startsWith("/api/ps") ? (d.gets.push(path), { status: 200, data: rows }) : get(path));
   return d;
 }
 const BAD_ROWS: Array<[string, unknown]> = [["null", null], ["a primitive", 7], ["a row without an id", { name: "zzz" }]];
@@ -286,7 +286,7 @@ describe("remote rig lookup keeps rig down --host's results", () => {
 // running agent, and the output says only that.
 describe("rig launch over a live session", () => {
   const client = (answer: Answer) => ({
-    get: vi.fn(async (path: string): Promise<Answer> => path.startsWith("/api/rigs/summary")
+    get: vi.fn(async (path: string): Promise<Answer> => path.startsWith("/api/rigs?includeArchived=true")
       ? { status: 200, data: RIGS } : path === "/healthz" ? { status: 200, data: { status: "ok", semver: "0.7.0" } } : { status: 200, data: { version: "0.7.0" } }),
     post: vi.fn(async (): Promise<Answer> => answer),
   });

@@ -57,9 +57,9 @@ describe("Down CLI", () => {
   let port: number;
   let lastBody: Record<string, unknown> | undefined;
   let responseOverride: { status: number; body: Record<string, unknown> } | null;
-  // When null, GET /api/rigs/summary returns 404 -> down falls back to today's
+  // When null, GET /api/rigs?includeArchived=true returns 404 -> down falls back to today's
   // id-only behavior (so every pre-existing id-based test passes unchanged).
-  // When set, the summary is served at 200 to exercise name resolution.
+  // When set, the rig list is served at 200 to exercise name resolution.
   let summaryOverride: Array<{ id: string; name: string; archivedAt?: string | null; lifecycleState?: string }> | null;
   // Count POST /api/down calls so the AC-3 discriminator can assert that an
   // ambiguous name reaches teardown ZERO times (fail-safe).
@@ -84,14 +84,14 @@ describe("Down CLI", () => {
         return;
       }
 
-      if (req.url?.split("?")[0] === "/api/rigs/summary" && req.method === "GET") {
+      if (req.url === "/api/rigs?includeArchived=true" && req.method === "GET") {
         if (summaryOverride === null) {
           res.writeHead(404, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: "not found" }));
           return;
         }
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify(summaryOverride));
+        res.end(JSON.stringify(summaryOverride.map((rig) => ({ archivedAt: null, ...rig }))));
         return;
       }
 
@@ -700,7 +700,7 @@ describe("Down CLI", () => {
 
   // Passthrough: summary unavailable (non-200) -> today's id-only behavior preserved.
   it("falls back to id-only POST when the rig summary is unavailable", async () => {
-    summaryOverride = null; // GET /api/rigs/summary -> 404
+    summaryOverride = null; // GET /api/rigs?includeArchived=true -> 404
     const { exitCode } = await captureLogs(async () => {
       await makeCmd().parseAsync(["node", "rig", "down", "rig-1"]);
     });

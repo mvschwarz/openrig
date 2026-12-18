@@ -6,7 +6,7 @@ import { snapshotRigIds } from "../src/snapshot-rig-handle.js";
 function clientWith(rigs: Array<{ id: string; name: string }>, historyFor: Record<string, unknown[]> = {}) {
   const client = new DaemonClient("http://fixture");
   vi.spyOn(client, "get").mockImplementation(async (url: string) => {
-    if (url === "/api/rigs/summary?includeArchived=true") return { status: 200, data: rigs };
+    if (url === "/api/rigs?includeArchived=true") return { status: 200, data: rigs.map((rig) => ({ archivedAt: null, ...rig })) };
     const id = decodeURIComponent(url.split("/api/rigs/")[1]?.split("/")[0] ?? "");
     return { status: 200, data: historyFor[id] ?? [] };
   });
@@ -38,7 +38,7 @@ describe("snapshot rig identities", () => {
     // silently used, because it could be another rig's history.
     const client = new DaemonClient("http://fixture");
     vi.spyOn(client, "get").mockImplementation(async (url: string) => {
-      if (url === "/api/rigs/summary?includeArchived=true") return { status: 200, data: [{ id: "new", name: "old" }] };
+      if (url === "/api/rigs?includeArchived=true") return { status: 200, data: [{ id: "new", name: "old", archivedAt: null }] };
       return { status: 503, data: { error: "unavailable" } };
     });
     const outcome = await snapshotRigIds(client, "old");
@@ -49,7 +49,7 @@ describe("snapshot rig identities", () => {
   it("a thrown exact-id history read stops resolution too", async () => {
     const client = new DaemonClient("http://fixture");
     vi.spyOn(client, "get").mockImplementation(async (url: string) => {
-      if (url === "/api/rigs/summary?includeArchived=true") return { status: 200, data: [{ id: "new", name: "old" }] };
+      if (url === "/api/rigs?includeArchived=true") return { status: 200, data: [{ id: "new", name: "old", archivedAt: null }] };
       throw new Error("socket hang up");
     });
     const outcome = await snapshotRigIds(client, "old");

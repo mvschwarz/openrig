@@ -108,7 +108,7 @@ describe("rig add", () => {
 
   beforeAll(async () => {
     server = http.createServer((req, res) => {
-      if (req.method === "GET" && req.url?.startsWith("/api/rigs/summary")) {
+      if (req.method === "GET" && req.url?.startsWith("/api/rigs?includeArchived=true")) {
         res.writeHead(summaryStatus, { "Content-Type": "application/json" });
         // Mirrors the route: archived rigs only with ?includeArchived=true.
         const includeArchived = new URL(req.url, "http://x").searchParams.get("includeArchived") === "true";

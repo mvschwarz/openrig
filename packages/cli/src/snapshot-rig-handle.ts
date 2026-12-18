@@ -1,4 +1,5 @@
 import type { DaemonClient } from "./client.js";
+import { listRigHandles } from "./rig-handle.js";
 
 /** Snapshot history follows a name across archived identities; an exact id stays scoped to that id.
  *  `unreadable` is set when retained history under an exact id could not be
@@ -14,15 +15,14 @@ export async function snapshotRigIds(
   client: DaemonClient,
   handle: string,
 ): Promise<SnapshotRigIds> {
-  let rigs: Array<{ id: string; name: string }>;
+  let rigs: Awaited<ReturnType<typeof listRigHandles>>;
   try {
-    const res = await client.get<Array<{ id: string; name: string }>>("/api/rigs/summary?includeArchived=true");
-    if (res.status !== 200 || !Array.isArray(res.data)) return { ids: [handle], known: true };
-    rigs = res.data;
+    rigs = await listRigHandles(client);
   } catch {
-    // Preserve the existing exact-id path when the summary is unavailable.
+    // Preserve the existing exact-id path when the rig list is unavailable.
     return { ids: [handle], known: true };
   }
+  if (!rigs) return { ids: [handle], known: true };
   if (rigs.some((rig) => rig.id === handle)) return { ids: [handle], known: true };
   const ids = rigs.filter((rig) => rig.name === handle).map((rig) => rig.id);
   if (ids.length > 0) {

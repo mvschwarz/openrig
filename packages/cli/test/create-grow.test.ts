@@ -489,7 +489,7 @@ describe("rig grow", () => {
     it("resolves a unique rig name to its id", async () => {
       const client = {
         get: vi.fn(async (path: string) => {
-          if (path.includes("/api/rigs/summary")) return { status: 200, data: RIG_SUMMARY };
+          if (path.includes("/api/rigs?includeArchived=true")) return { status: 200, data: RIG_SUMMARY };
           if (path.includes("specs/library")) return { status: 200, data: library };
           return { status: 200, data: [{ rigName: "my-rig", podNamespace: "main" }] };
         }),
@@ -525,7 +525,7 @@ describe("rig grow", () => {
     it("resolves an exact id", async () => {
       const client = {
         get: vi.fn(async (path: string) => {
-          if (path.includes("/api/rigs/summary")) return { status: 200, data: RIG_SUMMARY };
+          if (path.includes("/api/rigs?includeArchived=true")) return { status: 200, data: RIG_SUMMARY };
           if (path.includes("specs/library")) return { status: 200, data: library };
           return { status: 200, data: [{ rigName: "my-rig", podNamespace: "main" }] };
         }),
@@ -561,7 +561,7 @@ describe("rig grow", () => {
     it("warns to use rig id when summary lookup fails (HTTP 500) and downstream node lookup fails", async () => {
       const client = {
         get: vi.fn(async (path: string) => {
-          if (path.includes("/api/rigs/summary")) return { status: 500, data: { error: "Internal Server Error" } };
+          if (path.includes("/api/rigs?includeArchived=true")) return { status: 500, data: { error: "Internal Server Error" } };
           if (path.includes("specs/library")) return { status: 200, data: library };
           return { status: 404, data: { error: "Rig not found" } };
         }),
@@ -582,7 +582,7 @@ describe("rig grow", () => {
     it("refuses an ambiguous rig name and reports candidate ids", async () => {
       const client = {
         get: vi.fn(async (path: string) => {
-          if (path.includes("/api/rigs/summary")) return { status: 200, data: RIG_SUMMARY };
+          if (path.includes("/api/rigs?includeArchived=true")) return { status: 200, data: RIG_SUMMARY };
           return { status: 200, data: [] };
         }),
         post: vi.fn(),
