@@ -29,7 +29,7 @@ against the locked/ruled shape so it drops in when the dependency lands.
 
 ## → 51-02 (scenario format + runner + env-helper)
 - **R-10. The runner + hermetic env-helper — LANDED.** The runner script
-  (`packages/daemon/scripts/run-scenarios.mjs`, over `scenario-pipeline.ts`) and the
+  (`packages/daemon/scripts/run-scenarios.mts`, over `scenario-pipeline.ts`) and the
   forced-local/scrubbed-env/scratch-HOME/fail-closed helper (`hermetic-env.ts`) exist. The
   hermeticity negative (proof item) is the helper's, exercised via these scenarios.
 - **R-11. `daemon: {op: sigterm|restart}` step verb (#11) — LANDED in 51-02 v1.** Arch-ruled

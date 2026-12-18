@@ -4,11 +4,11 @@
 // per-screen .ans (ANSI — `cat` it to see the true look) + .txt (plain) + SHA256SUMS. Deterministic
 // (fixed fixtures + truecolor + fixed clock) → byte-identical on re-run.
 //
-//   node --import tsx scripts/capture-crash-cart.mjs <out-dir>
+//   node --import tsx scripts/capture-crash-cart.mts <out-dir>
 import { writeFileSync, mkdirSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
-import { renderScreen } from "../src/render.js";
+import { renderScreen, type RenderOptions } from "../src/render.js";
 import { createViewState, emptySnapshot } from "../src/state.js";
 import { demoSnapshot } from "../src/demo-data.js";
 import { demoCrashCartModel, buildCrashCartModel } from "../src/crash-cart/crash-cart-model.js";
@@ -21,7 +21,7 @@ const style = createStyle("truecolor");
 const cols = 120, rows = 32, nowMs = 0;
 const snap = emptySnapshot();
 const view = createViewState({ instanceId: "crash-cart", getSnapshot: () => snap });
-const draw = (opts, s = snap) => renderScreen(view.get(), s, { cols, rows, nowMs, ...opts });
+const draw = (opts: RenderOptions, s = snap) => renderScreen(view.get(), s, { cols, rows, nowMs, ...opts });
 
 const screens = {
   // Cockpit IN-SHELL — explorer (ledger-fed, honestly marked) + the approved content in the right pane,

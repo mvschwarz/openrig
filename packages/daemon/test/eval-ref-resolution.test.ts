@@ -48,7 +48,7 @@ describe("eval-ref-resolution — per-case, by name", () => {
   it("does NOT refuse a behavior case — it has no context-pull contract (re-review restack HIGH-1)", () => {
     const behavior = res.find((r) => r.caseId === "behavior-observable");
     expect(behavior?.requiresRef).toBe(false);
-    // run-evals.mjs refuses the whole run iff `unresolvedCases(resolveCaseRefs(...))` is non-empty
+    // run-evals.mts refuses the whole run iff `unresolvedCases(resolveCaseRefs(...))` is non-empty
     // (the entry's exit-2 preflight). Pinning that composition on a MIXED selection+behavior set proves
     // the entry can never refuse a valid behavior case, while genuinely-broken selection cases still do.
     const refused = unresolvedCases(res);

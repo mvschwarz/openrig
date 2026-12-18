@@ -48,7 +48,7 @@ WHERE WORK STOPPED → the `⏎ RESTORE EVERYTHING` + `s/i/n` actions row — ma
 
 ### The deterministic LOOK-gate drop (PM Mock-2 comparison) — build it IN
 ```bash
-node --import tsx packages/tui/scripts/capture-crash-cart.mjs \
+node --import tsx packages/tui/scripts/capture-crash-cart.mts \
   "$OPENRIG_WORKSPACE/artifacts/crash-cart-captures"   # 3 screens (.ans + .txt) + SHA256SUMS
 ```
 Drops `cockpit-populated`, `unverified`, `first-run` (`.ans` = real terminal bytes — `cat` to see; `.txt` = plain) +
