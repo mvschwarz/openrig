@@ -31,6 +31,10 @@ and becomes standing infrastructure instead of a hand-built probe.
   no scenario surface reads it), and the validator rejects it. No internal DB pokes.
 
 ## Layout
+
+Edit the `.mts` sources for the CI runners, delivery harness, and eval fixture generator. Regenerate the adjacent Node-compatible `.mjs` entry points from the repository root with `node --import tsx packages/test-system/scripts/sync-entrypoints.mts`. Commit source and output together. CI bundles the scenario runner from TypeScript and checks that the checked-in JavaScript is current.
+
+For local typechecking, run `npm run typecheck:prep` followed by `npx --no-install tsc -p packages/test-system/tsconfig.json`.
 - `scenarios/` — the fifteen scenarios (§6 ten, the A1 eleventh, and four later ones:
   `capture-returns-addressed-seat`, `down-stops-every-seat`,
   `send-renders-in-addressed-pane`, `transcript-reads-addressed-seat`), one YAML file
