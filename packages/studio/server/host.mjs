@@ -373,7 +373,7 @@ export function funnelExposure(funnel, ports) {
 }
 
 // ---- The door ----
-// A deployment that admits people another way (a sign-in in front of a hosted machine, an optional sign-in for a self-hosted one)
+// A deployment that admits people another way (a sign-in you run in front of a machine reached through a tunnel or proxy, or an optional sign-in on your own computer)
 // names a door: one ES module that follows the Studio SDK's server hooks contract (contract/server-hooks.md), and that Core hands the
 // SDK too (STUDIO_SERVER_HOOKS), so one module decides every request and upgrade on both. This host uses its admission seam only:
 // `install(ctx)` returns { admission: { http(req, res, next), upgrade(req, socket, head, next) }, close? }, and calls next(principal)
