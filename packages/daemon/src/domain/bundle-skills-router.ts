@@ -25,6 +25,10 @@ export interface SkillsRouterFsOps {
   /** Byte-for-byte copy; routed files are never decoded. */
   copyFile: (src: string, dest: string) => void;
   mkdirp: (path: string) => void;
+  /** Bytes of a file, compared byte-for-byte with the bundle's copy. */
+  readFileBuffer: (path: string) => Buffer;
+  /** A file's permission bits, compared before a copy is skipped. */
+  statMode: (path: string) => number;
 }
 
 /** Inputs to routeSkills. */
@@ -47,8 +51,12 @@ export interface RoutedSkillRecord {
   /** "routed" = copied successfully; "missing" = source not in bundle;
    * "unsafe" = escapes bundle workspace; "no_library" = target dir not
    * present and caller did not request creation (reserved for future
-   * library-reachability mode). */
-  status: "routed" | "missing" | "unsafe";
+   * library-reachability mode); "already_installed" = the target file already
+   * matches in content and permissions, so nothing was written. */
+  status: "routed" | "missing" | "unsafe" | "already_installed";
+  /** For a routed file, the destination this install wrote, relative to the
+   * target skills library. */
+  changedFiles?: string[];
   /** Where the skill landed in the target library (absolute path), if routed. */
   installedAt?: string;
   /** Human-readable detail (3-part error shape input for caller). */
@@ -60,6 +68,17 @@ export interface RouteSkillsResult {
   records: RoutedSkillRecord[];
   routedCount: number;
   rejectedCount: number;
+}
+
+/** Byte-for-byte and permission equality of two files. An unreadable destination reads as different so
+ *  the copy replaces it instead of throwing out of the router. */
+function matchesCopy(fs: SkillsRouterFsOps, sourceAbs: string, targetAbs: string): boolean {
+  try {
+    return (fs.statMode(targetAbs) & 0o777) === (fs.statMode(sourceAbs) & 0o777)
+      && fs.readFileBuffer(sourceAbs).equals(fs.readFileBuffer(targetAbs));
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -124,12 +143,27 @@ export function routeSkills(input: RouteSkillsInput, fs: SkillsRouterFsOps): Rou
       });
       continue;
     }
+    // An install copies over an installed file of the same name, and the record names the file it wrote
+    // so a person can see the install replaced installed content. Identical bytes write nothing and are
+    // reported as already_installed; a destination this process cannot read cannot be compared, so it is
+    // replaced and the copy reports any real failure.
+    const unchanged = fs.exists(targetAbs) && matchesCopy(fs, sourceAbs, targetAbs);
+    if (unchanged) {
+      records.push({
+        declaredPath: declared,
+        status: "already_installed",
+        installedAt: targetAbs,
+        changedFiles: [],
+      });
+      continue;
+    }
     fs.mkdirp(nodePath.dirname(targetAbs));
     fs.copyFile(sourceAbs, targetAbs);
     records.push({
       declaredPath: declared,
       status: "routed",
       installedAt: targetAbs,
+      changedFiles: [nodePath.relative(targetRootResolved, targetAbs).split(nodePath.sep).join("/")],
     });
   }
 
