@@ -134,7 +134,7 @@ async function viewedFrom(viewer: () => Promise<NodeJS.ProcessEnv | undefined>):
  * The provider a terminal action uses from this TUI, for its preview and its open alike: Rex or cmux around this TUI;
  * else herdr-app when this TUI runs in a herdr-core terminal with a herdr-app window on this machine, or in a herdr-core
  * terminal with no window here (the daemon places the view in this machine's core, for a herdr-app connected to it).
- * A direct macOS Orca terminal opens in its own workspace through the CLI.
+ * A direct macOS or Linux Orca terminal opens in its own workspace through the CLI.
  * A shared TUI does the same for the herdr-core terminal of the client viewing it. Else Herdr. `--provider herdr-app` opens the view in the herdr-app window you
  * run it in. Inside a herdr-app terminal, plain `rig terminal open <view>` does the same when that window is answering.
  * `--window` always asks for a new desktop window.

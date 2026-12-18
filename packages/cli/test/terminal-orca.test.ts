@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DaemonClient } from "../src/client.js";
 import { terminalCommand, type TerminalDeps } from "../src/commands/terminal.js";
-import { openOrcaView, type OrcaDeps } from "../src/terminal-orca.js";
+import { openOrcaView, orcaHostSupported, type OrcaDeps } from "../src/terminal-orca.js";
 
 vi.mock("../src/daemon-lifecycle.js", async importOriginal => ({
   ...await importOriginal<typeof import("../src/daemon-lifecycle.js")>(),
@@ -21,6 +21,8 @@ interface Options {
   id?: string; cwdWorkspaceId?: string; noWorkspace?: boolean; noIdentity?: boolean; noDesktop?: boolean;
   createTimeout?: boolean; splitTimeout?: boolean; switchRuntime?: boolean;
   disconnected?: boolean; remount?: boolean; platform?: OrcaDeps["platform"];
+  /** What Orca reports as the created terminal host platform: omitted follows `platform`, null leaves the field out. */
+  hostPlatform?: string | null;
   noRuntimeIdentity?: boolean; missingCommand?: "create" | "show" | "split" | "switch";
   origin?: "other-workspace" | "replaced" | "runtime-changed";
   reuseOriginTab?: boolean; reuseNewTab?: boolean; disconnectedHandle?: string;
@@ -34,7 +36,7 @@ function fixture({ pages = localView, planId = "fresh", laterPlanId, host = "loc
     ORCA_CLI_COMMAND: "/Applications/Orca Dev.app/bin/orca", ORCA_USER_DATA_PATH: "/profiles/dev" },
   id = workspaceId, cwdWorkspaceId = id, noWorkspace = false, noIdentity = false, noDesktop = false,
   createTimeout = false, splitTimeout = false, switchRuntime = false,
-  disconnected = false, remount = false, platform = "darwin", noRuntimeIdentity = false, missingCommand, localSelector,
+  disconnected = false, remount = false, platform = "darwin", hostPlatform, noRuntimeIdentity = false, missingCommand, localSelector,
   origin, reuseOriginTab = false, reuseNewTab = false, disconnectedHandle, recheckedPane, navigation,
 }: Options = {}) {
   const absent = [{ seat: "stopped@demo", host: null, reason: "stopped" }];
@@ -91,7 +93,8 @@ function fixture({ pages = localView, planId = "fresh", laterPlanId, host = "loc
       const handle = `term_${++count}`;
       const tabId = reuseOriginTab ? "tab-caller" : `tab-${reuseNewTab ? 1 : tab}`;
       handles.set(handle, tabId);
-      return reply(verb === "create" ? { terminal: { handle, tabId, worktreeId: id, executionHostId: host, hostPlatform: platform } } : { split: { handle, tabId } },
+      return reply(verb === "create" ? { terminal: { handle, tabId, worktreeId: id, executionHostId: host,
+        ...(hostPlatform === null ? {} : { hostPlatform: hostPlatform ?? platform }) } } : { split: { handle, tabId } },
         verb === "split" && switchRuntime ? "other-runtime" : undefined);
     }
     if (verb === "show") {
@@ -349,11 +352,39 @@ describe("Orca tab reveal", () => {
 });
 
 describe("Orca provider preflight", () => {
-  it.each(["linux", "win32"] as const)("does not run Orca or contact the daemon on %s", async platform => {
+  it.each([{ WSL_DISTRO_NAME: "Ubuntu" }, { WSL_INTEROP: "/run/WSL/1_interop" }])("treats WSL as unsupported on linux (%j)", async wsl => {
+    const f = fixture({ platform: "linux", env: { ORCA_WORKTREE_ID: workspaceId, ORCA_TERMINAL_HANDLE: originHandle, TERM_PROGRAM: "Orca", ...wsl } });
+    await expect(openOrcaView(f.client, "demo", undefined, f.deps)).resolves.toMatchObject({ ok: false, code: "orca_unsupported_platform" });
+    expect(f.exec).not.toHaveBeenCalled();
+  });
+
+  it("recognizes a WSL kernel even without WSL variables", () => {
+    expect(orcaHostSupported("linux", {}, "5.15.167.4-microsoft-standard-WSL2")).toBe(false);
+    expect(orcaHostSupported("linux", {}, "6.8.0-generic")).toBe(true);
+    expect(orcaHostSupported("darwin", {}, "24.1.0")).toBe(true);
+  });
+
+  it.each(["win32", "freebsd"] as const)("does not run Orca or contact the daemon on %s", async platform => {
     const f = fixture({ platform });
     await expect(openOrcaView(f.client, "demo", undefined, f.deps)).resolves.toMatchObject({ ok: false, code: "orca_unsupported_platform" });
     expect(f.get).not.toHaveBeenCalled();
     expect(f.exec).not.toHaveBeenCalled();
+  });
+
+  it.each(["darwin", "linux"] as const)("opens on %s, whether Orca reports the host platform or leaves it out", async platform => {
+    for (const hostPlatform of [undefined, null]) {
+      const f = fixture({ platform, hostPlatform, pages: [[pane("first"), pane("second")]] });
+      await expect(openOrcaView(f.client, "demo", undefined, f.deps)).resolves.toMatchObject({ ok: true, opened: ["first@demo", "second@demo"] });
+      expect(f.mutations()).toHaveLength(2);
+    }
+  });
+
+  it.each([
+    ["linux", "darwin"], ["win32", "linux"], ["freebsd", "linux"], ["darwin", "linux"],
+  ] as const)("does not count a terminal that reports host platform %s on a %s CLI host as opened", async (hostPlatform, platform) => {
+    const f = fixture({ platform, hostPlatform, pages: [[pane("only")]] });
+    await expect(openOrcaView(f.client, "demo", undefined, f.deps)).resolves.toMatchObject({ ok: false, opened: [], code: "orca_outcome_unknown" });
+    expect(f.mutations()).toHaveLength(1);
   });
 
   it("distinguishes a missing CLI from a closed Orca desktop", async () => {

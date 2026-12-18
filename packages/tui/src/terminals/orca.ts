@@ -1,9 +1,10 @@
-import { hostname, networkInterfaces } from "node:os";
+import { hostname, networkInterfaces, release } from "node:os";
 import type { TerminalPreview } from "./terminal-model.js";
 
-/** Direct macOS Orca terminals only. A tmux server can carry stale markers from another viewer. */
+/** Direct macOS or Linux Orca terminals only, not WSL. A tmux server can carry stale markers from another viewer. */
 export function inOrcaTerminal(env: NodeJS.ProcessEnv): boolean {
-  return process.platform === "darwin" && !env["TMUX"] && !env["TMUX_PANE"] && env["TERM_PROGRAM"]?.toLowerCase() === "orca"
+  const wsl = !!(env["WSL_DISTRO_NAME"] || env["WSL_INTEROP"]) || /microsoft/i.test(release());
+  return (process.platform === "darwin" || (process.platform === "linux" && !wsl)) && !env["TMUX"] && !env["TMUX_PANE"] && env["TERM_PROGRAM"]?.toLowerCase() === "orca"
     && /^term_[\w-]+$/.test(env["ORCA_TERMINAL_HANDLE"] ?? "") && !!(env["ORCA_WORKSPACE_ID"]?.trim() || env["ORCA_WORKTREE_ID"]?.trim());
 }
 
