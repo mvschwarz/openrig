@@ -1501,6 +1501,11 @@ deliver — the seat has no live runner — the daemon launches just that seat t
 the existing single-seat launch path, resuming its saved conversation when a resume
 token exists and never silently replacing a live conversation with a fresh one.
 
+The opt-in comes from each seat's launch recipe, saved when the seat is created.
+Editing `cold_start` in the rig spec later does not update existing seats, even if
+`rig spec validate` passes. There is no supported command to change this setting
+in place for an existing seat; seats created from the updated spec use its new value.
+
 The daemon cold-starts a seat only when all of these hold:
 
 - the seat opted in and is still in the rig's current spec (a removed seat never starts);
