@@ -70,6 +70,7 @@ export async function judgeContextGrantDelivery(db: Database.Database, tmux: Pic
   if (pending.length === 0) return "delivered";
   const sessionName = session ?? grants.sessionNameForNode(nodeId);
   if (!sessionName) return "unknown";
+  let revoked = false;
   for (const grant of pending) {
     const key = contextGrantReceivedKey(grant.grantId);
     let acknowledged: string | undefined;
@@ -77,11 +78,13 @@ export async function judgeContextGrantDelivery(db: Database.Database, tmux: Pic
     catch { return "unknown"; }
     if (acknowledged === undefined) {
       grants.revoke({ grantId: grant.grantId }, "credential_not_received");
+      revoked = true;
+      try { await tmux.unsetSessionEnv(sessionName, key); } catch { /* optional cleanup cannot undo the judgment */ }
       continue;
     }
     try { await tmux.unsetSessionEnv(sessionName, key); } catch { /* optional cleanup cannot undo the judgment */ }
   }
-  return "delivered";
+  return revoked ? "not_delivered" : "delivered";
 }
 
 /** Shared by actual Pi/community launch owners. The token crosses only tmux's private environment channel;
@@ -159,6 +162,12 @@ export function runnerGrantIssuer(db: Database.Database, tmux: Pick<TmuxAdapter,
         // A late identity means the delivery is still undecided: the shell may not have run
         // yet. The grant stays, and the acknowledgement is left in place for the late bind to judge.
         const keepForLateIdentity = !ok && opts?.identityUnconfirmed === true && scope === "context_report";
+        // A delivered context credential's acknowledgement is its durable record, so a successful launch keeps
+        // it; only a grant settled by revocation drops it, which bounds the env to one live ACK per live grant.
+        const clearAcknowledgement = async () => {
+          if (scope !== "context_report") return;
+          try { await tmux.unsetSessionEnv(session, receivedKey); } catch { /* optional cleanup cannot undo dispatch */ }
+        };
         try {
           const currentGeneration = ok ? registry.currentOccupantTenure(binding.nodeId)?.generationUuid : undefined;
           // A ready harness implies its launch shell ran, so the delivery acknowledgement is
@@ -170,15 +179,14 @@ export function runnerGrantIssuer(db: Database.Database, tmux: Pick<TmuxAdapter,
             // Nothing is decided here; the late-identity bind judges the acknowledgement.
           } else if (acknowledged === false && scope === "context_report") {
             grants.revoke({ grantId: grant.grantId }, "credential_not_received");
+            await clearAcknowledgement();
           } else if (!ok || (currentGeneration !== predecessorGeneration && currentGeneration !== generation)) {
             grants.revoke({ grantId: grant.grantId }, "launch_failed_or_uncertain");
+            await clearAcknowledgement();
           }
         } finally {
           // Also retry cleanup when the launch shell continued without the private value.
           try { await tmux.unsetSessionEnv(session, key); } catch { /* optional cleanup cannot undo dispatch */ }
-          if (!keepForLateIdentity) {
-            try { await tmux.unsetSessionEnv(session, receivedKey); } catch { /* optional cleanup cannot undo dispatch */ }
-          }
         }
       },
     };

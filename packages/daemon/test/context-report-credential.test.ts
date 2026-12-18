@@ -407,14 +407,53 @@ describe("context-report grant scope", () => {
       currentUsage: "1234", contextWindowSize: 1_000_000, sampledAt: launchGrant!.runId ? expect.any(String) : null });
   });
 
-  it("leaves an already-bound context credential alone when a late identity is judged", async () => {
+  it("keeps a delivered context credential that a successful launch already bound", async () => {
     const f = grantFixture("zero");
     expect(f.grants.activate(f.issued.grantId)).toBe(true);
-    // A successful launch cleaned up its acknowledgement, so a bound grant has none left to read.
-    const tmux = { getSessionEnv: async () => undefined, unsetSessionEnv: async () => {} };
+    // The launch shell acknowledged the delivery, and finish(true) keeps that acknowledgement.
+    const env = new Map<string, string>([[contextGrantReceivedKey(f.issued.grantId), "1"]]);
+    const tmux = { getSessionEnv: async (_session: string, key: string) => env.get(key),
+      unsetSessionEnv: async (_session: string, key: string) => { env.delete(key); } };
     expect(await judgeContextGrantDelivery(f.db, tmux as never, f.issued.nodeId)).toBe("delivered");
     expect(f.grants.get(f.issued.grantId)?.revokedAt).toBeNull();
     expect(f.grants.standing(f.issued.grantId)).toBe("current");
+  });
+
+  it("keeps the acknowledgement across a successful launch so a later late bind still sees delivery", async () => {
+    const f = grantFixture("null");
+    f.db.prepare("UPDATE nodes SET runtime='ctx' WHERE id=?").run(f.node.id);
+    const env = new Map<string, string>();
+    const tmux = { getPanePid: async () => 101,
+      setSessionEnv: async (_session: string, key: string, value: string) => { env.set(key, value); },
+      unsetSessionEnv: async (_session: string, key: string) => { env.delete(key); },
+      getSessionEnv: async (_session: string, key: string) => env.get(key),
+      isNativeWindows: false };
+    const launch = await runnerGrantIssuer(f.db, tmux as never)({
+      nodeId: f.issued.nodeId, tmuxSession: "dev-ctx@ctx-rig", tmuxPane: "%1", launchGeneration: f.issued.generation,
+    } as never, "ctx", "run-1", 0, "context_report");
+    env.set(contextGrantReceivedKey(launch.grantId), "1");
+    launch.dispatched();
+    await launch.finish(true);
+
+    // A successful launch no longer erases the only evidence that the credential arrived.
+    expect(env.get(contextGrantReceivedKey(launch.grantId))).toBe("1");
+    expect(await judgeContextGrantDelivery(f.db, tmux as never, f.node.id, "dev-ctx@ctx-rig")).toBe("delivered");
+    expect(f.grants.get(launch.grantId)?.revokedAt).toBeNull();
+  });
+
+  it("never attributes one grant's acknowledgement to another", async () => {
+    const f = grantFixture("zero");
+    expect(f.grants.activate(f.issued.grantId)).toBe(true);
+    const env = new Map<string, string>([[contextGrantReceivedKey(f.issued.grantId), "1"]]);
+    const tmux = { getSessionEnv: async (_session: string, key: string) => env.get(key),
+      unsetSessionEnv: async (_session: string, key: string) => { env.delete(key); } };
+    // A newer grant for the same node whose own delivery was never acknowledged.
+    const newer = f.grants.issue({ nodeId: f.issued.nodeId, generation: f.issued.generation, issuedBy: "test",
+      scope: "context_report",
+      run: { runId: "run-2", sessionId: f.session.id, binding: { runtime: "synth", runner: 0, pane: "%1", panePid: 101 } } });
+    expect(await judgeContextGrantDelivery(f.db, tmux as never, f.issued.nodeId)).toBe("not_delivered");
+    expect(f.grants.get(f.issued.grantId)?.revokedAt).toBeNull();
+    expect(f.grants.get(newer.grantId)?.revokeReason).toBe("credential_not_received");
   });
 
   it("judges a late identity's delivery before it binds the credential", async () => {
@@ -501,7 +540,7 @@ describe("context-report grant scope", () => {
     expect(store.getForNode(f.node.id, "dev-ctx@ctx-rig").reason).toBe("credential_unavailable");
   });
 
-  it("keeps the grant and leaves no marker when the credential arrived", async () => {
+  it("keeps the grant and its delivery acknowledgement when the credential arrived", async () => {
     const f = grantFixture("null");
     f.db.prepare("UPDATE nodes SET runtime='ctx' WHERE id=?").run(f.node.id);
     const env = new Map<string, string>();
@@ -520,7 +559,8 @@ describe("context-report grant scope", () => {
     await launch.finish(true);
     expect(f.grants.get(launch.grantId)?.revokedAt).toBeNull();
     expect(f.grants.activeForNode(f.node.id)?.grantId).toBe(launch.grantId);
-    expect(env.has(marker)).toBe(false);
+    // The acknowledgement is the durable record of delivery, so a successful launch keeps it.
+    expect(env.get(marker)).toBe("1");
   });
 
   it("revokes the grant when the launch succeeded but no delivery was acknowledged", async () => {
@@ -607,14 +647,38 @@ describe("context-report grant scope", () => {
     const issuer = runnerGrantIssuer(f.db, tmux as never);
     const launch = await issuer({ nodeId: f.issued.nodeId, tmuxSession: "dev-ctx@ctx-rig", tmuxPane: "%1",
       launchGeneration: f.issued.generation } as never, "ctx", "run-1", 0, "context_report");
+    launch.dispatched();
     await launch.finish(false, { identityUnconfirmed: true });
     expect(f.grants.get(launch.grantId)?.revokedAt).toBeNull();
 
     // No acknowledgement ever arrives.
-    await judgeContextGrantDelivery(f.db, tmux as never, f.node.id, "dev-ctx@ctx-rig");
+    expect(await judgeContextGrantDelivery(f.db, tmux as never, f.node.id, "dev-ctx@ctx-rig")).toBe("not_delivered");
     expect(f.grants.get(launch.grantId)?.revokedAt).toBeTruthy();
     expect(f.grants.get(launch.grantId)?.revokeReason).toBe("credential_not_received");
     expect(f.grants.activeForNode(f.node.id)).toBeNull();
+    // A settled grant drops its acknowledgement, so no stale ACK outlives the grant it describes.
+    expect(env.has(contextGrantReceivedKey(launch.grantId))).toBe(false);
+  });
+
+  it("keeps an activated kept context credential whose delivery was acknowledged", async () => {
+    const f = grantFixture("null");
+    f.db.prepare("UPDATE nodes SET runtime='ctx' WHERE id=?").run(f.node.id);
+    const env = new Map<string, string>();
+    const tmux = { getPanePid: async () => 101,
+      setSessionEnv: async (_session: string, key: string, value: string) => { env.set(key, value); },
+      unsetSessionEnv: async (_session: string, key: string) => { env.delete(key); },
+      getSessionEnv: async (_session: string, key: string) => env.get(key),
+      isNativeWindows: false };
+    const issuer = runnerGrantIssuer(f.db, tmux as never);
+    const launch = await issuer({ nodeId: f.issued.nodeId, tmuxSession: "dev-ctx@ctx-rig", tmuxPane: "%1",
+      launchGeneration: f.issued.generation } as never, "ctx", "run-1", 0, "context_report");
+    launch.dispatched();
+    env.set(contextGrantReceivedKey(launch.grantId), "1");
+    await launch.finish(false, { identityUnconfirmed: true });
+
+    // The shell acknowledged the delivery, so the late bind keeps this credential.
+    expect(await judgeContextGrantDelivery(f.db, tmux as never, f.node.id, "dev-ctx@ctx-rig")).toBe("delivered");
+    expect(f.grants.get(launch.grantId)?.revokedAt).toBeNull();
   });
 
   it("writes the unreceived marker in the POSIX context script when the private value is absent", async () => {

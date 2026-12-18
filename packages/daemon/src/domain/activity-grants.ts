@@ -178,21 +178,13 @@ export class ActivityGrantStore {
       AND run_id IS NOT NULL AND activated_at IS NULL AND revoked_at IS NULL`).all(nodeId, generation) as Row[]).map(toGrant);
   }
 
-  /** The kept context credentials of a node that a late identity could still bind. Only an unbound grant
-   *  qualifies: the late bind is the only thing that may activate one, so a grant that is already activated was
-   *  delivered by its own launch and its acknowledgement cleaned up there. Judging such a grant would revoke a
-   *  healthy credential on absent evidence. The candidate set mirrors reconcileBinding's, so the delivery judged
-   *  is the delivery that would be bound. */
+  /** The context credentials of a node whose delivery is still open: unrevoked, with a run. The launch shell's
+   *  acknowledgement is the durable record of delivery, so an already-activated grant is still judged - a
+   *  successful launch keeps its acknowledgement, and only a credential that delivered has one. */
   pendingContextGrantsForNode(nodeId: string): ActivityGrant[] {
     if (!hasActivityGrantsTable(this.db) || !this.hasRunColumns()) return [];
-    const session = this.currentSession(nodeId);
-    if (!session) return [];
-    const generation = new SessionRegistry(this.db).currentOccupantTenure(nodeId)?.generationUuid;
     return (this.db.prepare(`SELECT * FROM activity_grants WHERE node_id = ? AND scope = 'context_report'
-      AND run_id IS NOT NULL AND activated_at IS NULL AND revoked_at IS NULL`).all(nodeId) as Row[])
-      .map(toGrant)
-      .filter(grant => grant.binding?.pane === session.tmux_pane && grant.binding?.runtime === session.runtime
-        && grant.generation === generation);
+      AND run_id IS NOT NULL AND revoked_at IS NULL`).all(nodeId) as Row[]).map(toGrant);
   }
 
   /** The tmux session name a node's current session runs in. */
