@@ -135,6 +135,7 @@ export function readTelemetryPage(db: Database.Database, source: TelemetrySource
     if (!source.bootEpoch || Buffer.byteLength(source.bootEpoch) > 128)
         throw new Error("telemetry_source_unavailable");
     const boot = source.bootEpoch;
+    // A read only, so deferred: it takes no writer (createDb's default reserves one).
     return db.transaction(() => {
         const ranges = stream === "events" ? [bounds(db, "events", "seq")] : stream === "tenures" ? [bounds(db, "occupant_tenures", "generation_ordinal", nodeId!)] :
             [bounds(db, "queue_transitions", "transition_id"), bounds(db, "queue_transitions_archive", "transition_id")];
@@ -268,5 +269,5 @@ export function readTelemetryPage(db: Database.Database, source: TelemetrySource
         if (Buffer.byteLength(JSON.stringify(result)) > TELEMETRY_LIMITS.responseBytes)
             throw new Error("telemetry_response_bound_exceeded");
         return result;
-    })();
+    }).deferred();
 }

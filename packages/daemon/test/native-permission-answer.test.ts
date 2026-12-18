@@ -11,7 +11,7 @@ import { createServer } from "node:http";
 import { once } from "node:events";
 import type { AddressInfo } from "node:net";
 import { readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
@@ -26,6 +26,8 @@ import { MissionControlActionLog } from "../src/domain/mission-control/mission-c
 import { missionControlRoutes } from "../src/routes/mission-control.js";
 import { activityRoutes } from "../src/routes/activity.js";
 import { queueRoutes } from "../src/routes/queue.js";
+import { attentionRoutes } from "../src/routes/attention.js";
+import type { AttentionRead } from "../src/attention-surface.js";
 import { StreamStore } from "../src/domain/stream-store.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { createStuckSweepStatus, runStuckSweep } from "../src/domain/queue-stuck-sweep.js";
@@ -38,7 +40,7 @@ const relay = require("../assets/plugins/openrig-core/hooks/scripts/activity-rel
 const HOOK_SCRIPT = fileURLToPath(new URL("../assets/plugins/openrig-core/hooks/scripts/permission-answer.cjs", import.meta.url));
 const hook = require("../assets/plugins/openrig-core/hooks/scripts/permission-answer.cjs") as { WINDOW_SECONDS: number };
 
-const PERSON = "mike@external", OTHER_PERSON = "dana@external", SEAT = "dev-impl@perm-rig", INSTALL = "install-token";
+const PERSON = "ada@external", OTHER_PERSON = "dana@external", SEAT = "dev-impl@perm-rig", INSTALL = "install-token";
 const DECIDER = "lead@perm-rig", ROUTE = "conversation-0123456789ab@kernel", OTHER_ROUTE = "conversation-ba9876543210@kernel";
 const CONVERSATION = "claude-session-1";
 const COMMAND = { command: "git push origin docs", description: "Push the docs branch" };
@@ -54,8 +56,8 @@ const RUNNER_OPTIONS = [{ optionId: "allow", name: "Allow", kind: "allow_once" }
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
-function fixture(options: { owner?: string | null; people?: string[]; decider?: string | null; stopping?: Promise<void> } = {}) {
-  const people = { ok: true as const, entities: (options.people ?? ["mike"]).map(person) };
+function fixture(options: { owner?: string | null; people?: string[]; decider?: string | null; stopping?: Promise<void>; studioUrl?: string } = {}) {
+  const people = { ok: true as const, entities: (options.people ?? ["ada"]).map(person) };
   const db = createAllMigrationsTestDb();
   cleanups.push(() => db.close());
   const bus = new EventBus(db);
@@ -92,11 +94,13 @@ function fixture(options: { owner?: string | null; people?: string[]; decider?: 
     c.set("missionControlWriteContract" as never, contract as never);
     c.set("streamStore" as never, stream as never);
     if (options.stopping) c.set("daemonStopping" as never, options.stopping as never);
+    if (options.studioUrl) c.set("studioUrl" as never, (() => options.studioUrl) as never);
     await next();
   });
   app.route("/api/activity", activityRoutes);
   app.route("/api/mission-control", missionControlRoutes());
   app.route("/api/queue", queueRoutes());
+  app.route("/api/attention", attentionRoutes());
 
   const generation = () => sessions.currentOccupantTenure(node.id)!.generationUuid;
   const json = async (response: Response) => ({ status: response.status, body: await response.json() as Record<string, unknown> });
@@ -155,8 +159,13 @@ function fixture(options: { owner?: string | null; people?: string[]; decider?: 
   const asks = () => queueRepo.list({ limit: 100 }).filter((row) => row.tags?.includes("runner-permission"));
   const rowsTo = (destination: string) => (db.prepare("SELECT COUNT(*) AS n FROM queue_items WHERE destination_session = ?").get(destination) as { n: number }).n;
   const permits = () => stream.list({ hintTag: "runner-permission-permit", limit: 100 });
+  /** Studio's Needs you: the open card for an ask, or, with `opened`, the card read by id (as History opens it). */
+  const card = async (askId: string, opened = false) => {
+    const read = await (await app.request(`/api/attention?kind=action${opened ? `&item=${encodeURIComponent(`queue:${askId}`)}` : ""}`)).json() as AttentionRead;
+    return opened ? read.detail?.item : read.items.find((item) => item.id === `queue:${askId}`);
+  };
   return { db, app, node, queueRepo, generation, submit, submitRunner, read, readWaiting, withdraw, taken, answer, act, decide, batch, routedWork,
-    createAs, notes, asks, rowsTo, permits, relaunch: () => occupy("handover") };
+    createAs, notes, asks, rowsTo, permits, card, relaunch: () => occupy("handover") };
 }
 
 const askIdOf = (submitted: { body: Record<string, unknown> }) => String(submitted.body.askId);
@@ -176,7 +185,7 @@ describe("a clear yes or no from the person", () => {
     expect(await f.answer(askId, choice)).toMatchObject({ status: 200 });
     const read = await f.read(askId);
     expect(read.body).toMatchObject({ state: "answered", optionId, native: { hook: "claude-code", answeredAs: "person", by: PERSON } });
-    expect(String((read.body.native as { message: string }).message)).toContain(optionId === "allow" ? "Allowed once by mike@external" : "Denied by mike@external");
+    expect(String((read.body.native as { message: string }).message)).toContain(optionId === "allow" ? "Allowed once by ada@external" : "Denied by ada@external");
     // No receiving agent was asked to decide a clear answer, and the person wasn't asked to confirm it.
     expect(f.rowsTo(DECIDER)).toBe(0);
   });
@@ -376,10 +385,10 @@ describe("words and conditions go to the receiving agent, which judges the exact
 describe("no one to ask: nothing is decided, and the native prompt carries on", () => {
   it.each([
     ["no person is registered", { people: [] as string[] }],
-    ["several people are registered and none is the default", { owner: null, people: ["mike", "dana"] }],
-    ["the default person is registered, but no one is chosen for the seat and its work has no return route", { owner: null, people: ["mike"] }],
+    ["several people are registered and none is the default", { owner: null, people: ["ada", "dana"] }],
+    ["the default person is registered, but no one is chosen for the seat and its work has no return route", { owner: null, people: ["ada"] }],
     ["the seat's chosen person is no longer registered", { owner: "gone@external", people: [] as string[] }],
-    ["the chosen person is unavailable while a different default person is registered", { owner: "gone@external", people: ["mike"] }],
+    ["the chosen person is unavailable while a different default person is registered", { owner: "gone@external", people: ["ada"] }],
   ])("asks no one and permits nothing when %s", async (_case, options) => {
     const f = fixture(options);
     const submitted = await f.submit();
@@ -390,7 +399,7 @@ describe("no one to ask: nothing is decided, and the native prompt carries on", 
   });
 
   it("doesn't ask the default person by implication, so the seat's prompt escalation isn't held back", async () => {
-    const f = fixture({ owner: null, people: ["mike"] });
+    const f = fixture({ owner: null, people: ["ada"] });
     const submitted = await f.submit();
     expect(submitted).toMatchObject({ status: 200, body: { ok: true, state: "not_asked" } });
     expect(String(submitted.body.reason)).toContain("No one is chosen for this seat (rig seat set-permissions-to) and its work identifies no unambiguous return route on this host, so no one is asked by implication; the prompt goes through the seat's usual escalation instead");
@@ -502,9 +511,40 @@ describe("the person's own conversation, through the return route of the work th
     expect(ask.body).toContain("Ask your person, showing them the action above, unless they've already told you how to handle actions like it.");
     expect(ask.body).toContain("If their earlier words clearly cover it, decide it under them without asking again (`--option allow`, or `--option deny` if their words say no)");
     expect(ask.body).toContain(`--person-said='<their earlier words, exactly>'\`, and tell them what you decided. If they don't clearly cover it, ask.`);
+    // A standing answer lives only in the conversation it was given in, so the person is offered to keep it for the seat
+    // (read-only and scratch-run choices didn't survive a new conversation).
+    expect(ask.body).toContain(`The first time you decide under their words, ask them: "Do you want me to keep that for <agent> from now on, so it doesn't ask again in a new conversation?" On their yes, keep it for ${SEAT} with \`rig seat set-permissions ${SEAT} --rules <file>\`, scoped exactly as they said it`);
     expect(ask.body).toContain("Never decide without their answer or a standing instruction of theirs that covers this action.");
     expect(ask.body).toContain("which applies at the seat's next managed launch or resume, not to this prompt, and needs their explicit choice; never restart a seat for it");
     expect(ask.body).toContain("or pausing or stopping the work (do that, rather than muting the prompts)");
+  });
+
+  // With Studio on, a seat's prompt is already a card in the person's Needs you, but this ask told the operator to ask the
+  // person, so it filed a second decision and the person saw two cards for one prompt. With Studio ready, the ask points the
+  // person to the card and still records an answer given to the agent.
+  it("with Studio ready, points the person to the prompt's card in Needs you instead of asking again, and still takes their answer", async () => {
+    const f = fixture({ people: [], studioUrl: "http://127.0.0.1:35701" });
+    await f.routedWork();
+    const ask = f.queueRepo.getById(askIdOf(await f.submit()))!;
+    expect(ask.body).toContain("Studio's Needs you already shows this prompt to your person as a card, with the action above: don't ask about it again or file a decision for it.");
+    expect(ask.body).toContain("\"<agent> is waiting for your OK to run <command>. It's in Needs you in Studio (http://127.0.0.1:35701/needs), or answer in its terminal.\"");
+    // A remote person can use existing Serve/Funnel addresses; don't override discovery with an unconditional no-link cue.
+    expect(ask.body).toContain("That address opens only on this computer");
+    expect(ask.body).toContain("rig ui open --json");
+    expect(ask.body).toContain("rig context get reference/studio-local-install.md");
+    expect(ask.body).toContain("If that lookup offers no address for their situation, leave the link out:");
+    expect(ask.body).not.toContain("For anyone else, or when you can't tell where they are, leave it out");
+    expect(ask.body).not.toContain("Ask your person, showing them the action above");
+    expect(ask.body).toContain(`rig seat decide-permission ${ask.qitemId} --option allow --relay --person-said`);
+    expect(ask.body).toContain("Never decide without their answer or a standing instruction of theirs that covers this action.");
+  });
+
+  it("with Studio behind a sign-in door, links its Needs you at the door's address with no local-only warning", async () => {
+    const f = fixture({ people: [], studioUrl: "https://studio.example.com" });
+    await f.routedWork();
+    const ask = f.queueRepo.getById(askIdOf(await f.submit()))!;
+    expect(ask.body).toContain("\"<agent> is waiting for your OK to run <command>. It's in Needs you in Studio (https://studio.example.com/needs), or answer in its terminal.\"");
+    expect(ask.body).not.toContain("opens only on this computer");
   });
 
   // The person's words reach the decision as data. In double quotes, a backtick or $( in them would run as a command before
@@ -603,7 +643,7 @@ describe("the person's own conversation, through the return route of the work th
     await remote.routedWork("conversation-0123456789ab@kernel@host-b");
     expect((await remote.submit()).body).toMatchObject({ state: "not_asked" });
     expect(remote.asks()).toHaveLength(0);
-    const chosen = fixture({ owner: OTHER_PERSON, people: ["mike", "dana"] });
+    const chosen = fixture({ owner: OTHER_PERSON, people: ["ada", "dana"] });
     await chosen.routedWork(ROUTE);
     await chosen.routedWork(OTHER_ROUTE);
     expect((await chosen.submit()).body).toMatchObject({ askedOf: OTHER_PERSON });
@@ -618,10 +658,113 @@ describe("the person's own conversation, through the return route of the work th
     expect(f.permits()).toHaveLength(0);
   });
 
+  // The prompt is the person's question too, so it's also in their Needs you, shown with OpenRig's options. Its card once
+  // had no answer, so the person could only go to the seat's terminal: it's answerable there now (the cells below), and the
+  // conversation still decides it as before.
+  it("is marked as the person's question with its options, answerable in their Needs you, and still decided in the conversation", async () => {
+    const f = fixture({ people: [] });
+    await f.routedWork();
+    const askId = askIdOf(await f.submit());
+    expect(f.queueRepo.getById(askId)).toMatchObject({ destinationSession: ROUTE, humanIntent: "decision",
+      humanQuestions: [{ id: "permission", options: [{ id: "allow", label: "Allow once" }, { id: "deny", label: "Deny" }] }] });
+    expect(await f.card(askId)).toMatchObject({ askedIn: "conversation", asker: SEAT, recipient: null,
+      answer: { verb: "answer", actorSession: "human@host" },
+      humanQuestions: [{ id: "permission", options: [{ id: "allow", label: "Allow once" }, { id: "deny", label: "Deny" }] }] });
+    expect((await f.decide(askId, "allow", ROUTE, { relay: true, personSaid: "yes" })).body).toMatchObject({ state: "answered", optionId: "allow" });
+  });
+
+  it("stays a plain task when the work's route names a seat rather than the person's conversation", async () => {
+    const builder = fixture({ owner: null });
+    const held = await builder.queueRepo.create({ sourceSession: ROUTE, destinationSession: DECIDER, body: "Build it, then have it reviewed",
+      returnRoute: ROUTE, returnRouteBasis: "issued", nudge: false });
+    builder.queueRepo.update({ qitemId: held.qitemId, actorSession: DECIDER, state: "in-progress" });
+    await builder.createAs(DECIDER, { qitemId: "qitem-plain-review", destinationSession: SEAT, body: "Review the diff", returnRoute: DECIDER });
+    // A seat takes its route only from work it has in progress (main's #4917), so the review is the seat's current work.
+    builder.queueRepo.claim({ qitemId: "qitem-plain-review", destinationSession: SEAT });
+    const asked = await builder.submit();
+    expect(asked.body).toMatchObject({ ok: true, askedOf: DECIDER });
+    const ask = builder.queueRepo.getById(askIdOf(asked))!;
+    expect(ask.humanIntent ?? null).toBeNull();
+    expect(ask.humanQuestions ?? null).toBeNull();
+  });
+
   it("refuses --relay on a runner's request, which records the deciding agent", async () => {
     const f = fixture({ decider: DECIDER });
     const askId = askIdOf(await f.submitRunner());
     expect(await f.decide(askId, "allow", DECIDER, { relay: true })).toMatchObject({ status: 400, body: { code: "relay_unsupported" } });
+  });
+});
+
+// A seat's prompt sent to the person's own conversation once showed in Needs you with no answer, so the person
+// was sent to the seat's terminal. Their pick on that card, of one of OpenRig's options or a plain yes or no, is their own
+// answer, as on a chosen person's ask: the hook reads it, and the card says who answered. After the prompt ends, a pick is
+// refused with its own code, so Studio can send them to the terminal.
+describe("the person answers their conversation's prompt from its Needs you card", () => {
+  const answersTo = (f: ReturnType<typeof fixture>, askId: string) => f.queueRepo.list({ limit: 100 }).filter((row) => row.replyTo === askId);
+
+  it("takes a pick of an offered option as the person's own answer: the hook reads it, and the card says who answered", async () => {
+    const f = fixture({ people: [] });
+    await f.routedWork();
+    const askId = askIdOf(await f.submit());
+    const picked = await f.answer(askId, { optionId: "allow" }, "human@host");
+    expect(picked).toMatchObject({ status: 200, body: { verb: "answer", answer: { outcome: "answered" } } });
+    expect((await f.read(askId)).body).toMatchObject({ state: "answered", optionId: "allow", native: { answeredAs: "person", by: "human@host" } });
+    expect(f.queueRepo.getById(askId)).toMatchObject({ state: "done", humanAnswers: { permission: "allow" } });
+    // The hook reads the answer on the ask itself: no reply row goes to the seat.
+    expect(answersTo(f, askId)).toHaveLength(0);
+    expect(await f.card(askId)).toBeUndefined();
+    const opened = await f.card(askId, true);
+    expect(opened).toMatchObject({ askedIn: "conversation", answered: { place: "studio", by: "human@host", answeredAs: "person" } });
+    expect(opened).not.toHaveProperty("answer");
+    expect(opened!.answered).not.toHaveProperty("reported");
+    // A second pick: told it was answered, never a second decision.
+    expect(await f.answer(askId, { optionId: "deny" }, "human@host")).toMatchObject({ status: 409, body: { error: "qitem_already_terminal", answeredIn: "studio" } });
+    expect((await f.read(askId)).body).toMatchObject({ state: "answered", optionId: "allow" });
+  });
+
+  it("takes a plain yes or no in words as the person's own answer, with their words; other words are their conversation's to judge", async () => {
+    const f = fixture({ people: [] });
+    await f.routedWork();
+    const denied = askIdOf(await f.submit());
+    expect((await f.answer(denied, { decision: "No." }, "human@host")).status).toBe(200);
+    expect((await f.read(denied)).body).toMatchObject({ state: "answered", optionId: "deny", native: { answeredAs: "person", said: "No." } });
+    expect(await f.card(denied, true)).toMatchObject({ answered: { place: "studio", answeredAs: "person", said: "No." } });
+    const unclear = askIdOf(await f.submit());
+    const refused = await f.answer(unclear, { decision: "only if it's the docs branch" }, "human@host");
+    expect(refused).toMatchObject({ status: 400, body: { error: "answer_not_recorded", reason: "words_need_judging" } });
+    expect(f.queueRepo.getById(unclear)).toMatchObject({ state: "pending" });
+    expect(await f.card(unclear)).toMatchObject({ answer: { verb: "answer" } });
+  });
+
+  it("refuses a pick after the prompt ended, with prompt_ended: answered in the terminal, or past its window", async () => {
+    const f = fixture({ people: [] });
+    await f.routedWork();
+    const inTerminal = askIdOf(await f.submit());
+    expect((await f.withdraw(inTerminal, "answered_in_terminal")).status).toBe(200);
+    expect(await f.card(inTerminal)).toBeUndefined();
+    const late = await f.answer(inTerminal, { optionId: "allow" }, "human@host");
+    expect(late).toMatchObject({ status: 409, body: { error: "prompt_ended", askedIn: "conversation" } });
+    expect(String(late.body.message)).toMatch(/^Too late: /);
+    const pastWindow = askIdOf(await f.submit());
+    const ask = f.queueRepo.getById(pastWindow)!;
+    const past = ask.tags!.map((tag) => tag.startsWith("permission-answer-by:") ? `permission-answer-by:${new Date(Date.now() - 120_000).toISOString()}` : tag);
+    f.db.prepare("UPDATE queue_items SET tags = ? WHERE qitem_id = ?").run(JSON.stringify(past), pastWindow);
+    expect(await f.card(pastWindow)).not.toHaveProperty("answer");
+    expect(await f.answer(pastWindow, { optionId: "allow" }, "human@host")).toMatchObject({ status: 409, body: { error: "prompt_ended" } });
+    expect((await f.read(pastWindow)).body).toMatchObject({ state: "withdrawn", native: { why: "answer_window_ended" } });
+  });
+
+  it("says on the card when the conversation's agent decided: a relay, or its own judgment, with the words it reports", async () => {
+    const f = fixture({ people: [] });
+    await f.routedWork();
+    const relayed = askIdOf(await f.submit());
+    await f.decide(relayed, "allow", ROUTE, { relay: true, personSaid: "yes" });
+    expect(await f.card(relayed, true)).toMatchObject({ answered: { place: "conversation", by: ROUTE, answeredAs: "relayed", reported: "yes" } });
+    const judged = askIdOf(await f.submit());
+    await f.decide(judged, "allow", ROUTE, { reason: "it's the docs branch they named", personSaid: "push the docs branch, nothing else" });
+    const card = await f.card(judged, true);
+    expect(card).toMatchObject({ answered: { by: ROUTE, answeredAs: "agent", reported: "push the docs branch, nothing else" } });
+    expect(card!.answered).not.toHaveProperty("said");
   });
 });
 
@@ -637,7 +780,7 @@ describe("who decided what: the person's own answer, a relay and an agent's judg
     ["a caller whose header names the registered person", PERSON, "allow"],
     ["the seat whose prompt it is (a deny: no seat approves its own call here)", SEAT, "deny"],
   ])("reads a relay from %s as relayed and unconfirmed, never the person's own answer", async (_case, caller, optionId) => {
-    const f = fixture({ owner: null, people: ["mike"] });
+    const f = fixture({ owner: null, people: ["ada"] });
     await f.routedWork();
     const askId = askIdOf(await f.submit());
     const by = caller ?? "someone outside a seat";
@@ -1598,13 +1741,19 @@ describe("a runtime switch's staged successor asks the seat's person", () => {
     expect(await f.submit({ generation: STAGED })).toMatchObject({ status: 409, body: { code: "stale_generation" } });
   });
 
+  // On this line a seat's next prompt from the same generation and actor ends its earlier open ask as moved on (the describe
+  // "a prompt that moved on" below). The successor's ask is another generation's, so the occupant's next prompt never ends it,
+  // and the successor's ask never ends the occupant's.
   it("leaves the occupant's ask and the successor's ask open beside each other", async () => {
     const f = fixture();
     stage(f);
     const occupantAsk = askIdOf(await f.submit());
     const successorAsk = askIdOf(await f.submit({ generation: STAGED }));
+    expect(f.queueRepo.getById(occupantAsk)?.state).toBe("pending");
     const laterOccupantAsk = askIdOf(await f.submit());
-    for (const askId of [occupantAsk, successorAsk, laterOccupantAsk]) {
+    expect(f.queueRepo.getById(occupantAsk)?.state).toBe("canceled");
+    expect(f.notes(occupantAsk).some((note) => note.startsWith("runner-permission-withdrawn reason=prompt_moved_on"))).toBe(true);
+    for (const askId of [successorAsk, laterOccupantAsk]) {
       expect(f.queueRepo.getById(askId)?.state).toBe("pending");
       expect((await f.read(askId)).body).toMatchObject({ state: "pending" });
     }
@@ -1654,5 +1803,60 @@ describe("a runtime switch's staged successor asks the seat's person", () => {
     expect(submitted.body).toMatchObject({ ok: true, state: "not_asked" });
     expect(String(submitted.body.reason)).toContain(`tmux session ${STAGING}`);
     expect(f.asks()).toHaveLength(0);
+  });
+});
+
+// A Yes in the seat's terminal leaves the permission hook polling, and with
+// several edits in one batch the batch's completion (PostToolBatch) comes only after the next prompt, so a pick on the first
+// card meanwhile was taken as an answer. The seat's prompts came one at a time on a live seat (each next ask was created within a
+// second of the answer before it); Claude Code's docs don't say either way. So the seat's next ask from the same actor ends its
+// earlier open one as moved on, and a late pick reads prompt_ended. A person-routed ask answered here says whose answer it
+// is, as a conversation's does, and the card's title names the tool's target in plain words.
+describe("a prompt that moved on, whose answer a person-routed ask holds, and a title that names the target", () => {
+  it("ends the seat's earlier open ask when its next prompt comes, so a late pick is prompt_ended; a subagent's ask stays", async () => {
+    const f = fixture();
+    const first = askIdOf(await f.submit({}, { input: { command: "npm test" } }));
+    const sub = askIdOf(await f.submit({}, { input: { command: "ls" }, agent: "sub-1" }));
+    const second = askIdOf(await f.submit({}, { input: { command: "npm run build" } }));
+    expect(f.queueRepo.getById(first)).toMatchObject({ state: "canceled" });
+    expect(f.notes(first).some((note) => note.startsWith("runner-permission-withdrawn reason=prompt_moved_on"))).toBe(true);
+    expect(f.queueRepo.getById(sub)).toMatchObject({ state: "pending" });
+    expect(f.queueRepo.getById(second)).toMatchObject({ state: "pending" });
+    expect((await f.read(first)).body).toMatchObject({ state: "withdrawn", native: { why: "prompt_moved_on" } });
+    const late = await f.answer(first, { optionId: "allow" });
+    expect(late).toMatchObject({ status: 409, body: { error: "prompt_ended" } });
+    expect(String(late.body.message)).toMatch(/^Too late: /);
+    expect(await f.answer(second, { optionId: "allow" })).toMatchObject({ status: 200 });
+  });
+
+  it("a resubmitted request finds its own ask and ends nothing", async () => {
+    const f = fixture();
+    const once = await f.submit({ turnId: "turn-9", requestId: "request-9" });
+    const again = await f.submit({ turnId: "turn-9", requestId: "request-9" });
+    expect(again.body).toMatchObject({ askId: askIdOf(once), created: false });
+    expect(f.queueRepo.getById(askIdOf(once))).toMatchObject({ state: "pending" });
+  });
+
+  it("a person-routed ask answered from its card says where, by whom, when and whose answer, as a conversation's does", async () => {
+    const f = fixture();
+    const askId = askIdOf(await f.submit());
+    expect((await f.answer(askId, { optionId: "allow" })).status).toBe(200);
+    const opened = await f.card(askId, true);
+    expect(opened).toMatchObject({ answered: { place: "studio", by: PERSON, answeredAs: "person" } });
+    expect(typeof (opened!.answered as { at?: unknown }).at).toBe("string");
+  });
+
+  it("names the tool's target in the summary: a path from the seat's folder or home, a command's first line, a URL", async () => {
+    const f = fixture();
+    f.db.prepare("UPDATE sessions SET launched_cwd = ? WHERE node_id = ?").run("/work/studio", f.node.id);
+    const summary = async (tool: string, input: unknown) => f.queueRepo.getById(askIdOf(await f.submit({}, { tool, input })))!.summary;
+    expect(await summary("Edit", { file_path: "/work/studio/pottery-site/index.html", old_string: "a", new_string: "b" }))
+      .toBe(`Permission: ${SEAT} asks to Edit: pottery-site/index.html`);
+    expect(await summary("Write", { file_path: `${homedir()}/notes/plan.md`, content: "x" })).toBe(`Permission: ${SEAT} asks to Write: ~/notes/plan.md`);
+    expect(await summary("Read", { file_path: "/etc/hosts" })).toBe(`Permission: ${SEAT} asks to Read: /etc/hosts`);
+    expect(await summary("WebFetch", { url: "https://example.com/docs", prompt: "read it" })).toBe(`Permission: ${SEAT} asks to WebFetch: https://example.com/docs`);
+    const long = `npm run build -- ${"--flag ".repeat(20)}`;
+    expect(await summary("Bash", { command: `${long}\necho done` })).toBe(`Permission: ${SEAT} asks to Bash: ${long.slice(0, 79)}…`);
+    expect(await summary("Glob", { pattern: "**/*.ts" })).toBe(`Permission: ${SEAT} asks to Glob: "pattern": "**/*.ts"`);
   });
 });

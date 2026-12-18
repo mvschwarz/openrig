@@ -139,9 +139,10 @@ export class EventBus {
    * Every token persisted through EventBus during the callback must be
    * registered before the outer callback returns. The exact object-identity
    * sets are compared before commit; committed rows are then delivered from
-   * the log.
+   * the log. `immediate` begins the outer transaction with BEGIN IMMEDIATE, so a writer that reads before it writes holds
+   * the write reservation from its first read; a nested caller already runs inside its outer transaction's mode.
    */
-  withNotifyEnvelope<T>(callback: (register: NotifyRegister) => T): T {
+  withNotifyEnvelope<T>(callback: (register: NotifyRegister) => T, options?: { immediate?: boolean }): T {
     if (this.activeEnvelope) {
       const envelope = this.activeEnvelope;
       const queuedBefore = this.pendingTransient.length;
@@ -179,7 +180,7 @@ export class EventBus {
     const queuedBefore = this.pendingTransient.length;
     let result: T;
     try {
-      result = txn();
+      result = options?.immediate ? txn.immediate() : txn();
     } catch (err) {
       // Drop only what this rolled-back transaction published; transients queued before it (by an enclosing fan-out)
       // stay queued for that fan-out.

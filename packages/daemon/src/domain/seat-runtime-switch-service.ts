@@ -611,9 +611,12 @@ export class SeatRuntimeSwitchService {
       stagingSession: row.staging_session, canonicalSession: sessionName, occupantGeneration: successorGeneration,
       node: { id: node.id, runtime: target, cwd: node.cwd, model: materials.settings.model.value, effort: materials.settings.effort.value,
         advisor: materials.settings.advisor.value, codexConfigProfile: materials.settings.codexConfigProfile.value,
+        permissionPolicy: node.permissionPolicy ?? undefined,
+        logicalId: node.logicalId,
         claudeMcp,
         ...(launchWrapper?.length ? { launchWrapper } : {}),
         claudePermissions: override.claudePermissions, claudeAutoMode: override.claudeAutoMode, kernelAuthority: override.kernelAuthority, teamPermissionDefault: override.teamPermissionDefault,
+        ...(override.claudeNativeDefault && target === "claude-code" ? { claudeNativeDefault: true } : {}),
         automaticPermissionFallback: override.automaticPermissionFallback,
         ...(override.codexPermissions ? { codexPermissions: override.codexPermissions } : {}),
         nonInterruptive: rigRepo.getRigNonInterruptive(node.rigId), launchPosture, ...(permissionMode ? { permissionMode } : {}),
@@ -828,6 +831,8 @@ export class SeatRuntimeSwitchService {
         .run(target, materials.settings.model.value, keepsEffort ? node.effort ?? null : materials.settings.effort.value,
           keepsChoice ? readSeatEffort(db, node.id)?.choice ?? null : null, materials.settings.advisor.value, materials.settings.codexConfigProfile.value,
           ...(spec ? [spec.name, spec.version, spec.hash, spec.restorePolicy] : []), ctx.sessionName, at, node.id);
+      // What the agent is for follows the spec just resolved, set or cleared with its name, version and hash.
+      if (spec) rigRepo.setNodeAgentSummary(node.id, spec.agentSummary);
       db.prepare("UPDATE nodes SET account_home = ?, claude_token_ref = CASE WHEN ? THEN ? ELSE claude_token_ref END WHERE id = ?")
         .run(ctx.input.accountHome ?? null, ctx.input.accountHome !== undefined || node.accountHome || (target !== node.runtime && (target === "pi" || node.runtime === "pi" || target === "omp" || node.runtime === "omp" || target === "omp-tui" || node.runtime === "omp-tui")) ? 1 : 0,
           ctx.input.accountToken ? JSON.stringify(ctx.input.accountToken) : null, node.id);

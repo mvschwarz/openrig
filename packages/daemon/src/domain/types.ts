@@ -822,6 +822,8 @@ export interface AgentActivity {
   /** #99: when a Claude usage limit (StopFailure/rate_limit) says it resets, read by the relay from Claude's own
    *  message. Only the instant is kept, never the message. */
   resetsAt?: string | null;
+  /** Claude Code's own permission_mode on this hook ("default" is Manual): the mode the seat runs in. */
+  claudePermissionMode?: string;
   rawEvent?: string | null;
   rawSubtype?: string | null;
   runtime?: string | null;
@@ -1043,6 +1045,12 @@ export interface NodeInventoryEntry {
   resolvedSpecName: string | null;
   resolvedSpecVersion: string | null;
   resolvedSpecHash: string | null;
+  /** What the agent is for, for a person (its spec's summary, else its profile's), trimmed; any line breaks inside it are
+   *  kept. Null when neither declares one or the seat predates it. */
+  agentSummary: string | null;
+  /** The node's stored readable name: its rig spec member's `label:`, stored when the node is created, or the display name
+   *  `rig attach --display-name` gave a tmux attach, which replaces it. Null when it has none. */
+  label: string | null;
   cwd: string | null;
   restorePolicy: string | null;
   resumeType: string | null;

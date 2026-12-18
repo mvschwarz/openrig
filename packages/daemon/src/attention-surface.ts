@@ -22,6 +22,19 @@ export interface AttentionItem {
   dismiss?: { actorSession: string };
   /** The seat that asked, which the person can open to answer in their own words (the Feed card's Chat). */
   asker?: string;
+  /** `conversation`: a team's question to the person that is also in their own conversation with the team (their Claude
+   *  Code or Codex, with the openrig plugin). They answer it here or there, and the first answer settles it: the other
+   *  place then shows it answered. It's for whoever owns this OpenRig (`recipient` is null), so it's in every person's view.
+   *  A seat's permission prompt sent there has no `answer` here: it's answered in the conversation or the seat's terminal. */
+  askedIn?: "conversation";
+  /** On a conversation question that's been answered (read by opening it, `?item=`, once it's left the list): where it was
+   *  answered (`conversation`, `studio`, or `elsewhere` for a seat's or OpenRig's close), by whom, when, and the words. On a
+   *  seat's own permission prompt, also whose answer it is (`answeredAs`: the person's own, an agent's relay of it, or an
+   *  agent's judgment of their words), the words OpenRig got from the person (`said`), and the words an agent reports they
+   *  said (`reported`), as the prompt's own read keeps them apart. A seat's own permission prompt asked of a person carries
+   *  the same, once it's answered: `studio` for a person's answer, `elsewhere` for an agent's. */
+  answered?: { place: "conversation" | "studio" | "elsewhere"; by: string; at: string; words: string | null;
+    answeredAs?: "person" | "relayed" | "agent"; said?: string; reported?: string };
   /** The row's questions and the answers recorded so far, as the queue row holds them. */
   humanQuestions?: HumanQuestion[];
   humanAnswers?: HumanAnswers;

@@ -16,9 +16,11 @@ import type Database from "better-sqlite3";
 import { ActivityGrantStore } from "./activity-grants.js";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
+import os from "node:os";
 import { isHumanSeatSessionRef } from "./session-name.js";
 import { currentWorkReturnRoute, handedOnRoutedRow, routeOnThisHost } from "./return-route.js";
 import { redactTranscriptContent } from "./transcript-redaction.js";
+import { STUDIO_LOCAL_ADDRESS_LINE, STUDIO_NO_LINK_LINE, studioAddressIsLocal } from "./operator-guidance-notice.js";
 import { resolveRegisteredHumanAddress, type LoadResult } from "./gateway/human-registry.js";
 import { resolveDefaultPerson } from "./gateway/participants.js";
 import { MAX_OPTION_LABEL, MAX_QUESTION_TEXT } from "@openrig/work-rules/human-questions";
@@ -181,6 +183,37 @@ const oneLine = (value: string): string => clip(value.replace(/\s+/g, " ").trim(
 /** Words a native decision's note quoted as JSON (DECISION_WORDS), or null. */
 function quoted(json: string | undefined): string | null {
   try { return json ? String(JSON.parse(json)) || null : null; } catch { return null; }
+}
+
+/** The transition that decided the row: `rig seat decide-permission`'s, a person's own direct reply, or a refusing close. */
+function decisionTransitionOf(queueRepo: QueueRepository, item: QueueItem): ReturnType<QueueRepository["listTransitions"]>[number] | null {
+  const transitions = queueRepo.listTransitions(item.qitemId);
+  for (let i = transitions.length - 1; i >= 0 && transitions[i]!.state === item.state; i--) {
+    const t = transitions[i]!;
+    if (t.transitionNote?.startsWith("runner-permission-decided") || t.ownerNotificationKind === "human-decision-resolved") return t;
+  }
+  return queueRepo.closingTransition(item.qitemId, item.state);
+}
+
+/** Whose answer decided a native ask (its row that holds the decision), as the ask's read and the person's Needs you both
+ *  say it: who decided (`by`); whether it's the person's own answer, an agent's relay of it, or an agent's judgment of their
+ *  words (`answeredAs`, absent when no decision is recorded on the row); the words OpenRig got from the person (`said`);
+ *  and the words an agent reports they said (`reported`). The person's own answer only as OpenRig received it from them, on
+ *  its human-answer path: never from a relay, from who the caller is or says it is, or from the row's answer slot, which a
+ *  decision fills with its option too. An ask closed as denied any other way says who closed it, not whose answer it was. */
+export function nativeAnswerAttribution(queueRepo: QueueRepository, live: QueueItem): { by: string; answeredAs?: "person" | "relayed" | "agent";
+  said: string | null; reported: string | null; decided: boolean; human: boolean } {
+  const decision = decisionTransitionOf(queueRepo, live);
+  const note = decision?.transitionNote ?? "";
+  const by = decision?.actorSession ?? live.destinationSession;
+  const decided = note.startsWith(DECIDED_NOTE);
+  const human = !decided && decision?.ownerNotificationKind === "human-decision-resolved";
+  const typed = live.humanAnswers?.[QUESTION_ID] as { kind?: unknown; text?: unknown } | string | undefined;
+  const [, wrote, told] = decided ? DECISION_WORDS.exec(note) ?? [] : [];
+  const said = decided ? quoted(wrote) : human && typed && typeof typed === "object" && typed.kind === "typed-reply"
+    ? String(typed.text ?? "").trim() || null : null;
+  return { by, ...(decided || human ? { answeredAs: human ? "person" as const : note.startsWith(RELAYED_DECISION) ? "relayed" as const : "agent" as const } : {}),
+    said, reported: quoted(told), decided, human };
 }
 
 /** A person's typed reply that says more than a plain yes or no: their own words, whole. */
@@ -358,7 +391,7 @@ function parseNativeParts(body: Record<string, unknown>): Pick<RunnerPermissionR
 /** The exact action as an ask shows it: a command as its text, any other tool's input as its JSON. Text that looks like a
  *  credential (the transcript route's redaction list) is shown as [REDACTED] before anything is stored, and the display is
  *  bounded; the request itself is never changed. */
-export function nativeActionDisplay(action: NativeAction): { title: string; text: string; redacted: boolean; cut: boolean } {
+export function nativeActionDisplay(action: NativeAction, where: { cwd?: string | null; home?: string | null } = {}): { title: string; text: string; redacted: boolean; cut: boolean } {
   const input = action.input as Record<string, unknown> | undefined;
   let raw: string;
   if (typeof action.inputText === "string") raw = action.inputText;
@@ -370,7 +403,27 @@ export function nativeActionDisplay(action: NativeAction): { title: string; text
   const cut = action.inputCut === true || redactedText.length > MAX_ACTION_TEXT;
   const shown = redactedText.length > MAX_ACTION_TEXT ? redactedText.slice(0, MAX_ACTION_TEXT) : redactedText;
   const first = shown.split("\n").map((line) => line.trim()).find((line) => line.length > 0 && line !== "{") ?? "";
-  return { title: `${action.tool}: ${clip(first, 160)}`, text: shown, redacted: redactedText !== raw, cut };
+  return { title: `${action.tool}: ${actionTarget(action, input, first, where)}`, text: shown, redacted: redactedText !== raw, cut };
+}
+
+const FILE_TOOLS = new Set(["Edit", "Write", "Read", "MultiEdit", "NotebookEdit"]);
+
+/** What a title names after "<Tool>: ", in plain words (Studio reads the summary's "<Tool>: " shape, so only this part changes):
+ *  a file tool's path from the seat's folder, else from home (~/…), else as given; a command's first line, cut to 80; a fetch's
+ *  URL; anything else, the input's first line, as before. A path or URL is redacted like the action's text. */
+function actionTarget(action: NativeAction, input: Record<string, unknown> | undefined, first: string, where: { cwd?: string | null; home?: string | null }): string {
+  const named = (value: unknown) => typeof value === "string" && value.trim() ? redactTranscriptContent(value.trim()) : null;
+  if (FILE_TOOLS.has(action.tool)) {
+    const file = named(input?.file_path) ?? named(input?.notebook_path) ?? named(input?.path);
+    if (file) {
+      const dir = (d?: string | null) => d && d.trim() ? d.trim().replace(/\/+$/, "") : null;
+      const cwd = dir(where.cwd), home = dir(where.home);
+      return clip(cwd && file.startsWith(`${cwd}/`) ? file.slice(cwd.length + 1)
+        : home && file.startsWith(`${home}/`) ? `~/${file.slice(home.length + 1)}` : file, 160);
+    }
+  }
+  if (action.tool === "WebFetch") { const url = named(input?.url); if (url) return clip(url, 160); }
+  return clip(first, action.tool === "Bash" ? 80 : 160);
 }
 
 /** A fence that a code block's own text can't close. */
@@ -461,6 +514,8 @@ export class RunnerPermissions {
     stream?: Pick<StreamStore, "emit">;
     /** Settles when the daemon starts shutting down: a waiting read answers then, so it doesn't hold the shutdown. */
     stopping?: Promise<unknown>;
+    /** Studio's address while it's ready. Its Needs you then shows a seat's waiting prompt as a card. */
+    studioUrl?: () => string | undefined;
   }) {}
 
   /** One ask per live agent request: the same seat generation, conversation and request id always name the same ask. */
@@ -561,6 +616,11 @@ export class RunnerPermissions {
   private async submitNative(seat: RunnerPermissionSeat, request: RunnerPermissionRequest): Promise<SubmitResult> {
     const hook = request.nativeHook!, action = request.action!;
     const name = harnessName(hook);
+    // The seat's prompts come one at a time (on a live seat, each next ask was created within a second of the
+    // answer before it; Claude Code's docs don't say either way). So this seat's earlier open ask from the same actor was
+    // answered or cancelled in its terminal, whether or not anyone is asked about this one: a pick on it now is too late
+    // (prompt_ended), not an answer. A resubmitted request is this same ask, and ends nothing.
+    this.endMovedOn(seat, action.agent ?? "main", RunnerPermissions.askIdFor(seat, request));
     // A runtime switch's staged successor asks from its own staging session, not the seat's terminal.
     const staged = stagedSuccessor(this.deps.db, seat.nodeId);
     const where = staged?.generation === seat.generation
@@ -584,7 +644,7 @@ export class RunnerPermissions {
     }
     const allow = request.options.find((option) => option.kind === "allow_once") ?? request.options.find((option) => option.kind === "allow_always");
     const reject = request.options.find((option) => option.kind === "reject_once") ?? request.options.find((option) => option.kind === "reject_always");
-    const shown = nativeActionDisplay(action);
+    const shown = nativeActionDisplay(action, { cwd: this.seatFolder(seat.nodeId), home: os.homedir() });
     const holdSeconds = request.holdSeconds ?? DEFAULT_HOLD_SECONDS;
     const answerBy = new Date(Date.now() + holdSeconds * 1000).toISOString();
     const window = holdSeconds % 3600 === 0 ? `${holdSeconds / 3600} hour${holdSeconds === 3600 ? "" : "s"}`
@@ -593,17 +653,23 @@ export class RunnerPermissions {
     const description = action.tool === "Bash" && typeof (action.input as { description?: unknown } | undefined)?.description === "string"
       ? oneLine(redactTranscriptContent(String((action.input as { description: string }).description))) : null;
     const byRoute = owner.source === "return-route";
+    let studioUrl: string | undefined;
+    try { studioUrl = this.deps.studioUrl?.(); } catch { studioUrl = undefined; }
     const optionNames = request.options.map((option) => option.name).join(", ");
     const allowId = allow?.optionId ?? "allow", rejectId = reject?.optionId ?? "deny";
+    const questions = [{ id: QUESTION_ID, question: clip(`Allow ${seat.sessionName} to ${shown.title}?`, MAX_QUESTION_TEXT),
+      options: request.options.map((option) => ({ id: option.optionId, label: clip(option.name, MAX_OPTION_LABEL) })) }];
+    // A route that is the person's own conversation: the prompt is their question too, so it's also in their Needs you,
+    // shown with its options and answered in the conversation or the seat's terminal. A route naming a seat stays a task.
+    const toConversation = byRoute && this.deps.queueRepo.isConversationAddress(owner.address);
     await this.deps.queueRepo.create({
       qitemId: askId,
       sourceSession: seat.sessionName,
       destinationSession: owner.address,
       // A person gets an ordinary ask, alerted where they answer (Feed, Slack). A conversation gets a task its own hooks bring
-      // it, with the options as tags: questions are for a person to click.
-      ...(byRoute ? {} : { humanIntent: "decision" as const, humanAlert: true,
-        humanQuestions: [{ id: QUESTION_ID, question: clip(`Allow ${seat.sessionName} to ${shown.title}?`, MAX_QUESTION_TEXT),
-          options: request.options.map((option) => ({ id: option.optionId, label: clip(option.name, MAX_OPTION_LABEL) })) }] }),
+      // it, with the options as tags as well, since it's decided there (`rig seat decide-permission`), never alerted.
+      ...(byRoute ? toConversation ? { humanIntent: "decision" as const, humanQuestions: questions } : {}
+        : { humanIntent: "decision" as const, humanAlert: true, humanQuestions: questions }),
       summary: clip(`Permission: ${seat.sessionName} asks to ${shown.title}`, 200),
       tags: [RUNNER_PERMISSION_TAG, `${NODE_TAG}${seat.nodeId}`, `${GENERATION_TAG}${seat.generation}`, `${TURN_TAG}${request.turnId}`,
         `${NATIVE_HOOK_TAG}${hook}`, `${ASKED_TAG}${owner.source}`, `${ANSWER_BY_TAG}${answerBy}`, `${ACTOR_TAG}${action.agent ?? "main"}`,
@@ -626,11 +692,14 @@ export class RunnerPermissions {
         `- **Its options here:** ${optionNames}. A remembered choice ("don't ask again") is only in the seat's terminal.`,
         "",
         ...(byRoute ? [
-          "Ask your person, showing them the action above, unless they've already told you how to handle actions like it. Then record their answer:",
+          // With Studio on, the prompt is already a card in the person's Needs you: a second ask would be a second card.
+          studioUrl
+            ? `Studio's Needs you already shows this prompt to your person as a card, with the action above: don't ask about it again or file a decision for it. Tell them in one line, naming the agent and the action in your words: "<agent> is waiting for your OK to run <command>. It's in Needs you in Studio (${studioUrl.replace(/\/+$/, "")}/needs), or answer in its terminal."${studioAddressIsLocal(studioUrl) ? ` ${STUDIO_LOCAL_ADDRESS_LINE} If that lookup offers no address for their situation, leave the link out: "<agent> is waiting for your OK to run <command>. ${STUDIO_NO_LINK_LINE} Or answer in its terminal."` : ""} When they answer you instead, or they've already told you how to handle actions like it, record their answer:`
+            : "Ask your person, showing them the action above, unless they've already told you how to handle actions like it. Then record their answer:",
           "- **Their words go to OpenRig as data, never through the shell.** The openrig plugin's `rig_seat_decide_permission` tool takes them as they are. With the command, keep their words and your reason in single quotes, as below, and write each `'` inside them as `'\\''`. Inside double quotes, a backtick or `$(` in their words would run as a command before OpenRig records them.",
           `- **A plain yes or no is their own answer.** Pass it on exactly, with no second confirmation: \`rig seat decide-permission ${askId} --option ${allowId} --relay --person-said='<their exact words>'\` (or \`--option ${rejectId}\`). It's recorded as relayed by you, with their words as you report them: unconfirmed, since OpenRig doesn't get it from them.`,
           `- **Words or a condition** ("yes, but not on main"): judge whether this exact action meets them. If it does, \`--option ${allowId}\`; if it doesn't, \`--option ${rejectId}\`, each with \`--reason='<why>' --person-said='<their exact words>'\`. A deny takes their words back to ${seat.sessionName}'s agent so it can adapt; it's recorded as your judgment, not their no, with their words as you report them. If you can't tell what they meant, ask them again.`,
-          `- **A standing instruction of theirs covers it** ("don't ask me about running the tests"): check what this exact action touches against what they asked to be asked about. If their earlier words clearly cover it, decide it under them without asking again (\`--option ${allowId}\`, or \`--option ${rejectId}\` if their words say no), with \`--reason='<why their words cover this>' --person-said='<their earlier words, exactly>'\`, and tell them what you decided. If they don't clearly cover it, ask.`,
+          `- **A standing instruction of theirs covers it** ("don't ask me about running the tests"): check what this exact action touches against what they asked to be asked about. If their earlier words clearly cover it, decide it under them without asking again (\`--option ${allowId}\`, or \`--option ${rejectId}\` if their words say no), with \`--reason='<why their words cover this>' --person-said='<their earlier words, exactly>'\`, and tell them what you decided. If they don't clearly cover it, ask. The first time you decide under their words, ask them: "Do you want me to keep that for <agent> from now on, so it doesn't ask again in a new conversation?" On their yes, keep it for ${seat.sessionName} with \`rig seat set-permissions ${seat.sessionName} --rules <file>\`, scoped exactly as they said it (it applies from the seat's next launch or resume).`,
           "- **Never decide without their answer or a standing instruction of theirs that covers this action.** If there's neither, leave it: the prompt waits in the seat's terminal.",
           `- **If they say to stop asking,** act on what they mean, and ask back once only if it stays unclear: routine work they've already allowed (decide prompts like this one under their words, as above); a lasting setting for the seat (offer \`rig seat set-permissions\` for the seats and actions they name, which applies at the seat's next managed launch or resume, not to this prompt, and needs their explicit choice; never restart a seat for it); or pausing or stopping the work (do that, rather than muting the prompts).`,
           `- **Answer here, not in ${seat.sessionName}'s terminal,** even when you see its prompt there: keys typed into the seat answer the prompt in the terminal and end this ask. The openrig plugin's \`rig_seat_decide_permission\` tool takes the same answer as the command.`,
@@ -985,15 +1054,6 @@ export class RunnerPermissions {
     return nativeAskPastWindow(asked);
   }
 
-  /** The transition that decided the row: `rig seat decide-permission`'s, a person's own direct reply, or a refusing close. */
-  private decisionTransition(item: QueueItem): ReturnType<QueueRepository["listTransitions"]>[number] | null {
-    const transitions = this.deps.queueRepo.listTransitions(item.qitemId);
-    for (let i = transitions.length - 1; i >= 0 && transitions[i]!.state === item.state; i--) {
-      const t = transitions[i]!;
-      if (t.transitionNote?.startsWith("runner-permission-decided") || t.ownerNotificationKind === "human-decision-resolved") return t;
-    }
-    return this.deps.queueRepo.closingTransition(item.qitemId, item.state);
-  }
 
   /** What a native ask's read adds (NativeReadFacts). */
   private nativeFacts(asked: QueueItem, hook: string, result: ReadOk): NativeReadFacts {
@@ -1009,22 +1069,10 @@ export class RunnerPermissions {
       if (why) facts.why = why;
     }
     if (result.state === "answered" || (result.state === "refused" && result.reason === "said_no")) {
-      const decision = this.decisionTransition(live);
-      const note = decision?.transitionNote ?? "";
-      const by = decision?.actorSession ?? live.destinationSession;
       const denies = result.state === "refused" || result.optionId === tagValue(asked, REJECT_TAG);
-      const decided = note.startsWith(DECIDED_NOTE);
-      // The person's own answer only as OpenRig received it from them, on its human-answer path: never from a relay, from who
-      // the caller is or says it is, or from the row's answer slot, which a decision fills with its option too. An ask closed
-      // as denied any other way says who closed it, not whose answer it was.
-      const human = !decided && decision?.ownerNotificationKind === "human-decision-resolved";
+      const { by, answeredAs, said: words, reported, decided, human } = nativeAnswerAttribution(this.deps.queueRepo, live);
       facts.by = by;
-      if (decided || human) facts.answeredAs = human ? "person" : note.startsWith(RELAYED_DECISION) ? "relayed" : "agent";
-      const typed = live.humanAnswers?.[QUESTION_ID] as { kind?: unknown; text?: unknown } | string | undefined;
-      const [, wrote, told] = decided ? DECISION_WORDS.exec(note) ?? [] : [];
-      const words = decided ? quoted(wrote) : human && typed && typeof typed === "object" && typed.kind === "typed-reply"
-        ? String(typed.text ?? "").trim() || null : null;
-      const reported = quoted(told);
+      if (answeredAs) facts.answeredAs = answeredAs;
       if (words) facts.said = words;
       if (reported) facts.reported = reported;
       const recorded = decided ? live.resolution?.split("\n").filter(Boolean).pop() ?? null : null;
@@ -1186,6 +1234,33 @@ export class RunnerPermissions {
     }
   }
 
+  /** This seat's open native asks from the same generation and actor, other than `askId`, whose prompt has moved on (its next
+   *  one is here): each ends as withdrawn, prompt_moved_on, at its live end. A decided one stays as it is. */
+  private endMovedOn(seat: RunnerPermissionSeat, actor: string, askId: string): void {
+    const since = new Date(Date.now() - MAX_HOLD_SECONDS * 1000 - NATIVE_GRACE_MS).toISOString();
+    const rows = this.deps.db.prepare(`SELECT qitem_id FROM queue_items WHERE source_session = ? AND ts_created >= ? AND qitem_id != ?
+      AND (state IN ('pending','in-progress','blocked','handed-off') OR (state = 'done' AND closure_reason = 'handed_off_to'))
+      AND ${NATIVE_ASK_ROWS} ORDER BY ts_created DESC LIMIT 20`).all(seat.sessionName, since, askId) as Array<{ qitem_id: string }>;
+    for (const { qitem_id } of rows) {
+      const asked = this.deps.queueRepo.getById(qitem_id);
+      const hook = asked ? nativePermissionHook(asked) : null;
+      if (!asked || !hook || tagValue(asked, NODE_TAG) !== seat.nodeId || tagValue(asked, GENERATION_TAG) !== seat.generation
+        || tagValue(asked, ACTOR_TAG) !== actor) continue;
+      const live = this.liveEnd(asked);
+      if (!live || !(live.state === "pending" || live.state === "in-progress" || live.state === "blocked")) continue;
+      this.close(live, WITHDRAWN_NOTE, "prompt_moved_on");
+    }
+  }
+
+  /** The folder the seat's current session launched in, else its declared one: a title names a file from there. */
+  private seatFolder(nodeId: string): string | null {
+    try {
+      const row = this.deps.db.prepare(`SELECT COALESCE((SELECT s.launched_cwd FROM sessions s WHERE s.node_id = n.id AND s.launched_cwd IS NOT NULL
+        ORDER BY s.rowid DESC LIMIT 1), n.cwd) AS cwd FROM nodes n WHERE n.id = ?`).get(nodeId) as { cwd: string | null } | undefined;
+      return row?.cwd ?? null;
+    } catch { return null; }
+  }
+
   private close(item: QueueItem, note: string, reason: string, explanation?: string): void {
     const hook = nativePermissionHook(item);
     this.deps.queueRepo.update({ qitemId: item.qitemId, actorSession: item.sourceSession, state: "canceled",
@@ -1214,6 +1289,9 @@ function nativeWithdrawText(reason: string, hook: string): string {
   }
   if (reason === "answered_in_terminal") {
     return `the prompt ended in the seat's terminal: it was answered or cancelled there, or the seat's ${name} stopped (a relaunch, say). An answer here is too late and isn't sent.`;
+  }
+  if (reason === "prompt_moved_on") {
+    return `the seat's ${name} moved on to its next prompt, so this one was answered or cancelled in the seat's terminal. An answer here is too late and isn't sent.`;
   }
   return `${name}'s request ended (${reason}), so an answer here isn't sent; if the prompt is still open, it's in the seat's terminal.`;
 }

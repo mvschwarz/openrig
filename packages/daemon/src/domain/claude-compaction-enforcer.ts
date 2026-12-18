@@ -504,6 +504,8 @@ export function buildPostCompactRestorePrompt(input: {
         : "restored from packet at <path>; resumed at step <X>";
   pieces.push(`Load/read the claude-compaction-restore skill, follow ${followed}${reads.length > 0 ? `, ${reads.join(" and ")}` : ""}, then reply with: ${acknowledgement}.`);
   pieces.push(`During this restore, read ${path.join(input.openrigHome, "plugins", "openrig-core", "skills", "refocusing", "SKILL.md")} and consume the current topology and work traces delivered with this restore request, if present; do not rerun Python just to duplicate a delivered trace. Missing trace delivery is a named gap. Read required notes and full sources with the native file-read tool; a pointer, compact summary or truncated extract is not a full source read. Name any missing source, the current user outcome, and your next action from the files you actually read, not from the compact summary.`);
+  // The refocus delivered with this request opens with the seat's project install and current workflow packet (refocus.cjs).
+  pieces.push("That delivery opens with a short summary of your selected project's install and your current workflow packet, or says plainly that there is none or that it is ambiguous: take your goal and owed next step from it, and expand it with the commands it names. If it did not arrive, name that gap too.");
   return pieces.join("\n");
 }
 
@@ -3047,6 +3049,20 @@ export class ClaudeCompactionEnforcer {
     }
     if (ended) this.noticeDebtEnded({ sessionName: session, reason: noticeReason, attemptId: ended });
     return this.getPreparationState(session);
+  }
+
+  /** This latch only describes threshold deduplication, not whether all other gates permit a run. */
+  getAutomaticThresholdLatch(session: string): boolean {
+    return this.triggeredAboveThreshold.has(session);
+  }
+
+  /** Re-arm threshold deduplication without bypassing cooldowns or an owed restore. */
+  rearmAutomaticThreshold(session: string): boolean {
+    if (this.pendingPostCompactRestore.has(session)) return false;
+    const attempt = this.pendingPreCompactPrep.get(session);
+    if (attempt && attempt.status !== "stopped") return false;
+    this.triggeredAboveThreshold.delete(session);
+    return true;
   }
 
   getPreparationState(session: string): PreparationState | null {

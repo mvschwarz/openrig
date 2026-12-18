@@ -1160,6 +1160,9 @@ describe("#4420 rig seat move-work: a seat's open queue rows move to another sea
       + `  at: !!timestamp 2026-12-07T05:56:00Z\n  blob: !!binary aGVsbG8=\n  steps: !!set { build, test }\n` },
     { form: "a context with a date", spec: `target: "${SOURCE}"\nmessage: "check CI"\ncontext:\n  due: 2026-12-07\n` },
     { form: "a context with a recursive alias", spec: `target: "${SOURCE}"\nmessage: "check CI"\ncontext: &loop\n  again: *loop\n` },
+    // The #4420 follow-up: an alias inside the target that isn't a cycle is no reason to skip the row.
+    { form: "a target mapping with an alias inside it", spec: `target:\n  session: "${SOURCE}"\n  a: &a 1\n  b: *a\nmessage: "check CI"\n`, mapping: false },
+    { form: "a target mapping with an alias inside it of its own session", spec: `target:\n  session: &s "${SOURCE}"\n  copy: *s\nmessage: "check CI"\n`, mapping: false },
   ])("a re-armed one-shot's target, as $form, names the destination; every other value and the reminder stay", async ({ spec, mapping }) => {
     const parked = await create(); park(parked, { wakeAfterSeconds: 1800 });
     const ref = (queue.getParkWakeStatus(parked) as { ref: string }).ref;
@@ -1463,6 +1466,125 @@ describe("#4420 rig seat move-work: a seat's open queue rows move to another sea
     const stored = parseYaml(jobs.getById(job.jobId)!.specYaml) as { target: string; context: { pools: Array<{ path: string }> } };
     expect(stored.target).toBe(DEST);
     expect(stored.context.pools[0]?.path).toBe(SOURCE);
+  });
+
+  // The maintainer, on the #4420 follow-up: a recipient change keeps the stored YAML's comments and formatting, and
+  // every other spec value. Only the session name changes, in place.
+  it.each([
+    { layout: "a target mapping", target: `target:\n  # who gets it\n  session: ${SOURCE} # the source seat\n  note: keep\n` },
+    { layout: "a quoted target name", target: `target: "${SOURCE}" # the source seat\n` },
+    { layout: "a flow mapping", target: `target: { session: ${SOURCE}, note: keep }\n` },
+    { layout: "a flow mapping with extra spaces and numbers beside it", target: `target:   {session:   ${SOURCE}, tries: 0x1F}   # odd\n` },
+  ])("a moved job's spec keeps its comments, formatting and other values, as $layout; only the recipient's name changes", ({ target }) => {
+    const specYaml = `# Nightly pool check.\n${target}\nmessage: "pool ready"\ncontext:\n  # The pool stays where it is.\n`
+      + `  pools: &pools\n    - path: /tmp/artifacts\n  again: *pools\n`;
+    const job = jobs.register({ policy: "artifact-pool-ready", specYaml, targetSession: SOURCE, intervalSeconds: 600, registeredBySession: SOURCE });
+
+    const result = apply(`move-formatted-${target.length}`);
+
+    if (!result.ok || result.dryRun) throw new Error("move refused");
+    expect(result.jobOutcomes.find((outcome) => outcome.jobId === job.jobId)).toMatchObject({ outcome: "moved", targetSession: DEST });
+    expect(jobs.getById(job.jobId)!.specYaml).toBe(specYaml.replace(SOURCE, DEST));
+  });
+
+  // Where another field reads the old target through an alias, the document is edited: that field gets a copy of the
+  // old value, and the comments stay. A spec with an alias as a key, or a target that contains itself, is written again
+  // from its values. Either way the recipient is the destination and every other value stays.
+  it.each([
+    { form: "an anchored target mapping another field reads", keeps: ["# Pool check.", "# reads the old target"],
+      spec: `# Pool check.\ntarget: &t\n  session: ${SOURCE} # the source seat\n  n: 1\nother: *t # reads the old target\nmessage: "pool ready"\n` },
+    { form: "an anchored target name another field reads", keeps: ["# Pool check.", "# reads the old target"],
+      spec: `# Pool check.\ntarget: &t ${SOURCE}\nother: *t # reads the old target\nmessage: "pool ready"\n` },
+    { form: "a target written as an alias", keeps: ["# the home seat"],
+      spec: `home: &home\n  session: ${SOURCE}\ntarget: *home # the home seat\nmessage: "pool ready"\n` },
+    { form: "a block scalar session name at the end, with a comment", keeps: ["# who gets it"],
+      spec: `message: "pool ready"\ntarget:\n  session: |- # who gets it\n    ${SOURCE}\n` },
+    { form: "a key written as an alias", keeps: [],
+      spec: `label: &k message\ntarget:\n  session: ${SOURCE}\n*k : "pool ready"\n` },
+    { form: "an alias key that names target", keeps: [], aliasKey: true,
+      spec: `label: &k target\n*k : { session: ${SOURCE} }\nmessage: "pool ready"\n` },
+    { form: "an alias key that names session", keeps: [], aliasKey: true,
+      spec: `label: &k session\ntarget:\n  *k : ${SOURCE}\nmessage: "pool ready"\n` },
+    { form: "an aliased target with an alias key that names session", keeps: [], aliasKey: true,
+      spec: `label: &k session\nhome: &home\n  *k : ${SOURCE}\ntarget: *home\nmessage: "pool ready"\n` },
+    { form: "a target with an alias inside it", keeps: ["# kept"],
+      spec: `target:\n  session: ${SOURCE}\n  a: &n 1 # kept\n  b: *n\nmessage: "pool ready"\n` },
+    { form: "a target with an alias inside it of its own session", keeps: ["# who gets it"],
+      spec: `target:\n  session: &s ${SOURCE} # who gets it\n  copy: *s\nmessage: "pool ready"\n` },
+    { form: "a target that contains itself", keeps: [],
+      spec: `target: &t\n  session: ${SOURCE}\n  loop: *t\nmessage: "pool ready"\nother: *t\n` },
+    { form: "a list item that reads the old target, after a blank line and a comment", keeps: ["  - first\n\n  # reads the old target\n  - "],
+      spec: `target: &t\n  session: ${SOURCE}\nothers:\n  - first\n\n  # reads the old target\n  - *t\nmessage: "pool ready"\n` },
+  ] as Array<{ form: string; keeps: string[]; aliasKey?: boolean; spec: string }>)("a moved job's spec with $form names the destination and keeps every other value", ({ form, spec, keeps, aliasKey }) => {
+    const job = jobs.register({ policy: "artifact-pool-ready", specYaml: `context:\n  pools: [{ path: /tmp/artifacts }]\n${spec}`,
+      targetSession: SOURCE, intervalSeconds: 600, registeredBySession: SOURCE });
+
+    const result = apply(`move-aliased-${form.replace(/\W+/g, "-")}`);
+
+    if (!result.ok || result.dryRun) throw new Error("move refused");
+    expect(result.jobOutcomes.find((outcome) => outcome.jobId === job.jobId)).toMatchObject({ outcome: "moved", targetSession: DEST });
+    const written = jobs.getById(job.jobId)!.specYaml;
+    const before = parseDocument(job.specYaml).toJSON() as Record<string, unknown>;
+    const after = parseDocument(written).toJSON() as Record<string, unknown>;
+    const recipient = (target: unknown) => typeof target === "string" ? target : (target as { session: unknown }).session;
+    const rest = (target: unknown) => typeof target === "string" ? {} : (({ session: _s, ...other }) => other)(target as Record<string, unknown>);
+    expect(recipient(after.target)).toBe(DEST);
+    if (typeof before.target === "object" && (before.target as { loop?: unknown }).loop === undefined) {
+      expect(rest(after.target)).toEqual(rest(before.target));
+    }
+    const { target: _old, ...oldValues } = before;
+    const { target: _new, ...newValues } = after;
+    expect(Object.keys(newValues).sort()).toEqual(Object.keys(oldValues).sort());
+    expect(newValues).toEqual(oldValues);
+    for (const comment of keeps) expect(written).toContain(comment);
+    // An alias key that names the recipient's key is written as the key it names, so the stored YAML has one such key.
+    if (aliasKey) expect(written).not.toMatch(/\*k\s*:/);
+  });
+
+  // A pending receipt has no input started: a reminder's claim given back, or an artifact intent with no attempt. It reads
+  // as a failed attempt, as the receipt's own recovery reads it; a pending artifact intent with an attempt stays unconfirmed.
+  it.each([
+    { name: "a reminder whose claim was given back", policy: "periodic-reminder", receipt: { attempts: 0, message: "m" }, status: "failed" },
+    { name: "a reminder pending with no receipt body", policy: "periodic-reminder", receipt: null, status: "failed" },
+    { name: "an artifact intent never attempted", policy: "artifact-pool-ready", receipt: { attempts: 0, message: "m" }, status: "failed" },
+    { name: "an artifact intent with an attempt", policy: "artifact-pool-ready", receipt: { attempts: 1, message: "m" }, status: "indeterminate" },
+    { name: "an artifact intent with no receipt", policy: "artifact-pool-ready", receipt: null, status: "indeterminate" },
+  ])("reports a pending receipt as the receipt reads it: $name", ({ policy, receipt, status }) => {
+    const specYaml = policy === "periodic-reminder" ? `target: { session: ${SOURCE} }\nmessage: owed\n`
+      : `target: { session: ${SOURCE} }\ncontext: { pools: [{ path: /tmp/artifacts }] }\n`;
+    const job = jobs.register({ policy, specYaml, targetSession: SOURCE, intervalSeconds: 600, registeredBySession: SOURCE });
+    db.prepare(`INSERT INTO outbox_entries (outbox_id, sender_session, destination_session, body, audit_pointer, delivery_state, ts_dispatched, guard_delivery)
+      VALUES ('watchdog-occurrence-owed', 'watchdog@system', ?, 'owed', ?, 'pending', ?, ?)`)
+      .run(SOURCE, job.jobId, new Date().toISOString(), receipt ? JSON.stringify({ watchdog: receipt }) : null);
+
+    const result = apply(`move-pending-${policy}-${receipt?.attempts ?? "none"}`);
+
+    if (!result.ok || result.dryRun) throw new Error("move refused");
+    expect(result.jobOutcomes.find(outcome => outcome.jobId === job.jobId)?.lastOccurrence).toEqual({
+      status, targetSession: SOURCE, occurrenceId: "owed",
+    });
+  });
+
+  // A later queue write an artifact policy made at a queue-only seat, untracked by a receipt, that failed with no input is
+  // the last occurrence, not an earlier delivered receipt. One whose input is unconfirmed, or unknown, doesn't replace it.
+  it.each([
+    { phase: "not_reached", status: "failed", targetSession: DEST },
+    { phase: "attempted", status: "delivered", targetSession: SOURCE },
+    { phase: "written", status: "delivered", targetSession: SOURCE },
+    { phase: undefined, status: "delivered", targetSession: SOURCE },
+  ])("a later failed untracked artifact write with input phase $phase reports $status", ({ phase, status, targetSession }) => {
+    const job = jobs.register({ policy: "artifact-pool-ready", specYaml: `target: { session: ${SOURCE} }\ncontext: { pools: [{ path: /tmp/artifacts }] }\n`,
+      targetSession: SOURCE, intervalSeconds: 600, registeredBySession: SOURCE });
+    db.prepare(`INSERT INTO outbox_entries (outbox_id, sender_session, destination_session, body, audit_pointer, delivery_state, ts_dispatched)
+      VALUES ('watchdog-occurrence-artifact-earlier', 'watchdog@system', ?, 'earlier artifact', ?, 'delivered', '2026-01-01T00:00:00.000Z')`).run(SOURCE, job.jobId);
+    new WatchdogHistoryLog(db).record({ jobId: job.jobId, evaluatedAt: "2026-01-02T00:00:00.000Z", outcome: "failed",
+      deliveryTargetSession: DEST, deliveryStatus: "failed", deliveryMessage: "later artifact",
+      evaluationNotes: phase ? { deliveryInputPhase: phase } : {} });
+
+    const result = apply(`move-artifact-later-failed-${phase}`);
+
+    if (!result.ok || result.dryRun) throw new Error("move refused");
+    expect(result.jobOutcomes.find(outcome => outcome.jobId === job.jobId)?.lastOccurrence).toMatchObject({ status, targetSession });
   });
 
   it.each([false, true])("reports a newer artifact sending receipt as indeterminate even with older history (olderHistory=%s)", (olderHistory) => {
@@ -2056,6 +2178,46 @@ describe("#4420 rig seat move-work: a seat's open queue rows move to another sea
     expect([row(first).destination_session, row(second).destination_session, jobs.getById(job.jobId)!.targetSession]).toEqual([DEST, DEST, DEST]);
   });
 
+  // The #4420 follow-up: on that retry one attached row changed since the move was accepted. The job's recorded move
+  // stands, the changed row stays with its reason, and the row still eligible moves with the job.
+  it("a retry keeps a job's recorded move when one remaining attached row changed, and moves the row still eligible", async () => {
+    const job = jobs.register({ policy: "periodic-reminder", specYaml: `target: { session: ${SOURCE} }\nmessage: retry three attached rows\n`,
+      targetSession: SOURCE, intervalSeconds: 600, registeredBySession: SOURCE });
+    const [first, changed, eligible] = [await create(), await create(), await create()];
+    for (const qitemId of [first, changed, eligible]) {
+      queue.update({ qitemId, actorSession: SOURCE, state: "blocked", blockedOn: "external:ci", transitionNote: "continuation: x",
+        wakeWatchdogId: job.jobId } as never);
+    }
+    const preview = service.run({ source: SOURCE, destination: DEST, reason: "role moved", actor: "operator@rig-a", dryRun: true });
+    if (!preview.ok || !preview.dryRun) throw new Error("not a dry run");
+    const plan: SeatMovePlan = { sourceNodeId: preview.source.nodeId, destinationNodeId: preview.destination.nodeId,
+      members: preview.members, jobs: preview.jobs };
+    const moveId = "move-job-first-row-one-changed";
+    db.exec(`CREATE TRIGGER fail_attached_rows BEFORE UPDATE OF destination_session ON queue_items WHEN OLD.qitem_id IN ('${first}', '${changed}', '${eligible}')
+      BEGIN SELECT RAISE(ABORT, 'interrupted member transaction'); END`);
+    expect(() => apply(moveId, { plan })).toThrow("interrupted member transaction");
+    db.exec("DROP TRIGGER fail_attached_rows");
+    // An earlier attempt moved the job and the first row, then stopped; since then one row's blocker changed.
+    expect(jobs.retargetForMove({ jobId: job.jobId, expectedTargetSession: SOURCE,
+      expectedSpecHash: createHash("sha256").update(job.specYaml).digest("hex"), destinationSession: DEST })).toBe(true);
+    db.prepare(`INSERT INTO seat_move_outcomes (move_id, member_id, outcome, detail_json, recorded_at)
+      VALUES (?, ?, 'moved', ?, ?)`).run(moveId, `watchdog:${job.jobId}`, JSON.stringify({ jobId: job.jobId, outcome: "moved", targetSession: DEST }), new Date().toISOString());
+    db.prepare("UPDATE queue_items SET destination_session = ? WHERE qitem_id = ?").run(DEST, first);
+    db.prepare(`INSERT INTO seat_move_outcomes (move_id, member_id, outcome, detail_json, recorded_at)
+      VALUES (?, ?, 'moved', ?, ?)`).run(moveId, `row:${first}`, JSON.stringify({ qitemId: first, outcome: "moved", state: "blocked" }), new Date().toISOString());
+    db.prepare("UPDATE queue_items SET blocked_on = 'external:release' WHERE qitem_id = ?").run(changed);
+
+    const retry = apply(moveId, { plan });
+
+    if (!retry.ok || retry.dryRun) throw new Error("move refused");
+    expect(retry.jobOutcomes.find(outcome => outcome.jobId === job.jobId)).toMatchObject({ outcome: "moved", alreadyRecorded: true });
+    expect(retry.outcomes.find(outcome => outcome.qitemId === changed)).toMatchObject({ outcome: "skipped",
+      reason: expect.stringContaining("changed since the move was accepted") });
+    expect(retry.outcomes.find(outcome => outcome.qitemId === eligible)).toMatchObject({ outcome: "moved" });
+    expect([row(first).destination_session, row(changed).destination_session, row(eligible).destination_session,
+      jobs.getById(job.jobId)!.targetSession]).toEqual([DEST, SOURCE, DEST, DEST]);
+  });
+
   it("a retry of a move accepted before jobs could move is the same request, with its plan or one with no jobs; its row outcomes recorded then count", async () => {
     const [first, second] = [await create(), await create()];
     const preview = service.run({ source: SOURCE, destination: DEST, reason: "role moved", actor: "operator@rig-a", dryRun: true });
@@ -2630,6 +2792,21 @@ describe("#4420 POST /api/seat/move-work: each side's queue addresses belong to 
       expect(preview.jobs).toEqual([expect.objectContaining({ jobId: job.jobId, action: { kind: "skip", reason } })]);
       expect(applied.jobOutcomes).toEqual([expect.objectContaining({ jobId: job.jobId, outcome: "skipped", reason })]);
       expect(jobs.getById(job.jobId)).toMatchObject({ targetSession: "p-a-b@team" });
+    });
+
+    // The #4420 follow-up: the move rewrites the job's stored target too, so a stored target at the shared address keeps
+    // the job here as its recipient would, though the spec names the seat's own physical name (as in N3).
+    it("N8b: a reminder job whose stored target is the shared address stays, listed with the reason, in preview and apply alike", async () => {
+      await later({ logicalId: "p.a-b", physical: "local-pab" }, "new-pab");
+      const job = jobs.register({ policy: "periodic-reminder", specYaml: "target: { session: new-pab }\nmessage: check\n",
+        targetSession: "p-a-b@team", intervalSeconds: 600, registeredBySession: "lead@team" });
+      const { preview, applied } = await both("move-shared-stored-target") as unknown as {
+        preview: { jobs: Array<{ jobId: string; action: { kind: string; reason?: string } }> };
+        applied: { jobOutcomes: Array<{ jobId: string; outcome: string; reason?: string }> } };
+      const reason = expect.stringMatching(/^stored target p-a-b@team is also derived by p\.a-b@team \(archived rig\); the job can't be shown to be this seat's$/);
+      expect(preview.jobs).toEqual([expect.objectContaining({ jobId: job.jobId, action: { kind: "skip", reason } })]);
+      expect(applied.jobOutcomes).toEqual([expect.objectContaining({ jobId: job.jobId, outcome: "skipped", reason })]);
+      expect(jobs.getById(job.jobId)).toMatchObject({ targetSession: "p-a-b@team", specYaml: "target: { session: new-pab }\nmessage: check\n" });
     });
 
     // QA1 at e27413fb: a move accepted under the earlier selection (by address alone), unfinished; its retry must not take

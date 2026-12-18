@@ -129,7 +129,7 @@ const workflow = (name) => YAML.parse(readFileSync(path.join(WORKFLOWS, name), "
 
 test("tests.yml no longer runs the macOS suites on a push", () => {
   const job = workflow("tests.yml").jobs["package-tests"];
-  assert.deepEqual(job.strategy.matrix.package, ["tui", "ui"]);
+  assert.deepEqual(job.strategy.matrix.package, ["tui", "ui", "studio"]);
   assert.equal(job["runs-on"], "ubuntu-latest");
   assert.equal(job.strategy.matrix.include, undefined);
 });

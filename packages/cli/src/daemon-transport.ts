@@ -72,7 +72,9 @@ export function daemonFetch(baseUrl: string, direct: typeof fetch = fetch): type
     // One agent per call: the caller's signal also cancels the proxy socket while CONNECT is pending.
     // This explicit CONNECT adapter works at Node 22's floor, without changing global agents or proxy variables.
     const daemon = `${url.hostname}:${url.port || (url.protocol === "https:" ? "443" : "80")}`;
-    const options = { keepAlive: false, signal: init?.signal ?? undefined };
+    // keepAlive keeps the daemon from closing the tunnel after its response: a sandbox proxy can relay only the first
+    // 8 KiB of a tunnel its upstream closed (#4969). nodeHttpFetch destroys this agent, and its socket, once the request closes.
+    const options = { keepAlive: true, signal: init?.signal ?? undefined };
     const agent = proxy.protocol === "https:"
       ? new SandboxProxyAgent<"https:">(proxy, options, daemon, options.signal)
       : new SandboxProxyAgent<"http:">(proxy, options, daemon, options.signal);

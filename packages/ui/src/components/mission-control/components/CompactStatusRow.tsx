@@ -17,6 +17,7 @@
 
 import { useState, type MouseEvent } from "react";
 import type { CompactStatusRow as CompactStatusRowData } from "../hooks/useMissionControlView.js";
+import { appPath } from "@/lib/app-path";
 
 export interface CompactStatusRowProps {
   row: CompactStatusRowData;
@@ -193,7 +194,7 @@ export function CompactStatusRow({
           {row.qitemId ? (
             <a
               data-testid="mc-qitem-audit-link"
-              href={`/mission-control?view=audit-history&qitem_id=${encodeURIComponent(row.qitemId)}`}
+              href={appPath(`/mission-control?view=audit-history&qitem_id=${encodeURIComponent(row.qitemId)}`)}
               className="inline-flex border border-outline-variant px-2 py-1 font-mono text-[10px] uppercase tracking-[0.12em] text-on-surface hover:bg-surface-low"
             >
               Audit

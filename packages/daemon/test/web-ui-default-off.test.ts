@@ -1,5 +1,6 @@
 // ui.enabled controls pages, assets and SPA routes. Terminal API WebSockets remain available with the same
-// authentication and browser boundary when the UI is off.
+// authentication and browser boundary when the UI is off. The classic UI is served at /classic/ to this computer only;
+// the daemon root sends this computer to Studio, and serves another computer no page.
 import { describe, it, expect, afterEach } from "vitest";
 import http from "node:http";
 import fs from "node:fs";
@@ -7,11 +8,18 @@ import os from "node:os";
 import nodePath from "node:path";
 import { serve, type ServerType } from "@hono/node-server";
 import { createFullTestDb, createTestApp, mockTmuxAdapter, unavailableCmuxAdapter } from "./helpers/test-app.js";
-import { createApp, createAppWithWebSocket, WEB_UI_OFF_MESSAGE, type AppDeps } from "../src/server.js";
+import { createApp, createAppWithWebSocket, classicUiLocalOnlyMessage, WEB_UI_NOT_SERVED_HERE_MESSAGE, WEB_UI_OFF_MESSAGE,
+  type AppDeps } from "../src/server.js";
+import { serveWatch } from "../src/domain/studio-origins.js";
 import { SettingsStore } from "../src/domain/user-settings/settings-store.js";
 
 const UI_INDEX_HTML = "<!doctype html><html><head><title>OpenRig UI</title></head><body><div id=\"root\"></div></body></html>";
 const TOKEN = "web-ui-off-token";
+const TOKEN_SCRIPT = `window.localStorage.setItem("openrig.terminalBearerToken",${JSON.stringify(TOKEN)})`;
+// The request's TCP peer as the Node server hands it over: this computer, or another one. In-process requests have none.
+const peer = (remoteAddress: string) => ({ incoming: { socket: { remoteAddress, localPort: 7433 } } });
+const LOCAL = peer("127.0.0.1");
+const REMOTE = peer("192.0.2.10");
 
 function tempUiDist(): string {
   const dir = fs.mkdtempSync(nodePath.join(os.tmpdir(), "openrig-ui-off-"));
@@ -58,15 +66,16 @@ async function listen(deps: AppDeps): Promise<number> {
   return port;
 }
 
-function request(port: number, path: string, headers: Record<string, string> = {}): Promise<{ status: number; body: string; upgraded: boolean }> {
+function request(port: number, path: string, headers: Record<string, string> = {}):
+  Promise<{ status: number; body: string; upgraded: boolean; headers: http.IncomingHttpHeaders }> {
   return new Promise((resolve, reject) => {
     const req = http.request({ hostname: "127.0.0.1", port, path, method: "GET", headers });
     req.on("response", (res) => {
       let body = "";
       res.on("data", (chunk: Buffer) => { body += chunk.toString(); });
-      res.on("end", () => resolve({ status: res.statusCode ?? 0, body, upgraded: false }));
+      res.on("end", () => resolve({ status: res.statusCode ?? 0, body, upgraded: false, headers: res.headers }));
     });
-    req.on("upgrade", (_res, socket) => { socket.destroy(); resolve({ status: 101, body: "", upgraded: true }); });
+    req.on("upgrade", (res, socket) => { socket.destroy(); resolve({ status: 101, body: "", upgraded: true, headers: res.headers }); });
     req.on("error", reject);
     req.end();
   });
@@ -79,38 +88,211 @@ const UPGRADE = {
 };
 
 describe("web UI default off (ui.enabled)", () => {
-  it("defaults to false and turns on through the existing setting", () => {
+  it("uses the owner's bearer for extension recovery and reads the live lifecycle hook", async () => {
+    const deps = fixture({ webUiEnabled: true, missionControlBearerToken: TOKEN });
+    const app = createApp(deps);
+    let calls = 0;
+    deps.disableStudioExtension = async (kind, id) => {
+      expect({ kind, id }).toEqual({ kind: "app", id: "files" }); calls++;
+      return { archived: "/fixture/disabled/files", ready: true, url: "http://127.0.0.1:9440" };
+    };
+    const url = "http://127.0.0.1/api/studio/extensions/app/files/disable";
+    expect((await app.request(url, { method: "POST" })).status).toBe(401);
+    const response = await app.request(url, { method: "POST", headers: { Authorization: `Bearer ${TOKEN}` } });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ ready: true, archived: "/fixture/disabled/files" });
+    expect(calls).toBe(1);
+  });
+
+  it("does not pass an extension path or unknown family to lifecycle recovery", async () => {
+    const deps = fixture({ webUiEnabled: true }); const app = createApp(deps);
+    let calls = 0; deps.disableStudioExtension = async () => { calls++; return { archived: "unused", ready: true }; };
+    for (const tail of ["app/..%2Fowner-data", "app/bad%5Cpath", "elsewhere/files"]) {
+      const response = await app.request(`http://127.0.0.1/api/studio/extensions/${tail}/disable`, { method: "POST" });
+      expect(response.status).toBe(400);
+    }
+    expect(calls).toBe(0);
+  });
+
+  it("reports an unconfigured Studio and a missing extension without claiming recovery", async () => {
+    const deps = fixture({ webUiEnabled: true }); const app = createApp(deps);
+    const url = "http://127.0.0.1/api/studio/extensions/provider/example/disable";
+    expect((await app.request(url, { method: "POST" })).status).toBe(503);
+    deps.disableStudioExtension = async () => {
+      throw Object.assign(new Error("ENOENT: no such file or directory, lstat '/fixture/studio/extensions/providers/example'"), { code: "ENOENT" });
+    };
+    const missing = await app.request(url, { method: "POST" });
+    expect(missing.status).toBe(404);
+    expect(await missing.json()).toEqual({ error: "studio_extension_recovery_failed", message: 'This Studio has no provider extension named "example".' });
+  });
+
+  it("reports the owned Studio startup state while Core remains healthy", async () => {
+    const deps = fixture({ webUiEnabled: true, studioEntry: { state: "starting" } });
+    const app = createApp(deps);
+    expect(await (await app.request("http://127.0.0.1/healthz")).json()).toMatchObject({ status: "ok", studio: { state: "starting" } });
+    expect((await app.request("http://127.0.0.1/", {}, LOCAL)).status).toBe(503);
+    deps.studioEntry = { state: "ready", url: "http://127.0.0.1:9440" };
+    expect(await (await app.request("http://127.0.0.1/healthz")).json()).toMatchObject({ status: "ok", studio: { state: "ready", url: "http://127.0.0.1:9440" } });
+    expect((await app.request("http://127.0.0.1/", {}, LOCAL)).status).toBe(302);
+    deps.studioEntry = { state: "failed" };
+    expect(await (await app.request("http://127.0.0.1/healthz")).json()).toMatchObject({ status: "ok", studio: { state: "failed" } });
+  });
+
+
+  it("reports every running UI Serve/Funnel address with read state, excluding preview slots and retaining unknowns", async () => {
+    const host = "studio.example.ts.net";
+    let config: unknown = {
+      TCP: { 443: { HTTPS: true }, 8443: { HTTPS: true }, 10000: { HTTPS: true } },
+      Web: {
+        [host + ":443"]: { Handlers: { "/": { Proxy: "http://127.0.0.1:9440" } } },
+        [host + ":8443"]: { Handlers: { "/": { Proxy: "http://127.0.0.1:9440" } } },
+        [host + ":10000"]: { Handlers: { "/": { Proxy: "http://127.0.0.1:9481" } } },
+      },
+      AllowFunnel: { [host + ":8443"]: true },
+    };
+    let unread = false;
+    const watch = serveWatch({ findTailscale: () => "/test/tailscale", log: () => {},
+      run: async () => { if (unread) throw new Error("tailscaled unavailable"); return JSON.stringify(config); } });
+    let running = await watch.start(9440);
+    const entry = { state: "ready" as const, mode: "local" as const, url: "http://127.0.0.1:9440" };
+    const deps = fixture({ webUiEnabled: true, studioEntry: entry,
+      studioServeConfig: () => watch.serveConfig(), studioServed: () => running });
+    const app = createApp(deps);
+    const health = async () => (await (await app.request("http://127.0.0.1/healthz")).json()).studio;
+    const expected = { origins: ["https://" + host, "https://" + host + ":8443"], publicOrigins: ["https://" + host + ":8443"] };
+    expect(await health()).toEqual({ ...entry, served: expected, serveConfig: { state: "read" } });
+    expect(running.slots).toBeDefined(); // preview addresses exist, but aren't Studio page choices.
+
+    unread = true;
+    expect(await watch.check(running, 9440)).toBeNull();
+    expect(await health()).toMatchObject({ ...entry, served: expected, serveConfig: { state: "unread" } });
+
+    // A real successful empty read is different from unknown; the ordinary restart adopts that list.
+    unread = false; config = {};
+    running = (await watch.check(running, 9440))!;
+    deps.studioEntry = { state: "starting" };
+    expect((await health()).served).toBeUndefined();
+    deps.studioEntry = entry;
+    expect(await health()).toEqual({ ...entry, served: { origins: [], publicOrigins: [] }, serveConfig: { state: "read" } });
+  });
+
+  it("says on health when Core can't read the owner's Serve config, as unread with its reason, and drops that once it reads", async () => {
+    let serve: { state: "read" } | { state: "unread"; reason: string; since: string } | undefined;
+    const deps = fixture({ webUiEnabled: true, studioEntry: { state: "ready", url: "http://127.0.0.1:9440" }, studioServeConfig: () => serve });
+    const app = createApp(deps);
+    const health = async () => (await (await app.request("http://127.0.0.1/healthz")).json()) as { studio: Record<string, unknown> };
+    expect((await health()).studio).toEqual({ state: "ready", url: "http://127.0.0.1:9440" }); // not checked yet: nothing claimed
+    serve = { state: "unread", reason: "no tailscale CLI on Core's PATH", since: "2026-12-04T10:00:01.000Z" };
+    expect((await health()).studio).toEqual({ state: "ready", url: "http://127.0.0.1:9440", serveConfig: serve });
+    serve = { state: "read" };
+    expect((await health()).studio).toEqual({ state: "ready", url: "http://127.0.0.1:9440", serveConfig: { state: "read" } });
+    // The entry still opens Studio either way: a report, never a refusal.
+    expect((await app.request("http://127.0.0.1/", {}, LOCAL)).status).toBe(302);
+  });
+
+  it("shows a failed Studio's real reason and its fix on health and the entry page; without one, today's text", async () => {
+    const deps = fixture({ webUiEnabled: true, studioEntry: { state: "failed", reason: "Studio here was upgraded to B by a newer OpenRig Core.", command: "mv \"/w/b\" \"/w/b.kept\"" } });
+    const app = createApp(deps);
+    expect(await (await app.request("http://127.0.0.1/healthz")).json()).toMatchObject({ studio: { state: "failed",
+      reason: "Studio here was upgraded to B by a newer OpenRig Core.", command: "mv \"/w/b\" \"/w/b.kept\"" } });
+    const page = await app.request("http://127.0.0.1/", {}, LOCAL);
+    expect(page.status).toBe(503);
+    expect(await page.text()).toBe("Studio is unavailable. Studio here was upgraded to B by a newer OpenRig Core.\nRun: mv \"/w/b\" \"/w/b.kept\"");
+    deps.studioEntry = { state: "failed" };
+    expect(await (await app.request("http://127.0.0.1/", {}, LOCAL)).text()).toBe("Studio is unavailable. See the daemon log.");
+  });
+
+  it("on a failed Studio, says first what Core already changed, then the reason and its fix", async () => {
+    const deps = fixture({ webUiEnabled: true, studioEntry: { state: "failed", notice: "Rolled Studio back from B to A, the kept release this Core ships.",
+      reason: "Another release operation owns operation.lock.", command: "node /t inspect" } });
+    const app = createApp(deps);
+    expect(await (await app.request("http://127.0.0.1/healthz")).json()).toMatchObject({ studio: { state: "failed",
+      notice: "Rolled Studio back from B to A, the kept release this Core ships.", reason: "Another release operation owns operation.lock." } });
+    expect(await (await app.request("http://127.0.0.1/", {}, LOCAL)).text()).toBe("Rolled Studio back from B to A, the kept release this Core ships.\n"
+      + "Studio is unavailable. Another release operation owns operation.lock.\nRun: node /t inspect");
+  });
+
+  it("while Studio starts again after a rollback, still says what Core already changed", async () => {
+    const deps = fixture({ webUiEnabled: true, studioEntry: { state: "starting", notice: "Rolled Studio back from B to A, the kept release this Core ships." } });
+    const app = createApp(deps);
+    expect(await (await app.request("http://127.0.0.1/", {}, LOCAL)).text())
+      .toBe("Rolled Studio back from B to A, the kept release this Core ships.\nStudio is starting. Reload this page shortly.");
+    deps.studioEntry = { state: "starting" };
+    expect(await (await app.request("http://127.0.0.1/", {}, LOCAL)).text()).toBe("Studio is starting. Reload this page shortly.");
+  });
+
+  it("while Core tries Studio again after a failure, the entry page keeps that failure's reason and command instead of flipping to starting", async () => {
+    const reason = "Studio here was upgraded to B by a newer OpenRig Core.", command = "node \"/t\" rollback --workspace \"/w\"";
+    const deps = fixture({ webUiEnabled: true, studioEntry: { state: "starting", reason, command } });
+    const app = createApp(deps);
+    const page = await app.request("http://127.0.0.1/", {}, LOCAL);
+    expect(page.status).toBe(503);
+    expect(await page.text()).toBe(`Studio is unavailable. ${reason}\nRun: ${command}`);
+    expect(await (await app.request("http://127.0.0.1/healthz")).json()).toMatchObject({ studio: { state: "starting", reason, command } });
+  });
+
+  it("after a rollback, the first visit to a ready Studio says what Core changed and links on to Studio; later visits go straight there", async () => {
+    const notice = "Rolled Studio back from B to A, the kept release this Core ships.";
+    const deps = fixture({ webUiEnabled: true, studioEntry: { state: "ready", url: "http://127.0.0.1:9440", notice } });
+    const app = createApp(deps);
+    const first = await app.request("http://127.0.0.1/rigs?view=all", {}, LOCAL);
+    expect(first.status).toBe(200);
+    expect(first.headers.get("content-type")).toMatch(/^text\/html/);
+    const body = await first.text();
+    expect(body).toContain(`<p>${notice}</p>`);
+    expect(body).toContain(`<a href="http://127.0.0.1:9440/rigs?view=all">Open Studio</a>`);
+    const next = await app.request("http://127.0.0.1/rigs?view=all", {}, LOCAL);
+    expect(next.status).toBe(302);
+    expect(next.headers.get("location")).toBe("http://127.0.0.1:9440/rigs?view=all");
+    // Health and the CLI read the notice as before.
+    expect(await (await app.request("http://127.0.0.1/healthz")).json()).toMatchObject({ studio: { state: "ready", url: "http://127.0.0.1:9440", notice } });
+    // A later rollback's ready entry is news again; a ready entry with no notice goes straight to Studio.
+    deps.studioEntry = { state: "ready", url: "http://127.0.0.1:9440", notice: "Rolled Studio back from C to A, the kept release this Core ships." };
+    expect((await app.request("http://127.0.0.1/", {}, LOCAL)).status).toBe(200);
+    expect((await app.request("http://127.0.0.1/", {}, LOCAL)).status).toBe(302);
+    deps.studioEntry = { state: "ready", url: "http://127.0.0.1:9440" };
+    const plain = await app.request("http://127.0.0.1/", {}, LOCAL);
+    expect(plain.status).toBe(302);
+    expect(plain.headers.get("location")).toBe("http://127.0.0.1:9440/");
+  });
+
+  it("defaults to true and turns off through the existing setting", () => {
     const prior = process.env.OPENRIG_UI_ENABLED;
     try {
       delete process.env.OPENRIG_UI_ENABLED;
-      expect(new SettingsStore().resolveOne("ui.enabled")).toMatchObject({ value: false, source: "default" });
-      process.env.OPENRIG_UI_ENABLED = "true";
-      expect(new SettingsStore().resolveOne("ui.enabled").value).toBe(true);
+      expect(new SettingsStore().resolveOne("ui.enabled")).toMatchObject({ value: true, source: "default" });
+      process.env.OPENRIG_UI_ENABLED = "false";
+      expect(new SettingsStore().resolveOne("ui.enabled").value).toBe(false);
     } finally {
       if (prior === undefined) delete process.env.OPENRIG_UI_ENABLED; else process.env.OPENRIG_UI_ENABLED = prior;
     }
   });
 
-  it("serves no UI page, asset or SPA route by default, and names the setting", async () => {
+  it("serves no UI page, asset or SPA route with the UI off, and names the setting", async () => {
     const app = createApp(fixture({ terminalBearerToken: TOKEN }));
-    for (const path of ["/", "/index.html", "/specs", "/rigs/rig-1/nodes/dev.impl", "/assets/app.js", "/apiX"]) {
-      const res = await app.request(path);
-      const body = await res.text();
-      expect(res.status, path).toBe(404);
-      expect(res.headers.get("x-openrig-web-ui"), path).toBe("off");
-      expect(body, path).toBe(WEB_UI_OFF_MESSAGE);
-      expect(body, path).toContain("rig config set ui.enabled true");
-      expect(body, path).not.toContain("OpenRig UI");
-      expect(body, path).not.toContain(TOKEN);
+    const paths = ["/", "/index.html", "/specs", "/rigs/rig-1/nodes/dev.impl", "/assets/app.js", "/apiX",
+      "/classic", "/classic/", "/classic/specs", "/classic/assets/app.js"];
+    // The same answer whichever computer asks, so `rig ui open` reads it the same way.
+    for (const env of [undefined, LOCAL, REMOTE]) {
+      for (const path of paths) {
+        const res = await app.request(path, {}, env);
+        const body = await res.text();
+        expect(res.status, path).toBe(404);
+        expect(res.headers.get("x-openrig-web-ui"), path).toBe("off");
+        expect(body, path).toBe(WEB_UI_OFF_MESSAGE);
+        expect(body, path).toContain("rig config set ui.enabled true");
+        expect(body, path).not.toContain("OpenRig UI");
+        expect(body, path).not.toContain(TOKEN);
+      }
     }
   });
 
-  it("serves the UI again when enabled", async () => {
+  it("serves the classic UI again when enabled", async () => {
     const app = createApp(fixture({ webUiEnabled: true }));
-    const res = await app.request("/specs");
+    const res = await app.request("/classic/specs", {}, LOCAL);
     expect(res.status).toBe(200);
     expect(await res.text()).toBe(UI_INDEX_HTML);
-    expect((await app.request("/assets/app.js")).status).toBe(200);
+    expect((await app.request("/classic/assets/app.js", {}, LOCAL)).status).toBe(200);
   });
 
   it("answers health, API and HTTP terminal routes the same with the UI off and on", async () => {
@@ -182,5 +364,118 @@ describe("web UI default off (ui.enabled)", () => {
     const port = await listen(fixture({ terminalBearerToken: null }));
     expect((await request(port, "/api/terminal/lead%40fixture", UPGRADE)).status).toBe(101);
     expect((await request(port, "/api/terminal/lead%40fixture", { ...UPGRADE, Host: "unlisted.example.test" })).status).toBe(403);
+  });
+});
+
+describe("the classic UI at /classic/, served only to this computer", () => {
+  it("serves this computer the classic UI's pages, assets and SPA routes, read from the socket, with the token in index.html", async () => {
+    const port = await listen(fixture({ webUiEnabled: true, terminalBearerToken: TOKEN }));
+    for (const path of ["/classic/", "/classic/index.html", "/classic/specs", "/classic/rigs/rig-1/nodes/dev.impl"]) {
+      const page = await request(port, path);
+      expect(page.status, path).toBe(200);
+      expect(page.headers["content-type"], path).toMatch(/^text\/html/);
+      expect(page.body, path).toContain("<title>OpenRig UI</title>");
+      expect(page.body, path).toContain(TOKEN_SCRIPT);
+    }
+    const asset = await request(port, "/classic/assets/app.js");
+    expect(asset.status).toBe(200);
+    expect(asset.headers["content-type"]).toContain("text/javascript");
+    expect(asset.body).toBe("console.log('rig');");
+    expect((await request(port, "/classic/assets/missing.js")).status).toBe(404);
+    const bare = await request(port, "/classic?view=all");
+    expect(bare.status).toBe(302);
+    expect(bare.headers.location).toBe("/classic/?view=all");
+    // The Host header is the client's to write; the socket decides.
+    expect((await request(port, "/classic/", { Host: "box.example.test" })).status).toBe(200);
+  });
+
+  it.each(["::1", "::ffff:127.0.0.1", "127.0.0.2"])("counts a %s peer as this computer", async (address) => {
+    const app = createApp(fixture({ webUiEnabled: true }));
+    const res = await app.request("http://127.0.0.1/classic/", {}, peer(address));
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe(UI_INDEX_HTML);
+  });
+
+  it("answers another computer's request for the classic UI with 403 and the address to open on this computer, whatever its Host says", async () => {
+    const app = createApp(fixture({ webUiEnabled: true, terminalBearerToken: TOKEN }));
+    for (const address of ["192.0.2.10", "100.64.0.7", "::ffff:192.0.2.10", "2001:db8::7"]) {
+      for (const path of ["/classic", "/classic/", "/classic/index.html", "/classic/specs", "/classic/assets/app.js"]) {
+        for (const host of ["127.0.0.1", "localhost", "box.example.test"]) {
+          const label = `${address} ${host}${path}`;
+          const res = await app.request(`http://${host}${path}`, {}, peer(address));
+          const body = await res.text();
+          expect(res.status, label).toBe(403);
+          expect(body, label).toBe(classicUiLocalOnlyMessage(7433));
+          expect(res.headers.get("location"), label).toBeNull();
+          expect(body, label).not.toContain(TOKEN);
+        }
+      }
+    }
+    expect(classicUiLocalOnlyMessage(7433)).toBe("The classic UI is available only on this computer: open http://127.0.0.1:7433/classic/ there.\n");
+    // An in-process request has no socket, so it isn't this computer either.
+    expect((await app.request("http://127.0.0.1/classic/")).status).toBe(403);
+    // Nor is a local proxy relaying someone else's request: it reaches the daemon from loopback with a forwarding header.
+    for (const header of ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip", "via"]) {
+      const res = await app.request("http://127.0.0.1/classic/", { headers: { [header]: "192.0.2.10" } }, peer("127.0.0.1"));
+      expect(res.status, header).toBe(403);
+      expect(await res.text(), header).not.toContain(TOKEN);
+    }
+  });
+
+  it("serves another computer no page at the root or any other UI path, never the classic UI, whatever Studio's state", async () => {
+    const deps = fixture({ webUiEnabled: true, terminalBearerToken: TOKEN });
+    const app = createApp(deps);
+    const entries: AppDeps["studioEntry"][] = [undefined, { state: "ready", url: "http://127.0.0.1:9440" }, { state: "starting" }, { state: "failed" }];
+    for (const entry of entries) {
+      deps.studioEntry = entry;
+      for (const path of ["/", "/index.html", "/specs", "/rigs/rig-1/nodes/dev.impl", "/assets/app.js", "/apiX"]) {
+        const label = `${entry?.state ?? "no Studio"} ${path}`;
+        const res = await app.request(`http://127.0.0.1${path}`, {}, REMOTE);
+        const body = await res.text();
+        expect(res.status, label).toBe(404);
+        expect(body, label).toBe(WEB_UI_NOT_SERVED_HERE_MESSAGE);
+        expect(res.headers.get("location"), label).toBeNull();
+        expect(res.headers.get("x-openrig-web-ui"), label).toBeNull();
+        expect(body, label).not.toContain("OpenRig UI");
+        expect(body, label).not.toContain(TOKEN);
+      }
+    }
+    expect(WEB_UI_NOT_SERVED_HERE_MESSAGE).toBe(
+      "OpenRig's web UI isn't served on this address. Open Studio from this computer, or through your Tailscale Serve address.\n");
+    // Health and the API keep answering another computer as before.
+    expect((await app.request("http://127.0.0.1/healthz", {}, REMOTE)).status).toBe(200);
+    expect((await app.request("http://127.0.0.1/api/unknown", {}, REMOTE)).status).toBe(404);
+  });
+
+  it("sends this computer from the root and other pages to the classic UI at the same path when there's no packaged Studio", async () => {
+    const app = createApp(fixture({ webUiEnabled: true }));
+    for (const [path, location] of [
+      ["/", "/classic/"],
+      ["/specs?view=all", "/classic/specs?view=all"],
+      ["/rigs/rig-1/nodes/dev.impl", "/classic/rigs/rig-1/nodes/dev.impl"],
+    ] as const) {
+      const res = await app.request(`http://127.0.0.1${path}`, {}, LOCAL);
+      expect(res.status, path).toBe(302);
+      expect(res.headers.get("location"), path).toBe(location);
+    }
+    // Without the classic UI's files either, there's nothing to send it to.
+    const bare = createApp(fixture({ webUiEnabled: true, uiDistDir: nodePath.join(os.tmpdir(), "openrig-ui-absent-fixture") }));
+    expect((await bare.request("http://127.0.0.1/", {}, LOCAL)).status).toBe(404);
+  });
+
+  it("with a packaged Studio, sends this computer to Studio, and a forwarded request naming another host to no page", async () => {
+    const deps = fixture({ webUiEnabled: true, studioEntry: { state: "ready", url: "http://127.0.0.1:9440" } });
+    const app = createApp(deps);
+    const ready = await app.request("http://127.0.0.1/specs?view=all", {}, LOCAL);
+    expect(ready.status).toBe(302);
+    expect(ready.headers.get("location")).toBe("http://127.0.0.1:9440/specs?view=all");
+    deps.studioEntry = { state: "starting" };
+    expect((await app.request("http://localhost/", {}, LOCAL)).status).toBe(503);
+    deps.studioEntry = { state: "ready", url: "http://127.0.0.1:9440" };
+    const forwarded = await app.request("http://box.example.test/", {}, LOCAL);
+    expect(forwarded.status).toBe(404);
+    expect(await forwarded.text()).toBe(WEB_UI_NOT_SERVED_HERE_MESSAGE);
+    // The classic UI stays at its own address beside Studio.
+    expect((await app.request("http://127.0.0.1/classic/", {}, LOCAL)).status).toBe(200);
   });
 });

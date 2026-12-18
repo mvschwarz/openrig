@@ -1,0 +1,32 @@
+{
+  "schema": "openrig.studio-briefing.v1",
+  "id": "2030-01-14-r1",
+  "date": "2030-01-14",
+  "revision": 1,
+  "kind": "workstream",
+  "workstream": "growth",
+  "title": "The launch page is live",
+  "author": "coordinator@demo",
+  "writtenAt": "2030-01-14T07:12Z",
+  "fixture": true,
+  "digests": [
+    {
+      "team": "site-team",
+      "date": "2030-01-14",
+      "revision": 1
+    }
+  ],
+  "sections": [
+    {
+      "id": "launch-page",
+      "workstream": "growth",
+      "author": "coordinator@demo",
+      "headline": "The launch page is live with the new pricing",
+      "done": "Words written, page published.",
+      "digest": {
+        "team": "site-team",
+        "date": "2030-01-14"
+      }
+    }
+  ]
+}

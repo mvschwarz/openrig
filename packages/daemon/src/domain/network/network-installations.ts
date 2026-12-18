@@ -184,7 +184,9 @@ export class NetworkInstallationStore {
     private readonly home: string,
     private readonly opts: { fetch?: AccountFetch; selfHostId: () => string | null; now?: () => Date; newId?: () => string; timeoutMs?: number;
       /** The name a person knows this machine by (machine-name.ts), sent with an enroll so the account can show it. */
-      machineName?: () => string | null },
+      machineName?: () => string | null;
+      /** The name the person gave this computer (thisMachineDisplayName), sent with an enroll as `display_name` when there is one. */
+      displayName?: () => Promise<string | null> },
   ) {
     this.fetch = opts.fetch ?? ((url, init) => fetch(url, init));
   }
@@ -342,7 +344,11 @@ export class NetworkInstallationStore {
     try {
       // The machine's name is display only: the account keys the installation on `instance`. Without a name, none is sent.
       const name = (() => { try { return this.opts.machineName?.() ?? null; } catch { return null; } })();
-      answer = await this.call(site, "POST", "/api/connector/enroll", null, { code, instance, ...(name ? { name } : {}) }, until);
+      // The name the person gave this computer, display only as well: the account names the new installation with it. A lookup
+      // that finds nothing or fails leaves it out, and the enroll goes on as before.
+      const displayName = this.opts.displayName ? await this.opts.displayName().catch(() => null) : null;
+      answer = await this.call(site, "POST", "/api/connector/enroll", null,
+        { code, instance, ...(name ? { name } : {}), ...(displayName ? { display_name: displayName } : {}) }, until);
     } catch (error) {
       if (error instanceof NotSent) throw new NetworkBindingError(error.code, `${error.message} The code wasn't sent, so it's still good while it's current: try again.`, 503);
       if (error instanceof NetworkBindingError && error.code === "account_unavailable") {
