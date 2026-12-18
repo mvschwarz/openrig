@@ -71,7 +71,7 @@ export async function runNativeLocalCopy(plan: CopyPlan, moveEntry = moveLocalEn
         const firstChange = changes.length;
         try { await copy(src, directoryStage); }
         catch (error) { staged ??= directoryStage; throw error; }
-        for (let i = firstChange; i < changes.length; i++) changes[i] = changes[i]!.replace(directoryStage, dst);
+        for (let i = firstChange; i < changes.length; i++) changes[i] = changes[i]!.replace(directoryStage, () => dst);
         if (plan.dryRun) return;
         staged = directoryStage;
         const original = path.join(path.dirname(dst), `.openrig-replaced-${randomUUID()}`);
