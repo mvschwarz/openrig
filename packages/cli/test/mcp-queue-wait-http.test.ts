@@ -460,6 +460,41 @@ describe("bounded rig_queue_show over HTTP", () => {
       expect(await lateStatus("qitem-corrected-b")).toMatchObject({ state: "waiting-for-answer" });
     });
 
+    it.each(["original", "corrected"] as const)("keeps corrected answer text stable after manual fallback and confirms the %s offer", async confirmed => {
+      const id = "qitem-correction-fallback";
+      await question(id, 0);
+      expect((await lateAnswer(id)).status).toBe(200);
+      const original = answerId(await next());
+      repo.update({ qitemId: id, actorSession: LEAD, state: "pending", reopen: true, transitionNote: "correct answer" });
+      const words = "Corrected answer 🧭";
+      const closed = await fetch(`${daemonUrl}/api/queue/${id}/update`, {
+        method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": LEAD },
+        body: JSON.stringify({ state: "done", closureReason: "no-follow-on", resolution: words }),
+      });
+      expect(closed.status).toBe(200);
+      const corrected = await next();
+      const correctedId = answerId(corrected);
+      expect(corrected.structuredContent).toMatchObject({ outcome: "answer", item: { resolution: words } });
+      expect(correctedId).not.toBe(original);
+
+      const fallback = await fetch(`${daemonUrl}/api/queue/${id}/fallback`, {
+        method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": LEAD },
+        body: JSON.stringify({ fallbackDestination: LEAD, reason: "manual" }),
+      });
+      expect(fallback.status).toBe(200);
+      expect(repo.getById(id)?.resolution).toContain("fallback: manual");
+      for (let read = 0; read < 2; read++) {
+        expect((await next()).structuredContent).toMatchObject({
+          outcome: "answer", answerId: correctedId, item: { resolution: words },
+        });
+      }
+      const ended = await client.callTool({ name: "rig_queue_show", arguments: {
+        conversationId: "call-one", stop: true, confirmedAnswerIds: [confirmed === "original" ? original : correctedId],
+      } });
+      expect(ended.isError).not.toBe(true);
+      expect(ended.structuredContent).toMatchObject({ outcome: "stopped", followUps: [] });
+    });
+
     it("review repair: an erased follow-up leaves its member unconfirmed without rolling back B recovery", async () => {
       await question("qitem-erased-follow-up-a", 0);
       await question("qitem-erased-follow-up-b", 1);
