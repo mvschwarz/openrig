@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { shellQuote } from "../adapters/shell-quote.js";
 import { constantTimeEqual } from "../middleware/auth-bearer-token.js";
 import { recordedQueueGraph } from "../domain/queue-recorded-graph.js";
+import { queueDependencies } from "../domain/queue-dependencies.js";
 import type { SessionRegistry } from "../domain/session-registry.js";
 import { Hono, type Context } from "hono";
 import { classifierOccupant } from "../domain/classification-sources.js";
@@ -3314,6 +3315,11 @@ export function queueRoutes(opts: {
 
   app.get("/watch", sseHandler);
   app.get("/sse", sseHandler);
+
+  app.get("/dependencies/report", (c) => {
+    const { db } = getRepo(c);
+    return c.json(db.transaction(() => queueDependencies(db))());
+  });
 
   // Ordinary queue read authority; no app request, mutation or cross-host lookup.
   app.get("/:qitemId/lineage", (c) => {
