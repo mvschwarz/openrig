@@ -10,7 +10,7 @@ Studio configuration, registered extensions and data live under `OPENRIG_HOME/st
 
 ## No sign-in door
 
-Studio has no sign-in in this release. If `studio.environment_file` is set, Studio stays off: `/healthz` shows `studio.state` as `failed` with the reason, and `rig daemon start` prints it. Clear it with `rig config set studio.environment_file ""`; Studio starts on the daemon's next try, with no restart.
+By default Studio has no sign-in: it answers only this computer. To put your own admission in front of it, such as a sign-in, set `studio.environment_file` to a JSON file that names a door, a server hooks module that Studio's UI and its SDK both load (the Studio package's `server/door.md` describes the file and the module). Core reads and checks the file at every Studio start. If it can't be read or fails a check, Studio stays off: `/healthz` shows `studio.state` as `failed` with the reason, and `rig daemon start` prints it. Fix the file, or clear it with `rig config set studio.environment_file ""`; Studio starts on the daemon's next try, with no restart.
 
 ## What Studio needs
 

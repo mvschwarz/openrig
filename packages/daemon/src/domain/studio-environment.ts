@@ -1,0 +1,128 @@
+import fs from "node:fs/promises";
+import path from "node:path";
+import { StudioStaysOff } from "./studio-startup.js";
+
+/** What a Studio environment file (studio.environment_file) sets up in front of the managed Studio. Only these keys are read;
+ *  Core checks each one before Studio starts, and a file that fails any check keeps Studio off (StudioStaysOff). */
+export interface StudioEnvironment {
+  /** The file it was read from, for status lines. */
+  file: string;
+  /** The door: a server hooks module (the Studio SDK's contract/server-hooks.md), its real path (links resolved), checked: a regular
+   *  file, not world-writable, owned by this user or root. The UI and the SDK both load it. */
+  door: string;
+  /** The UI's declared loopback port: a stable endpoint a deployment's tunnel or proxy points at. Absent, Core chooses and saves
+   *  one as without a file (kept across restarts while free, moved once when taken); declared, it never moves, and a taken one keeps
+   *  Studio off saying so. */
+  port?: number;
+  /** Extra https origins the UI accepts as Host and Origin, each exactly `https://host[:port]`. */
+  origins: string[];
+  /** Passed into the UI's config as the UI reads them (host.mjs accountLink, machinePageOf, network, noShell). */
+  account?: { url: string; workspace?: string };
+  machinePage?: { studio: string };
+  network?: false | { module: string; binding?: string };
+  noShell?: boolean;
+}
+
+export const STUDIO_ENVIRONMENT_KEYS = ["door", "port", "origins", "account", "machinePage", "network", "noShell"] as const;
+const MAX_FILE_BYTES = 64 * 1024;
+const UNSET = 'rig config set studio.environment_file ""';
+
+const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+
+/** One https origin, exactly as a browser sends it: scheme, host and optional port, nothing else. */
+export function httpsOrigin(v: unknown): string | null {
+  if (typeof v !== "string" || !v) return null;
+  let u: URL;
+  try { u = new URL(v); } catch { return null; }
+  if (u.protocol !== "https:" || u.username || u.password || u.origin !== v) return null;
+  return u.origin;
+}
+
+/** The admission module's file, checked: a regular file (after resolving links), not writable by everyone, owned by `uid` or root,
+ *  and in a folder not writable by everyone (unless sticky). Answers its real path, or a reason it can't be used. */
+export async function checkDoorModule(file: string, uid: number | undefined = process.getuid?.()): Promise<{ ok: true; real: string } | { ok: false; why: string }> {
+  if (!path.isAbsolute(file)) return { ok: false, why: `door must be an absolute path to an ES module, got ${JSON.stringify(file)}` };
+  let real: string;
+  try { real = await fs.realpath(file); } catch { return { ok: false, why: `the door module ${file} can't be read` }; }
+  const st = await fs.stat(real).catch(() => null);
+  if (!st || !st.isFile()) return { ok: false, why: `the door module ${file} isn't a regular file` };
+  if (st.mode & 0o002) return { ok: false, why: `the door module ${file} is writable by every user on this computer` };
+  if (uid !== undefined && st.uid !== uid && st.uid !== 0) return { ok: false, why: `the door module ${file} belongs to another user (it must be this user's or root's)` };
+  const dir = await fs.stat(path.dirname(real)).catch(() => null);
+  if (!dir) return { ok: false, why: `the door module's folder ${path.dirname(real)} can't be read` };
+  if ((dir.mode & 0o002) && !(dir.mode & 0o1000)) return { ok: false, why: `the door module's folder ${path.dirname(real)} is writable by every user on this computer` };
+  return { ok: true, real };
+}
+
+/** Reads and checks a Studio environment file. Unknown keys are ignored, each with one log line. A file that can't be read, isn't a
+ *  JSON object, has no door, or fails any check throws StudioStaysOff with the reason, so Studio stays off rather than start without
+ *  the admission it was set up with. */
+export async function readStudioEnvironment(file: string, { uid = process.getuid?.(), log = (line: string) => console.warn(line) }: {
+  uid?: number; log?: (line: string) => void;
+} = {}): Promise<StudioEnvironment> {
+  const off = (why: string) => new StudioStaysOff(`Studio's environment file (${file}) ${why}, so Studio stays off. Fix the file, or unset it to run the local Studio`, UNSET);
+  if (!path.isAbsolute(file)) throw off("isn't an absolute path");
+  let text: string;
+  try {
+    const st = await fs.stat(file);
+    if (!st.isFile()) throw off("isn't a regular file");
+    if (st.size > MAX_FILE_BYTES) throw off(`is larger than ${MAX_FILE_BYTES} bytes`);
+    text = await fs.readFile(file, "utf8");
+  } catch (error) {
+    if (error instanceof StudioStaysOff) throw error;
+    throw off(`can't be read (${(error as NodeJS.ErrnoException).code ?? (error as Error).message})`);
+  }
+  let raw: unknown;
+  try { raw = JSON.parse(text); } catch { throw off("isn't valid JSON"); }
+  if (!isObject(raw)) throw off("isn't a JSON object");
+  for (const key of Object.keys(raw)) {
+    if (!(STUDIO_ENVIRONMENT_KEYS as readonly string[]).includes(key)) log(`[studio] environment file ${file}: ignoring unknown key ${JSON.stringify(key)}`);
+  }
+
+  if (raw.door === undefined) throw off("names no door (a server hooks module), and Studio never runs from it without one");
+  if (typeof raw.door !== "string") throw off("has a door that isn't a path");
+  const door = await checkDoorModule(raw.door, uid);
+  if (!door.ok) throw off(`has an unusable door: ${door.why}`);
+  const env: StudioEnvironment = { file, door: door.real, origins: [] };
+
+  if (raw.port !== undefined) {
+    if (!Number.isInteger(raw.port) || (raw.port as number) < 1024 || (raw.port as number) > 65535) throw off("has a port that isn't a whole number from 1024 to 65535");
+    env.port = raw.port as number;
+  }
+  if (raw.origins !== undefined) {
+    if (!Array.isArray(raw.origins)) throw off("has origins that aren't a list");
+    for (const o of raw.origins) {
+      const origin = httpsOrigin(o);
+      if (!origin) throw off(`has an origin that isn't exactly https://host[:port] (${JSON.stringify(o)})`);
+      if (!env.origins.includes(origin)) env.origins.push(origin);
+    }
+  }
+  if (raw.account !== undefined) {
+    const a = raw.account;
+    if (!isObject(a) || !httpsUrl(a.url) || (a.workspace !== undefined && typeof a.workspace !== "string")) throw off("has an account that isn't { url: \"https://…\", workspace? }");
+    env.account = { url: a.url as string, ...(typeof a.workspace === "string" ? { workspace: a.workspace } : {}) };
+  }
+  if (raw.machinePage !== undefined) {
+    const m = raw.machinePage;
+    if (!isObject(m) || Object.keys(m).some(k => k !== "studio") || !httpsUrl(m.studio) || (m.studio as string).includes("#")) throw off("has a machinePage that isn't { studio: \"https://…\" }");
+    env.machinePage = { studio: m.studio as string };
+  }
+  if (raw.network !== undefined) {
+    const n = raw.network;
+    if (n === false) env.network = false;
+    else if (isObject(n) && typeof n.module === "string" && /^modules\/[a-z0-9/_-]+\.mjs$/.test(n.module) && !n.module.includes("..")
+      && (n.binding === undefined || typeof n.binding === "string")) env.network = { module: n.module, ...(typeof n.binding === "string" ? { binding: n.binding } : {}) };
+    else throw off("has a network that isn't false or { module: \"modules/….mjs\", binding? }");
+  }
+  if (raw.noShell !== undefined) {
+    if (typeof raw.noShell !== "boolean") throw off("has a noShell that isn't true or false");
+    env.noShell = raw.noShell;
+  }
+  return env;
+}
+
+/** An https URL with no user name or password in it. */
+function httpsUrl(v: unknown): boolean {
+  if (typeof v !== "string") return false;
+  try { const u = new URL(v); return u.protocol === "https:" && !u.username && !u.password; } catch { return false; }
+}

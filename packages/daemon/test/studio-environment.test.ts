@@ -1,0 +1,146 @@
+// A Studio environment file (studio.environment_file) puts a door in front of the managed Studio: a server hooks module the UI and
+// the SDK both load. Without one, the composition is 0.8.0's byte for byte. A file that can't be read or fails a check keeps Studio
+// off with the reason. All data here is invented.
+import { describe, expect, it } from "vitest";
+import { createHash } from "node:crypto";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import net from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { localStudioComposition, type LocalStudioCompositionOptions } from "../src/domain/studio-local-composition.js";
+import { readStudioEnvironment, type StudioEnvironment } from "../src/domain/studio-environment.js";
+import { helperPorts, serverHooksRefusal, StudioStaysOff } from "../src/domain/studio-startup.js";
+
+const options = (): LocalStudioCompositionOptions => ({
+  uiEntry: "/payload/ui/server/host.mjs", uiConfigFile: "/studio/ui.json", uiPort: 24440, sdkPort: 25550,
+  sdkRoot: "/payload/sdk", appsRoot: "/studio/apps", studioDir: "/studio", daemonUrl: "http://127.0.0.1:7433",
+  workspaceName: "machine", ownerName: "owner", ownerTimeZone: "Europe/Paris", lead: "lead@team", roots: { project: "/work" },
+  served: { origins: ["https://machine.example.ts.net"], publicOrigins: [] },
+  bearerToken: "synthetic-operator", terminalBearerToken: "synthetic-terminal", environment: { PATH: "/usr/bin" },
+  signIn: { home: "/studio/data/signin", box: "core-x", agentHome: "/home/owner", codexHome: "/home/owner/.codex",
+    claudeConfigDir: "/home/owner/.claude", tmuxSocket: "openrig-signin-core-x", claude: "/bin/claude", codex: "/bin/codex",
+    gh: "/bin/gh", vercel: "/bin/vercel", ghConfigDir: "/home/owner/.config/gh", vercelDir: "/home/owner/.vercel", agentEnvTokens: [] },
+  onError: () => {},
+});
+const sha = (text: string) => createHash("sha256").update(text).digest("hex");
+
+describe("no environment file: the composition is 0.8.0's", () => {
+  it("studio-ui.json, byte for byte, and the processes' environments", () => {
+    const { uiConfig, runtime } = localStudioComposition(options());
+    // Hashes of v0.8.0's output for these exact options (its studio-ui.json text as Core writes it, and the runtime options as JSON).
+    expect(sha(JSON.stringify(uiConfig, null, 2) + "\n")).toBe("26acb2f64795ebebf8e24cc592b69af7dbe213efc6edb353f23e06db73d27dd2");
+    expect(sha(JSON.stringify(runtime))).toBe("a58d7079b0c222aa75542a0f1fdaf3f6700e9cfe4284701699d8ae423606c57c");
+    expect(uiConfig).not.toHaveProperty("door");
+    expect(runtime.sdkEnvironment).not.toHaveProperty("STUDIO_SERVER_HOOKS");
+  });
+});
+
+describe("with an environment file", () => {
+  const env: StudioEnvironment = { file: "/etc/studio-environment.json", door: "/opt/door/door.mjs", port: 24440,
+    origins: ["https://studio.example.test"], noShell: true, account: { url: "https://account.example.test/a" },
+    machinePage: { studio: "https://studio.example.test/" }, network: false };
+  it("the UI gets the door and settings; the SDK gets the same door as its server hooks", () => {
+    const { uiConfig, runtime } = localStudioComposition({ ...options(), environmentFile: env });
+    expect(uiConfig).toMatchObject({ door: "/opt/door/door.mjs", noShell: true, account: env.account, machinePage: env.machinePage, network: false, port: 24440, frontDoor: "desk" });
+    expect(uiConfig.origins).toEqual(["https://machine.example.ts.net", "https://studio.example.test", "http://127.0.0.1:24440", "http://localhost:24440"]);
+    expect(runtime.sdkEnvironment!.STUDIO_SERVER_HOOKS).toBe("/opt/door/door.mjs");
+    expect(runtime.sdkEnvironment!.STUDIO_ALLOWED_ORIGINS).toContain("https://studio.example.test");
+    expect(runtime.sdkEnvironment!.STUDIO_LOCAL_SERVE_ORIGINS).toBe("https://machine.example.ts.net,https://studio.example.test");
+    // The Apps' sign-in provider takes only loopback here while STUDIO_LOCAL_OWNER=1; it stays as it was.
+    expect(runtime.sdkEnvironment!.SIGNIN_ORIGINS).toBe("http://127.0.0.1:24440,http://localhost:24440");
+  });
+  it("only the keys it names are added", () => {
+    const { uiConfig } = localStudioComposition({ ...options(), environmentFile: { file: "/e.json", door: "/d.mjs", origins: [] } });
+    const base = localStudioComposition(options()).uiConfig as Record<string, unknown>;
+    expect(Object.keys(uiConfig).filter((k) => !(k in base))).toEqual(["door"]);
+  });
+});
+
+describe("reading the environment file", () => {
+  const setup = (door = "export default () => ({ admission: { http() {}, upgrade() {} } });\n") => {
+    const dir = mkdtempSync(join(tmpdir(), "studio-env-"));
+    const doorFile = join(dir, "door.mjs");
+    writeFileSync(doorFile, door); chmodSync(doorFile, 0o644);
+    const write = (value: unknown) => { const f = join(dir, "env.json"); writeFileSync(f, typeof value === "string" ? value : JSON.stringify(value)); return f; };
+    return { dir, doorFile, write };
+  };
+  const quiet = { log: () => {} };
+  const refused = async (file: string, says: string, opts: { uid?: number } = {}) => {
+    const error = await readStudioEnvironment(file, { ...quiet, ...opts }).then(() => null, (e) => e);
+    expect(error).toBeInstanceOf(StudioStaysOff);
+    expect(error.message).toContain(says);
+    expect(error.message).toContain("Studio stays off");
+    expect(error.command).toBe('rig config set studio.environment_file ""');
+  };
+
+  it("a good file: its door (real path), port, origins and settings; unknown keys are logged and ignored", async () => {
+    const { dir, doorFile, write } = setup();
+    const link = join(dir, "door-link.mjs"); symlinkSync(doorFile, link);
+    const lines: string[] = [];
+    const env = await readStudioEnvironment(write({ door: link, port: 24440, origins: ["https://studio.example.test", "https://studio.example.test:8443"], noShell: true, extra: 1 }), { log: (l) => lines.push(l) });
+    expect(env).toMatchObject({ door: realpathSync(doorFile), port: 24440, origins: ["https://studio.example.test", "https://studio.example.test:8443"], noShell: true });
+    expect(lines).toEqual([expect.stringContaining('ignoring unknown key "extra"')]);
+  });
+
+  it("a malformed or unreadable file", async () => {
+    const { dir, write } = setup();
+    await refused(write("{ not json"), "isn't valid JSON");
+    await refused(write("[1]"), "isn't a JSON object");
+    await refused(join(dir, "missing.json"), "can't be read");
+    await refused("relative.json", "isn't an absolute path");
+  });
+
+  it("no door, or a door that can't be used", async () => {
+    const { dir, doorFile, write } = setup();
+    await refused(write({ port: 24440 }), "names no door");
+    await refused(write({ door: "door.mjs" }), "door must be an absolute path");
+    await refused(write({ door: join(dir, "absent.mjs") }), "can't be read");
+    await refused(write({ door: dir }), "isn't a regular file");
+    chmodSync(doorFile, 0o666);
+    await refused(write({ door: doorFile }), "writable by every user");
+    chmodSync(doorFile, 0o644);
+    const owner = statSync(doorFile).uid;
+    if (owner !== 0) await refused(write({ door: doorFile }), "belongs to another user", { uid: owner + 1 });
+    const open = join(dir, "open"); mkdirSync(open); const inOpen = join(open, "door.mjs"); writeFileSync(inOpen, "export default () => ({});\n");
+    chmodSync(inOpen, 0o644); chmodSync(open, 0o777);
+    await refused(write({ door: inOpen }), "folder");
+  });
+
+  it("a bad port, origin or passed-through setting", async () => {
+    const { doorFile, write } = setup();
+    for (const port of [80, 65536, 24440.5, "24440"]) await refused(write({ door: doorFile, port }), "port");
+    for (const origin of ["http://studio.example.test", "https://studio.example.test/", "https://studio.example.test/path", "https://user@studio.example.test", "studio.example.test"])
+      await refused(write({ door: doorFile, origins: [origin] }), "origin");
+    await refused(write({ door: doorFile, origins: "https://studio.example.test" }), "origins that aren't a list");
+    await refused(write({ door: doorFile, noShell: "yes" }), "noShell");
+    await refused(write({ door: doorFile, machinePage: { studio: "http://studio.example.test" } }), "machinePage");
+    await refused(write({ door: doorFile, account: { url: "javascript:alert(1)" } }), "account");
+    await refused(write({ door: doorFile, network: { module: "../x.mjs" } }), "network");
+  });
+});
+
+describe("a declared port", () => {
+  it("is used when free, and never moved when taken: Studio stays off saying so", async () => {
+    const probe = net.createServer(); await new Promise<void>((r) => probe.listen(0, "127.0.0.1", r));
+    const port = (probe.address() as net.AddressInfo).port;
+    await expect(helperPorts(undefined, undefined, undefined, port)).rejects.toBeInstanceOf(StudioStaysOff);
+    await expect(helperPorts(undefined, undefined, undefined, port)).rejects.toThrow(`port ${port}`);
+    await new Promise<void>((r) => probe.close(() => r()));
+    const ports = await helperPorts(undefined, undefined, undefined, port);
+    expect(ports.ui).toBe(port); expect(ports.moved).toBeUndefined(); expect(Math.abs(ports.sdk - port)).toBeGreaterThanOrEqual(64);
+  });
+});
+
+describe("a studio.json that names server hooks", () => {
+  it("is accepted only when it is the environment file's door", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "studio-hooks-"));
+    const door = join(dir, "door.mjs"); writeFileSync(door, "");
+    const real = realpathSync(door);
+    const studioJson = join(dir, "studio.json");
+    expect(await serverHooksRefusal(studioJson, undefined, real)).toBeUndefined();
+    expect(await serverHooksRefusal(studioJson, "door.mjs", real)).toBeUndefined();
+    expect(await serverHooksRefusal(studioJson, door, real)).toBeUndefined();
+    expect(await serverHooksRefusal(studioJson, "other.mjs", real)).toBeInstanceOf(StudioStaysOff);
+    expect((await serverHooksRefusal(studioJson, "door.mjs"))?.message).toContain("isn't the door in studio.environment_file");
+  });
+});

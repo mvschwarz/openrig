@@ -143,8 +143,9 @@ export const SETTINGS_VALID_KEYS = [
   "ui.timezone",
   // The web UI pages and assets are off unless this is true (read at daemon start).
   "ui.enabled",
-  // A sign-in door's settings file for the managed Studio. This release has no sign-in door, so a set value keeps Studio off (with the
-  // reason) rather than run without the sign-in it asks for; read at every Studio start. Default unset: the local owner's Studio.
+  // The managed Studio's environment file: a door (a server hooks module) in front of it and the settings that go with it
+  // (studio-environment.ts), read and checked at every Studio start; one that fails a check keeps Studio off with the reason.
+  // Default unset: the local owner's Studio.
   "studio.environment_file",
   // TUI topology: whether a remote rig's seats may be read through this daemon (off by default).
   "ui.topology_remote_seats",
@@ -1072,7 +1073,7 @@ function seatScaleRigListConstraint(raw: string): void {
 
 const KEY_CONSTRAINTS: Partial<Record<SettingsValidKey, KeyConstraint>> = {
   "studio.environment_file": (raw) => {
-    // A sign-in door's settings file: an absolute path, or "" for none (the ordinary local Studio). Set, Studio stays off.
+    // The managed Studio's environment file: an absolute path, or "" for none (the ordinary local Studio).
     if (raw.trim() && !path.isAbsolute(raw.trim())) throw new Error(`Invalid value for studio.environment_file: an absolute path, or "" for none, got "${raw}"`);
   },
   "skills.core_leave_out": (raw) => {

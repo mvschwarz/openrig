@@ -1,0 +1,105 @@
+# A door in front of Studio
+
+By default, the Studio that OpenRig runs on your computer answers only this computer: whoever reaches its loopback
+port is its owner. A **door** lets you put your own admission in front of it, such as a sign-in, so you can reach it
+through a tunnel or a proxy at an address of your own.
+
+A door is one ES module that follows the Studio SDK's **server hooks** contract (`contract/server-hooks.md` in the
+`@openrig/studio` package). OpenRig loads the same module in both Studio processes:
+
+- **the UI host** (`server/host.mjs`), which serves Studio's pages and API and forwards the apps to the SDK;
+- **the SDK** (`tools/studio.mjs`), which runs the apps, as its `STUDIO_SERVER_HOOKS`.
+
+So one module decides every request and WebSocket upgrade on both.
+
+## Turning it on
+
+Write an environment file and point OpenRig at it:
+
+```sh
+rig config set studio.environment_file /absolute/path/studio-environment.json
+```
+
+```json
+{
+  "door": "/absolute/path/door.mjs",
+  "port": 24440,
+  "origins": ["https://studio.example.net"],
+  "noShell": true
+}
+```
+
+| Key | What it does |
+|---|---|
+| `door` | Required. The absolute path of the door module. It must be a regular file (links are resolved), not writable by every user, owned by the daemon's user or root, in a folder not writable by every user. |
+| `port` | Optional. A stable loopback port for the UI, from 1024 to 65535: the endpoint your tunnel or proxy points at. Without it OpenRig chooses a port, saves it and keeps it while it's free, but moves it if it's taken; a declared port never moves, and if it's taken Studio stays off and says so. Studio still listens on 127.0.0.1 only. |
+| `origins` | Optional. The https addresses people open Studio at, each exactly `https://host` or `https://host:port`. Studio accepts them as Host and Origin. |
+| `account`, `machinePage`, `network` | Optional. Passed into the UI's config as the UI reads them. |
+| `noShell` | Optional. `true` turns off the shell Terminal: its app isn't listed, and `/terminal/` answers that it isn't available on this machine. The agents' own terminals are unaffected. |
+
+Other keys are ignored, with one log line each. OpenRig reads and checks the file every time it starts Studio. If the
+file can't be read, isn't JSON, names no door, or fails any check, **Studio stays off** and its status says why. It
+never starts without the door it was given. Unset the setting to go back to the local Studio.
+
+A `studio.json` that names `serverHooks` is accepted only when it names this same door; any other keeps Studio off.
+
+## Writing a door
+
+The default export is `install(ctx)`, which may be async. It returns admission:
+
+```js
+export default async function install(ctx) {
+  return {
+    describe: "my sign-in",
+    admission: {
+      async http(req, res, next) {
+        const person = await whoIs(req.headers.cookie);
+        if (person) return next({ email: person.email, exp: person.expiresAtSeconds });
+        res.writeHead(302, { location: "/sign-in" });
+        res.end();
+      },
+      async upgrade(req, socket, head, next) {
+        const person = await whoIs(req.headers.cookie);
+        if (person) return next({ email: person.email, exp: person.expiresAtSeconds });
+        socket.end("HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n");
+      },
+    },
+    close() {},
+  };
+}
+```
+
+- **Admit** by calling `next(principal)` with an object. `next()` or `next(null)` admits no one: `403`.
+- **Refuse or redirect** by answering yourself: write the response (a `302` to your sign-in, a `401`) or end the socket.
+- **Fail closed.** If admission throws, rejects, or neither admits nor answers within 2 seconds, the request gets `503`
+  and the upgrade a `503` and a closed socket. Nothing is served on a failure.
+- **Every request** goes through admission, static files and API included, except `GET`/`HEAD /healthz`, which a
+  supervisor must always be able to ask.
+- **Cookies and renewal are yours.** Studio keeps no session of its own. Headers you set on `res` before calling
+  `next` stay on the answer the UI host sends, so set or renew your cookie there.
+- **Check that a change came from your own pages.** Server hooks replace the SDK's loopback gate, so a door that admits
+  by cookie makes its own `Origin` check for changes and upgrades, as the contract says. The UI host also accepts
+  changes only from its own origins.
+
+### The principal
+
+The principal is the contract's: `{ email?, workspace?, access?, exp?, session?, sessions? }`.
+
+- **`email`** is who acts. In the UI host, every write is made as the person registered with OpenRig under that email
+  (`rig gateway human`). An admitted principal with no email, or one no registered person has, is admitted but acts as
+  no one: its writes name no person, and never the machine's configured person instead.
+- **`exp`** (seconds since the epoch) closes the principal's open live connections when it passes.
+- **`sessions`** `{ register(session, onClose) -> unregister }` lets your door end a live connection when a sign-in
+  ends: call `onClose()`. Every later request is asked again, so a door that starts refusing refuses the next one too.
+  The UI host closes the connection outright; it doesn't send a close frame of its own.
+
+### In each process
+
+`install(ctx)` runs once in each process. `ctx` has `env`, `config` (the Studio's `studio.json`), `studioDir`,
+`runtimeDir`, `surfaces()`, `log(line)`, `route(req, res, url, principal)` and
+`upgradeRoute(req, socket, head, principal)`. In the UI host `surfaces()` lists nothing, and the rest of what
+`install` returns (`transformShell`, `place`, `onHealth`, `child`) is used by the SDK only.
+
+The UI host forwards the apps' requests and sockets to the SDK on loopback. Those reach your door a second time with a
+loopback `Host` and the browser's `Origin`, `Cookie` and `Authorization`, so decide by the credentials, not the
+`Host`. A `Set-Cookie` from the SDK's answer isn't passed on; set cookies from the UI host's call.

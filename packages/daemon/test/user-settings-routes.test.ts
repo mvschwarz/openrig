@@ -152,7 +152,7 @@ describe("config routes (User Settings v0)", () => {
     // + 1 output.rebuild_recaps (optional rebuild briefing preview; default 3).
     // + 1 daemon.identity_poll_interval_ms (#3146 the identity reconciler's cadence; applied live, default 5000).
     // + 1 daemon.start_readiness_wait_seconds (#3637 how long a start waits for its child's readiness; default 180).
-    // + 1 studio.environment_file (a sign-in door's settings file; set, Studio stays off; default unset).
+    // + 1 studio.environment_file (the managed Studio's environment file: its door and settings; default unset).
     // + 2 daemon.allowed_hosts, daemon.allowed_origins (the browser boundary's saved allowlists; default empty).
     // + 1 queue.stuck_sweep_max_rows_per_pass (#3635 max candidates per stuck-sweep pass; default 200, 0 = unlimited).
     // + 1 daemon.queue_wait_max_seconds (#4456 queue reads; default 50).

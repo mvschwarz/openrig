@@ -407,26 +407,44 @@ describe("studioUiCapabilities", () => {
   });
 });
 
-// This release has no sign-in door. A studio.environment_file the person set asks for one, so Studio stays off with the reason and
-// the fix, whatever the file holds or whether it exists: never the local owner's Studio in place of the sign-in they set up.
-describe("a configured studio.environment_file (a sign-in door this release doesn't include)", () => {
+// A studio.environment_file is read and checked at every Studio start (studio-environment.ts). One that can't be read or fails a check
+// keeps Studio off with the reason and the fix: never the local owner's Studio in place of the door the person set up. A good one
+// starts Studio with its door in the UI's config.
+describe("a configured studio.environment_file", () => {
   it.each([
-    ["a door file", JSON.stringify({ SIGNIN_MODE: "example" })],
-    ["a missing file", null],
-  ])("%s: the Studio fails with the reason and the fix, and no Studio starts", async (_name, content) => {
+    ["a file with no door", JSON.stringify({ SIGNIN_MODE: "example" }), /names no door/],
+    ["a malformed file", "{ not json", /isn't valid JSON/],
+    ["a missing file", null, /can't be read/],
+  ])("%s: the Studio fails with the reason and the fix, and no Studio starts", async (_name, content, says) => {
     const dir = tempRoot(), file = path.join(dir, "studio-door.json");
     if (content !== null) fs.writeFileSync(file, content, { mode: 0o600 });
     restoreEnv("OPENRIG_STUDIO_ENVIRONMENT_FILE", file);
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
     mocks.startManagedStudio.mockClear();
     const studio = await bootStudio(CAPABLE, ADA, () => {}, { expectReady: false });
     await vi.waitFor(() => expect(studio.entry()?.state).toBe("failed"), { timeout: 10_000 });
     const failed = studio.entry() as { state: string; reason?: string; command?: string };
     expect(failed.reason).toContain(file);
-    expect(failed.reason).toMatch(/no sign-in door, so Studio stays off rather than run without it/);
+    expect(failed.reason).toMatch(says);
+    expect(failed.reason).toMatch(/so Studio stays off/);
     expect(failed.command).toBe('rig config set studio.environment_file ""');
     expect(mocks.startManagedStudio).not.toHaveBeenCalled();
     // Logged once for this reason, not on every retry.
-    expect(errors.mock.calls.filter(([, what]) => typeof what === "string" && what.includes("no sign-in door")).length).toBeLessThanOrEqual(1);
+    expect(errors.mock.calls.filter(([, what]) => typeof what === "string" && what.includes("Studio stays off")).length).toBeLessThanOrEqual(1);
+  });
+
+  it("a good file: Studio starts with its door in the UI's config, and the SDK gets the same module", async () => {
+    const dir = tempRoot(), door = path.join(dir, "door.mjs"), file = path.join(dir, "studio-door.json");
+    fs.writeFileSync(door, "export default () => ({ admission: { http() {}, upgrade() {} } });\n", { mode: 0o644 });
+    fs.writeFileSync(file, JSON.stringify({ door, origins: ["https://studio.example.test"], noShell: true }), { mode: 0o600 });
+    restoreEnv("OPENRIG_STUDIO_ENVIRONMENT_FILE", file);
+    mocks.startManagedStudio.mockClear();
+    const configs: Array<Record<string, unknown>> = [];
+    await bootStudio(CAPABLE, ADA, (config) => configs.push(config));
+    const started = mocks.startManagedStudio.mock.calls.at(-1)![0] as { environmentFile?: { door: string } };
+    expect(started.environmentFile?.door).toBe(fs.realpathSync(door));
+    expect(configs.at(-1)).toMatchObject({ door: fs.realpathSync(door), noShell: true });
+    expect(configs.at(-1)!.origins).toContain("https://studio.example.test");
   });
 });

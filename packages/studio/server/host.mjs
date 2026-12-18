@@ -297,7 +297,11 @@ export function loadConfig(file, env = process.env, { log = (line) => console.lo
     // The network module: which module file (under modules/) and which binding. The browser never names either.
     // false is kept as false: this Studio has no network, so it never discovers Core's bindings; anything else not a module is null.
     network: c.network === false ? false : c.network && typeof c.network.module === "string" && /^modules\/[a-z0-9/_-]+\.mjs$/.test(c.network.module) ? { module: c.network.module, binding: c.network.binding ?? null } : null,
-    // No shell Terminal on this machine: the person has no terminal here, so the page never offers a command to run in one.
+    // The door: a server hooks module (the Studio SDK's contract/server-hooks.md, the same module Core gives the SDK) this host loads
+    // and asks about every request and upgrade but /healthz (doorOf, loadDoor). Absent: no door, everything as before.
+    door: doorOf(c.door),
+    // No shell Terminal on this machine: the person has no terminal here, so the page never offers a command to run in one; the
+    // Terminal app is left out of the apps and /terminal/ answers that it isn't available here.
     noShell: c.noShell === true,
     // The SDK runtime serving the registered apps' pages and their providers (an SDK studio on loopback), proxied behind this origin.
     sdkRuntime: typeof c.sdkRuntime === "string" && /^http:\/\/127\.0\.0\.1:\d+$/.test(c.sdkRuntime) ? c.sdkRuntime : null,
@@ -367,6 +371,110 @@ export function funnelExposure(funnel, ports) {
     return p.handler !== "http" || !markerHolds;
   });
 }
+
+// ---- The door ----
+// A deployment that admits people another way (a sign-in in front of a hosted machine, an optional sign-in for a self-hosted one)
+// names a door: one ES module that follows the Studio SDK's server hooks contract (contract/server-hooks.md), and that Core hands the
+// SDK too (STUDIO_SERVER_HOOKS), so one module decides every request and upgrade on both. This host uses its admission seam only:
+// `install(ctx)` returns { admission: { http(req, res, next), upgrade(req, socket, head, next) }, close? }, and calls next(principal)
+// or answers itself. The rest of what install returns (transformShell, place, onHealth, child) is the SDK's and is ignored here.
+// Without a door none of this runs. See server/door.md.
+
+/** How long admission may take before the request is refused with 503 (it never passes on a timeout). */
+export const DOOR_TIMEOUT_MS = 2000;
+/** The door's path from config: an absolute path, or null when none is named. Anything else refuses to start. */
+export function doorOf(v) {
+  if (v === undefined || v === null) return null;
+  if (typeof v !== "string" || !path.isAbsolute(v)) throw new Error(`door must be an absolute path to a server hooks module (got ${JSON.stringify(v)}): refusing to start`);
+  return v;
+}
+/** The door's file, checked as Core checks it before start: a regular file (links resolved), not writable by every user, owned by
+ *  this user or root, in a folder not writable by every user (unless sticky). Answers its real path; anything else throws. */
+export function checkDoorFile(file, { uid = process.getuid?.(), fsi = fs } = {}) {
+  const bad = (why) => { throw new Error(`the door ${file} ${why}: refusing to start`); };
+  let real; try { real = fsi.realpathSync(file); } catch { bad("can't be read"); }
+  const st = fsi.statSync(real);
+  if (!st.isFile()) bad("isn't a regular file");
+  if (st.mode & 0o002) bad("is writable by every user on this computer");
+  if (uid !== undefined && st.uid !== uid && st.uid !== 0) bad("belongs to another user");
+  const dir = fsi.statSync(path.dirname(real));
+  if ((dir.mode & 0o002) && !(dir.mode & 0o1000)) bad("is in a folder every user on this computer can write");
+  return real;
+}
+/** Loads the door once: checks its file, imports it, calls its default export install(ctx) and checks the answer (admission.http and
+ *  admission.upgrade are functions, close is one if given). Any failure throws, so the host never runs without the door it was given. */
+export async function loadDoor(file, ctx, { check = checkDoorFile } = {}) {
+  const real = check(file);
+  let mod; try { mod = await import(pathToFileURL(real).href); } catch (e) { throw new Error(`the door ${file} couldn't be loaded (${/** @type {any} */ (e)?.message ?? e}): refusing to start`); }
+  if (typeof mod.default !== "function") throw new Error(`the door ${file}: its default export must be install(ctx): refusing to start`);
+  const h = await mod.default(ctx);
+  if (!h || typeof h !== "object" || typeof h.admission?.http !== "function" || typeof h.admission?.upgrade !== "function") throw new Error(`the door ${file}: install() must return { admission: { http, upgrade } }: refusing to start`);
+  if (h.close != null && typeof h.close !== "function") throw new Error(`the door ${file}: close must be a function: refusing to start`);
+  return { file: real, describe: typeof h.describe === "string" && h.describe ? h.describe.slice(0, 200) : real, admission: h.admission, close: h.close ?? (() => {}) };
+}
+/** A principal is any object (the SDK's isPrincipal): next(), next(null) or a non-object admits no one. */
+export const isPrincipal = (p) => p !== null && typeof p === "object";
+/** The person a principal names, for acting as them: its email (contract: optional), trimmed and lowercased, or null. */
+export const principalEmail = (p) => (isPrincipal(p) && typeof p.email === "string" && /^[^\s@]{1,200}@[^\s@]{1,200}$/.test(p.email.trim()) ? p.email.trim().toLowerCase() : null);
+const DOOR_WORDS = { 403: "This machine isn't open to you.", 503: "This machine's sign-in isn't answering just now. Try again in a moment." };
+const doorRefusal = (req, res, code) => {
+  res.setHeader("x-openrig-refused", "door");
+  return isPageLoad(req) ? page(res, code, DOOR_WORDS[code]) : json(res, code, { ok: false, why: DOOR_WORDS[code], reason: code === 403 ? "door_refused" : "door_unavailable" });
+};
+/** Asks the door about one request. Resolves the principal when admission calls next(principal); null when it answered the request
+ *  itself (a redirect, a 401...), or when this host refused: next() without a principal is 403; a throw, a rejection or no answer in
+ *  `ms` is 503. Never admits on a failure. */
+export function admitHttp(door, req, res, ms = DOOR_TIMEOUT_MS) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (v) => { if (settled) return; settled = true; clearTimeout(timer); res.off("close", gone); resolve(v); };
+    const gone = () => done(null);   // admission answered (or the client went away)
+    const refuse = (code) => {
+      if (settled) return;
+      if (!res.headersSent && !res.writableEnded) { try { doorRefusal(req, res, code); } catch { res.destroy(); } }
+      done(null);
+    };
+    // Out of time: refused, unless admission has already begun its own answer, which is then its to finish.
+    const timer = setTimeout(() => (res.headersSent ? done(null) : refuse(503)), ms);
+    res.once("close", gone);
+    Promise.resolve().then(() => door.admission.http(req, res, (p) => (isPrincipal(p) ? done(p) : refuse(403)))).catch(() => refuse(503));
+  });
+}
+const refuseSocket = (socket, status) => { if (socket.destroyed || socket.writableEnded) return; try { socket.end(`HTTP/1.1 ${status}\r\nx-openrig-refused: door\r\nconnection: close\r\ncontent-length: 0\r\n\r\n`); } catch { socket.destroy(); } };
+/** The same for a WebSocket upgrade: the principal, or null when admission ended the socket itself or this host refused it (403 for
+ *  no principal, 503 for a throw, a rejection or no answer in `ms`). */
+export function admitUpgrade(door, req, socket, head, ms = DOOR_TIMEOUT_MS) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (v) => { if (settled) return; settled = true; clearTimeout(timer); socket.off("close", gone); resolve(v); };
+    const gone = () => done(null);
+    const refuse = (status) => { if (settled) return; refuseSocket(socket, status); done(null); };
+    const timer = setTimeout(() => refuse("503 Service Unavailable"), ms);
+    socket.once("close", gone);
+    Promise.resolve().then(() => door.admission.upgrade(req, socket, head, (p) => (isPrincipal(p) ? done(p) : refuse("403 Forbidden")))).catch(() => refuse("503 Service Unavailable"));
+  });
+}
+/** Keeps an admitted live connection only while the principal's sign-in lasts, as the contract's tunnels do: closed at `exp` (seconds),
+ *  and when `sessions.register(session, onClose)` calls onClose (its unregister runs when the connection ends). The connection is
+ *  closed outright (this host passes bytes through and doesn't frame a 4001 close of its own). False when it may not open at all:
+ *  `exp` already past or not a number, or a register that throws. A principal with neither keeps the connection as before. */
+export function holdSession(socket, principal, now = Date.now) {
+  if (principal?.exp !== undefined && principal?.exp !== null) {
+    const left = Number(principal.exp) * 1000 - now();
+    if (!Number.isFinite(left) || left <= 0) return false;
+    const t = setTimeout(() => socket.destroy(), Math.min(left, 2 ** 31 - 1));
+    socket.once("close", () => clearTimeout(t));
+  }
+  const sessions = principal?.sessions;
+  if (sessions && typeof sessions.register === "function") {
+    let unregister;
+    try { unregister = sessions.register(principal.session, () => socket.destroy()); } catch { return false; }
+    socket.once("close", () => { try { if (typeof unregister === "function") unregister(); } catch { /* the session's own bookkeeping */ } });
+  }
+  return true;
+}
+/** No shell Terminal on this machine (noShell): what /terminal/ answers. */
+export const NO_SHELL = "A shell terminal isn't available on this machine.";
 
 // Who is asking: one trusted boundary. Whoever reaches this host through its allowed Host,
 // with writes from Studio's own page, IS the primary user (the primary terminal user); there is no local sign-in.
@@ -517,6 +625,7 @@ export function registeredApps(cfg, readFile = (f) => fs.readFileSync(f, "utf8")
   if (kept.has("setup")) for (const id of SETUP_OPENS) if (enabled.has(id)) kept.add(id);
   for (const id of Array.isArray(studio.apps) ? studio.apps : []) {
     if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(String(id))) continue;
+    if (cfg.noShell === true && id === "terminal") continue;   // no shell Terminal on this machine: its app isn't listed or framed
     let m = null, unreadable = false, fromExtension = false;
     for (const root of roots) {
       let raw;
@@ -1142,13 +1251,26 @@ export function deliveredBlocks(text, { person = null } = {}) {
   return out;
 }
 
-export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files = null, network = undefined, places = null, now = Date.now, configFile = null, reloader = null, addHuman: addHumanOpt = null, onRoots = null, fullName: fullNameOpt = null } = {}) {
+export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files = null, network = undefined, places = null, now = Date.now, configFile = null, reloader = null, addHuman: addHumanOpt = null, onRoots = null, fullName: fullNameOpt = null, door: doorOpt = null } = {}) {
   // A new lead, customer seat, owner or set of human principals in the config file applies without a restart (configReloader).
   const reloadConfig = reloader ?? configReloader(cfg, configFile, { onRoots });
   // This Studio has no sign-in: "desk" is its only mode. A config that names another one never gets here (loadConfig refuses it);
   // a host built without loadConfig refuses the same way.
   if (cfg.frontDoor !== undefined && cfg.frontDoor !== null && cfg.frontDoor !== "desk") throw new Error(`${NO_SIGNIN} (frontDoor is ${JSON.stringify(cfg.frontDoor)})`);
   const reloadLead = () => reloadConfig();
+  // The door, loaded once before anything is served (loadDoor): a door that can't be loaded stops the host, never a host without it.
+  // ctx is the SDK contract's install(ctx): route and upgradeRoute serve an already admitted request here, for a door with a listener
+  // of its own. This host composes no SDK surfaces, so surfaces() lists none.
+  const doorCtx = {
+    env: process.env, config: (() => { try { return cfg.studioDir ? JSON.parse(fs.readFileSync(path.join(cfg.studioDir, "studio.json"), "utf8")) : {}; } catch { return {}; } })(),
+    studioDir: cfg.studioDir ?? null, runtimeDir: cfg.studioDir ? path.join(cfg.studioDir, ".runtime") : null, surfaces: () => [],
+    log: (/** @type {string} */ line) => console.log(`studio-ui: door: ${String(line).slice(0, 500)}`),
+    route: (req, res, _url, principal) => { if (!isPrincipal(principal)) return json(res, 403, { ok: false, why: DOOR_WORDS[403] }); req.openrigPrincipal = principal; return serveAdmitted(req, res); },
+    upgradeRoute: (req, socket, head, principal) => { if (!isPrincipal(principal) || !holdSession(socket, principal)) return refuseSocket(socket, "403 Forbidden"); req.openrigPrincipal = principal; return upgradeAdmitted(req, socket, head); },
+  };
+  const theDoor = cfg.door ? await (doorOpt ?? loadDoor)(cfg.door, doorCtx) : null;
+  if (theDoor) console.log(`studio-ui: door: ${theDoor.describe}`);
+  const doorMs = Number.isFinite(cfg.doorTimeoutMs) && cfg.doorTimeoutMs > 0 ? cfg.doorTimeoutMs : DOOR_TIMEOUT_MS;
   const archive = createArchive(cfg);
   // A Work slice's folder for "Ask about": {root id, relative path} -> its absolute path inside that root (null if it isn't one), and back.
   // No "(", ")" or line breaks, so the reference line reads back exactly.
@@ -1856,7 +1978,14 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // Who is who: with no sign-in, every request that reaches this host is this computer's owner on its own page. There's no verified
   // e-mail; the configured person or Core's only person stands for them.
   // personOf: who this request is shown as (the person pick is a VIEW and may set it). actorOf: who it acts as.
-  const actorOf = async (_req) => {
+  const actorOf = async (req) => {
+    // Behind a door, the acting person is the one it admitted, never the configured one: the registered person whose email is the
+    // principal's (Core's people list), else no one (the request is still admitted; its writes name no person).
+    if (theDoor) {
+      const email = principalEmail(req?.openrigPrincipal);
+      const h = email ? (await humans())?.find((x) => typeof x.email === "string" && x.email.trim().toLowerCase() === email) : null;
+      return { id: h?.id ?? null, source: "door" };
+    }
     const list = await humans();
     if (cfg.person) return { id: cfg.person, source: "config" };
     if (list && list.length === 1) return { id: list[0].id, source: "only" };
@@ -2723,6 +2852,16 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       }
       return json(res, 403, { ok: false, why: "This machine isn't open here." });
     }
+    // The door decides every request past this point: static files, Studio's API and the apps alike. Only /healthz is answered before it.
+    if (theDoor) {
+      const principal = await admitHttp(theDoor, req, res, doorMs);
+      if (!principal) return;
+      req.openrigPrincipal = principal;
+    }
+    return serveAdmitted(req, res);
+  };
+  /** Everything an admitted request reaches (behind a door, req.openrigPrincipal is who it admitted). */
+  const serveAdmitted = async function serveAdmitted(req, res) {
     const url = new URL(req.url, "http://x"), p = url.pathname;
     if (p.startsWith("/api/studio/agent-write/") && !req.headers?.upgrade) return agentWrite(req, res, url);
     if (p === REACH_PATH && !req.headers?.upgrade) {
@@ -2733,6 +2872,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       if (bad) return json(res, 403, { ok: false, why: bad });
       return serveReach(req, res, () => reach.ids());
     }
+    // No shell Terminal here (noShell): the Terminal app's pages answer that, plainly, and never reach the SDK.
+    if (cfg.noShell === true && p.startsWith("/terminal/")) return isPageLoad(req) ? page(res, 404, NO_SHELL) : json(res, 404, { ok: false, why: NO_SHELL });
     if (cfg.sdkRuntime && SDK_PATH.test(p)) {
       // An app page only if this Studio's catalog frames it: a classic surface the runtime still ships (Requests,
       // Home) is never reachable through this host, even when enabled there. The pages' own assets and /api calls pass as before.
@@ -2869,9 +3010,11 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         // sends them to human@host then), and an answer is recorded as human@host, never refused for want of a person to choose.
         const unregistered = Array.isArray(people) && people.length === 0 && !entityId;
         const configured = /^[a-z0-9][a-z0-9._-]{0,79}@[a-z0-9][a-z0-9-]{0,79}$/.test(String(cfg.customer ?? "")) ? cfg.customer : null;
-        const actorSession = !actorEntityId && configured ? configured : unregistered && !actorEntityId ? UNATTRIBUTED_PERSON : null;
+        // Behind a door, who acts is the admitted person or no one: never the configured seat or Core's unattributed person instead.
+        const actorSession = theDoor ? null : !actorEntityId && configured ? configured : unregistered && !actorEntityId ? UNATTRIBUTED_PERSON : null;
+        const admittedEmail = theDoor ? principalEmail(req.openrigPrincipal) : null;
         const viewId = entityId ?? (unregistered ? UNATTRIBUTED_VIEW : null);
-        const v = { ...viewer, ownerName: cfg.owner?.name ? String(cfg.owner.name) : null, entityId: viewId, viewEntityId: viewId, ...(unregistered && viewId === UNATTRIBUTED_VIEW ? { unattributed: true } : {}), actorEntityId, actorSession, actorLocal: true, name: people?.find((h) => h.id === viewId)?.name ?? null, people: (people ?? []).map(({ id, name }) => ({ id, name })),
+        const v = { ...viewer, ownerName: cfg.owner?.name ? String(cfg.owner.name) : null, entityId: viewId, viewEntityId: viewId, ...(unregistered && viewId === UNATTRIBUTED_VIEW ? { unattributed: true } : {}), actorEntityId, actorSession, actorLocal: !theDoor, ...(admittedEmail ? { admittedEmail } : {}), name: people?.find((h) => h.id === viewId)?.name ?? null, people: (people ?? []).map(({ id, name }) => ({ id, name })),
           // People the config hides from the people read (routing-only entities): a place that lists people to choose drops them too.
           ...(cfg.hiddenPeople?.length ? { hiddenPeople: [...cfg.hiddenPeople] } : {}) };
         // A network agent's listed name for Work's titles, never its address. With the connection Core's row records (its requester's or
@@ -3552,7 +3695,18 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     // An agent opens apps over plain requests only: no terminal, no Herdr socket, no shell.
     if (isAgentRequest(req)) { try { socket.end("HTTP/1.1 403 Forbidden\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"); } catch { socket.destroy(); } return; }
     if (!(await door(req))) { try { socket.end(`HTTP/1.1 403 Forbidden\r\n${req.openrigRefusal ? `x-openrig-refused: ${req.openrigRefusal}\r\n` : ""}connection: close\r\ncontent-length: 0\r\n\r\n`); } catch { socket.destroy(); } return; }
+    // Every live connection goes through the door too, and stays open only while the principal's sign-in lasts (holdSession).
+    if (theDoor) {
+      const principal = await admitUpgrade(theDoor, req, socket, head, doorMs);
+      if (!principal) return;
+      if (!holdSession(socket, principal)) return refuseSocket(socket, "403 Forbidden");
+      req.openrigPrincipal = principal;
+    }
+    return upgradeAdmitted(req, socket, head);
+  };
+  const upgradeAdmitted = (req, socket, head) => {
     const p = new URL(req.url, "http://x").pathname;
+    if (cfg.noShell === true && p === "/terminal/ws") return refuseSocket(socket, "404 Not Found");
     return p === "/team/ws" ? team(req, socket, head) : p === "/terminal/ws" ? shell(req, socket, head) : terminal(req, socket, head);
   };
   // Needs you reaches the person (needs-notify.mjs): with Core's network binding, the questions waiting on this machine's person are mailed
@@ -3560,7 +3714,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   let stopNotify = () => {};
   const needsNotify = { start: () => { if (cfg.needsNotify === false || !coreNet || typeof net?.notifyOwner !== "function" || !cfg.dataDir) return;
     stopNotify = startNotify({ cfg, get: (p) => daemon(p), net, prompts: () => promptsOf((p) => daemon(p)) }); }, stop: () => stopNotify() };
-  handler.door = door; handler.reach = reach; handler.pressDuties = duties; handler.needsNotify = needsNotify; handler.close = () => { reach.stop(); duties.stop(); needsNotify.stop(); };
+  handler.door = door; handler.reach = reach; handler.pressDuties = duties; handler.needsNotify = needsNotify; handler.close = () => { reach.stop(); duties.stop(); needsNotify.stop(); if (theDoor) Promise.resolve().then(() => theDoor.close()).catch(() => {}); };
   return handler;
 }
 
@@ -3606,6 +3760,9 @@ export const SDK_ROOT_FILES = Object.freeze(["/signal.js", "/file-viewer.js", "/
 export const SDK_PATH = /^\/(team\/|terminal\/|surfaces\/[A-Za-z0-9._-]+\.html|vendor\/|[a-z0-9-]+-assets\/|api\/(?:studio\/place$|(?!(?:studio|places|live)\/))|(?:signal|file-viewer)\.js$|(?:surfaces|canvas-license)\.json$)/;
 // Request headers a forward may carry: plain request metadata only. x-openrig-conversation is a conversation key, not an identity.
 export const SDK_FORWARD = ["accept", "accept-language", "content-type", "range", "if-none-match", "if-modified-since", "origin", "x-openrig-conversation"];
+// Behind a door the SDK loads the same door and asks it again (contract/server-hooks.md), so the credentials a door reads go on too: the
+// browser's cookie and Authorization, nothing else. Without a door, never: the loopback SDK takes no one's credentials.
+export const SDK_DOOR_FORWARD = Object.freeze([...SDK_FORWARD, "cookie", "authorization"]);
 /** Headers for a forward, from an allowlist: one string value per allowed name (a repeated header is dropped, never joined). */
 export function forwardHeaders(req, allow) {
   const out = {}, distinct = req.headersDistinct || {};
@@ -3650,7 +3807,7 @@ async function sdkProxy(req, res, cfg, url, viewer, guard = (r, o) => requestGua
   if (ACCOUNTS_CALL.test(url.pathname) && appListed(cfg, "accounts") === false) return json(res, 404, { ok: false, why: "Sign-ins is turned off on this machine.", kind: ACCOUNTS_OFF });
   // Built from an allowlist: nothing identity-shaped from the client passes, and no cookie at all. Our loopback owner is never an SDK
   // sign-in.
-  const headers = forwardHeaders(req, SDK_FORWARD);
+  const headers = forwardHeaders(req, cfg.door ? SDK_DOOR_FORWARD : SDK_FORWARD);
   const body = req.method === "GET" || req.method === "HEAD" ? undefined : await readBody(req, 4 * 1024 * 1024).catch(() => null);
   if (body === null) return json(res, 413, { ok: false, why: "That request is too large." });
   let r; try {
@@ -3692,13 +3849,15 @@ function sdkSocket(cfg, wsPath, connect, whoIs) {
     const key = String(req.headers["sec-websocket-key"] ?? ""); if (!/^[A-Za-z0-9+/=]{16,40}$/.test(key)) return refuse(socket, 400, "Bad Request");
     const origin = typeof req.headers.origin === "string" ? req.headers.origin : "";
     const proto = typeof req.headers["sec-websocket-protocol"] === "string" && /^[A-Za-z0-9 ,._-]{1,200}$/.test(req.headers["sec-websocket-protocol"]) ? req.headers["sec-websocket-protocol"] : "";
+    // Behind a door, the SDK asks the same door about this socket: its cookie and Authorization go on (one value each, as for requests).
+    const creds = cfg.door ? Object.entries(forwardHeaders(req, ["cookie", "authorization"])).map(([k, v]) => `${k}: ${v}\r\n`).join("") : "";
     if (socket.destroyed) return;
     const d = new URL(cfg.sdkRuntime);
     const up = connect(Number(d.port || 80), d.hostname);
     up.on("connect", () => {
       if (socket.destroyed) return up.destroy();
       up.write(`GET ${wsPath} HTTP/1.1\r\nHost: ${d.host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n`
-        + `${origin ? `Origin: ${origin}\r\n` : ""}${proto ? `Sec-WebSocket-Protocol: ${proto}\r\n` : ""}\r\n`);
+        + `${origin ? `Origin: ${origin}\r\n` : ""}${proto ? `Sec-WebSocket-Protocol: ${proto}\r\n` : ""}${creds}\r\n`);
       if (head?.length) up.write(head);
       up.pipe(socket); socket.pipe(up);
     });

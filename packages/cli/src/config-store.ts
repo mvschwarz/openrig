@@ -559,8 +559,8 @@ export const VALID_KEYS = [
   "ui.preview.default_lines",
   "ui.timezone",
   "ui.enabled",
-  // A sign-in door's settings file for the managed Studio. This release has no sign-in door, so a set value keeps Studio off (with the
-  // reason) rather than run without the sign-in it asks for; read at every Studio start. Default unset: the local owner's Studio.
+  // The managed Studio's environment file: a door (a server hooks module) in front of it and its settings, read and checked at every
+  // Studio start; one that fails a check keeps Studio off with the reason. Default unset: the local owner's Studio.
   "studio.environment_file",
   "ui.topology_remote_seats",
   // The legacy web client's cap on simultaneously-live terminals. The daemon store
@@ -1226,7 +1226,7 @@ function retryInteger(max: number) {
 
 const KEY_CONSTRAINTS: Partial<Record<ValidKey, (raw: string, coerced: string | number | boolean) => void>> = {
   "studio.environment_file": (raw) => {
-    // Require sign-in: the managed Studio's door settings. An absolute path, or "" for none (the ordinary local Studio).
+    // The managed Studio's environment file (its door and settings). An absolute path, or "" for none (the ordinary local Studio).
     if (raw.trim() && !isAbsolute(raw.trim())) throw new Error(`Invalid value for studio.environment_file: an absolute path, or "" for none, got "${raw}"`);
   },
   "skills.core_leave_out": (raw) => {

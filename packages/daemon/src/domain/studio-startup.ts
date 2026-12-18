@@ -11,6 +11,7 @@ import { studioTeamPlan } from "./studio-team-terminal.js";
 import { NO_SERVED_ORIGINS, type ServedOrigins } from "./studio-origins.js";
 import { studioMovedLine } from "./operator-guidance-notice.js";
 import type { AppDeps } from "../server.js";
+import type { StudioEnvironment } from "./studio-environment.js";
 
 type StudioEntry = NonNullable<AppDeps["studioEntry"]>;
 
@@ -95,8 +96,11 @@ const randomStudioPort = () => STUDIO_PORT_RANGE.low + Math.floor(Math.random() 
 // free, so the browser's address stays. When either is taken (an install from before this range saved its port where
 // outgoing connections take theirs), the UI moves once to a fresh pair and `moved` names the port it left, so the start never
 // fails on it. A later bind race is a startup failure, never a probe of somebody else's helper.
+// A fixed UI port (an environment file's `port`: a stable, declared endpoint a fixed tunnel or proxy points at) is never moved: taken,
+// it throws StudioStaysOff and Studio stays off saying so, where a saved port would move. Only that port is held for the UI (its Files
+// child is on a private socket now, not port + 1), and the SDK's pair is chosen away from it.
 export async function helperPorts(preferred?: number, open: (port: number) => Promise<HeldPort> = holdLoopback,
-  pick: () => number = randomStudioPort): Promise<{ ui: number; sdk: number; moved?: number }> {
+  pick: () => number = randomStudioPort, fixed?: number): Promise<{ ui: number; sdk: number; moved?: number }> {
   const held: HeldPort[] = [];
   const listen = async (port: number): Promise<number> => { const at = await open(port); held.push(at); return at.port; };
   const free = async (port: number): Promise<boolean> => {
@@ -112,6 +116,10 @@ export async function helperPorts(preferred?: number, open: (port: number) => Pr
     throw new Error("Could not allocate Studio's ports");
   };
   try {
+    if (fixed !== undefined) {
+      if (!(await free(fixed))) throw new StudioStaysOff(`Studio's port ${fixed} (the environment file's port) is in use by another program, so Studio stays off. Free that port, or choose another in the environment file`);
+      return { ui: fixed, sdk: await pair(fixed) };
+    }
     if (preferred !== undefined) {
       if (await free(preferred) && await free(preferred + 1)) return { ui: preferred, sdk: await pair(preferred) };
       const ui = await pair();
@@ -134,6 +142,9 @@ export interface ManagedStudioOptions extends Omit<LocalStudioCompositionOptions
   writingRoot?: string;
   /** Puts a folder in its own Git repository; injectable for tests. Default: `git init --quiet <folder>`. */
   gitInit?: (folder: string) => Promise<void>;
+  /** A checked environment file (studio.environment_file, readStudioEnvironment): an admission door in front of the UI, and the
+   *  settings that go with it. Absent: the local Studio, exactly as without one. */
+  environmentFile?: StudioEnvironment;
   signal?: AbortSignal;
 }
 
@@ -216,34 +227,33 @@ export function studioAddress(uiUrl: string): string {
   return uiUrl;
 }
 
-/** Studio doesn't start because the person asked for sign-in in front of it, and this release has no sign-in door: a configured
- *  `studio.environment_file`, or a workspace `studio.json` that names a server hooks module. Studio stays off rather than run
- *  without the admission the person set up; the reason says what to change. */
-export class StudioSignInNotIncluded extends Error {
+/** Studio doesn't start because of how admission in front of it is set up: an environment file (studio.environment_file) that
+ *  can't be read or fails a check (studio-environment.ts), its fixed port taken, or a workspace `studio.json` that names SDK server
+ *  hooks. Studio stays off rather than run without the admission the person set up; the reason says what to change. */
+export class StudioStaysOff extends Error {
   constructor(message: string, readonly command?: string) { super(message); }
 }
 
-/** A configured studio.environment_file asks for a sign-in door in front of this Studio: the refusal, or none when it's unset. */
-export function environmentFileRefusal(file: string): StudioSignInNotIncluded | undefined {
-  const value = file.trim();
-  if (!value) return undefined;
-  return new StudioSignInNotIncluded(`studio.environment_file is set (${value}): it asks for a sign-in door in front of this Studio, and this OpenRig release has no sign-in door, so Studio stays off rather than run without it. To run the local Studio on this computer, unset it`, 'rig config set studio.environment_file ""');
-}
-
-/** A workspace studio.json that names a server hooks module asks for a sign-in door this release doesn't include: the refusal, or
- *  none when it names none. The SDK would refuse to start without the module; this says why first. */
-export function serverHooksRefusal(studioJson: string, serverHooks: unknown): StudioSignInNotIncluded | undefined {
+/** A workspace studio.json that names a server hooks module: the refusal, or none. Core's managed Studio takes its server hooks
+ *  from the checked environment file (its door, given to the SDK as STUDIO_SERVER_HOOKS and loaded by the UI the same way), so a
+ *  studio.json serverHooks is accepted only when it is that same module (`door`, a real path). Any other, or one with no environment
+ *  file, was never checked: Studio stays off rather than run an unchecked admission (the SDK reads studio.json's before Core's). */
+export async function serverHooksRefusal(studioJson: string, serverHooks: unknown, door?: string): Promise<StudioStaysOff | undefined> {
   if (typeof serverHooks !== "string" || !serverHooks.trim()) return undefined;
-  return new StudioSignInNotIncluded(`This Studio's studio.json (${studioJson}) names a server hooks module (serverHooks: ${serverHooks}), a sign-in door this OpenRig release doesn't include, so Studio stays off rather than run without it. To run the local Studio on this computer, remove serverHooks from that file`);
+  if (door) {
+    const named = path.resolve(path.dirname(studioJson), serverHooks.replace(/^~(?=\/)/, process.env.HOME ?? "~"));
+    if (await fs.realpath(named).then(real => real === door, () => false)) return undefined;
+  }
+  return new StudioStaysOff(`This Studio's studio.json (${studioJson}) names a server hooks module (serverHooks: ${serverHooks}) that isn't the door in studio.environment_file, so Studio stays off rather than run an admission Core hasn't checked. Name it as the environment file's door, or remove serverHooks from that file`);
 }
 
 /** Core's health entry for a ready Studio: `url` is where a person opens it (studioAddress), and `upstream` is the running UI's own
  *  loopback address. Only a ready entry names them, so a starting, failed or stopping one never points at an address that may be gone. */
-export function studioReadyEntry(uiUrl: string, launched: { mode: "local"; apps: { version: string | null } }): StudioEntry {
+export function studioReadyEntry(uiUrl: string, launched: { mode: "local" | "door"; apps: { version: string | null } }): StudioEntry {
   return { state: "ready", url: studioAddress(uiUrl), upstream: uiUrl, ...launched };
 }
 
-export async function startManagedStudio(options: ManagedStudioOptions): Promise<StudioRuntime & { notice?: string; movedFrom?: number; served: ServedOrigins; apps: { version: string | null; root: string | null } }> {
+export async function startManagedStudio(options: ManagedStudioOptions): Promise<StudioRuntime & { notice?: string; movedFrom?: number; served: ServedOrigins; apps: { version: string | null; root: string | null }; door: boolean }> {
   options.signal?.throwIfAborted();
   const runtimeDir = path.join(options.studioDir, ".runtime/core");
   await fs.mkdir(runtimeDir, { recursive: true });
@@ -259,7 +269,8 @@ export async function startManagedStudio(options: ManagedStudioOptions): Promise
   } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   // Keep the browser origin through daemon restarts while its pair is free; a taken pair moves the UI once (helperPorts), and
   // the person is told the new address.
-  const ports = await helperPorts(preferred);
+  const door = options.environmentFile;
+  const ports = await helperPorts(preferred, undefined, undefined, door?.port);
   const moved = ports.moved !== undefined ? studioMovedLine(`http://127.0.0.1:${ports.ui}`) : undefined;
   if (moved) console.log(`[studio] ${moved} (its saved port ${ports.moved} was in use)`);
   // A new Studio also gets its writing folder among its roots; an existing one keeps the roots it has.
@@ -300,8 +311,8 @@ export async function startManagedStudio(options: ManagedStudioOptions): Promise
     const config = JSON.parse(await fs.readFile(studioJson, "utf8")) as {
       appsRoot: string; roots?: Record<string, string>; serverHooks?: unknown;
     };
-    // A server hooks module named in studio.json is a sign-in door this release doesn't include: never start this Studio without it.
-    const hooksRefusal = serverHooksRefusal(studioJson, config.serverHooks);
+    // A server hooks module named in studio.json that isn't the environment file's door: never start this Studio without it.
+    const hooksRefusal = await serverHooksRefusal(studioJson, config.serverHooks, door?.door);
     if (hooksRefusal) throw hooksRefusal;
     const sdkRoot = await fs.realpath(path.join(options.studioDir, ".studio-release/current/studioSdk"));
     // A read that fails here starts Studio on loopback alone; Core's later check adds the Serve addresses once it can read them.
@@ -316,7 +327,7 @@ export async function startManagedStudio(options: ManagedStudioOptions): Promise
     await writeStudioUiConfig(uiConfigFile, composition.uiConfig);
     const apps = await launchedApps(config.appsRoot, options.studioDir);
     const runtime = await startStudioRuntime({ ...composition.runtime, signal: options.signal });
-    return Object.assign(runtime, { served, apps }, notice ? { notice } : {}, ports.moved !== undefined ? { movedFrom: ports.moved } : {});
+    return Object.assign(runtime, { served, apps, door: !!door }, notice ? { notice } : {}, ports.moved !== undefined ? { movedFrom: ports.moved } : {});
   } catch (error) {
     // Studio's own start failing after a rollback still says Core rolled it back; the error keeps its class and cleanup.
     if (notice && error instanceof Error) Object.assign(error, { notice });

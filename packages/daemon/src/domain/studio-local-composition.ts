@@ -5,6 +5,7 @@ import type { StudioRuntimeOptions } from "./studio-runtime.js";
 import type { StudioTeamListener } from "./studio-team-terminal.js";
 import { funnelsReaching, previewSlotPorts, type ServedOrigins } from "./studio-origins.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
+import type { StudioEnvironment } from "./studio-environment.js";
 
 export interface LocalStudioCompositionOptions {
   uiEntry: string;
@@ -65,6 +66,9 @@ export interface LocalStudioCompositionOptions {
     vercelDir: string;
   };
   onError: (error: Error) => void;
+  /** A checked environment file (studio-environment.ts): its door goes to both the UI (studio-ui.json `door`) and the SDK
+   *  (STUDIO_SERVER_HOOKS), and its settings into the UI's config. Absent: both are exactly the local Studio's. */
+  environmentFile?: StudioEnvironment;
 }
 
 /** Shipped apps need the catalog's explicit keep selection as well as SDK activation. This is a new Studio's
@@ -160,6 +164,17 @@ export function studioOwnerTimeZone(store: Pick<SettingsStore, "resolveOne" | "c
   }
 }
 
+/** The UI config keys an environment file adds: its door, then each setting it names (host.mjs loadConfig reads each). */
+export function environmentFileUiConfig(env: StudioEnvironment): Record<string, unknown> {
+  return {
+    door: env.door,
+    ...(env.account ? { account: env.account } : {}),
+    ...(env.machinePage ? { machinePage: env.machinePage } : {}),
+    ...(env.network !== undefined ? { network: env.network } : {}),
+    ...(env.noShell === true ? { noShell: true } : {}),
+  };
+}
+
 /** Builds instance configuration; it neither writes files nor changes an account or provider. */
 export function localStudioComposition(options: LocalStudioCompositionOptions) {
   const uiUrl = `http://127.0.0.1:${options.uiPort}`;
@@ -170,11 +185,13 @@ export function localStudioComposition(options: LocalStudioCompositionOptions) {
   // lists it after Serve.
   const served = options.served ?? { origins: [], publicOrigins: [] };
   const loopback = [uiUrl, `http://localhost:${options.uiPort}`];
-  // Nothing in front of this Studio asks who a request comes from (there's no sign-in door), so a Funnel address, which is the
-  // public internet, is never one the UI or the SDK takes, for the UI or for a preview slot. publicOrigins still names them,
+  // Without a door nothing in front of this Studio asks who a request comes from, and a door doesn't change this rule: a Funnel
+  // address, which is the public internet, is never one the UI or the SDK takes, for the UI or for a preview slot. publicOrigins still names them,
   // for diagnosis.
   const admitted = (s: { origins: string[]; publicOrigins: string[] }) => s.origins.filter((origin) => !s.publicOrigins.includes(origin));
-  const origins = [...new Set([...admitted(served), ...loopback])];
+  // An environment file's own https origins (the addresses its door admits people at) come after Serve's; none without one.
+  const doorOrigins = options.environmentFile?.origins ?? [];
+  const origins = [...new Set([...admitted(served), ...doorOrigins, ...loopback])];
   const originList = origins.join(",");
   const loopbackList = loopback.join(",");
   const sdkUrl = `http://127.0.0.1:${options.sdkPort}`;
@@ -206,6 +223,9 @@ export function localStudioComposition(options: LocalStudioCompositionOptions) {
       const local = `http://127.0.0.1:${port}`;
       return { port, origin: local, origins: [local, ...admitted(served.slots?.[port] ?? { origins: [], publicOrigins: [] })] };
     }) },
+    // An environment file's door (a server hooks module the UI loads, as the SDK does, for every request and upgrade) and the
+    // settings that go with it, as the UI reads them. Only with a file: without one, the UI's config is the local Studio's, key for key.
+    ...(options.environmentFile ? environmentFileUiConfig(options.environmentFile) : {}),
   };
   // The UI's Files place reads files; the shipped SDK Files app supplies editing.
   const sdkConfig = { ...localStudioInitialConfig(options.roots), appsRoot: options.appsRoot, port: options.sdkPort };
@@ -234,12 +254,16 @@ export function localStudioComposition(options: LocalStudioCompositionOptions) {
       // The owner's tailnet Serve addresses, for the Apps' Origin checks on writes from a page opened by that name (local owner
       // only). Never a funneled one: the Apps can't tell Serve from Funnel by the URL, and a Funnel
       // name is the public internet. Always set, empty without Serve, so a stale value in Core's environment never reaches them.
-      STUDIO_LOCAL_SERVE_ORIGINS: served.origins.filter((origin) => !served.publicOrigins.includes(origin) && !loopback.includes(origin)).join(","),
+      // An environment file's origins are added: the UI's door admits every request at them before it forwards an Apps write.
+      STUDIO_LOCAL_SERVE_ORIGINS: [...new Set([...served.origins.filter((origin) => !served.publicOrigins.includes(origin) && !loopback.includes(origin)), ...doorOrigins])].join(","),
       // Why the SDK is closed to everyone, or empty when it isn't. Always set, so a stale value in Core's environment never reaches it.
       STUDIO_FUNNEL_EXPOSED: sdkExposed,
       // Herdr in the browser: the SDK serves /team/ from the team listener Core starts (studio-runtime.ts), when this computer has
       // Herdr and ttyd. Always set, empty without one, so the SDK's /team/ then says it isn't configured.
       STUDIO_TEAM_SOCKET: options.team?.socket ?? "",
+      // An environment file's door is the SDK's server hooks module too (contract/server-hooks.md): one module admits every request
+      // and upgrade on both the UI and the SDK. Only with a file; without one the SDK keeps its loopback gate, as before.
+      ...(options.environmentFile ? { STUDIO_SERVER_HOOKS: options.environmentFile.door } : {}),
       SIGNIN_HOME: options.signIn.home, SIGNIN_MACHINE: options.signIn.box,
       SIGNIN_AGENT_HOME: options.signIn.agentHome, SIGNIN_CODEX_HOME: options.signIn.codexHome,
       SIGNIN_CLAUDE_CONFIG_DIR: options.signIn.claudeConfigDir, SIGNIN_TMUX_SOCKET: options.signIn.tmuxSocket,
