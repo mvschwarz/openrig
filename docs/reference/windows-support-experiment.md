@@ -8,6 +8,10 @@ psmux 3.4, and both signed-in harnesses. Put the psmux directory containing
 `tmux.exe` on PATH and check `tmux -V` before you start. Record the
 Windows build and all tool versions when reporting a reproduction.
 
+`rig doctor` checks whether Git runs on the current Windows shell's PATH.
+An already running daemon can have a different PATH; check its launch
+environment separately if Git-aware operations fail there.
+
 ## Build and install
 
 From a clean source checkout, in PowerShell:
