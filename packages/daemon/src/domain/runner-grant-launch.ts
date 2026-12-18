@@ -156,18 +156,19 @@ export function runnerGrantIssuer(db: Database.Database, tmux: Pick<TmuxAdapter,
       },
       async finish(ok, opts) {
         // A staged readiness result can arrive after another cutover. It owns only this issued grant.
-        // A late identity (#4551) means the delivery is still undecided: the shell may not have run
+        // A late identity means the delivery is still undecided: the shell may not have run
         // yet. The grant stays, and the acknowledgement is left in place for the late bind to judge.
         const keepForLateIdentity = !ok && opts?.identityUnconfirmed === true && scope === "context_report";
         try {
           const currentGeneration = ok ? registry.currentOccupantTenure(binding.nodeId)?.generationUuid : undefined;
           // A ready harness implies its launch shell ran, so the delivery acknowledgement is
           // positive evidence: present means the credential arrived, absent means it never did.
-          let acknowledged = false;
-          try { acknowledged = (await tmux.getSessionEnv(session, receivedKey)) !== undefined; } catch { /* an unreadable marker is not evidence of a delivery */ }
+          // An unreadable one is neither: it is not evidence of non-delivery, so it cannot revoke.
+          let acknowledged: boolean | undefined;
+          try { acknowledged = (await tmux.getSessionEnv(session, receivedKey)) !== undefined; } catch { acknowledged = undefined; }
           if (keepForLateIdentity) {
             // Nothing is decided here; the late-identity bind judges the acknowledgement.
-          } else if (!acknowledged && scope === "context_report") {
+          } else if (acknowledged === false && scope === "context_report") {
             grants.revoke({ grantId: grant.grantId }, "credential_not_received");
           } else if (!ok || (currentGeneration !== predecessorGeneration && currentGeneration !== generation)) {
             grants.revoke({ grantId: grant.grantId }, "launch_failed_or_uncertain");

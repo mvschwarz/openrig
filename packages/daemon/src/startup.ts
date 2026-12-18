@@ -3403,9 +3403,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       // A late identity binds a kept context credential. The delivery has to be judged first: the launch shell's
       // acknowledgement is the only positive evidence that the credential reached the runner, and one that never
       // arrived cannot be bound to a seat that cannot report.
-      sessionRegistry.judgeContextGrantDelivery = (nodeId) => {
-        void judgeContextGrantDelivery(db, tmuxAdapter, nodeId).catch(() => { /* an unreadable acknowledgement is not evidence of a delivery */ });
-      };
+      sessionRegistry.judgeContextGrantDelivery = (nodeId) =>
+        // Resolves either way: a judgment that fails is no judgment, and the fill must still bind.
+        judgeContextGrantDelivery(db, tmuxAdapter, nodeId).then(() => undefined, () => undefined);
       sessionRegistry.onSessionRunning = (nodeId) => {
         const rig = db.prepare("SELECT r.name AS name FROM nodes n JOIN rigs r ON r.id = n.rig_id WHERE n.id = ?")
           .get(nodeId) as { name: string } | undefined;

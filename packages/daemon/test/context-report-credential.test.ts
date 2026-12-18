@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
 import { loadCommunityHarnessPreset } from "../src/domain/community-harness-presets.js";
 import { ActivityGrantStore } from "../src/domain/activity-grants.js";
@@ -393,7 +393,7 @@ describe("context-report grant scope", () => {
     expect(launchGrant?.activatedAt).toBeTruthy();
     f.sessions.recordLaunchResultFile(f.session.id, keptFile!);
     writeFileSync(keptFile!, JSON.stringify({ format: 1, attempt: captured.attempt, harness: "ctx", nativeRef: "ctx-late", producer: "test" }));
-    expect(f.sessions.fillLateLaunchRecord(f.session.id, "ctx")).toBe(true);
+    expect(await f.sessions.fillLateLaunchRecord(f.session.id, "ctx")).toBe(true);
     expect(f.grants.activeForNode(f.issued.nodeId)?.grantId).toBe(captured.grantId);
     const reported = await f.app.request("/api/activity/hooks", { method: "POST",
       headers: { authorization: `Bearer ${captured.token}`, "Content-Type": "application/json" },
@@ -405,6 +405,51 @@ describe("context-report grant scope", () => {
       .getForNode(f.issued.nodeId, "dev-ctx@ctx-rig");
     expect(usage).toMatchObject({ availability: "known", source: "runner_reported", reporter: "harness",
       currentUsage: "1234", contextWindowSize: 1_000_000, sampledAt: launchGrant!.runId ? expect.any(String) : null });
+  });
+
+  it("leaves an already-bound context credential alone when a late identity is judged", async () => {
+    const f = grantFixture("zero");
+    expect(f.grants.activate(f.issued.grantId)).toBe(true);
+    // A successful launch cleaned up its acknowledgement, so a bound grant has none left to read.
+    const tmux = { getSessionEnv: async () => undefined, unsetSessionEnv: async () => {} };
+    expect(await judgeContextGrantDelivery(f.db, tmux as never, f.issued.nodeId)).toBe("delivered");
+    expect(f.grants.get(f.issued.grantId)?.revokedAt).toBeNull();
+    expect(f.grants.standing(f.issued.grantId)).toBe("current");
+  });
+
+  it("judges a late identity's delivery before it binds the credential", async () => {
+    const f = grantFixture("zero");
+    const home = mkdtempSync(join(tmpdir(), "openrig-late-"));
+    cleanups.push(() => rmSync(home, { recursive: true, force: true }));
+    vi.stubEnv("OPENRIG_HOME", home);
+    const dir = join(home, "state", "launch-results", "dev-ctx@ctx-rig");
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, "att-1.json");
+    writeFileSync(file, JSON.stringify({ format: 1, attempt: "att-1", harness: "ctx", nativeRef: "ctx-late", producer: "test" }));
+    f.sessions.recordLaunchResultFile(f.session.id, file);
+    // The acknowledgement never arrived, and reading it yields before the bind is allowed to proceed.
+    const tmux = { getSessionEnv: async () => { await Promise.resolve(); return undefined; }, unsetSessionEnv: async () => {} };
+    f.sessions.judgeContextGrantDelivery = (nodeId: string) => judgeContextGrantDelivery(f.db, tmux as never, nodeId);
+    expect(await f.sessions.fillLateLaunchRecord(f.session.id, "ctx")).toBe(true);
+    // A credential that never reached the runner is revoked before the bind, so it is never activated.
+    expect(f.grants.get(f.issued.grantId)?.revokedAt).toBeTruthy();
+    expect(f.grants.get(f.issued.grantId)?.activatedAt).toBeNull();
+  });
+
+  it("keeps a context credential whose acknowledgement could not be read", async () => {
+    const f = grantFixture("zero");
+    const env = new Map<string, string>();
+    const tmux = { getPanePid: async () => 101,
+      setSessionEnv: async (_session: string, key: string, value: string) => { env.set(key, value); },
+      unsetSessionEnv: async () => { env.clear(); },
+      getSessionEnv: async () => { throw new Error("tmux read failed"); },
+      isNativeWindows: false };
+    const launch = await runnerGrantIssuer(f.db, tmux as never)({
+      nodeId: f.issued.nodeId, tmuxSession: "dev-ctx@ctx-rig", tmuxPane: "%1", launchGeneration: f.issued.generation,
+    } as never, "synth", "run-1", 0, "context_report");
+    await launch.finish(true);
+    // An unreadable acknowledgement is not evidence of non-delivery, so the grant is kept.
+    expect(f.grants.get(launch.grantId)?.revokedAt).toBeNull();
   });
 
   it("keeps the launch successful and names context reporting when grant issuance fails", async () => {
@@ -562,7 +607,6 @@ describe("context-report grant scope", () => {
     const issuer = runnerGrantIssuer(f.db, tmux as never);
     const launch = await issuer({ nodeId: f.issued.nodeId, tmuxSession: "dev-ctx@ctx-rig", tmuxPane: "%1",
       launchGeneration: f.issued.generation } as never, "ctx", "run-1", 0, "context_report");
-    launch.dispatched();
     await launch.finish(false, { identityUnconfirmed: true });
     expect(f.grants.get(launch.grantId)?.revokedAt).toBeNull();
 

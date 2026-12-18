@@ -2629,7 +2629,7 @@ export class SeatLifecycleService {
     // Read that attempt now, so the snapshot below carries it, as a runtime switch's commit does. Best-effort.
     try {
       const harness = communityHarnessOf(seatRecordedCommunityHarness(this.db, node.id), node.runtime);
-      if (harness) this.sessionRegistry.fillLateLaunchRecord(launch.session.id, harness);
+      if (harness) await this.sessionRegistry.fillLateLaunchRecord(launch.session.id, harness);
     } catch { /* the periodic refresh reads it later */ }
     // The newest default restore describes the new occupant, as a runtime switch's does: an older automatic snapshot would
     // resume the conversation this launch replaced.
