@@ -248,11 +248,12 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
       const r = await daemon("/api/hosts").catch(() => ({ status: 0, body: null }));
       // A failed read isn't kept: the next one asks again. The machines last listed still answer their own agents' reads (below).
       if (r.status !== 200 || !Array.isArray(r.body?.hosts)) return { machines: [], why: WORDS.list };
-      // Only http entries and machines that dial in: Core's read-through refuses an SSH-declared host. 'local' is Core's own name for this machine.
+      // Only http entries and machines that dial in: Core's read-through refuses an SSH-declared host. 'local' is Core's own name for this machine,
+      // and an entry Core marks self: true is this machine too (a registry entry that names its own daemon): it's listed once, as this machine.
       const seen = new Set(), seenAt = new Set(), out = [];
       for (const h of r.body.hosts) {
         // A machine that dials this home in (transport: reverse) reads through the same routes, over its channel.
-        if (!h || (h.transport !== "http" && h.transport !== "reverse") || typeof h.id !== "string" || !HOST_ID.test(h.id) || h.id === "local" || seen.has(h.id)) continue;
+        if (!h || (h.transport !== "http" && h.transport !== "reverse") || typeof h.id !== "string" || !HOST_ID.test(h.id) || h.id === "local" || h.self === true || seen.has(h.id)) continue;
         const page = pageOf(h.notes);
         // Core's own name for the machine (hosts[].name, its configured name, else its hostname, else its rig; null when unknown),
         // first; then the entry note; then the tree's fallback (names.mjs pairedNameOf) where a page needs one. Two Cores on one box

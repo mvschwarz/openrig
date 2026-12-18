@@ -515,14 +515,21 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     // machine rejected the credential, or this daemon's entry or credential for it can't be used. With no usable answer (a
     // server error, a timeout, no connection) the relay still makes the real attempt, so it stays true; terminalReason says why
     // the check didn't confirm whenever it didn't.
-    // With a directory to join, each machine's own id is read beside its name (remoteSelfId).
+    // Each machine's own id is read beside its name (remoteSelfId): with a directory, to join it; with this daemon's own id known,
+    // to tell an entry that is this daemon itself (`self: true`, below).
     const joining = networks.length > 0;
+    const self = getSelfHostId();
     const [statuses, terminals, names, selfIds] = await Promise.all([
       Promise.all(loaded.registry.hosts.map((h) => probeHost(h))),
       Promise.all(loaded.registry.hosts.map((h) => remoteTerminalReach(h.id, TERMINAL_CHECK_SESSION, { loadRegistry: () => loaded, timeoutMs: 1500 }))),
       Promise.all(loaded.registry.hosts.map((h) => remoteMachineName(h).catch(() => null))),
-      joining ? Promise.all(loaded.registry.hosts.map((h) => remoteSelfId(h).catch(() => null))) : Promise.resolve([] as Array<string | null>),
+      joining || self !== null ? Promise.all(loaded.registry.hosts.map((h) => remoteSelfId(h).catch(() => null))) : Promise.resolve([] as Array<string | null>),
     ]);
+    // An entry that names this daemon (its id or declared hostId is this machine's own id, or the daemon at its address answers with
+    // it): a host registered before it was known to be this machine, or left behind by a move. It stays listed, as the registry
+    // holds it, marked `self: true`, so a client that lists this machine already doesn't list it a second time.
+    const isSelf = (id: string, hostId: string | undefined, reported: string | null) =>
+      self !== null && (resolvesToLocalHost(id, self) || hostId === self || reported === self);
     // Machines that dial in (transport: reverse): never called, so never probed. Their status is the channel's, and their name is
     // read over it while it's up. Without a hub (OPENRIG_REVERSE_CHANNEL off), they're listed as unavailable here.
     const hub = opts?.reverseHub ?? null;
@@ -535,13 +542,15 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
         ? await Promise.all([remoteMachineName(over, 1500, hub.fetchVia(undefined)).catch(() => null),
           joining ? remoteSelfId(over, 1500, hub.fetchVia(undefined)).catch(() => null) : Promise.resolve(null)])
         : [null, null];
-      const row = { ...r, name, selected: r.id === selected, status: link.state === "connected" ? "reachable" : "unreachable", link, terminal: link.state === "connected", ...typingOffReadBack(r) };
+      const row = { ...r, name, selected: r.id === selected, status: link.state === "connected" ? "reachable" : "unreachable", link, terminal: link.state === "connected", ...typingOffReadBack(r),
+        ...(isSelf(r.id, r.hostId, null) ? { self: true } : {}) };
       return joining ? { ...row, machineId: r.hostId ?? reportedId(`reverse:${r.id}`, r.id, selfIdRead) } : row;
     }));
     const learned = joining ? eligibleQueueBindings(loaded.registry, loadLearnedHostBindings()) : {};
     const known = [...loaded.registry.hosts.map((h, i) => {
       const terminal = terminals[i]!;
-      const row = { ...h, name: names[i] ?? null, selected: h.id === selected, status: statuses[i], terminal: terminal.ok || Boolean(terminal.open), ...(terminal.ok ? {} : { terminalReason: terminal.why }), ...typingOffReadBack(h) };
+      const row = { ...h, name: names[i] ?? null, selected: h.id === selected, status: statuses[i], terminal: terminal.ok || Boolean(terminal.open), ...(terminal.ok ? {} : { terminalReason: terminal.why }), ...typingOffReadBack(h),
+        ...(isSelf(h.id, h.hostId, selfIds[i] ?? null) ? { self: true } : {}) };
       if (!joining) return row;
       const at = h.transport === "http" ? h.url : h.target;
       return { ...row, machineId: h.hostId ?? (h.transport === "http" ? learned[h.id]?.hostId : undefined) ?? reportedId(`${h.transport}:${h.id}`, at, selfIds[i] ?? null) };
