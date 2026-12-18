@@ -92,15 +92,65 @@ describe("StoryGraph", () => {
       qitem({
         qitemId: "art",
         chainOfRecord: null,
-        body: "shipped /Users/x/proof.png alongside packages/ui/rel.ts",
+        body: 'shipped /Users/x/proof.png alongside packages/ui/rel.ts. "Created /work/proof.png"',
       }),
     ]);
     const { getByTestId, queryByTestId } = render(<StoryGraph forest={forest} />);
     fireEvent.click(getByTestId("story-row-art"));
     // absolute path -> clickable FileLink open trigger
     expect(getByTestId("story-artifact-/Users/x/proof.png")).toBeTruthy();
+    expect(getByTestId("story-artifact-/work/proof.png")).toBeTruthy();
     // repo-relative path -> inert (no open trigger)
     expect(queryByTestId("story-artifact-packages/ui/rel.ts")).toBeNull();
+  });
+
+  it.each(["C:\\work\\proof.png", "\\\\host\\share\\proof.png", "\\\\?\\C:\\work\\proof.png", "\\\\?\\UNC\\host\\share\\proof.png", "C:\\工作 目录\\proof.png", "/books/with spaces/proof.png"])("opens the exact native artifact path %s", artifact => {
+    const setSelection = vi.fn();
+    const reference = artifact.includes(" ") ? `"${artifact}"` : artifact;
+    const forest = buildStoryForest([qitem({ qitemId: "native-art", body: `Created ${reference} alongside C:relative.md and https://example.invalid/proof.png` })]);
+    const { getByTestId, queryByTestId } = render(<DrawerSelectionContext.Provider value={{ selection: null, setSelection }}><StoryGraph forest={forest} /></DrawerSelectionContext.Provider>);
+    fireEvent.click(getByTestId("story-row-native-art"));
+    fireEvent.click(getByTestId(`story-artifact-${artifact}`));
+    expect(setSelection).toHaveBeenCalledWith({ type: "file", data: { path: artifact, absolutePath: artifact } });
+    expect(queryByTestId("story-artifact-C:relative.md")).toBeNull();
+    expect(queryByTestId("story-artifact-https://example.invalid/proof.png")).toBeNull();
+  });
+
+  it.each([["Artifact:/work/proof.png", "/work/proof.png"], ["Artifact: C:\\work\\proof.png", "C:\\work\\proof.png"]])("keeps the prose label out of %s", (body, artifact) => {
+    const setSelection = vi.fn();
+    const forest = buildStoryForest([qitem({ qitemId: "label-art", body })]);
+    const { getByTestId } = render(<DrawerSelectionContext.Provider value={{ selection: null, setSelection }}><StoryGraph forest={forest} /></DrawerSelectionContext.Provider>);
+    fireEvent.click(getByTestId("story-row-label-art"));
+    fireEvent.click(getByTestId(`story-artifact-${artifact}`));
+    expect(setSelection).toHaveBeenCalledWith({ type: "file", data: { path: artifact, absolutePath: artifact } });
+  });
+
+  it("opens each path in quoted prose separately", () => {
+    const setSelection = vi.fn();
+    const paths = ["/work/a.md", "/work/b.md", "C:\\work\\c.png", "\\\\?\\UNC\\host\\share\\d.png"];
+    const body = `"${paths[0]} and ${paths[1]}" '${paths[2]}, ${paths[3]}'`;
+    const forest = buildStoryForest([qitem({ qitemId: "quoted-prose", body })]);
+    const { getByTestId, getAllByTestId } = render(<DrawerSelectionContext.Provider value={{ selection: null, setSelection }}><StoryGraph forest={forest} /></DrawerSelectionContext.Provider>);
+    fireEvent.click(getByTestId("story-row-quoted-prose"));
+    expect(getAllByTestId(/^story-artifact-/)).toHaveLength(paths.length);
+    for (const path of paths) fireEvent.click(getByTestId(`story-artifact-${path}`));
+    expect(setSelection.mock.calls).toEqual(paths.map(path => [{ type: "file", data: { path, absolutePath: path } }]));
+  });
+
+  it("finds the real artifact after an extensionless Unicode run", () => {
+    const body = "中".repeat(8_000) + " /work/real.md";
+    const forest = buildStoryForest([qitem({ qitemId: "long-prose", body })]);
+    const { getByTestId, getAllByTestId } = render(<StoryGraph forest={forest} />);
+    fireEvent.click(getByTestId("story-row-long-prose"));
+    expect(getAllByTestId(/^story-artifact-/)).toEqual([getByTestId("story-artifact-/work/real.md")]);
+  });
+
+  it("finds the real artifact after repeated scheme characters and skips URLs", () => {
+    const body = "a+".repeat(16_000) + " /work/real.md (git+ssh://host/work/remote.md)";
+    const forest = buildStoryForest([qitem({ qitemId: "scheme-prose", body })]);
+    const { getByTestId, getAllByTestId } = render(<StoryGraph forest={forest} />);
+    fireEvent.click(getByTestId("story-row-scheme-prose"));
+    expect(getAllByTestId(/^story-artifact-/)).toEqual([getByTestId("story-artifact-/work/real.md")]);
   });
 
   // Guard B2 (round 2) — through the DRAWER PATH: "Open full queue item" must carry
