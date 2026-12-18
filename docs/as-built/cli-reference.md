@@ -729,7 +729,7 @@ rig queue block qitem-20261010180000-abcd --on external:ci --wake-after 30m \
 
 See [named terminal sessions](../reference/terminal-sessions.md) to select a
 Herdr session per request, including session-bound previews and window reuse.
-herdr-app views (`--provider herdr-app`, plain `rig terminal open <view>` inside an answering herdr-app terminal versus `--window` for a desktop window, `close`, `--app-home`) are in
+herdr-app views (`--provider herdr-app`, plain `rig terminal open <view>` inside an answering herdr-app terminal without a named session, `--window`, `close`, `--app-home`) are in
 [herdr-app](../reference/herdr-app.md).
 
 ### watchdog

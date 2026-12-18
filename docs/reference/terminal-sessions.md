@@ -257,7 +257,7 @@ before retrying. `rig terminal status` gives Rex about a second to answer.
 
 ## herdr-app
 
-`--provider herdr-app` opens the view in the herdr-app window you run it in. Inside a herdr-app terminal, plain `rig terminal open <view>` does the same when that window is answering (finding the socket file is how OpenRig guesses you are in a herdr-app window, and whether the window is reachable is checked by asking it). `--window` always asks for a new desktop window. See [OpenRig views in herdr-app](herdr-app.md).
+`--provider herdr-app` opens the view in the herdr-app window you run it in. Inside a herdr-app terminal, plain `rig terminal open <view>` does the same when that window is answering (finding the socket file is how OpenRig guesses you are in a herdr-app window, and whether the window is reachable is checked by asking it). A named `--session` selects Herdr instead. `--window` uses the desktop window path unless `--no-follow` is set. The desktop path can reuse the current Herdr terminal when its endpoint matches. With `--no-follow`, `--provider herdr-app` rejects a named `--session` even when `--window` is set. See [OpenRig views in herdr-app](herdr-app.md).
 
 ## Orca (experimental)
 
@@ -377,7 +377,7 @@ preflighted, then applying per-rig workspaces), or `--provider tmux --window`
 daemon inventory projection in `toLiveSeatRow` does not populate `host`), and
 stopped/unbound/external seats become `absent`.
 
-On native Windows, `--all` without `--provider herdr` (including `--provider tmux --window`)
+On native Windows, `--all` without `--provider herdr` or a named `--session` (including `--provider tmux --window`)
 requests one Windows Terminal window per non-empty rig instead of a tmux viewer session. Each window
 has a tab per page and a pane per local seat, attached in place with psmux as `rig terminal open
 <view> --window` does. No viewer session or ownership record is created, so `rig terminal close --all`

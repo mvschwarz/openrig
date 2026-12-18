@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
+import { join, resolve } from "node:path";
 import { herdrAppClient, terminalCommand, type TerminalDeps } from "../src/commands/terminal.js";
 import type { DaemonClient } from "../src/client.js";
 
@@ -12,8 +13,9 @@ vi.mock("../src/daemon-lifecycle.js", async () => {
 });
 
 const inApp = { HC_TERMINAL_ID: "t4", HC_TERMINAL_SOCKET: "/run/core.sock", HERDR_APP_HOME: "/apps/h" };
+const appSocket = join(inApp.HERDR_APP_HOME, "herdr-app.sock");
 const deps = (env: NodeJS.ProcessEnv, socket = true) => ({
-  env, socketExists: (p: string) => socket && p === "/apps/h/herdr-app.sock",
+  env, socketExists: (p: string) => socket && p === appSocket,
 }) as Parameters<typeof herdrAppClient>[1];
 
 afterEach(() => vi.restoreAllMocks());
@@ -21,7 +23,7 @@ afterEach(() => vi.restoreAllMocks());
 describe("rig terminal open: when herdr-app is the target", () => {
   it("--provider herdr-app resolves herdr-app's home (or explicit --app-home)", () => {
     expect(herdrAppClient({ provider: "herdr-app" }, deps(inApp))).toEqual({ appHome: "/apps/h", ambient: false });
-    expect(herdrAppClient({ provider: "herdr-app", appHome: "/x" }, deps({}))).toEqual({ appHome: "/x", ambient: false });
+    expect(herdrAppClient({ provider: "herdr-app", appHome: "/x" }, deps({}))).toEqual({ appHome: resolve("/x"), ambient: false });
   });
 
   it("with neither --provider nor --window: a herdr-app terminal whose window socket exists chooses herdr-app", () => {
@@ -103,7 +105,7 @@ describe("rig terminal open: when herdr-app is the target", () => {
       } as unknown as DaemonClient;
       const cmdDeps: TerminalDeps = {
         env,
-        socketExists: (p: string) => p === "/apps/h/herdr-app.sock",
+        socketExists: (p: string) => p === appSocket,
         lifecycleDeps: {} as TerminalDeps["lifecycleDeps"],
         clientFactory: () => client,
         windowDeps: {
@@ -165,6 +167,27 @@ describe("rig terminal open: when herdr-app is the target", () => {
       { path: "/api/terminal/follow", body: { view: "slice:s1", provider: "herdr", enabled: true } },
     ]);
     expect(JSON.parse(ambientFollow.logs[0]!)).toMatchObject({ ok: true, provider: "herdr", workspaceId: "ws-1" });
+
+    const previousExitCode = process.exitCode;
+    try {
+      const namedSession = await runOpen(["rig:demo", "--session", "work", "--json"], inApp, { status: 200, available: true });
+      expect(namedSession.gets).toEqual(["/api/terminal/preview?view=rig%3Ademo&provider=herdr&session=work"]);
+      expect(namedSession.posts).toEqual([]);
+      expect(JSON.parse(namedSession.logs[0]!)).toMatchObject({
+        ok: false, provider: "herdr", session: "work", error: expect.stringContaining("did not confirm the requested Herdr session"),
+      });
+
+      const incompatible = await runOpen(["rig:demo", "--provider", "herdr-app", "--session", "work", "--json"], inApp, { status: 200, available: true });
+      expect(incompatible.gets).toEqual([]);
+      expect(incompatible.posts).toEqual([]);
+      expect(JSON.parse(incompatible.logs[0]!)).toMatchObject({ ok: false, code: "unsupported_terminal_session" });
+
+      const namedWindow = await runOpen(["rig:demo", "--provider", "herdr-app", "--window", "--session", "work", "--json"], inApp, { status: 200, available: true });
+      expect(namedWindow.gets).toEqual(["/api/terminal/preview?view=rig%3Ademo&provider=herdr&session=work"]);
+      expect(namedWindow.posts).toEqual([]);
+    } finally {
+      process.exitCode = previousExitCode;
+    }
 
     // 6. Explicit --provider herdr-app + --follow -> returns follow_unsupported
     const explicitFollow = await runOpen(["slice:s1", "--provider", "herdr-app", "--follow", "--json"], inApp, { status: 200, available: true });
