@@ -14,6 +14,7 @@ import { contextCommand } from "../src/commands/context.js";
 import { DaemonClient } from "../src/client.js";
 import { STATE_FILE, type LifecycleDeps, type DaemonState } from "../src/daemon-lifecycle.js";
 import type { StatusDeps } from "../src/commands/status.js";
+import { allowFetchTarget } from "./fetch-guard.js";
 
 function mockLifecycleDeps(overrides?: Partial<LifecycleDeps>): LifecycleDeps {
   return {
@@ -115,6 +116,12 @@ describe("rig context CLI (PL-014)", () => {
       req.on("data", (chunk: Buffer) => { body += chunk.toString(); });
       req.on("end", () => {
         const url = req.url ?? "";
+        if (url === "/api/context/craft-refresh?rig=product+team&diff=true" && req.method === "GET") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ status: "comparable", template: "factory",
+            files: [{ path: "CRAFT.md", status: "differs", diff: "-local\n+shipped\n" }] }));
+          return;
+        }
         if (url === "/api/context-packs/library" && req.method === "GET") {
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify([FIXTURE_PACK]));
@@ -159,6 +166,7 @@ describe("rig context CLI (PL-014)", () => {
     });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     port = (server.address() as { port: number }).port;
+    allowFetchTarget(`http://127.0.0.1:${port}`);
   });
 
   afterAll(() => server.close());
@@ -191,6 +199,17 @@ describe("rig context CLI (PL-014)", () => {
     prog.addCommand(contextCommand(runningDeps(port)));
     return prog;
   }
+
+  it("requests a read-only craft refresh preview from the selected daemon", async () => {
+    const result = await captureLogs(async () => {
+      await makeCmd().parseAsync([
+        "node", "rig", "context", "craft-refresh", "--rig", "product team", "--diff", "--json",
+      ]);
+    });
+    expect(result.exitCode).toBeUndefined();
+    expect(JSON.parse(result.logs.join(""))).toEqual({ status: "comparable", template: "factory",
+      files: [{ path: "CRAFT.md", status: "differs", diff: "-local\n+shipped\n" }] });
+  });
 
   function writePack(manifest: string): string {
     const dir = mkdtempSync(join(tmpdir(), "openrig-context-pack-test-"));
@@ -511,6 +530,7 @@ files:
     });
     await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
     const port2 = (srv.address() as { port: number }).port;
+    allowFetchTarget(`http://127.0.0.1:${port2}`);
     return { baseUrl: `http://127.0.0.1:${port2}/`, close: () => srv.close() };
   }
 

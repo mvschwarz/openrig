@@ -49,6 +49,21 @@ const realFsOps: TopologyDefaultsFsOps = {
   mkdirp: (d) => { fs.mkdirSync(d, { recursive: true }); },
 };
 
+/** Source and destination directories for one topology default section. */
+export function topologyDefaultSection(
+  input: { specDir: string; topologyRoot: string; rigName: string },
+  ...section: ["instance" | "rig"] | ["pods" | "seats", string]
+): { source: string; destination: string } {
+  const [altitude, namespace] = section;
+  const rigRoot = nodePath.join(input.topologyRoot, "rigs", input.rigName);
+  return {
+    source: nodePath.join(input.specDir, "topology", ...section),
+    destination: namespace !== undefined
+      ? nodePath.join(rigRoot, altitude, namespace)
+      : altitude === "rig" ? rigRoot : input.topologyRoot,
+  };
+}
+
 export function installTopologyDefaults(input: {
   /** The rig spec's directory (rigRoot) — `topology/` is resolved beneath it. */
   specDir: string;
@@ -120,48 +135,23 @@ export function installTopologyDefaults(input: {
     }
   };
 
-  const instanceDir = nodePath.join(topologyDir, "instance");
-  section(instanceDir, () => {
-    if (!ops.isDirectory(instanceDir)) return;
-    for (const name of ops.listFiles(instanceDir)) {
-      copyIfAbsent(nodePath.join(instanceDir, name), nodePath.join(input.topologyRoot, name));
-    }
-  });
-
-  const rigDir = nodePath.join(topologyDir, "rig");
-  section(rigDir, () => {
-    if (!ops.isDirectory(rigDir)) return;
-    for (const name of ops.listFiles(rigDir)) {
-      copyIfAbsent(nodePath.join(rigDir, name), nodePath.join(input.topologyRoot, "rigs", input.rigName, name));
-    }
-  });
-
-  const podsDir = nodePath.join(topologyDir, "pods");
-  for (const podId of input.podIds ?? []) {
-    const podDir = nodePath.join(podsDir, podId);
-    section(podDir, () => {
-      if (!ops.isDirectory(podDir)) return;
-      for (const name of ops.listFiles(podDir)) {
-        copyIfAbsent(
-          nodePath.join(podDir, name),
-          nodePath.join(input.topologyRoot, "rigs", input.rigName, "pods", podId, name),
-        );
+  function copySection({ source, destination }: ReturnType<typeof topologyDefaultSection>, checkDirectory = true): void {
+    section(source, () => {
+      if (checkDirectory && !ops.isDirectory(source)) return;
+      for (const name of ops.listFiles(source)) {
+        copyIfAbsent(nodePath.join(source, name), nodePath.join(destination, name));
       }
     });
   }
+  copySection(topologyDefaultSection(input, "instance"));
+  copySection(topologyDefaultSection(input, "rig"));
+  for (const podId of input.podIds ?? []) copySection(topologyDefaultSection(input, "pods", podId));
 
   const seatsDir = nodePath.join(topologyDir, "seats");
   section(seatsDir, () => {
     if (!ops.isDirectory(seatsDir)) return;
     for (const seat of ops.listDirs(seatsDir)) {
-      section(nodePath.join(seatsDir, seat), () => {
-        for (const name of ops.listFiles(nodePath.join(seatsDir, seat))) {
-          copyIfAbsent(
-            nodePath.join(seatsDir, seat, name),
-            nodePath.join(input.topologyRoot, "rigs", input.rigName, "seats", seat, name),
-          );
-        }
-      });
+      copySection(topologyDefaultSection(input, "seats", seat), false);
     }
   });
 
