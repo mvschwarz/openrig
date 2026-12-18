@@ -69,7 +69,7 @@ rig setup
 rig up starter
 ```
 
-`rig up starter` starts the team in the folder you run it from; add `--cwd <folder>` to start it in another. While a `starter` team exists, even stopped or archived, `rig up starter` in another folder is refused ("'starter' is ambiguous…"), and this release doesn't document a way to start a second project's team beside it.
+`rig up starter` starts the team in the folder you run it from; add `--cwd <folder>` to start it in another. If a `starter` team already exists, including a stopped team, `rig up starter` reports an ambiguous name. An archived `starter` team is refused as archived. This walkthrough covers starting your first team.
 
 `rig setup` checks that Claude Code and Codex are installed and signed in, and says what to fix (for Codex, `codex login`); run it again after a fix. Its output also has steps for an installing agent, which you can skip. `starter` is a builder and a reviewer, and as shipped it uses both Claude Code and Codex; with only one of them, run `rig daemon start` and ask the Operator, OpenRig's own agent, to adapt the team. Then open Studio with `rig ui open`. The first time the Codex reviewer runs a `rig` command, Codex may ask you to approve it in that agent's terminal; if it does, Studio shows the agent under Needs a look until you answer. The [quickstart](docs/reference/quickstart.md) walks through each step, and the sections below cover letting your coding agent set it up for you.
 
