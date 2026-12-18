@@ -11,7 +11,7 @@ import { bindNativeSessionName } from "./terminal/native-session-name.js";
 /** The native counterpart of wrap's shell step, run by the pane's PowerShell inside the structured launch: read and
  *  remove the private key through psmux, then put the token into the runner's environment only. The step names the
  *  key, never the token; a failed read or removal starts the runner with its existing reporting, as on POSIX. */
-function nativeGrantStep(session: string, key: string, runId: string, generation: string, scope: ActivityGrantScope): string {
+function nativeGrantStep(session: string, key: string, unreceivedKey: string, runId: string, generation: string, scope: ActivityGrantScope): string {
   const target = `=${bindNativeSessionName(session).physical}:`;
   const psmux = (args: string[]) => "& " + [...daemonTmuxAttachCommand(), ...daemonTmuxServerArgs(), ...args].map(powershellQuote).join(" ");
   if (scope === "context_report") {
@@ -22,7 +22,8 @@ function nativeGrantStep(session: string, key: string, runId: string, generation
       + `if ($openrigGrantRead -eq 0 -and $openrigGrantRemoved -eq 0 -and $openrigGrant.Count -eq 1 -and ([string]$openrigGrant[0]).StartsWith(${powershellQuote(`${key}=oag_`)})) {\n`
       + `$openrigStart.EnvironmentVariables['OPENRIG_CONTEXT_REPORT_TOKEN'] = ([string]$openrigGrant[0]).Substring(${key.length + 1})\n`
       + `$openrigStart.EnvironmentVariables['OPENRIG_CONTEXT_REPORT_RUN_ID'] = ${powershellQuote(runId)}\n`
-      + `} else { [Console]::Error.WriteLine('Context reporting unavailable for this launch.') }\n`
+      + `} else { ${psmux(["set-environment", "-t", target, unreceivedKey, "1"])} 2>$null\n`
+      + `[Console]::Error.WriteLine('Context reporting unavailable for this launch.') }\n`
       + `Remove-Variable openrigGrant`;
   }
   // Windows PowerShell stops on a native command's stderr under 'Stop'; these reads report through their exit codes.
@@ -86,7 +87,7 @@ export function runnerGrantIssuer(db: Database.Database, tmux: Pick<TmuxAdapter,
       generation: grant.generation,
       scope,
       wrap(command) {
-        if (tmux.isNativeWindows) return prepareWindowsLaunch(command, nativeGrantStep(session, key, runId, grant.generation, scope));
+        if (tmux.isNativeWindows) return prepareWindowsLaunch(command, nativeGrantStep(session, key, unreceivedKey, runId, grant.generation, scope));
         // The exact session, with a final ":" so tmux doesn't split a name at a "." (adapters/tmux-server.ts exactTarget).
         const target = shellQuote(`=${session}:`);
         // No eval: token text is treated only as data. Disable tracing before reading the private value.

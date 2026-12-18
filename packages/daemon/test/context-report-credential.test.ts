@@ -15,6 +15,7 @@ import { RunnerChannel } from "../src/domain/runner-channel.js";
 import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
 import { ContextUsageStore } from "../src/domain/context-usage-store.js";
 import { CommunityHarnessRuntimeAdapter } from "../src/adapters/community-harness-runtime-adapter.js";
+import { renderWindowsLaunchArgv } from "../src/adapters/windows-launch.js";
 import * as activityModule from "../src/routes/activity.js";
 import { hookBridgeRoutes } from "../src/routes/hook-bridge.js";
 import { createFullTestDb } from "./helpers/test-app.js";
@@ -475,5 +476,51 @@ describe("context-report grant scope", () => {
     expect(f.grants.get(launch.grantId)?.revokedAt).toBeNull();
     expect(f.grants.activeForNode(f.node.id)?.grantId).toBe(launch.grantId);
     expect(env.has(marker)).toBe(false);
+  });
+
+  it("writes the unreceived marker in the POSIX context script when the private value is absent", async () => {
+    const f = grantFixture("null");
+    const env = new Map<string, string>();
+    const tmux = { getPanePid: async () => 101,
+      setSessionEnv: async (_session: string, key: string, value: string) => { env.set(key, value); },
+      unsetSessionEnv: async (_session: string, key: string) => { env.delete(key); },
+      getSessionEnv: async (_session: string, key: string) => env.get(key),
+      isNativeWindows: false };
+    const issuer = runnerGrantIssuer(f.db, tmux as never);
+    const launch = await issuer({ nodeId: f.issued.nodeId, tmuxSession: "dev-ctx@ctx-rig", tmuxPane: "%1",
+      launchGeneration: f.issued.generation } as never, "ctx", "run-1", 0, "context_report");
+    const marker = `OPENRIG_CONTEXT_GRANT_UNRECEIVED_${launch.grantId.replace(/[^A-Za-z0-9]/g, "_").toUpperCase()}`;
+    // The launch side is what writes the marker: the script must name it in the
+    // branch that could not read the private value.
+    const wrapped = launch.wrap("ctx-launch");
+    expect(wrapped).toContain(marker);
+    // The marker write belongs to the failure branch, not the success path.
+    const failureBranch = wrapped.slice(wrapped.indexOf("else tmux set-environment"));
+    expect(failureBranch).toContain(`${marker} 1`);
+    // And the success branch must not write it.
+    expect(wrapped.slice(0, wrapped.indexOf("else tmux set-environment"))).not.toContain(marker);
+  });
+
+  it("writes the unreceived marker in the native-Windows context step when the private value is absent", async () => {
+    const f = grantFixture("null");
+    const env = new Map<string, string>();
+    const tmux = { getPanePid: async () => 101,
+      setSessionEnv: async (_session: string, key: string, value: string) => { env.set(key, value); },
+      unsetSessionEnv: async (_session: string, key: string) => { env.delete(key); },
+      getSessionEnv: async (_session: string, key: string) => env.get(key),
+      isNativeWindows: true };
+    const issuer = runnerGrantIssuer(f.db, tmux as never);
+    const launch = await issuer({ nodeId: f.issued.nodeId, tmuxSession: "dev-ctx@ctx-rig", tmuxPane: "%1",
+      launchGeneration: f.issued.generation } as never, "ctx", "run-1", 0, "context_report");
+    const marker = `OPENRIG_CONTEXT_GRANT_UNRECEIVED_${launch.grantId.replace(/[^A-Za-z0-9]/g, "_").toUpperCase()}`;
+    // The native path has its own context-report step, and it must set the
+    // same marker: otherwise a Windows launch that never received the
+    // credential leaves the grant standing.
+    const wrapped = launch.wrap(renderWindowsLaunchArgv([process.execPath, "-e", "process.stdout.write('ok')"]));
+    expect(wrapped).toContain(marker);
+    const failureBranch = wrapped.slice(wrapped.indexOf("} else {"));
+    expect(failureBranch).toContain(marker);
+    expect(failureBranch).toContain("set-environment");
+    expect(failureBranch).toContain("1");
   });
 });
