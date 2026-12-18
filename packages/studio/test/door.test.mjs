@@ -280,7 +280,8 @@ test("noShell: the Terminal app is left out, /terminal/ says it isn't available 
   assert.equal(pageLoad.status, 404); assert.ok((await pageLoad.text()).includes(NO_SHELL));
   const framed = await s.get("/surfaces/terminal.html");
   assert.equal(framed.status, 404); await framed.body?.cancel();
-  assert.match((await upgrade(s.port, "/terminal/ws")).head, /^HTTP\/1\.1 404/);
+  const sock = (await upgrade(s.port, "/terminal/ws")).head;
+  assert.match(sock, /^HTTP\/1\.1 404/); assert.doesNotMatch(sock, /x-openrig-refused/i, "not labelled as the door's refusal");
   assert.equal(s.sdk.seen.length, 0, "nothing reached the SDK's shell");
   const apps = await (await s.get("/api/studio/apps")).json();
   assert.deepEqual(apps.apps.map((a) => a.id), ["files"]);

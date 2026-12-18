@@ -443,7 +443,7 @@ export function admitHttp(door, req, res, ms = DOOR_TIMEOUT_MS) {
     Promise.resolve().then(() => door.admission.http(req, res, (p) => (isPrincipal(p) ? done(p) : refuse(403)))).catch(() => refuse(503));
   });
 }
-const refuseSocket = (socket, status) => { if (socket.destroyed || socket.writableEnded) return; try { socket.end(`HTTP/1.1 ${status}\r\nx-openrig-refused: door\r\nconnection: close\r\ncontent-length: 0\r\n\r\n`); } catch { socket.destroy(); } };
+const refuseSocket = (socket, status, { door = true } = {}) => { if (socket.destroyed || socket.writableEnded) return; try { socket.end(`HTTP/1.1 ${status}\r\n${door ? "x-openrig-refused: door\r\n" : ""}connection: close\r\ncontent-length: 0\r\n\r\n`); } catch { socket.destroy(); } };
 /** The same for a WebSocket upgrade: the principal, or null when admission ended the socket itself or this host refused it (403 for
  *  no principal, 503 for a throw, a rejection or no answer in `ms`). */
 export function admitUpgrade(door, req, socket, head, ms = DOOR_TIMEOUT_MS) {
@@ -3712,7 +3712,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   };
   const upgradeAdmitted = (req, socket, head) => {
     const p = new URL(req.url, "http://x").pathname;
-    if (cfg.noShell === true && p === "/terminal/ws") return refuseSocket(socket, "404 Not Found");
+    if (cfg.noShell === true && p === "/terminal/ws") return refuseSocket(socket, "404 Not Found", { door: false });   // not the door's refusal: there's no shell here
     return p === "/team/ws" ? team(req, socket, head) : p === "/terminal/ws" ? shell(req, socket, head) : terminal(req, socket, head);
   };
   // Needs you reaches the person (needs-notify.mjs): with Core's network binding, the questions waiting on this machine's person are mailed
