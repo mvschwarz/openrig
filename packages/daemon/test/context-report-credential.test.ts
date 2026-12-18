@@ -439,6 +439,11 @@ describe("context-report grant scope", () => {
     expect(env.get(contextGrantReceivedKey(launch.grantId))).toBe("1");
     expect(await judgeContextGrantDelivery(f.db, tmux as never, f.node.id, "dev-ctx@ctx-rig")).toBe("delivered");
     expect(f.grants.get(launch.grantId)?.revokedAt).toBeNull();
+    // The record is durable: a second pass still sees the delivery and keeps the same healthy grant.
+    expect(env.get(contextGrantReceivedKey(launch.grantId))).toBe("1");
+    expect(await judgeContextGrantDelivery(f.db, tmux as never, f.node.id, "dev-ctx@ctx-rig")).toBe("delivered");
+    expect(f.grants.get(launch.grantId)?.revokedAt).toBeNull();
+    expect(f.grants.standing(launch.grantId)).toBe("current");
   });
 
   it("never attributes one grant's acknowledgement to another", async () => {
@@ -454,6 +459,8 @@ describe("context-report grant scope", () => {
     expect(await judgeContextGrantDelivery(f.db, tmux as never, f.issued.nodeId)).toBe("not_delivered");
     expect(f.grants.get(f.issued.grantId)?.revokedAt).toBeNull();
     expect(f.grants.get(newer.grantId)?.revokeReason).toBe("credential_not_received");
+    // The delivered grant keeps its own record even though a sibling was revoked in the same pass.
+    expect(env.get(contextGrantReceivedKey(f.issued.grantId))).toBe("1");
   });
 
   it("judges a late identity's delivery before it binds the credential", async () => {
