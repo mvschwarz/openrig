@@ -37,6 +37,17 @@ function talkDeps(c: Context): TalkDeps {
   };
 }
 
+/** The wait checks each seat's send makes, made once before anything is sent: the send route and the broadcast route give
+ *  the same 400 answer for a wait that can't be used, so a fan-out isn't a 200 with every seat failed. */
+function waitForIdleRefusal(body: { waitForIdleMs?: unknown; force?: boolean }): { ok: false; reason: "invalid_wait_for_idle"; error: string } | null {
+  if (body.waitForIdleMs === undefined) return null;
+  if (body.force) return { ok: false, reason: "invalid_wait_for_idle", error: "--wait-for-idle cannot be combined with force. No text was sent." };
+  if (typeof body.waitForIdleMs !== "number" || !Number.isFinite(body.waitForIdleMs) || body.waitForIdleMs <= 0) {
+    return { ok: false, reason: "invalid_wait_for_idle", error: "waitForIdleMs must be a positive number. No text was sent." };
+  }
+  return null;
+}
+
 // S2 (OPR.0.5.4.3) — the sender-side half of two-ended honesty: appended to any
 // unattributed delivery's success payload and surfaced by the CLI renderers.
 // Held to the S1 truthfulness bar for a success payload: what happened, what the
@@ -147,22 +158,8 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
         error: "--dangerously-interact requires --reason explaining why the prompt is being driven. No text was sent.",
       }, 400);
     }
-    if (body.waitForIdleMs !== undefined) {
-      if (body.force) {
-        return c.json({
-          ok: false,
-          reason: "invalid_wait_for_idle",
-          error: "--wait-for-idle cannot be combined with force. No text was sent.",
-        }, 400);
-      }
-      if (typeof body.waitForIdleMs !== "number" || !Number.isFinite(body.waitForIdleMs) || body.waitForIdleMs <= 0) {
-        return c.json({
-          ok: false,
-          reason: "invalid_wait_for_idle",
-          error: "waitForIdleMs must be a positive number. No text was sent.",
-        }, 400);
-      }
-    }
+    const badWait = waitForIdleRefusal(body);
+    if (badWait) return c.json(badWait, 400);
 
     // P21 I4 + S2 (OPR.0.5.4.3): the actor (the --dangerously-interact override AUDIT actor) is
     // DERIVED from the transport header, never body.actorSession. A body claim that DIFFERS is
@@ -513,6 +510,9 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
     if (!body.text) {
       return c.json({ error: "Missing required field: text" }, 400);
     }
+    // Each seat refuses a wait it can't use, so the fan-out answers it once, as the send route does, before any seat is sent to.
+    const badWait = waitForIdleRefusal(body);
+    if (badWait) return c.json(badWait, 400);
 
     // P21 I4 + S2 (OPR.0.5.4.3): the --dangerously-interact override AUDIT actor is DERIVED from the
     // transport header (see /send). An absent header no longer refuses — the send proceeds and the
