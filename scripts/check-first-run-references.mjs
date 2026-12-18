@@ -84,7 +84,8 @@ export function references(text, { printed = false, team } = {}) {
     for (const m of value.matchAll(/\brig\s+(?=[a-z-])([^;`]+)/g)) {
       add("command", m[0].trim(), offset + m.index, { printed });
     }
-    for (const m of value.matchAll(/\b([a-z][a-z0-9-]*@[a-z][a-z0-9-]*)\b/g)) add("seat", m[1], offset + m.index);
+    // A person's address (human@host, human@kernel, a registered <id>@external) names a person, not a team's seat.
+    for (const m of value.matchAll(/\b([a-z][a-z0-9-]*@[a-z][a-z0-9-]*)\b/g)) if (!/^human(?:-[a-z0-9._-]+)?@(?:host|kernel)$|@external$/.test(m[1])) add("seat", m[1], offset + m.index);
     if (team && team !== "kernel" && /^(?:dev|orch|review|pm)-[a-z][a-z0-9-]*$/.test(value)) {
       // Unqualified seat names are only meaningful inside their own team's guidance.
       if (!/skill|old name/.test(text.slice(offset + value.length, offset + value.length + 30))) add("local-seat", value, offset, { team });
@@ -128,8 +129,9 @@ export function references(text, { printed = false, team } = {}) {
   for (const m of text.matchAll(/\bskills?\s*\(([^)]+)\)/g)) {
     for (const name of m[1].matchAll(/`([a-z][a-z0-9-]*)`/g)) add("skill", name[1], m.index + m[0].indexOf(name[0]) + 1);
   }
+  // A link starting with / is a Studio or machine path (/apps/<app>, /home/<you>/…), never a file in this repository.
   for (const m of text.matchAll(/\]\(([^)\s]+)\)/g)) {
-    if (!/^(?:[a-z]+:|#)/i.test(m[1])) add("link", m[1].split("#")[0], m.index + 2);
+    if (!/^(?:[a-z]+:|#|\/)/i.test(m[1])) add("link", m[1].split("#")[0], m.index + 2);
   }
   return [...new Map(refs.map((r) => [`${r.kind}:${r.line}:${r.value}`, r])).values()].sort((a, b) => a.line - b.line);
 }

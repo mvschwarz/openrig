@@ -1,0 +1,13 @@
+/* Only the sent-network table: keep the item, its agent and state readable together on a phone. */
+.sent-network .sent-agent-phone{display:none}
+@media(max-width:760px){
+  .sent-network{table-layout:fixed}
+  .sent-network th:first-child{width:62%}
+  .sent-network td{overflow-wrap:anywhere}
+  .sent-network .chip{white-space:normal;overflow-wrap:anywhere}
+  .sent-network .sent-agent-phone{display:flex;gap:8px;align-items:center;margin-top:4px;color:var(--muted)}
+}
+
+/* The whole row opens the message (its link is the keyboard path). */
+.sent-network tbody tr[data-href]{cursor:pointer}
+.sent-network tbody tr[data-href]:hover td{background:var(--raised)}

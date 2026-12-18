@@ -1,0 +1,1836 @@
+// @ts-check
+// Needs you: what is waiting on the person, workstream first, blocking first.
+// Core decides what waits and records every answer; Studio keeps only Later / Withdrawn. Every action
+// shows what was observed: "Decided" only when Core recorded it.
+// Drawn with lit-html (shell/tpl.mjs): every ${value} escapes. The cards are keyed by id, so a newer read
+// updates the cards in place and a reply draft, an option chosen or the focus stays put. trusted() takes only HTML we made and already
+// escaped: markdown()'s output, and the shared string helpers from work/view.mjs and shell/window.mjs (tagline, textHtml,
+// recordedAnswerHtml, tourChip, windowLine) until those have template versions.
+import { qs } from "../../shell/html.mjs";
+import { oneLine, subjectOf, decisionText, savedTitle } from "./decision-title.mjs";
+import { splitCard } from "./card-parts.mjs";   // a card's text in its parts: read open, each answer's result, background folded
+import { html, render, nothing, repeat, live, trusted, mount } from "../../shell/tpl.mjs";
+import { waiting } from "../../kit/waiting.mjs";   // one way to say a view is waiting on a read
+import { markdown, withPaths } from "../../shell/markdown.mjs";
+import { age, when, whoWords, tagline, textHtml, opId, styles, recordedAnswerHtml, recordedAnswerAttribution, tourChip, netFromWords } from "../work/view.mjs";
+import { windowLine } from "../../shell/window.mjs";
+import { personSub } from "../../shell/people.mjs";
+import { dayWords, sinceClock } from "../../shell/times.mjs";
+import { installCopy } from "../../kit/copy.mjs";
+import { icon } from "../../kit/icons.mjs";
+import { pairedMachines, hasPaired } from "../../shell/paired.mjs";
+import { seatWorkHref } from "../work/fleet.mjs";
+import { NWORDS, KINDS, kindOf, kindKey, isNew, passes, facets, sortItems, activeFilters, fewToFilter, findRef, searchHit, anyPriority, liveChips, rowWorthShowing, choseWords, sourceOf, doneAt, unseen, agentName, conversationAnsweredLine, needsPollMs, NEEDS_POLL_MS, NEEDS_IDLE_MS, NEEDS_IDLE_POLL_MS } from "./filters.mjs";
+export { kindOf };
+
+// How often an open Needs you reads again (filters.mjs, shared with an agent's page, whose asks follow the same clock).
+export { NEEDS_POLL_MS, NEEDS_IDLE_MS, NEEDS_IDLE_POLL_MS, needsPollMs };
+/** The header's "N agents working" re-reads the roster at most this often (on entry and on return to the tab it reads at once). */
+export const WORKING_MS = 30_000;
+const LAYERS = ["current", "fyi", "later", "withdrawn", "decided", "replies"];
+// A count that may be short ("n+", or "?" when nothing else is known): a failed refresh, or a partial read (a machine down). The heading, the Current tile and
+// the badge all use this one test, so they never disagree ("3+ waiting" beside a badge and tile of "3").
+export const incompleteOf = (d) => d?.refresh === "failed" || !!d?.partial;
+// Needs you served from its last good read says when that read was made, and whether the newest one failed.
+// The reader's own clock (a UTC time asked the reader to convert, and stale could not be told from current).
+const hhmm = (iso) => new Date(iso).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+// An answer's write gives up after writeMs (the tunnel would cut it near 100 s with no word on the page), and an unconfirmed one is
+// checked once, recheckMs later.
+export const answerTiming = { writeMs: 30_000, recheckMs: 10_000, undoMs: 5_000 };   // tests shorten these
+// An open card's A holds its answer undoMs, saying "Answering in 5 s · Undo", before it sends: Core can't reopen an answered ask. The holds
+// live here, by item key, not in main(): moving within Studio (another card, the list, a chip, Later, another place) aborts main()'s signal
+// but never cancels a hold, so triage (A, then the next card) keeps it; only Undo cancels. Reloading or closing the page drops it with the
+// page's timers, and nothing is sent.
+/** @type {Map<string, { until: number, timer: any, tick: any }>} */
+const holds = new Map();
+/** The mounted Needs you page's redraw (the newest main()), for a held answer that lands after a navigation. */
+let liveDraw = /** @type {null | (() => void)} */ (null);
+/** Cancel a held answer; true when there was one. @param {string} k */
+const unhold = (k) => { const h = holds.get(k); if (!h) return false; clearTimeout(h.timer); clearInterval(h.tick); holds.delete(k); return true; };
+/** Hold one answer: send() runs undoMs later unless Undo (unhold) comes first. false when that card already holds one.
+ *  @param {string} k @param {() => unknown} send */
+function holdAnswer(k, send) {
+  if (holds.has(k)) return false;
+  const h = { until: Date.now() + answerTiming.undoMs, timer: /** @type {any} */ (null), tick: /** @type {any} */ (null) };
+  h.timer = setTimeout(() => { if (holds.get(k) !== h) return; unhold(k); void Promise.resolve(send()).finally(() => liveDraw?.()); }, answerTiming.undoMs);
+  // The countdown, in place on whichever page draws the card (a redraw draws it from the hold).
+  h.tick = setInterval(() => { for (const at of globalThis.document?.querySelectorAll?.(`[data-answering="${globalThis.CSS?.escape ? CSS.escape(k) : k}"]`) ?? []) at.textContent = ANSWER_WORDS.answering(secondsLeft(h)); }, 1000);
+  h.tick?.unref?.();
+  holds.set(k, h);
+  return true;
+}
+/** Whole seconds left on a held answer, at least 1. @param {{ until: number }} h */
+const secondsLeft = (h) => Math.max(1, Math.ceil((h.until - Date.now()) / 1000));
+/** Tests: drop every held answer. */
+export const _dropHolds = () => { for (const k of [...holds.keys()]) unhold(k); };
+const CHECKING = "Not confirmed yet. Checking whether your answer was saved…";
+// "Not saved" may not be true.
+const NOT_SAVED = "Not confirmed: OpenRig isn't answering right now. Your choice is kept here. Press Decide to try again; it won't be saved twice.";
+// The same, where the card has left the waiting list (its machine unread, or the ask closed): only Check is there, and Check sends it again.
+const NOT_SAVED_GONE = "Not confirmed: OpenRig isn't answering right now. Your choice is kept here. Press Check to try again; it won't be saved twice.";
+/** Whether a closed item records this very answer: each chosen option in Core's answers (ask.answers, question id -> option id), or
+ *  these typed words as its recorded text (ask.recorded.text, from the row's last answer; server/places/lib/items.mjs). */
+export function holdsAnswer(item, body) {
+  const ch = body?.choices && typeof body.choices === "object" ? Object.entries(body.choices) : [];
+  if (ch.length) return ch.every(([q, o]) => item?.ask?.answers?.[q] === o);
+  const t = typeof body?.text === "string" ? body.text.trim() : "";
+  return !!t && typeof item?.ask?.recorded?.text === "string" && item.ask.recorded.text.trim() === t;
+}
+/** "just now", "4 min ago", "3 h ago", "on Nov 9": an age() in a sentence. */
+const ago = (iso) => { const a = age(iso); return !a ? "" : a === "just now" ? a : /\d (min|h|d)$/.test(a) ? `${a} ago` : `on ${a}`; };
+// The time says enough; no "checking for anything newer".
+const needsServedLine = (d) => (d?.servedFrom ? (d.refresh === "failed" ? `Last checked at ${hhmm(d.servedFrom)} (${ago(d.servedFrom)}). The latest check failed, so this may be out of date.` : `Checked at ${hhmm(d.servedFrom)} (${ago(d.servedFrom)}).`) : "");
+// A failed check and a part that couldn't be read were two paragraphs above the cards. Now one quiet line says some of it
+// may be out of date, with Check again; the details are one click away.
+const statusHurt = (d) => !!d?.partial || (d?.refresh === "failed" && !!d?.servedFrom);
+function statusTpl(d, layer) {
+  if (!statusHurt(d)) return nothing;
+  const why = [d.servedFrom && !["decided", "withdrawn"].includes(layer) ? needsServedLine(d) : "", d.partial ? `Needs you may be incomplete: ${d.partial}` : ""].filter(Boolean);
+  if (!why.length) return nothing;
+  return html`<div class="nd-status" role="note" data-needs-status><span class="nd-statusw">${NWORDS.mayBeOld}</span><button class="or-act" type="button" data-retry-read>Check again</button><details class="nd-statusd"><summary>${NWORDS.why}</summary>${why.map((t) => html`<p>${t}</p>`)}</details></div>`;
+}
+const atLeast = (n, unread) => (unread ? (n > 0 ? `${n}+` : "?") : n);
+// An opened item's body, read open; only a very long one is clipped (about ten lines), and a click anywhere in it opens the rest (the
+// person shouldn't have to hit a small "Show all"). Its background is folded apart (card-parts.mjs), so the read stays short.
+const showAll = new Set();
+const isLong = (s) => s.split("\n").length > 16 || s.length > 1400;
+// The open folds of background, by card (kept across the view's draws).
+const bgOpen = new Set();
+// Its body as safe Markdown (the shared renderer: no raw HTML, links checked); plain text if the renderer can't run.
+// markdown()'s escape-first HTML (a string, the one trusted part), or, if it fails, the plain text as a template.
+// A path that names no file here is left as it is written, never followed by "(not available)" (quiet).
+async function bodyHtml(text, ctx, signal) { try { return await markdown(withPaths(text), { ctx, signal, studioFallback: true, quiet: true }); } catch { return textHtml(text); } }
+// Another machine's card names files on THAT machine, which home's Files would resolve to a home file of the same path. So its
+// body and evidence resolve no local file (they read 'not available'), bare paths aren't turned into links, and outside links still open.
+const elsewhere = (ctx) => ({ ...ctx, api: async () => ({ ok: false }) });
+const remoteBodyHtml = async (text, ctx, signal) => { try { return await markdown(String(text ?? ""), { ctx: elsewhere(ctx), signal, appLinks: false, quiet: true }); } catch { return textHtml(text); } };
+// The collapsed card's one line is plain text: Markdown's marks are dropped, never shown raw.
+export const plainPreview = (line) => String(line ?? "")
+  .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+  .replace(/^\s{0,3}(?:#{1,6}\s+|>\s?|[-*+]\s+|\d+[.)]\s+)/, "")
+  .replace(/(^|[\s(])(\*\*|__)(\S(?:.*?\S)?)\2(?=$|[\s).,;:!?])/g, "$1$3").replace(/(^|[\s(])(\*|_)(\S(?:.*?\S)?)\2(?=$|[\s).,;:!?])/g, "$1$3").replace(/`([^`]+)`/g, "$1").replace(/\s+/g, " ").trim();
+// A bare absolute path in the body (e.g. /home/acme/media/page-2.png) becomes a Files link: the shell's withPaths (markdown.mjs), shared with
+// the Conversation.
+export { withPaths };
+// Keyboard triage keeps your place in the pile: after L or A the next card is focused, even when
+// the decision re-enters the view. viewKey -> the index of the card header to focus on the next draw.
+const triageFocus = new Map();
+// History's count (a counter that visibly goes up): History's own read,
+// plus the answers made here since that read, so it goes up the moment a card is answered. A read that held its most is a floor ("200+").
+const historyCount = { n: /** @type {number | null} */ (null), bounded: false, since: 0 };
+const historyCountWords = () => (historyCount.n === null ? null : `${historyCount.n + historyCount.since}${historyCount.bounded ? "+" : ""}`);
+/** Takes History's count from a read of that view; true when it changed. @param {any} x */
+const noteHistory = (x) => {
+  if (!x?.known) return false;
+  const n = typeof x.count === "number" ? x.count : Array.isArray(x.items) ? x.items.length : null;
+  if (n === null) return false;
+  const was = historyCountWords();
+  historyCount.n = n; historyCount.bounded = x.bounded === true; historyCount.since = 0;
+  if (Array.isArray(x.items) && x.items.length) historyRead = x;   // a count-only read has no cards to search
+  return historyCountWords() !== was;
+};
+let primingHistory = /** @type {Promise<boolean> | null} */ (null);
+// History's last read, kept for search: a search with nothing here looks there without reading it again (each keystroke
+// read every view again, 18.9 s by link and 57.6 s typed).
+let historyRead = /** @type {any} */ (null);
+// Your replies' count: its own read, once per page load (the sidebar asks when it has none).
+let repliesCount = /** @type {number | null} */ (null), primingReplies = /** @type {Promise<boolean> | null} */ (null);
+/** @param {any} ctx */
+const primeReplies = (ctx) => (primingReplies ??= Promise.resolve(ctx.api("/api/places/needs/sent")).catch(() => null).then((x) => {
+  if (!x?.known || !Array.isArray(x.items)) return false;
+  const was = repliesCount; repliesCount = x.items.length; return was !== repliesCount;
+}));
+// After an answer, Later or Decline on the open card, the next card opens and its first choice takes focus, never
+// the page: the key of that card until its choice is drawn.
+let focusChoiceFor = "";
+/** History's count without opening it: one read per page load (the sidebar asks when it has none yet). @param {any} ctx */
+const primeHistory = (ctx) => (primingHistory ??= Promise.resolve(ctx.api(`/api/places/needs/items${qs({ layer: "decided", count: "1" })}`)).catch(() => null).then((x) => noteHistory(x)));
+const views = new Map();     // Transient selections/outcomes belong to one queue perspective, including in-flight callbacks.
+const viewState = (key) => {
+  key = typeof key === "string" ? key : "";
+  if (!views.has(key)) views.set(key, { chosen: new Map(), notes: new Map(), restored: new Set() });
+  return views.get(key);
+};
+// The shell shares one ctx between sidebar/main, and makes a new one for every render (including a perspective change).
+let memo = new WeakMap();
+// The page's one line (answered, saved, declined, acknowledged, hidden) when the page enters itself again after a card moved (the next
+// card opens, or the list is read again): drawn above the waiting mark while that read runs, so the line never blanks between the click
+// and the newly read page. Taken by the next entry, for its own view only.
+let carried = /** @type {{ layer: string, line: any } | null} */ (null);
+// The card header a person just opened or closed, so a redraw gives it focus back (Enter on a dimmed card left focus
+// on the page body at ~0.5 s, and the next Tab started again from the top).
+let refocus = /** @type {string | null} */ (null);
+// Back restores where the page was scrolled: each address's scroll when it was left, given back only on Back or Forward.
+const scrolledAt = new Map();
+let cameBack = false;
+globalThis.addEventListener?.("popstate", () => { cameBack = true; });
+
+// The shell's shared cache (web/shell/cache.mjs) keeps the last answer and refreshes behind, so a card open/close or a
+// filter redraw is instant; Needs you no longer keeps its own copy (one cache). memo only shares one read between sidebar and main.
+function load(ctx, layer, window = "") {
+  const key = `${layer}|${window}`, hit = memo.get(ctx);
+  if (hit && hit.key === key) return hit.p;   // never hit?.key: an undefined key would match a missing entry
+  const p = ctx.api(`/api/places/needs/items${qs({ layer: layer === "current" ? "" : layer, window })}`);
+  memo.set(ctx, { key, p });
+  return p;
+}
+const fresh = () => { memo = new WeakMap(); };
+/** How long a search waits after the last keystroke before it looks in the other views. */
+export const SEARCH_PAUSE_MS = 350;
+
+// A choice question (Core's humanQuestions with options) is a decision even when Core's intent field is
+// empty ("Studio test: shared click" read "TO DO"). An item with no questions and no intent stays "To do". (kindOf lives in filters.mjs.)
+
+/** When a waiting card was asked, and when it last changed if that's later ("10h, 6d, 5d…" didn't say which). */
+function cardTimes(i) {
+  const asked = i.createdAt ? ago(i.createdAt) : "", changed = Date.parse(i.updatedAt ?? "") - Date.parse(i.createdAt ?? "") > 60_000 ? ago(i.updatedAt) : "";
+  return `${asked ? ` · ${asked}` : !changed && i.updatedAt ? ` · ${ago(i.updatedAt)}` : ""}${changed ? ` · updated ${changed}` : ""}`;   // "9 h ago": when it was asked goes without saying (one line)
+}
+/** Waiting cards in the order the person chose (Newest first by default). What holds up other work is said on the card ("Holds up 2
+ *  items") and in the summary line, never a group of its own. With no workstream chosen and the cards spanning more than one, they're
+ *  grouped under each workstream's name, in the sidebar's order (registered workstreams, then unregistered ones as they first appear, then
+ *  Not linked last), each group in the chosen order. One workstream, or one chosen: one list, no heading.
+ *  @param {any[]} shown @param {{ streams?: { id: string, name?: string }[], chosen?: string }} [o] @returns {[string | null, any[]][]} */
+export function waitingGroups(shown, { streams = [], chosen = "all" } = {}) {
+  if (chosen !== "all") return [[null, shown]];
+  const idOf = (/** @type {any} */ i) => (typeof i?.workstream === "string" ? i.workstream : "");
+  const ids = [...new Set(shown.map(idOf))];
+  if (ids.length < 2) return [[null, shown]];
+  const rank = (/** @type {string} */ id) => { if (!id) return Infinity; const k = streams.findIndex((s) => s.id === id); return k >= 0 ? k : streams.length + ids.indexOf(id); };
+  const nameOf = (/** @type {string} */ id) => (!id ? NWORDS.notLinked : streams.find((s) => s.id === id)?.name
+    || shown.find((i) => idOf(i) === id && typeof i.stream?.name === "string" && i.stream.name)?.stream.name || id);
+  return ids.sort((a, b) => rank(a) - rank(b)).map((id) => [nameOf(id), shown.filter((i) => idOf(i) === id)]);
+}
+/** A Needs you address (the page's own links: views, History, a workstream); "" where a host's ctx can't make one. */
+const needsHref = (/** @type {any} */ ctx, /** @type {any} */ target) => { try { return ctx?.href?.({ needs: target }) ?? ""; } catch { return ""; } };
+/** Stable keys for a keyed list: the id, made unique where two rows share one. */
+const keysOf = (list, idOf) => { const seen = new Map(); return list.map((x) => { const b = String(idOf(x) ?? ""), n = seen.get(b) ?? 0; seen.set(b, n + 1); return n ? `${b}#${n}` : b; }); };
+const keyed = (list, idOf, row) => { const keys = keysOf(list, idOf); return repeat(list, (x, k) => keys[k], row); };
+/** A human update in FYI (closed in Core when its Slack notice posted) stays until Acknowledge or Hide, both
+ *  recorded on this Studio only. */
+// An item's key on this page: its qitem id at home, '<machine>/<id>' for another machine's. Two machines can hold the same
+// qitem id, and a qitem id may contain ':' but never '/', so no remote key equals a home id. Cards, drafts, notes and actions key on this,
+// never on the id alone. Writes still send the real id with its machine beside it.
+/** Whether Needs you says its paired machines' questions don't reach it (NWORDS.teamsElsewhere): only with other machines paired
+ *  (pairedMachines' list). The server says which machines Core's cross-machine read asked (machinesCovered): the line shows when some paired
+ *  machine wasn't asked. null means that read failed, and its own "couldn't be checked" line already says questions may be missing, so this
+ *  one isn't added. A host that doesn't send it at all (an older one) can't tell coverage: the line shows when no question (a card that
+ *  isn't an agent's permission prompt) came from any other machine, since a covered machine with questions would have sent one.
+ *  @param {any} d the items answer @param {{ id: string }[] | null} paired */
+export function teamsElsewhere(d, paired) {
+  if (!Array.isArray(paired) || !paired.length || !d?.known) return false;
+  if (d.machinesCovered === null) return false;
+  if (Array.isArray(d.machinesCovered)) return paired.some((m) => !d.machinesCovered.includes(m.id));
+  return !(d.items ?? []).some((/** @type {any} */ i) => i?.machine && !i.permission);
+}
+/** The paired machines Core's cross-machine read didn't ask, by name (unnamed ones counted), when the server said which it asked; [] when
+ *  it couldn't say (the general line stands then). @param {any} d @param {{ id: string, name?: string, unnamed?: boolean }[] | null} paired */
+export function machinesMissed(d, paired) {
+  if (!Array.isArray(paired) || !Array.isArray(d?.machinesCovered)) return [];
+  return paired.filter((m) => !d.machinesCovered.includes(m.id)).map((m) => (!m.unnamed && typeof m.name === "string" && m.name ? m.name : null));
+}
+/** The ids of the paired machines Core's cross-machine read didn't ask (machinesMissed's, by id): what "Show their questions here" turns on.
+ *  @param {any} d @param {{ id: string }[] | null} paired */
+export function missedIds(d, paired) {
+  if (!Array.isArray(paired) || !Array.isArray(d?.machinesCovered)) return [];
+  return paired.filter((m) => !d.machinesCovered.includes(m.id)).map((m) => m.id);
+}
+export const keyOf = (i) => (i?.machine ? `${i.machine}/${i.id}` : i?.id);   // the server's itemKey rule: '/' is in neither id's alphabet
+/** A read that may be missing a card (another machine unread, a partial or bounded list, items that couldn't be read, or a stale list whose
+ *  refresh failed): never "not waiting" on such a read. @param {any} x */
+export const incompleteRead = (x) => (x?.machinesDown?.length ?? 0) > 0 || !!x?.partial || (x?.unreadable ?? 0) > 0 || !!x?.listBounded || !!(x?.servedFrom && x?.refresh === "failed");
+/** The views a card can be found in, in the order a search tries them after the one on screen. */
+const SEARCH_ORDER = ["current", "later", "withdrawn", "fyi", "decided"];
+/** One search across Needs you's views, this one first (Go to a ref, a ?ref= link and a bare-id link; three copies had
+ *  drifted). Answers { layer, item } for the first hit; else { failed }, true when some view couldn't be read or was read only in part
+ *  (incompleteRead), so a miss isn't "not waiting";
+ *  null when the page moved on meanwhile. @param {any} ctx @param {any} r @param {any} d the view on screen, already read
+ *  @param {(items: any[]) => any} match @param {AbortSignal} signal */
+export async function searchViews(ctx, r, d, match, signal) {
+  let failed = false;
+  for (const layer of [r.layer, ...SEARCH_ORDER.filter((l) => l !== r.layer)]) {
+    const x = layer === r.layer ? d : await Promise.resolve(ctx.api(`/api/places/needs/items${qs({ layer: layer === "current" ? "" : layer })}`)).catch(() => null);
+    if (signal.aborted) return null;
+    if (!x?.known) { failed = true; continue; }
+    const item = match(x.items ?? []);
+    if (item) return { layer, item };
+    if (incompleteRead(x)) failed = true;   // read, but it may be missing the card
+  }
+  return { failed };
+}
+/** A bare id's card (?open=qitem-…, as a message or the Press names it): its own key, else the one card with that id on another machine
+ *  (two machines with the same id: neither; the link can't say which). @param {string} open */
+export const byOpenId = (open) => (/** @type {any[]} */ items) => items.find((i) => keyOf(i) === open)
+  ?? ((m) => (m.length === 1 ? m[0] : null))(items.filter((i) => i.id === open && i.machine));
+/** The agent that sent a card when it's on this machine, so its terminal opens here: the asker, else the sender. A person, a
+ *  conversation address or another machine's agent is null. The open card's link and the Answered receipt's both read it. */
+export const localAgentSender = (/** @type {any} */ i) => { const f = i?.asker ?? i?.from; return !i?.machine && f?.kind === "agent" && typeof f.address === "string" && f.address ? f : null; };
+// Never lose the words: an answer being written
+// (the own-words text and the options chosen) is kept in this browser as it's written, so a reload, a sign-in round trip or a refused send
+// gives it back. One localStorage entry per card, keyed by this Studio's origin and the card's key on this page (keyOf: another machine's
+// card carries its machine). It goes only when Core confirms it has the answer (the card turns Decided); a refused, failed or unconfirmed
+// send keeps it. Drafts older than DRAFT_DAYS are dropped when Needs you loads. Every storage touch is guarded: without storage the page
+// works as before, with the draft kept for this page's life only (notes and chosen).
+export const DRAFT_PREFIX = "openrig.needs.draft:", DRAFT_DAYS = 7;
+const draftStorage = () => { try { return globalThis.localStorage ?? null; } catch { return null; } };
+/** The storage key for a card's draft. @param {any} i @param {{ origin?: string }} [loc] */
+export const draftKey = (i, loc = globalThis.location) => `${DRAFT_PREFIX}${loc?.origin ?? ""}|${keyOf(i)}`;
+/** A card's kept draft, or null. @returns {{ text: string, choices: Record<string, string>, at: number } | null} */
+export function readDraft(i) {
+  try {
+    const raw = draftStorage()?.getItem(draftKey(i)); if (!raw) return null;
+    const v = JSON.parse(raw);
+    if (!v || typeof v !== "object" || typeof v.at !== "number") return null;
+    const choices = v.choices && typeof v.choices === "object" ? Object.fromEntries(Object.entries(v.choices).filter(([q, o]) => typeof q === "string" && typeof o === "string")) : {};
+    return { text: typeof v.text === "string" ? v.text : "", choices, at: v.at };
+  } catch { return null; }
+}
+/** Keep a card's draft as it stands (an empty one is removed: nothing to keep). @param {any} i @param {string} text @param {Record<string, string>} [choices] */
+export function writeDraft(i, text, choices = {}, now = Date.now()) {
+  try {
+    const st = draftStorage(); if (!st) return;
+    if (!String(text ?? "").trim() && !Object.keys(choices ?? {}).length) { st.removeItem(draftKey(i)); return; }
+    st.setItem(draftKey(i), JSON.stringify({ text: String(text ?? ""), choices: choices ?? {}, at: now }));
+  } catch { /* storage full or refused: the page still holds it */ }
+}
+/** The answer was confirmed received: its draft goes. */
+export function clearDraft(i) { try { draftStorage()?.removeItem(draftKey(i)); } catch { /* nothing kept */ } }
+/** Drop drafts older than DRAFT_DAYS (and any that can't be read). */
+export function pruneDrafts(now = Date.now()) {
+  try {
+    const st = draftStorage(); if (!st) return;
+    const old = [];
+    for (let n = 0; n < st.length; n++) {
+      const k = st.key(n); if (!k?.startsWith(DRAFT_PREFIX)) continue;
+      let at = NaN; try { at = JSON.parse(st.getItem(k) ?? "null")?.at; } catch { /* unreadable: dropped */ }
+      if (typeof at !== "number" || !(now - at < DRAFT_DAYS * 86_400_000)) old.push(k);
+    }
+    for (const k of old) st.removeItem(k);
+  } catch { /* no storage */ }
+}
+// Decline: Core's 'answer' with 'Declined by <person>:
+// <reason>' tells whoever asked, on any machine (Core sends it one reply row), and closes the ask, so the button says what it does. The
+// confirm line is inline; there's no Undo (Core can't reopen an answered ask). Save for later stays view-only.
+export const WITHDRAW = { tell: (/** @type {string} */ asker) => `Decline it. Say why; we'll tell ${asker}.`,
+  done: (/** @type {string} */ asker) => `Declined. ${asker} is told you won't answer this.`,
+  told: (/** @type {string} */ asker) => `${asker} is told you won't answer it.` };
+const withdrawWords = (/** @type {any} */ from) => WITHDRAW.tell(from?.kind === "agent" ? from.name ?? whoWords(from) : whoWords(from));
+const updateButtons = (i, size) => html`<button class="btn ghost ${size}" type="button" data-layer="later" data-id=${keyOf(i)}>Acknowledge</button><button class="btn ghost ${size}" type="button" data-layer="withdrawn" data-id=${keyOf(i)}>Hide</button>`;
+
+// Every queue card takes a reply, and the person sees whether it landed.
+/** After the answer: what the agent did with it (a mailed question's link opened later; the server's `resumed`), and the way to its
+ *  conversation. The agent's own result is its words, said as its. */
+export const RESUMED_WORDS = {
+  working: (/** @type {string} */ agent) => `${agent} picked the work back up.`,
+  done: (/** @type {string} */ agent) => `${agent} finished it.`,
+  result: (/** @type {string} */ agent) => `${agent}'s result`,
+  open: (/** @type {string} */ agent) => `Open ${agent}'s conversation →`,
+};
+export function resumedHtml(/** @type {any} */ i, /** @type {any} */ ctx) {
+  const x = i?.resumed; if (!x || typeof x !== "object") return nothing;
+  const agent = x.agent ? whoWords(x.agent) : "The agent";
+  const href = x.agent?.address && typeof ctx?.href === "function" ? ctx.href({ agent: x.agent.address }) : "";
+  return html`<section aria-label="What happened next" data-resumed><p class="sub">${x.done ? RESUMED_WORDS.done(agent) : RESUMED_WORDS.working(agent)}${x.at ? ` · ${when(x.at)}` : ""}</p>${
+    x.result ? html`<span class="lab">${RESUMED_WORDS.result(agent)}</span><div style="white-space:pre-wrap">${x.result}</div>` : nothing}${
+    href ? html`<p><a class="lnk" href=${href}>${RESUMED_WORDS.open(agent)}</a></p>` : nothing}</section>`;
+}
+/** An agent's own work parked on the person (blocked on them): the reply here is what it's waiting for, and Core's resolve un-parks it. */
+export const PARK_WORDS = {
+  line: (/** @type {string} */ agent) => `Waiting on you. Your reply goes to ${agent}, and it picks the work back up.`,
+  talk: (/** @type {string} */ agent) => `Or talk it over in ${agent}'s conversation →`,
+  resumed: (/** @type {string} */ agent) => `Sent to ${agent}, who picks the work back up`,
+};
+const replyState = (n, /** @type {string} */ agent = "") => !n ? nothing : n.outcome === "sending" ? html`<p class="muted" role="status">Sending…</p>`
+  : n.outcome === "sent" ? html`<p class="muted" role="status">${n.kind === "resumed" ? PARK_WORDS.resumed(agent || "the agent") : "Sent"} · ${when(n.at)}</p>`
+  : n.outcome === "uncertain" ? html`<p class="warn" role="status">Not confirmed. Check this card before sending again.</p>`
+  : n.outcome === "changed" ? html`<p class="warn" role="status">${n.why ?? "This changed since you opened it, so your reply wasn't sent."}</p>`
+  : n.outcome === "failed" ? html`<p class="warn" role="status">Didn't send: ${String(n.why ?? "it wasn't taken").replace(/[.\s]+$/, "")}. <button class="or-link" type="button" data-resend=${n.id}>Retry</button></p>` : nothing;
+// Ask the owner inside the card: the owner is the agent holding the item (as "Ask … about this" always chose: the parked row's agent,
+// else the asker). Our question goes through the agent's own conversation with the item's reference line (the host's send route), and the
+// thread shows our questions about THIS item and the agent's messages after the first of them: Core has no correlated reply, so it's the
+// agent's conversation from that point, never a guessed answer. Read again every few seconds while the card is open, for a bounded time.
+const THREAD_POLL_MS = 4000, THREAD_FOR_MS = 600_000, THREAD_SHOW = 8;
+// Keep Studio light on the daemon (measured: each conversation read costs the daemon ~2.5 roster reads and two session
+// records, ~400 ms). A thread reads every 4 s for its first minute, then every 10 s, then every 20 s, and stops
+// once the agent has replied ("Check again" looks for more). Nothing a person sees changes; the 10-minute bound stays.
+export const threadDelay = (th, now = Date.now()) => { const age = now - (th?.since ?? now); return age < 60_000 ? THREAD_POLL_MS : age < 180_000 ? 10_000 : 20_000; };
+// Only home's own agents are asked in the card; another machine's agent isn't reachable through home's conversations (its
+// Ask goes through the lead).
+export const ownerOf = (i) => { if (i?.machine) return null; const from = i?.asker ?? i?.from; return i?.assignee?.kind === "agent" ? i.assignee : from?.kind === "agent" ? from : null; };
+// Who Ask talks to in the card: home's owning agent, else this Studio's lead, who can answer
+// or pull in whoever knows. Another machine's card keeps the route (through the lead's conversation), so it gets no in-card thread.
+export const askeeOf = (i, lead) => i?.machine ? null : ownerOf(i) ?? (typeof lead === "string" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(lead) ? { kind: "agent", name: lead.split("@")[0], address: lead } : null);
+export function threadOf(messages, item) {
+  const list = Array.isArray(messages) ? messages : [];
+  // There's no correlated reply, so an agent's message belongs to the question just before it: once we ask the same agent about another
+  // item (or write to it from its own page), what it says next is that thread's, not this one's (one card used to show another card's agent's answer).
+  const out = []; let mine = false;
+  for (const m of list) {
+    if (m?.from === "me") { mine = m.about?.item === item; if (mine) out.push(m); }
+    else if (m?.from === "agent" && mine) out.push(m);
+  }
+  return out.slice(-THREAD_SHOW);
+}
+// Chat lines, not boxes (yours right on a quiet fill, the owner's plain with the name in bold, a
+// small time); one text box at a time: the ask box shows after Ask, and once the owner answers it folds to "Ask a follow-up".
+const clock = (at) => { const d = new Date(at); return Number.isFinite(d.getTime()) ? d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : ""; };
+function threadHtml(i, th, o, ctx, draft, activity = null) {
+  const row = (m) => (m.from === "me"
+    ? html`<div class="tmsg me"><span class="tl">You${m.at ? ` · ${clock(m.at)}` : ""}</span><div class="tx">${m.text}</div></div>`
+    : html`<div class="tmsg"><span class="tl"><b>${o.name}</b>${m.at ? ` · ${clock(m.at)}` : ""}</span><div class="tx">${m.html ? (typeof m.html === "string" ? trusted(m.html) : m.html) : m.text}</div></div>`);
+  const msgs = th.msgs ?? null, last = msgs?.at(-1), waitingOn = last?.from === "me", answered = last?.from === "agent";
+  const box = th.canSend !== false && (!answered || th.follow === true);
+  return html`<div class="thread" role="group" aria-label=${`Your questions for ${o.name} about this`}>${
+    th.why ? html`<p class="muted">${th.why}</p>` : msgs === null ? trusted(waiting(`Loading your conversation with ${o.name}…`)) : msgs.map(row)}${
+    // The question was delivered, then the agent stopped at a permission prompt,
+    // before answering or after an interim line ("The files are under seats/ai-helper…"); the thread said "Waiting…" for ten minutes, or
+    // showed the interim line as the answer. The roster Needs you already reads each poll says so (activity needs-input / working).
+    !th.status && (waitingOn || answered) && activity === "needs-input" ? html`<p class="warn" role="status">${o.name} is waiting on a choice in its terminal and can't carry on until you answer it there. Your question is still with it. <a class="lnk" href=${ctx.href({ agent: o.address, tab: "term" })}>Open its terminal →</a></p>`
+    : !th.status && answered && activity === "working" ? html`<p class="muted" role="status">${o.name} is still working on it…</p>`
+    : waitingOn && !th.status ? (th.idle ? html`<p class="muted" role="status">Still waiting. <button class="or-link" type="button" data-tcheck=${keyOf(i)}>Check again</button></p>`
+      : html`<p class="muted" role="status">Waiting for ${o.name} to answer…</p>`) : nothing}${
+    box ? html`<label class="own"><span class="vh">Your question for ${o.name}</span><textarea rows="2" data-keep=${keyOf(i)} data-tq=${keyOf(i)} maxlength="3800" placeholder=${`Ask ${o.name}…`} .value=${live(draft)}></textarea></label>` : nothing}<div class="row">${
+    box ? html`<button class="btn sec sm" type="button" data-tsend=${keyOf(i)} ?disabled=${th.pending === true}>${th.pending ? "Sending…" : "Ask"}</button>`
+      : th.canSend !== false && answered ? html`<button class="or-link" type="button" data-tfollow=${keyOf(i)}>Ask a follow-up</button>` : nothing}${
+      // Not while the agent is still working or at a terminal choice: the line above says so, and the thread keeps reading.
+      answered && !box && !["working", "needs-input"].includes(activity ?? "") ? html`<button class="or-link" type="button" data-tcheck=${keyOf(i)}>Check again</button>` : nothing}<a class="lnk" href=${ctx.href({ agent: o.address, tab: "conv" })}>Open the conversation →</a></div>${
+    th.status ? html`<p class=${th.warn ? "warn" : "muted"} role="status">${th.status}${th.term ? html` <a class="lnk" href=${ctx.href({ agent: o.address, tab: "term" })}>Open its terminal →</a>` : nothing}</p>` : nothing}</div>`;
+}
+// The path on the card (the server's walk of the queue's own record; no line when it isn't known).
+const pathName = (w) => (w?.kind === "unknown" && w.address ? w.address.split("@")[0] : whoWords(w));
+// The opened card has the count; the closed card says the path alone, in the same quiet style.
+const pathLine = (p, count = true) => (!p?.through?.length ? nothing
+  : html`<span class="sub path">Came up through ${p.bounded ? "… → " : ""}${p.through.map(pathName).join(" → ")}${count && p.settled ? ` · ${p.settled} already settled below you` : ""}</span>`);
+// The session summary: counted from the first view of Needs you in this tab (sessionStorage), the decisions made here, and the minutes
+// from that first view to the last decision. Shown when nothing is waiting; the daily record lives on Home.
+const SESSION = "session", SESSION_MAX = 500;
+const sessionOf = (ctx) => { const s = typeof ctx.store?.get === "function" ? ctx.store.get(SESSION, null) : null; return s && typeof s.start === "number" && Array.isArray(s.decided) ? s : null; };
+const canKeep = (ctx) => typeof ctx.store?.get === "function" && typeof ctx.store?.set === "function";
+const sessionStart = (ctx) => { if (canKeep(ctx) && !sessionOf(ctx)) ctx.store.set(SESSION, { start: Date.now(), decided: [], last: null }); };
+const sessionDecided = (ctx, id) => {
+  if (!canKeep(ctx)) return;
+  const s = sessionOf(ctx) ?? { start: Date.now(), decided: [], last: null };
+  if (!s.decided.includes(id)) s.decided = [...s.decided, id].slice(-SESSION_MAX);
+  ctx.store.set(SESSION, { ...s, last: Date.now() });
+};
+export const sessionWords = (s) => {
+  if (!s?.decided?.length) return null;
+  const n = s.decided.length, m = Math.max(1, Math.round(((s.last ?? s.start) - s.start) / 60_000));
+  return `${n} decision${n === 1 ? "" : "s"} · ${m} minute${m === 1 ? "" : "s"} · 0 waiting on you`;
+};
+function replyBox(i, from, answered, draft = "", asking = false) {
+  const agent = from?.kind === "agent" ? from.name : whoWords(from);
+  // A refused or unconfirmed send keeps the words in the editor. live(): a newer read never overwrites what
+  // the person is typing (the input listener keeps the draft, so it matches the box).
+  // Where Ask can't open a thread, the card's note is never called Ask: "Add a note to this request" / "Add note".
+  return html`<label class="own"><span class=${asking ? "sub" : "vh"}>${asking ? "Add a note to this request" : "Your reply"}</span><textarea rows="2" data-keep=${keyOf(i)} data-reply=${keyOf(i)} maxlength="4000" placeholder=${asking ? "" : answered ? `Add a note for ${agent}…` : `Reply to ${agent}…`} .value=${live(draft)}></textarea></label><div class="row"><button class="btn sec sm" type="button" data-send=${keyOf(i)}>${asking ? "Add note" : "Send"}</button></div>`;
+}
+// The attribution stands as its own sentence after the answer ("Green."), so it reads "Answered as
+// you." / "Answered by you, in Slack." / "For Sam · answered as you.", never a lowercase fragment ("Green. as you." / "Green. you.").
+const answeredSentence = (a) => !a ? "" : /^For /.test(a) ? ` ${a}.` : a.startsWith("as ") ? ` Answered ${a}.` : ` Answered by ${a}.`;
+/** A card Core just recorded as decided (it stays at the top of this view for the session). */
+// A decision that was saved links to it, quietly: "Saved to Decisions →"; one that
+// wasn't says the server's reason instead. The answer stands either way.
+const savedLine = (n, ctx) => (n.decision?.id && ctx?.href ? html`<a class="lnk" href=${ctx.href({ work: { decision: n.decision.id } })}>Saved to Decisions →</a>`
+  : n.decisionWhy ? html`<span class="sub">${n.decisionWhy}</span>` : nothing);
+// Where the answer went: a person's own conversation by the card's words ("your conversation with Claude Code"), never its issued id.
+const sentToWords = (n) => (n.sentWho?.kind === "conversation" && n.sentWho.address === n.sentTo ? whoWords(n.sentWho) : n.sentTo.split("@")[0]);
+// "Answered · just now" (the card turns in place the moment the answer is in).
+const decidedCard = (n, title, ctx = null) => html`<article class="ask-card"><div class="hd"><div><div class="meta"><span class="chip ok">${n.done ? NWORDS.done : "Answered"}</span><span class="sub" style="display:inline">${n.outcome === "already" ? "Already answered" : "just now"}</span></div><b>${title ?? "(no summary)"}</b><span class="sub">${n.words ?? ""}${answeredSentence(n.attribution)}${n.sentTo ? ` Sent to ${sentToWords(n)}.` : ""}</span>${savedLine(n, ctx)}${n.wordsKept ? html`<span class="sub" data-words-kept>${DECIDED_WORDS.wordsKept}</span><blockquote class="nd-unsent">${n.wordsKept}</blockquote><button class="or-link" type="button" data-copy=${n.wordsKept}>${NWORDS.copyAnswer}</button>` : nothing}${
+  // Team recovery: the work this answer was holding up, one click away (its item in Work, where its progress and result show).
+  n.unblocks && ctx?.href ? html`<a class="lnk" data-unblocked href=${ctx.href({ item: n.unblocks })}>${DECIDED_WORDS.unblocked}</a>` : nothing}${
+  n.sender?.address && ctx?.href ? html`<p class="muted" data-sender-terminal><a class="lnk" href=${ctx.href({ agent: n.sender.address, tab: "term" })}>${NWORDS.senderTerminal(agentName(n.sender))}</a></p>` : nothing}${nextLines(n.next)}</div></div></article>`;
+// After an answer the card leaves the list at once, so this one line says what was decided and who it went to, with the way to
+// History, where the answered card is in full.
+const answeredLine = (n, ctx) => html`<div class="nd-done" role="status" data-answered-line>${decidedCard(n, n.title, ctx)}${
+  ctx?.href ? html`<a class="lnk nd-inhistory" href=${needsHref(ctx, { layer: "decided" })}>${NWORDS.inHistory} ›</a>` : nothing}</div>`;
+/** An answer's own states on the card: pressed, and refused with no reason of the server's. */
+export const ANSWER_WORDS = Object.freeze({ sending: "Sending…", notSent: "Not sent. Try again.",
+  // An open card's A, while it holds: "Answering in 5 s · Undo" (Undo is the button after it).
+  answering: (/** @type {number} */ s) => `Answering in ${s} s ·`, undo: "Undo" });
+export const DECIDED_WORDS = Object.freeze({ unblocked: "See the work it was holding up →",
+  /** Picked options and own words both given: the picks were the answer. */
+  wordsKept: "Your choice was sent. Your own words weren't sent with it." });
+/** After an answer on another machine: where the agent stands with it there, and the work it was holding up, as that machine has them. */
+export const NEXT_WORDS = Object.freeze({
+  /** The row that took the answer to the agent, by its state there. */
+  reply: (/** @type {string} */ agent, /** @type {string} */ state) => state === "in-progress" ? `${agent} has your answer and is working on it.`
+    : state === "done" ? `${agent} has your answer and has finished with it.`
+    : state === "pending" ? `${agent} has your answer. It hasn't picked it up yet.` : `${agent} has your answer.`,
+  /** A row the question was holding up, by its state there now. */
+  held: (/** @type {string} */ title, /** @type {string} */ state) => `${title}: ${state === "in-progress" ? "being worked on" : state === "done" ? "done"
+    : state === "pending" ? "back in the queue" : state === "blocked" ? "still waiting" : "moved on"}.`,
+  open: "Open the work →",
+  openUnread: "This item couldn't be read just now: part of your list couldn't be checked. Check again in a moment.",
+  /** An agent's row on another machine waiting on the person: answered where it is, on that seat's Work. */
+  parkedThere: (/** @type {string} */ agent, /** @type {string} */ m) => `Waiting on you. ${agent} on ${m} can't go on until you answer it there.`,
+  parkedOpen: "Answer it in its work →",
+  /** Decided, from Studio's note because that machine can't be read now. */
+  decidedUnread: (/** @type {string} */ m) => `${m} couldn't be read just now. This is what you answered there.`,
+  older: (/** @type {string} */ m) => `What happens next on ${m} shows here once this Studio's OpenRig is updated.`,
+  unreadable: (/** @type {string} */ m) => `${m} couldn't be read just now, so what happened next isn't shown yet.`,
+});
+/** An answer on another machine, in Decided: Open the work, where it went on that machine (the row it held up, else the seat's Work). */
+export const workAtLink = (/** @type {any} */ i) => html`${i?.machine && i.unreadNow ? html`<span class="sub" data-unread-now>${NEXT_WORDS.decidedUnread(i.machineName ?? i.machine)}</span>` : nothing}${
+  i?.machine && i.workAt && typeof i.workAt.machine === "string" && typeof i.workAt.seat === "string"
+    ? html`<a class="lnk" data-work-at href=${seatWorkHref(i.workAt.machine, i.workAt.seat, typeof i.workAt.item === "string" ? i.workAt.item : "")}>${NEXT_WORDS.open}</a>` : nothing}`;
+/** The answered card's next lines for another machine's ask (the server's `next`), with one link to the work on that machine. */
+export function nextLines(/** @type {any} */ x) {
+  if (!x || typeof x !== "object" || typeof x.machine !== "string" || typeof x.asker !== "string") return nothing;
+  const m = typeof x.machineName === "string" && x.machineName ? x.machineName : x.machine, agent = x.asker.split("@")[0];
+  if (x.older) return html`<span class="sub" data-next>${NEXT_WORDS.older(m)}</span>`;
+  if (x.unreadable) return html`<span class="sub" data-next>${NEXT_WORDS.unreadable(m)}</span>`;
+  const held = Array.isArray(x.held) ? x.held.filter((h) => h && typeof h.id === "string") : [];
+  const target = held[0]?.id ?? (typeof x.reply?.id === "string" ? x.reply.id : "");
+  return html`<span class="sub" data-next>${x.reply ? NEXT_WORDS.reply(agent, String(x.reply.state)) : ""}${held.map((h) => ` ${NEXT_WORDS.held(h.title ?? "Its work", String(h.state))}`)}</span>${
+    target ? html`<a class="lnk" data-next-open href=${seatWorkHref(x.machine, x.asker, target)}>${NEXT_WORDS.open}</a>` : nothing}`;
+}
+
+/** What the decision saves as, from the asker's proposal, the person's answer and edits (notes dtitle:/dkind:/dreach:/own:), by the
+ *  server's own rule (decision-title.mjs). null for a non-decision.
+ *  title: what the card sends (an edit, else the proposal's title, which the server completes when it's only a topic); shown: the line. */
+export function decisionOf(i, notes, ch = {}) {
+  if (kindOf(i) !== "Decide") return null;
+  const p = i.ask?.proposal ?? {}, k = keyOf(i);
+  const edited = notes?.get?.(`dtitle:${k}`);
+  const labels = (i.ask?.questions ?? []).flatMap((q) => (q.options ?? []).filter((o) => ch[q.id] === o.id)).map((o) => o.label);
+  const own = notes?.get?.(`own:${k}`);
+  // What Decide sends: the picked options when there are any, else the typed words (the server records what was sent).
+  const decision = labels.length ? decisionText(labels) : typeof own === "string" && own.trim() ? oneLine(own) : decisionText(labels);
+  const title = typeof edited === "string" && edited.trim() ? edited.trim() : typeof p.title === "string" && p.title.trim() ? p.title.trim() : null;
+  const kind = notes?.has?.(`dkind:${k}`) ? notes.get(`dkind:${k}`) : p.kind === "standing" ? "standing" : "one-time";
+  const subject = subjectOf(i.title, i.ask?.questions?.[0]?.question);
+  // Before any answer there's nothing to complete: the title alone (or the subject), never "<topic>: ".
+  const shown = decision ? savedTitle({ proposal: p, sent: title, decision, subject }) : title ?? subject;
+  return { title, kind, shown, reach: reachOf(i, notes), decision };
+}
+/** How far a Standing decision applies. The names are read on demand, only when an open card
+ *  is Standing (GET /api/places/decisions/names?project=&mission=&slice=, from the records' files, kept a minute; never on the
+ *  Needs items, which poll), and kept in notes as dnames:<key> = { names, reaches (narrowest first) }. Only the levels in reaches with a
+ *  name are offered; the default is the mission, else the widest. null until read, or when nothing can be named (no project: no line). */
+export function reachOf(i, notes) {
+  const got = notes?.get?.(`dnames:${keyOf(i)}`);
+  if (!got || typeof got !== "object") return null;
+  const n = got.names ?? {}, levels = (Array.isArray(got.reaches) ? got.reaches : []).filter((l) => ["slice", "mission", "project"].includes(l) && typeof n[l] === "string" && n[l].trim());
+  // An untagged ask whose asker has no tagged open work reaches its rig, and nothing else can be
+  // chosen; the names answer says so with reach "rig". The card then shows it and sends it, so a Standing answer is never saved one-time
+  // against what the person ticked, nor with a reach they weren't shown.
+  if (!levels.length) return got.reach === "rig" && typeof n.rig === "string" && n.rig.trim() ? { level: "rig", levels: ["rig"], names: n } : null;
+  const picked = notes?.get?.(`dreach:${keyOf(i)}`);
+  const level = levels.includes(picked) ? picked : levels.includes("mission") ? "mission" : levels[levels.length - 1];
+  return { level, levels, names: n };
+}
+/** Read the names for a Standing card once; a failed read, or an ask with no project and no asker's area, shows no line. @returns {Promise<boolean>} drawn-worthy */
+// The read is kept in the view's notes, which outlive one entry of the view, so it isn't tied to the
+// entry that started it. An entry made while it's out waits for it and draws when it lands (it used to see "pending" and wait for nothing,
+// while the first entry's aborted read dropped the note undrawn: no line, and a Decide then sent Standing with no reach).
+async function reachNames(i, notes, ctx) {
+  const k = `dnames:${keyOf(i)}`;
+  const was = notes.get(k);
+  if (was && typeof was.then === "function") { await was; return true; }
+  if (notes.has(k)) return false;
+  // An ask with no work tags of its own is named by its asker's open work, the area its Decide records (decision-area.mjs on the server).
+  const from = typeof i.from?.address === "string" ? i.from.address : "";
+  const asker = /^[A-Za-z0-9][\w.-]*@[A-Za-z0-9][\w.-]*$/.test(from) && !from.endsWith("@external") ? from : "";
+  if (!i.project && !asker) { notes.set(k, "none"); return false; }
+  const q = i.project ? new URLSearchParams({ project: i.project, ...(i.mission ? { mission: i.mission } : {}), ...(i.slice ? { slice: i.slice } : {}) })
+    : new URLSearchParams({ asker });
+  const read = Promise.resolve(ctx.api(`/api/places/decisions/names?${q}`)).catch(() => null).then((r) => { notes.set(k, namesNote(r)); });
+  notes.set(k, read);
+  await read;
+  return true;
+}
+/** The names answer as the card keeps it (dnames:<key>): its names and reaches, and reach "rig" when it says so (an untagged ask whose
+ *  asker has no tagged work). The note used to keep only names and reaches, so reachOf never saw reach "rig" and the line never
+ *  showed. @returns {{ names: Record<string, string>, reaches: string[], reach?: "rig" } | "none"} */
+export const namesNote = (r) => (r?.ok === true && r.names && Array.isArray(r.reaches)
+  ? { names: r.names, reaches: r.reaches, ...(r.reach === "rig" ? { reach: "rig" } : {}) } : "none");
+const REACH_WORDS = { slice: (/** @type {string} */ x) => `Only ${x}`, mission: (/** @type {string} */ x) => `All of ${x}`, project: (/** @type {string} */ x) => `All of ${x}`,
+  rig: (/** @type {string} */ x) => `all of the ${x} rig's work` };
+/** What Decide will save, above it: a switch, "Agents follow this from now on" (with "Applies to: <name> · Change" when on, whose Change
+ *  opens the levels in place, then Done), and the line it saves under, "Saves to Decisions as “<title>” · Rename". Rename edits it in place
+ *  with Save and Cancel (Enter saves, Esc cancels and puts the title back). The three loose lines under the buttons read weak,
+ *  and an Edit had no way out. */
+export const DSAVE_WORDS = Object.freeze({ follow: "Agents follow this from now on", savesAs: "Saves to Decisions as", rename: "Rename",
+  title: "Decision title", save: "Save", cancel: "Cancel" });
+function decisionBits(i, notes, ch) {
+  const d = decisionOf(i, notes, ch); if (!d) return nothing;
+  const k = keyOf(i), editing = notes.get(`dedit:${k}`) === true, standing = d.kind === "standing", r = standing ? d.reach : null;
+  const reachOpen = r && notes.get(`dreachopen:${k}`) === true;
+  const reach = !r ? nothing : reachOpen
+    ? html`<fieldset class="dreach"><legend class="sub">Applies to</legend>${r.levels.map((l) => html`<label class="dkind"><input type="radio" name=${`dreach-${k}`} data-dreach=${k} value=${l} .checked=${live(r.level === l)}><span>${REACH_WORDS[l](r.names[l])}</span></label>`)}
+        <button class="or-link" type="button" data-dreachdone=${k}>Done</button></fieldset>`
+    : r.level === "rig" ? html`<p class="sub" data-dapplies=${k}>Applies to: ${REACH_WORDS.rig(r.names.rig)}</p>`   // nothing to choose: no Change
+    : html`<p class="sub" data-dapplies=${k}>Applies to: ${r.names[r.level]} · <button class="or-link" type="button" data-dreachopen=${k}>Change</button></p>`;
+  return html`<div class="dsave"><label class="dkind dswitch"><input type="checkbox" role="switch" data-dkind=${k} .checked=${live(standing)}><span>${DSAVE_WORDS.follow}</span></label>${
+    standing ? reach : nothing}${editing
+    ? html`<div class="dedit"><label class="own"><span class="sub">${DSAVE_WORDS.title}</span><input type="text" data-keep=${k} data-dtitle=${k} maxlength="120" .value=${live(String(notes.get(`dtitle:${k}`) ?? d.title ?? d.shown ?? ""))}></label><button class="btn sec sm" type="button" data-dsave=${k}>${DSAVE_WORDS.save}</button><button class="btn ghost sm" type="button" data-dcancel=${k}>${DSAVE_WORDS.cancel}</button></div>`
+    : html`<p class="sub dname"><span>${DSAVE_WORDS.savesAs}</span><span class="dq">“<span data-dshown=${k} .textContent=${d.shown}></span>”</span><span aria-hidden="true">·</span><button class="or-link" type="button" data-dedit=${k}>${DSAVE_WORDS.rename}</button></p>`}</div>`;
+}
+
+/** The one-tap recommended answer: a single question with a recommended option, answerable here, not parked. null otherwise. */
+// Core puts a request to link this machine into another Studio here as a human gate (evidenceRef
+// 'pair-request:<id>'). An answer here either approves the link without the confirm (an operator agent reads it and runs 'rig host
+// approve') or, with no agent reading answers, grants nothing. Neither is right, so the card has no answer of its own: one
+// action, the link request page (/agents/add-machine), where the confirm says what the other Studio could do. Don't add an answer back.
+export const linkRequestOf = (i) => typeof i?.evidence === "string" && i.evidence.startsWith("pair-request:");
+// The lead names a finished request in its ask by its whole id ("Request: qitem-…"), the link between the two. A
+// card never shows that id raw: it shows the request's TITLE, linked to it in Work; "a request" while the title can't be read.
+export const REQUEST_ID = /qitem-[A-Za-z0-9][\w-]{6,160}/g;
+/** The request ids an ask's text names, at most 5, in order. @param {string} text */
+export const requestIdsIn = (text) => [...new Set(String(text ?? "").match(REQUEST_ID) ?? [])].slice(0, 5);
+/** The text with each named request as a Markdown link: its title (brackets escaped) or "a request". A remote machine's item has no page
+ *  here (Work is home's), so there it reads only "a request". @param {string} text @param {Map<string, string>} titles
+ *  @param {(id: string) => string} hrefOf @param {boolean} [here] */
+export function withRequestLinks(text, titles, hrefOf, here = true) {
+  return String(text ?? "").replace(REQUEST_ID, (id) => {
+    const t = String(titles.get(id) ?? "").replace(/[\\[\]]/g, "\\$&").trim() || "a request";
+    return here ? `[${t}](${hrefOf(id)})` : t;
+  });
+}
+/** One line of plain preview without raw request ids. @param {string} line */
+export const previewWithoutIds = (line) => String(line ?? "").replace(REQUEST_ID, "a request");
+/** The closed card's one line: the item's text, plain and without raw ids, skipping a start that only repeats the card's title (and the
+ *  separator after it). Nothing left: no line at all. @param {string} text @param {string | null | undefined} title */
+export function cardPreview(text, title) {
+  const lines = String(text ?? "").split("\n").map((l) => plainPreview(previewWithoutIds(l))).filter(Boolean);
+  const t = plainPreview(title ?? "").toLowerCase();
+  if (t && lines.length) {
+    const first = lines[0];
+    if (first.toLowerCase().startsWith(t) && !/^[\p{L}\p{N}]/u.test(first.slice(t.length))) {
+      const rest = first.slice(t.length).replace(/^[\s:.,;!?\u2013\u2014-]+/, "");
+      if (rest) lines[0] = rest; else lines.shift();
+    }
+  }
+  return lines[0] ?? "";
+}
+/** A closed card's options: EVERY option of its one
+ *  question, recommended first. Pressing one opens the card with it chosen, so the whole text is in front of the person before Decide;
+ *  nothing is answered from a closed card (a closed card's one-tap recommendation answered unread, and an option without a recommendation
+ *  didn't show at all). [] when the card can't be answered here (recOf's rules). */
+export function pickOptionsOf(i, data, layer = "") {
+  const qs = i?.ask?.questions, one = Array.isArray(qs) && qs.length === 1 ? qs[0] : null;
+  if (!one || !Array.isArray(one.options) || !one.options.length || !answerableHere(i, data, layer)) return [];
+  return [...one.options.filter((o) => o.recommended), ...one.options.filter((o) => !o.recommended)].map((o) => ({ q: one.id, o: o.id, label: o.label, recommended: !!o.recommended }));
+}
+/** One rule for "this card can be answered here", used by the closed card's options, the open card and A (
+ *  they had drifted, so an open card already recorded still offered options and A sent the recommendation): not a link request, the viewer
+ *  can answer, not read-only, not decided (the History layer, or closed with an answer), not answered (recorded, or every question has an
+ *  answer), not parked on an agent, not at a terminal prompt, a current revision, and not an update. */
+/** Who asked, as the card says it: an agent by its name, never its address (not "from dev-build@starter"). A kernel
+ *  seat by its KERNEL-WORDS name ("your Operator", "your Advisor"); any other agent by its seat's short name (dev-build); a person or
+ *  anything else in Studio's usual words. @param {any} from */
+const fromWords = (from) => (from?.kind === "agent" && typeof from.address === "string" && /^[^\s@]+@[^\s@]+$/.test(from.address) ? seatWords(from.address) : whoWords(from));
+/** An agent's seat in the person's words: a kernel seat as "your <Pod>" (KERNEL-WORDS), else its short name. @param {string} address */
+export const seatWords = (address) => { const [seat, rig] = String(address).split("@"), pod = seat.split("-")[0];
+  return rig === "kernel" && pod ? `your ${pod[0].toUpperCase()}${pod.slice(1)}` : seat; };
+/** A To-do (no questions, not an update) that can be answered here gets a one-click Done. @param {any} i @param {any} data */
+const todoDone = (i, data, layer = "") => !i?.update && kindKey(i) === "todo" && answerableHere(i, data, layer);
+export const answerableHere = (i, data, layer = "") => {
+  const qs = i?.ask?.questions;
+  const decided = layer === "decided" || i?.open === false && !!(i.ask?.recorded || i.ask?.answers);
+  const answered = !!i?.ask?.recorded || Array.isArray(qs) && !!qs.length && qs.every((q) => !!i.ask?.answers?.[q.id]);
+  return !linkRequestOf(i) && data?.canAnswer === true && !i?.readOnly && !decided && !answered
+    && !i?.parked && !i?.inTerminal && !!i?.revision && i?.ask?.intent !== "update";
+};
+export function recOf(i, data, layer = "") {
+  const qs = i?.ask?.questions, one = Array.isArray(qs) && qs.length === 1 ? qs[0] : null, rec = one ? one.options?.find((o) => o.recommended) : null;
+  return rec && answerableHere(i, data, layer) ? { q: one.id, o: rec.id, label: rec.label } : null;
+}
+/** Team recovery: a condition, not an ask (a sign-in, a stopped agent with work open, or an agent waiting at a
+ *  prompt in its terminal: Answer in its terminal). It names who can't work and why, with the one action; it has no
+ *  Answer, Later or Hide, because it clears itself when the cause clears and then reads "Cleared · <when>" in History.
+ *  @param {any} i */
+function recoveryCard(i) {
+  const a = i.action && typeof i.action.href === "string" ? i.action : null, ext = a?.external === true;
+  // Every card's action is the kit's small button (the main one orange), never bare bold text beside a framed Later.
+  const go = a ? html`<a class="or-btn small primary" data-recovery-go href=${a.href} target=${ext ? "_blank" : nothing} rel=${ext ? "noopener" : nothing}>${a.label}${ext ? " ↗" : ""}</a>` : nothing;
+  const cleared = i.layer === "decided" && i.clearedAt;
+  return html`<article class="ask-card" data-recovery=${i.kind}><div class="hd"><div style="min-width:0"><div class="meta"><span class="chip ${cleared ? "" : "hot"}">${
+    cleared ? `${i.dismissed ? RECOVERY_WORDS.dismissed : RECOVERY_WORDS.cleared} · ${sinceClock(i.clearedAt)}` : RECOVERY_WORDS[i.kind === "signin" || i.kind === "prompt" ? i.kind : "stopped"]}</span>${
+    i.where ? html`<span class="sub" style="display:inline">${i.where}</span>` : nothing}</div><b class="ttl"><span>${i.title ?? ""}${typeof i.command === "string" && i.command ? html` <code>${i.command}</code>` : typeof i.program === "string" && i.program ? html` <code>${i.program}</code> command` : nothing}</span></b>${
+    !cleared && i.note ? html`<span class="sub">${i.note}</span>` : nothing}${
+    !cleared && i.at ? html`<span class="sub">${RECOVERY_WORDS.since(sinceClock(i.at))}</span>` : nothing}</div><span class="qa">${cleared ? nothing : html`${go}<button class="or-btn small" type="button" data-dismiss-recovery=${i.id}>${RECOVERY_WORDS.dismiss}</button>`}</span></div></article>`;
+}
+/** A seat's own permission prompt asked in the person's conversation (Core's answer route on the card): its options answer it directly. @param {any} i */
+export const isPromptPick = (i) => !!i?.permission && i.askedIn === "conversation";
+/** A team's question in the person's own conversation. Its Terminal tab, for one with no answer here (a seat's permission
+ *  prompt sent there: answered in the conversation or at the prompt), or null. @param {any} i @param {any} ctx */
+const terminalHref = (i, ctx) => (i?.inTerminal && !i.machine && typeof (i.asker ?? i.from)?.address === "string" && (i.asker ?? i.from).address ? ctx.href({ agent: (i.asker ?? i.from).address, tab: "term" }) : "");
+/** Such a prompt's question and options as words (no form: it isn't answered here), then Answer in its terminal →. A permission prompt's
+ *  title already asks it ("<agent> asks to run: <command>"), so only its options follow. */
+// A permission prompt Studio can't answer shows no option text: "Allow once · Deny" as words read like buttons that aren't there; its terminal has them.
+const inTerminalHtml = (i, ctx) => html`${i.permission ? nothing : (i.ask?.questions ?? []).map((q) => html`<span class="lab">${q.question}</span><p class="sub">${q.options.map((o) => o.label).join(" · ")}</p>`)}${
+  terminalHref(i, ctx) ? html`<p><a class="lnk" data-answer-there href=${terminalHref(i, ctx)}>${NWORDS.answerThere}</a></p>` : nothing}`;
+/** Where and when it was answered, once it's history: "You answered in your conversation with <asker> · <when>" with the words, or "You
+ *  answered: <words> · <when>". */
+const conversationAnswerHtml = (i) => { const a = i.answeredIn;
+  return html`<section aria-label="Recorded answer"><span class="lab">Answered</span><p class="sub" data-answered-in>${conversationAnsweredLine(i, a.at ? ago(a.at) : "")}</p>${
+    a.place !== "studio" && a.answeredAs !== "relayed" && a.answeredAs !== "agent" && a.words ? html`<div class="nd-words">${a.words}</div>` : nothing}</section>`; };
+/** A second answer to a question already answered in the other place (Core's 409): said, with the words given there; never a failure. What
+ *  the person wrote here, when it differs, stays readable with Copy (it wasn't sent). */
+const elsewhereCard = (n) => html`<article class="ask-card" data-answered-elsewhere><div class="hd"><div><div class="meta"><span class="chip ok">Answered</span></div><b>${n.title ?? "(no summary)"}</b><p class="sub" role="status">${
+  NWORDS.already(NWORDS.place(n.place, n.asker), n.at ? ago(n.at) : "")}</p>${n.words ? html`<div class="nd-words">${n.words}</div>` : nothing}${
+  n.typed && n.typed !== n.words ? html`<blockquote class="nd-unsent">${n.typed}</blockquote><button class="or-link" type="button" data-copy=${n.typed}>${NWORDS.copyAnswer}</button>` : nothing}</div></div></article>`;
+export const RECOVERY_WORDS = Object.freeze({ signin: "Sign-in", stopped: "Stopped", prompt: "At a prompt", cleared: "Cleared", since: (/** @type {string} */ t) => `Since ${t}`,
+  // A card nobody can act on (an agent idle at its normal prompt, still reported as waiting) is dismissed, for everyone, until
+  // its cause changes.
+  dismiss: "Dismiss", dismissed: "Dismissed" });
+/** A pick that reached a seat's permission prompt after it ended: said, with its terminal as the way that may still work. @param {any} n @param {any} ctx */
+const endedLine = (n, ctx) => html`<p class="warn" role="status" data-prompt-ended>${NWORDS.ended(n.agent ?? "the agent")} ${n.terminalOf
+  ? html`<a class="lnk" href=${ctx.href({ agent: n.terminalOf, tab: "term" })} data-answer-there>${NWORDS.endedLink}</a>` : NWORDS.endedLink.replace(/ →$/, ".")}</p>`;
+/** Nobody chosen: the team's list, with the people to pick from to put one person's own first (the shell's own [data-person] choice, as
+ *  the account menu's Viewing as). @param {any} d */
+export const everyoneTpl = (d) => (!d?.everyone ? nothing : html`<div class="nd-everyone" data-needs-everyone><span>${NWORDS.everyoneLine}</span>
+  <details class="or-menu nd-pick"><summary class="or-btn small">${NWORDS.pickName} ▾</summary><div class="or-menu-panel" role="menu">${
+    (Array.isArray(d.people) ? d.people : []).map((/** @type {any} */ p, /** @type {number} */ _n, /** @type {any[]} */ all) => html`<button role="menuitem" type="button" data-person=${p.id}>${p.name}${
+      // Two people of one name read apart, as in the account menu (personSub: their id where names collide).
+      personSub(p, all, { ids: true }) ? html` <span class="muted">· ${personSub(p, all, { ids: true })}</span>` : nothing}</button>`)}</div></details></div>`);
+/** Whether the person was emailed about this card (the network mailed its owner; needs-notify.mjs). Nothing while it's being sent. */
+export const mailLine = (/** @type {any} */ i) => i?.mail?.state === "emailed" ? html`<p class="muted" data-mailed>${NWORDS.mailed(hhmm(i.mail.at))}</p>`
+  : i?.mail?.state === "couldnt" ? html`<p class="warn" role="status" data-mail-failed>${NWORDS.mailFailed}</p>` : nothing;
+function itemCard(i, r, ctx, data, { chosen, notes }, rendered = null, evidenceHtml = "") {
+  if (i.recovery) return recoveryCard(i);
+  const open = r.open === keyOf(i);
+  const n = notes.get(keyOf(i));
+  const qsList = i.ask?.questions ?? null;
+  const ch = chosen.get(keyOf(i)) ?? {};
+  const decided = r.layer === "decided" || i.open === false && !!(i.ask?.recorded || i.ask?.answers);
+  const canAct = data.canWrite !== false && !i.readOnly && !decided;
+  const canAnswer = data.canAnswer === true && !i.readOnly && !decided;
+  if (n?.outcome === "recorded" || n?.outcome === "already") return decidedCard(n, i.title, ctx);
+  if (n?.outcome === "elsewhere" && !decided) return elsewhereCard(n);   // in History, its card says how it was answered
+  const picks = pickOptionsOf(i, data, r.layer);
+  const there = !decided ? terminalHref(i, ctx) : "";
+  const link = linkRequestOf(i) && !decided;
+  const linkHref = link && !i.machine ? ctx.href({ agent: "add-machine" }) : "";
+  const quick = open || (!canAct && !canAnswer && !linkHref && !there) ? nothing : html`<span class="qa">${linkHref ? html`<a class="btn sec sm" href=${linkHref} data-link-request>Open the link request</a>` : nothing}${
+    there ? html`<a class="btn sec sm" href=${there} data-answer-there>${NWORDS.answerThere}</a>` : nothing}${picks.map((p) => html`<button class="btn sec sm" type="button" data-pick=${keyOf(i)} data-q=${p.q} data-o=${p.o} >${p.label}${p.recommended ? html` <span class="rec">Recommended</span>` : nothing}</button>`)}${
+    todoDone(i, data, r.layer) ? html`<button class="btn sec sm" type="button" data-done=${keyOf(i)}>${NWORDS.done}</button>` : nothing}${
+    !picks.length && canAnswer && i.ask && !i.update && !i.permission && !there && !linkHref && !todoDone(i, data, r.layer) ? html`<button class="btn sec sm" type="button" data-answer-open=${keyOf(i)}>${NWORDS.answerOpen}</button>` : nothing}${
+    !canAct ? nothing : i.update ? updateButtons(i, "sm") : r.layer === "later" || r.layer === "withdrawn" ? html`<button class="or-btn small" type="button" data-layer="current" data-id=${keyOf(i)}>Bring back</button>` : html`<button class="or-btn small" type="button" data-layer="later" data-id=${keyOf(i)}>Later</button>`}</span>`;
+  const from = i.asker ?? i.from;
+  // A network item's card says where the ask came from ("from <agent> via the network", else "from the network"), in
+  // place of the connector's own seat.
+  // A decision made for someone else says whose it was on the card itself, not only once
+  // opened ("Nov 20 · from Host operators · for Ada"); the opened card keeps "For Ada · answered by you (in Slack)".
+  // The kind, the ref chip with one-click copy (the kit's .or-ref and copy.mjs), who asked, the workstream
+  // (a link that opens Needs you filtered to it), when, "new" within a day, and the priority the asker set when it isn't routine.
+  const ref = i.reference?.ref;
+  const wsHref = i.stream && r.stream !== i.workstream ? needsHref(ctx, { stream: i.workstream, layer: r.layer }) : "";
+  const streamLink = wsHref ? html` · <a class="nd-stream" href=${wsHref}>${i.stream.name}</a>` : i.stream && r.stream !== i.workstream ? ` · ${i.stream.name}` : nothing;
+  const urgent = NWORDS.urgent[/** @type {"urgent"|"critical"} */ (i.urgency)];
+  const meta = html`<div class="meta"><span class="chip ${i.declined ? "" : decided ? "ok" : kindOf(i) === "Decide" ? "hot" : ""}">${i.declined ? NWORDS.declined : decided ? NWORDS.answered : kindOf(i)}</span>${i.for ? html`<span class="chip nd-for" data-for=${i.for.id}>${NWORDS.forName(i.for.name)}</span>` : nothing}${
+    ref ? html`<button class="or-ref" type="button" data-copy=${ref} aria-label=${NWORDS.copy(ref)}>${ref} ${trusted(icon("copy", { size: 11 }))}</button>` : nothing}<span class="sub" style="display:inline">${decided && (i.answeredIn?.at ?? i.ask?.recorded?.at) ? `${when(i.answeredIn?.at ?? i.ask.recorded.at)} · ` : ""}${i.network ? netFromWords(i.network).replace(/^From /, "from ") : `from ${fromWords(from)}`}${i.askedIn === "conversation" && !i.for ? ` · ${NWORDS.forYou}` : ""}${i.machine ? ` · on ${i.machineName ?? i.machine}${i.asOf && Number.isFinite(Date.parse(i.asOf)) ? ` · as of ${hhmm(i.asOf)}` : ""}` : ""}${streamLink}${decided && i.answeredFor ? ` · ${recordedAnswerAttribution(i)}` : ""}${!decided ? cardTimes(i) : ""}${
+    !decided && isNew(i) ? html` <span class="nd-new">${NWORDS.newWord}</span>` : nothing}${!decided && urgent ? html` <span class="nd-urgent">· ${urgent}</span>` : nothing}</span>${i.withdrawnBy ? html`<span class="chip">Withdrawn by ${whoWords(i.withdrawnBy)}</span>` : nothing}${tourChip(i)}${
+    i.declined?.reason ? html`<span class="sub nd-why" data-declined-why>${NWORDS.declinedWhy(i.declined.reason)}</span>` : nothing}</div>`;
+  // A permission prompt's text is Core's brief to the agent relaying it ("Ask your person … rig seat decide-permission …"): the person sees
+  // only "<agent> asks to run: <command>", what it holds up, and the actions.
+  const personText = i.permission ? "" : i.ask?.detail || i.body || "";
+  const preview = cardPreview(personText, i.title);
+  const head = html`<div class="hd" data-open=${keyOf(i)} role="button" tabindex="0" aria-expanded=${String(open)} aria-label="${open ? "Hide" : "Show"} the details of ${i.reference?.ref ?? i.title ?? "this item"}"><div style="min-width:0">${meta}<b class="ttl"><span class="chev" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M6 3.5 10.5 8 6 12.5"/></svg></span><span>${i.permission ? html`${i.permission.lead} <code>${i.permission.command}</code>` : i.title ?? "(no summary)"}</span></b>${
+    i.askedIn === "conversation" ? html`<span class="sub" data-asked-in>${NWORDS.askedIn(agentName(from))}</span>` : nothing}${
+    open || !preview ? nothing : html`<span class="prevw">${preview}</span>`}${open ? nothing : pathLine(i.path, false)}${tagline(i, ctx, { hideStream: true, hideRef: true })}${
+    !open && n?.outcome === "refused" && n.why ? html`<p class="warn" role="status" data-refused>${n.why}</p>` : nothing}</div>${quick}</div>`;
+  // A held answer (an open card's A) says so on any draw of its card, open or closed, with Undo, until it sends.
+  const held = holds.get(keyOf(i));
+  const heldRow = held ? html`<div class="nd-quick" data-held=${keyOf(i)}><span role="status" data-answering=${keyOf(i)}>${ANSWER_WORDS.answering(secondsLeft(held))}</span> <button class="or-link" type="button" data-undo=${keyOf(i)}>${ANSWER_WORDS.undo}</button></div>` : nothing;
+  if (!open) return html`<article class="ask-card">${head}${heldRow}</article>`;
+  const why = personText;
+  // The text as card-parts.mjs splits it: read open (main), background folded, each option's result; else the whole text as one.
+  const sp = rendered && typeof rendered === "object" && "mainText" in rendered ? /** @type {any} */ (rendered) : null;
+  const mainHtml = sp ? sp.main : rendered, results = sp?.results && qsList?.length === 1 ? sp.results : null;
+  const opts = qsList === null ? html`<p class="muted">This item's options can't be read. You can still answer in your own words.</p>`
+    : qsList.map((q) => html`${qsList.length > 1 ? html`<span class="lab">${q.question}</span>` : nothing}<div class="opts" role="group" aria-label=${q.question ?? ""}>${q.options.map((o) => html`<button class="opt" type="button" data-opt=${keyOf(i)} data-q=${q.id} data-o=${o.id} aria-pressed=${String(ch[q.id] === o.id)}><span class="radio"></span><span><b>${o.label}</b>${o.recommended ? html`<span class="rec">Recommended</span>` : nothing}${
+      results?.get(o.id) ? html`<span class="opt-res" data-opt-result>${results.get(o.id)}</span>` : nothing}</span></button>`)}</div>`);
+  // A parked item is an agent's row waiting on the person: it has no answer of its own here; the person replies in that agent's
+  // conversation.
+  const answered = !!i.ask?.recorded || !!qsList?.length && qsList.every((q) => !!i.ask?.answers?.[q.id]);
+  const answerable = answerableHere(i, data, r.layer);   // the one rule, as the closed card's options and A use it
+  // A seat's permission prompt answered from this card (Core takes a pick of its options, or a plain yes or no, as the person's own answer):
+  // its terminal stays the other way to answer; a note reaches nobody, Decline isn't a prompt's answer (its Deny is), and a pick is this
+  // action once, never a decision agents keep following.
+  const promptPick = answerable && isPromptPick(i);
+  // The agent that sent the card, on this machine: its terminal, one step down from the card (open or answered).
+  const sender = localAgentSender(i), senderHref = sender ? ctx.href({ agent: sender.address, tab: "term" }) : "";
+  const promptTerminal = promptPick && !i.machine && typeof (i.asker ?? i.from)?.address === "string" && (i.asker ?? i.from).address
+    ? ctx.href({ agent: (i.asker ?? i.from).address, tab: "term" }) : "";
+  const verb = kindOf(i) === "Decide" ? "Decide" : "Send";
+  // A pick that reached the prompt after it ended: said, with its terminal as the way that may still work (never a silent no-op).
+  const note = n?.outcome === "ended" ? endedLine(n, ctx)
+    : n && n.outcome !== "recorded" ? html`<p class=${n.outcome === "unknown" || n.outcome === "refused" || n.outcome === "unread" ? "warn" : "muted"} role="status">${n.why ?? ""}${n.outcome === "unknown" ? html` <button class="or-link" type="button" data-check=${keyOf(i)}>Check</button>` : nothing}</p>` : nothing;
+  const long = why && isLong(sp ? sp.mainText : why), full = showAll.has(keyOf(i));
+  const noNetwork = !!ctx.has && !ctx.has("network");
+  // A Studio-in-Core has no `network` module, yet Core serves its agents' conversations, so
+  // the thread is offered there too (the owner, else the lead); Ask checks the conversation on click and, where it can't be read, opens the
+  // card's note instead, and the card stops calling it Ask. A closed card there keeps no Ask, as before.
+  const askee = askeeOf(i, ctx.lead);
+  const owner = noNetwork && (decided || i.open === false || (askee && notes.get(`noconv:${askee.address}`))) ? null : askee, th = owner ? notes.get(`thread:${keyOf(i)}`) : null;
+  const clipped = long && !full;
+  const body = html`<div class="bd">${why ? html`<div class="why${clipped ? " clip" : ""}" data-clip=${clipped ? keyOf(i) : nothing}>${typeof mainHtml === "string" ? trusted(mainHtml) : mainHtml ?? textHtml(sp ? sp.mainText : why)}</div>${
+      long ? html`<button class="lnk" type="button" data-full=${keyOf(i)} aria-expanded=${String(full)} style="align-self:flex-start">${full ? "Show less" : "Show all"}</button>` : nothing}${
+      sp?.background ? html`<details class="nd-bg" .open=${bgOpen.has(keyOf(i))}><summary data-bg=${keyOf(i)}><span class="bgchev" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M6 3.5 10.5 8 6 12.5"/></svg></span>Background <span class="sub" style="display:inline">· ${sp.folded.join(", ")}</span></summary><div class="why">${typeof sp.background === "string" ? trusted(sp.background) : sp.background}</div></details>` : nothing}` : nothing}${
+    evidenceHtml ? html`<div class="why evidence">${typeof evidenceHtml === "string" ? trusted(evidenceHtml) : evidenceHtml}</div>` : nothing}${
+    pathLine(i.path)}${mailLine(i)}${th?.open ? threadHtml(i, th, owner, ctx, String(notes.get(`tdraft:${keyOf(i)}`) ?? ""), notes.get("activity")?.get?.(owner.address) ?? null) : nothing}${
+    decided ? html`${i.answeredIn ? conversationAnswerHtml(i) : recordedAnswerHtml(i)}${resumedHtml(i, ctx)}${workAtLink(i)}` : i.inTerminal ? inTerminalHtml(i, ctx) : link ? html`<p class="muted" data-link-request-note>${linkHref ? html`Accept or refuse this link on its own page, which says what the other Studio could then do on this machine. <a class="lnk" href=${linkHref} data-link-request>Open the link request →</a>`
+      : `This link request is for ${i.machineName ?? i.machine}. Open ${i.machineName ?? i.machine}'s own Studio to accept or refuse it.`}</p>` : answerable ? html`${opts}<label class="own"><span class="sub">Or answer in your own words</span><textarea rows="1" data-keep=${keyOf(i)} data-own=${keyOf(i)} maxlength="4000" .value=${live(String(notes.get(`own:${keyOf(i)}`) ?? ""))}></textarea></label>${
+      promptTerminal ? html`<p><a class="lnk" data-answer-there href=${promptTerminal}>${NWORDS.answerThere}</a></p>` : nothing}` : !canAnswer ? html`<p class="muted">${data.answerWhy ?? data.readOnlyWhy ?? "This can't be answered from here right now."}</p>` : i.parked && i.machine ? html`<p class="muted" data-parked-there>${NEXT_WORDS.parkedThere(whoWords(i.assignee), i.machineName ?? i.machine)} <a class="lnk" href=${seatWorkHref(i.machine, i.assignee.address, i.id)}>${NEXT_WORDS.parkedOpen}</a></p>`
+      : i.parked ? html`<p class="muted" data-park-line>${PARK_WORDS.line(whoWords(i.assignee))} <a class="lnk" href=${ctx.href({ agent: i.assignee.address })}>${PARK_WORDS.talk(whoWords(i.assignee))}</a></p>` : i.ask?.intent === "update" ? html`<p class="muted">This is an update; it doesn't need an answer.</p>` : html`<p class="muted">This item can't be answered here. Ask ${whoWords(from)} about it instead.</p>`}${
+    note}${
+    // UX10:17: a decision's answer and question are separate. Ask reveals its note editor; a kept draft stays visible after kind changes.
+    // Core takes notes only on OPEN rows; closed cards have neither the editor nor a no-network Ask button.
+    !link && !decided && i.open !== false && !i.inTerminal && !promptPick && data.canAnswer === true && data.canWrite !== false
+      ? html`<div data-note-box=${keyOf(i)} ?hidden=${answerable && !notes.get(`ask-open:${keyOf(i)}`) && !String(notes.get(`draft:${keyOf(i)}`) ?? "").trim()}>${
+        replyBox(i, from, answered, notes.has(`draft:${keyOf(i)}`) ? notes.get(`draft:${keyOf(i)}`) : (["failed", "uncertain", "changed"].includes(notes.get(`reply:${keyOf(i)}`)?.outcome) ? notes.get(`reply:${keyOf(i)}`).text ?? "" : ""), !!answerable)}</div>` : nothing}<div data-reply-status=${keyOf(i)} style="display:contents">${replyState(notes.get(`reply:${keyOf(i)}`), i.parked ? whoWords(i.assignee) : "")}</div>${
+    // What Decide will save sits above it: it changes what Decide does, so it's read before the press, not after.
+    answerable && !promptPick ? decisionBits(i, notes, ch) : nothing}<div class="row">${
+    answerable ? html`<button class="btn pri" type="button" data-decide=${keyOf(i)}>${verb}</button>` : nothing}${
+    todoDone(i, data, r.layer) ? html`<button class="btn sec" type="button" data-done=${keyOf(i)}>${NWORDS.done}</button>` : nothing}${
+    canAct && i.update ? updateButtons(i, "") : canAct && r.layer === "current" ? html`<button class="btn ghost" type="button" data-layer="later" data-id=${keyOf(i)}>Later</button>` : nothing}${
+    // Where conversations aren't set up, 'Ask … about this' opens the card's reply box, not a dead conversation.
+    // Without conversations, Ask opens this card's note box (the note lands on the asking agent's row, on its
+    // machine too). With conversations, another machine's agent is asked through the lead; only home's own agents are asked in the card.
+    // With an owning agent, Ask opens the thread inside this card; without one it leaves for the lead's conversation, as before.
+    link ? nothing : owner ? (th?.open ? nothing : html`<button class="btn ghost" type="button" data-tstart=${keyOf(i)}>Ask ${owner.name}</button>`)
+    : (noNetwork && (decided || i.open === false)) ? nothing : html`<button class="btn ghost" type="button" data-focusreply=${noNetwork ? keyOf(i) : nothing} data-ask=${noNetwork ? nothing : keyOf(i)}>${noNetwork ? "Add a note" : `Ask ${from?.kind === "agent" && !i.machine ? from.name : ctx.lead ? ctx.lead.split("@")[0] : "your lead"} about this`}</button>`}${
+    // The board: Decline sits apart at the row's end, in words; it opens the reason box (a Decline tells whoever asked).
+    !link && canAct && canAnswer && r.layer === "current" && !i.inTerminal && !promptPick ? html`<button class="or-act nd-withdraw" type="button" data-more=${keyOf(i)} aria-expanded="false">Decline</button>` : nothing}</div>${
+    !link && canAct && canAnswer && !i.inTerminal && !promptPick ? html`<div class="withdraw" data-wd=${keyOf(i)} hidden><label><span class="sub">${withdrawWords(from)}</span><input type="text" maxlength="300" data-keep=${keyOf(i)} data-reason=${keyOf(i)}></label><div class="row"><button class="btn sec sm" type="button" data-withdraw=${keyOf(i)}>Decline</button></div></div>` : nothing}${
+    // The sender's terminal: another way to answer, below the card's own (it used to sit between the reading and the answers).
+    senderHref && !i.inTerminal && !promptTerminal ? html`<p class="muted nd-term" data-sender-terminal><a class="lnk" href=${senderHref}>${NWORDS.senderTerminal(agentName(from))}</a></p>` : nothing}</div>`;
+  return html`<article class="ask-card open">${head}${heldRow}${body}</article>`;
+}
+
+/** A card's kept draft comes back the first time this page draws it (after a reload or a sign-in): its words into the own-words box and its
+ *  options chosen. Nothing is sent. Once per card per page: after that the page's own state is the draft. */
+function restoreDrafts({ notes, chosen, restored }, items) {
+  for (const i of items ?? []) {
+    const k = keyOf(i);
+    if (restored.has(k)) continue;
+    restored.add(k);
+    if (notes.has(`own:${k}`) || chosen.has(k)) continue;
+    const dr = readDraft(i); if (!dr) continue;
+    if (dr.text) notes.set(`own:${k}`, dr.text);
+    if (Object.keys(dr.choices).length) chosen.set(k, dr.choices);
+  }
+}
+let pruned = false;
+/** A failed read's words: the read's own why, as the server words it. */
+const whyOf = (d) => d?.why;
+
+// The sidebar is drawn again in place when the view asks (ctx.refreshSidebar), so it keeps one render root per slot.
+const roots = new WeakMap();
+const rootIn = (el) => { const was = roots.get(el); if (was && was.parentNode === el) return was; const root = mount(el); roots.set(el, root); return root; };
+// Later is "Saved for later" (the same layer), and Decided is History (answered cards; the last day's also show under
+// Answered on Current).
+const TITLES = { current: "Needs you", fyi: "FYI", later: NWORDS.later, withdrawn: NWORDS.withdrawn, decided: NWORDS.historyView };
+// The filters live in the address (Back restores them, and a workstream link opens Needs you already filtered):
+// kind=decide|todo|fyi, from=rig:<rig>|loc:<machine>|net, q=<words>, sort=important (Newest first is the default), new=1 (asked in 24 h).
+const FILTER_KEYS = ["kind", "from", "q", "sort", "new"];
+const filterOf = (/** @type {Record<string, string>} */ p) => ({ ...(KINDS.some(([k]) => k === p.kind) ? { kind: p.kind } : {}),
+  ...(typeof p.from === "string" && /^(rig:|loc:)[^\s]{1,120}$|^net$/.test(p.from) ? { from: p.from } : {}), ...(typeof p.q === "string" && p.q.trim() ? { q: p.q.slice(0, 200) } : {}),
+  ...(p.sort === "important" ? { sort: "important" } : {}), ...(p.new === "1" ? { new: "1" } : {}) });
+
+export default /** @satisfies {import("../../types").Place} */ ({
+  id: "needs", label: "Needs you", glyph: "needs-you", order: 20, sideButton: "Workstreams",
+  parse(segments, params) {
+    // /needs/GEN-0003 or /needs/qitem-…: the same as ?ref= (a Needs you item is /needs/<ref>). Nothing else nests here.
+    const one = segments.length === 1 && /^(?:#?[A-Za-z]{2,4}-?\d{1,6}|qitem-[\w-]{6,160})$/.test(segments[0]) ? segments[0] : null;
+    if (segments.length && !one) return null;
+    if (one) params = { ...params, ref: one };
+    // ?ref=REF-0001: the Press's link to one card (server/places/lib/press.mjs), found as "Go to a ref" finds it (main() below).
+    return { stream: params.stream ?? "all", layer: LAYERS.includes(params.layer) ? params.layer : "current", open: params.open ?? "",
+      ...(typeof params.ref === "string" && params.ref.trim() && params.ref.length <= 40 ? { ref: params.ref.trim() } : {}),
+      ...(["90", "all"].includes(params.window) ? { window: params.window } : {}), ...filterOf(params) };   // Decided / Withdrawn, wider on demand
+  },
+  href(r = {}) { return qs({ stream: r.stream && r.stream !== "all" ? r.stream : "", layer: r.layer && r.layer !== "current" ? r.layer : "", ...filterOf(r), open: r.open, window: ["90", "all"].includes(r.window) ? r.window : "", ref: r.open ? "" : r.ref ?? "" }); },
+
+  // "Go to a ref", the views, then the workstreams with what waits in each. The kit's tree rows.
+  async sidebar(el, r, ctx, signal) {
+    styles("/places/home/home.css"); styles("/places/needs/needs.css");
+    const d = await load(ctx, r.layer, r.window ?? ""); if (signal.aborted) return;
+    const root = rootIn(el);
+    const filters = filterOf(/** @type {any} */ (r));
+    const row = (/** @type {string} */ key, /** @type {unknown} */ label, /** @type {unknown} */ count, /** @type {boolean} */ cur, /** @type {any} */ target, sub = "") =>
+      html`<div class="or-tree-row" data-level="0" data-key=${key}><a class="or-tree-item" href=${ctx.href({ needs: target })} aria-current=${cur ? "page" : nothing}><span class="or-tree-label">${label}${
+        sub ? html` <span class="or-tree-sub">${sub}</span>` : nothing}</span>${count === "?" ? html`<span class="or-tree-count" title=${NWORDS.countUnknownWhy}><span aria-hidden="true">–</span><span class="vh">${NWORDS.countUnknownWhy}</span></span>`
+          : count !== null && count !== undefined && count !== "" ? html`<span class="or-tree-count">${count}</span>` : nothing}</a></div>`;
+    // History's count comes from its own read: asked once when there's none yet, and drawn when it lands.
+    if (r.layer === "decided") noteHistory(d);
+    else if (historyCount.n === null && !d.everyone && d.known) primeHistory(ctx).then((changed) => { if (changed && !signal.aborted) draw(); });
+    if (repliesCount === null && !d.everyone && d.known) primeReplies(ctx).then((changed) => { if (changed && !signal.aborted) draw(); });
+    const draw = () => {
+      if (signal.aborted) return;
+      if (d.ok === false || !d.known) { render(html`<div class="v2-side nd-side"><p class="v2-none">${whyOf(d) ?? "Not available."}</p></div>`, root); return; }
+      // A view is its own list: changing view keeps the workstream (the sidebar's own choice) and clears the chips and search.
+      const view = (/** @type {string} */ layer) => ({ stream: r.stream, layer });
+      // Too little to filter: Current and History only, no workstreams. The everyone view has Current alone: Later, Declined and History are
+      // one person's own (pick your name for them).
+      if (d.everyone || fewToFilter(d, r, { ...filters, stream: r.stream })) {
+        render(html`<div class="v2-side nd-side"><nav class="or-tree nd-tree" aria-label="Needs you">${
+          row("current", NWORDS.current, atLeast(d.counts?.current ?? 0, incompleteOf(d)), true, view("current"))}${
+          d.everyone ? nothing : row("decided", NWORDS.historyView, historyCountWords(), false, view("decided"))}</nav></div>`, root);
+        return;
+      }
+      const streams = [...(d.workstreams ?? []).map((s) => ({ id: s.id, name: s.name, count: s.count })), ...(d.unregistered ?? []).map((s) => ({ id: s.id, name: s.id, count: s.count }))];
+      const busy = streams.filter((s) => s.count > 0), quiet = streams.length - busy.length;
+      // A workstream's row opens Needs you filtered to it; the chosen one's row clears it.
+      const ws = (/** @type {string} */ id, /** @type {string} */ name, /** @type {unknown} */ count) => row(`ws:${id}`, name, count, r.stream === id, { layer: r.layer, stream: r.stream === id ? "all" : id });
+      render(html`<div class="v2-side nd-side"><nav class="or-tree nd-tree" aria-label="Needs you"><h3 class="or-tree-head">${NWORDS.views}</h3>${
+        row("current", NWORDS.current, atLeast(d.counts?.current ?? 0, incompleteOf(d)), r.layer === "current", view("current"))}${
+        d.layersKnown ? html`${row("later", NWORDS.later, d.counts?.later ?? 0, r.layer === "later", view("later"))}${row("withdrawn", NWORDS.withdrawn, d.counts?.withdrawn ?? 0, r.layer === "withdrawn", view("withdrawn"))}`
+          : html`<p class="v2-none">Saved for later and Declined aren't available right now.</p>`}${
+        // FYI is on every Studio (a person's recent updates belong everywhere).
+        row("fyi", NWORDS.fyi, d.counts?.fyi === undefined ? null : d.counts.fyi === null ? "?" : d.counts.fyi, r.layer === "fyi", view("fyi"))}${
+        row("decided", NWORDS.historyView, historyCountWords(), r.layer === "decided", view("decided"))}${row("replies", NWORDS.replies, repliesCount, r.layer === "replies", view("replies"))}${
+        // The heading only over something (an empty WORKSTREAMS read as broken).
+        busy.length || (d.none && (busy.length || r.stream === "none")) || quiet || ctx.lead ? html`<h3 class="or-tree-head">${NWORDS.streams}</h3>` : nothing}${
+        repeat(busy, (s) => s.id, (s) => ws(s.id, s.name, s.count))}${
+        // "Not linked" only beside a named workstream (or while chosen): alone, on a fresh team, it groups nothing.
+        d.none && (busy.length || r.stream === "none") ? ws("none", NWORDS.notLinked, d.none) : nothing}${
+        quiet ? html`<p class="v2-none nd-quiet">${NWORDS.quiet(quiet)}</p>` : nothing}${
+        ctx.lead ? html`<a class="nd-newws" href=${ctx.href({ agent: ctx.lead })}>+ New workstream: ask ${String(ctx.lead).split("@")[0]}…</a>` : nothing}</nav></div>`, root);
+    };
+    draw();
+  },
+
+  async main(el, r, ctx, signal) {
+    styles("/places/home/home.css"); styles("/places/needs/needs.css");
+    if (r.layer === "replies") return repliesMain(el, ctx, signal);
+    let root = mount(el);
+    const keptLine = carried?.layer === r.layer ? carried.line : nothing; carried = null;
+    // The body stayed empty for the whole read. Say it's reading (under the line a move here carried over).
+    render(html`<div class="pad"><h2 class="t">${TITLES[r.layer] ?? "Needs you"}</h2>${keptLine}${trusted(waiting("Reading what's waiting on you…"))}</div>`, root);
+    // This Studio's other machines (Current only), for the line that says their teams' questions don't reach it (teamsElsewhere). Read
+    // once the list is drawn, never holding it up; the page draws again when it says some are paired.
+    let paired = /** @type {{ id: string }[] | null} */ (null);
+    let feedWhy = "";   // "Show their questions here" didn't turn on: said under the button until the next read
+    let d = await load(ctx, r.layer, r.window ?? ""); if (signal.aborted) return;
+    // The Press's link (?ref=ND-0141): the card with that ref, in this view first, then the others (Answered included, so an old page's ask
+    // opens as answered), the way "Go to a ref" finds it; the address becomes that card's own. No card: the view says so.
+    // A link with a bare id (?open=qitem-…, as a message or the Press names it) opens that card on whichever machine it's on
+    // (cards can live on another machine of home's, keyed <machine>/<id>, so the bare id said "isn't waiting on you any more").
+    // Not in this view: every view (searchViews), and in none of them, find's fallback as a ref's link has (older than History holds). Filters
+    // are cleared, as a ref's link does. A view that couldn't be read says so, never "isn't waiting".
+    let viewsUnread = false, bareRef = "";
+    if (r.open && !String(r.open).includes("/") && d?.known && !(d.items ?? []).some((i) => keyOf(i) === r.open)) {
+      const s = await searchViews(ctx, r, d, byOpenId(r.open), signal); if (!s) return;
+      if (s.item) { ctx.go(ctx.href({ needs: { layer: s.layer, open: keyOf(s.item) } }), { replace: true }); return; }
+      if (s.failed) viewsUnread = true; else bareRef = r.open;
+    }
+    let refMiss = "", pinned = /** @type {any} */ (null);   // a card find supplied: kept through every reread while it's open
+    if ((r.ref && !r.open) || bareRef) {
+      const want = bareRef || r.ref;
+      if (!bareRef) {   // a bare id has searched the views already
+        const s = await searchViews(ctx, r, d, (items) => findRef(items, want), signal); if (!s) return;
+        if (s.item) { ctx.go(ctx.href({ needs: { layer: s.layer, open: keyOf(s.item) } }), { replace: true }); return; }
+      }
+      // Not in any view (Decided holds the newest 50 of 14 days): ask for that one item, at any age. Answered,
+      // it opens alone as Decided shows it; closed without an answer, the view says when; nothing by that name, the view says so.
+      const f = await Promise.resolve(ctx.api(`/api/places/needs/find${qs({ ref: want })}`)).catch(() => null);
+      if (signal.aborted) return;
+      const shown = /^qitem-/.test(want) ? want : want.toUpperCase();
+      if (f?.found && f.item) {
+        const dd = r.layer === "decided" ? d : await load(ctx, "decided", ""); if (signal.aborted) return;
+        pinned = f.item;
+        d = { ...dd, known: true, items: [f.item, ...(dd.items ?? []).filter((i) => keyOf(i) !== keyOf(f.item))] };
+        r = { ...r, layer: "decided", open: keyOf(f.item), stream: "all" };
+      } else if (f?.found && f.open && typeof f.id === "string") {
+        // Still waiting, but the cached Current list doesn't hold it yet (a fresh Press page's ask): read Current again, then open it there.
+        const cur = await Promise.resolve(ctx.api("/api/places/needs/items", { fresh: true })).catch(() => null); if (signal.aborted) return;
+        const hit = cur?.known ? (cur.items ?? []).find((i) => i.id === f.id && !i.machine) : null;
+        if (hit) { memo.set(ctx, { key: "current|", p: Promise.resolve(cur) }); ctx.go(ctx.href({ needs: { layer: "current", open: keyOf(hit) } }), { replace: true }); return; }
+        refMiss = NWORDS.refNotYet(shown);   // r.open stays: a later reread that brings the card in still opens it
+      } else {
+        // find's definite answers: closed, ambiguous, or a not-found that says why. A bare id without one keeps the page's own line ("isn't
+        // waiting on you any more · See it in Work", or the unread note), never a dead-end "No card" (find only knows this person's rows on home).
+        const definite = f?.found && f.closed ? NWORDS.closedOn(dayWords(f.closed.at)) : f?.ambiguous ? NWORDS.refAmbiguous(shown)
+          : f && f.found === false && typeof f.why === "string" && f.why ? f.why : "";
+        if (bareRef) { if (definite) { refMiss = definite; r = { ...r, open: "" }; } else if (!f || f.ok === false) viewsUnread = true; }
+        else refMiss = definite || (!f || f.ok === false ? NWORDS.refUnread(shown) : NWORDS.noRef(shown));
+      }
+    }
+    const url =`/api/places/needs/items${qs({ layer: r.layer === "current" ? "" : r.layer, window: r.window ?? "" })}`;
+    // A list served from an earlier read asks again a few times while Core's read runs behind it. Each newer answer
+    // is drawn in place (keyed cards), so it lands even while the person is typing, and their draft, choice and focus stay.
+    // Also after a failed refresh while a new read is running behind it (refreshing), so a recovery shows here.
+    const timers = [];
+    signal.addEventListener("abort", () => timers.forEach(clearTimeout), { once: true });
+    if (unfinished(d)) for (const ms of [4000, 9000, 15000]) timers.push(setTimeout(() => { if (!signal.aborted) reread(); }, ms));
+    const inStream = (i) => r.stream === "all" || (r.stream === "none" ? !i.workstream : i.workstream === r.stream || (Array.isArray(i.alsoIn) && i.alsoIn.includes(r.stream)));
+    const sname = () => r.stream === "all" ? "All workstreams" : r.stream === "none" ? NWORDS.notLinked : (d.workstreams ?? []).find((s) => s.id === r.stream)?.name ?? r.stream;
+    const title = TITLES[r.layer];
+    // The filters live in the address (r), and change in place (filterTo below).
+    const F = () => ({ kind: r.kind, stream: r.stream, from: r.from, q: r.q, sort: r.sort, fresh: r.new === "1" });
+    // New items never move the page: a newer read's new cards wait behind "3 new · Show" until the person asks for them.
+    // seen: the cards this entry of the page has shown; held: newer ones not shown yet. A fresh entry shows everything.
+    const seen = new Set(), held = new Set();
+    // settling: the first read said it was still reading this team's conditions (conditionsRefreshing, a slow recovery read),
+    // so the cards that read brings on the page's rereads are part of the first read, not "new": shown, counted the same in the heading, the
+    // tiles and the badge (otherwise the heading could read "22 waiting" over tiles of 17 and "5 new · Show"). Over once a read finishes them.
+    let settling = false;
+    // One test for "this read isn't finished" (its own refresh, or the team's conditions, still running): what schedules the rereads, and
+    // what makes their cards part of the first read (refresh "running" brought the 5, not recovery).
+    function unfinished(/** @type {any} */ x) { return x?.refresh === "running" || x?.refreshing === true || x?.conditionsRefreshing === true; }
+    // What this read lists: every card but the held ones (base, which the tiles and chips count), and those that pass the filters, in the
+    // chosen order (shown).
+    const lists = () => {
+      const done = viewState(d.viewKey).notes;
+      const answeredHere = (/** @type {any} */ i) => { const n = done.get(keyOf(i)); return r.layer !== "decided" && n?.layer === r.layer && (n.outcome === "recorded" || n.outcome === "already"); };
+      const base = d.items.filter((i) => !held.has(keyOf(i)) && !answeredHere(i));
+      const items = base.filter(inStream);
+      // History: newest ANSWERED first (your last answer on top), unless Most important first is chosen.
+      // History and Declined: newest done first (your last answer, or decline, on top), unless Most important first is chosen.
+      const doneWhen = (/** @type {any} */ i) => (r.layer === "withdrawn" ? Date.parse(i.declined?.at ?? i.updatedAt ?? "") : doneAt(i)) || 0;
+      const shown = (r.layer === "decided" || r.layer === "withdrawn") && (r.sort ?? "newest") === "newest" ? base.filter((i) => passes(i, F())).sort((a, b) => doneWhen(b) - doneWhen(a))
+        : sortItems(base.filter((i) => passes(i, F())), r.sort);
+      return { base, items, shown };
+    };
+    // Only the opened item shows its body, so only it is rendered (one renderer pass per body; kept for the view's later draws).
+    const md = new Map();
+    let opened = null, rendered = null, evidenceHtml = "";
+    const bases = new Map();   // project id + path -> Promise<{root, path} | null>: the project's base when that path is in its folder
+    const projectBase = (project, rel) => {
+      const k = `${project}\n${rel}`;
+      if (!bases.has(k)) bases.set(k, Promise.resolve(ctx.api(`/api/places/needs/project-base?project=${encodeURIComponent(project)}&path=${encodeURIComponent(rel)}`, { signal }))
+        .then((r) => (r?.ok && r.file && typeof r.file.root === "string" && typeof r.file.path === "string" ? r.file : null)).catch(() => null));
+      return bases.get(k);
+    };
+    const prepare = async () => {
+      opened = r.open ? lists().shown.find((i) => keyOf(i) === r.open) : null;
+      const there = opened?.machine ?? "", render1 = there ? remoteBodyHtml : bodyHtml;
+      let openWhy = opened ? (opened.ask?.detail || opened.body || "") : "";
+      // Named requests read as their titles, linked to Work (never the raw id): each title read once, in parallel, from Work's item page.
+      const ids = requestIdsIn(openWhy);
+      if (ids.length) {
+        const titles = new Map();
+        await Promise.all(ids.map(async (id) => {
+          const k = `request-title|${id}`;
+          if (!md.has(k) && !there) md.set(k, await Promise.resolve(ctx.api(`/api/places/work/item/${encodeURIComponent(id)}`)).then((x) => String(x?.item?.title ?? ""), () => ""));
+          titles.set(id, md.get(k) ?? "");
+        }));
+        openWhy = withRequestLinks(openWhy, titles, (id) => ctx.href({ work: { item: id } }), !there);
+      }
+      // The text in its parts (card-parts.mjs): what's read open, the folded background, and each option's result (one question only).
+      const qs1 = opened?.ask?.questions?.length === 1 ? (opened.ask.questions[0].options ?? []) : [];
+      const sp = openWhy && !opened?.permission ? splitCard(openWhy, qs1) : null;
+      const r1 = async (/** @type {string} */ t) => { if (t && !md.has(`body|${there}|${t}`)) md.set(`body|${there}|${t}`, await render1(t, ctx, signal)); return t ? md.get(`body|${there}|${t}`) : null; };
+      rendered = sp ? { main: await r1(sp.main), mainText: sp.main, background: sp.background ? await r1(sp.background) : null, folded: sp.folded, results: sp.results } : openWhy ? await r1(openWhy) : null;
+      // Evidence stays outside the clipped explanation, so the picture remains visible beside the decision.
+      evidenceHtml = "";
+      if (opened?.evidence && !linkRequestOf(opened)) {   // a link request's pair-request:<id> is no file or page
+        // The project is in the key, so two items in different projects with the same relative path never share one link.
+        const evKey = `evidence|${there}|${opened.project ?? ""}|${opened.evidence}`;
+        if (!md.has(evKey)) {
+          const target = opened.evidence.replace(/[<>\s]/g, (c) => encodeURIComponent(c));
+          const label = (opened.evidence.split("/").filter(Boolean).at(-1) || "Evidence").replace(/[\\[\]]/g, "\\$&");
+          const image = !there && /\.(?:png|jpe?g|gif|webp|avif)(?:[?#].*)?$/i.test(opened.evidence);
+          const src = `Evidence${there ? ` on ${there}` : ""}: [${label}](<${target}>)${image ? `\n\n![${label}](<${target}>)` : ""}`;
+          // A project-relative path (no scheme, not absolute) on an item with a project resolves inside that project's folder.
+          // The server names the folder only when a card like this opens.
+          const relative = !/^[a-z][a-z0-9+.-]*:/i.test(opened.evidence) && !opened.evidence.startsWith("/");
+          const base = !there && relative && opened.project ? await projectBase(opened.project, opened.evidence) : null;
+          md.set(evKey, base ? await markdown(src, { ctx, signal, file: base, quiet: true }).catch(() => null) ?? await render1(src, ctx, signal) : await render1(src, ctx, signal));
+        }
+        evidenceHtml = md.get(evKey);
+      }
+    };
+    const summaryFor = (data) => {
+      if (!data.known) return `${data.everyone ? "Your team" : sname()} · ${NWORDS.countUnknown}`;
+      const listed = data.items.filter(inStream);
+      const queueIncomplete = data.refresh === "failed" && r.layer === "current";
+      // OpenRig showed only part of the list: what's listed counts, but never as a complete total ("0 waiting" read
+      // as nothing waiting under "Needs you may be incomplete"). The badge already said n+.
+      const partial = !!data.partial && r.layer === "current";
+      // Dated evidence and quiet updates never establish a current minimum.
+      const counted = listed.filter((i) => !i.update && !queueIncomplete).length;
+      const blocked = listed.filter((i) => i.holdsUp > 0).length;
+      const showCount = r.layer !== "fyi";
+      // The team's list with someone chosen: how many of those waiting are theirs, when some are someone else's.
+      const forOthers = data.everyone || r.layer !== "current" ? 0 : listed.filter((i) => i.for && !i.recovery).length;
+      const yours = listed.filter((i) => !i.for && !i.update && !i.recovery).length;
+      const c = showCount ? atLeast(counted, queueIncomplete || partial) : "";
+      // A count that couldn't be read says so in words, never a bare "?"; "4+" stays: it's a true minimum.
+      return `${data.everyone ? "Your team" : sname()}${c === "?" ? ` · ${NWORDS.countUnknown}` : `${showCount ? ` · ${c}` : ""} ${r.layer === "later" ? "set aside" : r.layer === "current" ? "waiting" : ""}`}${forOthers ? ` · ${NWORDS.yours(yours)}` : ""}${r.layer === "current" && blocked ? ` · ${blocked} holding up other work` : ""}${
+        r.layer === "current" && working ? ` · ${working} agent${working === 1 ? "" : "s"} working` : ""}`;
+    };
+    let summary = null;   // a newer read's summary line, after a card moved (until the next whole read)
+    // No Work strip on Needs you; the header says work keeps moving ("· 6 agents working"), from the roster the Agents place
+    // reads (the shell's shared cache). Said only from a whole roster, and only when some are working.
+    let working = 0;
+    // The host's roster is fresh for 5 s, so a read on every Needs poll (10 s) started a roster refresh (every rig's
+    // nodes and bindings) almost every time. The header's count needn't be that fresh: on entry and on return to the tab, then at most
+    // every 30 s.
+    let workingAt = 0;
+    const readWorking = async (force = false) => {
+      if (r.layer !== "current") return;
+      if (!force && Date.now() - workingAt < WORKING_MS) return;
+      workingAt = Date.now();
+      const a = await Promise.resolve(ctx.api("/api/studio/agents")).catch(() => null);
+      if (signal.aborted) return;
+      // The host says a partial roster as unreadRigs (unread was never sent), so a partial roster read "N agents working".
+      const list = Array.isArray(a?.agents) && !a.why && !a.unreadRigs?.length && !a.unread?.length ? a.agents : null;
+      const n = list ? list.filter((x) => (x?.about?.activity ?? x?.state) === "working").length : 0;
+      // Each agent's activity (an open thread says when its agent is at a choice in its terminal or still working; same read, no extra
+      // daemon cost).
+      const acts = new Map((list ?? []).filter((x) => typeof x?.id === "string").map((x) => [x.id, x?.about?.activity ?? x?.state ?? null]));
+      const was = notes.get("activity"), changed = !was || was.size !== acts.size || [...acts].some(([k, v]) => was.get(k) !== v);
+      if (list) notes.set("activity", acts);
+      if (n !== working || (list && changed)) { working = n; summary = null; draw(); }
+    };
+    // When nothing is waiting, today's session in one line, with the way to the daily record on Home. Only on a whole, current
+    // read of every workstream: "0 waiting on you" is never said over a failed or partial read.
+    const sessionDone = (items) => {
+      const words = !d.everyone && r.layer === "current" && r.stream === "all" && !items.length && d.refresh !== "failed" && !d.partial ? sessionWords(sessionOf(ctx)) : null;
+      return words ? html`<div class="session" role="status"><b><span class="sess-ck" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8.5l3 3 6-7"/></svg></span>${words}</b><a class="lnk" href=${ctx.href({ home: {} })}>See past days on Home →</a></div>` : null;
+    };
+    // While a card is open the Needs you sidebar dims too (visual only), and comes back when it closes or the page is left.
+    const sideDim = (on) => globalThis.document?.querySelector?.("#slot-side")?.classList?.toggle?.("needs-dim", on);
+    signal.addEventListener("abort", () => sideDim(false), { once: true });
+    let toldLine = "";   // after a Withdraw, who wasn't told (never claim we told an agent when we didn't)
+    // ---- The page's parts (the kit's .or-tiles, .or-chip-rows, .or-search, .or-tabs.segmented, .or-ref)
+    // A count that couldn't be read whole is "n+" (or "?" when it's 0), never a sure number (the rule the sidebar and badge already follow).
+    const incomplete = () => incompleteOf(d);
+    const cnt = (/** @type {number} */ n) => atLeast(n, incomplete());
+    // The chip rows with live counts, above the list and never folded away on a computer (on a phone, behind Filters): Kind, Workstream,
+    // From. Each defaults to All; a row shows when it has a choice to make, or one is chosen.
+    let filtersOpen = false;
+    const rowsTpl = (/** @type {any[]} */ base) => {
+      const f = F(), fc = facets(base, f, { streams: d.workstreams ?? [] });
+      const chip = (/** @type {string} */ field, /** @type {string} */ v, /** @type {string} */ label, /** @type {number | string} */ n, /** @type {boolean} */ on) =>
+        html`<button class="or-chip" type="button" data-f=${field} data-v=${v} aria-pressed=${String(on)} ?data-zero=${n === 0}>${label} <span class="or-chip-count">${n}</span></button>`;
+      const row = (/** @type {string} */ field, /** @type {string} */ label, /** @type {{ key: string, label: string, count: number }[]} */ xs, /** @type {number} */ all, /** @type {string} */ cur) =>
+        html`<div class="or-chip-row" role="group" aria-label=${label}><span class="or-chip-row-label">${label}</span>${chip(field, "", NWORDS.all, cnt(all), !cur)}${
+          liveChips(xs, cur).map((x) => chip(field, x.key, x.label, cnt(x.count), cur === x.key))}</div>`;
+      const stream = r.stream && r.stream !== "all" ? r.stream : "";
+      // A row shows only when it would change the list (two or more values with cards, or one chosen), so no chip is a dead control.
+      const rows = [base.length && rowWorthShowing(fc.kind, r.kind ?? "") ? row("kind", NWORDS.rows.kind, fc.kind, fc.all.kind, r.kind ?? "") : nothing,
+        rowWorthShowing(fc.stream, stream) ? row("stream", NWORDS.rows.stream, fc.stream, fc.all.stream, stream) : nothing,
+        rowWorthShowing(fc.from, r.from ?? "") ? row("from", NWORDS.rows.from, fc.from, fc.all.from, r.from ?? "") : nothing].filter((x) => x !== nothing);
+      return rows.length ? html`<div class="or-chip-rows nd-rows${filtersOpen ? " open" : ""}" id="nd-rows">${rows}</div>` : nothing;
+    };
+    const labelOf = (/** @type {string} */ k) => k === "kind" ? KINDS.find(([x]) => x === r.kind)?.[1] ?? "" : k === "stream" ? sname() : k === "from" ? (d.items.map(sourceOf).find((s) => s?.key === r.from)?.label ?? String(r.from ?? "").replace(/^(rig|loc):/, ""))
+      : `“${String(r.q ?? "").trim()}”`;
+    // Search and the two orders; on a phone, Filters (with how many are set) opens the chip rows.
+    const narrow = () => !!el.closest?.("openrig-shell")?.hasAttribute?.("narrow");
+    const searchTpl = (/** @type {any[]} */ base) => html`<div class="or-searchbar nd-searchbar"><label class="or-search">${trusted(icon("search", { size: 14 }))}<input type="search" data-q placeholder=${narrow() ? NWORDS.searchShort : NWORDS.search} aria-label=${NWORDS.search} autocomplete="off" .value=${live(r.q ?? "")}></label>${anyPriority(base) || r.sort === "important" ? html`<div class="or-tabs segmented nd-sort" role="group" aria-label="Order">${
+      [["newest", NWORDS.sort.newest], ["important", NWORDS.sort.important]].map(([k, w]) => html`<button type="button" data-sort=${k} aria-pressed=${String((r.sort ?? "newest") === k)} title=${k === "important" ? NWORDS.sortWhy : nothing}>${w}</button>`)}</div>` : nothing}<button class="or-btn nd-filterbtn v2-phone-only" type="button" data-filters aria-controls="nd-rows" aria-expanded=${String(filtersOpen)}>${trusted(icon("filter", { size: 14 }))}${NWORDS.filters(activeFilters(F()).filter((x) => x !== "q").length)}</button></div>`;
+    // On a phone, what's chosen shows as chips you can clear, with "3 of 14 · Newest first".
+    const activeTpl = (/** @type {number} */ n, /** @type {number} */ of) => {
+      const on = activeFilters(F()).filter((x) => x !== "q");
+      return html`<div class="nd-active v2-phone-only">${on.map((k) => html`<button class="or-chip" type="button" aria-pressed="true" data-f=${k} data-v="">${labelOf(k)} <span aria-hidden="true">×</span><span class="vh"> (clear)</span></button>`)}<span class="nd-of">${NWORDS.of(n, cnt(of))} · ${r.sort === "important" ? NWORDS.sort.important : NWORDS.sort.newest}</span></div>`;
+    };
+    // A search with nothing in this view: the first other view with matching cards, said in one line with the way there.
+    const VIEW_NAMES = { current: NWORDS.current, later: NWORDS.later, withdrawn: NWORDS.withdrawn, fyi: NWORDS.fyi, decided: NWORDS.historyView };
+    let otherView = { q: "", layer: "", n: 0 };
+    // Each other view is read once per entry of the page and shared by every search (History from its kept read); a search runs once the
+    // person stops typing for a moment, never per keystroke.
+    const viewReads = new Map();
+    const readView = (/** @type {string} */ l) => {
+      if (l === "decided" && historyRead) return Promise.resolve(historyRead);
+      if (!viewReads.has(l)) viewReads.set(l, Promise.resolve(ctx.api(`/api/places/needs/items${qs({ layer: l === "current" ? "" : l })}`, { signal })).catch(() => null));
+      return viewReads.get(l);
+    };
+    let lookTimer = /** @type {any} */ (null);
+    signal.addEventListener("abort", () => clearTimeout(lookTimer), { once: true });
+    const lookElsewhere = (/** @type {string} */ q) => {
+      otherView = { q, layer: "", n: 0 };
+      clearTimeout(lookTimer);
+      lookTimer = setTimeout(async () => {
+        const order = ["decided", ...SEARCH_ORDER.filter((x) => x !== "decided")].filter((x) => x !== r.layer);
+        const reads = await Promise.all(order.map(readView));
+        if (signal.aborted || String(r.q ?? "").trim() !== q) return;
+        for (let k = 0; k < order.length; k++) {
+          const n = (reads[k]?.items ?? []).filter((/** @type {any} */ i) => searchHit(i, q)).length;
+          if (n) { otherView = { q, layer: order[k], n }; draw(); return; }
+        }
+      }, SEARCH_PAUSE_MS);
+    };
+    // The one line after a card leaves the list: the newest of an answer, a Later, a Decline, an update's Acknowledge or Hide, on this
+    // view (the cards themselves are in History, Saved for later or Declined). items: the list as drawn, which an answered card has left.
+    const lineOf = (/** @type {any[]} */ items) => {
+      const { notes } = viewState(d.viewKey);
+      const justDecided = [...notes.entries()].filter(([id, n]) => (n.outcome === "recorded" || n.outcome === "already") && n.layer === r.layer && !items.some((i) => keyOf(i) === id));
+      const lastDone = justDecided.filter(([, n]) => typeof n.at === "number").sort((a, b) => b[1].at - a[1].at)[0]?.[1] ?? null;
+      const mine = (/** @type {string} */ k) => (notes.get(k)?.layer === r.layer ? notes.get(k) : null);
+      const lastSaved = mine("saved:last"), lastDeclined = mine("declined:last"), lastUpdate = mine("update:last");
+      const newest = [lastDone ? ["done", lastDone.at] : null, lastSaved ? ["saved", lastSaved.at] : null, lastDeclined ? ["declined", lastDeclined.at] : null, lastUpdate ? ["update", lastUpdate.at] : null]
+        .filter((x) => !!x).sort((a, b) => Number(b?.[1] ?? 0) - Number(a?.[1] ?? 0))[0]?.[0] ?? "";
+      const line = newest === "saved" && lastSaved
+        ? html`<p class="nd-done" role="status" data-saved-line>${NWORDS.saved(lastSaved.title || "(no summary)")} <button class="or-link" type="button" data-unlater=${lastSaved.key}>${NWORDS.undo}</button></p>`
+        : newest === "declined" && lastDeclined ? html`<p class="nd-done" role="status" data-declined-line><span class="chip">${NWORDS.declined}</span> <b>${lastDeclined.title || "(no summary)"}</b>. ${lastDeclined.words}</p>`
+        : newest === "update" && lastUpdate ? html`<p class="nd-done" role="status" data-update-line>${(lastUpdate.hidden ? NWORDS.hidden : NWORDS.acknowledged)(lastUpdate.title || "(no summary)")}</p>`
+        : newest === "done" && lastDone ? answeredLine(lastDone, ctx) : nothing;
+      return { justDecided, line };
+    };
+    // This page enters itself again (the next card opens, or the list is read again after a move): the line goes with it (carried).
+    const reenter = (/** @type {string} */ url) => { carried = { layer: r.layer, line: lineOf(lists().items).line }; ctx.go(url, { replace: true }); };
+    const PAGE = 10;   // the first cards; "Show N more waiting" shows the rest
+    const draw = () => {
+      if (d.ok === false || !d.known) { render(html`<div class="pad"><h2 class="t">Needs you</h2><p class="muted">${whyOf(d)}</p></div>`, root); return; }
+      const { notes } = viewState(d.viewKey), state = viewState(d.viewKey);
+      restoreDrafts(state, d.items);
+      const { base, items, shown } = lists();
+      // Too little to filter: the cards alone (fewToFilter).
+      const few = fewToFilter(d, r, F());
+      sideDim(!!opened && shown.includes(opened));
+      const notices = [refMiss, r.layer === "current" && d.conditionsRefreshing === true && NWORDS.checkingTeam, d.canAnswer === false && d.answerWhy && items.length && ["current", "later"].includes(r.layer) && d.answerWhy, !["decided", "withdrawn"].includes(r.layer) && !statusHurt(d) && needsServedLine(d), d.unreadable && `${d.unreadable} waiting item${d.unreadable === 1 ? "" : "s"} couldn't be read.`, d.listBounded && "Showing the newest 1,000.", d.bounded && !d.window && "Showing your most recent answers.",
+        r.layer === "fyi" && d.updatesWhy, r.layer === "fyi" && d.updatesPoolBounded && "Some older updates from this week may not be shown.", r.layer === "fyi" && d.updatesBounded && "Showing your newest 50 updates.", d.recordedUnread && `${d.recordedUnread} recorded answer${d.recordedUnread === 1 ? "" : "s"} couldn’t be read.`,
+        // Decided's asks you answered for someone else: a failed or cut-short read is said, never silent.
+        r.layer === "decided" && d.answeredForUnread && "Answers you gave for others couldn’t be read just now, so some may be missing.",
+        r.layer === "decided" && d.answeredForBounded && "Some older answers you gave for others aren’t shown here.",
+        r.layer === "decided" && d.conversationUnread && NWORDS.conversationUnread, r.layer === "current" && teamsElsewhere(d, paired) && (machinesMissed(d, paired).length ? NWORDS.teamsOn(machinesMissed(d, paired)) : NWORDS.teamsElsewhere), r.layer === "decided" && d.conversationBounded && NWORDS.conversationBounded, d.referencesKnown === false && "Some references aren't available right now.", ...(d.notices ?? [])].filter(Boolean);
+      // An item just answered here has left the list (lists()); the newest one's line is drawn above it.
+      const { justDecided, line: doneLine } = lineOf(items);
+      const q = String(r.q ?? "").trim();
+      if (q && !lists().shown.length && otherView.q !== q) void lookElsewhere(q);
+      // Its card has left the list, so only Check is there: its line says to press Check (NOT_SAVED_GONE), not Decide.
+      const unconfirmed = [...notes.entries()].filter(([id, n]) => n.answerUnconfirmed === true && n.layer === r.layer && inStream(n) && !items.some((i) => keyOf(i) === id))
+        .map(([id, n]) => /** @type {[string, any]} */ ([id, n.why === NOT_SAVED ? { ...n, why: NOT_SAVED_GONE } : n]));
+      const notSent = [...notes.entries()].filter(([id, n]) => n.answerNotSent === true && n.layer === r.layer && inStream(n) && !items.some((i) => keyOf(i) === id));
+      const elsewhere = [...notes.entries()].filter(([id, n]) => n.outcome === "elsewhere" && n.layer === r.layer && inStream(n) && !items.some((i) => keyOf(i) === id));
+      // Never under a find notice (refMiss, e.g. a Press link's card not in the list yet): one line says where it stands.
+      const lost = r.open && !refMiss && !justDecided.length && notes.get("saved:last")?.key !== r.open && notes.get("declined:last")?.key !== r.open && notes.get("update:last")?.key !== r.open && !unconfirmed.some(([id]) => id === r.open) && !notSent.some(([id]) => id === r.open) && !elsewhere.some(([id]) => id === r.open) && !d.items.some((i) => keyOf(i) === r.open) ? (viewsUnread || incompleteRead(d)
+        // Any read that may be missing it (another machine unread, a partial or bounded list, items that couldn't be read, or a stale list
+        // whose refresh failed): the card may be there; never "not waiting" on a read that didn't reach it.
+        ? html`<p class="sub" role="note" data-open-unread>${NEXT_WORDS.openUnread}</p>`
+        : html`<p class="sub" role="note">That item isn't waiting on you any more.${String(r.open).includes("/") ? nothing : html` <a class="lnk" href=${ctx.href({ work: { item: r.open } })}>See it in Work →</a>`}</p>`) : nothing;   // Work is home's: another machine's item has no page there
+      const empty = d.everyone ? (d.partial ? "Nothing is waiting in the part of the list that could be read." : NWORDS.everyoneNone) : r.layer === "decided" && d.recordedUnread ? "What you decided couldn’t be read." : { fyi: "Nothing for your information.", current: d.partial ? "Nothing is waiting in the part of the list that could be read." : d.conditionsRefreshing === true ? NWORDS.nothingSoFar : d.servedFrom ? `Nothing waiting on you, as of ${hhmm(d.servedFrom)}.${d.refresh === "failed" ? " The latest check failed, so there may be more now." : ""}` : r.stream === "all" ? "Nothing is waiting on you." : "Nothing waiting on you in this workstream.", later: "Nothing set aside here.", withdrawn: "Nothing withdrawn.", decided: "Nothing decided yet." }[r.layer];
+      // With filters set, the line says what they are and how many of how many, with Clear filters.
+      const on = activeFilters(F());
+      // A workstream alone keeps the summary line, which already starts with its name ("Payments · 4 waiting"), and its rules for a count
+      // that couldn't be read whole.
+      const clear = html` · <button class="or-act main" type="button" data-clear>${NWORDS.clear}</button>`;
+      const sub = on.some((k) => k !== "stream") ? html`${on.map(labelOf).join(" · ")} · ${NWORDS.of(cnt(shown.length), cnt(base.length))}${clear}`
+        : html`${summary ?? summaryFor(d)}${on.length ? clear : nothing}`;
+      // The first PAGE cards, then "Show N more waiting, oldest last" (a card opened by its address is always shown).
+      const openAt = r.open ? shown.findIndex((i) => keyOf(i) === r.open) : -1;
+      const all = state.expanded === true || shown.length <= PAGE + 2 || openAt >= PAGE;
+      const page = all ? shown : shown.slice(0, PAGE);
+      const phoneViews = html`<div class="or-tabs segmented nd-views v2-phone-only" role="group" aria-label=${NWORDS.views}>${
+        [["current", NWORDS.current], ["later", NWORDS.laterShort], ["withdrawn", NWORDS.withdrawn]].map(([l, w]) => html`<a href=${needsHref(ctx, { layer: l })} aria-current=${r.layer === l ? "page" : nothing}>${w}</a>`)}</div>`;
+      render(html`<div class="v2-page nd-page"><header class="v2-head nd-head"><div class="v2-headtext"><h1 class="v2-title">${title}</h1><span class="v2-sub nd-sub" data-needs-summary tabindex="-1">${sub}</span>${toldLine ? html`<p class="v2-sub" role="status" data-not-told>${toldLine}</p>` : nothing}</div>${
+          few || d.everyone ? nothing : phoneViews}${base.length && !few ? html`<p class="nd-keys">${NWORDS.keys}</p>` : nothing}</header>${everyoneTpl(d)}${
+        few ? nothing : html`<div class="nd-tools">${rowsTpl(base)}${base.length || on.length ? searchTpl(base) : nothing}</div>${base.length || on.length ? activeTpl(shown.length, base.length) : nothing}`}${doneLine}${
+        statusTpl(d, r.layer)}${notices.map((t) => html`<p class="v2-sub nd-note" role="note">${t}</p>`)}${r.layer === "current" && teamsElsewhere(d, paired) && missedIds(d, paired).length
+          ? html`<button class="btn ghost sm" type="button" data-feed-on>${NWORDS.feedOn}</button>${feedWhy ? html`<p class="warn" role="status">${feedWhy}</p>` : nothing}` : nothing}${d.recordedUnread ? html`<button class="btn ghost sm" type="button" data-retry-read>Check again</button>` : nothing}${lost}${
+        held.size ? html`<div class="nd-heldbar"><button class="nd-held" type="button" data-showheld>${trusted(icon("move-up", { size: 13 }))}${NWORDS.held(held.size)}</button></div>` : nothing}<div class="feed${opened && shown.includes(opened) ? " focus" : ""}">${
+        keyed(unconfirmed, ([id]) => id, ([id, n]) => html`<article class="ask-card"><div class="hd"><div><b>${n.title ?? "(no summary)"}</b><p class="warn" role="status">${n.why} <button class="or-link" type="button" data-check=${id}>Check</button></p></div></div></article>`)}${
+        keyed(elsewhere, ([id]) => id, ([, n]) => elsewhereCard(n))}${
+        keyed(notSent, ([id]) => id, ([, n]) => html`<article class="ask-card" data-not-sent><div class="hd"><div><b>${n.title ?? "(no summary)"}</b>${n.outcome === "ended" ? endedLine(n, ctx) : html`<p class="warn" role="status">${n.why}</p>`}${n.typed ? html`<blockquote class="nd-unsent">${n.typed}</blockquote><button class="or-link" type="button" data-copy=${n.typed}>${NWORDS.copyAnswer}</button>` : nothing}</div></div></article>`)}${
+        trusted(windowLine(d.window))}${   // the shared words; a [data-window] click keeps the window in the URL
+        page.length ? (r.layer === "current" ? waitingGroups(page, { streams: [...(d.workstreams ?? []), ...(d.unregistered ?? []).map((/** @type {any} */ u) => ({ id: u.id, name: u.id }))], chosen: r.stream }) : [[null, page]]).map(([head, xs]) => html`${head ? html`<h3 class="nd-grouph" data-needs-group>${head} · ${xs.length}</h3>` : nothing}${
+          keyed(xs, (i) => keyOf(i), (i) => itemCard(i, r, ctx, d, state, i === opened ? rendered : null, i === opened ? evidenceHtml : ""))}`)
+          : on.length && base.length ? html`<p class="muted">${NWORDS.noMatch}${otherView.q === q && otherView.n ? html` <a class="lnk" data-elsewhere href=${needsHref(ctx, { layer: otherView.layer, q })}>${NWORDS.elsewhere(otherView.n, VIEW_NAMES[/** @type {keyof typeof VIEW_NAMES} */ (otherView.layer)])}</a>` : nothing} <button class="or-act main" type="button" data-clear>${NWORDS.clear}</button></p>` : sessionDone(items) ?? html`<p class="muted">${empty}</p>`}${
+        page.length < shown.length ? html`<button class="nd-more" type="button" data-more-cards>${NWORDS.more(shown.length - page.length, (r.sort ?? "newest") === "newest")}</button>` : nothing}</div>${
+        r.layer !== "current" ? nothing : html`<p class="nd-phonemore v2-phone-only"><a href=${needsHref(ctx, { layer: "fyi" })}>${NWORDS.fyi}</a> · <a href=${needsHref(ctx, { layer: "replies" })}>${NWORDS.replies}</a></p>`}</div>`, root);
+      // Keyboard triage: the card after the one just set aside or answered takes focus (or the last, or the summary when none are left).
+      if (triageFocus.has(d.viewKey)) {
+        const at = triageFocus.get(d.viewKey); triageFocus.delete(d.viewKey);
+        const heads = [...(el.querySelectorAll?.(".ask-card .hd[data-open]") ?? [])];
+        (heads[Math.min(at, heads.length - 1)] ?? el.querySelector?.("[data-needs-summary]"))?.focus?.();
+      }
+      keepFocus();
+      // After an answer, Later or Decline on the open card: the next card's first choice takes focus, never the page.
+      if (focusChoiceFor && r.open === focusChoiceFor) {
+        const head = el.querySelector?.(`.hd[data-open="${globalThis.CSS?.escape ? CSS.escape(focusChoiceFor) : focusChoiceFor}"]`);
+        const first = /** @type {HTMLElement | null} */ (head?.closest?.(".ask-card")?.querySelector?.(".opts button, [data-done], textarea") ?? null);
+        if (first) { focusChoiceFor = ""; first.focus?.(); }
+      }
+      // An open Standing Decide card reads its names once, then draws its 'Applies to' line.
+      const oi = r.open ? d.items.find((x) => keyOf(x) === r.open) : null;
+      if (oi && decisionOf(oi, notes, viewState(d.viewKey).chosen.get(keyOf(oi)) ?? {})?.kind === "standing") reachNames(oi, notes, ctx).then((again) => { if (again && !signal.aborted) draw(); });
+    };
+    // The badge is what waits on the viewed person (the list below is the team's): the read's own count of theirs, else the layer count.
+    const badge = (data) => ctx.badge(data.counts ? (atLeast(typeof data.yours === "number" ? data.yours : data.counts.current ?? 0, incompleteOf(data)) || null) : null);
+    /** Draw again in place, from the current read and view state. */
+    const redraw = async () => { await prepare(); if (!signal.aborted) draw(); };
+    // New items never move the page: on Current, a newer read's cards this entry hasn't shown wait behind "N new · Show".
+    const holdNew = () => {
+      if (r.layer !== "current" || !d?.known) return;
+      if (settling) { for (const i of d.items ?? []) seen.add(keyOf(i)); settling = unfinished(d); return; }
+      for (const k of unseen(d.items ?? [], seen, keyOf, r.open)) held.add(k);
+      for (const k of [...held]) if (!d.items.some((i) => keyOf(i) === k)) held.delete(k);
+    };
+    const showHeld = () => { for (const k of held) seen.add(k); held.clear(); };
+    // The filters change in place: the address follows (replaced, so Back leaves the page with them and comes back to them), the list and
+    // counts redraw, and the search box keeps its caret. The route object the sidebar was drawn with follows too (its workstream rows).
+    const route0 = r;
+    const filterTo = (/** @type {Record<string, string | undefined>} */ patch) => {
+      for (const [k, v] of Object.entries(patch)) for (const o of new Set([r, route0])) { if (v === undefined || v === "") delete o[k]; else o[k] = v; }
+      if (!r.stream) { r.stream = "all"; route0.stream = "all"; }
+      viewState(d.viewKey).expanded = false;
+      here = needsHref(ctx, r);
+      try { globalThis.history?.replaceState?.(globalThis.history.state, "", here); } catch { /* no history (tests) */ }
+      summary = null;
+      redraw();
+      if ("stream" in patch) ctx.refreshSidebar?.()?.catch?.(() => {});
+    };
+    // Back restores the scroll too (the filters, search and open card are in the address): where this page was scrolled is kept when it's
+    // left, and given back when Back or Forward returns to that address.
+    let here = needsHref(ctx, r);
+    const scroller = () => /** @type {HTMLElement | null} */ (el.closest?.(".vmain") ?? null);
+    signal.addEventListener("abort", () => { const s = scroller(); if (s && here) { scrolledAt.set(here, s.scrollTop); if (scrolledAt.size > 50) scrolledAt.delete(scrolledAt.keys().next().value); } }, { once: true });
+    // Give the card header a person just opened or closed its focus back, whenever a draw left focus on nothing here.
+    function keepFocus() {
+      if (!refocus || signal.aborted) return;
+      const a = document.activeElement;
+      if (a && a !== document.body && el.contains(a) && !a.matches?.("[data-needs-summary]")) return;
+      /** @type {HTMLElement | null} */ (el.querySelector(`[data-open="${CSS.escape(refocus)}"]`))?.focus({ preventScroll: true });
+    }
+    // A newer read while the list was served from an earlier one: drawn in place, with the sidebar's counts and the badge.
+    // Reads land in order, and never over the person's own change. Each read takes a sequence number and the write mark
+    // at its start; it's dropped if a newer read began since, or if a write (an answer, a reply, a move) began or ended since, so a poll read
+    // in flight across a Later click can't bring the moved card back. (The conversation's drawId, plus a write mark.)
+    let readSeq = 0, writeMark = 0;
+    const writeApi = async (path, init) => { writeMark++; try { return await ctx.api(path, init); } finally { writeMark++; } };
+    // Every write names the view it was drawn for (null with nobody chosen); the card's own row is what it acts on, whoever it's for.
+    const viewOf = (/** @type {any} */ _i) => d.viewKey ?? null;
+    const reread = async () => {
+      const seq = ++readSeq, mark = writeMark;
+      const newer = await Promise.resolve(ctx.api(url, { fresh: true })).catch(() => null);
+      if (signal.aborted || seq !== readSeq || mark !== writeMark) return;   // overtaken by a newer read, or by the person's own write
+      if (!newer || newer.ok === false || JSON.stringify(newer) === JSON.stringify(d)) return;
+      // A card find supplied stays while it's the open one: Decided's list (newest 50 of 14 days) doesn't hold it.
+      d = pinned && r.open === keyOf(pinned) && newer.known && !(newer.items ?? []).some((i) => keyOf(i) === keyOf(pinned)) ? { ...newer, items: [pinned, ...(newer.items ?? [])] } : newer; summary = null;
+      holdNew();
+      memo.set(ctx, { key: `${r.layer}|${r.window ?? ""}`, p: Promise.resolve(newer) });
+      await redraw(); if (signal.aborted) return;
+      if (d.ok !== false && d.known) badge(d);
+      ctx.refreshSidebar?.()?.catch?.(() => {});
+    };
+    if (d.ok === false || !d.known) {
+      draw();
+      // A first read that failed (the host dropped as the page opened) used to leave the error up for good: the
+      // poll below starts only after a good read. Keep asking at the poll's pace while the page is visible; once a read answers, the route is
+      // entered again through the router and draws (no reload, no leaving and coming back).
+      const retry = () => { const t = /** @type {any} */ (setTimeout(async () => {
+        if (signal.aborted) return;
+        if (globalThis.document?.visibilityState !== "hidden") {
+          const n = await Promise.resolve(ctx.api(url, { fresh: true })).catch(() => null);
+          if (signal.aborted) return;
+          if (n && n.ok !== false && n.known) { memo.set(ctx, { key: `${r.layer}|${r.window ?? ""}`, p: Promise.resolve(n) }); ctx.go(location.pathname + location.search, { replace: true }); return; }   // the good read replaces the failed one in the shared read, so re-entry draws it even where the ctx is reused
+        }
+        retry();
+      }, NEEDS_POLL_MS)); t?.unref?.(); timers.push(t); };
+      retry();
+      return;
+    }
+    const { chosen, notes } = viewState(d.viewKey);
+    if (!pruned) { pruned = true; pruneDrafts(); }
+    if (r.layer === "current") sessionStart(ctx);
+    for (const i of d.items) seen.add(keyOf(i));   // this entry shows what it first read; newer cards wait behind "N new · Show"
+    settling = unfinished(d);
+    const back = cameBack; cameBack = false;
+    await prepare();
+    if (signal.aborted) return;
+    draw();
+    // This page draws a held answer's landing (holdAnswer), until the next page takes over.
+    const drawHere = () => { if (!signal.aborted) draw(); };
+    liveDraw = drawHere; signal.addEventListener("abort", () => { if (liveDraw === drawHere) liveDraw = null; }, { once: true });
+    badge(d);
+    readWorking(true);
+    if (r.layer === "current") pairedMachines(ctx).then((x) => { if (signal.aborted || !hasPaired(x)) return; paired = x; draw(); });
+    // The refs' one-click copy (the kit's copy.mjs: it marks the chip and says "Copied <ref>").
+    if (globalThis.document?.createElement && typeof el.addEventListener === "function") { const off = installCopy(el); signal.addEventListener("abort", off, { once: true }); }
+    // History's count follows its own read (the sidebar shows it).
+    if (r.layer === "decided" && noteHistory(d)) ctx.refreshSidebar?.()?.catch?.(() => {});
+    if (back && scrolledAt.has(here)) { const y = scrolledAt.get(here); globalThis.requestAnimationFrame?.(() => { const s = scroller(); if (s && !signal.aborted) s.scrollTop = y; }); }
+    // Needs you keeps itself current while
+    // it's open (an ask filed from the CLI used to show only on reload). A bounded poll, one read every NEEDS_POLL_MS while the page is visible, stopped by the route's signal. A newer read lands
+    // in place (keyed cards), so an open card, a draft, a choice and focus all stay; an unchanged read draws nothing.
+    let pollTimer = /** @type {any} */ (null);
+    // No reads (each refresh costs every other machine 220-250 ms) while the tab is hidden, one read when it
+    // comes back, and every NEEDS_IDLE_POLL_MS once nobody has touched the page for NEEDS_IDLE_MS. Nothing a person sees changes.
+    let lastActive = Date.now();
+    for (const ev of ["pointerdown", "keydown", "wheel"]) el.addEventListener(ev, () => { lastActive = Date.now(); }, { passive: true, signal });
+    const onShow = async () => { if (globalThis.document?.visibilityState === "visible" && !signal.aborted) { lastActive = Date.now(); await reread(); await readWorking(true); } };
+    globalThis.document?.addEventListener?.("visibilitychange", onShow, { signal });
+    const poll = () => { pollTimer = setTimeout(async () => { if (signal.aborted) return; if (globalThis.document?.visibilityState !== "hidden") { await reread(); await readWorking(); } if (!signal.aborted) poll(); }, needsPollMs(Date.now() - lastActive)); pollTimer?.unref?.(); };   // unref: in Node (tests) a pending poll never holds the process open
+    signal.addEventListener("abort", () => clearTimeout(pollTimer), { once: true });
+    poll();
+
+    // The open card's thread with its owner. A read draws only when the thread changed; reads stop THREAD_FOR_MS after the last
+    // open or question (then "Check for an answer" asks again), when the card closes, or when the person leaves the page.
+    const tmd = new Map();
+    const threadRead = async (id) => {
+      const i = find(id), o = askeeOf(i, ctx.lead), k = `thread:${id}`;
+      if (!o || !notes.get(k)?.open) return false;
+      const res = await Promise.resolve(ctx.api(`/api/studio/agents/${encodeURIComponent(o.address)}/conversation`, { fresh: true, signal })).catch(() => null);
+      const cur = notes.get(k);
+      if (signal.aborted || !cur?.open) return false;
+      if (!res || res.ok === false) {
+        const why = res?.why ? `The conversation couldn't be read: ${String(res.why).replace(/[.\s]+$/, "")}.` : "The conversation couldn't be read just now.";
+        if (cur.why === why) return false;
+        notes.set(k, { ...cur, why }); return true;
+      }
+      const msgs = threadOf(res.messages, i.id), canSend = res.canSend === true, key = JSON.stringify(msgs);
+      if (key === cur.key && !cur.why && cur.canSend === canSend) return false;
+      for (const m of msgs) {
+        if (m.from !== "agent" || tmd.has(m.text)) continue;
+        tmd.set(m.text, await bodyHtml(m.text, ctx, signal)); if (signal.aborted) return false;
+      }
+      notes.set(k, { ...notes.get(k), msgs: msgs.map((m) => (m.from === "agent" ? { ...m, html: tmd.get(m.text) } : m)), key, why: null, canSend,
+        ...(canSend ? {} : { status: res.why ?? "Sending to agents isn't turned on for this machine.", warn: false }) });
+      return true;
+    };
+    let threadTimer = /** @type {any} */ (null);
+    /** The thread's agent is still working, or at a choice in its terminal (the roster's last read; unknown counts as not busy). */
+    const ownerBusy = (id) => { const i = d?.items?.find((x) => keyOf(x) === id), o = i ? askeeOf(i, ctx.lead) : null;
+      return ["working", "needs-input"].includes(o ? notes.get("activity")?.get?.(o.address) : null); };
+    const threadPoll = () => {
+      clearTimeout(threadTimer);
+      threadTimer = setTimeout(async () => {
+        const k = `thread:${r.open}`, th = r.open ? notes.get(k) : null;
+        if (signal.aborted || !th?.open) return;
+        if (Date.now() > (th.until ?? 0)) { notes.set(k, { ...th, idle: true }); draw(); return; }
+        if (globalThis.document?.visibilityState !== "hidden" && await threadRead(r.open) && !signal.aborted) draw();
+        // The agent has replied and isn't still working or at a choice in its terminal: stop. A new question (or Check again) starts the
+        // reads again. An interim line ("The files are under…") between tool calls isn't the end of the answer.
+        if (notes.get(k)?.msgs?.at(-1)?.from === "agent" && !ownerBusy(r.open)) return;
+        if (!signal.aborted) threadPoll();
+      }, threadDelay(r.open ? notes.get(`thread:${r.open}`) : null));
+      threadTimer?.unref?.();
+    };
+    signal.addEventListener("abort", () => clearTimeout(threadTimer), { once: true });
+    // A re-entry (a decision elsewhere, a list read) resumes the thread's clock, so the back-off and the 10-minute bound don't
+    // restart on every full redraw; a question or Check again starts them afresh.
+    const threadGo = async (id, { resume = false } = {}) => {
+      const th = notes.get(`thread:${id}`), keep = resume && th?.since && th?.until && !th.idle;
+      if (resume && th?.idle) return;
+      notes.set(`thread:${id}`, { ...(th ?? { msgs: null }), open: true, until: keep ? th.until : Date.now() + THREAD_FOR_MS, since: keep ? th.since : Date.now(), idle: false });
+      draw();
+      if (await threadRead(id) && !signal.aborted) draw();
+      if (!signal.aborted && (notes.get(`thread:${id}`)?.msgs?.at(-1)?.from !== "agent" || ownerBusy(id))) threadPoll();   // answered and done: nothing to wait for
+    };
+    // A refused send is drawn again here, from this page's read, never by entering the view again: a fresh read could be refused
+    // too (the write emptied the shared cache), and the card and its words would go with it.
+    // A fresh root, so a button the click changed ("Sending…", disabled) comes back as drawn.
+    const keepHere = () => { if (signal.aborted) return; root = mount(el); draw(); };
+    // After an answer, the card changes in place (no blank list and no wait on a fresh read from Core before it shows): a fresh
+    // root, so the pressed button comes back as drawn, the card drawn from what the answer recorded, then a quiet re-read behind it (reread
+    // draws in place and never over a newer write).
+    let nextOpen = /** @type {string | null} */ (null);
+    const act = async (fn) => { const res = await fn(); fresh(); keepHere();
+      // The next card opens (its body is read on entry); with none left, the answered one just closes, in place.
+      if (nextOpen !== null && !signal.aborted) { const k = nextOpen; nextOpen = null; if (k) { reenter(ctx.href({ needs: { ...r, open: k } })); return res; } filterTo({ open: "" }); }
+      void reread(); return res; };
+    // A pressed answer says so at once: "Sending…", busy, and no second press.
+    const pressed = (t) => { t.disabled = true; t.setAttribute?.("aria-busy", "true"); t.textContent = ANSWER_WORDS.sending; };
+    const find = (id) => d.items.find((x) => keyOf(x) === id);
+    // A question asked from a card vanished after a reload, because the thread lived only in this
+    // page's memory. The thread is the owner's own conversation (threadOf), so an opened card with no thread state reads it once: if it holds
+    // this item's thread, the card shows it again (and keeps reading while it waits on the agent); if not, the card is as it was. Once per
+    // card per page.
+    const peeked = new Set();
+    const threadPeek = async (id) => {
+      if (peeked.has(id)) return; peeked.add(id);
+      const i = find(id), o = i ? askeeOf(i, ctx.lead) : null;
+      if (!o || notes.get(`noconv:${o.address}`)) return;
+      const res = await Promise.resolve(ctx.api(`/api/studio/agents/${encodeURIComponent(o.address)}/conversation`, { signal })).catch(() => null);
+      if (signal.aborted || !res || res.ok === false || notes.get(`thread:${id}`)) return;
+      if (!threadOf(res.messages, i.id).length) return;   // never asked about here: nothing to show, and no box is opened
+      threadGo(id);
+    };
+    if (r.open && notes.get(`thread:${r.open}`)?.open) threadGo(r.open, { resume: true });   // the card's thread stays open across a re-entry (a decision, a read)
+    else if (r.open && !notes.get(`thread:${r.open}`)) threadPeek(r.open);
+    // A confirmed move changes one card. Keep its siblings (and their drafts) mounted while the sidebar/counts refresh.
+    const moved = async (button, id, res) => {
+      fresh();
+      if (signal.aborted) return;
+      const card = button.closest(".ask-card");
+      const sh0 = lists().shown, at0 = sh0.findIndex((x) => keyOf(x) === id), after0 = at0 < 0 ? null : sh0[at0 + 1] ?? sh0[at0 - 1] ?? null, it0 = find(id);
+      if (res.ok === true && res.record?.layer === "later" && r.layer !== "later" && it0)
+        notes.set("saved:last", { key: id, id: it0.id, machine: it0.machine ?? null, title: it0.title ?? "", layer: r.layer, at: Date.now() });
+      // An update's Acknowledge or Hide (this Studio's own record of it): its own plain line.
+      if (res.ok === true && ["acknowledged", "hidden"].includes(res.record?.layer) && it0)
+        notes.set("update:last", { key: id, title: it0.title ?? "", hidden: res.record.layer === "hidden", layer: r.layer, at: Date.now() });
+      if (res.ok === true && res.id === (find(id)?.id ?? id) && ["current", "later", "withdrawn", "acknowledged", "hidden"].includes(res.record?.layer)
+        && card && d.items.filter(inStream).some((i) => keyOf(i) !== id && lists().shown.some((x) => keyOf(x) === keyOf(i)))) {
+        d.items = d.items.filter((i) => keyOf(i) !== id); summary = null;
+        if (r.open !== id && !triageFocus.has(d.viewKey)) triageFocus.set(d.viewKey, Math.max(0, at0));   // the next card takes its place; a triage key keeps its own
+        // The list without it first; then, when it was the open card, the next one opens (or, with none left, it just closes).
+        const wasOpen = r.open === id;
+        if (wasOpen && !after0) filterTo({ open: "" }); else draw();
+        if (wasOpen && after0) { focusChoiceFor = keyOf(after0); ctx.refreshSidebar?.()?.catch?.(() => {}); reenter(ctx.href({ needs: { ...r, open: keyOf(after0) } })); return; }
+        try {
+          await ctx.refreshSidebar?.();
+          const newer = await load(ctx, r.layer, r.window ?? ""); if (signal.aborted) return;
+          summary = summaryFor(newer); draw();
+          badge(newer);
+        } catch { /* The confirmed card stays moved; the next ordinary read can retry the sidebar. */ }
+        return;
+      }
+      // Refused (a 409, say): the card stays, with the server's words on it (FYI's Later failed silently).
+      if (res?.ok === false) { draw(); return; }
+      reenter(location.pathname + location.search);
+    };
+    // A quick answer (a permission prompt's pick; a closed card never answers) never saves a Standing decision the person
+    // didn't see: the Saves-as and "Agents keep following this" controls are only on the open card. So a quick path sends one-time, unless
+    // the person set the kind themselves on that card (a dkind note).
+    // With the daemon overloaded, a Decide waited with no word on the page (the
+    // proxy can cut a long request, and its error read as 'refused'). Now a write gives up after answerTiming.writeMs and says it isn't confirmed;
+    // the page then checks once on its own (recheckMs later) by sending the same answer again (same operation id and revision: Core takes it at most once,
+    // and an answer that already landed comes back closed), and says plainly whether it was saved. The choice is kept throughout.
+    const answer = async (i, body, { quick = false, again = false, wordsKept = "", done = false } = {}) => {
+      unhold(keyOf(i));   // an answer sent another way (Decide) replaces a held one; the hold's own send has already let go
+      // One operation id per intended answer at this revision: re-opening a changed item makes a new one.
+      const key = `op:${keyOf(i)}:${i.revision}:${JSON.stringify(body)}`;
+      const op = ctx.store.get(key) ?? opId(); ctx.store.set(key, op);
+      const dec0 = decisionOf(i, notes, body.choices ?? {});
+      const dec = dec0 && quick && !notes.has(`dkind:${keyOf(i)}`) ? { ...dec0, kind: "one-time" } : dec0;
+      const sent = await writeApi("/api/places/needs/answer", { method: "POST", signal: AbortSignal.timeout(answerTiming.writeMs), body: { id: i.id, revision: i.revision, operationId: op, viewKey: viewOf(i), ...body,
+        ...(dec ? { decision: { ...(dec.title ? { title: dec.title } : {}), kind: dec.kind, ...(dec.kind === "standing" && dec.reach ? { reach: dec.reach.level } : {}) } } : {}), ...(i.machine ? { machine: i.machine } : {}) } });
+      // "unread" (the item couldn't be read first, so THIS send went nowhere) is a definite no only for a first answer. After an unconfirmed
+      // one (the automatic check, or the card still holding its receipt) an earlier send may have landed, so it stays unconfirmed.
+      const recheck = again || notes.get(keyOf(i))?.answerUnconfirmed === true;
+      const res = recheck && sent?.outcome === "unread" ? { ...sent, outcome: "unknown" } : sent;
+      const words = done ? NWORDS.doneWords : body.text ? "Answered in your words." : Object.values(body.choices ?? {}).map((o) => i.ask.questions.flatMap((q) => q.options).find((x) => x.id === o)?.label).filter(Boolean).join(", ") + ".";
+      // Decided only when the item Core returns after the answer is closed (the server's own cache rule).
+      // An item still open keeps its remaining questions usable; a sent answer whose item couldn't be read afterwards is unconfirmed.
+      // The check after an unconfirmed answer: the first one landed only when Core's closed item holds THIS answer. The server answers every closed item 'changed', whoever closed it (Slack, another person, the agent, a withdraw).
+      // A closed item holding THIS answer is this answer landing, on the automatic check or on any send (a second tab, a re-send).
+      const landed = !res.ok && res.outcome === "changed" && res.item?.open === false && holdsAnswer(res.item, body);
+      const closed = landed || (res.ok && (res.outcome === "recorded" || res.outcome === "already") && res.item?.open === false);
+      // Closed WITHOUT this answer (canceled, or someone else's answer): nothing was sent, and the item leaves the list, so the card would
+      // go with the person's words. Its receipt stays in this view, with the words they can copy; an old item is never answered.
+      // Answered already in the other place (the person's conversation, Studio, or elsewhere): said where and when, with the words
+      // given there, never as a failure; nothing was sent.
+      const was = !landed && !res.ok && res.outcome === "changed" && res.already && typeof res.already.place === "string" ? res.already : null;
+      const sh0 = lists().shown, at0 = sh0.findIndex((x) => keyOf(x) === keyOf(i)), after0 = at0 < 0 ? null : sh0[at0 + 1] ?? sh0[at0 - 1] ?? null;
+      const notSent = !landed && !was && !res.ok && res.outcome === "changed" && res.item?.open === false;
+      notes.set(keyOf(i), was ? { outcome: "elsewhere", title: i.title, layer: r.layer, workstream: i.workstream, words: typeof was.words === "string" ? was.words : "",
+          place: was.place, at: typeof was.at === "string" ? was.at : null, asker: agentName(i.asker ?? i.from),
+          typed: typeof body.text === "string" && body.text.trim() ? body.text.trim() : (Object.keys(body.choices ?? {}).length ? words.replace(/\.$/, "") : "") }
+        : closed ? { outcome: landed ? "already" : res.outcome, at: Date.now(), words, ...(done ? { done: true } : {}), attribution: recordedAnswerAttribution(res.item), sentTo: res.sentTo, sentWho: res.item?.from ?? i.from, title: i.title, layer: r.layer,
+          ...(localAgentSender(i) ? { sender: localAgentSender(i) } : {}),
+          ...(Array.isArray(i.holdsUpIds) && typeof i.holdsUpIds[0] === "string" ? { unblocks: i.holdsUpIds[0] } : {}),
+          ...(res.next && typeof res.next === "object" ? { next: res.next } : {}),
+          ...(typeof wordsKept === "string" && wordsKept ? { wordsKept } : {}),
+          ...(res.decision?.id ? { decision: { id: res.decision.id, title: res.decision.title ?? null } } : {}), ...(typeof res.decisionWhy === "string" ? { decisionWhy: res.decisionWhy } : {}) }
+        : notSent ? { outcome: "notsent", answerNotSent: true, title: i.title, layer: r.layer, workstream: i.workstream, why: res.why ?? "This is closed now, so your answer wasn't sent.",
+            typed: typeof body.text === "string" && body.text.trim() ? body.text.trim() : (Object.keys(body.choices ?? {}).length ? words : "") }
+        : res.ok && !res.item ? { outcome: "unknown", answerUnconfirmed: true, title: i.title, layer: r.layer, workstream: i.workstream, why: again ? NOT_SAVED : CHECKING }
+        : res.ok ? { outcome: "partial", why: res.outcome === "already" ? "That was already answered. The rest still waits on you." : "Recorded. The rest still waits on you." }
+        : (() => { const outcome = res.outcome ?? (res.status === 0 || res.status >= 500 ? "unknown" : res.status === 409 ? "changed" : res.status === 404 ? "gone" : "refused");
+          // An unconfirmed answer (unknown, or a timeout) keeps its receipt too, so if Core closed the item, the warning
+          // and Check stay after the next list read drops it.
+          return { outcome, why: outcome === "unknown" ? (again ? NOT_SAVED : CHECKING) : outcome === "unread" ? ANSWER_WORDS.notSent : res.why || ANSWER_WORDS.notSent,
+            // A late pick: kept as a receipt (as a not-sent answer is), so the line stays when the prompt's card leaves the list.
+            ...(outcome === "ended" ? { answerNotSent: true, title: i.title, layer: r.layer, workstream: i.workstream, agent: agentName(i.asker ?? i.from),
+              ...(typeof res.terminalOf === "string" && res.terminalOf && !i.machine ? { terminalOf: res.terminalOf } : {}) } : {}),
+            ...(outcome === "unknown" ? { answerUnconfirmed: true, title: i.title, layer: r.layer, workstream: i.workstream } : {}) }; })());
+      // An unconfirmed answer keeps what it sent (same item revision and body, so the same operation id), for Check to send it again.
+      { const n = notes.get(keyOf(i)); if (n?.answerUnconfirmed === true) notes.set(keyOf(i), { ...n, replay: { i, body, quick } }); }
+      if (closed) { chosen.delete(keyOf(i)); notes.delete(`own:${keyOf(i)}`); clearDraft(i); sessionDecided(ctx, keyOf(i)); }
+      // It's in History now: the count goes up at once, and the next card takes its place (opened, when this one was).
+      if (closed && r.layer !== "decided") {
+        historyCount.since++; ctx.refreshSidebar?.()?.catch?.(() => {});
+        if (r.open === keyOf(i)) { nextOpen = after0 ? keyOf(after0) : ""; focusChoiceFor = nextOpen; }
+        else if (at0 >= 0 && !triageFocus.has(d.viewKey)) triageFocus.set(d.viewKey, at0);
+      }   // only a confirmed answer retires the draft
+      // A closed item can't take this draft any more: its words move to the receipt above (shown, with Copy), not a hidden store.
+      else if (notSent || was) { chosen.delete(keyOf(i)); notes.delete(`own:${keyOf(i)}`); clearDraft(i); }
+      // Unconfirmed: check once, on its own, while this answer is still the card's latest word; then redraw whichever view is showing.
+      if (!again && notes.get(keyOf(i))?.outcome === "unknown") {
+        const mine = notes.get(keyOf(i)), here = location.href;
+        const tm = /** @type {number | { unref?: () => void }} */ (setTimeout(async () => { if (notes.get(keyOf(i)) !== mine) return; await answer(i, body, { quick, again: true }); fresh();
+          if (!signal.aborted) draw(); else if (location.href === here) ctx.go(location.pathname + location.search, { replace: true }); }, answerTiming.recheckMs));
+        if (typeof tm === "object") tm.unref?.();   // in Node (the tests), a pending check never holds the process open
+      }
+      return notes.get(keyOf(i))?.outcome;
+    };
+    el.addEventListener("input", (e) => {
+      // Search: every word must match, across the ref, title, who asked and the text. In place, as the person types.
+      const qBox = /** @type {HTMLInputElement | null} */ (/** @type {Element} */ (e.target).closest?.("input[data-q]"));
+      if (qBox && el.contains(qBox)) { filterTo({ q: qBox.value }); return; }
+      // An answer in your own words is kept like a reply draft, so leaving Needs you and coming back doesn't lose it.
+      const ownBox = /** @type {HTMLTextAreaElement | null} */ (/** @type {Element} */ (e.target).closest?.("textarea[data-own]"));
+      if (ownBox && el.contains(ownBox)) {
+        notes.set(`own:${ownBox.dataset.own}`, ownBox.value);
+        if (ownBox.style) { ownBox.style.height = "auto"; ownBox.style.height = `${ownBox.scrollHeight + 2}px`; }   // one line that grows as it's written
+        // A typed answer is what saves: the line follows it in place, without a redraw that would take the caret away. The span's text
+        // is a property binding (no lit markers inside), so writing it here can't break the next render.
+        const it = find(ownBox.dataset.own ?? ""), line = it && el.querySelector(`[data-dshown="${CSS.escape(ownBox.dataset.own ?? "")}"]`);
+        if (it) writeDraft(it, ownBox.value, chosen.get(keyOf(it)) ?? {});   // kept in this browser as it's written
+        if (line) line.textContent = decisionOf(it, notes, chosen.get(keyOf(it)) ?? {})?.shown ?? "";
+        return;
+      }
+      const dt = /** @type {HTMLInputElement | null} */ (/** @type {Element} */ (e.target).closest?.("input[data-dtitle]"));
+      if (dt && el.contains(dt)) { notes.set(`dtitle:${dt.dataset.dtitle}`, dt.value); return; }
+      const dk = /** @type {HTMLInputElement | null} */ (/** @type {Element} */ (e.target).closest?.("input[data-dkind]"));
+      if (dk && el.contains(dk)) { notes.set(`dkind:${dk.dataset.dkind}`, dk.checked ? "standing" : "one-time"); draw(); return; }   // its hint or Applies to follows
+      const dr = /** @type {HTMLInputElement | null} */ (/** @type {Element} */ (e.target).closest?.("input[data-dreach]"));
+      if (dr && el.contains(dr)) { notes.set(`dreach:${dr.dataset.dreach}`, dr.value); return; }
+      const tq = /** @type {HTMLTextAreaElement | null} */ (/** @type {Element} */ (e.target).closest?.("textarea[data-tq]"));
+      if (tq && el.contains(tq)) { notes.set(`tdraft:${tq.dataset.tq}`, tq.value); return; }
+      const box = /** @type {HTMLTextAreaElement | null} */ (/** @type {Element} */ (e.target).closest?.("textarea[data-reply]")); if (!box || !el.contains(box)) return;
+      // An emptied draft is kept as '' (not deleted), so an old failed text never comes back as a fallback.
+      notes.set(`draft:${box.dataset.reply}`, box.value);
+      notes.set(`ask-open:${box.dataset.reply}`, true);   // a box being written in stays open through an in-place draw, even emptied
+    });
+    // Rename's end: Save keeps the typed title (an emptied one goes back to the proposal's), Cancel puts back the one before; focus returns
+    // to Rename.
+    const titleDone = (/** @type {string} */ k, /** @type {boolean} */ keep) => {
+      const was = notes.get(`dtitle-was:${k}`);
+      if (!keep) { if (was?.had) notes.set(`dtitle:${k}`, was.title); else notes.delete(`dtitle:${k}`); }
+      else if (!String(notes.get(`dtitle:${k}`) ?? "").trim()) notes.delete(`dtitle:${k}`);
+      notes.delete(`dedit:${k}`); notes.delete(`dtitle-was:${k}`); draw();
+      /** @type {HTMLElement | null} */ (el.querySelector(`[data-dedit="${CSS.escape(k)}"]`))?.focus();
+    };
+    el.addEventListener("click", async (e) => {
+      const at = /** @type {Element} */ (e.target);
+      // A click anywhere in a clipped reading opens the rest (a link in it still goes where it says; selecting text doesn't open it).
+      const clip = /** @type {HTMLElement | null} */ (at.closest?.("[data-clip]") ?? null);
+      if (clip?.dataset?.clip && el.contains(clip) && !at.closest?.("a,button") && !String(globalThis.getSelection?.() ?? "")) { showAll.add(clip.dataset.clip ?? ""); draw(); return; }
+      // The background fold keeps its state across draws (the details element toggles itself).
+      const sum = /** @type {HTMLElement | null} */ (at.closest?.("summary[data-bg]") ?? null);
+      if (sum?.dataset?.bg !== undefined && sum.parentElement && el.contains(sum)) { const k = sum.dataset.bg ?? "", wasOpen = /** @type {HTMLDetailsElement} */ (sum.parentElement).open; wasOpen ? bgOpen.delete(k) : bgOpen.add(k); return; }
+      const t = /** @type {HTMLButtonElement} */ (/** @type {Element} */ (e.target).closest("button,[data-open]")); if (!t || !el.contains(t)) return;
+      // A link in a card's head (its workstream, a mission) goes where it says; it doesn't also open the card.
+      if (t.dataset.open !== undefined && /** @type {Element} */ (e.target).closest?.("a")) return;
+      const ds = t.dataset;
+      // The filters, in place (filterTo): a chip, the order, Clear filters; and the page's own Show buttons.
+      if (ds.f !== undefined) { filterTo(ds.f === "fresh" ? { new: ds.v ? "1" : "" } : { [ds.f]: ds.v || (ds.f === "stream" ? "all" : "") }); return; }
+      if (ds.unlater) {
+        const sv = notes.get("saved:last"); if (!sv || sv.key !== ds.unlater) return;
+        t.disabled = true;
+        const res = await writeApi("/api/places/needs/layer", { method: "POST", body: { id: sv.id, layer: "current", viewKey: viewOf(null), ...(sv.machine ? { machine: sv.machine } : {}) } });
+        notes.delete("saved:last"); fresh(); ctx.refreshSidebar?.()?.catch?.(() => {});
+        ctx.go(location.pathname + location.search, { replace: true }); return;
+      }
+      if (ds.sort) { filterTo({ sort: ds.sort === "important" ? "important" : "" }); return; }
+      if (ds.clear !== undefined) { filterTo({ kind: "", new: "", from: "", q: "", stream: "all" }); return; }
+      if (ds.filters !== undefined) { filtersOpen = !filtersOpen; draw(); return; }
+      if (ds.showheld !== undefined) { showHeld(); await redraw(); return; }
+      if (ds.moreCards !== undefined) { viewState(d.viewKey).expanded = true; draw(); return; }
+      if (ds.window) { ctx.go(ctx.href({ needs: { ...r, open: "", window: ds.window } })); return; }
+      if (ds.focusreply) {
+        // Ask is a note, never the own-words answer submitted through Decide.
+        notes.set(`ask-open:${ds.focusreply}`, true); draw();
+        const box = el.querySelector(`textarea[data-reply="${CSS.escape(ds.focusreply)}"]`);
+        if (box) box.focus(); else ctx.go(ctx.href({ needs: { ...r, open: ds.focusreply } }), { replace: true });
+        return;
+      }
+      if (ds.send || ds.resend) {
+        const id = ds.send || ds.resend, prev = notes.get(`reply:${id}`);
+        const text = ds.send ? /** @type {HTMLTextAreaElement | null} */ (el.querySelector(`textarea[data-reply="${CSS.escape(id)}"]`))?.value.trim() : prev?.text;
+        if (!text) { notes.set(`reply:${id}`, { id, outcome: "failed", why: "Write your reply first" }); draw(); return; }
+        // One operation id per card and text: a Retry or a lost answer is answered from Core's record, never sent twice.
+        // An operation id is reused only to retry an UNCONFIRMED send of the same words; once a send is confirmed or
+        // definitely refused, the next Send of those words is a new note with a new id.
+        const k = `reply-op:${id}:${text}`, reusedOp = ctx.store.get(k) != null, op = ctx.store.get(k) ?? opId(); ctx.store.set(k, op);
+        notes.set(`draft:${id}`, text);
+        const attempt = opId();   // each send is its own attempt, even when it reuses an unconfirmed operation id
+        notes.set(`reply:${id}`, { id, op, attempt, outcome: "sending", text });
+        draw();   // the card's status says Sending…
+        const box = /** @type {HTMLTextAreaElement | null} */ (el.querySelector(`textarea[data-reply="${CSS.escape(id)}"]`)); if (box) box.disabled = true; t.disabled = true; t.textContent = "Sending…";
+        // Bound to the revision this card showed.
+        const res = await writeApi("/api/places/needs/reply", { method: "POST", body: { id: find(id)?.id ?? id, text, operationId: op, viewKey: viewOf(find(id)), revision: find(id)?.revision ?? null, ...(find(id)?.machine ? { machine: find(id).machine } : {}) } });
+        const confirmed = res.ok === true && res.outcome === "sent" && typeof res.at === "string" && Number.isFinite(Date.parse(res.at));
+        // "unread": the server couldn't read the item first, so nothing was sent (a definite no, whatever its status).
+        // A retry of an unconfirmed send (its operation id reused) may have landed before: "unread" stays uncertain then.
+        const uncertain = (res.outcome !== "unread" || reusedOp) && (res.status === 0 || res.status >= 500 || res.outcome === "unknown" || (res.ok !== false && !confirmed));
+        // A late answer touches only what is still ITS OWN. A newer send of the same words may have taken this card's
+        // status, draft and operation slot since; its retry protection and draft must survive an older callback's confirmation.
+        // 'own' is the ATTEMPT, not the operation id. The latest attempt sets the status; an older attempt of the
+        // SAME operation may only confirm it (the note was sent), and a confirmed operation never goes back to unconfirmed or failed.
+        const cur = notes.get(`reply:${id}`);
+        const own = cur?.attempt === attempt || (confirmed && cur?.op === op);
+        const keepSent = cur?.op === op && cur.outcome === "sent" && !confirmed;
+        if (own && !keepSent) notes.set(`reply:${id}`, { id, op, attempt: cur?.attempt ?? attempt, text, ...(confirmed ? { outcome: "sent", at: res.at, kind: res.kind } : uncertain ? { outcome: "uncertain" }
+          : res.outcome === "changed" ? { outcome: "changed", why: res.why } : { outcome: "failed", why: res.why }) });
+        if (own && confirmed && notes.get(`draft:${id}`) === text) notes.delete(`draft:${id}`);
+        if (!uncertain && ctx.store.get(k) === op && (confirmed || cur?.attempt === attempt)) ctx.store.set(k, null);   // only an unconfirmed send keeps its id for a retry; never retire another's
+        // If the person has left this view, don't redraw (or remount) the page they're on now.
+        if (signal.aborted) { fresh(); return; }
+        fresh(); ctx.go(location.pathname + location.search, { replace: true }); return;
+      }
+      if (ds.retryRead !== undefined) { fresh(); ctx.go(location.pathname + location.search, { replace: true }); return; }
+      // Turn on the missed machines' questions (Core's feed subscription, places/link.mjs feed), then read again: their cards show.
+      if (ds.feedOn !== undefined) {
+        const ids = missedIds(d, paired); feedWhy = "";
+        const rs = await Promise.all(ids.map((machine) => ctx.api("/api/places/link/feed", { method: "POST", body: { machine } }).catch(() => null)));
+        if (signal.aborted) return;
+        if (rs.some((x) => !x || x.ok !== true)) { feedWhy = NWORDS.feedFailed; draw(); return; }
+        fresh(); ctx.go(location.pathname + location.search, { replace: true }); return;
+      }
+      if (ds.full) { showAll.has(ds.full) ? showAll.delete(ds.full) : showAll.add(ds.full); draw(); return; }
+      if (ds.opt) {
+        const it = find(ds.opt);
+        // A seat's permission prompt in the person's conversation (one question: Allow once / Deny) answers when an option is pressed, like
+        // the recommendation's quick button; there's nothing else to set, and Decide sat apart (a person pressed Allow once three times
+        // over 80 s and nothing was sent). Typed words still go with Decide.
+        if (it && isPromptPick(it) && (it.ask?.questions?.length ?? 0) === 1) { pressed(t); await act(() => answer(it, { choices: { [ds.q]: ds.o } }, { quick: true })); return; }
+        const m = { ...(chosen.get(ds.opt) ?? {}) }; m[ds.q] = ds.o; chosen.set(ds.opt, m); if (it) writeDraft(it, String(notes.get(`own:${ds.opt}`) ?? ""), m); draw(); return;
+      }
+      // Undo on a held answer (an open card's A): nothing is sent, and the card is as it was, its head focused.
+      if (ds.undo) { if (unhold(ds.undo)) { draw(); /** @type {HTMLElement | null | undefined} */ (el.querySelector?.(`[data-open="${CSS.escape(ds.undo)}"]`))?.focus?.(); } return; }
+      // A closed card's option: open the card with it chosen (the whole text first; Decide sends). Never an answer from the closed card.
+      if (ds.pick) {
+        // One click answers: the closed card's choice goes as a one-time answer.
+        const it = find(ds.pick); if (!it) return;
+        pressed(t); await act(() => answer(it, { choices: { [ds.q]: ds.o } }, { quick: true })); return;
+      }
+      if (ds.done) {
+        const it = find(ds.done); if (!it) return;
+        pressed(t); await act(() => answer(it, { text: NWORDS.doneWords }, { quick: true, done: true })); return;
+      }
+      if (ds.decide) {
+        const i = find(ds.decide), typed = /** @type {HTMLTextAreaElement | null} */ (el.querySelector(`textarea[data-own="${CSS.escape(keyOf(i))}"]`))?.value;
+        const own = typed?.trim(), ch = chosen.get(keyOf(i)) ?? {};
+        // The words as they are in the box are the draft, before anything is sent (they come back if the send is refused or the page reloads).
+        if (typeof typed === "string") { notes.set(`own:${keyOf(i)}`, typed); writeDraft(i, typed, ch); }
+        if (!own && !Object.keys(ch).length) { notes.set(keyOf(i), { outcome: "refused", why: "Choose an option or write an answer." }); draw(); return; }
+        // The options the person picked are their answer; their own words go when nothing is picked. Both: the picks go, and the card
+        // says the words didn't (they stay as the card's draft).
+        const picked = Object.keys(ch).length > 0;
+        pressed(t); await act(() => answer(i, picked ? { choices: ch } : { text: own }, picked && own ? { wordsKept: own } : {})); return;
+      }
+      // A recovery card's Dismiss: for everyone, until its cause changes. A refusal means the card has gone already; the read shows it.
+      if (ds.dismissRecovery) { t.disabled = true; await writeApi("/api/places/needs/recovery-dismiss", { method: "POST", body: { id: ds.dismissRecovery } }); fresh(); ctx.refreshSidebar?.()?.catch?.(() => {}); ctx.go(location.pathname + location.search, { replace: true }); return; }
+      if (ds.layer) { t.disabled = true; const res = await writeApi("/api/places/needs/layer", { method: "POST", body: { id: find(ds.id)?.id ?? ds.id, layer: ds.layer, viewKey: viewOf(find(ds.id)), ...(find(ds.id)?.machine ? { machine: find(ds.id).machine } : {}) } }); if (res.ok === false) notes.set(ds.id, { outcome: "refused", why: res.why }); await moved(t, ds.id, res); return; }
+      if (ds.more) { const w = el.querySelector(`[data-wd="${CSS.escape(ds.more)}"]`); w.hidden = !w.hidden; t.setAttribute("aria-expanded", String(!w.hidden)); if (!w.hidden) w.querySelector("input")?.focus(); return; }
+      if (ds.withdraw) { const reason = /** @type {HTMLInputElement | null} */ (el.querySelector(`input[data-reason="${CSS.escape(ds.withdraw)}"]`))?.value.trim(); t.disabled = true;
+        // The line shows at once while the asker is told (no line for 2.5 s), then says what happened.
+        notes.set("declined:last", { key: ds.withdraw, title: find(ds.withdraw)?.title ?? "", layer: r.layer, at: Date.now(), words: NWORDS.declining }); draw();
+        const res = await writeApi("/api/places/needs/layer", { method: "POST", body: { id: find(ds.withdraw)?.id ?? ds.withdraw, layer: "withdrawn", reason, viewKey: viewOf(find(ds.withdraw)), ...(find(ds.withdraw)?.machine ? { machine: find(ds.withdraw).machine } : {}) } }); if (res.ok === false) { notes.delete("declined:last"); notes.set(ds.withdraw, { outcome: "refused", why: res.why }); } else { const it = find(ds.withdraw), f = it?.from;
+        notes.set("declined:last", { key: ds.withdraw, title: it?.title ?? "", layer: r.layer, at: Date.now(),
+          words: res.tell?.told === false ? String(res.tell.why ?? "") : WITHDRAW.told(f?.kind === "agent" ? f.name ?? whoWords(f) : whoWords(f)) }); } await moved(t, ds.withdraw, res); return; }
+      if (ds.tstart) {
+        const id = ds.tstart;
+        if (ctx.has && !ctx.has("network")) {   // no network module: only where the conversation can actually be read
+          const o = askeeOf(find(id), ctx.lead);
+          const probe = o ? await Promise.resolve(ctx.api(`/api/studio/agents/${encodeURIComponent(o.address)}/conversation`, { fresh: true, signal })).catch(() => null) : null;
+          if (signal.aborted) return;
+          if (!probe || probe.ok === false || !Array.isArray(probe.messages)) {
+            if (o) notes.set(`noconv:${o.address}`, true);
+            notes.set(`ask-open:${id}`, true); draw();
+            const box = el.querySelector(`textarea[data-reply="${CSS.escape(id)}"]`);
+            if (box) box.focus(); else ctx.go(ctx.href({ needs: { ...r, open: id } }), { replace: true });
+            return;
+          }
+        }
+        await threadGo(id); el.querySelector(`textarea[data-tq="${CSS.escape(id)}"]`)?.focus(); return;
+      }
+      if (ds.tcheck) { await threadGo(ds.tcheck); return; }
+      if (ds.dedit) { notes.set(`dedit:${ds.dedit}`, true); notes.set(`dtitle-was:${ds.dedit}`, { had: notes.has(`dtitle:${ds.dedit}`), title: notes.get(`dtitle:${ds.dedit}`) }); draw(); const f = /** @type {HTMLInputElement | null} */ (el.querySelector(`input[data-dtitle="${CSS.escape(ds.dedit)}"]`)); f?.focus(); f?.select?.(); return; }
+      if (ds.dsave) { titleDone(ds.dsave, true); return; }
+      if (ds.dcancel) { titleDone(ds.dcancel, false); return; }
+      if (ds.dreachopen) { notes.set(`dreachopen:${ds.dreachopen}`, true); draw(); el.querySelector(`input[data-dreach="${CSS.escape(ds.dreachopen)}"]:checked`)?.focus(); return; }
+      if (ds.dreachdone) { notes.delete(`dreachopen:${ds.dreachdone}`); draw(); el.querySelector(`[data-dreachopen="${CSS.escape(ds.dreachdone)}"]`)?.focus(); return; }
+      if (ds.tfollow) { const id = ds.tfollow; notes.set(`thread:${id}`, { ...notes.get(`thread:${id}`), follow: true, status: null }); draw(); el.querySelector(`textarea[data-tq="${CSS.escape(id)}"]`)?.focus(); return; }
+      if (ds.tsend) {
+        const id = ds.tsend, i = find(id), o = askeeOf(i, ctx.lead), k = `thread:${id}`; if (!o) return;
+        const text = /** @type {HTMLTextAreaElement | null} */ (el.querySelector(`textarea[data-tq="${CSS.escape(id)}"]`))?.value.trim() ?? "";
+        if (!text) { notes.set(k, { ...notes.get(k), status: "Write your question first.", warn: true }); draw(); return; }
+        notes.set(k, { ...notes.get(k), pending: true, status: null }); draw();
+        const s = await Promise.resolve(ctx.api(`/api/studio/agents/${encodeURIComponent(o.address)}/send`,
+          { method: "POST", body: { text, about: { item: i.id, ref: i.reference?.ref ?? null, title: i.title ?? "" } } })).catch(() => ({ unknown: true }));
+        // The agent page's outcomes (agents/index.mjs): unconfirmed, waiting on a choice in its terminal, refused, or sent.
+        const out = s.unknown || (s.ok === false && (s.status === 0 || s.status >= 500)) || (s.ok !== false && typeof s.delivered !== "boolean")
+          ? { status: `Sent. ${o.name} hasn't confirmed it got your question yet.`, warn: false }
+          : s.ok === false && s.waiting ? { status: `Not sent. ${o.name} is waiting on a choice in its terminal. Answer it there, then ask again.`, warn: true, term: true }
+          : s.ok === false ? { status: `${o.name} couldn't take your question. ${s.why ? String(s.why).replace(/[.\s]+$/, "") + ". " : ""}Try again, or open the conversation.`, warn: true }
+          : { status: null, warn: false, sent: true };
+        if (out.sent && String(notes.get(`tdraft:${id}`) ?? "").trim() === text) notes.set(`tdraft:${id}`, "");
+        notes.set(k, { ...notes.get(k), pending: false, status: out.status, warn: out.warn, term: out.term === true, ...(out.sent ? { follow: false } : {}) });
+        if (signal.aborted) return;
+        await threadGo(id); return;
+      }
+      if (ds.ask) { const i = find(ds.ask); const from = i.asker ?? i.from; ctx.askAbout({ item: i.id, agent: i.machine ? null : i.assignee?.kind === "agent" ? i.assignee.address : from?.kind === "agent" ? from.address : null, ref: i.reference?.ref ?? null, title: i.title ?? "" }); return; }
+      if (ds.check) {
+        // An unconfirmed answer: send the same answer again, as the automatic check does (same operation id and revision, so Core takes it at
+        // most once). If the automatic check couldn't read its machine, this is the only way an answer that landed unheard is found closed
+        // with this answer, shown Decided and kept in Decided; a plain re-read only sees the card gone.
+        const n = notes.get(ds.check);
+        if (n?.answerUnconfirmed === true && n.replay) {
+          const here = location.href; await answer(n.replay.i, n.replay.body, { quick: n.replay.quick, again: true }); fresh();
+          // As the automatic check does: a list read that redrew the view meanwhile has replaced this draw, so go to it again.
+          if (!signal.aborted) draw(); else if (location.href === here) ctx.go(location.pathname + location.search, { replace: true });
+          return;
+        }
+        notes.delete(ds.check); fresh(); ctx.go(location.pathname + location.search, { replace: true }); return;
+      }
+      // A closed question's Answer (no option buttons): opens its card, never closes it (data-open stays the card head's alone).
+      if (ds.answerOpen) { refocus = ds.answerOpen; ctx.go(ctx.href({ needs: { ...r, open: ds.answerOpen } }), { replace: true }); return; }
+      if (ds.open !== undefined && t.matches("[data-open]")) { refocus = ds.open; ctx.go(ctx.href({ needs: { ...r, open: r.open === ds.open ? "" : ds.open } }), { replace: true }); }
+    });
+    // From a fresh page (nothing focused yet), ↓ goes to the first card, then Enter opens it.
+    const fromPage = (/** @type {KeyboardEvent} */ e) => {
+      if (e.key !== "ArrowDown" || e.altKey || e.ctrlKey || e.metaKey) return;
+      const doc = globalThis.document, at = doc?.activeElement;
+      if (at && at !== doc.body) return;
+      const h = /** @type {HTMLElement | null} */ (el.querySelector?.(".ask-card .hd[data-open]") ?? null);
+      if (h) { e.preventDefault(); h.focus(); }
+    };
+    globalThis.document?.addEventListener?.("keydown", fromPage);
+    signal.addEventListener("abort", () => globalThis.document?.removeEventListener?.("keydown", fromPage), { once: true });
+    el.addEventListener("keydown", (/** @type {KeyboardEvent} */ e) => {
+      const tgt = /** @type {Element} */ (e.target), t = tgt.closest?.(".hd[data-open]");
+      // In the decision's title: Enter saves it, Esc puts the old one back.
+      const dt = /** @type {HTMLInputElement | null} */ (tgt.closest?.("input[data-dtitle]") ?? null);
+      if (dt && (e.key === "Enter" || e.key === "Escape")) { e.preventDefault(); e.stopPropagation(); titleDone(dt.dataset.dtitle ?? "", e.key === "Enter"); return; }
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
+      const heads = () => /** @type {HTMLElement[]} */ ([...el.querySelectorAll(".ask-card .hd[data-open]")]);
+      // From the list's summary line, down goes to the first card.
+      if (!t && e.key === "ArrowDown" && tgt.closest?.("[data-needs-summary]")) { e.preventDefault(); heads()[0]?.focus(); return; }
+      if (!t) return;
+      // A control inside the head (the ref chip, a link) answers its own Enter; only the head itself opens the card.
+      if (tgt !== t && tgt.closest?.("button,a,input,textarea")) return;
+      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); /** @type {HTMLElement} */ (t).click(); return; }
+      // C copies the focused card's ref (the board's "C copy ref"), through the same chip a click uses.
+      if (e.key === "c" || e.key === "C") { const chip = /** @type {HTMLElement | null} */ (t.querySelector(".or-ref")); if (chip) { e.preventDefault(); chip.click(); } return; }
+      const list = heads(), at = list.indexOf(/** @type {HTMLElement} */ (t));
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        const next = list[at + (e.key === "ArrowDown" ? 1 : -1)];
+        if (next) { next.focus(); next.scrollIntoView?.({ block: "nearest" }); } else if (e.key === "ArrowUp") el.querySelector("[data-needs-summary]")?.focus();
+        return;
+      }
+      const id = t.getAttribute("data-open"), i = id ? find(id) : null;
+      if (!i) return;
+      if (e.key === "l" || e.key === "L") {
+        // The card's own Later (closed or open): the same write the button makes.
+        const later = /** @type {HTMLButtonElement | null} */ (t.closest(".ask-card")?.querySelector('[data-layer="later"]'));
+        if (later && !later.disabled) { e.preventDefault(); triageFocus.set(d.viewKey, at); later.click(); }
+        return;
+      }
+      if (e.key === "a" || e.key === "A") {
+        const rec = recOf(i, d, r.layer);
+        // Only on an open card, whose whole text is on screen (read before answering). A closed card's A opens it.
+        // The option the person chose wins ("Retire" picked on the closed card, then A, must never send the recommended
+        // "Pursue"; Core can't reopen it).
+        const o = (chosen.get(keyOf(i)) ?? {})[rec?.q ?? ""] ?? rec?.o;
+        // Held undoMs with Undo before it sends (holdAnswer), the same answer; a navigation in the meantime doesn't drop it.
+        // Triage moves on to the next card when it sends, if the person is still on its Undo (not when they've moved elsewhere meanwhile).
+        if (rec && r.open === keyOf(i)) { e.preventDefault(); const k = keyOf(i), body = { choices: { [rec.q]: o } };
+          const send = () => { if (globalThis.document?.activeElement?.matches?.(`[data-undo="${CSS.escape(k)}"]`)) triageFocus.set(d.viewKey, at); return act(() => answer(i, body, { quick: false })); };
+          if (holdAnswer(k, send)) { draw(); /** @type {HTMLElement | null | undefined} */ (el.querySelector?.(`[data-undo="${CSS.escape(k)}"]`))?.focus?.(); } }
+        else if (rec) { e.preventDefault(); refocus = keyOf(i); ctx.go(ctx.href({ needs: { ...r, open: keyOf(i) } }), { replace: true }); }
+      }
+    });
+    // The whole opened card, not just its head: opened by a link, an option or A near the bottom, its text and Decide were below the fold
+    // (only the title showed). "nearest" shows all of a card that fits, and its top when it's taller than the screen.
+    if (r.open) el.querySelector(`[data-open="${CSS.escape(r.open)}"]`)?.closest(".ask-card")?.scrollIntoView({ block: "nearest" });
+    keepFocus();
+    // The header keeps its focus across later draws (a read that lands after opening replaced it at ~0.5 s) until the person moves on.
+    el.addEventListener("focusin", (e) => { if (refocus && !(/** @type {Element} */ (e.target)).matches?.(`[data-open="${CSS.escape(refocus)}"]`)) refocus = null; });
+  },
+
+  // A failed read is "?" (the unread zero), never no badge: no badge means nothing is waiting.
+  async badge(ctx) { const d = await ctx.api("/api/places/needs/badge"); return d?.unread === true ? "?" : typeof d?.count !== "number" ? null : d.partial ? atLeast(d.count, true) : d.count > 0 ? d.count : null; },
+});
+
+/** 'Your replies': what you sent from here, with what happened next as Core records it. */
+async function repliesMain(el, ctx, signal) {
+  const root = mount(el);
+  render(html`<div class="pad"><h2 class="t">Your replies</h2>${trusted(waiting("Reading your replies…"))}</div>`, root);
+  const d = await ctx.api("/api/places/needs/sent"); if (signal.aborted) return;
+  if (d?.ok === false || !d?.known) { render(html`<div class="pad"><h2 class="t">Your replies</h2><p class="muted">${d?.why ?? "Your replies couldn't be read right now."}</p></div>`, root); return; }
+  const who = (b) => (b?.who?.kind === "agent" ? b.who.name : whoWords(b?.who));
+  const state = (x) => x.status === "answered" ? html`<span class="sub">${`${who(x.by)} answered · ${when(x.by.at)}`}</span><span class="sub">${x.answer ?? ""}</span>`
+    : x.status === "picked-up" ? html`<span class="sub">${`Picked up by ${who(x.by)} · ${when(x.by.at)}`}</span>` : html`<span class="sub">${`Sent · ${when(x.at)}`}</span>`;
+  render(html`<div class="pad"><h2 class="t">Your replies</h2>${d.items.length ? html`<div class="feed">${keyed(d.items, (x) => x.id, (x) => html`<article class="ask-card"><div class="hd"><div style="min-width:0"><b class="ttl">${x.machine ? html`${x.title ?? "(no summary)"} <span class="sub" style="display:inline">· on ${x.machineName ?? x.machine}</span>` : html`<a class="lnk" href=${ctx.href({ work: { item: x.id } })}>${x.title ?? "(no summary)"}</a>`}</b><span class="prevw">${x.preview ?? ""}</span>${state(x)}</div></div></article>`)}</div>`
+    : html`<p class="muted">Nothing sent from here in the last 14 days.</p>`}</div>`, root);
+}

@@ -181,7 +181,7 @@ export function daemonBindNote(facts: { explicit: boolean; tailscaleIp: string |
   if (!plan.tailscaleDetected || tailnet.length === 0) return undefined;
   return {
     hosts: plan.hosts,
-    why: `Tailscale is active on this machine, so by default \`rig daemon start\` listens on 127.0.0.1 and on its Tailscale address, ${tailnet.join(", ")}: your other OpenRig machines and the web UI can then reach it over your tailnet.`,
+    why: `Tailscale is active on this machine, so by default \`rig daemon start\` listens on 127.0.0.1 and on its Tailscale address, ${tailnet.join(", ")}: your other OpenRig machines can then reach it over your tailnet.`,
     change: "To keep it on this machine only: rig config set daemon.host 127.0.0.1 (it applies from the daemon's next start).",
   };
 }
@@ -899,6 +899,7 @@ export function goldenPathNextSteps(): string[] {
     "  3. rig status                       Read the kernel boot state; rig ps --nodes --rig kernel checks its seats",
     "     Started is not ready. The view may open while agents finish starting; report their actual state",
     "     For an existing kernel or blocked startup: rig context get reference/getting-started.md#incomplete-setup-and-restart",
+    "     Then read OpenRig's world and the project's install: rig context work-install --deliver prints their content (a disabled world adds nothing); if it names several projects, ask the person which, don't pick one",
     "  4. Show the person OpenRig: open the OpenRig TUI and operator for them now. Say so first; it's the next step, not a question",
     "     It opens a NEW terminal tab/window, or a space in their current Herdr, and preserves this terminal",
     "     rig terminal open saved:kernel --window --json (TUI and operator, advisor on its own tab; herdr, otherwise plain tmux)",

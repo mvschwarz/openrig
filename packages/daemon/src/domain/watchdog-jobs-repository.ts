@@ -972,7 +972,7 @@ export class WatchdogJobsRepository {
   /** Record the evaluation and attempted fire. A delivery's schedule snapshot
    * advances the due boundary only while the active schedule still matches. */
   recordEvaluation(jobId: string, evaluatedAt: string, fired: boolean,
-    schedule?: Pick<WatchdogJob, "specYaml" | "intervalSeconds" | "lastEvaluationAt">): void {
+    schedule?: Pick<WatchdogJob, "specYaml" | "intervalSeconds" | "lastEvaluationAt">, scheduleAnchor?: string): void {
     if (fired) {
       if (schedule) {
         // A delivery may yield while its owner reschedules the next wake. The
@@ -981,8 +981,10 @@ export class WatchdogJobsRepository {
         const current = this.getById(jobId);
         const unchanged = current?.state === "active" && current.lastEvaluationAt === schedule.lastEvaluationAt
           && this.scheduleUnchanged(current, schedule);
+        // An occurrence that finished late counts from its own due time, so the next one keeps the schedule.
+        const evaluation = scheduleAnchor && Date.parse(scheduleAnchor) < Date.parse(evaluatedAt) ? scheduleAnchor : evaluatedAt;
         this.db.prepare(`UPDATE watchdog_jobs SET last_fire_at = ?${unchanged ? ", last_evaluation_at = ?" : ""} WHERE job_id = ?`)
-          .run(...(unchanged ? [evaluatedAt, evaluatedAt, jobId] : [evaluatedAt, jobId]));
+          .run(...(unchanged ? [evaluatedAt, evaluation, jobId] : [evaluatedAt, jobId]));
         return;
       }
       this.db
