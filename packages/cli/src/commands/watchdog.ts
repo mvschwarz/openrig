@@ -29,6 +29,21 @@ async function withClient<T>(
   return fn(client);
 }
 
+/**
+ * Decimal megabytes to bytes, moving the decimal point six places in the
+ * typed digits instead of multiplying in floating point: 4.1 MB is 4,100,000
+ * bytes, where `4.1 * 1_000_000` is 4099999.9999999995. A value with a
+ * nonzero digit past the sixth fractional place is a fraction of a byte and
+ * gives NaN, even when it would round to a whole number as a double.
+ */
+function megabytesToBytes(raw: string): number {
+  const match = /^(-?)(\d+)(?:\.(\d+))?$/.exec(raw.trim());
+  if (!match) return Number(raw) * 1_000_000;
+  const [, sign, whole, fraction = ""] = match;
+  if (fraction.replace(/0+$/, "").length > 6) return Number.NaN;
+  return Number(`${sign}${whole}${fraction.padEnd(6, "0").slice(0, 6)}`);
+}
+
 /** The daemon's watchdog job states (its `WATCHDOG_JOB_STATES`). */
 const WATCHDOG_JOB_STATES = ["active", "stopped", "terminal"];
 
@@ -184,7 +199,7 @@ The returned job id can be attached to a deliberate park with: rig queue block <
       const thresholdBytes = opts.thresholdBytes !== undefined
         ? Number(opts.thresholdBytes)
         : opts.thresholdMb !== undefined
-          ? Number(opts.thresholdMb) * 1_000_000
+          ? megabytesToBytes(opts.thresholdMb)
           : undefined;
       if (
         isContextUsageThreshold &&
