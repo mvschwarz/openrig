@@ -58,11 +58,11 @@ export function contextGrantReceivedKey(grantId: string): string {
 
 /** Judge a kept context credential's delivery before a late identity binds it.
  *
- *  A late identity binds a grant that was kept because the launch's own readiness result did not decide it.
- *  The acknowledgement the launch shell writes is the only positive evidence that the credential reached the
- *  runner: present means it was delivered, absent means it never was, and a grant that never delivered cannot
- *  be bound to a seat that cannot report. An unreadable acknowledgement is not evidence either way, so the
- *  grant is kept. */
+ *  The acknowledgement the launch shell writes is the durable record of delivery: present means the
+ *  credential reached the runner, absent means it never did. Because it is durable, a delivered grant
+ *  keeps its acknowledgement across any number of passes - only a revocation clears it, so a later pass
+ *  can never read a delivered grant as undelivered. An unreadable acknowledgement is not evidence either
+ *  way, so the grant is kept. */
 export async function judgeContextGrantDelivery(db: Database.Database, tmux: Pick<TmuxAdapter, "getSessionEnv" | "unsetSessionEnv">,
   nodeId: string, session?: string): Promise<"delivered" | "not_delivered" | "unknown"> {
   const grants = new ActivityGrantStore(db);
@@ -80,9 +80,7 @@ export async function judgeContextGrantDelivery(db: Database.Database, tmux: Pic
       grants.revoke({ grantId: grant.grantId }, "credential_not_received");
       revoked = true;
       try { await tmux.unsetSessionEnv(sessionName, key); } catch { /* optional cleanup cannot undo the judgment */ }
-      continue;
     }
-    try { await tmux.unsetSessionEnv(sessionName, key); } catch { /* optional cleanup cannot undo the judgment */ }
   }
   return revoked ? "not_delivered" : "delivered";
 }
