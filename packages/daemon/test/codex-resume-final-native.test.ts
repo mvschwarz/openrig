@@ -46,10 +46,12 @@ async function finalObservation(output: string) {
     const nativeCapture = adapter.capturePaneContent.bind(adapter);
     const sleep = vi.fn(async () => {});
     let captures = 0;
-    const capture = vi.spyOn(adapter, "capturePaneContent").mockImplementation(async (target, lines) => {
+    adapter.capturePaneContent = async (...args) => {
+      // The launch reads the prompt before pasting. Only observations after Enter can see the fixture's output.
+      if (!adapter.stagedLaunchTypedLine(args[0])) return nativeCapture(...args);
       captures++;
       if (captures === 1) {
-        await expect.poll(() => nativeCapture(target, lines), {
+        await expect.poll(() => nativeCapture(...args), {
           timeout: fixtureWaitMs, message: "waiting for the native fixture to start",
         }).toContain("fixture waiting for final observation");
       }
@@ -60,12 +62,12 @@ async function finalObservation(output: string) {
         const stagedGate = `${gate}.part`;
         fs.writeFileSync(stagedGate, output);
         fs.renameSync(stagedGate, gate);
-        await expect.poll(() => nativeCapture(target, lines), {
+        await expect.poll(() => nativeCapture(...args), {
           timeout: fixtureWaitMs, message: "waiting for fixture output before the final resume observation",
         }).toContain(output);
       }
-      return nativeCapture(target, lines);
-    });
+      return nativeCapture(...args);
+    };
     const resume = new CodexResumeAdapter(adapter, {
       launchPath: `${bin}:/usr/bin:/bin`, codexHome: path.join(home, "private-codex"),
       // Default-budget arithmetic is covered in codex-resume-final-budget.test.ts.
@@ -73,7 +75,7 @@ async function finalObservation(output: string) {
       pollMs: 200, maxWaitMs: 200, sleep,
     });
     const result = await resume.resume("fixture", "codex_id", "fixture-id", home);
-    expect(capture).toHaveBeenCalledTimes(3);
+    expect(captures).toBe(3);
     expect(sleep).toHaveBeenCalledExactlyOnceWith(200);
     return result;
   } finally {

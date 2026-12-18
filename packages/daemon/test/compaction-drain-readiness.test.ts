@@ -95,6 +95,7 @@ describe.each([false, true])("post-compact drain readiness (guarded=%s)", (guard
     sessionName = "worker@drain";
     const session = sessionRegistry.registerSession(node.id, sessionName);
     sessionRegistry.updateStatus(session.id, "running");
+    sessionRegistry.updateResumeToken(session.id, "claude_id", "fixture-session", "hook");
     sessionRegistry.updateBinding(node.id, { tmuxSession: sessionName });
     clock = Date.now();
     // Keep the enforcer, transport and idle deadline on the same simulated clock.

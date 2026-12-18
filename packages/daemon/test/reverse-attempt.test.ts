@@ -11,6 +11,8 @@ import { join } from "node:path";
 import { ReverseChannelHub, reverseChannelContext, registerReverseChannelRoute } from "../src/domain/hosts/reverse-channel.js";
 import { ReverseAttempts, registerAttemptRoutes, attemptAllows } from "../src/domain/hosts/reverse-attempt.js";
 import { HomeDialer } from "../src/domain/hosts/home-dialer.js";
+import { hostsRoutes } from "../src/routes/hosts.js";
+import type { HumanFragment, LoadResult } from "../src/domain/gateway/human-registry.js";
 import { loadHostRegistry } from "../src/domain/hosts/hosts-registry-reader.js";
 
 const servers: ServerType[] = [];
@@ -32,12 +34,15 @@ let attempts: ReverseAttempts;
 const decisions = new Map<string, "approved" | "denied">();
 const handedOver: string[] = [];
 let decidedAt = 0, tokenReadAt = 0;
+// The machine's own pairing refusal (as /api/hosts/pair-request answers with nobody to approve), when a case sets it.
+let refusePair: { error: string; message: string } | { status: number; raw: string } | null = null;
 
 async function machineDaemon(): Promise<number> {
   const app = new Hono();
   const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
   let n = 0;
   app.post("/api/hosts/pair-request", async (c) => {
+    if (refusePair) return "raw" in refusePair ? new Response(refusePair.raw, { status: refusePair.status }) : c.json(refusePair, 409);
     const id = `00000000-0000-4000-8000-${String(++n).padStart(12, "0")}`;
     return c.json({ pairId: id, code: String(100000 + n), requester: (await c.req.json() as { requester: string }).requester });
   });
@@ -169,5 +174,60 @@ describe("pairing over an attempt connection", () => {
     const r = await owner("/api/hosts/reverse-attempts", { method: "POST", body: JSON.stringify({ id: "vps" }) });
     expect(r.status).toBe(400);
     expect((await r.json() as { message: string }).message).toContain("already another machine's id");
+  });
+
+  // dev3's first-time walk: the machine's own refusal ("nobody here to approve") reached neither dial-home nor the person, only "failed".
+  it("a pairing this machine refuses over the attempt: dial-home's result carries the machine's own reason", async () => {
+    const NOBODY = "No person is registered on the target host, so nobody there can be asked to approve pairing. On the target, register one: rig gateway human add <entityId> --display-name <name> --delivery-class B --default.";
+    refusePair = { error: "pair_human_required", message: NOBODY };
+    try {
+      const a = await newAttempt("mini");
+      const d = dialer();
+      const result = await d.link(`http://127.0.0.1:${homePort}`, a);
+      expect(result).toMatchObject({ outcome: "failed", why: NOBODY });
+      expect(d.status()).toMatchObject({ lastLink: { outcome: "failed", attempt: a, why: NOBODY } });
+      expect(attempts.get(a)).toMatchObject({ status: "failed", why: NOBODY, used: true });   // a dial that met the refusal used the attempt
+      d.stop();
+    } finally { refusePair = null; }
+  });
+
+  it.each([
+    { body: "Internal Server Error", status: 500, kind: "a plain-text body" },
+    { body: "{}", status: 409, kind: "JSON with no message" },
+  ])("a pairing refused with $kind still says it used the attempt: its HTTP status is the reason", async ({ body, status }) => {
+    refusePair = { status, raw: body };
+    try {
+      const a = await newAttempt("mini");
+      const d = dialer();
+      const result = await d.link(`http://127.0.0.1:${homePort}`, a);
+      expect(result).toMatchObject({ outcome: "failed", why: `Its pairing request answered HTTP ${status} with no reason given.` });
+      expect(d.status()).toMatchObject({ lastLink: { outcome: "failed", attempt: a, why: `Its pairing request answered HTTP ${status} with no reason given.` } });
+      expect(attempts.get(a)).toMatchObject({ status: "failed", used: true });
+      d.stop();
+    } finally { refusePair = null; }
+  });
+
+  it("a link its setup check refuses leaves the home's attempt unused, and the same command links once the person is registered", async () => {
+    const person = { entityId: "ada", address: "ada@external", class: "human" } as HumanFragment;
+    let people: LoadResult = { ok: false, error: "no person", noHumans: true } as LoadResult;
+    const d = dialer();
+    const machineApp = new Hono(); machineApp.route("/api/hosts", hostsRoutes({ bearerToken: MACHINE_TOKEN, homeDialer: d, humanRegistry: () => people }));
+    const a = await newAttempt("mini");
+    const link = () => machineApp.request("/api/hosts/dial-home", { method: "POST", headers: { authorization: `Bearer ${MACHINE_TOKEN}`, "content-type": "application/json" },
+      body: JSON.stringify({ homeUrl: `http://127.0.0.1:${homePort}`, attempt: a }) });
+    const refused = await link();
+    expect(refused.status).toBe(409);
+    expect((await refused.json() as { error: string }).error).toBe("link_setup_needed");
+    expect(attempts.get(a)).toMatchObject({ used: false, status: "waiting-for-machine" });
+    people = { ok: true, entities: [person] };
+    expect((await link()).status).toBe(202);
+    await until(() => attempts.get(a)?.status === "pending");
+    const pairId = `00000000-0000-4000-8000-${String(Number(attempts.get(a)!.code) - 100000).padStart(12, "0")}`;
+    decisions.set(pairId, "approved");
+    await until(() => d.status().lastLink?.outcome === "approved");
+    expect(d.status().lastLink).toMatchObject({ outcome: "approved", attempt: a });
+    expect(d.status().lastLink).not.toHaveProperty("why");
+    d.stop();
+    await until(() => !hub.isConnected("mini"));
   });
 });

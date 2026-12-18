@@ -34,6 +34,8 @@ function fixture(target: "absent" | "identical" | "edited", runtime = "codex", f
   if (target !== "absent") files.set(codexFile, target === "identical" ? sourceText : editedText);
   const writes: string[] = [];
   const fsOps = {
+    readBytes: (file: string): Buffer => Buffer.from(fsOps.readFile(file)),
+    copyFile: (source: string, destination: string): void => { fsOps.writeFile(destination, fsOps.readFile(source)); },
     exists: (path: string) => files.has(path),
     readFile: (path: string) => {
       const text = files.get(path);

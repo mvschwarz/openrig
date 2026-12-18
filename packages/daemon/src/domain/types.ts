@@ -382,7 +382,9 @@ export type RigEvent =
   | { type: "node.startup_ready"; rigId: string; nodeId: string; previousStatus?: "failed" | "attention_required"; submission?: { status: "unverified" | "staged"; reasons: string[]; warning?: string; diagnostics?: StartupSubmissionDiagnostic[] } }
   | { type: "node.startup_failed"; rigId: string; nodeId: string; error: string; sessionId?: string; freshContextPending?: boolean; guidanceLaunchInstructions?: boolean; forkContextPending?: { parentToken: string; isRestore: boolean }; submissionDiagnostics?: StartupSubmissionDiagnostic[]; stage?: StartupFailureStage; hasPendingWork?: boolean; notContinuable?: string; requestedResumeToken?: string | null; requestedResumeType?: string | null; probe?: import("./native-resume-probe-evidence.js").NativeResumeProbeEvidence;
       /** A readiness failure's last readiness code; `returned_to_shell` means the harness left the pane as a proven idle shell. */
-      readinessCode?: string }
+      readinessCode?: string;
+      /** The exact fresh launch that can continue automatically once sign-in succeeds. */
+      signinContinuation?: import("./startup-orchestrator.js").SigninContinuation }
   // OPR.0.4.3.06 — startup proof (challenge-verified orientation). Append-only.
   // `node.startup_challenged` freezes this launch's challenge ground truth
   // (challengeId + contractHash; the expected answer is recomputed, never
@@ -739,7 +741,13 @@ export interface RestoreNodeResult {
   /** #3253: the seat was launched without its requested process limit (the request stays stored; a fresh launch
    *  applies it). */
   processLimits?: import("../adapters/tmux.js").SeatProcessLimitsNotice;
+  /** The model this launch was given for itself (`keepModel`) and selected for the seat, and the model it would otherwise
+   *  have used: the seat's saved model, else the snapshot's (null: the runtime's default). Selected, not proof of dispatch:
+   *  the seat's status says whether its agent started. The seat's saved model is unchanged. */
+  keptModel?: KeptModel;
 }
+
+export interface KeptModel { model: string; insteadOf: string | null }
 
 export type RestoreOutcome =
   | { ok: true; result: RestoreResult }
@@ -815,6 +823,8 @@ export interface AgentActivity {
   /** #99: when a Claude usage limit (StopFailure/rate_limit) says it resets, read by the relay from Claude's own
    *  message. Only the instant is kept, never the message. */
   resetsAt?: string | null;
+  /** Claude Code's own permission_mode on this hook ("default" is Manual): the mode the seat runs in. */
+  claudePermissionMode?: string;
   rawEvent?: string | null;
   rawSubtype?: string | null;
   runtime?: string | null;
@@ -1036,6 +1046,12 @@ export interface NodeInventoryEntry {
   resolvedSpecName: string | null;
   resolvedSpecVersion: string | null;
   resolvedSpecHash: string | null;
+  /** What the agent is for, for a person (its spec's summary, else its profile's), trimmed; any line breaks inside it are
+   *  kept. Null when neither declares one or the seat predates it. */
+  agentSummary: string | null;
+  /** The node's stored readable name: its rig spec member's `label:`, stored when the node is created, or the display name
+   *  `rig attach --display-name` gave a tmux attach, which replaces it. Null when it has none. */
+  label: string | null;
   cwd: string | null;
   restorePolicy: string | null;
   resumeType: string | null;
@@ -1964,6 +1980,7 @@ export type ContextUnknownReason =
   | "stale"
   | "session_mismatch"
   | "stale_generation"
+  | "ownership_unknown"
   | "no_data";
 
 /** Display-only configured budget. This is not an observed native compaction trigger. */

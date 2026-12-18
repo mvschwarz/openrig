@@ -19,6 +19,7 @@ import type { LegacyRigSpec as RigSpec } from "../src/domain/types.js"; // TODO:
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import type { ExecFn } from "../src/adapters/tmux.js";
 import { ProbeTimeoutError, RUNTIME_PROBE_TIMEOUT_MS } from "../src/adapters/bounded-probe-exec.js";
+import { getDefaultOpenRigPath } from "../src/openrig-compat.js";
 
 function setupDb(): Database.Database {
   const db = createDb();
@@ -644,6 +645,102 @@ profiles:
   });
 });
 
+// OpenRig's operating skills reach a Claude Code seat only through the openrig-core plugin its profile selects (Codex
+// seats get them without one). A Claude seat whose profile leaves it out is named in the launch warnings, with its agent
+// spec file and the plugins line that adds it; the launch goes ahead with the selection as written.
+describe("a Claude seat whose profile doesn't select openrig-core", () => {
+  const SHARED = [
+    "name: shared", 'version: "1.0.0"', "resources:", "  skills: []", "  plugins:",
+    "    - id: openrig-core", "      source:", "        kind: local", "        path: openrig-home:plugins/openrig-core",
+    "    - id: extras", "      source:", "        kind: local", "        path: plugins/extras",
+    "profiles: {}", "",
+  ].join("\n");
+  /** An agent spec that imports the shared spec, as the shipped ones do; `plugins` is its profile's plugins line, if any. */
+  const importing = (plugins?: string) => [
+    "name: worker", 'version: "1.0.0"', "imports:", "  - ref: local:../shared", "resources:", "  skills: []",
+    "profiles:", "  default:", "    uses:", "      skills: []", ...(plugins === undefined ? [] : [`      plugins: ${plugins}`]), "",
+  ].join("\n");
+  const preflight = (agentYaml: string, opts: { runtime?: string; files?: Record<string, string>; extra?: Partial<RigPreflightInput> } = {}) => rigPreflight({
+    rigSpecYaml: makeRigYaml({ pods: [{ id: "dev", label: "Dev", members: [{ id: "worker-a", agentRef: "local:agents/worker", profile: "default",
+      runtime: opts.runtime ?? "claude-code", cwd: "." }], edges: [] }] }),
+    rigRoot: RIG_ROOT,
+    fsOps: mockFs({ [`${RIG_ROOT}/agents/worker/agent.yaml`]: agentYaml, [`${RIG_ROOT}/agents/shared/agent.yaml`]: SHARED, ...opts.files }),
+    ...opts.extra,
+  });
+  const advice = (warnings: string[]) => warnings.filter((warning) => warning.includes("starts without OpenRig's operating skills"));
+  const advisory = (line: string, field = "uses") => `dev.worker-a: this Claude Code seat starts without OpenRig's operating skills, because profile`
+    + ` "default" in ${RIG_ROOT}/agents/worker/agent.yaml doesn't select the openrig-core plugin. To add them, use this line for`
+    + ` profiles.default.${field}.plugins in that file: ${line}. The seat starts anyway.`;
+
+  it("names the seat, its agent spec file and the line to add when the profile has no plugins line, and the launch continues", async () => {
+    const result = await preflight(importing());
+    expect(result.ready, JSON.stringify(result.errors)).toBe(true);
+    expect(result.errors).toEqual([]);
+    expect(advice(result.warnings)).toEqual([advisory("plugins: [shared:openrig-core]")]);
+  });
+
+  it("says the same for an empty plugins list", async () => {
+    const result = await preflight(importing("[]"));
+    expect(result.ready, JSON.stringify(result.errors)).toBe(true);
+    expect(advice(result.warnings)).toEqual([advisory("plugins: [shared:openrig-core]")]);
+  });
+
+  it("keeps the plugins the profile already lists in the line, when none of them is openrig-core", async () => {
+    const result = await preflight(importing("[shared:extras]"));
+    expect(result.ready, JSON.stringify(result.errors)).toBe(true);
+    expect(advice(result.warnings)).toEqual([advisory("plugins: [shared:extras, shared:openrig-core]")]);
+  });
+
+  it("stays quiet when the profile selects openrig-core, by its qualified or its plain name", async () => {
+    for (const plugins of ["[shared:openrig-core]", "[openrig-core]", "[shared:extras, shared:openrig-core]"]) {
+      const result = await preflight(importing(plugins));
+      expect(result.ready, `${plugins}: ${JSON.stringify(result.errors)}`).toBe(true);
+      expect(advice(result.warnings), plugins).toEqual([]);
+    }
+  });
+
+  it("stays quiet for a plugin of another name that is the copy under the OpenRig home", async () => {
+    const home = nodePath.join(getDefaultOpenRigPath("plugins"), "openrig-core");
+    const custom = [
+      "name: worker", 'version: "1.0.0"', "resources:", "  skills: []", "  plugins:",
+      "    - id: team-hooks", "      source:", "        kind: local", `        path: ${home}`,
+      "profiles:", "  default:", "    uses:", "      skills: []", "      plugins: [team-hooks]", "",
+    ].join("\n");
+    const result = await preflight(custom);
+    expect(result.ready, JSON.stringify(result.errors)).toBe(true);
+    expect(advice(result.warnings)).toEqual([]);
+  });
+
+  it("also gives the entry to declare when the spec has no openrig-core plugin to select", async () => {
+    const result = await preflight(validAgentYaml("worker"));
+    expect(result.ready, JSON.stringify(result.errors)).toBe(true);
+    expect(advice(result.warnings)).toEqual([advisory("plugins: [openrig-core], and add this entry under resources.plugins:"
+      + ' - { id: openrig-core, source: { kind: local, path: "openrig-home:plugins/openrig-core" } }')]);
+  });
+
+  it("points a wrapper spec at its adds.uses, which is where a wrapper adds a plugin", async () => {
+    const stock = importing("[]").replace("name: worker", "name: stock");
+    const wrapper = [
+      "name: worker", 'version: "1.0.0"', "wraps:", "  ref: local:../stock", "resources:", "  skills: []",
+      "profiles:", "  default:", "    adds:", "      uses:", "        skills: []", "",
+    ].join("\n");
+    const result = await preflight(wrapper, { files: { [`${RIG_ROOT}/agents/stock/agent.yaml`]: stock } });
+    expect(result.ready, JSON.stringify(result.errors)).toBe(true);
+    expect(advice(result.warnings)).toEqual([advisory("plugins: [shared:openrig-core]", "adds.uses")]);
+  });
+
+  it("leaves a Codex seat alone, which gets the plugin's skills without selecting it", async () => {
+    const result = await preflight(importing(), { runtime: "codex" });
+    expect(result.ready, JSON.stringify(result.errors)).toBe(true);
+    expect(advice(result.warnings)).toEqual([]);
+  });
+
+  it("doesn't warn for a materialize-only preflight, where no seat launches", async () => {
+    const result = await preflight(importing(), { extra: { materializeOnly: true } });
+    expect(result.ready, JSON.stringify(result.errors)).toBe(true);
+    expect(advice(result.warnings)).toEqual([]);
+  });
+});
 
 describe("Codex seat sandbox that can't reach rig", () => {
   const reach = (warnings: string[]) => warnings.filter(text => text.includes("then run rig whoami inside the seat."));

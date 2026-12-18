@@ -105,7 +105,7 @@ beforeEach(() => {
   account = new FakeAccount();
   app = new Hono();
   app.use("*", async (c, next) => { c.set("rigRepo" as never, rigs as never); await next(); });
-  app.route("/api/network", networkRoutes({ home, accountFetch: account.fetch, selfHostId: () => "host-a", accountTimeoutMs: 1000 }));
+  app.route("/api/network", networkRoutes({ home, accountFetch: account.fetch, selfHostId: () => "host-a", accountTimeoutMs: 1000, osDisplayName: async () => null }));
 });
 afterEach(() => { db.close(); rmSync(home, { recursive: true, force: true }); });
 
@@ -300,7 +300,7 @@ it("the migration keeps an enrollment from before it, allows two at a site, and 
 function rebuild(fetch: AccountFetch) {
   app = new Hono();
   app.use("*", async (c, next) => { c.set("rigRepo" as never, rigs as never); await next(); });
-  app.route("/api/network", networkRoutes({ home, accountFetch: fetch, selfHostId: () => "host-a", accountTimeoutMs: 1000 }));
+  app.route("/api/network", networkRoutes({ home, accountFetch: fetch, selfHostId: () => "host-a", accountTimeoutMs: 1000, osDisplayName: async () => null }));
 }
 
 function gate() {

@@ -177,7 +177,11 @@ Root: `rig`; declared option: `-V, --version`.
 report `healthy: false`, and may carry a `reason` and `eventLoop` evidence). `false`: positively down
 (`state` is `stopped` or `stale`). `null`: not confirmed (`state` is `unverified`, or `running`
 with `reason: "unresponsive"` because `/healthz` did not answer). When `reachable` is not `true`,
-the sections that were not read are `null`. On `running` and `unverified`, `daemon.bearerChecks` says what the
+the sections that were not read are `null`. `daemon.eventLoop` appears only when `daemon.healthy` is `false` and
+`/healthz` answered with event-loop evidence, and it never includes the ten-minute `recent` window. `/healthz`'s own
+`eventLoop.healthy: true` doesn't rule out a recent stall: to see recent completed gaps, read
+`eventLoop.recent.maxGapMs` from the daemon's `/healthz`
+(see [Daemon HTTP clients](../reference/daemon-http-clients.md)). On `running` and `unverified`, `daemon.bearerChecks` says what the
 daemon's two bearer checks had when it started, never a token: `operator` is `configured`, `empty`, `absent` or `unknown`,
 and `terminal` is `configured`, `operator`, `absent` or `unknown` (see
 [Bearer tokens](../reference/daemon-http-clients.md#bearer-tokens)). `rig daemon start` and `rig daemon status` print
@@ -275,7 +279,7 @@ address (with the fix); `rig doctor`'s `daemon_exposure` check gives the same pu
 | Invocation | Aliases | Declared options |
 |---|---|---|
 | `rig ui` | — | — |
-| `rig ui open` | — | — |
+| `rig ui open` | — | `--print`<br>`--json`<br>`--classic` |
 
 ### tui
 
@@ -624,7 +628,7 @@ rig queue block qitem-20261010180000-abcd --on external:ci --wake-after 30m \
 | `rig queue resolve <qitemId>` | — | `--decision <text>` **required**<br>`--actor <session>`<br>`--bearer <token>`<br>`--no-notify`<br>`--json` |
 | `rig queue handoff <qitemId>` | — | `--from <session>`<br>`--to <session>` **required**<br>`--body <text>`<br>`--body-file <path>`<br>`--note <text>`<br>`--note-file <path>`<br>`--priority <priority>`<br>`--tier <tier>`<br>`--tags <tags>`<br>`--gate <role>`<br>`--target-repo <name>`<br>`--summary <text>`<br>`--evidence-ref <path>`<br>`--alert`<br>`--host <id>`<br>`--no-nudge`<br>`--full`<br>`--json` |
 | `rig queue handoff-and-complete <qitemId>` | — | `--from <session>`<br>`--to <session>` **required**<br>`--body <text>`<br>`--body-file <path>`<br>`--note <text>`<br>`--note-file <path>`<br>`--resolution <text>`<br>`--priority <priority>`<br>`--tier <tier>`<br>`--tags <tags>`<br>`--gate <role>`<br>`--target-repo <name>`<br>`--summary <text>`<br>`--evidence-ref <path>`<br>`--alert`<br>`--host <id>`<br>`--no-nudge`<br>`--full`<br>`--json` |
-| `rig queue whoami` | — | `--session <session>`<br>`--recent-limit <n>`<br>`--work-candidates`<br>`--held-work`<br>`--json` |
+| `rig queue whoami` | — | `--session <session>`<br>`--recent-limit <n>`<br>`--work-candidates`<br>`--held-work`<br>`--workflow-packets`<br>`--json` |
 | `rig queue wait` | — | `--seat <session>`<br>`--since <cursor>`<br>`--timeout <seconds>`<br>`--json` |
 | `rig queue fallback <qitemId>` | — | `--destination <session>` **required**<br>`--reason <text>`<br>`--reason-file <path>`<br>`--json` |
 | `rig queue show <qitemId>` | — | `--full`<br>`--json`<br>`--host <id>` |
@@ -1119,7 +1123,7 @@ for input and receipt examples, rollback, and snapshot behavior.
 
 | Invocation | Aliases | Declared options |
 |---|---|---|
-| `rig launch <rig> [nodeRef]` | — | `--seats <ids>`<br>`--hold-reason <reason>`<br>`--snapshot-id <id>`<br>`--retry-startup-from <member-file>`<br>`--rig-root <path>`<br>`--plan`<br>`--json`<br>`--host <id>` |
+| `rig launch <rig> [nodeRef]` | — | `--seats <ids>`<br>`--hold-reason <reason>`<br>`--snapshot-id <id>`<br>`--keep-model <model>`<br>`--retry-startup-from <member-file>`<br>`--rig-root <path>`<br>`--plan`<br>`--json`<br>`--host <id>` |
 
 ### remove
 
@@ -1369,6 +1373,17 @@ for a discovered successor); `sourceOutcome` lists the rebuild artifacts and gap
 The legacy `continuityTransferred` field is always `false`, not a transfer verdict. A complete binding
 does not prove a lineage write: `sideEffects.provenanceRecordWritten` reads back this handover's occupant
 tenure. If it is false, inspect the daemon log; do not repeat a handover whose seat is already bound.
+
+A `fresh` or `rebuild` successor's first message lists the seat's startup files by path (its role file first, then the
+other files a fresh start sends it) and asks it to read each. A `fork:<seat>` successor carries the seat's conversation
+instead and isn't pointed to them. To keep the conversation after a role or startup file changed, fork as usual, then
+send the seat the changed files by their paths, in a message (`rig send`) or a queue item (`rig queue create`). The
+seat keeps its address across the handover. Ask it to read the files, reconcile them with the work it's carrying and
+report any conflict before going on. If only the instructions changed, sending the files to the current occupant this
+way may make the handover unnecessary. A delivered message isn't proof the agent read it, so check its reply. Sending
+files isn't a relaunch either: settings the agent reads only when it starts aren't reloaded. `rig seat continue`
+doesn't cover this. It delivers startup context still pending in the same fresh or forked conversation, not changed
+files after a completed fork.
 
 Before the successor starts in the same pane, the previous occupant exits through its own shutdown where it has one:
 TERM to Claude Code itself (not to its pane's shell), `/exit` typed into Codex only while its input box is empty with

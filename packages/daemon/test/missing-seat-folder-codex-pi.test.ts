@@ -27,6 +27,7 @@ function setup() {
   fs.writeFileSync(path.join(src, "SOP.md"), "How work flows here.");
   fs.writeFileSync(path.join(src, "helper", "SKILL.md"), "# helper\n");
   const fsOps = {
+    readBytes: (p: string) => fs.readFileSync(p),
     readFile: (p: string) => fs.readFileSync(p, "utf-8"),
     writeFile: (p: string, c: string) => fs.writeFileSync(p, c, "utf-8"),
     exists: (p: string) => fs.existsSync(p),

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
-import type { ClosureReason } from "./hot-potato-enforcer.js";
+import type { ClosureReason } from "@openrig/work-rules/hot-potato-enforcer";
 import { archiveWhereClause } from "./rig-repository.js";
 import { isHumanSeatSessionRef, parseSessionName } from "./session-name.js";
 import { REPLY_TO_CHOICE_ACTOR } from "./reply-to-choice.js";

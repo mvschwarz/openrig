@@ -1,4 +1,4 @@
-import { statSync } from "node:fs";
+import { configFileStamp } from "./config-file-stamp.js";
 import { resolveSeatPollIntervalMs, SEAT_POLL_INTERVAL_KEY } from "./seat-activity-service.js";
 import { resolveIdentityPollIntervalMs, IDENTITY_POLL_INTERVAL_KEY } from "./seat-identity-reconciler.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
@@ -16,7 +16,8 @@ type ResolveInterval = (read: ReadSetting, warn: (message: string) => void) => n
 
 /**
  * Applies `daemon.seat_poll_interval_ms` and `daemon.identity_poll_interval_ms` to the running pollers without a daemon
- * restart. Once a second it checks config.json's size and modification time. When the file changed, it resolves both
+ * restart. Once a second it checks config.json's size and modification time, plus its content up to 64 KiB so equal-size
+ * edits within one timestamp tick are detected. Larger files keep stat-only detection. When the file changed, it resolves both
  * settings the way the daemon start does (environment > config.json > default; a value outside the range keeps the
  * default, with a warning) and moves each poller whose cadence differs. The environment can't change under a running
  * daemon, so a saved value it masks changes nothing. A read that fails (config.json malformed, unreadable, caught
@@ -38,15 +39,7 @@ export function followPollIntervals(opts: {
   const store = opts.store ?? new SettingsStore();
   const log = opts.log ?? ((message: string) => console.log(message));
   const warn = opts.warn ?? ((message: string) => console.warn(message));
-  const fileStamp = opts.fileStamp ?? (() => {
-    try {
-      const st = statSync(store.configPath);
-      return `${st.size}:${st.mtimeMs}`;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") return "missing";
-      throw err;
-    }
-  });
+  const fileStamp = opts.fileStamp ?? (() => configFileStamp(store.configPath));
   let lastStamp: string | null = null;
   // The failure last reported, as the file stamp and the store's message (or "stat" and the check's own error when the
   // file couldn't be checked), so each one is reported once.

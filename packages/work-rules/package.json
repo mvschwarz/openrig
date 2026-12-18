@@ -1,0 +1,35 @@
+{
+  "name": "@openrig/work-rules",
+  "version": "0.2.0",
+  "private": true,
+  "description": "OpenRig's work rules (queue, mission and slice decisions) with no storage or runtime of its own; each host supplies a store, transaction, identity, clock and delivery.",
+  "type": "module",
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" },
+    "./hot-potato-enforcer": { "types": "./dist/hot-potato-enforcer.d.ts", "import": "./dist/hot-potato-enforcer.js" },
+    "./human-route-enforcer": { "types": "./dist/human-route-enforcer.d.ts", "import": "./dist/human-route-enforcer.js" },
+    "./human-questions": { "types": "./dist/human-questions.d.ts", "import": "./dist/human-questions.js" },
+    "./queue-blocker": { "types": "./dist/queue-blocker.d.ts", "import": "./dist/queue-blocker.js" },
+    "./queue-states": { "types": "./dist/queue-states.d.ts", "import": "./dist/queue-states.js" },
+    "./queue-decisions": { "types": "./dist/queue-decisions.d.ts", "import": "./dist/queue-decisions.js" },
+    "./work-queue": { "types": "./dist/work-queue.d.ts", "import": "./dist/work-queue.js" },
+    "./reference-store": { "types": "./dist/reference-store.d.ts", "import": "./dist/reference-store.js" },
+    "./version": { "types": "./dist/version.d.ts", "import": "./dist/version.js" },
+    "./queue-case-table": { "types": "./dist/queue-case-table.d.ts", "import": "./dist/queue-case-table.js" }
+  },
+  "files": ["dist"],
+  "scripts": {
+    "build": "tsc",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.0",
+    "vitest": "5.1.2"
+  },
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mvschwarz/openrig",
+    "directory": "packages/work-rules"
+  }
+}

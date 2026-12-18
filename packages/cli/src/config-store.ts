@@ -64,6 +64,8 @@ export interface RiggedConfig {
     root: string;
     // OPR.0.7.0.13 (router): the person's recorded yes to the one-line seat-skills bootstrap.
     routerLine: { enabled: boolean };
+    // openrig-core skills this machine leaves out of its vendored plugin copy (comma-separated ids).
+    coreLeaveOut: string;
   };
   onboarding: {
     defaultPack: {
@@ -83,6 +85,8 @@ export interface RiggedConfig {
   // arrays.
   files: {
     allowlist: string;
+    /** The local Studio Files service's unix socket: the roots it serves are saved and versioned through it. "" = none. */
+    studioSocket: string;
   };
   progress: {
     scanRoots: string;
@@ -158,6 +162,7 @@ export interface RiggedConfig {
       messageInline: string;
       messageFilePath: string;
       postRestoreAuditInstruction: string;
+      liveConversationMaxDelayMinutes: number;
     };
     idleGateQitem: {
       scanIntervalSeconds: number;
@@ -235,6 +240,7 @@ export interface RiggedConfig {
   // settings-store): enabled + the four bounded numeric tunables.
   retention: {
     enabled: boolean;
+    recapsKeep: number;
     transitionsDays: number;
     watchdogDays: number;
     usageSamplesDays: number;
@@ -319,13 +325,14 @@ const DEFAULTS = {
   // OPR.0.5.9.5 Wave B — canonical addressable context library.
   context: { root: getDefaultOpenRigPath("context"), systemWorld: "default" },
   specs: { builtinsVisible: true },
-  skills: { root: getDefaultOpenRigPath("skills"), routerLine: { enabled: false } },
+  skills: { root: getDefaultOpenRigPath("skills"), routerLine: { enabled: false }, coreLeaveOut: "" },
   onboarding: { defaultPack: { enabled: true } },
   health: { contextPressure: { warningPercent: 95, criticalPercent: 99 } },
-  files: { allowlist: "" },
+  files: { allowlist: "", studioSocket: "" },
   progress: { scanRoots: "" },
+  studio: { environmentFile: "" },
   ui: {
-    enabled: false,
+    enabled: true,
     topologyRemoteSeats: false,
     timezone: "America/Los_Angeles",
     // The daemon store leaves its own resolver value unset for this key and the web
@@ -381,6 +388,7 @@ const DEFAULTS = {
       messageInline: DEFAULT_CLAUDE_COMPACTION_RESTORE_INSTRUCTION,
       messageFilePath: DEFAULT_CLAUDE_COMPACTION_EXTRA_INSTRUCTION_FILE_PATH,
       postRestoreAuditInstruction: DEFAULT_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION,
+      liveConversationMaxDelayMinutes: 0,
     },
     idleGateQitem: {
       scanIntervalSeconds: 60,
@@ -446,6 +454,7 @@ const DEFAULTS = {
   // OPR.0.4.6.FS-1 W2 — retention defaults (twin of daemon getDefaultValue).
   retention: {
     enabled: true,
+    recapsKeep: 0,
     transitionsDays: 30,
     watchdogDays: 14,
     // Usage samples age out after this many days; the daemon's own default.
@@ -533,18 +542,24 @@ export const VALID_KEYS = [
   "skills.root",
   // OPR.0.7.0.13 (router): the person's recorded yes to OpenRig's one-line seat-skills bootstrap in AGENTS.md / CLAUDE.md.
   "skills.router_line.enabled",
+  "skills.core_leave_out",
   "onboarding.default_pack.enabled",
   "launch.non_interruptive",
   "launch.codex_login_shell",
   "health.context_pressure.warning_percent",
   "health.context_pressure.critical_percent",
   "files.allowlist",
+  // The daemon's Studio Files socket (read at daemon start). Lockstep with the daemon twin.
+  "files.studio_socket",
   "progress.scan_roots",
   "ui.preview.refresh_interval_seconds",
   "ui.preview.max_pins",
   "ui.preview.default_lines",
   "ui.timezone",
   "ui.enabled",
+  // A sign-in door's settings file for the managed Studio. This release has no sign-in door, so a set value keeps Studio off (with the
+  // reason) rather than run without the sign-in it asks for; read at every Studio start. Default unset: the local owner's Studio.
+  "studio.environment_file",
   "ui.topology_remote_seats",
   // The legacy web client's cap on simultaneously-live terminals. The daemon store
   // resolves it (SETTINGS_VALID_KEYS), so `rig config` must accept it too.
@@ -575,6 +590,7 @@ export const VALID_KEYS = [
   "policies.claude_compaction.message_inline",
   "policies.claude_compaction.message_file_path",
   "policies.claude_compaction.post_restore_audit_instruction",
+  "policies.claude_compaction.live_conversation_max_delay_minutes",
   "policies.idle_gate_qitem.scan_interval_seconds",
   "policies.idle_gate_qitem.active_wake_interval_seconds",
   // B6 founder ruling — idle-gate auto-registration is NOT default-on; twin of
@@ -627,6 +643,7 @@ export const VALID_KEYS = [
   // OPR.0.4.6.FS-1 W2 — queue-retention maintenance knobs; CLI-settable twin,
   // lockstep with the daemon settings-store SETTINGS_VALID_KEYS.
   "retention.enabled",
+  "retention.recaps_keep",
   "retention.transitions_days",
   "retention.watchdog_days",
   // How long the daemon keeps usage samples; lockstep with the daemon twin.
@@ -698,6 +715,7 @@ export const ENV_MAP: Record<ValidKey, { primary: string; legacy?: string }> = {
   "specs.builtins_visible": { primary: "OPENRIG_SPECS_BUILTINS_VISIBLE" },
   "skills.root": { primary: "OPENRIG_SKILLS_ROOT" },
   "skills.router_line.enabled": { primary: "OPENRIG_SKILLS_ROUTER_LINE_ENABLED" },
+  "skills.core_leave_out": { primary: "OPENRIG_SKILLS_CORE_LEAVE_OUT" },
   "onboarding.default_pack.enabled": { primary: "OPENRIG_ONBOARDING_DEFAULT_PACK_ENABLED" },
   "launch.non_interruptive": { primary: "OPENRIG_LAUNCH_NON_INTERRUPTIVE" },
   "launch.codex_login_shell": { primary: "OPENRIG_LAUNCH_CODEX_LOGIN_SHELL" },
@@ -707,11 +725,13 @@ export const ENV_MAP: Record<ValidKey, { primary: string; legacy?: string }> = {
   // OPENRIG_PROGRESS_SCAN_ROOTS become the env override for the new
   // typed keys (no breaking change).
   "files.allowlist": { primary: "OPENRIG_FILES_ALLOWLIST" },
+  "files.studio_socket": { primary: "OPENRIG_FILES_STUDIO_SOCKET" },
   "progress.scan_roots": { primary: "OPENRIG_PROGRESS_SCAN_ROOTS" },
   "ui.preview.refresh_interval_seconds": { primary: "OPENRIG_UI_PREVIEW_REFRESH_INTERVAL_SECONDS" },
   "ui.preview.max_pins": { primary: "OPENRIG_UI_PREVIEW_MAX_PINS" },
   "ui.timezone": { primary: "OPENRIG_UI_TIMEZONE" },
   "ui.enabled": { primary: "OPENRIG_UI_ENABLED" },
+  "studio.environment_file": { primary: "OPENRIG_STUDIO_ENVIRONMENT_FILE" },
   "ui.topology_remote_seats": { primary: "OPENRIG_UI_TOPOLOGY_REMOTE_SEATS" },
   "ui.terminal.max_live_terminals": { primary: "OPENRIG_UI_TERMINAL_MAX_LIVE_TERMINALS" },
   "ui.preview.default_lines": { primary: "OPENRIG_UI_PREVIEW_DEFAULT_LINES" },
@@ -739,6 +759,7 @@ export const ENV_MAP: Record<ValidKey, { primary: string; legacy?: string }> = {
   "policies.claude_compaction.message_inline": { primary: "OPENRIG_POLICIES_CLAUDE_COMPACTION_MESSAGE_INLINE" },
   "policies.claude_compaction.message_file_path": { primary: "OPENRIG_POLICIES_CLAUDE_COMPACTION_MESSAGE_FILE_PATH" },
   "policies.claude_compaction.post_restore_audit_instruction": { primary: "OPENRIG_POLICIES_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION" },
+  "policies.claude_compaction.live_conversation_max_delay_minutes": { primary: "OPENRIG_POLICIES_CLAUDE_COMPACTION_LIVE_CONVERSATION_MAX_DELAY_MINUTES" },
   "policies.idle_gate_qitem.scan_interval_seconds": { primary: "OPENRIG_POLICIES_IDLE_GATE_QITEM_SCAN_INTERVAL_SECONDS" },
   "policies.idle_gate_qitem.active_wake_interval_seconds": { primary: "OPENRIG_POLICIES_IDLE_GATE_QITEM_ACTIVE_WAKE_INTERVAL_SECONDS" },
   "policies.idle_gate_qitem.auto_register": { primary: "OPENRIG_POLICIES_IDLE_GATE_QITEM_AUTO_REGISTER" },
@@ -779,6 +800,7 @@ export const ENV_MAP: Record<ValidKey, { primary: string; legacy?: string }> = {
   "acp.to": { primary: "OPENRIG_ACP_TO" },
   // OPR.0.4.6.FS-1 W2 — retention knobs; net-new keys, OPENRIG_* primary only.
   "retention.enabled": { primary: "OPENRIG_RETENTION_ENABLED" },
+  "retention.recaps_keep": { primary: "OPENRIG_RETENTION_RECAPS_KEEP" },
   "retention.transitions_days": { primary: "OPENRIG_RETENTION_TRANSITIONS_DAYS" },
   "retention.watchdog_days": { primary: "OPENRIG_RETENTION_WATCHDOG_DAYS" },
   "retention.usage_samples_days": { primary: "OPENRIG_RETENTION_USAGE_SAMPLES_DAYS" },
@@ -836,17 +858,20 @@ const KEY_TO_PATH: Record<ValidKey, string[]> = {
   "specs.builtins_visible": ["specs", "builtinsVisible"],
   "skills.root": ["skills", "root"],
   "skills.router_line.enabled": ["skills", "routerLine", "enabled"],
+  "skills.core_leave_out": ["skills", "coreLeaveOut"],
   "onboarding.default_pack.enabled": ["onboarding", "defaultPack", "enabled"],
   "launch.non_interruptive": ["launch", "nonInterruptive"],
   "launch.codex_login_shell": ["launch", "codexLoginShell"],
   "health.context_pressure.warning_percent": ["health", "contextPressure", "warningPercent"],
   "health.context_pressure.critical_percent": ["health", "contextPressure", "criticalPercent"],
   "files.allowlist": ["files", "allowlist"],
+  "files.studio_socket": ["files", "studioSocket"],
   "progress.scan_roots": ["progress", "scanRoots"],
   "ui.preview.refresh_interval_seconds": ["ui", "preview", "refreshIntervalSeconds"],
   "ui.preview.max_pins": ["ui", "preview", "maxPins"],
   "ui.timezone": ["ui", "timezone"],
   "ui.enabled": ["ui", "enabled"],
+  "studio.environment_file": ["studio", "environmentFile"],
   "ui.topology_remote_seats": ["ui", "topologyRemoteSeats"],
   "ui.terminal.max_live_terminals": ["ui", "terminal", "maxLiveTerminals"],
   "ui.preview.default_lines": ["ui", "preview", "defaultLines"],
@@ -870,6 +895,7 @@ const KEY_TO_PATH: Record<ValidKey, string[]> = {
   "policies.claude_compaction.message_inline": ["policies", "claudeCompaction", "messageInline"],
   "policies.claude_compaction.message_file_path": ["policies", "claudeCompaction", "messageFilePath"],
   "policies.claude_compaction.post_restore_audit_instruction": ["policies", "claudeCompaction", "postRestoreAuditInstruction"],
+  "policies.claude_compaction.live_conversation_max_delay_minutes": ["policies", "claudeCompaction", "liveConversationMaxDelayMinutes"],
   "policies.idle_gate_qitem.scan_interval_seconds": ["policies", "idleGateQitem", "scanIntervalSeconds"],
   "policies.idle_gate_qitem.active_wake_interval_seconds": ["policies", "idleGateQitem", "activeWakeIntervalSeconds"],
   "policies.idle_gate_qitem.auto_register": ["policies", "idleGateQitem", "autoRegister"],
@@ -908,6 +934,7 @@ const KEY_TO_PATH: Record<ValidKey, string[]> = {
   "decisions.template_dir": ["decisions", "templateDir"],
   "acp.to": ["acp", "to"],
   "retention.enabled": ["retention", "enabled"],
+  "retention.recaps_keep": ["retention", "recapsKeep"],
   "retention.transitions_days": ["retention", "transitionsDays"],
   "retention.watchdog_days": ["retention", "watchdogDays"],
   "retention.usage_samples_days": ["retention", "usageSamplesDays"],
@@ -1118,7 +1145,8 @@ export function allowedListProblem(key: "daemon.allowed_hosts" | "daemon.allowed
 /**
  * What a saved daemon.allowed_origins value holds that the browser boundary will ignore (twin of the daemon store's). The boundary
  * reads an http(s) entry as written (scheme://host[:port], an optional trailing slash), not as URL parsing repairs it, so an entry
- * such as "https:///me.ts.net" saves but never matches. Said at save, never refused or rewritten (decision-20261208-0053).
+ * such as "https:///me.ts.net" saves but never matches. Said at save, never refused or rewritten: it's a likely typo, not a
+ * reason to stop the save, since the list's other entries still apply and OPENRIG_ALLOWED_ORIGINS can replace the setting.
  */
 export function ignoredOriginEntries(raw: string): string[] {
   return raw.split(",").map((item) => item.trim())
@@ -1191,6 +1219,20 @@ function retryInteger(max: number) {
 }
 
 const KEY_CONSTRAINTS: Partial<Record<ValidKey, (raw: string, coerced: string | number | boolean) => void>> = {
+  "studio.environment_file": (raw) => {
+    // Require sign-in: the managed Studio's door settings. An absolute path, or "" for none (the ordinary local Studio).
+    if (raw.trim() && !isAbsolute(raw.trim())) throw new Error(`Invalid value for studio.environment_file: an absolute path, or "" for none, got "${raw}"`);
+  },
+  "skills.core_leave_out": (raw) => {
+    // Skill folder names, because the daemon moves those folders out of its vendored openrig-core copy.
+    const bad = raw.split(",").map((id) => id.trim()).filter((id) => id && !/^[a-z0-9][a-z0-9-]*$/.test(id));
+    if (bad.length) throw new Error(`Invalid value for skills.core_leave_out: comma-separated openrig-core skill names (e.g. digests), or "" for none; not a skill name: ${bad.join(", ")}`);
+  },
+  "retention.recaps_keep": (raw, value) => {
+    if (!/^\d+$/.test(raw.trim()) || typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+      throw new Error(`Invalid value for retention.recaps_keep: must be an integer >= 0, got "${raw}"`);
+    }
+  },
   "transport.retry_base_ms": retryInteger(120_000),
   "transport.retry_cap_ms": retryInteger(120_000),
   "transport.retry_attempts": retryInteger(20),
@@ -1333,6 +1375,11 @@ const KEY_CONSTRAINTS: Partial<Record<ValidKey, (raw: string, coerced: string | 
       );
     }
   },
+  "policies.claude_compaction.live_conversation_max_delay_minutes": (raw, coerced) => {
+    if (!/^\d+$/.test(raw.trim()) || typeof coerced !== "number" || !Number.isInteger(coerced) || coerced < 0 || coerced > 60) {
+      throw new Error(`Invalid value for policies.claude_compaction.live_conversation_max_delay_minutes: must be an integer in [0, 60] (0 is off), got "${raw}"`);
+    }
+  },
   "snapshots.periodic.interval_seconds": (raw, coerced) => {
     if (!/^-?\d+$/.test((raw ?? "").trim())) {
       throw new Error(
@@ -1451,6 +1498,11 @@ const KEY_CONSTRAINTS: Partial<Record<ValidKey, (raw: string, coerced: string | 
   "decisions.template_dir": (_raw, value) => {
     if (typeof value !== "string" || (value !== "" && (!isAbsolute(value) || value.includes("\0")))) {
       throw new Error("Invalid decisions.template_dir: use an absolute path, or an empty string for the shipped templates only");
+    }
+  },
+  "files.studio_socket": (_raw, value) => {
+    if (typeof value !== "string" || (value !== "" && (!isAbsolute(value) || value.includes("\0")))) {
+      throw new Error("Invalid files.studio_socket: use the absolute path of the Studio Files service's socket, or an empty string for none");
     }
   },
   // rig acp serve's receiver when --to isn't given: a team seat, member@rig, or empty for none.
@@ -1601,6 +1653,7 @@ export class ConfigStore {
       skills: {
         root: v("skills.root") as string,
         routerLine: { enabled: v("skills.router_line.enabled") as boolean },
+        coreLeaveOut: v("skills.core_leave_out") as string,
       },
       onboarding: {
         defaultPack: {
@@ -1615,6 +1668,7 @@ export class ConfigStore {
       },
       files: {
         allowlist: v("files.allowlist") as string,
+        studioSocket: v("files.studio_socket") as string,
       },
       progress: {
         scanRoots: v("progress.scan_roots") as string,
@@ -1664,6 +1718,7 @@ export class ConfigStore {
           messageInline: v("policies.claude_compaction.message_inline") as string,
           messageFilePath: v("policies.claude_compaction.message_file_path") as string,
           postRestoreAuditInstruction: v("policies.claude_compaction.post_restore_audit_instruction") as string,
+          liveConversationMaxDelayMinutes: v("policies.claude_compaction.live_conversation_max_delay_minutes") as number,
         },
         seatScale: {
           enabled: v("policies.seat_scale.enabled") === true,
@@ -1717,6 +1772,7 @@ export class ConfigStore {
       acp: { to: v("acp.to") as string },
       retention: {
         enabled: v("retention.enabled") as boolean,
+        recapsKeep: Number(v("retention.recaps_keep")),
         transitionsDays: v("retention.transitions_days") as number,
         watchdogDays: v("retention.watchdog_days") as number,
         usageSamplesDays: v("retention.usage_samples_days") as number,

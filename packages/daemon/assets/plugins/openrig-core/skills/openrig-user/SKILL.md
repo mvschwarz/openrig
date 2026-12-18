@@ -74,7 +74,8 @@ guard verdicts, QA results, full-tip reviews, multi-item batches. Survives agent
 restarts. Tracked in the daemon SQLite schema. Surfaces in Project / queue views
 + in the destination seat's inbox. Tag with mission / slice / gate / checkpoint
 so future-you (and any peer) can find it. Give the row a `--summary` (its subject, wherever the row is listed)
-and the `project:`, `mission:` and `slice:` tags when it is project work.
+and the `project:`, `mission:` and `slice:` tags when it is project work. Title finished work by what it produced, in
+the person's words, never by its ids.
 
 Body discipline: substantive bodies go through **`--body-file <path>`** (or `-` for stdin) — the
 purpose-built, corruption-safe surface (it kills the backtick-shell-corruption class for multi-line
@@ -311,6 +312,11 @@ The command additively creates any missing canonical entries and preserves
 every existing one; only a complete six-entry scaffold is a no-op. Run
 `rig workspace validate /path/to/new/workspace --json` after to confirm the
 contract holds.
+
+### Standing or recurring work (a service)
+
+A daily digest or a weekly report is a service, not a mission that ends: a mission folder with `workshape: service`, an
+owner seat, a runbook and a `periodic-reminder` clock. The `running-a-service` skill sets one up, with the exact commands.
 
 ### Create a workflow inside an existing workspace
 

@@ -10,11 +10,16 @@ import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { CodexRuntimeAdapter } from "../src/adapters/codex-runtime-adapter.js";
 import { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
 import { CodexResumeAdapter } from "../src/adapters/codex-resume.js";
-import { operationalLaunchArgs } from "../src/adapters/kernel-authority.js";
+import { operationalLaunchArgs, teamRosterEditRules } from "../src/adapters/kernel-authority.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
 import { codexCommandResumeToken } from "../src/domain/native-process-lineage.js";
 import type { NodeBinding, RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
+import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 
 const dbs: ReturnType<typeof createFullTestDb>[] = [];
 afterEach(() => { for (const db of dbs.splice(0)) db.close(); vi.unstubAllEnvs(); });
@@ -206,5 +211,58 @@ describe("team launch permission defaults", () => {
     expect(operationalLaunchArgs("claude-code", { teamPermissionDefault: true, permissionMode: "plan" } as any)).toEqual([]);
     const choice = { teamPermissionDefault: true, launchPosture: "full_bypass", nonInterruptive: true } as any;
     expect(operationalLaunchArgs("claude-code", choice)).toEqual(["--settings", '{"skipDangerousModePermissionPrompt":true}']);
+  });
+  // A starter or factory lead writes its team's roster (<workspace.root>/rosters/<rig>.json) with its file tool at first start, as
+  // its guidance says. The launch itself adds that rule (teamRosterEditRules, #4806): the roster folder's JSON files, as Claude
+  // Code's absolute-path rule (//path; Edit covers Write), on the team default only. It replaced this line's wider folder rule in
+  // the team's settings list, so those settings carry no Edit or Write rule of their own.
+  it("a team's Claude seats may write the team roster under workspace.root, and only there", () => {
+    vi.stubEnv("OPENRIG_WORKSPACE_ROOT", "/w/space");
+    const allow = (choice: Record<string, unknown>) => {
+      const args = operationalLaunchArgs("claude-code", { managedCompaction: false, ...choice } as any);
+      return (JSON.parse(args[args.indexOf("--settings") + 1]!) as { permissions: { allow: string[] } }).permissions.allow;
+    };
+    const team = allow({ teamPermissionDefault: true, launchPosture: "floor" });
+    expect(team.filter((rule) => /^(Edit|Write)\b/.test(rule))).toEqual([]);
+    expect(teamRosterEditRules({ teamPermissionDefault: true, launchPosture: "floor" } as any, "/w/space")).toEqual(["Edit(//w/space/rosters/*.json)"]);
+    // The kernel keeps its own unscoped Edit and Write, without the team's rule.
+    expect(teamRosterEditRules({ kernelAuthority: true } as any, "/w/space")).toEqual([]);
+  });
+  // Press on by default: an installed Press duty runs through the bundled digests script's own writer
+  // operations without a prompt each time. Exactly the daily post's and the front page's draft and write, by the vendored
+  // plugin's absolute path, beside the roster rule; never node itself or a wildcard command.
+  it("a team's Claude seats may draft and write the Press with the bundled digests script, and nothing wider", () => {
+    const home = mkdtempSync(join(tmpdir(), "press-allow-"));
+    vi.stubEnv("OPENRIG_HOME", home);
+    vi.stubEnv("OPENRIG_WORKSPACE_ROOT", "/w/space");
+    const plugin = join(home, "plugins", "openrig-core");
+    mkdirSync(join(plugin, ".claude-plugin"), { recursive: true });
+    writeFileSync(join(plugin, ".claude-plugin", "plugin.json"), "{}");
+    const allow = (choice: Record<string, unknown>) => {
+      const args = operationalLaunchArgs("claude-code", { managedCompaction: false, ...choice } as any);
+      return (JSON.parse(args[args.indexOf("--settings") + 1]!) as { permissions: { allow: string[] } }).permissions.allow;
+    };
+    const team = () => allow({ teamPermissionDefault: true, launchPosture: "floor" });
+    const press = (rules: string[]) => rules.filter((rule) => rule.includes("digests.mjs"));
+    // Digests left out (skills.core_leave_out): no script, no rule.
+    expect(press(team())).toEqual([]);
+    const script = join(plugin, "skills", "digests", "scripts", "digests.mjs");
+    mkdirSync(join(plugin, "skills", "digests", "scripts"), { recursive: true });
+    writeFileSync(script, "");
+    const ops = ["draft post", "write post", "draft journal", "write journal", "draft front-page", "write front-page"];
+    // Each operation with its arguments (the duty's `draft post --pod dev`) and bare, as a lead runs one by hand.
+    const expected = [...new Set([script, realpathSync(script)])].flatMap((at) => ops.flatMap((op) => [`Bash(node ${at} ${op})`, `Bash(node ${at} ${op} *)`]));
+    expect(press(team())).toEqual(expected);
+    // Nothing wider: no rule for node itself, as either spelling.
+    expect(team().filter((rule) => ["Bash(node:*)", "Bash(node *)", "Bash(node)"].includes(rule))).toEqual([]);
+    // The roster rule comes with the launch now (teamRosterEditRules), not this list; the kernel's list is its own.
+    expect(team().filter((rule) => /^(Edit|Write)\b/.test(rule))).toEqual([]);
+    expect(allow({ kernelAuthority: true }).filter((rule) => expected.includes(rule))).toEqual([]);
+    // The session hook leaves these to Claude's own rules (no ask), as it does any other command it doesn't list.
+    const hook = createRequire(import.meta.url)(fileURLToPath(new URL("../assets/claude-team-permissions.cjs", import.meta.url)));
+    const command = `node ${script} draft post > draft.json`;
+    expect(hook.decide(command, hook.teamPolicy(command, {}, () => false))).toBeUndefined();
+    const bare = `node ${script} draft post`;
+    expect(hook.decide(bare, hook.teamPolicy(bare, {}, () => false))).toBeUndefined();
   });
 });

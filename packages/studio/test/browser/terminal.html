@@ -1,0 +1,9 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Agents: a real terminal</title>
+<link rel="stylesheet" href="/web/kit/tokens.css"><link rel="stylesheet" href="/web/kit/components.css"><link rel="stylesheet" href="/web/shell/studio.css">
+<style>body { margin: 0; } #main { width: 1100px; height: 760px; overflow: auto; display: flex; flex-direction: column; }</style></head>
+<body><div id="main" class="vmain"></div>
+<!-- One agent's Terminal tab (xterm.js) drawn by the Agents place against a fake ctx and a fake terminal socket whose bytes the
+     harness scripts; terminal.mjs's window.harness runs the checks (the gate) and opens scenarios for the screenshot spec. No daemon. -->
+<script type="module" src="./terminal.mjs"></script>
+</body></html>

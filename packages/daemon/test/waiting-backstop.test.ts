@@ -222,15 +222,17 @@ describe("waiting face names the next action the existing ladder can actually ta
     expect(view(row.qitemId).nextBackstop).toMatchObject({ mechanism: "UNVERIFIED: no timed backstop", dueAt: null });
   });
 
-  it("does not promise a transition wake for a custom blocker that already finished", async () => {
+  it("refuses a park on a custom blocker that already finished, and a row parked on one earlier promises no transition wake", async () => {
     const blocker = await queue.create({ qitemId: "finished-blocker", sourceSession: "owner@rig", destinationSession: "healthy@rig", body: "Finished dependency", nudge: false });
     await queue.update({ qitemId: blocker.qitemId, actorSession: "healthy@rig", state: "done", closureReason: "no-follow-on" });
     const row = await queue.create({ sourceSession: "owner@rig", destinationSession: "worker@rig", body: "Wait for dependency", nudge: false });
-    await queue.update({ qitemId: row.qitemId, actorSession: "worker@rig", state: "blocked", blockedOn: blocker.qitemId });
+    // #4868: a custom id is looked up like a qitem- id, so the park on the finished row is refused.
+    expect(() => queue.update({ qitemId: row.qitemId, actorSession: "worker@rig", state: "blocked", blockedOn: blocker.qitemId }))
+      .toThrow(expect.objectContaining({ code: "blocker_not_live" }));
+    // A row parked on it before that check still reads with no timed backstop.
+    db.prepare("UPDATE queue_items SET state = 'blocked', blocked_on = ? WHERE qitem_id = ?").run(blocker.qitemId, row.qitemId);
     expect(view(row.qitemId).blocker).toEqual({ ref: blocker.qitemId, owner: "healthy@rig", state: "done" });
     expect(view(row.qitemId).nextBackstop).toMatchObject({ mechanism: "UNVERIFIED: no timed backstop", dueAt: null });
-    await queue.update({ qitemId: row.qitemId, actorSession: "worker@rig", state: "blocked", blockedOn: blocker.qitemId, wakeAfterSeconds: 600 });
-    expect(view(row.qitemId).nextBackstop.mechanism).toMatch(/^watchdog:/);
   });
 
   it("#2739: a claimed row parked with no wake reads as having no timed backstop, and a later wake on the same blocker arms one it shows", async () => {

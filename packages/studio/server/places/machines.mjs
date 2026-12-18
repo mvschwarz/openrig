@@ -1,0 +1,408 @@
+// Machines: the place server for the other machines this Studio steers (/api/places/machines/*).
+// One account's Studio shows all of the account's machines.
+//
+// Home's Core keeps the list: its host registry (GET /api/hosts), one entry per machine it paired (a hosted machine) or was given by
+// address (the person's own computer on their tailnet). A machine's agents come through Core's read-through: GET /api/ps?host=<id> and
+// /api/rigs/<rigId>/nodes?host=<id>. Core forwards only allowlisted GET reads (domain/hosts/read-through.ts), with the bearer kept
+// daemon-side; this server adds two rules of its own:
+//   - the host id is checked against home's own registry before any read, and is never passed through raw;
+//   - only an id, a name (from the entry's notes when one was written, else the id), whether Core can reach the machine (and relay its
+//     terminal), and its own page (an https origin parsed from the entry's notes) leave this server. No address, bearer pointer or other note does.
+// Reads only. Work for another machine's agent goes through the lead for now (Core's queue create forwards with hostId); Studio itself
+// makes no new write.
+//   GET /            { machines: [{ id, name, reach, terminal?: true, terminalReason? }] }   (or { machines: [], why })
+//   GET /<id>/agents { machine: { id, name, page?, ssh?, terminal? }, agents: [...], services?: [...], unreadRigs?, readAt?, why? }
+import { readFileSync, writeFileSync, renameSync, mkdirSync } from "node:fs";
+import path from "node:path";
+import { pairedNameOf } from "../../web/places/agents/names.mjs";   // one name per machine, as the Agents tree shows it
+import { promptCommandOf, promptProgramOf } from "./lib/prompt-command.mjs";
+const HOST_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const SEAT = /^[^\s@]{1,120}@[^\s@]{1,120}$/;
+// The machine's own page (an added machine has its own page, with Accounts, behind the same OpenRig sign-in), as
+// it's written into home's host entry notes ('page https://<host>'). An https origin only; anything else is no page.
+const PAGE = /(?:^|; )page (https:\/\/[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::\d{1,5})?)(?=$|[;\s])/;
+export const pageOf = (notes) => { const m = PAGE.exec(String(notes ?? "")); return m ? m[1] : null; };
+// How a person reaches the machine's shell: the operator's own connection command, as written into the same notes ('ssh …' up to the next
+// ';', options included, e.g. 'ssh -p 2222 ubuntu@box-02'). It's shown as text for the person to run, never run here. The first half of the
+// exact step a page prints where this Studio can't do it yet; the seat's attach command is the second. Core's registry holds only the
+// daemon's address, so without the note the page names the machine and nothing is derived from that address or a name.
+// An operator's real command runs long (several -o options run to a few hundred characters), so up to 600.
+const SSH = /(?:^|; )(ssh [^;\x00-\x1f\x7f]{1,600}?)\s*(?=$|;)/;
+export const sshOf = (notes) => { const m = SSH.exec(String(notes ?? "")); return m ? stepText(m[1], 600) : null; };
+/** A command a page prints for a person to paste: no control or invisible format characters (\p{Cf}: zero-width and direction marks), so
+ *  what's shown is what pastes. @param {unknown} v @param {number} max */
+export const stepText = (v, max = 300) => { if (typeof v !== "string") return null; const t = v.replace(/[\x00-\x1f\x7f]|\p{Cf}/gu, "").trim(); return t && t.length <= max ? t : null; };   // never cut: a cut command pastes wrong
+// The machine's person-facing name, as written into the same notes ('name <label>': the label its
+// machine page shows). Core's host entry has no name field, so without it the id is the name. Plain text only, up to 60 characters; it's
+// drawn as text, never markup.
+const NAME = /(?:^|; )name ([^;\x00-\x1f\x7f]{1,60})(?=$|;)/;
+// A machine with no name note reads "Unnamed machine" (one name per thing): never its raw id, which stays the key and
+// shows only as its own detail ('ID').
+export const UNNAMED_MACHINE = "Unnamed machine";
+export const nameOf = (notes) => { const m = NAME.exec(String(notes ?? "")); const n = m ? m[1].trim() : ""; return n || null; };
+// The directory's Hosted records and every network Core holds a directory for, kept on the list's value under symbols (JSON never sends them).
+const HOSTED = Symbol("hosted directory records"), NETS = Symbol("directory networks");
+/** The network's Hosted machines by name. When Core holds directories for several networks and the one this Studio shows is among them,
+ *  only that network's (a Mac in network A, with a Hosted machine, and B, without, named A's on B too); otherwise all of them.
+ *  @param {{ net: string | null, name: string }[]} recs @param {Set<string>} nets @param {string | null} desk */
+export const hostedNames = (recs, nets, desk) => {
+  const pick = desk && nets.size > 1 && nets.has(desk) ? recs.filter((x) => x.net === desk) : recs;
+  return [...new Set(pick.map((x) => x.name))].slice(0, 10);
+};
+export const LIST_MS = 15_000;          // home's list is reused this long (Core probes each machine on every list read)
+export const AGENTS_MS = 15_000;        // a machine's agents are reused this long (5 s missed on every tab switch; the list is 15 s too)
+export const NAME_RETRY_MS = 60_000;   // names(): a background read of an unnamed machine's agents is tried again after this
+export const KEEP_MS = 10 * 60_000;     // a machine that can't be read shows its last good agents this long, marked with when
+const MAX_MACHINES = 20, MAX_RIGS = 50, MAX_AGENTS = 300, AT_ONCE = 4;
+export const WORDS = {
+  list: "Your other machines couldn't be listed just now. Check again in a moment.",
+  unknown: "That machine isn't connected to your Studio.",
+  unreachable: (name) => `${name} couldn't be reached just now.`,
+  lastSeen: (name) => `${name} couldn't be reached just now. These are its agents as last seen.`,
+  // A paired machine's Terminal: the host's plain refusals before it opens anything.
+  noTerminal: (name) => `${name}'s terminals can't be opened from this Studio.`,
+  notNow: (name) => `That agent isn't on ${name} now.`,
+};
+// A paired machine's Terminal (Core's relay): GET /api/hosts says per machine whether Core can relay its terminal
+// (terminal: true) or why not (terminalReason, in the same words as the relay's close codes). Only these words pass; an older Core has no
+// field at all, which reads as no terminal.
+export const TERMINAL_REASONS = Object.freeze(["ssh-only", "refused", "credential", "unavailable", "invalid-entry"]);   // + invalid-entry
+const terminalOf = (h) => (h.terminal === true ? { terminal: true } : TERMINAL_REASONS.includes(h.terminalReason) ? { terminalReason: h.terminalReason } : {});
+const enc = encodeURIComponent;
+const str = (v, max = 200) => (typeof v === "string" && v ? v.slice(0, max) : null);
+
+/** A Core node's state in the words the Agents place uses (its stateWord). Anything else is unknown, never guessed. */
+export function nodeState(n) {
+  if (n?.intentionallyStopped === true) return "stopped";
+  const s = n?.sessionStatus;
+  return s === "running" || s === "detached" || s === "starting" ? s : s === "exited" || s === "failed" ? "exited" : "unknown";
+}
+
+// A lead whose Claude wasn't signed in read "Idle", since only the session and the activity were read.
+// Core holds a seat whose startup waits on a person (a sign-in, a trust or approval prompt) as startupStatus 'attention_required', with
+// its reason in latestError ('Startup requires attention: <reason>', node-inventory getLatestError), while its activity can still read
+// idle. Such a seat is waiting at a prompt (the Agents place's needs-input), never Idle. A fresh hosted lead can also have finished
+// startup while Core reports needsAttention + provider_auth_error; that is sign-in evidence too.
+// It's a sign-in only in Core's own words for one: Codex's login prompt ('Codex needs you to sign in …', as host.mjs aboutOf reads it),
+// Claude's ('… cannot continue until the user logs in.'), and Codex's refused token ('… must sign in again …'). Never Claude's own wording.
+const CORE_SIGNIN = { codex: /Codex needs you to sign in|must sign in again/i, "claude-code": /cannot continue until the user logs in/i };
+const SIGNIN_APP = { "claude-code": "claude", codex: "codex" };   // web/places/agents/signin-banner.mjs SIGNIN_HINT's keys
+// A provider_auth_error also occurs on a never-signed-in machine. It proves a sign-in is needed, not that one existed. The local host
+// combines coreAuthError with the Sign in app's account evidence. Codex's refused-token words themselves prove an earlier credential.
+const SIGNIN_LOST = { codex: /must sign in again/i };
+export function startupOf(n) {
+  forgetAnsweredIfClear(n);
+  if (n?.needsAttention === true && n.agentActivity?.reason === "provider_auth_error") {
+    answered.delete(answeredKey(n));   // signed out again: an earlier answer no longer holds
+    const app = SIGNIN_APP[n.runtime] ?? null;
+    // When Core saw it (the StopFailure's eventAt; sampledAt is only when it was read): a sign-in made after it can't have stopped working
+    // (the error lasts until the agent's next turn, past a first sign-in).
+    const at = typeof n.agentActivity.eventAt === "string" && !Number.isNaN(Date.parse(n.agentActivity.eventAt)) ? n.agentActivity.eventAt : null;
+    return { needsInput: app ? "sign_in" : "startup", signinNeeded: app, coreAuthError: !!app, ...(app && at ? { signinErrorAt: at } : {}) };
+  }
+  if (n?.startupStatus !== "attention_required") return null;
+  const err = String(n.latestError ?? ""), app = CORE_SIGNIN[n.runtime]?.test(err) ? SIGNIN_APP[n.runtime] ?? null : null;
+  // A startup sign-in the agent has since answered isn't a sign-in any more (contextPendingOf says what's left).
+  if (app && answeredSince(n)) return null;
+  return { needsInput: app ? "sign_in" : "startup", signinNeeded: app, signinLost: !!app && !!SIGNIN_LOST[n.runtime]?.test(err) };
+}
+/** A seat that started without its setup notes. Its startup was held at Claude's or Codex's sign-in (Core's own words), the person signed in,
+ *  and it has answered since (answeredSince). But Core doesn't deliver the startup context it held back, so it stays
+ *  attention_required and the seat works without it. So it isn't signed out, and it isn't fine: { continuable, why? }, where
+ *  continuable is Core's own startupContinuable (its continue delivers the held startup to the same conversation). null otherwise. Retire
+ *  with the sign-in rule once Core delivers the context itself after the sign-in. @param {any} n */
+export function contextPendingOf(n) {
+  if (n?.startupStatus !== "attention_required") return null;
+  const app = CORE_SIGNIN[n.runtime]?.test(String(n.latestError ?? "")) ? SIGNIN_APP[n.runtime] ?? null : null;
+  if (!app || !answeredSince(n)) return null;
+  const why = typeof n.startupContinuableReason === "string" ? n.startupContinuableReason.replace(/[\x00-\x1f]/g, " ").trim().slice(0, 200) : "";
+  // Core's own startupContinuable where it reports it; a Core without the field (0.7.29) offers the continue in its error text only when the
+  // held startup is the one to continue ("rig seat continue"; a staged paste names a fresh launch instead, which isn't this).
+  const continuable = "startupContinuable" in n ? n.startupContinuable === true : /\brig seat continue\b/.test(String(n.latestError ?? ""));
+  return { continuable, ...(why ? { why } : {}) };
+}
+// Once answered, a startup sign-in stays answered. Core ages a hook record out after 5 minutes (AGENT_ACTIVITY_FRESHNESS_MS): it's then
+// served stale (state unknown, reason stale_runtime_hook, its rawEvent and eventAt kept) or replaced by a pane or motion reading, so the
+// completed turn isn't visible again until the agent's next one. What Studio saw is remembered per seat and startup attention (its error
+// text, and its session start where Core reports one). A new auth failure (needsAttention + provider_auth_error, startupOf's first
+// rule) wins whatever is remembered, and the memory goes when Core's startup attention clears.
+const ANSWERED_MAX = 500;
+const answered = new Map();   // `${nodeId}\n${rigId}\n${seat}\n${latestError}\n${sessionStartedAt}` -> when it was seen answered
+// Scoped to the node itself (Core's nodeId and rigId, unique per machine): two machines' seats of one name (two Hosted boxes'
+// workshop-lead@hosted on one network) never share an answer or forget each other's.
+const nodeScope = (/** @type {any} */ n) => `${String(n?.nodeId ?? "")}\n${String(n?.rigId ?? "")}\n${String(n?.canonicalSessionName ?? n?.sessionName ?? "")}\n`;
+const answeredKey = (/** @type {any} */ n) => `${nodeScope(n)}${String(n?.latestError ?? "")}\n${String(n?.sessionStartedAt ?? "")}`;
+/** Tests: forget what was seen. */
+export const _forgetAnswered = () => answered.clear();
+/** Whether this seat's startup sign-in is answered: Core's own hook record shows a completed turn in this session (a Stop or
+ *  PostToolBatch from the runtime hook, not a provider auth failure, newer than the session's start where Core reports it, fresh or aged out
+ *  by time alone, never another occupant's), or Studio saw one earlier for this same startup attention. @param {any} n */
+export function answeredSince(n) {
+  const a = n?.agentActivity, key = answeredKey(n), seat = !!(n?.canonicalSessionName ?? n?.sessionName);
+  if (a?.reason === "provider_auth_error") { answered.delete(key); return false; }
+  const aged = a?.stale === true && a.reason === "stale_runtime_hook";   // only time made it stale; never a generation mismatch
+  const turn = !!a && a.evidenceSource === "runtime_hook" && (a.stale !== true || aged) && (a.rawEvent === "Stop" || a.rawEvent === "PostToolBatch");
+  const at = Date.parse(String(a?.eventAt ?? "")), start = Date.parse(String(n?.sessionStartedAt ?? ""));
+  if (turn && Number.isFinite(at) && (!Number.isFinite(start) || at > start)) {
+    if (seat) { answered.delete(key); answered.set(key, Date.now()); if (answered.size > ANSWERED_MAX) answered.delete(answered.keys().next().value); }
+    return true;
+  }
+  return seat && answered.has(key);
+}
+/** A seat whose startup attention is over: what Studio remembered of its answer goes. @param {any} n */
+export function forgetAnsweredIfClear(n) { if (n?.startupStatus !== "attention_required") { const p = nodeScope(n); for (const k of answered.keys()) if (k.startsWith(p)) answered.delete(k); } }
+
+/** One service of another machine (a terminal or infrastructure node, Core's nodeKind 'infrastructure'): shown in the Agents tree as a
+ *  service, never counted, listed or asked, so the tree matches the network's (the kit's kind service). @param {any} n @param {string} machineId */
+export function serviceOf(n, machineId) {
+  if (!n || typeof n !== "object" || n.nodeKind !== "infrastructure") return null;
+  const seat = str(n.canonicalSessionName, 241); if (!seat || !SEAT.test(seat)) return null;
+  const [name, rig] = seat.split("@");
+  return { id: `m:${machineId}:${seat}`, seat, name, rig: str(n.rigName) ?? rig,
+    pod: Object.prototype.hasOwnProperty.call(n, "podNamespace") ? str(n.podNamespace, 80) ?? "" : (str(n.logicalId) ?? "").split(".")[0], state: nodeState(n) };
+}
+
+/** One agent of another machine, from its Core node (NodeInventoryEntry). Infrastructure nodes (serviceOf) and nodes with no session aren't agents. */
+/** One Core's address, for telling one machine added twice from two machines: scheme, host and port, lowercased. @param {unknown} url */
+export function addressKey(url) {
+  if (typeof url !== "string" || !url) return null;
+  try { const u = new URL(url); return `${u.protocol}//${u.host}`.toLowerCase(); } catch { return null; }
+}
+
+export function agentOf(n, machineId) {
+  if (!n || typeof n !== "object" || n.nodeKind === "infrastructure") return null;
+  const seat = str(n.canonicalSessionName, 241); if (!seat || !SEAT.test(seat)) return null;
+  const [name, rig] = seat.split("@");
+  // A seat whose session isn't running there (stopped, exited, detached) keeps Core's last startup state (a sign-in it waited on, say), but
+  // nothing waits on it now: no sign-in or startup prompt is reported for it, so Sign-ins and Needs you don't count it.
+  const st = nodeState(n), startup = st === "stopped" || st === "exited" || st === "detached" ? null : startupOf(n);
+  return { id: `m:${machineId}:${seat}`, seat, name, rig: str(n.rigName) ?? rig, app: str(n.runtime, 40), pod: Object.prototype.hasOwnProperty.call(n, "podNamespace") ? str(n.podNamespace, 80) ?? "" : (str(n.logicalId) ?? "").split(".")[0],
+    state: st, model: str(n.model, 80), role: str(n.role, 80),
+    // The seat's own attach command on its machine, as Core gives it (rig ps): the exact step a page prints where Studio can't do it yet.
+    attach: stepText(n.tmuxAttachCommand, 300),
+    // Core's own activity and when it last moved, for Everything's states (working, idle, needs-input; 'Idle since …').
+    // Core's ARBITRATED activity (activityState.display), as home's own roster reads it (host aboutOf), never the raw agentActivity sample,
+    // which goes 'unknown' when its hook is stale (seen: display idle, agentActivity unknown/stale_runtime_hook).
+    activity: startup ? "needs-input" : ["working", "idle", "needs-input", "unknown"].includes(n.activityState?.display) ? n.activityState.display : null,
+    needsInput: startup ? startup.needsInput : typeof n.activityState?.needsInput?.reason === "string" ? n.activityState.needsInput.reason.slice(0, 40) : null,
+    promptCommand: startup ? null : promptCommandOf(n),   // what a Codex approval asks to run (prompt-command.mjs), for Needs you's card
+    promptProgram: startup ? null : promptProgramOf(n),   // the program a Claude prompt names (its arguments hidden)
+    signinNeeded: startup?.signinNeeded ?? null, signinLost: startup?.signinLost === true, ...(startup?.signinErrorAt ? { signinErrorAt: startup.signinErrorAt } : {}),
+    ...((cp) => (cp ? { contextPending: cp } : {}))(contextPendingOf(n)),
+    lastActivity: [n.lastActivityAt, n.lastActivity].find((v) => typeof v === "string" && !Number.isNaN(Date.parse(v))) ?? null };
+}
+
+export function createMachines({ now = Date.now, keepFile = null } = {}) {
+  let list = null, listFlight = null;
+  const byMachine = new Map(), flights = new Map(), nameTried = new Map();   // nameTried: when names() last started a background read
+
+  // One machine, one name. A name the person gave always wins, in every state: a machine linked without Tailscale
+  // is linked under the name they typed (its entry id). Where nobody typed one, the rule (Core's name or the entry note's, else its one
+  // rig, else the id) is taken once, the first time it gives more than the id, and kept, so a machine's name never changes because its
+  // link is down. Kept in <dataDir>/machine-names.json across restarts; Forget drops it.
+  const given = new Set();
+  // A name Core or the entry note gave is kept for good; a fallback (its one rig) is kept only until such a name arrives, so
+  // two machines running one 'kernel' rig don't share a name once Core names them.
+  const fallback = new Set();
+  let keepPath = keepFile, kept = /** @type {Map<string, string> | null} */ (null);
+  const keptNames = () => {
+    if (kept) return kept;
+    kept = new Map();
+    try {
+      const j = keepPath ? JSON.parse(readFileSync(keepPath, "utf8")) : null;
+      for (const [k, v] of Object.entries(j?.names ?? {})) if (HOST_ID.test(k) && typeof v === "string" && v.trim()) kept.set(k, v.trim().slice(0, 60));
+      for (const k of Array.isArray(j?.fallback) ? j.fallback : []) if (kept.has(k)) fallback.add(k);
+    } catch { /* none kept yet */ }
+    return kept;
+  };
+  const saveKept = () => {
+    if (!keepPath || !kept) return;
+    try {
+      mkdirSync(path.dirname(keepPath), { recursive: true });
+      const tmp = `${keepPath}.tmp`;
+      writeFileSync(tmp, `${JSON.stringify({ names: Object.fromEntries(kept), ...(fallback.size ? { fallback: [...fallback] } : {}) }, null, 1)}\n`, { mode: 0o600 });
+      renameSync(tmp, keepPath);
+    } catch { /* kept for this run only */ }
+  };
+  const useKeepFile = (/** @type {string | null} */ f) => {
+    if (!f || f === keepPath) return;
+    const mem = kept; keepPath = f; kept = null;
+    if (mem?.size) { const k = keptNames(); let added = false; for (const [id, n] of mem) if (!k.has(id)) { k.set(id, n); added = true; } if (added) saveKept(); }
+  };
+  /** The machine's one name. keep: this read may fix it (a name Core or the entry note gave, or a fresh read of its agents). */
+  const nameFor = (/** @type {{ id: string, name?: string, unnamed?: boolean }} */ m, /** @type {any[] | undefined} */ agentList, keep = false) => {
+    if (given.has(m.id)) return m.id;
+    const k = keptNames().get(m.id), core = !m.unnamed && m.name ? m.name : null;
+    // A name from Core (or the entry note) wins, and is kept: a machine renamed on its own Core shows its new name. The kept
+    // name stands only while Core gives none (its link is down, or it reports no name).
+    if (core) { if (keep && (k !== core || fallback.has(m.id))) { keptNames().set(m.id, core); fallback.delete(m.id); saveKept(); } return core; }
+    if (k) return k;
+    const live = pairedNameOf(null, m.id, agentList);
+    if (keep && live !== m.id) { keptNames().set(m.id, live); fallback.add(m.id); saveKept(); }
+    return live;
+  };
+
+  async function machines(daemon) {
+    if (list && now() - list.at < LIST_MS) return list.value;
+    return (listFlight ??= (async () => {
+      const r = await daemon("/api/hosts").catch(() => ({ status: 0, body: null }));
+      // A failed read isn't kept: the next one asks again. The machines last listed still answer their own agents' reads (below).
+      if (r.status !== 200 || !Array.isArray(r.body?.hosts)) return { machines: [], why: WORDS.list };
+      // Only http entries and machines that dial in: Core's read-through refuses an SSH-declared host. 'local' is Core's own name for this machine.
+      const seen = new Set(), seenAt = new Set(), out = [];
+      for (const h of r.body.hosts) {
+        // A machine that dials this home in (transport: reverse) reads through the same routes, over its channel.
+        if (!h || (h.transport !== "http" && h.transport !== "reverse") || typeof h.id !== "string" || !HOST_ID.test(h.id) || h.id === "local" || seen.has(h.id)) continue;
+        const page = pageOf(h.notes);
+        // Core's own name for the machine (hosts[].name, its configured name, else its hostname, else its rig; null when unknown),
+        // first; then the entry note; then the tree's fallback (names.mjs pairedNameOf) where a page needs one. Two Cores on one box
+        // share a hostname: they're told apart below.
+        // A Core name that's only the entry's own id (Core fell back to it) is no name: the note's name wins then (a machine
+        // read "Unnamed machine" though its note named it).
+        const coreName = typeof h.name === "string" ? h.name.replace(/[\x00-\x1f\x7f]/g, "").trim().slice(0, 60) : "";
+        const name = coreName && coreName !== h.id ? coreName : nameOf(h.notes) ?? (coreName || null);
+        // The same Core added twice (one address under two entries) is one machine: listed once, under its first entry.
+        const at = h.transport === "http" ? addressKey(h.url) : null;
+        if (at && seenAt.has(at)) continue;
+        if (at) seenAt.add(at);
+        const link = h.transport === "reverse" && ["connected", "down", "refused", "never-connected"].includes(h.link?.state) ? { link: h.link.state } : {};
+        if (h.transport === "reverse") given.add(h.id); else given.delete(h.id);
+        const shown = nameFor({ id: h.id, name: name ?? undefined, unnamed: !name }, byMachine.get(h.id)?.value.agents, !!name);
+        const named = given.has(h.id) || shown !== h.id;
+        const ssh = sshOf(h.notes);
+        seen.add(h.id); out.push({ id: h.id, name: named ? shown : UNNAMED_MACHINE, ...(named ? {} : { unnamed: true }), reach: h.status === "reachable" || h.status === "unreachable" ? h.status : "unknown", ...(page ? { page } : {}), ...(ssh ? { ssh } : {}), ...terminalOf(h), ...link,
+          // The machine's own id as its network's directory names it (Core's machineId: the id it declared, learned or reports over its
+          // link), so the network's entry for the same computer joins this one and it's listed once (web locations.mjs).
+          ...(typeof h.machineId === "string" && HOST_ID.test(h.machineId) ? { machineId: h.machineId } : {}) });
+        if (out.length >= MAX_MACHINES) break;
+      }
+      // Two machines that would read alike (two Cores on one box, both named by its hostname) are told apart by their entry ids.
+      const count = new Map();
+      for (const m of out) if (!m.unnamed) count.set(m.name.toLowerCase(), (count.get(m.name.toLowerCase()) ?? 0) + 1);
+      for (const m of out) if (!m.unnamed && (count.get(m.name.toLowerCase()) ?? 0) > 1 && m.name !== m.id) m.name = `${m.name} (${m.id})`;
+      // The network's Hosted machines, as Core's machine directory lists them on /api/hosts (directory records of kind "hosted"; Core keeps
+      // no route addresses, so names only): a self-hosted Studio's add page points to the Hosted route with them.
+      const dirs = r.body.hosts.flatMap((h) => (Array.isArray(h?.directory) ? h.directory.filter((d) => d && typeof d === "object").map((d) => ({ h, d })) : []));
+      const nets = new Set(dirs.map(({ d }) => d.networkId).filter((n) => typeof n === "string" && n));
+      const recs = dirs.filter(({ d }) => d.kind === "hosted").map(({ h, d }) => ({ net: typeof d.networkId === "string" ? d.networkId : null, name: String(d.displayName || h.name || "").trim() })).filter((x) => x.name);
+      const hostedInNetwork = hostedNames(recs, nets, null);
+      const value = { machines: out, ...(hostedInNetwork.length ? { hostedInNetwork } : {}), [HOSTED]: recs, [NETS]: nets };
+      list = { at: now(), value };
+      return value;
+    })().finally(() => { listFlight = null; }));
+  }
+
+  async function readAgents(daemon, m) {
+    const q = `host=${enc(m.id)}`;
+    const ps = await daemon(`/api/ps?${q}`).catch(() => ({ status: 0, body: null }));
+    if (ps.status !== 200 || !Array.isArray(ps.body)) return null;
+    const rigs = ps.body.filter((e) => e && typeof e.rigId === "string" && e.rigId).slice(0, MAX_RIGS);
+    const groups = new Array(rigs.length); let next = 0;
+    await Promise.all(Array.from({ length: Math.min(AT_ONCE, rigs.length) }, async () => {
+      while (next < rigs.length) {
+        const i = next++;
+        const r = await daemon(`/api/rigs/${enc(rigs[i].rigId)}/nodes?${q}`).catch(() => ({ status: 0, body: null }));
+        groups[i] = r.status === 200 && Array.isArray(r.body) ? r.body : null;
+      }
+    }));
+    const agents = [], services = [], ids = new Set();
+    for (const nodes of groups) for (const n of nodes ?? []) {
+      const s = serviceOf(n, m.id);
+      if (s) { if (!ids.has(s.id) && services.length < MAX_AGENTS) { ids.add(s.id); services.push(s); } continue; }
+      const a = agentOf(n, m.id); if (!a || ids.has(a.id)) continue;
+      ids.add(a.id); agents.push(a); if (agents.length >= MAX_AGENTS) break;
+    }
+    const unreadRigs = rigs.filter((_, i) => groups[i] === null).map((e) => str(e.rigName) ?? str(e.name) ?? e.rigId.slice(0, 80));
+    return { agents, ...(services.length ? { services } : {}), ...(unreadRigs.length ? { unreadRigs } : {}) };
+  }
+
+  async function agents(daemon, id) {
+    const { machines: ms, why } = await machines(daemon);
+    const m = ms.find((x) => x.id === id);
+    if (!m) return { status: why ? 503 : 404, body: { ok: false, why: why ?? WORDS.unknown } };
+    const kept = byMachine.get(id);
+    // A machine Core names nowhere gets the Agents tree's own fallback (names.mjs pairedNameOf: its one rig, else its id), so its page,
+    // its outage line and its terminal's words name it as the tree does, never "Unnamed machine" or "That machine".
+    // Its shell connection too (ssh, from the entry's notes): the agent page's exact step reads this machine object, never the list's.
+    const machineOf = (/** @type {any[] | undefined} */ list, keep = false) => ({ id: m.id, name: nameFor(m, list, keep), ...(m.page ? { page: m.page } : {}), ...(m.ssh ? { ssh: m.ssh } : {}), ...terminalOf(m), ...(m.link ? { link: m.link } : {}) });
+    if (kept && now() - kept.at < AGENTS_MS) return { status: 200, body: { machine: machineOf(kept.value.agents), ...kept.value } };
+    let flight = flights.get(id);
+    if (!flight) { flight = readAgents(daemon, m).finally(() => flights.delete(id)); flights.set(id, flight); }
+    const got = await flight;
+    if (got) { byMachine.set(id, { at: now(), value: got }); return { status: 200, body: { machine: machineOf(got.agents, true), ...got } }; }
+    if (kept && now() - kept.at < KEEP_MS) { const machine = machineOf(kept.value.agents); return { status: 200, body: { machine, ...kept.value, readAt: new Date(kept.at).toISOString(), why: WORDS.lastSeen(machine.name) } }; }
+    const machine = machineOf([]);
+    return { status: 200, body: { machine, agents: [], why: WORDS.unreachable(machine.name) } };
+  }
+
+  async function handle(req, res, { path: p, json, daemon, cfg, deskNetwork }) {
+    const get = typeof daemon === "function" ? daemon : (x) => daemon.get(x);
+    const sub = String(p ?? "/").replace(/^\/+/, "");
+    const am = /^([^/]{1,64})\/agents$/.exec(sub);
+    if (sub !== "" && !am) return false;
+    if (req.method !== "GET") return json(405, { ok: false, why: "Machines are read-only here." }), true;
+    useKeepFile(cfg?.dataDir ? path.join(cfg.dataDir, "machine-names.json") : null);
+    if (sub === "") {
+      const v = await machines(get);
+      // The Hosted names of the network this Studio shows (host.mjs: its network binding's id; unknown is null, and then every network's).
+      const desk = typeof deskNetwork === "function" && v?.[NETS]?.size > 1 ? await Promise.resolve().then(deskNetwork).catch(() => null) : null;
+      if (!desk || !v?.[HOSTED]) return json(200, v), true;
+      const { hostedInNetwork: _all, ...rest } = v, names = hostedNames(v[HOSTED], v[NETS], typeof desk === "string" ? desk : null);
+      return json(200, { ...rest, ...(names.length ? { hostedInNetwork: names } : {}) }), true;
+    }
+    if (!HOST_ID.test(am[1])) return json(404, { ok: false, why: WORDS.unknown }), true;
+    const r = await agents(get, am[1]);
+    return json(r.status, r.body), true;
+  }
+  handle.machines = machines;
+  // Machines' names for Needs you WITHOUT waiting. Home's list read probes every machine (a down one costs Core's whole wait),
+  // so this answers from the last good list at once and refreshes it in the background when it's stale; with none yet, ids stand in.
+  handle.names = (daemon) => {
+    if (!list || now() - list.at >= LIST_MS) machines(daemon).catch(() => {});
+    // A machine with no name whose agents haven't been read since Studio started (a card would
+    // read "on Unnamed machine" until someone opened Agents): read them now in the background, a few at a time, so the next answer names it by its rig.
+    let kicked = 0;
+    // A try that didn't answer (the machine is down) waits NAME_RETRY_MS before the next, so a down machine isn't re-read on every call
+    // (each one waits on Core's whole timeout).
+    for (const m of list?.value.machines ?? []) {
+      if (!m.unnamed || byMachine.has(m.id) || flights.has(m.id) || now() - (nameTried.get(m.id) ?? -Infinity) < NAME_RETRY_MS || kicked++ >= 4) continue;
+      nameTried.set(m.id, now()); agents(daemon, m.id).catch(() => {});
+    }
+    // Every machine by the name its pages use (names.mjs pairedNameOf: Core's or the note's, else its one rig as last read, else its id),
+    // so Needs you's "on <machine>" matches the tree.
+    // The bare id isn't a name to show here (a notice says "One of your machines…" instead), so a machine with neither a name nor one known
+    // rig is left out, as before.
+    return new Map((list?.value.machines ?? []).map((m) => [m.id, nameFor(m, byMachine.get(m.id)?.value.agents)]).filter(([id, n]) => n !== id || given.has(id)));
+  };
+  handle.agents = agents;
+  // A paired machine's Terminal (host.mjs: its info route and terminalUpgrade): the machine as home's registry lists it now, with Core's
+  // terminal: true, and the seat as that machine lists it now (never a last-seen list), as machineask.mjs checks an Ask. Never a raw id.
+  handle.terminalSeat = async (daemon, id, seat) => {
+    if (!HOST_ID.test(String(id ?? ""))) return { ok: false, status: 404, why: WORDS.unknown };
+    const { machines: ms, why } = await machines(daemon);
+    const m = ms.find((x) => x.id === id);
+    if (!m) return { ok: false, status: why ? 503 : 404, why: why ?? WORDS.unknown };
+    // Its name as the page shows it (agents() above): Core's, else the tree's fallback from the agents last read there.
+    let name = nameFor(m, byMachine.get(m.id)?.value.agents);
+    if (m.terminal !== true) return { ok: false, status: 409, why: WORDS.noTerminal(name) };
+    const r = SEAT.test(String(seat ?? "")) ? await agents(daemon, m.id).catch(() => null) : null;
+    if (r?.body?.machine?.name) name = String(r.body.machine.name);
+    // The tab may remain visible from a last-seen list, but no socket opens until the roster is current. Let its info read offer the
+    // same bounded, manual retry as Core's unavailable close, without treating an absent current seat as an outage.
+    if (SEAT.test(String(seat ?? "")) && (!r || r.status !== 200 || r.body?.readAt || r.body?.why)) return { ok: false, status: 409, why: WORDS.notNow(name), code: 4503 };
+    if (!(r?.body?.agents ?? []).some((a) => a?.seat === seat)) return { ok: false, status: 409, why: WORDS.notNow(name) };
+    return { ok: true, machine: { id: m.id, name }, seat };
+  };
+  // A machine left (Forget) or joined (a link approved): the next list read asks Core, and a forgotten machine's last agents aren't kept
+  // (the 15 s list kept a forgotten machine in Locations after Forget, even across a reload).
+  handle.drop = (/** @type {string | undefined} */ id) => {
+    list = null; listFlight = null;
+    if (id) { byMachine.delete(id); flights.delete(id); nameTried.delete(id); given.delete(id); fallback.delete(id); if (keptNames().delete(id)) saveKept(); }
+  };
+  handle.useKeepFile = useKeepFile;
+  // Needs you's conditions (team recovery, host.mjs recoveryFor) read the same kept list and agents, never a second read path.
+  handle.machinesOf = machines; handle.agentsOf = agents;
+  return handle;
+}
+
+export default createMachines();

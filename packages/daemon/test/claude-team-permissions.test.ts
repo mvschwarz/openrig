@@ -5,7 +5,7 @@ import { mkdtempSync, copyFileSync, rmSync, readFileSync, existsSync, writeFileS
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { KERNEL_CLAUDE_ALLOW, TEAM_CLAUDE_ALLOW, TEAM_CLAUDE_ASK, operationalLaunchArgs } from "../src/adapters/kernel-authority.js";
+import { KERNEL_CLAUDE_ALLOW, TEAM_CLAUDE_ALLOW, TEAM_CLAUDE_ASK, operationalLaunchArgs, teamClaudeAllow, teamRosterEditRules } from "../src/adapters/kernel-authority.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
 
 const asset = fileURLToPath(new URL("../assets/claude-team-permissions.cjs", import.meta.url));
@@ -102,6 +102,8 @@ describe("Claude team command permissions", () => {
     "exec /opt/tools/rig status", "rig --host remote down --help", "rig --host=remote down -h",
     "npm test", "/opt/tools/npm test", "'/project/node_modules/.bin/vitest' run test/unit.test.ts",
     "/private/tmp/project/node_modules/.bin/jest test/unit.test.ts", "python3 -m pytest",
+    // Python's built-in test runner, as a project with no test dependency runs it.
+    "python3 -m unittest -v test_weekly_digest", "python -m unittest",
     "rig send worker 'literal rig down text'", "rig send worker 'multiline\nrig down example'",
   ])("allows existing allowance spelling: %s", command => expect(decide(command, policy)).toBe("allow"));
 
@@ -192,14 +194,14 @@ describe("Claude team command permissions", () => {
   it("falls back to native lifecycle asks when the launch asset is absent", () => {
     vi.mocked(existsSync).mockReturnValueOnce(false);
     const args = operationalLaunchArgs("claude-code", { teamPermissionDefault: true });
-    expect(JSON.parse(args[1])).toEqual({ permissions: { allow: TEAM_CLAUDE_ALLOW, ask: TEAM_CLAUDE_ASK } });
+    expect(JSON.parse(args[1])).toEqual({ permissions: { allow: teamClaudeAllow(), ask: TEAM_CLAUDE_ASK } });
     expect(operationalLaunchArgs("claude-code", { teamPermissionDefault: true, permissionMode: "plan" })).toEqual([]);
   });
 
   it("executes the launch-provided hook via stdin without changing its input or settings", () => {
     const args = operationalLaunchArgs("claude-code", { teamPermissionDefault: true });
     const settings = JSON.parse(args[1]);
-    expect(settings.permissions).toEqual({ allow: TEAM_CLAUDE_ALLOW });
+    expect(settings.permissions).toEqual({ allow: teamClaudeAllow() });
     const hook = settings.hooks.PreToolUse[0].hooks[0];
     expect(hook).toMatchObject({ type: "command", timeout: 5 });
     for (const [command, expected] of [["rig down --help", "allow"], ["/opt/tools/rig down example", "ask"]]) {
@@ -296,5 +298,23 @@ describe("Claude team command permissions", () => {
       expect(JSON.parse(result.stdout).hookSpecificOutput.permissionDecision).toBe("allow");
       expect(readFileSync(copy)).toEqual(readFileSync(asset));
     } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+describe("the team's roster file", () => {
+  it("is the team default's one write outside the project, at the configured root and where it resolves", () => {
+    const root = mkdtempSync(join(tmpdir(), "roster-root-"));
+    try {
+      const rules = teamRosterEditRules({ teamPermissionDefault: true }, root);
+      expect(rules).toContain(`Edit(/${join(root, "rosters")}/*.json)`);
+      for (const rule of rules) expect(rule).toMatch(/^Edit\(\/\/.+\/rosters\/\*\.json\)$/);
+      // Only a seat on the team default gets it, and only for an absolute root.
+      expect(teamRosterEditRules({ teamPermissionDefault: false }, root)).toEqual([]);
+      expect(teamRosterEditRules({ teamPermissionDefault: true, kernelAuthority: true }, root)).toEqual([]);
+      expect(teamRosterEditRules({ teamPermissionDefault: true, permissionMode: "default" }, root)).toEqual([]);
+      expect(teamRosterEditRules({ teamPermissionDefault: true, launchPosture: "full_bypass" }, root)).toEqual([]);
+      expect(teamRosterEditRules({ teamPermissionDefault: true }, "relative/workspace")).toEqual([]);
+      expect(teamRosterEditRules({ teamPermissionDefault: true }, null)).toEqual([]);
+    } finally { rmSync(root, { recursive: true, force: true }); }
   });
 });

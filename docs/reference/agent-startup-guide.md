@@ -425,8 +425,27 @@ the newest `output.rebuild_recaps` paths (default 3) and their shared
 `recap-superseded/` folder when that pointer covers the complete history. Other
 layouts retain the full list. Set `rig config set output.rebuild_recaps 0` to
 always list every path; `OPENRIG_OUTPUT_REBUILD_RECAPS` overrides the setting.
-This changes only the briefing: the handover result still records every resolved
-artifact, and no recap file is removed.
+This changes only the briefing. The handover result still records every resolved artifact.
+
+To bound the files kept on disk, set `rig config set retention.recaps_keep 20`
+for this OpenRig installation. The same limit applies separately to each seat
+after a successful `rig context recap-write`. The default `0` keeps all history.
+The current `RECAP.md` stays outside the limit. Removed history cannot be recovered.
+With retention enabled, a rebuild takes a separate snapshot of its selected
+history in `.recap-rebuilds/<generation>/`. Recap writes can then prune the live
+history while the successor reads its copy. With retention off, rebuilds use
+the stable live history without copying it. During a handover, physical replacement removes only
+the departed generation's copy, after its process has been proved gone.
+Prompt submission alone does not retire a copy. Copies whose readers cannot
+be shown finished remain outside the live history limit; cleanup failures are
+reported and keep the copy.
+If the recap reservation remains busy after 30 seconds, the new recap is still
+published atomically, preserving the previous current recap in the archive and
+warning that history cleanup was deferred. That save does not prune any history
+or remove or take over the holder's reservation. A holder that finishes later
+can replace the current recap with its own write; publication order determines
+the current version. A later normal save resumes retention cleanup. Cleanup failures after publication also
+leave the save successful and report the extra retained history.
 
 For Codex rebuilds, OpenRig also carries a complete supported native permission policy read from the live
 predecessor's own conversation and process, without adding fresh-launch grants. A later recorded seat permission
@@ -606,7 +625,7 @@ name breaks those reads until the next resume puts the session name back.
 | `send_text` delivery after ready | **Supported** | Reliable. Requires harness to be ready. |
 | Hooks | **Through plugins, limited** | `resources.hooks` is refused. OpenRig loads the shipped `openrig-core` plugin's hooks into a Claude seat that selects it (Claude Code v2.1.280 or later); a plugin you declare under `resources.plugins[]` is projected, but its hooks are not loaded. |
 | Runtime resource projection | **Supported for recognized fragments** | `claude_settings_fragment`, `claude_mcp_fragment`, and `codex_config_fragment` are applied to provider config. Unknown types are copied to runtime extension directories. |
-| Permission configuration | **Native settings plus managed launch flags** | OpenRig launches Claude with `acceptEdits` and Codex with `workspace-write` unless an explicit supported selection changes them; a seat with no policy, selection or named Codex profile also gets the per-launch [team default](rig-spec.md#team-launch-defaults), and the `kernel` rig's seats get a wider operational default ([rig spec, "At launch"](rig-spec.md)). Neither is written to a settings file. Use [the first-user permission guide](getting-started.md#opt-in-permissive-operation) for opt-in and custom choices. |
+| Permission configuration | **Native settings plus managed launch flags** | OpenRig records native Auto for new Claude teams without a declared policy, native rules or saved choice; existing teams retain their settings. Codex keeps `workspace-write` unless explicitly changed. See [team defaults and choosing Manual](rig-spec.md#team-launch-defaults), and the `kernel` rig's seats get a wider operational default ([rig spec, "At launch"](rig-spec.md)). Neither is written to a settings file. Use [the first-user permission guide](getting-started.md#opt-in-permissive-operation) for opt-in and custom choices. |
 | MCP installation | **Supported for Claude fragments** | A selected `claude_mcp_fragment` is merged into the project's `.mcp.json`. Claude asks to approve new servers found there; that prompt stops startup as `mcp_gate` until someone answers it and runs `rig seat continue`. Otherwise use `/mcp` or `claude mcp add`, or describe the servers in startup files for the agent to configure. |
 | System dependency installation | **Not deterministic** | Describe in startup files; agent handles via shell commands. |
 | Recurring tasks / wake timers | **Runtime-dependent** | Claude Code supports recurring tasks via the `/loop` command. Codex does not have a confirmed equivalent. Orchestrators should include `/loop` instructions in startup for Claude Code agents. |

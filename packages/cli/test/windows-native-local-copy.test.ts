@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { spawnSync } from "node:child_process";
 import { chmod, link, lstat, lutimes, utimes, mkdtemp, mkdir, writeFile, readFile, readdir, rm, symlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -15,6 +16,25 @@ describe.skipIf(process.platform !== "win32")("native Windows local transfer", (
     if (!plan.ok) throw new Error(plan.error);
     return runFileCopy(plan.plan);
   };
+
+  it("leaves an absent destination absent when its directory cannot preserve source names", context => fixture(async root => {
+    const source = path.join(root, "source");
+    const destination = path.join(root, "destination");
+    await mkdir(source);
+    const flag = spawnSync("fsutil.exe", ["file", "setCaseSensitiveInfo", source, "enable"], { windowsHide: true });
+    if (flag.status !== 0) context.skip();
+    await writeFile(path.join(source, "Name.txt"), "upper");
+    await writeFile(path.join(source, "name.txt"), "lower");
+    expect(await readdir(source)).toHaveLength(2);
+
+    for (const dryRun of [true, false]) {
+      expect(await copy(source + path.sep, destination, dryRun)).toMatchObject({
+        ok: false,
+        stderr: expect.stringContaining("names that collide on Windows"),
+      });
+      await expect(lstat(destination)).rejects.toMatchObject({ code: "ENOENT" });
+    }
+  }));
 
   it.each(["/", "\\"])("treats a destination ending in %s as a directory", separator => fixture(async root => {
     const src = path.join(root, "note.txt");
@@ -43,6 +63,22 @@ describe.skipIf(process.platform !== "win32")("native Windows local transfer", (
     const flat = path.join(root, "flat");
     expect(await copy(folder + separator, flat + separator)).toMatchObject({ ok: true });
     expect(await readdir(flat)).toEqual(["child"]);
+  }));
+
+  it.each(["/", "\\", "/.", "\\."])("rejects a regular-file source ending in %s", suffix => fixture(async root => {
+    const src = path.join(root, "note.txt");
+    const dst = path.join(root, "out.txt");
+    await writeFile(src, "source data");
+    await writeFile(dst, "keep");
+
+    for (const dryRun of [true, false]) {
+      expect(await copy(src + suffix, dst, dryRun)).toMatchObject({
+        ok: false,
+        failedStep: "local-copy-failed",
+        stderr: expect.stringContaining("must be a directory"),
+      });
+      expect(await readFile(dst, "utf8")).toBe("keep");
+    }
   }));
 
   it("copies Unicode file data, overwrites a destination, and skips unchanged data", () => fixture(async root => {

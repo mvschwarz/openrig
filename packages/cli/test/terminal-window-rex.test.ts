@@ -85,7 +85,7 @@ describe("rig terminal open --window from Rex", () => {
       ["/api/terminal/status?provider=rex", { headers: {} }],
       ["/api/terminal/preview?view=acme&provider=rex&viewportColumns=132", { headers: {} }],
     ]);
-    expect(f.post).toHaveBeenCalledExactlyOnceWith("/api/terminal/open", { view: "acme", provider: "rex", expectedPlan: "rex-plan", viewportColumns: 132 }, { timeoutMs: 45_000 });
+    expect(f.post).toHaveBeenCalledExactlyOnceWith("/api/terminal/open", { view: "acme", provider: "rex", expectedPlan: "rex-plan", reuseLive: true, viewportColumns: 132 }, { timeoutMs: 45_000 });
     expect(f.rexCalls()).toEqual([
       "whoami",
       'session.list_clients {"session_id":"session:here"}',
@@ -94,6 +94,22 @@ describe("rig terminal open --window from Rex", () => {
     ]);
     expect(f.exec.mock.calls.filter(([file]) => file === REX).every(([, args]) => args[0] === "--autostart=false" && args[1] === "-S" && args[2] === "unix:///rex.sock")).toBe(true);
     expect(f.deps.launch).not.toHaveBeenCalled();
+  });
+
+  it("switches the app to a session the daemon reused, which opened no new tiles", async () => {
+    const f = fixture();
+    f.post.mockResolvedValueOnce({ status: 200, data: {
+      provider: "rex", ok: true, opened: [], absent: [], degraded: [], pages: 0, space: { id: "session:kept", label: "acme" },
+      reusedWorkspace: { id: "session:kept", tabId: "block:1", view: "rig:acme" },
+      notes: ['Rex session "acme" already shows this view with every tile attached, so it was reused; nothing new was opened.'],
+    } });
+    const result = await openTerminalWindow(f.client, "acme", undefined, f.deps, "rex-plan");
+    expect(result).toMatchObject({ ok: true, opened: [], reusedWorkspace: { id: "session:kept" } });
+    expect(result.notes).toEqual([
+      'Rex session "acme" already shows this view with every tile attached, so it was reused; nothing new was opened.',
+      'The Rex app "laptop" switched to session "acme".',
+    ]);
+    expect(f.rexCalls()).toContain('client.perform {"client_id":"client:app","action":"session.select","args":{"session_id":"session:kept"},"origin":"cli","timeout_ms":10000}');
   });
 
   it("asks the caller's own Rex server with -S, since rex ignores REX_SERVER from the environment", async () => {

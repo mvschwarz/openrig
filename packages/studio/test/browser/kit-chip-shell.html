@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Kit: the agent chip inside the shell</title>
+<link rel="stylesheet" href="/web/kit/tokens.css"><link rel="stylesheet" href="/web/kit/components.css"></head>
+<body style="padding:24px">
+<!-- Kit 1.23.1: inside <openrig-shell>, `:where(openrig-shell, .or-app) .or-chip.mono` (two classes) beat the one-class .or-agent-chip, so
+     the agent chip took 3px 6px and the shell's line height, not the boards' 4px 8px and 16px. Only the kit's own stylesheets load here (no
+     studio.css, whose stopgap would hide it). Each chip's computed style is read where it sits: in the shell, and outside it. -->
+<openrig-shell style="display:block"><h1 class="or-agent-title"><span class="or-chip mono or-agent-chip ok" id="in"><span class="or-dot ok" aria-hidden="true"></span>IDLE SINCE 20:29</span></h1>
+  <span class="or-chip mono" id="plain">A PLAIN MONO CHIP</span></openrig-shell>
+<h1 class="or-agent-title"><span class="or-chip mono or-agent-chip warn" id="out"><span class="or-dot warn" aria-hidden="true"></span>WAITING</span></h1>
+<script type="module">
+const cs = (id) => getComputedStyle(document.getElementById(id));
+window.harness = { run: async () => {
+  const checks = [], check = (name, ok, detail = "") => checks.push({ name, ok: !!ok, detail });
+  for (const id of ["in", "out"]) {
+    const s = cs(id), where = id === "in" ? "inside <openrig-shell>" : "outside the shell";
+    check(`the agent chip ${where}: padding 4px 8px`, s.paddingTop === "4px" && s.paddingLeft === "8px", `${s.paddingTop} ${s.paddingLeft}`);
+    check(`the agent chip ${where}: line height 16px`, s.lineHeight === "16px", s.lineHeight);
+    check(`the agent chip ${where}: a 6px dot`, getComputedStyle(document.querySelector(`#${id} > .or-dot`)).width === "6px");
+  }
+  const p = cs("plain");
+  check("a plain mono chip in the shell keeps the shell's own 3px 6px", p.paddingTop === "3px" && p.paddingLeft === "6px", `${p.paddingTop} ${p.paddingLeft}`);
+  return checks;
+} };
+window.harnessReady = true;
+</script>
+</body></html>

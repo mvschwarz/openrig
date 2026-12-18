@@ -114,13 +114,13 @@ export async function openRexView(client: DaemonClient, view: string, deps: Wind
     if (expectedPlan !== undefined && expectedPlan !== planId) return fail("The terminal view changed since preview. Refresh the preview before opening.");
     if (!composed.opened.length) return fail("No conversations are attachable.", { absent: composed.absent, degraded: composed.degraded });
     posted = true;
-    const opened = await client.post<OpenViewResult>("/api/terminal/open", { view, provider: "rex", expectedPlan: planId, ...(viewportColumns !== undefined ? { viewportColumns } : {}) }, { timeoutMs: 45_000 });
+    const opened = await client.post<OpenViewResult>("/api/terminal/open", { view, provider: "rex", expectedPlan: planId, reuseLive: true, ...(viewportColumns !== undefined ? { viewportColumns } : {}) }, { timeoutMs: 45_000 });
     if (opened.status >= 400) {
       return fail(opened.data?.error ?? `The daemon refused the view (HTTP ${opened.status}).`, { windowAttempted: false, absent: composed.absent, degraded: composed.degraded });
     }
     if (!Array.isArray(opened.data?.opened)) throw new Error("The daemon returned no view result.");
     const result = opened.data;
-    const shown = result.space && result.opened.length > 0 ? [await showSession(call, deps.env, result.space)] : [];
+    const shown = result.space && (result.opened.length > 0 || result.reusedWorkspace) ? [await showSession(call, deps.env, result.space)] : [];
     return { ...result, notes: [...(result.notes ?? []), ...shown] };
   } catch (err) {
     const message = err instanceof Error ? err.message.split("\n")[0]! : String(err);

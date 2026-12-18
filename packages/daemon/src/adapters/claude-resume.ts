@@ -2,7 +2,7 @@ import { composedSeatPermissionPolicy, continuationChoiceNotes, CONTINUATION_RUL
 import type { ClaudePermissionRules } from "../domain/claude-permission-rules.js";
 import { claudeAutoModeForLaunch, type ClaudeAutoModeChoice } from "../domain/claude-auto-mode.js";
 import { compactionPacketLaunchEnv, managedRestoreReadRules, restoreSessionUserHome, withManagedRestoreReads, type RestoreReadPolicy } from "../domain/managed-restore-read-access.js";
-import { operationalLaunchArgs } from "./kernel-authority.js";
+import { operationalLaunchArgs, teamRosterEditRules, replacedTeamRosterEditRules, withAllowRules } from "./kernel-authority.js";
 import { transportClaudeSettings } from "./claude-settings-transport.js";
 import type { ClaudeLaunchTelemetry } from "./claude-launch-telemetry.js";
 import { claudeMcpArgs, type ClaudeMcp } from "../domain/claude-mcp.js";
@@ -16,7 +16,7 @@ import { claudePostureFlag, claudeClassicRendererEnvPrefix } from "./yolo-mode.j
 import { assessNativeResumeProbe, CLAUDE_PROCESS_ONLY_RESUME, claudeForkRejection, claudeResumeSignInEvidence, claudeResumeSignInMessage, hasClaudeDrawnInput, noConversationFoundOwner, outputAfterStagedLaunch } from "../domain/native-resume-probe.js";
 import { observeClaudePaneRuntime, observeClaudeResumeLaunch, verifyClaudePaneProcess, verifyPaneIdleShell, type ClaudeLaunchedProcess, type NativeProcessLister } from "../domain/native-process-lineage.js";
 import { observeClaudePermission, type AppliedLaunchObservation } from "../domain/permission-drift.js";
-import { unresolvedClaudePermissionModes } from "../domain/native-permission-selection.js";
+import { automaticPermissionFallbackWarning, unresolvedClaudePermissionModes, type AutomaticPermissionFallback } from "../domain/native-permission-selection.js";
 import type { ClaudeManagedLaunch } from "../domain/claude-managed-launch.js";
 import { seatLaunchAdditionArgs, seatLaunchAdditionShellArgs, type SeatLaunchAdditions } from "../domain/seat-launch-additions.js";
 
@@ -103,6 +103,9 @@ export class ClaudeResumeAdapter {
     occupantGeneration?: string,
     observeClaudeReopen?: boolean,
     script?: string,
+    /** A seat on Claude's own mode: no permission flag, as on its fresh launch. */
+    claudeNativeDefault?: boolean,
+    automaticPermissionFallback?: AutomaticPermissionFallback,
   ): Promise<ResumeResult> {
     if (!this.canResume(resumeType, resumeToken)) {
       return { ok: false, code: "no_resume", message: "Claude resume not available" };
@@ -119,6 +122,7 @@ export class ClaudeResumeAdapter {
     const mcpArg = mcpArgs.map(arg => ` ${shellQuote(arg)}`).join("");
     const additionArgs = seatLaunchAdditionArgs(launchAdditions);
     const additionArg = seatLaunchAdditionShellArgs(launchAdditions, shellQuote); // each flag bare, each value quoted
+    const defaultWarnings: string[] = [];
     let managed: Awaited<ReturnType<ClaudeManagedLaunch["prepare"]>> | undefined;
     if (selectedPermissionMode !== undefined) {
       try {
@@ -127,7 +131,14 @@ export class ClaudeResumeAdapter {
           ...(executable ? { executable } : {}), ...(script ? { script } : {}), ...(launchWrapper?.length ? { launchWrapper } : {}),
           ...(occupantGeneration ? { generation: occupantGeneration } : {}), recordToken: true,
           ...(continuation?.configDir !== undefined ? { continuationConfigDir: continuation.configDir } : {}) }, selectedPermissionMode);
-      } catch (error) { return { ok: false, code: "permission_selection_refused", message: (error as Error).message }; }
+      } catch (error) {
+        const warning = automaticPermissionFallbackWarning(error, selectedPermissionMode, automaticPermissionFallback);
+        if (!warning) return { ok: false, code: "permission_selection_refused", message: (error as Error).message };
+        selectedPermissionMode = undefined;
+        kernelAuthority = automaticPermissionFallback!.kernelAuthority;
+        teamPermissionDefault = automaticPermissionFallback!.teamPermissionDefault;
+        defaultWarnings.push(warning);
+      }
     }
     // A seat's own subscription token, as on a fresh launch (claude-code-adapter.ts).
     let seatToken: ReturnType<ClaudeManagedLaunch["seatTokenLaunch"]> = null;
@@ -136,13 +147,15 @@ export class ClaudeResumeAdapter {
       catch (error) { return { ok: false, code: "api_key_unavailable", message: (error as Error).message }; }
     }
     const requiresApiKey = seatToken?.ref.kind === "api-key";
-    const tokenWarnings: string[] = [...(managed?.warnings ?? seatToken?.warnings ?? [])];
+    const tokenWarnings: string[] = [...defaultWarnings, ...(managed?.warnings ?? seatToken?.warnings ?? [])];
     if (seatToken) tokenWarnings.push(...(await this.options.claudeManagedLaunch?.tokenPrecedenceWarnings?.(nodeId!, seatToken.ref) ?? []));
     const choice = { claudePermissions, claudeAutoMode, kernelAuthority, teamPermissionDefault, nonInterruptive, launchPosture: resolvedPosture, permissionMode: selectedPermissionMode,
-      // The version gate reads the Claude this resume runs, not PATH's.
-      hookBridge: nodeId ? (await this.options.hookBridgeLaunch?.(nodeId, executable ?? undefined)) === true : false,
+      // The version gate reads the Claude this resume runs, not PATH's: the managed launch's selection (which reuses the
+      // seat's start path when the caller names none), and a Node-run script rather than its Node.
+      hookBridge: nodeId ? (await this.options.hookBridgeLaunch?.(nodeId,
+        (managed ? managed.selectedScript ?? managed.executable : script ?? executable) ?? undefined)) === true : false,
       remoteControl: nodeId ? this.options.remoteControlLaunch?.(nodeId) ?? null : null };
-    const posture = claudePostureFlag(process.env, resolvedPosture, selectedPermissionMode);
+    const posture = claudePostureFlag(process.env, resolvedPosture, selectedPermissionMode, claudeNativeDefault);
     const autoMode = claudeAutoModeForLaunch(claudeAutoMode);
     if (autoMode.warning) tokenWarnings.push(autoMode.warning);
     const restorePolicy = this.options.restoreReadPolicy?.() ?? {};
@@ -152,7 +165,9 @@ export class ClaudeResumeAdapter {
       openrigHome: this.options.openrigHome, session: tmuxSessionName, cwd, nativeSessionId: resumeToken!,
       ...restorePolicy, userHome,
     };
-    let launchArgs = withManagedRestoreReads(operationalLaunchArgs("claude-code", choice), restoreContext);
+    // On the team default, the team's roster file too (teamRosterEditRules), as a fresh launch has it.
+    const rosterRules = teamRosterEditRules(choice, restorePolicy.workspaceRoot);
+    let launchArgs = withAllowRules(withManagedRestoreReads(operationalLaunchArgs("claude-code", choice), restoreContext), rosterRules);
     let wrapperPrefix = "";
     if (!managed && executable && launchWrapper?.length) {
       if (!this.options.seatLaunchEnvironment) return { ok: false, code: "resume_failed", message: "launch_wrapper support unavailable; no agent started." };
@@ -160,13 +175,19 @@ export class ClaudeResumeAdapter {
       catch { return { ok: false, code: "resume_failed", message: "launch_wrapper unavailable; no agent started." }; }
     }
     // A seat that records Claude rules sends its composed rule lists and permission hook, not the running process's.
+    const replacedRosterRules = replacedTeamRosterEditRules(restorePolicy.workspaceRoot);
     const seatPolicy = claudePermissions !== undefined ? composedSeatPermissionPolicy(launchArgs) : undefined;
     let nativeArgs = resumedClaudeArguments(continuation, ["--permission-mode", selectedPermissionMode!, ...launchArgs, ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : []), ...(advisor ? ["--advisor", advisor] : []), ...mcpArgs, ...additionArgs, "--resume", resumeToken!], resumeToken!, effort, posture, autoMode.block ?? null, settingsSeat, seatPolicy,
-      continuation?.args ? managedRestoreReadRules(restoreContext) : []);
+      continuation?.args ? [...managedRestoreReadRules(restoreContext), ...rosterRules] : [],
+      replacedRosterRules);
     const sentNative = !!managed || !!(continuation?.args && executable);
     if (seatPolicy && continuation?.args && sentNative && !sendsSeatPermissionPolicy(nativeArgs, seatPolicy, settingsSeat)) tokenWarnings.push(CONTINUATION_RULES_NOT_APPLIED);
+    tokenWarnings.push(...continuationChoiceNotes(continuation, posture, model,
+      sentNative && continuation?.args ? { rules: replacedRosterRules, sentArgs: nativeArgs, seat: settingsSeat } : undefined));
     // The packet variable follows the grant this resume sends: a continuation sends the running Claude's arguments.
     const packetEnv = compactionPacketLaunchEnv(sentNative ? nativeArgs : launchArgs, { openrigHome: this.options.openrigHome, nativeSessionId: resumeToken! });
+    // The survey default (CLAUDE_FEEDBACK_SURVEY_ENV) for the classic commands below; a managed command decides it itself.
+    const surveyEnv = nodeId && !managed ? await this.options.claudeManagedLaunch?.feedbackSurveyDefault?.(nodeId, tmuxSessionName) ?? {} : {};
     let statusLineDecision: import("../domain/types.js").StatusLineDecision | null = null;
     const transportSettings = async (args: string[]) => transportClaudeSettings(nodeId ? await this.options.launchTelemetry?.({
       args, nodeId, cwd, session: tmuxSessionName, paneSession: tmuxSessionName,
@@ -178,14 +199,13 @@ export class ClaudeResumeAdapter {
     else launchArgs = await transportSettings(launchArgs);
     const permissionMode = posture + launchArgs.map(arg => ` ${shellQuote(arg)}`).join("");
     const cmd = managed ? managed.command(nativeArgs, { ...claudeResumeLaunchEnv(resumeToken!), ...packetEnv })
-      : `${claudeResumeLaunchPrefix(resumeToken!)}${commandEnvPrefix(packetEnv)}${claudeClassicRendererEnvPrefix(process.env)}${executable ? `exec ${wrapperPrefix}${shellQuote(executable)}${script ? ` ${shellQuote(script)}` : ""}` : "claude"} ${permissionMode}${modelArg}${effortArg}${advisorArg}${mcpArg}${additionArg} --resume ${shellQuote(resumeToken!)}`;
+      : `${claudeResumeLaunchPrefix(resumeToken!)}${commandEnvPrefix({ ...surveyEnv, ...packetEnv })}${claudeClassicRendererEnvPrefix(process.env)}${executable ? `exec ${wrapperPrefix}${shellQuote(executable)}${script ? ` ${shellQuote(script)}` : ""}` : "claude"} ${permissionMode}${modelArg}${effortArg}${advisorArg}${mcpArg}${additionArg} --resume ${shellQuote(resumeToken!)}`;
 
     const configPrefix = continuation?.configDir != null && this.options.seatLaunchEnvironment ? `CLAUDE_CONFIG_DIR=${shellQuote(continuation.configDir)} ` : "";
     const generationPrefix = occupantGeneration ? `OPENRIG_OCCUPANT_GENERATION=${shellQuote(occupantGeneration)} ` : "";
     const classicCommand = generationPrefix + configPrefix + (continuation?.args && executable
-      ? `${claudeResumeLaunchPrefix(resumeToken!)}${commandEnvPrefix(packetEnv)}exec ${wrapperPrefix}${shellQuote(executable)}${script ? ` ${shellQuote(script)}` : ""} ${nativeArgs.map(shellQuote).join(" ")}` : cmd);
+      ? `${claudeResumeLaunchPrefix(resumeToken!)}${commandEnvPrefix({ ...surveyEnv, ...packetEnv })}exec ${wrapperPrefix}${shellQuote(executable)}${script ? ` ${shellQuote(script)}` : ""} ${nativeArgs.map(shellQuote).join(" ")}` : cmd);
     if (!managed && continuation?.configDir !== undefined && !configPrefix) tokenWarnings.push("This classic launch cannot privately apply the captured config selector; ordinary pane selection is used.");
-    tokenWarnings.push(...continuationChoiceNotes(continuation, posture, model));
     // Recorded from the arguments actually sent: captured continuation arguments carry the running process's settings.
     const sentAutoMode = managed || (continuation?.args && executable) ? sentClaudeAutoMode(nativeArgs, settingsSeat) : autoMode.block ?? null;
     if (sentAutoMode === undefined) tokenWarnings.push("The running Claude's --settings is a file, so this relaunch can't set or check its auto mode block; status shows the block as unknown.");

@@ -37,7 +37,9 @@ vi.mock("node:child_process", async (actual) => ({ ...await actual<typeof import
     .replace(/#\{pane_id\}/g, "%42").replace(/[\u0000-\u001f]/g, "_")}\n`;
 } }));
 
-it.each(["0", "person-terminal"])("real attach -> returned env -> actual From -> reply to original %s pane", async (physical) => {
+it.each([
+  ["0", false], ["person-terminal", false], ["person-terminal", true],
+] as const)("real attach (%s, summary=%s) -> recovered identity -> actual From -> reply", async (physical, summary) => {
   const home = mkdtempSync(join(tmpdir(), "attach-address-cli-"));
   const db = createDb(); migrate(db, ALL_MIGRATIONS);
   const rigs = new RigRepository(db), pods = new PodRepository(db), sessions = new SessionRegistry(db), bus = new EventBus(db);
@@ -76,8 +78,27 @@ it.each(["0", "person-terminal"])("real attach -> returned env -> actual From ->
     finally { capture.mockRestore(); errors.mockRestore(); if (diagnostics.length) console.error(diagnostics.join("\n")); }
   };
   try {
+    vi.stubEnv("TMUX", "/tmp/fixture,1,0");
     vi.stubEnv("OPENRIG_HOME", home); vi.stubEnv("OPENRIG_URL", url); vi.stubEnv("TMUX_PANE", "%42"); vi.stubEnv("TEST_PHYSICAL_SESSION", physical);
-    const attached = JSON.parse(await run(attachCommand(deps), ["attach", "--self", "--rig", rig.id, "--node", person.logicalId, "--display-name", "Taylor", "--json"]));
+    const output = await run(attachCommand(deps), ["attach", "--self", "--rig", rig.id, "--node", person.logicalId,
+      "--display-name", "Taylor", ...(summary ? ["--shell", "sh"] : ["--json"])]);
+    let attached;
+    if (summary) {
+      expect(output).toContain("export OPENRIG_NODE_ID='" + person.id + "'");
+      expect(output).toContain("export OPENRIG_SESSION_NAME='person-agent@sample-team'");
+      const prefix = "Read back this saved identity: ";
+      const readback = output.split("\n").find(line => line.startsWith(prefix))?.slice(prefix.length);
+      expect(readback).toBe("rig whoami --node-id " + person.id + " --json");
+      // A later shell has neither exported identity nor a tmux pane to infer it from.
+      vi.stubEnv("OPENRIG_NODE_ID", ""); vi.stubEnv("OPENRIG_SESSION_NAME", ""); vi.stubEnv("TMUX_PANE", "");
+      const recovered = JSON.parse(await run(whoamiCommand(deps), readback!.split(" ").slice(1)));
+      expect(recovered.resolvedBy).toBe("node_id");
+      expect(recovered.identity).toMatchObject({ nodeId: person.id, sessionName: physical, senderAddress: "person-agent@sample-team" });
+      attached = { ...recovered.identity, env: { OPENRIG_SESSION_NAME: recovered.identity.senderAddress } };
+      vi.stubEnv("TMUX_PANE", "%42");
+    } else {
+      attached = JSON.parse(output);
+    }
     expect(attached).toMatchObject({ sessionName: physical, senderAddress: "person-agent@sample-team", env: { OPENRIG_SESSION_NAME: "person-agent@sample-team" } });
     vi.stubEnv("OPENRIG_SESSION_NAME", attached.env.OPENRIG_SESSION_NAME); vi.stubEnv("OPENRIG_NODE_ID", attached.nodeId);
     const identity = JSON.parse(await run(whoamiCommand(deps), ["whoami", "--json"]));

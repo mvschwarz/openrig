@@ -1,3 +1,4 @@
+import { memoryProjectionFiles } from "./helpers/omp-files.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFullTestDb, createTestApp, mockTmuxAdapter } from "./helpers/test-app.js";
 import { SeatLifecycleService } from "../src/domain/seat-lifecycle-service.js";
@@ -39,11 +40,11 @@ profiles:
 function memoryFs(files: Record<string, string>): ClaudeAdapterFsOps & { _store: Record<string, string> } {
   const store = { ...files };
   return {
+    ...memoryProjectionFiles(store),
     readFile: (p: string) => { if (p in store) return store[p]!; throw new Error(`Not found: ${p}`); },
     writeFile: (p: string, c: string) => { store[p] = c; },
     exists: (p: string) => p in store,
     mkdirp: () => {},
-    copyFile: () => {},
     listFiles: (dir: string) => Object.keys(store).filter((k) => k.startsWith(dir + "/")).map((k) => k.slice(dir.length + 1)),
     _store: store,
   } as ClaudeAdapterFsOps & { _store: Record<string, string> };

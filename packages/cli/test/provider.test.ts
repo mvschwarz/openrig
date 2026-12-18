@@ -4,6 +4,7 @@ import { providerCommand } from "../src/commands/provider.js";
 import { DaemonClient, DaemonConnectionError, DaemonTimeoutError } from "../src/client.js";
 import { STATE_FILE, type LifecycleDeps, type DaemonState } from "../src/daemon-lifecycle.js";
 import type { StatusDeps } from "../src/commands/status.js";
+import { allowFetchTarget } from "./fetch-guard.js";
 
 // Slice-04 (OPR.0.5.0.4) seam A — the `rig provider` CLI grammar, daemon-backed via DaemonClient
 // (packet 3ffa3c22 §3). These prove the CLI reaches the real routes and its --json is stable and
@@ -28,6 +29,7 @@ function runningState(port: number): DaemonState {
   return { pid: 123, port, db: "test.sqlite", startedAt: "2026-03-26T00:00:00Z" };
 }
 function runningDeps(port: number): StatusDeps {
+  allowFetchTarget(`http://127.0.0.1:${port}`);
   return {
     lifecycleDeps: mockLifecycleDeps({
       exists: vi.fn((p: string) => p === STATE_FILE),
@@ -167,6 +169,16 @@ describe("rig provider CLI grammar (daemon-backed)", () => {
     expect(seen.length).toBe(before);
   });
 
+  it.each(["success", "failure", "recovery", "quiet"].flatMap(outcome =>
+    [false, true].map(clear => ({ outcome, clear }))))("account-home warning is printed once: $outcome, clear=$clear", async ({ outcome, clear }) => {
+    const warning = "Claude Auto is unavailable; this launch uses its normal permission behavior.";
+    const result = await run(["switch", "--seat", "warning-" + outcome + "@rig",
+      ...(clear ? ["--clear-account-home"] : ["--to-account", "work", "--account-home", "/accounts/work"]),
+      "--reason", "Plan limit"], runningDeps(port));
+    expect(result.logs.filter(line => line === "Warning: " + warning)).toHaveLength(outcome === "quiet" ? 0 : 1);
+    expect(result.exitCode).toBe(outcome === "failure" || outcome === "recovery" ? 1 : 0);
+  });
+
   it("reports pending account-home recovery with its instruction instead of success", async () => {
     const result = await run(["switch", "--seat", "dev-a@rig", "--to-account", "recovery-pending", "--account-home", "/accounts/api",
       "--reason", "Plan limit"], runningDeps(port));
@@ -185,6 +197,25 @@ describe("rig provider CLI grammar (daemon-backed)", () => {
     expect(result.logs.join("\n")).not.toContain("A fresh conversation carries the handover");
   });
 
+  it("a completed account-home switch says the successor confirmed, and what happened to the seat's queue", async () => {
+    const result = await run(["switch", "--seat", "dev-a@rig", "--to-account", "api-account", "--account-home", "/accounts/api",
+      "--reason", "Plan limit"], runningDeps(port));
+    expect(result.exitCode).toBeFalsy();
+    expect(result.logs).toContain("Account-home switch for dev-a@rig: /accounts/api.");
+    expect(result.logs).toContain("The successor confirmed the handover: \"picking up the review\"");
+    expect(result.logs).toContain("Queue: 2 open rows stay addressed to the seat; 1 claims moved to the successor.");
+    expect(result.logs.join("\n")).not.toContain("not verified until a real tool turn");
+  });
+
+  it("an older daemon's switch result says the queue counts weren't reported, not zero", async () => {
+    const result = await run(["switch", "--seat", "dev-a@rig", "--to-account", "older-daemon", "--account-home", "/accounts/api",
+      "--reason", "Plan limit"], runningDeps(port));
+    expect(result.exitCode).toBeFalsy();
+    expect(result.logs).toContain("A fresh conversation carries the handover; the account is not verified until a real tool turn.");
+    expect(result.logs).toContain("Queue: the daemon didn't report the seat's open rows or moved claims.");
+    expect(result.logs.join("\n")).not.toMatch(/0 open rows|0 claims moved/);
+  });
+
   it("shows account-home dry-run settings, cleared choices and costs without requesting a switch", async () => {
     const before = seen.length;
     const args = ["switch", "--seat", "dev-a@rig", "--to-account", "api-account", "--account-home", "/accounts/api",
@@ -192,8 +223,9 @@ describe("rig provider CLI grammar (daemon-backed)", () => {
     const result = await run(args, runningDeps(port));
     const output = result.logs.join("\n");
     expect(output).toContain("Nothing changed.");
-    expect(output).toContain("model: gpt-5.5 (explicit)");
-    expect(output).toContain("effort: none (native_default)");
+    expect(output).toContain("  model: gpt-5.5 (as given)");
+    expect(output).toContain("  effort: none (the runtime's default)");
+    expect(output).toContain("  Codex profile: fast (the seat's own choice, kept)");
     expect(output).toContain("Cleared from codex: Codex profile old-profile.");
     expect(output).toContain("A fresh conversation carries only the handover.");
     expect(result.exitCode).toBeFalsy();
@@ -226,7 +258,8 @@ describe("rig provider CLI grammar (daemon-backed)", () => {
         const request = JSON.parse(body);
         if (path.includes("old-daemon")) return send(200, { ok: true, dryRun: true });
         return send(200, { ok: true, dryRun: true, accountHome: request.clearAccountHome ? null : request.accountHome, from: "codex", to: "codex",
-          settings: { model: { value: "gpt-5.5", source: "explicit" }, effort: { value: null, source: "native_default" } },
+          settings: { model: { value: "gpt-5.5", source: "explicit" }, effort: { value: null, source: "native_default" },
+            codexConfigProfile: { value: "fast", source: "kept" } },
           dropped: [{ setting: "Codex profile", value: "old-profile" }], costs: ["A fresh conversation carries only the handover."],
           ...(request.tokenFile ? { accountToken: { label: request.accountLabel, tokenFile: request.tokenFile } } : {}) });
       }
@@ -241,12 +274,22 @@ describe("rig provider CLI grammar (daemon-backed)", () => {
         claude: { label: "forecast", tokenFile: "/synthetic/work.token", checked: [], notChecked: [], warnings: [PANE_SESSION_WARNING] } });
       if (path === "/api/provider/precheck") return send(200, { safe: false, reasons: ["target_needs_reauth"] });
       if (path === "/api/provider/switch") {
+        const request = JSON.parse(body);
+        if (request.seat?.startsWith("warning-")) {
+          const outcome = request.seat.slice("warning-".length).split("@")[0];
+          return send(outcome === "failure" ? 409 : 200, { ok: outcome !== "failure", recoveryPending: outcome === "recovery",
+            message: outcome === "failure" ? "The successor did not resume." : undefined,
+            warnings: outcome === "quiet" ? [] : ["Claude Auto is unavailable; this launch uses its normal permission behavior."] });
+        }
         if (body.includes("bad")) return send(400, { error: "invalid target account" });
         if (JSON.parse(body).toAccount === "recovery-refused") return send(409, { ok: false, recoveryPending: true,
           message: "The staged successor could not be retired.", guidance: "Run rig seat set-runtime dev-a@rig --recover." });
         if (JSON.parse(body).toAccount === "recovery-pending") return send(200, { ok: true, changed: true,
           recoveryPending: true, warnings: ["Run rig seat set-runtime dev-a@rig --recover before retrying."] });
-        if (JSON.parse(body).accountHome || JSON.parse(body).clearAccountHome) return send(200, { ok: true, changed: true, recoveryPending: false });
+        // An older daemon's result: no confirmation and no queue counts.
+        if (JSON.parse(body).toAccount === "older-daemon") return send(200, { ok: true, changed: true, recoveryPending: false });
+        if (JSON.parse(body).accountHome || JSON.parse(body).clearAccountHome) return send(200, { ok: true, changed: true, recoveryPending: false,
+          confirmation: { note: "picking up the review", at: "2026-12-10T10:43:57.000Z" }, openRows: 2, claimsMoved: 1 });
         return send(200, { outcome: "succeeded" });
       }
       return send(500, { error: "not found" });
@@ -738,6 +781,13 @@ describe("rig provider assign (#3625 slices 2 and 3: the plan, and applying it)"
   it("quotes a value with a space in the apply command it prints", async () => {
     const { logs } = await run(["assign", "fleet", "--provider", "codex", "--account", "team", "--account-home", "/homes/My Team"], fake(async () => undefined));
     expect(logs.at(-1)).toBe("A plan only: nothing was changed. Apply exactly this plan with: rig provider assign fleet --provider codex --account team --account-home '/homes/My Team' --apply --plan 0123456789ab");
+  });
+
+  it.runIf(process.platform === "win32")("prints an apply command with a PowerShell-literal account home", async () => {
+    const home = String.raw`C:\Users\O'Neil\My Team`;
+    const { logs } = await run(["assign", "fleet", "--provider", "codex", "--account", "team", "--account-home", home], fake(async () => undefined));
+
+    expect(logs.at(-1)).toContain(`--account-home '${home.replace("O'Neil", "O''Neil")}' --apply --plan 0123456789ab`);
   });
 
   it("with --host, the plan is that machine's, and the apply command from here keeps --host; the remote command never gets it", async () => {

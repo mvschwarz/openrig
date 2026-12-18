@@ -215,6 +215,23 @@ describe("SeatHandoverService", () => {
       .toEqual({ origin: "launched", launched_cwd: "/project" });
   });
 
+  it("carries a dynamically added member's logical ID through handover, not just one declared in the original spec", async () => {
+    // "worker.dynamic" is added via addNode directly in this test, the same way a rig adds a member at
+    // runtime that was never in the RigSpec the rig booted from - the handover must still read this
+    // node's own logical_id (not a spec-time default) and pass it to the successor's launch.
+    const rig = rigRepo.createRig("dynamic-rig");
+    const node = rigRepo.addNode(rig.id, "worker.dynamic", { runtime: "codex", cwd: "/project" });
+    const session = sessionRegistry.registerSession(node.id, `worker-dynamic@${rig.name}`);
+    sessionRegistry.updateStatus(session.id, "running");
+    sessionRegistry.updateStartupStatus(session.id, "ready", "2026-04-20T12:00:00Z");
+    sessionRegistry.updateBinding(node.id, { tmuxSession: `worker-dynamic@${rig.name}`, tmuxPane: "%0" });
+
+    const result = await service.handover({ seatRef: `worker-dynamic@${rig.name}`, reason: "replace occupant", source: "fresh" });
+
+    expect(result).toMatchObject({ ok: true });
+    expect(respawnPane.mock.calls[0]![2]!.env).toMatchObject({ OPENRIG_AGENT_LOGICAL_ID: "worker.dynamic" });
+  });
+
   describe("#4265 expected occupant", () => {
     function checkedService() {
       listPanes.mockResolvedValue([{ id: "%0", index: 0, cwd: "/project", width: 80, height: 24, active: true }]);
@@ -2499,6 +2516,25 @@ describe("SeatHandoverService", () => {
     const noReason = await post({});
     expect(noReason.status).toBe(400);
     expect(await noReason.json()).toMatchObject({ ok: false, code: "missing_reason" });
+  });
+
+  it.each(["ready", "not-ready", "throws"])("carries the automatic Auto fallback through a fresh Claude handover (%s)", async readiness => {
+    const { node } = seedSeat({ runtime: "claude-code" });
+    new NativePermissionStore(db).recordNewTeamDefault(node.id);
+    capturePaneScreen.mockResolvedValue("Claude Code v2.1.303\n❯ \n────────────────────\n  ⏵⏵ accept edits on (shift+tab to cycle)");
+    const warning = "Native Auto default unavailable; the earlier permission defaults were used.";
+    launchHarness.mockResolvedValue({ ok: true, resumeToken: "claude-successor", resumeType: "claude_id", warnings: [warning] });
+    if (readiness === "not-ready") checkReady.mockResolvedValue({ ready: false, code: "login_required", reason: "Login required" });
+    if (readiness === "throws") checkReady.mockRejectedValue(new Error("readiness unavailable"));
+    const claudeService = new SeatHandoverService({ db, rigRepo, sessionRegistry, discoveryRepo, eventBus,
+      tmuxAdapter: tmux(), runtimeAdapters: { "claude-code": { runtime: "claude-code", launchHarness, checkReady } as unknown as RuntimeAdapter },
+      predecessorRecapResolver: resolvePredecessorRecap as never, readinessTimeoutMs: 50, sleep: async () => {} });
+    const result = await claudeService.handover({ seatRef: "dev-impl@seat-rig", reason: "context-wall", source: "fresh", operator: "orch-lead@seat-rig" });
+    expect(result, JSON.stringify(result)).toMatchObject(readiness === "ready"
+      ? { ok: true, result: { warnings: [warning] } } : { ok: false, warnings: [warning] });
+    expect(launchHarness.mock.calls[0]![0]).toMatchObject({ permissionMode: "auto",
+      automaticPermissionFallback: { kernelAuthority: false, teamPermissionDefault: true } });
+    expect(new NativePermissionStore(db).read(node.id)).toMatchObject({ actor: "openrig" });
   });
 
   it.each([undefined, "none"] as const)("carries current rules, model, Advisor and MCP selection (%s) to the successor", async claudeMcp => {

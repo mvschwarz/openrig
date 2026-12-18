@@ -29,7 +29,7 @@ SKILL.md step 1 has the install's short version, and step 2 the plugin offer's. 
   missing isn't harmless: say which one, and that a team may need it (`starter` runs its reviewer on Codex). Pass it on
   in the handoff so the operator fits the team before anything starts.
 
-- **Then offer the openrig plugin for this app** (once, and once more only as below), unless this app already has it. **Ask it as its own question,
+- **Then offer the openrig plugin for this app** (once, and once more only as below), unless this app already has it, they've already said no, or they've said not to ask about it. **Ask it as its own question,
   once you've relayed the person's answers to the operator's first questions after the handover, or, at your first turn
   after the handover, if no question from the operator is waiting then (SKILL.md step 2), in a message of its own: not
   in a list of optional extras, and not together with joining, registering or the operator's questions.** If a
@@ -46,7 +46,9 @@ SKILL.md step 1 has the install's short version, and step 2 the plugin offer's. 
   relay any seat prompts that came in meanwhile first, in the same reply, and put the offer last, as its own question:
   that's the exception here to a message of its own with no other choice in it, so they don't wait for the person's
   next message. A bare yes to
-  that reply isn't a yes to the plugin: ask it once more, alone. Don't use a question tool for it:
+  that reply isn't a yes to the plugin: ask it once more, alone, unless they said "don't ask about the plugin",
+  "don't ask again" or "ask once". If so, skip the follow-up; the unanswered plugin question is neither permission
+  to install nor a denial. Don't use a question tool for it:
   Codex can keep that question in a list of pending questions the person may never open (seen with Codex 0.171). And
   don't let an approval prompt stand in for it: approving the install command isn't their answer to the offer, so run
   the command only after they answer.
@@ -64,7 +66,8 @@ SKILL.md step 1 has the install's short version, and step 2 the plugin offer's. 
 
   On their yes, use the commands below, with `<plugins>` from this install. The plugin's README
   (`<plugins>/openrig/README.md`) has more detail, but its `$(npm root -g)` path fits only an npm global install. This route uses the `rig` CLI, so leave out the README's
-  seat setting and `codex mcp add`: they're for the plugin's MCP tools. On no, install nothing. Offer it once more,
+  seat setting and `codex mcp add`: they're for the plugin's MCP tools. On no, install nothing. Unless they said
+  "don't ask about the plugin", "don't ask again" or "ask once", offer it once more,
   only when the team's first question reaches the person through your own check, once their answer to it is recorded:
   say the plugin would have brought it here by itself (in Claude Code, within two hours of a turn here; in an older
   Codex, such as 0.162.1, at their next message), and that the choice is still theirs. After a second no, don't offer

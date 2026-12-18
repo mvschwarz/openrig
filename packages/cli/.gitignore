@@ -1,6 +1,8 @@
 # Build artifacts assembled by scripts/build-package.sh
 daemon/
 ui/
+studio/
+work-rules/
 
 # Root license and README copied by the CLI build
 /LICENSE

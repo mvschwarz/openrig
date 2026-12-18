@@ -221,6 +221,28 @@ describe("a restore keeps a Claude seat's selected skills, and repairs only what
     expect(readFileSync(join(target, "SKILL.md"), "utf8")).toBe("someone's edit");
   });
 
+  it.each(["file", "directory"])("ignores repository metadata on either side when .git is a %s", metadata => {
+    const { source, target } = seatWith({ "SKILL.md": "skill", ".gitignore": "generated/", ".github/guide.md": "guide" });
+    const putMetadata = (root: string) => {
+      const marker = join(root, metadata === "file" ? ".git" : ".git/HEAD");
+      mkdirSync(dirname(marker), { recursive: true });
+      writeFileSync(marker, "metadata");
+    };
+    putMetadata(source);
+    expect(seatSkillDiffers(source, target)).toBe(false);
+    rmSync(join(source, ".git"), { recursive: true });
+    putMetadata(target);
+    expect(seatSkillDiffers(source, target)).toBe(false);
+    putMetadata(source);
+    writeFileSync(join(source, metadata === "file" ? ".git" : ".git/HEAD"), "different metadata");
+    expect(seatSkillDiffers(source, target)).toBe(false);
+    writeFileSync(join(target, ".gitignore"), "edited");
+    expect(seatSkillDiffers(source, target)).toBe(true);
+    copyFileSync(join(source, ".gitignore"), join(target, ".gitignore"));
+    writeFileSync(join(target, ".github/guide.md"), "edited");
+    expect(seatSkillDiffers(source, target)).toBe(true);
+  });
+
   it("tells an unchanged copy of a skill folder from an edited or incomplete one", () => {
     const { source, target } = seatWith({ "SKILL.md": "skill", "scripts/helper.sh": "helper" });
     expect(seatSkillDiffers(source, target)).toBe(false);
@@ -238,6 +260,7 @@ describe("a Claude seat with storage gets every skill there, and the audit sees 
   afterEach(() => { rmSync(home, { recursive: true, force: true }); });
 
   const realFs = {
+    readBytes: (p: string) => readFileSync(p),
     readFile: (p: string) => readFileSync(p, "utf8"), writeFile: (p: string, c: string) => writeFileSync(p, c),
     exists: (p: string) => existsSync(p), mkdirp: (p: string) => { mkdirSync(p, { recursive: true }); },
     copyFile: (a: string, b: string) => copyFileSync(a, b), listFiles: (p: string) => readdirSync(p),

@@ -12,10 +12,12 @@ import { fetchWithTimeout } from "../fetch-with-timeout.js";
 import { daemonFetch } from "../daemon-transport.js";
 import { personRegistrationOffer } from "../person-registration-offer.js";
 import { daemonExposure, daemonListenerBearerWarning, daemonListenerLines, interfacesWhenLocal } from "../daemon-listener-diagnostics.js";
+import { DAEMON_RESTART_HINT } from "../daemon-restart-hint.js";
 import { networkInterfaces } from "node:os";
 import { ensureDefaultWorkspace } from "@openrig/daemon/instance-initialization";
 import {
   startDaemon,
+  waitForStudioReady,
   stopDaemon,
   getDaemonStatus,
   pendingStartEndpoint,
@@ -344,6 +346,19 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
           console.log(`Daemon started on port ${state.port} (pid ${state.pid})`);
           console.log(`Bearer checks, from this start's environment: ${bearerChecksPhrase(state.bearerChecks)}.`);
         }
+        // Either way a daemon is running: say whether its Studio is ready, and why not when it isn't.
+        const studio = await waitForStudioReady(
+          `http://${formatDaemonHostForUrl(state.host ?? "127.0.0.1")}:${state.port}`, getDeps(),
+        );
+        if (studio.state === "ready") console.log(`Studio ready at ${studio.url}${studio.notice ? `\n${studio.notice}` : ""}`);
+        else if (studio.state !== "not-configured") {
+          const what = studio.state === "starting" ? "is still starting" : studio.state === "failed" ? "could not start" : studio.state === "stopping" ? "is stopping" : "readiness could not be confirmed";
+          // What Core already changed (a rollback) comes first, then why Studio still can't start.
+          console.error((studio.notice ? `${studio.notice}\n` : "") + (studio.reason
+            ? `Core is running, but Studio ${what}. ${studio.reason}${studio.command ? `\nRun: ${studio.command}` : ""}\nCore remains available.`
+            : `Core is running, but Studio ${what}. See the daemon log for its result; Core remains available.`));
+          process.exitCode = 1;
+        }
         // The daemon leaves a workspace.root that holds a project of its own as it is, and its log says so; so does this
         // output, from the same read-only check.
         const workspace = ensureDefaultWorkspace({ root: config.workspace.root, dryRun: true });
@@ -439,7 +454,7 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
                 + `utilization ${(el.utilization * 100).toFixed(0)}%, last-tick age ${el.lastTickAgeMs.toFixed(0)}ms`,
               );
             }
-            console.log("  Recovery: restart the daemon only (`rig daemon stop && rig daemon start`) — this preserves the tmux seats.");
+            console.log(`  Recovery: restart the daemon only (${DAEMON_RESTART_HINT}) — this preserves the tmux seats.`);
           } else {
             console.log(`Daemon running on port ${status.port}${pidSuffix}`);
           }

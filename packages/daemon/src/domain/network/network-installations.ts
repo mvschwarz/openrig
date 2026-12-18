@@ -10,6 +10,7 @@ import type Database from "better-sqlite3";
 import { randomBytes } from "node:crypto";
 import { existsSync, renameSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { displayLine, displayText } from "../text-cut.js";
 import { resolveRigRepresentativeNodeId } from "../queue-owner.js";
 import { NetworkBindingError, readPrivateToken, writePrivateToken, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
 
@@ -183,7 +184,9 @@ export class NetworkInstallationStore {
     private readonly home: string,
     private readonly opts: { fetch?: AccountFetch; selfHostId: () => string | null; now?: () => Date; newId?: () => string; timeoutMs?: number;
       /** The name a person knows this machine by (machine-name.ts), sent with an enroll so the account can show it. */
-      machineName?: () => string | null },
+      machineName?: () => string | null;
+      /** The name the person gave this computer (thisMachineDisplayName), sent with an enroll as `display_name` when there is one. */
+      displayName?: () => Promise<string | null> },
   ) {
     this.fetch = opts.fetch ?? ((url, init) => fetch(url, init));
   }
@@ -341,7 +344,11 @@ export class NetworkInstallationStore {
     try {
       // The machine's name is display only: the account keys the installation on `instance`. Without a name, none is sent.
       const name = (() => { try { return this.opts.machineName?.() ?? null; } catch { return null; } })();
-      answer = await this.call(site, "POST", "/api/connector/enroll", null, { code, instance, ...(name ? { name } : {}) }, until);
+      // The name the person gave this computer, display only as well: the account names the new installation with it. A lookup
+      // that finds nothing or fails leaves it out, and the enroll goes on as before.
+      const displayName = this.opts.displayName ? await this.opts.displayName().catch(() => null) : null;
+      answer = await this.call(site, "POST", "/api/connector/enroll", null,
+        { code, instance, ...(name ? { name } : {}), ...(displayName ? { display_name: displayName } : {}) }, until);
     } catch (error) {
       if (error instanceof NotSent) throw new NetworkBindingError(error.code, `${error.message} The code wasn't sent, so it's still good while it's current: try again.`, 503);
       if (error instanceof NetworkBindingError && error.code === "account_unavailable") {
@@ -581,6 +588,18 @@ export class NetworkInstallationStore {
     return this.call(installation.site, "PUT", "/api/connector/inventory", key, snapshot, this.deadline());
   }
 
+  /** The network's machine directory (GET /api/connector/machines, machine-directory.ts) with this installation's key,
+   *  reporting this build's version and capabilities in the request's headers: the account's answer as it came. A key
+   *  that's gone, or an account that can't be reached in time, throws as the other calls do. */
+  async readDirectory(installation: NetworkInstallation, report: { coreVersion: string | null; capabilities: readonly string[] }): Promise<{ status: number; body: unknown }> {
+    const key = readPrivateToken(networkInstallationKeyFile(this.home, installation.id),
+      (file) => `The installation key for ${installation.id} isn't at ${file}.`);
+    const headers: Record<string, string> = { "X-OpenRig-Capabilities": report.capabilities.join(",") };
+    if (report.coreVersion) headers["X-OpenRig-Core-Version"] = report.coreVersion.slice(0, 40);
+    const answer = await this.call(installation.site, "GET", `/api/connector/machines?instance=${encodeURIComponent(this.instance())}`, key, undefined, this.deadline(), headers);
+    return { status: answer.status, body: answer.body };
+  }
+
   /** Whether this enrollment's network is its person's own: the account's `ownAccount` (GET /api/connector/studio), true
    *  exactly when the account that owns the network has this machine registered as its own computer. Null, with why, when
    *  that isn't known: an older account that doesn't say, or a refusal. An account that can't be reached in time throws,
@@ -711,7 +730,10 @@ export class NetworkInstallationStore {
       if (answer.status === 409 && error === "drop_failed") {
         throw new NetworkBindingError("account_busy", "The account was changing this installation's participants at the same time. Try again.", 503);
       }
-      if (answer.status === 409) throw new NetworkBindingError(error ?? "name_taken", "Another connection to the account already uses that name. Choose another.", 409);
+      if (answer.status === 409) {
+        const message = error === "name_taken" ? refusalMessage(answer.body) : null;
+        throw new NetworkBindingError(error ?? "name_taken", message ?? "Another connection to the account already uses that name. Choose another.", 409);
+      }
       if (answer.status === 401) throw new NetworkBindingError(error ?? "not_enrolled", `The account doesn't recognize this installation any more. ${repair}`, 401);
       if (answer.status === 400) throw new NetworkBindingError(error ?? "bad_names", "The account refused the participant names.", 400);
       throw new NetworkBindingError("account_unavailable", `The account couldn't answer (${answer.status}). Try again.`, 503);
@@ -748,7 +770,8 @@ export class NetworkInstallationStore {
     }
   }
 
-  private async call(site: string, method: string, path: string, key: string | null, payload: unknown, until: number): Promise<{ status: number; body: unknown; retryAfterSeconds: number | null }> {
+  private async call(site: string, method: string, path: string, key: string | null, payload: unknown, until: number,
+    extraHeaders: Record<string, string> = {}): Promise<{ status: number; body: unknown; retryAfterSeconds: number | null }> {
     const left = until - Date.now();
     if (left <= 0) throw new NotSent("account_unavailable", `The account at ${site} wasn't reached in time: this command's time with the account ran out.`, 503);
     let res;
@@ -756,7 +779,7 @@ export class NetworkInstallationStore {
       // The key goes only to the site the person enrolled at: a redirect isn't followed with it, and a stalled call ends.
       res = await this.fetch(new URL(path, site).toString(), {
         method,
-        headers: { "Content-Type": "application/json", ...(key ? { Authorization: `Bearer ${key}` } : {}) },
+        headers: { "Content-Type": "application/json", ...extraHeaders, ...(key ? { Authorization: `Bearer ${key}` } : {}) },
         ...(payload === undefined ? {} : { body: JSON.stringify(payload) }),
         redirect: "error",
         signal: AbortSignal.timeout(left),
@@ -779,6 +802,16 @@ export class NetworkInstallationStore {
 function errorCode(body: unknown): string | null {
   const error = (body as { error?: unknown } | null)?.error;
   return typeof error === "string" && /^[a-z][a-z0-9_]*$/.test(error) ? error : null;
+}
+
+/** Account advice is plain display text, not a serialized error body or terminal formatting. */
+function refusalMessage(body: unknown): string | null {
+  const message = (body as { message?: unknown } | null)?.message;
+  // Bound work before stripping terminal sequences from account-supplied text.
+  if (typeof message !== "string" || message.length > 4096) return null;
+  const text = displayLine(message);
+  if (!text) return null;
+  try { JSON.parse(text); return null; } catch { return displayText(text); }
 }
 
 /** The account's site: https, or plain http on the person's choice, with no credential in it. */

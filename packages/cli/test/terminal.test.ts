@@ -182,7 +182,7 @@ describe("rig terminal CLI", () => {
     const program = createProgram({ terminalDeps: deps });
     program.exitOverride();
     await program.parseAsync(["node", "rig", "terminal", "open", "acme-build", "--provider", "rex"]);
-    expect(calls.find((c) => c.path === "/api/terminal/open")!.body).toEqual({ view: "acme-build", provider: "rex" });
+    expect(calls.find((c) => c.path === "/api/terminal/open")!.body).toEqual({ view: "acme-build", provider: "rex", reuseLive: true });
     expect(logs[0]).toContain("Prepared 1 tile(s) in rex.");
     expect(logs[0]).toContain('rex session: "acme-build" (session:1).');
     expect(process.exitCode).toBeUndefined();

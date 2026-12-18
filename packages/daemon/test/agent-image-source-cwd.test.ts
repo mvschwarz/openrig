@@ -23,19 +23,7 @@ import { parseAgentImageManifest } from "../src/domain/agent-images/manifest-par
 import { agentImagesRoutes } from "../src/routes/agent-images.js";
 import { SnapshotCapturer } from "../src/domain/agent-images/snapshot-capturer.js";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { coreSchema } from "../src/db/migrations/001_core_schema.js";
-import { bindingsSessionsSchema } from "../src/db/migrations/002_bindings_sessions.js";
-import { eventsSchema } from "../src/db/migrations/003_events.js";
-import { snapshotsSchema } from "../src/db/migrations/004_snapshots.js";
-import { checkpointsSchema } from "../src/db/migrations/005_checkpoints.js";
-import { resumeMetadataSchema } from "../src/db/migrations/006_resume_metadata.js";
-import { nodeSpecFieldsSchema } from "../src/db/migrations/007_node_spec_fields.js";
-import { agentspecRebootSchema } from "../src/db/migrations/014_agentspec_reboot.js";
-import { podNamespaceSchema } from "../src/db/migrations/017_pod_namespace.js";
-import { contextUsageSchema } from "../src/db/migrations/018_context_usage.js";
-import { externalCliAttachmentSchema } from "../src/db/migrations/019_external_cli_attachment.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { ulid } from "ulid";
@@ -65,20 +53,7 @@ function writeImage(root: string, name: string, manifest: string): void {
 
 describe("agent image source_cwd — snapshot capturer captures cwd", () => {
   function setupDb(): { db: Database.Database; rigRepo: RigRepository; sessionRegistry: SessionRegistry } {
-    const db = createDb();
-    migrate(db, [
-      coreSchema,
-      bindingsSessionsSchema,
-      eventsSchema,
-      snapshotsSchema,
-      checkpointsSchema,
-      resumeMetadataSchema,
-      nodeSpecFieldsSchema,
-      agentspecRebootSchema,
-      podNamespaceSchema,
-      contextUsageSchema,
-      externalCliAttachmentSchema,
-    ]);
+    const db = createAllMigrationsTestDb();
     const rigRepo = new RigRepository(db);
     const sessionRegistry = new SessionRegistry(db);
     return { db, rigRepo, sessionRegistry };
@@ -135,11 +110,12 @@ describe("agent image source_cwd — snapshot capturer captures cwd", () => {
     ).run(sessionId, node.id, "dev-impl@test-rig", new Date().toISOString());
     db.prepare(`UPDATE sessions SET resume_token = ?, resume_type = 'claude_id' WHERE id = ?`)
       .run("STALE-GENERATED-LAUNCH-ID", sessionId);
+    const generation = sessionRegistry.mintOccupantTenure(node.id, "initial").generationUuid;
     db.prepare(`
       INSERT INTO context_usage (
-        node_id, session_id, session_name, availability, source, sampled_at
-      ) VALUES (?, ?, ?, 'known', 'claude_statusline_json', ?)
-    `).run(node.id, "LIVE-CLAUDE-TRANSCRIPT-ID", "dev-impl@test-rig", new Date().toISOString());
+        node_id, session_id, session_name, availability, source, sampled_at, occupant_generation
+      ) VALUES (?, ?, ?, 'known', 'claude_statusline_json', ?, ?)
+    `).run(node.id, "LIVE-CLAUDE-TRANSCRIPT-ID", "dev-impl@test-rig", new Date().toISOString(), generation);
 
     const library = new AgentImageLibraryService({ roots: [{ path: userRoot, sourceType: "user_file" }] });
     const capturer = new SnapshotCapturer({

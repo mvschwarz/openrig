@@ -67,6 +67,16 @@ first_input: true                # optional: launcher takes the first turn, with
   for assisted startup below, the seat is called ready while something other than a shell runs in its pane, which says
   nothing about which conversation it is.
 
+### Member identity, in the launch's environment
+
+Every launch's command gets two more variables through the same `/usr/bin/env`, whatever the preset declares:
+
+- **`OPENRIG_AGENT_LOGICAL_ID`** - the member's logical ID.
+- **`OPENRIG_PERMISSION_POLICY`** - the member's own permission-policy REFERENCE (`builtin:<name>` or a path), not its
+  resolved policy. A custom reference is relative to the declaring spec's directory. It's absent when the member has no
+  override of its own, even when the rig carries a default policy - absence here means "no override on this member",
+  never "no policy at all".
+
 ### Assisted startup
 
 Set `startup_assisted: true` when startup submission needs a person's check. The seat may start its first turn

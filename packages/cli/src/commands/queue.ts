@@ -9,7 +9,7 @@ import { realDeps } from "./daemon.js";
 import { enumArg, positiveIntArg } from "../cli-error.js";
 import type { StatusDeps } from "./status.js";
 import { resolveContextRef } from "../context-resolve.js";
-import { runCrossHostCommand, shellQuote, shellWord } from "../cross-host-executor.js";
+import { runCrossHostCommand, shellQuote } from "../cross-host-executor.js";
 import { filePullCursorStore, formatQueuePullReport, runQueuePull, type PullCursorStore, type QueuePullDeps } from "../queue-pull.js";
 import { hostRequestHeaders, loadHostRegistry, resolveHost, resolvePullReceiver } from "../host-registry.js";
 import { loadHostBindings } from "../host-bindings.js";
@@ -17,7 +17,7 @@ import { eligibleQueueBindings, ineligibleBindingDetail } from "@openrig/daemon/
 import { omittedReadField, readView } from "../read-view.js";
 import { buildWriteReceipt, compactOutputEnabled, noteAdvisoriesForHost, QUEUE_BLOCK_REMINDER_COMMAND, type ReceiptContext } from "../queue-receipt.js";
 import { TRANSITIONS_SHOWN, compactShow, compactTransitions, showEmptyNotice, transitionsNotice } from "../queue-read-compact.js";
-import { queueRecoveryCommand, quoteQueueRecoveryValue } from "../queue-recovery-command.js";
+import { queueCommandWord, queueRecoveryCommand, quoteQueueRecoveryValue, withLocalEnv } from "../queue-recovery-command.js";
 import { codeResultOf, planItemArtifact, type FileRead, type SharedRoot } from "../queue-artifact.js";
 import { resolveSenderSession } from "../sender-identity.js";
 import { readStdinText, resolveProseInput, type ProseFlags } from "../prose-input.js";
@@ -869,11 +869,12 @@ function withHostTransitionsCommand<T>(item: T, qitemId: string, target: QueueHo
   const notes = item.notesSinceClaim;
   if (!notes || typeof notes !== "object" || !("transitionsCommand" in notes)) return item;
   const { transitionsCommand: _forThisRow, ...rest } = notes as Record<string, unknown>;
+  const localId = typeof item.qitemId === "string" ? item.qitemId : qitemId;
   const senderItemElsewhere = "senderLocalQitemId" in item || "senderLocalQitemIds" in item;
   return {
     ...item,
     notesSinceClaim: senderItemElsewhere ? rest : {
-      ...notes, transitionsCommand: `rig queue transitions ${shellQuote(qitemId)}${hostFlag(target)} --full`,
+      ...notes, transitionsCommand: `rig queue transitions ${shellQuote(localId)}${hostFlag(target)} --full`,
     },
   } as T;
 }
@@ -1816,19 +1817,19 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
     .option("--tier <tier>", "Tier (e.g. fast, routine, deep, critical) — drives SLA")
     .option("--tags <tags>", "Comma-separated tags (composes with --mission and --slice)")
     .option("--expires-at <iso>", "Informational ISO timestamp with no effect on queue state")
-    .option("--blocked-on <blocker>", "Create in state=blocked on a live qitem, a human seat, or a typed gate; uses the same blocker rules as queue update")
+    .option("--blocked-on <blocker>", "Create in state=blocked on a live qitem, a human seat, or a typed gate; uses the same blocker rules as queue update. Not needed on an ask to a person: it already waits on their answer. To make your own work wait for that answer, create the ask, then block your work row on the ask's id (rig queue block <work-id> --on <ask-id>)")
     .option("--wake-after <duration>", "For a blocked create: atomically arm a timer (for example 90s, 15m, 2h)", wakeDurationSeconds)
     .option("--id <qitemId>", "Retry identity: reuse for the same create after an unknown outcome; otherwise generated and printed before sending")
     .option("--target-repo <name>", "PL-007: typed repo scope (must match a repo in the source rig's RigSpec.workspace.repos[])")
     .option("--summary <text>", "Short human-readable subject of the row, shown on every surface that lists it (RECENT, the story, the needs-you view). Say what the work is and why it needs this seat. For a human destination, --body-file is the complete decision brief or update; keep technical continuation in the owning agent row and evidence.")
-    .option("--human-intent <intent>", "decision (default) or update: a quiet informational delivery, never an approval request")
+    .option("--human-intent <intent>", "decision (default) or update: a quiet informational delivery, never an approval request. To a person's own conversation (a returnRoute), decision marks a question for the person, which also shows in their Needs you; a result sent there takes none")
     .option("--alert", "For an ask to a person that's urgent: something only they can do, or an approval whose wait costs now. It stands out in Slack (an interrupt with a mention). Without it the ask still posts to Slack for a person on the default Slack subscription (every-ask), and waits on Steering and the TUI for one on urgent-only")
     .option("--human-detail-file <path>", "One explicitly authored supplemental thread reply; keep the complete action/options in --body-file")
     .option("--reply-to <qitemId>", "Post this update into an earlier qitem's Slack thread (requires --human-intent update; posts as a new top-level message instead if that thread can't be used, e.g. it is missing or still has an open human decision; --verify reports why)")
     .option("--human-questions-file <path>", "#193: JSON array of 1-4 questions for a decision, each {id, question, options: [{id, label, recommended?}]} with 2-4 options; Slack shows them as buttons")
     .option("--evidence-ref <path>", "OPR.0.4.4.19 FR-5: pointer to the durable artifact a human judges (e.g. a PROOF.md path). Required by the daemon when the item is human-routed; optional otherwise.")
     .option("--host <id>", QUEUE_HOST_OPTION_HELP)
-    .option("--return-route <route>", "For work a person answers from their own conversation: auto (OpenRig issues this conversation an address and prints it; use it from then on), self (this session's own address, for a session that joined), or an address you were given. The work carries it through handoffs, and a seat's prompt that isn't a choice dialog, and stuck steps, are sent to that address as tasks, ahead of the person's Slack connection, for this work only. Choice prompts and a route on another host keep their usual path; the conversation sees a task on its next turn. Without it, work a seat gives out takes the route of the routed work it holds (with work for several conversations, the route of its in-progress work when that's one conversation's; otherwise none), so the person still gets its questions. Naming your own address sends them to you instead. Don't do that to get a result back: ask the receiver to hand it back to you (rig queue handoff <its id> --to <you>)")
+    .option("--return-route <route>", "For work a person answers from their own conversation: auto (OpenRig issues this conversation an address and prints it; use it from then on), self (this session's own address, for a session that joined), or an address you were given. The work carries it through handoffs, and a seat's prompt that isn't a choice dialog, and stuck steps, are sent to that address as tasks, ahead of the person's Slack connection, for this work only. Choice prompts and a route on another host keep their usual path; the conversation sees a task on its next turn. For a goal's delegated work, copy that goal's recorded returnRoute with --return-route <address>, even after blocking the goal. Without it, ordinary seats inherit only when all in-progress tasks carry the same usable route; pending/blocked work alone, an unrouted active task or an own-address active route supplies none. Conversation callers keep their existing route behavior. This does not establish that a new task belongs to active work. Naming your own address sends them to you instead. Don't do that to get a result back: ask the receiver to hand it back to you (rig queue handoff <its id> --to <you>)")
     .option("--no-nudge", "Suppress the default destination nudge (cold-queue)")
     .option("--verify", "Boundedly wait after persistence for the existing receipts: the gateway receipt for a person, or the wake result and any claim already present for a seat, plus the gateway receipt when the gateway may also post to that seat (a registered person with a pane; eligible to post, not guaranteed). Never retries the create or the wake, and never claims the message was read")
     .option("--full", "Print the whole response row(s) as today, even when output.compact is on (the receipt's waiting keeps only blocker and nextBackstop)")
@@ -1933,6 +1934,19 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
       // A managed seat keeps transport-derived identity; an external caller can
       // name the existing claimed:v1 body actor without forging a transport header.
       const managedSource = resolveSenderSession();
+      // An OpenRig seat that asks for auto would get an address no conversation reads: the openrig plugin's hooks that read one exit
+      // in a seat (claude-hook-bridge.cjs, the same seat test), and nothing wakes a seat there, so the team's questions would wait
+      // unseen. The task goes without a route. A person's conversation that names its own issued address isn't a seat.
+      const seatName = readOpenRigEnv("OPENRIG_SESSION_NAME", "RIGGED_SESSION_NAME")?.trim();
+      const inSeat = !!readOpenRigEnv("OPENRIG_NODE_ID", "RIGGED_NODE_ID")?.trim()
+        || (!!seatName && !/^conversation-[0-9a-f]{12}@kernel(?:@[^@\s]+)?$/.test(seatName));
+      if (opts.returnRoute?.trim() === "auto" && inSeat) {
+        console.error("--return-route auto wasn't used: this is an OpenRig seat, and an address issued to a seat has no conversation "
+          + "reading it, so questions sent there would wait unseen. The task was created without a return route. For a question only "
+          + "the person can answer, ask them: rig queue create --destination <their id>@external --human-intent decision (the "
+          + "messaging-the-human skill). It shows in their Needs you.");
+        opts.returnRoute = undefined;
+      }
       // With --return-route auto, a session with no address of its own needs none: OpenRig issues one, and it's this task's source.
       const issuedActor = opts.returnRoute?.trim() === "auto" && managedSource === undefined && opts.source === undefined;
       const source = issuedActor ? undefined : resolveCurrentSession(managedSource ?? opts.source, "source");
@@ -1993,7 +2007,7 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
         // The daemon this command reached decides by its own registry; this CLI's says only what it would do. Both read paths
         // are named, and a listing longer than one page is followed to its end.
         const reconcile = pullReceiver
-          ? `This CLI's host registry says destination host ${shellQuote(remoteToken!)} receives by pull. If the daemon this command reached does too, this create is staged there, not sent: at the same endpoint and OPENRIG_HOME, run rig queue staged --state all --json, and while ${shellQuote(qitemId)} isn't listed and the answer names a nextAfter, run it again with --after <nextAfter>. If that daemon pushes to ${shellQuote(remoteToken!)} instead, replace <destination-daemon-url> with its registered daemon URL and run: OPENRIG_URL='<destination-daemon-url>' ${show}.`
+          ? `This CLI's host registry says destination host ${shellQuote(remoteToken!)} receives by pull. If the daemon this command reached does too, this create is staged there, not sent: at the same endpoint and OPENRIG_HOME, run rig queue staged --state all --json, and while ${shellQuote(qitemId)} isn't listed and the answer names a nextAfter, run it again with --after <nextAfter>. If that daemon pushes to ${shellQuote(remoteToken!)} instead, replace <destination-daemon-url> with its registered daemon URL and run: ${queueRecoveryCommand(qitemId, "<destination-daemon-url>")}.`
           : remoteToken
           ? `For destination host ${shellQuote(remoteToken)}, replace <destination-daemon-url> with its registered daemon URL and run: ${queueRecoveryCommand(qitemId, "<destination-daemon-url>")}.`
           : `At the same endpoint and OPENRIG_HOME, run: ${show}.`;
@@ -2113,25 +2127,47 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
             const route = created.returnRoute;
             // A route kept as member@rig@host names a conversation on another host than the work's (a daemon drops its own
             // host id from a route), and the work's host sends prompts only to a route on that same host.
+            const windows = process.platform === "win32";
+            const atRoute = (command: string) => withLocalEnv("OPENRIG_SESSION_NAME", route, command, process.platform, shellQuote);
+            const runAtRoute = (command: string) => atRoute(windows
+              ? `${command}; if ($LASTEXITCODE -ne 0) { throw "rig exited with code $LASTEXITCODE" }`
+              : command);
+            const checkRoute = runAtRoute(`rig queue list --owned --state ${windows ? "'pending,in-progress'" : "pending,in-progress"}`);
+            const routeForOtherCommands = windows
+              ? ". Use the same PowerShell wrapper for your other queue commands for this work."
+              : `. Put OPENRIG_SESSION_NAME=${shellQuote(route)} in front of your other queue commands for this work.`;
             if (route.split("@").length === 3) {
               routeLines.push(`Return route: ${route} is recorded with this work. It names a conversation on another host, and the work's ` +
                 `host sends prompts only to a route on its own host: this work's questions and its seats' prompts follow their usual path` +
-                (created.returnRouteBasis === "issued-actor" ? `. Put OPENRIG_SESSION_NAME=${shellQuote(route)} in front of your other queue commands for this work.` : "."));
+                (created.returnRouteBasis === "issued-actor"
+                  ? (windows ? `. To run queue commands at this address, use this PowerShell wrapper: ${checkRoute}` : routeForOtherCommands)
+                  : "."));
             } else if (created.returnRouteBasis === "inherited") {
-              routeLines.push(`Return route: ${route}, carried from the routed work you hold. This work's questions and its seats' prompts ` +
-                `(not choice dialogs) go to that conversation as tasks.`);
+              routeLines.push(`Return route: ${route}, inherited from work addressed to you. When delegating a goal, copy its recorded route ` +
+                `with --return-route <address>, including after blocking it. Questions use that route; ask for results by handoff.`);
             } else {
               // Slice 15: the wording proven in place on real runs: check the address at each wake, first, and start the wait
               // where the app wakes on a background command's end, with the openrig plugin too. #3964 left the wait out where
               // the plugin's hooks run, to spare a second wake for the same task, but in Claude Code the hooks check only for
               // two hours after each turn, so a later task waited for the person. A second wake costs a turn.
+              // The wait is rig queue wait, not a loop over pending tasks: a question taken here and then answered
+              // somewhere else (the person can answer it in Studio) closes without a pending task, and only a wait that
+              // watches the tasks taken here ends on that. Each wait prints the next one, naming those tasks.
+              // The wait names this request too: a seat answers a request by closing it, and nothing else wakes the sender then.
+              const sentId = typeof created.qitemId === "string" ? created.qitemId : null;
+              const wait = runAtRoute(`rig queue wait${sentId ? ` --claimed ${queueCommandWord(sentId)}` : ""}`);
               routeLines.push(`Return route: ${route}. This work's questions and its seats' prompts (not choice dialogs) come there as tasks. ` +
-                `At each wake, before anything else, check that address first: OPENRIG_SESSION_NAME=${shellQuote(route)} rig queue list --owned --state pending,in-progress` +
-                (created.returnRouteBasis === "issued-actor" ? `, and put OPENRIG_SESSION_NAME=${shellQuote(route)} in front of your other queue commands for this work.` : ".") +
-                ` Where your app wakes you when a background command ends, start this wait in the background now, and again after ` +
-                `you handle each task (it ends on any pending task there, so claim each one it brings first; claiming isn't answering), ` +
-                `with the openrig plugin too (its hooks check only for two hours after each Claude Code turn): ` +
-                `until OPENRIG_SESSION_NAME=${shellQuote(route)} rig queue list --owned --state pending --json 2>/dev/null | grep -q '"qitemId"'; do sleep 20; done`);
+                `At each wake, before anything else, check that address first: ${checkRoute}` +
+                (created.returnRouteBasis !== "issued-actor" ? "." : windows ? routeForOtherCommands
+                  : `, and put OPENRIG_SESSION_NAME=${shellQuote(route)} in front of your other queue commands for this work.`) +
+                ` Where your app wakes you when a background command ends, start this wait in the background now. It ends on any ` +
+                `pending task there, so claim each one it brings first (claiming isn't answering). It also ends when someone else ` +
+                `closes a task you took or sent, this one included (a seat answers a request by closing it, and the person can answer ` +
+                `a question in Studio): read that task with rig queue show <id> --full ` +
+                `and tell them what was recorded there and by whom, instead of asking again. After you handle what it brought, start ` +
+                `the next wait it printed, at the same address. Keep it with the openrig plugin too (its hooks check only for two ` +
+                `hours after each Claude Code turn): ` +
+                wait);
               // A conversation nothing wakes between turns: the person hears that limit plainly, once, and no promise of more.
               // Not on a seat's create: the daemon says when the creator isn't the person's conversation (an older one doesn't say).
               if (created.sourceIsConversation !== false) routeLines.push(`If this is the person's conversation, your app doesn't wake you when a background command ends (Codex ` +
@@ -2141,9 +2177,11 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
               // Agents reliably load this receipt; the skill's answer route for a question here may not have been read. Only a
               // person's conversation gets the answer's return when it closes a question, and the route alone doesn't say whether
               // this address is one, so the advice names when it applies.
+              const answer = `rig queue update ${windows ? "'<id>'" : "<id>"} --state done --closure-reason no-follow-on --resolution '<their words>'`;
               routeLines.push(`If this address is the person's conversation, record their answer to a question that arrives there by closing it, ` +
-                `with the same OPENRIG_SESSION_NAME in front (a seat's permission ask there is decided with rig seat decide-permission instead): ` +
-                `rig queue update <id> --state done --closure-reason no-follow-on --resolution '<their words>'`);
+                `with the same OPENRIG_SESSION_NAME ${windows ? "in the PowerShell wrapper" : "in front"} ` +
+                `(a seat's permission ask there is decided with rig seat decide-permission instead): ` +
+                (windows ? runAtRoute(answer) : answer));
             }
           }
           // An ask to a shared channel was accepted; nothing there will answer it (0.7.3).
@@ -2890,8 +2928,9 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
     .option("--recent-limit <n>", "How many recent active qitems to include", "25")
     .option("--work-candidates", "Also list labelled work candidates (tags, handoff ancestry, held and next work) for the refocus packet")
     .option("--held-work", "With nothing in progress, also list held (blocked) and pending rows with their resolved mission and slice, as heldAndPendingWork, for refocus")
+    .option("--workflow-packets", "Also list the seat's current workflow packets with their step and guidance, as workflowPackets, for refocus after compaction")
     .option("--json", "JSON output for agents")
-    .action(async (opts: { session?: string; recentLimit: string; workCandidates?: boolean; heldWork?: boolean; json?: boolean }) => {
+    .action(async (opts: { session?: string; recentLimit: string; workCandidates?: boolean; heldWork?: boolean; workflowPackets?: boolean; json?: boolean }) => {
       const session = resolveCurrentSession(opts.session, "session");
       if (!session) return;
       const deps = getDeps();
@@ -2901,6 +2940,7 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
       });
       if (opts.workCandidates) params.set("candidates", "1");
       if (opts.heldWork) params.set("held", "1");
+      if (opts.workflowPackets) params.set("workflow", "1");
       await withClient(deps, async (client) => {
         const res = await client.get<unknown>(`/api/queue/whoami?${params.toString()}`);
         printResult(opts.json ?? false, res.data, res.status);
@@ -2913,20 +2953,30 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
     .description("Wait for new work addressed to this seat, print it, and exit (in Claude Code, a background wait's exit wakes the conversation)")
     .option("--seat <session>", "Seat whose new work to wait for (defaults to OPENRIG_SESSION_NAME)")
     .option("--since <cursor>", "The cursor an earlier wait printed: only rows that changed after it count as new")
+    .option("--claimed <qitemIds...>", "Tasks you took or sent before this wait that are still open: the wait also ends when someone else closes one")
     .option("--timeout <seconds>", "Stop after this many seconds and say nothing new arrived (default: wait until work arrives)")
     .option("--json", "JSON output for agents")
     .addHelpText("after", `
 New work is a pending row addressed to the seat. With no --since, work already waiting is printed at once.
 The wait only listens: it claims nothing. Claim what you take with rig queue claim <qitemId>.
-Run it again with the printed cursor (--since) to wait for the next work, so a row is printed again only if it has changed since and is pending.
+Run it again with the printed next wait, so a row is printed again only if it has changed since and is pending.
+Someone else can close a task you took or sent (a person can answer a question in Studio, and a seat answers a request
+by closing it), and the wait then ends and names who closed it: read it with rig queue show <qitemId> --full before you say anything about it or ask again. It
+watches the tasks named with --claimed, the tasks this seat has in progress, and any it took that someone else closes
+while it waits. The next wait names the open ones and the work it printed. A task you close yourself is just dropped.
+A create with a return route prints a wait that names the request it created.
+The tasks are read when the wait starts, at least every 20 seconds after, and before it says nothing new arrived. A read
+that fails ends the wait with the error, and is never taken as a close. When you start a wait, name with --claimed any
+task you took or sent since the last wait printed its next one, or after a restart, the ones still open.
 An answer to a request you sent comes back the same way: block your own row on it (rig queue update <your row>
 --state blocked --blocked-on <request id>), and when the request closes your row is pending again and the wait prints it.
 Run as a background task, an open wait is a running command: Claude Desktop asks before quitting while one runs, and
 Cancel is its default. Give --timeout so a wait nobody needs any more ends by itself.
 Examples:
   rig queue wait                          # wait until work for this seat arrives
-  rig queue wait --since 568700 --timeout 600 --json`)
-    .action(async (opts: { seat?: string; since?: string; timeout?: string; json?: boolean }) => {
+  rig queue wait --since 568700 --timeout 600 --json
+  rig queue wait --claimed qitem-20260101120000-0123456789abcdef --since 568700`)
+    .action(async (opts: { seat?: string; since?: string; claimed?: string[]; timeout?: string; json?: boolean }) => {
       const seat = resolveCurrentSession(opts.seat, "seat");
       if (!seat) return;
       let since: number | null = null;
@@ -2942,11 +2992,74 @@ Examples:
       }
       const deadline = Date.now() + timeoutMs;
       const deps = getDeps();
+      // The tasks the next wait watches: those named here and the work each wait prints, less those closed since.
+      let claimed = [...new Set(opts.claimed ?? [])];
+      // A task this seat took and someone else closed after the wait started is reported even if no read saw it in progress:
+      // the openrig plugin's hooks can bring a task that the conversation claims while this wait runs. One closed before the
+      // wait started is reported only when named (the last wait's printed line names those open when it ended), so a close the
+      // last wait already reported isn't reported again. Tasks found closed by this seat aren't read again.
+      const startedAt = new Date().toISOString();
+      const closedHere = new Set<string>();
+      // A seat named with --seat is named again, so the next wait watches the same seat whatever the environment says.
+      const nextWait = () => `rig queue wait${opts.seat !== undefined ? ` --seat ${queueCommandWord(seat)}` : ""}`
+        + (claimed.length ? ` --claimed ${claimed.map((id) => queueCommandWord(id)).join(" ")}` : "")
+        + (since !== null ? ` --since ${since}` : "");
+      type ClosedTask = { qitemId: string; state: string; closedBy: string | null; closedAt: string | null };
       await withClient(deps, async (client) => {
-        // One daemon wait is at most 45 seconds; the cursor carries across calls, so nothing is missed or printed twice.
+        // A read that fails says nothing about a task: the wait ends with the error, never as a close.
+        const failed = (res: { status: number; data: unknown }): undefined => {
+          printResult(opts.json ?? false, res.data, res.status);
+          if (res.status < 400) process.exitCode = 1;
+          return undefined;
+        };
+        // The tasks this seat took: those named, those printed, those now in progress at its address, and those closed at its
+        // address since the wait started that had been claimed. Returns the ones someone else closed; the open ones stay
+        // watched. A close is the row's closing transition, which an open row (pending, in progress or blocked) doesn't have.
+        const readTaken = async (): Promise<ClosedTask[] | undefined> => {
+          // The whole list (limit -1): a page would end the watch at its last row, so an answer behind newer rows would be missed.
+          const list = (query: Record<string, string>) => client.get<Array<{ qitemId?: string; claimedAt?: string | null }>>(
+            `/api/queue/list?${new URLSearchParams({ destinationSession: seat, compact: "1", limit: "-1", ...query }).toString()}`);
+          const open = await list({ state: "in-progress" });
+          if (open.status >= 400 || !Array.isArray(open.data)) return failed(open);
+          const recent = await list({ state: "done,handed-off,failed,denied,canceled", updatedSince: startedAt });
+          if (recent.status >= 400 || !Array.isArray(recent.data)) return failed(recent);
+          const ids = (rows: Array<{ qitemId?: string; claimedAt?: string | null }>, taken: boolean) =>
+            rows.flatMap((row) => typeof row.qitemId === "string" && (!taken || row.claimedAt) ? [row.qitemId] : []);
+          const candidates = [...new Set([...claimed, ...ids(open.data, false), ...ids(recent.data, true)])].filter((id) => !closedHere.has(id));
+          const closedElsewhere: ClosedTask[] = [];
+          const stillOpen: string[] = [];
+          for (const qitemId of candidates) {
+            const res = await client.get<{ state?: string; closingTransition?: { state?: string; actorSession?: string; ts?: string } }>(
+              `/api/queue/${encodeURIComponent(qitemId)}`);
+            if (res.status >= 400 || !res.data || typeof res.data.state !== "string") return failed(res);
+            const closing = res.data.closingTransition;
+            if (!closing) stillOpen.push(qitemId);
+            // This seat's own close needs no wake: it knows.
+            else if (closing.actorSession === seat) closedHere.add(qitemId);
+            else closedElsewhere.push({ qitemId, state: closing.state ?? res.data.state, closedBy: closing.actorSession ?? null, closedAt: closing.ts ?? null });
+          }
+          claimed = stillOpen;
+          return closedElsewhere;
+        };
+        const reportClosed = (closedElsewhere: ClosedTask[]) => {
+          if (opts.json) console.log(JSON.stringify({ seat, items: [], cursor: since, outcome: "closed", closed: closedElsewhere, claimed }, null, 2));
+          else {
+            for (const task of closedElsewhere) {
+              console.log(`${task.qitemId} was closed (${task.state}) by ${task.closedBy ?? "an unrecorded actor"}${task.closedAt ? ` at ${task.closedAt}` : ""}. `
+                + `Read it before you say anything about it or ask again: rig queue show ${queueCommandWord(task.qitemId)} --full`);
+            }
+            console.log(`Next wait: ${nextWait()}`);
+          }
+        };
+        // Each daemon wait is at most 20 seconds, with the tasks read before it, and once more before a timeout is reported:
+        // one closed as the wait started ends it at once, and one closed during a daemon wait is seen when that wait
+        // answers. The cursor carries across calls, so no new work is missed or printed twice.
         for (;;) {
+          const closedBefore = await readTaken();
+          if (!closedBefore) return;
+          if (closedBefore.length > 0) return reportClosed(closedBefore);
           const left = deadline - Date.now();
-          const waitSeconds = Math.max(0, Math.min(45, Math.ceil(left / 1000)));
+          const waitSeconds = Math.max(0, Math.min(20, Math.ceil(left / 1000)));
           const params = new URLSearchParams({ seat, waitSeconds: String(waitSeconds), ...(since !== null ? { since: String(since) } : {}) });
           const res = await client.get<{ items?: Array<{ qitemId: string; sourceSession: string; summary: string | null }>; cursor?: number; error?: string; message?: string }>(
             `/api/queue/wait?${params.toString()}`, { timeoutMs: (waitSeconds + 15) * 1000 });
@@ -2957,12 +3070,19 @@ Examples:
           }
           const { items = [], cursor } = res.data;
           since = cursor;
+          if (items.length === 0 && Date.now() >= deadline) {
+            // Before saying nothing new arrived, read the tasks once more: one closed during the last daemon wait is reported.
+            const closedLast = await readTaken();
+            if (!closedLast) return;
+            if (closedLast.length > 0) return reportClosed(closedLast);
+          }
           if (items.length > 0 || Date.now() >= deadline) {
-            // A seat named with --seat is named again, so the next wait watches the same seat whatever the environment says.
-            const next = `rig queue wait${opts.seat !== undefined ? ` --seat ${shellWord(seat)}` : ""} --since ${cursor}`;
+            // The work printed now is watched by the next wait, as the tasks it brings are taken at once.
+            claimed = [...new Set([...claimed, ...items.map((item) => item.qitemId)])];
+            const next = nextWait();
             // A claim takes its claimant from OPENRIG_SESSION_NAME, so a seat named with --seat is named there.
-            const claim = `${opts.seat !== undefined ? `OPENRIG_SESSION_NAME=${shellWord(seat)} ` : ""}rig queue claim <qitemId>`;
-            if (opts.json) console.log(JSON.stringify({ seat, items, cursor, outcome: items.length ? "work" : "timeout" }, null, 2));
+            const claim = opts.seat !== undefined ? withLocalEnv("OPENRIG_SESSION_NAME", seat, "rig queue claim <qitemId>") : "rig queue claim <qitemId>";
+            if (opts.json) console.log(JSON.stringify({ seat, items, cursor, outcome: items.length ? "work" : "timeout", claimed }, null, 2));
             else if (items.length) {
               console.log(`New work for ${seat}:`);
               for (const item of items) console.log(`  ${item.qitemId}  from ${item.sourceSession}${item.summary ? `  ${item.summary}` : ""}`);
@@ -3408,7 +3528,7 @@ Examples:
           crossHostRun: deps.crossHostRun ?? runCrossHostCommand,
           selfHostId: deps.selfHostId ?? (() => resolveOriginSelfHostId(deps.lifecycleDeps)),
           accept: (body) => client.post("/api/queue/pull/accept", body),
-          isLocalDaemon: () => client.isLocalInstance(),
+          localDaemonHostId: () => client.localInstanceId(),
           daemonUrl: client.baseUrl,
           cursorStore: deps.pullCursorStore ?? filePullCursorStore(),
         }, { hosts: opts.host });

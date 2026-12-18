@@ -1,7 +1,7 @@
 import type Database from "better-sqlite3";
 import { isQueueWait } from "./queue-wait-backoff.js";
 import { deliveryReachedSeat } from "./watchdog-history-log.js";
-import { isTypedGateBlocker } from "./queue-blocker.js";
+import { isTypedGateBlocker } from "@openrig/work-rules/queue-blocker";
 import { isHumanSeatSessionRef } from "./session-name.js";
 import { loadHumanRegistry, resolveRegisteredHumanAddress } from "./gateway/human-registry.js";
 import { hasParkWakeRetirements, localQueueWakeSource, parkWakeNotRetiredSql, readWithCurrentParkBoundary } from "./current-park-arm.js";
@@ -461,6 +461,14 @@ export class QueueWakeRepository {
   private isRepeatingTimer(ref: string): boolean {
     const row = this.db.prepare("SELECT spec_yaml FROM watchdog_jobs WHERE job_id = ? AND state = 'active'").get(ref) as { spec_yaml: string } | undefined;
     return row ? isQueueWait(row.spec_yaml) : false;
+  }
+
+  /** A scheduled duty: an active, recurring `periodic-reminder` that no park generated, that isn't a queue wait, and that no
+   *  parked row is waiting on. A missed occurrence of one stays owed for its service day (watchdog-delivery-receipts.ts);
+   *  park and wait timers keep their own lifecycle. */
+  isScheduledDuty(jobId: string): boolean {
+    if (!this.available) return false;
+    return this.isRecurringReminder(jobId) && !this.isRepeatingTimer(jobId) && this.findLiveQitemsByAttachedWatchdog(jobId).length === 0;
   }
 
   /** An active `periodic-reminder` that no park generated (no park armed it as its timer): it repeats on its interval. */

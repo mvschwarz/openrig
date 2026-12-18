@@ -31,7 +31,7 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { InboxHandler } from "../src/domain/inbox-handler.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
-import { DONE_CLOSURE_REASONS } from "../src/domain/hot-potato-enforcer.js";
+import { DONE_CLOSURE_REASONS } from "@openrig/work-rules/hot-potato-enforcer";
 import { queueRoutes } from "../src/routes/queue.js";
 import { setSelfHostId, getSelfHostId } from "../src/domain/hosts/fanout-contract.js";
 import { expectLimitParsing } from "./helpers/limit-query-cases.js";
@@ -596,6 +596,107 @@ describe("queue routes", () => {
       expect(replaced.status).toBe(200);
       expect(replaced.body).toMatchObject({ state: "blocked", blockedOn: "external:vendor-fix" });
       expect(blankAdvisory(replaced.body)).toBeUndefined();
+    });
+  });
+
+  describe("#4868: a park on an untyped blocker is looked up by its full id", () => {
+    const post = async (qitemId: string, body: Record<string, unknown>) => {
+      const response = await app.request(`/api/queue/${qitemId}/update`, {
+        method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "worker@rig" }, body: JSON.stringify(body),
+      });
+      return { status: response.status, body: await response.json() as Record<string, any> };
+    };
+    const noLocalItem = (body: Record<string, any>) => (body.advisories ?? []).find((advisory: { code?: string }) => advisory.code === "blocker_no_local_item");
+    async function claimed() {
+      const row = await queueRepo.create({ sourceSession: "orch@rig", destinationSession: "worker@rig", body: "Gated", nudge: false });
+      queueRepo.claim({ qitemId: row.qitemId, destinationSession: "worker@rig" });
+      return row.qitemId;
+    }
+
+    it("refuses a park on a local custom-id row that is closed (blocker_not_live), as it does for a qitem- id", async () => {
+      const dead = await queueRepo.create({ qitemId: "fc-4868-closed", sourceSession: "orch@rig", destinationSession: "worker@rig", body: "done work", nudge: false });
+      queueRepo.claim({ qitemId: dead.qitemId, destinationSession: "worker@rig" });
+      queueRepo.update({ qitemId: dead.qitemId, actorSession: "worker@rig", state: "done", closureReason: "no-follow-on" });
+      const id = await claimed();
+      const { status, body } = await post(id, { state: "blocked", blockedOn: "fc-4868-closed", wakeAfterSeconds: 1800, transitionNote: "parked" });
+      expect(status).toBeGreaterThanOrEqual(400);
+      expect(body).toMatchObject({ error: "blocker_not_live", rejectedBlocker: "fc-4868-closed", blockerState: "done" });
+      expect(queueRepo.getById(id)).toMatchObject({ state: "in-progress", blockedOn: null });
+    });
+
+    it("accepts a park on a live local custom-id row with no warning, and it lifts when that row closes", async () => {
+      const live = await queueRepo.create({ qitemId: "fc-4868-live", sourceSession: "orch@rig", destinationSession: "worker@rig", body: "upstream", nudge: false });
+      const id = await claimed();
+      const { status, body } = await post(id, { state: "blocked", blockedOn: "fc-4868-live", transitionNote: "parked" });
+      expect(status).toBe(200);
+      expect(body).toMatchObject({ state: "blocked", blockedOn: "fc-4868-live" });
+      expect(noLocalItem(body)).toBeUndefined();
+      queueRepo.claim({ qitemId: live.qitemId, destinationSession: "worker@rig" });
+      queueRepo.update({ qitemId: live.qitemId, actorSession: "worker@rig", state: "done", closureReason: "no-follow-on" });
+      expect(queueRepo.getById(id)!.state).not.toBe("blocked");
+    });
+
+    it.each([undefined, 1800])("accepts a park on an untyped name with no local row (wakeAfterSeconds %j) and warns that nothing here resumes it", async (wakeAfterSeconds) => {
+      const id = await claimed();
+      const { status, body } = await post(id, { state: "blocked", blockedOn: "fc-4868-on-another-host", transitionNote: "parked",
+        ...(wakeAfterSeconds ? { wakeAfterSeconds } : {}) });
+      expect(status).toBe(200);
+      expect(body).toMatchObject({ state: "blocked", blockedOn: "fc-4868-on-another-host" });
+      expect(queueRepo.getById(id)).toMatchObject({ state: "blocked", blockedOn: "fc-4868-on-another-host" });
+      const advisory = noLocalItem(body);
+      expect(advisory).toMatchObject({ qitemId: id, blockedOn: "fc-4868-on-another-host" });
+      expect(advisory.message).toContain("fc-4868-on-another-host");
+      expect(advisory.message).toContain("external:<host>/<id>");
+      expect(advisory.message).toContain("--wake-after");
+      expect(advisory.message).toContain("--wake-watchdog");
+      expect(advisory.message).toMatch(/reminder to check the remote task, not an automatic watch/);
+    });
+
+    it("keeps blocker_not_found for a missing qitem- id, unchanged", async () => {
+      const id = await claimed();
+      const { status, body } = await post(id, { state: "blocked", blockedOn: "qitem-19990101000000-deadbeef", transitionNote: "parked" });
+      expect(status).toBeGreaterThanOrEqual(400);
+      expect(body).toMatchObject({ error: "blocker_not_found", rejectedBlocker: "qitem-19990101000000-deadbeef" });
+      expect(body.message).toContain("external:<host>/<id> with --wake-watchdog or --wake-after");
+      expect(queueRepo.getById(id)).toMatchObject({ state: "in-progress", blockedOn: null });
+    });
+
+    it.each(["getById", "isPersonAddress"] as const)("keeps the successful park response, without the warning, when the advice read (%s) fails after the update", async (method) => {
+      const id = await claimed();
+      let committed = false;
+      const realUpdate = queueRepo.update.bind(queueRepo);
+      vi.spyOn(queueRepo, "update").mockImplementation((input) => { const item = realUpdate(input); committed = true; return item; });
+      const realRead = queueRepo[method].bind(queueRepo) as (value: string) => unknown;
+      vi.spyOn(queueRepo, method).mockImplementation(((value: string) => {
+        if (committed && value === "fc-4868-on-another-host") throw new Error("advice read failed");
+        return realRead(value);
+      }) as never);
+      const { status, body } = await post(id, { state: "blocked", blockedOn: "fc-4868-on-another-host", wakeAfterSeconds: 1800, transitionNote: "parked" });
+      expect(status).toBe(200);
+      expect(body).toMatchObject({ qitemId: id, state: "blocked", blockedOn: "fc-4868-on-another-host", parkTimerRecorded: true });
+      expect(noLocalItem(body)).toBeUndefined();
+      vi.restoreAllMocks();
+      expect(queueRepo.getById(id)).toMatchObject({ state: "blocked", blockedOn: "fc-4868-on-another-host" });
+      expect(queueRepo.getParkWakeStatus(id)).toMatchObject({ kind: "timer", live: true, intervalSeconds: 1800 });
+    });
+
+    it("leaves typed gates, blank blockers and person addresses without the new warning", async () => {
+      const gate = await post(await claimed(), { state: "blocked", blockedOn: "external:other-host/fc-4868", transitionNote: "parked" });
+      expect(gate.status).toBe(200);
+      expect(gate.body.advisories).toEqual([expect.objectContaining({ code: "park_without_wake" })]);
+
+      const malformed = await post(await claimed(), { state: "blocked", blockedOn: "external:", transitionNote: "parked" });
+      expect(malformed.body).toMatchObject({ error: "blocker_malformed" });
+
+      const blank = await post(await claimed(), { state: "blocked", blockedOn: "   ", transitionNote: "parked" });
+      expect(blank.status).toBe(200);
+      expect(blank.body.advisories).toEqual([expect.objectContaining({ code: "blank_blocker" })]);
+
+      const person = await post(await claimed(), { state: "blocked", blockedOn: "human-founder@kernel", summary: "Approve?",
+        evidenceRef: "proof/4868.md", transitionNote: "parked" });
+      expect(person.status).toBe(200);
+      expect(person.body).toMatchObject({ state: "blocked", blockedOn: "human-founder@kernel" });
+      expect(noLocalItem(person.body)).toBeUndefined();
     });
   });
 

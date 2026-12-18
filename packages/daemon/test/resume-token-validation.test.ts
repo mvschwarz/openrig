@@ -3,7 +3,7 @@
 // in an error message (credential-class redaction).
 
 import { describe, it, expect } from "vitest";
-import { validateResumeToken, validateSessionFileFormat, resumeTypeForRuntime } from "../src/domain/resume-token-validation.js";
+import { validateCommunityResumeToken, validateResumeToken, validateSessionFileFormat, resumeTypeForRuntime } from "../src/domain/resume-token-validation.js";
 
 describe("resumeTypeForRuntime", () => {
   it("maps runtimes to their resume-id type", () => {
@@ -206,5 +206,34 @@ describe("validateResumeToken — session files on a Windows host", () => {
     const r = validateResumeToken("omp", token, "win32");
     expect(r.ok).toBe(false);
     if (!r.ok) { expect(r.error).toMatch(error); expect(r.error).not.toContain(token); }
+  });
+});
+
+describe("validateCommunityResumeToken (#4551)", () => {
+  it("accepts a well-formed community harness conversation id and returns community:<runtime>", () => {
+    const r = validateCommunityResumeToken("agy-plain", "  4c30bb49-c6d9-41ed-a123-add753cc5d3a  ");
+    expect(r).toEqual({
+      ok: true,
+      resumeType: "community:agy-plain",
+      token: "4c30bb49-c6d9-41ed-a123-add753cc5d3a",
+    });
+  });
+
+  it("rejects empty, non-string, over-long, or whitespace/control tokens without echoing", () => {
+    expect(validateCommunityResumeToken("agy-plain", "").ok).toBe(false);
+    expect(validateCommunityResumeToken("agy-plain", null).ok).toBe(false);
+
+    const huge = "x".repeat(513);
+    const over = validateCommunityResumeToken("agy-plain", huge);
+    expect(over.ok).toBe(false);
+    if (!over.ok) expect(over.error).not.toContain(huge);
+
+    const secret = "conv with spaces\nsecret-token";
+    const bad = validateCommunityResumeToken("agy-plain", secret);
+    expect(bad.ok).toBe(false);
+    if (!bad.ok) {
+      expect(bad.error).not.toContain("secret-token");
+      expect(bad.error).toMatch(/whitespace|control/i);
+    }
   });
 });
