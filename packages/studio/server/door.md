@@ -52,13 +52,13 @@ export default async function install(ctx) {
     admission: {
       async http(req, res, next) {
         const person = await whoIs(req.headers.cookie);
-        if (person) return next({ person: person.openrigId, email: person.email, exp: person.expiresAtSeconds });
+        if (person) return next({ person: person.id, email: person.email, exp: person.expiresAtSeconds });
         res.writeHead(302, { location: "/sign-in" });
         res.end();
       },
       async upgrade(req, socket, head, next) {
         const person = await whoIs(req.headers.cookie);
-        if (person) return next({ person: person.openrigId, email: person.email, exp: person.expiresAtSeconds });
+        if (person) return next({ person: person.id, email: person.email, exp: person.expiresAtSeconds });
         socket.end("HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n");
       },
     },
