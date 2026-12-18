@@ -195,6 +195,27 @@ address (with the fix); `rig doctor`'s `daemon_exposure` check gives the same pu
 |---|---|---|
 | `rig snapshot <rig>` | — | `--intended-seats <ids>` |
 | `rig snapshot list <rig>` | — | — |
+| `rig snapshot diff <rig> <before> <after>` | — | `--json` |
+| `rig snapshot diff <rig> <snapshot> --live` | — | `--json` |
+
+Use `rig snapshot list <rig>` to find the two IDs, then pass the baseline first. A rig name can
+include archived identities. An exact rig ID scopes both reads to that identity. Seats match
+by saved node ID, so recreating a seat with the same name appears as a removal and an addition.
+The comparison uses the intended roster, or the saved node list for legacy snapshots. It reports
+seat membership, changed seat setting names, links from intended seats, and saved pod membership
+and namespaces when both captures record pods. JSON represents an address-based link target as
+`null` and groups indistinguishable links by count. A successful comparison exits zero whether
+or not it found changes.
+
+Use `--live` to compare the current rig's stored topology against a snapshot from that same
+rig identity. The current rig is the baseline. In JSON its snapshot ID is `null`. The comparison
+reports setting names only, including changed working directories and declared launch environment.
+The restore membership section shows which live logical seats match the saved roster, including
+seats recreated under a new node ID. It also lists current seats outside that roster. A removal
+in the diff is a difference between records, so it does not mean restore deletes a seat, link, or
+pod. A snapshot from a previous rig with the same name requires that rig's exact ID. The preview
+uses the daemon's stored state and does not create snapshots or start seats. Runtime readiness,
+resume outcomes, and effective launch settings are determined during restore.
 
 ### restore
 
