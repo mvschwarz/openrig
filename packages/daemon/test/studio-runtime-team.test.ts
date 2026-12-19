@@ -1,7 +1,7 @@
 // Herdr in the browser: the team listener is an optional helper of Core's Studio runtime. It starts only while Herdr's own server
 // socket is there, one at a time; its exit never ends Studio; it starts again for a new Herdr server, not in a loop for the same
 // one; its own leftover socket is cleared and Herdr's never touched; and closing Studio stops it.
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { mkdtemp, writeFile, rm, readFile } from "node:fs/promises";
 import { chmodSync, existsSync, lstatSync } from "node:fs";
 import { spawn } from "node:child_process";
@@ -180,6 +180,34 @@ it("a listener that ends while its ttyd lives on: that ttyd is stopped before an
   expect(alive(firstChild)).toBe(false);
   expect(s.errors).toEqual([]);
   expect(await s.healthy()).toBe(true);
+}, 30_000);
+
+// macOS answers EPERM for a group whose members have exited but aren't reaped yet (Linux answers success). Stubbing that answer
+// makes the macOS race run anywhere: the ended listener's group is waited for, not left "unconfirmed" with Herdr in the browser off.
+it("as on macOS, the ended listener's group answers EPERM until it's reaped: it's still stopped, and a new Herdr gets one listener", async () => {
+  const real = process.kill.bind(process);
+  let eperm = 0;
+  const spy = vi.spyOn(process, "kill").mockImplementation(((pid: number, signal?: string | number) => {
+    if (pid < 0 && signal === 0 && eperm < 5) { eperm++; throw Object.assign(new Error("kill EPERM"), { code: "EPERM" }); }
+    return real(pid, signal);
+  }) as typeof process.kill);
+  cleanups.push(async () => spy.mockRestore());
+  const s = await studio("orphan");
+  const first = await herdrServer(s.herdrSocket);
+  expect(await until(async () => (await s.starts()).length === 1)).toBe(true);
+  const firstChild = (await s.starts())[0].child as number;
+  cleanups.push(async () => { try { process.kill(firstChild, "SIGKILL"); } catch { /* gone */ } });
+  expect(await until(() => !alive(firstChild))).toBe(true);
+  await new Promise(resolve => first.close(() => resolve(undefined)));
+  await herdrServer(s.herdrSocket);
+  // Failure would look like: no second start, after "… processes didn't all end (… unconfirmed …); Herdr in the browser stays off".
+  expect(await until(async () => (await s.starts()).length === 2)).toBe(true);
+  const secondChild = (await s.starts())[1].child as number;
+  cleanups.push(async () => { try { process.kill(secondChild, "SIGKILL"); } catch { /* gone */ } });
+  expect(eperm).toBe(5);
+  await delay(600);
+  expect(await s.starts()).toHaveLength(2);
+  expect(s.errors).toEqual([]);
 }, 30_000);
 
 it("closing Studio stops the team listener", async () => {
