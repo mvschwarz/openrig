@@ -85,6 +85,7 @@ describe("rig down's routing report never changes the stop", () => {
     const origErr = console.error;
     const origExit = process.exitCode;
     process.exitCode = undefined;
+    events = []; // each run reports only its own requests (a test makes a baseline run first)
     console.log = (...a: unknown[]) => { stdout.push(a.join(" ")); };
     console.error = (...a: unknown[]) => { stderr.push(a.join(" ")); };
     const clientFactory = (url: string) => {
