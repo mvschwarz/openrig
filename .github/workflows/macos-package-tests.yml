@@ -82,7 +82,8 @@ jobs:
     # is skipped by a job-level condition, because a skipped job reports success.
     name: ${{ matrix.check }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ matrix.package == 'daemon' && 90 || 60 }}
+    # Diagnostic branch only: the cli job also runs the proxy-reset arms below, so it gets the daemon job's 90 minutes.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -119,6 +120,16 @@ jobs:
       - if: matrix.package != 'none'
         name: Build the packages the tests import
         run: npm run build
+      # Diagnostic branch only (one manual run): the proxy-reset arms for the cli job, scripts/diag/run-arms.sh. They
+      # never decide the suite step: the two before it can't fail the job, and the ones after it run whatever it did.
+      - if: always() && matrix.package == 'cli'
+        name: "Diagnostic E0: environment record"
+        continue-on-error: true
+        run: scripts/diag/run-arms.sh e0
+      - if: always() && matrix.package == 'cli'
+        name: "Diagnostic D1: start the process sampler for the suite step"
+        continue-on-error: true
+        run: scripts/diag/run-arms.sh sampler-start d1
       - if: matrix.package != 'none'
         name: Run the suite without ambient credentials or external network
         run: |
@@ -142,3 +153,31 @@ jobs:
           test "$(command -v ps)" = "$TMPDIR/bin/ps"
           exec npm run test -w "packages/$1"
           SUITE
+      - if: always() && matrix.package == 'cli'
+        name: "Diagnostic D1: stop the process sampler"
+        run: scripts/diag/run-arms.sh sampler-stop d1
+      - if: always() && matrix.package == 'cli'
+        name: "Diagnostic D2: the proxy test file alone, 20 consecutive runs"
+        run: scripts/diag/run-arms.sh d2
+      - if: always() && matrix.package == 'cli'
+        name: "Diagnostic D3: the independent probe alone"
+        run: scripts/diag/run-arms.sh d3
+      - if: always() && matrix.package == 'cli'
+        name: "Diagnostic D3-debug: the probe's DaemonClient arm with NODE_DEBUG"
+        run: scripts/diag/run-arms.sh d3-debug
+      - if: always() && matrix.package == 'cli'
+        name: "Diagnostic PC: positive controls for the reset classification"
+        run: scripts/diag/run-arms.sh pc
+      - if: always() && matrix.package == 'cli'
+        name: "Diagnostic D4: the full cli suite again, with the probe's DaemonClient arm alongside"
+        run: scripts/diag/run-arms.sh d4
+      - if: always() && matrix.package == 'cli'
+        name: "Diagnostic: summary and file hashes"
+        run: scripts/diag/run-arms.sh summary
+      - if: always() && matrix.package == 'cli'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: proxy-reset-diag-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/diag-out/
+          retention-days: 7
+          if-no-files-found: warn
