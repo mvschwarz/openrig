@@ -33,9 +33,11 @@ export interface AttentionItem {
    *  agent's judgment of their words, or `words`: their own words from Needs you, passed to the conversation's agent to judge
    *  and not decided yet), the words OpenRig got from the person (`said`), and the words an agent reports they
    *  said (`reported`), as the prompt's own read keeps them apart. A seat's own permission prompt asked of a person carries
-   *  the same, once it's answered: `studio` for a person's answer, `elsewhere` for an agent's. */
+   *  the same, once it's answered: `studio` for a person's answer, `elsewhere` for an agent's. With `answeredAs: "words"`,
+   *  `ended` says the prompt then ended before any agent decided on those words, and why (`answered_in_terminal`: it was
+   *  answered or cancelled in the seat's terminal), so the words decided nothing. */
   answered?: { place: "conversation" | "studio" | "elsewhere"; by: string; at: string; words: string | null;
-    answeredAs?: "person" | "relayed" | "agent" | "words"; said?: string; reported?: string };
+    answeredAs?: "person" | "relayed" | "agent" | "words"; said?: string; reported?: string; ended?: string };
   /** The row's questions and the answers recorded so far, as the queue row holds them. */
   humanQuestions?: HumanQuestion[];
   humanAnswers?: HumanAnswers;

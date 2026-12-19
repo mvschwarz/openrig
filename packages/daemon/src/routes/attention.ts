@@ -107,8 +107,8 @@ export function attentionRoutes(): Hono {
         const conversationActor = view.perspective?.viewing ?? UNNAMED_PRIMARY_USER;
         // A seat's own permission prompt, answered: whose answer it is and whose words, as the prompt's own read keeps them apart.
         const nativeAnswered = (row: QueueItem) => {
-          const { answeredAs, said, reported } = nativeAnswerAttribution(queue, row);
-          return { ...(answeredAs ? { answeredAs } : {}), ...(said ? { said } : {}), ...(reported ? { reported } : {}) };
+          const { answeredAs, said, reported, ended } = nativeAnswerAttribution(queue, row);
+          return { ...(answeredAs ? { answeredAs } : {}), ...(said ? { said } : {}), ...(reported ? { reported } : {}), ...(ended ? { ended } : {}) };
         };
         // The same prompt asked of a person, answered: who closed it, when and where (a person in Studio or Steering, else an
         // agent), with whose answer it is, as the conversation's case says it.

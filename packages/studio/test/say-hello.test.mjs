@@ -44,7 +44,7 @@ test("Home before the first post opens on Today: the machine's name, one ask box
   const draw = async (lead) => {
     const el = fakeEl({ innerHTML: "", addEventListener() {}, querySelector: () => null });
     const went = [];
-    const ctx = { lead, workspace: "General team", api: async (u) => (String(u).startsWith("/api/places/home/press") ? { ok: true, empty: true, groups: [] } : String(u) === "/api/studio/agents" ? { agents: [{ id: LEAD, name: "workshop-lead" }] }
+    const ctx = { lead, workspace: "General team", api: async (u) => (String(u).startsWith("/api/places/home/press") ? { ok: true, empty: true, groups: [] } : String(u) === "/api/studio/agents" ? { agents: [{ id: LEAD, name: "workshop-lead" }], leadUp: true }
       : String(u) === "/api/studio/apps" ? APPS : String(u) === "/api/places/work/latest" ? LATEST : String(u) === "/api/places/needs/badge" ? { ok: true, count: 2 } : {}),
       href: (t) => (t.agent ? `/agents/${t.agent}?tab=${t.tab}` : t.app ? `/apps/${t.app}` : t.item ? `/work/item/${t.item}` : t.needs ? "/needs" : "/"), go: (to) => went.push(to), live() {}, store: { get: () => null, set() {} } };
     await home.main(el, {}, ctx, new AbortController().signal);
@@ -230,6 +230,11 @@ test("Home's Ask goes to the kernel's Advisor when the agents answer lists it; t
   assert.equal(askTargetOf({ agents: [roster.agents[0]] }, OPERATOR), OPERATOR, "no Advisor listed: the lead");
   assert.equal(askTargetOf({ agents: [{ id: "advisor-lead@team", rig: "team", about: { logicalId: "advisor.lead" } }] }, OPERATOR), OPERATOR, "only the kernel's Advisor");
   assert.equal(askTargetOf(null, OPERATOR), OPERATOR, "a failed read: the lead");
+  // An Advisor that's listed but offline would leave the first ask with nobody: the lead, while it's down.
+  for (const state of ["stopped", "exited", "detached", "offline"]) {
+    assert.equal(askTargetOf({ agents: [roster.agents[0], { ...roster.agents[1], state }] }, OPERATOR), OPERATOR, `an Advisor ${state}: the lead`);
+  }
+  assert.equal(askTargetOf({ agents: [roster.agents[0], { ...roster.agents[1], state: "running" }] }, OPERATOR), ADVISOR, "a running Advisor");
   const draw = async (agents) => {
     const el = fakeEl({ innerHTML: "", addEventListener() {}, querySelector: () => null });
     const stored = new Map(), went = [];

@@ -47,22 +47,28 @@ export function assistantText(rec) {
 // ---- The person's and Codex's words in a Codex rollout record ----
 // A Codex session's lines are { timestamp, type, payload }. The conversation is in its response_item messages: the person's (role user,
 // input_text) and Codex's (role assistant, output_text). Codex's own context (AGENTS.md, the environment) arrives as user messages too and
-// never shows; event_msg lines repeat the same words, so only response items are read.
-const CODEX_CONTEXT = /^(?:# AGENTS\.md instructions for |<(?:environment_context|user_instructions|INSTRUCTIONS|turn_aborted|user_shell_command)\b)/;
-const codexMessageText = (/** @type {any} */ p, /** @type {string} */ kind) => {
+// doesn't show where its labels say so; event_msg lines repeat the same words, so only response items are read. Codex can put its
+// context and the person's words in one user message, as separate blocks. Only a block the record labels as Codex's context (content_item_kinds, one label per block)
+// is left out, exactly as Core's session-jsonl.ts reads a rollout. Text whose origin isn't shown that way is kept: a record without
+// labels, with a different number of labels than blocks, or a plain-string message. The text alone can't show where it came from (a
+// person can type or quote these tags), so an older record may show some of Codex's context, and never loses what a person wrote.
+const CODEX_CONTEXT_KINDS = new Set(["agents_md.instructions", "environments.environment_context"]);
+/** A Codex user message's text without the blocks that are Codex's own context: null when it isn't all input_text. @param {any} p */
+const codexUserText = (p) => {
   const c = p?.content;
   if (typeof c === "string") return c;
-  if (!Array.isArray(c) || !c.every((x) => x?.type === kind)) return null;
-  return c.map((x) => (typeof x.text === "string" ? x.text : "")).join("\n");
+  if (!Array.isArray(c) || !c.every((x) => x?.type === "input_text")) return null;
+  const kinds = p.internal_chat_message_metadata_passthrough?.content_item_kinds;
+  const text = (/** @type {any[]} */ blocks) => blocks.map((x) => (typeof x.text === "string" ? x.text : "")).join("\n");
+  return Array.isArray(kinds) && kinds.length === c.length ? text(c.filter((_, i) => !CODEX_CONTEXT_KINDS.has(kinds[i]))) : text(c);
 };
-/** The person's own text in a Codex record: a user message that isn't Codex's context or OpenRig's delivery. @param {any} rec */
+/** The person's own text in a Codex record: a user message, less Codex's context, that isn't OpenRig's delivery. @param {any} rec */
 export function codexHumanText(rec) {
   const p = rec?.payload;
   if (rec?.type !== "response_item" || p?.type !== "message" || p.role !== "user") return null;
-  const text = codexMessageText(p, "input_text");
+  const text = codexUserText(p);
   if (!text || !text.trim()) return null;
   const t = text.trim();
-  if (CODEX_CONTEXT.test(t)) return null;
   if (/^From: \S+\nTo: /.test(t) || /^\[OpenRig /.test(t) || OPENRIG_SEAT.test(t)) return null;
   return t;
 }
@@ -78,7 +84,9 @@ export function codexAssistantText(rec) {
 /** How each kind of session is read: who speaks, and their words. */
 const READERS = Object.freeze({
   claude: { agent: "claude", human: humanText, assistant: assistantText, cwd: (/** @type {any} */ r) => r?.cwd },
-  codex: { agent: "codex", human: codexHumanText, assistant: codexAssistantText, cwd: (/** @type {any} */ r) => r?.payload?.cwd ?? r?.cwd },
+  // A Codex session's folder is its session_meta's, or a turn_context's (a later turn's folder): never any record that carries a cwd.
+  codex: { agent: "codex", human: codexHumanText, assistant: codexAssistantText,
+    cwd: (/** @type {any} */ r) => (r?.type === "session_meta" || r?.type === "turn_context" ? r.payload?.cwd : undefined) },
 });
 
 // A secret's value never shows in the drawer: lib/redact.mjs, the one source the Operator's intake script carries too.

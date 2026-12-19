@@ -54,7 +54,7 @@ import {
 } from "./mission-control-action-log.js";
 import { isHumanSeatSessionRef } from "../session-name.js";
 import { humanAnswerText, formatHumanAnswers, unansweredQuestions, type HumanAnswers } from "@openrig/work-rules/human-questions";
-import { nativeAnswerReach, nativeAskPastWindow, nativePermissionHook, plainYesOrNo, runnerPermissionOrigin } from "../runner-permissions.js";
+import { nativeAnswerReach, nativeAskPastWindow, nativePermissionHook, plainYesOrNo, runnerPermissionOrigin, WORDS_PASSED_NOTE } from "../runner-permissions.js";
 import { isHostPairingAsk } from "../hosts/pairing-ask.js";
 
 /** The terminal's act, which names no responder: the generic human seat the web UI also records, read as explicitly
@@ -216,8 +216,13 @@ export class MissionControlWriteContract {
         : this.actionLog.listForQitem(input.qitemId, 1)[0];
       // The caller's own committed operation retried after an uncertain result: answered from its record, nothing written.
       if (operation && last?.auditNotes?.operation === operation) {
+        // The person's own words on a seat's permission prompt, passed to their conversation's agent to judge: the retry says so
+        // again (judging), so it never reads as a decision.
+        const judging = input.verb === "answer" && nativePermissionHook(item) !== null
+          && this.queueRepo.closingTransition(item.qitemId, item.state)?.transitionNote?.startsWith(WORDS_PASSED_NOTE) === true;
         return { actionId: last.actionId, verb: input.verb, qitemId: input.qitemId, closedQitem: item, createdQitemId: null,
-          notifyAttempted: false, notifyResult: null, auditedAt: last.actedAt, reconciled: true, decisionRevision: current! };
+          notifyAttempted: false, notifyResult: null, auditedAt: last.actedAt, reconciled: true, decisionRevision: current!,
+          ...(judging ? { answer: { outcome: "answered" as const, unanswered: [], judging: true as const } } : {}) };
       }
       const withoutOwnReply =
         operation && input.verb === "answer"

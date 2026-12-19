@@ -206,7 +206,7 @@ function decisionTransitionOf(queueRepo: QueueRepository, item: QueueItem): Retu
  *  its human-answer path: never from a relay, from who the caller is or says it is, or from the row's answer slot, which a
  *  decision fills with its option too. An ask closed as denied any other way says who closed it, not whose answer it was. */
 export function nativeAnswerAttribution(queueRepo: QueueRepository, live: QueueItem): { by: string; answeredAs?: "person" | "relayed" | "agent" | "words";
-  said: string | null; reported: string | null; decided: boolean; human: boolean } {
+  said: string | null; reported: string | null; decided: boolean; human: boolean; ended?: string } {
   const decision = decisionTransitionOf(queueRepo, live);
   const note = decision?.transitionNote ?? "";
   const by = decision?.actorSession ?? live.destinationSession;
@@ -218,9 +218,36 @@ export function nativeAnswerAttribution(queueRepo: QueueRepository, live: QueueI
   const passed = !decided && !human && note.startsWith(WORDS_PASSED_NOTE);
   const said = decided ? quoted(wrote) : (human || passed) && typed && typeof typed === "object" && typed.kind === "typed-reply"
     ? String(typed.text ?? "").trim() || null : null;
+  // Words nobody decided on, whose prompt then ended (answered in the seat's terminal, say): why it ended, so the card says so.
+  const ended = passed ? withdrawalAfterClose(queueRepo, live) : null;
   return { by, ...(decided || human ? { answeredAs: human ? "person" as const : note.startsWith(RELAYED_DECISION) ? "relayed" as const : "agent" as const }
     : passed ? { answeredAs: "words" as const } : {}),
-    said, reported: quoted(told), decided, human };
+    said, reported: quoted(told), decided, human, ...(ended ? { ended } : {}) };
+}
+
+/** Whether a native ask's own row was closed by the person's own words from Needs you (WORDS_PASSED_NOTE) and still waits on an
+ *  agent's decision: no decision and no withdrawal recorded on it since. Its prompt still waits in the seat as an open ask
+ *  would (the hook reads it pending), so the prompt hold and a staged switch's wait keep treating it as open. */
+function wordsAwaitDecision(db: Database.Database, qitemId: string): boolean {
+  // Only the transitions that decide it, however many ordinary notes follow (a fixed window of the newest notes lost the words-passed close
+  // after enough unrelated ones, while the hook still waited): the newest of a reopening (any state but done), a decision, a withdrawal, a
+  // stale mark or the words-passed close. The words still wait only when that newest one is the words-passed close.
+  const last = db.prepare(`SELECT state, transition_note FROM queue_transitions WHERE qitem_id = ? AND (state <> 'done'
+      OR instr(transition_note, ?) = 1 OR instr(transition_note, ?) = 1 OR instr(transition_note, ?) = 1 OR instr(transition_note, ?) = 1)
+    ORDER BY transition_id DESC LIMIT 1`)
+    .get(qitemId, DECIDED_NOTE, WITHDRAWN_NOTE, STALE_NOTE, WORDS_PASSED_NOTE) as { state: string; transition_note: string | null } | undefined;
+  return !!last && last.state === "done" && !!last.transition_note?.startsWith(WORDS_PASSED_NOTE);
+}
+
+/** Why the runner's request was withdrawn after this row closed without a decision (recorded on the row, since it can't be
+ *  canceled): the withdrawal's reason (`answered_in_terminal`, say), or null when none follows the close. */
+export function withdrawalAfterClose(queueRepo: QueueRepository, item: QueueItem): string | null {
+  const transitions = queueRepo.listTransitions(item.qitemId);
+  for (let i = transitions.length - 1; i >= 0 && transitions[i]!.state === item.state; i--) {
+    const note = transitions[i]!.transitionNote;
+    if (note?.startsWith(WITHDRAWN_NOTE)) return note.match(/reason=([A-Za-z_]+)/)?.[1] ?? "withdrawn";
+  }
+  return null;
 }
 
 /** The person's own words on a seat's permission prompt in their conversation, from Needs you (neither one of its options nor
@@ -486,15 +513,19 @@ export function stagedSuccessor(db: Database.Database, nodeId: string): { genera
 export function openStagedAsk(db: Database.Database, nodeId: string, generation: string, now = Date.now()):
   { askId: string; askedOf: string; answerBy: string | null } | null {
   try {
-    const rows = db.prepare(`SELECT qitem_id, destination_session, tags FROM queue_items WHERE state IN ('pending', 'in-progress', 'blocked')
+    // Open, or closed by the person's own words that still wait on an agent's decision (wordsAwaitDecision): either way the
+    // successor's prompt is still waiting.
+    const rows = db.prepare(`SELECT qitem_id, state, destination_session, tags FROM queue_items
+      WHERE (state IN ('pending', 'in-progress', 'blocked') OR (state = 'done' AND closure_reason = 'no-follow-on'))
       AND EXISTS (SELECT 1 FROM json_each(queue_items.tags) WHERE value = ?)
       AND EXISTS (SELECT 1 FROM json_each(queue_items.tags) WHERE value = ?) ORDER BY ts_created DESC`)
-      .all(`${NODE_TAG}${nodeId}`, `${GENERATION_TAG}${generation}`) as Array<{ qitem_id: string; destination_session: string; tags: string | null }>;
+      .all(`${NODE_TAG}${nodeId}`, `${GENERATION_TAG}${generation}`) as Array<{ qitem_id: string; state: string; destination_session: string; tags: string | null }>;
     for (const row of rows) {
       const tags = JSON.parse(row.tags ?? "[]") as unknown;
       if (!Array.isArray(tags) || !tags.includes(RUNNER_PERMISSION_TAG) || !tags.some((tag) => typeof tag === "string" && tag.startsWith(NATIVE_HOOK_TAG))) continue;
       const by = tags.find((tag): tag is string => typeof tag === "string" && tag.startsWith(ANSWER_BY_TAG))?.slice(ANSWER_BY_TAG.length) ?? null;
       if (!by || !Number.isFinite(Date.parse(by)) || Date.parse(by) < now) continue;
+      if (row.state === "done" && !wordsAwaitDecision(db, row.qitem_id)) continue;
       return { askId: row.qitem_id, askedOf: row.destination_session, answerBy: by };
     }
   } catch { /* unreadable: no ask is known to wait */ }
@@ -515,6 +546,18 @@ export function withdrawStagedSuccessorAsks(db: Database.Database, queueRepo: Pi
     for (const row of rows) {
       queueRepo.update({ qitemId: row.qitem_id, actorSession: row.source_session, state: "canceled",
         transitionNote: `${WITHDRAWN_NOTE} reason=runtime_switch_ended: ${why} The staged successor that asked is retired, so an answer here would reach no one.` });
+      withdrawn++;
+    }
+    // One closed by the person's words, still waiting on an agent's decision, can't be canceled: the withdrawal is recorded on it.
+    const judged = db.prepare(`SELECT qitem_id, source_session FROM queue_items WHERE state = 'done' AND closure_reason = 'no-follow-on'
+      AND EXISTS (SELECT 1 FROM json_each(queue_items.tags) WHERE value = ?)
+      AND EXISTS (SELECT 1 FROM json_each(queue_items.tags) WHERE value = ?)
+      AND EXISTS (SELECT 1 FROM json_each(queue_items.tags) WHERE value = ?)`)
+      .all(RUNNER_PERMISSION_TAG, `${NODE_TAG}${nodeId}`, `${GENERATION_TAG}${generation}`) as Array<{ qitem_id: string; source_session: string }>;
+    for (const row of judged) {
+      if (!wordsAwaitDecision(db, row.qitem_id)) continue;
+      queueRepo.update({ qitemId: row.qitem_id, actorSession: row.source_session, state: "done",
+        transitionNote: `${WITHDRAWN_NOTE} reason=runtime_switch_ended: ${why} The staged successor that asked is retired, so a decision here would reach no one.` });
       withdrawn++;
     }
   } catch { /* unreadable: each ask still closes on its hook's next read */ }
@@ -833,6 +876,13 @@ export class RunnerPermissions {
     // A request withdrawn after its row closed without a decision: it ended, so nothing decides it now. That holds whether or
     // not the seat can be read; only then does unknown authority leave the rest waiting.
     if (this.withdrawnAfterClose(item)) return { ok: true, state: "withdrawn" };
+    // A native ask closed with the person's answer kept and nobody's decision yet waits as an open one does, so its window ends
+    // it as it ends an open one (the hook's own withdrawal may have been lost): recorded on the row, since it can't be canceled.
+    if (native && this.pastWindow(asked) && item.closureReason !== "denied" && item.state !== "denied"
+      && this.personAnswer(item) != null && !this.explicitlyDecided(item)) {
+      this.deps.queueRepo.update({ qitemId: item.qitemId, actorSession: item.sourceSession, state: item.state, transitionNote: nativeWindowEndedNote(asked) });
+      return { ok: true, state: "withdrawn" };
+    }
     if (unproven) return { ok: true, state: "pending" };
     // The person's answer, from the live row or back along the rows the request was handed through.
     const answer = this.personAnswer(item);
@@ -1017,8 +1067,9 @@ export class RunnerPermissions {
 
   /** A seat's Claude tool calls resolved (its PostToolBatch, which names every call in the batch: run, failed or denied), by
    *  their fingerprints. For each, the newest native ask from this seat's generation and actor with that fingerprint that
-   *  isn't settled yet: one still open was answered in the seat's terminal, so it's withdrawn and a later answer here is
-   *  too late; one decided allow gets the tool call's completion recorded; one decided deny gets nothing (its call was
+   *  isn't settled yet: one still open, or closed with nobody's decision yet (the person's own words passed to their
+   *  conversation's agent to judge, say), was answered in the seat's terminal, so it's withdrawn and a later answer or
+   *  decision here is too late; one decided allow gets the tool call's completion recorded; one decided deny gets nothing (its call was
    *  denied, not run). The match is by content (conversation, actor, tool and exact input), since the harness's permission
    *  request carries no tool-call id. Returns how many asks it settled. */
   settleCompletedCalls(seat: { nodeId: string; sessionName: string; generation: string }, actor: string | null, fingerprints: readonly unknown[]): number {
@@ -1045,16 +1096,24 @@ export class RunnerPermissions {
           || this.withdrawnAfterClose(live)) return [];
         const open = live.state === "pending" || live.state === "in-progress" || live.state === "blocked";
         const decision = open ? null : this.read(null, qitem_id);
-        return [{ qitem_id, asked, hook, live, open, decision }];
+        // Closed with nobody's decision yet (it reads pending): the terminal answered it, as it would an open one.
+        const undecided = !open && decision?.ok === true && decision.state === "pending";
+        return [{ qitem_id, asked, hook, live, open, undecided, decision }];
       });
       // A completed call can belong to an earlier answered ask while an identical later prompt is still waiting.
       // Consume an outstanding decision first; content alone is no reason to withdraw that later live prompt.
       const hasDecision = (match: typeof matches[number]): boolean => match.decision?.ok === true
         && (match.decision.state === "answered" || (match.decision.state === "refused" && match.decision.reason === "said_no"));
-      for (const { qitem_id, asked, hook, live, open, decision } of [...matches.filter(hasDecision), ...matches.filter(match => !hasDecision(match))]) {
+      for (const { qitem_id, asked, hook, live, open, undecided, decision } of [...matches.filter(hasDecision), ...matches.filter(match => !hasDecision(match))]) {
         settledHere.add(qitem_id);
+        const why = `${nativeWithdrawText("answered_in_terminal", hook)} ${harnessName(hook)} reported a tool call with exactly this input resolved in the same conversation, without an answer from here (matched by its content; there's no tool-call id).`;
         if (open) {
-          this.close(live, WITHDRAWN_NOTE, "answered_in_terminal", `${nativeWithdrawText("answered_in_terminal", hook)} ${harnessName(hook)} reported a tool call with exactly this input resolved in the same conversation, without an answer from here (matched by its content; there's no tool-call id).`);
+          this.close(live, WITHDRAWN_NOTE, "answered_in_terminal", why);
+        } else if (undecided) {
+          // A closed row can't be canceled: the withdrawal is recorded on it instead (as withdrawOne records it), so it reads
+          // withdrawn and a later decision is too late.
+          this.deps.queueRepo.update({ qitemId: live.qitemId, actorSession: live.sourceSession, state: live.state,
+            transitionNote: `${WITHDRAWN_NOTE} reason=answered_in_terminal: ${why}` });
         } else {
           if (!decision?.ok || (decision.state !== "answered" && !(decision.state === "refused" && decision.reason === "said_no"))) break;
           const denied = decision.state === "refused" || decision.optionId === tagValue(asked, REJECT_TAG);
@@ -1185,11 +1244,7 @@ export class RunnerPermissions {
 
   /** Whether the runner's request was withdrawn after this row closed (recorded on the row, since it can't be canceled). */
   private withdrawnAfterClose(item: QueueItem): boolean {
-    const transitions = this.deps.queueRepo.listTransitions(item.qitemId);
-    for (let i = transitions.length - 1; i >= 0 && transitions[i]!.state === item.state; i--) {
-      if (transitions[i]!.transitionNote?.startsWith(WITHDRAWN_NOTE)) return true;
-    }
-    return false;
+    return withdrawalAfterClose(this.deps.queueRepo, item) !== null;
   }
 
   /** Whether the row's close is an explicit decision: `rig seat decide-permission`'s, recorded on the row (also after an
@@ -1349,20 +1404,24 @@ export function nativeAskHoldsPrompt(db: Database.Database, sessionName: string,
     // at most MAX_HOLD_SECONDS after it was created, so older asks (handed-off ones stay handed-off) are never read.
     if (!Number.isFinite(now)) return false;
     const since = new Date(now - MAX_HOLD_SECONDS * 1000 - NATIVE_GRACE_MS).toISOString();
-    const rows = db.prepare(`SELECT qitem_id, state, tags FROM queue_items WHERE source_session = ? AND ts_created >= ?
-      AND (state IN ('pending','in-progress','blocked','handed-off') OR (state = 'done' AND closure_reason = 'handed_off_to'))
-      AND ${NATIVE_ASK_ROWS} ORDER BY ts_created DESC`).iterate(sessionName, since) as Iterable<{ qitem_id: string; state: string; tags: string | null }>;
-    const handedOff: string[] = [];
-    for (const { qitem_id, state, tags } of rows) {
+    const rows = db.prepare(`SELECT qitem_id, state, closure_reason, tags FROM queue_items WHERE source_session = ? AND ts_created >= ?
+      AND (state IN ('pending','in-progress','blocked','handed-off') OR (state = 'done' AND closure_reason IN ('handed_off_to', 'no-follow-on')))
+      AND ${NATIVE_ASK_ROWS} ORDER BY ts_created DESC`).iterate(sessionName, since) as Iterable<{ qitem_id: string; state: string; closure_reason: string | null; tags: string | null }>;
+    const handedOff: string[] = [], judged: string[] = [];
+    for (const { qitem_id, state, closure_reason, tags } of rows) {
       let parsed: unknown;
       try { parsed = JSON.parse(tags ?? "[]"); } catch { continue; }
       const by = Array.isArray(parsed) ? parsed.find((tag): tag is string => typeof tag === "string" && tag.startsWith(ANSWER_BY_TAG)) : undefined;
       const until = Date.parse(by?.slice(ANSWER_BY_TAG.length) ?? "");
       if (!Array.isArray(parsed) || !parsed.includes(RUNNER_PERMISSION_TAG) || !Number.isFinite(until) || !(now <= until)) continue;
+      // Closed by the person's own words, still waiting on an agent's decision: the prompt is still answered through OpenRig.
+      // (Read after the stream: the connection is busy while it iterates.)
+      if (state === "done" && closure_reason === "no-follow-on") { judged.push(qitem_id); continue; }
       // Handed on (handed-off, or done by handoff-and-complete): its chain decides, below.
       if (state !== "handed-off" && state !== "done") return true;
       handedOff.push(qitem_id);
     }
+    if (judged.some((qitemId) => wordsAwaitDecision(db, qitemId))) return true;
     if (handedOff.length === 0) return false;
     // Follow the same newest, addressed successor as liveEnd. UNION makes cycles converge. An unrepresented
     // handoff (including one off-host) is not proof of a decision, so it still holds until answer-by.

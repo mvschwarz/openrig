@@ -163,7 +163,9 @@ export function answeredOf(x, who) {
   return { place, at: typeof x.at === "string" && x.at ? x.at : null, words: typeof x.words === "string" ? x.words : null,
     by: by && by.kind !== "conversation" ? by : null, ...(who?.door ? { door: true } : {}),
     ...(as ? { answeredAs: as } : {}), ...(decider && (decider.kind === "agent" || decider.kind === "unknown") ? { decider } : {}),
-    ...(text(x.said) ? { said: text(x.said) } : {}), ...(text(x.reported) ? { reported: text(x.reported) } : {}) };
+    ...(text(x.said) ? { said: text(x.said) } : {}), ...(text(x.reported) ? { reported: text(x.reported) } : {}),
+    // The person's words whose prompt then ended before any agent decided on them (Core's ended: why, answered_in_terminal, say).
+    ...(as === "words" && typeof x.ended === "string" && /^[a-z_]{1,64}$/.test(x.ended) ? { ended: x.ended } : {}) };
 }
 /** A conversation question's row (c.item) as the person's card. a: Core's attention item for it (asker, answer, answered); the row's
  *  source is the asker when Core's isn't there. @param {any} it @param {any} a @param {any} who @param {any} [row] */
@@ -1433,7 +1435,12 @@ async function answer(c, body, { daemon, json, res }) {
   // saved is said beside it (decisionWhy), never as a failed answer.
   // Words on a seat's permission prompt that went to the agent the person was talking to (Core's judging) aren't a decision yet: that agent
   // decides on them, so no record is saved for them.
-  const saved = outcome === "recorded" && afterItem?.open === false && !machine && last?.answer?.judging !== true ? await decide(c, daemon, it, body, actor) : null;
+  // Core says so on the answer (judging). A retry Core reconciled from its record, or an older reply without it, may not: words on a seat's
+  // permission prompt in the person's conversation then read Core's own card for the prompt, whose answeredAs "words" says the same. A card
+  // that can't be read saves no record either: retried words never become a decision.
+  const judging = last?.answer?.judging === true || (convo && calls.some((x) => typeof x.decision === "string") && Array.isArray(now.row?.tags) && now.row.tags.includes("runner-permission")
+    && outcome === "recorded" && afterItem?.open === false && !machine && await openedAttention(c, daemon, id).then((a) => a === undefined || a?.answered?.answeredAs === "words", () => true));
+  const saved = outcome === "recorded" && afterItem?.open === false && !machine && !judging ? await decide(c, daemon, it, body, actor) : null;
   // On another machine: what happened next there (the agent has the answer; the work it was holding up), for the card to show and link.
   const next = machine && askerAddr && (outcome === "recorded" || outcome === "already") ? await continuation(daemon, machine, askerAddr, id, heldIds) : null;
   // And Studio's own note of it, so Decided finds this answer again after a reload (home's Decided reads home's Core only). The answer

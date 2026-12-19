@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { sessionFile, readExchange, createLibrary, WINDOW, NOT_OPENED, humanText, assistantText } from "../server/places/library.mjs";
+import { sessionFile, readExchange, createLibrary, WINDOW, NOT_OPENED, humanText, assistantText, codexHumanText } from "../server/places/library.mjs";
 import { sessionModel, sessionTpl } from "../web/places/work/library.mjs";
 import { toHtml } from "./browser/tpl-string.mjs";
 
@@ -190,11 +190,14 @@ test("the file read is the file checked: a different file swapped in at that pat
 // ---- Codex sessions: rollout files under $CODEX_HOME/sessions/YYYY/MM/DD/ open in the same drawer, with the same bounds ----
 const cx = (n, type, payload) => ({ timestamp: at(n), type, payload });
 const cxYou = (text, n) => cx(n, "response_item", { type: "message", role: "user", content: [{ type: "input_text", text }] });
+/** Codex's own context as a rollout writes it: a user message whose block is labelled as that context (content_item_kinds). */
+const cxContext = (text, kind, n) => cx(n, "response_item", { type: "message", role: "user", content: [{ type: "input_text", text }],
+  internal_chat_message_metadata_passthrough: { content_item_kinds: [kind] } });
 const cxSaid = (text, n) => cx(n, "response_item", { type: "message", role: "assistant", content: [{ type: "output_text", text }] });
 const CODEX_RECORDS = [
   cx(0, "session_meta", { id: "s1", cwd: "/work/app" }),
-  cxYou("# AGENTS.md instructions for /work/app\n\n<INSTRUCTIONS>CONTEXT NEVER SHOWS</INSTRUCTIONS>", 0),
-  cxYou("<environment_context>\n  <cwd>/work/app</cwd>\n</environment_context>", 0),
+  cxContext("# AGENTS.md instructions for /work/app\n\n<INSTRUCTIONS>CONTEXT NEVER SHOWS</INSTRUCTIONS>", "agents_md.instructions", 0),
+  cxContext("<environment_context>\n  <cwd>/work/app</cwd>\n</environment_context>", "environments.environment_context", 0),
   cx(1, "turn_context", { cwd: "/work/app" }),
   cxYou("Add a dark mode", 1),
   cx(1, "event_msg", { type: "user_message", message: "Add a dark mode" }),
@@ -266,4 +269,41 @@ test("a Claude session reads exactly as before with a Codex folder beside it", a
   assert.equal(withCodex.runtime, undefined);
   assert.equal(withCodex.messages.find((m) => m.cited)?.text, "Second ask, the cited one");
   assert.deepEqual(sessionModel(withCodex).messages.map((m) => m.who).slice(0, 2), ["You", "Claude"]);
+});
+
+// Codex can send its context and the person's own words as blocks of one user message: only the context's blocks are left out (labelled
+// by the record, or starting as the context does), so the person's words still show.
+test("a Codex user message with Codex's context and the person's words keeps their words, block by block", () => {
+  const msg = (content, kinds) => ({ timestamp: at(0), type: "response_item", payload: { type: "message", role: "user", content,
+    ...(kinds ? { internal_chat_message_metadata_passthrough: { content_item_kinds: kinds } } : {}) } });
+  const block = (text) => ({ type: "input_text", text });
+  const env = block("<environment_context>\n  <cwd>/work/app</cwd>\n</environment_context>"), agents = block("# AGENTS.md instructions for /work/app\n\nCONTEXT");
+  assert.equal(codexHumanText(msg([agents, env, block("Add a dark mode")], ["agents_md.instructions", "environments.environment_context", "user_input"])), "Add a dark mode", "by its labels");
+  assert.equal(codexHumanText(msg([agents, env, block("Add a dark mode")])), `${agents.text}\n${env.text}\nAdd a dark mode`, "no labels: its origin isn't shown, so all of it is kept (Core's rule)");
+  assert.equal(codexHumanText(msg([block("PROJECT NOTES"), block("Add a dark mode")], ["agents_md.instructions", "user_input"])), "Add a dark mode", "by its label");
+  assert.equal(codexHumanText(msg([agents, env], ["agents_md.instructions", "environments.environment_context"])), null, "only labelled context: nothing");
+  assert.equal(codexHumanText(msg([block("Add a dark mode"), block("and keep light as default")])), "Add a dark mode\nand keep light as default");
+  assert.equal(codexHumanText(msg([env, block("From: a@b\nTo: c@d\nwork")], ["environments.environment_context", "user_input"])), null, "OpenRig's delivery, after labelled context, still never shows");
+  // A person's own block that quotes Codex's tags is theirs: kept where the label says so, and where an unlabelled record has it after their words.
+  const quote = "Why does my <environment_context> block show twice?";
+  assert.equal(codexHumanText(msg([block(quote)], ["user_input"])), quote, "labelled theirs: kept, even starting with the tag");
+  assert.equal(codexHumanText(msg([block("Look at this:"), block("<environment_context>\n  <cwd>/x</cwd>\n</environment_context>")])),
+    "Look at this:\n<environment_context>\n  <cwd>/x</cwd>\n</environment_context>", "unlabelled, after their words: kept");
+  assert.equal(codexHumanText(msg([block(quote)])), quote, "unlabelled, starting with the tag: kept");
+  assert.equal(codexHumanText(msg([block(quote)], ["environments.environment_context", "user_input"])), quote, "labels that don't match the blocks show no origin: kept");
+});
+
+// A Codex session's folder is where its session_meta or a turn_context says, never another record's cwd (a tool call's, say).
+test("a Codex session's folder comes from its session_meta or turn_context only", async () => {
+  const records = [
+    cx(0, "response_item", { type: "function_call_output", call_id: "c0", output: "x", cwd: "/elsewhere/tool" }),
+    cxYou("Add a dark mode", 1),
+    cx(1, "turn_context", { cwd: "/work/app" }),
+    cxSaid("Done.", 2),
+  ];
+  const c = codexSessionsDir(records), claude = sessions();
+  const x = await readExchange(await sessionFile(`${c.file}#${c.offsets[1]}`, claude.root, c.root));
+  assert.equal(x.ok, true); assert.equal(x.folder, "/work/app");
+  const none = codexSessionsDir([records[0], records[1], records[3]]);
+  assert.equal((await readExchange(await sessionFile(`${none.file}#${none.offsets[1]}`, claude.root, none.root))).folder, null, "no session_meta or turn_context: no folder");
 });

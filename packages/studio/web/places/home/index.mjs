@@ -119,7 +119,8 @@ export const WWORDS = Object.freeze({
 export const TWORDS = Object.freeze({
   heading: "Your Studio",
   line: "Your team's lead is ready. Ask it for anything.",
-  // Until the lead's seat exists (the host's leadUp false): never "ready" above a box nobody can answer yet.
+  // Until the lead is ready (the host's leadUp false: the kernel booting or partly ready, or the lead's seat still starting): never
+  // "ready" above a box nobody can answer yet.
   starting: "Starting your team, about a minute per agent.",
   noLead: "This machine has no team lead set up yet, so there's no one to ask.",
   box: "Ask your team for something…",
@@ -152,6 +153,9 @@ export const TWORDS = Object.freeze({
     // The person reads the choice themselves, then signs in that one.
     unread: "Your team hasn't started: OpenRig needs the coding agent chosen at setup signed in on this computer, and Studio can't tell which one from here.",
     which: "To see which, run", thenSignIn: "then sign that one in.",
+    // Where the person has no terminal (the host's noShell): no command, only Studio's own Sign-ins page.
+    signinNoShell: "Sign in on the Sign-ins page.",
+    whichNoShell: "Sign in on the Sign-ins page, or ask whoever runs this machine which one it uses.",
   }),
   // Before any team runs, Home's ask goes to the kernel (Core's default receiver, its Operator): the words name the Advisor and Operator,
   // never a "team's lead" that doesn't exist yet.
@@ -166,12 +170,14 @@ export const TWORDS = Object.freeze({
  *  apart from none chosen ([]: no kernelProviders), which offers both. @param {any} ro /api/studio/agents @returns {string[] | null} */
 export const kernelProvidersOf = (ro) => (ro?.kernelProvidersUnread === true ? null
   : Array.isArray(ro?.kernelProviders) ? ro.kernelProviders.filter((/** @type {unknown} */ x) => x === "claude" || x === "codex") : []);
-/** Who Home's Ask goes to: the kernel's Advisor (the one the person talks to) when the host's agents answer lists it, else the lead.
- *  Only Home's ask; the lead stays the lead everywhere else. @param {any} ro /api/studio/agents @param {string} lead @returns {string} */
+/** Who Home's Ask goes to: the kernel's Advisor (the one the person talks to) when the host's agents answer lists it and it isn't offline
+ *  (stopped, exited or detached: the first ask would reach nobody while the lead could answer), else the lead. Only Home's ask; the lead
+ *  stays the lead everywhere else. @param {any} ro /api/studio/agents @param {string} lead @returns {string} */
+const ASK_OFFLINE = new Set(["offline", "stopped", "exited", "detached"]);
 export function askTargetOf(ro, lead) {
   const a = (Array.isArray(ro?.agents) ? ro.agents : []).find((/** @type {any} */ x) => x && typeof x.id === "string" && x.id
     && x.rig === "kernel" && x.about?.logicalId === "advisor.lead");
-  return a ? a.id : lead;
+  return a && !ASK_OFFLINE.has(a.state) ? a.id : lead;
 }
 /** The apps the team made: live ones, never Studio's own setup apps. @param {any} r /api/studio/apps */
 export const madeApps = (r) => (Array.isArray(r?.apps) ? r.apps : []).filter((/** @type {any} */ a) => a && !a.archived && a.folder !== "studio" && !["setup", "sign-in", "connections"].includes(a.id));
@@ -231,9 +237,10 @@ export function machinesTodayTpl(m, now = Date.now()) {
  * the foot. While the lead's sign-in is still needed (signin: "claude" | "codex", from Sign-ins' own nextSignin), the line and the ask give way to
  * one sentence and the one sign-in link. signinSure false: which app the lead runs isn't known, so the sentence names none and the
  * link opens Sign-ins without starting one. askTo: who the Ask goes to (askTargetOf; talk is its Conversation), else the lead.
- * leadUp (the host's): true, the line and the box; false, the lead's seat doesn't exist yet, so only "Starting your team"; null, nobody can
- * say, so the box without "ready". askReading: the agents answer isn't back yet, so neither is drawn. noShell: the person has no terminal
- * here (the host's noShell), so the restart step is what happens on its own, never "rig daemon stop / start".
+ * leadUp (the host's, from Core's readiness): true, the line and the box; false, the lead (or the kernel) is still starting, so only
+ * "Starting your team"; null, nobody can say, so the box without "ready". askReading: the agents answer isn't back yet, so neither is drawn. noShell: the person has no terminal
+ * here (the host's noShell), so no step is a command: the restart is what happens on its own, never "rig daemon stop / start", and a
+ * sign-in is on Studio's Sign-ins page, never "claude auth login", "codex login" or "rig config get provider.selected".
  * @param {{ name: string, lead: string, talk: string, askTo?: string, leadUp?: boolean | null, askReading?: boolean, noShell?: boolean, apps: any[] | null, done: any[] | null, needs: number | string | null, foot: any, ctx: any, now?: number, signin?: string, signinSure?: boolean, missed?: any, tour?: any, machines?: any, blocked?: boolean, signinOk?: boolean, providers?: string[] | null, signedIn?: string[] }} o
  */
 export function todayTpl({ name, lead, talk, askTo = lead, leadUp = /** @type {boolean | null} */ (true), askReading = false, noShell = false, apps, done, needs, foot, ctx, now = Date.now(), signin = "", signinSure = true, missed = /** @type {any} */ (nothing), machines = /** @type {any} */ (null), blocked = false, signinOk = false, providers = /** @type {string[] | null} */ ([]), signedIn = /** @type {string[]} */ ([]) }) {
@@ -260,11 +267,12 @@ export function todayTpl({ name, lead, talk, askTo = lead, leadUp = /** @type {b
   const out = blocked && nowIn.length ? html`<p class="press-welcome-line" data-today-signedout data-today-signedin>${S.signedIn(inNames)}</p>
     ${restart}`
     : blocked && unread ? html`<p class="press-welcome-line" data-today-signedout data-today-unread>${S.unread}</p>
-    <p data-today-which>${S.which} ${cmd("rig config get provider.selected")}, ${S.thenSignIn}</p>${
-    signinOk ? html`<p><a class="or-btn primary" href="/accounts" data-today-signin-go>${TWORDS.openSignins}</a></p>` : nothing}
+    ${noShell ? html`<p data-today-which>${S.whichNoShell}</p>` : html`<p data-today-which>${S.which} ${cmd("rig config get provider.selected")}, ${S.thenSignIn}</p>`}${
+    signinOk || noShell ? html`<p><a class="or-btn primary" href="/accounts" data-today-signin-go>${TWORDS.openSignins}</a></p>` : nothing}
     ${restart}`
     : blocked ? html`<p class="press-welcome-line" data-today-signedout>${S.line(names)}</p>${signinOk
     ? html`<p><a class="or-btn primary" href="/accounts" data-today-signin-go>${TWORDS.openSignins}</a></p>`
+    : noShell ? html`<p data-today-signin-cmd>${S.signinNoShell}</p><p><a class="or-btn primary" href="/accounts" data-today-signin-go>${TWORDS.openSignins}</a></p>`
     : html`<p data-today-signin-cmd>${S.commands} ${cmds.length === 2 ? html`${cmds[0]} ${S.or} ${cmds[1]}` : cmds[0]}.</p>`}
     ${restart}` : null;
   return html`<div class="press-page press-today" data-today><h2>${name || TWORDS.heading}</h2>${missed}${out ? out : lead && app && !signinSure ? html`<p class="press-welcome-line" data-today-signin>${W.needsSigninAny}</p>
@@ -845,8 +853,8 @@ const home = /** @satisfies {import("../../types").Place} */ ({
       blocked = ro?.kernelBlocked === "auth"; signinOk = !!si && si.ok !== false;
       providers = kernelProvidersOf(ro);
       if (lead) askTo = askTargetOf(ro, lead);
-      // Whether the lead's seat exists (the host's leadUp): "ready" only once it does; a failed read can't say.
-      leadUp = typeof ro?.leadUp === "boolean" ? ro.leadUp : Array.isArray(ro?.agents) && ro.agents.some((/** @type {any} */ x) => x?.id === lead) ? true : null;
+      // Whether the lead is ready (the host's leadUp, from Core's readiness): "ready" only then; a read that can't say claims nothing.
+      leadUp = typeof ro?.leadUp === "boolean" ? ro.leadUp : null;
       askReading = false;
       signedIn = signinOk ? ["claude", "codex"].filter((p) => si?.current?.[p]?.signedIn === true) : [];
       // The lead's sign-in, by Sign-ins' own rule (one source). A read that failed, or a machine with no sign-in here, says nothing new.

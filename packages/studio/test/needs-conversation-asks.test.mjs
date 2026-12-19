@@ -450,6 +450,64 @@ test("words on a permission prompt are sent, not refused: the card shows them as
   assert.doesNotMatch(JSON.stringify(r.body), /conversation-0123456789ab/);
 });
 
+// A retry of the same words that Core reconciled from its record (two copies in flight, or a resend after an uncertain reply) may come back
+// without Core's judging. Core's own card for the prompt still says the words went to the agent (answeredAs "words"), so no Decisions
+// record is saved: retried words never become a decision.
+test("words answered twice at once, or retried and reconciled without judging, never save a Decisions record", async () => {
+  const words = 'Only if it skips the slow tests';
+  const answered = { by: 'maya@external', at: '2026-12-08T03:17:00.000Z', place: 'studio', words, answeredAs: 'words', said: words };
+  const close = (/** @type {any[]} */ rows) => { rows[0] = { ...rows[0], state: 'done', resolution: words, humanAnswers: { permission: { kind: 'typed-reply', text: words } }, answered }; };
+  // Two copies in flight: both read the open card; the first is Core's judging reply, the second its reconciled one.
+  let rows = [prompt()], emitted = [], entered = 0, release = () => {};
+  const both = new Promise((resolve) => { release = resolve; });
+  let d = daemon(rows, { nativeAnswer: true, post: async (p, b) => {
+    if (p === '/api/stream/emit') { emitted.push(b); return { status: 201, body: { body: b.body } }; }
+    if (p !== '/api/mission-control/action') return { status: 201, body: {} };
+    const n = ++entered; if (n === 2) release(); await both;
+    close(rows);
+    return { status: 200, body: n === 1 ? { verb: 'answer', answer: { outcome: 'answered', unanswered: [], judging: true } } : { verb: 'answer', reconciled: true, createdQitemId: null } };
+  } });
+  const cfg = cfgOf();
+  const results = await Promise.all([answer(d, cfg, { id: P, revision: 'rev-p1', text: words }), answer(d, cfg, { id: P, revision: 'rev-p1', text: words })]);
+  assert.equal(entered, 2);
+  assert.deepEqual(results.map((r) => r.body.ok), [true, true]);
+  assert.equal(emitted.length, 0, 'neither copy saves the words as a decision');
+  assert.deepEqual(results.map((r) => r.body.decision ?? null), [null, null]);
+  // One reconciled reply alone.
+  rows = [prompt()]; emitted = [];
+  d = daemon(rows, { nativeAnswer: true, post: async (p, b) => {
+    if (p === '/api/stream/emit') { emitted.push(b); return { status: 201, body: { body: b.body } }; }
+    if (p !== '/api/mission-control/action') return { status: 201, body: {} };
+    close(rows);
+    return { status: 200, body: { verb: 'answer', createdQitemId: null, reconciled: true } };
+  } });
+  const r = await answer(d, cfgOf(), { id: P, revision: 'rev-p1', text: words });
+  assert.equal(r.code, 200); assert.equal(r.body.ok, true);
+  assert.equal(d.calls.posts.length, 1, 'the answer only: no decision record');
+  assert.equal(r.body.decision, undefined); assert.equal(r.body.decisionWhy, undefined);
+});
+
+// The same words, then the prompt answered in its terminal before the agent decided (Core's ended on the card): the card says so, and
+// never that the agent still has them to act on.
+test("words whose prompt was then answered in its terminal: the card says the terminal answered it, before anyone acted on them", async () => {
+  const words = 'Only if it skips the slow tests';
+  const { conversationAnsweredLine } = await import('../web/places/needs/filters.mjs');
+  const { answeredOf } = await import('../server/places/needs.mjs');
+  const who = { door: false, person: { entityId: 'maya' } };
+  const cardOf = (/** @type {any} */ answered) => ({ permission: { lead: 'dev-review asks to run:', command: 'npm test' }, asker: { kind: 'agent', name: 'dev-review', address: REVIEW },
+    ask: { questions: prompt().humanQuestions, answers: { permission: { kind: 'typed-reply', text: words } } }, answeredIn: answeredOf(answered, who) });
+  const base = { by: 'maya@external', at: '2026-12-08T03:17:00.000Z', place: 'studio', words, answeredAs: 'words', said: words };
+  const inTerminal = cardOf({ ...base, ended: 'answered_in_terminal' });
+  assert.equal(inTerminal.answeredIn.ended, 'answered_in_terminal');
+  assert.equal(conversationAnsweredLine(inTerminal, '1 min ago'),
+    "You answered: “Only if it skips the slow tests” · 1 min ago. The prompt was then answered in its terminal, before anyone acted on your words.");
+  assert.equal(conversationAnsweredLine(cardOf({ ...base, ended: 'answer_window_ended' })),
+    "You answered: “Only if it skips the slow tests”. The prompt ended before anyone acted on your words.");
+  // Only on words, and only a plain reason word.
+  assert.equal(answeredOf({ ...base, answeredAs: 'person', ended: 'answered_in_terminal' }, who).ended, undefined);
+  assert.equal(answeredOf({ ...base, ended: '<b>x</b>' }, who).ended, undefined);
+});
+
 // Core's answered on a native prompt's card, as Core's routes write them: whose answer it was
 // decides the Answered line; the conversation's own address never reaches the page.
 const CAPTURED = {

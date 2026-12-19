@@ -761,6 +761,108 @@ describe("the person answers their conversation's prompt from its Needs you card
     expect(answersTo(f, askId)).toHaveLength(1);
   });
 
+  it("ends the person's undecided words when the prompt is answered in the seat's terminal: a later decision is too late", async () => {
+    const f = fixture({ people: [] });
+    await f.routedWork();
+    const askId = askIdOf(await f.submit());
+    const words = "only if it's the docs branch";
+    expect((await f.answer(askId, { decision: words }, "human@host")).status).toBe(200);
+    expect((await f.read(askId)).body).toMatchObject({ state: "pending" });
+    // The seat's terminal answers the prompt before the conversation's agent decides: its tool batch names that exact call.
+    await f.batch([{}]);
+    expect((await f.read(askId)).body).toMatchObject({ state: "withdrawn", native: { why: "answered_in_terminal" } });
+    expect(f.queueRepo.getById(askId)).toMatchObject({ state: "done", resolution: words });
+    expect(f.notes(askId).at(-1)).toMatch(/^runner-permission-withdrawn reason=answered_in_terminal: /);
+    // The agent's decision now is too late, and nothing is recorded as if it applied.
+    expect((await f.decide(askId, "allow", ROUTE, { reason: "it's the docs branch", personSaid: words })).body)
+      .toMatchObject({ state: "withdrawn", native: { unchanged: true, why: "answered_in_terminal" } });
+    expect(f.notes(askId).some((note) => note.startsWith("runner-permission-decided"))).toBe(false);
+    // The card keeps the person's words, and says the prompt ended in the terminal before anyone decided on them.
+    expect(await f.card(askId, true)).toMatchObject({ answered: { place: "studio", answeredAs: "words", said: words, ended: "answered_in_terminal" } });
+    // A second batch settles nothing more.
+    await f.batch([{}]);
+    expect(f.notes(askId).filter((note) => note.startsWith("runner-permission-withdrawn"))).toHaveLength(1);
+  });
+
+  it("keeps a prompt whose words wait on the conversation's agent held as an open one: no second alert, and a staged switch still waits", async () => {
+    const f = fixture({ people: [], decider: DECIDER });
+    await f.routedWork();
+    const askId = askIdOf(await f.submit());
+    const now = new Date();
+    const tick = () => runWakeLadderTick({ db: f.db, queueRepo: f.queueRepo, now, attemptWake: vi.fn(async () => "delivered-ack-pending" as const),
+      resolveOrchestrator: () => DECIDER, readPromptState: (destination) => destination === SEAT ? "blocked" : "clear", log: () => {},
+      readPermissionPrompts: () => [{ destination: SEAT, episode: "native-words", state: "blocked", prompt: now.toISOString(), observedAt: now.toISOString(), evidenceRef: "fixture" }] });
+    const alerts = () => f.queueRepo.list({ limit: 100 }).filter((row) => row.tags?.includes(PROMPT_ALERT_TAG));
+    await tick();
+    expect(alerts()).toHaveLength(0);
+    expect((await f.answer(askId, { decision: "only for docs" }, "human@host")).status).toBe(200);
+    expect(f.queueRepo.getById(askId)).toMatchObject({ state: "done" });
+    expect(nativeAskHoldsPrompt(f.db, SEAT)).toBe(true);
+    expect(openStagedAsk(f.db, f.node.id, f.generation())?.askId).toBe(askId);
+    await tick();
+    expect(alerts()).toHaveLength(0);
+    // Once the conversation's agent decides, the prompt isn't held for OpenRig any more.
+    expect((await f.decide(askId, "deny", ROUTE, { reason: "it isn't the docs branch" })).body).toMatchObject({ state: "answered" });
+    expect(nativeAskHoldsPrompt(f.db, SEAT)).toBe(false);
+    expect(openStagedAsk(f.db, f.node.id, f.generation())).toBeNull();
+  });
+
+  it("keeps a prompt whose words wait on the conversation's agent held however many ordinary notes follow the words", async () => {
+    const f = fixture({ people: [], decider: DECIDER });
+    await f.routedWork();
+    const askId = askIdOf(await f.submit());
+    expect((await f.answer(askId, { decision: "only for docs" }, "human@host")).status).toBe(200);
+    const row = f.queueRepo.getById(askId)!;
+    for (let i = 0; i < 60; i++) f.queueRepo.update({ qitemId: askId, actorSession: row.sourceSession, state: "done", transitionNote: `an ordinary note ${i}` });
+    expect(nativeAskHoldsPrompt(f.db, SEAT)).toBe(true);
+    expect(openStagedAsk(f.db, f.node.id, f.generation())?.askId).toBe(askId);
+    expect((await f.decide(askId, "deny", ROUTE, { reason: "it isn't the docs branch" })).body).toMatchObject({ state: "answered" });
+    expect(nativeAskHoldsPrompt(f.db, SEAT)).toBe(false);
+  });
+
+  it("ends a prompt whose words wait on the conversation's agent once its window passes, if its hook's withdrawal was lost", async () => {
+    const f = fixture({ people: [] });
+    await f.routedWork();
+    const askId = askIdOf(await f.submit());
+    expect((await f.answer(askId, { decision: "only for docs" }, "human@host")).status).toBe(200);
+    const past = f.queueRepo.getById(askId)!.tags!.map((tag) => tag.startsWith("permission-answer-by:") ? `permission-answer-by:${new Date(Date.now() - 120_000).toISOString()}` : tag);
+    f.db.prepare("UPDATE queue_items SET tags = ? WHERE qitem_id = ?").run(JSON.stringify(past), askId);
+    expect((await f.read(askId)).body).toMatchObject({ state: "withdrawn", native: { why: "answer_window_ended" } });
+    expect((await f.decide(askId, "allow", ROUTE, { reason: "the action meets the words" })).body)
+      .toMatchObject({ state: "withdrawn", native: { unchanged: true, why: "answer_window_ended" } });
+    expect(f.notes(askId).some((note) => note.startsWith("runner-permission-decided"))).toBe(false);
+    expect(f.queueRepo.getById(askId)!.humanAnswers?.permission).toMatchObject({ kind: "typed-reply", text: "only for docs" });
+    expect(await f.card(askId, true)).toMatchObject({ answered: { answeredAs: "words", ended: "answer_window_ended" } });
+  });
+
+  it("records a staged switch's end on a prompt whose words wait on the conversation's agent: a later decision reaches no one", async () => {
+    const f = fixture({ people: [] });
+    await f.routedWork();
+    const askId = askIdOf(await f.submit());
+    expect((await f.answer(askId, { decision: "only for docs" }, "human@host")).status).toBe(200);
+    expect(withdrawStagedSuccessorAsks(f.db, f.queueRepo, f.node.id, f.generation(), "The switch was stopped.")).toBe(1);
+    expect(f.queueRepo.getById(askId)).toMatchObject({ state: "done", resolution: "only for docs" });
+    expect((await f.read(askId)).body).toMatchObject({ state: "withdrawn", native: { why: "runtime_switch_ended" } });
+    expect((await f.decide(askId, "allow", ROUTE)).body).toMatchObject({ state: "withdrawn", native: { unchanged: true } });
+  });
+
+  it("says a retried words answer, reconciled from its record, is still the conversation's to judge", async () => {
+    const f = fixture({ people: [] });
+    await f.routedWork();
+    const askId = askIdOf(await f.submit());
+    const expectedRevision = f.queueRepo.decisionRevision(f.queueRepo.getById(askId)!);
+    const send = () => f.app.request("/api/mission-control/action", { method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "human@host" },
+      body: JSON.stringify({ verb: "answer", qitemId: askId, actorSession: "human@host", decision: "only if docs", expectedRevision, auditNotes: { operationId: "words-retry-01" } }) });
+    const first = await send();
+    expect(first.status).toBe(200);
+    expect(await first.json()).toMatchObject({ answer: { outcome: "answered", judging: true } });
+    const retry = await send();
+    expect(retry.status).toBe(200);
+    expect(await retry.json()).toMatchObject({ reconciled: true, answer: { outcome: "answered", judging: true } });
+    expect(answersTo(f, askId)).toHaveLength(1);
+    expect((await f.read(askId)).body).toMatchObject({ state: "pending" });
+  });
+
   it("never lets the person's words press a permission button: words that merely mention yes or allow stay undecided", async () => {
     const f = fixture({ people: [] });
     await f.routedWork();

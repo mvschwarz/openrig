@@ -53,6 +53,29 @@ test("recoveryOf: 'limit' with its reset, after a sign-in and a stop; the line n
   assert.equal(limitLine({ ...a, about: {} }), "");
 });
 
+// An agent waiting at a prompt in its terminal keeps its Needs you card when it's also out of usage: the prompt comes first, and the limit
+// is still said beside it, on its card and its own page.
+test("a prompt waiting with a usage limit keeps its Needs you card, and the limit is still said", async () => {
+  const { conditionsOf } = await import("../server/places/recovery.mjs");
+  const a = { id: "build@team", name: "Builder", state: "running", about: { activity: "needs-input", usageLimit: { resetsAt: null } } };
+  assert.equal(recoveryOf(a)?.reason, "prompt");
+  assert.equal(limitLine(a), "Builder ran out of usage on its plan. It resumes when its usage resets.");
+  const cards = await conditionsOf({ here: { name: "Bench", agents: [a] } });
+  assert.deepEqual(cards.map((c) => c.kind), ["prompt"]);
+  assert.equal(cards[0].agent, "build@team");
+});
+
+// Once the reset Core stated has passed (Core still reports the limit until the agent's next turn), the line says it has reset, never
+// that it "resumes when its usage resets".
+test("a usage limit whose reset has passed says it has reset", () => {
+  const a = { id: "build@team", name: "Builder", state: "running", about: { usageLimit: { resetsAt: RESET } } };
+  const after = Date.parse(RESET) + 60_000;
+  assert.equal(LIMIT_WORDS.reset("Builder"), "Builder's usage has reset; it can work again.");
+  assert.equal(limitLine(a, after), "Builder's usage has reset; it can work again.");
+  assert.equal(limitLine(a, Date.parse(RESET)), "Builder's usage has reset; it can work again.", "at the reset itself");
+  assert.equal(limitLine(a, Date.parse(RESET) - 60_000), LIMIT_WORDS.line("Builder", limitWhen(RESET, Date.parse(RESET) - 60_000)));
+});
+
 test("when it resumes, in the viewer's own time: today, tomorrow, a later day; no time or one already past says 'when its usage resets'", () => {
   const now = new Date(2026, 11, 20, 8, 0).getTime();   // local time, so the test holds in any zone
   const time = (/** @type {Date} */ d) => d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
