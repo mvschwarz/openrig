@@ -63,6 +63,23 @@ it("includes every declared repository plus seat directories and rejects missing
   expect(await probeReapWorkspace([])).toBe("defer-probe-failed");
 });
 
+// #5092: a seat cwd that is simply not a git repository (e.g. a read-only
+// helper folder) has no git state to protect. Treating its deterministic
+// "not a git repository" error as a probe failure made every seat in the rig
+// defer and tripped the permanent failed-passes stop. It must be skipped, not
+// fail the whole probe; genuine git errors (timeout, permission, corruption)
+// still defer.
+it("skips paths that are not git repositories instead of failing the probe (#5092)", async () => {
+  const plain = mkdtempSync(join(tmpdir(), "seat-reaper-nongit-")); roots.push(plain);
+  writeFileSync(join(plain, "notes.txt"), "no vcs here");
+  const repo = repository();
+  expect(await probeReapWorkspace([plain, repo.root])).toBe("clean");
+  expect(await probeReapWorkspace([plain])).toBe("clean");
+  // A non-repo path must not mask dirty work in a real repository.
+  const dirty = repository(); writeFileSync(join(dirty.root, "untracked"), "precious");
+  expect(await probeReapWorkspace([plain, dirty.root])).toBe("dirty-workspace");
+});
+
 // #3836 review: inherited repo-location variables (GIT_DIR/GIT_WORK_TREE/…) can point the
 // probe at another clean repository, reporting a dirty workspace as clean — the destructive
 // direction. The probe strips them, so it still reads the workspace it was given.
