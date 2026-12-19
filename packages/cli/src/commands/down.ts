@@ -208,7 +208,10 @@ the command warns and exits without stopping; re-run with --yes to confirm expli
           await showRoutingBeforeDown(rigIdResult.rigId, async () => {
             const report = await runRemoteHttpOp(opts.host!, "GET", `/api/routing-dependencies?rigId=${encodeURIComponent(rigIdResult.rigId)}`, undefined, deps, { timeoutMs: 2_000 });
             // A JSON 404 reads "HTTP 404"; an older daemon's plain-text 404 reads "... unreadable response (HTTP 404).".
-            if (!report.ok) throw /\bHTTP 404\b/.test(report.error) ? new RoutingReportNotOffered() : new Error(report.error);
+            if (!report.ok) {
+              const why = report.error ?? "the remote host gave no reason";
+              throw /\bHTTP 404\b/.test(why) ? new RoutingReportNotOffered() : new Error(why);
+            }
             return report.data;
           }, deps.routingReportTimeoutMs);
         }
