@@ -182,13 +182,17 @@ it("a listener that ends while its ttyd lives on: that ttyd is stopped before an
   expect(await s.healthy()).toBe(true);
 }, 30_000);
 
-// macOS answers EPERM for a group whose members have exited but aren't reaped yet (Linux answers success). Stubbing that answer
-// makes the macOS race run anywhere: the ended listener's group is waited for, not left "unconfirmed" with Herdr in the browser off.
-it("as on macOS, the ended listener's group answers EPERM until it's reaped: it's still stopped, and a new Herdr gets one listener", async () => {
+// macOS answers EPERM, to signal 0 and to SIGTERM alike, for a group whose members have exited but aren't reaped yet (Linux
+// answers success). Stubbing those answers makes the macOS race run anywhere: the ended listener's group is waited for, not left
+// "unconfirmed" with Herdr in the browser off.
+async function endedListenerAnswersEperm({ sigterm }: { sigterm: boolean }) {
   const real = process.kill.bind(process);
-  let eperm = 0;
+  const eperm = () => Object.assign(new Error("kill EPERM"), { code: "EPERM" });
+  let probes = 0, terms = 0;
   const spy = vi.spyOn(process, "kill").mockImplementation(((pid: number, signal?: string | number) => {
-    if (pid < 0 && signal === 0 && eperm < 5) { eperm++; throw Object.assign(new Error("kill EPERM"), { code: "EPERM" }); }
+    if (pid < 0 && signal === 0 && probes < 5) { probes++; throw eperm(); }
+    // The SIGTERM still goes; only its answer is EPERM, as when the group's members had already ended.
+    if (pid < 0 && signal === "SIGTERM" && sigterm && terms < 1) { terms++; try { real(pid, signal); } catch { /* gone */ } throw eperm(); }
     return real(pid, signal);
   }) as typeof process.kill);
   cleanups.push(async () => spy.mockRestore());
@@ -200,15 +204,22 @@ it("as on macOS, the ended listener's group answers EPERM until it's reaped: it'
   expect(await until(() => !alive(firstChild))).toBe(true);
   await new Promise(resolve => first.close(() => resolve(undefined)));
   await herdrServer(s.herdrSocket);
-  // Failure would look like: no second start, after "… processes didn't all end (… unconfirmed …); Herdr in the browser stays off".
+  // Failure would look like: no second start, after "… processes didn't all end (…); Herdr in the browser stays off …".
   expect(await until(async () => (await s.starts()).length === 2)).toBe(true);
   const secondChild = (await s.starts())[1].child as number;
   cleanups.push(async () => { try { process.kill(secondChild, "SIGKILL"); } catch { /* gone */ } });
-  expect(eperm).toBe(5);
+  expect(probes).toBe(5);
+  expect(terms).toBe(sigterm ? 1 : 0);
   await delay(600);
   expect(await s.starts()).toHaveLength(2);
   expect(s.errors).toEqual([]);
-}, 30_000);
+}
+
+it("as on macOS, the ended listener's group answers EPERM until it's reaped: it's still stopped, and a new Herdr gets one listener",
+  () => endedListenerAnswersEperm({ sigterm: false }), 30_000);
+
+it("as on macOS, its SIGTERM answers EPERM too (the group's members had already ended): it's still stopped, and a new Herdr gets one listener",
+  () => endedListenerAnswersEperm({ sigterm: true }), 30_000);
 
 it("closing Studio stops the team listener", async () => {
   const s = await studio("stay");

@@ -88,8 +88,13 @@ export async function startStudioRuntime(options: StudioRuntimeOptions): Promise
         helper.stopRequested = true;
         if (process.platform !== "win32" && helper.child.pid) {
           // The group can still hold descendants after its helper root exits.
+          // EPERM: the group is still there, with a member this process can't signal. On macOS that's what a group whose members
+          // have all exited but aren't reaped yet answers. The poll below waits for it like a live one.
           try { process.kill(-helper.child.pid, "SIGTERM"); }
-          catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+          catch (error) {
+            const code = (error as NodeJS.ErrnoException).code;
+            if (code !== "ESRCH" && code !== "EPERM") throw error;
+          }
           continue;
         }
         if (helper.child.exitCode !== null || helper.child.signalCode !== null) continue;

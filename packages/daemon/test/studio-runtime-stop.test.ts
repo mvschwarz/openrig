@@ -36,12 +36,20 @@ async function studio() {
   return { runtime, errors };
 }
 
-/** The signal-0 probe of a process group answers EPERM while `eperm(group, call)` says so; everything else is the real kill. */
-function groupProbeAnswersEperm(eperm: (group: number, call: number) => boolean) {
+/** The signal-0 probe of a process group answers EPERM while `eperm(group, call)` says so; with `sigterm`, each group's first
+ *  SIGTERM is sent and then answers EPERM too (as on macOS when the group's members had already ended). Everything else is the
+ *  real kill. */
+function groupProbeAnswersEperm(eperm: (group: number, call: number) => boolean, { sigterm = false } = {}) {
   const real = process.kill.bind(process);
   const calls = new Map<number, number>();
   const answered = new Map<number, number>();
+  const terms = new Set<number>();
   const spy = vi.spyOn(process, "kill").mockImplementation(((pid: number, signal?: string | number) => {
+    if (pid < 0 && signal === "SIGTERM" && sigterm && !terms.has(-pid)) {
+      terms.add(-pid);
+      try { real(pid, signal); } catch { /* gone */ }
+      throw Object.assign(new Error("kill EPERM"), { code: "EPERM", errno: -1, syscall: "kill" });
+    }
     if (pid < 0 && signal === 0) {
       const call = (calls.get(-pid) ?? 0) + 1;
       calls.set(-pid, call);
@@ -53,7 +61,7 @@ function groupProbeAnswersEperm(eperm: (group: number, call: number) => boolean)
     return real(pid, signal);
   }) as typeof process.kill);
   cleanups.push(async () => spy.mockRestore());
-  return { answered, restore: () => spy.mockRestore() };
+  return { answered, terms, restore: () => spy.mockRestore() };
 }
 
 const gone = (pid: number) => { try { process.kill(pid, 0); return false; } catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; } };
@@ -70,6 +78,18 @@ it.skipIf(process.platform === "win32")("EPERM, then gone: restartUi and close w
     expect(count).toBe(3);
     expect(gone(group)).toBe(true);
   }
+  expect(s.errors).toEqual([]);
+}, 30_000);
+
+it.skipIf(process.platform === "win32")("SIGTERM answers EPERM too (the group's members had already ended): restartUi and close still wait and resolve", async () => {
+  const s = await studio();
+  const probe = groupProbeAnswersEperm((_group, call) => call <= 1, { sigterm: true });
+  await s.runtime.restartUi();
+  expect((await fetch(s.runtime.uiUrl + "/healthz")).status).toBe(200);
+  await s.runtime.close();
+  // Failure would look like: either call rejecting with the signal step's own "kill EPERM".
+  expect(probe.terms.size).toBe(3); // the first UI, its replacement and the SDK
+  for (const group of probe.terms) expect(gone(group)).toBe(true);
   expect(s.errors).toEqual([]);
 }, 30_000);
 
