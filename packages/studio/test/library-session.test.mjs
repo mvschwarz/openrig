@@ -186,3 +186,84 @@ test("the file read is the file checked: a different file swapped in at that pat
   assert.equal(x.ok, false); assert.equal(x.why, NOT_OPENED.why);
   assert.equal((await readExchange(await sessionFile(`${s.file}#${s.offsets[6]}`, s.root))).ok, true, "checked afresh, it opens");
 });
+
+// ---- Codex sessions: rollout files under $CODEX_HOME/sessions/YYYY/MM/DD/ open in the same drawer, with the same bounds ----
+const cx = (n, type, payload) => ({ timestamp: at(n), type, payload });
+const cxYou = (text, n) => cx(n, "response_item", { type: "message", role: "user", content: [{ type: "input_text", text }] });
+const cxSaid = (text, n) => cx(n, "response_item", { type: "message", role: "assistant", content: [{ type: "output_text", text }] });
+const CODEX_RECORDS = [
+  cx(0, "session_meta", { id: "s1", cwd: "/work/app" }),
+  cxYou("# AGENTS.md instructions for /work/app\n\n<INSTRUCTIONS>CONTEXT NEVER SHOWS</INSTRUCTIONS>", 0),
+  cxYou("<environment_context>\n  <cwd>/work/app</cwd>\n</environment_context>", 0),
+  cx(1, "turn_context", { cwd: "/work/app" }),
+  cxYou("Add a dark mode", 1),
+  cx(1, "event_msg", { type: "user_message", message: "Add a dark mode" }),
+  cx(2, "response_item", { type: "reasoning", summary: [{ type: "summary_text", text: "REASONING NEVER SHOWS" }] }),
+  cx(3, "response_item", { type: "function_call", name: "shell", arguments: "{\"command\":\"TOOL CALL NEVER SHOWS\"}", call_id: "c1" }),
+  cx(4, "response_item", { type: "function_call_output", call_id: "c1", output: "TOOL OUTPUT NEVER SHOWS" }),
+  cxSaid("Dark mode is on the settings page.", 5),
+  cx(5, "event_msg", { type: "agent_message", message: "Dark mode is on the settings page." }),
+  cxSaid("I also kept the light theme as the default.", 6),
+  cxYou("Make it follow the system", 7),
+  cxSaid("It follows the system setting now.", 8),
+];
+/** A Codex sessions folder with one rollout file in its dated layout; each record's byte offset. */
+function codexSessionsDir(records = CODEX_RECORDS) {
+  const root = tmp("codex-sessions-"), day = path.join(root, "2026", "12", "09"); fs.mkdirSync(day, { recursive: true });
+  const file = path.join(day, "rollout-2026-12-09T10-00-00-0001.jsonl"), offsets = []; let text = "";
+  for (const r of records) { offsets.push(Buffer.byteLength(text)); text += JSON.stringify(r) + "\n"; }
+  fs.writeFileSync(file, text);
+  return { root, file, offsets, size: Buffer.byteLength(text) };
+}
+
+test("a Codex session opens: the person's words and Codex's, never its context, reasoning, tool calls or repeated events", async () => {
+  const c = codexSessionsDir(), claude = sessions();
+  const f = await sessionFile(`${c.file}#${c.offsets[4]}`, claude.root, c.root);
+  assert.ok("file" in f, f.why); assert.equal(f.kind, "codex");
+  const x = await readExchange(f);
+  assert.equal(x.ok, true); assert.equal(x.runtime, "codex");
+  assert.deepEqual(x.messages.map((m) => [m.who, m.text, !!m.cited]), [
+    ["you", "Add a dark mode", true],
+    ["codex", "Dark mode is on the settings page.\n\nI also kept the light theme as the default.", false],
+    ["you", "Make it follow the system", false], ["codex", "It follows the system setting now.", false]]);
+  assert.equal(x.folder, "/work/app");
+  assert.equal(x.at, at(1));
+  const all = JSON.stringify(x);
+  for (const never of ["CONTEXT NEVER", "environment_context", "REASONING", "TOOL CALL", "TOOL OUTPUT"]) assert.ok(!all.includes(never), never);
+  // Its dated place relative to the Codex folder opens too; the drawer names Codex, not Claude.
+  assert.ok("file" in (await sessionFile(`2026/12/09/${path.basename(c.file)}#0`, claude.root, c.root)));
+  const v = sessionModel(x);
+  assert.deepEqual(v.messages.map((m) => m.who), ["You", "Codex", "You", "Codex"]);
+  assert.match(toHtml(sessionTpl(sessionModel({ ...x, messages: [] }), () => {})), /from you or Codex/);
+});
+
+test("the Codex path guard: only a rollout file in its dated layout, by real path under the Codex folder; ../ and links out refused", async () => {
+  const c = codexSessionsDir(), claude = sessions(), outside = tmp("elsewhere-");
+  const refused = async (ref) => { const r = await sessionFile(ref, claude.root, c.root); assert.ok(!("file" in r), `${ref} was opened`); assert.deepEqual(r, { why: NOT_OPENED.why }); };
+  await refused(`2026/12/09/../../../${path.basename(outside)}/rollout-x.jsonl#0`);
+  await refused(`${path.join(c.root, "2026", "12", "09", "..", "..", "..", "..", path.basename(outside), "rollout-x.jsonl")}#0`);
+  const secret = path.join(outside, "rollout-secret.jsonl"); fs.writeFileSync(secret, JSON.stringify(cxYou("not yours to read", 0)) + "\n");
+  await refused(`${secret}#0`);
+  fs.symlinkSync(secret, path.join(c.root, "2026", "12", "09", "rollout-link-out.jsonl"));
+  await refused(`${path.join(c.root, "2026", "12", "09", "rollout-link-out.jsonl")}#0`);
+  fs.writeFileSync(path.join(c.root, "notes.jsonl"), "{}\n");   // not a rollout file, not in the dated layout
+  await refused(`${path.join(c.root, "notes.jsonl")}#0`);
+  fs.writeFileSync(path.join(c.root, "2026", "12", "09", "other.jsonl"), "{}\n");
+  await refused(`${path.join(c.root, "2026", "12", "09", "other.jsonl")}#0`);
+  // And the HTTP route answers it the same way, with the one refusal for everything outside.
+  const handler = createLibrary({ claudeRoot: () => claude.root, codexRoot: () => c.root });
+  const ok = await call(handler, { p: "/session", q: `ref=${encodeURIComponent(`${c.file}#${c.offsets[4]}`)}` });
+  assert.equal(ok.code, 200); assert.equal(ok.body.messages.find((m) => m.cited)?.text, "Add a dark mode");
+  const no = await call(handler, { p: "/session", q: `ref=${encodeURIComponent(`${secret}#0`)}` });
+  assert.deepEqual([no.code, no.body.why], [NOT_OPENED.status, NOT_OPENED.why]);
+});
+
+test("a Claude session reads exactly as before with a Codex folder beside it", async () => {
+  const c = codexSessionsDir(), s = sessions();
+  const withCodex = await readExchange(await sessionFile(`${s.file}#${s.offsets[6]}`, s.root, c.root));
+  const alone = await readExchange(await sessionFile(`${s.file}#${s.offsets[6]}`, s.root, ""));
+  assert.deepEqual(withCodex, alone);
+  assert.equal(withCodex.runtime, undefined);
+  assert.equal(withCodex.messages.find((m) => m.cited)?.text, "Second ask, the cited one");
+  assert.deepEqual(sessionModel(withCodex).messages.map((m) => m.who).slice(0, 2), ["You", "Claude"]);
+});

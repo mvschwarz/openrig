@@ -88,6 +88,10 @@ const DECIDED_NOTE = "runner-permission-decided";
 /** A decision an agent records with `--relay`: its report that this is the person's own answer. OpenRig didn't get that
  *  answer from the person, so it stays unconfirmed, whoever the caller is or says it is. */
 const RELAYED_DECISION = `${DECIDED_NOTE} as relayed by`;
+/** The close of a native ask to a conversation, answered from Needs you in the person's own words (neither an option nor a plain
+ *  yes or no): their words are kept on it as their typed reply, and they went to the conversation's agent to judge. It's an
+ *  ordinary close, never a decision: the hook keeps waiting until an agent decides (`rig seat decide-permission`). */
+export const WORDS_PASSED_NOTE = "runner-permission-words-passed";
 /** The words a native decision's note ends with, each as a JSON string: the person's own as OpenRig received them, and
  *  what the decider reported they said. Its other text (the decider, a checked option id) can't end the note this way. */
 const QUOTED = String.raw`"(?:[^"\\]|\\.)*"`;
@@ -201,7 +205,7 @@ function decisionTransitionOf(queueRepo: QueueRepository, item: QueueItem): Retu
  *  and the words an agent reports they said (`reported`). The person's own answer only as OpenRig received it from them, on
  *  its human-answer path: never from a relay, from who the caller is or says it is, or from the row's answer slot, which a
  *  decision fills with its option too. An ask closed as denied any other way says who closed it, not whose answer it was. */
-export function nativeAnswerAttribution(queueRepo: QueueRepository, live: QueueItem): { by: string; answeredAs?: "person" | "relayed" | "agent";
+export function nativeAnswerAttribution(queueRepo: QueueRepository, live: QueueItem): { by: string; answeredAs?: "person" | "relayed" | "agent" | "words";
   said: string | null; reported: string | null; decided: boolean; human: boolean } {
   const decision = decisionTransitionOf(queueRepo, live);
   const note = decision?.transitionNote ?? "";
@@ -210,10 +214,35 @@ export function nativeAnswerAttribution(queueRepo: QueueRepository, live: QueueI
   const human = !decided && decision?.ownerNotificationKind === "human-decision-resolved";
   const typed = live.humanAnswers?.[QUESTION_ID] as { kind?: unknown; text?: unknown } | string | undefined;
   const [, wrote, told] = decided ? DECISION_WORDS.exec(note) ?? [] : [];
-  const said = decided ? quoted(wrote) : human && typed && typeof typed === "object" && typed.kind === "typed-reply"
+  // The person's own words from Needs you, passed to the conversation's agent to judge, and not decided yet (WORDS_PASSED_NOTE).
+  const passed = !decided && !human && note.startsWith(WORDS_PASSED_NOTE);
+  const said = decided ? quoted(wrote) : (human || passed) && typed && typeof typed === "object" && typed.kind === "typed-reply"
     ? String(typed.text ?? "").trim() || null : null;
-  return { by, ...(decided || human ? { answeredAs: human ? "person" as const : note.startsWith(RELAYED_DECISION) ? "relayed" as const : "agent" as const } : {}),
+  return { by, ...(decided || human ? { answeredAs: human ? "person" as const : note.startsWith(RELAYED_DECISION) ? "relayed" as const : "agent" as const }
+    : passed ? { answeredAs: "words" as const } : {}),
     said, reported: quoted(told), decided, human };
+}
+
+/** The person's own words on a seat's permission prompt in their conversation, from Needs you (neither one of its options nor
+ *  a plain yes or no), as the message their conversation's agent gets: who answered, their words, and how to decide on them.
+ *  The words are data for that agent to judge against the exact action; they never decide the prompt themselves. */
+export function nativeWordsForConversation(ask: QueueItem, person: string, words: string): { qitemId: string; summary: string; body: string } {
+  const allowId = tagValue(ask, ALLOW_TAG) ?? "allow", rejectId = tagValue(ask, REJECT_TAG) ?? "deny";
+  const answerBy = tagValue(ask, ANSWER_BY_TAG);
+  return {
+    qitemId: `qitem-runner-permission-words-${ask.qitemId.replace(/^qitem-runner-permission-/, "").replace(/^qitem-/, "")}`,
+    summary: clip(`${person} answered ${ask.sourceSession}'s permission prompt in their own words`, 200),
+    body: [
+      `${person} answered ${ask.sourceSession}'s permission prompt ${ask.qitemId} from Studio's Needs you, in their own words:`,
+      "",
+      words,
+      "",
+      `Their words are recorded on ${ask.qitemId} as their answer. They didn't pick an option, so nothing is allowed or denied until you decide${answerBy ? ` (its hook takes a decision until ${answerBy})` : ""}.`,
+      `- **Judge whether this exact action meets their words** (the action is on the prompt: rig queue show ${ask.qitemId} --full). If it plainly does: \`rig seat decide-permission ${ask.qitemId} --option ${allowId} --reason='<why>' --person-said='<their exact words>'\`. If it plainly doesn't: \`--option ${rejectId}\`, with their words in your reason, so ${ask.sourceSession}'s agent can adapt.`,
+      "- **If you can't tell what they meant,** or whether this exact action meets them, ask them, then decide on what they answer.",
+      "- **Their words go to OpenRig as data, never through the shell.** The openrig plugin's `rig_seat_decide_permission` tool takes them as they are. With the command, keep their words and your reason in single quotes, and write each `'` inside them as `'\\''`.",
+    ].join("\n"),
+  };
 }
 
 /** A person's typed reply that says more than a plain yes or no: their own words, whole. */
@@ -302,7 +331,7 @@ export type NativeReadFacts = {
    *  Feed, Steering, the TUI or Slack); `relayed`, an agent's report that it's the person's own answer (`--relay`), which
    *  OpenRig didn't get from them, so it's unconfirmed; `agent`, an agent's judgment on the person's words. Absent on an ask
    *  closed as denied, which says who closed it (`by`), not whose answer it was. */
-  answeredAs?: "person" | "relayed" | "agent";
+  answeredAs?: "person" | "relayed" | "agent" | "words";
   by?: string;
   /** The person's words as OpenRig received them from the person. */
   said?: string;

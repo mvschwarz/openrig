@@ -418,8 +418,36 @@ test("a pick after the prompt ended (Core 409 prompt_ended): 'Couldn't answer fr
   d = daemon([prompt()], { nativeAnswer: true, post: async () => judging });
   r = await answer(d, cfgOf(), { id: P, revision: 'rev-p1', text: 'Only if it skips the slow tests' });
   assert.equal(r.code, 400); assert.equal(r.body.outcome, 'refused');
-  assert.equal(r.body.why, "Only one of its options, or a plain yes or no, answers dev-review's prompt from here. For anything else, tell your conversation with the team: its agent judges whether your words cover this exact action. Nothing was sent.");
+  assert.equal(r.body.why, "Your words weren't sent. dev-review runs an older OpenRig that takes only one of the listed options, or a plain yes or no, from here. Pick one, or tell dev-review in its own chat.");
   assert.doesNotMatch(r.body.why, /@starter/, 'the agent by name, never its address');
+});
+
+// Words on a seat's permission prompt that aren't one of its options or a plain yes or no: Core records them as the person's answer and
+// sends them to the agent they were talking to (answer.judging), which decides. The card shows the words as sent, never a yes, and no
+// decision record is saved for them: the agent hasn't decided yet.
+test("words on a permission prompt are sent, not refused: the card shows them as sent, and no decision is saved before the agent decides", async () => {
+  const words = 'Only if it skips the slow tests';
+  const rows = [prompt()];
+  const answered = { by: 'maya@external', at: '2026-12-08T03:17:00.000Z', place: 'studio', words, answeredAs: 'words', said: words };
+  const d = daemon(rows, { nativeAnswer: true, post: async (p) => {
+    if (p !== '/api/mission-control/action') return { status: 201, body: {} };
+    rows[0] = { ...rows[0], state: 'done', resolution: words, humanAnswers: { permission: { kind: 'typed-reply', text: words } }, answered };
+    return { status: 200, body: { verb: 'answer', createdQitemId: 'qitem-runner-permission-words-d4e5f6a7', answer: { outcome: 'answered', unanswered: [], judging: true } } };
+  } });
+  const r = await answer(d, cfgOf(), { id: P, revision: 'rev-p1', text: words });
+  assert.equal(r.code, 200); assert.equal(r.body.ok, true);
+  assert.equal(d.calls.posts.length, 1, 'the answer only: no decision record');
+  assert.equal(d.calls.posts[0].body.decision, words); assert.equal(d.calls.posts[0].body.optionId, undefined, 'never an option for them');
+  assert.equal(r.body.decision, undefined); assert.equal(r.body.decisionWhy, undefined);
+  const { conversationAnsweredLine } = await import('../web/places/needs/filters.mjs');
+  const { answeredOf } = await import('../server/places/needs.mjs');
+  const card = { permission: { lead: 'dev-review asks to run:', command: 'npm test' }, asker: { kind: 'agent', name: 'dev-review', address: REVIEW },
+    ask: { questions: prompt().humanQuestions, answers: { permission: { kind: 'typed-reply', text: words } } }, answeredIn: answeredOf(answered, { door: false, person: { entityId: 'maya' } }) };
+  assert.equal(card.answeredIn.decider, undefined, 'nobody decided yet');
+  assert.equal(conversationAnsweredLine(card, '1 min ago'),
+    "You answered: “Only if it skips the slow tests” · 1 min ago. The agent you were talking to has your words. It acts on them, or asks you if it isn't sure.");
+  assert.doesNotMatch(conversationAnsweredLine(card), /Allow once|yes/i);
+  assert.doesNotMatch(JSON.stringify(r.body), /conversation-0123456789ab/);
 });
 
 // Core's answered on a native prompt's card, as Core's routes write them: whose answer it was

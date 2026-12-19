@@ -9,7 +9,7 @@
 import { rowOf, sayOf, inFilter as rowFilter } from "./everything.mjs";
 import { machineRoute, isMachineAgent, hhmm, MWORDS } from "./machines.mjs";
 import { splitRosterName, pairedNameOf } from "./names.mjs";
-import { signinLine, checkingLine, NOTES_WORDS } from "./recovery.mjs";   // "stopped working" vs "isn't signed in"
+import { signinLine, checkingLine, NOTES_WORDS, limitLine } from "./recovery.mjs";   // "stopped working" vs "isn't signed in"
 import { agoWords } from "../../shell/times.mjs";   // "just now", "2 minutes ago": the network side's age words
 import { NWORDS } from "./network-words.mjs";   // the network read's words
 import { buildTopology, placeOf as kitPlaceOf, APPS as KIT_APPS, CODING as KIT_CODING } from "../../kit/topology.mjs";   // the one tree the network's pages draw too, and its one rule for where an agent runs
@@ -332,7 +332,8 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
       cls: st.cls, words: st.words, ...(st.detail ? { detail: st.detail } : {}), line: st.line, needsMe: r.needsMe, stuck: false,
       // Core's current sign-in requirement takes precedence over an older conversation line, for home and paired agents alike.
       says: signin === "claude" || signin === "codex" ? ((a.signinChecking ?? a.about?.signinChecking) === true ? checkingLine(signin, where.machine) : signinLine(signin, (a.signinLost ?? a.about?.signinLost) === true))
-        : setup ? NOTES_WORDS.line(String(a.name ?? a.seat ?? id)) : background ? "" : said?.says ?? "", log: background ? [] : said?.log ?? [],
+        // Out of usage on its plan: why it stopped and when it resumes, over its last words (the kernel's background members too).
+        : limitLine(a) || (setup ? NOTES_WORDS.line(String(a.name ?? a.seat ?? id)) : background ? "" : said?.says ?? ""), log: background ? [] : said?.log ?? [],
       // Started without its setup notes (Core's held startup, never delivered after the sign-in): the card's line, and on this machine its action.
       ...(setup ? { notes: { continuable: setup.continuable === true, here: !where.machineId, ...(typeof setup.why === "string" ? { why: setup.why } : {}) } } : {}),
       ask: ask?.id ?? "", askText: askLine(ask), terminal: !!a.capabilities?.terminal,

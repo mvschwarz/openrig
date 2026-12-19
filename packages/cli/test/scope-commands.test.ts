@@ -761,7 +761,7 @@ describe("rig scope mission create (HG-14 + HG-15)", () => {
       const r = await run(["mission", "create", name, "--json"], env.missionsRoot);
       expect(r.exitCode).toBe(0);
       const missionPath = JSON.parse(r.stdout).mission.path as string;
-      expect(YAML.parse(fs.readFileSync(path.join(missionPath, "mission.yaml"), "utf8")).metadata).toEqual({ name, status: "planned" });
+      expect(YAML.parse(fs.readFileSync(path.join(missionPath, "mission.yaml"), "utf8")).metadata).toEqual({ name, id: JSON.parse(r.stdout).mission.id, status: "planned" });
       expect(compileProjectLifecycle({ missionPath, operationKey: "first-compile" }).identity.mission).toBe(name);
     }
   });
@@ -1020,6 +1020,17 @@ describe("rig scope mission create (HG-14 + HG-15)", () => {
     ) as { metadata?: { status?: string }; composition: { slices: unknown[] } };
     expect(manifest.metadata?.status).toBe("planned");
     expect(manifest.composition.slices).toEqual([]);
+  });
+
+  it("records the mission's dot-ID as metadata.id, the id it reports and its SPEC.md carries, minted or given", async () => {
+    for (const args of [["mission", "create", "experiments-bar"], ["mission", "create", "given-id", "--id", "OPR.99.0.42"], ["mission", "create", "release-0.6.0"]]) {
+      const r = await run([...args, "--json"], env.missionsRoot);
+      expect(r.exitCode).toBe(0);
+      const { id, path: missionPath } = JSON.parse(r.stdout).mission as { id: string; path: string };
+      const manifest = YAML.parse(fs.readFileSync(path.join(missionPath, "mission.yaml"), "utf8")) as { metadata?: { id?: string } };
+      expect(manifest.metadata?.id).toBe(id);
+      expect(fs.readFileSync(path.join(missionPath, "SPEC.md"), "utf8")).toContain(`id: ${id}`);
+    }
   });
 
   it("seeds planned for the release template too", async () => {

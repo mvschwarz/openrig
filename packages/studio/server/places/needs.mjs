@@ -141,8 +141,9 @@ const UNATTRIBUTED = "human@host";   // Core's person at the terminal, unattribu
 export const PERMISSION_SETTLE_MS = 20_000;
 /** A pick that reached a seat's permission prompt after it ended (Core's prompt_ended). The page draws "answer in its terminal" as a link. */
 export const promptEndedWhy = (/** @type {string} */ agent) => `Couldn't answer from here: ${agent}'s prompt moved on. If it's still waiting, answer in its terminal.`;
-/** Words that aren't one of a permission prompt's options or a plain yes or no (Core's words_need_judging). */
-export const wordsNeedJudgingWhy = (/** @type {string} */ agent) => `Only one of its options, or a plain yes or no, answers ${agent}'s prompt from here. For anything else, tell your conversation with the team: its agent judges whether your words cover this exact action. Nothing was sent.`;
+/** Words that aren't one of a permission prompt's options or a plain yes or no, refused by an OpenRig older than this Studio (Core's
+ *  words_need_judging; a current Core takes them and sends them to the agent the person was talking to). */
+export const wordsNeedJudgingWhy = (/** @type {string} */ agent) => `Your words weren't sent. ${agent} runs an older OpenRig that takes only one of the listed options, or a plain yes or no, from here. Pick one, or tell ${agent} in its own chat.`;
 /** Where and when Core says a conversation question was answered (its `answered`, or a second answer's 409), for the page: never the
  *  conversation's address (its `by` when answered there). @param {any} x @param {any} who */
 export function answeredOf(x, who) {
@@ -155,8 +156,9 @@ export function answeredOf(x, who) {
   // door: off the local route, an answer given in the owner's conversation isn't the viewer's own ("Answered in the conversation with …").
   // A seat's permission prompt answered from the card says whose answer it was (Core's answeredAs): the person's own, an agent passing it on
   // (relayed, unconfirmed), or an agent's judgment of the person's words. The deciding agent is named unless it's the conversation itself.
-  const as = ["person", "relayed", "agent"].includes(x.answeredAs) ? x.answeredAs : null;
-  const decider = as && as !== "person" && raw && raw !== UNATTRIBUTED ? classify(raw, who) : null;
+  // "words": the person's own words from the card, sent to the agent they were talking to, which hasn't decided yet.
+  const as = ["person", "relayed", "agent", "words"].includes(x.answeredAs) ? x.answeredAs : null;
+  const decider = as && as !== "person" && as !== "words" && raw && raw !== UNATTRIBUTED ? classify(raw, who) : null;
   const text = (/** @type {unknown} */ v) => (typeof v === "string" && v.trim() ? v.trim().slice(0, 1000) : null);
   return { place, at: typeof x.at === "string" && x.at ? x.at : null, words: typeof x.words === "string" ? x.words : null,
     by: by && by.kind !== "conversation" ? by : null, ...(who?.door ? { door: true } : {}),
@@ -1411,8 +1413,9 @@ async function answer(c, body, { daemon, json, res }) {
         ...(typeof it.asker?.address === "string" && it.asker.address ? { terminalOf: it.asker.address } : {}) });
       return json(res, 409, { ok: false, outcome: "changed", why: why(r.body) ?? "This changed since you opened it, so your answer wasn't sent. Read it again, then answer.", item });
     }
-    // A permission prompt answered here takes one of its options, or a plain yes or no; other words are for the conversation's agent to
-    // judge against the action (Core's answer_not_recorded, reason words_need_judging). Nothing was recorded or sent.
+    // A permission prompt answered here takes one of its options, or a plain yes or no, as the person's own answer; a current Core sends
+    // other words to the agent they were talking to, to judge against the action. An older Core refuses them (answer_not_recorded, reason
+    // words_need_judging): nothing was recorded or sent.
     if (r.status === 400 && r.body?.reason === "words_need_judging") return json(res, 400, { ok: false, outcome: "refused", why: wordsNeedJudgingWhy(whoName(it.asker)) });
     // A refusal after an earlier question was taken still changed the item, so it says so (and the served read is dropped).
     if (r.status >= 400) return json(res, r.status === 403 ? 403 : 400, { ok: false, outcome: "refused", why: (last ? "Part of your answer was recorded; the rest wasn't taken: " : "") + (why(r.body) ?? "OpenRig didn't take that answer."), ...(last ? { partlySent: true } : {}) });
@@ -1428,7 +1431,9 @@ async function answer(c, body, { daemon, json, res }) {
   const outcome = already ? "already" : afterItem && afterItem.open && afterItem.ask.questions?.length && Object.keys(afterItem.ask.answers ?? {}).length < afterItem.ask.questions.length ? "partial" : "recorded";
   // A completed Decide becomes a decision record. The answer stands whatever happens here; a record that couldn't be
   // saved is said beside it (decisionWhy), never as a failed answer.
-  const saved = outcome === "recorded" && afterItem?.open === false && !machine ? await decide(c, daemon, it, body, actor) : null;
+  // Words on a seat's permission prompt that went to the agent the person was talking to (Core's judging) aren't a decision yet: that agent
+  // decides on them, so no record is saved for them.
+  const saved = outcome === "recorded" && afterItem?.open === false && !machine && last?.answer?.judging !== true ? await decide(c, daemon, it, body, actor) : null;
   // On another machine: what happened next there (the agent has the answer; the work it was holding up), for the card to show and link.
   const next = machine && askerAddr && (outcome === "recorded" || outcome === "already") ? await continuation(daemon, machine, askerAddr, id, heldIds) : null;
   // And Studio's own note of it, so Decided finds this answer again after a reload (home's Decided reads home's Core only). The answer

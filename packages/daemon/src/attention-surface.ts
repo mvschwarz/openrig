@@ -29,12 +29,13 @@ export interface AttentionItem {
   askedIn?: "conversation";
   /** On a conversation question that's been answered (read by opening it, `?item=`, once it's left the list): where it was
    *  answered (`conversation`, `studio`, or `elsewhere` for a seat's or OpenRig's close), by whom, when, and the words. On a
-   *  seat's own permission prompt, also whose answer it is (`answeredAs`: the person's own, an agent's relay of it, or an
-   *  agent's judgment of their words), the words OpenRig got from the person (`said`), and the words an agent reports they
+   *  seat's own permission prompt, also whose answer it is (`answeredAs`: the person's own, an agent's relay of it, an
+   *  agent's judgment of their words, or `words`: their own words from Needs you, passed to the conversation's agent to judge
+   *  and not decided yet), the words OpenRig got from the person (`said`), and the words an agent reports they
    *  said (`reported`), as the prompt's own read keeps them apart. A seat's own permission prompt asked of a person carries
    *  the same, once it's answered: `studio` for a person's answer, `elsewhere` for an agent's. */
   answered?: { place: "conversation" | "studio" | "elsewhere"; by: string; at: string; words: string | null;
-    answeredAs?: "person" | "relayed" | "agent"; said?: string; reported?: string };
+    answeredAs?: "person" | "relayed" | "agent" | "words"; said?: string; reported?: string };
   /** The row's questions and the answers recorded so far, as the queue row holds them. */
   humanQuestions?: HumanQuestion[];
   humanAnswers?: HumanAnswers;

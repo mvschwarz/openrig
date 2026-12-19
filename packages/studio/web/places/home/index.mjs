@@ -119,6 +119,8 @@ export const WWORDS = Object.freeze({
 export const TWORDS = Object.freeze({
   heading: "Your Studio",
   line: "Your team's lead is ready. Ask it for anything.",
+  // Until the lead's seat exists (the host's leadUp false): never "ready" above a box nobody can answer yet.
+  starting: "Starting your team, about a minute per agent.",
   noLead: "This machine has no team lead set up yet, so there's no one to ask.",
   box: "Ask your team for something…",
   ask: "Ask your team",
@@ -144,6 +146,8 @@ export const TWORDS = Object.freeze({
     // Signed in since (Sign-ins says so), but Core checks only when OpenRig starts: the restart is all that's left.
     signedIn: (/** @type {string[]} */ apps) => `${apps.join(" and ")} ${apps.length > 1 ? "are" : "is"} signed in, so your team can start now.`,
     restart: "Then start OpenRig again, and your team starts:", then: "then",
+    // Where the person has no terminal (the host's noShell): no command to run, only what happens and who to tell.
+    restartNoShell: "Your machine restarts it on its own. If it doesn't within a few minutes, contact whoever runs this machine.",
     // Which coding agents were chosen couldn't be read: none is named as the fix (signing in to one not chosen wouldn't start the team).
     // The person reads the choice themselves, then signs in that one.
     unread: "Your team hasn't started: OpenRig needs the coding agent chosen at setup signed in on this computer, and Studio can't tell which one from here.",
@@ -162,6 +166,13 @@ export const TWORDS = Object.freeze({
  *  apart from none chosen ([]: no kernelProviders), which offers both. @param {any} ro /api/studio/agents @returns {string[] | null} */
 export const kernelProvidersOf = (ro) => (ro?.kernelProvidersUnread === true ? null
   : Array.isArray(ro?.kernelProviders) ? ro.kernelProviders.filter((/** @type {unknown} */ x) => x === "claude" || x === "codex") : []);
+/** Who Home's Ask goes to: the kernel's Advisor (the one the person talks to) when the host's agents answer lists it, else the lead.
+ *  Only Home's ask; the lead stays the lead everywhere else. @param {any} ro /api/studio/agents @param {string} lead @returns {string} */
+export function askTargetOf(ro, lead) {
+  const a = (Array.isArray(ro?.agents) ? ro.agents : []).find((/** @type {any} */ x) => x && typeof x.id === "string" && x.id
+    && x.rig === "kernel" && x.about?.logicalId === "advisor.lead");
+  return a ? a.id : lead;
+}
 /** The apps the team made: live ones, never Studio's own setup apps. @param {any} r /api/studio/apps */
 export const madeApps = (r) => (Array.isArray(r?.apps) ? r.apps : []).filter((/** @type {any} */ a) => a && !a.archived && a.folder !== "studio" && !["setup", "sign-in", "connections"].includes(a.id));
 // A "Not right?" correction (Studio's own row to the Operator, summary "Not right: <choice> · <line>", server/places/library.mjs) reads on
@@ -219,16 +230,20 @@ export function machinesTodayTpl(m, now = Date.now()) {
  * Home before the Press: the team's name, one ask, Today (what it made, then what it finished), one Needs you line, and the Press's line at
  * the foot. While the lead's sign-in is still needed (signin: "claude" | "codex", from Sign-ins' own nextSignin), the line and the ask give way to
  * one sentence and the one sign-in link. signinSure false: which app the lead runs isn't known, so the sentence names none and the
- * link opens Sign-ins without starting one. @param {{ name: string, lead: string, talk: string, apps: any[] | null, done: any[] | null, needs: number | string | null, foot: any, ctx: any, now?: number, signin?: string, signinSure?: boolean, missed?: any, tour?: any, machines?: any, blocked?: boolean, signinOk?: boolean, providers?: string[] | null, signedIn?: string[] }} o
+ * link opens Sign-ins without starting one. askTo: who the Ask goes to (askTargetOf; talk is its Conversation), else the lead.
+ * leadUp (the host's): true, the line and the box; false, the lead's seat doesn't exist yet, so only "Starting your team"; null, nobody can
+ * say, so the box without "ready". askReading: the agents answer isn't back yet, so neither is drawn. noShell: the person has no terminal
+ * here (the host's noShell), so the restart step is what happens on its own, never "rig daemon stop / start".
+ * @param {{ name: string, lead: string, talk: string, askTo?: string, leadUp?: boolean | null, askReading?: boolean, noShell?: boolean, apps: any[] | null, done: any[] | null, needs: number | string | null, foot: any, ctx: any, now?: number, signin?: string, signinSure?: boolean, missed?: any, tour?: any, machines?: any, blocked?: boolean, signinOk?: boolean, providers?: string[] | null, signedIn?: string[] }} o
  */
-export function todayTpl({ name, lead, talk, apps, done, needs, foot, ctx, now = Date.now(), signin = "", signinSure = true, missed = /** @type {any} */ (nothing), machines = /** @type {any} */ (null), blocked = false, signinOk = false, providers = /** @type {string[] | null} */ ([]), signedIn = /** @type {string[]} */ ([]) }) {
+export function todayTpl({ name, lead, talk, askTo = lead, leadUp = /** @type {boolean | null} */ (true), askReading = false, noShell = false, apps, done, needs, foot, ctx, now = Date.now(), signin = "", signinSure = true, missed = /** @type {any} */ (nothing), machines = /** @type {any} */ (null), blocked = false, signinOk = false, providers = /** @type {string[] | null} */ ([]), signedIn = /** @type {string[]} */ ([]) }) {
   const W = /@kernel$/.test(String(lead ?? "")) ? { ...TWORDS, ...TWORDS.kernel } : TWORDS;
   const allToday = !!done?.length && done.every((/** @type {any} */ i) => isToday(i.at, now));
   const rows = [...(apps ?? []).map((/** @type {any} */ a) => html`<li data-today-app=${a.id}><span>${TWORDS.made(a.name)}</span> <a class="or-link" href=${ctx.href({ app: a.id })}>${TWORDS.open}</a></li>`),
     ...(done ?? []).map((/** @type {any} */ i) => html`<li data-today-item=${i.id}><a class="or-link" href=${ctx.href({ item: i.id })}>${titleHtml(todayTitle(i.title))}</a></li>`)];
   // A read that failed says so, never "nothing": what was read is listed, and the line says the rest couldn't be.
   const failed = done === null || apps === null;
-  const list = html`${rows.length ? html`<ul class="press-today-list">${rows}</ul>` : failed ? nothing : html`<p class="v2-none">${lead && !signin ? W.nothing : TWORDS.nothingYet}</p>`}${failed ? html`<p class="v2-none" data-today-cant>${TWORDS.cantRead}</p>` : nothing}`;
+  const list = html`${rows.length ? html`<ul class="press-today-list">${rows}</ul>` : failed ? nothing : html`<p class="v2-none">${lead && !signin && leadUp !== false && !askReading ? W.nothing : TWORDS.nothingYet}</p>`}${failed ? html`<p class="v2-none" data-today-cant>${TWORDS.cantRead}</p>` : nothing}`;
   const needsLink = ctx.href({ needs: {} });
   const app = signin === "codex" ? "ChatGPT" : signin === "claude" ? "Claude" : "";
   // No coding agent signed in, so Core's team couldn't start (Core's kernel status): the reason, the one way to sign in (Sign-ins when this
@@ -241,22 +256,24 @@ export function todayTpl({ name, lead, talk, apps, done, needs, foot, ctx, now =
   const cmds = chosen.map((p) => cmd(p === "claude" ? "claude auth login" : "codex login"));
   // One of the chosen agents is signed in already (Sign-ins' own read): never "needs ... signed in" then, only the restart.
   const nowIn = chosen.filter((p) => signedIn.includes(p)), inNames = nowIn.map((p) => (p === "claude" ? "Claude Code" : "Codex"));
+  const restart = noShell ? html`<p data-today-restart>${S.restartNoShell}</p>` : html`<p data-today-restart>${S.restart} ${cmd("rig daemon stop")}, ${S.then} ${cmd("rig daemon start")}.</p>`;
   const out = blocked && nowIn.length ? html`<p class="press-welcome-line" data-today-signedout data-today-signedin>${S.signedIn(inNames)}</p>
-    <p data-today-restart>${S.restart} ${cmd("rig daemon stop")}, ${S.then} ${cmd("rig daemon start")}.</p>`
+    ${restart}`
     : blocked && unread ? html`<p class="press-welcome-line" data-today-signedout data-today-unread>${S.unread}</p>
     <p data-today-which>${S.which} ${cmd("rig config get provider.selected")}, ${S.thenSignIn}</p>${
     signinOk ? html`<p><a class="or-btn primary" href="/accounts" data-today-signin-go>${TWORDS.openSignins}</a></p>` : nothing}
-    <p data-today-restart>${S.restart} ${cmd("rig daemon stop")}, ${S.then} ${cmd("rig daemon start")}.</p>`
+    ${restart}`
     : blocked ? html`<p class="press-welcome-line" data-today-signedout>${S.line(names)}</p>${signinOk
     ? html`<p><a class="or-btn primary" href="/accounts" data-today-signin-go>${TWORDS.openSignins}</a></p>`
     : html`<p data-today-signin-cmd>${S.commands} ${cmds.length === 2 ? html`${cmds[0]} ${S.or} ${cmds[1]}` : cmds[0]}.</p>`}
-    <p data-today-restart>${S.restart} ${cmd("rig daemon stop")}, ${S.then} ${cmd("rig daemon start")}.</p>` : null;
+    ${restart}` : null;
   return html`<div class="press-page press-today" data-today><h2>${name || TWORDS.heading}</h2>${missed}${out ? out : lead && app && !signinSure ? html`<p class="press-welcome-line" data-today-signin>${W.needsSigninAny}</p>
     <p><a class="or-btn primary" href="/accounts" data-today-signin-go>${TWORDS.openSignins}</a></p>` : lead && app ? html`<p class="press-welcome-line" data-today-signin>${W.needsSignin(app)}</p>
-    <p><a class="or-btn primary" href=${`/accounts?start=${signin}`} data-today-signin-go>${TWORDS.signIn(app)}</a></p>` : lead ? html`<p class="press-welcome-line">${W.line}</p>
-    <form class="press-ask" data-today-ask action=${talk}><label class="or-sr" for="press-ask-box">${W.box}</label><textarea id="press-ask-box" class="or-input" rows="2" name="ask" placeholder=${W.box}></textarea>
+    <p><a class="or-btn primary" href=${`/accounts?start=${signin}`} data-today-signin-go>${TWORDS.signIn(app)}</a></p>` : lead && askReading ? nothing
+    : lead && leadUp === false ? html`<p class="press-welcome-line" data-today-starting>${TWORDS.starting}</p>` : lead ? html`${leadUp === true ? html`<p class="press-welcome-line">${W.line}</p>` : nothing}
+    <form class="press-ask" data-today-ask action=${talk} data-ask-to=${askTo || nothing}><label class="or-sr" for="press-ask-box">${W.box}</label><textarea id="press-ask-box" class="or-input" rows="2" name="ask" placeholder=${W.box}></textarea>
       <button class="or-btn primary" type="submit">${W.ask}</button></form>
-    <p class="press-try"><span class="v2-none">${TWORDS.tryLabel}:</span> ${WWORDS.asks.map((x, n) => html`${n ? " · " : ""}<a class="or-link" href=${talk} data-welcome-ask=${x}>“${x}”</a>`)}</p>` : html`<p>${TWORDS.noLead}</p>`}
+    <p class="press-try"><span class="v2-none">${TWORDS.tryLabel}:</span> ${WWORDS.asks.map((x, n) => html`${n ? " · " : ""}<a class="or-link" href=${talk} data-welcome-ask=${x} data-ask-to=${askTo || nothing}>“${x}”</a>`)}</p>` : html`<p>${TWORDS.noLead}</p>`}
     <p class="press-today-needs" data-today-needs>${needs === null ? nothing : needs === 0 ? TWORDS.needsNone : html`<a class="or-link" href=${needsLink}>${TWORDS.needsSome(needs)}</a>`}</p>
     <section class="press-today-done"><h3>${allToday || !done?.length ? TWORDS.today : TWORDS.lately}</h3>${list}</section>${machinesTodayTpl(machines, now)}
     <div class="press-today-foot">${foot}</div></div>`;
@@ -770,8 +787,10 @@ const home = /** @satisfies {import("../../types").Place} */ ({
       // not); the button says it asks, so it asks.
       // (Bound once per main(); submit doesn't bubble as a click, so it's its own handler.)
       // A Welcome ask: the lead's Conversation opens with it in the box (its link opens the Conversation; the words go in first).
+      // Today's examples go where its Ask goes (data-ask-to, the Advisor when there is one); the Welcome's to the lead.
       const ask = e?.target?.closest?.("[data-welcome-ask]");
-      if (ask && typeof ctx.lead === "string" && ctx.lead) setConversationDraft(ctx, ctx.lead, ask.getAttribute("data-welcome-ask") ?? "");
+      const askTo = ask?.getAttribute?.("data-ask-to") || ctx.lead;
+      if (ask && typeof askTo === "string" && askTo) setConversationDraft(ctx, askTo, ask.getAttribute("data-welcome-ask") ?? "");
       // "Ask <author> about this": its link opens the author's Conversation; the piece goes in its box first (barTpl).
       const about = e?.target?.closest?.("[data-ask-author]");
       if (about) setConversationDraft(ctx, about.getAttribute("data-ask-author") ?? "", about.getAttribute("data-ask-about") ?? "");
@@ -780,8 +799,10 @@ const home = /** @satisfies {import("../../types").Place} */ ({
       const f = e?.target?.closest?.("[data-today-ask]"); if (!f) return;
       e.preventDefault();
       const words = String(f.querySelector("textarea")?.value ?? "").trim();
-      if (!words || typeof ctx.lead !== "string" || !ctx.lead) return;
-      setConversationDraft(ctx, ctx.lead, words, { send: true });
+      // To the Advisor when the page found one (askTargetOf), else the lead.
+      const askTo = f.getAttribute("data-ask-to") || ctx.lead;
+      if (!words || typeof askTo !== "string" || !askTo) return;
+      setConversationDraft(ctx, askTo, words, { send: true });
       const to = f.getAttribute("action"); if (to) ctx.go(to);
     };
     const { r: root, fresh } = rootOf(el);
@@ -806,13 +827,15 @@ const home = /** @satisfies {import("../../types").Place} */ ({
         : html`<p>${due || PWORDS.firstLine}</p>${needsTpl}${p.why ? html`<p class="v2-none">${p.why}</p>` : nothing}`;
       if (!p.empty) { render(welcomeTpl({ lead, leadName: lead ? nameOf(lead) : "", under, ctx }), root); return; }
       // Before the first piece: Today, drawn at once and filled as its three reads come back.
-      const talk = lead ? ctx.href({ agent: lead, tab: "conv" }) : "";
+      // Home's Ask goes to the kernel's Advisor once the agents answer lists it (askTargetOf), else the lead.
+      let askTo = lead, leadUp = /** @type {boolean | null} */ (null), askReading = true;
+      const talkTo = () => (askTo ? ctx.href({ agent: askTo, tab: "conv" }) : "");
       const foot = pressOff(p) ? under : html`<p>${due || PWORDS.firstLine}</p>${needsTpl}${p.why ? html`<p class="v2-none">${p.why}</p>` : nothing}`;
       let apps = /** @type {any[] | null} */ ([]), done = /** @type {any[] | null} */ ([]), needsN = /** @type {number | string | null} */ (null), signin = "", signinSure = true;
       let blocked = false, signinOk = false, providers = /** @type {string[] | null} */ ([]), signedIn = /** @type {string[]} */ ([]);   // Core's team couldn't start for want of a sign-in (kernelBlocked), and whether Sign-ins works here
       let machines = /** @type {any} */ (null);   // the other machines' lines: drawn when their read answers, never holding Today up
       Promise.resolve(ctx.api("/api/places/fleetwork/today")).catch(() => null).then((m) => { if (signal.aborted || !m) return; machines = m; drawToday(); });
-      const drawToday = () => { if (!signal.aborted) render(todayTpl({ name: String(ctx.workspace ?? ""), lead, talk, apps, done, needs: needsN, foot, ctx, signin, signinSure, missed: missedTpl(p, ctx, nameOf), machines, blocked, signinOk, providers, signedIn }), root); };
+      const drawToday = () => { if (!signal.aborted) render(todayTpl({ name: String(ctx.workspace ?? ""), lead, talk: talkTo(), askTo, leadUp, askReading, noShell: typeof ctx.has === "function" && ctx.has("noShell"), apps, done, needs: needsN, foot, ctx, signin, signinSure, missed: missedTpl(p, ctx, nameOf), machines, blocked, signinOk, providers, signedIn }), root); };
       drawToday();
       const [ar, wr, nb, si, ro] = await Promise.all([ctx.api("/api/studio/apps").catch(() => null), ctx.api("/api/places/work/latest").catch(() => null), ctx.api("/api/places/needs/badge").catch(() => null),
         Promise.resolve(ctx.api("/api/signin")).catch(() => null), Promise.resolve(ctx.api("/api/studio/agents")).catch(() => null)]);
@@ -821,6 +844,10 @@ const home = /** @satisfies {import("../../types").Place} */ ({
       // Core's own reason, from the host's read of Core's kernel status (never guessed from an empty list); Sign-ins only where it answers.
       blocked = ro?.kernelBlocked === "auth"; signinOk = !!si && si.ok !== false;
       providers = kernelProvidersOf(ro);
+      if (lead) askTo = askTargetOf(ro, lead);
+      // Whether the lead's seat exists (the host's leadUp): "ready" only once it does; a failed read can't say.
+      leadUp = typeof ro?.leadUp === "boolean" ? ro.leadUp : Array.isArray(ro?.agents) && ro.agents.some((/** @type {any} */ x) => x?.id === lead) ? true : null;
+      askReading = false;
       signedIn = signinOk ? ["claude", "codex"].filter((p) => si?.current?.[p]?.signedIn === true) : [];
       // The lead's sign-in, by Sign-ins' own rule (one source). A read that failed, or a machine with no sign-in here, says nothing new.
       signin = si && si.ok !== false ? nextSignin({ signin: si, roster: ro }) : "";

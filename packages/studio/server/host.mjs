@@ -34,7 +34,7 @@ import { MARK_FILES, MARK_HEAD, markBytes, markManifest } from "../web/kit/mark.
 import { seatKnowledge, seatFile } from "./places/lib/seatknow.mjs";
 import { seatCwdOf, storeFor } from "./places/lib/context.mjs";
 import { publishStreams } from "./places/lib/press-streams.mjs";   // at start: the workstreams' copy in this Studio's own Press, for a Studio showing it from another machine
-import machinesPlace, { startupOf, agentOf, contextPendingOf } from "./places/machines.mjs";
+import machinesPlace, { startupOf, agentOf, contextPendingOf, usageLimitOf } from "./places/machines.mjs";
 import { ANSWER_HERE } from "./places/machinetalk.mjs";   // the line this Studio adds to a Talk send to another machine (deliveredBlocks)
 import { conditionsOf, createConditionHistory, machineRead } from "./places/recovery.mjs";
 import { signinEvidence, signinLostWithAccount, NOTES_WORDS } from "../web/places/agents/recovery.mjs";
@@ -264,6 +264,8 @@ export function loadConfig(file, env = process.env, { log = (line) => console.lo
     // The network module: which module file (under modules/) and which binding. The browser never names either.
     // false is kept as false: this Studio has no network, so it never discovers Core's bindings; anything else not a module is null.
     network: c.network === false ? false : c.network && typeof c.network.module === "string" && /^modules\/[a-z0-9/_-]+\.mjs$/.test(c.network.module) ? { module: c.network.module, binding: c.network.binding ?? null } : null,
+    // No shell Terminal on this machine: the person has no terminal here, so the page never offers a command to run in one.
+    noShell: c.noShell === true,
     // The SDK runtime serving the registered apps' pages and their providers (an SDK studio on loopback), proxied behind this origin.
     sdkRuntime: typeof c.sdkRuntime === "string" && /^http:\/\/127\.0\.0\.1:\d+$/.test(c.sdkRuntime) ? c.sdkRuntime : null,
     apps: Array.isArray(c.apps) ? c.apps.filter((a) => a && /^[a-z0-9][a-z0-9-]{0,63}$/.test(String(a.id ?? "")) && typeof a.name === "string") : [],
@@ -690,6 +692,9 @@ export function aboutOf(node, { logicalId = null, networkAlias = null, network =
     signinNeeded: startup?.signinNeeded ?? null, signinLost: signinLostFor(startup, current), ...(startup?.signinErrorAt ? { signinErrorAt: startup.signinErrorAt } : {}),
     // Started without its setup notes (signed in since, answering, but Core never delivered its startup): the card and page say so, with Give it its notes.
     ...((cp) => (cp ? { contextPending: cp } : {}))(contextPendingOf(node)),
+    // Its provider stopped it for usage (Core's typed usage limit) and when that resets, for the agent's line: why it stopped, and when it
+    // resumes. A sign-in it waits on says more.
+    ...((u) => (u && !startup ? { usageLimit: u } : {}))(usageLimitOf(node)),
     // The daemon only inventories its own seats, and it's this workspace's daemon: a node it lists runs on this workspace's machine.
     thisMachine: true };
 }
@@ -1982,6 +1987,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
             if (!held || over) about.activity = ["working", "idle", "needs-input", "unknown"].includes(raw.activity.state) ? raw.activity.state : null;
             if (over && held) { about.needsInput = null; about.promptCommand = null; about.promptProgram = null; }
             if (over && startupOf(node)) { about.signinNeeded = null; about.signinLost = false; }
+            if (over) delete about.usageLimit;   // working again since Core's read: the limit is over
             about.lastActivity = at;
           }
           // A "stopped working" line right under "Started the agent that was waiting for this sign-in" said the wrong thing while the
@@ -2078,7 +2084,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     const node = Array.isArray(nodes) ? nodes.find((x) => x?.canonicalSessionName === lead) : undefined;
     const rt = node?.runtime ?? cfg.leadRuntime;
     const v = rt === "codex" ? "codex" : rt === "claude-code" ? "claude" : null;
-    leadRt = { lead, at: now(), ttl: Array.isArray(nodes) ? 60_000 : 10_000, v, up: Array.isArray(nodes) ? !!node : null };
+    // A lead with no node yet is read again in 10 s (as a failed read is), so Home's "starting" gives way soon after its seat exists.
+    leadRt = { lead, at: now(), ttl: Array.isArray(nodes) && node ? 60_000 : 10_000, v, up: Array.isArray(nodes) ? !!node : null };
     return v;
   };
   const servedAgents = async (viewer, signin = undefined) => {
@@ -2575,7 +2582,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         // A machine page has no lead of its own to ask (the lead lives in the account's Studio): no lead, and it says where home is.
         // home: false when this Studio has no folder for the Press (no Files root): Home stays hidden until the Press has something there.
         const account = await accountOf();
-        return json(res, 200, { ...UI, ...(exposed().length ? { exposed: { why: EXPOSED_WORDS.band } } : {}), ...(networkUnread.length ? { networkUnread } : {}), workspace: cfg.workspace, lead: !cfg.machinePage ? cfg.lead : null, owner: true, ...(cfg.machinePage ? { machinePage: cfg.machinePage, onMachinePage: true } : {}), me: { name: viewer.name }, person, choosable: (list?.length ?? 0) > 1, ...(account ? { account } : {}), ...(cfg.fleet ? { fleet: true } : {}), ...(pressDir(cfg).dir ? {} : { home: false }), ...(cfg.terminalWs === true ? { terminalWs: true } : {}), ...(zoneOf(cfg) ? { teamZone: zoneOf(cfg) } : {}), ...(deskNet.known && !deskNet.none ? { network: true, networks: deskNetworks(deskNet.networks), ...(deskNet.stale ? { networksStale: true, networksAsOf: Number.isFinite(deskNet.asOf) ? new Date(deskNet.asOf).toISOString() : null } : {}),
+        return json(res, 200, { ...UI, ...(exposed().length ? { exposed: { why: EXPOSED_WORDS.band } } : {}), ...(networkUnread.length ? { networkUnread } : {}), workspace: cfg.workspace, lead: !cfg.machinePage ? cfg.lead : null, owner: true, ...(cfg.machinePage ? { machinePage: cfg.machinePage, onMachinePage: true } : {}), me: { name: viewer.name }, person, choosable: (list?.length ?? 0) > 1, ...(account ? { account } : {}), ...(cfg.fleet ? { fleet: true } : {}), ...(pressDir(cfg).dir ? {} : { home: false }), ...(cfg.terminalWs === true ? { terminalWs: true } : {}), ...(cfg.noShell === true ? { noShell: true } : {}), ...(zoneOf(cfg) ? { teamZone: zoneOf(cfg) } : {}), ...(deskNet.known && !deskNet.none ? { network: true, networks: deskNetworks(deskNet.networks), ...(deskNet.stale ? { networksStale: true, networksAsOf: Number.isFinite(deskNet.asOf) ? new Date(deskNet.asOf).toISOString() : null } : {}),
           // The live binding (Core's, the one the roster reads) beside the enrollments: the header names it when no enrollment is connected
           // or the list is stale (old enrollments that read disconnected while the team's binding is live). The list stays as it is.
           // Only a binding read live now: a hub out of reach (stale: Core's last roster) adds nothing here, so the header says what the list
@@ -2800,10 +2807,15 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         // leadNotUp: Core read fine and lists no node for the lead: its team hasn't started (before the first sign-in, where
         // Core starts the kernel only then). Said as that, with Sign-ins, never as a roster that couldn't be read.
         const leadNotUp = !!cfg.lead && !listed && leadRt.lead === String(cfg.lead) && leadRt.up === false;
+        // leadUp, for Home: true once the roster lists the lead or Core lists the lead's node; false while Core read fine and lists no
+        // node for it (its seat doesn't exist yet, so Home says the team is starting, never ready); left out when neither can say.
+        const leadListed = !!cfg.lead && listed && body.agents.some((/** @type {any} */ a) => a?.id === cfg.lead);
+        if (cfg.lead && listed && !leadListed) await leadRuntime().catch(() => null);
+        const leadUp = !cfg.lead ? null : leadListed ? true : leadRt.lead === String(cfg.lead) && typeof leadRt.up === "boolean" ? leadRt.up : null;
         // Core's own reason when its team couldn't start: no coding agent signed in (kernelBlocked above). Only with no agent listed.
         const blocked = !listed ? await kernelBlocked().catch(() => null) : null;
         return json(res, 200, !cfg.lead && body?.why ? { ...body, noLead: true, ...((await ownRigsCount()) > 0 ? { ownRigs: true } : {}), ...(blocked ? { kernelBlocked: blocked.why, ...(blocked.providers === null ? { kernelProvidersUnread: true } : blocked.providers.length ? { kernelProviders: blocked.providers } : {}) } : {}) }
-          : { ...body, ...(leadApp ? { leadApp } : {}), ...(leadNotUp ? { leadNotUp: true } : {}), ...(blocked ? { kernelBlocked: blocked.why, ...(blocked.providers === null ? { kernelProvidersUnread: true } : blocked.providers.length ? { kernelProviders: blocked.providers } : {}) } : {}) });
+          : { ...body, ...(leadApp ? { leadApp } : {}), ...(leadNotUp ? { leadNotUp: true } : {}), ...(leadUp !== null ? { leadUp } : {}), ...(blocked ? { kernelBlocked: blocked.why, ...(blocked.providers === null ? { kernelProvidersUnread: true } : blocked.providers.length ? { kernelProviders: blocked.providers } : {}) } : {}) });
       }
       // Follow the work: the agents on a mission, slice or task, from Core's own terminal view resolution
       // (GET /api/terminal/preview?view=<kind>:<id>, read-only; members = current obligation owners). Recorded membership only; an

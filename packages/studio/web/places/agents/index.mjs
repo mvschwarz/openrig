@@ -28,7 +28,7 @@ import { relayClose, pairedTermInfo } from "./machine-term.mjs";   // a paired m
 import { watchKeys, WATCH_WORDS } from "./watch-hint.mjs";   // typing in Watch says so, with Type: honest terminal input
 import { knowsView } from "./knows.mjs";   // the What it knows tab
 import { isNotSignedInBanner, SIGNIN_HINT, signedInNow, bannerWords } from "./signin-banner.mjs";   // the Conversation points to Accounts under that banner
-import { signinLine, signinEvidence, signinLostWithAccount, checkingLine } from "./recovery.mjs";
+import { signinLine, signinEvidence, signinLostWithAccount, checkingLine, limitLine } from "./recovery.mjs";
 import { NWORDS } from "./network-words.mjs";   // the network through Core's binding (who a send is from, the wrong network)
 export { splitRosterName };
 // A message's time as a person reads it: local time today, with the date otherwise.
@@ -328,9 +328,11 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // A stopped agent that's also signed out shows the sign-in line instead (Restart alone won't help it). Its kept draft is said, and comes
     // back in the composer, unsent, once it runs again (the redraw followReturn makes).
     const stopped = !need && canSend && OFFLINE_STATES.has(a.state);
+    // Out of usage on its plan (Core's usage limit): why it stopped and when it resumes, under its name. A sign-in or a stop says more.
+    const limit = !need ? limitLine(a) : "";
     const draftContext = aboutOf(route), draftItem = draftContext?.item ?? (draftContext ? `${draftContext.kind}:${draftContext.folder.root}:${draftContext.folder.path}` : "");
     const draftKept = stopped ? String(kept(ctx).get("draft:" + JSON.stringify([a.id, draftItem]), "") ?? "") : "";
-    const extra = html`${stopped ? html`<div class="v2a-note" role="status" data-stopped><p>${STOPPED_WORDS.line(a.name)}${draftKept ? html` <span data-draft-kept>${STOPPED_WORDS.draft(a.name)}</span>` : nothing}</p><div class="v2a-row" data-restart-here></div><p class="sub" data-restart-said hidden></p></div>` : nothing}${a.why ? html`<p class="v2a-note" role="status">${a.why}</p>` : nothing}${
+    const extra = html`${stopped ? html`<div class="v2a-note" role="status" data-stopped><p>${STOPPED_WORDS.line(a.name)}${draftKept ? html` <span data-draft-kept>${STOPPED_WORDS.draft(a.name)}</span>` : nothing}</p><div class="v2a-row" data-restart-here></div><p class="sub" data-restart-said hidden></p></div>` : nothing}${limit ? html`<p class="v2a-note" role="status" data-limit>${limit}</p>` : nothing}${a.why ? html`<p class="v2a-note" role="status">${a.why}</p>` : nothing}${
       !stopped ? html`<p class="v2a-note" role="status" data-restart-result hidden></p>` : nothing}${
       // While the host checks a sign-in it just acted on, the line says so and offers no Sign in.
       need && a.about?.signinChecking === true ? html`<p class="v2a-note" role="status" data-signin-hint data-signin-checking>${checkingLine(need, hereName(ctx))}</p>`

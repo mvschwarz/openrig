@@ -1,9 +1,9 @@
 // A person's library (a project the Operator files from their Claude sessions and chats; Work draws it): where a cited line came from,
 // and "Not right?".
-//   GET  /session?ref=<session file>#<byte offset>[&more=<0-5>]   the cited exchange in that Code session, text only, bounded
+//   GET  /session?ref=<session file>#<byte offset>[&more=<0-5>]   the cited exchange in that Code or Codex session, text only, bounded
 //   POST /correction  { project, mission, slice, line, choice, text?, to? }   one queue row to the library's Operator
 // Both are for signed-in people admitted to this Studio. The session read opens only files under
-// the owner's ~/.claude/projects, by their real path, and reads a bounded window from the cited byte with a file handle; a session can be
+// the owner's ~/.claude/projects, or Codex rollout files under $CODEX_HOME/sessions (YYYY/MM/DD/rollout-*.jsonl), by their real path, and reads a bounded window from the cited byte with a file handle; a session can be
 // gigabytes and is never read whole. The correction is a queue row through Core's own create, in exactly the shape host.mjs's
 // studioCorrection lets through.
 import fs from "node:fs/promises";
@@ -17,6 +17,10 @@ import { personOf } from "./lib/context.mjs";
 
 /** Where Claude Code keeps the owner's sessions. */
 export const claudeProjects = () => nodePath.join(os.homedir(), ".claude", "projects");
+/** Where Codex keeps the owner's sessions: $CODEX_HOME/sessions, by default ~/.codex/sessions. */
+export const codexSessions = () => nodePath.join(process.env.CODEX_HOME || nodePath.join(os.homedir(), ".codex"), "sessions");
+/** A Codex rollout file's place under its sessions folder. */
+const CODEX_LAYOUT = /^\d{4}\/\d{2}\/\d{2}\/rollout-[^/]+\.jsonl$/;
 
 // ---- The person's and Claude's words in a session record (the Operator's intake rules, kept the same) ----
 const OPENRIG_SEAT = /OpenRig session identity:|OpenRig-generated identity context|^# Seat rebuild handover/m;
@@ -40,6 +44,43 @@ export function assistantText(rec) {
   return t || null;
 }
 
+// ---- The person's and Codex's words in a Codex rollout record ----
+// A Codex session's lines are { timestamp, type, payload }. The conversation is in its response_item messages: the person's (role user,
+// input_text) and Codex's (role assistant, output_text). Codex's own context (AGENTS.md, the environment) arrives as user messages too and
+// never shows; event_msg lines repeat the same words, so only response items are read.
+const CODEX_CONTEXT = /^(?:# AGENTS\.md instructions for |<(?:environment_context|user_instructions|INSTRUCTIONS|turn_aborted|user_shell_command)\b)/;
+const codexMessageText = (/** @type {any} */ p, /** @type {string} */ kind) => {
+  const c = p?.content;
+  if (typeof c === "string") return c;
+  if (!Array.isArray(c) || !c.every((x) => x?.type === kind)) return null;
+  return c.map((x) => (typeof x.text === "string" ? x.text : "")).join("\n");
+};
+/** The person's own text in a Codex record: a user message that isn't Codex's context or OpenRig's delivery. @param {any} rec */
+export function codexHumanText(rec) {
+  const p = rec?.payload;
+  if (rec?.type !== "response_item" || p?.type !== "message" || p.role !== "user") return null;
+  const text = codexMessageText(p, "input_text");
+  if (!text || !text.trim()) return null;
+  const t = text.trim();
+  if (CODEX_CONTEXT.test(t)) return null;
+  if (/^From: \S+\nTo: /.test(t) || /^\[OpenRig /.test(t) || OPENRIG_SEAT.test(t)) return null;
+  return t;
+}
+/** Codex's own words in a Codex record: its message text, never tool calls or reasoning. @param {any} rec */
+export function codexAssistantText(rec) {
+  const p = rec?.payload;
+  if (rec?.type !== "response_item" || p?.type !== "message" || p.role !== "assistant") return null;
+  const c = p.content;
+  if (!Array.isArray(c)) return null;
+  const t = c.filter((x) => x?.type === "output_text" && typeof x.text === "string").map((x) => x.text).join("\n").trim();
+  return t || null;
+}
+/** How each kind of session is read: who speaks, and their words. */
+const READERS = Object.freeze({
+  claude: { agent: "claude", human: humanText, assistant: assistantText, cwd: (/** @type {any} */ r) => r?.cwd },
+  codex: { agent: "codex", human: codexHumanText, assistant: codexAssistantText, cwd: (/** @type {any} */ r) => r?.payload?.cwd ?? r?.cwd },
+});
+
 // A secret's value never shows in the drawer: lib/redact.mjs, the one source the Operator's intake script carries too.
 export { redact };
 
@@ -50,22 +91,30 @@ export const WINDOW = Object.freeze({ before: 2, after: 3, step: 4, maxMore: 5, 
 
 /** Every refusal of a session read says the same, with one status: whether a path exists outside the folder, or at all, never shows. */
 export const NOT_OPENED = Object.freeze({ status: 404, why: "That session can't be opened here." });
-/** A cited session, checked: { file (its real path), size, offset, dev, ino } or { why } (always NOT_OPENED's). Refused before anything on
- *  disk is looked at: an absolute path outside the Claude projects folder, and any "..". Then only a .jsonl regular file whose REAL path is
- *  under the real folder (a link that leads outside is refused). @param {string} ref @param {string} [root] */
-export async function sessionFile(ref, root = claudeProjects()) {
+/** A cited session, checked: { file (its real path), size, offset, dev, ino, kind ("claude" or "codex") } or { why } (always NOT_OPENED's).
+ *  Refused before anything on disk is looked at: an absolute path outside both sessions folders, and any "..". Then only a .jsonl regular
+ *  file whose REAL path is under that real folder (a link that leads outside is refused); under the Codex folder, only a rollout file in its
+ *  YYYY/MM/DD layout. A relative path is read under the Claude folder, or under the Codex folder when it has the rollout layout.
+ *  @param {string} ref @param {string} [root] @param {string} [codexRoot] */
+export async function sessionFile(ref, root = claudeProjects(), codexRoot = codexSessions()) {
   const no = { why: NOT_OPENED.why };
   const m = REF.exec(String(ref ?? ""));
   if (!m || m[1].split(/[\\/]/).includes("..") || !m[1].endsWith(".jsonl")) return no;
-  let base; try { base = await fs.realpath(root); } catch { return no; }
-  const lexical = nodePath.resolve(root);
-  if (nodePath.isAbsolute(m[1]) && ![lexical, base].some((b) => m[1].startsWith(b + nodePath.sep))) return no;
-  const asked = nodePath.isAbsolute(m[1]) ? m[1] : nodePath.join(base, m[1]);
-  let real; try { real = await fs.realpath(asked); } catch { return no; }
-  if (!real.startsWith(base + nodePath.sep) || !real.endsWith(".jsonl")) return no;
-  let st; try { st = await fs.stat(real); } catch { return no; }
-  if (!st.isFile()) return no;
-  return { file: real, size: st.size, offset: Number(m[2]), dev: st.dev, ino: st.ino };
+  const roots = [{ dir: root, kind: "claude" }, ...(codexRoot ? [{ dir: codexRoot, kind: "codex" }] : [])];
+  for (const r of roots) {
+    let base; try { base = await fs.realpath(r.dir); } catch { continue; }
+    const lexical = nodePath.resolve(r.dir);
+    if (nodePath.isAbsolute(m[1])) { if (![lexical, base].some((b) => m[1].startsWith(b + nodePath.sep))) continue; }
+    else if ((r.kind === "codex") !== CODEX_LAYOUT.test(m[1].replace(/\\/g, "/"))) continue;
+    const asked = nodePath.isAbsolute(m[1]) ? m[1] : nodePath.join(base, m[1]);
+    let real; try { real = await fs.realpath(asked); } catch { return no; }
+    if (!real.startsWith(base + nodePath.sep) || !real.endsWith(".jsonl")) return no;
+    if (r.kind === "codex" && !CODEX_LAYOUT.test(nodePath.relative(base, real).split(nodePath.sep).join("/"))) return no;
+    let st; try { st = await fs.stat(real); } catch { return no; }
+    if (!st.isFile()) return no;
+    return { file: real, size: st.size, offset: Number(m[2]), dev: st.dev, ino: st.ino, kind: r.kind };
+  }
+  return no;
 }
 
 /** Read [from, to) of an open file, in chunks. @param {import("node:fs/promises").FileHandle} fh */
@@ -96,14 +145,14 @@ export const REDACT_MARGIN = 1024;
 export const shownText = (/** @type {string} */ t, /** @type {number} */ n) => clip(redact(t.length > n + REDACT_MARGIN ? t.slice(0, n + REDACT_MARGIN) : t), n);
 /** Fold records into messages: the person's words, then Claude's text until the person speaks again (tool calls and results never break a
  *  turn and never show). */
-function fold(entries, into = []) {
+function fold(entries, reader = READERS.claude, into = []) {
   for (const { rec, offset } of entries) {
-    const h = humanText(rec), a = h ? null : assistantText(rec);
+    const h = reader.human(rec), a = h ? null : reader.assistant(rec);
     if (h) into.push({ who: "you", at: typeof rec.timestamp === "string" ? rec.timestamp : null, text: h, from: offset, to: offset });
     else if (a) {
       const last = into[into.length - 1];
-      if (last?.who === "claude") { last.text = `${last.text}\n\n${a}`; last.to = offset; }
-      else into.push({ who: "claude", at: typeof rec.timestamp === "string" ? rec.timestamp : null, text: a, from: offset, to: offset });
+      if (last?.who === reader.agent) { last.text = `${last.text}\n\n${a}`; last.to = offset; }
+      else into.push({ who: reader.agent, at: typeof rec.timestamp === "string" ? rec.timestamp : null, text: a, from: offset, to: offset });
     }
   }
   return into;
@@ -118,6 +167,7 @@ const tilde = (p) => (typeof p === "string" && p ? (p === home ? "~" : p.startsW
  */
 export async function readExchange(s, { more = 0 } = {}) {
   /** @type {any} */ const checked = s;
+  const reader = checked.kind === "codex" ? READERS.codex : READERS.claude;
   const k = Math.max(0, Math.min(WINDOW.maxMore, Math.floor(Number(more) || 0)));
   const wantBefore = WINDOW.before + k * WINDOW.step, wantAfter = WINDOW.after + k * WINDOW.step;
   const beforeBytes = Math.min(WINDOW.maxBeforeBytes, WINDOW.beforeBytes * (1 + k)), afterBytes = Math.min(WINDOW.maxAfterBytes, WINDOW.afterBytes * (1 + k));
@@ -137,12 +187,12 @@ export async function readExchange(s, { more = 0 } = {}) {
     const end = fEntries[0]?.offset ?? s.offset, start = Math.max(0, end - beforeBytes);
     const back = end > 0 ? await readRange(fh, start, end, count) : Buffer.alloc(0);
     const bEntries = linesOf(back, start, start > 0);
-    const folder = [...fEntries, ...bEntries].map((e) => e.rec.cwd).find((c) => typeof c === "string" && c) ?? null;
+    const folder = [...fEntries, ...bEntries].map((e) => reader.cwd(e.rec)).find((c) => typeof c === "string" && c) ?? null;
     const citedRec = fEntries[0]?.rec, date = typeof citedRec?.timestamp === "string" ? citedRec.timestamp : null;
-    const before = fold(bEntries), after = fold(fEntries);
+    const before = fold(bEntries, reader), after = fold(fEntries, reader);
     // The cited message: the first one at or after the cited byte. When the cited byte is inside Claude's turn, its earlier text is
     // in the read before it: one turn, joined.
-    if (before.length && after.length && before[before.length - 1].who === "claude" && after[0].who === "claude") {
+    if (before.length && after.length && before[before.length - 1].who === reader.agent && after[0].who === reader.agent) {
       const tail = before.pop(); after[0] = { ...after[0], text: `${tail.text}\n\n${after[0].text}`, from: tail.from };
     }
     const shownAfter = after.slice(0, 1 + wantAfter), shownBefore = before.slice(Math.max(0, before.length - wantBefore));
@@ -150,7 +200,7 @@ export async function readExchange(s, { more = 0 } = {}) {
       ...shownAfter.map((m, i) => ({ who: m.who, at: m.at, text: shownText(m.text, i === 0 ? WINDOW.citedMax : WINDOW.textMax), ...(i === 0 ? { cited: true } : {}) }))];
     const moreBefore = before.length > shownBefore.length || start > 0;
     const moreAfter = after.length > shownAfter.length || fEnd < s.size;
-    return { ok: true, folder: tilde(folder), at: date ?? messages.find((m) => m.cited)?.at ?? null, path: s.file, messages,
+    return { ok: true, ...(reader.agent === "codex" ? { runtime: "codex" } : {}), folder: tilde(folder), at: date ?? messages.find((m) => m.cited)?.at ?? null, path: s.file, messages,
       more: k < WINDOW.maxMore && (moreBefore || moreAfter), bytesRead: count.n };
   } finally { await fh.close(); }
 }
@@ -260,8 +310,8 @@ async function checkCorrection(roots, b) {
     section, line: hit, choice, text, to } };
 }
 
-/** @param {{ claudeRoot?: () => string }} [o] */
-export function createLibrary({ claudeRoot = claudeProjects } = {}) {
+/** @param {{ claudeRoot?: () => string, codexRoot?: () => string }} [o] */
+export function createLibrary({ claudeRoot = claudeProjects, codexRoot = codexSessions } = {}) {
   return async function handle(req, res, args) {
     const { path: p, viewer, daemon, json, readBody, cfg } = args;
     const say = (code, obj) => { json(code, obj); return true; };
@@ -275,7 +325,7 @@ export function createLibrary({ claudeRoot = claudeProjects } = {}) {
     if (!signedIn(viewer)) return say(403, { ok: false, outcome: "notSent", why: NWORDS.who });
     if (route === "/session") {
       if (req.method !== "GET") return say(405, { ok: false, why: NWORDS.bad });
-      const s = await sessionFile(url.searchParams.get("ref") ?? "", claudeRoot());
+      const s = await sessionFile(url.searchParams.get("ref") ?? "", claudeRoot(), codexRoot());
       if (!("file" in s)) return say(NOT_OPENED.status, { ok: false, why: NOT_OPENED.why });
       let x; try { x = await readExchange(s, { more: Number(url.searchParams.get("more") ?? 0) }); }
       catch { return say(503, { ok: false, why: "This session can't be read right now." }); }

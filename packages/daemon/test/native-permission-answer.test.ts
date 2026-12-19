@@ -722,18 +722,55 @@ describe("the person answers their conversation's prompt from its Needs you card
     expect((await f.read(askId)).body).toMatchObject({ state: "answered", optionId: "allow" });
   });
 
-  it("takes a plain yes or no in words as the person's own answer, with their words; other words are their conversation's to judge", async () => {
+  it("takes a plain yes or no in words as the person's own answer, with their words", async () => {
     const f = fixture({ people: [] });
     await f.routedWork();
     const denied = askIdOf(await f.submit());
     expect((await f.answer(denied, { decision: "No." }, "human@host")).status).toBe(200);
     expect((await f.read(denied)).body).toMatchObject({ state: "answered", optionId: "deny", native: { answeredAs: "person", said: "No." } });
     expect(await f.card(denied, true)).toMatchObject({ answered: { place: "studio", answeredAs: "person", said: "No." } });
-    const unclear = askIdOf(await f.submit());
-    const refused = await f.answer(unclear, { decision: "only if it's the docs branch" }, "human@host");
-    expect(refused).toMatchObject({ status: 400, body: { error: "answer_not_recorded", reason: "words_need_judging" } });
-    expect(f.queueRepo.getById(unclear)).toMatchObject({ state: "pending" });
-    expect(await f.card(unclear)).toMatchObject({ answer: { verb: "answer" } });
+    expect(answersTo(f, denied)).toHaveLength(0);
+  });
+
+  it("records other words as the person's answer and delivers them to their conversation's agent to judge; they allow or deny nothing", async () => {
+    const f = fixture({ people: [] });
+    await f.routedWork();
+    const askId = askIdOf(await f.submit());
+    const words = "only if it's the docs branch";
+    const sent = await f.answer(askId, { decision: words }, "human@host");
+    expect(sent).toMatchObject({ status: 200, body: { verb: "answer", answer: { outcome: "answered", judging: true } } });
+    // Recorded as the person's answer: their typed reply on the ask, and the close's words, so the card shows what they wrote.
+    expect(f.queueRepo.getById(askId)).toMatchObject({ state: "done", resolution: words,
+      humanAnswers: { permission: { kind: "typed-reply", text: words } } });
+    const opened = await f.card(askId, true);
+    expect(opened).toMatchObject({ askedIn: "conversation", answered: { place: "studio", by: "human@host", words, answeredAs: "words", said: words } });
+    expect(opened!.humanAnswers).toMatchObject({ permission: { kind: "typed-reply", text: words } });   // never an option picked for them
+    // Nothing was allowed or denied: the seat's hook still waits for a decision.
+    expect((await f.read(askId)).body).toMatchObject({ state: "pending" });
+    // Delivered to the conversation's agent as the person's message: who answered, then their words, and how to decide.
+    const delivered = answersTo(f, askId);
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]).toMatchObject({ sourceSession: "human@host", destinationSession: ROUTE, qitemId: sent.body.createdQitemId });
+    expect(delivered[0]!.body).toContain(`human@host answered ${SEAT}'s permission prompt ${askId} from Studio's Needs you, in their own words:\n\n${words}\n`);
+    expect(delivered[0]!.body).toContain(`rig seat decide-permission ${askId} --option allow`);
+    // The conversation's agent judges and decides: its decision is what the hook takes, with the person's words kept theirs.
+    expect((await f.decide(askId, "deny", ROUTE, { reason: "it pushes main, not the docs branch", personSaid: words })).body).toMatchObject({ state: "answered", optionId: "deny" });
+    expect((await f.read(askId)).body).toMatchObject({ state: "answered", optionId: "deny", native: { answeredAs: "agent", said: words } });
+    // A second answer from the card: told it was answered, never a second message or decision.
+    expect(await f.answer(askId, { decision: "actually yes" }, "human@host")).toMatchObject({ status: 409, body: { error: "qitem_already_terminal", answeredIn: "studio" } });
+    expect(answersTo(f, askId)).toHaveLength(1);
+  });
+
+  it("never lets the person's words press a permission button: words that merely mention yes or allow stay undecided", async () => {
+    const f = fixture({ people: [] });
+    await f.routedWork();
+    for (const words of ["yes, but only on the docs branch", "allow it if the tests pass", "Allow once"]) {
+      const askId = askIdOf(await f.submit());
+      expect((await f.answer(askId, { decision: words }, "human@host")).status).toBe(200);
+      expect((await f.read(askId)).body).toMatchObject({ state: "pending" });
+      expect(f.queueRepo.getById(askId)!.humanAnswers).toEqual({ permission: { kind: "typed-reply", text: words, placement: "first-unanswered", unansweredCount: 0 } });
+      expect(f.notes(askId).some((note) => note.startsWith("runner-permission-decided"))).toBe(false);
+    }
   });
 
   it("refuses a pick after the prompt ended, with prompt_ended: answered in the terminal, or past its window", async () => {

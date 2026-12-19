@@ -152,7 +152,9 @@ export interface MissionControlActionResult {
   auditedAt: string;
   /** For `answer`: recorded with questions still open, or answered (returned to the asker, and the ask closed). */
   /** unplaced: the person's words went back to the asker without going under a question, and no answer changed (#3556). */
-  answer?: { outcome: "recorded" | "answered"; unanswered: string[]; message?: string; unplaced?: true;
+  /** judging: the person's own words on a seat's permission prompt went to their conversation's agent to judge; they allowed
+   *  or denied nothing themselves. */
+  answer?: { outcome: "recorded" | "answered"; unanswered: string[]; message?: string; unplaced?: true; judging?: true;
     /** kept: the asker's rig isn't known here, so the unplaced words are kept on the ask, not delivered. */
     kept?: true };
   /** With expectedRevision only: the decision's revision as saved. */
@@ -1021,7 +1023,8 @@ export class MissionControlWriteContract {
   /**
    * The person's own answer, from Needs you, to a seat's own permission prompt sent to their conversation: one of the offered
    * options, or a plain yes or no in words, recorded as theirs (as a chosen person's own answer is), so the seat's permission
-   * hook takes it. Other words aren't decided here: the conversation's agent judges whether the exact action meets them. A
+   * hook takes it. Other words aren't decided here: they're recorded as the person's answer and go to the conversation's
+   * agent as their message (passNativeWords), which judges whether the exact action meets them; they never allow or deny it. A
    * prompt that ended (answered or ended in the seat's terminal, or past its window, or its seat restarted) is refused with
    * `prompt_ended`, so the person can be sent to the terminal; one already answered says where and when.
    */
@@ -1058,11 +1061,7 @@ export class MissionControlWriteContract {
       choice = { optionId: input.optionId };
       shown = formatHumanAnswers([question], { [question.id]: input.optionId }).join("\n");
     } else if (words) {
-      if (!plainYesOrNo(words)) {
-        throw new MissionControlWriteContractError("answer_not_recorded",
-          `Only one of its options, or a plain yes or no, answers ${ask.sourceSession}'s prompt from here. Tell your conversation with the team anything else: its agent judges whether this exact action meets your words. Nothing was recorded or sent.`,
-          { qitemId: input.qitemId, reason: "words_need_judging", askedIn: "conversation" });
-      }
+      if (!plainYesOrNo(words)) return this.passNativeWords(input, ask, words);
       choice = { text: words };
       shown = words;
     } else {
@@ -1085,6 +1084,34 @@ export class MissionControlWriteContract {
         if (now?.state === "canceled") return this.answerNativeConversationPrompt(input, now);
         throw (now && this.alreadyAnswered(now))
           ?? new MissionControlWriteContractError("qitem_already_terminal", `${err.message} Nothing was recorded or sent.`, { qitemId: ask.qitemId });
+      }
+      throw err;
+    }
+  }
+
+  /** The person's own words on a seat's permission prompt in their conversation, neither one of its options nor a plain yes or
+   *  no: recorded as their answer, and delivered to the conversation's agent as their message to judge and decide on, or to ask
+   *  them back about. Nothing is allowed or denied by the words themselves: the seat's hook keeps waiting for that decision. */
+  private passNativeWords(input: MissionControlActionInput, ask: QueueItem, words: string): MissionControlActionResult {
+    const before = snapshotQitem(ask);
+    try {
+      return this.withWakesAfterCommit((register, afterCommit) => {
+        const passed = this.queueRepo.passNativeWordsToConversation({ qitemId: ask.qitemId, actorSession: input.actorSession, words,
+          expectState: ask.state, identityProvenance: input.identityProvenance ?? null, nudge: input.notify }, { register, afterCommit });
+        return this.recordAnswer(input, before, words, { outcome: "answered", unanswered: [], judging: true,
+          message: `Your words went to your conversation with the team as ${passed.deliveredQitemId}. Its agent judges whether this exact action meets them, then allows or denies it, or asks you back. Your words alone allowed or denied nothing.` },
+        passed.deliveredQitemId, undefined, register);
+      });
+    } catch (err) {
+      // The conversation or the seat's terminal answered meanwhile: say where and when, or that the prompt ended.
+      if (err instanceof QueueRepositoryError && (err.code === "qitem_already_terminal" || err.code === "qitem_state_changed")) {
+        const now = this.queueRepo.getById(ask.qitemId);
+        if (now?.state === "canceled") return this.answerNativeConversationPrompt(input, now);
+        throw (now && this.alreadyAnswered(now))
+          ?? new MissionControlWriteContractError("qitem_already_terminal", `${err.message} Nothing was recorded or sent.`, { qitemId: ask.qitemId });
+      }
+      if (err instanceof QueueRepositoryError && err.code === "answer_not_placed") {
+        throw new MissionControlWriteContractError("answer_not_recorded", `${err.message} Nothing was sent.`, { qitemId: ask.qitemId, reason: "answer_not_placed" });
       }
       throw err;
     }
