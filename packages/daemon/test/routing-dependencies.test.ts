@@ -76,6 +76,40 @@ describe("routing dependencies (#5017): report-only", () => {
     expect(report.unavailable).toEqual([]);
   });
 
+  it("a setting that couldn't be used is named as such, not as unset", () => {
+    const s = store();
+    withKernel(s, "exited", true);
+    const report = routingDependencies(s.db, { configuredReceiver: () => ({ session: null, problem: "not an agent's session" }), now: NOW });
+    const receiver = report.findings.find((f) => f.code === "receiver")!;
+    expect(receiver.message).toContain("since agents.operator_session couldn't be used: not an agent's session");
+    expect(receiver.message).not.toContain("is unset");
+  });
+
+  it("reports on 61 seats and 6,000 rows within a bound, and prints how long it took (daemon-side cost)", () => {
+    const s = store();
+    withKernel(s, "exited", true);
+    for (let r = 0; r < 6; r++) {
+      s.rig(`rig-${r}`, `team${r}`);
+      const lead = s.seat(`rig-${r}`, "orch.lead", r % 2 ? "running" : "exited", r % 3 === 0);
+      for (let m = 0; m < 9; m++) s.edge(`rig-${r}`, lead, s.seat(`rig-${r}`, `dev.m${m}`, m % 4 ? "running" : "exited"), "delegates_to");
+    }
+    const insert = s.db.transaction(() => {
+      for (let i = 0; i < 6_000; i++) {
+        const state = ["pending", "in-progress", "blocked", "handed-off", "done"][i % 5]!;
+        s.row(`qitem-load-${i}`, `dev-m${i % 9}@team${i % 6}`, state, i % 2 ? KERNEL_OPERATOR_SESSION : `orch-lead@team${i % 6}`, minutesAgo(i % 90));
+      }
+    });
+    insert();
+    for (const rigId of [undefined, "rig-0", "rig-kernel"]) {
+      const started = performance.now();
+      const report = routingDependencies(s.db, { ...(rigId ? { rigId } : {}), configuredReceiver: unset, now: NOW });
+      const ms = performance.now() - started;
+      console.log(`routing report (${rigId ?? "host"}): ${ms.toFixed(1)} ms, ${report.findings.length} lines`);
+      expect(report.unavailable).toEqual([]);
+      expect(ms).toBeLessThan(2_000);
+    }
+  });
+
   it("a deliberately stopped seat something still depends on gets its state line and the dependency line", () => {
     const s = store();
     withKernel(s, "exited", true);

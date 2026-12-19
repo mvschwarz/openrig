@@ -125,7 +125,10 @@ export function routingDependencies(db: Database.Database, options: RoutingRepor
   const receiver = part<DefaultReceiver>(unavailable, "receiver", () => resolveDefaultReceiver(db, options.configuredReceiver));
   const receiverSeat = inScopeSeat(receiver?.session);
   if (receiver && receiverSeat) {
-    const how = receiver.source === "setting" ? "chosen in agents.operator_session" : "the kernel operator, since agents.operator_session is unset";
+    // A setting that couldn't be used (not an agent's session, unreadable) is named as such, never as unset.
+    const how = receiver.source === "setting" ? "chosen in agents.operator_session"
+      : receiver.note ? `the kernel operator, since agents.operator_session couldn't be used: ${receiver.note}`
+      : "the kernel operator, since agents.operator_session is unset";
     add(receiverSeat, {
       code: "receiver",
       message: `The receiving agent is ${stops(receiverSeat)} (${how}): what a person answers with nothing else reading it, `
@@ -175,7 +178,8 @@ export function routingDependencies(db: Database.Database, options: RoutingRepor
         AND return_route IS NOT NULL AND ts_updated >= ?`).all(since) as Array<{ destination_session: string }>;
     const byRoute = new Map<Seat, string[]>();
     for (const { destination_session: holder } of holders) {
-      // The reading the native permission ask and the prompt relay use, so the report and delivery agree.
+      // The reading the native permission ask and the prompt relay use, so the report and delivery agree. It returns null
+      // on a read error of its own, as delivery does; the prefilter above reads the same rows, and a failure there is named.
       const row = handedOnRoutedRow(db, holder, now);
       const routeSeat = row ? inScopeSeat(row.route) : undefined;
       if (row && routeSeat && inScopeSeat(holder) !== routeSeat) byRoute.set(routeSeat, [...(byRoute.get(routeSeat) ?? []), row.qitemId]);
