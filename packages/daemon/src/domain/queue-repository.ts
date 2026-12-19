@@ -440,6 +440,13 @@ export function seatMoveMemberChange(planned: SeatMoveMember, now: SeatMoveMembe
   // words: with the row and its wake unchanged (checked above), it is still the same skip (#4420).
   if (planned.action.kind === "skip" && now.action.kind === "skip" && planned.wake?.kind === "watchdog"
     && planned.action.reason === earlierWatchdogSkipReason(planned.wake.ref)) return null;
+  // A row planned to move on its event gate alone, its watchdog wake non-live and the job not active, that now skips
+  // or moves with its watchdog following, with the same wake facts: the job was resumed after the plan. A fired
+  // non-repeating wake stays non-live through the resume, so the wake comparison above cannot see it; the wake is
+  // still what changed (#5094).
+  if (planned.action.kind === "move" && planned.action.wake === "none" && planned.wake?.kind === "watchdog"
+    && planned.wake.live === false
+    && (now.action.kind === "skip" || (now.action.kind === "move" && now.action.wake === "watchdog_follows"))) return "wake changed";
   if (canonicalJson(nowAction) !== canonicalJson(planned.action)) return "planned action changed";
   return null;
 }
@@ -9459,9 +9466,11 @@ export class QueueRepository {
    * notice, and an unheld escalation about the seat's own prompt. The planned action for a blocked row follows its
    * current wake (QueueWakeRepository.getStatus): a blocker wake and a repeating wait follow the row; an owed one-shot
    * timer is re-armed for the destination with the same deadline; a delivered one stays used; a held one (fired, retained)
-   * makes the move skip the row, with the reason. An attached watchdog job follows the row when the job moves too, and
-   * otherwise the row is skipped. `jobs`: the active watchdog jobs whose recipient is the source, or that wake one of its
-   * selected rows, each with whether it moves and, when it doesn't, why.
+   * makes the move skip the row, with the reason. A live attached watchdog job follows the row when the job moves too,
+   * and otherwise the row is skipped. A non-live wake whose attached job is no longer active leaves the row free to move
+   * with no wake: the job stays, without being restarted, detached or re-armed. `jobs`: the active watchdog jobs whose
+   * recipient is the source, or that are attached to one of its selected rows (including stopped jobs), each with
+   * whether it moves and, when it doesn't, why.
    */
   planSeatMove(sourceSession: string, sourceAddresses?: readonly string[], shared?: SeatMoveSharedAddresses):
     { members: SeatMoveMember[]; jobs: SeatMoveJobMember[]; omitted: Array<{ qitemId: string; state: string; reason: string }> } {
@@ -9654,7 +9663,12 @@ export class QueueRepository {
     const wake = status ? { kind: status.kind, ref: wakeRef!, phase: status.phase, live: status.live, deliveryStatus: status.deliveryStatus } : null;
     if (!status) return { ...base, wake, action: { kind: "move", wake: "none" } };
     if (status.kind === "blocker") return { ...base, wake, action: { kind: "move", wake: "blocker_follows" } };
+    const job = (this.watchdogJobsRepo ?? new WatchdogJobsRepository(this.db)).getById(status.ref);
     if (status.kind === "watchdog") {
+      // A stale arm can still name a stopped job, also after a re-park without a wake request. With no live wake to
+      // carry, the row moves on its event gate alone; the job stays as it is, without a detach or a new arm. A fired
+      // occurrence also reads non-live, but an active recurring job still owns its attachments and must follow them.
+      if (status.live === false && job?.state !== "active") return { ...base, wake, action: { kind: "move", wake: "none" } };
       const jobAction = jobActions?.get(status.ref);
       if (!jobAction || jobAction.kind === "skip") {
         const why = jobAction?.reason ?? "job is not in the accepted move set";
@@ -9662,7 +9676,6 @@ export class QueueRepository {
       }
       return { ...base, wake, action: { kind: "move", wake: "watchdog_follows" } };
     }
-    const job = (this.watchdogJobsRepo ?? new WatchdogJobsRepository(this.db)).getById(status.ref);
     if (job && isQueueWait(job.specYaml)) return { ...base, wake, action: { kind: "move", wake: status.live ? "repeating_wait_follows" : "none" } };
     if (status.phase === "fired" && status.deliveryStatus === "retained" && status.live) {
       return { ...base, wake, action: { kind: "skip", reason: `its wake ${status.ref} was held back for ${row.destination_session} and is still outstanding; deliver or release it, then move again` } };
@@ -10014,7 +10027,9 @@ export class QueueRepository {
   ): SeatMoveOutcome {
     const skipped = (reason: string): SeatMoveOutcome => ({ qitemId: member.qitemId, outcome: "skipped", reason });
     if (member.action.kind === "skip") return skipped(member.action.reason);
-    if (member.wake?.kind === "watchdog") {
+    // Only an attachment planned to follow needs its job to move. The facts check below re-reads the wake and action,
+    // so a stopped job that became active since the move was accepted still keeps the row here.
+    if (member.wake?.kind === "watchdog" && member.action.wake === "watchdog_follows") {
       const jobAction = jobActions.get(member.wake.ref);
       if (jobAction?.kind === "skip") return skipped(`attached watchdog job ${member.wake.ref} stays (${jobAction.reason}); move its other rows too or detach it from this row, then move again`);
     }

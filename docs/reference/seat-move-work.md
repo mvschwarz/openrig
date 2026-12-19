@@ -51,9 +51,12 @@ transitions keep their actors.
     the rows it still wakes, and the rest of its spec stays as written; a reminder's own text stays as written;
   - a one-shot timer that fired but was held back is still owed, so the row is skipped until that delivery is
     delivered or released;
-  - an attached watchdog job follows the row only when it is eligible and every live row attached to that job moves in
-    this attempt. Otherwise the job stays and the row is skipped with a reason and a way forward; the move does not
-    replace a recurring or conditional job with a one-shot timer.
+  - a live attached watchdog job follows the row only when it is eligible and every live row attached to that job moves
+    in this attempt. Otherwise the job stays and the row is skipped with a reason and a way forward; the move does not
+    replace a recurring or conditional job with a one-shot timer. When the attached job is no longer active and its
+    wake is no longer live, the row moves with its blocker and continuation and no wake. The job stays as it is,
+    without being restarted, detached or re-armed, also when a re-park without a wake request still points at the stopped
+    job. An active recurring job keeps its attachments after an occurrence fires, even when that wake reads non-live.
 
 ## Watchdog jobs
 
@@ -68,11 +71,13 @@ keeps its id, schedule, history and last evaluation and fire times, and the move
 occurrence went. A job attached to a moved row moves with it when the job can move and every live row attached to it
 moves in the same attempt.
 
-Other jobs stay where they are, each listed with why: one that watches the seat, computes its recipient, is daemon- or
-rig-managed or external, or is queue-controlled (a park timer or a repeating wait, which follow their rows as described
-above); one shared with a live row outside the move; and one whose recipient or stored target is an address an archived
-or earlier seat also derives, since a job has no claim to show it is this seat's. A row attached to a job that stays is
-skipped; detach it, or move all of the job's live rows together.
+Other jobs stay where they are, each listed in the plan with why: one that is stopped, watches the seat, computes its
+recipient, is daemon- or rig-managed or external, or is queue-controlled (a park timer or a repeating wait, which follow
+their rows as described above); one shared with a live row outside the move; and one whose recipient or stored target
+is an address an archived or earlier seat also derives, since a job has no claim to show it is this seat's. A row whose
+attached watchdog job is still active is skipped when the job stays; detach it, or move all of the job's live rows
+together. When the job is no longer active and its wake is no longer live, the row moves with no wake and the job stays;
+a stopped job stays stopped, listed with `job is stopped`.
 
 Before each send, a job that can move reads its current recipient again, so a reminder due after the move goes to the
 destination, once, at its usual time. The job keeps its schedule, so the destination gets no burst of missed ticks.
