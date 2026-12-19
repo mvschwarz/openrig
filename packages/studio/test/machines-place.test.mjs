@@ -359,13 +359,17 @@ test("a step a page prints has no control or invisible format characters, so wha
   assert.equal(stepText("\u200b"), null);
 });
 
-test("a Core name that's only the entry's id is no name: the entry's note names it", async () => {
+test("a Core name equal to the entry's id is a real name: it shows; the entry's note still names it when one is written", async () => {
+  // machine-name.js (host.name, hostname, rig, null) never falls back to the id, so an equal name is a
+  // real one the card must show (#5104); the note only wins as an explicit display name.
   const m = createMachines({ now: () => 1_000_000 });
   const r = await m.machines(async () => ({ status: 200, body: { hosts: [
     { id: "station-b-host", transport: "http", url: "http://station-b:7433", name: "station-b-host", notes: "Operator-owned; native; name Station B", status: "reachable" },
     { id: "lab", transport: "http", url: "http://lab:7433", name: "lab", status: "reachable" }] } }));
-  assert.deepEqual(r.machines.map((x) => [x.id, x.name, x.unnamed ?? false]), [["station-b-host", "Station B", false], ["lab", "Unnamed machine", true]],
-    "no note and a name equal to its id: unnamed, as before");
+  assert.deepEqual(r.machines.map((x) => [x.id, x.name, x.unnamed ?? false]), [["station-b-host", "Station B", false], ["lab", "lab", false]],
+    "the note names the colliding one; no note: the Core name itself shows, never 'Unnamed machine'");
+  assert.deepEqual(r.machines.find((x) => x.id === "lab"), { id: "lab", name: "lab", reach: "reachable" },
+    "the whole serialized card: named, not unnamed");
 });
 
 test("a seat that isn't running keeps Core's last sign-in state, but it isn't reported as waiting", () => {
