@@ -351,7 +351,7 @@ test("the Missions overview draws the projects read so far, says which are still
     const done = workPlace.main(el, { missions: "all" }, { ...ctx, api: read }, new AbortController().signal);
     await new Promise((r) => setTimeout(r, 80));
     assert.match(el.innerHTML, /Fast Co launch/, "the project read first is drawn without waiting for the slow one");
-    assert.match(el.innerHTML, /<p class="sub wk-still" role="status" data-overview-reading>Still reading Slow Co…<\/p>/, "and the one still out is said by its recorded name, in plain words");
+    assert.match(el.innerHTML, /<p class="sub wk-still" role="status" data-overview-reading title="Slow Co">Still reading Slow Co…<\/p>/, "and the one still out is said by its recorded name, in plain words");
     assert.doesNotMatch(el.innerHTML, /Slow Co launch/);
     release(); await done;
     assert.match(el.innerHTML, /Slow Co launch/); assert.match(el.innerHTML, /Fast Co launch/);
@@ -366,4 +366,10 @@ test("a result handed back to the person's conversation reads 'Sent to your conv
   const sent = { open: true, state: "pending", assignee: { kind: "conversation", address: "conversation-0123456789ab@kernel", runtime: null } };
   assert.deepEqual(progressOf(sent), { words: "Sent to your conversation", tone: "", bar: null });
   assert.equal(progressOf({ open: true, state: "pending", assignee: { kind: "agent", address: "dev-build@starter" } }).words, "Waiting to start", "an agent's pending item still waits");
+});
+
+test("what's still being read: one or two projects by name, more as a count", async () => {
+  const { stillReading } = await import("../web/places/work/index.mjs");
+  assert.equal(stillReading(["Slow Co"]), "Slow Co"); assert.equal(stillReading(["Slow Co", "Fast Co"]), "Slow Co and Fast Co");
+  assert.equal(stillReading(["a", "b", "c"]), "3 projects");
 });

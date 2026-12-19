@@ -556,7 +556,7 @@ export function sliceTable(d, ctx) {
   return html`<div class="card tblw wk-slicesw"><table class="tbl wk-slices"><thead><tr><th>Slice</th><th class="wk-c-where">Where</th><th class="wk-c-owner">Owner</th><th class="wk-c-proof">Proof</th><th class="wk-c-moved">Moved</th></tr></thead><tbody>${
     repeat(slices, (s) => s.key, (s) => { const w = whereWords(s);
       return html`<tr data-slice=${s.key}><td><a class="lnk wk-sname" href="${missionHref(ctx, m, { slice: s.key })}">${sliceName(s.title)}</a>${
-        s.intent ? html`<span class="sub wk-sintent">${s.intent}</span>` : ""}${next(s)}</td><td class=${`wk-c-where ${tone(w)}`}>${w}</td><td class="wk-c-owner">${owner(s)}</td><td class="wk-c-proof">${proof(s)}</td><td class="wk-c-moved">${ago(s.run?.last?.at) || html`<span class="muted">—</span>`}</td></tr>`; })}</tbody></table></div>`;
+        s.intent ? html`<span class="sub wk-sintent">${s.intent}</span>` : ""}${next(s)}</td><td class=${`wk-c-where ${tone(w)}`}>${w}</td><td class="wk-c-owner">${owner(s)}</td><td class=${`wk-c-proof${proof(s) === "—" ? " none" : ""}`}>${proof(s)}</td><td class="wk-c-moved">${ago(s.run?.last?.at) || html`<span class="muted">—</span>`}</td></tr>`; })}</tbody></table></div>`;
 }
 /** The words for how the mission's work runs (Core's execution view, as the TUI says it). */
 export const EXEC_WORDS = Object.freeze({
@@ -727,11 +727,13 @@ function projectedSlice(d, ctx, { crumb, endedNote, buttons, after }) {
       ${sc.now ? html`<h3 class="h3s">Now</h3><p class="wk-now">${inlineMd(sc.now)}</p>` : ""}</section>
     ${after}${cards.length ? html`<h3 class="h3s">${SLICE_WORDS.files}</h3><div class="wk-fcards">${cards}</div>` : ""}<h3 class="h3s">The work</h3>`;
 }
+/** Work sent with no title: a link still needs words to tap (it read as a bare "· name"). */
+export const UNTITLED = "Untitled";
 /** Drift, shown: this mission's open work that's in none of its slices. */
 export function driftHtml(d, ctx) {
   const loose = d.notInSlice ?? [];
   if (!loose.length) return "";
-  return html`<h3 class="h3s">Not in a slice <span class="sub" style="display:inline;font-weight:400">· ${loose.length}</span></h3><ul class="outl">${repeat(loose.slice(0, 20), (i) => i.id, (i) => html`<li><a class="or-link" href="${ctx.href({ item: i.id })}">${titleHtml(i.title)}</a>${i.assignee ? html` <span class="sub" style="display:inline">· ${whoHtml(i.assignee)}</span>` : ""}</li>`)}</ul>${loose.length > 20 ? html`<p class="sub">And ${loose.length - 20} more.</p>` : ""}`;
+  return html`<h3 class="h3s">Not in a slice <span class="sub" style="display:inline;font-weight:400">· ${loose.length}</span></h3><ul class="outl">${repeat(loose.slice(0, 20), (i) => i.id, (i) => html`<li><a class="or-link" href="${ctx.href({ item: i.id })}">${titleHtml(String(i.title ?? "").trim() || UNTITLED)}</a>${i.assignee ? html` <span class="sub" style="display:inline">· ${whoHtml(i.assignee)}</span>` : ""}</li>`)}</ul>${loose.length > 20 ? html`<p class="sub">And ${loose.length - 20} more.</p>` : ""}`;
 }
 
 /** A shipped release. What was promised and what happened to each promise, as recorded in the

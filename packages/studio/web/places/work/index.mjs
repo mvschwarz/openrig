@@ -751,7 +751,7 @@ async function overviewMain(el, k, ctx, signal) {
     const pending = ordered.filter((id) => !got.has(id)).map((id) => projectLabel(id));
     // Plain words, never the kit's waiting mark: the page redraws as each project lands, and the mark's words appear only after a CSS delay
     // that each redraw restarts, so with several machines only its dots were ever seen.
-    const still = pending.length ? html`<p class="sub wk-still" role="status" data-overview-reading>Still reading ${pending.join(", ")}…</p>` : "";
+    const still = pending.length ? html`<p class="sub wk-still" role="status" data-overview-reading title=${pending.join(", ")}>Still reading ${stillReading(pending)}…</p>` : "";
     draw(el, html`${still}${k === "services" ? servicesOverview(groups.filter((g) => g.services.length), ctx, { failed, unread }) : missionsOverview(groups, ctx, card, { failed, unread })}`);
   };
   let shown = false;
@@ -1056,3 +1056,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     if (latestRead) { const x = await latestRead; if (signal.aborted) return; latestTpl = latest(x, ctx, { fleet }); drawList(); }
   },
 });
+
+/** What the overview is still reading: one or two projects by name, more as a count (many names ran several lines above the page).
+ *  @param {string[]} names */
+export const stillReading = (names) => (names.length > 2 ? `${names.length} projects` : names.join(" and "));

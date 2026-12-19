@@ -181,9 +181,9 @@ export function missionsOverview(groups, ctx, card, { failed = false, unread = /
       m.notInSlice ? html`<span class="chip">${m.notInSlice} not in a slice</span>` : "", noOne ? html`<span class="chip">${noOne} with no one on ${noOne === 1 ? "it" : "them"}</span>` : ""];
   };
   const row = (/** @type {any} */ r) => html`<tr data-mission=${r.m.id}><td><a class="lnk" href="${ctx.href({ work: { mission: r.m.id, project: r.project } })}"><b>${r.m.title ?? r.m.id}</b></a>${tourChip(r.m)}${
-      many ? html`<span class="sub" style="display:inline"> · ${r.projectTitle}</span>` : ""}${r.m.intent ? html`<span class="sub" style="display:block">${titleHtml(r.m.intent)}</span>` : ""}${
+      many ? html`<span class="sub wk-mproj"><span class="wk-msep"> · </span>${r.projectTitle}</span>` : ""}${r.m.intent ? html`<span class="sub wk-mintent">${titleHtml(r.m.intent)}</span>` : ""}${
       r.m.ok === false ? html`<span class="sub" style="display:block">Can't be read (${r.m.why})</span>` : ""}</td><td>${sliceTally(r.m)}</td><td><span class="row" style="gap:6px;flex-wrap:wrap">${flags(r.m)}</span></td><td>${ago(r.m.health?.last) || html`<span class="muted">—</span>`}</td></tr>`;
-  const table = (/** @type {any[]} */ xs) => html`<div class="card tblw"><table class="tbl wk-missions"><thead><tr><th>Mission</th><th>Slices</th><th>Needs attention</th><th>Last moved</th></tr></thead><tbody>${keyed(xs, (r) => `${r.project}/${r.m.id}`, row)}</tbody></table></div>`;
+  const table = (/** @type {any[]} */ xs) => html`<div class="card tblw wk-missionsw"><table class="tbl wk-missions"><thead><tr><th>Mission</th><th>Slices</th><th>Needs attention</th><th>Last moved</th></tr></thead><tbody>${keyed(xs, (r) => `${r.project}/${r.m.id}`, row)}</tbody></table></div>`;
   return html`<div class="wl" style="max-width:1040px"><div><span class="lab">Work</span><h2 class="t" style="margin-top:4px">Missions</h2><p class="intent">Bounded work: each one plans, builds, proves and finishes.</p></div>${[
     // Nothing to list: "No missions yet", except while other machines are paired (this machine's empty list isn't the fleet's).
     live.length ? table(live) : done.length ? html`<p class="sub">No live missions.</p>` : pairedNow(ctx) ? "" : html`<p class="sub">No missions yet.</p>`,

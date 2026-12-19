@@ -207,3 +207,23 @@ test("a project that couldn't be read says the host's reason and where its copie
   assert.doesNotMatch(h, /Some projects can't be read/);
   assert.match(text(toHtml(svc.missionsOverview([], ctx, () => "", { failed: true }))), /Some projects can't be read right now, so their missions aren't listed\./);
 });
+
+test("on a phone each mission is a block, and Add a location's action has its own line", async () => {
+  const { readFileSync } = await import("node:fs");
+  const css = readFileSync(new URL("../web/places/work/work.css", import.meta.url), "utf8"), studio = readFileSync(new URL("../web/shell/studio.css", import.meta.url), "utf8");
+  const phone = /\.wk-missionsw\{container-type:inline-size\}[\s\S]*?@container \(max-width:620px\)\{([\s\S]*?)\n\}/.exec(css)?.[1] ?? "";
+  assert.match(phone, /\.wk-missions thead\{display:none\}/); assert.match(phone, /\.wk-missions tr\{display:flex;flex-wrap:wrap/);
+  assert.match(phone, /\.wk-mintent\{[^}]*-webkit-line-clamp:2/, "the intent keeps to two lines"); assert.match(phone, /\.wk-msep\{display:none\}/, "no separator left hanging after the name");
+  const src = readFileSync(new URL("../web/places/work/services.mjs", import.meta.url), "utf8");
+  for (const c of ["wk-missionsw", "wk-mintent", "wk-mproj", "wk-msep"]) assert.ok(src.includes(c), `the table draws ${c}`);
+  assert.match(studio, /\.ad-act \.or-wait\{[^}]*height:var\(--or-meta-lh\)/, "the card keeps its height while it checks");
+  assert.match(studio, /@container ad \(max-width: 480px\)\{ \.ad-card\{[^}]*grid-template-areas:"ic name" "ic what" "ic act"/);
+});
+
+test("on a phone a mission's slices are blocks and a slice's files are one width; work with no title still has words to tap", async () => {
+  const { readFileSync } = await import("node:fs");
+  const css = readFileSync(new URL("../web/places/work/work.css", import.meta.url), "utf8");
+  assert.match(css, /@container \(max-width:480px\)\{\s*\.wk-slices,\.wk-slices tbody\{display:block\}/); assert.match(css, /@media \(max-width:560px\)\{\.wk-fcard\{flex:1 1 100%\}\}/);
+  const h = toHtml(plan.driftHtml({ notInSlice: [{ id: "q1", title: null, assignee: "dev@w" }, { id: "q2", title: "Fix the menu" }] }, ctx));
+  assert.match(h, /<a class="or-link"[^>]*>Untitled<\/a>/); assert.match(h, />Fix the menu<\/a>/);
+});
