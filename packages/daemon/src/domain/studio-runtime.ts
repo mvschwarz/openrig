@@ -113,6 +113,9 @@ export async function startStudioRuntime(options: StudioRuntimeOptions): Promise
         const remaining = groups.filter((group) => {
           try { process.kill(-group, 0); return true; }
           catch (error) {
+            // EPERM: the group is still there, with a member this process can't signal. On macOS that includes members that have
+            // exited but aren't reaped yet, so it is waited for like a live one, up to the deadline.
+            if ((error as NodeJS.ErrnoException).code === "EPERM") return true;
             if ((error as NodeJS.ErrnoException).code === "ESRCH") {
               for (const helper of targets) if (helper.child.pid === group) helper.stopped = true;
               return false;
