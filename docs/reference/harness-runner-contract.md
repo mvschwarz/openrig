@@ -461,8 +461,8 @@ ignores the mode.
 When the daemon has a saved policy, absent or mismatched request digests are refused using the existing
 `denied_by_seat` response, which older unselected agy and dsh examples already treat as a refusal. Policy refusals also
 carry `refusalSource: "policy"`; the selected agy runner uses its offered once rejection and displays the daemon's
-reason. Blanket `--deny` does not carry that marker and keeps its existing cancellation behavior. The updated examples
-also refuse the earlier `denied_by_policy` response. This compatibility does not change an unselected runner's
+reason. Blanket `--deny` does not carry that marker and keeps its existing cancellation behavior. This compatibility
+does not change an unselected runner's
 ordinary endpoint-outage fallback. Successful policy grants use the existing best-effort, idempotent stream permit
 record with the policy digest; raw tool input is not recorded there.
 
