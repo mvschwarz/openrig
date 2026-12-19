@@ -1297,7 +1297,8 @@ export function matchesRecordedHandoffTarget(
 /**
  * Shared read-only lineage helper for handoff advisory and stuck sweep.
  * Checks whether a local successor item exists matching target (by qitem_id or destination_session)
- * linked to sourceQitemId (via handed_off_from or chain_of_record membership).
+ * linked to sourceQitemId (via handed_off_from or chain_of_record membership). For a handoff-and-complete,
+ * recorded seat moves can also verify the original destination of its direct successor.
  *
  * Excludes source row itself (s.qitem_id != sourceQitemId). Guards chain_of_record with json_valid.
  * Throws on database/query errors so callers can handle lookup failures with their own policies.
@@ -1326,7 +1327,51 @@ function queryLinkedSuccessor(db: Database.Database, sourceQitemId: string, targ
           )) LIMIT 1`,
     )
     .get(target, target, sourceQitemId, sourceQitemId, sourceQitemId);
-  return Boolean(successor);
+  return Boolean(successor) || movedHandoffLinks(db, [sourceQitemId], target).length > 0;
+}
+
+/** A seat move changes the successor's destination in place (#5093). Keep the original target verifiable only
+ *  for the direct successor of this handoff-and-complete, and only while every redirect is a recorded move.
+ *  A plain fallback also writes fallback-from and can carry any reason, including one that looks like a move. */
+function movedHandoffLinks(db: Database.Database, sources: readonly string[], target?: string) {
+  if (!sources.length) return [];
+  const candidates = db.prepare(
+    `SELECT s.qitem_id AS qitemId, s.destination_session AS current, s.handed_off_from AS source, p.closure_target AS original
+       FROM queue_items s JOIN queue_items p ON p.qitem_id = s.handed_off_from
+      WHERE p.qitem_id IN (SELECT value FROM json_each(?)) AND s.qitem_id != p.qitem_id
+        AND (? IS NULL OR p.closure_target = ?)
+        AND p.state = 'done' AND p.closure_reason = 'handed_off_to' AND p.closure_target = p.handed_off_to
+        AND s.destination_session != p.closure_target AND instr(s.chain_of_record, 'fallback-from:') > 0`,
+  ).all(JSON.stringify(sources), target ?? null, target ?? null) as Array<{
+    qitemId: string; current: string; source: string; original: string;
+  }>;
+  if (!candidates.length || !detectTable(db, "seat_move_outcomes")) return [];
+  const log = new QueueTransitionLog(db);
+  // seatMoveOutcomeKeys uses the bare id on old moves, row:<id> now, and further row: prefixes on collisions.
+  // Seek the usual keys and only the collision range within this move, even when it moved many rows.
+  const recorded = db.prepare(
+    `SELECT 1 FROM seat_move_outcomes WHERE move_id = @moveId AND member_id IN (
+       SELECT @qitemId UNION ALL SELECT 'row:' || @qitemId UNION ALL
+       SELECT member_id FROM seat_move_outcomes WHERE move_id = @moveId AND member_id GLOB 'row:row:*'
+     ) AND outcome = 'moved' AND json_valid(detail_json)
+       AND json_extract(detail_json, '$.qitemId') = @qitemId AND json_extract(detail_json, '$.transitionId') = @transitionId`,
+  );
+  return candidates.filter(({ qitemId, source, original, current }) => {
+    const history = log.listForQitem(qitemId);
+    const first = history[0];
+    if (!first || first.importedFrom || first.transitionNote !== `handoff-and-complete from ${source}`) return false;
+    // A reopen and a new close can retain the old handed_off_to.
+    const closed = log.currentStateRunStart(source, "done");
+    if (closed === null || closed >= first.transitionId) return false;
+    let seat = original;
+    for (const t of history) {
+      if (!isQueueRedirect(t) || !t.transitionNote?.startsWith("fallback-routed: ")) continue;
+      const move = /^fallback-routed: (\S+) → (\S+) \(move (\S+): /.exec(t.transitionNote);
+      if (!move || move[1] !== seat || !recorded.get({ moveId: move[3], qitemId, transitionId: t.transitionId })) return false;
+      seat = move[2]!;
+    }
+    return seat === current;
+  }).map((r) => ({ qitem_id: r.qitemId, source: r.source, destination_session: r.original }));
 }
 
 /** The linked-successor index lent to hasLinkedSuccessor by createLinkedSuccessorLookup's run(), for one synchronous call. */
@@ -1344,7 +1389,7 @@ const BARE_QITEM_ID = /^qitem-[^@]*$/;
  *  successor is a row whose handed_off_from is the source, or whose chain_of_record is valid JSON with the source among
  *  its json_each values (compared as `value IN (...)` compares, like `value = ?`: a number or a nested value never
  *  equals a text id); has() then checks qitem_id or destination_session against the target and that the successor is
- *  not the source itself. The index covers the targets each source's own row names (its closure_target, each
+ *  not the source itself. A verified seat move also indexes the original handoff destination. The index covers the targets each source's own row names (its closure_target, each
  *  comma-separated part of it, and its handed_off_to), the ones the sweep and the row's handoff advisory ask about, so the
  *  chain_of_record arm reads only successors whose id or destination is one of them, through the primary key and the
  *  destination index, instead of every row's chain. A seat target's chained rows are read through the creation index,
@@ -1413,6 +1458,8 @@ export function createLinkedSuccessorLookup(db: Database.Database, sourceQitemId
             AND j.value IN (SELECT value FROM json_each(?))${seatArm}`,
       ).all(ids, targets, ids, ...(seatArm ? [JSON.stringify([...seatTargets]), new Date(oldest - SUCCESSOR_CLOCK_SLACK_MS).toISOString(), ids] : []),
       ) as Array<{ qitem_id: string; destination_session: string | null; source: string }>;
+      const handoffs = named.filter((r) => r.handed_off_to && r.closure_target === r.handed_off_to).map((r) => r.qitem_id);
+      for (const link of movedHandoffLinks(db, handoffs)) rows.push(link);
       for (const r of rows) {
         const list = bySource.get(r.source);
         const entry = { qitemId: r.qitem_id, destination: r.destination_session };

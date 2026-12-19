@@ -19,7 +19,7 @@
 //                          shape across ALL states, never by tag.
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import Database from "better-sqlite3";
-import { QueueRepository, deriveCrossHostSuccessorId, type QueueItem } from "../src/domain/queue-repository.js";
+import { QueueRepository, createLinkedSuccessorLookup, deriveCrossHostSuccessorId, hasLinkedSuccessor, type QueueItem } from "../src/domain/queue-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { ESCALATION_HOP_TAG, hasConsumedEscalationHop, resolveEscalationOwner } from "../src/domain/escalation-owner.js";
@@ -1966,6 +1966,60 @@ describe("S02 standing stuck sweep — both halves, routed findings, quiet-but-o
     expect(findings).toHaveLength(1);
     // The parent's CURRENT canonical session binding — never a synthesized logical_id@rig.
     expect(findings[0]!.destinationSession).toBe("orch-lead@r");
+  });
+
+  it("keeps a handoff-and-complete verifiable through successive seat moves and retention (#5093)", async () => {
+    const { qitemId } = await mkRow();
+    const { created } = await repo.handoffAndComplete({ qitemId, fromSession: "worker@r", toSession: "next@r", nudge: false });
+    const check = async () => {
+      expect(hasLinkedSuccessor(db, qitemId, "next@r")).toBe(true);
+      expect(createLinkedSuccessorLookup(db, [qitemId]).has(qitemId, "next@r")).toBe(true);
+      expect(repo.getById(qitemId)?.closureTarget).toBe("next@r");
+      expect(repo.getById(qitemId)?.handoffAdvisory).toBeUndefined();
+      expect((await runSweep()).result.outcome).toBe("clean");
+      expect(await findingsFor(qitemId)).toHaveLength(0);
+    };
+    for (const [moveId, sourceSession, destinationSession] of [["move:1", "next@r", "other@r"], ["move:2", "other@r", "last@r"]] as const) {
+      const moved = repo.moveSeatWorkMembers({ moveId, sourceSession, destinationSession,
+        reason: "seat retired", ...repo.planSeatMove(sourceSession) });
+      expect(moved).toMatchObject({ outcomes: [{ qitemId: created.qitemId, outcome: "moved" }] });
+      await check();
+    }
+    await repo.update({ qitemId: created.qitemId, actorSession: "last@r", state: "done", closureReason: "no-follow-on" });
+    const aged = new Date(Date.now() - 31 * 24 * 60 * 60 * 1000).toISOString();
+    db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = ?").run(aged, created.qitemId);
+    expect(archiveAgedTerminalTransitions(db, { nowIso: new Date().toISOString() }).archivedRows).toBeGreaterThan(0);
+    await check();
+  });
+
+  it("a moved handoff proves its own closure only, even when row keys collide (#5093)", async () => {
+    const { qitemId } = await mkRow();
+    const { created } = await repo.handoffAndComplete({ qitemId, fromSession: "worker@r", toSession: "next@r", nudge: false });
+    await repo.create({ qitemId: `row:${created.qitemId}`, sourceSession: "sender@r", destinationSession: "next@r",
+      body: "another task", nudge: false });
+    repo.moveSeatWorkMembers({ moveId: "m1", sourceSession: "next@r", destinationSession: "other@r",
+      reason: "seat retired", ...repo.planSeatMove("next@r") });
+    expect(repo.getById(created.qitemId)?.destinationSession).toBe("other@r");
+    expect(hasLinkedSuccessor(db, qitemId, "next@r")).toBe(true);
+    await repo.update({ qitemId, actorSession: "worker@r", state: "in-progress", reopen: true, transitionNote: "check again" });
+    await repo.update({ qitemId, actorSession: "worker@r", state: "done", closureReason: "handed_off_to", closureTarget: "next@r" });
+    expect(hasLinkedSuccessor(db, qitemId, "next@r")).toBe(false);
+    expect(createLinkedSuccessorLookup(db, [qitemId]).has(qitemId, "next@r")).toBe(false);
+    expect(repo.getById(qitemId)?.handoffAdvisory?.reason).toBe("no-live-local-successor");
+  });
+
+  it("a fallback with a move-like reason after a real seat move still needs a custody check (#5093)", async () => {
+    const { qitemId } = await mkRow();
+    const { created } = await repo.handoffAndComplete({ qitemId, fromSession: "worker@r", toSession: "next@r", nudge: false });
+    repo.moveSeatWorkMembers({ moveId: "m1", sourceSession: "next@r", destinationSession: "other@r",
+      reason: "seat retired", ...repo.planSeatMove("next@r") });
+    expect(repo.getById(created.qitemId)?.destinationSession).toBe("other@r");
+    repo.routeToFallback(created.qitemId, "last@r", "move m1: seat retired");
+    expect(hasLinkedSuccessor(db, qitemId, "next@r")).toBe(false);
+    expect(createLinkedSuccessorLookup(db, [qitemId]).has(qitemId, "next@r")).toBe(false);
+    expect(repo.getById(qitemId)?.handoffAdvisory?.reason).toBe("no-live-local-successor");
+    await runSweep();
+    expect(await findingsFor(qitemId)).toHaveLength(1);
   });
 
   // ——— S02 detector-family continuation (row c2172d32): a host-qualified target written by
