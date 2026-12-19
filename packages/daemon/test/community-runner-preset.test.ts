@@ -148,12 +148,13 @@ function fixture(runner: boolean | undefined, activityHooks?: readonly string[])
   });
   app.route("/api/activity", activityRoutes);
   /** What a runner posts for a hook event, with the current occupant's generation. */
-  async function post(hookEvent: string, subtype: string | null) {
+  async function post(hookEvent: string, subtype: string | null, source?: { occurredAt: string; sequence: number }) {
     clock.now += 1000;
     const response = await app.request("/api/activity/hooks", { method: "POST",
       headers: { authorization: "Bearer fixture-token", "Content-Type": "application/json" },
       body: JSON.stringify({ sessionName: session.sessionName, nodeId: node.id, generation: sessions.currentOccupantTenure(node.id)!.generationUuid,
-        runtime: "synth", hookEvent, subtype, occurredAt: new Date(clock.now).toISOString() }) });
+        runtime: "synth", hookEvent, subtype, occurredAt: source?.occurredAt ?? new Date(clock.now).toISOString(),
+        ...(source ? { sequence: source.sequence } : {}) }) });
     expect(response.status).toBe(200);
   }
   /** A daemon restart: a new oracle whose first sweep declares the seat from the recorded launch facts. */
@@ -224,6 +225,26 @@ describe("a runner seat's activity follows its hooks", () => {
 });
 
 describe("a community seat's exit never reads idle", () => {
+  it("does not let an older exit clear newer work, but a newer exit clears it and a turn end remains idle", async () => {
+    const seat = fixture(false, ["UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"]);
+    const at = (second: number, sequence: number) => ({
+      occurredAt: new Date(Date.parse("2026-10-28T12:00:00.000Z") + second * 1000).toISOString(), sequence,
+    });
+    await seat.post("UserPromptSubmit", "accepted", at(0, 2));
+    expect(seat.state()?.activity).toBe("working");
+    await seat.post("Stop", "synth_exited", at(-1, 1));
+    expect(seat.state()?.activity).toBe("working");
+    expect((await seat.inventory())?.agentActivity?.state).toBe("running");
+    await seat.post("Stop", "end_turn", at(2, 3));
+    expect(seat.state()?.activity).toBe("idle-at-prompt");
+    expect((await seat.inventory())?.agentActivity?.state).toBe("idle");
+    await seat.post("UserPromptSubmit", "accepted", at(3, 4));
+    expect(seat.state()?.activity).toBe("working");
+    await seat.post("Stop", "synth_exited", at(4, 5));
+    expect(seat.state()?.activity).toBe("unknown");
+    expect((await seat.inventory())?.agentActivity?.state).toBe("unknown");
+  });
+
   it("reads a runner seat's <runtime>_exited as not idle, in the store and the oracle", async () => {
     const seat = fixture(true);
     await seat.post("UserPromptSubmit", "accepted");
