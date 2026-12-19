@@ -169,6 +169,9 @@ jobs:
         name: "Diagnostic PC: positive controls for the reset classification"
         run: scripts/diag/run-arms.sh pc
       - if: always() && matrix.package == 'cli'
+        name: "Diagnostic PC-split: positive controls for the split-process DaemonClient arm"
+        run: scripts/diag/run-arms.sh pc-split
+      - if: always() && matrix.package == 'cli'
         name: "Diagnostic D4: the full cli suite again, with the probe's DaemonClient arm alongside"
         run: scripts/diag/run-arms.sh d4
       - if: always() && matrix.package == 'cli'

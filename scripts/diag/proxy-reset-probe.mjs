@@ -6,12 +6,20 @@
 //   C2a https-proxy-agent (the copy packages/cli resolves) with https.request, keepAlive: true, one agent per request
 //   C2b the same with keepAlive: false
 //   C3  raw Node: an http(s) CONNECT request, tls.connect({ socket }), then one HTTP/1.1 request written by hand
-// Usage: node scripts/diag/proxy-reset-probe.mjs --arm NAME --out DIR [--modes target,both] [--clients C1,C2a,C2b,C3]
-//          [--iterations N | --pc N] [--node-debug] [--cli-dir packages/cli]
+//   C1-split, C3-split  C1 and C3 from a process of their own, a fresh one per iteration, while the target and the
+//       proxy stay in the worker: the test's shape, whose fixture serves from the Vitest worker while its DaemonClient
+//       runs in a spawned child. Both processes log to the one file; process.hrtime.bigint() is system-wide on macOS, so
+//       the server's events are matched to the client's requests by time (each child's events are checked to fall
+//       between its spawn and its exit).
+// Usage: node scripts/diag/proxy-reset-probe.mjs --arm NAME --out DIR [--modes target,both]
+//          [--clients C1,C2a,C2b,C3,C1-split,C3-split] [--iterations N | --pc N] [--spacing-ms N] [--node-debug]
+//          [--cli-dir packages/cli]
 // Each iteration is the test's sequence: two clients (5000 ms, then 405000 ms), each GET /healthz, GET /read, POST /write.
 // Events go to DIR/NAME.jsonl, each timed with process.hrtime.bigint(); a summary goes to stdout and DIR/NAME.summary.json.
 // --pc N: positive controls instead of plain iterations, N per kind: the target, the proxy's client leg or the proxy's
-// upstream leg resets one tunnel with socket.resetAndDestroy() once the target has the request.
+// upstream leg resets one tunnel with socket.resetAndDestroy() once the target has the request (in a split run: the
+// Nth request the target receives).
+// --spacing-ms N: a fixed pause between iterations, so a fixed count spans a longer run.
 // Exit: 0 every request answered (with --pc: every control classed as injected), 1 not, 2 the instrument itself failed.
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -36,6 +44,8 @@ const PC_SEQ = [0, 4, 2]; // the request of the sequence each repetition resets:
 const EXPECTED = { target: "a", "proxy-upstream": "b", "proxy-client": "c" };
 const CLASS = { a: "target side", b: "proxy, upstream leg", c: "proxy, client leg", d: "client only" };
 const LEG_EVENTS = ["error", "end", "close"];
+const CLIENTS = ["C1", "C2a", "C2b", "C3", "C1-split", "C3-split"];
+const pcOf = (pc, iter) => (pc ? { kind: PC_KINDS[Math.floor(iter / pc)], seq: PC_SEQ[(iter % pc) % PC_SEQ.length] } : undefined);
 const now = () => process.hrtime.bigint();
 const scrub = (text) => String(text).split(REPO).join("<repo>");
 const errFields = (e) => ({ name: e?.name, code: e?.code, errno: e?.errno, syscall: e?.syscall, message: scrub(e?.message ?? e) });
@@ -49,7 +59,8 @@ function packageOf(entry) {
   return { dir: entry, version: undefined };
 }
 
-async function worker(cfg) {
+// One process's event log: buffered, appended to the arm's file in whole lines, and flushed on a crash.
+function openLog(cfg) {
   const fd = fs.openSync(cfg.jsonl, "a");
   let lines = [];
   const log = (ev, fields = {}) => { lines.push(JSON.stringify({ t: now().toString(), mode: cfg.mode, client: cfg.client, ev, ...fields })); };
@@ -61,7 +72,11 @@ async function worker(cfg) {
   };
   process.on("uncaughtException", crash("uncaughtException"));
   process.on("unhandledRejection", crash("unhandledRejection"));
+  return { log, flush };
+}
 
+async function worker(cfg) {
+  const { log, flush } = openLog(cfg);
   let active; // the request in flight: requests run one at a time, so a CONNECT or a target request belongs to it
   const pcAt = new Map(); // request index -> the reset to inject
   const tlsOptions = { key: fs.readFileSync(cfg.key), cert: fs.readFileSync(cfg.cert) };
@@ -100,15 +115,16 @@ async function worker(cfg) {
 
   // The target: answers /healthz, /read and /write with small JSON.
   const targetRaw = new Map();
+  let received = 0; // a split run's server can't see the client's requests, so it counts the ones it receives
   const target = https.createServer(tlsOptions, (req, res) => {
-    const rport = req.socket.remotePort, r = active?.req;
-    log("request", { side: "target", rport, req: r, method: req.method, url: req.url });
+    const rport = req.socket.remotePort, r = active?.req, n = received++;
+    log("request", { side: "target", rport, req: r, ...(cfg.split ? { n } : {}), method: req.method, url: req.url });
     res.on("finish", () => log("res-finish", { side: "target", rport, req: r }));
     res.on("close", () => log("res-close", { side: "target", rport, req: r, finished: res.writableFinished }));
-    const kind = pcAt.get(r);
+    const kind = pcAt.get(cfg.split ? n : r);
     if (kind) {
-      pcAt.delete(r);
-      inject(kind, rport, r);
+      pcAt.delete(cfg.split ? n : r);
+      inject(kind, rport, cfg.split ? n : r);
       if (kind === "target") return;
     }
     req.on("data", () => {});
@@ -200,9 +216,57 @@ async function worker(cfg) {
     socket?.resetAndDestroy();
   }
 
-  const cliRequire = createRequire(path.join(cfg.cliDir, "package.json"));
   const info = { node: process.version, targetPort, proxyUrl, iterations: cfg.iterations, pc: cfg.pc, extraCa: !!process.env.NODE_EXTRA_CA_CERTS,
-    wall: new Date().toISOString() };
+    wall: new Date().toISOString(), split: !!cfg.split, spacingMs: cfg.spacingMs ?? 0 };
+  const send = cfg.split ? undefined : await makeClient(cfg, { targetUrl, proxyUrl, targetAuthority }, info);
+  // A split run's client: a process of its own per iteration, given the environment the test's child inherits.
+  const runClient = async (iter) => {
+    const base = cfg.client.replace(/-split$/, "");
+    const env = { ...process.env, PROXY_RESET_PROBE_CLIENT: JSON.stringify({ mode: cfg.mode, client: cfg.client, base, cliDir: cfg.cliDir,
+      jsonl: cfg.jsonl, pc: cfg.pc, iter, targetUrl, proxyUrl, targetAuthority }) };
+    delete env.PROXY_RESET_PROBE_WORKER;
+    if (base === "C1") Object.assign(env, { SANDBOX_RUNTIME: "1", http_proxy: proxyUrl, HTTP_PROXY: proxyUrl, https_proxy: proxyUrl,
+      HTTPS_PROXY: proxyUrl, NO_PROXY: "localhost,127.0.0.1,::1", no_proxy: "localhost,127.0.0.1,::1" });
+    log("client-spawn", { iter });
+    const child = spawn(process.execPath, [SELF], { env, stdio: ["ignore", "inherit", "inherit"] });
+    const [code, signal] = await once(child, "exit");
+    log("client-exit", { iter, code, signal });
+  };
+  if (cfg.split) for (let iter = 0; iter < cfg.iterations; iter++) {
+    const pc = pcOf(cfg.pc, iter);
+    if (pc) pcAt.set(iter * SEQUENCE.length + pc.seq, pc.kind);
+  }
+
+  log("worker-start", info);
+  flush();
+  let req = 0;
+  for (let iter = 0; iter < cfg.iterations; iter++) {
+    const pc = pcOf(cfg.pc, iter);
+    if (cfg.split) await runClient(iter);
+    else for (const [seq, spec] of SEQUENCE.entries()) {
+      const r = req++;
+      if (pc?.seq === seq) pcAt.set(r, pc.kind);
+      active = { req: r, tunnels: [] };
+      log("req-start", { side: "client", req: r, iter, seq, inst: spec.inst, method: spec.method, url: spec.url, timeoutMs: spec.timeoutMs,
+        ...(pcAt.has(r) ? { pc: pc.kind } : {}) });
+      const started = now();
+      const outcome = await send(spec);
+      log("req-end", { side: "client", req: r, iter, seq, tunnels: active.tunnels, ms: Number(now() - started) / 1e6, ...outcome });
+      active = undefined;
+      pcAt.delete(r);
+    }
+    flush();
+    if (cfg.spacingMs && iter + 1 < cfg.iterations) await new Promise((resolve) => setTimeout(resolve, cfg.spacingMs));
+  }
+  await new Promise((resolve) => setTimeout(resolve, 200)); // let the last tunnel's teardown land in the log
+  log("worker-end", { requests: req, wall: new Date().toISOString() });
+  flush();
+  process.exit(0);
+}
+
+// The clients. Each returns send(spec) for one request of the sequence; a split run calls it from the client's process.
+async function makeClient(cfg, { targetUrl, proxyUrl, targetAuthority }, info) {
+  const cliRequire = createRequire(path.join(cfg.cliDir, "package.json"));
   let send;
   if (cfg.client === "C1") {
     // As the test's configure(): the sandbox flag, all four proxy variables and the loopback NO_PROXY.
@@ -300,28 +364,24 @@ async function worker(cfg) {
   } else {
     throw new Error(`Unknown client ${cfg.client}`);
   }
+  return send;
+}
 
-  log("worker-start", info);
-  flush();
-  let req = 0;
-  for (let iter = 0; iter < cfg.iterations; iter++) {
-    const pc = cfg.pc ? { kind: PC_KINDS[Math.floor(iter / cfg.pc)], seq: PC_SEQ[(iter % cfg.pc) % PC_SEQ.length] } : undefined;
-    for (const [seq, spec] of SEQUENCE.entries()) {
-      const r = req++;
-      if (pc?.seq === seq) pcAt.set(r, pc.kind);
-      active = { req: r, tunnels: [] };
-      log("req-start", { side: "client", req: r, iter, seq, inst: spec.inst, method: spec.method, url: spec.url, timeoutMs: spec.timeoutMs,
-        ...(pcAt.has(r) ? { pc: pc.kind } : {}) });
-      const started = now();
-      const outcome = await send(spec);
-      log("req-end", { side: "client", req: r, iter, seq, tunnels: active.tunnels, ms: Number(now() - started) / 1e6, ...outcome });
-      active = undefined;
-      pcAt.delete(r);
-    }
-    flush();
+// A split run's client process: one iteration of the sequence against the worker's target and proxy.
+async function clientChild(cfg) {
+  const { log, flush } = openLog(cfg);
+  const info = { node: process.version, iter: cfg.iter, extraCa: !!process.env.NODE_EXTRA_CA_CERTS, wall: new Date().toISOString() };
+  const send = await makeClient({ ...cfg, client: cfg.base }, cfg, info);
+  log("client-start", info);
+  const pc = pcOf(cfg.pc, cfg.iter);
+  for (const [seq, spec] of SEQUENCE.entries()) {
+    const r = cfg.iter * SEQUENCE.length + seq;
+    log("req-start", { side: "client", req: r, iter: cfg.iter, seq, inst: spec.inst, method: spec.method, url: spec.url, timeoutMs: spec.timeoutMs,
+      ...(pc?.seq === seq ? { pc: pc.kind } : {}) });
+    const started = now();
+    const outcome = await send(spec);
+    log("req-end", { side: "client", req: r, iter: cfg.iter, seq, ms: Number(now() - started) / 1e6, ...outcome });
   }
-  await new Promise((resolve) => setTimeout(resolve, 200)); // let the last tunnel's teardown land in the log
-  log("worker-end", { requests: req, wall: new Date().toISOString() });
   flush();
   process.exit(0);
 }
@@ -361,13 +421,27 @@ function analyze(events, plan, workers) {
   const summary = { arm: plan.arm, requests: 0, ok: 0, failures: 0, failuresByCode: {}, workers: [], failed: [], controls: [] };
   for (const w of workers) {
     const key = `${w.mode}/${w.client}`;
-    const evs = byWorker.get(key) ?? [];
+    // In time order: a split run's two processes append their lines separately.
+    const evs = (byWorker.get(key) ?? []).sort((a, b) => (a.t < b.t ? -1 : a.t > b.t ? 1 : 0));
     const starts = new Map(evs.filter((e) => e.ev === "req-start").map((e) => [e.req, e]));
-    const tunnels = evs.filter((e) => e.ev === "connect" && e.side === "proxy").map((e) => ({ tunnel: e.tunnel, req: e.req }));
-    for (const e of evs) if (e.ev === "upstream-connect") { const t = tunnels.find((x) => x.tunnel === e.tunnel); if (t) t.lport = e.lport; }
     const ends = evs.filter((e) => e.ev === "req-end");
+    // A split run's server can't name the request; the tunnel belongs to the request whose window holds its CONNECT.
+    const windowOf = (t) => ends.find((end) => starts.get(end.req)?.t <= t && t <= end.t)?.req;
+    const tunnels = evs.filter((e) => e.ev === "connect" && e.side === "proxy").map((e) => ({ tunnel: e.tunnel, req: e.req ?? windowOf(e.t) }));
+    for (const e of evs) if (e.ev === "upstream-connect") { const t = tunnels.find((x) => x.tunnel === e.tunnel); if (t) t.lport = e.lport; }
     const row = { mode: w.mode, client: w.client, exit: w.code, signal: w.signal, expected: plan.iterations * SEQUENCE.length, requests: ends.length, ok: 0,
-      failuresByCode: {}, start: evs.find((e) => e.ev === "worker-start"), crash: evs.find((e) => e.ev === "worker-error") };
+      failuresByCode: {}, start: { ...evs.find((e) => e.ev === "worker-start"), ...evs.find((e) => e.ev === "client-start") },
+      crash: evs.find((e) => e.ev === "worker-error") };
+    const spawns = evs.filter((e) => e.ev === "client-spawn");
+    if (spawns.length) {
+      // The cross-process clock check: every client event between its process's spawn and exit, as the server saw them.
+      const exits = evs.filter((e) => e.ev === "client-exit");
+      const outOfOrder = spawns.filter((s) => {
+        const x = exits.find((e) => e.iter === s.iter);
+        return !x || evs.some((e) => e.side === "client" && e.iter === s.iter && (e.t <= s.t || e.t >= x.t));
+      }).length;
+      row.split = { children: spawns.length, failedExits: exits.filter((e) => e.code !== 0 || e.signal).length, outOfOrder };
+    }
     for (const end of ends) {
       const start = starts.get(end.req);
       const where = { mode: w.mode, client: w.client, iter: end.iter, seq: end.seq, req: end.req, method: start.method, url: start.url };
@@ -395,13 +469,14 @@ function report(s, plan) {
   const out = [];
   out.push(`== proxy-reset-probe arm ${s.arm}: modes ${plan.modes.join(",")}, clients ${plan.clients.join(",")}, ` +
     (plan.pc ? `positive controls ${plan.pc} per kind per mode per client` : `${plan.iterations} iterations of the 6-request sequence`) +
-    `${plan.nodeDebug ? ", NODE_DEBUG=http,https,net,tls" : ""}; ${plan.wallStart} to ${plan.wallEnd}`);
+    `${plan.spacingMs ? `, ${plan.spacingMs} ms between iterations` : ""}${plan.nodeDebug ? ", NODE_DEBUG=http,https,net,tls" : ""}; ${plan.wallStart} to ${plan.wallEnd}`);
   for (const w of s.workers) {
     const st = w.start ?? {};
     out.push(`  ${w.mode}/${w.client}: ${w.requests}/${w.expected} requests ended, ${w.ok} ok, failures ${JSON.stringify(w.failuresByCode)}; ` +
       `worker exit ${w.exit}${w.signal ? ` signal ${w.signal}` : ""}; node ${st.node}` +
       (st.httpsProxyAgent ? `; https-proxy-agent ${st.httpsProxyAgent.version} (${st.httpsProxyAgent.dir})` : "") +
-      (st.cliDist ? `; ${st.cliDist.dir}/daemon-transport.js sha256 ${st.cliDist.daemonTransportJs.slice(0, 16)}` : ""));
+      (st.cliDist ? `; ${st.cliDist.dir}/daemon-transport.js sha256 ${st.cliDist.daemonTransportJs.slice(0, 16)}` : "") +
+      (w.split ? `; split: ${w.split.children} client processes, ${w.split.failedExits} failed exits, ${w.split.outOfOrder} outside their spawn-exit window` : ""));
     if (w.crash) out.push(`    WORKER ERROR ${w.crash.kind}: ${w.crash.name} ${w.crash.code ?? ""} ${w.crash.message}\n${w.crash.stack}`);
   }
   out.push(`  TOTAL (positive controls not counted): ${s.requests} requests, ${s.ok} ok, ${s.failures} failed; by code ${JSON.stringify(s.failuresByCode)}`);
@@ -424,7 +499,7 @@ function report(s, plan) {
 }
 
 async function driver(argv) {
-  const plan = { modes: ["target", "both"], clients: ["C1", "C2a", "C2b", "C3"], iterations: 0, pc: 0, nodeDebug: false, cliDir: path.join(REPO, "packages/cli") };
+  const plan = { modes: ["target", "both"], clients: ["C1", "C2a", "C2b", "C3"], iterations: 0, pc: 0, spacingMs: 0, nodeDebug: false, cliDir: path.join(REPO, "packages/cli") };
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i], value = () => argv[++i];
     if (flag === "--arm") plan.arm = value();
@@ -433,11 +508,13 @@ async function driver(argv) {
     else if (flag === "--clients") plan.clients = value().split(",");
     else if (flag === "--iterations") plan.iterations = Number(value());
     else if (flag === "--pc") plan.pc = Number(value());
+    else if (flag === "--spacing-ms") plan.spacingMs = Number(value());
     else if (flag === "--node-debug") plan.nodeDebug = true;
     else if (flag === "--cli-dir") plan.cliDir = path.resolve(value());
     else throw new Error(`Unknown argument ${flag}`);
   }
   if (!plan.arm || !plan.out || !(plan.iterations > 0 || plan.pc > 0)) throw new Error("Need --arm, --out and --iterations or --pc");
+  for (const client of plan.clients) if (!CLIENTS.includes(client)) throw new Error(`Unknown client ${client}`);
   if (plan.pc) plan.iterations = plan.pc * PC_KINDS.length;
   fs.mkdirSync(plan.out, { recursive: true });
   const jsonl = path.join(plan.out, `${plan.arm}.jsonl`);
@@ -454,7 +531,8 @@ async function driver(argv) {
       execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key,
         "-out", cert, "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1"], { stdio: "ignore" });
       for (const client of plan.clients) {
-        const cfg = { mode, client, iterations: plan.iterations, pc: plan.pc, key, cert, cliDir: plan.cliDir, jsonl };
+        const cfg = { mode, client, iterations: plan.iterations, pc: plan.pc, key, cert, cliDir: plan.cliDir, jsonl,
+          split: client.endsWith("-split"), spacingMs: plan.spacingMs };
         const env = { ...process.env, NODE_EXTRA_CA_CERTS: cert, PROXY_RESET_PROBE_WORKER: JSON.stringify(cfg) };
         if (plan.nodeDebug) env.NODE_DEBUG = "http,https,net,tls";
         const child = spawn(process.execPath, [SELF], { env, stdio: ["ignore", "inherit", debugFd ?? "inherit"] });
@@ -472,10 +550,11 @@ async function driver(argv) {
   fs.writeFileSync(path.join(plan.out, `${plan.arm}.summary.json`), JSON.stringify({ plan: { ...plan, cliDir: path.relative(REPO, plan.cliDir), out: undefined }, ...summary },
     (_k, v) => (typeof v === "bigint" ? v.toString() : v), 2));
   console.log(report(summary, plan));
-  const broken = summary.workers.some((w) => w.exit !== 0 || w.signal || w.requests !== w.expected);
+  const broken = summary.workers.some((w) => w.exit !== 0 || w.signal || w.requests !== w.expected || w.split?.failedExits || w.split?.outOfOrder);
   const missed = plan.pc ? summary.controls.some((c) => !c.correct) || summary.failures > 0 : summary.failures > 0;
   process.exitCode = broken ? 2 : missed ? 1 : 0;
 }
 
-if (process.env.PROXY_RESET_PROBE_WORKER) await worker(JSON.parse(process.env.PROXY_RESET_PROBE_WORKER));
+if (process.env.PROXY_RESET_PROBE_CLIENT) await clientChild(JSON.parse(process.env.PROXY_RESET_PROBE_CLIENT));
+else if (process.env.PROXY_RESET_PROBE_WORKER) await worker(JSON.parse(process.env.PROXY_RESET_PROBE_WORKER));
 else await driver(process.argv.slice(2));

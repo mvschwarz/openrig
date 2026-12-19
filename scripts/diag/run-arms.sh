@@ -3,9 +3,9 @@
 # Every arm after E0 runs inside the suite step's own wrapper (env -i, sandbox-exec, the process probe and the ps copy),
 # copied from .github/workflows/macos-package-tests.yml. Outputs go to $RUNNER_TEMP/diag-out.
 #   e0                      the environment record
-#   sampler-start LABEL     sample the process table at +60 s, +300 s and +600 s in the background
+#   sampler-start LABEL     sample the process table at +60 s, +240 s and +480 s in the background
 #   sampler-stop LABEL      end that sampler (samples not yet due are recorded as not taken) and print it
-#   d2 | d3 | d3-debug | pc | d4 | summary
+#   d2 | d3 | d3-debug | pc | pc-split | d4 | summary
 #   probe ARGS...           proxy-reset-probe.mjs with ARGS, inside the wrapper
 set -uo pipefail
 cd "$(dirname "$0")/../.."
@@ -13,21 +13,28 @@ PROBE=scripts/diag/proxy-reset-probe.mjs
 stamp() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 
 if [ "${1:-}" = d4-inner ]; then
-  # Inside the wrapper: the probe's C1 arm in the background while the full cli suite runs in the foreground.
+  # Inside the wrapper: the probe's split DaemonClient arm in the background, one probe per mode at once, each paced
+  # (150 iterations, 3.5 s apart) to span the suite, while the full cli suite runs in the foreground.
   out=$2
-  echo "D4 probe start $(stamp)"
-  node "$PROBE" --arm d4-probe --out "$out" --modes target,both --clients C1 --iterations 150 > "$out/d4-probe.summary.txt" 2>&1 &
-  probe=$!
+  echo "D4 probes start $(stamp)"
+  node "$PROBE" --arm d4-probe-target --out "$out" --modes target --clients C1-split --iterations 150 --spacing-ms 3500 \
+    > "$out/d4-probe-target.summary.txt" 2>&1 &
+  probe_target=$!
+  node "$PROBE" --arm d4-probe-both --out "$out" --modes both --clients C1-split --iterations 150 --spacing-ms 3500 \
+    > "$out/d4-probe-both.summary.txt" 2>&1 &
+  probe_both=$!
   echo "D4 suite start $(stamp)"
   npm run test -w packages/cli
   suite_rc=$?
   echo "D4 suite end $(stamp) rc=$suite_rc"
-  wait "$probe"
-  probe_rc=$?
-  echo "D4 probe rc=$probe_rc; its summary:"
-  cat "$out/d4-probe.summary.txt"
-  echo "D4 suite rc=$suite_rc probe rc=$probe_rc" | tee "$out/d4-rcs.txt"
-  [ "$suite_rc" -eq 0 ] && [ "$probe_rc" -eq 0 ]
+  wait "$probe_target"
+  target_rc=$?
+  wait "$probe_both"
+  both_rc=$?
+  echo "D4 probes end $(stamp); their summaries:"
+  cat "$out/d4-probe-target.summary.txt" "$out/d4-probe-both.summary.txt"
+  echo "D4 suite rc=$suite_rc probe target rc=$target_rc probe both rc=$both_rc" | tee "$out/d4-rcs.txt"
+  [ "$suite_rc" -eq 0 ] && [ "$target_rc" -eq 0 ] && [ "$both_rc" -eq 0 ]
   exit
 fi
 
@@ -95,7 +102,7 @@ case "${1:-}" in
     file="$OUT/$2-ps-samples.txt"
     start=$(date +%s)
     echo "$2 sampler start $(stamp)" > "$file"
-    for off in 60 300 600; do
+    for off in 60 240 480; do
       while [ $(( $(date +%s) - start )) -lt "$off" ]; do
         if [ -e "$OUT/$2-ended" ]; then
           echo "=== $2 +${off}s not taken: the arm ended at +$(( $(date +%s) - start ))s" >> "$file"
@@ -129,7 +136,7 @@ case "${1:-}" in
     [ "$failed" -eq 0 ]
     ;;
   d3)
-    wrapped node "$PROBE" --arm d3 --out "$OUT" --modes target,both --clients C1,C2a,C2b,C3 --iterations 50 2>&1 | tee "$OUT/d3.summary.txt"
+    wrapped node "$PROBE" --arm d3 --out "$OUT" --modes target,both --clients C1,C2a,C2b,C3,C1-split,C3-split --iterations 50 2>&1 | tee "$OUT/d3.summary.txt"
     exit "${PIPESTATUS[0]}"
     ;;
   d3-debug)
@@ -138,6 +145,10 @@ case "${1:-}" in
     ;;
   pc)
     wrapped node "$PROBE" --arm pc --out "$OUT" --modes target,both --clients C1,C2a,C2b,C3 --pc 3 2>&1 | tee "$OUT/pc.summary.txt"
+    exit "${PIPESTATUS[0]}"
+    ;;
+  pc-split)
+    wrapped node "$PROBE" --arm pc-split --out "$OUT" --modes target,both --clients C1-split --pc 3 2>&1 | tee "$OUT/pc-split.summary.txt"
     exit "${PIPESTATUS[0]}"
     ;;
   d4)
@@ -157,7 +168,7 @@ case "${1:-}" in
     wrapped node "$PROBE" "$@"
     ;;
   *)
-    echo "usage: $0 e0 | sampler-start LABEL | sampler-stop LABEL | d2 | d3 | d3-debug | pc | d4 | summary | probe ARGS..." >&2
+    echo "usage: $0 e0 | sampler-start LABEL | sampler-stop LABEL | d2 | d3 | d3-debug | pc | pc-split | d4 | summary | probe ARGS..." >&2
     exit 64
     ;;
 esac
