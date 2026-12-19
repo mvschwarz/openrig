@@ -45,11 +45,11 @@ const doorFile = (kind) => { const d = tmp(), f = path.join(d, `${kind}.mjs`); f
 
 // A stand-in for the SDK runtime: records what reached it, answers requests, and accepts WebSocket upgrades and keeps them open.
 async function fakeSdk(t) {
-  const seen = [];
+  const seen = [], upstreams = [];
   const s = tracked(http.createServer((req, res) => { seen.push({ url: req.url, headers: req.headers }); res.writeHead(200, { "content-type": "text/plain", "set-cookie": "sdk=1" }); res.end("from the apps"); }));
-  s.on("upgrade", (req, socket) => { seen.push({ url: req.url, headers: req.headers, upgrade: true }); socket.write("HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\n\r\n"); socket.on("error", () => {}); });
+  s.on("upgrade", (req, socket) => { seen.push({ url: req.url, headers: req.headers, upgrade: true }); upstreams.push(socket); socket.write("HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\n\r\n"); socket.on("error", () => {}); });
   await new Promise((r) => s.listen(0, "127.0.0.1", r)); t.after(() => { s.closeAllConnections?.(); s.close(); });
-  return { url: `http://127.0.0.1:${s.address().port}`, seen };
+  return { url: `http://127.0.0.1:${s.address().port}`, seen, upstreams };
 }
 
 // Core, invented: two registered people, one agent, and the seat verbs a Restart uses (the operator field is who acted).
@@ -94,6 +94,10 @@ const upgrade = (port, p, headers = {}, keep = false) => new Promise((resolve) =
   c.on("data", (d) => { out += d; if (keep && out.includes("\r\n\r\n")) { clearTimeout(t); resolve({ head: out, socket: c }); } });
   c.on("end", () => { clearTimeout(t); resolve({ head: out }); }); c.on("error", () => { clearTimeout(t); resolve({ head: out }); });
 });
+// Every byte a socket receives from now until it closes (or `ms` passes).
+const received = (socket, ms = 3000) => new Promise((resolve) => { const parts = []; const done = () => { clearTimeout(t); resolve(Buffer.concat(parts)); }; const t = setTimeout(done, ms); socket.on("data", (d) => parts.push(d)); socket.once("close", done); });
+// A server's close frame (RFC 6455 5.5.1): FIN + opcode 8, unmasked, the code then the reason.
+const frame = (code, reason) => Buffer.concat([Buffer.from([0x88, 2 + Buffer.byteLength(reason), code >> 8, code & 0xff]), Buffer.from(reason)]);
 const closed = (socket, ms = 3000) => new Promise((resolve) => { if (socket.destroyed) return resolve(true); const t = setTimeout(() => resolve(false), ms); socket.once("close", () => { clearTimeout(t); resolve(true); }); });
 
 test("a door that admits: pages, Studio's API and the apps are served, and writes act as the admitted person", async (t) => {
@@ -203,17 +207,63 @@ test("a live session ends: its open connection closes when the door ends the ses
   assert.match(open.head, /^HTTP\/1\.1 101/);
   assert.ok(sessions.has("sess-1"), "the connection registered with the principal's session");
   globalThis.__door = { ended: true };
-  sessions.get("sess-1")({ code: 4001, reason: "signed out" });
+  const ended = received(open.socket);
+  sessions.get("sess-1")({ code: 4003, reason: "Your account signed out." });
+  assert.deepEqual(await ended, frame(4003, "Your account signed out."), "a close frame with the session's code and reason, then the end");
   assert.equal(await closed(open.socket), true, "the open connection closed");
   assert.equal((await s.get("/api/studio/info", SIGNED_IN)).status, 302, "and the next request is asked again and refused");
-  // exp: closed when it passes; already past, never opened.
+  // exp: closed when it passes, with 4001; already past, never opened.
   globalThis.__door = { principal: { exp: Math.floor(Date.now() / 1000) + 1 } };
   const timed = await upgrade(s.port, "/team/ws", SIGNED_IN, true);
   assert.match(timed.head, /^HTTP\/1\.1 101/);
-  assert.equal(await closed(timed.socket, 3500), true);
+  assert.deepEqual(await received(timed.socket, 3500), frame(4001, "sign-in expired"));
+  assert.equal(await closed(timed.socket), true);
   globalThis.__door = { principal: { exp: Math.floor(Date.now() / 1000) - 1 } };
   assert.match((await upgrade(s.port, "/team/ws", SIGNED_IN)).head, /^HTTP\/1\.1 403/);
   globalThis.__door = {};
+});
+
+test("a session that ends mid-frame: the upstream's frame under way finishes, then the close frame, and nothing after it", async (t) => {
+  const sessions = new Map();
+  globalThis.__door = { principal: { session: "sess-2", sessions: { register: (id, onClose) => { sessions.set(id, onClose); return () => sessions.delete(id); } } } };
+  const s = await studio(t, { door: doorFile("cookie") });
+  const open = await upgrade(s.port, "/team/ws", SIGNED_IN, true);
+  assert.match(open.head, /^HTTP\/1\.1 101/);
+  const up = s.sdk.upstreams.at(-1), got = received(open.socket);
+  let seen = 0; open.socket.on("data", (d) => { seen += d.length; });
+  up.write(Buffer.from([0x82, 4, 0x61, 0x62]));   // a binary frame of 4 bytes, 2 of them sent
+  for (let i = 0; i < 100 && seen < 4; i++) await new Promise((r) => setTimeout(r, 10));
+  sessions.get("sess-2")({ code: 4005, reason: "Signing you in again" });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(open.socket.destroyed, false, "held open until the frame under way is whole");
+  up.write(Buffer.concat([Buffer.from([0x63, 0x64]), Buffer.from([0x81, 1, 0x7a])]));   // its last 2 bytes, then another frame
+  assert.deepEqual(await got, Buffer.concat([Buffer.from([0x82, 4, 0x61, 0x62, 0x63, 0x64]), frame(4005, "Signing you in again")]));
+  assert.equal(await closed(open.socket), true);
+  globalThis.__door = {};
+});
+
+test("holdSession: before the upgrade is answered it closes outright; a code outside 4000-4999 is 4000; no boundary in the grace, it closes anyway", async () => {
+  const pair = () => new Promise((resolve) => {
+    let client;
+    const srv = net.createServer({ allowHalfOpen: true }, (server) => { sockets.add(server); srv.close(); resolve({ server, client }); });
+    srv.listen(0, "127.0.0.1", () => { client = net.connect(srv.address().port, "127.0.0.1"); sockets.add(client); });
+  });
+  const held = (server) => { let end; assert.equal(holdSession(server, { sessions: { register: (_id, onClose) => { end = onClose; return () => {}; } } }, Date.now, { graceMs: 100 }), true); return (why) => end(why); };
+  const head = "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\n\r\n";
+  // No 101 written yet: no WebSocket to frame.
+  const a = await pair(), aGot = received(a.client);
+  held(a.server)({ code: 4003, reason: "x" });
+  assert.deepEqual(await aGot, Buffer.alloc(0));
+  // An odd code and reason, after the 101 (written in two pieces, with a whole frame behind it).
+  const b = await pair(), endB = held(b.server), bGot = received(b.client);
+  b.server.write(head.slice(0, 20)); b.server.write(Buffer.from(head.slice(20) + "\x81\x02hi", "latin1"));
+  endB({ code: 1000, reason: "caf\u00e9\n" });
+  assert.deepEqual(await bGot, Buffer.concat([Buffer.from(head + "\x81\x02hi", "latin1"), frame(4000, "caf")]));
+  // Mid-frame, and the rest never comes: closed after the grace, with no close frame inside the frame.
+  const c = await pair(), endC = held(c.server), cGot = received(c.client);
+  c.server.write(head); c.server.write(Buffer.from([0x82, 10, 1, 2]));
+  endC({ code: 4003, reason: "x" });
+  assert.deepEqual(await cGot, Buffer.concat([Buffer.from(head, "latin1"), Buffer.from([0x82, 10, 1, 2])]));
 });
 
 test("holdSession: a principal with neither exp nor sessions keeps the connection; a bad exp or a throwing register refuses", () => {

@@ -95,10 +95,17 @@ The principal is the contract's, `{ email?, workspace?, access?, exp?, session?,
   else as the machine's unattributed person, `human@host` (a message to an agent on a paired machine, for one), with
   the principal's `email` recorded beside it as who acted. A person your door has just registered acts as themselves
   within a few seconds.
-- **`exp`** (seconds since the epoch) closes the principal's open live connections when it passes.
+- **`exp`** (seconds since the epoch) closes the principal's open live connections when it passes, with close code
+  `4001` and the reason `sign-in expired`.
 - **`sessions`** `{ register(session, onClose) -> unregister }` lets your door end a live connection when a sign-in
-  ends: call `onClose()`. Every later request is asked again, so a door that starts refusing refuses the next one too.
-  The UI host closes the connection outright; it doesn't send a close frame of its own.
+  ends: call `onClose({ code, reason })`. The connection gets a close frame with that code (`4000`-`4999`; any other
+  is sent as `4000`) and reason (printable ASCII, at most 120 characters; none is sent as `session ended`). Every later request is asked again, so a door
+  that starts refusing refuses the next one too.
+- **How a connection closes:** the UI host passes a socket's bytes through as they come, so it sends the close frame
+  between two of the frames it is passing on, then ends the connection. If no gap between frames comes within 2 seconds,
+  the connection is closed without a close frame. After the close frame, the browser has 2 seconds to hang up before
+  the connection is dropped. A connection whose upgrade hasn't been answered yet is closed outright, since there is no
+  WebSocket to close.
 
 While your sign-in's issuer can't be reached, a door that checks each sign-in with it may keep admitting a person it
 last saw signed in, until the principal's `exp`. So a sign-out, or a removal by the machine's owner, that happens during

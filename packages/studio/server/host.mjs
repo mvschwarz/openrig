@@ -44,6 +44,7 @@ import { pressDir } from "./places/lib/press.mjs";
 import { zoneOf } from "./places/lib/press-read.mjs";
 import { protectedSeats, readProtected, watchFrame } from "./places/lib/protected-seats.mjs";
 import { wsInputFilter } from "./places/lib/ws-input-filter.mjs";
+import { closeWithFrame, sessionEnd, EXPIRED } from "./places/lib/ws-close.mjs";
 import { studioServer } from "./http-server.mjs";
 import { kernelMember } from "../web/places/agents/kernel-team.mjs";
 import { createLiveHub, createLiveReads, serveLive } from "./live.mjs";
@@ -457,21 +458,26 @@ export function admitUpgrade(door, req, socket, head, ms = DOOR_TIMEOUT_MS) {
     Promise.resolve().then(() => door.admission.upgrade(req, socket, head, (p) => (isPrincipal(p) ? done(p) : refuse("403 Forbidden")))).catch(() => refuse("503 Service Unavailable"));
   });
 }
-/** Keeps an admitted live connection only while the principal's sign-in lasts, as the contract's tunnels do: closed at `exp` (seconds),
- *  and when `sessions.register(session, onClose)` calls onClose (its unregister runs when the connection ends). The connection is
- *  closed outright (this host passes bytes through and doesn't frame a 4001 close of its own). False when it may not open at all:
+/** Keeps an admitted live connection only while the principal's sign-in lasts, as the contract's tunnels do: closed at `exp` (seconds)
+ *  with close code 4001, and when `sessions.register(session, onClose)` calls onClose({ code, reason }) with that code (4000-4999) and
+ *  reason (its unregister runs when the connection ends). The close frame goes in between two of the upstream's frames, then the
+ *  connection ends (ws-close.mjs); one that ends before its upgrade is answered is closed outright. False when it may not open at all:
  *  `exp` already past or not a number, or a register that throws. A principal with neither keeps the connection as before. */
-export function holdSession(socket, principal, now = Date.now) {
-  if (principal?.exp !== undefined && principal?.exp !== null) {
-    const left = Number(principal.exp) * 1000 - now();
-    if (!Number.isFinite(left) || left <= 0) return false;
-    const t = setTimeout(() => socket.destroy(), Math.min(left, 2 ** 31 - 1));
+export function holdSession(socket, principal, now = Date.now, { graceMs } = {}) {
+  const hasExp = principal?.exp !== undefined && principal?.exp !== null;
+  const sessions = principal?.sessions;
+  const holds = sessions && typeof sessions.register === "function";
+  const left = hasExp ? Number(principal.exp) * 1000 - now() : 0;
+  if (hasExp && (!Number.isFinite(left) || left <= 0)) return false;
+  if (!hasExp && !holds) return true;
+  const close = closeWithFrame(socket, { graceMs });
+  if (hasExp) {
+    const t = setTimeout(() => close(EXPIRED), Math.min(left, 2 ** 31 - 1));
     socket.once("close", () => clearTimeout(t));
   }
-  const sessions = principal?.sessions;
-  if (sessions && typeof sessions.register === "function") {
+  if (holds) {
     let unregister;
-    try { unregister = sessions.register(principal.session, () => socket.destroy()); } catch { return false; }
+    try { unregister = sessions.register(principal.session, (why) => close(sessionEnd(why))); } catch { return false; }
     socket.once("close", () => { try { if (typeof unregister === "function") unregister(); } catch { /* the session's own bookkeeping */ } });
   }
   return true;
