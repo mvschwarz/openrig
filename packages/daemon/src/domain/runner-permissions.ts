@@ -299,7 +299,9 @@ type ReadOk =
   | { ok: true; state: "answered" | "permitted"; optionId: string; said?: string }
   | { ok: true; state: "refused"; reason: "no_allow_offered" | "said_no"; said?: string };
 export type ReadResult = (ReadOk & { native?: NativeReadFacts }) | { ok: false; code: "not_found"; message: string };
-export type WithdrawResult = ReadResult | { ok: false; code: "invalid_permission_request"; message: string };
+export type WithdrawResult = ReadResult
+  | { ok: true; state: "withdrawn"; approvalWorkClosed: boolean }
+  | { ok: false; code: "invalid_permission_request"; message: string };
 
 const text = (value: unknown): string | null => typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 /** A JSON-RPC id or prompt number as the runner passed it: a number reads as its decimal string, so 7 and "7" match. */
@@ -482,6 +484,8 @@ export class RunnerPermissions {
   async submit(seat: RunnerPermissionSeat, request: RunnerPermissionRequest): Promise<SubmitResult> {
     if (request.nativeHook) return this.submitNative(seat, request);
     if (this.turnFenced(seat.nodeId, request)) return { ok: false, code: "turn_withdrawn", message: "Native turn permissions are withdrawn." };
+    // Retire the predecessor's asks even when this occupant's policy never opens another human ask.
+    this.withdrawEarlierGenerations(seat);
     const selected = this.deps.ownerOf(seat.nodeId);
     if (selected === PERMISSIONS_DENY) {
       return { ok: false, code: "denied_by_seat",
@@ -532,7 +536,6 @@ export class RunnerPermissions {
       return permit("these options can't be shown to a person: an ask takes 2-4 options with distinct ids of letters, digits, \"-\" or \"_\"");
     }
 
-    this.withdrawEarlierGenerations(seat);
     const askId = RunnerPermissions.askIdFor(seat, request);
     const existing = this.deps.queueRepo.getById(askId);
     if (existing) {
@@ -1117,14 +1120,14 @@ export class RunnerPermissions {
     const now = this.read(seat, askId);
     if (!now.ok || !["pending", "withdrawn"].includes(now.state)) return now;
     const live = this.liveEnd(asked);
-    if (live && this.withdrawnAfterClose(live)) return { ok: true, state: "withdrawn" };
+    if (live && this.withdrawnAfterClose(live)) return { ok: true, state: "withdrawn", approvalWorkClosed: true };
     // A handoff this host can't follow leaves its rows as they are; the runner just stops waiting. A row closed without a
     // decision (its answer kept, so the request read pending) can't be canceled: the withdrawal is recorded on it instead.
     const hook = nativePermissionHook(asked);
     if (live && (live.state === "pending" || live.state === "in-progress" || live.state === "blocked")) this.close(live, WITHDRAWN_NOTE, reason);
     else if (live) this.deps.queueRepo.update({ qitemId: live.qitemId, actorSession: live.sourceSession, state: live.state,
       transitionNote: `${WITHDRAWN_NOTE} reason=${reason}: ${hook ? nativeWithdrawText(reason, hook) : "the runner's request ended, so any answer or decision here is not sent."}` });
-    return !requireLocal || live ? { ok: true, state: "withdrawn" } : { ok: true, state: "pending" };
+    return !requireLocal || live ? { ok: true, state: "withdrawn", approvalWorkClosed: !!live } : { ok: true, state: "pending" };
   }
 
   /** A person who closed the ask with their own words, not a choice or a plain yes or no: the read passes them back as

@@ -154,7 +154,7 @@ async function fakeOpenRig(permissions: Permissions, turnReportingUnavailable = 
         submits.push({ auth: req.headers.authorization, body, at: Date.now() });
         if (["turn_withdrawn", "runner_turn_unbound"].includes(permissions)) return json(409, { ok: false, code: permissions });
         if (permissions === "deny") return json(409, { ok: false, code: "denied_by_seat", error: "This seat's operator chose to refuse its runner's permission requests." });
-        if (permissions === "policy") return json(409, { ok: false, code: "denied_by_policy", error: "The saved seat policy refused this input." });
+        if (permissions === "policy") return json(409, { ok: false, code: "denied_by_seat", refusalSource: "policy", error: "The saved seat policy refused this input." });
         if (permissions === "stale") return json(409, { ok: false, code: "stale_generation", error: "This request isn't from the seat's current occupant." });
         if (permissions === "broken") return json(500, { ok: false, code: "internal_error", error: "Something went wrong." });
         if (permissions === "revoked") return json(401, { ok: false, code: "activity_grant_revoked", error: "This activity grant was revoked; nothing was asked." });
@@ -512,6 +512,8 @@ process.stdout.write(JSON.stringify(chunks.map((chunk) => framer.push(chunk).fil
     expect(answer.result).toEqual({ outcome: { outcome: "cancelled" } });
     await waitFor(() => has(openrig.hooks, "Notification/permission_prompt"), "held refusal");
     expect(seat.out()).not.toContain("permitted:");
+    expect(seat.out()).toContain("saved runner permission policy refused");
+    expect(seat.out()).not.toContain("operator chose to refuse");
   });
 
   it("releases the hold when the turn ends with a person's ask still pending, and withdraws the ask", async () => {

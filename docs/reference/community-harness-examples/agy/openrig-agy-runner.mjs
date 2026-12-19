@@ -125,9 +125,13 @@ class AgentPeer {
       if (message.id === undefined) { this.#notifications.get(message.method)?.(message.params ?? {}); return; }
       const handler = this.#requests.get(message.method);
       if (!handler) { this.#write({ id: message.id, error: { code: -32601, message: `Method not found: ${message.method}` } }); return; }
-      Promise.resolve().then(() => handler(message.params ?? {}, message.id)).then(
-        (result) => this.#write({ id: message.id, result }),
-        (error) => this.#write({ id: message.id, error: { code: error.code ?? -32603, message: error.message } }));
+      const failed = (error) => this.#write({ id: message.id, error: { code: error.code ?? -32603, message: error.message } });
+      // Apply the request's input patch before reading the next line. Its returned snapshot stays separate from later
+      // notifications, which must be able to invalidate a pending permission decision.
+      try {
+        Promise.resolve(handler(message.params ?? {}, message.id)).then(
+          (result) => this.#write({ id: message.id, result }), failed);
+      } catch (error) { failed(error); }
     });
   }
 
@@ -275,7 +279,10 @@ async function main() {
     if (!patch || typeof patch.toolCallId !== "string" || !patch.toolCallId) return {};
     const old = toolCalls.get(patch.toolCallId);
     const next = { ...old, toolCallId: patch.toolCallId };
-    if (initial && old) next.ambiguous = true;
+    if (initial) {
+      if (old?.initialSeen) next.ambiguous = true;
+      next.initialSeen = true;
+    }
     for (const field of ["title", "kind", "rawInput"]) if (patch[field] !== undefined && patch[field] !== null) next[field] = patch[field];
     toolCalls.set(patch.toolCallId, next);
     return next;
@@ -412,7 +419,9 @@ async function main() {
         const withdrawn = await withdraw(askId, "turn_ended");
         if (!live()) return CANCELLED;
         return policyRefusal(withdrawn.body?.ok && withdrawn.body.state === "withdrawn"
-          ? "OpenRig opened a human ask instead of returning a policy grant; the ask was withdrawn"
+          ? withdrawn.body.approvalWorkClosed === true
+            ? "OpenRig opened a human ask instead of returning a policy grant; the routed approval work was closed"
+            : "OpenRig opened a human ask instead of returning a policy grant; withdrawal acknowledged, but closure of routed approval work is unconfirmed"
           : "OpenRig opened a human ask instead of returning a policy grant; its withdrawal couldn't be confirmed");
       }
       if (submitted.body?.code === "denied_by_seat") {
@@ -455,8 +464,8 @@ async function main() {
       submit(`The person who answered your permission request (${toolCall.title}) also wrote:\n\n${said}`);
     };
     if (!askId) {
-      if (submitted.body?.code === "denied_by_seat") return refuse("the seat's operator chose to refuse its permission requests");
-      if (submitted.body?.code === "denied_by_policy") return refuse("the saved runner permission policy refused the request");
+      if (submitted.body?.code === "denied_by_seat") return refuse(submitted.body.refusalSource === "policy"
+        ? "the saved runner permission policy refused the request" : "the seat's operator chose to refuse its permission requests");
       if (NOT_LIVE.includes(submitted.body?.code)) {
         say(`[permission] cancelled: OpenRig says this isn't the seat's current request (${submitted.body.code})`);
         return CANCELLED;

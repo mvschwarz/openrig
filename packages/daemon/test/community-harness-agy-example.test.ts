@@ -59,8 +59,15 @@ createInterface({ input: process.stdin }).on("line", (line) => {
         if (process.env.FAKE_UPDATE) update({ sessionUpdate: "tool_call_update", toolCallId: call.toolCallId, ...JSON.parse(process.env.FAKE_UPDATE) });
         const offered = JSON.parse(process.env.FAKE_OPTIONS ?? JSON.stringify(OPTIONS));
         waiting.set("perm-policy", () => reply({ stopReason: "end_turn" }));
-        send({ id: "perm-policy", method: "session/request_permission", params: { sessionId: session,
-          toolCall: { toolCallId: call.toolCallId, ...JSON.parse(process.env.FAKE_PERMISSION ?? "{}") }, options: offered } });
+        const permission = { id: "perm-policy", method: "session/request_permission", params: { sessionId: session,
+          toolCall: { toolCallId: call.toolCallId, ...JSON.parse(process.env.FAKE_PERMISSION ?? "{}") }, options: offered } };
+        if (process.env.FAKE_AFTER_PERMISSION) {
+          const following = { method: "session/update", params: { sessionId: session,
+            update: { sessionUpdate: "tool_call_update", toolCallId: call.toolCallId, ...JSON.parse(process.env.FAKE_AFTER_PERMISSION) } } };
+          if (process.env.FAKE_AFTER_PERMISSION_DELAY) {
+            send(permission); setTimeout(() => send(following), 10);
+          } else process.stdout.write([permission, following].map((entry) => JSON.stringify({ jsonrpc: "2.0", ...entry }) + "\\n").join(""));
+        } else send(permission);
         if (process.env.FAKE_LATE_UPDATE) setTimeout(() => update({ sessionUpdate: "tool_call_update", toolCallId: call.toolCallId,
           rawInput: { command: "printf changed", cwd: "/fixture" } }), 10);
         return;
@@ -84,7 +91,7 @@ interface Hook { body: Record<string, unknown> }
 const cleanups: Array<() => void | Promise<unknown>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
-async function fakeOpenRig(mode: "permit" | "deny" | "policy" | "always" | "unknown" | "wrong-digest" | "slow-policy" | "asked" = "permit",
+async function fakeOpenRig(mode: "permit" | "deny" | "policy" | "always" | "unknown" | "wrong-digest" | "slow-policy" | "asked" | "asked-unresolved" = "permit",
   permissionRoute?: (path: string, init: RequestInit) => Response | Promise<Response>) {
   const hooks: Hook[] = [];
   const submits: Array<Record<string, unknown>> = [];
@@ -107,7 +114,7 @@ async function fakeOpenRig(mode: "permit" | "deny" | "policy" | "always" | "unkn
       }
       if (req.method === "POST" && req.url === "/api/activity/permission-requests") {
         submits.push(body);
-        if (mode === "asked") return json(200, { ok: true, askId: "ask-old-daemon", created: true });
+        if (mode === "asked" || mode === "asked-unresolved") return json(200, { ok: true, askId: "ask-old-daemon", created: true });
         if (mode === "deny") return json(409, { ok: false, code: "denied_by_seat", error: "This seat's operator chose to refuse its runner's permission requests." });
         if (mode === "unknown") return json(200, { ok: true, state: "unexpected", optionId: "allow" });
         if (["policy", "always", "wrong-digest", "slow-policy"].includes(mode)) {
@@ -126,7 +133,7 @@ async function fakeOpenRig(mode: "permit" | "deny" | "policy" | "always" | "unkn
         withdraws.push({ askId: withdraw[1]!, body });
         if (!["turn_cancelled", "turn_ended", "exited"].includes(String(body.reason)))
           return json(400, { ok: false, code: "invalid_permission_request" });
-        return json(200, { ok: true, state: "withdrawn" });
+        return json(200, { ok: true, state: "withdrawn", ...(mode === "asked-unresolved" ? { approvalWorkClosed: false } : {}) });
       }
       json(404, { error: "not found" });
     });
@@ -282,6 +289,36 @@ describe("the documented agy example runner", () => {
     expect((await policyAnswer(seat)).result).toEqual({ outcome: { outcome: "selected", optionId: "reject" } });
   });
 
+  it.each([
+    ["changed input", { rawInput: { command: "printf refused", cwd: "/fixture" } }, "reject"],
+    ["unchanged input", { rawInput: { command: "printf policy-ok", cwd: "/fixture" } }, "allow"],
+    ["metadata only", { title: "Still the same operation" }, "allow"],
+    ["null input", { rawInput: null }, "allow"],
+  ])("preserves wire order for a permission followed by %s in one stdout write", async (_case, patch, optionId) => {
+    const openrig = await fakeOpenRig("slow-policy");
+    const seat = start(openrig, { env: { RUNNER_PERMISSION_POLICY: selected,
+      FAKE_PERMISSION: JSON.stringify({ kind: "execute", rawInput: { command: "printf policy-ok", cwd: "/fixture" } }),
+      FAKE_AFTER_PERMISSION: JSON.stringify(patch) } });
+    await waitFor(seat.launch, "launch"); seat.type("POLICY");
+    expect((await policyAnswer(seat)).result).toEqual({ outcome: { outcome: "selected", optionId } });
+    expect(openrig.submits).toHaveLength(1);
+    expect(openrig.submits[0]).toMatchObject({ toolCall: { rawInput: { command: "printf policy-ok", cwd: "/fixture" } } });
+    if (optionId === "reject") {
+      await waitFor(() => events(openrig.hooks).includes("Notification/permission_prompt"), "held refusal");
+      expect(seat.out()).not.toContain("permitted by selected policy");
+    }
+  });
+
+  it.each([true, false])("checks the first initial notification after a permission snapshot (unchanged: %s)", async (unchanged) => {
+    const openrig = await fakeOpenRig("slow-policy");
+    const seat = start(openrig, { env: { RUNNER_PERMISSION_POLICY: selected, FAKE_INITIAL: "false", FAKE_AFTER_PERMISSION_DELAY: "true",
+      FAKE_PERMISSION: JSON.stringify({ kind: "execute", rawInput: { command: "printf policy-ok", cwd: "/fixture" } }),
+      FAKE_AFTER_PERMISSION: JSON.stringify({ sessionUpdate: "tool_call", kind: "execute",
+        rawInput: { command: unchanged ? "printf policy-ok" : "printf refused", cwd: "/fixture" } }) } });
+    await waitFor(seat.launch, "launch"); seat.type("POLICY");
+    expect((await policyAnswer(seat)).result).toEqual({ outcome: { outcome: "selected", optionId: unchanged ? "allow" : "reject" } });
+  });
+
   it("keeps v1 null input patches from erasing known operands", async () => {
     const openrig = await fakeOpenRig("policy");
     const seat = start(openrig, { env: { RUNNER_PERMISSION_POLICY: selected, FAKE_UPDATE: '{"rawInput":null}' } });
@@ -314,14 +351,14 @@ describe("the documented agy example runner", () => {
     expect(seat.out()).not.toContain("permitted:");
   });
 
-  it("withdraws an older daemon's ask before refusing an unrecognized selected-policy response", async () => {
-    const openrig = await fakeOpenRig("asked");
+  it.each(["asked", "asked-unresolved"] as const)("leaves approval closure unconfirmed after an acknowledged %s withdrawal", async (mode) => {
+    const openrig = await fakeOpenRig(mode);
     const seat = start(openrig, { env: { RUNNER_PERMISSION_POLICY: selected } });
     await waitFor(seat.launch, "launch"); seat.type("POLICY");
     expect((await policyAnswer(seat)).result).toEqual({ outcome: { outcome: "selected", optionId: "reject" } });
     await waitFor(() => openrig.withdraws.length, "withdrawal of the unanswered ask");
     expect(openrig.withdraws).toEqual([{ askId: "ask-old-daemon", body: { reason: "turn_ended" } }]);
-    expect(seat.out()).toContain("the ask was withdrawn");
+    expect(seat.out()).toContain("closure of routed approval work is unconfirmed");
   });
 
   it.each([false, true])("uses the offered once refusal and daemon reason through real routes (blanket deny: %s)", async (deny) => {
@@ -340,7 +377,7 @@ describe("the documented agy example runner", () => {
     const seat = start(openrig, { env: { ...openrig.env, RUNNER_PERMISSION_POLICY: selected } });
     await waitFor(seat.launch, "launch"); seat.type("POLICY");
     expect((await policyAnswer(seat)).result).toEqual({ outcome: { outcome: "selected", optionId: "reject" } });
-    expect(seat.out()).toContain("the ask was withdrawn");
+    expect(seat.out()).toContain("the routed approval work was closed");
     const rows = openrig.queue.list({ limit: 100 });
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ state: "canceled" });

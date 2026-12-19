@@ -131,11 +131,26 @@ function fixture(options: { policy?: string; owner?: string | null; guest?: bool
   const grants = new ActivityGrantStore(db);
   /** OpenRig's pull-only records of the permits it decided by default. */
   const permits = () => stream.list({ hintTag: "runner-permission-permit", limit: 100 });
-  return { db, bus, runner, other, sessions, queueRepo, contract, nudges, requesters, generation, submit, read, withdraw, answer, act, decide, waitsOnPerson, rowsToSeat, grants,
+  return { db, bus, rigs, runner, other, sessions, queueRepo, contract, nudges, requesters, generation, submit, read, withdraw, answer, act, decide, waitsOnPerson, rowsToSeat, grants,
     permits, relaunch: () => occupy(runner.id, SEAT, "handover") };
 }
 
 describe("a runner seat's answered permission path", () => {
+  it.each([true, false])("retires a predecessor's pending ask when its successor submits under policy (allowed: %s)", async (allowed) => {
+    const f = fixture();
+    const previous = String((await f.submit()).body.askId);
+    f.relaunch();
+    const policy = JSON.stringify({ version: 1, rules: [{ effect: "allow", kind: "execute",
+      rawInput: { command: "printf policy-ok", cwd: "/fixture" } }] });
+    f.rigs.setNodeEnv(f.runner.id, { RUNNER_PERMISSION_POLICY: policy });
+    const submitted = await f.submit({ requestId: "successor-policy", policyDigest: createHash("sha256").update(policy).digest("hex"),
+      toolCall: { toolCallId: "successor-call", kind: "execute", rawInput: { command: allowed ? "printf policy-ok" : "printf refused", cwd: "/fixture" } } });
+    expect(submitted).toMatchObject(allowed ? { status: 200, body: { state: "permitted", optionId: "allow" } }
+      : { status: 409, body: { code: "denied_by_seat", refusalSource: "policy" } });
+    expect(f.queueRepo.getById(previous)).toMatchObject({ state: "canceled" });
+    expect(f.queueRepo.list({ limit: 100 }).filter((row) => ["pending", "in-progress", "blocked"].includes(row.state))).toHaveLength(0);
+  });
+
   const policy = JSON.stringify({ version: 1, rules: [
     { effect: "allow", kind: "execute", rawInput: { command: "printf policy-ok", cwd: "/fixture" } },
     { effect: "allow", kind: "read", rawInput: { path: "/fixture/public.txt" } },
@@ -480,7 +495,7 @@ describe("a runner seat's answered permission path", () => {
     const askId = String((await f.submit()).body.askId);
     f.db.prepare("UPDATE queue_items SET state = 'handed-off', closure_reason = 'handed_off_to', handed_off_to = 'dana@external@other-host' WHERE qitem_id = ?").run(askId);
     expect(await f.read(askId)).toMatchObject({ body: { state: "pending" } });
-    expect(await f.withdraw(askId, "turn_ended")).toMatchObject({ body: { state: "withdrawn" } });
+    expect(await f.withdraw(askId, "turn_ended")).toMatchObject({ body: { state: "withdrawn", approvalWorkClosed: false } });
     expect(f.queueRepo.getById(askId)!.state).toBe("handed-off");
   });
 
@@ -506,7 +521,7 @@ describe("a runner seat's answered permission path", () => {
     const f = fixture();
     const askId = String((await f.submit()).body.askId);
     expect(await f.withdraw(askId, "sometime")).toMatchObject({ status: 400 });
-    expect(await f.withdraw(askId, "turn_ended")).toMatchObject({ status: 200, body: { state: "withdrawn" } });
+    expect(await f.withdraw(askId, "turn_ended")).toMatchObject({ status: 200, body: { state: "withdrawn", approvalWorkClosed: true } });
     expect((await f.answer(askId, { optionId: "allow" })).status).not.toBe(200);
     expect(await f.read(askId)).toMatchObject({ body: { state: "withdrawn" } });
   });

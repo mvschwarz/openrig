@@ -622,6 +622,8 @@ that runs without asking gains no approval step. Ordinary conversation and `rig 
    `POST <base>/api/activity/permission-requests/<askId>/withdraw` with
    `{"reason": "turn_cancelled" | "turn_ended" | "exited"}`.
    - A later answer isn't sent.
+   - A `withdrawn` response's `approvalWorkClosed` says whether this host also closed the routed approval work.
+     `false` means the handoff could not be followed; absence on an older daemon leaves that closure unconfirmed.
    - A relaunch makes the earlier occupant's open requests stale on its own.
 
 **Refusals, at submit or while reading.** One rule covers both. Cancel only a request that certainly isn't the current
