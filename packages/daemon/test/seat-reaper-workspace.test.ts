@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
@@ -78,6 +78,45 @@ it("skips paths that are not git repositories instead of failing the probe (#509
   // A non-repo path must not mask dirty work in a real repository.
   const dirty = repository(); writeFileSync(join(dirty.root, "untracked"), "precious");
   expect(await probeReapWorkspace([plain, dirty.root])).toBe("dirty-workspace");
+});
+
+// CodeRabbit major: the parent-discovery wording is also emitted when `.git`
+// exists but is invalid. Such a repository must stay uncertain (defer), not be
+// skipped as if no repository existed.
+it("keeps a damaged or unreadable .git directory uncertain (#5092 review)", async () => {
+  const damaged = repository();
+  rmSync(join(damaged.root, ".git", "HEAD"), { force: true });
+  expect(await probeReapWorkspace([damaged.root])).toBe("defer-probe-failed");
+
+  // An unreadable .git (owner denied) is metadata that exists but cannot be
+  // validated; skip this case when running as root, which bypasses modes.
+  if (typeof process.geteuid === "function" && process.geteuid() !== 0) {
+    const locked = repository();
+    chmodSync(join(locked.root, ".git"), 0o000);
+    try {
+      expect(await probeReapWorkspace([locked.root])).toBe("defer-probe-failed");
+    } finally {
+      chmodSync(join(locked.root, ".git"), 0o755);
+    }
+  }
+});
+
+// CodeRabbit major: GIT_CEILING_DIRECTORIES can stop discovery above a seat's
+// subdirectory and make a real repository look like a non-repo. The probe must
+// strip inherited ceilings so git still finds the parent repository; a dirty
+// repo under a ceiling must still be reported dirty.
+it("strips inherited GIT_CEILING_DIRECTORIES before probing a repository subdirectory (#5092 review)", async () => {
+  const repo = repository();
+  mkdirSync(join(repo.root, "seat"), { recursive: true });
+  writeFileSync(join(repo.root, "seat", "work.txt"), "uncommitted");
+  const saved = process.env.GIT_CEILING_DIRECTORIES;
+  process.env.GIT_CEILING_DIRECTORIES = repo.root;
+  try {
+    expect(await probeReapWorkspace([join(repo.root, "seat")])).toBe("dirty-workspace");
+  } finally {
+    if (saved === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
+    else process.env.GIT_CEILING_DIRECTORIES = saved;
+  }
 });
 
 // #3836 review: inherited repo-location variables (GIT_DIR/GIT_WORK_TREE/…) can point the

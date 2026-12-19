@@ -1,4 +1,6 @@
 import { execFile } from "node:child_process";
+import { lstatSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
 
@@ -15,12 +17,17 @@ export function reapWorkspacePaths(raw: string | null, cwds: readonly string[]):
 
 // #3836 review: inherited repo-location variables can point the probe at another clean
 // repository and report a dirty workspace as clean. Strip them before spawning git.
-const REPO_LOCATION_VARS = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR"];
+// GIT_CEILING_DIRECTORIES is a discovery limit: an inherited ceiling can stop git
+// finding the real parent repository of a seat subdirectory and make it look like
+// a non-repository (CodeRabbit major on #5127).
+const REPO_LOCATION_VARS = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_CEILING_DIRECTORIES"];
 
 // #5092: a seat cwd that is not a git repository at all (e.g. a read-only helper
 // folder) has no git state for this probe to protect. Git reports the discovery
-// failure with the "(or any … parent …)" wording; a corrupt/invalid `.git` instead
-// says "not a git repository: <path>" and must remain uncertainty (defer).
+// failure with the "(or any … parent …)" wording, but a damaged or unreadable
+// `.git` can emit the same wording. Only treat it as a missing repository when no
+// `.git` metadata exists anywhere up the ancestry; an existing but invalid `.git`
+// must stay uncertain and defer.
 function isMissingRepositoryError(error: unknown): boolean {
   if (typeof error !== "object" || error === null) return false;
   const e = error as { stderr?: unknown; message?: unknown };
@@ -28,6 +35,24 @@ function isMissingRepositoryError(error: unknown): boolean {
     : e.stderr instanceof Uint8Array ? Buffer.from(e.stderr).toString("utf8")
     : typeof e.message === "string" ? e.message : "";
   return /not a git repository \(or any (?:of the )?parent/i.test(stderr);
+}
+
+function hasGitMetadataInAncestry(start: string): boolean {
+  let dir = resolve(start);
+  for (;;) {
+    try {
+      // lstat keeps a broken `.git` symlink visible as metadata that cannot be
+      // validated (existsSync would report it missing).
+      lstatSync(`${dir}/.git`);
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") return true;
+    }
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return false;
 }
 
 export async function probeReapWorkspace(paths: readonly string[]): Promise<WorkspaceProbe> {
@@ -43,9 +68,11 @@ export async function probeReapWorkspace(paths: readonly string[]): Promise<Work
         const status = await exec("git", ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"], options);
         statusStdout = typeof status.stdout === "string" ? status.stdout : Buffer.from(status.stdout).toString("utf8");
       } catch (error) {
-        // A path with no repository is not a probe failure: skip it and keep judging
-        // the remaining paths. Any other git error is uncertainty and defers.
-        if (isMissingRepositoryError(error)) continue;
+        // A path with no repository anywhere in its ancestry is not a probe
+        // failure: skip it and keep judging the remaining paths. If `.git`
+        // exists but is damaged/unreadable (same wording), stay uncertain and
+        // defer. Any other git error also defers.
+        if (isMissingRepositoryError(error) && !hasGitMetadataInAncestry(cwd)) continue;
         throw error;
       }
       if (statusStdout.trim()) return "dirty-workspace";
