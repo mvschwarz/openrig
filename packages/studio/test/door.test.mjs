@@ -113,6 +113,11 @@ test("a door that admits: pages, Studio's API and the apps are served, and write
   assert.equal(await app.text(), "from the apps");
   assert.equal(app.headers.get("set-cookie"), null);
   assert.equal(s.sdk.seen.at(-1).headers.cookie, "s=ada");
+  // A sign-in proxy's pass (x-openrig-signin) goes on too, since a door may decide by it alone; a header outside the credentials never does.
+  const passed = await s.get("/vendor/x.js", { ...SIGNED_IN, "x-openrig-signin": "pass-abc", "x-other": "no" });
+  await passed.body?.cancel();
+  assert.equal(s.sdk.seen.at(-1).headers["x-openrig-signin"], "pass-abc");
+  assert.equal(s.sdk.seen.at(-1).headers["x-other"], undefined);
 });
 
 test("an admitted principal that names no registered person is served but acts as no one, never as the configured person", async (t) => {

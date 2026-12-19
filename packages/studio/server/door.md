@@ -102,7 +102,8 @@ The principal is the contract's, `{ email?, workspace?, access?, exp?, session?,
 `install` returns (`transformShell`, `place`, `onHealth`, `child`) is used by the SDK only.
 
 The UI host forwards the apps' requests and sockets to the SDK on loopback. Those reach your door a second time with a
-loopback `Host` and the browser's `Origin`, `Cookie` and `Authorization`, so decide by the credentials, not the
+loopback `Host` and the browser's `Origin`, `Cookie`, `Authorization` and `x-openrig-signin` (a signed pass a sign-in proxy in front of
+the machine adds), so decide by the credentials, not the
 `Host`. A `Set-Cookie` from the SDK's answer isn't passed on; set cookies from the UI host's call.
 
 ### No shell Terminal behind a door

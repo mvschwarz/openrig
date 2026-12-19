@@ -3767,8 +3767,10 @@ export const SDK_PATH = /^\/(team\/|terminal\/|surfaces\/[A-Za-z0-9._-]+\.html|v
 // Request headers a forward may carry: plain request metadata only. x-openrig-conversation is a conversation key, not an identity.
 export const SDK_FORWARD = ["accept", "accept-language", "content-type", "range", "if-none-match", "if-modified-since", "origin", "x-openrig-conversation"];
 // Behind a door the SDK loads the same door and asks it again (contract/server-hooks.md), so the credentials a door reads go on too: the
-// browser's cookie and Authorization, nothing else. Without a door, never: the loopback SDK takes no one's credentials.
-export const SDK_DOOR_FORWARD = Object.freeze([...SDK_FORWARD, "cookie", "authorization"]);
+// browser's cookie and Authorization, and x-openrig-signin (the signed pass a sign-in proxy in front of the machine adds, in the SDK's
+// public sign-in contract), nothing else. Without a door, never: the loopback SDK takes no one's credentials.
+export const DOOR_CREDENTIALS = Object.freeze(["cookie", "authorization", "x-openrig-signin"]);
+export const SDK_DOOR_FORWARD = Object.freeze([...SDK_FORWARD, ...DOOR_CREDENTIALS]);
 /** Headers for a forward, from an allowlist: one string value per allowed name (a repeated header is dropped, never joined). */
 export function forwardHeaders(req, allow) {
   const out = {}, distinct = req.headersDistinct || {};
@@ -3855,8 +3857,8 @@ function sdkSocket(cfg, wsPath, connect, whoIs) {
     const key = String(req.headers["sec-websocket-key"] ?? ""); if (!/^[A-Za-z0-9+/=]{16,40}$/.test(key)) return refuse(socket, 400, "Bad Request");
     const origin = typeof req.headers.origin === "string" ? req.headers.origin : "";
     const proto = typeof req.headers["sec-websocket-protocol"] === "string" && /^[A-Za-z0-9 ,._-]{1,200}$/.test(req.headers["sec-websocket-protocol"]) ? req.headers["sec-websocket-protocol"] : "";
-    // Behind a door, the SDK asks the same door about this socket: its cookie and Authorization go on (one value each, as for requests).
-    const creds = cfg.door ? Object.entries(forwardHeaders(req, ["cookie", "authorization"])).map(([k, v]) => `${k}: ${v}\r\n`).join("") : "";
+    // Behind a door, the SDK asks the same door about this socket: its credentials go on (DOOR_CREDENTIALS, one value each, as for requests).
+    const creds = cfg.door ? Object.entries(forwardHeaders(req, DOOR_CREDENTIALS)).map(([k, v]) => `${k}: ${v}\r\n`).join("") : "";
     if (socket.destroyed) return;
     const d = new URL(cfg.sdkRuntime);
     const up = connect(Number(d.port || 80), d.hostname);
