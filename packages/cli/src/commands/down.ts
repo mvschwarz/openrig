@@ -170,7 +170,8 @@ goes even if someone edited it. rig up <rig> --existing puts the guidance back.
 Before stopping, rig down also shows (on stderr, never in --json) what still depends on the rig's seats: open rows
 routed or addressed to them, the receiving agent, rows handed on in the last hour, and escalations that go to them
 or have no single owner, each with a possible action. It only reports: the stop, its standard output and its exit
-code are the same whether or not that report can be read (one stderr line says when it couldn't be). rig doctor shows the same for every stopped seat.
+code are the same whether or not that report can be read (one stderr line says when it couldn't be). rig doctor
+shows the same for every stopped seat.
 When your resolved seat belongs to this rig, confirm before stopping it. Without a terminal,
 the command warns and exits without stopping; re-run with --yes to confirm explicitly.`);
   const getDepsF = (): DownDeps => depsOverride ?? { lifecycleDeps: realDeps(), clientFactory: (url: string) => new DaemonClient(url) };
