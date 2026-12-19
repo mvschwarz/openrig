@@ -99,13 +99,15 @@ The principal is the contract's, `{ email?, workspace?, access?, exp?, session?,
   `4001` and the reason `sign-in expired`.
 - **`sessions`** `{ register(session, onClose) -> unregister }` lets your door end a live connection when a sign-in
   ends: call `onClose({ code, reason })`. The connection gets a close frame with that code (`4000`-`4999`; any other
-  is sent as `4000`) and reason (printable ASCII, at most 120 characters; none is sent as `session ended`). Every later request is asked again, so a door
-  that starts refusing refuses the next one too.
-- **How a connection closes:** the UI host passes a socket's bytes through as they come, so it sends the close frame
-  between two of the frames it is passing on, then ends the connection. If no gap between frames comes within 2 seconds,
-  the connection is closed without a close frame. After the close frame, the browser has 2 seconds to hang up before
-  the connection is dropped. A connection whose upgrade hasn't been answered yet is closed outright, since there is no
-  WebSocket to close.
+  is sent as `4000`) and reason (printable ASCII, at most 120 characters; none, or one that can't be read, is sent as
+  `session ended`). Every later request is asked again, so a door that starts refusing refuses the next one too.
+- **How a connection closes:** from the moment it is closed (at `exp`, or your `onClose`), nothing more the browser
+  sends reaches the app or agent behind it; the UI host still reads the browser's bytes so it can take its close and
+  hang-up, and drops them. The UI host passes a socket's bytes through as they come, so it sends the close frame between
+  two of the frames it is passing on, then ends the connection. A frame under way with more than 64 KiB still to come
+  isn't waited for. Within 2 seconds of the close, if the frame under way hasn't finished or the browser hasn't hung up
+  after the close frame, the connection is dropped (without a close frame, if none went yet). A connection whose upgrade
+  hasn't been answered yet is closed outright, since there is no WebSocket to close.
 
 While your sign-in's issuer can't be reached, a door that checks each sign-in with it may keep admitting a person it
 last saw signed in, until the principal's `exp`. So a sign-out, or a removal by the machine's owner, that happens during

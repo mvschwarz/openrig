@@ -242,14 +242,20 @@ test("a session that ends mid-frame: the upstream's frame under way finishes, th
   globalThis.__door = {};
 });
 
+// A connected pair of sockets on a real port (the server side may stay half-open, as an upgraded socket may), and holdSession on the server side
+// with a session the test ends itself.
+const pair = () => new Promise((resolve) => {
+  let client;
+  const srv = net.createServer({ allowHalfOpen: true }, (server) => { sockets.add(server); srv.close(); resolve({ server, client }); });
+  srv.listen(0, "127.0.0.1", () => { client = net.connect(srv.address().port, "127.0.0.1"); client.on("error", () => {}); sockets.add(client); });
+});
+const held = (server, graceMs = 100) => { let end; assert.equal(holdSession(server, { sessions: { register: (_id, onClose) => { end = onClose; return () => {}; } } }, Date.now, { graceMs }), true); return (why) => end(why); };
+const WS_HEAD = "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\n\r\n";
+// A browser's text frame (masked, as a browser sends it): "ls".
+const TYPED = Buffer.from([0x81, 0x80 | 2, 0, 0, 0, 0, 0x6c, 0x73]);
+
 test("holdSession: before the upgrade is answered it closes outright; a code outside 4000-4999 is 4000; no boundary in the grace, it closes anyway", async () => {
-  const pair = () => new Promise((resolve) => {
-    let client;
-    const srv = net.createServer({ allowHalfOpen: true }, (server) => { sockets.add(server); srv.close(); resolve({ server, client }); });
-    srv.listen(0, "127.0.0.1", () => { client = net.connect(srv.address().port, "127.0.0.1"); sockets.add(client); });
-  });
-  const held = (server) => { let end; assert.equal(holdSession(server, { sessions: { register: (_id, onClose) => { end = onClose; return () => {}; } } }, Date.now, { graceMs: 100 }), true); return (why) => end(why); };
-  const head = "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\n\r\n";
+  const head = WS_HEAD;
   // No 101 written yet: no WebSocket to frame.
   const a = await pair(), aGot = received(a.client);
   held(a.server)({ code: 4003, reason: "x" });
@@ -264,6 +270,84 @@ test("holdSession: before the upgrade is answered it closes outright; a code out
   c.server.write(head); c.server.write(Buffer.from([0x82, 10, 1, 2]));
   endC({ code: 4003, reason: "x" });
   assert.deepEqual(await cGot, Buffer.concat([Buffer.from(head, "latin1"), Buffer.from([0x82, 10, 1, 2])]));
+});
+
+test("a session ends: from that moment nothing the browser sends reaches the upstream, even a browser that ignores the close frame and keeps typing", async (t) => {
+  const sessions = new Map();
+  globalThis.__door = { principal: { session: "sess-3", sessions: { register: (id, onClose) => { sessions.set(id, onClose); return () => sessions.delete(id); } } } };
+  const s = await studio(t, { door: doorFile("cookie") });
+  // A browser that stays half-open: it never hangs up on its own.
+  const c = net.connect({ port: s.port, host: "127.0.0.1", allowHalfOpen: true }); sockets.add(c); c.on("error", () => {});
+  await new Promise((r) => c.once("connect", r));
+  c.write(`GET /team/ws HTTP/1.1\r\nHost: 127.0.0.1:${s.port}\r\nOrigin: http://127.0.0.1:${s.port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\ncookie: s=ada\r\n\r\n`);
+  let head = ""; await new Promise((r) => { const on = (d) => { head += d; if (head.includes("\r\n\r\n")) { c.off("data", on); r(); } }; c.on("data", on); });
+  assert.match(head, /^HTTP\/1\.1 101/);
+  const up = s.sdk.upstreams.at(-1);
+  // Before the session ends, typing reaches the upstream.
+  const first = new Promise((r) => up.once("data", r));
+  c.write(TYPED);
+  assert.deepEqual(await first, TYPED);
+  let after = 0, endedAt = 0; up.on("data", (d) => { if (endedAt) after += d.length; });
+  const got = received(c, 4000);
+  endedAt = Date.now(); sessions.get("sess-3")({ code: 4003, reason: "signed out" });
+  const typing = setInterval(() => { if (!c.destroyed) c.write(TYPED); }, 50);
+  t.after(() => clearInterval(typing));
+  assert.deepEqual(await got, frame(4003, "signed out"), "the close frame, then the end");
+  assert.equal(await closed(c, 3500), true, "dropped at the deadline, since it never hung up");
+  clearInterval(typing);
+  const ms = Date.now() - endedAt;
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(after, 0, "no byte from the browser reached the upstream after the session ended");
+  assert.ok(ms < 2800, `one deadline from the close request, not two (closed after ${ms} ms)`);
+  globalThis.__door = {};
+});
+
+test("holdSession: the browser's bytes stop at the close request, and the socket goes at one deadline from it, even mid-frame", async () => {
+  // The browser's side piped to an upstream stand-in, as the host does; the upstream's frame stalls mid-way.
+  const p = await pair(), end = held(p.server, 300);
+  let toUp = 0, closedAt = 0;
+  const upstream = new (await import("node:stream")).Writable({ write(chunk, _enc, cb) { toUp += chunk.length; cb(); } });
+  p.server.pipe(upstream);
+  p.server.write(WS_HEAD); p.server.write(Buffer.from([0x82, 100, 1, 2]));
+  p.client.write(TYPED);
+  for (let i = 0; i < 100 && toUp < TYPED.length; i++) await new Promise((r) => setTimeout(r, 10));
+  assert.equal(toUp, TYPED.length, "passed on before the close");
+  const at = Date.now();
+  end({ code: 4003, reason: "x" });
+  p.server.once("close", () => { closedAt = Date.now(); });
+  const typing = setInterval(() => { if (!p.client.destroyed) p.client.write(TYPED); }, 20);
+  assert.equal(await closed(p.server, 2000), true);
+  clearInterval(typing);
+  assert.equal(toUp, TYPED.length, "nothing after the close request");
+  assert.ok(closedAt - at < 550, `closed ${closedAt - at} ms after the close request (grace 300), once`);
+});
+
+test("holdSession: a long frame under way isn't waited for; an onClose reason that can't be read still closes; a 101 with no reason phrase is a WebSocket", async () => {
+  // A frame of 2^62 bytes under way at the close: destroyed at once, nothing more of it goes out, and no close frame inside it.
+  const a = await pair(), endA = held(a.server, 1000), aGot = received(a.client);
+  const huge = Buffer.from([0x82, 127, 0x40, 0, 0, 0, 0, 0, 0, 0]);
+  a.server.write(WS_HEAD); a.server.write(Buffer.concat([huge, Buffer.alloc(16)]));
+  const at = Date.now();
+  endA({ code: 4003, reason: "x" });
+  a.server.write(Buffer.alloc(1024));
+  assert.deepEqual(await aGot, Buffer.concat([Buffer.from(WS_HEAD, "latin1"), huge, Buffer.alloc(16)]));
+  assert.ok(Date.now() - at < 500, "at once, not at the deadline");
+  // The same, when the long frame's header only arrives after the close: its bytes are dropped, not sent.
+  const b = await pair(), endB = held(b.server, 1000), bGot = received(b.client);
+  b.server.write(WS_HEAD); b.server.write(Buffer.from([0x82]));
+  endB({ code: 4003, reason: "x" });
+  b.server.write(Buffer.concat([huge.subarray(1), Buffer.alloc(4096)]));
+  assert.deepEqual(await bGot, Buffer.concat([Buffer.from(WS_HEAD, "latin1"), Buffer.from([0x82])]));
+  // A code getter and a reason that throw: 4000, "session ended".
+  const c = await pair(), endC = held(c.server), cGot = received(c.client);
+  c.server.write(WS_HEAD);
+  endC({ get code() { throw new Error("no"); }, reason: { toString() { throw new Error("no"); } } });
+  assert.deepEqual(await cGot, Buffer.concat([Buffer.from(WS_HEAD, "latin1"), frame(4000, "session ended")]));
+  // "HTTP/1.1 101" followed directly by the line end.
+  const d = await pair(), endD = held(d.server), dGot = received(d.client);
+  d.server.write("HTTP/1.1 101\r\nupgrade: websocket\r\n\r\n");
+  endD({ code: 4002, reason: "y" });
+  assert.deepEqual(await dGot, Buffer.concat([Buffer.from("HTTP/1.1 101\r\nupgrade: websocket\r\n\r\n", "latin1"), frame(4002, "y")]));
 });
 
 test("holdSession: a principal with neither exp nor sessions keeps the connection; a bad exp or a throwing register refuses", () => {

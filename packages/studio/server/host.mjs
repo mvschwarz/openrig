@@ -460,8 +460,9 @@ export function admitUpgrade(door, req, socket, head, ms = DOOR_TIMEOUT_MS) {
 }
 /** Keeps an admitted live connection only while the principal's sign-in lasts, as the contract's tunnels do: closed at `exp` (seconds)
  *  with close code 4001, and when `sessions.register(session, onClose)` calls onClose({ code, reason }) with that code (4000-4999) and
- *  reason (its unregister runs when the connection ends). The close frame goes in between two of the upstream's frames, then the
- *  connection ends (ws-close.mjs); one that ends before its upgrade is answered is closed outright. False when it may not open at all:
+ *  reason (its unregister runs when the connection ends). From that moment the browser's bytes no longer reach the upstream; the close
+ *  frame goes in between two of the upstream's frames, then the connection ends (ws-close.mjs); one that ends before its upgrade is
+ *  answered is closed outright. False when it may not open at all:
  *  `exp` already past or not a number, or a register that throws. A principal with neither keeps the connection as before. */
 export function holdSession(socket, principal, now = Date.now, { graceMs } = {}) {
   const hasExp = principal?.exp !== undefined && principal?.exp !== null;
