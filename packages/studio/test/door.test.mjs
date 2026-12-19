@@ -328,3 +328,90 @@ test("behind a door, the host's Sign in read carries the person's credentials, a
   assert.equal(seen[1].cookie, undefined);
   assert.deepEqual([...DOOR_CREDENTIALS], ["cookie", "authorization", "x-openrig-signin"]);
 });
+
+// A conversation backend that records the viewer each call reached it with, and answers as box-chat does: a send is made as the
+// viewer's verified person (viewer.human.address), else the configured caller; a read's viewer.address is who this viewer's sends are made as.
+function recordingChat() {
+  const seen = [];
+  const agent = { key: "agent-b", seat: "dev-qa@team", runtime: "codex", logicalId: "build.qa", available: true, conversation: "c-2", state: "running" };
+  const handle = async (req, verb) => {
+    const viewer = JSON.parse(JSON.stringify(req.viewer));
+    seen.push({ verb, method: req.method, viewer });
+    if (verb === "roster") return [200, { groups: [{ agents: [agent] }] }];
+    const address = viewer.human?.address ?? (viewer.localPrimary ? "owner@team" : undefined);
+    const who = { ...(viewer.human ? { human: viewer.human } : {}), ...(address ? { address } : {}) };
+    if (req.method === "POST") return [200, { delivery: "delivered", author: viewer.human?.address ?? "owner@team", viewer: who }];
+    return [200, { viewer: who, messages: [{ from: "user", text: "from ada", by: "ada@external" }, { from: "user", text: "from the owner", by: "owner@external" }, { from: "agent", text: "ok" }] }];
+  };
+  return { seen, handle };
+}
+async function talkStudio(t, extra = {}) {
+  const core = fakeCore(), chat = recordingChat();
+  const cfg = { port: 0, daemon: "http://daemon.invalid", bearer: "op-token", owner: { name: "Owner" }, person: "owner", customer: "owner@team", writes: true, roots: {}, apps: [], origins: [], doorTimeoutMs: 300, ...extra };
+  const h = await createHost(cfg, { boxChat: chat, fetchImpl: core.fetchImpl });
+  const asLocal = (fn) => (req, ...rest) => { req.openrigLocal = true; return fn(req, ...rest); };
+  const s = attachHost(tracked(http.createServer()), Object.assign(asLocal(h), { upgrade: asLocal(h.upgrade), door: h.door }));
+  await new Promise((r) => s.listen(0, "127.0.0.1", r)); t.after(() => { s.closeAllConnections?.(); s.close(); });
+  cfg.port = s.address().port;
+  const origin = `http://127.0.0.1:${cfg.port}`, agentPath = `${origin}/api/studio/agents/${encodeURIComponent("dev-qa@team")}`;
+  const send = (headers = {}) => fetch(`${agentPath}/send`, { method: "POST", headers: { "content-type": "application/json", origin, ...headers }, body: JSON.stringify({ text: "hello" }) });
+  const read = (headers = {}) => fetch(`${agentPath}/conversation`, { headers });
+  return { chat, send, read };
+}
+
+test("behind a door, a colleague's message to an agent goes as them, never as the machine's configured caller, and only their own sends read 'You'", async (t) => {
+  globalThis.__door = {};
+  const s = await talkStudio(t, { door: doorFile("cookie") });
+  const r = await s.send(SIGNED_IN);
+  assert.equal(r.status, 200, await r.clone().text());
+  assert.equal((await r.json()).delivered, true);
+  const sent = s.chat.seen.find((x) => x.method === "POST");
+  assert.notEqual(sent.viewer.localPrimary, true, "not the local page's trusted caller");
+  assert.equal(sent.viewer.human?.address, "ada@external", "box-chat gets Ada as the sender");
+  assert.equal(sent.viewer.email, "ada@example.test");
+  // The read is made as Ada too: her own send reads "You", another person's reads by name.
+  const c = await (await s.read(SIGNED_IN)).json();
+  const read = s.chat.seen.filter((x) => x.method === "GET" && x.verb === "agent-b").at(-1);
+  assert.notEqual(read.viewer.localPrimary, true);
+  assert.equal(read.viewer.human?.address, "ada@external");
+  const mine = c.messages.find((m) => m.text === "from ada"), theirs = c.messages.find((m) => m.text === "from the owner");
+  assert.equal(mine.by, "you");
+  assert.notEqual(theirs.by, "you"); assert.equal(theirs.byName, "Owner");
+});
+
+test("behind a door, someone with no registered person sends nothing (never as the configured caller), and no send reads 'You'", async (t) => {
+  for (const principal of [{ person: "stranger" }, { person: undefined, email: "visitor@example.test" }]) {
+    globalThis.__door = { principal };
+    const s = await talkStudio(t, { door: doorFile("cookie") });
+    const r = await s.send(SIGNED_IN);
+    assert.equal(r.status, 409, JSON.stringify(principal));
+    assert.match((await r.json()).why, /isn't linked|hasn't linked/);
+    assert.equal(s.chat.seen.filter((x) => x.method === "POST").length, 0, "nothing reached the conversation backend");
+    const c = await (await s.read(SIGNED_IN)).json();
+    assert.ok(c.messages.every((m) => m.by !== "you"), JSON.stringify(c.messages));
+  }
+  globalThis.__door = {};
+});
+
+test("without a door, a message to an agent is this computer's owner on its own page, exactly as before", async (t) => {
+  const s = await talkStudio(t);
+  const r = await s.send();
+  assert.equal(r.status, 200, await r.clone().text());
+  const sent = s.chat.seen.find((x) => x.method === "POST");
+  assert.deepEqual(sent.viewer, { admitted: true, owner: true, name: "Owner", email: null, localPrimary: true });
+  await (await s.read()).json();
+  const read = s.chat.seen.filter((x) => x.method === "GET" && x.verb === "agent-b").at(-1);
+  assert.deepEqual(read.viewer, { admitted: true, owner: true, name: "Owner", email: null, localPrimary: true });
+});
+
+test("behind a door, the Viewing as pick never decides who a write goes as", async () => {
+  const { writerFor } = await import("../server/places/needs.mjs");
+  const { senderOf } = await import("../server/places/library.mjs");
+  const viewed = { entityId: "ada", name: "Ada" };
+  assert.equal(writerFor({ actor: null, person: viewed }), "ada@external", "on this computer, the viewed person (unchanged)");
+  assert.equal(writerFor({ actor: null, person: viewed, door: true }), "human@host");
+  assert.equal(writerFor({ actor: null, person: viewed, door: true }, { for: { address: "sam@external" } }), "sam@external", "the item's own person");
+  const v = { entityId: "ada", viewEntityId: "ada", actorEntityId: null, actorSession: null, people: [{ id: "ada", name: "Ada" }] };
+  assert.equal(senderOf({ ...v, actorLocal: false, admittedEmail: "visitor@example.test" }).actor, "human@host");
+  assert.equal(senderOf({ ...v, actorLocal: false, admittedEmail: "visitor@example.test" }).actedBy, "visitor@example.test");
+});

@@ -87,12 +87,23 @@ The principal is the contract's, `{ email?, workspace?, access?, exp?, session?,
 - **`person`** is who acts: the id of a person registered with OpenRig on this machine (`rig gateway human`), as the
   people list shows it. Your door maps its own sign-in to that id. In the UI host, every write is made as that person.
 - **`email`** is for log lines. It names who acts only when no `person` is given and a registered person carries that
-  email. A principal that names no registered person is admitted but acts as no one: its writes name no person, and
-  never the machine's configured person instead.
+  email.
+- **A principal that names no registered person** is admitted but has no person of its own. Its writes never go as the
+  machine's configured person, and never as the person picked in Viewing as (that pick is a view). A Restart or Remove
+  names no one, and a message to one of this machine's agents isn't sent until the person is registered. Where a write
+  must be recorded as someone, it goes as the person it's for (an answer to a Needs you item, "for" that person), or
+  else as the machine's unattributed person, `human@host` (a message to an agent on a paired machine, for one), with
+  the principal's `email` recorded beside it as who acted. A person your door has just registered acts as themselves
+  within a few seconds.
 - **`exp`** (seconds since the epoch) closes the principal's open live connections when it passes.
 - **`sessions`** `{ register(session, onClose) -> unregister }` lets your door end a live connection when a sign-in
   ends: call `onClose()`. Every later request is asked again, so a door that starts refusing refuses the next one too.
   The UI host closes the connection outright; it doesn't send a close frame of its own.
+
+While your sign-in's issuer can't be reached, a door that checks each sign-in with it may keep admitting a person it
+last saw signed in, until the principal's `exp`. So a sign-out, or a removal by the machine's owner, that happens during
+the outage takes effect only when the issuer answers again or the pass expires, whichever comes first. If you need a
+removal to reach running machines without the issuer, arrange that separately.
 
 ### In each process
 

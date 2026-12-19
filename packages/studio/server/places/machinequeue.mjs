@@ -42,9 +42,10 @@ const when = (v) => { const t = typeof v === "number" ? v : Date.parse(String(v 
 /** The viewer's own person id (the bare entity id their Asks go out under), so the page can say "From you". */
 const meOf = (v) => (typeof v?.actorEntityId === "string" && v.actorEntityId ? { me: v.actorEntityId } : {});
 /** Who a write goes as (needs.mjs's rule): the verified person, or the local desk's own seat; anyone else admitted (no person of their own
- *  here) writes as the viewed person, or Core's person at the terminal, never refused. */
+ *  here) writes as the viewed person, or Core's person at the terminal, never refused. Behind a door (actorLocal false) the view never
+ *  decides who acts: someone with no person writes as Core's person at the terminal, with who wrote it beside (actedByOf). */
 const actorOf = (v) => (v?.actorEntityId ? `${v.actorEntityId}@external` : v?.actorSession
-  || (typeof v?.entityId === "string" && v.entityId && !v.unattributed ? `${v.entityId}@external` : "human@host"));
+  || (v?.actorLocal !== false && typeof v?.entityId === "string" && v.entityId && !v.unattributed ? `${v.entityId}@external` : "human@host"));
 /** Who actually sent it when the write goes as someone else (carried in the request, so the other machine has it): the admitted person's
  *  verified email, or on the local route this computer's person (human@host); null when the write already goes as them. */
 export const actedByOf = (/** @type {any} */ v, /** @type {string} */ actor) => {

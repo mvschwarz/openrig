@@ -42,9 +42,10 @@ export const MAX_REPLY = 6000;
 // eslint-disable-next-line no-control-regex
 const VT = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*(\x07|\x1b\\)|[\x00-\x08\x0b-\x1f\x7f]/g;
 /** Who a write goes as (needs.mjs's rule): the verified person, or the local desk's own seat; anyone else admitted (no person of their own
- *  here) writes as the viewed person, or Core's person at the terminal, never refused. */
+ *  here) writes as the viewed person, or Core's person at the terminal, never refused. Behind a door (actorLocal false) the view never
+ *  decides who acts: someone with no person writes as Core's person at the terminal, with who wrote it beside (actedByOf). */
 const actorOf = (v) => (v?.actorEntityId ? `${v.actorEntityId}@external` : v?.actorSession
-  || (typeof v?.entityId === "string" && v.entityId && !v.unattributed ? `${v.entityId}@external` : "human@host"));
+  || (v?.actorLocal !== false && typeof v?.entityId === "string" && v.entityId && !v.unattributed ? `${v.entityId}@external` : "human@host"));
 /** Who actually sent it when the write goes as someone else (carried in the request, so the other machine has it): the admitted person's
  *  verified email, or on the local route this computer's person (human@host); null when the write already goes as them. */
 export const actedByOf = (/** @type {any} */ v, /** @type {string} */ actor) => {

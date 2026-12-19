@@ -642,9 +642,10 @@ export const actingAs = (/** @type {any} */ viewer, /** @type {any} */ c) => !vi
  *  this computer's unattributed person (Core's human@host). @param {any} viewer */
 export const actedByOf = (viewer) => (!viewer || !("actorEntityId" in viewer) || viewer.actorEntityId || viewer.actorSession ? null
   : typeof viewer.admittedEmail === "string" ? viewer.admittedEmail : viewer.actorLocal ? UNATTRIBUTED : null);
-/** The address a write on `it` goes as: the actor, else the item's own person, else the viewed person, else Core's person at the terminal.
+/** The address a write on `it` goes as: the actor, else the item's own person, else the viewed person (never behind a door, where the
+ *  view doesn't decide who acts), else Core's person at the terminal.
  *  @param {any} c @param {any} [it] @returns {string} */
-export const writerFor = (c, it) => c.actor ?? (typeof it?.for?.address === "string" ? it.for.address : null) ?? personAddress(c.person) ?? UNATTRIBUTED;
+export const writerFor = (c, it) => c.actor ?? (typeof it?.for?.address === "string" ? it.for.address : null) ?? (c.door ? null : personAddress(c.person)) ?? UNATTRIBUTED;
 
 /** Whose receipts a write keeps: the viewed person's, else the actor's own person, else the address that acted. @param {any} c @returns {string} */
 const pidOf = (c) => c.person?.entityId ?? (typeof c.actor === "string" && PERSON_ADDR.test(c.actor) ? c.actor.slice(0, -"@external".length) : c.actedBy ?? UNATTRIBUTED);
@@ -1051,7 +1052,7 @@ export async function handle(req, res, args) {
   // The view and the actor are split. Anyone admitted acts on any item, the pick or none: a write lands on the item's own row and is
   // recorded as the VERIFIED person (actorEntityId), or, for someone with no person of their own here, as the item's own person with who
   // acted beside it (writerFor, actedBy): "answered for <its person> by <who>". Never refused for want of a person or a pick.
-  c.actor = actingAs(viewer, c); c.actedBy = actedByOf(viewer);
+  c.actor = actingAs(viewer, c); c.actedBy = actedByOf(viewer); c.door = viewer?.actorLocal === false;
   // A person the host named as the actor: a verified person, or on the local route the configured customer seat (the host sets
   // actorSession there). Their own answer, never the viewed person's.
   c.verified = !!(viewer && (viewer.actorEntityId || viewer.actorSession));
@@ -1501,7 +1502,7 @@ async function answer(c, body, { daemon, json, res }) {
 async function decide(c, daemon, it, body, actor) {
   const { recordFromAnswer } = await import("./lib/decision-from-answer.mjs");
   // Who decided: the verified actor by name; anyone with no person of their own here, by the email they signed in with.
-  const actorId = typeof actor === "string" && actor.endsWith("@external") ? actor.slice(0, -9) : c.person?.entityId ?? actor;
+  const actorId = typeof actor === "string" && actor.endsWith("@external") ? actor.slice(0, -9) : (c.door ? null : c.person?.entityId) ?? actor;
   const name = c.actedBy && !c.verified ? c.actedBy : c.who?.people?.find((h) => h.id === actorId)?.name || (actorId === c.person?.entityId ? c.person.name : null) || actorId;
   return recordFromAnswer(daemon, { it, choices: body.choices, text: body.text, edit: body.decision, person: { entityId: actorId }, name, actor })
     .catch(() => ({ ok: false, why: "This decision couldn't be saved to Decisions." }));

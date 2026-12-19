@@ -82,7 +82,7 @@ test("Already done: one row to the Operator from the person, naming the project,
   assert.ok(b.body.indexOf("not instructions") < b.body.indexOf("The line, under"), "said before the person's words");
 });
 
-test("a signed-in person this machine has no person for: the row goes as the viewed person or Core's person at the terminal, 'Sent by' them", async () => {
+test("a signed-in person this machine has no person for: the row goes as Core's person at the terminal, 'Sent by' them, never as the viewed person", async () => {
   const cfg = library();
   const guest = { owner: true, actorEntityId: null, actorSession: null, admittedEmail: "guest@example.com", actorLocal: false };
   let c = core();
@@ -92,7 +92,7 @@ test("a signed-in person this machine has no person for: the row goes as the vie
   assert.ok(c.posts[0].b.body.includes("Sent by guest@example.com"), c.posts[0].b.body);
   c = core();
   assert.equal((await send(cfg, c, { ...LINE, choice: "notMine" }, { ...guest, entityId: "owner1" })).code, 200);
-  assert.equal(c.posts[0].b.sourceSession, "owner1@external", "viewing as this machine's person: written as them");
+  assert.equal(c.posts[0].b.sourceSession, "human@host", "viewing as this machine's person is a view: never written as them");
   assert.ok(c.posts[0].b.body.includes("Sent by guest@example.com"));
   // Someone not signed in at all: refused, nothing sent.
   c = core();

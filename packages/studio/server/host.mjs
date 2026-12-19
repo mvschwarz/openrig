@@ -1985,15 +1985,19 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // Who is who: with no sign-in, every request that reaches this host is this computer's owner on its own page. There's no verified
   // e-mail; the configured person or Core's only person stands for them.
   // personOf: who this request is shown as (the person pick is a VIEW and may set it). actorOf: who it acts as.
+  let doorMissAt = 0;
   const actorOf = async (req) => {
     // Behind a door, the acting person is the one it admitted, never the configured one: the registered person the principal names
     // (`person`, checked against Core's people list), else the registered person whose email is the principal's, else no one (the
     // request is still admitted; its writes name no person).
     if (theDoor) {
       const principal = req?.openrigPrincipal, person = principalPerson(principal), email = principalEmail(principal);
-      const list = person || email ? await humans() : null;
-      const h = (person ? list?.find((x) => x.id === person) : null)
+      const find = (list) => (person ? list?.find((x) => x.id === person) : null)
         ?? (email ? list?.find((x) => typeof x.email === "string" && x.email.trim().toLowerCase() === email) : null);
+      let h = person || email ? find(await humans()) : null;
+      // A person the door just registered isn't in the kept list yet: read Core's list again (at most every 5 s), so they act as
+      // themselves within moments rather than after the list's 30 s.
+      if (!h && person && Date.now() - doorMissAt > 5e3) { doorMissAt = Date.now(); humansCache.at = 0; h = find(await humans()); }
       return { id: h?.id ?? null, source: "door" };
     }
     const list = await humans();
@@ -2029,6 +2033,19 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   };
   const personId = async (req) => (await personOf(req)).id;
   const actorId = async (req) => (await actorOf(req)).id;
+  // Who a conversation send (and the read that marks "You") is made as. Without a door: this computer's owner on its own page, box-chat's
+  // trusted local caller (the configured customer seat). Behind a door: the admitted person as their own registered person, through
+  // box-chat's gate like any verified person, never the local caller; with no person, nothing is sent (never as the configured caller
+  // instead) and no send reads "You".
+  const NO_SENDER = "This machine hasn't linked your sign-in to a person yet, so nothing was sent. Try again in a moment; your text is kept.";
+  const asSender = async (req, viewer) => {
+    if (!theDoor) { viewer.email = null; viewer.localPrimary = true; return viewer; }
+    const email = principalEmail(req?.openrigPrincipal), id = (await actorOf(req).catch(() => null))?.id ?? null;
+    const h = id ? (await humans().catch(() => null))?.find((x) => x.id === id) : null;
+    viewer.email = email;
+    viewer.human = id ? { email, address: h?.address ?? `${id}@external`, label: h?.name ?? id } : { email, address: null, label: null, reason: NO_SENDER };
+    return viewer;
+  };
   // The place servers: server/places/<id>.mjs, loaded once; a missing file is simply no server for that place.
   const placeServer = new Map();
   const placeFor = async (id) => {
@@ -2086,8 +2103,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       // the human check, so their send goes as their own person; a link Core can't confirm right now (the check names no person, only a
       // reason) goes through the plain gate instead, as the customer seat with the e-mail as who typed, never refused. The local page
       // (no e-mail, as on every Studio without a sign-in) always takes the plain gate.
+      // Behind a door the host already names the admitted person (asSender): the door's mapping is who acts, never an email link here.
       const humanGate = async (/** @type {any} */ req) => {
-        if (!(wsGate && Object.hasOwn(cfg, "humanPrincipals") && linkedViewer(cfg.humanPrincipals, req.viewer))) return plainGate(req);
+        if (theDoor || !(wsGate && Object.hasOwn(cfg, "humanPrincipals") && linkedViewer(cfg.humanPrincipals, req.viewer))) return plainGate(req);
         const v = await wsGate(req);
         return v?.human && typeof v.human === "object" && !v.human.address && v.human.reason ? plainGate(req) : v;
       };
@@ -2095,7 +2113,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       // viewer's own sends ("You"). Each human check reads Core twice, and the page polls, so a read's check is kept 30 s per email.
       const readChecks = new Map();
       const readGate = async (req) => {
-        const k = String(req.viewer?.email ?? "").toLowerCase(), hit = readChecks.get(k);
+        const k = `${String(req.viewer?.email ?? "").toLowerCase()}\n${req.viewer?.human?.address ?? ""}`, hit = readChecks.get(k);
         if (hit && Date.now() - hit.at < 30e3) return { ...req.viewer, ...(hit.v.human ? { human: hit.v.human } : {}) };
         const v = await humanGate(req); readChecks.set(k, { at: Date.now(), v }); if (readChecks.size > 200) readChecks.delete(readChecks.keys().next().value);
         return v;
@@ -2117,6 +2135,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const CHAT_RUNTIMES = new Set(["claude-code", "codex"]);
   const call = async (viewer, verb, { headers = {}, method = "GET", body, rosterLookup } = {}) => {
     if (!chat) return [503, { reason: "Conversations aren't set up on this machine." }];
+    // Behind a door a send goes only as a person (asSender): box-chat would make one with no person as the configured caller.
+    if (theDoor && method === "POST" && !viewer?.human?.address) return [409, { result: "refused", reason: viewer?.human?.reason ?? NO_SENDER }];
     return chat.handle({ method, headers, viewer, socket: {} }, verb, body, rosterLookup ? { rosterLookup } : {});
   };
   const roster = async (viewer, rosterLookup) => {
@@ -2536,8 +2556,12 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   };
   // This viewer's send address, as box-chat answered it on their own reads; the wall's shared reads label "You" from it.
   const sendsAs = new Map();
-  // The one viewer here (no sign-in): "local".
-  const viewerKey = async (_req) => "local";
+  // The one viewer here (no sign-in): "local". Behind a door, each admitted person (none: no one's sends read "You").
+  const viewerKey = async (req) => {
+    if (!theDoor) return "local";
+    const id = (await actorOf(req).catch(() => null))?.id;
+    return id ? `person:${id}` : null;
+  };
   const labelsFor = async (key) => {
     let hs = null; try { hs = await humans(); } catch {}
     // A person's name by the address their sends are made as: Core's own address for them, or <entityId>@external.
@@ -3331,9 +3355,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const current = await signinCurrent(cfg, { fetchImpl, ...(cfg.door ? { creds: forwardHeaders(req, DOOR_CREDENTIALS) } : {}) });
         if (!(await signedInRuntimes(viewer, current)).yes.has(runtime)) return json(res, 200, { ok: true, relaunched: [], why: "not signed in yet" });
         const actor = (await actorOf(req).catch(() => null))?.id ?? null;
-        // The wake is a send, so it's attributed as Send's is: this computer's owner on its own page.
-        viewer.email = null;
-        viewer.localPrimary = true;
+        // The wake is a send, so it's attributed as Send's is (asSender).
+        await asSender(req, viewer);
         const attempt = signinAttempt(current, runtime);
         return json(res, 200, await relaunchWaiting(runtime, actor ? `${actor}@external` : null, viewer, attempt, current));
       }
@@ -3577,9 +3600,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         }
         if (what === "conversation") {
           // The read is made as the same caller the send is (box-chat answers with the address this viewer's sends are marked with), so
-          // the owner's own Studio sends read "You".
-          viewer.email = null;
-          viewer.localPrimary = true;
+          // the viewer's own Studio sends read "You" (asSender).
+          await asSender(req, viewer);
           let [code, c] = await call(viewer, a.key, { headers: { "x-openrig-conversation": a.conversation ?? "" }, ...named(a) });
           const b = await fresher(code); if (b) { a = b; [code, c] = await call(viewer, a.key, { headers: { "x-openrig-conversation": a.conversation ?? "" }, ...named(a) }); }
           // box-chat's can't-confirm answer carries terminal:true: its reason is the whole sentence, and the page offers the
@@ -3603,9 +3625,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           return json(res, 200, earlierAnswer(...await call(viewer, `${a.key}/earlier/${sid}`, named(a))));
         }
         if (what === "send" && req.method === "POST") {
-          // Attribution: this computer's owner on its own page (the configured customer caller); the browser's person pick is a view.
-          viewer.email = null;
-          viewer.localPrimary = true;
+          // Attribution (asSender): this computer's owner on its own page (the configured customer caller), or behind a door the admitted
+          // person; the browser's person pick is a view.
+          await asSender(req, viewer);
+          if (theDoor && !viewer.human?.address) return json(res, 409, { ok: false, why: viewer.human?.reason ?? NO_SENDER });
           let b; try { b = JSON.parse(await readBody(req) || "{}"); } catch { return json(res, 400, { ok: false, why: "Not a valid message." }); }
           const text = String(b.text ?? "").trim(); if (!text) return json(res, 400, { ok: false, why: "Write a message first." });
           // "Ask about this": one reference line the agent can act on, then the person's words; no new thread.

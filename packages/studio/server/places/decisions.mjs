@@ -146,7 +146,7 @@ export async function handle(req, res, args) {
   // As Needs you's answer: the page names the view it showed, and a write naming another (an old page after a switch) is redrawn, never
   // assumed to be the current view.
   if ((body?.viewKey ?? null) !== (person?.entityId ?? null)) return json(res, 409, { ok: false, outcome: "changed", why: "Who you're viewing as changed since this page loaded, so nothing was done." });
-  const c = { person, actor: actingAs(viewer, { person }), actedBy: actedByOf(viewer) };
+  const c = { person, actor: actingAs(viewer, { person }), actedBy: actedByOf(viewer), door: viewer?.actorLocal === false };
   const actor = writerFor(c);
   const name = nameOf(viewer, person, c.actedBy), actorId = actorIdOf(viewer, person, actor);
 
@@ -224,7 +224,7 @@ export async function handle(req, res, args) {
 
 /** Who decided, as an id: the verified actor's when the host sent the split, else the viewed person's (a Change once recorded the
  *  VIEWED person's id beside the actor's name), else the address it was written as. */
-function actorIdOf(viewer, person, actor) { return viewer?.actorEntityId || person?.entityId || actor; }
+function actorIdOf(viewer, person, actor) { return viewer?.actorEntityId || (viewer?.actorLocal === false ? null : person?.entityId) || actor; }   // behind a door the view never acts
 /** Who decided: the verified actor's name when the host sent the split; someone with no person of their own here, by the email they
  *  signed in with; else the viewed person's. */
 function nameOf(viewer, person, actedBy) {
