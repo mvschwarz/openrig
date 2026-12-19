@@ -1051,7 +1051,10 @@ from a tmux pane, is left running: `rig down` names it with the commands to stop
 exits 2.
 Read `rig ps --nodes --rig <rig-name>` first so you can see who will stop;
 `rig down` also prints the rig's recorded agent sessions and their activity
-before stopping them.
+before stopping them, then what still depends on those seats: open rows routed or
+addressed to them, the receiving agent, and escalations that go to them, each with
+a possible action. That part only reports; the stop goes ahead either way, and
+`rig doctor` shows the same for seats already stopped ([edge types](edge-types.md)).
 For example, to stop starter:
 
 ```sh

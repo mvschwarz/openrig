@@ -71,6 +71,7 @@ import type { RigTeardownOrchestrator } from "./domain/rig-teardown.js";
 import { upRoutes } from "./routes/up.js";
 import { infoRoutes } from "./routes/info.js";
 import { downRoutes } from "./routes/down.js";
+import { routingDependenciesRoutes } from "./routes/routing-dependencies.js";
 import { kernelStatusRoutes } from "./routes/kernel-status.js";
 import { startupRoutes } from "./routes/startup.js";
 import type { TranscriptStore } from "./domain/transcript-store.js";
@@ -1003,6 +1004,7 @@ export function createApp(deps: AppDeps): Hono {
   app.route("/api/up", upRoutes);
   app.route("/api/info", infoRoutes());
   app.route("/api/down", downRoutes);
+  app.route("/api/routing-dependencies", routingDependenciesRoutes);
   app.route("/api/kernel", kernelStatusRoutes);
   app.route("/api/startup", startupRoutes);
   app.route("/api/transcripts", transcriptRoutes());
