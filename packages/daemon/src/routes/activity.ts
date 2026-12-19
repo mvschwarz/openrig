@@ -81,7 +81,7 @@ export function evidenceFromHookActivity(input: {
       ...(hookAgentId !== undefined ? { hookAgentId } : {}),
     }, needsInput: { count: 1, reason: "permission_prompt" } };
   }
-  // A runner's exit report clears what its last turn said: the seat is no longer at a prompt or mid-turn.
+  // An exit report clears what the last turn said: the seat is no longer at a prompt or mid-turn.
   if (input.activity.rawEvent === "Stop" && isRunnerExit(input.activity.rawSubtype, input.runtime, input.activity.communityRunner === true)) {
     return { ...base, activity: "unknown", needsInput: { count: 0, reason: null } };
   }
