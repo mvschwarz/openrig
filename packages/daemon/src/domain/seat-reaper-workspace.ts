@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
-import { lstatSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { lstatSync, realpathSync } from "node:fs";
+import { dirname } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
 
@@ -38,7 +38,15 @@ function isMissingRepositoryError(error: unknown): boolean {
 }
 
 function hasGitMetadataInAncestry(start: string): boolean {
-  let dir = resolve(start);
+  // Canonicalize first: a symlinked cwd must be walked along its physical
+  // ancestry, matching where Git looks for the repository (CodeRabbit major).
+  let dir: string;
+  try {
+    dir = realpathSync(start);
+  } catch {
+    // Cannot resolve the physical path; stay uncertain rather than skip.
+    return true;
+  }
   for (;;) {
     try {
       // lstat keeps a broken `.git` symlink visible as metadata that cannot be

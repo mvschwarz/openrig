@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
@@ -11,8 +11,13 @@ afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: 
 
 function repository() {
   const root = mkdtempSync(join(tmpdir(), "seat-reaper-git-")); roots.push(root);
+  // Match the production probe: inherited GIT_DIR/CEILING_* must not redirect
+  // fixture git commands at an outer repository.
+  const inherited = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+    !["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+      "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_CEILING_DIRECTORIES"].includes(key)));
   const git = (...args: string[]) => execFileSync("git", args, { cwd: root,
-    env: { ...process.env, GIT_MASTER: "1", GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.invalid",
+    env: { ...inherited, GIT_MASTER: "1", GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.invalid",
       GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@example.invalid" }, encoding: "utf8", stdio: "pipe" });
   git("init", "-b", "main"); writeFileSync(join(root, "tracked"), "one\n"); git("add", "tracked"); git("commit", "-m", "fixture");
   git("branch", "upstream"); git("config", "branch.main.remote", "."); git("config", "branch.main.merge", "refs/heads/upstream");
@@ -117,6 +122,19 @@ it("strips inherited GIT_CEILING_DIRECTORIES before probing a repository subdire
     if (saved === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
     else process.env.GIT_CEILING_DIRECTORIES = saved;
   }
+});
+
+// CodeRabbit major: a cwd supplied through a symlink must be canonicalized before
+// walking parents, otherwise the lexical walk misses the physical repository's
+// `.git` and a damaged repo is mistaken for a non-repo and skipped.
+it("walks the physical ancestry through a symlink cwd (#5092 review)", async () => {
+  const repo = repository();
+  mkdirSync(join(repo.root, "seat"), { recursive: true });
+  rmSync(join(repo.root, ".git", "HEAD"), { force: true });
+  const linkParent = mkdtempSync(join(tmpdir(), "seat-reaper-link-")); roots.push(linkParent);
+  const alias = join(linkParent, "alias");
+  symlinkSync(join(repo.root, "seat"), alias, "dir");
+  expect(await probeReapWorkspace([alias])).toBe("defer-probe-failed");
 });
 
 // #3836 review: inherited repo-location variables (GIT_DIR/GIT_WORK_TREE/…) can point the
