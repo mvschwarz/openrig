@@ -29,7 +29,7 @@ test("lined facts and the select: a rule under each fact; the select 30px on the
   assert.match(rule(".or-kv.lined > :is(dt, dd)"), /padding: 12px 0; box-shadow: var\(--or-edge-bottom\);/);
   assert.match(rule(".or-select"), /height: 30px;[\s\S]*box-shadow: var\(--or-edge\);[\s\S]*appearance: none;/);
   assert.doesNotMatch(rule(".or-select"), /url\(/, "the chevron is drawn in CSS, no image to load");
-  assert.match(css, /@media \(max-width: 767px\) \{ \.or-select, \.or-select\.lg, \.or-composer textarea \{ font-size: 16px; \} \}/);
+  assert.match(css, /@media \(max-width: 767px\) \{ \.or-select, \.or-select\.lg, \.or-composer textarea, \.or-cbox textarea \{ font-size: 16px; \} \}/);
   assert.match(rule(".or-searchbar > .or-select"), /margin-left: auto;/);
 });
 

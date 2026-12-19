@@ -316,10 +316,7 @@ function shell() {
   app.innerHTML = `<openrig-shell product="${PRODUCT}" home-href="/home" tools-label="${WORDS.sections}" switcher-label="${WORDS.switcher}" places-label="${WORDS.places}" no-network-label="${WORDS.noNetwork}" place-name="${esc(hereName())}">`
     + `<div slot="sidebar" class="vside"></div>${wipBand()}${updateBand()}<div class="vmain" tabindex="-1"></div>${drawerHtml(null)}</openrig-shell>`;
   sh = app.querySelector(":scope > openrig-shell");
-  // The icon-only strip's label shows beside its icon (studio.css): placed from the link, on hover or keyboard focus.
-  const tip = (/** @type {Event} */ e) => { const a = /** @type {HTMLElement | null} */ (/** @type {Element} */ (e.target)?.closest?.("[slot=tools]") ?? null); if (!a) return;
-    const r = a.getBoundingClientRect(); a.style.setProperty("--tip-x", `${Math.round(r.right + 8)}px`); a.style.setProperty("--tip-y", `${Math.round(r.top + r.height / 2)}px`); };
-  sh.addEventListener("pointerover", tip); sh.addEventListener("focusin", tip);
+  // The icon-only strip's label beside its icon is the kit shell's own (1.33.0).
   drawHeader(); drawExposed();   // an exposure read before the shell existed is drawn now
   return sh;
 }

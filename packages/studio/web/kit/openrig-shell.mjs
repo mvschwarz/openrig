@@ -7,7 +7,8 @@
 //   header:  [O mark + product name (slot "brand" replaces both)] [the network chooser] ............ [slot "help"] [slot "header-actions"]
 //   frame:   <nav> tool strip (slot "tools")  |  sidebar: <nav> holding slots "sidebar" and "rail"  |  <main> (default slot)
 //   drawer:  slot "drawer", after the frame: the consumer's own drawer element (e.g. the kit's <or-drawer>), which places itself.
-// The header is 52px, the tool strip 72 (an icon over an 11px label), the sidebar 256 (--or-topbar, --or-toolstrip, --or-sidebar). A
+// The header is 52px, the tool strip 44 (icons only; each label shows beside its icon on hover or focus; [tool-labels]: 72, an icon over an
+// 11px label), the sidebar 256 (--or-topbar, --or-toolstrip, --or-sidebar). A
 // region with nothing in it isn't drawn: no tools, no strip; nothing in the sidebar, no sidebar. The frame is full width; --ors-wrap caps it.
 //
 // ## Layout (narrow: below 760px of the element's own width; attribute `breakpoint` changes it)
@@ -105,9 +106,9 @@
 //     <a slot="places" href="/" aria-current="page">Example network</a>
 //     <hr slot="places">
 //     <a slot="places" href="https://network.example/">All networks</a>
-//     <a slot="tools" href="/" ><or-icon name="home" size="20"></or-icon>Home</a>
-//     <a slot="tools" href="/agents" aria-current="page"><or-icon name="agents" size="20"></or-icon>Agents</a>
-//     <a slot="tools" href="/needs"><or-icon name="needs-you" size="20"></or-icon>Needs you<span class="or-badge">2</span></a>
+//     <a slot="tools" href="/" ><or-icon name="home" size="20"></or-icon><span>Home</span></a>
+//     <a slot="tools" href="/agents" aria-current="page"><or-icon name="agents" size="20"></or-icon><span>Agents</span></a>
+//     <a slot="tools" href="/needs"><or-icon name="needs-you" size="20"></or-icon><span>Needs you</span><span class="or-badge">2</span></a>
 //     <div slot="sidebar">…a search field and the kit's .or-tree…</div>
 //     <or-drawer slot="drawer" mode="beside" …></or-drawer>
 //     <div id="studio">…the place's own content…</div>
@@ -145,7 +146,7 @@ const CSS = `
   --_cring: var(--or-control-ring, #34342f); --_cring-open: var(--or-control-ring-open, #4a4a42); --_ph: var(--or-placeholder, #8d8a82);
   --_pop: var(--or-popover, #1d1d1a); --_selected: var(--or-selected, #262622); --_sring: var(--or-selected-ring, #3d3d36);
   --_mark: var(--or-mark, #ffb84d);
-  --_sans: var(--or-sans, "Helvetica Neue", Helvetica, Arial, sans-serif);
+  --_sans: var(--or-sans, "Helvetica Neue", Helvetica, Arial, -apple-system, sans-serif);
   --_mono: var(--or-mono, "SF Mono", Menlo, monospace);
   --_s1: var(--or-space-1, 4px); --_s2: var(--or-space-2, 8px); --_s3: var(--or-space-3, 12px); --_s4: var(--or-space-4, 16px);
   --_s5: var(--or-space-5, 24px); --_s6: var(--or-space-6, 32px);
@@ -223,6 +224,11 @@ const CSS = `
 .ors-tools ::slotted(a:hover), .ors-tools ::slotted(button:hover) { background: var(--_nav); color: var(--_ink); }
 .ors-tools ::slotted([aria-current="page"]), .ors-tools ::slotted([aria-current="true"]) { background: var(--_nav); color: var(--_ink); }
 .ors-tools ::slotted([hidden]) { display: none !important; }
+/* 1.33.0 (one strip for Studio and the network): a wide screen's strip is icons only, 44px; each section's name shows beside
+   its icon on hover or keyboard focus (the link's label, a span after its icon, styled by components.css), placed by this element.
+   [tool-labels] keeps the 72px icon-over-label strip. A phone's bottom bar is unchanged. */
+:host(:not([narrow]):not([tool-labels])) .ors-tools { width: var(--or-toolstrip-compact, 44px); padding: 8px 4px; z-index: 20; }
+:host(:not([narrow]):not([tool-labels])) .ors-tools ::slotted(a), :host(:not([narrow]):not([tool-labels])) .ors-tools ::slotted(button) { min-height: 36px; padding: 8px 0; gap: 0; }
 .ors-more { display: none; }
 /* Narrow: the bottom bar: 64px on the page colour under a 1px line; each section an icon over its label, muted; the open
    one ink with a 2px bar above it. */
@@ -339,7 +345,7 @@ const Base = globalThis.HTMLElement ?? class {};
 export class OpenRigShell extends Base {
   static get observedAttributes() {
     return ["place-name", "place-kind", "place-label", "place-state", "no-network", "no-network-label", "product", "home-href", "home-label",
-      "rail-label", "tools-label", "more-label", "switcher-label", "places-label", "menu-label", "breakpoint", "narrow-menu", "places-open", "rail-open", "more-open"];
+      "rail-label", "tools-label", "more-label", "switcher-label", "places-label", "menu-label", "breakpoint", "narrow-menu", "places-open", "rail-open", "more-open", "tool-labels"];
   }
 
   constructor() {
@@ -401,6 +407,14 @@ export class OpenRigShell extends Base {
     $.home.addEventListener("click", (e) => this._intent(e, "home"));
     $.tools.addEventListener("click", (e) => { if (e.composedPath().some((n) => n !== $.more && ACTIVATES(n))) { this._intent(e, "tools"); if (this.hasAttribute("more-open")) this.toggleMore(false); } });
     for (const slot of [$.toolsSlot, $.railSlot, $.sidebarSlot, $.footSlot]) slot.addEventListener("slotchange", () => this._syncRegions());
+    // The icon-only strip's label is fixed beside its icon (so the strip's own scroll never clips it): placed from the link on hover or focus.
+    const tip = (/** @type {Event} */ e) => {
+      if (this.hasAttribute("narrow") || this.hasAttribute("tool-labels")) return;
+      const a = /** @type {HTMLElement | null} */ (/** @type {Element} */ (e.target)?.closest?.('[slot="tools"]') ?? null);
+      if (!a || a.parentElement !== this) return;
+      const r = a.getBoundingClientRect(); a.style.setProperty("--tip-x", `${Math.round(r.right + 8)}px`); a.style.setProperty("--tip-y", `${Math.round(r.top + r.height / 2)}px`);
+    };
+    this.addEventListener("pointerover", tip); this.addEventListener("focusin", tip);
     $.places.addEventListener("click", (e) => { if (e.composedPath().some(ACTIVATES)) { this._intent(e, "places"); this.closePlaces("activate"); } });
     $.rail.addEventListener("click", (e) => { if (e.composedPath().some(ACTIVATES)) { this._intent(e, "rail"); if (this.hasAttribute("narrow") && this.hasAttribute("rail-open")) this.toggleRail(false); } });
     $.foot.addEventListener("click", (e) => { if (e.composedPath().some(ACTIVATES)) { this._intent(e, "rail"); if (this.hasAttribute("narrow") && this.hasAttribute("rail-open")) this.toggleRail(false); } });

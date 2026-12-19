@@ -858,6 +858,18 @@ button.or-chip:focus-visible { outline: var(--or-focus); outline-offset: 2px; }
 openrig-shell > [slot="tools"] > .or-badge { position: absolute; top: 2px; right: 9px; }
 openrig-shell[narrow] > [slot="tools"] > .or-badge { top: 4px; right: auto; left: 50%; margin-left: 6px; }
 openrig-shell[narrow] > [slot="tools"] > or-icon > svg, openrig-shell[narrow] > [slot="tools"] > svg { width: 22px; height: 22px; }
+/* The label's place, set on the link by <openrig-shell> on hover or focus (1.33.2: declared here, so every var() the kit uses is its own). */
+openrig-shell > [slot="tools"] { --tip-x: -100vw; --tip-y: 0px; }
+/* 1.33.0: the icon-only strip (wide, no [tool-labels]): a section's label (the link's child after its icon, never its badge) shows beside the
+   icon on hover or keyboard focus, fixed where <openrig-shell> places it (--tip-x, --tip-y), so the strip's scrolling never clips it. */
+openrig-shell:not([narrow]):not([tool-labels]) > [slot="tools"] > :not(:first-child):not(.or-badge):not(.badge) { position: fixed; left: var(--tip-x);
+  top: var(--tip-y); z-index: 60; transform: translateY(-50%); padding: 4px 8px; border-radius: var(--or-radius-badge); background: var(--or-raised);
+  box-shadow: inset 0 0 0 1px var(--or-line), 0 6px 16px rgba(0, 0, 0, .35); color: var(--or-text); font: 500 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans);
+  white-space: nowrap; pointer-events: none; opacity: 0; transition: opacity .12s; }
+openrig-shell:not([narrow]):not([tool-labels]) > [slot="tools"]:hover > :not(:first-child):not(.or-badge):not(.badge),
+openrig-shell:not([narrow]):not([tool-labels]) > [slot="tools"]:focus-visible > :not(:first-child):not(.or-badge):not(.badge) { opacity: 1; }
+openrig-shell:not([narrow]):not([tool-labels]) > [slot="tools"] > .or-badge { top: 1px; right: 1px; }
+@media (prefers-reduced-motion: reduce) { openrig-shell > [slot="tools"] > * { transition: none; } }
 
 /* ---- A stacked table on a phone (1.10.0): inside the app the rows are 38px (33px .dense), and a td's height also held each of a .stack
    row's cells, which then overlapped. A stacked cell is as tall as its words. ---- */
@@ -882,6 +894,21 @@ openrig-shell[narrow] > [slot="tools"] > or-icon > svg, openrig-shell[narrow] > 
 .or-composer textarea { flex: 1; min-width: 0; min-height: 44px; margin: 0; background: var(--or-panel); }
 openrig-shell[narrow] .or-thread { padding: 12px 16px 20px; }
 openrig-shell[narrow] .or-composer { padding: 8px 12px; }
+/* 1.35.0: the chat box, Studio's: one rounded box, the text above a bar that holds an option (a checkbox), how to
+   send and Send. Enter sends, Shift+Enter is a new line (the page's own keys). The hint's words keep to one line; the bar wraps them first.
+   <form class="or-composer"><div class="or-cbox"><textarea rows="1" aria-label="Message lead"></textarea>
+     <div class="or-cbar"><span class="or-chint">Enter to send</span><button class="or-btn primary small">Send</button></div></div></form> */
+.or-cbox { display: flex; flex: 1; flex-direction: column; min-width: 0; border-radius: 12px; background: var(--or-panel); box-shadow: inset 0 0 0 1px var(--or-line);
+  transition: box-shadow .15s ease; }
+.or-cbox:focus-within { box-shadow: inset 0 0 0 1px var(--or-muted), 0 0 0 3px color-mix(in srgb, var(--or-signal) 18%, transparent); }
+.or-cbox textarea { flex: none; width: 100%; box-sizing: border-box; min-height: 44px; max-height: 240px; field-sizing: content; margin: 0; padding: 12px 16px 4px;
+  border: 0; border-radius: 12px 12px 0 0; background: none; box-shadow: none; resize: none; color: var(--or-text); font: 400 var(--or-body-size)/var(--or-body-lh) var(--or-sans); }
+.or-cbox textarea:focus, .or-cbox textarea:focus-visible { outline: none; box-shadow: none; }
+.or-cbar { display: flex; align-items: center; gap: 12px; padding: 4px 8px 8px 16px; }
+.or-cbar > .or-btn { flex: none; }
+.or-chint { margin-left: auto; min-width: 0; text-align: right; color: var(--or-placeholder); font-size: var(--or-meta-size); line-height: var(--or-meta-lh); }
+openrig-shell[narrow] .or-chint { display: none; }
+@media (prefers-reduced-motion: reduce) { .or-cbox { transition: none; } }
 
 /* ---- Lined facts (1.10.0, an agent's About): .or-kv.lined, each label and value on a row with a rule under it, no gap; the labels
    120-156px (96-112px on a phone). ---- */
@@ -909,6 +936,10 @@ openrig-shell[narrow] .or-kv.lined { grid-template-columns: minmax(96px, 112px) 
    (two classes) had won, so the chip took 3px 6px and the shell's line height, not the design's 4px 8px and 16px. */
 .or-chip.mono.or-agent-chip, .or-agent-chip { gap: 6px; padding: 4px 8px; letter-spacing: 0.1em; line-height: 16px; }
 .or-agent-chip > .or-dot { width: 6px; height: 6px; }
+/* 1.33.1: in an agent's page head the state reads as a dot and its words in sentence case, as Studio's head has since
+   kit 1.32.0 ("● Idle · 57 min"), never mono capitals in a box. The boards' cards keep the mono chip. */
+.or-agent-head .or-chip.mono.or-agent-chip { font-family: var(--or-sans); font-size: var(--or-meta-size); line-height: var(--or-meta-lh); text-transform: none;
+  letter-spacing: 0; background: none; box-shadow: none; padding-left: 0; padding-right: 0; color: var(--or-text-2); }
 .or-agent-sub { margin: 0; color: var(--or-muted); font: 400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans); }
 .or-agent-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
 .or-agent-tabs { padding: 0 28px; flex: none; }
@@ -936,7 +967,7 @@ openrig-shell[narrow] .or-agent-tabs > :is(a, button) { font-size: 14px; }
 .or-searchbar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--or-space-2) var(--or-space-3); }
 .or-searchbar > .or-search { flex: 1 1 160px; width: auto; max-width: 360px; margin: 0; }
 .or-searchbar > .or-select { margin-left: auto; }
-@media (max-width: 767px) { .or-select, .or-select.lg, .or-composer textarea { font-size: 16px; } }   /* under 16px, iOS zooms on focus (.lg too: its font-size outweighs the plain rule) */
+@media (max-width: 767px) { .or-select, .or-select.lg, .or-composer textarea, .or-cbox textarea { font-size: 16px; } }   /* under 16px, iOS zooms on focus (.lg too: its font-size outweighs the plain rule; the chat box's since 1.35.0) */
 
 /* ---- A chip that is a link (1.11.0, People's locations and agents): <a class="or-chip" href="…"><svg class="or-icon">…</svg>example-lead</a>.
    The chip's look, never an underline (the ring marks it as something to press); its leading icon or app mark at 14px. ---- */

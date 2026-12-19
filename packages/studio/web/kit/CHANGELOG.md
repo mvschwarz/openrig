@@ -7,6 +7,48 @@
 Each release has a version (VERSION) and a manifest of every file's sha256 (release.json). Consumers pin a version with `pin.mjs`, and
 their tests check that their copy equals the declared release.
 
+## 1.35.2 (2026-12-19)
+
+- **Arrows stay text on an iPhone (tokens.css, the app scope's `--or-sans`; openrig-shell.mjs):** iOS drew the ↗ in "Terminal ↗" and "Open in Claude ↗", and a ▶, as blue emoji
+  tiles, because none of the named fonts has them. The system font (`-apple-system`) now comes just before `sans-serif`, so it draws them
+  as plain glyphs; letters stay Helvetica Neue. Seen in the iOS 27.3 Simulator, where `font-variant-emoji` isn't
+  supported. The public tokens don't change.
+
+## 1.35.1 (2026-12-17)
+
+- The chat box's phone font rule joins the original one (`.or-select, .or-select.lg, .or-composer textarea, .or-cbox textarea`), with its
+  one comment (1.35.0 had split it). No visible change.
+
+## 1.35.0 (2026-12-17)
+
+- **The chat box (components.css `.or-cbox`, `.or-cbar`, `.or-chint`):** Studio's box for every conversation: one
+  rounded box, the text above a bar with an option, how to send ("Enter to send") and Send; a ring on focus. The network's agent page
+  takes it in place of the one-row `.or-composer` box and Send.
+
+## 1.34.0 (2026-12-17)
+
+- **Mistral's mark (logos.mjs, for Studio's Agents tab):** from LobeHub Icons 6.20.0 (the same tarball as the other LobeHub marks,
+  sha256 checked), Mistral's Mono in MARKS and its five-stripe Color in BRAND (#fa520f), paths unchanged. VS Code and T3 have no licensed
+  mark in either source set (Simple Icons 16.38.1 has VSCodium only; LobeHub has Microsoft's own mark, not VS Code's), so they keep the
+  letter tile; the header says so.
+
+## 1.33.2 (2026-12-17)
+
+- **The strip's label uses only the kit's own tokens:** its corner is `--or-radius-badge` (1.33.0 named a token the kit doesn't have) and its
+  place (`--tip-x`, `--tip-y`) is declared on the tool link, so every var() components.css uses is defined (a consumer's lint of the kit's var() names).
+
+## 1.33.1 (2026-12-17)
+
+- **An agent's page head says its state in words (components.css `.or-agent-head .or-agent-chip`):** a dot and sentence case
+  ("● Idle · 57 min"), as Studio's head has since kit 1.32.0, never mono capitals in a box. The boards' cards keep the mono chip.
+
+## 1.33.0 (2026-12-17)
+
+- **One tool strip for Studio and the network (openrig-shell.mjs, components.css):** on a wide screen the strip is icons only,
+  44px; each section's name shows beside its icon on hover or keyboard focus, placed by the shell so the strip's scroll never clips it. The
+  label is the link's child after its icon (a span), never its badge. `tool-labels` on `<openrig-shell>` keeps the 72px icon-over-label strip.
+  A phone's bottom bar is unchanged. Studio's own copy of this (studio.css, app.mjs) is removed.
+
 ## 1.32.0 (2026-12-16)
 
 - **Five kinds of agent, one rule (topology.mjs `placeOf`):** Chat agents (Claude, ChatGPT, Gemini, Grok, Mistral), Coding agents (Claude Code,
