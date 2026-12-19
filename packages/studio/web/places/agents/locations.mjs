@@ -35,7 +35,8 @@ export const LWORDS = Object.freeze({
   openInStudio: (/** @type {string} */ machine) => `Open in ${machine}'s Studio ↗`,
   /** "104 agents in 5 locations · 79 working now" */
   allSub: (/** @type {number} */ n, /** @type {number} */ l, /** @type {number} */ w) => `${n} agent${n === 1 ? "" : "s"} in ${l} location${l === 1 ? "" : "s"} · ${w} working now`,
-  needsLook: (/** @type {number} */ n) => `Needs a look · ${n}`, always: "always first, whatever location",
+  // The head says only the group and its count; why it comes first is its hover, not a line under the title.
+  needsLook: (/** @type {number} */ n) => `Needs a look · ${n}`, always: "Shown first, whatever the location",
   // The quiet group at the end.
   // The kernel is the person's own team: its rig's name, "Kernel (Manager)", and the one
   // teaching line, open on this browser's first look and folded after.
@@ -44,8 +45,9 @@ export const LWORDS = Object.freeze({
   kernelTeach: "They come with OpenRig. Add more agents, or whole teams, any time.",
   // All agents' one first action: the lead of the team with the most recent activity, or adding a team.
   // A local rig by the product's word for it, as the sidebar shows it ("the starter rig's lead"); a Hosted team by its own name.
+  // A team named with its own "Your" ("Your Advisor and Operator") isn't given a second one: "your Advisor and Operator team's lead".
   talkTo: (/** @type {string} */ name, /** @type {string} */ team, rig = false) => team === KERNEL_RIG ? `Talk to ${name} →` : rig ? `Talk to ${name}, the ${team} rig's lead →`
-    : `Talk to ${name}, your ${/\bteam$/i.test(team) ? `${team}'s` : `${team} team's`} lead →`,
+    : ((t) => `Talk to ${name}, your ${/\bteam$/i.test(t) ? `${t}'s` : `${t} team's`} lead →`)(team.replace(/^\s*your\s+/i, "")),
   addFirstTeam: "Add a team to get started →",
   offlineGroup: (/** @type {number} */ n) => `Offline · ${n}`, offlineSub: "Stopped on their machines, or disconnected for more than a day.",
   showAll: (/** @type {number} */ n) => `Show all ${n}`, openPage: "Open its page",
@@ -521,15 +523,27 @@ export function rowsIn(model, scope, pins = []) {
   return loc.rows.filter((r) => r.rig === scope.rig && r.pod === scope.pod);
 }
 
+/** The one way Agents matches what's typed into a search: the words, trimmed and in any case, inside the text. A test for a text, or null
+ *  when nothing is typed. @param {string} q */
+export function matcher(q) {
+  const w = String(q ?? "").trim().toLowerCase(); if (!w) return null;
+  return (/** @type {string} */ s) => String(s ?? "").toLowerCase().includes(w);
+}
+/** An agent a search finds: its name or its id (which holds its rig) holds the words. @param {(s: string) => boolean} hit @param {Row} r */
+export const seatHit = (hit, r) => hit(`${r.name} ${r.id}`);
 /** What a tree search finds: locations, rigs and seats whose name (or a seat's id) holds the words. @param {{ locations: Loc[] }} model @param {string} q */
 export function search(model, q) {
-  const w = String(q ?? "").trim().toLowerCase(); if (!w) return null;
-  const hit = (/** @type {string} */ s) => s.toLowerCase().includes(w);
+  const hit = matcher(q); if (!hit) return null;
   const out = [];
   for (const l of model.locations) {
     if (hit(`${l.name} ${l.sub}`)) out.push({ type: "loc", loc: l });
     for (const g of rigsOf(l.rows)) if (g.rig && hit(g.rig)) out.push({ type: "rig", loc: l, rig: g.rig, rows: g.rows });
-    for (const r of l.rows) if (hit(`${r.name} ${r.id}`)) out.push({ type: "seat", loc: l, row: r });
+    for (const r of l.rows) if (seatHit(hit, r)) out.push({ type: "seat", loc: l, row: r });
   }
   return out;
+}
+/** The agents of a list a search finds (the main view's search on a phone), in their order; all of them when nothing is typed.
+ *  @param {Row[]} rows @param {string} q */
+export function findRows(rows, q) {
+  const hit = matcher(q); return hit ? rows.filter((r) => seatHit(hit, r)) : rows;
 }

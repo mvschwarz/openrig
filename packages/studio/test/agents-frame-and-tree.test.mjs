@@ -175,7 +175,7 @@ test("Cards | Table | Graph switch by address; Cards first at Default; Smaller a
   assert.match(cards, /<div class="or-tabs segmented" role="group" aria-label="View"><a href="\/agents\?view=cards&amp;size=default" data-v2="cards" aria-current="page">Cards<\/a><a href="\/agents\?view=table" data-v2="table">Table<\/a><a href="\/agents\?view=graph" data-v2="graph">Graph<\/a><\/div>/);
   assert.match(cards, /aria-label="Card size"><a href="\/agents\?view=cards&amp;size=smaller" data-v2="smaller">Smaller<\/a><a href="[^"]*" data-v2="default" aria-current="page">Default<\/a>/, "Default first");
   assert.match(cards, /<div class="or-agent-cards ">/); assert.match(cards, /<article class="or-agent-card needs" data-agent="web-checker@desk">/);
-  assert.match(cards, /Needs a look · 1 <span>always first, whatever location<\/span>/);
+  assert.match(cards, /<p class="v2-kicker v2-look" title="Shown first, whatever the location">Needs a look · 1<\/p>/);
   const table = await drawMain({ in: "", view: "table", size: "" }, ctx);
   assert.match(table, /<table class="or-table dense v2-table">/); assert.match(table, /data-v2="table" aria-current="page"/); assert.doesNotMatch(table, /aria-label="Card size"/, "sizes are for cards");
   assert.match(await drawMain({ in: "", view: "", size: "" }, ctx), /data-v2="table" aria-current="page"/, "the view chosen last is kept");
@@ -462,7 +462,7 @@ test("a location's line counts its own agents only for All agents unfiltered; Pi
   assert.equal(line(toHtml(cardsTpl(m, working, parseScope(""), ctxOf(), "default", false))), "1 agent · desk · 1 working", "a filter: what shows");
   const idleOnes = all.filter((r) => r.id === "desk-lead@desk" || r.id === "scout@research");
   assert.equal(line(toHtml(cardsTpl(m, idleOnes, parseScope(""), ctxOf(), "default", false))), "2 agents · desk, research · 0 working", "the rigs and working count of the cards shown");
-  assert.match(src("web/places/agents/views.mjs"), /cardsTpl\(model, rows, scope, ctx, size, filter === "all"\)/, "the page says when a chip narrows the rows");
+  assert.match(src("web/places/agents/views.mjs"), /const whole = filter === "all" && !q;[\s\S]*cardsTpl\(model, rows, scope, ctx, size, whole\)/, "the page says when a chip or a phone's search narrows the rows");
 });
 
 test("needing sign-in or waiting at a prompt keeps the hint and the terminal's Answer, unless the open ask is that same question", () => {
@@ -609,7 +609,7 @@ test("Cards (All): the quiet Offline group comes last, collapsed, with its words
     qrow("off-a", { kind: "offline", cls: "offline", words: "Offline" }), qrow("off-b", { kind: "offline", cls: "offline", words: "Offline" })];
   const model = { locations: [{ key: "here", name: "harbor-box", kind: "here", rows }] };
   const h = toHtml(cardsTpl(model, rows, parseScope(""), ctxOf(), "default", true));
-  assert.match(h, /Needs a look · 1 <span>always first, whatever location<\/span>/, "only the one that needs you");
+  assert.match(h, /<p class="v2-kicker v2-look" title="Shown first, whatever the location">Needs a look · 1<\/p>/, "only the one that needs you");
   assert.match(h, /<section class="v2-section v2-quiet"><details><summary class="v2-sec"><h2 class="v2-sech">Offline · 2<\/h2><\/summary><p class="v2-sub">Stopped on their machines, or disconnected for more than a day\.<\/p>/);
   assert.ok(h.lastIndexOf('data-agent="off-a@r"') > h.indexOf("Offline · 2"), "offline cards sit inside the group, after everything else");
   assert.equal((h.match(/data-agent="off-a@r"/g) ?? []).length, 1, "never repeated under the location");
