@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { createHost, attachHost, loadConfig, loadDoor, checkDoorFile, doorOf, holdSession, registeredApps, principalPerson, NO_SHELL, DOOR_TIMEOUT_MS } from "../server/host.mjs";
+import { createHost, attachHost, loadConfig, loadDoor, checkDoorFile, doorOf, holdSession, registeredApps, principalPerson, signinCurrent, DOOR_CREDENTIALS, NO_SHELL, DOOR_TIMEOUT_MS } from "../server/host.mjs";
 import { loadServerHooks } from "@openrig/studio/tools/server-hooks.mjs";
 
 const HOST = fileURLToPath(new URL("../server/host.mjs", import.meta.url));
@@ -313,4 +313,18 @@ test("without a door: served as before, to the configured person, and the apps g
   assert.match(ws.head, /^HTTP\/1\.1 101/);
   assert.equal(s.sdk.seen.at(-1).headers.cookie, undefined);
   ws.socket.destroy();
+});
+
+test("behind a door, the host's Sign in read carries the person's credentials, and isn't made without them (unknown, never signed out)", async () => {
+  const seen = [];
+  const fetchImpl = async (u, init) => { seen.push(init.headers); return new Response(JSON.stringify({ current: { claude: { signedIn: true } } }), { status: 200 }); };
+  const cfg = { sdkRuntime: "http://127.0.0.1:1", door: "/d.mjs" };
+  assert.equal(await signinCurrent(cfg, { fetchImpl }), "failed"); assert.equal(seen.length, 0, "no read without a person behind it");
+  assert.equal(await signinCurrent(cfg, { fetchImpl, creds: {} }), "failed"); assert.equal(seen.length, 0);
+  const got = await signinCurrent(cfg, { fetchImpl, creds: { cookie: "s=ada", "x-openrig-signin": "pass-abc" } });
+  assert.notEqual(got, "failed"); assert.equal(seen[0].cookie, "s=ada"); assert.equal(seen[0]["x-openrig-signin"], "pass-abc");
+  // No door: as before, no credentials ever go on.
+  await signinCurrent({ sdkRuntime: "http://127.0.0.1:1" }, { fetchImpl, creds: { cookie: "s=ada" } });
+  assert.equal(seen[1].cookie, undefined);
+  assert.deepEqual([...DOOR_CREDENTIALS], ["cookie", "authorization", "x-openrig-signin"]);
 });

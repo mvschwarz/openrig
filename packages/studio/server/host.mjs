@@ -736,11 +736,15 @@ export async function accountsSignin(cfg, { fetchImpl = fetch, timeoutMs = 3000,
   return new Map([["claude-code", one(cur.claude)], ["codex", one(cur.codex)]]);
 }
 /** The Sign in app's `current` (GET /api/signin through this machine's apps runtime), null where there's no contract, "failed" where the
- *  read was made and failed. @param {any} cfg @param {{ fetchImpl?: typeof fetch, timeoutMs?: number }} [o] @returns {Promise<any>} */
-export async function signinCurrent(cfg, { fetchImpl = fetch, timeoutMs = 3000 } = {}) {
+ *  read was made and failed. Behind a door the apps runtime asks the same door, so the read carries the credentials of the person whose
+ *  request it serves (`creds`: DOOR_CREDENTIALS from that request); a read with none behind a door isn't made: "failed", which every
+ *  caller keeps as unknown, never as signed out. @param {any} cfg
+ *  @param {{ fetchImpl?: typeof fetch, timeoutMs?: number, creds?: Record<string, string> }} [o] @returns {Promise<any>} */
+export async function signinCurrent(cfg, { fetchImpl = fetch, timeoutMs = 3000, creds } = {}) {
   if (!cfg?.sdkRuntime) return null;
+  if (cfg.door && !(creds && Object.keys(creds).length)) return "failed";
   try {
-    const r = await fetchImpl(new URL("/api/signin", cfg.sdkRuntime), { headers: { accept: "application/json" }, redirect: "manual", signal: AbortSignal.timeout(timeoutMs) });
+    const r = await fetchImpl(new URL("/api/signin", cfg.sdkRuntime), { headers: { accept: "application/json", ...(cfg.door ? creds : {}) }, redirect: "manual", signal: AbortSignal.timeout(timeoutMs) });
     // An Apps without the Sign in app answers 404: no contract here (null). Any other refusal, a timeout or an unreadable answer is a read
     // that FAILED ("failed"), which the caller keeps as unknown rather than "not signed in".
     if (r.status === 404) { try { await r.body?.cancel(); } catch { /* drained */ } return null; }
@@ -3324,7 +3328,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         // Now a failed read is "not signed in yet" for a login (only an environment token still counts, and a token has no attempt time),
         // so every request for one sign-in keys the same way.
         // signinCurrent's null (no Sign in app) falls back to the login files (signedInRuntimes). Never "signed in" from nothing.
-        const current = await signinCurrent(cfg, { fetchImpl });
+        const current = await signinCurrent(cfg, { fetchImpl, ...(cfg.door ? { creds: forwardHeaders(req, DOOR_CREDENTIALS) } : {}) });
         if (!(await signedInRuntimes(viewer, current)).yes.has(runtime)) return json(res, 200, { ok: true, relaunched: [], why: "not signed in yet" });
         const actor = (await actorOf(req).catch(() => null))?.id ?? null;
         // The wake is a send, so it's attributed as Send's is: this computer's owner on its own page.
