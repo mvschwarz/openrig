@@ -12,6 +12,7 @@ import { SessionRegistry, sessionCommunityRunnerSelect } from "../src/domain/ses
 import { EventBus } from "../src/domain/event-bus.js";
 import { AgentActivityStore, hookEventState, isRunnerExit, latestHookMovedOn } from "../src/domain/agent-activity-store.js";
 import { SeatActivityService } from "../src/domain/seat-activity-service.js";
+import { attachAgentActivity, getNodeInventory } from "../src/domain/node-inventory.js";
 import { activityRoutes, restoredRunnerHookEvidence } from "../src/routes/activity.js";
 import {
   COMMUNITY_HARNESS_RUNG_INVENTORY,
@@ -26,7 +27,7 @@ import type { AgentActivity } from "../src/domain/types.js";
 
 // A community preset whose command is an OpenRig-aware runner (`runner: true`): its seat's activity follows the hooks
 // its runner posts, decided by what that occupant's launch declared, never by a later preset edit. Every other seat,
-// built-in or plain community, keeps today's behaviour.
+// built-in or plain community, keeps its own activity rules.
 
 const cleanups: Array<() => void> = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0)) cleanup(); });
@@ -121,7 +122,7 @@ describe("choosing a seat's activity inventory", () => {
 });
 
 /** A synth seat through the real hook route, store and oracle; `runner` is what its launch recorded. */
-function fixture(runner: boolean | undefined) {
+function fixture(runner: boolean | undefined, activityHooks?: readonly string[]) {
   const clock = { now: Date.parse("2026-10-28T12:00:00.000Z") };
   const db = createFullTestDb();
   cleanups.push(() => db.close());
@@ -131,7 +132,7 @@ function fixture(runner: boolean | undefined) {
   const sessions = new SessionRegistry(db);
   let session = sessions.registerSession(node.id, "dev-a@runner-preset");
   sessions.updateStatus(session.id, "running");
-  sessions.recordCommunityHarnessSelection(session.id, "synth", runner);
+  sessions.recordCommunityHarnessSelection(session.id, "synth", runner, activityHooks);
   const store = new AgentActivityStore({ db, eventBus: new EventBus(db), now: () => new Date(clock.now),
     resolveOccupantGeneration: id => sessions.currentOccupantTenure(id)?.generationUuid ?? null,
     isRegisteredOccupantGeneration: (id, generation) => sessions.isOccupantGenerationRegistered(id, generation) });
@@ -168,8 +169,12 @@ function fixture(runner: boolean | undefined) {
   }
   const state = () => oracle.getSeatState(node.id);
   const latest = () => store.getLatestForNode({ nodeId: node.id, sessionName: session.sessionName });
+  const inventory = async () => (await attachAgentActivity(getNodeInventory(db, rig.id), {
+    tmuxAdapter: { hasSession: async () => false } as never, activityStore: store, now: new Date(clock.now),
+  })).find(entry => entry.nodeId === node.id);
+  const stop = () => sessions.updateStatus(session.id, "exited");
   const later = (ms: number) => { clock.now += ms; };
-  return { post, restart, replace, state, latest, later, db, oracle: () => oracle };
+  return { post, restart, replace, state, latest, inventory, stop, later, db, oracle: () => oracle };
 }
 
 describe("a runner seat's activity follows its hooks", () => {
@@ -218,7 +223,7 @@ describe("a runner seat's activity follows its hooks", () => {
   });
 });
 
-describe("a runner's exit never reads idle", () => {
+describe("a community seat's exit never reads idle", () => {
   it("reads a runner seat's <runtime>_exited as not idle, in the store and the oracle", async () => {
     const seat = fixture(true);
     await seat.post("UserPromptSubmit", "accepted");
@@ -237,22 +242,35 @@ describe("a runner's exit never reads idle", () => {
   });
 
   it.each([["a plain launch", false], ["a legacy session", undefined]] as const)(
-    "keeps today's mapping for %s posting an exit-shaped Stop", async (_case, runner) => {
+    "reads %s's exit as unknown while an ordinary turn end remains idle", async (_case, runner) => {
       const seat = fixture(runner);
-      await seat.post("Stop", "synth_exited");
+      await seat.post("Stop", "end_turn");
       expect(seat.latest()?.state).toBe("idle");
+      await seat.post("Stop", "synth_exited");
+      expect(seat.latest()?.state).toBe("unknown");
       expect(seat.latest()).not.toHaveProperty("communityRunner");
     });
+
+  it("projects a stopped plain hook preset as exited and unknown, while a live turn end reads idle", async () => {
+    const seat = fixture(false, ["UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"]);
+    await seat.post("Stop", "end_turn");
+    expect((await seat.inventory())?.agentActivity?.state).toBe("idle");
+    seat.stop();
+    await seat.post("Stop", "synth_exited");
+    expect(await seat.inventory()).toMatchObject({ sessionStatus: "exited", agentActivity: { state: "unknown" } });
+  });
 
   it("keeps pi, omp and the other built-ins exactly as they were", () => {
     expect(isRunnerExit("pi_exited", "pi")).toBe(true);
     expect(isRunnerExit("omp_exited", "omp")).toBe(true);
-    expect(isRunnerExit("synth_exited", "synth")).toBe(false);
+    expect(isRunnerExit("synth_exited", "synth")).toBe(true);
     expect(isRunnerExit("synth_exited", "synth", true)).toBe(true);
     expect(isRunnerExit("pi_exited", "synth", true)).toBe(false);
+    expect(isRunnerExit("other_exited", "synth")).toBe(false);
     expect(hookEventState("Stop", "pi_exited", "pi")).toBe("unknown");
     expect(hookEventState("Stop", "end_turn", "claude-code")).toBe("idle");
-    expect(hookEventState("Stop", "synth_exited", "synth")).toBe("idle");
+    expect(hookEventState("Stop", "synth_exited", "codex")).toBe("idle");
+    expect(hookEventState("Stop", "synth_exited", "synth")).toBe("unknown");
     expect(hookEventState("Stop", "synth_exited", "synth", true)).toBe("unknown");
   });
 
@@ -263,7 +281,7 @@ describe("a runner's exit never reads idle", () => {
       runtime: "synth", fallback: false, stale: true, generation: null, ...(communityRunner ? { communityRunner } : {}),
     }) as AgentActivity;
     expect(latestHookMovedOn(stale(true), "2026-10-28T12:00:00.000Z", "synth")).toBe(false);
-    expect(latestHookMovedOn(stale(), "2026-10-28T12:00:00.000Z", "synth")).toBe(true);
+    expect(latestHookMovedOn(stale(), "2026-10-28T12:00:00.000Z", "synth")).toBe(false);
   });
 });
 
