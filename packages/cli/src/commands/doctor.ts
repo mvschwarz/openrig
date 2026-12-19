@@ -24,6 +24,7 @@ import { shellQuote, shellWord } from "../cross-host-executor.js";
 import { classifyNodeVersion } from "../node-support.js";
 import { checkProviderReadiness } from "../provider-auth.js";
 import { getOpenRigHome, readOpenRigUrl } from "../openrig-compat.js";
+import { readRoutingReport, routingReportLines, RoutingReportNotOffered, type RoutingFinding } from "../routing-report.js";
 
 interface DoctorCheck {
   name: string;
@@ -31,6 +32,8 @@ interface DoctorCheck {
   message: string;
   reason?: string;
   fix?: string;
+  /** routing_dependencies only: the report's lines, each with its own possible action. */
+  findings?: RoutingFinding[];
 }
 
 export interface DoctorDeps {
@@ -829,6 +832,54 @@ class AmbiguousLiveRigError extends Error {
   constructor(readonly ids: string[]) { super("Multiple live rigs share the spec name"); }
 }
 
+/**
+ * #5017 — what still depends on a stopped seat here: open rows routed or addressed to it, the receiving agent, rows
+ * handed on within the hand-on window, and escalations that go to it or have no single owner. Report-only: it reads the
+ * daemon's routing report and changes nothing. It never fails doctor; a report that can't be read skips.
+ */
+export async function buildRoutingDependenciesCheck(deps: DoctorDeps): Promise<DoctorCheck> {
+  const name = "routing_dependencies";
+  const config = deps.configStore.resolve();
+  const base = `http://${formatDaemonHostForUrl(config.daemon.host ?? "127.0.0.1")}:${config.daemon.port ?? DEFAULT_PORT}`;
+  const timeoutMs = deps.ownerReportTimeoutMs ?? DOCTOR_HTTP_TIMEOUT_MS;
+  const result = await readRoutingReport(async () => {
+    let body: unknown;
+    let answer: { ok: boolean; status?: number } = { ok: false };
+    await fetchWithTimeout((deps.fetch ?? globalThis.fetch) as typeof fetch, `${base}/api/routing-dependencies`, {}, {
+      timeoutMs,
+      timeoutMessage: "the routing report didn't arrive in time",
+      consumeResponse: async res => {
+        answer = res;
+        if (res.ok && res.json) body = await res.json();
+        else await res.body?.cancel();
+      },
+    });
+    if (answer.status === 404) throw new RoutingReportNotOffered();
+    if (!answer.ok) throw new Error(answer.status ? `HTTP ${answer.status}` : "the daemon didn't answer");
+    return body;
+  }, timeoutMs + 500);
+  if (!result.ok) {
+    return { name, status: "skipped", message: result.notOffered
+      ? "The daemon doesn't offer the routing report (it's older than this check)."
+      : `The daemon's routing report couldn't be read (${result.why}): no daemon is running, or it didn't answer.` };
+  }
+  const { findings, unavailable } = result.report;
+  const dependencies = findings.filter(f => f.kind === "dependency").length;
+  const incomplete = unavailable.length ? ` Not checked: ${unavailable.join(", ")}.` : "";
+  return {
+    name,
+    status: dependencies || unavailable.length ? "warn" : "pass",
+    message: (dependencies
+      ? `${dependencies} routing ${dependencies === 1 ? "dependency" : "dependencies"} on stopped seats, or escalations with no single owner (report only; nothing was changed).`
+      : "Nothing here depends on a stopped seat, and every seat's escalation has an owner or is top-level.") + incomplete,
+    ...(dependencies ? {
+      reason: "Rows, the receiving agent and escalations that name a stopped seat wait for it. Intentionally stopped seats are reported too when something still depends on them.",
+      fix: "Each line below names a possible action; which one fits is your call.",
+    } : {}),
+    ...(findings.length ? { findings } : {}),
+  };
+}
+
 /** Raw topology reads retain their existing headers; the owner policy is shared with the client. */
 type LiveSpecNode = { logicalId?: string | null; runtime?: string | null };
 
@@ -871,7 +922,7 @@ export async function readLiveSpecNodes(base: string, rigName: string, ownerClie
 export function doctorCommand(depsOverride?: DoctorDeps): Command {
   const cmd = new Command("doctor")
     .description("Check installation, provider authentication, writable paths, port/daemon and conditional cmux control")
-    .addHelpText("after", "\nWith --spec, compares declared and live topology. This is not an end-to-end readiness check.\nReports authentication for the providers selected at setup, or the available runtimes when no choice is recorded, including configured Codex credential variables. No agent task or provider request is tested.\nAlso checks the lookup that apps started outside a terminal, such as a desktop app, use to find rig (rig_login_shell): OPENRIG_RIG_BIN if this shell sets it, else a login shell's PATH. It checks that lookup, not the app or its environment; a warning gives the line for your shell profile and never fails doctor.\nInspect your team with rig ps --nodes --rig <rig> and rig capture <seat> --lines 30.");
+    .addHelpText("after", "\nWith --spec, compares declared and live topology. This is not an end-to-end readiness check.\nReports authentication for the providers selected at setup, or the available runtimes when no choice is recorded, including configured Codex credential variables. No agent task or provider request is tested.\nAlso checks the lookup that apps started outside a terminal, such as a desktop app, use to find rig (rig_login_shell): OPENRIG_RIG_BIN if this shell sets it, else a login shell's PATH. It checks that lookup, not the app or its environment; a warning gives the line for your shell profile and never fails doctor.\nrouting_dependencies reports what still depends on a stopped seat (open rows, the receiving agent, recent handoffs, escalations) and seats whose escalation has no single owner, each with a possible action. It changes nothing and never fails doctor.\nInspect your team with rig ps --nodes --rig <rig> and rig capture <seat> --lines 30.");
 
   cmd
     .option("--json", "JSON output for agents")
@@ -928,8 +979,10 @@ export function doctorCommand(depsOverride?: DoctorDeps): Command {
         exec: (c: string) => execSync(c, { encoding: "utf-8", stdio: ["pipe", "pipe", "pipe"], timeout: 30_000 }),
       }, deps.configStore.resolve().provider?.selected);
       const { checks, asyncChecks } = runDoctorChecks(deps, providerChecks);
+      // `rig doctor` only, after the other checks; setup's verification reuses runDoctorChecks and is unchanged.
+      const routing = buildRoutingDependenciesCheck(deps);
       const resolvedAsync = await Promise.all(asyncChecks);
-      const allChecks = [...checks, ...resolvedAsync];
+      const allChecks = [...checks, ...resolvedAsync, await routing];
       const healthy = allChecks.every((c) => c.status !== "fail");
 
       if (opts.json) {
@@ -943,6 +996,7 @@ export function doctorCommand(depsOverride?: DoctorDeps): Command {
         console.log(`  [${icon}] ${check.name}: ${check.message}`);
         if (check.reason) console.log(`       Why: ${check.reason}`);
         if (check.fix) console.log(`       Fix: ${check.fix}`);
+        if (check.findings) for (const line of routingReportLines({ scope: "host", findings: check.findings, unavailable: [] }, "       ")) console.log(line);
       }
 
       console.log("");

@@ -1,0 +1,345 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { Hono } from "hono";
+import { createDb } from "../src/db/connection.js";
+import { migrate } from "../src/db/migrate.js";
+import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { KERNEL_OPERATOR_SESSION } from "../src/domain/default-receiver.js";
+import { routingDependencies, type RoutingFinding } from "../src/domain/routing-dependencies.js";
+import { routingDependenciesRoutes } from "../src/routes/routing-dependencies.js";
+
+const NOW = Date.parse("2026-12-18T08:00:00.000Z");
+const minutesAgo = (m: number) => new Date(NOW - m * 60_000).toISOString();
+const closes: Array<() => void> = [];
+afterEach(() => { vi.restoreAllMocks(); for (const close of closes.splice(0)) close(); });
+
+/** A daemon store with rigs, agent seats (each with one session, or none), edges and queue rows. */
+function store() {
+  const db = createDb();
+  migrate(db, ALL_MIGRATIONS);
+  closes.push(() => db.close());
+  const rigNames = new Map<string, string>();
+  let nodes = 0;
+  let edges = 0;
+  let sessions = 0;
+  return {
+    db,
+    rig(id: string, name: string) {
+      rigNames.set(id, name);
+      db.prepare("INSERT INTO rigs (id, name) VALUES (?, ?)").run(id, name);
+    },
+    /** A seat `pod.member` in a rig; its address is `pod-member@<rig name>`. status null: no session recorded. */
+    seat(rigId: string, logicalId: string, status: string | null, intentional = false): string {
+      const id = `node-${++nodes}`;
+      db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime) VALUES (?, ?, ?, 'claude-code')").run(id, rigId, logicalId);
+      if (status) {
+        // Session ids sort in insertion order: the escalation resolver picks a seat's newest session by id.
+        db.prepare("INSERT INTO sessions (id, node_id, session_name, status, intentionally_stopped) VALUES (?, ?, ?, ?, ?)")
+          .run(`session-${String(++sessions).padStart(4, "0")}`, id, `${logicalId.replaceAll(".", "-")}@${rigNames.get(rigId)}`, status, intentional ? 1 : 0);
+      }
+      return id;
+    },
+    /** An edge between two seats of one rig (the store refuses one across rigs). */
+    edge(rigId: string, source: string, target: string, kind: "delegates_to" | "escalates_to") {
+      db.prepare("INSERT INTO edges (id, rig_id, source_id, target_id, kind) VALUES (?, ?, ?, ?, ?)").run(`edge-${++edges}`, rigId, source, target, kind);
+    },
+    /** An escalates_to edge to a seat by its address, as one to another rig is declared. */
+    edgeTo(rigId: string, source: string, ref: string) {
+      db.prepare("INSERT INTO edges (id, rig_id, source_id, target_ref, kind) VALUES (?, ?, ?, ?, 'escalates_to')").run(`edge-${++edges}`, rigId, source, ref);
+    },
+    row(id: string, destination: string, state: string, returnRoute: string | null, updated = minutesAgo(5)) {
+      db.prepare(`INSERT INTO queue_items (qitem_id, ts_created, ts_updated, source_session, destination_session, state, body, return_route)
+        VALUES (?, ?, ?, 'someone@elsewhere', ?, ?, 'work', ?)`).run(id, updated, updated, destination, state, returnRoute);
+    },
+  };
+}
+
+const unset = () => null;
+const codes = (findings: RoutingFinding[]) => findings.map((f) => `${f.kind}:${f.code}:${f.seat}`);
+
+/** The kernel rig with its operator seat, which is the receiving agent when agents.operator_session is unset. */
+function withKernel(s: ReturnType<typeof store>, status: string, intentional = false) {
+  s.rig("rig-kernel", "kernel");
+  return s.seat("rig-kernel", "operator.agent", status, intentional);
+}
+
+describe("routing dependencies (#5017): report-only", () => {
+  it("names the receiving agent as something that depends on a seat rig down stops", () => {
+    const s = store();
+    withKernel(s, "running");
+    const report = routingDependencies(s.db, { rigId: "rig-kernel", configuredReceiver: unset, now: NOW });
+    const receiver = report.findings.find((f) => f.code === "receiver");
+    expect(receiver).toMatchObject({ kind: "dependency", seat: KERNEL_OPERATOR_SESSION });
+    expect(receiver?.message).toContain("which this rig down stops");
+    expect(receiver?.message).toContain("agents.operator_session is unset");
+    expect(receiver?.action).toContain("rig config set agents.operator_session <seat>");
+    expect(receiver?.action).toContain("your choice");
+    expect(report.unavailable).toEqual([]);
+  });
+
+  it("a deliberately stopped seat something still depends on gets its state line and the dependency line", () => {
+    const s = store();
+    withKernel(s, "exited", true);
+    const report = routingDependencies(s.db, { configuredReceiver: unset, now: NOW });
+    expect(codes(report.findings)).toEqual([
+      `state:stopped-on-purpose:${KERNEL_OPERATOR_SESSION}`,
+      `dependency:receiver:${KERNEL_OPERATOR_SESSION}`,
+      // The kernel seat has no parent and no escalates_to: the host's grouped top-level line, informational.
+      `state:top-level:${KERNEL_OPERATOR_SESSION}`,
+    ]);
+    // A chosen receiver elsewhere: the kernel seat no longer receives, so nothing depends on it.
+    s.rig("rig-team", "team");
+    s.seat("rig-team", "orch.lead", "running");
+    const chosen = routingDependencies(s.db, { configuredReceiver: () => "orch-lead@team", now: NOW });
+    expect(chosen.findings.some((f) => f.code === "receiver")).toBe(false);
+  });
+
+  it("counts open rows routed to a stopped seat, with no command, and offers fallback for rows addressed to it", () => {
+    const s = store();
+    withKernel(s, "exited", true);
+    s.rig("rig-team", "team");
+    s.seat("rig-team", "orch.lead", "running");
+    for (let i = 0; i < 7; i++) s.row(`qitem-routed-${i}`, "orch-lead@team", i % 2 ? "blocked" : "pending", KERNEL_OPERATOR_SESSION, minutesAgo(i));
+    s.row("qitem-closed", "orch-lead@team", "done", KERNEL_OPERATOR_SESSION);
+    s.row("qitem-to-kernel", KERNEL_OPERATOR_SESSION, "pending", null);
+    const report = routingDependencies(s.db, { configuredReceiver: () => "orch-lead@team", now: NOW });
+    const routed = report.findings.find((f) => f.code === "return-routes")!;
+    expect(routed).toMatchObject({ seat: KERNEL_OPERATOR_SESSION, count: 7 });
+    expect(routed.rows).toEqual(["qitem-routed-0", "qitem-routed-1", "qitem-routed-2", "qitem-routed-3", "qitem-routed-4"]);
+    expect(routed.message).toContain("7 open rows carry a return route to operator-agent@kernel");
+    // No command changes a route, so none is offered.
+    expect(routed.action).not.toMatch(/`rig /);
+    expect(routed.action).toContain("No command changes a row's return route");
+    const addressed = report.findings.find((f) => f.code === "addressed-rows")!;
+    expect(addressed).toMatchObject({ count: 1, rows: ["qitem-to-kernel"] });
+    expect(addressed.action).toContain("rig queue fallback <id> --destination <seat>");
+  });
+
+  it("lists a row handed on 10 minutes ago with a route to the stopped seat, and not one handed on 61 minutes ago", () => {
+    const s = store();
+    withKernel(s, "exited", true);
+    s.rig("rig-team", "team");
+    s.seat("rig-team", "dev.build", "running");
+    s.seat("rig-team", "dev.qa", "running");
+    s.row("qitem-recent", "dev-build@team", "handed-off", KERNEL_OPERATOR_SESSION, minutesAgo(10));
+    s.row("qitem-old", "dev-qa@team", "handed-off", KERNEL_OPERATOR_SESSION, minutesAgo(61));
+    const report = routingDependencies(s.db, { configuredReceiver: () => "dev-build@team", now: NOW });
+    const handedOn = report.findings.find((f) => f.code === "handed-on")!;
+    expect(handedOn).toMatchObject({ seat: KERNEL_OPERATOR_SESSION, count: 1, rows: ["qitem-recent"] });
+    expect(handedOn.message).toContain("last 60 minutes");
+    expect(handedOn.action).not.toMatch(/`rig /);
+    // At 61 minutes the first is out of the window too.
+    const later = routingDependencies(s.db, { configuredReceiver: () => "dev-build@team", now: NOW + 51 * 60_000 });
+    expect(later.findings.some((f) => f.code === "handed-on")).toBe(false);
+    // A seat that has taken other work since sends its prompts about that work instead (the delivery rule itself).
+    s.row("qitem-new-work", "dev-build@team", "in-progress", null);
+    const busy = routingDependencies(s.db, { configuredReceiver: () => "dev-build@team", now: NOW });
+    expect(busy.findings.some((f) => f.code === "handed-on")).toBe(false);
+  });
+
+  it("a deliberately stopped seat nothing depends on gets its state line and nothing else", () => {
+    const s = store();
+    s.rig("rig-side", "side");
+    const lead = s.seat("rig-side", "orch.lead", "exited", true);
+    const worker = s.seat("rig-side", "dev.worker", "exited", true);
+    s.edge("rig-side", lead, worker, "delegates_to");
+    s.rig("rig-team", "team");
+    s.seat("rig-team", "orch.lead", "running");
+    const host = routingDependencies(s.db, { configuredReceiver: () => "orch-lead@team", now: NOW });
+    expect(host.findings.filter((f) => f.kind === "dependency")).toEqual([]);
+    expect(host.findings.find((f) => f.code === "stopped-on-purpose")).toMatchObject({ seats: ["dev-worker@side", "orch-lead@side"] });
+    // At rig down of an already stopped rig: per seat, a state line, and the top-level line for the root.
+    const rig = routingDependencies(s.db, { rigId: "rig-side", configuredReceiver: () => "orch-lead@team", now: NOW });
+    expect(codes(rig.findings)).toEqual([
+      "state:stopped-on-purpose:dev-worker@side",
+      "state:stopped-on-purpose:orch-lead@side",
+      "state:top-level:orch-lead@side",
+    ]);
+  });
+
+  it("separates a stop that wasn't deliberate from one that was", () => {
+    const s = store();
+    s.rig("rig-team", "team");
+    s.seat("rig-team", "orch.lead", "running");
+    s.seat("rig-team", "dev.crashed", "exited", false);
+    s.row("qitem-waiting", "dev-crashed@team", "pending", null);
+    const report = routingDependencies(s.db, { configuredReceiver: () => "orch-lead@team", now: NOW });
+    expect(codes(report.findings)).toEqual([
+      "state:stopped:dev-crashed@team", "dependency:addressed-rows:dev-crashed@team", "state:top-level:dev-crashed@team"]);
+    expect(report.findings[2]).toMatchObject({ seats: ["dev-crashed@team", "orch-lead@team"] });
+    expect(report.findings[0]!.message).toContain("recorded as exited, not as a deliberate stop");
+  });
+
+  describe("escalation outcomes, by the resolver the queue routes with", () => {
+    function team() {
+      const s = store();
+      s.rig("rig-team", "team");
+      const lead = s.seat("rig-team", "orch.lead", "running");
+      return { s, lead };
+    }
+
+    it("zero parents and no escalates_to: a top-level state line only", () => {
+      const { s } = team();
+      const report = routingDependencies(s.db, { rigId: "rig-team", configuredReceiver: unset, now: NOW });
+      expect(codes(report.findings)).toEqual(["state:top-level:orch-lead@team"]);
+    });
+
+    it("zero parents with a valid escalates_to: no escalation line at all", () => {
+      const { s, lead } = team();
+      s.rig("rig-coord", "coord");
+      s.seat("rig-coord", "advisor.lead", "running");
+      s.edgeTo("rig-team", lead, "advisor-lead@coord");
+      const report = routingDependencies(s.db, { rigId: "rig-team", configuredReceiver: unset, now: NOW });
+      expect(report.findings).toEqual([]);
+    });
+
+    it("an escalates_to to an absent seat is an unavailable dependency line, with no command", () => {
+      const { s, lead } = team();
+      s.edgeTo("rig-team", lead, "ghost-seat@nowhere");
+      const report = routingDependencies(s.db, { rigId: "rig-team", configuredReceiver: unset, now: NOW });
+      const line = report.findings.find((f) => f.code === "escalation-outcome")!;
+      expect(line).toMatchObject({ kind: "dependency", seat: "orch-lead@team" });
+      expect(line.message).toContain("(unavailable)");
+      expect(line.action).not.toMatch(/`rig /);
+      expect(report.findings.some((f) => f.code === "top-level")).toBe(false);
+    });
+
+    it("two parents and no edge: ambiguous with the rig edge add action, gone once the edge is added", () => {
+      const { s, lead } = team();
+      const second = s.seat("rig-team", "orch.second", "running");
+      const qa = s.seat("rig-team", "dev.qa", "running");
+      s.edge("rig-team", lead, qa, "delegates_to");
+      s.edge("rig-team", second, qa, "delegates_to");
+      const before = routingDependencies(s.db, { rigId: "rig-team", configuredReceiver: unset, now: NOW });
+      const line = before.findings.find((f) => f.code === "escalation-outcome")!;
+      expect(line).toMatchObject({ seat: "dev-qa@team" });
+      expect(line.message).toContain("2 declared parents");
+      expect(line.action).toContain("rig edge add team dev.qa <seat> --kind escalates_to");
+      s.edge("rig-team", qa, lead, "escalates_to");
+      const after = routingDependencies(s.db, { rigId: "rig-team", configuredReceiver: unset, now: NOW });
+      expect(after.findings.some((f) => f.seat === "dev-qa@team")).toBe(false);
+    });
+
+    it("a seat in another rig whose escalations go to a seat this rig down stops is named, with the seat", () => {
+      const { s } = team();
+      s.rig("rig-other", "other");
+      const worker = s.seat("rig-other", "dev.worker", "running");
+      s.edgeTo("rig-other", worker, "orch-lead@team");
+      const report = routingDependencies(s.db, { rigId: "rig-team", configuredReceiver: unset, now: NOW });
+      const line = report.findings.find((f) => f.code === "escalation-target")!;
+      expect(line).toMatchObject({ kind: "dependency", seat: "orch-lead@team" });
+      expect(line.message).toBe("Escalations about dev-worker@other go to orch-lead@team, which this rig down stops (its escalates_to edge).");
+      expect(line.action).toContain("rig edge add other dev.worker <seat> --kind escalates_to");
+      // Stopping the other rig instead: its own seat's escalation goes to a running seat, so nothing depends on it.
+      const other = routingDependencies(s.db, { rigId: "rig-other", configuredReceiver: unset, now: NOW });
+      expect(other.findings).toEqual([]);
+    });
+
+    it("on the host, a running seat whose delegation parent was stopped on purpose is named under that parent", () => {
+      const { s, lead } = team();
+      s.db.prepare("UPDATE sessions SET status = 'exited', intentionally_stopped = 1 WHERE node_id = ?").run(lead);
+      const worker = s.seat("rig-team", "dev.worker", "running");
+      s.edge("rig-team", lead, worker, "delegates_to");
+      const report = routingDependencies(s.db, { configuredReceiver: unset, now: NOW });
+      expect(codes(report.findings)).toEqual([
+        "state:stopped-on-purpose:orch-lead@team", "dependency:escalation-target:orch-lead@team", "state:top-level:orch-lead@team"]);
+      expect(report.findings[1]!.message).toBe("Escalations about dev-worker@team go to orch-lead@team, which is stopped (its delegation parent).");
+    });
+
+    it("on the host, a running seat whose escalation has no single owner is reported, and top-level seats are one line", () => {
+      const { s, lead } = team();
+      const second = s.seat("rig-team", "orch.second", "running");
+      const qa = s.seat("rig-team", "dev.qa", "running");
+      s.edge("rig-team", lead, qa, "delegates_to");
+      s.edge("rig-team", second, qa, "delegates_to");
+      const report = routingDependencies(s.db, { configuredReceiver: () => "orch-lead@team", now: NOW });
+      expect(codes(report.findings)).toEqual(["dependency:escalation-outcome:dev-qa@team", "state:top-level:orch-lead@team"]);
+      expect(report.findings[1]).toMatchObject({ seats: ["orch-lead@team", "orch-second@team"] });
+    });
+  });
+
+  it("stopping an unrelated rig produces no dependency lines", () => {
+    const s = store();
+    withKernel(s, "running");
+    s.rig("rig-team", "team");
+    const lead = s.seat("rig-team", "orch.lead", "running");
+    const build = s.seat("rig-team", "dev.build", "running");
+    s.edge("rig-team", lead, build, "delegates_to");
+    s.row("qitem-team", "dev-build@team", "pending", KERNEL_OPERATOR_SESSION);
+    s.row("qitem-handed", "orch-lead@team", "handed-off", KERNEL_OPERATOR_SESSION, minutesAgo(3));
+    s.rig("rig-solo", "solo");
+    s.seat("rig-solo", "solo.worker", "running");
+    s.seat("rig-solo", "solo.helper", "exited", true);
+    const report = routingDependencies(s.db, { rigId: "rig-solo", configuredReceiver: unset, now: NOW });
+    expect(report.findings.filter((f) => f.kind === "dependency")).toEqual([]);
+    expect(report.findings.every((f) => f.seat.endsWith("@solo"))).toBe(true);
+  });
+
+  it("writes nothing: the whole database is byte-identical before and after", () => {
+    const s = store();
+    withKernel(s, "exited", true);
+    s.rig("rig-team", "team");
+    const lead = s.seat("rig-team", "orch.lead", "running");
+    const second = s.seat("rig-team", "orch.second", "running");
+    const qa = s.seat("rig-team", "dev.qa", "running");
+    s.edge("rig-team", lead, qa, "delegates_to");
+    s.edge("rig-team", second, qa, "delegates_to");
+    s.row("qitem-a", "orch-lead@team", "blocked", KERNEL_OPERATOR_SESSION);
+    s.row("qitem-b", "dev-qa@team", "handed-off", KERNEL_OPERATOR_SESSION, minutesAgo(2));
+    const before = s.db.serialize();
+    const changesBefore = (s.db.prepare("SELECT total_changes() AS n").get() as { n: number }).n;
+    for (const rigId of [undefined, "rig-team", "rig-kernel"]) {
+      const report = routingDependencies(s.db, { ...(rigId ? { rigId } : {}), configuredReceiver: unset, now: NOW });
+      expect(report.findings.length).toBeGreaterThan(0);
+    }
+    expect((s.db.prepare("SELECT total_changes() AS n").get() as { n: number }).n).toBe(changesBefore);
+    expect(Buffer.compare(s.db.serialize(), before)).toBe(0);
+  });
+
+  it("a part that can't be read is named as unavailable, and the rest of the report stands", () => {
+    const s = store();
+    withKernel(s, "exited", true);
+    s.rig("rig-team", "team");
+    s.seat("rig-team", "orch.lead", "running");
+    s.row("qitem-a", "orch-lead@team", "blocked", KERNEL_OPERATOR_SESSION);
+    const prepare = s.db.prepare.bind(s.db);
+    vi.spyOn(s.db, "prepare").mockImplementation(((sql: string) => {
+      if (sql.includes("state IN ('pending', 'in-progress', 'blocked') ORDER BY")) throw new Error("database disk image is malformed");
+      return prepare(sql);
+    }) as typeof s.db.prepare);
+    const report = routingDependencies(s.db, { configuredReceiver: unset, now: NOW });
+    expect(report.unavailable).toEqual(["open rows"]);
+    expect(report.findings.some((f) => f.code === "receiver")).toBe(true);
+    expect(report.findings.some((f) => f.code === "return-routes")).toBe(false);
+  });
+
+  it("with no readable seats it says so and reports nothing else, never throwing", () => {
+    const s = store();
+    vi.spyOn(s.db, "prepare").mockImplementation(() => { throw new Error("unreadable"); });
+    expect(routingDependencies(s.db, { configuredReceiver: unset, now: NOW })).toEqual({ scope: "host", findings: [], unavailable: ["seats"] });
+  });
+});
+
+describe("GET /api/routing-dependencies", () => {
+  function app(db: unknown) {
+    const a = new Hono();
+    a.use("*", async (c, next) => { c.set("queueRepo" as never, db ? { db } as never : undefined as never); await next(); });
+    a.route("/api/routing-dependencies", routingDependenciesRoutes);
+    return a;
+  }
+
+  it("answers with the host report, or one rig's, and 404 for a rig it doesn't know", async () => {
+    const s = store();
+    withKernel(s, "exited", true);
+    const host = await app(s.db).request("/api/routing-dependencies");
+    expect(host.status).toBe(200);
+    expect(await host.json()).toMatchObject({ scope: "host", unavailable: [] });
+    const rig = await app(s.db).request("/api/routing-dependencies?rigId=rig-kernel");
+    expect(await rig.json()).toMatchObject({ scope: "rig", rigId: "rig-kernel" });
+    expect((await app(s.db).request("/api/routing-dependencies?rigId=nope")).status).toBe(404);
+    expect((await app(s.db).request("/api/routing-dependencies?rigId=")).status).toBe(400);
+  });
+
+  it("is 503 without a queue store", async () => {
+    expect((await app(null).request("/api/routing-dependencies")).status).toBe(503);
+  });
+});

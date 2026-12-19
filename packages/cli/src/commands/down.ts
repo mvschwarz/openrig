@@ -1,12 +1,13 @@
 import { Command } from "commander";
 import { resolveEffectiveHost } from "../host-selection.js";
-import { DaemonClient } from "../client.js";
+import { DaemonClient, DaemonResponseError } from "../client.js";
 import { getDaemonStatus, getDaemonUrl, type LifecycleDeps , daemonStatusGuard} from "../daemon-lifecycle.js";
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
 import { resolveRigHandle } from "../rig-handle.js";
 import { shellQuote } from "../cross-host-executor.js";
 import { resolveIdentitySource } from "./whoami.js";
+import { RoutingReportNotOffered, showRoutingBeforeDown } from "../routing-report.js";
 
 interface DownOptions {
   delete?: boolean;
@@ -19,6 +20,8 @@ interface DownOptions {
 
 interface DownDeps extends StatusDeps {
   promptYesNo?: (question: string) => Promise<boolean>;
+  /** How long the routing report may take before the stop goes on without it (tests). */
+  routingReportTimeoutMs?: number;
 }
 
 interface OwnRigWarning {
@@ -164,9 +167,13 @@ guidance blocks, and in a Claude seat's folder the status line, activity hooks a
 It keeps and lists an edited skills-line block, edited team skill files, and settings or a collector
 that don't match what OpenRig wrote or that another seat shares by a link. Any other guidance block
 goes even if someone edited it. rig up <rig> --existing puts the guidance back.
+Before stopping, rig down also shows (on stderr, never in --json) what still depends on the rig's seats: open rows
+routed or addressed to them, the receiving agent, rows handed on in the last hour, and escalations that go to them
+or have no single owner, each with a possible action. It only reports: the stop, its output and its exit code are
+the same whether or not that report can be read. rig doctor shows the same for every stopped seat.
 When your resolved seat belongs to this rig, confirm before stopping it. Without a terminal,
 the command warns and exits without stopping; re-run with --yes to confirm explicitly.`);
-  const getDepsF = () => depsOverride ?? { lifecycleDeps: realDeps(), clientFactory: (url: string) => new DaemonClient(url) };
+  const getDepsF = (): DownDeps => depsOverride ?? { lifecycleDeps: realDeps(), clientFactory: (url: string) => new DaemonClient(url) };
 
   cmd
     .argument("<rig>", "Rig name or id to tear down")
@@ -197,6 +204,12 @@ the command warns and exits without stopping; re-run with --yes to confirm expli
             const inventory = await runRemoteHttpOp(opts.host!, "GET", `/api/rigs/${encodeURIComponent(rigIdResult.rigId)}/nodes`, undefined, deps, { timeoutMs: 2_000 });
             return inventory.ok ? inventory.data : undefined;
           });
+          await showRoutingBeforeDown(rigIdResult.rigId, async () => {
+            const report = await runRemoteHttpOp(opts.host!, "GET", `/api/routing-dependencies?rigId=${encodeURIComponent(rigIdResult.rigId)}`, undefined, deps, { timeoutMs: 2_000 });
+            // A JSON 404 reads "HTTP 404"; an older daemon's plain-text 404 reads "... unreadable response (HTTP 404).".
+            if (!report.ok) throw /\bHTTP 404\b/.test(report.error) ? new RoutingReportNotOffered() : new Error(report.error);
+            return report.data;
+          }, deps.routingReportTimeoutMs);
         }
         const warning = await confirmOwnRig(rigIdResult.rigId, opts, deps, async path => {
           const identity = await runRemoteHttpOp(opts.host!, "GET", path, undefined, deps, { timeoutMs: 2_000 });
@@ -270,6 +283,12 @@ the command warns and exits without stopping; re-run with --yes to confirm expli
           const inventory = await client.get<unknown>(`/api/rigs/${encodeURIComponent(rigId)}/nodes`, { timeoutMs: 2_000 });
           return inventory.status === 200 ? inventory.data : undefined;
         });
+        await showRoutingBeforeDown(rigId, async () => {
+          const report = await client.get<unknown>(`/api/routing-dependencies?rigId=${encodeURIComponent(rigId)}`, { timeoutMs: 2_000 })
+            .catch((error: unknown) => { throw error instanceof DaemonResponseError && error.status === 404 ? new RoutingReportNotOffered() : error; });
+          if (report.status !== 200) throw report.status === 404 ? new RoutingReportNotOffered() : new Error(`HTTP ${report.status}`);
+          return report.data;
+        }, deps.routingReportTimeoutMs);
       }
 
       const warning = await confirmOwnRig(rigId, opts, deps, async path => {
