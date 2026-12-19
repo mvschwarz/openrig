@@ -598,7 +598,14 @@ export class AgentActivityStore {
     const nodeId = input.nodeId ?? (input.sessionName ? this._resolveSession({ sessionName: input.sessionName })?.node_id : null);
     if (!nodeId) return null;
 
-    const record = input.order === "source" ? this.latestBySourceOrder(nodeId, input.sessionName ?? null) : (() => {
+    const record = input.order === "source" ? (() => {
+      const newest = this.latestBySourceOrder(nodeId, input.sessionName ?? null);
+      let occupant: string | null | undefined;
+      try { occupant = this.resolveOccupantGeneration?.(nodeId); } catch { occupant = null; }
+      return occupant && newest?.payload?.activity?.generation !== occupant
+        ? this.latestBySourceOrder(nodeId, input.sessionName ?? null, payload => payload?.activity?.generation === occupant) ?? newest
+        : newest;
+    })() : (() => {
       const row = this.db.prepare(
         "SELECT payload, seq FROM events WHERE node_id = ? AND type = 'agent.activity' ORDER BY seq DESC LIMIT 1"
       ).get(nodeId) as (EventPayloadRow & { seq: number }) | undefined;
