@@ -461,6 +461,16 @@ describe("the queue write route and the network address", () => {
     expect(hub.creates).toEqual([]);
   });
 
+  it("a numeric id on a network create gets the request's own id answer, as before", async () => {
+    connect(SENDER);
+    const res = await create({ hostId: ELSEWHERE, qitemId: 42 });
+    // Red before: the staged check trimmed it and threw, a 500.
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error: "invalid_request_id" });
+    expect(db.prepare("SELECT count(*) AS n FROM network_requests").get()).toEqual({ n: 0 });
+    expect(hub.creates).toEqual([]);
+  });
+
   it("a new request whose id has surrounding spaces is still sent, recorded under the id without them", async () => {
     const own = connect(SENDER);
     const res = await create({ hostId: ELSEWHERE, qitemId: "  req-new-padded  " });

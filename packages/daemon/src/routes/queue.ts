@@ -1625,7 +1625,9 @@ export function queueRoutes(opts: {
       // request is recorded: a retry can be staged while the peer lookup waits on the hub. The request records its id without
       // surrounding spaces, so a stage under that id counts as well as one under the id as given.
       const stagedForPull = (): QueueRepositoryError | null => {
-        const staged = createId ? [createId, createId.trim()].find((id) => id && getStagedPull(getRepo(c).db, id)) : undefined;
+        // Only a string id is trimmed: any other value meets the request's own id check, as before.
+        const ids = typeof createId === "string" ? [createId, createId.trim()] : createId ? [createId] : [];
+        const staged = ids.find((id) => id && getStagedPull(getRepo(c).db, id));
         return staged ? new QueueRepositoryError("qitem_id_reuse",
           `qitem ${staged} is staged on this host for a pull receiver, so it isn't also sent through the network. Nothing was sent.`, { qitemId: staged })
           : null;
