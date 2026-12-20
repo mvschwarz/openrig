@@ -7,17 +7,20 @@ import path from "node:path";
 import { Hono } from "hono";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
-import { inheritedScope, ownedServices, scopeOf, unfiledWords } from "../src/domain/work-scope.js";
+import { carriedInheritedScope, inheritedScope, ownedServices, scopeChoices, scopeOf, unfiledWords } from "../src/domain/work-scope.js";
 import { renderQueueHandoffNudge } from "../src/domain/queue-nudge-text.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import { trackJsonBodyParseErrors } from "../src/middleware/json-body-error.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
+import { recordPushReceipt } from "../src/domain/queue-pull.js";
+import { OutboxHandler } from "../src/domain/outbox-handler.js";
 
 const ME = "dev-build@starter", PEER = "dev-review@starter", ASKER = "orch-lead@starter";
 const closes: Array<() => void> = [];
-afterEach(() => { for (const close of closes.splice(0)) close(); });
+afterEach(() => { for (const close of closes.splice(0)) close(); vi.restoreAllMocks(); vi.unstubAllEnvs(); setSelfHostId(null); });
 
-function fixture(settings: Record<string, string> = {}) {
+function fixture(settings: Record<string, string> = {}, runtime: Record<string, unknown> = {}) {
   const db = cloneAllMigrationsTestDb();
   closes.push(() => db.close());
   const bus = new EventBus(db);
@@ -25,7 +28,7 @@ function fixture(settings: Record<string, string> = {}) {
   const app = new Hono();
   app.use("*", trackJsonBodyParseErrors);
   const settingsStore = { resolveOne: (key: string) => ({ value: settings[key] ?? (key === "queue.scope" ? "remind" : "") }) };
-  app.use("*", async (c, next) => { c.set("eventBus" as never, bus); c.set("queueRepo" as never, repo); c.set("settingsStore" as never, settingsStore); await next(); });
+  app.use("*", async (c, next) => { c.set("eventBus" as never, bus); c.set("queueRepo" as never, repo); c.set("settingsStore" as never, settingsStore); for (const [key, value] of Object.entries(runtime)) c.set(key as never, value as never); await next(); });
   app.route("/api/queue", queueRoutes());
   /** A row handed to ME and claimed: my work in progress. */
   const working = async (tags: string[]) => {
@@ -40,7 +43,7 @@ function fixture(settings: Record<string, string> = {}) {
       body: JSON.stringify({ destinationSession: PEER, body: "Review it", nudge: false, ...body }) }, remote ? {} : { incoming: { socket: { remoteAddress: "127.0.0.1" } } });
     return { status: res.status, body: await res.json() as Record<string, any> };
   };
-  return { db, repo, working, create };
+  return { db, repo, working, create, app };
 }
 
 describe("a row's scope", () => {
@@ -48,6 +51,120 @@ describe("a row's scope", () => {
     expect(scopeOf(["project:p", "mission:m", "slice:s", "x"])).toEqual({ project: "p", mission: "m", slice: "s" });
     expect(scopeOf(["mission:a", "mission:b"])).toBe("conflict");
     expect(scopeOf([])).toEqual({ project: null, mission: null, slice: null });
+  });
+});
+
+describe("scope across retries and projects", () => {
+  it("require refuses a genuinely new row before writing an origin, receipt or wake", async () => {
+    const f = fixture({ "queue.scope": "require" });
+    const count = () => Object.fromEntries(["queue_items", "queue_item_origins", "queue_pull_receipts", "outbox_entries"].map((table) =>
+      [table, (f.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n]));
+    const before = count();
+    setSelfHostId("host-origin");
+    const r = await f.create({ qitemId: "qitem-20261220000000-44444444", nudge: true });
+    expect(r.status).toBe(422);
+    expect(count()).toEqual(before);
+  });
+
+  it("require accepts a stored retry whose sender id was mapped to another local id", async () => {
+    const settings = { "queue.scope": "remind" };
+    const f = fixture(settings);
+    const kept = await f.repo.create({ qitemId: "qitem-kept-locally", sourceSession: ME, destinationSession: PEER, body: "Review it", nudge: false });
+    recordPushReceipt(f.db, kept.qitemId, "qitem-sender-id", "host-origin", "sha256:fixture", new Date(), null, "seat");
+    setSelfHostId("host-origin");
+    const original = await f.create({ qitemId: "qitem-sender-id" });
+    expect(original.status).toBe(201);
+    expect(original.body.qitemId).toBe(kept.qitemId);
+    settings["queue.scope"] = "require";
+    const r = await f.create({ qitemId: "qitem-sender-id" });
+    expect(r.status).toBe(201);
+    expect(r.body.qitemId).toBe(kept.qitemId);
+    expect(r.body.scopeInherited).toBeUndefined();
+    expect(f.db.prepare("SELECT COUNT(*) AS n FROM queue_items").get()).toEqual({ n: 1 });
+  });
+
+  it("carried filing labels only plain scope tags already kept on the forwarded row", () => {
+    const value = { tags: ["mission:checkout"], from: ["qitem-goal"], basis: "work" };
+    expect(carriedInheritedScope(value, ["mission:checkout", "cross-host"])).toEqual(value);
+    expect(carriedInheritedScope(value, [])).toBeNull();
+    expect(carriedInheritedScope({ ...value, tags: ["mission:two words"] }, ["mission:two words"])).toBeNull();
+    expect(carriedInheritedScope({ ...value, from: [] }, value.tags)).toBeNull();
+    expect(carriedInheritedScope({ ...value, basis: "reply", from: ["qitem-a", "qitem-b"] }, value.tags)).toBeNull();
+  });
+
+  it("a forwarded request keeps its sender's place and says so without scanning mission folders on the sender", async () => {
+    vi.stubEnv("SCOPE_EDGE_BEARER", "fixture-only");
+    const receiver = fixture({ "queue.scope": "require" });
+    receiver.repo.attachOutbox(new OutboxHandler(receiver.db));
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "scope-origin-"));
+    closes.push(() => fs.rmSync(root, { recursive: true, force: true }));
+    const origin = fixture({ "workspace.slices_root": root }, {
+      hostRegistryLoader: () => ({ ok: true, registry: { hosts: [{ id: "edge", transport: "http", url: "http://edge.test", bearer_env: "SCOPE_EDGE_BEARER" }] } }),
+      remoteFetchImpl: async (url: string, init: RequestInit) => {
+        setSelfHostId("host-edge");
+        try { return await receiver.app.request(new Request(url, init), {}); }
+        finally { setSelfHostId("host-origin"); }
+      },
+    });
+    const goal = await origin.working(["project:shop", "mission:checkout", "slice:payments"]);
+    const scans = vi.spyOn(fs, "readdirSync");
+    setSelfHostId("host-origin");
+    const request = { qitemId: "qitem-20261220000000-33333333", hostId: "edge", nudge: true };
+    const r = await origin.create(request);
+    expect(r.status).toBe(201);
+    expect(receiver.repo.getById(r.body.qitemId)?.tags).toEqual(expect.arrayContaining(["project:shop", "mission:checkout", "slice:payments"]));
+    expect(scans.mock.calls.some(([dir]) => String(dir) === root)).toBe(false);
+    expect(r.body.advisories?.find((a: any) => a.code === "scope_inherited")?.message)
+      .toBe(`Filed under checkout / payments (from ${goal}, the work in progress).`);
+    const event = receiver.db.prepare("SELECT payload FROM events WHERE type = 'queue.created' ORDER BY seq DESC LIMIT 1").get() as { payload: string };
+    expect(JSON.parse(event.payload).scopeInherited).toEqual({ tags: ["project:shop", "mission:checkout", "slice:payments"], from: [goal], basis: "work" });
+    const wake = receiver.db.prepare("SELECT body FROM outbox_entries WHERE audit_pointer = ?").get(r.body.qitemId) as { body: string };
+    expect(wake.body).toContain(`Filed under checkout / payments (from ${goal}, the work in progress).`);
+    const retry = await origin.create(request);
+    expect(retry.status).toBe(201);
+    expect(retry.body.qitemId).toBe(r.body.qitemId);
+    expect(retry.body.scopeInherited).toBeUndefined();
+    expect(receiver.db.prepare("SELECT COUNT(*) AS n FROM outbox_entries").get()).toEqual({ n: 1 });
+  });
+
+  it("a retry of an accepted unfiled request survives a later require policy", async () => {
+    const settings = { "queue.scope": "remind" };
+    const f = fixture(settings);
+    const first = await f.create({ qitemId: "qitem-20261220000000-11111111" });
+    expect(first.status).toBe(201);
+    settings["queue.scope"] = "require";
+    const retry = await f.create({ qitemId: first.body.qitemId });
+    expect(retry.status).toBe(201);
+    expect(retry.body.qitemId).toBe(first.body.qitemId);
+    expect(f.db.prepare("SELECT COUNT(*) AS n FROM queue_items WHERE source_session = ?").get(ME)).toEqual({ n: 1 });
+  });
+
+  it("a retry does not claim to inherit work started after the original request", async () => {
+    const f = fixture();
+    const first = await f.create({ qitemId: "qitem-20261220000000-22222222" });
+    await f.working(["mission:checkout", "slice:payments"]);
+    const retry = await f.create({ qitemId: first.body.qitemId });
+    expect(retry.status).toBe(201);
+    expect(retry.body.qitemId).toBe(first.body.qitemId);
+    expect(retry.body.tags ?? []).toEqual([]);
+    expect(retry.body.scopeInherited).toBeUndefined();
+    expect(retry.body.advisories?.find((a: any) => a.code === "scope_inherited")).toBeUndefined();
+  });
+
+  it("an explicit project selects its held work before checking agreement", async () => {
+    const f = fixture();
+    const own = await f.working(["project:shop", "mission:checkout", "slice:payments"]);
+    await f.working(["project:blog", "mission:articles", "slice:drafts"]);
+    const r = await f.create({ tags: ["project:shop"] });
+    expect(r.body.tags).toEqual(["project:shop", "mission:checkout", "slice:payments"]);
+    expect(r.body.scopeInherited.from).toEqual([own]);
+  });
+
+  it("two projects with the same mission and slice remain distinct filing choices", async () => {
+    const f = fixture();
+    await f.working(["project:shop", "mission:release", "slice:docs"]);
+    await f.working(["project:blog", "mission:release", "slice:docs"]);
+    expect(scopeChoices(f.db, ME).map((c) => c.project).sort()).toEqual(["blog", "shop"]);
   });
 });
 

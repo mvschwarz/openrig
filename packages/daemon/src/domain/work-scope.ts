@@ -34,6 +34,18 @@ export const NO_SCOPE_TAG = "scope:none";
 export const PLACE_VALUE = /^[A-Za-z0-9][\w.-]{0,79}$/;
 /** A scope whose every value is a plain name. */
 const plain = (s: Scope) => (["project", "mission", "slice"] as const).every((k) => s[k] === null || PLACE_VALUE.test(s[k]!));
+
+/** A relay carries the filing it already decided. It must describe only scope tags kept on this request; it never adds a place. */
+export function carriedInheritedScope(value: unknown, tags: readonly unknown[] = []): InheritedScope | null {
+  if (!value || typeof value !== "object") return null;
+  const v = value as Record<string, unknown>;
+  if ((v.basis !== "reply" && v.basis !== "work") || !Array.isArray(v.tags) || !v.tags.length || v.tags.length > 3
+    || !v.tags.every((t): t is string => typeof t === "string" && /^(project|mission|slice):/.test(t) && tags.includes(t))
+    || !Array.isArray(v.from) || !v.from.length || !v.from.every((id): id is string => typeof id === "string" && /^qitem-[\w.-]+$/.test(id))) return null;
+  const s = scopeOf(v.tags);
+  if (s === "conflict" || !s.mission || !plain(s) || (v.basis === "reply" && v.from.length !== 1)) return null;
+  return { tags: [...v.tags], from: [...v.from], basis: v.basis };
+}
 /** The longest reason kept. */
 export const NO_SCOPE_REASON_MAX_CHARS = 200;
 
@@ -78,7 +90,7 @@ export function inheritedScope(db: Database.Database, holder: string, opts: { ta
       const s = scopeOf(parse(r.tags));
       // A row naming two missions (filed twice, say) or a place that isn't a plain name says nothing either way: skipped, never blocking.
       if (s === "conflict" || !plain(s)) continue;
-      if (s.mission) scoped.push({ id: r.qitem_id, scope: s });
+      if (fits(s)) scoped.push({ id: r.qitem_id, scope: s });
     }
     if (!scoped.length) return null;
     const first = scoped[0]!.scope;
@@ -138,7 +150,7 @@ export function ownedServices(missionsRoot: string | null, holder: string, proje
  *  distinct place, including the disagreeing ones inheritance won't guess between), and the services it owns. None: nothing to offer. */
 export function scopeChoices(db: Database.Database, holder: string, opts: { replyTo?: string | null; services?: ScopeChoice[] } = {}): ScopeChoice[] {
   const out: ScopeChoice[] = [];
-  const add = (c: ScopeChoice) => { if (!out.some((o) => o.mission === c.mission && o.slice === c.slice)) out.push(c); };
+  const add = (c: ScopeChoice) => { if (!out.some((o) => o.project === c.project && o.mission === c.mission && o.slice === c.slice)) out.push(c); };
   const scoped = (tags: string | null) => { const s = scopeOf(parse(tags)); return s !== "conflict" && s.mission && plain(s) ? s : null; };
   try {
     if (typeof opts.replyTo === "string" && opts.replyTo) {

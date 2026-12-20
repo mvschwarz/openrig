@@ -24,7 +24,7 @@ import { parseSessionName, isHumanSeatSessionRef } from "../domain/session-name.
 import { requireSenderIdentity, resolveRecordedProvenance, resolveRecordedIdentity, ORIGIN_UNKNOWN_HEADER, SENDER_IDENTITY_HEADER, RELAY_HEADER, MINTED_BY_HEADER, IDENTITY_PROVENANCE_HEADER, transportSenderSession, canonicalSenderSession, evidenceRefRootsFrom, fromLocalClient, fromLocalCaller } from "./require-sender-identity.js";
 import { conversationIssuedAddress, heldWorkReturnRoute, inheritedReturnRoute, isConversationKeyTag, issuedReturnAddress, isRouteAddress, ownAddressRouteMessage, RETURN_ROUTE_BASES, RETURN_ROUTE_NOT_CARRIED, RETURN_ROUTE_NOT_CARRIED_TAG, RETURN_ROUTE_NOTE_PREFIX,
   RETURN_ROUTE_OWN_ADDRESS, routeIsPersonMessage, routeNotCarriedMessage, splitRoute, type ReturnRouteBasis } from "../domain/return-route.js";
-import { inheritedScope, inheritedScopeWords, NO_SCOPE_REASON_MAX_CHARS, NO_SCOPE_TAG, ownedServices, scopeChoices, scopeModeOf, scopeOf, scopeRequiredWords,
+import { carriedInheritedScope, inheritedScope, inheritedScopeWords, NO_SCOPE_REASON_MAX_CHARS, NO_SCOPE_TAG, ownedServices, scopeChoices, scopeModeOf, scopeOf, scopeRequiredWords,
   unfiledWords, type ScopeChoice } from "../domain/work-scope.js";
 import { hostname as osHostname } from "node:os";
 import type { InboxHandler } from "../domain/inbox-handler.js";
@@ -1373,6 +1373,8 @@ export function queueRoutes(opts: {
       tags?: string[];
       /** Why this row belongs to no mission: it takes no place by default, and queue.scope require accepts it (work-scope.ts). */
       noScope?: unknown;
+      /** Filing decided by the sending daemon, accepted only on a forwarded create and only for tags this row keeps. */
+      scopeInherited?: unknown;
       expiresAt?: string;
       blockedOn?: unknown;
       wakeAfterSeconds?: number;
@@ -1458,16 +1460,18 @@ export function queueRoutes(opts: {
     // caller naming the tag itself is still this host's own create).
     const forwardedHere = (body.tags ?? []).includes(CROSS_HOST_TAG) && (!!c.req.header(RELAY_HEADER)?.trim() || !fromLocalClient(c));
     const replyToId = typeof body.replyTo === "string" ? body.replyTo : null;
-    // A retry of a row this host already stores creates nothing: it's answered as it always was, with no new place and no refusal.
+    // A forwarded row already stored here takes no new filing label. Local creates resolve their actual id below (a sender's id may
+    // map to another local id); only a genuinely created row gets the filing metadata or the require check.
     const storedRetry = typeof body.qitemId === "string" && !!getRepo(c).getById(body.qitemId);
-    const scopeInherited = noScope || forwardedHere || storedRetry ? null : inheritedScope(getRepo(c).db, sourceSession, { tags: body.tags ?? [], replyTo: replyToId });
-    if (scopeInherited) body.tags = [...(body.tags ?? []), ...scopeInherited.tags];
+    const scopeInherited = noScope ? null : forwardedHere ? (!storedRetry && c.req.header(RELAY_HEADER)?.trim() ? carriedInheritedScope(body.scopeInherited, body.tags ?? []) : null)
+      : inheritedScope(getRepo(c).db, sourceSession, { tags: body.tags ?? [], replyTo: replyToId });
+    if (scopeInherited && !forwardedHere) body.tags = [...(body.tags ?? []), ...scopeInherited.tags];
     // In no mission on purpose: a visible mark beside the reason in its history, so a list read tells it from a row nobody placed.
     if (noScope && !(body.tags ?? []).includes(NO_SCOPE_TAG)) body.tags = [...(body.tags ?? []), NO_SCOPE_TAG];
     // Still in no mission: queue.scope says whether to remind (the default), require one, or say nothing. The places offered come from
     // the creator's real context, so nothing is offered when there's nothing real to offer.
     const scopeMode = scopeModeOf((c.get("settingsStore" as never) as SettingsStore | undefined)?.resolveOne("queue.scope").value);
-    const unfiled = !noScope && !forwardedHere && !storedRetry && scopeMode !== "off"
+    const unfiled = !noScope && !forwardedHere && scopeMode !== "off"
       && !(body.tags ?? []).flatMap((t) => typeof t === "string" ? t.split(",") : []).some((t) => /^mission:\S/.test(t.trim()));
     let choices: ScopeChoice[] = [];
     if (unfiled) {
@@ -1492,7 +1496,8 @@ export function queueRoutes(opts: {
     // queue.scope require: an agent's new request in no mission is refused with where it could go and the one-line way out (--no-scope),
     // so it's never stuck mid-job. A person's own request (any address of theirs, by the registry) is never refused for it.
     const personSource = isHumanSeatSessionRef(sourceSession) || (() => { try { return getRepo(c).isPersonAddress(sourceSession); } catch { return false; } })();
-    if (unfiled && scopeMode === "require" && !personSource) {
+    const scopeRequired = unfiled && scopeMode === "require" && !personSource;
+    if (scopeRequired && typeof body.hostId === "string" && !resolvesToLocalHost(body.hostId, getSelfHostId())) {
       return c.json({ error: "scope_required", message: scopeRequiredWords(choices), choices }, 422);
     }
     const recorded = resolveQueueWriterIdentity(c, identity);
@@ -1521,9 +1526,10 @@ export function queueRoutes(opts: {
       // the work goes without the route, and the response and the row say so.
       const carried = route ? hostQualifiedRoute(route.address) : null;
       const routeNotCarried = routeNotKept ?? (route && !carried ? routeNotCarriedMessage(route.address) : null);
-      const { hostId: _dropped, returnRoute: _route, returnRouteBasis: _basis, ...rest } = body;
+      const { hostId: _dropped, returnRoute: _route, returnRouteBasis: _basis, scopeInherited: _scope, ...rest } = body;
       const forwardBody: Record<string, unknown> = {
         ...rest,
+        ...(scopeInherited ? { scopeInherited } : {}),
         // An older receiving daemon may ignore park fields. Suppress its ordinary
         // create nudge so a requested park never wakes the owner immediately.
         ...(parkRequested ? { nudge: false } : {}),
@@ -1758,6 +1764,12 @@ export function queueRoutes(opts: {
             ...(decision.matchUnchecked ? [{ code: "receipt_match_unchecked", message: receiptMatchUncheckedMessage(createId!, existing.qitemId) }] : []),
             ...(decision.originUnchecked ? [{ code: "push_origin_unchecked", message: originUncheckedMessage(createId!) }] : [])] }, 201);
         }
+        // The decision and all reference mapping above only read. Refuse before a new row, origin, receipt or wake is written, while
+        // an existing row (including one kept under another local id) keeps the ordinary repository retry checks and answer.
+        const keptId = decision?.kind === "retry-at" ? decision.localQitemId : createId;
+        if (scopeRequired && !(keptId && repo.getById(keptId) && decision?.kind !== "reassign")) {
+          return c.json({ error: "scope_required", message: scopeRequiredWords(choices), choices }, 422);
+        }
         finalId = decision?.kind === "retry-at" ? decision.localQitemId : decision?.kind === "reassign" ? newLocalQitemId() : createId;
         // An issued route from the create's id follows the item to its own id, so two senders' items don't share one.
         route = routeAsAsked;
@@ -1893,9 +1905,9 @@ export function queueRoutes(opts: {
           ? { code: "receipt_match_unchecked", message: receiptMatchUncheckedMessage(createId!, finalId!) } : null,
         codexConfigAdvisory(c, () => isConversation(responseItem.sourceSession)),
         // Where the row was filed when it took its scope from the work it continues: said, so it can be corrected.
-        scopeInherited && scopeInherited.tags.every((t) => (responseItem.tags ?? []).includes(t)) ? { code: "scope_inherited", message: inheritedScopeWords(scopeInherited) } : null,
+        created === true && scopeInherited && scopeInherited.tags.every((t) => (responseItem.tags ?? []).includes(t)) ? { code: "scope_inherited", message: inheritedScopeWords(scopeInherited) } : null,
         // In no mission, with real places to offer: where, and the exact command that files it there.
-        unfiled && choices.length && !(responseItem.tags ?? []).some((t) => t.startsWith("mission:"))
+        created === true && unfiled && choices.length && !(responseItem.tags ?? []).some((t) => t.startsWith("mission:"))
           ? { code: "scope_unfiled", message: unfiledWords(responseItem.qitemId, choices), choices } : null].filter(Boolean);
       // Read the late-answer status from the row this response returns: a park snapshot can be newer than the create.
       const lateAnswer = getRepo(c).lateAnswerStatus(responseItem);
@@ -1905,8 +1917,8 @@ export function queueRoutes(opts: {
         ...(lateAnswer ? { lateAnswer } : {}),
         ...(parkRequested ? { parkWarning: parkConfirmed && !parkWarning ? null : parkWarning } : {}),
         ...(advisories.length ? { advisories } : {}),
-        ...(scopeInherited ? { scopeInherited: { tags: scopeInherited.tags, from: scopeInherited.from, basis: scopeInherited.basis } } : {}),
-        ...(noScope ? { noScope } : {}),
+        ...(created === true && scopeInherited ? { scopeInherited: { tags: scopeInherited.tags, from: scopeInherited.from, basis: scopeInherited.basis } } : {}),
+        ...(created === true && noScope ? { noScope } : {}),
         // Whether this work's creator is the person's conversation, for the receipt's no-wake advice: one OpenRig issued an
         // address, or one it reads as a conversation. A seat that names a route isn't.
         ...(responseItem.returnRoute ? { sourceIsConversation: responseItem.returnRouteBasis === "issued"
