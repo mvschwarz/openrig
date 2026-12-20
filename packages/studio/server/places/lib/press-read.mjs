@@ -14,6 +14,8 @@ import { parsePiece, parsePath, pieceLink, realDate, pressDir, MAX_BYTES, dayBef
 import { editionsDir, readEditions, editionFiles } from "./briefing.mjs";
 import { readDigests } from "./digests.mjs";
 import { readRegular } from "./read-regular.mjs";
+import { PRESS_FILE as STREAMS_FILE } from "./press-streams.mjs";
+import { zoneOf } from "./owner-zone.mjs";
 
 export const CACHE_MAX = 6000;
 export const CACHE_BYTES = 64 * 1024 * 1024;   // a post keeps its text in the cache, so the cache is capped by the bytes it holds too
@@ -29,15 +31,8 @@ function keep(abs, entry) {
   cache.set(abs, entry); cacheBytes += entry.size;
 }
 
-/**
- * The owner's time zone: studio-ui.json's owner.timeZone, an IANA name ("America/Los_Angeles"). null when it's unset or not a zone this
- * machine knows; then the day is this machine's local time. The Press skill reads the same key, so its day folders and Home's Today agree.
- */
-export function zoneOf(cfg) {
-  const z = cfg?.owner?.timeZone;
-  if (typeof z !== "string" || !z || z.length > 64) return null;
-  try { new Intl.DateTimeFormat("en-US", { timeZone: z }); return z; } catch { return null; }
-}
+// The owner's time zone (owner-zone.mjs): studio-ui.json's owner.timeZone, else the zone a person's browser reported once, else null.
+export { zoneOf };
 /** A day as YYYY-MM-DD in a time zone (tz), else this machine's local time. */
 export function localDay(t = new Date(), tz = null) {
   if (tz) {
@@ -46,7 +41,7 @@ export function localDay(t = new Date(), tz = null) {
   }
   return `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, "0")}-${String(t.getDate()).padStart(2, "0")}`;
 }
-/** The owner's day now (or at t): their time zone when studio-ui.json names one, else this machine's. */
+/** The owner's day now (or at t): their time zone (zoneOf) when one is known, else this machine's. */
 export const ownerDay = (cfg, t = new Date()) => localDay(t, zoneOf(cfg));
 const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -179,6 +174,9 @@ export function listDays(dir, io = io0) {
   const days = [], strays = [];
   for (const x of e.list) {
     if (x.name.startsWith(".")) continue;   // a writer's temporary file
+    // Studio's own copy of the workstreams (press-streams.mjs) lives here on purpose, for a Studio showing this Press from another
+    // machine: it is never a stray, or every Home sidebar would list it as a file that can't be read.
+    if (x.name === STREAMS_FILE && x.dir === false) continue;
     if (realDate(x.name) && x.dir !== false) days.push(x.name);
     else strays.push({ rel: x.name, reasons: ["only day folders (<YYYY-MM-DD>) belong in the Press folder"] });
   }
@@ -785,6 +783,23 @@ export function frameHtml(html, host = "", at = "/", back = "") {
   const lead = /^(?:\s|<!--[\s\S]*?-->|<!doctype\b[^>]*>)*/i.exec(out)?.[0] ?? "";
   return lead + head + out.slice(lead.length);
 }
+/** Whether a page brings any styling of its own (a <style> element or a style attribute). */
+export const styled = (/** @type {string} */ s) => /<style\b/i.test(s) || /[\s"'/]style\s*=/i.test(s);
+/**
+ * A page that brings no styling at all (an agent's journal written as plain HTML) gets a quiet reading style, the starter front page's
+ * type at a reading measure, instead of the browser's default serif at full width with default blue links. Colours stay the reader's
+ * own (Canvas / CanvasText) apart from links; a page with any CSS of its own is shown exactly as written.
+ */
+export const READER_CSS = 'body{margin:0 auto;max-width:44rem;padding:32px 28px 56px;font:17px/1.6 "Iowan Old Style","Palatino Linotype",Palatino,Georgia,ui-serif,serif}'
+  + "h1{font-size:32px;line-height:1.15;letter-spacing:-.01em;margin:0 0 20px}h2{font-size:22px;line-height:1.25;margin:28px 0 8px}h3{font-size:18px;margin:24px 0 8px}"
+  + "p,ul,ol{margin:0 0 14px}li{margin:4px 0}a{color:#9a4516;text-underline-offset:2px;text-decoration-thickness:1px}"
+  + "@media (prefers-color-scheme:dark){a{color:#f2b07e}}@media (max-width:600px){body{padding:20px 16px 40px;font-size:16px}h1{font-size:26px}}";
+/** The frame's page with READER_CSS first when the page brings no styling (after frameHtml, so its safety rules are untouched). */
+export const withReader = (/** @type {string} */ framed, /** @type {string} */ original) => {
+  if (styled(original)) return framed;
+  const lead = /^(?:\s|<!--[\s\S]*?-->|<!doctype\b[^>]*>)*/i.exec(framed)?.[0] ?? "";
+  return `${lead}<style>${READER_CSS}</style>${framed.slice(lead.length)}`;
+};
 /** The frame route's headers: the page is sandboxed even when opened directly (no scripts, no Studio origin, nothing loaded from outside). */
 export const FRAME_CSP = "sandbox allow-top-navigation-by-user-activation allow-popups allow-popups-to-escape-sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:";
 export const FRAME_HEADERS = Object.freeze({ "content-type": "text/html; charset=utf-8", "content-security-policy": FRAME_CSP, "x-content-type-options": "nosniff", "referrer-policy": "no-referrer", "cache-control": "private, no-cache" });

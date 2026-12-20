@@ -1091,7 +1091,7 @@ export async function handle(req, res, args) {
     // skill's workstream verbs call these same routes). Who did it is recorded: the person, and the agent when one asked (by).
     // A paired machine's Press brings that machine's workstreams: they're changed there, never here (here would be a second list).
     const kept = keptOn(cfg);
-    if (kept) { const name = await machineNameOf(daemon, kept.machine); return json(res, 409, { ok: false, why: `These workstreams come with ${name}'s Press, so they're changed there: in its Studio, or by asking one of its agents.`, keptOn: { machine: kept.machine, name } }); }
+    if (kept) { const name = await machineNameOf(daemon, kept.machine); return json(res, 409, { ok: false, why: `These workstreams are kept on ${name}, with its Press, so they're changed there: in its Studio, or by asking one of its agents.`, keptOn: { machine: kept.machine, name } }); }
     if (c.canWrite === false) return json(res, 403, { ok: false, why: "This Studio is read-only, so no workstream was changed." });
     const { id } = body;
     if (!(typeof id === "string" && STREAM.test(id) && id.length <= WS_LIMITS.id)) return json(res, 400, { ok: false, why: "A workstream id is lowercase letters, digits and - (at most 40)." });

@@ -17,9 +17,12 @@ import crypto from "node:crypto";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 
-export const FILES = Object.freeze({ attention: "attention.json", workstreams: "workstreams.json", references: "references.json", sent: "sent.json", notify: "notify.json" });   // sent: Needs you's replies; notify: who was emailed about which card
-const SCHEMA = { attention: "openrig.studio-attention.v1", workstreams: "openrig.studio-workstreams.v1", references: "openrig.studio-references.v1", sent: "openrig.studio-sent.v1", notify: "openrig.studio-notify.v1" };
-const EMPTY = { attention: { byPerson: {} }, workstreams: { streams: [] }, references: { counters: {}, byItem: {} }, sent: { byPerson: {} }, notify: { cards: {} } };
+// owner: the owner's time zone as a person's browser reported it ({ timeZone, recordedAt, recordedFrom: "browser" }), kept when
+// studio-ui.json names none (owner-zone.mjs); the config's owner.timeZone always wins, and Studio never rewrites its config. The digests
+// skill reads the same file (its OWNER_RECORD), so its day folders and duties follow the same zone.
+export const FILES = Object.freeze({ attention: "attention.json", workstreams: "workstreams.json", references: "references.json", sent: "sent.json", notify: "notify.json", owner: "owner.json" });   // sent: Needs you's replies; notify: who was emailed about which card
+const SCHEMA = { attention: "openrig.studio-attention.v1", workstreams: "openrig.studio-workstreams.v1", references: "openrig.studio-references.v1", sent: "openrig.studio-sent.v1", notify: "openrig.studio-notify.v1", owner: "openrig.studio-owner.v1" };
+const EMPTY = { attention: { byPerson: {} }, workstreams: { streams: [] }, references: { counters: {}, byItem: {} }, sent: { byPerson: {} }, notify: { cards: {} }, owner: {} };
 
 export const STALE_MS = 10 * 60_000, BEAT_MS = 60_000;
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; } };

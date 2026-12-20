@@ -266,8 +266,11 @@ section.sec .latest-rows .lnkin:hover,section.sec .latest-rows .lnkin:focus-visi
 .press-post{padding:44px 56px 48px}
 .press-post>*{max-width:680px;margin-left:auto;margin-right:auto}
 .press-kicker{margin-top:0;margin-bottom:12px;color:var(--or-signal);font:400 var(--or-tag-size)/var(--or-tag-lh) var(--or-mono);letter-spacing:.14em;text-transform:uppercase}
-.press-title{margin-top:0;margin-bottom:12px;color:var(--or-text);font:600 36px/42px var(--or-sans);letter-spacing:-.6px;text-wrap:balance;overflow-wrap:anywhere}
-.press-stand{margin-top:0;margin-bottom:12px;color:var(--or-muted);font-size:18px;line-height:28px}
+/* The Press's one look: a post takes the front page's and journals' head, a serif headline and standfirst over the mono kicker; its body
+   stays the record's plain sans. */
+.press-post{--press-serif:"Iowan Old Style","Palatino Linotype",Palatino,"Book Antiqua",Georgia,ui-serif,serif}
+.press-title{margin-top:0;margin-bottom:12px;color:var(--or-text);font:700 36px/42px var(--press-serif,var(--or-sans));letter-spacing:-.5px;text-wrap:balance;overflow-wrap:anywhere}
+.press-stand{margin-top:0;margin-bottom:12px;color:var(--or-muted);font-family:var(--press-serif,var(--or-sans));font-size:18px;line-height:28px}
 .press-byline{margin-top:0;margin-bottom:24px;padding-bottom:18px;box-shadow:inset 0 -1px 0 var(--or-line);color:var(--or-muted);font-size:var(--or-label-size);line-height:var(--or-label-lh)}
 .press-byline b{color:var(--or-text);font-weight:500}
 .press-body{font-size:16px;line-height:27px;overflow-wrap:anywhere}
@@ -397,10 +400,22 @@ openrig-shell[narrow] .press-steps ol .press-now{display:none}
 .or-tree-item.press-nothing .or-tree-sub{color:inherit}
 .press-nothing-day{margin:24px 0;color:var(--muted)}
 /* Home's Welcome: what this Studio is and the one way to start, before the first post and from Home's list after it. */
-.press-welcome{display:flex;flex-direction:column;gap:12px;max-width:640px}
+.press-welcome{display:flex;flex-direction:column;gap:16px;max-width:760px;padding:8px 0 40px}
+.press-welcome>h2{margin:0;font:700 32px/38px "Iowan Old Style","Palatino Linotype",Palatino,Georgia,ui-serif,serif;letter-spacing:-.4px}
+.press-welcome-intro{margin:0;color:var(--or-muted);font-size:17px;line-height:26px}
+.press-welcome-today{display:flex;flex-direction:column;gap:4px;padding:16px 20px;border-radius:var(--or-radius-card);background:var(--or-panel);box-shadow:var(--or-card-edge,var(--or-edge));color:var(--or-text);text-decoration:none}
+.press-welcome-today:hover b{text-decoration:underline}
+.press-welcome-today b{font:700 20px/26px "Iowan Old Style","Palatino Linotype",Palatino,Georgia,ui-serif,serif}
+.press-welcome-k{color:var(--or-signal);font:400 var(--or-tag-size)/var(--or-tag-lh) var(--or-mono);letter-spacing:.12em;text-transform:uppercase}
+.press-welcome-start{display:flex;flex-direction:column;gap:12px;padding:20px;border-radius:var(--or-radius-card);box-shadow:inset 0 0 0 1px var(--or-line)}
+.press-welcome-start p{margin:0}
+.press-welcome-cards{list-style:none;margin:8px 0 0;padding:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px}
+.press-welcome-cards>li>a,.press-welcome-press{display:grid;grid-template-columns:24px 1fr;align-content:start;column-gap:8px;row-gap:4px;height:100%;box-sizing:border-box;padding:14px 16px;border-radius:var(--or-radius-card);background:var(--or-panel);color:var(--or-text);text-decoration:none}
+.press-welcome-cards>li>a:hover{box-shadow:inset 0 0 0 1px var(--or-line)}
+.press-welcome-cards span:not(.press-welcome-ic){grid-column:2;color:var(--or-muted);font-size:var(--or-label-size);line-height:var(--or-label-lh)}
+.press-welcome-ic{display:flex;color:var(--or-muted);padding-top:1px}
+.press-welcome-ic svg{width:18px;height:18px}
 .press-welcome-asks{list-style:none;padding:0;margin:0;display:flex;flex-direction:column;gap:6px}
-.press-welcome-how summary{cursor:pointer}
-.press-welcome-how ul{margin:8px 0 0;padding-left:18px;display:flex;flex-direction:column;gap:6px}
 /* Home before the Press (Today): the team's name, one ask, what it made and finished, Needs you's line, then
    the Press's line, quiet, at the foot. One column; the kit's field and primary button. */
 .press-today{display:flex;flex-direction:column;gap:14px;max-width:680px}
@@ -420,16 +435,29 @@ openrig-shell[narrow] .press-steps ol .press-now{display:none}
 .press-missed{margin:0 0 12px;padding:8px 12px;border-left:3px solid var(--or-wait);background:var(--or-panel);border-radius:var(--or-radius-control);color:var(--or-text);font-size:var(--or-label-size);line-height:var(--or-label-lh)}
 
 /* Workstreams (streams.mjs): the list, one workstream, and its New / Edit form, on the kit's tokens. */
-.ws-page{max-width:760px}
-.ws-h{font-size:var(--or-title-size);margin:var(--or-space-3) 0 var(--or-space-2)}
-.ws-h2{font-size:var(--or-subhead-size);margin:var(--or-space-5) 0 var(--or-space-2)}
-.ws-what{color:var(--or-muted);margin:0 0 var(--or-space-3)}
+.ws-page{max-width:820px;--ws-serif:"Iowan Old Style","Palatino Linotype",Palatino,"Book Antiqua",Georgia,ui-serif,serif}
+/* The Press's head and cards: a serif name, a mono kicker, each workstream's newest headline first. */
+.ws-h{font:700 32px/38px var(--ws-serif);letter-spacing:-.4px;margin:var(--or-space-3) 0 var(--or-space-2)}
+.ws-h2{font:600 var(--or-tag-size)/var(--or-tag-lh) var(--or-mono);letter-spacing:.12em;text-transform:uppercase;color:var(--or-muted);margin:var(--or-space-6) 0 var(--or-space-2);padding-bottom:8px;box-shadow:inset 0 -1px 0 var(--or-line)}
+.ws-what{color:var(--or-muted);margin:0 0 var(--or-space-3);max-width:640px}
 .ws-actions{display:flex;flex-wrap:wrap;gap:var(--or-space-3);align-items:center;margin:0 0 var(--or-space-4)}
 .ws-list,.ws-pieces{list-style:none;margin:0;padding:0}
-.ws-row{display:grid;gap:2px;padding:var(--or-space-3) 0;border-top:1px solid var(--or-line)}
-.ws-name{font-weight:600}
+.ws-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:12px}
+.ws-row{display:flex;flex-direction:column;gap:8px;padding:16px 18px;border-radius:var(--or-radius-card);background:var(--or-panel);box-shadow:var(--or-card-edge,var(--or-edge))}
+.ws-name{font:700 19px/24px var(--ws-serif);color:var(--or-text);text-decoration:none}
+.ws-name:hover{text-decoration:underline}
+.ws-k{color:var(--or-signal);font:400 var(--or-tag-size)/var(--or-tag-lh) var(--or-mono);letter-spacing:.12em;text-transform:uppercase}
+.ws-latest,.ws-feature{display:flex;flex-direction:column;gap:2px;color:var(--or-text);text-decoration:none}
+.ws-latest:hover .ws-headline,.ws-feature:hover .ws-headline{text-decoration:underline}
+.ws-headline{font-family:var(--ws-serif);font-size:16px;line-height:23px}
 .ws-sub,.ws-hint{color:var(--or-muted);font-size:var(--or-label-size)}
-.ws-pieces li{padding:6px 0}
+.ws-head{padding-bottom:var(--or-space-2)}
+.ws-head .ws-k{margin:var(--or-space-3) 0 0}
+.ws-feature{gap:6px;margin:var(--or-space-2) 0 0;padding:18px 20px;border-radius:var(--or-radius-card);background:var(--or-panel);box-shadow:var(--or-card-edge,var(--or-edge))}
+.ws-feature .ws-headline{font-size:22px;line-height:29px;font-weight:700}
+.ws-sum{color:var(--or-muted)}
+.ws-pieces li{display:grid;grid-template-columns:96px 1fr;gap:12px;padding:8px 0;box-shadow:inset 0 -1px 0 var(--or-line)}
+.ws-when{color:var(--or-muted);font-size:var(--or-label-size)}
 .ws-facts{display:grid;grid-template-columns:max-content 1fr;gap:6px 16px;margin:0 0 var(--or-space-4)}
 .ws-facts dt{color:var(--or-muted)}
 .ws-facts dd{margin:0;overflow-wrap:anywhere}

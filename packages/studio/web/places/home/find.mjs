@@ -15,11 +15,13 @@ import { qs } from "../../shell/html.mjs";
 import { icon } from "../../kit/icons.mjs";
 import { markTpl } from "../work/list.mjs";
 import { parseFind, findParams } from "./find-query.mjs";
+/** A journal's name in the tree: its workstream alone (the icon says it's a journal; "… journal" on every row cut the names off). */
+export const treeName = (/** @type {string} */ name) => String(name ?? "").replace(/ journal$/, "");
 export { parseFind, findParams };
 
 /** The words for search, the filters and Read these days. */
 export const FWORDS = Object.freeze({
-  search: "Search titles, text, an author or a workstream",
+  search: "Search the Press",   // the longer words were cut off in the sidebar
   clear: "Clear",
   kind: "Kind", workstream: "Workstream", author: "Author",
   all: "All", anyone: "Anyone", anyoneHint: "a rig, a pod or an agent",
@@ -178,7 +180,7 @@ export function findSpineTpl(found, r, { hrefFor, agents, open, today, current }
     for (const p of ps) if (p.kind === "post") for (const j of p.under ?? []) { if (!journals.has(j.slug)) journals.set(j.slug, { piece: null, name: j.name, link: j.link, posts: [] }); journals.get(j.slug).posts.push(p); }
     for (const [slug, j] of journals) {
       const key = `fj:${d.date}/${slug}`, has = j.posts.length > 0, o = open(key, !!r.q || (!!j.piece && current(j.piece)) || j.posts.some(current));
-      out.push(row({ level: lv, key, toggle: has, isOpen: o, href: keep(j.link), cur: !!j.piece && current(j.piece), icon: ic("app-library"), label: j.name, count: has ? count(j.posts.length) : nothing, cls: j.piece ? "" : "press-container" }));
+      out.push(row({ level: lv, key, toggle: has, isOpen: o, href: keep(j.link), cur: !!j.piece && current(j.piece), icon: ic("app-library"), label: treeName(j.name), count: has ? count(j.posts.length) : nothing, cls: j.piece ? "" : "press-container" }));
       if (has && o) for (const p of j.posts) out.push(postRow(p, lv + 1, slug));
     }
     const other = ps.filter((/** @type {any} */ p) => p.kind === "post" && !(p.under ?? []).length);

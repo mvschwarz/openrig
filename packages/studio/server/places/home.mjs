@@ -20,7 +20,7 @@ import nodePath from "node:path";
 import { pieceLink, realDate, parsePiece, MAX_BYTES, pressDir } from "./lib/press.mjs";
 import { refreshPressFrom, machineNameOf } from "./lib/press-from.mjs";
 import { readStreams } from "./lib/press-streams.mjs";
-import { readPress, dayOf, readFile, dayLabel, ownerDay, placeOf, frameHtml, FRAME_HEADERS, pressStat, storyMarks, cardsHtml, zoneOf } from "./lib/press-read.mjs";
+import { readPress, dayOf, readFile, dayLabel, ownerDay, placeOf, frameHtml, withReader, FRAME_HEADERS, pressStat, storyMarks, cardsHtml, zoneOf } from "./lib/press-read.mjs";
 import { findPress, filtersOf } from "./lib/press-find.mjs";
 
 const ID = /^[A-Za-z0-9][\w.:-]{2,160}$/;
@@ -198,7 +198,8 @@ function frame(req, res, { cfg }, date, kind, slug) {
     if (!doc) return send(404, "This page marks no stories, so it has no Cards.");
   }
   // The page's own path: its Studio links carry it, so the page they open offers "← Back to <piece>" (web/shell/back.mjs).
-  return send(200, frameHtml(doc, String(req.headers?.host ?? ""), String(req.url ?? "/"), `/home/${date}/${kind === "front-page" ? "front-page" : `journals/${slug}`}`));
+  // A page with no styling of its own (a journal written as plain HTML) gets the reading style (withReader).
+  return send(200, withReader(frameHtml(doc, String(req.headers?.host ?? ""), String(req.url ?? "/"), `/home/${date}/${kind === "front-page" ? "front-page" : `journals/${slug}`}`), doc));
 }
 
 /** Home's one line about a Press read from a paired machine, when its latest read didn't come back whole. Its time in the owner's zone.

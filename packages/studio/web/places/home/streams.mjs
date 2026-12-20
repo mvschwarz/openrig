@@ -16,6 +16,8 @@ import { setConversationDraft } from "../agents/index.mjs";
 export const SWORDS = Object.freeze({
   title: "Workstreams",
   what: "A workstream is a theme of work you follow across missions, rigs and teams. Its lead writes its journal each morning from the posts about it, and the front page draws on the journals.",
+  kicker: "Workstream",
+  journalsN: (/** @type {number} */ n) => `${n} ${n === 1 ? "journal" : "journals"}`,
   none: "No workstreams yet.",
   add: "New workstream",
   ask: (/** @type {string} */ who) => `Or ask ${who} to set one up`,
@@ -37,7 +39,7 @@ export const SWORDS = Object.freeze({
   kinds: /** @type {Record<string, string>} */ ({ rigs: "Rigs", teams: "Teams (pod@rig)", missions: "Missions", slices: "Slices", services: "Services", tags: "Tags" }),
   notHere: "There's no workstream here.",
   cant: "The workstreams couldn't be read just now.",
-  kept: (/** @type {string} */ name) => `These workstreams come with ${name}'s Press. Change them in its Studio, or ask one of its agents.`,
+  kept: (/** @type {string} */ name) => `These workstreams are kept on ${name}, with its Press. Change them there: in its Studio, or by asking one of its agents.`,
 });
 const KINDS = ["rigs", "teams", "missions", "slices", "services", "tags"];
 const SLUG = /^[a-z0-9][a-z0-9-]{0,39}$/;
@@ -77,7 +79,9 @@ const crumbs = (/** @type {any[]} */ parts) => html`<nav class="or-crumbs press-
 /** The kept line: where workstreams brought with another machine's Press are changed. @param {string} name */
 const keptTpl = (name) => html`<p class="ws-what" data-ws-kept>${SWORDS.kept(name)}</p>`;
 
-/** The list. @param {any[]} streams @param {Map<string, any>} latest id → newest journal @param {{ agents: Map<string, any>, lead?: string, ctx?: any, kept?: string }} o kept: the machine they're kept on */
+/** The list: one card per workstream, its newest journal's headline first (what's happening), then who leads it and what it covers.
+ *  (Stacked grey lines were hard to read.) @param {any[]} streams @param {Map<string, any>} latest id → newest journal
+ *  @param {{ agents: Map<string, any>, lead?: string, ctx?: any, kept?: string }} o kept: the machine they're kept on */
 export function listTpl(streams, latest, { agents, lead = "", ctx = null, kept = "" }) {
   const talk = lead && ctx ? ctx.href({ agent: lead, tab: "conv" }) : "";
   return html`<div class="press-page pad ws-page">${crumbs([{ label: "Home", link: "/home" }, { label: SWORDS.title }])}
@@ -85,22 +89,26 @@ export function listTpl(streams, latest, { agents, lead = "", ctx = null, kept =
     ${kept ? keptTpl(kept) : html`<p class="ws-actions"><a class="or-btn primary small" href=${href({ creating: true })}>${SWORDS.add}</a>${talk ? html` <a class="or-link" href=${talk} data-ws-ask=${lead}>${SWORDS.ask(nameOf(agents, lead))}</a>` : nothing}</p>`}
     ${streams.length ? html`<ul class="ws-list">${streams.map((s) => { const j = latest.get(s.id);
       return html`<li class="ws-row"><a class="ws-name" href=${href({ stream: s.id })}>${s.name}</a>
-        <span class="ws-sub">${s.coordinator ? html`${SWORDS.lead} ${nameOf(agents, s.coordinator)}` : SWORDS.noLead} · ${coversLine(s)}</span>
-        <span class="ws-sub">${j ? html`${SWORDS.latest}: <a href=${j.link}>${j.place?.[0] ?? j.date} · ${j.title}</a>` : SWORDS.noJournal}</span></li>`; })}</ul>`
+        ${j ? html`<a class="ws-latest" href=${j.link}><span class="ws-k">${SWORDS.latest}: ${j.place?.[0] ?? j.date}</span><span class="ws-headline">${j.title}</span></a>` : html`<span class="ws-sub">${SWORDS.noJournal}</span>`}
+        <span class="ws-sub">${s.coordinator ? html`${SWORDS.lead} ${nameOf(agents, s.coordinator)}` : SWORDS.noLead} · ${coversLine(s)}</span></li>`; })}</ul>`
       : html`<p class="v2-none">${SWORDS.none}</p>`}</div>`;
 }
 
-/** One workstream. @param {any} s @param {{ journals: any[] | null, posts: any[] | null, agents: Map<string, any>, ctx: any, kept?: string }} o */
+/** One workstream: the Press's head (kicker, serif name, what it's about, its lead and what it covers), its newest journal featured, then
+ *  every journal and post as a dated list. @param {any} s @param {{ journals: any[] | null, posts: any[] | null, agents: Map<string, any>, ctx: any, kept?: string }} o */
 export function oneTpl(s, { journals, posts, agents, ctx, kept = "" }) {
   const rows = (/** @type {any[] | null} */ xs, /** @type {string} */ none) => xs === null ? html`<p class="v2-none">${SWORDS.cant}</p>` : xs.length
-    ? html`<ul class="ws-pieces">${xs.map((x) => html`<li><a href=${x.link}>${x.title}</a><span class="ws-sub"> · ${x.place?.[0] ?? x.date}${x.author ? ` · ${nameOf(agents, x.author)}` : ""}</span></li>`)}</ul>`
+    ? html`<ul class="ws-pieces">${xs.map((x) => html`<li><span class="ws-when">${x.place?.[0] ?? x.date}</span><span><a href=${x.link}>${x.title}</a>${x.author ? html`<span class="ws-sub"> · ${nameOf(agents, x.author)}</span>` : nothing}</span></li>`)}</ul>`
     : html`<p class="v2-none">${none}</p>`;
   const lead = s.coordinator ? (agents.get(s.coordinator)?.conversation && ctx ? html`<a href=${ctx.href({ agent: s.coordinator, tab: "conv" })}>${nameOf(agents, s.coordinator)}</a>` : html`${nameOf(agents, s.coordinator)}`) : SWORDS.noLead;
-  return html`<div class="press-page pad ws-page">${crumbs([{ label: "Home", link: "/home" }, { label: SWORDS.title, link: href({}) }, { label: s.name }])}
+  const top = Array.isArray(journals) ? journals[0] : null;
+  return html`<div class="press-page pad ws-page ws-one">${crumbs([{ label: "Home", link: "/home" }, { label: SWORDS.title, link: href({}) }, { label: s.name }])}
+    <header class="ws-head"><p class="ws-k">${SWORDS.kicker}${Array.isArray(journals) && journals.length ? ` · ${SWORDS.journalsN(journals.length)}` : ""}</p>
     <h1 class="ws-h">${s.name}</h1>${s.about ? html`<p class="ws-what">${s.about}</p>` : nothing}
     <dl class="ws-facts"><dt>${SWORDS.lead}</dt><dd>${lead}</dd><dt>${SWORDS.covers}</dt><dd>${coversLine(s)}</dd></dl>
     ${kept ? keptTpl(kept) : nothing}
-    <p class="ws-actions">${kept ? nothing : html`<a class="or-btn small" href=${href({ stream: s.id, edit: true })}>${SWORDS.edit}</a> `}<a class="or-link" href=${ctx?.href ? ctx.href({ work: { stream: s.id } }) : `/work?stream=${s.id}`}>${SWORDS.work}</a></p>
+    <p class="ws-actions">${kept ? nothing : html`<a class="or-btn small" href=${href({ stream: s.id, edit: true })}>${SWORDS.edit}</a> `}<a class="or-link" href=${ctx?.href ? ctx.href({ work: { stream: s.id } }) : `/work?stream=${s.id}`}>${SWORDS.work}</a></p></header>
+    ${top ? html`<a class="ws-feature" href=${top.link} data-ws-feature><span class="ws-k">${SWORDS.latest} · ${top.place?.[0] ?? top.date}</span><span class="ws-headline">${top.title}</span>${top.summary ? html`<span class="ws-sum">${top.summary}</span>` : nothing}</a>` : nothing}
     <h2 class="ws-h2">${SWORDS.journals}</h2>${rows(journals, SWORDS.noJournals)}
     <h2 class="ws-h2">${SWORDS.posts}</h2>${rows(posts, SWORDS.noPosts)}</div>`;
 }

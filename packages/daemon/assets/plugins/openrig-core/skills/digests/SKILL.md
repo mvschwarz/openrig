@@ -249,8 +249,8 @@ node <this skill's folder>/scripts/digests.mjs setup --front-page [--lead <seat>
   registers one for that lead and says so in one line ("Your team's daily front page is now set up…"). Nobody needs to run setup for
   it. `setup --front-page --register` does the same and is safe to rerun: a location keeps one front-page reminder. The
   reminder first comes at the next 07:00 in the owner's time zone, then every day at that time.
-  The time zone is the team's saved one (Studio's `owner.timeZone`). When the owner changes it, the next setup or `draft post` moves
-  that same reminder to 07:00 in the new zone, and says so in one line.
+  The time zone is the team's saved one (Studio's `owner.timeZone`, else the zone a person's browser reported to Studio). When the
+  owner changes it, the next setup or `draft post` moves that same reminder to 07:00 in the new zone, and says so in one line.
 
 ## Where Studio is
 

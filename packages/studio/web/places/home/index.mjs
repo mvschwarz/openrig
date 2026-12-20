@@ -24,7 +24,7 @@ import { olderFront, olderJournal, olderPost, olderWelcome } from "./older.mjs";
 import { setConversationDraft } from "../agents/index.mjs";
 import { parseStreams, streamsHref, streamsMain, SWORDS } from "./streams.mjs";
 import { nextSignin, providersUsed } from "../accounts/index.mjs";
-import { FWORDS, parseFind, findParams, finding, findOnly, carry, seatsOf, authorQuery, findUrl, findBarTpl, findSpineTpl, resultsTpl, stepperTpl, needsCount } from "./find.mjs";
+import { treeName, FWORDS, parseFind, findParams, finding, findOnly, carry, seatsOf, authorQuery, findUrl, findBarTpl, findSpineTpl, resultsTpl, stepperTpl, needsCount } from "./find.mjs";
 
 /** The frame's sandbox: links may move this page on a click and open new tabs; never scripts, never Studio's origin (press-read.mjs). */
 export const FRAME_SANDBOX = "allow-top-navigation-by-user-activation allow-popups allow-popups-to-escape-sandbox";
@@ -99,19 +99,24 @@ export const PWORDS = Object.freeze({
 export const WWORDS = Object.freeze({
   heading: "Welcome to your Studio",
   row: "Welcome",
+  // What Studio is, the one way to start, and where things are: the first thing a person sees.
+  intro: "Your team of agents works here. Ask it for things, answer what it asks you, and read what it did.",
   line: (/** @type {string} */ lead) => `${lead} leads your team. Tell it what you want built, fixed or figured out, and it gets the team on it.`,
   talk: (/** @type {string} */ lead) => `Talk to ${lead} →`,
   // Each starts the lead's Conversation with it filled in.
   asks: Object.freeze(["Build a page that lists this week's classes", "Find out why sign-up fails on phones", "Tell me what changed in this project this week"]),
-  noLead: "This machine has no team lead set up yet.",
+  noLead: "No agent is set as this team's lead yet. Any agent takes requests in its Conversation.",
+  toAgents: "Open your agents →",
+  today: "Today's front page",
   how: "How it works",
-  places: Object.freeze([
-    ["Needs you", "questions your team asks you, and anything waiting at a prompt."],
-    ["Work", "what each agent is doing, and what's done."],
-    ["Files", "what they made. A page opens as a page."],
+  // The places as cards: [icon, name, what it's for, where it goes].
+  cards: Object.freeze([
+    ["needs-you", "Needs you", "Questions your team asks you, and anything waiting on you.", "needs"],
+    ["agents", "Agents", "Your team, where each agent is and what it's doing. Talk to any of them.", "agents"],
+    ["work", "Work", "What's being worked on, what's done and what's stuck.", "work"],
+    ["files", "Files", "What your team made. A page opens as a page.", "files"],
   ]),
-  press: (/** @type {string} */ lead) => `each evening ${lead} posts what the team did, and each morning a front page sums up the day, here on Home.`,
-  pressNoLead: "each evening your team's lead posts what the team did, and each morning a front page sums up the day, here on Home.",
+  pressCard: "Each evening your team posts what it did; each morning a front page sums up the day. It's all here on Home, by day.",
 });
 
 // Home before the Press exists: it opens on what the team did and made, with one way to ask, instead of
@@ -491,18 +496,32 @@ export function missedTpl(p, ctx, name = (s) => s.split("@")[0], now = Date.now(
     return html`<p class="press-missed" role="status" data-press-missed=${m.piece}>${MISSED_WORDS.line(missedPiece(m, now), m.ended !== false)}: ${why} ${to}</p>`;
   })}`;
 }
+/** The newest front page in the Press read ({ title, link }), for the Welcome's "Today's front page", or null. @param {any} p */
+export function latestFront(p) {
+  for (const g of p?.groups ?? []) for (const d of g?.days ?? []) { const f = d?.day?.front; if (f?.title && f?.link) return { title: f.title, link: f.link }; }
+  return null;
+}
 export const pressOff = (/** @type {any} */ p) => !!(p?.off?.posts?.length && (p.off.front || !p.schedule?.front) && !p.schedule?.post);
 /** "The Press is off for this team." with Turn it on where this Studio makes changes. */
+/** A Welcome card's icon: the kit's own SVG for a fixed place name (sized up in home.css). */
+const wic = (/** @type {string} */ name) => trusted(icon(name, { size: 14 }));
 /**
- * Home's Welcome. Before the first post it carries the Press's own line (when the first post and front page come, or that the Press is off,
- * with Turn it on); after it, only what the Welcome says. @param {{ lead: string, leadName: string, under: any, ctx: any }} o
+ * Home's Welcome, in the Press's look: what Studio is, today's front page when there is one, the one way to start, then the places as
+ * cards. Before the first post it carries the Press's own line (when the first post and front page come, or that the Press is off, with
+ * Turn it on); after it, only what the Welcome says.
+ * @param {{ lead: string, leadName: string, under: any, ctx: any, front?: { title: string, link: string } | null }} o
  */
-export function welcomeTpl({ lead, leadName, under, ctx }) {
+export function welcomeTpl({ lead, leadName, under, ctx, front = null }) {
   const talk = lead ? ctx.href({ agent: lead, tab: "conv" }) : "";
-  return html`<div class="press-page press-welcome" data-welcome><h2>${WWORDS.heading}</h2>${lead ? html`<p class="press-welcome-line">${WWORDS.line(leadName)}</p>
+  const to = (/** @type {string} */ where) => (where === "needs" ? ctx.href({ needs: {} }) : `/${where}`);
+  return html`<div class="press-page press-welcome" data-welcome><h2>${WWORDS.heading}</h2><p class="press-welcome-intro">${WWORDS.intro}</p>
+    ${front ? html`<a class="press-welcome-today" href=${front.link} data-welcome-today><span class="press-welcome-k">${WWORDS.today}</span><b>${front.title}</b></a>` : nothing}
+    <div class="press-welcome-start">${lead ? html`<p class="press-welcome-line">${WWORDS.line(leadName)}</p>
     <p><a class="or-btn primary" href=${talk} data-welcome-talk>${WWORDS.talk(leadName)}</a></p>
-    <ul class="press-welcome-asks">${WWORDS.asks.map((x) => html`<li><a class="or-link" href=${talk} data-welcome-ask=${x}>“${x}”</a></li>`)}</ul>` : html`<p>${WWORDS.noLead}</p>`}${under}
-    <details class="press-welcome-how"><summary>${WWORDS.how}</summary><ul>${WWORDS.places.map(([k, v]) => html`<li><b>${k}:</b> ${v}</li>`)}<li><b>The Press:</b> ${lead ? WWORDS.press(leadName) : WWORDS.pressNoLead}</li></ul></details></div>`;
+    <ul class="press-welcome-asks">${WWORDS.asks.map((x) => html`<li><a class="or-link" href=${talk} data-welcome-ask=${x}>“${x}”</a></li>`)}</ul>`
+      : html`<p class="press-welcome-line">${WWORDS.noLead}</p><p><a class="or-btn" href="/agents" data-welcome-agents>${WWORDS.toAgents}</a></p>`}</div>${under}
+    <ul class="press-welcome-cards" aria-label=${WWORDS.how}>${WWORDS.cards.map(([i, k, v, where]) => html`<li><a href=${to(where)} data-welcome-place=${where}><span class="press-welcome-ic" aria-hidden="true">${wic(i)}</span><b>${k}</b><span>${v}</span></a></li>`)}
+      <li class="press-welcome-press"><span class="press-welcome-ic" aria-hidden="true">${wic("home")}</span><b>The Press</b><span>${WWORDS.pressCard}</span></li></ul></div>`;
 }
 const offTpl = (/** @type {any} */ p) => html`<p class="press-off">${PWORDS.off}${p.off?.canTurnOn ? html` <button class="or-link" type="button" data-press-on>${PWORDS.turnOn}</button><span class="v2-none" data-press-on-why role="status"></span>` : nothing}</p>`;
 const ic = (/** @type {string} */ name) => trusted(`<span class="or-tree-icon" aria-hidden="true">${icon(name, { size: 14 })}</span>`);
@@ -541,7 +560,7 @@ export function spineTpl(p, r, ctx, agents, find = nothing) {
     for (const j of day.journals) {
       const key = `j:${day.date}/${j.piece.slug}`, has = j.posts.length > 0;
       const o = open(key, isCur(j.piece) || j.posts.some((/** @type {any} */ x) => isCur(x.piece)));
-      out.push(row({ level: lv, key, toggle: has, isOpen: o, href: j.piece.link, current: isCur(j.piece), icon: ic("app-library"), label: j.piece.name, count: count(j.posts.length) }));
+      out.push(row({ level: lv, key, toggle: has, isOpen: o, href: j.piece.link, current: isCur(j.piece), icon: ic("app-library"), label: treeName(j.piece.name), count: count(j.posts.length) }));
       if (has && o) for (const x of j.posts) out.push(postRow(x.piece, lv + 1, x.alsoIn, j.piece.slug));
     }
     // A Studio with only posts (one team, a self-hosted Core): the posts sit in the day itself.
@@ -588,7 +607,7 @@ export function drillTpl(p, r, agents) {
   const one = (/** @type {number} */ lv, /** @type {string} */ href, /** @type {any} */ i, /** @type {any} */ label, /** @type {any} */ n = null) => html`<div class="or-tree-row" data-level=${lv}><a class="or-tree-item" href=${href}>${i}<span class="or-tree-label">${label}</span>${n !== null ? html`<span class="or-tree-count">${n}</span>` : nothing}${chev}</a></div>`;
   const pieces = (/** @type {any} */ day) => [
     day.front ? one(0, day.front.link, ic("document"), PWORDS.frontPage) : nothing,
-    ...day.journals.flatMap((/** @type {any} */ j) => [one(0, j.piece.link, ic("app-library"), j.piece.name, j.posts.length), ...j.posts.map((/** @type {any} */ x) => one(1, x.piece.link, mark(x.piece.author), html`${x.piece.title}<span class="or-tree-sub"> · ${authorName(agents, x.piece.author)}</span>`))]),
+    ...day.journals.flatMap((/** @type {any} */ j) => [one(0, j.piece.link, ic("app-library"), treeName(j.piece.name), j.posts.length), ...j.posts.map((/** @type {any} */ x) => one(1, x.piece.link, mark(x.piece.author), html`${x.piece.title}<span class="or-tree-sub"> · ${authorName(agents, x.piece.author)}</span>`))]),
     day.other.length && (day.front || day.journals.length) ? html`<div class="or-tree-row" data-level="0"><span class="or-tree-spacer"></span><span class="or-tree-label">${PWORDS.otherPosts}</span><span class="or-tree-count">${day.other.length}</span></div>` : nothing,
     ...day.other.map((/** @type {any} */ x) => one(day.front || day.journals.length ? 1 : 0, x.link, mark(x.author), html`${x.title}<span class="or-tree-sub"> · ${authorName(agents, x.author)}</span>`)),
     ...day.broken.map((/** @type {any} */ b) => one(0, homeHref({ date: day.date, broken: b.rel }), ic("failed"), html`${fileOf(b.rel)}<span class="or-tree-sub"> · ${PWORDS.cantRead}</span>`)),
@@ -880,7 +899,7 @@ const home = /** @satisfies {import("../../types").Place} */ ({
       const needsTpl = needs ? html`<p class="press-needs">${needs}${away ? html` <a class="lnk" href="/accounts">${PWORDS.signins} →</a>` : nothing}</p>` : nothing;
       const under = !p.empty ? nothing : pressOff(p) ? html`${offTpl(p)}${p.why ? html`<p class="v2-none">${p.why}</p>` : nothing}`
         : html`<p>${due || PWORDS.firstLine}</p>${needsTpl}${p.why ? html`<p class="v2-none">${p.why}</p>` : nothing}`;
-      if (!p.empty) { render(welcomeTpl({ lead, leadName: lead ? nameOf(lead) : "", under, ctx }), root); return; }
+      if (!p.empty) { render(welcomeTpl({ lead, leadName: lead ? nameOf(lead) : "", under, ctx, front: latestFront(p) }), root); return; }
       // Before the first piece: Today, drawn at once and filled as its three reads come back.
       // Home's Ask goes to the kernel's Advisor once the agents answer lists it (askTargetOf), else the lead.
       let askTo = lead, leadUp = /** @type {boolean | null} */ (null), askReading = true;

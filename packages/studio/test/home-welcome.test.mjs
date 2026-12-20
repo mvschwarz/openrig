@@ -2,7 +2,7 @@
 // Press's before-first line. Before the first post it's what Home opens on (say-hello.test.mjs, press-first-due.test.mjs).
 import test from "node:test";
 import assert from "node:assert/strict";
-import home, { parseRoute, routeHref, spineTpl, WWORDS } from "../web/places/home/index.mjs";
+import home, { parseRoute, routeHref, spineTpl, welcomeTpl, latestFront, WWORDS } from "../web/places/home/index.mjs";
 import { fakeEl, toHtml } from "./browser/tpl-string.mjs";
 
 const LEAD = "dev-build@starter";
@@ -30,4 +30,21 @@ test("after the first post, the Welcome opens from Home's list without the Press
   assert.match(onWelcome, /href="\/home\?welcome=1" aria-current="page"/);
   const empty = toHtml(spineTpl({ ok: true, empty: true, groups: [] }, {}, ctxOf(press), new Map()));
   assert.match(empty, /href="\/home\?welcome=1" aria-current="page"/, "an empty Press opens on the Welcome, so it's the current row");
+});
+
+test("the Welcome in the Press's look: what Studio is, today's front page when there is one, the one way to start, the places as cards", async () => {
+  const front = { title: "Checkout is two steps now", link: "/home/2026-01-05/front-page" };
+  const press = { ok: true, empty: false, today: "2026-01-05", opening: null, groups: [{ days: [{ date: "2026-01-05", day: { front } }, { date: "2026-01-04", day: { front: { title: "Older", link: "/home/2026-01-04/front-page" } } }] }] };
+  assert.deepEqual(latestFront(press), front, "the newest front page");
+  assert.equal(latestFront({ groups: [{ days: [{ date: "2026-01-05", day: { front: null } }] }] }), null);
+  const w = await drawMain(press, { welcome: true });
+  assert.match(w, /<p class="press-welcome-intro">Your team of agents works here\./);
+  assert.match(w, /<a class="press-welcome-today" href="\/home\/2026-01-05\/front-page" data-welcome-today><span class="press-welcome-k">Today(?:&#39;|')s front page<\/span><b>Checkout is two steps now<\/b><\/a>/);
+  for (const [, name, , where] of WWORDS.cards) assert.match(w, new RegExp(`data-welcome-place="${where}"><span class="press-welcome-ic" aria-hidden="true"><svg[^]*?</span><b>${name}</b>`), name);
+  assert.match(w, /<li class="press-welcome-press">[^]*<b>The Press<\/b>/);
+  assert.doesNotMatch(await drawMain({ ...press, groups: [] }, { welcome: true }), /data-welcome-today/, "no front page yet: no card for it");
+  const none = toHtml(welcomeTpl({ lead: "", leadName: "", under: "", ctx: ctxOf(press) }));
+  assert.match(none, /<p class="press-welcome-line">No agent is set as this team(?:&#39;|')s lead yet\./);
+  assert.match(none, /<a class="or-btn" href="\/agents" data-welcome-agents>Open your agents →<\/a>/);
+  assert.doesNotMatch(none, /data-welcome-talk|data-welcome-ask/);
 });
