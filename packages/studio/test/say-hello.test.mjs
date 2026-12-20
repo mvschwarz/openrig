@@ -171,7 +171,7 @@ test("an example ask opens the Conversation ready to send: the box takes focus o
   // only while the box still holds the asked words (another tab's or the person's edit waits for their Send).
   assert.ok(WEB.includes("if (arrival && !form.text.disabled && !(arrival.send && state.pending)) {"), "an ask waits for a send in flight");
   assert.ok(WEB.includes('const words = form.text.value.trim(), go = arrival.send === true && !arrival.kept && words === String(arrival.words ?? "").trim();'), "only the asked words");
-  assert.ok(WEB.includes("if (go && words) send(words, true);"));
+  assert.ok(WEB.includes("if (go && words) { if (onlyRequest) form.requestSubmit?.(); else send(words, true); }"), "an arrived ask on a request-only box submits, so it goes as a request");
   assert.equal(WEB.match(/arrival = null; focusEnd\(form\.text\);/g).length, 1, "consumed in one place, after the wait");
   const HOME = fs.readFileSync(new URL("../web/places/home/index.mjs", import.meta.url), "utf8");
   assert.ok(HOME.includes("setConversationDraft(ctx, askTo, words, { send: true });"), "Today's Ask your team asks to send");

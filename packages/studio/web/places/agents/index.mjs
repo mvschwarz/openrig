@@ -780,7 +780,8 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     if (arrival && !form.text.disabled && !(arrival.send && state.pending)) {
       const words = form.text.value.trim(), go = arrival.send === true && !arrival.kept && words === String(arrival.words ?? "").trim();
       arrival = null; focusEnd(form.text);
-      if (go && words) send(words, true);
+      // On a machine this Studio can't type into, the box only sends as a request: the ask goes the way Send would take it.
+      if (go && words) { if (onlyRequest) form.requestSubmit?.(); else send(words, true); }
     }
     out.textContent = state.status;
     if (state.statusLink) { const l = document.createElement("a"); l.className = "lnk"; l.href = ctx.href({ agent: a.id, tab: "term" }); l.textContent = "Open its terminal →"; out.append(" ", l); }

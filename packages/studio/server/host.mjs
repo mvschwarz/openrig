@@ -1637,6 +1637,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // all-rigs mode the whole enrichment is reused for ENRICH_ALL_MS, since tiles' status freshness comes from the wall's own poll.
   const ENRICH_ALL_MS = 20_000, SHARED_WAIT_MS = 3000;
   const nodesByRig = new Map(); let nodesRecent = null;
+  // Whether the last read of Core's nodes for each rig set worked. A failed one is hidden from the roster (the last good nodes answer, and
+  // discovery still lists the agents), so the roster says activityUnread and no count built on it is a sure one. Per rig set, so two reads
+  // of different sets never mark each other's roster.
+  const nodesReadOk = new Map();
   // When each node object was read from Core (ms): a rig whose read fails keeps its last good nodes, and their read time with them.
   const nodeReadAt = new WeakMap();
   // Desk all-rigs: box-chat's roster has just read every rig's nodes itself (the Agents read asks it first), so About reuses that
@@ -1670,9 +1674,12 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     const want = JSON.stringify([...rigs].sort());
     if (cfg.agentRigs === "all" && nodesRecent?.key === want && now() - nodesRecent.at < ENRICH_ALL_MS) return nodesRecent.val;
     const shared = await sharedNodes(rigs);
-    if (shared) { nodesRecent = { key: want, at: shared.at, val: shared.val }; return shared.val; }   // kept only as long as the discovery is young
+    if (shared) { nodesReadOk.set(want, true); nodesRecent = { key: want, at: shared.at, val: shared.val }; return shared.val; }   // kept only as long as the discovery is young
+    nodesReadOk.set(want, false);
+    if (nodesReadOk.size > 50) nodesReadOk.delete(nodesReadOk.keys().next().value);
     const ps = await daemon("/api/ps");
     if (ps.status !== 200 || !Array.isArray(ps.body)) return null;
+    nodesReadOk.set(want, true);
     const direct = [], reads = [];
     for (const e of ps.body.slice(0, 100)) {
       if (!e || typeof e !== "object") continue;
@@ -2028,15 +2035,17 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       agentsList = [...r.list, ...(agentsList ?? []).filter((x) => lost.has(String(x.seat).split("@")[1]) && !listed.has(x.seat))];
       pruneLate(agentsList, true);
     }
-    return { agents: [...agents, ...carried], workspace: cfg.workspace, canSend: cfg.writes === true, ...(r.why ? { why: r.why } : {}), ...(lost.size ? { unreadRigs: r.unread } : {}) };
+    return { agents: [...agents, ...carried], workspace: cfg.workspace, canSend: cfg.writes === true, ...(r.why ? { why: r.why } : {}), ...(lost.size ? { unreadRigs: r.unread } : {}),
+      ...(rigs.length && nodesReadOk.get(JSON.stringify(rigs)) === false ? { activityUnread: true } : {}) };
   };
   // Last good roster (<= 10 min) served at once while one refresh runs behind; a failure never replaces it. Within 5 s it's simply reused.
-  const agentsServed = { good: null, at: 0, flight: null, why: "" };
+  // failed: the last refresh itself failed (the read threw), as opposed to a roster that answered with a why. Cleared by the next answer.
+  const agentsServed = { good: null, at: 0, flight: null, why: "", failed: false };
   let agentsList = null;
   const AGENTS_FRESH_MS = 5000, AGENTS_KEEP_MS = 10 * 60_000;
   const refreshAgents = (viewer, signin = undefined) => (agentsServed.flight ??= agentsBody(viewer, signin)
-    .then((body) => { agentsServed.why = body.why || ""; if (!body.why) { agentsServed.good = body; agentsServed.at = now(); } return body; })
-    .catch((e) => { agentsServed.why = "This machine's agents couldn't be read."; throw e; })
+    .then((body) => { agentsServed.why = body.why || ""; agentsServed.failed = false; if (!body.why) { agentsServed.good = body; agentsServed.at = now(); } return body; })
+    .catch((e) => { agentsServed.why = "This machine's agents couldn't be read."; agentsServed.failed = true; throw e; })
     .finally(() => { agentsServed.flight = null; }));
   /** How many agents this machine's own Core runs in its rigs (GET /api/ps, then each rig's nodes, at most 5 rigs), kept a minute; 0 when
    *  it can't be read (no claim either way). Agents only, by the paired machines' rule (machines.mjs agentOf): a rig holding only a control
@@ -2132,10 +2141,20 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     leadRt = { lead, at: now(), ttl: node && up !== false ? 60_000 : 10_000, v, up, exists };
     return v;
   };
-  const servedAgents = async (viewer, signin = undefined) => {
+  // maxAge: the oldest kept roster this caller takes while the refresh runs behind. Older than that (and within AGENTS_KEEP_MS), it waits
+  // for the one shared refresh, and a failed refresh answers the kept roster saying why. Team recovery passes its own window, so a
+  // condition read never builds on a roster older than itself.
+  const servedAgents = async (viewer, signin = undefined, { maxAge = AGENTS_KEEP_MS } = {}) => {
     const age = now() - agentsServed.at;
-    if (agentsServed.good && age < AGENTS_FRESH_MS) return { body: { ...agentsServed.good, ...(agentsServed.why ? { why: agentsServed.why } : {}) } };
-    if (agentsServed.good && age < AGENTS_KEEP_MS) { refreshAgents(viewer, signin).catch(() => {}); return { body: { ...agentsServed.good, ...(agentsServed.why ? { why: agentsServed.why } : {}) }, servedAt: new Date(agentsServed.at).toISOString() }; }
+    // readFailed: the kept roster answers because the last refresh failed, so it's an unread roster on any Studio, lead or not.
+    const kept = () => ({ ...agentsServed.good, ...(agentsServed.why ? { why: agentsServed.why } : {}), ...(agentsServed.failed ? { readFailed: true } : {}) });
+    if (agentsServed.good && age < AGENTS_FRESH_MS) return { body: kept() };
+    if (agentsServed.good && age < Math.min(maxAge, AGENTS_KEEP_MS)) { refreshAgents(viewer, signin).catch(() => {}); return { body: kept(), servedAt: new Date(agentsServed.at).toISOString() }; }
+    if (agentsServed.good && age < AGENTS_KEEP_MS) {
+      // The nodes the roster is built from are kept too (ENRICH_ALL_MS): no older than maxAge either, or the refresh rebuilds the old activity.
+      if (!agentsServed.flight && nodesRecent && now() - nodesRecent.at >= maxAge) nodesRecent = null;
+      return { body: await refreshAgents(viewer, signin).catch(() => kept()) };
+    }
     return { body: await refreshAgents(viewer, signin) };
   };
   // After this Studio changes an agent (Restart, Remove), the next page must read the roster as it is now,
@@ -2187,17 +2206,19 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     if (keptOnly) {
       const kept = recoveryKept && now() - recoveryKept.at < RECOVERY_BADGE_MS ? recoveryKept.value : null;
       if (!freshen || (recoveryKept && now() - recoveryKept.at < RECOVERY_MS)) return kept;
-      const read = recoveryFor(viewer).catch(() => null);
-      return kept ?? read;
+      // Past the window the badge answers with the one shared read (needs.mjs waits only RECOVERY_GRACE_MS for it, then takes the kept
+      // ones), so it converges after a quiet stretch instead of answering the old count until someone opens Needs you.
+      return recoveryFor(viewer).catch(() => kept);
     }
     if (recoveryKept && now() - recoveryKept.at < RECOVERY_MS) return recoveryKept.value;
     return (recoveryFlight ??= (async () => {
-      const served = await servedAgents(viewer).catch(() => null), agents = served?.body?.agents;
+      // A roster no older than these conditions' own window: one read converges.
+      const served = await servedAgents(viewer, undefined, { maxAge: RECOVERY_MS }).catch(() => null), agents = served?.body?.agents;
       if (!Array.isArray(agents)) return null;
       // A cause that couldn't be read this time keeps its card as it was (never "Cleared", then back with a new Since):
       // this machine's when its roster read says why (failed, or not every rig read), another machine's when the list or its agents
       // weren't read, a stopped agent's when its open work wasn't.
-      /** @type {string[]} */ const unknown = served.body.why ? ["recovery:signin:here:", "recovery:stopped:", "recovery:prompt:here:"] : [];
+      /** @type {string[]} */ const unknown = served.body.why ? ["recovery:signin:here:", "recovery:stopped:", "recovery:prompt:here:"] : served.body.activityUnread ? ["recovery:prompt:here:"] : [];
       const list = await machinesPlace.machinesOf?.(daemon).catch(() => null);
       if (!Array.isArray(list?.machines)) unknown.push("recovery:signin:", "recovery:prompt:");
       const machines = [];
@@ -2216,7 +2237,12 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         unknown.push(...got.unknown);
       });
       const cards = await conditionsOf({ here: { name: cfg.workspace || "This machine", agents }, machines, openOf, unknown });
-      const value = conditionHistory.note(cards, unknown);
+      // unread: this machine's roster, or its agents' activity from Core, couldn't be read this time, so no count built on it is a sure one
+      // (the badge says n+). A Studio with no lead of its own answers its roster with the chat provider's "isn't configured" why on every
+      // read (the agents route's noLead: its agents are on paired machines). That's how it's set up, not a failed read, so it never makes
+      // the badge n+; a read that failed (readFailed, answered from the kept roster) is unread on any Studio.
+      const rosterUnread = !!served.body.readFailed || (!!served.body.why && !!cfg.lead);
+      const value = { ...conditionHistory.note(cards, unknown), ...(rosterUnread || served.body.activityUnread ? { unread: true } : {}) };
       recoveryKept = { at: now(), value };
       return value;
     })().finally(() => { recoveryFlight = null; }));
@@ -2882,7 +2908,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const failedKernel = KERNEL_FAILED.has(String((!cfg.lead ? ksNoLead : kernelLead ? ks : null) ?? ""));
         // The lead this answer is for, so an open page that drew before the lead was configured can aim its Ask (its address, as info says it).
         const leadOf = cfg.lead ? { lead: String(cfg.lead) } : {};
-        return json(res, 200, !cfg.lead && body?.why ? { ...body, noLead: true, ...(startingNoLead ? { kernelStarting: true } : {}), ...(kernelUnknown ? { kernelUnknown: true } : {}), ...(failedKernel ? { kernelFailed: true } : {}), ...((await ownRigsCount()) > 0 ? { ownRigs: true } : {}), ...(blocked ? { kernelBlocked: blocked.why, ...(blocked.providers === null ? { kernelProvidersUnread: true } : blocked.providers.length ? { kernelProviders: blocked.providers } : {}) } : {}) }
+        return json(res, 200, !cfg.lead && body?.why && !body.readFailed ? { ...body, noLead: true, ...(startingNoLead ? { kernelStarting: true } : {}), ...(kernelUnknown ? { kernelUnknown: true } : {}), ...(failedKernel ? { kernelFailed: true } : {}), ...((await ownRigsCount()) > 0 ? { ownRigs: true } : {}), ...(blocked ? { kernelBlocked: blocked.why, ...(blocked.providers === null ? { kernelProvidersUnread: true } : blocked.providers.length ? { kernelProviders: blocked.providers } : {}) } : {}) }
           : { ...body, ...leadOf, ...(startingNoLead ? { kernelStarting: true } : {}), ...(kernelUnknown ? { kernelUnknown: true } : {}), ...(failedKernel ? { kernelFailed: true } : {}), ...(leadApp ? { leadApp } : {}), ...(leadNotUp ? { leadNotUp: true } : {}), ...(leadUp !== null ? { leadUp } : {}), ...(blocked ? { kernelBlocked: blocked.why, ...(blocked.providers === null ? { kernelProvidersUnread: true } : blocked.providers.length ? { kernelProviders: blocked.providers } : {}) } : {}) });
       }
       // Follow the work: the agents on a mission, slice or task, from Core's own terminal view resolution
