@@ -53,14 +53,16 @@ export function assistantText(rec) {
 // labels, with a different number of labels than blocks, or a plain-string message. The text alone can't show where it came from (a
 // person can type or quote these tags), so an older record may show some of Codex's context, and never loses what a person wrote.
 const CODEX_CONTEXT_KINDS = new Set(["agents_md.instructions", "environments.environment_context"]);
-/** A Codex user message's text without the blocks that are Codex's own context: null when it isn't all input_text. @param {any} p */
+/** A Codex user message's text without the blocks that are Codex's own context: its input_text blocks only (an image the person attached
+ *  isn't shown, and their words beside it are kept); null when no text block is left. The labels index every block, images included.
+ *  @param {any} p */
 const codexUserText = (p) => {
   const c = p?.content;
   if (typeof c === "string") return c;
-  if (!Array.isArray(c) || !c.every((x) => x?.type === "input_text")) return null;
+  if (!Array.isArray(c)) return null;
   const kinds = p.internal_chat_message_metadata_passthrough?.content_item_kinds;
-  const text = (/** @type {any[]} */ blocks) => blocks.map((x) => (typeof x.text === "string" ? x.text : "")).join("\n");
-  return Array.isArray(kinds) && kinds.length === c.length ? text(c.filter((_, i) => !CODEX_CONTEXT_KINDS.has(kinds[i]))) : text(c);
+  const mine = (Array.isArray(kinds) && kinds.length === c.length ? c.filter((_, i) => !CODEX_CONTEXT_KINDS.has(kinds[i])) : c).filter((x) => x?.type === "input_text");
+  return mine.length ? mine.map((x) => (typeof x.text === "string" ? x.text : "")).join("\n") : null;
 };
 /** The person's own text in a Codex record: a user message, less Codex's context, that isn't OpenRig's delivery. @param {any} rec */
 export function codexHumanText(rec) {
@@ -71,6 +73,15 @@ export function codexHumanText(rec) {
   const t = text.trim();
   if (/^From: \S+\nTo: /.test(t) || /^\[OpenRig /.test(t) || OPENRIG_SEAT.test(t)) return null;
   return t;
+}
+/** A Codex user message that's the person's turn but shows no words: an image they sent alone (its blocks, less Codex's labelled context,
+ *  are images and no text). It shows nothing, and it still ends the turn before it, so a later turn's folder or reply never joins the
+ *  cited one. @param {any} rec */
+export function codexImageTurn(rec) {
+  const p = rec?.payload, c = p?.content;
+  if (rec?.type !== "response_item" || p?.type !== "message" || p.role !== "user" || !Array.isArray(c) || codexUserText(p)) return false;
+  const kinds = p.internal_chat_message_metadata_passthrough?.content_item_kinds;
+  return (Array.isArray(kinds) && kinds.length === c.length ? c.filter((_, i) => !CODEX_CONTEXT_KINDS.has(kinds[i])) : c).some((x) => x?.type === "input_image");
 }
 /** Codex's own words in a Codex record: its message text, never tool calls or reasoning. @param {any} rec */
 export function codexAssistantText(rec) {
@@ -83,9 +94,10 @@ export function codexAssistantText(rec) {
 }
 /** How each kind of session is read: who speaks, and their words. */
 const READERS = Object.freeze({
-  claude: { agent: "claude", human: humanText, assistant: assistantText, cwd: (/** @type {any} */ r) => r?.cwd },
+  // turn: a record that starts the person's turn without words to show (Codex's image-only message); it breaks a turn as their words do.
+  claude: { agent: "claude", human: humanText, assistant: assistantText, turn: () => false, cwd: (/** @type {any} */ r) => r?.cwd },
   // A Codex session's folder is its session_meta's, or a turn_context's (a later turn's folder): never any record that carries a cwd.
-  codex: { agent: "codex", human: codexHumanText, assistant: codexAssistantText,
+  codex: { agent: "codex", human: codexHumanText, assistant: codexAssistantText, turn: codexImageTurn,
     cwd: (/** @type {any} */ r) => (r?.type === "session_meta" || r?.type === "turn_context" ? r.payload?.cwd : undefined) },
 });
 
@@ -153,16 +165,23 @@ export const REDACT_MARGIN = 1024;
 export const shownText = (/** @type {string} */ t, /** @type {number} */ n) => clip(redact(t.length > n + REDACT_MARGIN ? t.slice(0, n + REDACT_MARGIN) : t), n);
 /** Fold records into messages: the person's words, then Claude's text until the person speaks again (tool calls and results never break a
  *  turn and never show). */
-function fold(entries, reader = READERS.claude, into = []) {
+function fold(entries, reader = READERS.claude, into = [], turns = { first: false, last: false }) {
+  // broken: the person's turn with nothing to show (an image alone) came since the last reply, so the next reply is a new message.
+  // turns says the same across the cited byte's two reads: first, such a turn came before this read's first message; last, one came
+  // after its last message. readExchange joins the two reads' replies only when neither is set.
+  let broken = false;
   for (const { rec, offset } of entries) {
     const h = reader.human(rec), a = h ? null : reader.assistant(rec);
-    if (h) into.push({ who: "you", at: typeof rec.timestamp === "string" ? rec.timestamp : null, text: h, from: offset, to: offset });
+    if (h) { into.push({ who: "you", at: typeof rec.timestamp === "string" ? rec.timestamp : null, text: h, from: offset, to: offset }); broken = false; }
+    else if (!a && reader.turn(rec)) { broken = true; if (!into.length) turns.first = true; }
     else if (a) {
       const last = into[into.length - 1];
-      if (last?.who === reader.agent) { last.text = `${last.text}\n\n${a}`; last.to = offset; }
+      if (last?.who === reader.agent && !broken) { last.text = `${last.text}\n\n${a}`; last.to = offset; }
       else into.push({ who: reader.agent, at: typeof rec.timestamp === "string" ? rec.timestamp : null, text: a, from: offset, to: offset });
+      broken = false;
     }
   }
+  turns.last = broken;
   return into;
 }
 const home = os.homedir();
@@ -195,12 +214,19 @@ export async function readExchange(s, { more = 0 } = {}) {
     const end = fEntries[0]?.offset ?? s.offset, start = Math.max(0, end - beforeBytes);
     const back = end > 0 ? await readRange(fh, start, end, count) : Buffer.alloc(0);
     const bEntries = linesOf(back, start, start > 0);
-    const folder = [...fEntries, ...bEntries].map((e) => reader.cwd(e.rec)).find((c) => typeof c === "string" && c) ?? null;
+    // The cited turn's folder: a record later within the cited turn (Codex writes a turn's turn_context after the person's message),
+    // else the nearest one before it, else the first one after (nothing nearer was read). A later turn's folder never names this one.
+    const cwdOf = (/** @type {{ rec: any }} */ e) => { const c = reader.cwd(e.rec); return typeof c === "string" && c ? c : null; };
+    const nextTurn = fEntries.findIndex((e, i) => i > 0 && (reader.human(e.rec) || reader.turn(e.rec)));
+    const folder = (nextTurn < 0 ? fEntries : fEntries.slice(0, nextTurn)).map(cwdOf).find(Boolean)
+      ?? bEntries.map(cwdOf).findLast(Boolean) ?? fEntries.map(cwdOf).find(Boolean) ?? null;
     const citedRec = fEntries[0]?.rec, date = typeof citedRec?.timestamp === "string" ? citedRec.timestamp : null;
-    const before = fold(bEntries, reader), after = fold(fEntries, reader);
+    const bTurns = { first: false, last: false }, fTurns = { first: false, last: false };
+    const before = fold(bEntries, reader, [], bTurns), after = fold(fEntries, reader, [], fTurns);
     // The cited message: the first one at or after the cited byte. When the cited byte is inside Claude's turn, its earlier text is
     // in the read before it: one turn, joined.
-    if (before.length && after.length && before[before.length - 1].who === reader.agent && after[0].who === reader.agent) {
+    // Never across the person's turn with nothing to show (an image alone) at the end of the earlier read or the start of the later one.
+    if (before.length && after.length && before[before.length - 1].who === reader.agent && after[0].who === reader.agent && !bTurns.last && !fTurns.first) {
       const tail = before.pop(); after[0] = { ...after[0], text: `${tail.text}\n\n${after[0].text}`, from: tail.from };
     }
     const shownAfter = after.slice(0, 1 + wantAfter), shownBefore = before.slice(Math.max(0, before.length - wantBefore));

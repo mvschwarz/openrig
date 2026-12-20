@@ -307,3 +307,67 @@ test("a Codex session's folder comes from its session_meta or turn_context only"
   const none = codexSessionsDir([records[0], records[1], records[3]]);
   assert.equal((await readExchange(await sessionFile(`${none.file}#${none.offsets[1]}`, claude.root, none.root))).folder, null, "no session_meta or turn_context: no folder");
 });
+
+// A cited reply whose session moved to another folder at the next turn: its drawer named the later turn's folder (that turn's
+// turn_context came first in the read forward from the cited byte). The cited turn's own folder is the nearest record at or before it,
+// or one later within the cited turn itself (Codex writes a turn's turn_context after the person's message).
+test("a Codex drawer names the cited turn's folder, not a later turn's", async () => {
+  const records = [
+    cx(0, "session_meta", { cwd: "/work/a" }),
+    cxYou("Add a dark mode", 1),
+    cx(1, "turn_context", { cwd: "/work/a" }),
+    cxSaid("Done in A.", 2),
+    cxYou("Now the other project", 3),
+    cx(3, "turn_context", { cwd: "/work/b" }),
+    cxSaid("Done in B.", 4),
+  ];
+  const c = codexSessionsDir(records), claude = sessions();
+  const read = async (i) => readExchange(await sessionFile(`${c.file}#${c.offsets[i]}`, claude.root, c.root));
+  assert.equal((await read(3)).folder, "/work/a", "the reply in A: A, though B's turn_context follows in the read");
+  assert.equal((await read(1)).folder, "/work/a", "the person's message in A");
+  assert.equal((await read(4)).folder, "/work/b", "the message that starts B's turn: its own turn_context, just after it");
+  assert.equal((await read(6)).folder, "/work/b", "the reply in B");
+});
+
+// An image the person sent alone shows no words, and it's still their turn: the next turn's folder never names the cited one's, and the
+// replies either side of it stay two messages (review: the forward folder search and the fold looked only for words).
+test("a Codex image-only prompt still ends the cited turn: its folder stays the cited turn's, and the replies around it don't join", async () => {
+  const imageOnly = (n) => ({ timestamp: at(n), type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_image", image_url: "data:image/png;base64,AAAA" }] } });
+  const records = [
+    cx(0, "session_meta", { cwd: "/work/a" }),
+    cxYou("Add a dark mode", 1),
+    cx(1, "turn_context", { cwd: "/work/a" }),
+    cxSaid("Done in A.", 2),
+    imageOnly(3),
+    cx(3, "turn_context", { cwd: "/work/b" }),
+    cxSaid("Done in B.", 4),
+  ];
+  const c = codexSessionsDir(records), claude = sessions();
+  const x = await readExchange(await sessionFile(`${c.file}#${c.offsets[3]}`, claude.root, c.root));
+  assert.equal(x.folder, "/work/a", "the reply in A: A, though B's turn_context follows the image");
+  assert.deepEqual(x.messages.map((m) => [m.who, m.text, !!m.cited]), [["you", "Add a dark mode", false], ["codex", "Done in A.", true], ["codex", "Done in B.", false]],
+    "two replies, never one: the image's turn sits between them, showing nothing");
+  // Citing the later reply: the image's turn is in the read before the cited byte, and the two reads' replies still stay apart.
+  const y = await readExchange(await sessionFile(`${c.file}#${c.offsets[6]}`, claude.root, c.root));
+  assert.equal(y.folder, "/work/b", "the reply in B: B");
+  assert.deepEqual(y.messages.map((m) => [m.who, m.text, !!m.cited]), [["you", "Add a dark mode", false], ["codex", "Done in A.", false], ["codex", "Done in B.", true]],
+    "only B is cited, and A stays its own message");
+  // Citing the image's own record: the read after it starts with that turn, and nothing before it joins what follows.
+  const z = await readExchange(await sessionFile(`${c.file}#${c.offsets[4]}`, claude.root, c.root));
+  assert.deepEqual(z.messages.map((m) => [m.who, m.text]), [["you", "Add a dark mode"], ["codex", "Done in A."], ["codex", "Done in B."]]);
+});
+
+// A Codex prompt with an image and words was left out of the drawer entirely (only an all-text message was read): the replies either
+// side merged into one, and a cited prompt marked the next reply. Its words are kept; the image isn't shown.
+test("a Codex prompt with an image keeps the person's words; one with only an image shows nothing", async () => {
+  const mixed = (kinds) => ({ timestamp: at(1), type: "response_item", payload: { type: "message", role: "user",
+    content: [{ type: "input_image", image_url: "data:image/png;base64,AAAA" }, { type: "input_text", text: "Make it look like this" }],
+    ...(kinds ? { internal_chat_message_metadata_passthrough: { content_item_kinds: kinds } } : {}) } });
+  assert.equal(codexHumanText(mixed()), "Make it look like this");
+  assert.equal(codexHumanText(mixed(["user_input", "user_input"])), "Make it look like this", "labelled, one label per block");
+  assert.equal(codexHumanText({ ...mixed(), payload: { ...mixed().payload, content: [{ type: "input_image", image_url: "x" }] } }), null, "only an image: no words to show");
+  const records = [cx(0, "session_meta", { cwd: "/work/a" }), cxSaid("Send me a picture.", 0), mixed(), cxSaid("Got it.", 2)];
+  const c = codexSessionsDir(records), claude = sessions();
+  const x = await readExchange(await sessionFile(`${c.file}#${c.offsets[2]}`, claude.root, c.root));
+  assert.deepEqual(x.messages.map((m) => [m.who, m.text, !!m.cited]), [["codex", "Send me a picture.", false], ["you", "Make it look like this", true], ["codex", "Got it.", false]]);
+});

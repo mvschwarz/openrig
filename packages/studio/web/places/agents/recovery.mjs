@@ -48,6 +48,24 @@ export function limitLine(a, now = Date.now()) {
   const name = String(a.name ?? a.seat ?? a.id ?? ""), t = Date.parse(String(limit.resetsAt ?? ""));
   return Number.isFinite(t) && t <= now ? LIMIT_WORDS.reset(name) : LIMIT_WORDS.line(name, limitWhen(limit.resetsAt, now));
 }
+/** The usage-limit note on an open page, kept current: paint(limitLine(a)) now, again when the reset Core stated passes (so "It resumes at
+ *  3:40 PM" becomes "has reset" with the page open; one timer, none when no reset was stated), and whenever the returned redraw is called
+ *  after `a` changed (a limit reached, or over). Ended by the page's signal.
+ *  @param {any} a a roster agent @param {(line: string) => void} paint @param {AbortSignal} signal @returns {() => void} */
+export function followLimit(a, paint, signal) {
+  let timer = /** @type {any} */ (null);
+  const draw = () => {
+    clearTimeout(timer); timer = null;
+    if (signal.aborted) return;
+    const now = Date.now(), line = limitLine(a, now);
+    paint(line);
+    const left = Date.parse(String(usageLimitOf(a)?.resetsAt ?? "")) - now;
+    if (line && left > 0) { timer = setTimeout(draw, Math.min(left, 2 ** 31 - 1)); timer?.unref?.(); }
+  };
+  signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
+  draw();
+  return draw;
+}
 /** Core's usage limit on a roster agent (home: a.about.usageLimit; another machine's: a.usageLimit): { resetsAt }, or null. @param {any} a */
 const usageLimitOf = (a) => {
   const limit = a?.usageLimit ?? a?.about?.usageLimit;

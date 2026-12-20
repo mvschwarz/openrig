@@ -2058,7 +2058,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // up: whether the lead is ready, from Core's own startup state for its node (startupStatus, routes/rigs.ts): true once "ready"; false
   // while Core lists no node for it, or its node has no session yet or is still "pending" (Core creates a node before it launches it);
   // null when Core's nodes couldn't be read, or its state says neither (attention_required, failed, or a Core that doesn't say).
-  let leadRt = { lead: "", at: 0, ttl: 0, v: /** @type {"claude" | "codex" | null} */ (null), up: /** @type {boolean | null} */ (null) };
+  let leadRt = { lead: "", at: 0, ttl: 0, v: /** @type {"claude" | "codex" | null} */ (null), up: /** @type {boolean | null} */ (null), exists: /** @type {boolean | null} */ (null) };
   // Whether Core's kernel (the machine's team) couldn't start because no coding agent is signed in: Core's own state
   // (GET /api/kernel/status kernel_state "auth_blocked", kernel-boot-tracker.ts), never inferred from an empty roster. Core checks this
   // only when its daemon starts, so a sign-in alone doesn't start the team: the page says to start OpenRig again (Core's own fix text).
@@ -2098,8 +2098,12 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // Core's /api/kernel/status sends each agent as { session_name, runtime, startup_status, down? } (routes/kernel-status.ts). "booting" also
   // means no agent is ready for ANY reason (both waiting for attention at a first boot, say), so it gets the same rule: starting only with
   // no agents listed yet, or while every agent that isn't ready is still starting.
+  /** Core's kernel states for a boot that failed (kernel-boot-tracker.ts): not starting, and not ready. */
+  const KERNEL_FAILED = new Set(["bootstrap_failed", "spec_missing"]);
+  // Core's "degraded" is only "still booting past its deadline" (90 s by default, while a first boot takes about a minute per agent), and it
+  // turns ready by itself once every agent is: a slow start, so the same starting rule as booting, never "couldn't start".
   const kernelStarting = (/** @type {string | null} */ ks) => {
-    if (ks !== "booting" && ks !== "partial_ready") return false;
+    if (ks !== "booting" && ks !== "partial_ready" && ks !== "degraded") return false;
     const agents = kernelKept?.agents;
     if (!agents) return null;
     return agents.filter((/** @type {any} */ a) => a?.startup_status !== "ready" || a?.down).every((/** @type {any} */ a) => !a?.down && (a?.startup_status === "pending" || a?.startup_status == null));
@@ -2114,9 +2118,12 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     const node = Array.isArray(nodes) ? nodes.find((x) => x?.canonicalSessionName === lead) : undefined;
     const rt = node?.runtime ?? cfg.leadRuntime;
     const v = rt === "codex" ? "codex" : rt === "claude-code" ? "claude" : null;
-    // A lead with no node yet is read again in 10 s (as a failed read is), so Home's "starting" gives way soon after its seat exists.
+    // Whether Core lists the lead's node at all (exists), apart from whether its agent is ready (up): a node that exists but is still
+    // starting means the team has started. A lead with no node yet, or one still starting, is read again in 10 s (as a failed read is),
+    // so Home's "starting" gives way soon after it's ready.
+    const exists = !Array.isArray(nodes) ? null : !!node;
     const up = !Array.isArray(nodes) ? null : !node ? false : startupUp(node);
-    leadRt = { lead, at: now(), ttl: Array.isArray(nodes) && node ? 60_000 : 10_000, v, up };
+    leadRt = { lead, at: now(), ttl: node && up !== false ? 60_000 : 10_000, v, up, exists };
     return v;
   };
   const servedAgents = async (viewer, signin = undefined) => {
@@ -2351,7 +2358,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   };
   const movedChat = (had) => ({ cursor: had ?? null, changed: false, messages: null, unavailable: "unreadable", why: "This agent's conversation changed. Checking again." });
   const latestOne = async (viewer, a, raw, had, deadline, labels = null) => {
-    const base = { id: a.id, state: a.state, activity: a.about?.activity ?? null, lastActivity: a.about?.lastActivity ?? null, ...(a.readAt ? { readAt: a.readAt } : {}) };
+    // Its usage limit rides along (null: none), so an open page's note follows it; a rig that couldn't be read (no about) says nothing.
+    const base = { id: a.id, state: a.state, activity: a.about?.activity ?? null, lastActivity: a.about?.lastActivity ?? null, ...(a.about ? { usageLimit: a.about.usageLimit ?? null } : {}), ...(a.readAt ? { readAt: a.readAt } : {}) };
     if (a.why) return { ...base, chat: { cursor: had ?? null, changed: false, messages: null, unavailable: "unreadable", why: a.why } };   // its rig couldn't be read
     if (!a.capabilities?.conversation || !raw?.conversation) return { ...base, chat: { cursor: null, changed: false, messages: null, unavailable: "no-chat-record" } };
     // transient: a budget miss, not a failure. The wall keeps a tile's drawn messages quietly through it (with every read
@@ -2836,8 +2844,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const listed = Array.isArray(body?.agents) && body.agents.length > 0;
         const leadApp = cfg.lead && !listed ? await leadRuntime().catch(() => null) : null;
         // leadNotUp: Core read fine and lists no node for the lead: its team hasn't started (before the first sign-in, where
-        // Core starts the kernel only then). Said as that, with Sign-ins, never as a roster that couldn't be read.
-        const leadNotUp = !!cfg.lead && !listed && leadRt.lead === String(cfg.lead) && leadRt.up === false;
+        // Core starts the kernel only then). Said as that, with Sign-ins, never as a roster that couldn't be read. A node that exists
+        // but is still starting isn't that: its team has started, so the roster's own reason stands (leadUp says it isn't ready yet).
+        const leadNotUp = !!cfg.lead && !listed && leadRt.lead === String(cfg.lead) && leadRt.exists === false;
         // leadUp, for Home: whether the lead is ready, from Core's own readiness facts, never from a node or a roster entry merely existing
         // (Core creates a node before it launches it). The kernel (a lead @kernel, the Advisor and Operator): Core's kernel_state, true
         // only on "ready", false while it's still starting (kernelStarting). Any other lead: its node's startupStatus (leadRuntime's up). Left out
@@ -2846,15 +2855,26 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         // The kernel's status is read at most once per 10 s, shared with kernelBlocked, and never holds this answer past 1.5 s.
         const kernelLead = /@kernel$/.test(String(cfg.lead ?? ""));
         const leadEntry = !!cfg.lead && listed ? body.agents.find((/** @type {any} */ a) => a?.id === cfg.lead) : undefined;
-        if (cfg.lead && listed && !leadEntry && !kernelLead) await leadRuntime().catch(() => null);
+        // A lead missing from a roster that lists others: its node's readiness, read with the kernel's cap, so a slow Core never holds the
+        // served roster. A read still on its way leaves readiness unsaid (its answer is kept for the next request when it lands).
+        const leadRead = cfg.lead && listed && !leadEntry && !kernelLead ? await within(leadRuntime(), 1500).then(() => true, () => false) : true;
         const ks = kernelLead ? await within(kernelState(), 1500).catch(() => null) : null;
         const leadUp = !cfg.lead ? null : kernelLead ? (ks === "ready" ? true : kernelStarting(ks) === true ? false : null)
           : leadEntry ? startupUp(leadEntry.about ?? {})
-          : leadRt.lead === String(cfg.lead) && typeof leadRt.up === "boolean" ? leadRt.up : null;
+          : leadRead && leadRt.lead === String(cfg.lead) && typeof leadRt.up === "boolean" ? leadRt.up : null;
         // Core's own reason when its team couldn't start: no coding agent signed in (kernelBlocked above). Only with no agent listed.
         const blocked = !listed ? await kernelBlocked().catch(() => null) : null;
-        return json(res, 200, !cfg.lead && body?.why ? { ...body, noLead: true, ...((await ownRigsCount()) > 0 ? { ownRigs: true } : {}), ...(blocked ? { kernelBlocked: blocked.why, ...(blocked.providers === null ? { kernelProvidersUnread: true } : blocked.providers.length ? { kernelProviders: blocked.providers } : {}) } : {}) }
-          : { ...body, ...(leadApp ? { leadApp } : {}), ...(leadNotUp ? { leadNotUp: true } : {}), ...(leadUp !== null ? { leadUp } : {}), ...(blocked ? { kernelBlocked: blocked.why, ...(blocked.providers === null ? { kernelProvidersUnread: true } : blocked.providers.length ? { kernelProviders: blocked.providers } : {}) } : {}) });
+        // No lead configured yet (the kernel boots before this Studio's config names its lead): whether Core's kernel is starting, from its
+        // own status (kernelStarting), so Home says it's starting rather than that there's no lead. Never inferred from an empty lead.
+        const ksNoLead = !cfg.lead ? await within(kernelState(), 1500).catch(() => null) : null;
+        const startingNoLead = kernelStarting(ksNoLead) === true;
+        // A kernel whose boot failed (Core's bootstrap_failed, spec_missing, or degraded: booting too long) is neither starting nor a machine
+        // with no lead: said as that (kernelFailed), with no lead configured yet or the kernel's own lead.
+        const failedKernel = KERNEL_FAILED.has(String((!cfg.lead ? ksNoLead : kernelLead ? ks : null) ?? ""));
+        // The lead this answer is for, so an open page that drew before the lead was configured can aim its Ask (its address, as info says it).
+        const leadOf = cfg.lead ? { lead: String(cfg.lead) } : {};
+        return json(res, 200, !cfg.lead && body?.why ? { ...body, noLead: true, ...(startingNoLead ? { kernelStarting: true } : {}), ...(failedKernel ? { kernelFailed: true } : {}), ...((await ownRigsCount()) > 0 ? { ownRigs: true } : {}), ...(blocked ? { kernelBlocked: blocked.why, ...(blocked.providers === null ? { kernelProvidersUnread: true } : blocked.providers.length ? { kernelProviders: blocked.providers } : {}) } : {}) }
+          : { ...body, ...leadOf, ...(startingNoLead ? { kernelStarting: true } : {}), ...(failedKernel ? { kernelFailed: true } : {}), ...(leadApp ? { leadApp } : {}), ...(leadNotUp ? { leadNotUp: true } : {}), ...(leadUp !== null ? { leadUp } : {}), ...(blocked ? { kernelBlocked: blocked.why, ...(blocked.providers === null ? { kernelProvidersUnread: true } : blocked.providers.length ? { kernelProviders: blocked.providers } : {}) } : {}) });
       }
       // Follow the work: the agents on a mission, slice or task, from Core's own terminal view resolution
       // (GET /api/terminal/preview?view=<kind>:<id>, read-only; members = current obligation owners). Recorded membership only; an

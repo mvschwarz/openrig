@@ -353,6 +353,44 @@ describe("words and conditions go to the receiving agent, which judges the exact
     expect(String((decided.body.native as { message: string }).message)).toMatch(/^Allowed once: lead@perm-rig, deciding on the person's answer, judged that this exact action meets it/);
   });
 
+  // The person is told who decides ("Your answer went to … to decide; … is waiting"). That note stayed open after the receiving agent
+  // decided, still saying the seat was waiting.
+  it("closes the person's note that their words went to the receiving agent once that agent decides", async () => {
+    const f = fixture({ decider: DECIDER });
+    const askId = askIdOf(await f.submit());
+    await f.answer(askId, { decision: "yes, as long as it's the docs branch" });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const noticeId = `qitem-runner-permission-passed-${askId.replace(/^qitem-runner-permission-/, "")}`;
+    expect(f.queueRepo.getById(noticeId)).toMatchObject({ state: "pending", humanIntent: "update", destinationSession: PERSON });
+    await f.decide(askId, "allow", DECIDER, { reason: "it pushes the docs branch, which is their condition" });
+    expect(f.queueRepo.getById(noticeId)).toMatchObject({ state: "done" });
+    expect(f.notes(noticeId).at(-1)).toBe(`runner-permission-decided-closes-note: ${DECIDER} decided ${askId} (allow), so this note is closed.`);
+    // Deciding again changes nothing, and the note stays closed once.
+    await f.decide(askId, "deny", DECIDER, { reason: "again" });
+    expect(f.notes(noticeId).filter((note) => note.startsWith("runner-permission-decided-closes-note"))).toHaveLength(1);
+  });
+
+  // The note is keyed by the row the person answered; a decision can name any row of the request's handoff line (the root, which the
+  // note itself prints in its "rig seat decide-permission <id>", or the live successor). Each closes that note once.
+  it("closes the note whichever row of the request's handoff line the decision names: its root, or its live successor", async () => {
+    for (const by of ["root", "live"] as const) {
+      const f = fixture({ decider: DECIDER });
+      const root = askIdOf(await f.submit());
+      const { created: passed } = await f.queueRepo.handoff({ qitemId: root, fromSession: PERSON, toSession: OTHER_PERSON, nudge: false });
+      const sent = await f.answer(passed.qitemId, { decision: "yes, as long as it's the docs branch" }, OTHER_PERSON);
+      expect(sent.status, JSON.stringify(sent.body)).toBe(200);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const noticeId = `qitem-runner-permission-passed-${passed.qitemId.replace(/^qitem-runner-permission-/, "")}`;
+      const notice = f.queueRepo.getById(noticeId) ?? f.queueRepo.list({ limit: 200 }).find((row) => row.humanIntent === "update" && row.destinationSession === OTHER_PERSON);
+      expect(notice).toMatchObject({ state: "pending", humanIntent: "update" });
+      const live = f.queueRepo.list({ limit: 200 }).find((row) => row.destinationSession === DECIDER && row.handedOffFrom === passed.qitemId);
+      const named = by === "root" ? root : live!.qitemId;
+      expect((await f.decide(named, "allow", DECIDER, { reason: "it pushes the docs branch" })).body).toMatchObject({ state: "answered" });
+      expect(f.queueRepo.getById(notice!.qitemId), `decided by the ${by} id`).toMatchObject({ state: "done" });
+      expect(f.notes(notice!.qitemId).filter((note) => note.startsWith("runner-permission-decided-closes-note"))).toHaveLength(1);
+    }
+  });
+
   it("denies the action with the person's words when it doesn't meet them, as the agent's judgment and not the person's no", async () => {
     const f = fixture({ decider: DECIDER });
     const askId = askIdOf(await f.submit());
@@ -782,6 +820,70 @@ describe("the person answers their conversation's prompt from its Needs you card
     // A second batch settles nothing more.
     await f.batch([{}]);
     expect(f.notes(askId).filter((note) => note.startsWith("runner-permission-withdrawn"))).toHaveLength(1);
+  });
+
+  // The seat's prompts come one at a time, so its next prompt means this one was answered or cancelled in its terminal. Words still
+  // waiting on the conversation's agent used to stay open through that next prompt: a decision arriving before the tool batch was
+  // recorded as if it applied, and the batch then recorded a completion after that allow.
+  it("ends the person's undecided words when the seat's next prompt comes: a late decision is too late, and the batch claims no completion", async () => {
+    const f = fixture({ people: [] });
+    await f.routedWork();
+    const askId = askIdOf(await f.submit());
+    const words = "only if it's the docs branch";
+    expect((await f.answer(askId, { decision: words }, "human@host")).status).toBe(200);
+    expect((await f.read(askId)).body).toMatchObject({ state: "pending" });
+    const next = askIdOf(await f.submit({}, { input: { command: "npm run build" } }));
+    expect((await f.read(askId)).body).toMatchObject({ state: "withdrawn", native: { why: "prompt_moved_on" } });
+    expect(f.queueRepo.getById(askId)).toMatchObject({ state: "done", resolution: words });
+    expect(f.notes(askId).at(-1)).toMatch(/^runner-permission-withdrawn reason=prompt_moved_on: /);
+    expect((await f.decide(askId, "allow", ROUTE, { reason: "it's the docs branch", personSaid: words })).body)
+      .toMatchObject({ state: "withdrawn", native: { unchanged: true, why: "prompt_moved_on" } });
+    expect(f.notes(askId).some((note) => note.startsWith("runner-permission-decided"))).toBe(false);
+    await f.batch([{}]);
+    expect(f.notes(askId).some((note) => note.startsWith("runner-permission-tool-completed"))).toBe(false);
+    expect(f.notes(askId).filter((note) => note.startsWith("runner-permission-withdrawn"))).toHaveLength(1);
+    expect(await f.card(askId, true)).toMatchObject({ answered: { place: "studio", answeredAs: "words", said: words, ended: "prompt_moved_on" } });
+    // The next prompt is untouched.
+    expect((await f.read(next)).body).toMatchObject({ state: "pending" });
+  });
+
+  // A seat's decided asks never crowd an open one out of the moved-on read: its subagents' 20 decided prompts, then the main agent's next
+  // prompt, still withdraw the main agent's open one (the words-closed ones are found by their own close, not among the 20 newest).
+  it("withdraws the main agent's open ask at its next prompt however many of its subagents' asks were decided since", async () => {
+    const f = fixture({ people: [] });
+    await f.routedWork();
+    const open = askIdOf(await f.submit());
+    for (let i = 0; i < 20; i++) {
+      const sub = askIdOf(await f.submit({}, { agent: "sub-1", input: { command: `ls ${i}` } }));
+      expect((await f.decide(sub, "allow", ROUTE, { reason: "a listing" })).body).toMatchObject({ state: "answered" });
+    }
+    expect((await f.read(open)).body).toMatchObject({ state: "pending" });
+    askIdOf(await f.submit({}, { input: { command: "npm run build" } }));
+    expect((await f.read(open)).body).toMatchObject({ state: "withdrawn", native: { why: "prompt_moved_on" } });
+  });
+
+  // A conversation agent whose held-message quota is full still gets the row (its wake is recorded as not retained), so the words
+  // are kept and queued; the receipt says the agent wasn't notified, never that it has them.
+  it("says the words were queued but the agent wasn't notified when its wake couldn't be kept", async () => {
+    const f = fixture({ people: [], decider: DECIDER });
+    await f.routedWork();
+    const askId = askIdOf(await f.submit());
+    const words = "only if it's the docs branch";
+    const full = vi.spyOn(f.queueRepo as unknown as { stageWakeIntent: (...args: unknown[]) => void }, "stageWakeIntent").mockImplementation(() => {
+      throw Object.assign(new Error("Held-message quota is full. Retire a specific held message to release active quota; no input was written."), { code: "retained_quota_full" });
+    });
+    const sent = await f.answer(askId, { decision: words }, "human@host");
+    full.mockRestore();
+    expect(sent).toMatchObject({ status: 200, body: { verb: "answer", answer: { outcome: "answered", judging: true } } });
+    const delivered = String(sent.body.createdQitemId);
+    expect(f.queueRepo.getById(delivered)).toMatchObject({ destinationSession: ROUTE, lastNudgeResult: expect.stringMatching(/^failed:wake not retained:/) });
+    expect((sent.body.answer as { message?: string }).message).toBe(`Your words were recorded and queued for your conversation with the team as ${delivered}, but its agent wasn't notified: too many messages are already waiting for it. Your words alone allowed or denied nothing.`);
+    // Nothing else changes: the prompt still waits on a decision.
+    expect((await f.read(askId)).body).toMatchObject({ state: "pending" });
+    // With its wake kept, the receipt is as before.
+    const other = askIdOf(await f.submit({}, { input: { command: "npm run build" } }));
+    const kept = await f.answer(other, { decision: words }, "human@host");
+    expect((kept.body.answer as { message?: string }).message).toMatch(/^Your words went to your conversation with the team as /);
   });
 
   it("keeps a prompt whose words wait on the conversation's agent held as an open one: no second alert, and a staged switch still waits", async () => {

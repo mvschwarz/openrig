@@ -122,6 +122,9 @@ export const TWORDS = Object.freeze({
   // Until the lead is ready (the host's leadUp false: the kernel booting or partly ready, or the lead's seat still starting): never
   // "ready" above a box nobody can answer yet.
   starting: "Starting your team, about a minute per agent.",
+  // Core's kernel boot failed (bootstrap_failed, spec_missing or degraded): neither starting nor ready. Core checks only when OpenRig
+  // starts, so starting it again is the step; with no terminal, signedOut.restartNoShell says who does that.
+  failed: "Your team couldn't start on this computer.", retry: "To try again, restart OpenRig:",
   noLead: "This machine has no team lead set up yet, so there's no one to ask.",
   box: "Ask your team for something…",
   ask: "Ask your team",
@@ -241,9 +244,9 @@ export function machinesTodayTpl(m, now = Date.now()) {
  * "Starting your team"; null, nobody can say, so the box without "ready". askReading: the agents answer isn't back yet, so neither is drawn. noShell: the person has no terminal
  * here (the host's noShell), so no step is a command: the restart is what happens on its own, never "rig daemon stop / start", and a
  * sign-in is on Studio's Sign-ins page, never "claude auth login", "codex login" or "rig config get provider.selected".
- * @param {{ name: string, lead: string, talk: string, askTo?: string, leadUp?: boolean | null, askReading?: boolean, noShell?: boolean, apps: any[] | null, done: any[] | null, needs: number | string | null, foot: any, ctx: any, now?: number, signin?: string, signinSure?: boolean, missed?: any, tour?: any, machines?: any, blocked?: boolean, signinOk?: boolean, providers?: string[] | null, signedIn?: string[] }} o
+ * @param {{ name: string, lead: string, talk: string, askTo?: string, leadUp?: boolean | null, askReading?: boolean, noShell?: boolean, apps: any[] | null, done: any[] | null, needs: number | string | null, foot: any, ctx: any, now?: number, signin?: string, signinSure?: boolean, missed?: any, tour?: any, machines?: any, blocked?: boolean, signinOk?: boolean, providers?: string[] | null, signedIn?: string[], kernelStarting?: boolean, kernelFailed?: boolean }} o
  */
-export function todayTpl({ name, lead, talk, askTo = lead, leadUp = /** @type {boolean | null} */ (true), askReading = false, noShell = false, apps, done, needs, foot, ctx, now = Date.now(), signin = "", signinSure = true, missed = /** @type {any} */ (nothing), machines = /** @type {any} */ (null), blocked = false, signinOk = false, providers = /** @type {string[] | null} */ ([]), signedIn = /** @type {string[]} */ ([]) }) {
+export function todayTpl({ name, lead, talk, askTo = lead, leadUp = /** @type {boolean | null} */ (true), askReading = false, noShell = false, apps, done, needs, foot, ctx, now = Date.now(), signin = "", signinSure = true, missed = /** @type {any} */ (nothing), machines = /** @type {any} */ (null), blocked = false, signinOk = false, providers = /** @type {string[] | null} */ ([]), signedIn = /** @type {string[]} */ ([]), kernelStarting = false, kernelFailed = false }) {
   const W = /@kernel$/.test(String(lead ?? "")) ? { ...TWORDS, ...TWORDS.kernel } : TWORDS;
   const allToday = !!done?.length && done.every((/** @type {any} */ i) => isToday(i.at, now));
   const rows = [...(apps ?? []).map((/** @type {any} */ a) => html`<li data-today-app=${a.id}><span>${TWORDS.made(a.name)}</span> <a class="or-link" href=${ctx.href({ app: a.id })}>${TWORDS.open}</a></li>`),
@@ -278,13 +281,48 @@ export function todayTpl({ name, lead, talk, askTo = lead, leadUp = /** @type {b
   return html`<div class="press-page press-today" data-today><h2>${name || TWORDS.heading}</h2>${missed}${out ? out : lead && app && !signinSure ? html`<p class="press-welcome-line" data-today-signin>${W.needsSigninAny}</p>
     <p><a class="or-btn primary" href="/accounts" data-today-signin-go>${TWORDS.openSignins}</a></p>` : lead && app ? html`<p class="press-welcome-line" data-today-signin>${W.needsSignin(app)}</p>
     <p><a class="or-btn primary" href=${`/accounts?start=${signin}`} data-today-signin-go>${TWORDS.signIn(app)}</a></p>` : lead && askReading ? nothing
+    : kernelFailed ? html`<p class="press-welcome-line" data-today-failed>${TWORDS.failed}</p>${noShell ? html`<p data-today-restart>${S.restartNoShell}</p>`
+      : html`<p data-today-restart>${TWORDS.retry} ${cmd("rig daemon stop")}, ${S.then} ${cmd("rig daemon start")}.</p>`}`
     : lead && leadUp === false ? html`<p class="press-welcome-line" data-today-starting>${TWORDS.starting}</p>` : lead ? html`${leadUp === true ? html`<p class="press-welcome-line">${W.line}</p>` : nothing}
     <form class="press-ask" data-today-ask action=${talk} data-ask-to=${askTo || nothing}><label class="or-sr" for="press-ask-box">${W.box}</label><textarea id="press-ask-box" class="or-input" rows="2" name="ask" placeholder=${W.box}></textarea>
       <button class="or-btn primary" type="submit">${W.ask}</button></form>
-    <p class="press-try"><span class="v2-none">${TWORDS.tryLabel}:</span> ${WWORDS.asks.map((x, n) => html`${n ? " · " : ""}<a class="or-link" href=${talk} data-welcome-ask=${x} data-ask-to=${askTo || nothing}>“${x}”</a>`)}</p>` : html`<p>${TWORDS.noLead}</p>`}
+    <p class="press-try"><span class="v2-none">${TWORDS.tryLabel}:</span> ${WWORDS.asks.map((x, n) => html`${n ? " · " : ""}<a class="or-link" href=${talk} data-welcome-ask=${x} data-ask-to=${askTo || nothing}>“${x}”</a>`)}</p>`
+    : askReading ? nothing : kernelStarting ? html`<p class="press-welcome-line" data-today-starting>${TWORDS.starting}</p>` : html`<p>${TWORDS.noLead}</p>`}
     <p class="press-today-needs" data-today-needs>${needs === null ? nothing : needs === 0 ? TWORDS.needsNone : html`<a class="or-link" href=${needsLink}>${TWORDS.needsSome(needs)}</a>`}</p>
     <section class="press-today-done"><h3>${allToday || !done?.length ? TWORDS.today : TWORDS.lately}</h3>${list}</section>${machinesTodayTpl(machines, now)}
     <div class="press-today-foot">${foot}</div></div>`;
+}
+
+/** How often Home reads the agents answer again while the lead is starting. */
+export const READY_MS = 5000;
+/** Home, opened while the lead is starting ("Starting your team"), follows it on the same open page: the agents answer is read again,
+ *  fresh, every everyMs while the page is visible (at once when it's shown again), and each complete answer goes to onRoster, which
+ *  redraws and says whether it's still starting. It stops for good once onRoster says it isn't (ready, or the host can't say), and
+ *  when the page is left (its signal). A failed read changes nothing and is tried again. The page's own reads and abort, as
+ *  followReturn's on an agent's page.
+ *  @param {any} ctx @param {AbortSignal} signal @param {(roster: any) => boolean} onRoster
+ *  @param {{ everyMs?: number, win?: any }} [o] */
+export function followReady(ctx, signal, onRoster, { everyMs = READY_MS, win = globalThis } = {}) {
+  if (signal.aborted) return;
+  let timer = /** @type {any} */ (null), reading = false, done = false;
+  const visible = () => win.document?.visibilityState !== "hidden";
+  const stop = () => { done = true; clearTimeout(timer); timer = null; };
+  const schedule = () => { clearTimeout(timer); timer = setTimeout(read, everyMs); timer?.unref?.(); };
+  const read = async () => {
+    timer = null;
+    if (done || signal.aborted || reading) return;
+    if (visible()) {
+      reading = true;
+      const r = await Promise.resolve(ctx.api("/api/studio/agents", { signal, fresh: true })).catch(() => null);
+      reading = false;
+      if (done || signal.aborted) return;
+      if (r && typeof r === "object" && r.ok !== false && !onRoster(r)) { stop(); return; }
+    }
+    schedule();
+  };
+  signal.addEventListener("abort", stop, { once: true });
+  win.document?.addEventListener?.("visibilitychange", () => { if (!done && !signal.aborted && visible() && !reading) { clearTimeout(timer); read(); } }, { signal });
+  schedule();
 }
 
 // ---- the route: /home, /home?days=1 (a phone's day list), /home/<date>, /home/<date>/front-page, /home/<date>/journals/<ws>, /home/<date>/posts/<id> ----
@@ -803,13 +841,15 @@ const home = /** @satisfies {import("../../types").Place} */ ({
       const about = e?.target?.closest?.("[data-ask-author]");
       if (about) setConversationDraft(ctx, about.getAttribute("data-ask-author") ?? "", about.getAttribute("data-ask-about") ?? "");
     };
+    let asked = false;   // one Ask per page: a second press (or Enter) before the Conversation opens sends nothing more
     el.onsubmit = (/** @type {any} */ e) => {
       const f = e?.target?.closest?.("[data-today-ask]"); if (!f) return;
       e.preventDefault();
       const words = String(f.querySelector("textarea")?.value ?? "").trim();
       // To the Advisor when the page found one (askTargetOf), else the lead.
       const askTo = f.getAttribute("data-ask-to") || ctx.lead;
-      if (!words || typeof askTo !== "string" || !askTo) return;
+      if (asked || !words || typeof askTo !== "string" || !askTo) return;
+      asked = true;
       setConversationDraft(ctx, askTo, words, { send: true });
       const to = f.getAttribute("action"); if (to) ctx.go(to);
     };
@@ -822,7 +862,7 @@ const home = /** @satisfies {import("../../types").Place} */ ({
     // first post and front page come, or that the Press is off with Turn it on, and why when there's no folder for the Press.
     // After it, the Welcome is still in Home's list (?welcome=1), without the Press's line.
     if (p.empty || route.welcome) {
-      const lead = typeof ctx.lead === "string" && ctx.lead ? ctx.lead : "";
+      let lead = typeof ctx.lead === "string" && ctx.lead ? ctx.lead : "";
       // The lead and the first post's author named as Agents names them.
       if (lead || dueLead(p.firstDue)) { agents = await rosterRead(ctx); if (signal.aborted) return; }
       const nameOf = (/** @type {string} */ seat) => agents.get(seat)?.name || seat.split("@")[0];
@@ -840,35 +880,51 @@ const home = /** @satisfies {import("../../types").Place} */ ({
       const talkTo = () => (askTo ? ctx.href({ agent: askTo, tab: "conv" }) : "");
       const foot = pressOff(p) ? under : html`<p>${due || PWORDS.firstLine}</p>${needsTpl}${p.why ? html`<p class="v2-none">${p.why}</p>` : nothing}`;
       let apps = /** @type {any[] | null} */ ([]), done = /** @type {any[] | null} */ ([]), needsN = /** @type {number | string | null} */ (null), signin = "", signinSure = true;
+      let kernelStarting = false;   // no lead configured yet, and Core says its kernel is starting (the host's kernelStarting)
+      let kernelFailed = false;   // Core says the kernel's boot failed (the host's kernelFailed)
       let blocked = false, signinOk = false, providers = /** @type {string[] | null} */ ([]), signedIn = /** @type {string[]} */ ([]);   // Core's team couldn't start for want of a sign-in (kernelBlocked), and whether Sign-ins works here
       let machines = /** @type {any} */ (null);   // the other machines' lines: drawn when their read answers, never holding Today up
       Promise.resolve(ctx.api("/api/places/fleetwork/today")).catch(() => null).then((m) => { if (signal.aborted || !m) return; machines = m; drawToday(); });
-      const drawToday = () => { if (!signal.aborted) render(todayTpl({ name: String(ctx.workspace ?? ""), lead, talk: talkTo(), askTo, leadUp, askReading, noShell: typeof ctx.has === "function" && ctx.has("noShell"), apps, done, needs: needsN, foot, ctx, signin, signinSure, missed: missedTpl(p, ctx, nameOf), machines, blocked, signinOk, providers, signedIn }), root); };
+      const drawToday = () => { if (!signal.aborted) render(todayTpl({ name: String(ctx.workspace ?? ""), lead, talk: talkTo(), askTo, leadUp, askReading, noShell: typeof ctx.has === "function" && ctx.has("noShell"), apps, done, needs: needsN, foot, ctx, signin, signinSure, missed: missedTpl(p, ctx, nameOf), machines, blocked, signinOk, providers, signedIn, kernelStarting, kernelFailed }), root); };
       drawToday();
       const [ar, wr, nb, si, ro] = await Promise.all([ctx.api("/api/studio/apps").catch(() => null), ctx.api("/api/places/work/latest").catch(() => null), ctx.api("/api/places/needs/badge").catch(() => null),
         Promise.resolve(ctx.api("/api/signin")).catch(() => null), Promise.resolve(ctx.api("/api/studio/agents")).catch(() => null)]);
       if (signal.aborted) return;
       apps = ar && ar.ok !== false ? madeApps(ar) : null; done = doneOf(wr); needsN = nb ? needsCount(nb) : null;
-      // Core's own reason, from the host's read of Core's kernel status (never guessed from an empty list); Sign-ins only where it answers.
-      blocked = ro?.kernelBlocked === "auth"; signinOk = !!si && si.ok !== false;
-      providers = kernelProvidersOf(ro);
-      if (lead) askTo = askTargetOf(ro, lead);
-      // Whether the lead is ready (the host's leadUp, from Core's readiness): "ready" only then; a read that can't say claims nothing.
-      leadUp = typeof ro?.leadUp === "boolean" ? ro.leadUp : null;
-      askReading = false;
+      signinOk = !!si && si.ok !== false;
       signedIn = signinOk ? ["claude", "codex"].filter((p) => si?.current?.[p]?.signedIn === true) : [];
-      // The lead's sign-in, by Sign-ins' own rule (one source). A read that failed, or a machine with no sign-in here, says nothing new.
-      signin = si && si.ok !== false ? nextSignin({ signin: si, roster: ro }) : "";
-      // Home's line is the LEAD's sign-in: where Core named the lead's app (leadApp, a roster listing no agent), only that one. Sign-ins
-      // still counts the other app for the team's other agents.
-      const leadApp = ro && (!Array.isArray(ro.agents) || !ro.agents.length) && (ro.leadApp === "claude" || ro.leadApp === "codex") ? ro.leadApp : "";
-      if (leadApp && signin !== leadApp) signin = "";
-      // Sure when the roster (or Core, through its leadApp) says which coding agent the team runs. Otherwise no app is named, and only
-      // while nothing is signed in at all: with one app signed in and the lead's unknown, the usual line and box (the lead may well run it).
-      const unsure = providersUsed(ro) === null;
-      signinSure = !unsure;
-      if (unsure && signin && ["claude", "codex"].some((p) => si?.current?.[p]?.signedIn === true)) signin = "";
-      drawToday(); return;
+      /** What the agents answer says: Core's reason the team couldn't start, the Ask's target, the lead's readiness and its sign-in. */
+      const fromRoster = (/** @type {any} */ ro) => {
+        // A page drawn before the lead was configured takes it from the answer once the host names it; until then, Core's kernel status
+        // says whether the team is starting.
+        if (!lead && typeof ro?.lead === "string" && ro.lead) lead = ro.lead;
+        kernelStarting = !lead && ro?.kernelStarting === true;
+        kernelFailed = ro?.kernelFailed === true;
+        // Core's own reason, from the host's read of Core's kernel status (never guessed from an empty list); Sign-ins only where it answers.
+        blocked = ro?.kernelBlocked === "auth";
+        providers = kernelProvidersOf(ro);
+        if (lead) askTo = askTargetOf(ro, lead);
+        // Whether the lead is ready (the host's leadUp, from Core's readiness): "ready" only then; a read that can't say claims nothing.
+        leadUp = typeof ro?.leadUp === "boolean" ? ro.leadUp : null;
+        // The lead's sign-in, by Sign-ins' own rule (one source). A read that failed, or a machine with no sign-in here, says nothing new.
+        signin = si && si.ok !== false ? nextSignin({ signin: si, roster: ro }) : "";
+        // Home's line is the LEAD's sign-in: where Core named the lead's app (leadApp, a roster listing no agent), only that one. Sign-ins
+        // still counts the other app for the team's other agents.
+        const leadApp = ro && (!Array.isArray(ro.agents) || !ro.agents.length) && (ro.leadApp === "claude" || ro.leadApp === "codex") ? ro.leadApp : "";
+        if (leadApp && signin !== leadApp) signin = "";
+        // Sure when the roster (or Core, through its leadApp) says which coding agent the team runs. Otherwise no app is named, and only
+        // while nothing is signed in at all: with one app signed in and the lead's unknown, the usual line and box (the lead may well run it).
+        const unsure = providersUsed(ro) === null;
+        signinSure = !unsure;
+        if (unsure && signin && ["claude", "codex"].some((p) => si?.current?.[p]?.signedIn === true)) signin = "";
+      };
+      fromRoster(ro);
+      askReading = false;
+      drawToday();
+      // While the lead is starting, the same open page follows it: the box appears once it's ready, without a reload (followReady).
+      const starting = () => !kernelFailed && (lead ? leadUp === false : kernelStarting);
+      if (starting()) followReady(ctx, signal, (r) => { fromRoster(r); drawToday(); return starting(); });
+      return;
     }
     // A search or a filter with nothing chosen: the results, grouped by day; on a day's address, that day's only.
     if (finding(route) && !route.kind && !route.broken) {

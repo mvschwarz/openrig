@@ -560,3 +560,129 @@ test("a permission prompt in the conversation answers when Allow once or Deny is
     assert.deepEqual(answers[0][1].choices, { permission: 'allow' });
   } finally { for (const [k, v] of Object.entries(prev)) if (v === undefined) delete globalThis[k]; else globalThis[k] = v; }
 });
+
+// The person's own words on a seat's prompt go to the agent they were talking to (Core's judging), not to the seat that asked: the
+// answer said "Sent to dev-review." Its reply now says where they went, without the conversation's id, and the card says it in words.
+test("words on a permission prompt: the reply names the conversation's agent as where they went, never the seat that asked", async () => {
+  const words = 'Only if it skips the slow tests';
+  const rows = [prompt()];
+  const answered = { by: 'maya@external', at: '2026-12-08T03:17:00.000Z', place: 'studio', words, answeredAs: 'words', said: words };
+  const d = daemon(rows, { nativeAnswer: true, post: async (p) => {
+    if (p !== '/api/mission-control/action') return { status: 201, body: {} };
+    rows[0] = { ...rows[0], state: 'done', resolution: words, humanAnswers: { permission: { kind: 'typed-reply', text: words } }, answered };
+    return { status: 200, body: { verb: 'answer', createdQitemId: 'qitem-runner-permission-words-d4e5f6a7', answer: { outcome: 'answered', unanswered: [], judging: true } } };
+  } });
+  const r = await answer(d, cfgOf(), { id: P, revision: 'rev-p1', text: words });
+  assert.equal(r.code, 200); assert.equal(r.body.ok, true);
+  assert.notEqual(r.body.sentTo, REVIEW, 'the seat that asked never got the words');
+  assert.equal(r.body.toConversation, true, 'they went to the agent the person was talking to');
+  assert.doesNotMatch(JSON.stringify(r.body), /conversation-0123456789ab/, "the conversation's id never reaches the page");
+  const { sentToLine } = await import('../web/places/needs/index.mjs');
+  assert.equal(sentToLine({ sentTo: r.body.sentTo, toConversation: r.body.toConversation }), ' Sent to the agent you were talking to.');
+  assert.equal(sentToLine({ sentTo: REVIEW, sentWho: { kind: 'agent', address: REVIEW } }), ' Sent to dev-review.', 'any other answer: as before');
+});
+
+// Core says when the conversation's agent wasn't notified (its held messages are full): the words are queued, not yet seen. Studio carried
+// only "Sent to the agent you were talking to.", so the person could wait out the window. The served answer and the receipt keep it.
+test("words on a permission prompt whose agent wasn't notified: the answer and its receipt say so, and nothing else changes", async () => {
+  const words = 'Only if it skips the slow tests';
+  const rows = [prompt()];
+  const answered = { by: 'maya@external', at: '2026-12-08T03:17:00.000Z', place: 'studio', words, answeredAs: 'words', said: words };
+  const d = daemon(rows, { nativeAnswer: true, post: async (p) => {
+    if (p !== '/api/mission-control/action') return { status: 201, body: {} };
+    rows[0] = { ...rows[0], state: 'done', resolution: words, humanAnswers: { permission: { kind: 'typed-reply', text: words } }, answered };
+    return { status: 200, body: { verb: 'answer', createdQitemId: 'qitem-runner-permission-words-d4e5f6a7', answer: { outcome: 'answered', unanswered: [], judging: true, notNotified: true,
+      message: "Your words were recorded and queued for your conversation with the team as qitem-runner-permission-words-d4e5f6a7, but its agent wasn't notified: too many messages are already waiting for it. Your words alone allowed or denied nothing." } } };
+  } });
+  const r = await answer(d, cfgOf(), { id: P, revision: 'rev-p1', text: words });
+  assert.equal(r.code, 200); assert.equal(r.body.ok, true); assert.equal(r.body.outcome, 'recorded', 'still a recorded answer, never a failure');
+  assert.equal(r.body.toConversation, true); assert.equal(r.body.notNotified, true, 'the served answer keeps the warning');
+  assert.equal(r.body.decision, undefined, 'and no decision record');
+  assert.doesNotMatch(JSON.stringify(r.body), /qitem-runner-permission-words/, "the queued row's id never reaches the page");
+  const { sentToLine } = await import('../web/places/needs/index.mjs');
+  assert.equal(sentToLine({ sentTo: r.body.sentTo, toConversation: r.body.toConversation, notNotified: r.body.notNotified }),
+    " Queued for the agent you were talking to, but it wasn't notified: too many messages are already waiting for it.");
+});
+
+// Studio takes up to 4000 characters of the person's own words; History's line cut them at 1000 with no "…". Core keeps them whole.
+test("History's line for words on a permission prompt shows all of the person's words, however long", async () => {
+  const words = `Only if it skips the slow tests. ${'And keep the logs. '.repeat(120)}End.`;
+  assert.ok(words.length > 1000 && words.length <= 4000);
+  const { conversationAnsweredLine } = await import('../web/places/needs/filters.mjs');
+  const { answeredOf } = await import('../server/places/needs.mjs');
+  const card = { permission: { lead: 'dev-review asks to run:', command: 'npm test' }, asker: { kind: 'agent', name: 'dev-review', address: REVIEW },
+    ask: { questions: prompt().humanQuestions, answers: { permission: { kind: 'typed-reply', text: words } } },
+    answeredIn: answeredOf({ by: 'maya@external', at: '2026-12-08T03:17:00.000Z', place: 'studio', words, answeredAs: 'words', said: words }, { door: false, person: { entityId: 'maya' } }) };
+  assert.ok(conversationAnsweredLine(card).includes(`“${words.trim()}”`), 'the whole of their words');
+  const ended = { ...card, answeredIn: { ...card.answeredIn, ended: 'answered_in_terminal' } };
+  assert.ok(conversationAnsweredLine(ended).includes(words.trim()), 'and when the prompt then ended');
+});
+
+// A seat's prompt asked of the person (its chosen answer owner), answered in their own words: Core hands the request to the receiving
+// agent to judge (the asked row is handed off to it). The card said "Sent to dev-build." though the words went to that agent.
+const OPERATOR = 'operator-agent@kernel';
+/** The same invented daemon, with the attention item Core gives a person's own ask (not asked in a conversation). */
+function personDaemon(rows, opts) {
+  const d0 = daemon(rows, opts);
+  const d = async (p) => {
+    const r = await d0(p);
+    if (r?.body?.items) for (const it of [...r.body.items, ...(r.body.detail?.item ? [r.body.detail.item] : [])]) {
+      const row = rows.find((x) => `queue:${x.qitemId}` === it.id);
+      if (row?.destinationSession === 'maya@external') { delete it.askedIn; if (['pending', 'in-progress'].includes(row.state)) it.answer = { verb: 'answer', actorSession: 'maya@external' }; }
+    }
+    return r;
+  };
+  d.post = d0.post; d.get = d; d.calls = d0.calls; return d;
+}
+const personPrompt = (over = {}) => prompt({ destinationSession: 'maya@external', tags: ['runner-permission', 'runner-permission-native:claude-code', 'permission-asked-by:chosen-person'], ...over });
+
+test("words on a prompt asked of the person: the reply names the receiving agent the request went to, never the seat that asked", async () => {
+  const words = 'Yes, but only inside docs/';
+  const rows = [personPrompt()];
+  const d = personDaemon(rows, { post: async (p) => {
+    if (p !== '/api/mission-control/action') return { status: 201, body: {} };
+    rows[0] = { ...rows[0], state: 'handed-off', handedOffTo: OPERATOR, humanAnswers: { permission: { kind: 'typed-reply', text: words } } };
+    return { status: 200, body: { verb: 'answer', answer: { outcome: 'answered', unanswered: [],
+      message: `Your words on ${P} went to ${OPERATOR}, the receiving agent, which judges whether this exact action meets them.` } } };
+  } });
+  const r = await answer(d, cfgOf(), { id: P, revision: 'rev-p1', text: words });
+  assert.equal(r.code, 200); assert.equal(r.body.ok, true);
+  assert.equal(r.body.sentTo, OPERATOR, 'the receiving agent has the words');
+  assert.equal(r.body.passedOn, true);
+  const { sentToLine } = await import('../web/places/needs/index.mjs');
+  assert.equal(sentToLine({ sentTo: r.body.sentTo, passedOn: true, judge: true }), ' Sent to operator-agent to judge.');
+  assert.equal(sentToLine({ sentTo: OPERATOR, passedOn: true }), ' Sent to operator-agent to decide.', 'a pick passed on to decide');
+});
+
+// A team's ordinary question (not a permission prompt) answered in the person's own words: the card showed only "Answered in your words."
+// and Your replies didn't count it. The card says their words, and Your replies lists them; a permission prompt's words stay its own path.
+test("an ordinary question answered in the person's words: the card shows them, and Your replies counts them once", async () => {
+  const words = 'Push after the demo, not before';
+  const rows = [question()];
+  const d = daemon(rows, { post: async (p) => {
+    if (p !== '/api/mission-control/action') return { status: 201, body: {} };
+    rows[0] = { ...rows[0], state: 'done', resolution: words, answered: { by: 'maya@external', at: '2026-12-08T03:17:00.000Z', place: 'studio', words } };
+    return { status: 200, body: { verb: 'answer', createdQitemId: 'qitem-reply-0001', answer: { outcome: 'answered', unanswered: [] } } };
+  } });
+  const cfg = cfgOf();
+  const r = await answer(d, cfg, { text: words });
+  assert.equal(r.code, 200); assert.equal(r.body.ok, true);
+  const again = await answer(d, cfg, { text: words });   // the same operation sent again
+  assert.equal(again.body.ok, true);
+  const sent = await call('sent', d, cfg);
+  assert.equal(sent.body.known, true);
+  assert.deepEqual(sent.body.items.map((x) => [x.id, x.kind, x.preview]), [[Q, 'answer', words]], 'once, with their words');
+  const { answerWords } = await import('../web/places/needs/index.mjs');
+  assert.equal(answerWords({ ask: {} }, { text: `  ${words}  ` }), `Your answer: “${words}”.`);
+  assert.equal(answerWords({ permission: { command: 'npm test' }, ask: {} }, { text: words }), 'Answered in your words.', "a permission prompt's card keeps its own line");
+  // A permission prompt's words aren't listed as a reply.
+  const prows = [personPrompt()];
+  const pd = personDaemon(prows, { post: async (p) => {
+    if (p !== '/api/mission-control/action') return { status: 201, body: {} };
+    prows[0] = { ...prows[0], state: 'handed-off', handedOffTo: OPERATOR, humanAnswers: { permission: { kind: 'typed-reply', text: words } } };
+    return { status: 200, body: { verb: 'answer', answer: { outcome: 'answered', unanswered: [] } } };
+  } });
+  const pcfg = cfgOf();
+  assert.equal((await answer(pd, pcfg, { id: P, revision: 'rev-p1', text: words, operationId: 'op-perm-0001' })).body.ok, true);
+  assert.deepEqual((await call('sent', pd, pcfg)).body.items, []);
+});

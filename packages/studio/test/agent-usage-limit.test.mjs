@@ -108,6 +108,90 @@ test("the host's agents answer carries the limit on the agent's about", async (t
 test("the agent's own page says it under its name, unless a sign-in or a stop says more (as the sign-in line is checked)", async () => {
   const fs = await import("node:fs");
   const page = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
-  assert.match(page, /const limit = !need \? limitLine\(a\) : "";/);
-  assert.match(page, /\$\{limit \? html`<p class="v2a-note" role="status" data-limit>\$\{limit\}<\/p>` : nothing\}/);
+  // Its own render root under the name, drawn and kept current by followLimit; a sign-in it needs (need) says more.
+  assert.match(page, /<div data-limit-slot><\/div>/);
+  assert.match(page, /const drawLimit = followLimit\(a, \(line\) => \{ if \(limitSlot\) render\(line && !need \? html`<p class="v2a-note" role="status" data-limit>\$\{line\}<\/p>` : nothing, limitSlot\); \}, signal\);/);
+  // A limit reached or over while the page is open: the Now read's onState draws it again.
+  assert.match(page, /onState: \(\) => \{\n\s+chip\(\); refreshAsks\(\); drawLimit\(\);/);
+});
+
+// ---- An open page follows the limit: reached after it opened, over, or past its stated reset ----
+// The agent page drew the note once: it stayed "ran out of usage" while the chip said Working again, a limit reached after the page opened
+// never showed, and "It resumes at 3:40 PM" stayed after 3:40 PM. A paired machine's agent's page didn't say it at all.
+const { toHtml } = await import("./browser/tpl-string.mjs");
+const flushAll = async () => { for (let i = 0; i < 30; i++) await new Promise((r) => setImmediate(r)); };
+/** A render slot the page draws into on its own (as lit's render root): its last drawing as HTML. */
+const slot = () => { const s = { html: "" }; s._$litPart$ = { _$AI: (v) => { s.html = toHtml(v); }, _$AN: () => {} }; return s; };
+
+test("the agents latest read carries the agent's usage limit, and null once it has none", async (t) => {
+  const cfg = { port: 0, daemon: "http://daemon.invalid", bearer: "", workspace: "Bench", lead: "build@team", customer: null, owner: { name: "Ada" }, writes: false, appsRoot: null, roots: {}, origins: [], dataDir: null };
+  let node = limited();
+  const chat = { handle: async (_req, verb) => verb === "roster" ? [200, { groups: [{ agents: [{ key: "k", seat: "build@team", runtime: "claude-code", logicalId: "dev.build", available: true, state: "running" }] }] }] : [404, {}] };
+  let clock = Date.parse("2026-12-20T12:00:00.000Z");
+  const h = await createHost(cfg, { boxChat: chat, now: () => clock, fetchImpl: async (url) => new Response(JSON.stringify(String(url).endsWith("/api/ps") ? [node] : {}), { status: String(url).endsWith("/api/ps") ? 200 : 404 }) });
+  const s = http.createServer(h); await new Promise((r) => s.listen(0, "127.0.0.1", r)); t.after(() => s.close()); cfg.port = s.address().port;
+  const latest = async () => (await (await fetch(`http://127.0.0.1:${cfg.port}/api/studio/agents/latest?ids=${encodeURIComponent("build@team")}`)).json()).agents[0];
+  assert.deepEqual((await latest()).usageLimit, { resetsAt: RESET }, "out of usage: the live read says so");
+  node = { ...limited(), activityState: { ...limited().activityState, usageLimit: undefined, display: "working" } };
+  clock += 11 * 60_000;
+  await (await fetch(`http://127.0.0.1:${cfg.port}/api/studio/agents`)).json();   // the served roster refreshes behind
+  await flushAll();
+  assert.equal((await latest()).usageLimit, null, "working again: the live read says there's no limit");
+});
+
+test("the Now line's live read follows the usage limit into the agent and tells the page, both ways", async (t) => {
+  const { nowLine } = await import("../web/places/agents/agent-page.mjs");
+  const a = { id: "build@team", name: "Builder", state: "running", capabilities: { conversation: true }, about: { activity: "working" } };
+  let answer = { agents: [{ id: a.id, state: "running", activity: "working", lastActivity: null, usageLimit: { resetsAt: RESET }, chat: { changed: false } }] };
+  let moved = 0;
+  const ac = new AbortController(); t.after(() => ac.abort());
+  nowLine({ addEventListener() {} }, a, { api: async () => answer }, ac.signal, () => { moved++; }, { win: { document: { visibilityState: "visible" } }, paint: () => {}, everyMs: 10 });
+  await flushAll();
+  assert.deepEqual(a.about.usageLimit, { resetsAt: RESET }, "a limit reached after the page opened reaches the agent");
+  assert.equal(moved, 1, "and the page hears it");
+  answer = { agents: [{ ...answer.agents[0], usageLimit: null }] };
+  await new Promise((r) => setTimeout(r, 30)); await flushAll();
+  ac.abort();
+  assert.equal(a.about.usageLimit, undefined, "a limit that's over leaves the agent");
+  assert.equal(moved, 2);
+});
+
+test("followLimit draws the note now, again when the stated reset passes, and again when the agent changes", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.parse(RESET) - 60_000 });
+  const { followLimit } = await import("../web/places/agents/recovery.mjs");
+  const a = { id: "build@team", name: "Builder", state: "running", about: { usageLimit: { resetsAt: RESET } } };
+  const seen = [], ac = new AbortController(); t.after(() => ac.abort());
+  const redraw = followLimit(a, (line) => seen.push(line), ac.signal);
+  assert.equal(seen.at(-1), LIMIT_WORDS.line("Builder", limitWhen(RESET, Date.parse(RESET) - 60_000)));
+  t.mock.timers.tick(60_000);
+  assert.equal(seen.at(-1), "Builder's usage has reset; it can work again.", "the reset passed with the page open");
+  delete a.about.usageLimit; redraw();
+  assert.equal(seen.at(-1), "", "over: no note");
+  a.about.usageLimit = { resetsAt: null }; redraw();
+  assert.equal(seen.at(-1), "Builder ran out of usage on its plan. It resumes when its usage resets.", "reached again, no reset stated: no time invented");
+  const n = seen.length; t.mock.timers.tick(24 * 3600_000);
+  assert.equal(seen.length, n, "no reset stated: nothing scheduled");
+  ac.abort();
+});
+
+test("a paired machine's agent's page says it's out of usage, and follows it as its state is read again", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const { machineAgent } = await import("../web/places/agents/machines.mjs");
+  const far = { seat: "build@team", name: "Builder", app: "claude-code", rig: "team", pod: "dev", state: "running", activity: "unknown", usageLimit: { resetsAt: null } };
+  let list = { ok: true, machine: { id: "box2", name: "Box two" }, agents: [far] };
+  const limitSlot = slot();
+  const el = { innerHTML: "", dataset: {}, addEventListener() {}, querySelector: (q) => (q === "[data-limit-slot]" ? limitSlot : null) };
+  el.ownerDocument = { createElement: () => ({ style: {}, parentNode: null, _$litPart$: { _$AI: (v) => { el.innerHTML = toHtml(v); }, _$AN: () => {} } }) };
+  el.replaceChildren = (root) => { if (root) root.parentNode = el; };
+  const ctx = { workspace: "Bench", href: () => "/x", go() {}, has: () => false,
+    api: async (p) => (String(p).startsWith("/api/places/machines/box2/agents") ? list : String(p).includes("/sessions") ? { ok: true, supported: true } : { items: [] }) };
+  const ui = { APP: { "claude-code": "Claude Code" }, stateWord: () => "", missing: (s) => s, terminal: null, conversation: () => {}, tabsLabel: "Agent" };
+  const ac = new AbortController(); t.after(() => ac.abort());
+  await machineAgent(el, { agent: "m:box2:build@team", tab: "conv" }, ctx, ac.signal, ui);
+  await flushAll();
+  assert.match(limitSlot.html, /data-limit[^>]*>Builder ran out of usage on its plan\. It resumes when its usage resets\.<\/p>/, "said under its name, as on its card");
+  list = { ...list, agents: [{ ...far, usageLimit: undefined, activity: "working" }] };
+  delete list.agents[0].usageLimit;
+  t.mock.timers.tick(10_000); await flushAll();
+  assert.doesNotMatch(limitSlot.html, /out of usage/, "working again: the note goes");
 });

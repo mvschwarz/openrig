@@ -1447,7 +1447,27 @@ async function answer(c, body, { daemon, json, res }) {
   // stands whatever happens here.
   if (machine && outcome === "recorded" && afterItem?.open === false) await keepRemoteDecided(c, { machine, id, title: it.title ?? null,
     from: askerAddr, words: sentWords ?? (setWords || null), held: heldIds, by: sentAs ?? actor }).catch(() => null);
-  return json(res, 200, { ok: true, outcome, item: afterItem, sentTo: (convo ? it.asker?.address : null) ?? it.from?.address ?? null,
+  // Where the answer actually went. Words Core sent on to judge went to the agent the person was talking to, not the seat that asked: said
+  // so (toConversation), never with the conversation's id. A runner's permission request Core handed to its receiving agent (the asked row
+  // handed off to it) went to that agent to decide or judge (passedOn), never to the seat that asked.
+  const passedTo = !machine && !judging && Array.isArray(after.row?.tags) && after.row.tags.includes("runner-permission")
+    && (after.row.state === "handed-off" || (after.row.state === "done" && after.row.closureReason === "handed_off_to"))
+    && typeof after.row.handedOffTo === "string" && after.row.handedOffTo ? after.row.handedOffTo : null;
+  // A team's ordinary question answered in the person's own words is one of their replies too (Your replies), with the words; a
+  // permission prompt's words stay on their own path. Kept once per operation; a failure to keep it changes nothing about the answer.
+  if (outcome === "recorded" && typeof text === "string" && text.trim() && !(Array.isArray(now.row?.tags) && now.row.tags.includes("runner-permission")) && c.store.writable) {
+    const pid = pidOf(c), rec = { id, kind: "answer", fingerprint: crypto.createHash("sha256").update(JSON.stringify([id, text.trim()])).digest("hex"),
+      title: it.title ?? null, preview: text.trim().slice(0, 140), at: new Date().toISOString(), ...(machine ? { machine } : {}) };
+    await c.store.update("sent", (d) => {
+      const byPerson = { ...(d.byPerson ?? {}) }, mine = { ...(byPerson[pid] ?? {}) };
+      if (mine[operationId]) return { data: d, result: null };
+      mine[operationId] = rec; byPerson[pid] = mine;
+      return { data: { ...d, byPerson }, result: null };
+    }).catch(() => null);
+  }
+  return json(res, 200, { ok: true, outcome, item: afterItem, sentTo: judging ? null : passedTo ?? (convo ? it.asker?.address : null) ?? it.from?.address ?? null,
+    // Core's words-to-judge answer whose agent wasn't notified (its held messages are full): queued, not yet seen, and said so on the receipt.
+    ...(judging ? { toConversation: true, ...(last?.answer?.notNotified === true ? { notNotified: true } : {}) } : {}), ...(passedTo ? { passedOn: true } : {}),
     ...(saved?.ok ? { decision: { id: saved.id, title: saved.decision.title } } : saved ? { decisionWhy: saved.why } : {}),
     ...(next ? { next: { ...next, machineName: machinesPlace.names(daemon).get(machine) ?? null } } : {}) });
 }

@@ -154,7 +154,7 @@ export interface MissionControlActionResult {
   /** unplaced: the person's words went back to the asker without going under a question, and no answer changed (#3556). */
   /** judging: the person's own words on a seat's permission prompt went to their conversation's agent to judge; they allowed
    *  or denied nothing themselves. */
-  answer?: { outcome: "recorded" | "answered"; unanswered: string[]; message?: string; unplaced?: true; judging?: true;
+  answer?: { outcome: "recorded" | "answered"; unanswered: string[]; message?: string; unplaced?: true; judging?: true; notNotified?: true;
     /** kept: the asker's rig isn't known here, so the unplaced words are kept on the ask, not delivered. */
     kept?: true };
   /** With expectedRevision only: the decision's revision as saved. */
@@ -1103,8 +1103,12 @@ export class MissionControlWriteContract {
       return this.withWakesAfterCommit((register, afterCommit) => {
         const passed = this.queueRepo.passNativeWordsToConversation({ qitemId: ask.qitemId, actorSession: input.actorSession, words,
           expectState: ask.state, identityProvenance: input.identityProvenance ?? null, nudge: input.notify }, { register, afterCommit });
-        return this.recordAnswer(input, before, words, { outcome: "answered", unanswered: [], judging: true,
-          message: `Your words went to your conversation with the team as ${passed.deliveredQitemId}. Its agent judges whether this exact action meets them, then allows or denies it, or asks you back. Your words alone allowed or denied nothing.` },
+        // Queued either way; when the agent's wake couldn't be kept (its held messages are full), it wasn't notified, and the
+        // receipt says that rather than that the agent has the words.
+        return this.recordAnswer(input, before, words, { outcome: "answered", unanswered: [], judging: true, ...(passed.wakeNotRetained ? { notNotified: true as const } : {}),
+          message: passed.wakeNotRetained
+            ? `Your words were recorded and queued for your conversation with the team as ${passed.deliveredQitemId}, but its agent wasn't notified: too many messages are already waiting for it. Your words alone allowed or denied nothing.`
+            : `Your words went to your conversation with the team as ${passed.deliveredQitemId}. Its agent judges whether this exact action meets them, then allows or denies it, or asks you back. Your words alone allowed or denied nothing.` },
         passed.deliveredQitemId, undefined, register);
       });
     } catch (err) {

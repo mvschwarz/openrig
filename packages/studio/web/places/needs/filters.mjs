@@ -124,8 +124,10 @@ const answererOf = (by) => (!by || by.kind === "you" ? "You" : by.kind === "pers
  *  ("Answered in the conversation with <asker>" behind a sign-in door), "You answered: <words>" in Studio, with " · <when>" when given. @param {any} i @param {string} [at] */
 export function conversationAnsweredLine(i, at = "") {
   const a = i?.answeredIn; if (!a) return "";
-  if (a.answeredAs === "words" && a.ended) return NWORDS.wordsEnded(a.by?.kind === "terminal" ? "Someone" : answererOf(a.by), a.said ?? a.words ?? "", at, a.ended === "answered_in_terminal");
-  if (a.answeredAs === "words") return NWORDS.wordsSent(a.by?.kind === "terminal" ? "Someone" : answererOf(a.by), a.said ?? a.words ?? "", at);
+  // Their words whole: Core's words (its untruncated record of the same words); the trimmed said only where Core gave no words.
+  const own = String(a.words ?? a.said ?? "").trim();
+  if (a.answeredAs === "words" && a.ended) return NWORDS.wordsEnded(a.by?.kind === "terminal" ? "Someone" : answererOf(a.by), own, at, a.ended === "answered_in_terminal");
+  if (a.answeredAs === "words") return NWORDS.wordsSent(a.by?.kind === "terminal" ? "Someone" : answererOf(a.by), own, at);
   if (a.answeredAs === "relayed" || a.answeredAs === "agent") {
     const who = a.decider ? agentName(a.decider) : NWORDS.yourAgent;
     return a.answeredAs === "relayed" ? NWORDS.passedOn(who, a.reported ?? a.said ?? "", at) : NWORDS.decidedFor(who, chosenLabel(i), a.reported ?? a.said ?? "", at);

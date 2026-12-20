@@ -435,8 +435,16 @@ const savedLine = (n, ctx) => (n.decision?.id && ctx?.href ? html`<a class="lnk"
   : n.decisionWhy ? html`<span class="sub">${n.decisionWhy}</span>` : nothing);
 // Where the answer went: a person's own conversation by the card's words ("your conversation with Claude Code"), never its issued id.
 const sentToWords = (n) => (n.sentWho?.kind === "conversation" && n.sentWho.address === n.sentTo ? whoWords(n.sentWho) : n.sentTo.split("@")[0]);
+/** The decided card's " Sent to …." line: where the answer went; the person's own words Core sent on to judge went to the agent they were
+ *  talking to (toConversation). @param {any} n */
+export const sentToLine = (n) => (n.sentTo && n.passedOn ? ` ${DECIDED_WORDS.passedOn(sentToWords(n), !!n.judge)}` : n.sentTo ? ` Sent to ${sentToWords(n)}.` : n.toConversation ? ` ${n.notNotified ? DECIDED_WORDS.toConversationNotNotified : DECIDED_WORDS.toConversation}` : "");
+/** The decided card's first words for an answer: the option picked, or the person's own words (a permission prompt's own-words answer
+ *  keeps its own line, its card's path). @param {any} i @param {any} body @param {boolean} [done] */
+export const answerWords = (i, body, done = false) => done ? NWORDS.doneWords
+  : typeof body?.text === "string" && body.text.trim() ? (i?.permission ? "Answered in your words." : DECIDED_WORDS.yourAnswer(body.text.trim()))
+  : Object.values(body?.choices ?? {}).map((o) => (i?.ask?.questions ?? []).flatMap((q) => q.options).find((x) => x.id === o)?.label).filter(Boolean).join(", ") + ".";
 // "Answered · just now" (the card turns in place the moment the answer is in).
-const decidedCard = (n, title, ctx = null) => html`<article class="ask-card"><div class="hd"><div><div class="meta"><span class="chip ok">${n.done ? NWORDS.done : "Answered"}</span><span class="sub" style="display:inline">${n.outcome === "already" ? "Already answered" : "just now"}</span></div><b>${title ?? "(no summary)"}</b><span class="sub">${n.words ?? ""}${answeredSentence(n.attribution)}${n.sentTo ? ` Sent to ${sentToWords(n)}.` : ""}</span>${savedLine(n, ctx)}${n.wordsKept ? html`<span class="sub" data-words-kept>${DECIDED_WORDS.wordsKept}</span><blockquote class="nd-unsent">${n.wordsKept}</blockquote><button class="or-link" type="button" data-copy=${n.wordsKept}>${NWORDS.copyAnswer}</button>` : nothing}${
+const decidedCard = (n, title, ctx = null) => html`<article class="ask-card"><div class="hd"><div><div class="meta"><span class="chip ok">${n.done ? NWORDS.done : "Answered"}</span><span class="sub" style="display:inline">${n.outcome === "already" ? "Already answered" : "just now"}</span></div><b>${title ?? "(no summary)"}</b><span class="sub">${n.words ?? ""}${answeredSentence(n.attribution)}${sentToLine(n)}</span>${savedLine(n, ctx)}${n.wordsKept ? html`<span class="sub" data-words-kept>${DECIDED_WORDS.wordsKept}</span><blockquote class="nd-unsent">${n.wordsKept}</blockquote><button class="or-link" type="button" data-copy=${n.wordsKept}>${NWORDS.copyAnswer}</button>` : nothing}${
   // Team recovery: the work this answer was holding up, one click away (its item in Work, where its progress and result show).
   n.unblocks && ctx?.href ? html`<a class="lnk" data-unblocked href=${ctx.href({ item: n.unblocks })}>${DECIDED_WORDS.unblocked}</a>` : nothing}${
   n.sender?.address && ctx?.href ? html`<p class="muted" data-sender-terminal><a class="lnk" href=${ctx.href({ agent: n.sender.address, tab: "term" })}>${NWORDS.senderTerminal(agentName(n.sender))}</a></p>` : nothing}${nextLines(n.next)}</div></div></article>`;
@@ -450,7 +458,15 @@ export const ANSWER_WORDS = Object.freeze({ sending: "Sending…", notSent: "Not
   answering: (/** @type {number} */ s) => `Answering in ${s} s ·`, undo: "Undo" });
 export const DECIDED_WORDS = Object.freeze({ unblocked: "See the work it was holding up →",
   /** Picked options and own words both given: the picks were the answer. */
-  wordsKept: "Your choice was sent. Your own words weren't sent with it." });
+  wordsKept: "Your choice was sent. Your own words weren't sent with it.",
+  /** The person's own words on a seat's prompt, which went to the agent they were talking to, to judge. */
+  toConversation: "Sent to the agent you were talking to.",
+  /** The same, when that agent wasn't notified (too many messages already wait for it): the words are queued, and nothing was allowed. */
+  toConversationNotNotified: "Queued for the agent you were talking to, but it wasn't notified: too many messages are already waiting for it.",
+  /** A runner's permission request Core handed to its receiving agent: the person's words to judge, or their pick to decide on. */
+  passedOn: (/** @type {string} */ who, /** @type {boolean} */ words) => (words ? `Sent to ${who} to judge.` : `Sent to ${who} to decide.`),
+  /** A team's question answered in the person's own words. */
+  yourAnswer: (/** @type {string} */ words) => `Your answer: “${words}”.` });
 /** After an answer on another machine: where the agent stands with it there, and the work it was holding up, as that machine has them. */
 export const NEXT_WORDS = Object.freeze({
   /** The row that took the answer to the agent, by its state there. */
@@ -1485,7 +1501,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // one (the automatic check, or the card still holding its receipt) an earlier send may have landed, so it stays unconfirmed.
       const recheck = again || notes.get(keyOf(i))?.answerUnconfirmed === true;
       const res = recheck && sent?.outcome === "unread" ? { ...sent, outcome: "unknown" } : sent;
-      const words = done ? NWORDS.doneWords : body.text ? "Answered in your words." : Object.values(body.choices ?? {}).map((o) => i.ask.questions.flatMap((q) => q.options).find((x) => x.id === o)?.label).filter(Boolean).join(", ") + ".";
+      const words = answerWords(i, body, done);
       // Decided only when the item Core returns after the answer is closed (the server's own cache rule).
       // An item still open keeps its remaining questions usable; a sent answer whose item couldn't be read afterwards is unconfirmed.
       // The check after an unconfirmed answer: the first one landed only when Core's closed item holds THIS answer. The server answers every closed item 'changed', whoever closed it (Slack, another person, the agent, a withdraw).
@@ -1499,10 +1515,12 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const was = !landed && !res.ok && res.outcome === "changed" && res.already && typeof res.already.place === "string" ? res.already : null;
       const sh0 = lists().shown, at0 = sh0.findIndex((x) => keyOf(x) === keyOf(i)), after0 = at0 < 0 ? null : sh0[at0 + 1] ?? sh0[at0 - 1] ?? null;
       const notSent = !landed && !was && !res.ok && res.outcome === "changed" && res.item?.open === false;
+      // An answer in the person's own words may be one of Your replies now: its count is read again on the next sidebar draw.
+      if (closed && res.ok === true && typeof body.text === "string" && body.text.trim()) primingReplies = null;
       notes.set(keyOf(i), was ? { outcome: "elsewhere", title: i.title, layer: r.layer, workstream: i.workstream, words: typeof was.words === "string" ? was.words : "",
           place: was.place, at: typeof was.at === "string" ? was.at : null, asker: agentName(i.asker ?? i.from),
           typed: typeof body.text === "string" && body.text.trim() ? body.text.trim() : (Object.keys(body.choices ?? {}).length ? words.replace(/\.$/, "") : "") }
-        : closed ? { outcome: landed ? "already" : res.outcome, at: Date.now(), words, ...(done ? { done: true } : {}), attribution: recordedAnswerAttribution(res.item), sentTo: res.sentTo, sentWho: res.item?.from ?? i.from, title: i.title, layer: r.layer,
+        : closed ? { outcome: landed ? "already" : res.outcome, at: Date.now(), words, ...(done ? { done: true } : {}), attribution: recordedAnswerAttribution(res.item), sentTo: res.sentTo, ...(res.toConversation === true ? { toConversation: true, ...(res.notNotified === true ? { notNotified: true } : {}) } : {}), ...(res.passedOn === true ? { passedOn: true, judge: !!body.text } : {}), sentWho: res.item?.from ?? i.from, title: i.title, layer: r.layer,
           ...(localAgentSender(i) ? { sender: localAgentSender(i) } : {}),
           ...(Array.isArray(i.holdsUpIds) && typeof i.holdsUpIds[0] === "string" ? { unblocks: i.holdsUpIds[0] } : {}),
           ...(res.next && typeof res.next === "object" ? { next: res.next } : {}),

@@ -9,7 +9,8 @@ import os from "node:os";
 import path from "node:path";
 import http from "node:http";
 import { createHost, loadConfig } from "../server/host.mjs";
-import home, { todayTpl, TWORDS } from "../web/places/home/index.mjs";
+import home, * as homeMod from "../web/places/home/index.mjs";
+const { todayTpl, TWORDS } = homeMod;
 import { fakeEl, toHtml } from "./browser/tpl-string.mjs";
 
 const LEAD = "operator-agent@kernel";
@@ -48,7 +49,7 @@ test("the host says the kernel is ready only on Core's kernel_state ready: start
   assert.equal((await agents(t, { kernel: "ready", roster: [listed(LEAD, "operator.agent")], nodes: operator })).leadUp, true, "every kernel agent is ready");
   assert.equal((await agents(t, { kernel: null, roster: [listed(LEAD, "operator.agent")], nodes: operator })).leadUp, undefined,
     "the kernel's status unread: nothing said, never ready");
-  assert.equal((await agents(t, { kernel: "degraded", nodes: operator })).leadUp, undefined, "neither ready nor starting: nothing said");
+  assert.equal((await agents(t, { kernel: "degraded", nodes: operator })).leadUp, false, "degraded (past Core's 90 s deadline, still going): still starting, never ready");
 });
 
 // Core's partial_ready also covers a kernel agent that's down, failed or waiting for attention: that team isn't starting, so Home claims
@@ -171,4 +172,173 @@ test("the host reads noShell from its config and tells the page; without it, not
   };
   assert.equal((await info({ noShell: true })).noShell, true);
   assert.equal((await info({})).noShell, undefined);
+});
+
+// Opened while the team starts, Home followed nothing: it said "Starting your team" until the person navigated away or reloaded, long
+// after the lead was ready. The same open page now reads the agents answer again while the lead is starting, and once the host says it's
+// ready, the line and the Ask box appear in place, aimed where the agents answer says (the Advisor). It stops reading then, and when the
+// page is left; a typed Ask is sent once.
+const ADVISOR = "advisor-lead@kernel";
+const flush = async () => { for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r)); };
+function startingHome(t) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const s = { roster: { agents: [], why: "The Studio's team couldn't be read.", leadUp: false }, reads: [], gone: [], store: new Map() };
+  const el = fakeEl({ innerHTML: "", addEventListener() {}, querySelector: () => null });
+  const ac = new AbortController();
+  const c = { lead: LEAD, workspace: "Bench", href: ctx.href, live() {}, has: () => false,
+    go: (/** @type {string} */ to) => { s.gone.push(to); },
+    store: { get: (/** @type {string} */ k, d) => (s.store.has(k) ? s.store.get(k) : d), set: (/** @type {string} */ k, v) => { s.store.set(k, v); } },
+    api: async (/** @type {string} */ u, init = {}) => {
+      const p = String(u);
+      if (p.startsWith("/api/places/home/press")) return { ok: true, empty: true, groups: [] };
+      if (p === "/api/studio/agents") { s.reads.push(init); return s.roster; }
+      if (p === "/api/places/needs/badge") return { count: 0 };
+      return {};
+    } };
+  return { s, el, ac, c, open: () => home.main(el, {}, c, ac.signal) };
+}
+const ready = { agents: [{ id: LEAD, rig: "kernel", about: { logicalId: "operator.agent" } }, { id: ADVISOR, rig: "kernel", state: "running", about: { logicalId: "advisor.lead" } }], leadUp: true };
+
+test("Home opened while the team starts shows the line and the Ask box on the same page once the lead is ready, aimed at the Advisor", async (t) => {
+  const { s, el, open } = startingHome(t);
+  await open();
+  assert.match(el.innerHTML, /Starting your team, about a minute per agent\./);
+  assert.doesNotMatch(el.innerHTML, /data-today-ask/);
+  // Still starting a few seconds on: still the starting line, and no box.
+  t.mock.timers.tick(5000); await flush();
+  assert.match(el.innerHTML, /Starting your team/);
+  // The lead is ready: the same page, with no reload or navigation, says so and shows the box, aimed at the Advisor.
+  s.roster = ready;
+  t.mock.timers.tick(5000); await flush();
+  assert.doesNotMatch(el.innerHTML, /Starting your team/, "the page followed the lead: no longer 'starting'");
+  assert.match(el.innerHTML, /Your Advisor and Operator are ready\. Ask them for anything\./);
+  assert.match(el.innerHTML, new RegExp(`<form class="press-ask" data-today-ask action="/agents/${ADVISOR}\\?tab=conv" data-ask-to="${ADVISOR}">`));
+  const follow = s.reads.filter((init) => init?.fresh === true);
+  assert.equal(follow.length, 2, "one fresh read each time it looked again");
+  assert.ok(follow.every((init) => init.signal instanceof AbortSignal), "under the page's signal");
+  // Ready: it reads no more.
+  const n = s.reads.length;
+  t.mock.timers.tick(60_000); await flush();
+  assert.equal(s.reads.length, n, "no reads once the lead is ready");
+  assert.equal(s.gone.length, 0, "never a navigation");
+});
+
+test("Home stops following the starting lead when the page is left, and a failed read is tried again", async (t) => {
+  const { s, el, ac, c, open } = startingHome(t);
+  await open();
+  const api = c.api;
+  c.api = async (u, init) => (String(u) === "/api/studio/agents" ? (s.reads.push(init), null) : api(u, init));
+  t.mock.timers.tick(5000); await flush();
+  assert.match(el.innerHTML, /Starting your team/, "a failed read changes nothing");
+  c.api = api;
+  const before = s.reads.length;
+  ac.abort();
+  s.roster = ready;
+  t.mock.timers.tick(60_000); await flush();
+  assert.equal(s.reads.length, before, "the page was left: no more reads");
+  assert.ok(before >= 2, "the failed read was followed by another try before the page was left");
+});
+
+test("Home's Ask, once the box appears, sends the person's words once to the Advisor and opens its Conversation once", async (t) => {
+  const { s, el, open } = startingHome(t);
+  await open();
+  s.roster = ready;
+  t.mock.timers.tick(5000); await flush();
+  assert.match(el.innerHTML, /data-today-ask/);
+  const form = { getAttribute: (/** @type {string} */ k) => (k === "data-ask-to" ? ADVISOR : k === "action" ? `/agents/${ADVISOR}?tab=conv` : null),
+    querySelector: () => ({ value: "  Find out why sign-up fails  " }) };
+  const submit = () => el.onsubmit({ target: { closest: (/** @type {string} */ q) => (q === "[data-today-ask]" ? form : null) }, preventDefault() {} });
+  submit(); submit();
+  assert.deepEqual(s.gone, [`/agents/${ADVISOR}?tab=conv`], "one navigation for two presses");
+  assert.equal(s.store.get(`draft:${JSON.stringify([ADVISOR, ""])}`), "Find out why sign-up fails", "the words, for the Advisor");
+  assert.equal(s.store.get(`arrive:${ADVISOR}`)?.send, true);
+});
+
+test("followReady skips reads while the page is hidden and reads at once when it's shown again", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const listeners = new Map(), doc = { visibilityState: "hidden", addEventListener: (/** @type {string} */ k, f) => listeners.set(k, f) };
+  let reads = 0; const ac = new AbortController(), seen = [];
+  homeMod.followReady({ api: async () => { reads++; return { leadUp: true }; } }, ac.signal, (r) => { seen.push(r); return false; }, { win: { document: doc } });
+  t.mock.timers.tick(20_000); await flush();
+  assert.equal(reads, 0, "hidden: no reads");
+  doc.visibilityState = "visible"; listeners.get("visibilitychange")(); await flush();
+  assert.equal(reads, 1, "shown again: read at once");
+  assert.equal(seen.length, 1);
+  t.mock.timers.tick(20_000); await flush();
+  assert.equal(reads, 1, "it said it's no longer starting: it stops");
+});
+
+// Off the paste, the kernel boots before this Studio's config names its lead. Home opened then said "This machine has no team lead set up
+// yet, so there's no one to ask." while Core's kernel status said it was booting, and kept saying it on the open page. The host now says the
+// kernel is starting from Core's own status (never from an empty lead), and names the lead once its config does; Home says it's starting,
+// follows it on the same page, and shows the box once the lead is configured and ready.
+test("with no lead configured yet, the host says the kernel is starting from Core's kernel status, and nothing when it isn't", async (t) => {
+  const serve = async (kernel, kernelAgents = []) => {
+    const cfg = { ...CFG, lead: null };
+    const chat = { handle: async (_req, verb) => verb === "roster" ? [500, { why: "This Studio has no team lead set up." }] : [404, {}] };
+    const fetchImpl = async (url) => { const u = String(url);
+      if (u.endsWith("/api/kernel/status")) return kernel ? new Response(JSON.stringify({ kernel_state: kernel, agents: kernelAgents }), { status: 200 }) : new Response("{}", { status: 503 });
+      if (u.endsWith("/api/ps")) return new Response("[]", { status: 200 });
+      return new Response("{}", { status: 404 }); };
+    const h = await createHost(cfg, { boxChat: chat, fetchImpl });
+    const s = http.createServer(h); await new Promise((r) => s.listen(0, "127.0.0.1", r)); t.after(() => s.close()); cfg.port = s.address().port;
+    return (await fetch(`http://127.0.0.1:${cfg.port}/api/studio/agents`)).json();
+  };
+  assert.equal((await serve("booting")).kernelStarting, true, "booting: starting");
+  assert.equal((await serve("partial_ready", [{ session_name: "advisor-lead@kernel", startup_status: "pending" }])).kernelStarting, true, "partly ready, still starting");
+  assert.equal((await serve("ready")).kernelStarting, undefined, "ready: not starting");
+  assert.equal((await serve(null)).kernelStarting, undefined, "unread: nothing said");
+});
+
+test("Home opened before the lead is configured says it's starting while the kernel boots, then shows the box on the same page", async (t) => {
+  const { s, el, c, open } = startingHome(t);
+  c.lead = null;
+  s.roster = { agents: [], why: "This Studio has no team lead set up.", noLead: true, kernelStarting: true };
+  await open();
+  assert.match(el.innerHTML, /Starting your team, about a minute per agent\./);
+  assert.doesNotMatch(el.innerHTML, /no team lead set up/, "never 'no team lead' while Core says the kernel is starting");
+  s.roster = { ...ready, lead: LEAD };
+  t.mock.timers.tick(5000); await flush();
+  assert.doesNotMatch(el.innerHTML, /Starting your team|no team lead/);
+  assert.match(el.innerHTML, /Your Advisor and Operator are ready\. Ask them for anything\./);
+  assert.match(el.innerHTML, new RegExp(`data-ask-to="${ADVISOR}"`));
+  const n = s.reads.length; t.mock.timers.tick(60_000); await flush();
+  assert.equal(s.reads.length, n, "no reads once it's ready");
+});
+
+// A kernel whose boot failed (Core's bootstrap_failed or spec_missing; not degraded, a slow boot) isn't starting, and it isn't a machine with no lead:
+// Home says the team couldn't start, with the one step Core supports for it (starting OpenRig again), and doesn't follow or offer a box.
+test("a failed kernel boot: the host says so from Core's status, and Home says the team couldn't start, with the restart, never 'starting' or 'no lead'", async (t) => {
+  const serve = async (kernel, lead = null) => {
+    const cfg = { ...CFG, lead };
+    const chat = { handle: async (_req, verb) => verb === "roster" ? [500, { why: "This Studio has no team lead set up." }] : [404, {}] };
+    const fetchImpl = async (url) => { const u = String(url);
+      if (u.endsWith("/api/kernel/status")) return new Response(JSON.stringify({ kernel_state: kernel, agents: [], detail: "the kernel's database couldn't be created" }), { status: 200 });
+      if (u.endsWith("/api/ps")) return new Response("[]", { status: 200 });
+      return new Response("{}", { status: 404 }); };
+    const h = await createHost(cfg, { boxChat: chat, fetchImpl });
+    const s = http.createServer(h); await new Promise((r) => s.listen(0, "127.0.0.1", r)); t.after(() => s.close()); cfg.port = s.address().port;
+    return (await fetch(`http://127.0.0.1:${cfg.port}/api/studio/agents`)).json();
+  };
+  for (const state of ["bootstrap_failed", "spec_missing"]) {
+    const body = await serve(state);
+    assert.equal(body.kernelFailed, true, state); assert.equal(body.kernelStarting, undefined, `${state}: never starting`);
+  }
+  // degraded is a boot past Core's 90 s deadline that's still going (a first boot takes about a minute per agent): starting, not failed.
+  const slow = await serve("degraded");
+  assert.equal(slow.kernelFailed, undefined, "degraded: never 'couldn't start'"); assert.equal(slow.kernelStarting, true, "degraded: still starting");
+  assert.equal((await serve("bootstrap_failed", LEAD)).kernelFailed, true, "with the kernel's lead configured too");
+  assert.equal((await serve("booting")).kernelFailed, undefined);
+  const { s, el, c, open } = startingHome(t);
+  c.lead = null;
+  s.roster = { agents: [], why: "This Studio has no team lead set up.", noLead: true, kernelFailed: true };
+  await open();
+  assert.match(el.innerHTML, /<p class="press-welcome-line" data-today-failed>Your team couldn(?:&#39;|')t start on this computer\.<\/p>/);
+  assert.match(el.innerHTML, /To try again, restart OpenRig: <code class="mono">rig daemon stop<\/code>, then <code class="mono">rig daemon start<\/code>\./);
+  assert.doesNotMatch(el.innerHTML, /Starting your team|no team lead|data-today-ask/);
+  const n = s.reads.length; t.mock.timers.tick(60_000); await flush();
+  assert.equal(s.reads.length, n, "nothing to follow");
+  // With no terminal, Studio's existing line for who restarts it.
+  const html = toHtml(todayTpl({ ...base, lead: "", kernelFailed: true, noShell: true }));
+  assert.match(html, /Your machine restarts it on its own/); assert.doesNotMatch(html, /rig daemon/);
 });

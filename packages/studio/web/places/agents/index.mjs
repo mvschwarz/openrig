@@ -28,7 +28,7 @@ import { relayClose, pairedTermInfo } from "./machine-term.mjs";   // a paired m
 import { watchKeys, WATCH_WORDS } from "./watch-hint.mjs";   // typing in Watch says so, with Type: honest terminal input
 import { knowsView } from "./knows.mjs";   // the What it knows tab
 import { isNotSignedInBanner, SIGNIN_HINT, signedInNow, bannerWords } from "./signin-banner.mjs";   // the Conversation points to Accounts under that banner
-import { signinLine, signinEvidence, signinLostWithAccount, checkingLine, limitLine } from "./recovery.mjs";
+import { signinLine, signinEvidence, signinLostWithAccount, checkingLine, followLimit } from "./recovery.mjs";
 import { NWORDS } from "./network-words.mjs";   // the network through Core's binding (who a send is from, the wrong network)
 export { splitRosterName };
 // A message's time as a person reads it: local time today, with the date otherwise.
@@ -328,16 +328,19 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // A stopped agent that's also signed out shows the sign-in line instead (Restart alone won't help it). Its kept draft is said, and comes
     // back in the composer, unsent, once it runs again (the redraw followReturn makes).
     const stopped = !need && canSend && OFFLINE_STATES.has(a.state);
-    // Out of usage on its plan (Core's usage limit): why it stopped and when it resumes, under its name. A sign-in or a stop says more.
-    const limit = !need ? limitLine(a) : "";
     const draftContext = aboutOf(route), draftItem = draftContext?.item ?? (draftContext ? `${draftContext.kind}:${draftContext.folder.root}:${draftContext.folder.path}` : "");
     const draftKept = stopped ? String(kept(ctx).get("draft:" + JSON.stringify([a.id, draftItem]), "") ?? "") : "";
-    const extra = html`${stopped ? html`<div class="v2a-note" role="status" data-stopped><p>${STOPPED_WORDS.line(a.name)}${draftKept ? html` <span data-draft-kept>${STOPPED_WORDS.draft(a.name)}</span>` : nothing}</p><div class="v2a-row" data-restart-here></div><p class="sub" data-restart-said hidden></p></div>` : nothing}${limit ? html`<p class="v2a-note" role="status" data-limit>${limit}</p>` : nothing}${a.why ? html`<p class="v2a-note" role="status">${a.why}</p>` : nothing}${
+    const extra = html`${stopped ? html`<div class="v2a-note" role="status" data-stopped><p>${STOPPED_WORDS.line(a.name)}${draftKept ? html` <span data-draft-kept>${STOPPED_WORDS.draft(a.name)}</span>` : nothing}</p><div class="v2a-row" data-restart-here></div><p class="sub" data-restart-said hidden></p></div>` : nothing}<div data-limit-slot></div>${a.why ? html`<p class="v2a-note" role="status">${a.why}</p>` : nothing}${
       !stopped ? html`<p class="v2a-note" role="status" data-restart-result hidden></p>` : nothing}${
       // While the host checks a sign-in it just acted on, the line says so and offers no Sign in.
       need && a.about?.signinChecking === true ? html`<p class="v2a-note" role="status" data-signin-hint data-signin-checking>${checkingLine(need, hereName(ctx))}</p>`
       : need ? html`<p class="v2a-note" role="status" data-signin-hint>${signinLine(need, lost)} <a class="lnk" href="/accounts">${lost ? SIGNIN_HINT.again : SIGNIN_HINT.link}</a></p>` : nothing}`;
     render(html`<div class="agentview v2a">${headTpl(a, ctx, { APP, mark: pi(a.app), pinned, extra })}<nav class="or-tabs v2a-tabs" aria-label=${PWORDS.tabs} id="atabs"></nav><div id="ab" class="v2a-body"></div></div>`, mount(el));
+    // Out of usage on its plan (Core's usage limit): why it stopped and when it resumes, under its name. A sign-in or a stop says more.
+    // Its own render root, kept current while the page is open (followLimit): a limit reached or over (the Now read, onState below), and
+    // its stated reset passing.
+    const limitSlot = el.querySelector("[data-limit-slot]");
+    const drawLimit = followLimit(a, (line) => { if (limitSlot) render(line && !need ? html`<p class="v2a-note" role="status" data-limit>${line}</p>` : nothing, limitSlot); }, signal);
     // The header's sign-in line goes once Accounts reads that provider as signed in (the Conversation's own line reads the same answer), and
     // again whenever a sign-in happens anywhere, without a reload. A sign-in that stopped working follows Core instead: the
     // Sign in app can still read an expired login as signed in, so the line goes when Core no longer reports it (it's cleared once the agent
@@ -398,7 +401,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // over then (it stayed until a reload: 3+ min on a fresh Codex seat). The first box's words carry over as its draft (firstSend).
       onConversation: () => { drawTabs(); el.querySelector("[data-signin-hint]")?.remove(); if (tab === "conv" && el.querySelector("[data-conv-why]")) ctx.go(location.pathname + location.search, { replace: true }); },
       onState: () => {
-        chip(); refreshAsks();
+        chip(); refreshAsks(); drawLimit();
         // The page may have opened while it ran. A confirmed stop changes its available actions too, not just its state chip. The draft
         // is already kept on input; wait for active editing, then redraw from a fresh roster so Restart and the kept words appear.
         if (!stopped && !need && OFFLINE_STATES.has(a.state)) { refreshStopped(); return; }
