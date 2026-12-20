@@ -50,10 +50,10 @@ function seatOn(name: string, session = "seat@rig", size = ["-x", "160", "-y", "
 }
 
 /** The tile: the real pinned argv in a 100x30 pane (or the size given) on its own server. Focus in is ESC [ I, focus out ESC [ O. */
-function tileOn(seat: ReturnType<typeof seatOn>, localeLess = false, readOnly = false, [x, y] = ["100", "30"]) {
+function tileOn(seat: ReturnType<typeof seatOn>, localeLess = false, readOnly = false, [x, y] = ["100", "30"], retrySeconds = 30) {
   const socket = server("tile");
-  const argv = readOnly ? tileAttachArgv("tmux", ["-L", seat.socket], seat.session, true)
-    : pinnedTileAttachArgv("tmux", ["-L", seat.socket], seat.session);
+  const argv = readOnly ? tileAttachArgv("tmux", ["-L", seat.socket], seat.session, true, retrySeconds)
+    : pinnedTileAttachArgv("tmux", ["-L", seat.socket], seat.session, retrySeconds);
   const locale = localeLess ? "-u LANG -u LC_ALL -u LC_CTYPE " : "";
   tmux(socket, ["new-session", "-d", "-s", "tile", "-x", x, "-y", y, `env -u TMUX ${locale}${argv.map(shellQuote).join(" ")}`]);
   const focus = (key: "49" | "4f") => tmux(socket, ["send-keys", "-t", "tile", "-H", "1b", "5b", key]);
@@ -62,6 +62,38 @@ function tileOn(seat: ReturnType<typeof seatOn>, localeLess = false, readOnly = 
 }
 
 describe("a Herdr view's writable tile pins its seat before each attach", () => {
+  it.each([false, true])("#3873 a restored tile waits for a late seat (read-only %s)", async readOnly => {
+    const seat = seatOn("late-boot");
+    tmux(seat.socket, ["kill-session", "-t", `=${seat.session}`]);
+    const tile = tileOn(seat, false, readOnly, ["100", "30"], 1);
+    await pause(2200);
+    seat.create();
+    tmux(seat.socket, ["send-keys", "-t", `=${seat.session}:`, "-l", "RESTORED-LATE-SEAT"]);
+    expect(await eventually(() => tmux(tile.socket, ["capture-pane", "-p", "-t", "tile"]).includes("RESTORED-LATE-SEAT") ? "visible" : "", "visible")).toBe("visible");
+    expect(seat.clients()).toBe(readOnly ? "" : seat.session);
+  }, 10000);
+
+  it("#3873 the same tile follows its seat after a slow replacement", async () => {
+    const seat = seatOn("late-replace");
+    tileOn(seat, false, false, ["100", "30"], 1);
+    expect(await eventually(seat.clients, seat.session)).toBe(seat.session);
+    tmux(seat.socket, ["kill-session", "-t", `=${seat.session}`]);
+    await pause(2200);
+    seat.create();
+    expect(await eventually(seat.clients, seat.session)).toBe(seat.session);
+  }, 10000);
+
+  it("#3873 waiting for a replacement never attaches to a different managed seat", async () => {
+    const seat = seatOn("changed-node");
+    const tile = tileOn(seat, false, false, ["100", "30"], 1);
+    expect(await eventually(seat.clients, seat.session)).toBe(seat.session);
+    tmux(seat.socket, ["kill-session", "-t", `=${seat.session}`]);
+    tmux(seat.socket, ["new-session", "-d", "-s", seat.session, "-e", "OPENRIG_NODE_ID=other-node", "sleep 120"]);
+    const tileState = () => { try { tmux(tile.socket, ["has-session", "-t", "=tile"]); return "alive"; } catch { return "closed"; } };
+    expect(await eventually(tileState, "closed")).toBe("closed");
+    expect(seat.clients()).toBe("");
+  }, 10000);
+
   it("#4220 a locale-less writable client preserves the seat's Unicode output", async () => {
     const seat = seatOn("unicode", "seat雪@rig");
     const text = "UNICODE: ╭─ José → • ✻ 雪 ─╮ END";

@@ -70,15 +70,33 @@ verified viewer mapping.
 
 ## Replacing a seat's session
 
-New tiles keep their place when a seat's tmux session is replaced. They wait up
-to 30 seconds for the same session name and managed seat identity to return,
-then show the new session with the original read-only setting. This uses the
-shared tile command for Herdr, cmux, Rex and plain tmux, including SSH tiles.
+Tiles can keep their place when a seat's tmux session is replaced. Writable
+tiles outside Herdr's local pinned views wait up to 30 seconds for the same
+session name and managed seat identity to return. The original read-only
+setting stays in effect. This uses the shared tile command for Herdr, cmux,
+Rex and plain tmux, including SSH tiles.
 In-place handover and restart keep showing the same session. The exception is
 an SSH tile when the local tmux server is isolated: it runs
 `rig terminal attach` on the seat's host (`--read-only` for a read-only tile),
 which attaches with tmux once (`tmux attach -r` for a read-only tile). It
 doesn't follow a replaced session or a restarted tmux server; reopen the view.
+
+Herdr's local writable tiles and local read-only observers keep waiting when
+their seat is missing, including when Herdr restores before OpenRig starts.
+Their retry interval grows to at most 30 seconds; it is not an expiry time.
+When a known seat returns, its managed identity must still match. A different
+identity ends the tile. Waiting never launches a seat, and closing the tile
+stops its wait. An ordinary explicit detach while the original writable
+session remains alive still ends that tile.
+
+Herdr keeps these attach commands as its own restart commands. Local runtimes
+without Herdr screen detection report an unknown-state OpenRig tile, so they
+restore the view without claiming the agent is idle or resuming it outside
+OpenRig. Existing views keep their old commands: upgrading does not rewrite
+or close an existing workspace. Reopen an older view once to adopt the new
+wait policy. This does not add an automatic workspace cleaner: modified or
+unconfirmed old workspaces are still kept, and an ordinary open can add a
+numbered copy beside one.
 
 Writable tiles attach immediately, as in 0.7.10. Their visible terminal sizes
 the agent's PTY under tmux's normal client sizing policy, and resizing the

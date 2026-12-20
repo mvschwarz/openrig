@@ -20,6 +20,34 @@ export function tileAttachArgv(
   tmux: string, server: readonly string[], session: string, readOnly: boolean,
   retrySeconds = 30, idleSeconds = 30,
 ): string[] {
+  const argv = utf8TileAttachArgv(tmux, server, session, readOnly, retrySeconds, idleSeconds);
+  if (readOnly) {
+    // Keep the historical generator frozen. The observer's capture/identity logic stays the same;
+    // only its missing-seat waits persist, including when Herdr restores it before OpenRig starts.
+    argv[2] = argv[2]!
+      .replace(`snapshot=$("$@" -u display-message -p -t "=$target:" "#{pid} #{session_id}:#{session_name}" 2>/dev/null) || { open "=$target" "$@"; exec "$@" has-session -t "=$target"; }; if [ "\${snapshot#*:}" != "$target" ]; then open "=$target" "$@"; exec "$@" has-session -t "=$target"; fi;`, [
+        'snapshot=; backoff=1; trap "exit 0" HUP TERM INT;',
+        'printf "%s\\n" "Waiting for $target; close this tile to stop waiting.";',
+        'while [ -z "$snapshot" ]; do',
+        'probe=$("$@" -u display-message -p -t "=$target:" "#{pid} #{session_id}:#{session_name}" 2>/dev/null) || probe=;',
+        'if [ "${probe#*:}" = "$target" ]; then snapshot=$probe; break; fi;',
+        'sleep "$backoff" || exit 1;',
+        `if [ "$backoff" -lt ${retrySeconds} ]; then backoff=$((backoff + 1)); fi;`,
+        'done;',
+      ].join(" "))
+      .replace(`left=${retrySeconds};`, 'backoff=1;')
+      .replace('while [ "$left" -gt 0 ]; do', 'while :; do')
+      .replace('sleep 1; left=$((left - 1));', `sleep "$backoff" || exit 1; if [ "$backoff" -lt ${retrySeconds} ]; then backoff=$((backoff + 1)); fi;`)
+      .replace('if [ "$left" -eq 0 ]; then printf "%s\\n" "No replacement for $target; reopen the view with rig terminal open."; exit 0; fi;', '');
+  }
+  return argv;
+}
+
+/** 0.8.0's exact UTF-8 generators, retained for kept-tile recognition. */
+function utf8TileAttachArgv(
+  tmux: string, server: readonly string[], session: string, readOnly: boolean,
+  retrySeconds = 30, idleSeconds = 30,
+): string[] {
   // Every view's local and SSH tiles are UTF-8 even without a locale. Keep the frozen generators unchanged.
   const argv = readOnly ? tileAttachArgv0711(tmux, server, session, true, retrySeconds, idleSeconds)
     : tileAttachArgv0710(tmux, server, session, false, retrySeconds);
@@ -29,7 +57,7 @@ export function tileAttachArgv(
   return argv;
 }
 
-/** Whether a kept tile is the one an earlier release generated for the same seat: exactly the command 0.7.30's, 0.7.26's, 0.7.24's or
+/** Whether a kept tile is the one an earlier release generated for the same seat: exactly the command 0.8.0's, 0.7.30's, 0.7.26's, 0.7.24's or
  * 0.7.23's pinned writable tile, pre-reflow 0.7.11's, 0.7.10's, 0.7.9's, or 0.7.5-0.7.8's, script makes for the current
  * tile's session, tmux, server and read-only intent. An upgrade changes only OpenRig's own script; any other difference,
  * an edited script included, is a different attachment. */
@@ -37,10 +65,12 @@ export function earlierTileAttachment(kept: readonly string[], current: readonly
   if (current.length < 6) return false;
   const [session, tmux, ...server] = current.slice(4) as [string, string, ...string[]];
   const pinned0730 = (t: string, s: readonly string[], n: string, ro: boolean) => ro ? [] : makePinnedTileAttachArgv(t, s, n, 30, false);
+  const pinned080 = (t: string, s: readonly string[], n: string, ro: boolean) => ro ? [] : makePinnedTileAttachArgv(t, s, n, 30, true);
+  const observer080 = (t: string, s: readonly string[], n: string, ro: boolean) => ro ? utf8TileAttachArgv(t, s, n, true) : [];
   const pinned0726 = (t: string, s: readonly string[], n: string, ro: boolean) => ro ? [] : pinnedTileAttachArgv0726(t, s, n);
   const pinned0724 = (t: string, s: readonly string[], n: string, ro: boolean) => ro ? [] : pinnedTileAttachArgv0724(t, s, n);
   const pinned0723 = (t: string, s: readonly string[], n: string, ro: boolean) => ro ? [] : pinnedTileAttachArgv0723(t, s, n);
-  return [pinned0730, pinned0726, pinned0724, pinned0723, tileAttachArgv0711, tileAttachArgv0710, tileAttachArgv079, tileAttachArgv078].some((make) => {
+  return [observer080, pinned080, pinned0730, pinned0726, pinned0724, pinned0723, tileAttachArgv0711, tileAttachArgv0710, tileAttachArgv079, tileAttachArgv078].some((make) => {
     const earlier = make(tmux, server, session, readOnly);
     return earlier.length === kept.length && earlier.every((word, i) => word === kept[i]);
   });
@@ -74,11 +104,11 @@ export function pinnedTileAttachArgv(
   tmux: string, server: readonly string[], session: string,
   retrySeconds = 30,
 ): string[] {
-  return makePinnedTileAttachArgv(tmux, server, session, retrySeconds, true);
+  return makePinnedTileAttachArgv(tmux, server, session, retrySeconds, true, true);
 }
 
 function makePinnedTileAttachArgv(
-  tmux: string, server: readonly string[], session: string, retrySeconds: number, followResizes: boolean,
+  tmux: string, server: readonly string[], session: string, retrySeconds: number, followResizes: boolean, waitForSeat = false,
 ): string[] {
   const w = SEAT_PIN_WIDTH_OPTION;
   const h = SEAT_PIN_HEIGHT_OPTION;
@@ -129,13 +159,19 @@ function makePinnedTileAttachArgv(
     `giveback() { "$@" display-message -p -t "\${snapshot#* }:" "#{window_id} #{window-size} w#{${w}} h#{${h}} p#{${WINDOW_SIZE_PRIOR_OPTION}}" 2>/dev/null | {`,
     'read -r gid gws gw gh gp || exit 0;',
     '[ "$gws" = manual ] && [ "$gw" != w ] && [ "$gp" = p ] && "$@" resize-window -t "$gid" -x "${gw#w}" -y "${gh#h}" 2>/dev/null; }; };',
-    `wait_left=${retrySeconds}; snapshot=;`,
-    'while [ "$wait_left" -gt 0 ]; do',
+    ...(waitForSeat ? [
+      'snapshot=; backoff=1; trap "exit 0" HUP TERM INT;',
+      'printf "%s\\n" "Waiting for $target; close this tile to stop waiting.";',
+      'while [ -z "$snapshot" ]; do',
+    ] : [`wait_left=${retrySeconds}; snapshot=;`, 'while [ "$wait_left" -gt 0 ]; do']),
     'probe=$("$@" -u display-message -p -t "=$target:" "#{pid} #{session_id}:#{session_name}" 2>/dev/null) || probe=;',
     'if [ "${probe#*:}" = "$target" ]; then snapshot=$probe; break; fi;',
-    'sleep 1; wait_left=$((wait_left - 1));',
+    ...(waitForSeat ? [
+      'sleep "$backoff" || exit 1;',
+      `if [ "$backoff" -lt ${retrySeconds} ]; then backoff=$((backoff + 1)); fi;`,
+    ] : ['sleep 1; wait_left=$((wait_left - 1));']),
     'done;',
-    'if [ -z "$snapshot" ]; then exec "$@" -u attach -t "=$target"; fi;',
+    ...(!waitForSeat ? ['if [ -z "$snapshot" ]; then exec "$@" -u attach -t "=$target"; fi;'] : []),
     'snapshot=${snapshot%%:*};',
     // From here the seat is known: a hangup or TERM ends the tile with its size given back.
     'trap "giveback \\"\\$@\\"; exit 0" HUP TERM;',
@@ -146,8 +182,7 @@ function makePinnedTileAttachArgv(
     'pin "${snapshot#* }:" "$@"; "$@" -u attach -t "${snapshot#* }"; status=$?; giveback "$@"; exit $status; fi;',
     'while :; do',
     'pin "${snapshot#* }:" "$@"; "$@" -u attach -t "${snapshot#* }"; giveback "$@";',
-    `left=${retrySeconds}; same=0;`,
-    'while [ "$left" -gt 0 ]; do',
+    ...(waitForSeat ? ['backoff=1; same=0;', 'while :; do'] : [`left=${retrySeconds}; same=0;`, 'while [ "$left" -gt 0 ]; do']),
     'next=$("$@" -u display-message -p -t "=$target:" "#{pid} #{session_id}:#{session_name}" 2>/dev/null) || next=;',
     'if [ "${next#*:}" = "$target" ]; then next=${next%%:*}; else next=; fi;',
     'if [ -n "$next" ]; then',
@@ -160,9 +195,12 @@ function makePinnedTileAttachArgv(
     // finish; an ordinary Ctrl-b d leaves the original alive and ends the tile.
     'same=$((same + 1)); if [ "$same" -ge 3 ]; then exit 0; fi;',
     'else same=0; fi; else same=0; fi;',
-    'sleep 1; left=$((left - 1));',
+    ...(waitForSeat ? [
+      'sleep "$backoff" || exit 1;',
+      `if [ "$backoff" -lt ${retrySeconds} ]; then backoff=$((backoff + 1)); fi;`,
+    ] : ['sleep 1; left=$((left - 1));']),
     'done;',
-    'if [ "$left" -eq 0 ]; then printf "%s\\n" "No replacement for $target; reopen the view with rig terminal open."; exit 0; fi;',
+    ...(!waitForSeat ? ['if [ "$left" -eq 0 ]; then printf "%s\\n" "No replacement for $target; reopen the view with rig terminal open."; exit 0; fi;'] : []),
     'done',
   ].join(" ");
   return ["/bin/sh", "-c", script, "openrig-tile", session, tmux, ...server];
