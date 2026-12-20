@@ -1,7 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
 import { parseSessionName } from "./session-name.js";
-import { shellQuote } from "../adapters/shell-quote.js";
 
 /** The existing pod state scope; malformed and legacy names do not invent a pod. */
 export function codexQueueStateRoot(sessionName: string, sharedDocsRoot: string): string | undefined {
@@ -73,12 +72,13 @@ export function prepareCodexTeamWorkspace(
 
 export type PrepareCodexTeamWorkspace = (sessionName: string, createDirs?: boolean) => string[];
 
-/** A failed optional scope preparation leaves the existing launch available, with a warning. */
-export function codexTeamWorkspaceArg(prepare: PrepareCodexTeamWorkspace | undefined, sessionName: string): string {
-  if (!prepare) return "";
-  try { return prepare(sessionName).map(root => ` --add-dir ${shellQuote(root)}`).join(""); }
+/** The team default's prepared roots for a launch. A failed optional scope preparation leaves the existing launch
+ *  available, with a warning, and says it failed (a restart then keeps the roots it knew). */
+export function codexTeamWorkspaceRoots(prepare: PrepareCodexTeamWorkspace | undefined, sessionName: string, createDirs = true): { roots: string[]; failed: boolean } {
+  if (!prepare) return { roots: [], failed: false };
+  try { return { roots: prepare(sessionName, createDirs), failed: false }; }
   catch (error) {
     console.warn(`[openrig] Codex team workspace unavailable: ${(error as Error).message}`);
-    return "";
+    return { roots: [], failed: true };
   }
 }

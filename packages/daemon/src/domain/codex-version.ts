@@ -45,12 +45,45 @@ export function hasParseableCodexVersion(version?: string): boolean {
   return /^(\d+)\.(\d+)/.test(version.trim());
 }
 
-/** Codex 0.178.0 or later preserves saved workspace roots on resume and refuses `--add-dir` (and fork `network_access=true`). */
+/** The version a launch's binary reported, as the launch fact a printed recovery command reads to pick the same resume
+ *  form (#5016). Nothing when the version wasn't read. */
+export function codexLaunchVersionFact(version: CodexVersionProbeResult): { codexVersion?: string } {
+  return hasParseableCodexVersion(version.value) ? { codexVersion: version.value!.trim() } : {};
+}
+
+/** The first 0.178.0 prerelease measured with the new resume (#5016): on Linux, 0.178.0-alpha.1 and alpha.4 accept --add-dir
+ *  on resume and, with it left out, don't restore the saved folders; alpha.7 refuses it as 0.178.0 does. alpha.5 and
+ *  alpha.6 weren't checked, so they keep --add-dir: a refusal is loud, a lost folder isn't. */
+const FIRST_SAVED_ROOTS_0178_ALPHA = 7;
+
+/** Codex 0.178.0 or later preserves saved workspace roots on resume and refuses `--add-dir` (and fork `network_access=true`).
+ *  A prerelease of a later line (0.179.0-alpha.2, 0.180.0-alpha.8) counts as that line; a 0.178.0 prerelease counts only
+ *  from 0.178.0-alpha.7 (see FIRST_SAVED_ROOTS_0178_ALPHA and codexPrereleaseNote). */
 export function codexResumeKeepsSavedRoots(version?: string): boolean {
   if (!version) return false;
-  const match = /^(\d+)\.(\d+)/.exec(version.trim());
+  const match = /^(\d+)\.(\d+)(?:\.(\d+))?(.*)$/.exec(version.trim());
   if (!match) return false;
-  return parseInt(match[1]!, 10) > 0 || parseInt(match[2]!, 10) >= 178;
+  const major = parseInt(match[1]!, 10);
+  const minor = parseInt(match[2]!, 10);
+  if (major > 0 || minor > 178) return true;
+  if (minor < 178) return false;
+  const patch = match[3] === undefined ? 0 : parseInt(match[3], 10);
+  const suffix = match[4] ?? "";
+  if (patch > 0 || !suffix) return true;
+  const alpha = /^-alpha\.(\d+)(?:\.|$)/.exec(suffix);
+  return alpha !== null && parseInt(alpha[1]!, 10) >= FIRST_SAVED_ROOTS_0178_ALPHA;
+}
+
+/** The launch note for a prerelease Codex (0.178.0-alpha.2, or a letter suffix such as 0.178.0a), judged by major.minor
+ *  alone; only released versions were checked. Undefined for a release or an unparsed version. */
+export function codexPrereleaseNote(action: "resume" | "fork", version?: string): string | undefined {
+  const match = version ? /^(\d+)\.(\d+)(?:\.\d+)?(?:[a-z]|-[0-9A-Za-z.-]+)$/i.exec(version.trim()) : null;
+  if (!match) return undefined;
+  const line = `${match[1]}.${match[2]}`;
+  if (!codexResumeKeepsSavedRoots(version)) {
+    return `Codex ${version!.trim()} is a prerelease that OpenRig treats as older than 0.178.0, so it kept --add-dir on ${action}. Released Codex 0.178.0 and later refuse --add-dir there, and so do some 0.178.0 prereleases; if Codex refuses this ${action}, use a released Codex.`;
+  }
+  return `Codex ${version!.trim()} is a prerelease, so OpenRig treated it as ${line} and left out --add-dir on ${action}. Released Codex 0.178.0 and later refuse --add-dir there and restore the folders the conversation saved; a prerelease may do neither. If Codex refuses this ${action}, or the resumed seat can't write in a folder it had, use a released Codex.`;
 }
 
 function parseCodexVersionOutput(output: string): { version?: string; rawValue?: string } {
