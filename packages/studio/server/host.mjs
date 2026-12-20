@@ -1693,10 +1693,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     }
     return { val, at: d.at };
   };
-  const localNodes = async (rigs) => {
+  const localNodes = async (rigs, { fresh = false } = {}) => {
     const want = JSON.stringify([...rigs].sort());
-    if (cfg.agentRigs === "all" && nodesRecent?.key === want && now() - nodesRecent.at < ENRICH_ALL_MS) return nodesRecent.val;
-    const shared = await sharedNodes(rigs);
+    if (!fresh && cfg.agentRigs === "all" && nodesRecent?.key === want && now() - nodesRecent.at < ENRICH_ALL_MS) return nodesRecent.val;
+    const shared = fresh ? null : await sharedNodes(rigs);
     if (shared) { nodesRecent = { key: want, at: shared.at, val: shared.val }; return shared.val; }   // kept only as long as the discovery is young
     const ps = await daemon("/api/ps");
     if (ps.status !== 200 || !Array.isArray(ps.body)) return null;
@@ -1715,15 +1715,15 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     groups.forEach((nodes, i) => { if (nodes) nodesByRig.set(ids[i], nodes); });
     const readNow = now();
     for (const n of [...direct, ...groups.flat()]) if (n && typeof n === "object") nodeReadAt.set(n, readNow);
-    if (cfg.agentRigs !== "all" && groups.some((nodes) => nodes === null)) return null;   // single-rig: unchanged
+    if ((fresh || cfg.agentRigs !== "all") && groups.some((nodes) => nodes === null)) return null;
     const val = [...direct, ...groups.flatMap((nodes, i) => nodes ?? nodesByRig.get(ids[i]) ?? [])].filter((n) => n && typeof n === "object");
     if (cfg.agentRigs === "all") nodesRecent = { key: want, at: now(), val };
     return val;
   };
   // Where this machine offers no shell (noShell), an agent whose pane has dropped to its shell is watch-only: its terminal refuses keys and
   // text. Read from the pane itself first (tmux, kept PANE_TTL_MS): Core only reports shell_foreground some seconds after an exit, and a
-  // page left open in Type would type into the shell meanwhile. Where the pane can't be read, Core's reading (its nodes, kept GONE_TTL_MS;
-  // an unread answer keeps what was last read). cfg.paneCommand stands in for tmux in tests.
+  // page left open in Type would type into the shell meanwhile. Where the pane can't be read, ask Core freshly (kept GONE_TTL_MS), never
+  // About's older or partially kept nodes. An unread answer or an absent seat is unknown. cfg.paneCommand stands in for tmux in tests.
   const goneSeats = new Map(), paneSeats = new Map(), GONE_TTL_MS = 3000, PANE_TTL_MS = 1000;
   const commandOfSeat = (/** @type {string} */ seat) => (typeof cfg.paneCommand === "function" ? cfg.paneCommand : paneCommand)(seat, { tmpdir: tmuxDir() });
   const seatShell = async (/** @type {string} */ seat) => {
@@ -1738,10 +1738,11 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     const k = goneSeats.get(seat);
     if (k && now() - k.at < GONE_TTL_MS) return k.gone;
     const rig = String(seat).split("@")[1];
-    const nodes = rig ? await localNodes(new Set([rig])).catch(() => null) : null;
-    // Neither the pane nor Core could be read, and nothing was read before: not known (null). Where there's no shell, that's watch only.
-    if (!Array.isArray(nodes)) return k ? k.gone : null;
-    const gone = shellInFront(nodes.find((n) => n?.canonicalSessionName === seat || n?.sessionName === seat));
+    const nodes = rig ? await localNodes(new Set([rig]), { fresh: true }).catch(() => null) : null;
+    // Neither source can establish this seat's current state: unknown, even after an earlier running reading expired.
+    const node = Array.isArray(nodes) ? nodes.find((n) => n?.canonicalSessionName === seat || n?.sessionName === seat) : null;
+    if (!node) return null;
+    const gone = shellInFront(node);
     goneSeats.set(seat, { gone, at: now() }); if (goneSeats.size > 200) goneSeats.delete(goneSeats.keys().next().value);
     return gone;
   };

@@ -1,0 +1,47 @@
+// A readable roster does not establish whether an unread terminal is still running an agent.
+import test from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import { createHost } from "../server/host.mjs";
+
+async function fixture(t, all = false) {
+  let clock = Date.now(), readable = true;
+  let nodes = [{ logicalId: "dev.lead", canonicalSessionName: "lead@team", sessionStatus: "running", runtime: "claude-code", startupStatus: "ready" }];
+  const cfg = { port: 0, daemon: "http://daemon.invalid", bearer: "", workspace: "Bench", lead: "lead@team", owner: { name: "Ada" }, writes: false,
+    roots: {}, origins: [], noShell: true, paneCommand: async () => null, ...(all ? { agentRigs: "all" } : {}) };
+  const boxChat = { handle: async (_req, verb) => verb === "roster" ? [200, { groups: [{ agents: [{ key: "lead", seat: "lead@team", available: true, state: "running" }] }] }] : [404, {}] };
+  const handler = await createHost(cfg, { boxChat, now: () => clock, fetchImpl: async (url) => new Response(JSON.stringify(nodes), {
+    status: String(url).endsWith("/api/ps") && readable ? 200 : 503,
+  }) });
+  const server = http.createServer(handler);
+  await new Promise((r) => server.listen(0, "127.0.0.1", r)); cfg.port = server.address().port;
+  t.after(() => server.close());
+  return {
+    read: async () => { const r = await fetch(`http://127.0.0.1:${cfg.port}/api/studio/agents/lead%40team/typing`); assert.equal(r.status, 200); return (await r.json()).typing; },
+    unavailable: () => { readable = false; clock += 4000; },
+    missing: () => { nodes = []; clock += 4000; },
+    recover: () => { readable = true; clock += 4000; },
+  };
+}
+
+test("no shell: after the last running reading expires, an unread pane and Core give unknown until recovery", async (t) => {
+  const f = await fixture(t);
+  assert.equal(await f.read(), "on");
+  f.unavailable();
+  assert.equal(await f.read(), "unknown");
+  f.recover();
+  assert.equal(await f.read(), "on");
+});
+
+test("no shell: a readable Core list without the selected agent does not establish that its pane is safe to type into", async (t) => {
+  const f = await fixture(t);
+  f.missing();
+  assert.equal(await f.read(), "unknown");
+});
+
+test("no shell: an all-rigs Studio does not use About's longer-lived running reading after the typing reading expires", async (t) => {
+  const f = await fixture(t, true);
+  assert.equal(await f.read(), "on");
+  f.unavailable();
+  assert.equal(await f.read(), "unknown");
+});
