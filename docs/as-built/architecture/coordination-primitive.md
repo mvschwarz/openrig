@@ -458,20 +458,24 @@ message-passing closure (never 2PC).**
   host keeps as `host:<hostId>/<full qitemId>` (`--on`, `--blocked-on`,
   `blockedOn`); `--host` still names where the ROW is, so the blocker host is
   resolved from that row's daemon registry. It is a typed gate
-  (`work-rules/src/queue-blocker.ts:2`, `:17`): no local lookup, no `blocker`
+  (`work-rules/src/queue-blocker.ts:2`, `:18`): no local lookup, no `blocker`
   wake arm, and no `blocker_no_local_item` advisory. The
   park route reads the item from its host first
-  (`remoteBlockerParkCheck`, `routes/queue.ts:434`): an unknown, pull or ssh
-  host, this daemon itself, a missing item or a closed one is refused as a
-  local blocker is; no answer (unreachable, auth-failed, remote-error) still
-  parks, with the `remote_blocker_state_unknown` advisory. Nothing is pushed
-  between daemons: `runRemoteBlockerPass` (`domain/remote-blocker.ts:164`)
+  (`remoteBlockerParkCheck`, `routes/queue.ts:481`): an unknown host, no host
+  registry at all, this daemon itself, a missing item or a closed one is
+  refused as a local blocker is; no answer (unreachable, auth-failed,
+  remote-error), an unreadable registry, or a pull or ssh entry
+  (`host-unresolved`) still parks, with the `remote_blocker_state_unknown`
+  advisory. A `host-unresolved` entry is resolved again on each pass, and its
+  item is read only once the entry can be read through; until then the
+  owner's `--wake-after` or `--wake-watchdog` is the only wake. Nothing is pushed
+  between daemons: `runRemoteBlockerPass` (`domain/remote-blocker.ts:221`)
   runs on the stuck-sweep tick with its own in-flight flag
-  (`index.ts:213`), at most 50 reads per pass under a 60 s deadline, one read
+  (`index.ts:225`), at most 50 reads per pass under a 60 s deadline, one read
   per ref, and a per-host backoff capped at 1 h after an unreachable read. A
   closed item ends or moves the wait through the same per-row step as a local
   blocker's close (`applyRemoteBlockerOutcome` →
-  `releaseOrRebindWaiter`, `queue-repository.ts:6804`, `:6724`; a session
+  `releaseOrRebindWaiter`, `queue-repository.ts:6968`, `:6886`; a session
   on that host is never the waiting row's owner), fenced on
   `state = 'blocked' AND blocked_on = <ref>`; a 404 found by a pass, or a
   handoff whose host doesn't say which row it made, keeps the wait. What was
