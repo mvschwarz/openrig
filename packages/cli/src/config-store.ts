@@ -265,6 +265,7 @@ export interface RiggedConfig {
     wakeUnconfirmedWindowMinutes: number;
     wakeSwapGraceSeconds: number;
     wakeHumanRung: string;
+    scope: string;
   };
   // Issue #1856 — stream intake setting
   stream: {
@@ -479,6 +480,7 @@ const DEFAULTS = {
     wakeUnconfirmedWindowMinutes: 30,
     wakeSwapGraceSeconds: 180,
     wakeHumanRung: "always",
+    scope: "remind",
   },
 } as const;
 
@@ -677,6 +679,8 @@ export const VALID_KEYS = [
   // Under explicit-only, an ask that needs a person must be addressed to the person;
   // without a human registry, explicit-only posts everything, as always does.
   "queue.wake_human_rung",
+  // Whether a request that lands in no mission gets a reminder (remind), is refused unless --no-scope gives a reason (require), or neither (off).
+  "queue.scope",
 ] as const;
 
 export type ValidKey = typeof VALID_KEYS[number];
@@ -822,6 +826,7 @@ export const ENV_MAP: Record<ValidKey, { primary: string; legacy?: string }> = {
   "queue.wake_unconfirmed_window_minutes": { primary: "OPENRIG_QUEUE_WAKE_UNCONFIRMED_WINDOW_MINUTES" },
   "queue.wake_swap_grace_seconds": { primary: "OPENRIG_QUEUE_WAKE_SWAP_GRACE_SECONDS" },
   "queue.wake_human_rung": { primary: "OPENRIG_QUEUE_WAKE_HUMAN_RUNG" },
+  "queue.scope": { primary: "OPENRIG_QUEUE_SCOPE" },
 };
 
 // Maps dotted-string config keys to the camelCase RiggedConfig path.
@@ -956,6 +961,7 @@ const KEY_TO_PATH: Record<ValidKey, string[]> = {
   "queue.wake_unconfirmed_window_minutes": ["queue", "wakeUnconfirmedWindowMinutes"],
   "queue.wake_swap_grace_seconds": ["queue", "wakeSwapGraceSeconds"],
   "queue.wake_human_rung": ["queue", "wakeHumanRung"],
+  "queue.scope": ["queue", "scope"],
 };
 
 function isValidKey(key: string): key is ValidKey {
@@ -1190,6 +1196,12 @@ function nonNegativeIntegerConstraint(key: string) {
       throw new Error(`Invalid value for ${key}: must be a non-negative integer, got "${raw}"`);
     }
   };
+}
+
+function queueScopeConstraint(raw: string): void {
+  if (raw !== "off" && raw !== "remind" && raw !== "require") {
+    throw new Error(`Invalid value for queue.scope: must be "off", "remind" or "require", got "${raw}"`);
+  }
 }
 
 function wakeHumanRungConstraint(raw: string): void {
@@ -1494,6 +1506,7 @@ const KEY_CONSTRAINTS: Partial<Record<ValidKey, (raw: string, coerced: string | 
   "queue.wake_unconfirmed_window_minutes": positiveIntegerConstraint("queue.wake_unconfirmed_window_minutes"),
   "queue.wake_swap_grace_seconds": positiveIntegerConstraint("queue.wake_swap_grace_seconds"),
   "queue.wake_human_rung": wakeHumanRungConstraint,
+  "queue.scope": queueScopeConstraint,
   // Slice 22 — every rig process resolves the same folder, whatever its cwd.
   "decisions.template_dir": (_raw, value) => {
     if (typeof value !== "string" || (value !== "" && (!isAbsolute(value) || value.includes("\0")))) {
@@ -1795,6 +1808,7 @@ export class ConfigStore {
         wakeUnconfirmedWindowMinutes: v("queue.wake_unconfirmed_window_minutes") as number,
         wakeSwapGraceSeconds: v("queue.wake_swap_grace_seconds") as number,
         wakeHumanRung: v("queue.wake_human_rung") as string,
+        scope: v("queue.scope") as string,
       },
       stream: {
         intake: v("stream.intake") as string,

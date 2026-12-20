@@ -142,7 +142,8 @@ describe("rig acp serve", () => {
     expect(task.state).toBe("pending");
     expect(task.body).toMatch(/^Please fix the login bug\nIt fails on Safari\.\n\n---\nSent by human-ada@external from Zed through rig acp serve \(session acps-/);
     expect(task.body).toContain("close it with a resolution written for human-ada@external");
-    expect(JSON.parse(task.tags)).toEqual(["acp-serve", `acp-session:${sessionId}`, "acp-cwd:/tmp"]);
+    // An editor's prompt is the person's request, in no mission on purpose: scope:none beside the reason in its history.
+    expect(JSON.parse(task.tags)).toEqual(["acp-serve", `acp-session:${sessionId}`, "acp-cwd:/tmp", "scope:none"]);
 
     await move(LEAD, `/api/queue/${task.qitem_id}/claim`, {});
     await move(LEAD, `/api/queue/${task.qitem_id}/update`, { state: "in-progress", transitionNote: "reproduced on Safari 19" });

@@ -24,6 +24,8 @@ import { parseSessionName, isHumanSeatSessionRef } from "../domain/session-name.
 import { requireSenderIdentity, resolveRecordedProvenance, resolveRecordedIdentity, ORIGIN_UNKNOWN_HEADER, SENDER_IDENTITY_HEADER, RELAY_HEADER, MINTED_BY_HEADER, IDENTITY_PROVENANCE_HEADER, transportSenderSession, canonicalSenderSession, evidenceRefRootsFrom, fromLocalClient, fromLocalCaller } from "./require-sender-identity.js";
 import { conversationIssuedAddress, heldWorkReturnRoute, inheritedReturnRoute, isConversationKeyTag, issuedReturnAddress, isRouteAddress, ownAddressRouteMessage, RETURN_ROUTE_BASES, RETURN_ROUTE_NOT_CARRIED, RETURN_ROUTE_NOT_CARRIED_TAG, RETURN_ROUTE_NOTE_PREFIX,
   RETURN_ROUTE_OWN_ADDRESS, routeIsPersonMessage, routeNotCarriedMessage, splitRoute, type ReturnRouteBasis } from "../domain/return-route.js";
+import { carriedInheritedScope, carriedScopeChoices, inheritedScope, inheritedScopeWords, NO_SCOPE_REASON_MAX_CHARS, NO_SCOPE_TAG, ownedServices, scopeChoices, scopeModeOf, scopeOf, scopeRequiredWords,
+  unfiledWords, type ScopeChoice } from "../domain/work-scope.js";
 import { hostname as osHostname } from "node:os";
 import type { InboxHandler } from "../domain/inbox-handler.js";
 import { InboxHandlerError } from "../domain/inbox-handler.js";
@@ -398,27 +400,29 @@ export function queueRoutes(opts: {
       return fact.listening === true || fact.wakeReceiver === "none" ? fact : null;
     } catch { return null; }
   }
+  /** The missions root a row's project resolves to (its project: tag through the catalog), else the workspace's slices root. */
+  function missionsRootFor(c: { get: (key: string) => unknown }, tags: string[] | null): string | null {
+    const flat = (tags ?? []).flatMap((tag) => tag.split(",").map((part) => part.trim())).filter(Boolean);
+    const projectTags = flat.filter((tag) => tag.startsWith("project:"));
+    if (projectTags.some((tag) => !tag.slice("project:".length).trim())) return null;
+    const projectIds = [...new Set(projectTags.map((tag) => tag.slice("project:".length).trim()))];
+    if (projectIds.length > 1) return null;
+    if (projectIds.length === 1) {
+      const projectId = projectIds[0]!;
+      const { catalog } = projectCatalogPaths(c as never);
+      const entries = readProjectCatalog(catalog);
+      if (!entries) return null;
+      const project = listProjects(c as never).projects.find((entry) => namesProject(entry, projectId));
+      if (!project || project.error || !project.missionsRoot) return null;
+      return project.missionsRoot;
+    }
+    const store = c.get("settingsStore" as never) as SettingsStore | undefined;
+    const value = store?.resolveOne("workspace.slices_root").value;
+    return typeof value === "string" && value.trim() ? value : null;
+  }
   function createScopeAdvisory(c: { get: (key: string) => unknown }, tags: string[] | null, context?: CreateScopeAdvisoryContext) {
     try {
-      const check = evaluateCreateScope(tags, () => {
-        const flat = (tags ?? []).flatMap((tag) => tag.split(",").map((part) => part.trim())).filter(Boolean);
-        const projectTags = flat.filter((tag) => tag.startsWith("project:"));
-        if (projectTags.some((tag) => !tag.slice("project:".length).trim())) return null;
-        const projectIds = [...new Set(projectTags.map((tag) => tag.slice("project:".length).trim()))];
-        if (projectIds.length > 1) return null;
-        if (projectIds.length === 1) {
-          const projectId = projectIds[0]!;
-          const { catalog } = projectCatalogPaths(c as never);
-          const entries = readProjectCatalog(catalog);
-          if (!entries) return null;
-          const project = listProjects(c as never).projects.find((entry) => namesProject(entry, projectId));
-          if (!project || project.error || !project.missionsRoot) return null;
-          return project.missionsRoot;
-        }
-        const store = c.get("settingsStore" as never) as SettingsStore | undefined;
-        const value = store?.resolveOne("workspace.slices_root").value;
-        return typeof value === "string" && value.trim() ? value : null;
-      });
+      const check = evaluateCreateScope(tags, () => missionsRootFor(c, tags));
       return check ? toCreateScopeAdvisory(check, context) : null;
     } catch {
       return null;
@@ -895,6 +899,13 @@ export function queueRoutes(opts: {
       case "network":
         return fail(res.detail, "unreachable", res.status, res.outcome);
       case "http":
+        // The receiver applied this sender's new-row-only scope policy. Keep that refusal and its validated places useful to the
+        // caller; other remote errors retain the established cross-host failure taxonomy.
+        if (path === "/api/queue/create" && forwardBody.requireScopeIfNew === true && res.status === 422
+          && isObjectRecord(res.payload) && res.payload.error === "scope_required") {
+          const choices = carriedScopeChoices(res.payload.choices);
+          return { ok: false, response: c.json({ error: "scope_required", message: scopeRequiredWords(choices), choices }, 422) };
+        }
         // The origin refused (its own validation/auth/conflict) — its
         // structured error rides through; NO fake success.
         return fail(
@@ -1367,6 +1378,14 @@ export function queueRoutes(opts: {
       priority?: QueuePriority;
       tier?: string;
       tags?: string[];
+      /** Why this row belongs to no mission: it takes no place by default, and queue.scope require accepts it (work-scope.ts). */
+      noScope?: unknown;
+      /** Filing decided by the sending daemon, accepted only on a forwarded create and only for tags this row keeps. */
+      scopeInherited?: unknown;
+      /** Suggestions decided by the sending daemon for a request in no mission; only forwarded new rows use them. */
+      scopeChoices?: unknown;
+      /** The sending machine requires a place only if the receiver creates a genuinely new row. A relay may only strengthen policy. */
+      requireScopeIfNew?: unknown;
       expiresAt?: string;
       blockedOn?: unknown;
       wakeAfterSeconds?: number;
@@ -1437,6 +1456,48 @@ export function queueRoutes(opts: {
       }
     }
     { const held = switchCustody(c, sourceSession); if (held) return held; }
+    // Work lands in its place by default (work-scope.ts): with no mission or slice of its own, the row takes the scope of the row it
+    // answers, else of its creator's unambiguous work in progress. A row forwarded from another host took its sender's there. A reason
+    // given for none (--no-scope) leaves it in none.
+    const noScope = typeof body.noScope === "string" ? body.noScope.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").replace(/\s+/g, " ").trim() : null;
+    if (body.noScope !== undefined && (!noScope || Array.from(noScope).length > NO_SCOPE_REASON_MAX_CHARS)) {
+      return c.json({ error: "no_scope_reason", message: `--no-scope needs a short reason (1 to ${NO_SCOPE_REASON_MAX_CHARS} characters): why this request belongs to no mission.` }, 400);
+    }
+    const given = scopeOf(body.tags ?? []);
+    if (noScope && given !== "conflict" && (given.mission || given.slice)) {
+      return c.json({ error: "no_scope_with_place", message: "--no-scope says this request belongs to no mission, but it names one. Give one or the other." }, 400);
+    }
+    // Forwarded here by another host, which took the sender's place there: the cross-host tag, from a relay or a remote client (a local
+    // caller naming the tag itself is still this host's own create).
+    const forwardedHere = (body.tags ?? []).includes(CROSS_HOST_TAG) && (!!c.req.header(RELAY_HEADER)?.trim() || !fromLocalClient(c));
+    const replyToId = typeof body.replyTo === "string" ? body.replyTo : null;
+    // A forwarded row already stored here takes no new filing label. Local creates resolve their actual id below (a sender's id may
+    // map to another local id); only a genuinely created row gets the filing metadata or the require check.
+    // Existence only, straight from the table: no row read here, so the create's own post-commit read stays the first (and its warning path).
+    const rowStored = (id: string | null | undefined) => { try { return !!id && !!getRepo(c).db.prepare("SELECT 1 FROM queue_items WHERE qitem_id = ?").get(id); } catch { return false; } };
+    const storedRetry = typeof body.qitemId === "string" && rowStored(body.qitemId);
+    const scopeInherited = noScope ? null : forwardedHere ? (!storedRetry && c.req.header(RELAY_HEADER)?.trim() ? carriedInheritedScope(body.scopeInherited, body.tags ?? []) : null)
+      : inheritedScope(getRepo(c).db, sourceSession, { tags: body.tags ?? [], replyTo: replyToId });
+    if (scopeInherited && !forwardedHere) body.tags = [...(body.tags ?? []), ...scopeInherited.tags];
+    // In no mission on purpose: a visible mark beside the reason in its history, so a list read tells it from a row nobody placed.
+    if (noScope && !(body.tags ?? []).includes(NO_SCOPE_TAG)) body.tags = [...(body.tags ?? []), NO_SCOPE_TAG];
+    // Still in no mission: queue.scope says whether to remind (the default), require one, or say nothing. The places offered come from
+    // the creator's real context, so nothing is offered when there's nothing real to offer.
+    const scopeMode = scopeModeOf((c.get("settingsStore" as never) as SettingsStore | undefined)?.resolveOne("queue.scope").value);
+    const unfiled = !noScope && !forwardedHere && scopeMode !== "off"
+      && !(body.tags ?? []).flatMap((t) => typeof t === "string" ? t.split(",") : []).some((t) => /^mission:\S/.test(t.trim()));
+    let choices: ScopeChoice[] = forwardedHere && c.req.header(RELAY_HEADER)?.trim() && !storedRetry && !noScope
+      && given !== "conflict" && !given.mission ? carriedScopeChoices(body.scopeChoices) : [];
+    const showUnfiled = unfiled || choices.length > 0;
+    if (unfiled) {
+      try {
+        const project = (body.tags ?? []).find((t) => typeof t === "string" && t.startsWith("project:"))?.slice("project:".length).trim() || null;
+        // A row forwarded to another host lives there: this host reads no mission folders for it (its services aren't offered).
+        const remoteCreate = typeof body.hostId === "string" && !resolvesToLocalHost(body.hostId, getSelfHostId());
+        choices = scopeChoices(getRepo(c).db, sourceSession, { replyTo: replyToId,
+          services: remoteCreate ? [] : ownedServices(missionsRootFor(c, body.tags ?? null), sourceSession, project) });
+      } catch { choices = []; }
+    }
     // Required destination and body, then PL-007: validate target_repo against
     // source rig's workspace.repos[].
     // GUARD FIXBACK (OPR.0.4.6.MH3 review of 86ba8b42, Finding 1): this runs
@@ -1447,6 +1508,12 @@ export function queueRoutes(opts: {
     // branch is a no-op without hostId).
     const refusal = createInputRefusal(c, sourceSession, body);
     if (refusal) return refusal;
+    // queue.scope require: an agent's new request in no mission is refused with where it could go and the one-line way out (--no-scope),
+    // so it's never stuck mid-job. A person's own request (any address of theirs, by the registry) is never refused for it.
+    const personSource = isHumanSeatSessionRef(sourceSession) || (() => { try { return getRepo(c).isPersonAddress(sourceSession); } catch { return false; } })();
+    const carriedRequirement = forwardedHere && !!c.req.header(RELAY_HEADER)?.trim() && body.requireScopeIfNew === true
+      && !noScope && given !== "conflict" && !given.mission;
+    const scopeRequired = (unfiled && scopeMode === "require" && !personSource) || carriedRequirement;
     const recorded = resolveQueueWriterIdentity(c, identity);
     const lateAnswerRecipient = body.lateAnswerRecipient;
     if (lateAnswerRecipient !== undefined && (recorded.identityPrincipal === null
@@ -1473,9 +1540,12 @@ export function queueRoutes(opts: {
       // the work goes without the route, and the response and the row say so.
       const carried = route ? hostQualifiedRoute(route.address) : null;
       const routeNotCarried = routeNotKept ?? (route && !carried ? routeNotCarriedMessage(route.address) : null);
-      const { hostId: _dropped, returnRoute: _route, returnRouteBasis: _basis, ...rest } = body;
+      const { hostId: _dropped, returnRoute: _route, returnRouteBasis: _basis, scopeInherited: _scope, scopeChoices: _choices, requireScopeIfNew: _require, ...rest } = body;
       const forwardBody: Record<string, unknown> = {
         ...rest,
+        ...(scopeInherited ? { scopeInherited } : {}),
+        ...(showUnfiled && choices.length ? { scopeChoices: choices } : {}),
+        ...(scopeRequired ? { requireScopeIfNew: true } : {}),
         // An older receiving daemon may ignore park fields. Suppress its ordinary
         // create nudge so a requested park never wakes the owner immediately.
         ...(parkRequested ? { nudge: false } : {}),
@@ -1710,6 +1780,12 @@ export function queueRoutes(opts: {
             ...(decision.matchUnchecked ? [{ code: "receipt_match_unchecked", message: receiptMatchUncheckedMessage(createId!, existing.qitemId) }] : []),
             ...(decision.originUnchecked ? [{ code: "push_origin_unchecked", message: originUncheckedMessage(createId!) }] : [])] }, 201);
         }
+        // The decision and all reference mapping above only read. Refuse before a new row, origin, receipt or wake is written, while
+        // an existing row (including one kept under another local id) keeps the ordinary repository retry checks and answer.
+        const keptId = decision?.kind === "retry-at" ? decision.localQitemId : createId;
+        if (scopeRequired && !(keptId && rowStored(keptId) && decision?.kind !== "reassign")) {
+          return c.json({ error: "scope_required", message: scopeRequiredWords(choices), choices }, 422);
+        }
         finalId = decision?.kind === "retry-at" ? decision.localQitemId : decision?.kind === "reassign" ? newLocalQitemId() : createId;
         // An issued route from the create's id follows the item to its own id, so two senders' items don't share one.
         route = routeAsAsked;
@@ -1726,6 +1802,9 @@ export function queueRoutes(opts: {
           priority: body.priority,
           tier: body.tier,
           tags: withRouteNotCarriedTag(body.tags, routeNotKept),
+          ...(scopeInherited ? { scopeInherited } : {}),
+          ...(noScope ? { noScope } : {}),
+          ...(showUnfiled && choices.length ? { scopeChoices: choices } : {}),
           expiresAt: body.expiresAt,
           blockedOn: typeof body.blockedOn === "string" ? body.blockedOn : undefined,
           wakeAfterSeconds: body.wakeAfterSeconds,
@@ -1840,7 +1919,12 @@ export function queueRoutes(opts: {
           ? { code: "qitem_id_reassigned", message: reassignedMessage(createId!, finalId!, created === true) } : null,
         decision?.kind === "retry-at" && decision.matchUnchecked
           ? { code: "receipt_match_unchecked", message: receiptMatchUncheckedMessage(createId!, finalId!) } : null,
-        codexConfigAdvisory(c, () => isConversation(responseItem.sourceSession))].filter(Boolean);
+        codexConfigAdvisory(c, () => isConversation(responseItem.sourceSession)),
+        // Where the row was filed when it took its scope from the work it continues: said, so it can be corrected.
+        created === true && scopeInherited && scopeInherited.tags.every((t) => (responseItem.tags ?? []).includes(t)) ? { code: "scope_inherited", message: inheritedScopeWords(scopeInherited) } : null,
+        // In no mission, with real places to offer: where, and the exact command that files it there.
+        created === true && showUnfiled && choices.length && !(responseItem.tags ?? []).some((t) => t.startsWith("mission:"))
+          ? { code: "scope_unfiled", message: unfiledWords(responseItem.qitemId, choices), choices } : null].filter(Boolean);
       // Read the late-answer status from the row this response returns: a park snapshot can be newer than the create.
       const lateAnswer = getRepo(c).lateAnswerStatus(responseItem);
       return c.json({
@@ -1849,6 +1933,8 @@ export function queueRoutes(opts: {
         ...(lateAnswer ? { lateAnswer } : {}),
         ...(parkRequested ? { parkWarning: parkConfirmed && !parkWarning ? null : parkWarning } : {}),
         ...(advisories.length ? { advisories } : {}),
+        ...(created === true && scopeInherited ? { scopeInherited: { tags: scopeInherited.tags, from: scopeInherited.from, basis: scopeInherited.basis } } : {}),
+        ...(created === true && noScope ? { noScope } : {}),
         // Whether this work's creator is the person's conversation, for the receipt's no-wake advice: one OpenRig issued an
         // address, or one it reads as a conversation. A seat that names a route isn't.
         ...(responseItem.returnRoute ? { sourceIsConversation: responseItem.returnRouteBasis === "issued"

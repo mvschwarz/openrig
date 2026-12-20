@@ -25,6 +25,12 @@ export const newId = (prefix: string, bytes: number) => `${prefix}-${new Date().
 interface RunFile { runId: string; qitemId: string; pid: number; processStart?: string; agent: string[]; startedAt: string; endedAt?: string }
 
 /** The connector's queue verbs over the daemon API, acting as the calling seat (the client stamps its session). */
+
+/** A prompt an editor's conversation sends the team through rig acp is the person's request, not an agent's work in progress: it takes no
+ *  place by default, and a machine that requires a mission never refuses it for having none. A row that names a place keeps it. */
+const acpNoScope = (tags: readonly string[] | null | undefined) =>
+  (tags ?? []).some((t) => /^(mission|slice):\S/.test(t)) ? {} : { noScope: "a request from an editor conversation (rig acp)" };
+
 export function daemonAcpQueue(client: DaemonClient): AcpQueue {
   const ok = <T>(response: DaemonResponse<T>, what: string): T => {
     if (response.status >= 400) throw new Error(`${what} returned HTTP ${response.status}: ${JSON.stringify(response.data)}`);
@@ -45,7 +51,7 @@ export function daemonAcpQueue(client: DaemonClient): AcpQueue {
     },
     async create(row) {
       const qitemId = newId("qitem", 8);
-      ok(await client.post("/api/queue/create", { qitemId, destinationSession: row.destination, body: row.body, summary: row.summary, tags: row.tags }), `queue create for ${row.destination}`);
+      ok(await client.post("/api/queue/create", { qitemId, destinationSession: row.destination, body: row.body, summary: row.summary, tags: row.tags, ...acpNoScope(row.tags) }), `queue create for ${row.destination}`);
       return qitemId;
     },
   };
@@ -83,7 +89,7 @@ export function daemonTeamQueue(client: DaemonClient): TeamQueue {
     }));
   return {
     async create(row) {
-      const response = await client.post("/api/queue/create", { qitemId: row.qitemId, destinationSession: row.destination, body: row.body, summary: row.summary, tags: row.tags });
+      const response = await client.post("/api/queue/create", { qitemId: row.qitemId, destinationSession: row.destination, body: row.body, summary: row.summary, tags: row.tags, ...acpNoScope(row.tags) });
       // A 4xx is the daemon's answered refusal, with nothing written; a 5xx leaves the write unknown, like no answer.
       if (response.status >= 400 && response.status < 500) throw new TeamRefused(`HTTP ${response.status}: ${JSON.stringify(response.data)}`);
       ok(response, `queue create for ${row.destination}`);

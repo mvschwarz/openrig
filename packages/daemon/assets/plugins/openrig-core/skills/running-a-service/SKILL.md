@@ -73,9 +73,10 @@ and the time zone they mean ("9 AM where you are: is that Europe/London?"). Then
    start it once they agree. Write it as `owner:` in the front matter.
 6. **Its clock,** for each standing duty on a schedule: see the next section. A duty that depends on a clock needs the
    clock installed, not just written down.
-7. **Tag its work.** When you create a row for the service, give it `--tags project:<project-id>,mission:<service>`. When a
-   row for it arrives without them, add them: `rig queue tag <id> --add project:<project-id> --add mission:<service>`.
-   Tags are added in any state and never removed.
+7. **File its work.** Start a row for the service with `rig queue create --service <service> --tags project:<project-id>` (`--service`
+   is `mission:<service>`). Rows its seats create while working one of its rows inherit its project, mission and area by themselves,
+   and the create says so ("Filed under <service> / <area>"). When a row for it arrives without them, add them:
+   `rig queue tag <id> --add project:<project-id> --add mission:<service>`. Tags are added in any state and never removed.
 
 Check it before telling the person it's done: `rig scope --workspace "$P" mission show <service>` reads the folder, and
 `rig queue show <row-id>` shows the clock row held with its wake (step 1 below).

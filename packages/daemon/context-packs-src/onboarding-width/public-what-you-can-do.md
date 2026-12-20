@@ -491,7 +491,15 @@ unseen — which makes messages the one delivery channel that never gets skipped
 your context, your compaction and your replacement — and it is the only thing that does.
 
 - **`rig queue create`** — a row with an owner, a body and a transition history. Give it a `--summary` (its
-  subject wherever it is listed) and, for project work, `project:`/`mission:`/`slice:` tags. Its reply, like
+  subject wherever it is listed) and, for project work, `project:`/`mission:`/`slice:` tags. Without a mission or
+  slice of its own, a row is filed where its work already is: under the row it answers, else under your work in
+  progress when every row you hold with a mission agrees on it (the slice too when they agree on that). The reply
+  says "Filed under <mission> / <slice>" and from which row. A row still in no mission gets a note with the places
+  your own work suggests and the exact `rig queue tag` command that files it there (none when there's nothing real to
+  suggest). `--service <id>` files it under a service, which is a mission whose SPEC says `workshape: service`.
+  `--no-scope "<reason>"` says it belongs to no mission and why; the reason stays in its history. The `queue.scope`
+  setting picks how this machine treats a row in no mission: `remind` (the default) adds the note, `require` refuses
+  an agent's row until it has a mission or a `--no-scope` reason, and `off` says nothing. Its reply, like
   `handoff`'s, confirms the row was saved; the owner is woken after that. Before you say they were
   told, read the row's transitions, or use `--verify`. For a seat it reports the wake's terminal
   receipt and any claim separately: an unconfirmed receipt is not a failed handoff, and a claim is
