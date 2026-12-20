@@ -230,6 +230,15 @@ describe("TranscriptStore", () => {
       expect(result).toBe("echo OPS_SHELL_READY\necho RIG_BROADCAST_OK\nRIG_BROADCAST_OK\n");
     });
 
+    it("cleans a short transcript only once when the whole file fits in the first tail", () => {
+      const store = new TranscriptStore({ transcriptsRoot: tmpDir });
+      store.ensureTranscriptDir("my-rig");
+      writeFileSync(store.getTranscriptPath("my-rig", "dev@my-rig"), "build complete\n%\n");
+      const strip = vi.spyOn(store, "stripAnsi");
+      expect(store.readTail("my-rig", "dev@my-rig", 50)).toBe("build complete\n");
+      expect(strip).toHaveBeenCalledTimes(1);
+    });
+
     it("preserves terse legitimate output lines during tail cleanup", () => {
       const store = new TranscriptStore({ transcriptsRoot: tmpDir });
       store.ensureTranscriptDir("my-rig");
