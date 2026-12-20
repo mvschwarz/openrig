@@ -75,6 +75,8 @@ export interface NodeEntry {
   sessionStatus: string | null;
   intentionallyStopped?: boolean;
   standbyStopped?: true;
+  keepAlive?: boolean;
+  keepAliveIncident?: { attempts: number; exhausted: boolean; lastError: string | null; lastAttemptAt: string | null };
   startupStatus: "pending" | "ready" | "attention_required" | "failed" | null;
   restoreOutcome: string;
   /** The conversation outcome restore or handover recorded for the current occupant: `resumed` when a restore's resume
@@ -259,6 +261,8 @@ const ALLOWED_NODE_FIELDS = new Set([
   "sessionStatus",
   "intentionallyStopped",
   "standbyStopped",
+  "keepAlive",
+  "keepAliveIncident",
   "startupStatus",
   "restoreOutcome",
   "oriented",
@@ -870,6 +874,12 @@ export function compactNodeProjection(nodes: NodeEntry[]): Array<Record<string, 
     };
     if (n.intentionallyStopped !== undefined) compact.intentionallyStopped = n.intentionallyStopped;
     if (n.standbyStopped) compact.standbyStopped = true;
+    if (n.keepAlive !== undefined) compact.keepAlive = n.keepAlive;
+    if (n.keepAliveIncident) {
+      const { attempts, exhausted, lastAttemptAt } = n.keepAliveIncident;
+      // Full/selected JSON retains the daemon error; compact output avoids adding diagnostic text.
+      compact.keepAliveIncident = { attempts, exhausted, lastAttemptAt };
+    }
     // #3513: only a served observation; its time says when it was last seen.
     if (n.remoteControl) compact.remoteControl = { sessionId: n.remoteControl.sessionId, observedAt: n.remoteControl.observedAt };
     // The served identity evidence (verdict, reason, observation time) and the registry's recorded
