@@ -221,7 +221,7 @@ export class CommunityHarnessRuntimeAdapter implements RuntimeAdapter {
         // successor takes its own reserved one (a runner's grant names it), so its own hook posts count for it.
         const generation = authority?.generation ?? binding.launchGeneration;
         command = this.deps.seatLaunchEnvironment
-          ? await this.deps.seatLaunchEnvironment.command(session, preset.command, { runtime: this.runtime, nodeId: binding.nodeId, launcherPrefix, ...(generation ? { generation } : {}),
+          ? await this.deps.seatLaunchEnvironment.command(session, preset.command, { runtime: this.runtime, cwd: binding.cwd, nodeId: binding.nodeId, launcherPrefix, ...(generation ? { generation } : {}),
             ...(binding.launchWrapper?.length ? { failClosed: true, ...(!preset.runner ? { launchWrapper: binding.launchWrapper } : {}) } : {}) })
           : launcherPrefix + preset.command;
       } catch (error) {
@@ -293,7 +293,7 @@ export class CommunityHarnessRuntimeAdapter implements RuntimeAdapter {
     let command: string;
     try {
       command = this.deps.seatLaunchEnvironment
-        ? await this.deps.seatLaunchEnvironment.command(session, preset, { runtime: this.runtime, nodeId: binding.nodeId, launcherPrefix,
+        ? await this.deps.seatLaunchEnvironment.command(session, preset, { runtime: this.runtime, cwd: binding.cwd, nodeId: binding.nodeId, launcherPrefix,
           ...(binding.launchGeneration ? { generation: binding.launchGeneration } : {}),
           ...(binding.launchWrapper?.length ? { launchWrapper: binding.launchWrapper, failClosed: true } : {}) })
         : launcherPrefix + preset;
