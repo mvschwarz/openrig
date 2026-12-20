@@ -1,6 +1,6 @@
 // Work lands in its place by default (work-scope.ts): a row created with no mission or slice of its own takes the scope of the row it
 // answers, else of its creator's unambiguous work in progress; explicit tags win; nothing is invented; the create says what it took.
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -193,6 +193,15 @@ describe("a row still in no mission: queue.scope", () => {
     expect((await f.create({ tags: ["cross-host"] })).status).toBe(422);
     // A create another host forwarded here took its sender's place there: not refused here.
     expect((await f.create({ tags: ["cross-host"] }, ME, true)).status).toBe(201);
+  });
+
+  it("require never refuses a person's own row, by the registry too: a registered person at a seat-shaped address", async () => {
+    const f = fixture({ "queue.scope": "require" });
+    const person = "mina-desk@starter";                                   // seat-shaped: only the registry knows it's a person
+    expect((await f.create({}, person)).status).toBe(422);
+    const real = f.repo.isPersonAddress.bind(f.repo);
+    vi.spyOn(f.repo, "isPersonAddress").mockImplementation((a: string) => a === person || real(a));
+    expect((await f.create({}, person)).status).toBe(201);
   });
 
   it("require never refuses a retry of a row already stored, whatever the creator's work is now", async () => {
