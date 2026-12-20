@@ -3054,15 +3054,18 @@ export class ClaudeCompactionEnforcer {
       path.join(this.openrigHome, "compaction", "preparation", key),
     ]);
     let newest: { file: string; record: CompactionRecord } | null = null;
+    // #5053: the newest attempt that ended unconfirmed with its late-report watch still open.
+    let owedWatch: { file: string; record: CompactionRecord } | null = null;
     for (const dir of dirs) {
       let entries: string[];
       try { entries = fs.readdirSync(dir); } catch { continue; }
       for (const entry of entries) {
         const file = path.join(dir, entry, COMPACTION_RECORD_FILE);
         const record = readCompactionRecord(file);
-        if (record && record.session === session && record.attemptId === entry && (!newest || record.updatedAt > newest.record.updatedAt)) {
-          newest = { file, record };
-        }
+        if (!record || record.session !== session || record.attemptId !== entry) continue;
+        if (!newest || record.updatedAt > newest.record.updatedAt) newest = { file, record };
+        if (record.phase === "ended" && record.reason === "no_compact_boundary" && record.lateSignalWatchUntil !== undefined
+          && this.now() < record.lateSignalWatchUntil && (!owedWatch || record.updatedAt > owedWatch.record.updatedAt)) owedWatch = { file, record };
       }
     }
     if (!newest) return;
@@ -3077,6 +3080,12 @@ export class ClaudeCompactionEnforcer {
       this.noticeDebtEnded({ sessionName: session, reason: "occupant_replaced", occupantGeneration: record.occupantGeneration,
         observedGeneration: { live, when: "restart" } });
       return;
+    }
+    // #5053: a newer attempt that never wrote its /compact doesn't end an older attempt's owed late watch (a /compact it wrote
+    // would, as in memory), so the older one is picked up beside it, held back while the newer one is under way.
+    if (owedWatch && owedWatch !== newest && record.compactWriteAt === undefined && owedWatch.record.occupantGeneration !== null) {
+      if (live === owedWatch.record.occupantGeneration) this.recoverUnconfirmed(session, owedWatch);
+      else if (live === null) this.deferredUnconfirmed.set(session, owedWatch);
     }
     if (record.phase === "done") {
       // #3389: a sequence that went ahead without the seat's report still owes one more if the report comes late.
