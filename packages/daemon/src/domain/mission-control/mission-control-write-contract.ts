@@ -54,7 +54,7 @@ import {
 } from "./mission-control-action-log.js";
 import { isHumanSeatSessionRef } from "../session-name.js";
 import { humanAnswerText, formatHumanAnswers, unansweredQuestions, type HumanAnswers } from "@openrig/work-rules/human-questions";
-import { nativeAnswerReach, nativeAskPastWindow, nativePermissionHook, plainYesOrNo, runnerPermissionOrigin } from "../runner-permissions.js";
+import { nativeAnswerReach, nativeAskPastWindow, nativePermissionHook, nativeWordsQitemId, plainYesOrNo, runnerPermissionOrigin, WORDS_PASSED_NOTE } from "../runner-permissions.js";
 import { isHostPairingAsk } from "../hosts/pairing-ask.js";
 
 /** The terminal's act, which names no responder: the generic human seat the web UI also records, read as explicitly
@@ -152,7 +152,9 @@ export interface MissionControlActionResult {
   auditedAt: string;
   /** For `answer`: recorded with questions still open, or answered (returned to the asker, and the ask closed). */
   /** unplaced: the person's words went back to the asker without going under a question, and no answer changed (#3556). */
-  answer?: { outcome: "recorded" | "answered"; unanswered: string[]; message?: string; unplaced?: true;
+  /** judging: the person's own words on a seat's permission prompt went to their conversation's agent to judge; they allowed
+   *  or denied nothing themselves. */
+  answer?: { outcome: "recorded" | "answered"; unanswered: string[]; message?: string; unplaced?: true; judging?: true; notNotified?: true;
     /** kept: the asker's rig isn't known here, so the unplaced words are kept on the ask, not delivered. */
     kept?: true };
   /** With expectedRevision only: the decision's revision as saved. */
@@ -214,8 +216,15 @@ export class MissionControlWriteContract {
         : this.actionLog.listForQitem(input.qitemId, 1)[0];
       // The caller's own committed operation retried after an uncertain result: answered from its record, nothing written.
       if (operation && last?.auditNotes?.operation === operation) {
+        // The person's own words on a seat's permission prompt, passed to their conversation's agent to judge: the retry says so
+        // again (judging), so it never reads as a decision.
+        // Its receipt is the first answer's, from what Core recorded: the words' row, and whether its agent was notified.
+        const judging = input.verb === "answer" && nativePermissionHook(item) !== null
+          && this.queueRepo.closingTransition(item.qitemId, item.state)?.transitionNote?.startsWith(WORDS_PASSED_NOTE) === true;
+        const delivered = judging ? nativeWordsQitemId(item.qitemId) : null;
         return { actionId: last.actionId, verb: input.verb, qitemId: input.qitemId, closedQitem: item, createdQitemId: null,
-          notifyAttempted: false, notifyResult: null, auditedAt: last.actedAt, reconciled: true, decisionRevision: current! };
+          notifyAttempted: false, notifyResult: null, auditedAt: last.actedAt, reconciled: true, decisionRevision: current!,
+          ...(delivered ? { answer: wordsPassedAnswer(delivered, this.queueRepo.wakeNotRetained(delivered)) } : {}) };
       }
       const withoutOwnReply =
         operation && input.verb === "answer"
@@ -1021,7 +1030,8 @@ export class MissionControlWriteContract {
   /**
    * The person's own answer, from Needs you, to a seat's own permission prompt sent to their conversation: one of the offered
    * options, or a plain yes or no in words, recorded as theirs (as a chosen person's own answer is), so the seat's permission
-   * hook takes it. Other words aren't decided here: the conversation's agent judges whether the exact action meets them. A
+   * hook takes it. Other words aren't decided here: they're recorded as the person's answer and go to the conversation's
+   * agent as their message (passNativeWords), which judges whether the exact action meets them; they never allow or deny it. A
    * prompt that ended (answered or ended in the seat's terminal, or past its window, or its seat restarted) is refused with
    * `prompt_ended`, so the person can be sent to the terminal; one already answered says where and when.
    */
@@ -1058,11 +1068,7 @@ export class MissionControlWriteContract {
       choice = { optionId: input.optionId };
       shown = formatHumanAnswers([question], { [question.id]: input.optionId }).join("\n");
     } else if (words) {
-      if (!plainYesOrNo(words)) {
-        throw new MissionControlWriteContractError("answer_not_recorded",
-          `Only one of its options, or a plain yes or no, answers ${ask.sourceSession}'s prompt from here. Tell your conversation with the team anything else: its agent judges whether this exact action meets your words. Nothing was recorded or sent.`,
-          { qitemId: input.qitemId, reason: "words_need_judging", askedIn: "conversation" });
-      }
+      if (!plainYesOrNo(words)) return this.passNativeWords(input, ask, words);
       choice = { text: words };
       shown = words;
     } else {
@@ -1085,6 +1091,35 @@ export class MissionControlWriteContract {
         if (now?.state === "canceled") return this.answerNativeConversationPrompt(input, now);
         throw (now && this.alreadyAnswered(now))
           ?? new MissionControlWriteContractError("qitem_already_terminal", `${err.message} Nothing was recorded or sent.`, { qitemId: ask.qitemId });
+      }
+      throw err;
+    }
+  }
+
+  /** The person's own words on a seat's permission prompt in their conversation, neither one of its options nor a plain yes or
+   *  no: recorded as their answer, and delivered to the conversation's agent as their message to judge and decide on, or to ask
+   *  them back about. Nothing is allowed or denied by the words themselves: the seat's hook keeps waiting for that decision. */
+  private passNativeWords(input: MissionControlActionInput, ask: QueueItem, words: string): MissionControlActionResult {
+    const before = snapshotQitem(ask);
+    try {
+      return this.withWakesAfterCommit((register, afterCommit) => {
+        const passed = this.queueRepo.passNativeWordsToConversation({ qitemId: ask.qitemId, actorSession: input.actorSession, words,
+          expectState: ask.state, identityProvenance: input.identityProvenance ?? null, nudge: input.notify }, { register, afterCommit });
+        // Queued either way; when the agent's wake couldn't be kept (its held messages are full), it wasn't notified, and the
+        // receipt says that rather than that the agent has the words.
+        return this.recordAnswer(input, before, words, wordsPassedAnswer(passed.deliveredQitemId, passed.wakeNotRetained),
+          passed.deliveredQitemId, undefined, register);
+      });
+    } catch (err) {
+      // The conversation or the seat's terminal answered meanwhile: say where and when, or that the prompt ended.
+      if (err instanceof QueueRepositoryError && (err.code === "qitem_already_terminal" || err.code === "qitem_state_changed")) {
+        const now = this.queueRepo.getById(ask.qitemId);
+        if (now?.state === "canceled") return this.answerNativeConversationPrompt(input, now);
+        throw (now && this.alreadyAnswered(now))
+          ?? new MissionControlWriteContractError("qitem_already_terminal", `${err.message} Nothing was recorded or sent.`, { qitemId: ask.qitemId });
+      }
+      if (err instanceof QueueRepositoryError && err.code === "answer_not_placed") {
+        throw new MissionControlWriteContractError("answer_not_recorded", `${err.message} Nothing was sent.`, { qitemId: ask.qitemId, reason: "answer_not_placed" });
       }
       throw err;
     }
@@ -1440,6 +1475,16 @@ function verbToClosure(input: MissionControlActionInput): ClosureMapping {
         "answer verb should have been routed to answerAsk",
       );
   }
+}
+
+/** The answer for the person's own words on a seat's permission prompt, passed to their conversation's agent to judge (queued as
+ *  `deliveredQitemId`): the first answer and a retry Core reconciles from its record say the same, including when that agent's wake
+ *  couldn't be kept (its held messages were full), so it wasn't notified. */
+function wordsPassedAnswer(deliveredQitemId: string, wakeNotRetained: boolean): NonNullable<MissionControlActionResult["answer"]> {
+  return { outcome: "answered", unanswered: [], judging: true, ...(wakeNotRetained ? { notNotified: true as const } : {}),
+    message: wakeNotRetained
+      ? `Your words were recorded and queued for your conversation with the team as ${deliveredQitemId}, but its agent wasn't notified: too many messages are already waiting for it. Your words alone allowed or denied nothing.`
+      : `Your words went to your conversation with the team as ${deliveredQitemId}. Its agent judges whether this exact action meets them, then allows or denies it, or asks you back. Your words alone allowed or denied nothing.` };
 }
 
 /** What became of a person's answer on a runner's permission request: handed to the receiving agent, or kept (the
