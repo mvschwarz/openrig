@@ -156,7 +156,9 @@ async function applyEffect(client: Client, d: Stored, binding: Binding & { lease
     `- **Hints:** type ${s.hintType ?? "none"}, urgency ${s.hintUrgency ?? "none"}, destination ${s.hintDestination ?? "none"}, tags ${(s.hintTags ?? []).join(", ") || "none"}.`,
     `- **Routed by:** ${intake} with typed decisions (template ${d.templateDigest.slice(0, 19)}, model ${model}). If it's misrouted, hand it off with the usual queue verbs.`].join("\n");
   const created = await client.post(`/api/queue/create`, { classificationBinding, qitemId: d.effect.qitemId, destinationSession: d.effect.destination, body,
-    summary: `Stream observation from ${s.sourceSession}: ${firstLine(s.body)}`.slice(0, 200), tags: ["stream-routed", `stream:${d.streamItemId}`], priority: "routine" });
+    summary: `Stream observation from ${s.sourceSession}: ${firstLine(s.body)}`.slice(0, 200), tags: ["stream-routed", `stream:${d.streamItemId}`], priority: "routine",
+    // A routed observation is the intake's to place, never the intake's own work: no place inherited, and never refused for having none.
+    noScope: "a routed stream observation" });
   checkFence(created);
   if (created.status === 409) return reconcile(`queue create refused the derived id (${(created.data as { error?: string })?.error ?? "conflict"})`);
   if (created.status >= 400) throw Error(`queue create HTTP ${created.status}`);

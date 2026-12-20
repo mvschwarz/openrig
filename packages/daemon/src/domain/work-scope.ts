@@ -27,6 +27,13 @@ const KEYS = ["project", "mission", "slice"] as const;
 
 /** The history line a row created with `--no-scope "<reason>"` carries: the reason it belongs to no mission. */
 export const NO_SCOPE_NOTE_PREFIX = "no scope: ";
+/** The tag such a row carries, so a list read (Studio, an Advisor's offer to file, a health reading) tells it from a row nobody placed. */
+export const NO_SCOPE_TAG = "scope:none";
+/** A project, mission or slice value OpenRig repeats back as a place or puts in a command: a name, nothing else (rig queue file's shape).
+ *  A value outside it is never inherited, offered or written into a command. */
+export const PLACE_VALUE = /^[A-Za-z0-9][\w.-]{0,79}$/;
+/** A scope whose every value is a plain name. */
+const plain = (s: Scope) => (["project", "mission", "slice"] as const).every((k) => s[k] === null || PLACE_VALUE.test(s[k]!));
 /** The longest reason kept. */
 export const NO_SCOPE_REASON_MAX_CHARS = 200;
 
@@ -56,7 +63,8 @@ function tagsFor(scope: Scope, given: Scope, withSlice: boolean): string[] {
 export function inheritedScope(db: Database.Database, holder: string, opts: { tags?: readonly unknown[] | null; replyTo?: string | null } = {}): InheritedScope | null {
   const given = scopeOf(opts.tags);
   if (given === "conflict" || given.mission || given.slice) return null;
-  const fits = (s: Scope) => !!s.mission && (!given.project || !s.project || s.project === given.project);
+  // A project given alone takes a place only from work in that same project.
+  const fits = (s: Scope) => !!s.mission && plain(s) && (!given.project || s.project === given.project);
   try {
     if (typeof opts.replyTo === "string" && opts.replyTo) {
       const row = db.prepare("SELECT tags FROM queue_items WHERE qitem_id = ?").get(opts.replyTo) as { tags: string | null } | undefined;
@@ -68,7 +76,8 @@ export function inheritedScope(db: Database.Database, holder: string, opts: { ta
     const scoped: Array<{ id: string; scope: Scope }> = [];
     for (const r of rows) {
       const s = scopeOf(parse(r.tags));
-      if (s === "conflict") return null;                    // a row naming two missions: its creator's work is ambiguous
+      // A row naming two missions (filed twice, say) or a place that isn't a plain name says nothing either way: skipped, never blocking.
+      if (s === "conflict" || !plain(s)) continue;
       if (s.mission) scoped.push({ id: r.qitem_id, scope: s });
     }
     if (!scoped.length) return null;
@@ -111,7 +120,7 @@ export function ownedServices(missionsRoot: string | null, holder: string, proje
   const out: ScopeChoice[] = [];
   try {
     for (const entry of fs.readdirSync(missionsRoot, { withFileTypes: true }).slice(0, 500)) {
-      if (!entry.isDirectory()) continue;
+      if (!entry.isDirectory() || !PLACE_VALUE.test(entry.name)) continue;
       let raw: string;
       try { raw = fs.readFileSync(path.join(missionsRoot, entry.name, "SPEC.md"), "utf8").slice(0, 8_000); } catch { continue; }
       const front = /^---\s*\n([\s\S]*?)\r?\n---/.exec(raw)?.[1];
@@ -130,7 +139,7 @@ export function ownedServices(missionsRoot: string | null, holder: string, proje
 export function scopeChoices(db: Database.Database, holder: string, opts: { replyTo?: string | null; services?: ScopeChoice[] } = {}): ScopeChoice[] {
   const out: ScopeChoice[] = [];
   const add = (c: ScopeChoice) => { if (!out.some((o) => o.mission === c.mission && o.slice === c.slice)) out.push(c); };
-  const scoped = (tags: string | null) => { const s = scopeOf(parse(tags)); return s !== "conflict" && s.mission ? s : null; };
+  const scoped = (tags: string | null) => { const s = scopeOf(parse(tags)); return s !== "conflict" && s.mission && plain(s) ? s : null; };
   try {
     if (typeof opts.replyTo === "string" && opts.replyTo) {
       const row = db.prepare("SELECT tags FROM queue_items WHERE qitem_id = ?").get(opts.replyTo) as { tags: string | null } | undefined;
@@ -141,26 +150,30 @@ export function scopeChoices(db: Database.Database, holder: string, opts: { repl
       .all(holder) as Array<{ qitem_id: string; tags: string | null }>;
     for (const r of rows) { const s = scoped(r.tags); if (s) add({ project: s.project, mission: s.mission!, slice: s.slice, why: "work", from: r.qitem_id }); }
   } catch { /* an unreadable queue offers what it has */ }
-  for (const c of opts.services ?? []) add(c);
+  for (const c of opts.services ?? []) if (plain(c)) add(c);
   return out.slice(0, CHOICES_SHOWN);
 }
 
-const whyWords = (c: ScopeChoice) => c.why === "reply" ? "the request it answers" : c.why === "service" ? "a service you own" : `your work on ${c.from}`;
+/** Why a place is offered. `who`: whose context it came from, when the reader isn't that creator (the receiver's notice). */
+const whyWords = (c: ScopeChoice, who: string | null = null) => c.why === "reply" ? "the request it answers"
+  : c.why === "service" ? (who ? `a service ${who} owns` : "a service you own") : `${who ? `${who}'s` : "your"} work on ${c.from}`;
 
 /** The reminder a create answers with when the row landed in no mission and there are real places to offer, with the exact command that
- *  files it there. Null when there's nothing useful to say. */
-export function unfiledWords(qitemId: string, choices: ScopeChoice[]): string | null {
+ *  files it there. Null when there's nothing useful to say. `who` names the creator for a reader who isn't it (the receiver's notice). */
+export function unfiledWords(qitemId: string, choices: ScopeChoice[], who: string | null = null): string | null {
+  choices = choices.filter(plain);
   if (!choices.length) return null;
   const cmd = (c: ScopeChoice) => `rig queue tag ${qitemId} ${[...(c.project ? [`project:${c.project}`] : []), `mission:${c.mission}`, ...(c.slice ? [`slice:${c.slice}`] : [])]
     .map((t) => `--add ${t}`).join(" ")}`;
   const [first, ...rest] = choices;
-  return `Not in a mission yet. To file it with ${whyWords(first!)}: ${cmd(first!)}`
-    + rest.map((c) => `; with ${whyWords(c)}: ${cmd(c)}`).join("") + ".";
+  return `Not in a mission yet. To file it with ${whyWords(first!, who)}: ${cmd(first!)}`
+    + rest.map((c) => `; with ${whyWords(c, who)}: ${cmd(c)}`).join("") + ".";
 }
 
 /** Why a create was refused under queue.scope require, with the places it could go as create flags, and the way out. */
 export function scopeRequiredWords(choices: ScopeChoice[]): string {
-  const flags = (c: ScopeChoice) => [`--mission ${c.mission}`, ...(c.slice ? [`--slice ${c.slice}`] : [])].join(" ");
+  choices = choices.filter(plain);
+  const flags = (c: ScopeChoice) => [`--mission ${c.mission}`, ...(c.slice ? [`--slice ${c.slice}`] : []), ...(c.project ? [`--tags project:${c.project}`] : [])].join(" ");
   const offer = choices.length
     ? `File it with ${choices.map((c) => `${whyWords(c)}: ${flags(c)}`).join("; or ")}`
     : "Give it a place with --mission <id> (and --slice <id>)";

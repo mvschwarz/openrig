@@ -24,8 +24,8 @@ import { parseSessionName, isHumanSeatSessionRef } from "../domain/session-name.
 import { requireSenderIdentity, resolveRecordedProvenance, resolveRecordedIdentity, ORIGIN_UNKNOWN_HEADER, SENDER_IDENTITY_HEADER, RELAY_HEADER, MINTED_BY_HEADER, IDENTITY_PROVENANCE_HEADER, transportSenderSession, canonicalSenderSession, evidenceRefRootsFrom, fromLocalClient, fromLocalCaller } from "./require-sender-identity.js";
 import { conversationIssuedAddress, heldWorkReturnRoute, inheritedReturnRoute, isConversationKeyTag, issuedReturnAddress, isRouteAddress, ownAddressRouteMessage, RETURN_ROUTE_BASES, RETURN_ROUTE_NOT_CARRIED, RETURN_ROUTE_NOT_CARRIED_TAG, RETURN_ROUTE_NOTE_PREFIX,
   RETURN_ROUTE_OWN_ADDRESS, routeIsPersonMessage, routeNotCarriedMessage, splitRoute, type ReturnRouteBasis } from "../domain/return-route.js";
-import { inheritedScope, inheritedScopeWords, NO_SCOPE_REASON_MAX_CHARS, ownedServices, scopeChoices, scopeModeOf, scopeRequiredWords, unfiledWords,
-  type ScopeChoice } from "../domain/work-scope.js";
+import { inheritedScope, inheritedScopeWords, NO_SCOPE_REASON_MAX_CHARS, NO_SCOPE_TAG, ownedServices, scopeChoices, scopeModeOf, scopeOf, scopeRequiredWords,
+  unfiledWords, type ScopeChoice } from "../domain/work-scope.js";
 import { hostname as osHostname } from "node:os";
 import type { InboxHandler } from "../domain/inbox-handler.js";
 import { InboxHandlerError } from "../domain/inbox-handler.js";
@@ -1450,14 +1450,24 @@ export function queueRoutes(opts: {
     if (body.noScope !== undefined && (!noScope || Array.from(noScope).length > NO_SCOPE_REASON_MAX_CHARS)) {
       return c.json({ error: "no_scope_reason", message: `--no-scope needs a short reason (1 to ${NO_SCOPE_REASON_MAX_CHARS} characters): why this request belongs to no mission.` }, 400);
     }
-    const forwardedHere = (body.tags ?? []).includes(CROSS_HOST_TAG);
+    const given = scopeOf(body.tags ?? []);
+    if (noScope && given !== "conflict" && (given.mission || given.slice)) {
+      return c.json({ error: "no_scope_with_place", message: "--no-scope says this request belongs to no mission, but it names one. Give one or the other." }, 400);
+    }
+    // Forwarded here by another host, which took the sender's place there: the cross-host tag, from a relay or a remote client (a local
+    // caller naming the tag itself is still this host's own create).
+    const forwardedHere = (body.tags ?? []).includes(CROSS_HOST_TAG) && (!!c.req.header(RELAY_HEADER)?.trim() || !fromLocalClient(c));
     const replyToId = typeof body.replyTo === "string" ? body.replyTo : null;
-    const scopeInherited = noScope || forwardedHere ? null : inheritedScope(getRepo(c).db, sourceSession, { tags: body.tags ?? [], replyTo: replyToId });
+    // A retry of a row this host already stores creates nothing: it's answered as it always was, with no new place and no refusal.
+    const storedRetry = typeof body.qitemId === "string" && !!getRepo(c).getById(body.qitemId);
+    const scopeInherited = noScope || forwardedHere || storedRetry ? null : inheritedScope(getRepo(c).db, sourceSession, { tags: body.tags ?? [], replyTo: replyToId });
     if (scopeInherited) body.tags = [...(body.tags ?? []), ...scopeInherited.tags];
+    // In no mission on purpose: a visible mark beside the reason in its history, so a list read tells it from a row nobody placed.
+    if (noScope && !(body.tags ?? []).includes(NO_SCOPE_TAG)) body.tags = [...(body.tags ?? []), NO_SCOPE_TAG];
     // Still in no mission: queue.scope says whether to remind (the default), require one, or say nothing. The places offered come from
     // the creator's real context, so nothing is offered when there's nothing real to offer.
     const scopeMode = scopeModeOf((c.get("settingsStore" as never) as SettingsStore | undefined)?.resolveOne("queue.scope").value);
-    const unfiled = !noScope && !forwardedHere && scopeMode !== "off"
+    const unfiled = !noScope && !forwardedHere && !storedRetry && scopeMode !== "off"
       && !(body.tags ?? []).flatMap((t) => typeof t === "string" ? t.split(",") : []).some((t) => /^mission:\S/.test(t.trim()));
     let choices: ScopeChoice[] = [];
     if (unfiled) {
@@ -1479,9 +1489,10 @@ export function queueRoutes(opts: {
     // branch is a no-op without hostId).
     const refusal = createInputRefusal(c, sourceSession, body);
     if (refusal) return refusal;
-    // queue.scope require: an agent's request in no mission is refused with where it could go and the one-line way out (--no-scope), so
-    // it's never stuck mid-job. A person's own request is never refused for it.
-    if (unfiled && scopeMode === "require" && !isHumanSeatSessionRef(sourceSession)) {
+    // queue.scope require: an agent's new request in no mission is refused with where it could go and the one-line way out (--no-scope),
+    // so it's never stuck mid-job. A person's own request (any address of theirs, by the registry) is never refused for it.
+    const personSource = isHumanSeatSessionRef(sourceSession) || (() => { try { return getRepo(c).isPersonAddress(sourceSession); } catch { return false; } })();
+    if (unfiled && scopeMode === "require" && !personSource) {
       return c.json({ error: "scope_required", message: scopeRequiredWords(choices), choices }, 422);
     }
     const recorded = resolveQueueWriterIdentity(c, identity);

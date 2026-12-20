@@ -4207,7 +4207,7 @@ export class QueueRepository {
           // preserving ordinary create's existing acceptance of the task.
           // The receiver's notice says where the row was filed, or where it could go when it's in no mission yet.
           const scopeLine = input.scopeInherited ? inheritedScopeWords(input.scopeInherited)
-            : input.scopeChoices?.length ? unfiledWords(created.qitemId, input.scopeChoices.slice(0, 2)) : null;
+            : input.scopeChoices?.length ? unfiledWords(created.qitemId, input.scopeChoices.slice(0, 2), input.sourceSession) : null;
           this.db.transaction(() => this.stageWakeIntent(created.qitemId, wakeFrom, input.destinationSession, sideEffectProvenance(input.identityProvenance), input.nudge, input.wakeTrigger, scopeLine))();
           wakeStaged = true;
         } catch (err) {

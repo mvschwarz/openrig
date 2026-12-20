@@ -1963,6 +1963,13 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
       // --tags mission:X yields one mission:X tag.
       const fromTagsArg = opts.tags ? opts.tags.split(",").map((s) => s.trim()).filter(Boolean) : [];
       const fromFlags: string[] = [];
+      // A service is a mission: --service and a different --mission would file one row under two.
+      if (opts.service && opts.mission && opts.service !== opts.mission) {
+        console.error("--service is a mission: give --service or --mission, not two different ones."); process.exitCode = 1; return;
+      }
+      if (typeof opts.scope === "string" && (opts.mission || opts.service || opts.slice)) {
+        console.error("--no-scope says this request belongs to no mission: give it or a place (--mission, --service, --slice), not both."); process.exitCode = 1; return;
+      }
       if (opts.mission) fromFlags.push(`mission:${opts.mission}`);
       // A service is a mission (workshape: service): --service files the row under it the same way.
       if (opts.service) fromFlags.push(`mission:${opts.service}`);
