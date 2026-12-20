@@ -990,12 +990,22 @@ function cancelledAfterCompact(record: CompactionRecord): boolean {
   return record.phase === "ended" && record.reason === "compaction_cancelled" && compactSubmittedIn(record);
 }
 
-/** Which of two attempt records began later: by `startedAt` when both record it and they differ, else by `updatedAt` (older
- *  records have no start; two attempts can start in the same millisecond, and the replacement is usually written last). While
- *  the start times differ, a later write to an older attempt's record, such as its late watch taking a transcript path, never
- *  makes it the newer. With equal starts the later write wins, and with equal writes too neither is later, so the directory
- *  listing decides. */
+/** Whether attempt a was admitted after attempt b, by their written-once admission orders. Undefined when either has none (an
+ *  older daemon's record), for the caller's wall-clock fallback. A clock that steps back never reorders two records that have one. */
+function admittedLater(a: CompactionRecord, b: CompactionRecord): boolean | undefined {
+  return a.admittedOrder !== undefined && b.admittedOrder !== undefined && a.admittedOrder !== b.admittedOrder
+    ? a.admittedOrder > b.admittedOrder
+    : undefined;
+}
+
+/** Which of two attempt records began later: by their admission orders when both have one, else (an older daemon's record) by
+ *  `startedAt` when both record it and they differ, else by `updatedAt` (older records have no start; two attempts can start in
+ *  the same millisecond, and the replacement is usually written last). While the start times differ, a later write to an older
+ *  attempt's record, such as its late watch taking a transcript path, never makes it the newer. With equal starts the later write
+ *  wins, and with equal writes too neither is later, so the directory listing decides. */
 function startedLater(a: CompactionRecord, b: CompactionRecord): boolean {
+  const byOrder = admittedLater(a, b);
+  if (byOrder !== undefined) return byOrder;
   const start = (r: CompactionRecord) => (typeof r.startedAt === "number" && Number.isFinite(r.startedAt) ? r.startedAt : undefined);
   const sa = start(a), sb = start(b);
   return sa !== undefined && sb !== undefined && sa !== sb ? sa > sb : a.updatedAt > b.updatedAt;
@@ -3147,7 +3157,8 @@ export class ClaudeCompactionEnforcer {
         if (!newest || startedLater(record, newest.record)) newest = { file, record };
         if (cancelledAfterCompact(record) && (!cancelStop || startedLater(record, cancelStop.record))) cancelStop = { file, record };
         if (record.phase === "ended" && record.reason === "no_compact_boundary" && record.lateSignalWatchUntil !== undefined
-          && this.now() < record.lateSignalWatchUntil && (!owedWatch || record.updatedAt > owedWatch.record.updatedAt)) owedWatch = { file, record };
+          && this.now() < record.lateSignalWatchUntil
+          && (!owedWatch || (admittedLater(record, owedWatch.record) ?? record.updatedAt > owedWatch.record.updatedAt))) owedWatch = { file, record };
       }
     }
     if (!newest) return;
@@ -3166,11 +3177,12 @@ export class ClaudeCompactionEnforcer {
     // #5053: an older attempt's owed late watch survives newer attempts that never wrote their /compact, so it's picked up beside
     // the newest record, held back while one is under way. A later attempt's /compact that its record shows submitted
     // (compactSubmittedIn) ended it, as in memory. A write time alone isn't that: it's saved before the write, and stays when the
-    // write sent nothing, so when a record can't tell, the owed watch stays.
+    // write sent nothing, so when a record can't tell, the owed watch stays. "Later" is by admission order when both records have
+    // one, since an attempt's /compact is written before the next attempt is admitted; an older daemon's record compares write times.
     const owedWriteAt = owedWatch?.record.compactWriteAt;
     const endedByLaterCompact = owedWriteAt === undefined
-      || seen.some((other) => other !== owedWatch!.record && compactSubmittedIn(other)
-        && other.compactWriteAt !== undefined && other.compactWriteAt > owedWriteAt);
+      || seen.some((other) => other !== owedWatch!.record && compactSubmittedIn(other) && other.compactWriteAt !== undefined
+        && (admittedLater(other, owedWatch!.record) ?? other.compactWriteAt > owedWriteAt));
     if (owedWatch && owedWatch !== newest && !endedByLaterCompact && owedWatch.record.occupantGeneration !== null) {
       if (live === owedWatch.record.occupantGeneration) this.recoverUnconfirmed(session, owedWatch);
       else if (live === null) this.deferredUnconfirmed.set(session, owedWatch);
@@ -3202,8 +3214,10 @@ export class ClaudeCompactionEnforcer {
         else if (live === null) this.deferredUnconfirmed.set(session, newest);
       }
       // An operator's cancel of a /compact that was sent stays a stop on automatic preparation across a restart, as in memory,
-      // with no time limit: only an explicit request replaces it. For this occupant it's put back now; one that can't be read
-      // yet is held, as above, and another occupant isn't bound by it.
+      // with no time limit: only an explicit request replaces it. Between records that have admission orders, the newest is
+      // chosen by them (startedLater), so when it's the cancelled one, nothing was admitted after its cancel, whatever the clock
+      // read. For this occupant it's put back now; one that can't be read yet is held, as above, and another occupant isn't
+      // bound by it.
       if (cancelledAfterCompact(record) && record.occupantGeneration !== null) {
         if (live === record.occupantGeneration) this.holdCancelledAttempt(session, record);
         else if (live === null) this.deferredUnconfirmed.set(session, newest);

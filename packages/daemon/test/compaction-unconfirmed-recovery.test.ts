@@ -533,6 +533,77 @@ it.each([
   }
 });
 
+// A clock that steps back between a cancel and an explicit request doesn't reorder them: after a restart, the newest attempt and
+// the stop are read by their written-once orders, not by their wall-clock times.
+it.each([
+  ['an explicit request admitted after the cancel replaces the stop', true],
+  ['a cancel after an explicit request still stops it', false],
+] as const)('with the clock stepped back to before the cancelled attempt began, %s, after a restart', async (_case, requestLater) => {
+  const f = fixture(); const e = await ended(f);
+  const began: number = recordOf(e).startedAt;
+  f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT * 3);
+  const request = () => {
+    const r = e.startManualCompact(conv, {operatorInitiated: true});
+    expect(r).toHaveProperty('attemptId');
+    if ('completion' in r) void Promise.resolve(r.completion).catch(() => {});
+    stopBeforeSending(e);
+  };
+  const stepBack = () => f.advance(began - 1_000 - f.now());
+  if (requestLater) { e.cancelPreparation(seat); stepBack(); request(); } else { request(); stepBack(); e.cancelPreparation(seat); }
+  expect(f.now()).toBeLessThan(began);
+  f.advance(RESTART_RECOVERY_WINDOW_MS_DEFAULT + 60_000);
+  const restarted = f.daemon();
+  const sent = f.writes.length;
+  // Red before this change, for the request after the cancel: the cancelled attempt began later by the clock, so it was read
+  // as the newest and its stop came back.
+  await restarted.maybeAutoCompact(conv);
+  if (requestLater) expect(f.writes.length).toBeGreaterThan(sent);
+  else {
+    expect(f.writes.length).toBe(sent);
+    expect(restarted.getPreparationState(seat)).toMatchObject({status: 'stopped', reason: 'compaction_cancelled'});
+  }
+});
+
+/** A record as a clock running ahead wrote it: its wall-clock times moved later by ms, its written-once orders unchanged. */
+function writtenAhead(file: string, ms: number) {
+  const r = JSON.parse(readFileSync(file, 'utf8'));
+  for (const k of ['startedAt', 'updatedAt', 'compactWriteAt', 'endedAt', 'lateSignalWatchUntil']) if (typeof r[k] === 'number') r[k] += ms;
+  writeFileSync(file, JSON.stringify(r));
+}
+
+// The owed late watch is read by the same orders: when the older attempt's times read later than a later attempt's (its clock
+// ran ahead, then stepped back), the later attempt's /compact still ends the older watch, and a later unconfirmed attempt's own
+// watch is the one owed. The newest attempt, still preparing, is the one recovered.
+it.each([
+  ['finished', true], ['ended unconfirmed', false],
+] as const)('a restart reads an older watch by order when its clock ran ahead; the later attempt %s', async (_case, laterConfirmed) => {
+  const f = fixture(); const e = await ended(f);
+  const olderFile = recordFiles.get(e)!, older = recordOf(e).attemptId;
+  f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT * 2);
+  await e.maybeAutoCompact(conv); const later = completeMap(e); await e.maybeAutoCompact(conv);
+  expect(compacts(f)).toHaveLength(2);
+  if (laterConfirmed) {
+    report(f);
+    for (let i = 0; i < 6; i++) await tick(e);
+    expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
+    f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT * 2);
+    e.rearmAutomaticThreshold(seat);
+  } else {
+    f.advance(COMPACT_SIGNAL_WAIT_MS_DEFAULT); await tick(e);
+    expect(JSON.parse(readFileSync(join(dirname(later.mapPath), 'COMPACTION-STATE.json'), 'utf8'))).toMatchObject({phase: 'ended', reason: 'no_compact_boundary'});
+    f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT * 3);
+  }
+  await e.maybeAutoCompact(conv);
+  const newest = e.getPreparationState(seat)!;
+  expect(newest).toMatchObject({mode: 'automatic', status: 'waiting'});
+  expect([older, later.attemptId]).not.toContain(newest.attemptId);
+  writtenAhead(olderFile, 24 * 60 * 60_000);
+  const restarted = f.daemon(); await tick(restarted);
+  // Red before this change: the older attempt began later by the clock, so it was read as the newest and its watch came back.
+  expect(restarted.getPreparationState(seat)).toMatchObject({attemptId: newest.attemptId, mode: 'automatic'});
+  expect(restarted.getUnconfirmedCompaction(seat)?.attemptId ?? null).toBe(laterConfirmed ? null : later.attemptId);
+});
+
 // Two attempts that started in the same millisecond: the one written last, the replacement, is the newer. Here the newer one is
 // still preparing, so after a restart the older attempt's late report still owes nothing, as in memory.
 it('a restart reads the replacement as the newer attempt when both started in the same millisecond', async () => {
