@@ -176,7 +176,8 @@ export function searchHit(i, q) {
   const who = [i.asker, i.from, i.assignee].filter(Boolean).flatMap((w) => [w.name, w.address]);
   const hay = [i.reference?.ref, i.title, ...who, i.network?.from, i.machineName, i.ask?.detail, i.body, ...(i.ask?.questions ?? []).flatMap((x) => [x.question, ...(x.options ?? []).map((o) => o.label)])]
     .filter((x) => typeof x === "string").join("\n").toLowerCase();
-  return words.every((w) => hay.includes(w));
+  // Search accepts the same typed reference as a link or Go to a ref (pay-146, #PAY146).
+  return words.every((w) => hay.includes(w) || !!findRef([i], w));
 }
 
 /** The filters in an address (all optional; empty is All). @typedef {{ kind?: string, stream?: string, from?: string, q?: string, sort?: string, fresh?: boolean }} Filters */

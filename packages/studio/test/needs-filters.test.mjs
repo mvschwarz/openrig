@@ -37,7 +37,9 @@ test("New (24 h) is asked in the last day; search needs every word, across the r
   assert.ok(!isNew({ createdAt: new Date(NOW - 25 * 3600e3).toISOString() }, NOW));
   assert.ok(!isNew({ createdAt: null }, NOW), "no time: not new (never guessed)");
   const i = it("s", { title: "Turn on the refund rule", reference: { ref: "PAY-0146" }, ask: { intent: "decision", questions: [q1], detail: "The card processor asks first." } });
-  for (const q of ["refund", "pay-0146", "harbor-lead", "processor", "REFUND rule", "ship it", ""]) assert.ok(searchHit(i, q), q);
+  for (const q of ["refund", "pay-0146", "pay-146", "#PAY146", "#pay-146 refund", "harbor-lead", "processor", "REFUND rule", "ship it", ""]) assert.ok(searchHit(i, q), q);
+  assert.ok(!searchHit(i, "pay-147"), "a different reference never matches");
+  assert.ok(!searchHit(i, "#PAY146 stripe"), "a matching short reference still requires every other word");
   assert.ok(!searchHit(i, "refund stripe"), "every word must match");
 });
 
