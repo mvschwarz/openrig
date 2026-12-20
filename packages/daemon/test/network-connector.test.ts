@@ -4571,6 +4571,18 @@ describe("network connector", () => {
       expect(hub.creates).toBe(0);
     });
 
+    // A held request from before the address change keeps its held words when its binding ends: they already say how to send it
+    // again, so no binding-ended note replaces them or is added beside them.
+    it("a held request from before 0.8.2 keeps its held words when its binding ends", async () => {
+      const { b } = await beforeTheSwitch("req-held-ended");
+      await pass(b.id);
+      noteEndedBindingRequests(deps, bindings.get(b.id)!);
+      // Red before this change: the binding-ended words replaced the held words, and a note was added for them.
+      expect(request("req-held-ended")).toMatchObject({ last_error: heldNoted(b.id, "req-held-ended"), outcome: null });
+      expect(repo.listTransitions("req-held-ended").filter((t) => t.actorSession === OPENRIG_SENDER && !!t.transitionNote).map((t) => t.transitionNote))
+        .toEqual([heldWords(b.id, "req-held-ended")]);
+    });
+
     it("fifty held requests from before 0.8.2 never starve a later one: every request read goes to the back of the line, and a held one closed here settles", async () => {
       // The passes' clock, so which request has waited longest is set here.
       let clock = new Date("2020-01-01T00:00:00.000Z");

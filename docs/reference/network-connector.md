@@ -317,6 +317,12 @@ agent that takes the address later never receives it:
   that id only if the hub answers that it has none. If the hub can't answer, the outcome stays unknown and a later try
   asks again. The same id with a different request is refused
   (`request_id_reused`), and so is an id that already names another local item.
+- **A limit in 0.8.2: a create pushed to one of your hosts first.** A push records nothing here for the network. So when
+  a push's answer was lost or timed out, or the destination's routing changed so that a retry with the same id goes
+  through the network instead (for example, after the host's entry was removed), the network request can be a second
+  delivery of the same work. When a push's outcome is unknown, settle it with the original destination and the same id:
+  send the same create to the same host again, which answers with the item it already holds, or check that host. Don't
+  switch the route or use a new id to resolve it.
 - **The request is recorded here first,** as a local queue item from the seat to OpenRig, parked on the hub item
   (`external:network-request/<hub item>`). It's addressed to OpenRig rather than the seat, so the seat owes nothing on it
   and isn't reminded about it while it waits. Find it with `rig queue list --mine`.
@@ -360,8 +366,10 @@ never creates it again from its old peer name:
     (`request_id_reused`), and with the old name it's read again and stays held.
   - **That doesn't release a wait on the held request.** To retire it here, record it as replaced:
     `rig queue update <request-id> --state canceled --closure-reason superseded --closure-target <new-request-id>`. It
-    keeps its history, names the replacement, and isn't marked answered. A wait on it is woken, as for any local
-    cancellation, and nothing on the network is canceled.
+    keeps its history, names the replacement, and isn't marked answered. A wait blocked on its item is woken, as for any
+    local cancellation, and nothing on the network is canceled. A manual wait on an id read as a gate or a person (one
+    starting `fold:`, `auth:` or `external:`, or a person address; see the manual wait below) isn't woken by it: check
+    such a wait with `rig queue show` and release it yourself.
 - **Not found, but confirmed earlier:** its confirmation and saved id are kept, and it's checked again. It's never
   called unsent.
 

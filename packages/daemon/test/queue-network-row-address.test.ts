@@ -83,6 +83,8 @@ describe("the queue write route and the network address", () => {
   let forwarded: string[];
   /** A hosts.yaml that replaces `registry` once the next read has been answered, as another process rewriting it would. */
   let replacedAfterRead: HostRegistry | null;
+  /** The route reads the database too, for the runtime-switch custody check. */
+  let routeReadsDb: boolean;
 
   beforeEach(() => {
     setSelfHostId(SELF);
@@ -103,6 +105,7 @@ describe("the queue write route and the network address", () => {
     registryFailure = null;
     forwarded = [];
     replacedAfterRead = null;
+    routeReadsDb = false;
   });
   afterEach(() => {
     setSelfHostId(null);
@@ -118,6 +121,7 @@ describe("the queue write route and the network address", () => {
       set("eventBus", bus);
       set("networkHome", home);
       set("networkHubConnect", hub.connect);
+      if (routeReadsDb) set("db", db);
       set("hostRegistryLoader", () => {
         const read = registryFailure ?? { ok: true as const, registry };
         if (replacedAfterRead) { registry = replacedAfterRead; replacedAfterRead = null; }
@@ -454,6 +458,29 @@ describe("the queue write route and the network address", () => {
     // Red before: the forward read hosts.yaml again and resolved the location to the new entry, other.example.
     expect(res.status).toBe(201);
     expect(forwarded).toEqual([`${BOX_URL}/api/queue/create`]);
+    expect(hub.creates).toEqual([]);
+  });
+
+  // A runtime switch that commits while the hub's peer lookup waits holds the network create as it would have at the start:
+  // the custody check is made again where the request is recorded, and nothing is recorded or sent.
+  it("a seat's runtime switch that commits during the peer lookup holds the network create where it's recorded", async () => {
+    connect(SENDER);
+    routeReadsDb = true;
+    const node = (db.prepare("SELECT node_id FROM sessions WHERE session_name = ?").get(SENDER) as { node_id: string }).node_id;
+    hubAnswers((session) => ({ team: async () => {
+      db.prepare(`INSERT INTO seat_runtime_switches (id, node_id, canonical_session, staging_session, predecessor_pane, successor_pane,
+        predecessor_generation, successor_generation, from_runtime, to_runtime, phase, reason, plan_json, deadline_at, committed_at)
+        VALUES ('sw1', ?, ?, 'openrig-switch-sw1', '%0', '%5', 'gen-before', 'gen-after', 'codex', 'claude-code', 'finished', 'limit', '{}',
+        '2026-10-24T03:00:00Z', '2026-10-24T02:01:00.000Z')`).run(node, SENDER);
+      return session.team();
+    } }));
+    const res = await app().request("/api/queue/create", { method: "POST",
+      headers: { "Content-Type": "application/json", "X-OpenRig-Session": SENDER, "X-OpenRig-Occupant-Generation": "gen-before" },
+      body: JSON.stringify({ destinationSession: "sam@team", hostId: ELSEWHERE, hostExplicit: false, qitemId: "req-custody", body: "Review the release notes", nudge: false }) });
+    // Red before this change: 201, the request recorded as the retired occupant's and sent.
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ code: "occupant_retired_by_switch" });
+    expect(db.prepare("SELECT count(*) AS n FROM network_requests").get()).toEqual({ n: 0 });
     expect(hub.creates).toEqual([]);
   });
 

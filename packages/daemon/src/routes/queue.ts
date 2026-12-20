@@ -1633,12 +1633,20 @@ export function queueRoutes(opts: {
           : null;
       };
       { const staged = stagedForPull(); if (staged) return errorResponse(c, staged); }
+      // The runtime-switch custody check above, made again where the request is recorded: a switch that commits while the hub's
+      // peer lookup waits holds this create as it would have at the start, and nothing is recorded.
+      let custodyHeld: Response | null = null;
       try {
         const deps = { db: getRepo(c).db, queueRepo: getRepo(c), bindings: new NetworkBindingStore(getRepo(c).db, networkHome(c)), home: networkHome(c), connect: networkConnect(c) };
         const result = await originateNetworkRequest(deps, networkRow.binding, {
           peer: networkRow.address, requestId: createId ?? newQitemId(), body: body.body, summary: body.summary,
           caller: { sourceSession, ...recorded },
-          beforeRecord: () => { const staged = stagedForPull(); if (staged) throw staged; },
+          beforeRecord: () => {
+            const staged = stagedForPull();
+            if (staged) throw staged;
+            custodyHeld = switchCustody(c, sourceSession);
+            if (custodyHeld) throw new Error("held by a runtime switch");
+          },
         });
         const routeWords = body.returnRoute !== undefined ? { returnRouteNotCarried: "A network request carries no return route; the requester reads its answer on the request item." } : {};
         // A priority, tier, tags or lineage given with it aren't carried either. Nothing is refused for them: the answer
@@ -1656,6 +1664,7 @@ export function queueRoutes(opts: {
           ? { optionsNotCarried: `Network requests carry only their body, summary and id, so these options aren't carried: ${notCarried.join("; ")}.` } : {};
         return c.json({ ...result, network: { bindingId: networkRow.binding.id, networkId: networkRow.network, address: networkRow.address }, ...routeWords, ...optionWords }, 201);
       } catch (error) {
+        if (custodyHeld) return custodyHeld;
         if (error instanceof NetworkBindingError) return c.json({ error: error.code, message: error.message }, error.status);
         // The check above, made again where the request was recorded, refused it: the same answer, and nothing was recorded.
         if (error instanceof QueueRepositoryError && error.code === "qitem_id_reuse") return errorResponse(c, error);
@@ -1696,7 +1705,8 @@ export function queueRoutes(opts: {
       // The same identity the other way round: an id already sent through the network as a request from here (recorded
       // without surrounding spaces) isn't also pushed or staged once its location is a host here. The hub holds that
       // request under an id of its own, so the receiving daemon couldn't tell the two apart. An unreadable record decides
-      // nothing, as before.
+      // nothing, as before. A named limit: a push that came first records nothing here, so a retry that moves onto the network
+      // after a lost or timed-out push, or after a routing change, isn't caught. Its remedy is the original destination and id.
       let networked: string | null = null;
       try { networked = typeof createId === "string" && stagingRepo ? networkRequestRecordedAs(stagingRepo.db, createId) : null; } catch { networked = null; }
       if (networked) {

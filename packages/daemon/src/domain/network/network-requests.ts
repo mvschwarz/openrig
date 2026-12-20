@@ -1029,6 +1029,9 @@ export function noteEndedBindingRequests(deps: Pick<NetworkRequestDeps, "db" | "
   }
   for (const receipt of open) {
     if (Object.hasOwn(receipt, "remote_wait")) deps.db.prepare("UPDATE network_requests SET remote_wait = NULL WHERE local_qitem_id = ?").run(receipt.local_qitem_id);
+    // A held request from before the address change keeps its held words: they already say how to send it again, and a pass
+    // knows it as held by them.
+    if (isLegacyHeld(receipt)) continue;
     const words = bindingEnded(receipt, binding);
     if (receipt.last_error === words) continue;
     try {
