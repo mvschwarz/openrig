@@ -29,6 +29,12 @@ const ID = /^qitem-[A-Za-z0-9-]{8,80}$/, PERSON = /^([A-Za-z0-9][\w.-]{0,120})@e
  *  around it), which the mail quotes cut at 120. "asker=" when the asker is unknown; no second line
  *  when there's no question text. Several: "count=<n>" (n >= 2), then each distinct asker's name on its own line, in the order they asked, at
  *  most 10, and no questions. The network writes the mail's words. The network module keeps these lines. */
+/** A card's Needs you reference from Core's attention item (its row's own ref: tag), when it has one. */
+const refField = (/** @type {any} */ x) => (typeof x?.ref === "string" && /^[A-Z]{2,4}-\d{4,}$/.test(x.ref) ? { ref: x.ref } : {});
+/** One card's link: it opens that card, and names its reference so the mail can show it (the network reads ?ref= beside ?open=). */
+export const cardLink = (/** @type {string} */ base, /** @type {{ id: string, ref?: string }} */ o) =>
+  `${base}/needs?open=${encodeURIComponent(o.id)}${o.ref ? `&ref=${encodeURIComponent(o.ref)}` : ""}`;
+
 export function ownerNoticeSummary(/** @type {{ askers?: unknown[], count?: number, question?: unknown, items?: { asker: unknown, question?: unknown, prompt?: boolean, since?: unknown }[] }} */ { askers = [], count = 1, question = "", items } = {}) {
   const clean = (/** @type {unknown} */ v, /** @type {number} */ max = 60) => (typeof v === "string" ? v.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().slice(0, max) : "");
   // items (one per waiting card, a question or a seat at a terminal prompt) is the full form; askers/question remain for the old callers.
@@ -121,7 +127,7 @@ export async function notifyPass({ cfg, get, net, now = Date.now, store = storeF
   const a = await get(`/api/attention?${new URLSearchParams({ view: person, kind: "action" })}`).catch(() => null);
   if (a?.status !== 200 || !Array.isArray(a.body?.items)) return { skipped: "unread" };
   const open = a.body.items.filter((/** @type {any} */ x) => x?.kind === "action" && typeof x.id === "string" && x.id.startsWith("queue:") && ID.test(x.id.slice(6)))
-    .map((/** @type {any} */ x) => ({ id: x.id.slice(6), asker: x.asker, question: typeof x.summary === "string" ? x.summary : "" }));
+    .map((/** @type {any} */ x) => ({ id: x.id.slice(6), asker: x.asker, question: typeof x.summary === "string" ? x.summary : "", ...refField(x) }));
   // Seats at a terminal prompt wait on the same person (Core acts for them). A failed read adds none, and leaves their records as they were.
   const atPrompt = typeof prompts === "function" ? await Promise.resolve(prompts()).catch(() => null) : [];
   const promptIds = new Set((atPrompt ?? []).map((p) => p.id));
@@ -188,7 +194,7 @@ export async function notifyPass({ cfg, get, net, now = Date.now, store = storeF
     const req = requestIdOf(person, ids, Math.max(...ids.map(attemptOf)), t);
     const summary = ownerNoticeSummary({ items: due.map((o) => ({ asker: o.prompt ? o.asker : nameOf(o.asker), question: o.question, prompt: !!o.prompt, since: o.prompt ? cards[o.id]?.since || o.since || cards[o.id]?.seen : undefined })) });
     // One question opens its card; a prompt (a Studio card, not a queue item) and several open Needs you, where "Answer in its terminal →" is.
-    const link = due.length === 1 && !due[0].prompt ? `${base}/needs?open=${encodeURIComponent(due[0].id)}` : `${base}/needs`;
+    const link = due.length === 1 && !due[0].prompt ? cardLink(base, due[0]) : `${base}/needs`;
     // Recorded BEFORE Core is asked: a crash between the two leaves the card "asked for"; the outcome check above finds Core's row, or,
     // past LOST_MS with none, counts it as couldn't and asks again later.
     for (const id of ids) cards[id] = { ...cards[id], sent: { req, at: iso, attempt: attemptOf(id) }, outcome: null };   // each card's own count
@@ -209,7 +215,7 @@ export async function notifyPass({ cfg, get, net, now = Date.now, store = storeF
     if (ra?.status !== 200 || !Array.isArray(ra.body?.items)) continue;
     const theirLayers = att.data?.byPerson?.[h.id] ?? {};
     const theirs = ra.body.items.filter((/** @type {any} */ x) => x?.kind === "action" && typeof x.id === "string" && x.id.startsWith("queue:") && ID.test(x.id.slice(6))
-      && !openIds.has(x.id.slice(6))).map((/** @type {any} */ x) => ({ id: x.id.slice(6), asker: x.asker, question: typeof x.summary === "string" ? x.summary : "" }));
+      && !openIds.has(x.id.slice(6))).map((/** @type {any} */ x) => ({ id: x.id.slice(6), asker: x.asker, question: typeof x.summary === "string" ? x.summary : "", ...refField(x) }));
     for (const o of theirs) { cards[o.id] ??= { person: h.id, seen: iso }; openIds.add(o.id); }
     const theirDue = theirs.filter((o) => {
       const c = cards[o.id];
@@ -220,7 +226,7 @@ export async function notifyPass({ cfg, get, net, now = Date.now, store = storeF
     if (!theirDue.length) continue;
     const ids = theirDue.map((o) => o.id), attemptOf = (/** @type {string} */ id) => (cards[id].sent?.attempt ?? 0) + 1, attempt = Math.max(...ids.map(attemptOf));
     const summary = ownerNoticeSummary({ items: theirDue.map((o) => ({ asker: nameOf(o.asker), question: o.question })) });
-    const link = theirDue.length === 1 ? `${base}/needs?open=${encodeURIComponent(theirDue[0].id)}` : `${base}/needs`;
+    const link = theirDue.length === 1 ? cardLink(base, theirDue[0]) : `${base}/needs`;
     const ask = async (/** @type {string} */ req, /** @type {string} */ to) => {
       for (const id of ids) cards[id] = { ...cards[id], sent: { req, at: iso, attempt: attemptOf(id), ...(to ? { to } : {}) }, outcome: null };
       const w = await store.update("notify", (d) => ({ data: { ...d, cards: trim({ ...(d.cards ?? {}), ...pick(cards, ids) }) }, result: null }));

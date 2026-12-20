@@ -3116,7 +3116,7 @@ Examples:
 
   cmd
     .command("show <qitemId>")
-    .description("Show one qitem and its derived waiting state (bounded preview; --full for complete body)")
+    .description("Show one qitem (by its id, or a Needs you reference such as NWX-0141) and its derived waiting state (bounded preview; --full for complete body)")
     .option("--full", "Complete original record; may be large (use --full --json for lossless JSON)")
     .option("--json", "JSON preview with completeness, original byte size and exact full command")
     .option("--host <id>", QUEUE_HOST_ROW_OPTION_HELP)
@@ -3128,6 +3128,9 @@ Examples:
         const client = target.client;
         const res = await client.get<unknown>(`/api/queue/${encodeURIComponent(qitemId)}${senderQuery(target)}`, target.options);
         const json = opts.json ?? false;
+        // A Needs you reference (NWX-0141) reads its row; the follow-up commands name the row's own id.
+        const byRef = res.data as { qitemId?: unknown; ref?: unknown } | null;
+        if (res.status < 400 && typeof byRef?.ref === "string" && typeof byRef.qitemId === "string") qitemId = byRef.qitemId;
         const item = res.status < 400 ? withHostTransitionsCommand(res.data, qitemId, target) : res.data;
         // --full preserves the complete record, with its host-aware follow-up command.
         // Also passthrough on error responses / non-object payloads, where there is

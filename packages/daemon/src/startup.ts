@@ -254,6 +254,8 @@ import { lstatLinkInfo } from "./domain/restore-guidance.js";
 import { managedBlockRecords } from "./domain/managed-block-records.js";
 import { noticeHarnessNotStarted } from "./domain/harness-not-started-notice.js";
 import { noticeRosterReady } from "./domain/roster-ready-notice.js";
+import { humanAskAttention } from "./domain/human-ask-attention.js";
+import { resolveRefCode } from "./domain/queue-ref.js";
 import {
   getCompatibleOpenRigPath,
   getDefaultOpenRigPath,
@@ -649,7 +651,21 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       const decider = permissionDeciderFor(db, requester);
       return decider?.session ? { session: decider.session, describe: describeDefaultReceiver(decider) } : null;
     },
+    // Needs you references: the person's queue.ref_code, read at each ask so a change applies at once, else from this
+    // computer's name (queue-ref.ts).
+    refCode: () => {
+      let setting: unknown = "";
+      try { setting = new ContextPackSettingsStore().resolveOne("queue.ref_code").value; } catch { /* unreadable: the default */ }
+      return resolveRefCode(setting, hostNameCandidate, selfHost.hostId);
+    },
   });
+  // The asks already waiting get their references once, oldest first; a failure here never stops the daemon.
+  try {
+    const numbered = queueRepoInstance.assignRefs(humanAskAttention(queueRepoInstance).current.map((q) => q.qitemId));
+    if (numbered > 0) console.log(`[openrig] numbered ${numbered} waiting Needs you item(s)`);
+  } catch (err) {
+    console.warn(`[openrig] Needs you references for waiting items were not assigned: ${(err as Error).message}`);
+  }
   // W1 (transactional closure): ONE OutboxHandler shared between the deps slot
   // (sender-side audit surface) and the queue repo's durable wake-intent
   // staging. Same `db`, so a stageWakeIntent() call inside a terminal

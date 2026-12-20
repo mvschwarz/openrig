@@ -91,8 +91,8 @@ export async function requestContext({ viewer, daemon, cfg, netName = null, netI
   const agents = await agentsOf(daemon, cfg);
   const store = storeFor(cfg);
   // The workstreams: this Studio's own, or the ones that came with a paired machine's Press (press-streams.mjs).
-  const att = store.read("attention"), ws = readStreams(cfg, store), refs = store.read("references");
-  const missing = [att, ws, refs].filter((r) => !r.ok).map((r) => r.why);
+  const att = store.read("attention"), ws = readStreams(cfg, store);
+  const missing = [att, ws].filter((r) => !r.ok).map((r) => r.why);
   const streams = ws.ok ? (Array.isArray(ws.data.streams) ? ws.data.streams : []).filter((s) => s && typeof s.id === "string") : [];
   const byStream = new Map(streams.map((s) => [s.id, s]));
   const mine = person && att.ok ? att.data.byPerson?.[person.entityId] ?? {} : {};
@@ -112,7 +112,7 @@ export async function requestContext({ viewer, daemon, cfg, netName = null, netI
   };
   const asItemAs = (/** @type {any} */ w) => (/** @type {any} */ row) => toItem(row, {
     who: w,
-    refs: (id, tags) => referenceOf(id, tags, { daemonId, map: refs.ok ? refs.data : null }),
+    refs: (id, tags) => referenceOf(id, tags),
     layer: (id, row) => layerOf(id, row?.hostId, row?.tsUpdated),
   });
   const asItem = asItemAs(who);
@@ -133,7 +133,7 @@ export async function requestContext({ viewer, daemon, cfg, netName = null, netI
   const stream = (id) => (id ? byStream.get(id) ?? { id, name: id, code: null, coordinator: null, registered: false } : null);
   return {
     person, agents, store, daemonId, who, item, as, layerOf, stream, streams, mine,
-    layersKnown: att.ok, referencesKnown: refs.ok, workstreamsKnown: ws.ok, missing,
+    layersKnown: att.ok, workstreamsKnown: ws.ok, missing,
     // Everyone admitted acts; the view (the pick) is never needed to write. Who acted is the person the host resolved, or the admitted
     // email beside the item's own person (needs.mjs writerFor); it never comes from the page.
     canWrite: store.writable,

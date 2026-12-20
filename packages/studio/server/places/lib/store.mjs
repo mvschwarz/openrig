@@ -17,9 +17,9 @@ import crypto from "node:crypto";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 
-export const FILES = Object.freeze({ attention: "attention.json", workstreams: "workstreams.json", references: "references.json", sent: "sent.json", notify: "notify.json" });   // sent: Needs you's replies; notify: who was emailed about which card
-const SCHEMA = { attention: "openrig.studio-attention.v1", workstreams: "openrig.studio-workstreams.v1", references: "openrig.studio-references.v1", sent: "openrig.studio-sent.v1", notify: "openrig.studio-notify.v1" };
-const EMPTY = { attention: { byPerson: {} }, workstreams: { streams: [] }, references: { counters: {}, byItem: {} }, sent: { byPerson: {} }, notify: { cards: {} } };
+export const FILES = Object.freeze({ attention: "attention.json", workstreams: "workstreams.json", sent: "sent.json", notify: "notify.json" });   // sent: Needs you's replies; notify: who was emailed about which card
+const SCHEMA = { attention: "openrig.studio-attention.v1", workstreams: "openrig.studio-workstreams.v1", sent: "openrig.studio-sent.v1", notify: "openrig.studio-notify.v1" };
+const EMPTY = { attention: { byPerson: {} }, workstreams: { streams: [] }, sent: { byPerson: {} }, notify: { cards: {} } };
 
 export const STALE_MS = 10 * 60_000, BEAT_MS = 60_000;
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; } };
@@ -127,17 +127,17 @@ export function takeWriterLease(dir, who = {}) {
     try { raw = fs.readFileSync(lock, "utf8"); held = JSON.parse(raw); } catch { held = null; }
     heldAt = held?.startedAt ?? null; heldProc = typeof held?.procStart === "number" ? held.procStart : null;
     // Unreadable, another machine's, or a live process: never take it.
-    if (!held || typeof held.pid !== "number") return { writer: false, why: "Another Studio may be saving here (its lock can't be read), so this one can't change Later, Withdrawn or references." };
+    if (!held || typeof held.pid !== "number") return { writer: false, why: "Another Studio may be saving here (its lock can't be read), so this one can't change Later, Withdrawn or workstreams." };
     const stale = quiet(lock);
     // Another host's lock: taken only once quiet, and never while its process is alive here and started before the lock (this machine's
     // own holder under a hostname it has since lost; an older Studio never touches its lock or checks it's still its own). On a different
     // machine sharing the folder, a pid that happens to be alive here only keeps it read-only. (mtimes are read against this clock, so a
     // shared network folder with 10 minutes of clock skew isn't supported.)
     const on = String(held.host).slice(0, 60);
-    if (!mine(held) && isAlive(held.pid)) return { writer: false, why: `Another Studio (on ${on}) is saving here, so this one can't change Later, Withdrawn or references.` };
+    if (!mine(held) && isAlive(held.pid)) return { writer: false, why: `Another Studio (on ${on}) is saving here, so this one can't change Later, Withdrawn or workstreams.` };
     // Not known as running: it may have stopped, or be another machine sharing this folder, so it's taken only once quiet. Say that.
-    if (!mine(held) && !stale) return { writer: false, why: `Another Studio (on ${on}) saved here in the last 10 minutes, so this one can't change Later, Withdrawn or references yet. If that Studio has stopped, this one takes over once it's been quiet for 10 minutes.` };
-    if (mine(held) && isAlive(held.pid)) return { writer: false, why: "Another Studio on this machine is saving these, so this one can't change Later, Withdrawn or references right now." };
+    if (!mine(held) && !stale) return { writer: false, why: `Another Studio (on ${on}) saved here in the last 10 minutes, so this one can't change Later, Withdrawn or workstreams yet. If that Studio has stopped, this one takes over once it's been quiet for 10 minutes.` };
+    if (mine(held) && isAlive(held.pid)) return { writer: false, why: "Another Studio on this machine is saving these, so this one can't change Later, Withdrawn or workstreams right now." };
     // A dead process's lock. Takeovers are serialized by their own exclusive lock, so one starter can't move aside a lock another starter
     // has just taken: under the takeover lock, the lock is re-read and moved only if it's still the same dead one. A takeover lock left
     // by a crash stops automatic takeover (fail closed: read-only, and the reason names the file).
@@ -148,7 +148,7 @@ export function takeWriterLease(dir, who = {}) {
       let again = null;
       try { again = fs.readFileSync(lock, "utf8"); } catch { again = null; }
       if (again !== null && again === raw) fs.renameSync(lock, `${lock}.stale-${new Date().toISOString().replace(/[:.]/g, "")}-${me.pid}`);
-      else if (again !== null) { try { const h2 = JSON.parse(again); heldAt = h2.startedAt ?? null; heldProc = typeof h2.procStart === "number" ? h2.procStart : null; if (mine(h2) ? !isAlive(h2.pid) : quiet(lock) && !isAlive(h2.pid)) continue; } catch { /* fall through */ } return { writer: false, why: "Another Studio on this machine is saving these, so this one can't change Later, Withdrawn or references right now." }; }
+      else if (again !== null) { try { const h2 = JSON.parse(again); heldAt = h2.startedAt ?? null; heldProc = typeof h2.procStart === "number" ? h2.procStart : null; if (mine(h2) ? !isAlive(h2.pid) : quiet(lock) && !isAlive(h2.pid)) continue; } catch { /* fall through */ } return { writer: false, why: "Another Studio on this machine is saving these, so this one can't change Later, Withdrawn or workstreams right now." }; }
     } finally { fs.closeSync(tfd); fs.rmSync(tk, { force: true }); }
   }
   return { writer: false, why: "Studio's records are being taken over by another Studio; try again in a moment." };
@@ -182,15 +182,15 @@ function writeAtomic(dir, kind, data) {
 export function createStore(dir, { lease = takeWriterLease, now = Date.now, log = (m) => console.error(m) } = {}) {
   if (!dir) return { writable: false, why: "This machine has no folder for its own records.", read: () => ({ ok: false, why: "This machine has no folder for its own records." }), update: async () => ({ ok: false, why: "This machine has no folder for its own records." }), close() {} };
   let l = lease(dir), triedAt = now(), checkedAt = now(), told = null;
-  // Said once per reason in the log, since a Studio that can't save has no Later, Withdrawn, references or owner emails.
-  const tell = () => { if (!l.writer && told !== l.why) { told = l.why; log(`studio-ui: this Studio can't save its records (${l.why}) Later, Withdrawn, references and owner emails wait until it can.`); } };
+  // Said once per reason in the log, since a Studio that can't save has no Later, Withdrawn, workstreams or owner emails.
+  const tell = () => { if (!l.writer && told !== l.why) { told = l.why; log(`studio-ui: this Studio can't save its records (${l.why}) Later, Withdrawn, workstreams and owner emails wait until it can.`); } };
   tell();
   // Read-only: try for the lease again at most once a minute (another Studio may have stopped, or its lock gone quiet). A writer
   // whose lock is no longer its own (another Studio took a lock it judged stale) becomes read-only and says so.
   const current = (strict = false) => {
     // A save tries again at once (strict): the person is waiting on it, and a holder that just stopped shouldn't cost them a minute.
     if (!l.writer && (strict || now() - triedAt >= BEAT_MS)) { triedAt = now(); l = lease(dir); if (l.writer) told = null; }
-    else if (l.writer && l.owns && (strict || now() - checkedAt >= 5_000) && (checkedAt = now(), !l.owns())) { l.release?.(); l = { writer: false, why: "Another Studio has taken over saving these, so this one can't change Later, Withdrawn or references." }; }
+    else if (l.writer && l.owns && (strict || now() - checkedAt >= 5_000) && (checkedAt = now(), !l.owns())) { l.release?.(); l = { writer: false, why: "Another Studio has taken over saving these, so this one can't change Later, Withdrawn or workstreams." }; }
     tell();
     return l;
   };

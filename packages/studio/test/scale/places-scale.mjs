@@ -30,7 +30,7 @@ async function run(h, url, method = "GET", body) {
   return res;
 }
 const w1 = await run(needs, "/api/places/needs/items");
-await run(needs, "/api/places/needs/items");                         // second read: references already numbered
+await run(needs, "/api/places/needs/items");                         // second read
 await run(needs, "/api/places/needs/items?layer=decided");
 await run(needs, "/api/places/needs/badge");
 await run(work, "/api/places/work/tree");
@@ -47,10 +47,9 @@ if (first) {
   await run(needs, "/api/places/needs/answer", "POST", { id: first.id, revision: first.revision, choices: { [first.ask.questions[0].id]: first.ask.questions[0].options[0].id }, operationId: "op-scale-000001" });
 }
 await run(home, "/api/places/home/press");   // Home is the Press: its day spine
-const refs = JSON.parse(fs.readFileSync(path.join(cfg.dataDir, "references.json"), "utf8"));
 const summary = {
   items, destinations: new Set(daemon.queue.rows.map((x) => x.destinationSession)).size, rigs: daemon.queue.rigNames.length, builtMs: built,
-  waitingOnMaya: w1?.items?.length ?? null, numbered: Object.keys(refs.byItem ?? {}).length, writes: daemon.posts.length,
+  waitingOnMaya: w1?.items?.length ?? null, numbered: (w1?.items ?? []).filter((i) => i.reference).length, writes: daemon.posts.length,
   slowestMs: Math.max(...out.map((o) => o.ms)), over10s: out.filter((o) => o.ms > 10000).map((o) => o.route), node: process.version,
 };
 console.log(JSON.stringify({ summary }));

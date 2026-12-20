@@ -1195,7 +1195,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         // Decided's asks you answered for someone else: a failed or cut-short read is said, never silent.
         r.layer === "decided" && d.answeredForUnread && "Answers you gave for others couldn’t be read just now, so some may be missing.",
         r.layer === "decided" && d.answeredForBounded && "Some older answers you gave for others aren’t shown here.",
-        r.layer === "decided" && d.conversationUnread && NWORDS.conversationUnread, r.layer === "current" && teamsElsewhere(d, paired) && (machinesMissed(d, paired).length ? NWORDS.teamsOn(machinesMissed(d, paired)) : NWORDS.teamsElsewhere), r.layer === "decided" && d.conversationBounded && NWORDS.conversationBounded, d.referencesKnown === false && "Some references aren't available right now.", ...(d.notices ?? [])].filter(Boolean);
+        r.layer === "decided" && d.conversationUnread && NWORDS.conversationUnread, r.layer === "current" && teamsElsewhere(d, paired) && (machinesMissed(d, paired).length ? NWORDS.teamsOn(machinesMissed(d, paired)) : NWORDS.teamsElsewhere), r.layer === "decided" && d.conversationBounded && NWORDS.conversationBounded, ...(d.notices ?? [])].filter(Boolean);
       // An item just answered here has left the list (lists()); the newest one's line is drawn above it.
       const { justDecided, line: doneLine } = lineOf(items);
       const q = String(r.q ?? "").trim();

@@ -197,6 +197,7 @@ export { QUEUE_STATES, TERMINAL_QUEUE_STATES, isTerminalState, HANDOFF_KEPT_STAT
 import { blockerReleasesWaiters, closureFieldsRefusal, CORE_CLAIM_POLICY, decideBlocker, decideBlockerClosed, decideClaim,
   decideCreate, reopenRefusal } from "@openrig/work-rules/queue-decisions";
 import { WORK_ITEM_COLUMNS, workItemOf, workItemOfRow, type WorkItemRow } from "./work-rules-item.js";
+import { dropRefTags, mintRef, refOfTags } from "./queue-ref.js";
 
 function appendClosingResolution(previous: string | null, outcome: string | undefined): string | null {
   if (typeof outcome !== "string" || !outcome.trim()) return previous;
@@ -1216,6 +1217,11 @@ export class QueueRepositoryError extends Error {
   }
 }
 
+/** A row's stored tags as a list of strings; unreadable JSON reads as none. */
+function parseTagList(raw: string | null): string[] {
+  try { const v = raw ? JSON.parse(raw) : []; return Array.isArray(v) ? v.filter((t): t is string => typeof t === "string") : []; } catch { return []; }
+}
+
 /** OPR.0.4.6.WF5 (guard-named fix shape): exported so the workflow
  *  domain can PREALLOCATE a gate packet's id — the class-(c) exception
  *  identity tags need occurrence:<gatePacketId> ON the packet at create
@@ -1721,6 +1727,8 @@ export class QueueRepository {
   private readonly hasTargetRepoColumn: boolean;
   /** queue_item_tags (migration 231), which tag filters read. */
   private readonly hasQueueItemTagsTable: boolean;
+  private readonly hasRefCounters: boolean;
+  private readonly refCode?: () => string | null;
   private readonly hasSummaryColumn: boolean;
   private readonly hasHumanIntentColumn: boolean;
   private readonly hasReplyToColumn: boolean;
@@ -1817,6 +1825,9 @@ export class QueueRepository {
        *  receiving-agent order, `permissionDeciderFor`). Absent, or null for an ask: the ask closes with the answer, as
        *  before, and the runner reads it there. */
       permissionDecider?: (ask: QueueItem, requester: string) => { session: string; describe?: string } | null;
+      /** This computer's Needs you reference code (queue-ref.ts; startup wires the queue.ref_code setting or the default).
+       *  Absent, or null: no row is numbered. */
+      refCode?: () => string | null;
     }
   ) {
     this.db = db;
@@ -1846,6 +1857,8 @@ export class QueueRepository {
     this.hostedWakeFetch = opts?.hostedWakeFetch;
     this.hasTargetRepoColumn = detectQueueColumn(db, "target_repo");
     this.hasQueueItemTagsTable = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'queue_item_tags'").get();
+    this.hasRefCounters = this.hasQueueItemTagsTable && detectTable(db, "queue_ref_counters");
+    this.refCode = opts?.refCode;
     this.hasSummaryColumn = detectQueueColumn(db, "summary");
     this.hasHumanIntentColumn = detectQueueColumn(db, "human_intent");
     this.hasReplyToColumn = detectQueueColumn(db, "reply_to");
@@ -4401,7 +4414,9 @@ export class QueueRepository {
     const ts = new Date().toISOString();
     const priority = input.priority ?? "routine";
     const tier = input.tier ?? null;
-    const taggedAsk = withHumanAlertTag(input.tags, input.humanAlert);
+    // A person's ask gets this computer's next reference here, in its own create; a caller's ref: tags are dropped.
+    const taggedAsk = this.withRef(withHumanAlertTag(dropRefTags(input.tags), input.humanAlert),
+      () => this.isPersonAddress(input.destinationSession) || conversationQuestion);
     const tags = taggedAsk ? JSON.stringify(taggedAsk) : null;
     const chain = input.chainOfRecord ? JSON.stringify(input.chainOfRecord) : null;
     const expiresAt = input.expiresAt ?? null;
@@ -4926,7 +4941,8 @@ export class QueueRepository {
     const body = input.body ?? source.body;
     const priority = input.priority ?? source.priority;
     const tier = input.tier ?? source.tier;
-    const handedTags = withHumanAlertTag(input.tags ?? source.tags, input.humanAlert);
+    // The successor is its own card: it never carries the source's reference, and gets its own when it goes to a person.
+    const handedTags = this.withRef(withHumanAlertTag(dropRefTags(input.tags ?? source.tags), input.humanAlert), () => this.isPersonAddress(input.toSession));
     const tags = handedTags ? JSON.stringify(handedTags) : null;
     const chain = JSON.stringify([...(source.chainOfRecord ?? []), source.qitemId]);
     const targetRepo = input.targetRepo === undefined ? source.targetRepo : input.targetRepo;
@@ -5117,7 +5133,8 @@ export class QueueRepository {
     const body = input.body ?? source.body;
     const priority = input.priority ?? source.priority;
     const tier = input.tier ?? source.tier;
-    const handedTags = withHumanAlertTag(input.tags ?? source.tags, input.humanAlert);
+    // The successor is its own card: it never carries the source's reference, and gets its own when it goes to a person.
+    const handedTags = this.withRef(withHumanAlertTag(dropRefTags(input.tags ?? source.tags), input.humanAlert), () => this.isPersonAddress(input.toSession));
     const tags = handedTags ? JSON.stringify(handedTags) : null;
     const chain = JSON.stringify([...(source.chainOfRecord ?? []), source.qitemId]);
     const targetRepo = input.targetRepo === undefined ? source.targetRepo : input.targetRepo;
@@ -5882,6 +5899,49 @@ export class QueueRepository {
     return { qitemId: input.qitemId, ...result };
   }
 
+  /** `tags` with this computer's next reference added when the row is a person's ask (queue-ref.ts). `ask` is asked only when this
+   *  computer numbers asks at all. Inside the caller's transaction. */
+  private withRef(tags: string[] | null | undefined, ask: () => boolean): string[] | null | undefined {
+    const code = this.hasRefCounters ? this.refCode?.() ?? null : null;
+    if (!code || refOfTags(tags) || !ask()) return tags;
+    return [...(tags ?? []), `ref:${mintRef(this.db, code)}`];
+  }
+
+  /** Give an existing row its reference, once, inside the caller's transaction: the tag only. Its time, state and history are
+   *  unchanged (a reference is how the card is named, not a change to the work), so a numbered card keeps its place in Needs you.
+   *  Returns the row's reference, or null when this computer numbers nothing. */
+  assignRefWithinTransaction(qitemId: string): string | null {
+    const row = this.db.prepare("SELECT tags FROM queue_items WHERE qitem_id = ?").get(qitemId) as { tags: string | null } | undefined;
+    if (!row) return null;
+    const tags = parseTagList(row.tags);
+    const had = refOfTags(tags);
+    if (had) return had;
+    const next = this.withRef(tags, () => true);
+    if (!next || next === tags) return null;
+    this.db.prepare("UPDATE queue_items SET tags = ? WHERE qitem_id = ?").run(JSON.stringify(next), qitemId);
+    return refOfTags(next);
+  }
+
+  /** Number every open ask that has no reference yet, oldest first (daemon start: the cards waiting from before this Core). */
+  assignRefs(qitemIds: readonly string[]): number {
+    if (!this.hasRefCounters || !this.refCode?.()) return 0;
+    const read = this.db.prepare("SELECT qitem_id, ts_created, tags FROM queue_items WHERE qitem_id = ?");
+    const rows = qitemIds.map((id) => read.get(id) as { qitem_id: string; ts_created: string; tags: string | null } | undefined)
+      .filter((r): r is { qitem_id: string; ts_created: string; tags: string | null } => !!r && !refOfTags(parseTagList(r.tags)))
+      .sort((a, b) => a.ts_created.localeCompare(b.ts_created) || a.qitem_id.localeCompare(b.qitem_id));
+    return this.db.transaction(() => rows.filter((r) => this.assignRefWithinTransaction(r.qitem_id)).length)();
+  }
+
+  /** The row a reference names: its own ref: tag, exact. Null when none; `ambiguous` when several rows carry it (only possible from
+   *  rows brought in by a transfer). */
+  findByRef(ref: string): { qitemId: string } | { ambiguous: true } | null {
+    const rows = this.db.prepare(this.hasQueueItemTagsTable
+      ? "SELECT qitem_id FROM queue_item_tags WHERE tag = ? LIMIT 2"
+      : "SELECT qitem_id FROM queue_items WHERE EXISTS (SELECT 1 FROM json_each(queue_items.tags) WHERE value = ?) LIMIT 2")
+      .all(`ref:${ref}`) as Array<{ qitem_id: string }>;
+    return rows.length === 1 ? { qitemId: rows[0]!.qitem_id } : rows.length > 1 ? { ambiguous: true } : null;
+  }
+
   /**
    * Add tags to a row in any state, and change nothing else: its existing tags stay, its state, claim and closure are
    * untouched, and a closed row isn't reopened. A tag the row already has adds nothing. The tags added are recorded as a
@@ -5901,7 +5961,8 @@ export class QueueRepository {
     const qitem = this.getById(input.qitemId);
     if (!qitem) throw new QueueRepositoryError("qitem_not_found", `qitem ${input.qitemId} not found`);
     const existing = qitem.tags ?? [];
-    const added = [...new Set(input.tags)].filter((tag) => !existing.includes(tag));
+    // ref: is Core's own (queue-ref.ts): a caller can't add or change a card's reference.
+    const added = [...new Set(dropRefTags(input.tags) ?? [])].filter((tag) => !existing.includes(tag));
     if (added.length === 0) return { added, persistedEvents: [] };
     this.db.prepare("UPDATE queue_items SET tags = ? WHERE qitem_id = ?").run(JSON.stringify([...existing, ...added]), input.qitemId);
     this.transitionLog.append({
@@ -6499,6 +6560,8 @@ export class QueueRepository {
         nextResolution,
         input.qitemId
       );
+    // Parked on a person, the row is now their ask: it gets its reference in this same write (once; a row that has one keeps it).
+    if (isHumanPark) this.assignRefWithinTransaction(input.qitemId);
     // A row that enters in-progress here (resolve, or an update to in-progress from blocked, pending or a reopened
     // terminal state) carries the claimant generation the way claim() stamps it: the destination's current occupant,
     // not the actor's, since another seat or a person can resolve it. A seat swap releases or transfers in-progress

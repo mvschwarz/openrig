@@ -72,14 +72,13 @@ test("an ask closed without an answer says when; a still-open one is open (the v
   assert.deepEqual(await find(d, cfg, "not a ref"), { found: false });
 });
 
-test("idForRef: Core's ref: tag first, else this daemon's interim map; two matches are ambiguous, never a guess", async () => {
+test("idForRef: Core's ref: tag, the one source; two matches are ambiguous, never a guess", async () => {
   const { d, rows } = fake();
-  assert.deepEqual(await idForRef(d, null, "d1", "GEN-0003"), { id: OLD });
+  assert.deepEqual(await idForRef(d, "GEN-0003"), { id: OLD });
   rows.set("qitem-20261004000000-eeeeeeee", row("qitem-20261004000000-eeeeeeee", { tags: ["ref:GEN-0003"] }));
-  assert.deepEqual(await idForRef(d, null, "d1", "GEN-0003"), { ambiguous: true });
-  const store = { read: () => ({ ok: true, data: { byItem: { "d1/qitem-20261005000000-ffffffff": { ref: "GEN-0777" }, "d2/qitem-x": { ref: "GEN-0777" } } } }) };
-  assert.deepEqual(await idForRef(d, store, "d1", "GEN-0777"), { id: "qitem-20261005000000-ffffffff" }, "the map entry on THIS daemon");
-  assert.equal(await idForRef(d, store, "d1", "nope"), null);
+  assert.deepEqual(await idForRef(d, "GEN-0003"), { ambiguous: true });
+  assert.equal(await idForRef(d, "GEN-0777"), null, "no row carries it");
+  assert.equal(await idForRef(d, "nope"), null);
 });
 
 test("the page's words and matching: a qitem id finds its card; a closed item says its day, never 'on Today'", () => {

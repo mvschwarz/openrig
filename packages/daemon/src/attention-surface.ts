@@ -12,6 +12,8 @@ export interface AttentionItem {
   project: { id: string; root: string } | null;
   source: string;
   recipient?: string | null;
+  /** A person's ask's Needs you reference (its own ref: tag, NWX-0141), for a notice or link that names the card. */
+  ref?: string;
   /** How the person answers this request where they read it, through mission control as themselves: `approve` (Steering's
    *  one-tap Approve), or `answer` for an ask with questions, which Approve would close without returning their answers.
    *  `answer` takes a choice or their own words, or sends a complete set's recorded answers back, and the answer goes back

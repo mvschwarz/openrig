@@ -136,16 +136,16 @@ test("Later and Withdraw are the person's own, durable; Withdraw tells the asker
   assert.equal(d.rows.get(ASK).state, "done", "Core closed the ask: a no with a reason is an answer"); assert.equal(w.body.tell.told, true);
 });
 
-test("workstreams: codes are unique and never GEN; reservations give an agent a number to tag a new item with", async () => {
+test("workstreams: codes are unique and never GEN; Studio numbers nothing itself (a card's reference is its row's ref: tag)", async () => {
   const cfg = cfgOf(), d = fakeDaemon();
   assert.equal((await call(needs, { method: "POST", p: "workstreams", body: { id: "launch", name: "Launch Northwind Pro", code: "NWX" }, d, cfg })).body.ok, true);
   assert.equal((await call(needs, { method: "POST", p: "workstreams", body: { id: "other", name: "Other", code: "NWX" }, d, cfg })).code, 409);
   assert.equal((await call(needs, { method: "POST", p: "workstreams", body: { id: "gen", name: "G", code: "GEN" }, d, cfg })).code, 400);
   const r = await call(needs, { method: "POST", p: "references", body: { workstream: "launch", requestKey: "agent-req-0001" }, d, cfg });
-  assert.equal(r.body.ref, "NWX-0001"); assert.equal(r.body.tag, "ref:NWX-0001");
-  assert.equal((await call(needs, { method: "POST", p: "references", body: { workstream: "launch", requestKey: "agent-req-0001" }, d, cfg })).body.ref, "NWX-0001");
+  assert.notEqual(r.body?.ok, true, "no reservations: Core numbers an ask when it's created");
   const items = await call(needs, { p: "items", url: "http://x/api/places/needs/items", d, cfg });
-  assert.equal(items.body.items[0].reference.ref, "NWX-0002", "the registered workstream's code, after the reserved number");
+  assert.equal(items.body.items[0].reference, null, "an ask with no ref: tag has no reference; Studio allocates none");
+  assert.equal(fs.existsSync(path.join(cfg.dataDir, "references.json")), false);
 });
 
 test("Work: one home per item; the item page; views map to Core queries; nothing writes", async () => {

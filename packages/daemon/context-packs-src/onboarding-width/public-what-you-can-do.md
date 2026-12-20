@@ -620,6 +620,11 @@ your context, your compaction and your replacement — and it is the only thing 
   versions isn't established in either direction: in earlier testing, an older hub with a newer
   member raised extra false stall findings for healthy work, and work completed at the member could
   still appear in progress at the hub.
+- **Needs you references** — each question for a person (a row addressed to them, or parked on them) gets one short
+  reference when Core creates or parks it, kept as the row's own `ref:` tag, for example `ref:NWX-0141`. Every Studio shows
+  that same reference, and `rig queue show NWX-0141` reads the row. Agent-to-agent rows get none, and
+  `ref:` is Core's own: a tag a caller sends with that prefix is dropped. The three letters come from this computer's name
+  unless you set them: `rig config set queue.ref_code NWX` (old references keep theirs; numbers are never reused).
 - **`queue.wake_human_rung`** — when a seat can't be woken, the last escalation step posts to a
   person: the default person (`rig gateway default <id>`), or the only one registered. With several
   registered and no default it reads `undeliverable:no-default-person` and posts to nobody.

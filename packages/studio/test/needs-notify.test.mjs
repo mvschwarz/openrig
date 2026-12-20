@@ -13,7 +13,7 @@ import { storeFor, _closeStores } from "../server/places/lib/context.mjs";
 const A = "qitem-20261212100001-aaaaaaaaaaaaaaaa", B = "qitem-20261212100002-bbbbbbbbbbbbbbbb";
 const T0 = Date.parse("2026-12-12T10:00:00Z");
 
-function world(t, { items = [A], origins = ["http://127.0.0.1:7433", "https://studio.example.test"], person = "owner@external", rows = {} } = {}) {
+function world(t, { items = [A], origins = ["http://127.0.0.1:7433", "https://studio.example.test"], person = "owner@external", rows = {}, refs = /** @type {Record<string, string>} */ ({}) } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "needs-notify-"));
   t.after(() => { _closeStores(); fs.rmSync(dir, { recursive: true, force: true }); });
   const cfg = { dataDir: dir, origins };
@@ -21,7 +21,7 @@ function world(t, { items = [A], origins = ["http://127.0.0.1:7433", "https://st
   const get = async (/** @type {string} */ p) => {
     const u = new URL(p, "http://d");
     if (u.pathname === "/api/attention" && !u.searchParams.get("view")) return { status: 200, body: { items: [], perspective: { actingAs: { person } } } };
-    if (u.pathname === "/api/attention") return { status: 200, body: { items: state.items.map((id) => ({ kind: "action", id: `queue:${id}`, asker: "build@team", summary: "Which author?", body: "question body: the conversation around it" })) } };
+    if (u.pathname === "/api/attention") return { status: 200, body: { items: state.items.map((id) => ({ kind: "action", id: `queue:${id}`, asker: "build@team", summary: "Which author?", body: "question body: the conversation around it", ...(refs[id] ? { ref: refs[id] } : {}) })) } };
     const id = decodeURIComponent(u.pathname.split("/").pop() ?? "");
     if (u.pathname.startsWith("/api/queue/") && state.rows[id]) return { status: 200, body: { qitemId: id, ...state.rows[id] } };
     return { status: 404, body: null };
@@ -44,6 +44,15 @@ test("one question: nothing at first sight, one mail after the settle, never a s
   w.at(T0 + SETTLE_MS + 60_000); await w.pass();
   assert.equal(w.state.sends.length, 1, "the next pass never mails again");
   assert.deepEqual(mailsOf(w.cfg, "owner").get(A)?.state, "sending");
+});
+
+test("one card's link names its Needs you reference beside its id, so the mail shows the same ref as every Studio", async (t) => {
+  const w = world(t, { refs: { [A]: "NWX-0141" } });
+  await w.pass(); w.at(T0 + SETTLE_MS); await w.pass();
+  assert.equal(w.state.sends[0].link, `https://studio.example.test/needs?open=${A}&ref=NWX-0141`);
+  const plain = world(t, { refs: { [A]: "not a ref" } });
+  await plain.pass(); plain.at(T0 + SETTLE_MS); await plain.pass();
+  assert.equal(plain.state.sends[0].link, `https://studio.example.test/needs?open=${A}`, "only a real reference rides along");
 });
 
 test("several new at once are ONE mail linking Needs you", async (t) => {

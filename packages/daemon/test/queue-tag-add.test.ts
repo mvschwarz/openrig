@@ -51,39 +51,39 @@ describe("adding a tag to an existing queue row", () => {
     repo.update({ qitemId: closed.qitemId, actorSession: "builder@rig", state: "done", closureReason: "no-follow-on", transitionNote: "done" });
     for (const [item, state] of [[pending, "pending"], [closed, "done"]] as const) {
       const before = history(item.qitemId).length;
-      const res = await addTags(item.qitemId, ["ref:LPX-0142"]);
+      const res = await addTags(item.qitemId, ["note:NWX-0142"]);
       expect(res.status).toBe(200);
       const body = await res.json();
-      expect(body).toMatchObject({ qitemId: item.qitemId, state, added: ["ref:LPX-0142"], tags: ["mission:release-0.7.17", "ref:LPX-0142"] });
+      expect(body).toMatchObject({ qitemId: item.qitemId, state, added: ["note:NWX-0142"], tags: ["mission:release-0.7.17", "note:NWX-0142"] });
       const after = history(item.qitemId);
       expect(after).toHaveLength(before + 1);
-      expect(after.at(-1)).toMatchObject({ state, actorSession: "studio@rig", transitionNote: 'tags added: ["ref:LPX-0142"]', closureReason: null });
+      expect(after.at(-1)).toMatchObject({ state, actorSession: "studio@rig", transitionNote: 'tags added: ["note:NWX-0142"]', closureReason: null });
     }
     expect(repo.getById(closed.qitemId)).toMatchObject({ state: "done", closureReason: "no-follow-on" });
   });
 
   it("writes nothing on a replay, and adds only the new tags of a partly new set, in order", async () => {
     const item = await row();
-    await addTags(item.qitemId, ["ref:LPX-0142"]);
+    await addTags(item.qitemId, ["note:NWX-0142"]);
     const count = history(item.qitemId).length;
-    const replay = await (await addTags(item.qitemId, ["ref:LPX-0142"])).json();
+    const replay = await (await addTags(item.qitemId, ["note:NWX-0142"])).json();
     expect(replay.added).toEqual([]);
     expect(history(item.qitemId)).toHaveLength(count);
-    expect(repo.getById(item.qitemId)?.tags).toEqual(["mission:release-0.7.17", "ref:LPX-0142"]);
-    const more = await (await addTags(item.qitemId, ["pr-3279", "ref:LPX-0142", "pr-3279", "project:openrig"])).json();
+    expect(repo.getById(item.qitemId)?.tags).toEqual(["mission:release-0.7.17", "note:NWX-0142"]);
+    const more = await (await addTags(item.qitemId, ["pr-3279", "note:NWX-0142", "pr-3279", "project:openrig"])).json();
     expect(more.added).toEqual(["pr-3279", "project:openrig"]);
-    expect(repo.getById(item.qitemId)?.tags).toEqual(["mission:release-0.7.17", "ref:LPX-0142", "pr-3279", "project:openrig"]);
+    expect(repo.getById(item.qitemId)?.tags).toEqual(["mission:release-0.7.17", "note:NWX-0142", "pr-3279", "project:openrig"]);
     expect(history(item.qitemId).at(-1)?.transitionNote).toBe('tags added: ["pr-3279","project:openrig"]');
   });
 
   it("records one tag holding a comma apart from two tags", async () => {
     const one = await row();
     const two = await row();
-    await addTags(one.qitemId, ["ref:a, pr-9"]);
-    await addTags(two.qitemId, ["ref:a", "pr-9"]);
-    expect(history(one.qitemId).at(-1)?.transitionNote).toBe('tags added: ["ref:a, pr-9"]');
-    expect(history(two.qitemId).at(-1)?.transitionNote).toBe('tags added: ["ref:a","pr-9"]');
-    expect(repo.getById(one.qitemId)?.tags).toEqual(["mission:release-0.7.17", "ref:a, pr-9"]);
+    await addTags(one.qitemId, ["note:a, pr-9"]);
+    await addTags(two.qitemId, ["note:a", "pr-9"]);
+    expect(history(one.qitemId).at(-1)?.transitionNote).toBe('tags added: ["note:a, pr-9"]');
+    expect(history(two.qitemId).at(-1)?.transitionNote).toBe('tags added: ["note:a","pr-9"]');
+    expect(repo.getById(one.qitemId)?.tags).toEqual(["mission:release-0.7.17", "note:a, pr-9"]);
   });
 
   it("keeps a claimed row's claim as it is", async () => {
