@@ -41,7 +41,7 @@ export async function runRemoteHttpOp(
   deps: RemoteHostDeps,
   // OPR.0.4.6.MH4 — optional per-call deadline (additive; absent = the
   // DaemonClient default). Every remote call site names its own budget.
-  opts: { json?: boolean; timeoutMs?: number },
+  opts: { json?: boolean; timeoutMs?: number; suppressRetryLog?: boolean },
 ): Promise<RemoteOpResult> {
   const loader = deps.hostRegistryLoader ?? loadHostRegistry;
   const registry = loader();
@@ -70,7 +70,8 @@ export async function runRemoteHttpOp(
   const client = remoteDaemonClient(deps.clientFactory, httpHost.url, originSelfHostId);
   const headers = sent.headers;
   // With the host's extra headers, a redirect isn't followed: it would carry them to another address.
-  const requestOptions = { headers, ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}), ...(sent.extra ? { redirect: "manual" as const } : {}) };
+  const requestOptions = { headers, ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+    ...(opts.suppressRetryLog ? { suppressRetryLog: true } : {}), ...(sent.extra ? { redirect: "manual" as const } : {}) };
 
   try {
     const res = method === "POST"

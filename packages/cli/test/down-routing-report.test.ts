@@ -2,12 +2,15 @@
 // report (a throw, a timeout, an unreadable answer), the stop, its stdout and its exit code are what they'd be without it.
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import http from "node:http";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Command } from "commander";
 import { downCommand } from "../src/commands/down.js";
 import { DaemonClient } from "../src/client.js";
 import { STATE_FILE, type DaemonState, type LifecycleDeps } from "../src/daemon-lifecycle.js";
 
-type Mode = "absent" | "report" | "error-500" | "malformed" | "not-json" | "reset" | "hang" | "client-throws" | "client-throws-sync";
+type Mode = "absent" | "report" | "error-500" | "malformed" | "not-json" | "reset" | "hang" | "client-throws" | "client-throws-sync" | "retry";
 
 const REPORT = {
   scope: "rig", rigId: "rig-1", unavailable: [],
@@ -89,7 +92,12 @@ describe("rig down's routing report never changes the stop", () => {
     console.log = (...a: unknown[]) => { stdout.push(a.join(" ")); };
     console.error = (...a: unknown[]) => { stderr.push(a.join(" ")); };
     const clientFactory = (url: string) => {
-      const client = new DaemonClient(url);
+      const client = mode === "retry"
+        ? new DaemonClient(url, { fetchImpl: ((input: RequestInfo | URL, init?: RequestInit) =>
+          String(input).includes("/api/routing-dependencies")
+            ? Promise.reject(Object.assign(new Error("refused"), { code: "ECONNREFUSED" }))
+            : fetch(input, init)) as typeof fetch })
+        : new DaemonClient(url);
       const get = client.get.bind(client);
       client.get = ((path: string, options?: Parameters<typeof client.get>[1]) => {
         if (path.startsWith("/api/routing-dependencies") && mode === "client-throws") return Promise.reject(new Error("injected failure"));
@@ -159,6 +167,31 @@ describe("rig down's routing report never changes the stop", () => {
         });
     });
   }
+
+  it("a retried report failure writes no client retry lines: one report note and the teardown output are unchanged", async () => {
+    const home = mkdtempSync(join(tmpdir(), "openrig-down-routing-"));
+    writeFileSync(join(home, "config.json"), JSON.stringify({ transport: { retryBaseMs: 2, retryAttempts: 3 } }));
+    vi.stubEnv("OPENRIG_HOME", home);
+    vi.stubEnv("OPENRIG_URL", "");
+    vi.stubEnv("RIGGED_URL", "");
+    vi.stubEnv("OPENRIG_TRANSPORT_LOCAL_USER_GUARD", "false");
+    const stderrWrites = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      const baseline = await run();
+      mode = "retry";
+      const failed = await run();
+      expect(failed.stdout).toEqual(baseline.stdout);
+      expect(failed.exitCode).toBe(baseline.exitCode);
+      expect(failed.events.filter((event) => event === "down")).toEqual(["down"]);
+      const added = failed.stderr.filter((line) => !baseline.stderr.includes(line));
+      expect(added).toHaveLength(1);
+      expect(added[0]).toMatch(/^Routing check unavailable \(.+\); rig down goes ahead as usual\.$/);
+      expect(failed.stderr).toEqual([baseline.stderr[0], added[0], ...baseline.stderr.slice(1)]);
+      expect(stderrWrites).not.toHaveBeenCalled();
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
 
   it("over --host: the remote daemon's report is shown, an older daemon's plain 404 says nothing, a 500 adds one note", async () => {
     const { serve } = await import("@hono/node-server");

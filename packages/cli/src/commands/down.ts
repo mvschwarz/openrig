@@ -207,7 +207,7 @@ the command warns and exits without stopping; re-run with --yes to confirm expli
           });
           await showRoutingBeforeDown(rigIdResult.rigId, async () => {
             const query = new URLSearchParams({ rigId: rigIdResult.rigId, ...(opts.delete ? { delete: "1" } : {}) });
-            const report = await runRemoteHttpOp(opts.host!, "GET", `/api/routing-dependencies?${query}`, undefined, deps, { timeoutMs: 2_000 });
+            const report = await runRemoteHttpOp(opts.host!, "GET", `/api/routing-dependencies?${query}`, undefined, deps, { timeoutMs: 2_000, suppressRetryLog: true });
             // A JSON 404 reads "HTTP 404"; an older daemon's plain-text 404 reads "... unreadable response (HTTP 404).".
             if (!report.ok) {
               const why = report.error ?? "the remote host gave no reason";
@@ -290,7 +290,7 @@ the command warns and exits without stopping; re-run with --yes to confirm expli
         });
         await showRoutingBeforeDown(rigId, async () => {
           const query = new URLSearchParams({ rigId, ...(opts.delete ? { delete: "1" } : {}) });
-          const report = await client.get<unknown>(`/api/routing-dependencies?${query}`, { timeoutMs: 2_000 })
+          const report = await client.get<unknown>(`/api/routing-dependencies?${query}`, { timeoutMs: 2_000, suppressRetryLog: true })
             .catch((error: unknown) => { throw error instanceof DaemonResponseError && error.status === 404 ? new RoutingReportNotOffered() : error; });
           if (report.status !== 200) throw report.status === 404 ? new RoutingReportNotOffered() : new Error(`HTTP ${report.status}`);
           return report.data;
