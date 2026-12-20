@@ -182,6 +182,65 @@ describe("transcript redaction keeps identifiers", () => {
   });
 });
 
+describe("transcript redaction masks more credential shapes", () => {
+  // Synthetic credentials assembled at run time; NOT real. Each shape leaked in plain text before this change.
+  const stripeLive = "sk_live_" + "Ab3Kd9Pq2Rs7Tu1Vw5Xy";
+  const stripeRestricted = "rk_live_" + "Mn4Op8Qr2St6Uv0Wx";
+  const stripeTest = "sk_test_" + "Gh5Ij9Kl3Mn7Op1Qr";
+
+  it("masks Stripe secret and restricted keys in the underscore form", () => {
+    const cases: Array<[string, string]> = [
+      [`STRIPE_SECRET_KEY=${stripeLive}`, "STRIPE_SECRET_KEY=[REDACTED]"],
+      [`key: ${stripeRestricted}`, "key: [REDACTED]"],
+      [`${stripeTest} trailing`, "[REDACTED] trailing"],
+    ];
+    for (const [text, masked] of cases) {
+      expect(redactTranscriptContent(text), text).toBe(masked);
+      expect(hasTranscriptSecret(text), text).toBe(true);
+    }
+    // The hyphen form (sk-...) is still covered by its own rule, and a bare id is still left alone.
+    expect(hasTranscriptSecret("sk-" + "Fake".repeat(5))).toBe(true);
+    expect(redactTranscriptContent("rk_only_" + "a".repeat(20))).toBe("rk_only_" + "a".repeat(20));
+  });
+
+  it("masks a bearer token whatever the case of the scheme word", () => {
+    const token = "Fake".repeat(8);
+    for (const scheme of ["Bearer", "bearer", "BEARER", "authorization: bearer"]) {
+      const text = `${scheme} ${token}`;
+      expect(redactTranscriptContent(text), scheme).toContain("[REDACTED]");
+      expect(redactTranscriptContent(text), scheme).not.toContain(token);
+      expect(hasTranscriptSecret(text), scheme).toBe(true);
+    }
+  });
+
+  it("masks a password in a URL of any scheme, keeping the scheme visible", () => {
+    const pw = "hunter2hunter2";
+    const cases: Array<[string, string]> = [
+      [`postgres://app:${pw}@db.internal:5432/main`, "postgres://[REDACTED]@db.internal:5432/main"],
+      [`postgresql://app:${pw}@db/main`, "postgresql://[REDACTED]@db/main"],
+      [`mongodb+srv://user:${pw}@cluster0.example.net`, "mongodb+srv://[REDACTED]@cluster0.example.net"],
+      [`redis://:${pw}@cache.internal:6379/0`, "redis://[REDACTED]@cache.internal:6379/0"],
+      [`https://deploy:${pw}@git.example.com/r.git`, "https://[REDACTED]@git.example.com/r.git"],
+    ];
+    for (const [text, masked] of cases) {
+      expect(redactTranscriptContent(text), text).toBe(masked);
+      expect(hasTranscriptSecret(text), text).toBe(true);
+    }
+    // #3837 behaviour stays: a bare path, a commit and a 64-hex hash are not URLs and are left as they are.
+    for (const id of ["/Users/example/code/rigs/lab/seats/security", "a".repeat(40), "b".repeat(64)]) {
+      expect(redactTranscriptContent(id), id).toBe(id);
+      expect(hasTranscriptSecret(id), id).toBe(false);
+    }
+  });
+
+  it("stays linear on a long scheme-shaped run with no credential", () => {
+    const text = "a".repeat(200_000) + "://" + "b".repeat(200_000);
+    const started = performance.now();
+    expect(redactTranscriptContent(text)).toBe(text);
+    expect(performance.now() - started).toBeLessThan(100);
+  });
+});
+
 describe("GET /api/transcripts/:session/full through createApp", () => {
   let db: Database.Database;
   let root: string;
