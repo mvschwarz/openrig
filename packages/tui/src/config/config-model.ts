@@ -190,7 +190,7 @@ export function configLines(state: ViewState, snap: FleetSnapshot, width: number
 
 function slackStatusHint(target: string | undefined): string {
   if (!target || target === "unreported") return "rig slack status";
-  return `OPENRIG_URL='${target.replace(/'/g, `'"'"'`)}' rig slack status`;
+  return `rig slack status --url '${target.replace(/'/g, `'"'"'`)}'`;
 }
 
 function configContentLines(state: ViewState, snap: FleetSnapshot, width: number): ContentLine[] {
