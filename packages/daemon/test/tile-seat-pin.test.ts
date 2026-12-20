@@ -19,12 +19,13 @@ import { HerdrAdapter } from "../src/domain/terminal/herdr-adapter.js";
 import type { ComposedView, OpenViewResult, TerminalProvider } from "../src/domain/terminal/terminal-provider.js";
 
 const servers: string[] = [];
+const probeDirs: string[] = [];
 // Fixture sockets carry the sweep's explicit openrig-fx-<pid>- prefix: an all-digit hex run in
 // the suffix can never be read as a foreign worker's pid, and a leaked server is reaped.
 const server = (name: string) => { const socket = tmuxFixtureName(`${name.slice(0, 3)}-${randomBytes(3).toString("hex")}`); servers.push(socket); return socket; };
 const tmux = (socket: string, args: string[]) =>
   execFileSync("tmux", ["-L", socket, "-f", "/dev/null", ...args], { encoding: "utf8", stdio: "pipe", env: { ...process.env, TMUX: "" } });
-afterEach(() => { for (const socket of servers.splice(0)) { try { tmux(socket, ["kill-server"]); } catch { /* already gone */ } } });
+afterEach(() => { for (const socket of servers.splice(0)) { try { tmux(socket, ["kill-server"]); } catch { /* already gone */ } } for (const dir of probeDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true }); });
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
 async function eventually(read: () => string, want: string): Promise<string> {
@@ -50,10 +51,10 @@ function seatOn(name: string, session = "seat@rig", size = ["-x", "160", "-y", "
 }
 
 /** The tile: the real pinned argv in a 100x30 pane (or the size given) on its own server. Focus in is ESC [ I, focus out ESC [ O. */
-function tileOn(seat: ReturnType<typeof seatOn>, localeLess = false, readOnly = false, [x, y] = ["100", "30"], retrySeconds = 30) {
+function tileOn(seat: ReturnType<typeof seatOn>, localeLess = false, readOnly = false, [x, y] = ["100", "30"], retrySeconds = 30, executable = "tmux") {
   const socket = server("tile");
-  const argv = readOnly ? tileAttachArgv("tmux", ["-L", seat.socket], seat.session, true, retrySeconds)
-    : pinnedTileAttachArgv("tmux", ["-L", seat.socket], seat.session, retrySeconds);
+  const argv = readOnly ? tileAttachArgv(executable, ["-L", seat.socket], seat.session, true, retrySeconds)
+    : pinnedTileAttachArgv(executable, ["-L", seat.socket], seat.session, retrySeconds);
   const locale = localeLess ? "-u LANG -u LC_ALL -u LC_CTYPE " : "";
   tmux(socket, ["new-session", "-d", "-s", "tile", "-x", x, "-y", y, `env -u TMUX ${locale}${argv.map(shellQuote).join(" ")}`]);
   const focus = (key: "49" | "4f") => tmux(socket, ["send-keys", "-t", "tile", "-H", "1b", "5b", key]);
@@ -61,26 +62,46 @@ function tileOn(seat: ReturnType<typeof seatOn>, localeLess = false, readOnly = 
   return { socket, focusIn: () => focus("49"), focusOut: () => focus("4f"), close: () => tmux(socket, ["kill-server"]), panePid };
 }
 
+function missingProbes(seat: ReturnType<typeof seatOn>) {
+  const dir = fs.mkdtempSync(nodePath.join(os.tmpdir(), "tile-missing-probes-"));
+  probeDirs.push(dir);
+  const executable = nodePath.join(dir, "tmux"), log = nodePath.join(dir, "missing");
+  fs.writeFileSync(executable, `#!/bin/sh
+if [ "$3" = -u ] && [ "$4" = display-message ] && ! tmux -L ${shellQuote(seat.socket)} has-session -t ${shellQuote(`=${seat.session}`)} 2>/dev/null; then
+  echo missing >> ${shellQuote(log)}
+fi
+exec tmux "$@"
+`, { mode: 0o700 });
+  return { executable, count: () => fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").length : 0 };
+}
+
 describe("a Herdr view's writable tile pins its seat before each attach", () => {
   it.each([false, true])("#3873 a restored tile waits for a late seat (read-only %s)", async readOnly => {
     const seat = seatOn("late-boot");
     tmux(seat.socket, ["kill-session", "-t", `=${seat.session}`]);
-    const tile = tileOn(seat, false, readOnly, ["100", "30"], 1);
-    await pause(2200);
+    const probes = missingProbes(seat);
+    const tile = tileOn(seat, false, readOnly, ["100", "30"], 1, probes.executable);
+    await expect.poll(probes.count, { timeout: 6000 }).toBeGreaterThanOrEqual(3);
     seat.create();
     tmux(seat.socket, ["send-keys", "-t", `=${seat.session}:`, "-l", "RESTORED-LATE-SEAT"]);
     expect(await eventually(() => tmux(tile.socket, ["capture-pane", "-p", "-t", "tile"]).includes("RESTORED-LATE-SEAT") ? "visible" : "", "visible")).toBe("visible");
     expect(seat.clients()).toBe(readOnly ? "" : seat.session);
   }, 10000);
 
-  it("#3873 the same tile follows its seat after a slow replacement", async () => {
+  it.each([false, true])("#3873 the same tile follows its seat after a slow replacement (read-only %s)", async readOnly => {
     const seat = seatOn("late-replace");
-    tileOn(seat, false, false, ["100", "30"], 1);
-    expect(await eventually(seat.clients, seat.session)).toBe(seat.session);
+    const probes = missingProbes(seat);
+    const tile = tileOn(seat, false, readOnly, ["100", "30"], 1, probes.executable);
+    tmux(seat.socket, ["send-keys", "-t", `=${seat.session}:`, "-l", "ORIGINAL-SEAT"]);
+    const visible = (text: string) => tmux(tile.socket, ["capture-pane", "-p", "-t", "tile"]).includes(text) ? "visible" : "";
+    expect(await eventually(() => visible("ORIGINAL-SEAT"), "visible")).toBe("visible");
+    expect(seat.clients()).toBe(readOnly ? "" : seat.session);
     tmux(seat.socket, ["kill-session", "-t", `=${seat.session}`]);
-    await pause(2200);
+    await expect.poll(probes.count, { timeout: 6000 }).toBeGreaterThanOrEqual(3);
     seat.create();
-    expect(await eventually(seat.clients, seat.session)).toBe(seat.session);
+    tmux(seat.socket, ["send-keys", "-t", `=${seat.session}:`, "-l", "REPLACEMENT-SEAT"]);
+    expect(await eventually(() => visible("REPLACEMENT-SEAT"), "visible")).toBe("visible");
+    expect(seat.clients()).toBe(readOnly ? "" : seat.session);
   }, 10000);
 
   it("#3873 waiting for a replacement never attaches to a different managed seat", async () => {

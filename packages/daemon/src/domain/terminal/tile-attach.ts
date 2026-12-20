@@ -11,6 +11,10 @@ export const SEAT_PIN_HEIGHT_OPTION = "@openrig-pin-height";
 /** OpenRig's index in each of the seat session's hook arrays, so a person's own hooks on it are kept. */
 export const SEAT_PIN_HOOK_INDEX = 93;
 
+// Keep the probe backoff without postponing a shell's HUP/TERM trap for the entire interval.
+const waitBackoff = 'pause_left=$backoff; while [ "$pause_left" -gt 0 ]; do sleep 1 || exit 1; pause_left=$((pause_left - 1)); done;';
+const seatProbe = (variable: "probe" | "next") => `${variable}=$("$@" -u display-message -p -t "=$target:" "#{pid} #{session_id}:#{session_name}" 2>/dev/null) || { status=$?; case "$status" in 126|127) exit "$status";; esac; ${variable}=; };`;
+
 /** Every view's writable tiles and observers use UTF-8, local and SSH, including when the tile shell has no locale.
  * Writable tiles are native sizing clients: tmux's latest active client controls the PTY, including on resize.
  * Once attached, tmux handles keys/paste directly; no capture mirror, replay buffer or idle detacher.
@@ -29,15 +33,16 @@ export function tileAttachArgv(
         'snapshot=; backoff=1; trap "exit 0" HUP TERM INT;',
         'printf "%s\\n" "Waiting for $target; close this tile to stop waiting.";',
         'while [ -z "$snapshot" ]; do',
-        'probe=$("$@" -u display-message -p -t "=$target:" "#{pid} #{session_id}:#{session_name}" 2>/dev/null) || probe=;',
+        seatProbe("probe"),
         'if [ "${probe#*:}" = "$target" ]; then snapshot=$probe; break; fi;',
-        'sleep "$backoff" || exit 1;',
+        waitBackoff,
         `if [ "$backoff" -lt ${retrySeconds} ]; then backoff=$((backoff + 1)); fi;`,
         'done;',
       ].join(" "))
       .replace(`left=${retrySeconds};`, 'backoff=1;')
       .replace('while [ "$left" -gt 0 ]; do', 'while :; do')
-      .replace('sleep 1; left=$((left - 1));', `sleep "$backoff" || exit 1; if [ "$backoff" -lt ${retrySeconds} ]; then backoff=$((backoff + 1)); fi;`)
+      .replace('next=$("$@" -u display-message -p -t "=$target:" "#{pid} #{session_id}:#{session_name}" 2>/dev/null) || next=;', seatProbe("next"))
+      .replace('sleep 1; left=$((left - 1));', `${waitBackoff} if [ "$backoff" -lt ${retrySeconds} ]; then backoff=$((backoff + 1)); fi;`)
       .replace('if [ "$left" -eq 0 ]; then printf "%s\\n" "No replacement for $target; reopen the view with rig terminal open."; exit 0; fi;', '');
   }
   return argv;
@@ -164,10 +169,10 @@ function makePinnedTileAttachArgv(
       'printf "%s\\n" "Waiting for $target; close this tile to stop waiting.";',
       'while [ -z "$snapshot" ]; do',
     ] : [`wait_left=${retrySeconds}; snapshot=;`, 'while [ "$wait_left" -gt 0 ]; do']),
-    'probe=$("$@" -u display-message -p -t "=$target:" "#{pid} #{session_id}:#{session_name}" 2>/dev/null) || probe=;',
+    waitForSeat ? seatProbe("probe") : 'probe=$("$@" -u display-message -p -t "=$target:" "#{pid} #{session_id}:#{session_name}" 2>/dev/null) || probe=;',
     'if [ "${probe#*:}" = "$target" ]; then snapshot=$probe; break; fi;',
     ...(waitForSeat ? [
-      'sleep "$backoff" || exit 1;',
+      waitBackoff,
       `if [ "$backoff" -lt ${retrySeconds} ]; then backoff=$((backoff + 1)); fi;`,
     ] : ['sleep 1; wait_left=$((wait_left - 1));']),
     'done;',
@@ -183,7 +188,7 @@ function makePinnedTileAttachArgv(
     'while :; do',
     'pin "${snapshot#* }:" "$@"; "$@" -u attach -t "${snapshot#* }"; giveback "$@";',
     ...(waitForSeat ? ['backoff=1; same=0;', 'while :; do'] : [`left=${retrySeconds}; same=0;`, 'while [ "$left" -gt 0 ]; do']),
-    'next=$("$@" -u display-message -p -t "=$target:" "#{pid} #{session_id}:#{session_name}" 2>/dev/null) || next=;',
+    waitForSeat ? seatProbe("next") : 'next=$("$@" -u display-message -p -t "=$target:" "#{pid} #{session_id}:#{session_name}" 2>/dev/null) || next=;',
     'if [ "${next#*:}" = "$target" ]; then next=${next%%:*}; else next=; fi;',
     'if [ -n "$next" ]; then',
     'identity=$("$@" show-environment -t "${next#* }" OPENRIG_NODE_ID 2>/dev/null) || identity=;',
@@ -196,7 +201,7 @@ function makePinnedTileAttachArgv(
     'same=$((same + 1)); if [ "$same" -ge 3 ]; then exit 0; fi;',
     'else same=0; fi; else same=0; fi;',
     ...(waitForSeat ? [
-      'sleep "$backoff" || exit 1;',
+      waitBackoff,
       `if [ "$backoff" -lt ${retrySeconds} ]; then backoff=$((backoff + 1)); fi;`,
     ] : ['sleep 1; left=$((left - 1));']),
     'done;',
