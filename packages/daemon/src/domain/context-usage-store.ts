@@ -6,7 +6,7 @@ import { join } from "node:path";
 import os from "node:os";
 import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, statSync, unlinkSync } from "node:fs";
 import { resolveCodexDbPaths } from "./codex-thread-id.js";
-import { seatRuntimeHomeBySession } from "./seat-runtime-home.js";
+import { seatRuntimeHomeBySession, type CodexObservationHome } from "./seat-runtime-home.js";
 import type { ContextUsage, ContextUnknownReason } from "./types.js";
 import { hasPiUsageEntriesTable } from "./pi-usage-entries-store.js";
 import { parseSqliteUtcMs } from "./sqlite-time.js";
@@ -26,6 +26,8 @@ export interface ContextUsageStoreOpts {
   codexHomeDir?: string | null;
   /** Explicit CODEX_HOME. codexHomeDir above is the legacy OS-home input. */
   codexHome?: string;
+  /** The running process's observed Codex home, separately from its next-launch selection. */
+  resolveCodexObservationHome?: (sessionName: string) => Promise<CodexObservationHome>;
   /** Legacy option retained for callers; ownership no longer follows timestamps. */
   resolveOccupantBootAt?: (nodeId: string) => string | null;
   /** Resolve the current writer generation; defaults to the session registry. */
@@ -103,10 +105,9 @@ interface CodexTokenCountEvent {
 
 /** Minimum interval between sweeps of idle Codex state readers. */
 const CODEX_STATE_PATHS_TTL_MS = 5_000;
-/** A kept connection nobody has read for this long is closed by a later lookup that reaches a state database (the sweep runs
- *  there, at most once per CODEX_STATE_PATHS_TTL_MS). With no such lookup (no Codex home left, or no more Codex reads) the last
- *  unused connections stay open until one comes, or the process exits. Several polls long, so a seat read on every poll keeps
- *  its connection. */
+/** A kept connection nobody has read for this long is closed by a later thread lookup, even when its selected home
+ *  has no database left. The sweep runs at most once per CODEX_STATE_PATHS_TTL_MS. With no later lookup, unused
+ *  connections stay open until the process exits. A seat read on every poll keeps its connection. */
 const CODEX_STATE_READER_IDLE_MS = 120_000;
 interface CodexStateReader {
   dev: number;
@@ -121,6 +122,7 @@ export class ContextUsageStore {
   private stateDir: string;
   private codexHomeDir: string | null;
   private codexHome?: string;
+  private readonly resolveCodexObservationHome?: ContextUsageStoreOpts["resolveCodexObservationHome"];
 
   private readonly runnerObservations?: Pick<AgentActivityStore, "getRunnerObservation">;
   private readonly resolveOccupantGeneration?: (nodeId: string) => string | null;
@@ -136,6 +138,7 @@ export class ContextUsageStore {
     this.stateDir = opts.stateDir;
     this.codexHomeDir = opts.codexHomeDir ?? safeHomeDir();
     this.codexHome = opts.codexHome;
+    this.resolveCodexObservationHome = opts.resolveCodexObservationHome;
     this.resolveOccupantGeneration = opts.resolveOccupantGeneration;
   }
 
@@ -205,10 +208,12 @@ export class ContextUsageStore {
 
   /** Read the latest Codex token_count event for a thread and normalize it. */
   readCodexAndNormalize(input: { threadId: string | null | undefined; sessionName: string }): ContextUsage {
+    return this.readCodexInHome(input, seatRuntimeHomeBySession(this.db, input.sessionName, "codex"));
+  }
+
+  private readCodexInHome(input: { threadId: string | null | undefined; sessionName: string }, home?: string): ContextUsage {
     const threadId = input.threadId?.trim();
     if (!threadId) return this.unknownUsage("no_data");
-
-    const home = seatRuntimeHomeBySession(this.db, input.sessionName, "codex");
     const thread = this.readCodexThread(threadId, home);
     if (!thread?.rollout_path) return this.unknownUsage("no_data");
 
@@ -221,6 +226,23 @@ export class ContextUsageStore {
       threadId,
       transcriptPath: thread.rollout_path,
     });
+  }
+
+  /** Live callers resolve the running home before reading; explicit/historical reads stay synchronous. */
+  async readObservedCodexAndNormalize(input: { threadId: string | null | undefined; sessionName: string }): Promise<ContextUsage> {
+    this.sweepCodexStateReaders();
+    if (!input.threadId?.trim()) return this.unknownUsage("no_data");
+    if (!this.resolveCodexObservationHome) return this.readCodexAndNormalize(input);
+    const selected = await this.resolveCodexObservationHome(input.sessionName);
+    return selected.kind === "home" ? this.readCodexInHome(input, selected.home) : this.unknownUsage("no_data");
+  }
+
+  async readObservedCodexTranscriptPathForSession(threadId: string | null | undefined, sessionName: string): Promise<string | null> {
+    this.sweepCodexStateReaders();
+    if (!threadId) return null;
+    if (!this.resolveCodexObservationHome) return this.readCodexTranscriptPathForSession(threadId, sessionName);
+    const selected = await this.resolveCodexObservationHome(sessionName);
+    return selected.kind === "home" ? this.readCodexTranscriptPath(threadId, selected.home) : null;
   }
 
   /** Read a Pi seat's own spend from the usage entries its runner already posts, and normalize it. Pi posts no
@@ -641,6 +663,7 @@ export class ContextUsageStore {
   }
 
   private findCodexThread(threadId: string, paths: string[]): CodexThreadRow | null {
+    this.sweepCodexStateReaders();
     for (const dbPath of paths) {
       const reader = this.codexStateReader(dbPath);
       if (!reader) continue;
@@ -654,12 +677,16 @@ export class ContextUsageStore {
     return null;
   }
 
-  private codexStateReader(dbPath: string): CodexStateReader | null {
+  private sweepCodexStateReaders(): void {
     const now = Date.now();
     if (now - this.codexStateSweptAt >= CODEX_STATE_PATHS_TTL_MS || now < this.codexStateSweptAt) {
       this.codexStateSweptAt = now;
       for (const [path, kept] of this.codexStateReaders) if (now - kept.used > CODEX_STATE_READER_IDLE_MS) this.dropCodexStateReader(path);
     }
+  }
+
+  private codexStateReader(dbPath: string): CodexStateReader | null {
+    const now = Date.now();
     let file: { dev: number; ino: number };
     try {
       file = statSync(dbPath);

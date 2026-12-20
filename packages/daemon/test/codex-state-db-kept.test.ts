@@ -105,6 +105,21 @@ describe("Codex state database reads kept across a poll", () => {
     expect(keptFor(s, gone)).toBeUndefined();
   });
 
+  it("closes an idle reader even when no selected database remains", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const gone = home("removed", [["t", "/r/gone"]]);
+    const s = store(gone);
+    expect(rollout(s, "t")).toBe("/r/gone");
+    const held = keptFor(s, gone);
+    expect(held?.open).toBe(true);
+    rmSync(gone, { recursive: true, force: true });
+    for (let poll = 0; poll < 5; poll++) {
+      vi.setSystemTime(Date.now() + 30_000);
+      expect(rollout(s, "t")).toBeNull();
+    }
+    expect(held?.open).toBe(false);
+  });
+
   it("keeps the connection of a seat read on every poll", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const dir = home("a", [["t-a", "/r/a"]]);

@@ -594,7 +594,11 @@ export function seatLifecycleService(c: { get(key: never): unknown }): SeatLifec
     runtimeAdapters: (c.get("runtimeAdapters" as never) as Record<string, import("../domain/runtime-adapter.js").RuntimeAdapter> | undefined) ?? undefined,
     occupantInvalidator: (c.get("occupantInvalidator" as never) as import("../domain/occupant-invalidator.js").OccupantInvalidator | undefined) ?? undefined,
     activityOracle: (c.get("seatActivityService" as never) as import("../domain/seat-activity-service.js").SeatActivityService | undefined) ?? undefined,
-    transcripts: (c.get("contextUsageStore" as never) as ContextUsageStore | undefined) ?? undefined,
+    transcripts: (() => {
+      const store = c.get("contextUsageStore" as never) as ContextUsageStore | undefined;
+      return store ? { readSidecar: store.readSidecar.bind(store),
+        readCodexTranscriptPathForSession: store.readObservedCodexTranscriptPathForSession.bind(store) } : undefined;
+    })(),
     piRecords: (c.get("currentModelReader" as never) as import("../domain/model-divergence/current-model-reader.js").CurrentModelReader | undefined) ?? undefined,
     humanRegistry: queueRepo ? () => queueRepo.humanRegistry() : undefined,
     hookBridge: (c.get("hookBridge" as never) as import("../domain/hook-bridge.js").HookBridge | undefined) ?? undefined,

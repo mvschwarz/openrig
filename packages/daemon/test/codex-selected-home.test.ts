@@ -8,6 +8,8 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import Database from "better-sqlite3";
 import { SeatLaunchEnvironment } from "../src/domain/seat-launch-environment.js";
+import * as codexRuntime from "../src/adapters/codex-runtime-adapter.js";
+import * as nativeProcesses from "../src/domain/native-process-lineage.js";
 import { CodexRuntimeAdapter } from "../src/adapters/codex-runtime-adapter.js";
 import { CodexResumeAdapter } from "../src/adapters/codex-resume.js";
 import { CodexThreadIdResolver } from "../src/domain/codex-thread-id.js";
@@ -179,6 +181,13 @@ it.each(["member", "rig", "account-switch"])("startup model reporting reads the 
   vi.stubEnv("OPENRIG_DB", path.join(f.root, "reporting.sqlite"));
   vi.stubEnv("OPENRIG_NO_KERNEL", "1");
   vi.stubEnv("OPENRIG_URL", undefined); vi.stubEnv("OPENRIG_PORT", undefined);
+  const startedAt = "Sat Oct  3 00:00:00 2026";
+  const processes = async () => [
+    { pid: 41, ppid: 1, pgid: 41, tpgid: 42, executableName: "sh", command: "-sh", startedAt },
+    { pid: 42, ppid: 41, pgid: 42, tpgid: 42, executableName: "codex", command: "codex resume reporting-thread", argv: ["/opt/codex", "resume", "reporting-thread"], startedAt },
+  ];
+  vi.spyOn(nativeProcesses, "listNativeProcessesOrThrow").mockImplementation(processes);
+  const observedHomes = vi.spyOn(codexRuntime, "readRunningCodexHomes").mockResolvedValue(new Map([[42, own]]));
   const { createDaemon } = await import("../src/startup.js");
   const daemon = await createDaemon({ dbPath: process.env.OPENRIG_DB, tmuxExec: async () => "",
     cmuxFactory: async () => { throw Error("fixture: no cmux"); } });
@@ -198,14 +207,17 @@ it.each(["member", "rig", "account-switch"])("startup model reporting reads the 
     vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(now + 5_000);
     fs.writeFileSync(path.join(own, "rollout.jsonl"), JSON.stringify({ timestamp: new Date(now + 2_000).toISOString(),
       type: "turn_context", payload: { model: "seat-model" } }) + "\n");
-    const startedAt = "Sat Oct  3 00:00:00 2026";
-    const processes = async () => [
-      { pid: 41, ppid: 1, command: "-sh", startedAt },
-      { pid: 42, ppid: 41, command: "codex resume reporting-thread", argv: ["/opt/codex", "resume", "reporting-thread"], startedAt },
-    ];
+    // A next-launch change can hold the same thread UUID but a different model. The running process stays in own.
+    const next = path.join(f.root, "next launch home"); fs.mkdirSync(next); seed(next, "reporting-thread");
+    fs.writeFileSync(path.join(next, "rollout.jsonl"), JSON.stringify({ timestamp: new Date(now + 2_000).toISOString(),
+      type: "turn_context", payload: { model: "next-launch-decoy" } }) + "\n");
+    if (selection === "member") daemon.db.prepare("UPDATE nodes SET env_json = ? WHERE id = ?").run(JSON.stringify({ CODEX_HOME: next }), node.id);
+    else if (selection === "rig") daemon.db.prepare("UPDATE rigs SET env_json = ? WHERE id = ?").run(JSON.stringify({ CODEX_HOME: next }), rig.id);
+    else daemon.db.prepare("UPDATE nodes SET account_home = ? WHERE id = ?").run(next, node.id);
     // Public reporting API on the actual startup-composed reader: no copied callback or private-field access.
     expect(await reader.observe({ nodeId: node.id, canonicalSessionName: sessionName, runtime: "codex", sessionStatus: "running" }, processes))
       .toMatchObject({ status: "observed", model: "seat-model", source: "codex-turn-context", reason: null });
+    expect(observedHomes).toHaveBeenCalledWith([42]);
   } finally { vi.useRealTimers(); await closeComposedDaemon(daemon); }
 }, 60000);
 

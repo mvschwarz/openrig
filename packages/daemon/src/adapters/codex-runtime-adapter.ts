@@ -4078,7 +4078,7 @@ function paneCodexProcesses(rows: CodexProcess[], panePid: number): CodexProcess
 }
 
 /** Only the two home variables leave the transient OS capture; credentials and other environment values do not. */
-async function readRunningCodexHomes(pids: number[]): Promise<ReadonlyMap<number, string>> {
+export async function readRunningCodexHomes(pids: number[]): Promise<ReadonlyMap<number, string>> {
   const homes = new Map<number, string>();
   for (const [pid, launch] of await readNativeProcessLaunches(pids)) {
     const home = launch.env.CODEX_HOME ?? (launch.env.HOME ? nodePath.join(launch.env.HOME, ".codex") : undefined);

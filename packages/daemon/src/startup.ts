@@ -13,7 +13,7 @@ import { EnvironmentStartup } from "./domain/environment-startup.js";
 import { EnvironmentPlatform } from "./domain/environment-platform.js";
 import { OpenShellDriver } from "./adapters/openshell-driver.js";
 import { isBoundTerminalSeat } from "./domain/terminal-seat.js";
-import { seatRuntimeHomeBySession, seatAccountHome, effectiveRuntimeHome, type HomeRuntime } from "./domain/seat-runtime-home.js";
+import { seatRuntimeHomeBySession, codexObservationHomeForSession, seatAccountHome, effectiveRuntimeHome, type HomeRuntime } from "./domain/seat-runtime-home.js";
 import { recheckHeldNotices, recordedRecoveryInability, reportPreparationFailure, reportRestoreDeliveryFailure, reportRestoreUptakeUnknown, seatNameCarried, settleCompactionNotices, wireCompactionNoticeSeatRemoval } from "./domain/compaction-restore-notice.js";
 import { readPlatformEnv } from "./domain/platform-env.js";
 import { ClaudeTokenUsage, claudeTokenUsageReader } from "./domain/provider/claude-token-usage.js";
@@ -142,7 +142,7 @@ import { setSelfHostId, setSelfHostIdSource } from "./domain/hosts/fanout-contra
 import { UpCommandRouter } from "./domain/up-command-router.js";
 import { RigTeardownOrchestrator } from "./domain/rig-teardown.js";
 import { ResumeMetadataRefresher } from "./domain/resume-metadata-refresher.js";
-import { observeClaudePaneStartedAt, listNativeProcessesOrThrow, listNativeProcesses } from "./domain/native-process-lineage.js";
+import { observeCodexPaneProcess, observeClaudePaneStartedAt, listNativeProcessesOrThrow, listNativeProcesses } from "./domain/native-process-lineage.js";
 import { TranscriptStore } from "./domain/transcript-store.js";
 import { resumeRunningTranscriptCaptures, wireTranscriptCaptureStops } from "./domain/transcript-capture.js";
 import { probeSessionActivity, SessionTransport, inspectComposerInput, draftDeliveryAllows, readDraftDeliverySetting } from "./domain/session-transport.js";
@@ -1384,7 +1384,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       "projection-manifest UNREADABLE at boot — every projection will degrade to PROTECT (no overwrites apply) until the DB is repaired; investigate projection_manifest (migration 064).",
     );
   }
-  const { CodexRuntimeAdapter } = await import("./adapters/codex-runtime-adapter.js");
+  const { CodexRuntimeAdapter, readRunningCodexHomes } = await import("./adapters/codex-runtime-adapter.js");
   const { PiRuntimeAdapter } = await import("./adapters/pi-runtime-adapter.js");
   const { OmpRuntimeAdapter } = await import("./adapters/omp-runtime-adapter.js");
 
@@ -1449,7 +1449,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   } });
   // Readiness and model readers share one bounded census, not one OS spawn per seat.
   const { ProcessCensus: ModelProcessCensus } = await import("./domain/process-census.js");
-  const modelCensus = new ModelProcessCensus();
+  const modelCensus = new ModelProcessCensus({ list: opts => listNativeProcessesOrThrow(opts) });
   // OPR.0.4.6.PI1 — the RPC-first Pi adapter (runner-in-a-pane). Same fsOps
   // shape as the Codex adapter; seat isolation roots under piStateRoot.
   const piAdapter = new PiRuntimeAdapter({ runnerGrants, managedBlockRecords: guidanceBlockRecords, tmux: tmuxAdapter, seatLaunchEnvironment, fsOps: { readFile: (p: string) => fs.readFileSync(p, "utf-8"), writeFile: (p: string, c: string) => fs.writeFileSync(p, c, "utf-8"), exists: (p: string) => fs.existsSync(p), folderPresent, mkdirp: (p: string) => fs.mkdirSync(p, { recursive: true }), listFiles: (dir: string) => { const r: string[] = []; /** Collect relative file paths recursively. */ function w(d: string, pre: string) { for (const e of fs.readdirSync(d, { withFileTypes: true })) { if (e.isDirectory()) w(nodePath.join(d, e.name), nodePath.join(pre, e.name)); else r.push(pre ? nodePath.join(pre, e.name) : e.name); } } w(dir, ""); return r; }, statMode: (p: string) => fs.statSync(p).mode, chmod: (p: string, m: number) => fs.chmodSync(p, m), linkInfo: lstatLinkInfo }, stateRootForSession: piStateRootForSession, stateRoot: piStateRoot, runnerEntryPath: piRunnerEntryPath, launchPath: process.env.PATH, usageFactsEnabled: piUsageFactsEnabled, openRouterChargeEnabled: piOpenRouterChargeEnabled });
@@ -1865,6 +1865,14 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     stateDir: OPENRIG_HOME,
     runnerObservations: agentActivityStore,
     codexHome: configuredCodexHome,
+    resolveCodexObservationHome: sessionName => codexObservationHomeForSession(db, sessionName, {
+      observe: async (target, fresh) => {
+        const observed = await observeCodexPaneProcess({ target, tmux: tmuxAdapter,
+          listProcesses: () => fresh ? modelCensus.listFresh() : modelCensus.list() });
+        return observed ? { pid: observed.process.pid, fingerprint: observed.fingerprint } : null;
+      },
+      readHome: async pid => (await readRunningCodexHomes([pid])).get(pid),
+    }),
     // GHOST-STAGE (c-id): reject context readings from before the live occupant booted (prior
     // generation) so a frozen pre-handover sample can't drive the threshold. null = UNKNOWN (inert).
     resolveOccupantBootAt: (nodeId) => sessionRegistry.currentOccupantTenure(nodeId)?.bootAt ?? null,
@@ -1894,8 +1902,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         [modelThreads, ...declaredRuntimeHomes(db, "codex").filter(home => home !== configuredCodexHome).map(modelThreadsFor)], pid, identity),
     },
     codexRollout: (threadId, sessionName, reporting) => reporting
-      ? contextUsageStore.readCodexTranscriptPathForSession(threadId, sessionName)
-      : contextUsageStore.readCodexAndNormalize({ threadId, sessionName }).transcriptPath,
+      ? contextUsageStore.readObservedCodexTranscriptPathForSession(threadId, sessionName)
+      : contextUsageStore.readObservedCodexAndNormalize({ threadId, sessionName }).then(usage => usage.transcriptPath),
     piRunner: (sessionName, runtime) => (runtime === "omp" ? ompAdapter : piAdapter).readRunnerSidecar(sessionName),
     ompTuiState: sessionName => ompTuiAdapter.readSeatState(sessionName),
   });

@@ -64,6 +64,37 @@ describe("Codex context lookup stays in the sampled seat's home", () => {
     expect(usage.transcriptPath).toBe(join(own, "rollout.jsonl"));
   });
 
+  it("uses the last inserted seat after canonical name reuse and a backward wall-clock step", () => {
+    const oldHome = home("predecessor"), currentHome = home("current");
+    seat(oldHome);
+    db.exec("UPDATE sessions SET created_at = '2027-01-01'");
+    db.prepare("INSERT INTO nodes VALUES ('successor', 'rig', ?, 'codex', NULL)").run(JSON.stringify({ CODEX_HOME: currentHome }));
+    db.exec("INSERT INTO sessions VALUES ('new-session', 'successor', 'seat@rig', '2025-01-01')");
+    const store = new ContextUsageStore(db, { stateDir: root });
+    expect(store.readCodexAndNormalize({ threadId: "shared", sessionName: "seat@rig" }).transcriptPath).toBe(join(currentHome, "rollout.jsonl"));
+    expect(store.readCodexTranscriptPathForSession("shared", "seat@rig")).toBe(join(currentHome, "rollout.jsonl"));
+  });
+
+  it("keeps live context and transcript reads in the observed home after a next-launch selection changes", async () => {
+    const running = home("running", "shared", 30), next = home("next", "shared", 90);
+    seat(running);
+    db.prepare("UPDATE nodes SET env_json = ? WHERE id = 'seat'").run(JSON.stringify({ CODEX_HOME: next }));
+    // A cold reader starts after the selection changed. It must use process evidence, not a cached old selection.
+    const store = new ContextUsageStore(db, { stateDir: root, codexHome: home("daemon"),
+      resolveCodexObservationHome: async () => ({ kind: "home", home: running }) });
+    expect((await store.readObservedCodexAndNormalize({ threadId: "shared", sessionName: "seat@rig" })).totalInputTokens).toBe(30);
+    expect(await store.readObservedCodexTranscriptPathForSession("shared", "seat@rig")).toBe(join(running, "rollout.jsonl"));
+  });
+
+  it("does not open the next-launch home when the running home cannot be verified", async () => {
+    const next = home("next"); seat(next);
+    const store = new ContextUsageStore(db, { stateDir: root,
+      resolveCodexObservationHome: async () => ({ kind: "unknown" }) });
+    expect((await store.readObservedCodexAndNormalize({ threadId: "shared", sessionName: "seat@rig" })).availability).toBe("unknown");
+    expect(await store.readObservedCodexTranscriptPathForSession("shared", "seat@rig")).toBeNull();
+    if (process.platform === "linux") expect(openFilesIn(next)).toEqual([]);
+  });
+
   it("does not fall through a missing own thread to an unrelated stopped lab", () => {
     const own = home("own", "other"), lab = home("stopped-lab");
     seat(own); stoppedLab(lab);

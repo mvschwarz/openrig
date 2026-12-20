@@ -95,7 +95,7 @@ export async function observeCodexRebuildPermissions(input: {
   sessions: Pick<SessionRegistry, "currentOccupantTenure" | "getBindingForNode" | "currentOccupantGenerationForSession">;
   tmux: { getPanePid(target: string): Promise<number | null> };
   readThreadId: (pid: number, startedAt: string) => Promise<string | undefined> | string | undefined;
-  rollout: (thread: string) => string | null;
+  rollout: (thread: string) => string | null | Promise<string | null>;
   listProcesses?: NativeProcessLister;
 }): Promise<CodexRebuildPermissions> {
   const unverified = (reason: string): CodexRebuildPermissions => ({ state: "unverified", reason });
@@ -116,7 +116,7 @@ export async function observeCodexRebuildPermissions(input: {
     const thread = await input.readThreadId(first.process.pid, first.process.startedAt!);
     const argvThread = codexProcessResumeToken(first.process);
     if (!thread || (argvThread !== undefined && argvThread !== thread)) return unverified("The predecessor's process and native conversation could not be joined.");
-    const path = input.rollout(thread);
+    const path = await input.rollout(thread);
     const record = path ? readCodexPermissionRecord(path, thread, input.cwd, Math.max(start * 1000 + 999, boot)) : null;
     if (!record) return unverified("No complete supported native permission policy for this predecessor process and working directory was readable in the bounded record.");
     const after = await observeCodexPaneProcess(probe);

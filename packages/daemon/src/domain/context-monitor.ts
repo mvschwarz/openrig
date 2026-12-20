@@ -118,7 +118,7 @@ export class ContextMonitor {
       const canReadContextUsage = session.runtime !== "codex" || !!session.resume_token;
       if (canReadContextUsage) {
         try {
-          const sample = this.readContextUsage(session);
+          const sample = await this.readContextUsage(session);
           observed = this.store.persist(session.node_id, sample);
           sampleAccepted = observed === sample;
           // 51-08 A1: the over-time twin — advance-only append on the SAME tick
@@ -340,7 +340,7 @@ export class ContextMonitor {
     }
 
     if (session.runtime === "codex") {
-      return this.store.readCodexAndNormalize({
+      return this.store.readObservedCodexAndNormalize({
         threadId: session.resume_token,
         sessionName: session.session_name,
       });
