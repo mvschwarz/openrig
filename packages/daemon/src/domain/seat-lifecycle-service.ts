@@ -39,7 +39,7 @@ import type { OccupantInvalidator } from "./occupant-invalidator.js";
 import { rebindAndVerifyPaneIdentity } from "./seat-attention-reconciler.js";
 import { observeSolePane } from "./pane-binding-observation.js";
 import { createHash, randomUUID } from "node:crypto";
-import { isNewTeamAutoDefault, NativePermissionStore } from "./native-permission-store.js";
+import { CLAUDE_DEFAULT_MODE, isNewTeamAutoDefault, NativePermissionStore } from "./native-permission-store.js";
 import { preferenceHoldsLifecycle } from "./seat-delivery-guard.js";
 import { validateNativePermissionSelection, unresolvedClaudePermissionModes } from "./native-permission-selection.js";
 import fs from "node:fs";
@@ -2825,8 +2825,8 @@ export class SeatLifecycleService {
       saved: { model: node.model ?? null, effort: savedEffort.effective ?? null,
         posture: (() => {
           try {
-            const flag = claudePostureFlag(process.env, applied.launchPosture, applied.permissionMode);
-            return flag === "--dangerously-skip-permissions" ? "bypassPermissions" : flag.replace(/^--permission-mode /, "");
+            const flag = claudePostureFlag(process.env, applied.launchPosture, applied.permissionMode, applied.claudeNativeDefault);
+            return flag === "--dangerously-skip-permissions" ? "bypassPermissions" : flag === "" ? CLAUDE_DEFAULT_MODE : flag.replace(/^--permission-mode /, "");
           } catch { return applied.permissionMode ?? null; }
         })() },
       binding: applied,

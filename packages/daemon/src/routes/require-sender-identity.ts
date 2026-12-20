@@ -184,6 +184,10 @@ export function resolveActorWithDeferral(
 export const IDENTITY_PROVENANCE_HEADER = "x-openrig-provenance";
 /** Set by a forwarding daemon to mark "this arrived via a relay hop" (the actor was derived elsewhere). */
 export const RELAY_HEADER = "x-openrig-relay";
+/** The person a Studio names for a file save (`{"person":"<id>"}`, from its own verified sign-in). Forwarded unchanged
+ *  across a hop and handed to the local Studio Files service, which authors the version by it. Core can't verify it, so
+ *  wherever Core records it, it is a claim. */
+export const BY_HEADER = "x-openrig-by";
 /** #3269: set by a daemon that forwards a cross-host handoff's successor, to its own host id: it minted the successor's
  *  id, so the target records it as that item's sender whether or not the caller's identity was proven. */
 export const MINTED_BY_HEADER = "x-openrig-minted-by";
@@ -283,6 +287,11 @@ function fromLoopbackPeer(c: Context): boolean {
  *  local client, whatever its address. A forwarder that adds none can't be told apart here. */
 const FORWARDING_HEADERS = ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip", "via"];
 
+/** Whether a browser or client on this computer sent the request: a loopback TCP peer carrying no forwarding header. */
+export function fromThisComputer(c: Context): boolean {
+  return fromLoopbackPeer(c) && !FORWARDING_HEADERS.some((name) => c.req.header(name) !== undefined);
+}
+
 /**
  * Whether the request came straight from a client on this machine with no grant of its own: the CLI, or the stdio MCP
  * server it runs. Its TCP peer is loopback or one of this machine's own addresses (a daemon bound to its tailnet address is
@@ -327,7 +336,7 @@ export function resolveRecordedIdentity(
   identity: { provenance: Exclude<IdentityProvenance, "relay:v1"> },
 ): { identityProvenance: RecordedProvenance; identityPrincipal: string | null } {
   const provenance = resolveRecordedProvenance(c, identity);
-  const local = fromLoopbackPeer(c) && !FORWARDING_HEADERS.some((name) => c.req.header(name) !== undefined);
+  const local = fromThisComputer(c);
   const principal = provenance === "transport:v1" && local ? parseIdentityPrincipal(c.req.header(IDENTITY_PRINCIPAL_HEADER)) : null;
   return principal ? { identityProvenance: "principal:v1", identityPrincipal: principal } : { identityProvenance: provenance, identityPrincipal: null };
 }

@@ -13,6 +13,8 @@ vi.mock("../src/daemon-lifecycle.js", async (original) => {
     getDaemonStatus: vi.fn(async () => ({ state: "stopped" })),
     startDaemon: vi.fn(async () => ({ pid: 4242, port: 7433, host: "127.0.0.1" })),
     waitForKernelReady: vi.fn(),
+    // The start reports its Studio after the daemon binds; no daemon runs here, so these cases see none configured.
+    waitForStudioReady: vi.fn(async () => ({ state: "not-configured" as const })),
   };
 });
 // The held-seat read goes to the daemon this start reports; never a real one from a test.

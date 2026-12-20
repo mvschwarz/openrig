@@ -1,0 +1,637 @@
+{
+ "_about": "Server reads captured from the Node tests for Needs you, drawn by test/browser/needs.mjs.",
+ "recordedItem": {
+  "id": "qitem-fixture-recorded-answer",
+  "title": "Choose a print layout",
+  "body": "The original proposal.",
+  "evidence": null,
+  "state": "done",
+  "stateWords": "Done",
+  "open": false,
+  "assignee": {
+   "kind": "you",
+   "address": "maya@external"
+  },
+  "from": {
+   "kind": "agent",
+   "address": "lead@team",
+   "name": "lead",
+   "rig": "team"
+  },
+  "handedTo": null,
+  "blockedOn": null,
+  "workstream": null,
+  "alsoIn": [],
+  "project": null,
+  "mission": null,
+  "slice": null,
+  "reference": null,
+  "ask": {
+   "intent": "decision",
+   "questions": [
+    {
+     "id": "paper",
+     "question": "Paper?",
+     "options": [
+      {
+       "id": "a4",
+       "label": "A4 portrait",
+       "recommended": false
+      },
+      {
+       "id": "letter",
+       "label": "Letter",
+       "recommended": false
+      }
+     ]
+    }
+   ],
+   "answers": {
+    "paper": "a4"
+   },
+   "detail": null,
+   "recorded": {
+    "text": "Paper?: A4 portrait",
+    "at": "2026-11-15T06:28:54.978Z",
+    "by": {
+     "kind": "you",
+     "address": "maya@external"
+    },
+    "provenance": "claimed:v1",
+    "reply": null
+   }
+  },
+  "delegatedDecision": null,
+  "revision": null,
+  "urgency": null,
+  "createdAt": null,
+  "updatedAt": null,
+  "answersRead": true,
+  "tour": false,
+  "layer": "current"
+ },
+ "seatListed": {
+  "known": true,
+  "viewKey": "customer",
+  "layer": "current",
+  "items": [
+   {
+    "id": "qitem-fixture-seat-direct",
+    "title": "Choose the print layout",
+    "body": "Use the approved paper size?",
+    "evidence": null,
+    "state": "pending",
+    "stateWords": "Waiting to start",
+    "open": true,
+    "assignee": {
+     "kind": "you",
+     "address": "customer@hv"
+    },
+    "from": {
+     "kind": "agent",
+     "address": "lead@hv",
+     "name": "lead",
+     "rig": "hv"
+    },
+    "handedTo": null,
+    "blockedOn": null,
+    "workstream": null,
+    "alsoIn": [],
+    "project": null,
+    "mission": null,
+    "slice": null,
+    "reference": null,
+    "ask": {
+     "intent": "decision",
+     "questions": [],
+     "answers": null,
+     "detail": null,
+     "recorded": null
+    },
+    "delegatedDecision": null,
+    "revision": "dr1-seat",
+    "urgency": null,
+    "createdAt": null,
+    "updatedAt": "2026-11-15T06:28:54.978Z",
+    "answersRead": false,
+    "tour": false,
+    "layer": "current",
+    "holdsUp": 0,
+    "holdsUpBounded": false,
+    "asker": null,
+    "parked": false,
+    "stream": null
+   },
+   {
+    "id": "qitem-fixture-person-direct",
+    "title": "Choose the print layout",
+    "body": "Use the approved paper size?",
+    "evidence": null,
+    "state": "pending",
+    "stateWords": "Waiting to start",
+    "open": true,
+    "assignee": {
+     "kind": "you",
+     "address": "customer@external"
+    },
+    "from": {
+     "kind": "agent",
+     "address": "lead@hv",
+     "name": "lead",
+     "rig": "hv"
+    },
+    "handedTo": null,
+    "blockedOn": null,
+    "workstream": null,
+    "alsoIn": [],
+    "project": null,
+    "mission": null,
+    "slice": null,
+    "reference": null,
+    "ask": {
+     "intent": "decision",
+     "questions": [],
+     "answers": null,
+     "detail": null,
+     "recorded": null
+    },
+    "delegatedDecision": null,
+    "revision": "dr1-seat",
+    "urgency": null,
+    "createdAt": null,
+    "updatedAt": "2026-11-15T06:28:54.978Z",
+    "answersRead": false,
+    "tour": false,
+    "layer": "current",
+    "holdsUp": 0,
+    "holdsUpBounded": false,
+    "asker": null,
+    "parked": false,
+    "stream": null
+   },
+   {
+    "id": "qitem-fixture-agent-parked",
+    "title": "Choose the print layout",
+    "body": "Use the approved paper size?",
+    "evidence": null,
+    "state": "pending",
+    "stateWords": "Waiting to start",
+    "open": true,
+    "assignee": {
+     "kind": "agent",
+     "address": "impl@hv",
+     "name": "impl",
+     "rig": "hv"
+    },
+    "from": {
+     "kind": "agent",
+     "address": "lead@hv",
+     "name": "lead",
+     "rig": "hv"
+    },
+    "handedTo": null,
+    "blockedOn": "customer@external",
+    "workstream": null,
+    "alsoIn": [],
+    "project": null,
+    "mission": null,
+    "slice": null,
+    "reference": null,
+    "ask": {
+     "intent": "decision",
+     "questions": [],
+     "answers": null,
+     "detail": null,
+     "recorded": null
+    },
+    "delegatedDecision": null,
+    "revision": "dr1-seat",
+    "urgency": null,
+    "createdAt": null,
+    "updatedAt": "2026-11-15T06:28:54.978Z",
+    "answersRead": false,
+    "tour": false,
+    "layer": "current",
+    "holdsUp": 0,
+    "holdsUpBounded": false,
+    "asker": null,
+    "parked": true,
+    "stream": null
+   },
+   {
+    "id": "qitem-fixture-lookalike",
+    "title": "Choose the print layout",
+    "body": "Use the approved paper size?",
+    "evidence": null,
+    "state": "pending",
+    "stateWords": "Waiting to start",
+    "open": true,
+    "assignee": {
+     "kind": "agent",
+     "address": "customer2@hv",
+     "name": "customer2",
+     "rig": "hv"
+    },
+    "from": {
+     "kind": "agent",
+     "address": "lead@hv",
+     "name": "lead",
+     "rig": "hv"
+    },
+    "handedTo": null,
+    "blockedOn": "customer@external",
+    "workstream": null,
+    "alsoIn": [],
+    "project": null,
+    "mission": null,
+    "slice": null,
+    "reference": null,
+    "ask": {
+     "intent": "decision",
+     "questions": [],
+     "answers": null,
+     "detail": null,
+     "recorded": null
+    },
+    "delegatedDecision": null,
+    "revision": "dr1-seat",
+    "urgency": null,
+    "createdAt": null,
+    "updatedAt": "2026-11-15T06:28:54.978Z",
+    "answersRead": false,
+    "tour": false,
+    "layer": "current",
+    "holdsUp": 0,
+    "holdsUpBounded": false,
+    "asker": null,
+    "parked": true,
+    "stream": null
+   }
+  ],
+  "counts": {
+   "current": 4,
+   "later": 0,
+   "withdrawn": 0
+  },
+  "readAt": "2026-11-22T00:15:38.001Z",
+  "partial": null,
+  "unreadable": 0,
+  "listBounded": false,
+  "workstreams": [],
+  "unregistered": [],
+  "none": 4,
+  "canWrite": true,
+  "canAnswer": true,
+  "answerWhy": null,
+  "readOnlyWhy": null,
+  "layersKnown": true,
+  "referencesKnown": true,
+  "notices": []
+ },
+ "decidedFree": {
+  "known": true,
+  "viewKey": "maya",
+  "layer": "decided",
+  "items": [
+   {
+    "id": "qitem-fixture-free-text",
+    "title": "Choose a print layout",
+    "body": "The original proposal.",
+    "evidence": null,
+    "state": "done",
+    "stateWords": "Done",
+    "open": false,
+    "assignee": {
+     "kind": "you",
+     "address": "maya@external"
+    },
+    "from": {
+     "kind": "unknown",
+     "address": "lead@team"
+    },
+    "handedTo": null,
+    "blockedOn": null,
+    "workstream": null,
+    "alsoIn": [],
+    "project": null,
+    "mission": null,
+    "slice": null,
+    "reference": null,
+    "ask": {
+     "intent": "decision",
+     "questions": [],
+     "answers": null,
+     "detail": null,
+     "recorded": {
+      "text": "Progress records match Work.",
+      "at": "2026-11-15T06:28:54.978Z",
+      "by": {
+       "kind": "you",
+       "address": "maya@external"
+      },
+      "provenance": null,
+      "reply": null
+     }
+    },
+    "delegatedDecision": null,
+    "revision": null,
+    "urgency": null,
+    "createdAt": null,
+    "updatedAt": null,
+    "answersRead": true,
+    "tour": false,
+    "layer": "current",
+    "stream": null
+   },
+   {
+    "id": "qitem-fixture-delegated",
+    "title": "Choose a print layout",
+    "body": "The original proposal.",
+    "evidence": null,
+    "state": "done",
+    "stateWords": "Done",
+    "open": false,
+    "assignee": {
+     "kind": "you",
+     "address": "maya@external"
+    },
+    "from": {
+     "kind": "unknown",
+     "address": "lead@team"
+    },
+    "handedTo": null,
+    "blockedOn": null,
+    "workstream": null,
+    "alsoIn": [],
+    "project": null,
+    "mission": null,
+    "slice": null,
+    "reference": null,
+    "ask": {
+     "intent": "decision",
+     "questions": [
+      {
+       "id": "paper",
+       "question": "Paper?",
+       "options": [
+        {
+         "id": "a4",
+         "label": "A4 portrait",
+         "recommended": false
+        },
+        {
+         "id": "letter",
+         "label": "Letter",
+         "recommended": false
+        }
+       ]
+      }
+     ],
+     "answers": null,
+     "detail": null,
+     "recorded": null
+    },
+    "delegatedDecision": {
+     "applicationId": "fixture-decision",
+     "by": {
+      "kind": "unknown",
+      "address": "lead@team"
+     },
+     "at": "2026-11-15T06:28:54.978Z",
+     "reason": "Inside the agreed room.",
+     "choices": [
+      {
+       "question": "Paper?",
+       "chosen": "a4",
+       "options": [
+        {
+         "id": "a4",
+         "label": "A4 portrait"
+        }
+       ]
+      }
+     ]
+    },
+    "revision": null,
+    "urgency": null,
+    "createdAt": null,
+    "updatedAt": null,
+    "answersRead": true,
+    "tour": false,
+    "layer": "current",
+    "stream": null
+   },
+   {
+    "id": "qitem-fixture-choice-map",
+    "title": "Choose a print layout",
+    "body": "The original proposal.",
+    "evidence": null,
+    "state": "done",
+    "stateWords": "Done",
+    "open": false,
+    "assignee": {
+     "kind": "you",
+     "address": "maya@external"
+    },
+    "from": {
+     "kind": "unknown",
+     "address": "lead@team"
+    },
+    "handedTo": null,
+    "blockedOn": null,
+    "workstream": null,
+    "alsoIn": [],
+    "project": null,
+    "mission": null,
+    "slice": null,
+    "reference": null,
+    "ask": {
+     "intent": "decision",
+     "questions": [
+      {
+       "id": "paper",
+       "question": "Paper?",
+       "options": [
+        {
+         "id": "a4",
+         "label": "A4 portrait",
+         "recommended": false
+        },
+        {
+         "id": "letter",
+         "label": "Letter",
+         "recommended": false
+        }
+       ]
+      }
+     ],
+     "answers": {
+      "paper": "a4"
+     },
+     "detail": null,
+     "recorded": null
+    },
+    "delegatedDecision": null,
+    "revision": null,
+    "urgency": null,
+    "createdAt": null,
+    "updatedAt": null,
+    "answersRead": true,
+    "tour": false,
+    "layer": "current",
+    "stream": null
+   }
+  ],
+  "counts": {
+   "current": 0,
+   "later": 0,
+   "withdrawn": 0
+  },
+  "readAt": "2026-11-22T00:15:38.030Z",
+  "partial": null,
+  "unreadable": 0,
+  "listBounded": false,
+  "window": {
+   "days": 14,
+   "since": "2026-11-08T00:15:38.031Z",
+   "next": 90,
+   "bounded": null
+  },
+  "bounded": false,
+  "recordedUnread": 0,
+  "workstreams": [],
+  "unregistered": [],
+  "none": 0,
+  "canWrite": true,
+  "canAnswer": true,
+  "answerWhy": null,
+  "readOnlyWhy": null,
+  "layersKnown": true,
+  "referencesKnown": true,
+  "notices": []
+ },
+ "decidedPartial": {
+  "known": true,
+  "viewKey": "maya",
+  "layer": "decided",
+  "items": [
+   {
+    "id": "qitem-fixture-hydration-1",
+    "title": "Check the real result",
+    "body": "Read the recorded answer.",
+    "evidence": null,
+    "state": "done",
+    "stateWords": "Done",
+    "open": false,
+    "assignee": {
+     "kind": "you",
+     "address": "maya@external"
+    },
+    "from": {
+     "kind": "unknown",
+     "address": "lead@team"
+    },
+    "handedTo": null,
+    "blockedOn": null,
+    "workstream": null,
+    "alsoIn": [],
+    "project": null,
+    "mission": null,
+    "slice": null,
+    "reference": null,
+    "ask": {
+     "intent": null,
+     "questions": [],
+     "answers": null,
+     "detail": null,
+     "recorded": {
+      "text": "Actual saved free-text result",
+      "at": "2026-11-15T12:54:42Z",
+      "by": {
+       "kind": "you",
+       "address": "maya@external"
+      },
+      "provenance": null,
+      "reply": null
+     }
+    },
+    "delegatedDecision": null,
+    "revision": null,
+    "urgency": null,
+    "createdAt": null,
+    "updatedAt": null,
+    "answersRead": true,
+    "tour": false,
+    "layer": "current",
+    "stream": null
+   }
+  ],
+  "counts": {
+   "current": 0,
+   "later": 0,
+   "withdrawn": 0
+  },
+  "readAt": "2026-11-22T00:15:38.543Z",
+  "partial": null,
+  "unreadable": 0,
+  "listBounded": false,
+  "window": {
+   "days": 14,
+   "since": "2026-11-08T00:15:38.543Z",
+   "next": 90,
+   "bounded": null
+  },
+  "bounded": false,
+  "recordedUnread": 2,
+  "workstreams": [],
+  "unregistered": [],
+  "none": 0,
+  "canWrite": true,
+  "canAnswer": true,
+  "answerWhy": null,
+  "readOnlyWhy": null,
+  "layersKnown": true,
+  "referencesKnown": true,
+  "notices": []
+ },
+ "acmeEvidence": {
+  "id": "qitem-acme-evidence-1",
+  "title": "Acme finding: header font",
+  "body": "**Question:** set it to Arial?",
+  "evidence": "/home/acme/media/header.png",
+  "state": "pending",
+  "stateWords": "Waiting to start",
+  "open": true,
+  "assignee": {
+   "kind": "you",
+   "address": "sam@external"
+  },
+  "from": {
+   "kind": "unknown",
+   "address": "lead@workshop"
+  },
+  "handedTo": null,
+  "blockedOn": null,
+  "workstream": null,
+  "alsoIn": [],
+  "project": null,
+  "mission": null,
+  "slice": null,
+  "reference": null,
+  "ask": {
+   "intent": "decision",
+   "questions": [],
+   "answers": null,
+   "detail": null,
+   "recorded": null
+  },
+  "delegatedDecision": null,
+  "revision": "dr-1",
+  "urgency": null,
+  "createdAt": null,
+  "updatedAt": null,
+  "answersRead": false,
+  "tour": false,
+  "layer": "current"
+ }
+}

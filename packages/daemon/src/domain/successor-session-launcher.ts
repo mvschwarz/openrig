@@ -65,6 +65,18 @@ export interface SuccessorNode {
   claudeMcp?: import("./claude-mcp.js").ClaudeMcp;
   codexPermissions?: import("./codex-member-permissions.js").CodexMemberPermissions;
   permissionMode?: string;
+  /** The member's permission-policy reference (nodes.permission_policy): SEAT_FOLDER_ENV_NAMES includes
+   *  OPENRIG_PERMISSION_POLICY, so omitting it here clears the override on handover instead of carrying it over.
+   *  Populated by the caller from node provenance; absent = no override. */
+  permissionPolicy?: string | null;
+  /** The member's logical ID (nodes.logical_id). node-launcher.ts already sets OPENRIG_AGENT_LOGICAL_ID on an
+   *  ordinary launch; the scoped POSIX/tmux launch clears its environment before exporting the selected
+   *  values, so a successor cannot rely on inheriting the departing occupant's copy — it must be carried here
+   *  too, for both a seat handover and a staged runtime switch. Populated by the caller from node provenance. */
+  logicalId?: string | null;
+  /** A Claude seat on the kernel or team default with no choice of its own launches with no permission flag, so Claude's
+   *  own order decides (NativePermissionStore's claudeNativeDefault). The successor keeps it, or it launches at the floor. */
+  claudeNativeDefault?: boolean;
   /** 0.5.2-07 model fidelity: the seat's SPEC-pinned model (nodes.model). The successor is a continuity
    *  edge of the same seat, so its launch must READ THE SPEC — a launch path that drops it makes the
    *  running topology drift from the founder-designed one. Populated by the caller from node provenance;
@@ -270,6 +282,9 @@ export class SuccessorSessionLauncher {
       // #3328: the folder the respawned pane starts in (its -c below), for every seat; it replaces the session's copy.
       ...launchDirEnv(input.node.cwd),
       OPENRIG_OCCUPANT_GENERATION: input.occupantGeneration ?? undefined,
+      // SEAT_FOLDER_ENV_NAMES covers this name, so omitting it here would unset the session's copy instead of carrying it over.
+      OPENRIG_PERMISSION_POLICY: input.node.permissionPolicy ?? undefined,
+      OPENRIG_AGENT_LOGICAL_ID: input.node.logicalId ?? undefined,
     });
     const cwd = input.node.cwd ?? undefined;
 
@@ -505,6 +520,10 @@ export class SuccessorSessionLauncher {
       ...(input.node.seatProjectDir && (input.node.runtime === "codex" || input.node.runtime === "claude-code") ? { [SEAT_NODE_ENV]: durableNodeExecutable() } : {}),
       ...launchDirEnv(input.node.cwd),
       OPENRIG_OCCUPANT_GENERATION: input.occupantGeneration,
+      // Same reasoning as createSuccessor: omitting it here would let a runtime switch copy the
+      // absence onto the canonical session and clear the member's policy override.
+      OPENRIG_PERMISSION_POLICY: input.node.permissionPolicy ?? undefined,
+      OPENRIG_AGENT_LOGICAL_ID: input.node.logicalId ?? undefined,
       ...input.stagingEnv,
     });
     // #3253: the staging launch's own warning (a limit it went ahead without) reaches the switch's result, also when
@@ -824,6 +843,7 @@ function successorBinding(node: SuccessorNode, tmuxSession: string, tmuxPane: st
       // Seam B: continuity — the successor launches at the departing seat's posture.
       ...(node.launchPosture ? { launchPosture: node.launchPosture } : {}),
       ...(node.permissionMode ? { permissionMode: node.permissionMode } : {}),
+      ...(node.claudeNativeDefault && node.runtime === "claude-code" ? { claudeNativeDefault: true } : {}),
       // 0.5.2-07: the successor reads the seat's SPEC-pinned model (adapter emits -m/--model).
       model: node.model ?? undefined,
       // #75: the successor reads the seat's resolved effort (saved choice, else authored).

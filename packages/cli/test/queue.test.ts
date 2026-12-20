@@ -803,13 +803,13 @@ describe("rig queue CLI", () => {
   });
 
     it("--no-nudge to a registered person's alias keeps the bounded gateway wait (daemon destinationClass)", async () => {
-      const { result, reads } = await verify([{ destinationClass: "gateway-routable" }], { destinationSession: "mike@kernel", nudge: false });
+      const { result, reads } = await verify([{ destinationClass: "gateway-routable" }], { destinationSession: "ada@kernel", nudge: false });
       expect(result).toMatchObject({ receiptSource: "gateway", destinationKind: "human", outcome: "still-pending", connectorAccepted: null, humanReadership: "unknown" });
       expect(reads).toBeGreaterThan(1);
     });
 
     it("--no-nudge to a registered person's alias settles on the gateway receipt", async () => {
-      const { result } = await verify([{ destinationClass: "gateway-routable" }, { destinationClass: "gateway-routable", deliveryOutcome: "posted" }], { destinationSession: "mike@kernel", nudge: false });
+      const { result } = await verify([{ destinationClass: "gateway-routable" }, { destinationClass: "gateway-routable", deliveryOutcome: "posted" }], { destinationSession: "ada@kernel", nudge: false });
       expect(result).toMatchObject({ receiptSource: "gateway", outcome: "posted", connectorAccepted: true });
     });
 
@@ -924,7 +924,7 @@ describe("rig queue CLI", () => {
     });
 
     it("a registry alias (<entityId>@<rig>) moves to the gateway receipt once gateway-owned lands", async () => {
-      const { result } = await verify([{}, { lastNudgeResult: "gateway-owned: 'mike@kernel' is a virtual paneless human destination" }, { lastNudgeResult: "gateway-owned: x", deliveryOutcome: "posted" }], { destinationSession: "mike@kernel" });
+      const { result } = await verify([{}, { lastNudgeResult: "gateway-owned: 'ada@kernel' is a virtual paneless human destination" }, { lastNudgeResult: "gateway-owned: x", deliveryOutcome: "posted" }], { destinationSession: "ada@kernel" });
       expect(result).toMatchObject({ receiptSource: "gateway", destinationKind: "human", outcome: "posted", connectorAccepted: true, humanReadership: "unknown" });
     });
 
@@ -2133,6 +2133,8 @@ describe("rig queue CLI", () => {
     expect(await pathFor([])).toBe("/api/queue/whoami?session=bob%40rig&recentLimit=25");
     expect(await pathFor(["--held-work"])).toBe("/api/queue/whoami?session=bob%40rig&recentLimit=25&held=1");
     expect(await pathFor(["--work-candidates", "--held-work"])).toBe("/api/queue/whoami?session=bob%40rig&recentLimit=25&candidates=1&held=1");
+    // After a compaction the refocus hook also asks for the seat's current workflow packets.
+    expect(await pathFor(["--held-work", "--workflow-packets"])).toBe("/api/queue/whoami?session=bob%40rig&recentLimit=25&held=1&workflow=1");
   });
 
   it("plain whoami ends with one line per candidate to choose from; --json adds nothing", async () => {

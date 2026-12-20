@@ -21,6 +21,7 @@ import { pinTerminal, signalChecked, type TerminalPin } from "./runtime-exit.js"
 import type { PaneTerminal, TmuxAdapter } from "../adapters/tmux.js";
 import { rebindAndVerifyPaneIdentity } from "./seat-attention-reconciler.js";
 import { captureClaudeContinuation, type ClaudeContinuationLaunch } from "./claude-continuation-launch.js";
+import { claudeConversationNeverSaved } from "./native-session-history.js";
 import { readClaudeSeatTokenRef } from "./claude-seat-token.js";
 import { claudeVersion } from "./hook-bridge.js";
 import { readNativeProcessLaunch } from "./native-process-arguments.js";
@@ -117,7 +118,9 @@ export type ClaudeRestartRefusalCode =
   | "pane_unverified" | "pane_shape_unknown" | "resume_binding_unverified" | "launch_unreadable"
   | "restart_in_progress" | "relaunch_unavailable" | "tmux_probe_failed" | "plan_required" | "plan_changed"
   /** #3766 fleet: the run's check under the lease refused (the pane not idle, or the run cancelled); nothing was stopped. */
-  | "not_idle";
+  | "not_idle"
+  /** Claude never saved the conversation the seat's id names (it never took a prompt); nothing was stopped. */
+  | "conversation_not_saved";
 
 /** #3766 fleet: the run's check under the seat's lifecycle lease: with --wait-for-idle, one pane-only readiness observation;
  *  every run also checks there for a cancel it accepted. */
@@ -594,6 +597,15 @@ export class ClaudeInPlaceRestart {
     if (!token) {
       return { ok: false, code: "resume_binding_unverified", message: "The seat's session has no stored Claude conversation id, so there is nothing to resume in place.",
         guidance: "Record the conversation with: rig seat set-resume-token" };
+    }
+    // A fresh launch records its conversation id before Claude has saved anything under it, and Claude saves a conversation
+    // only once it takes a prompt. Resuming one Claude never saved ends the seat ("No conversation found"), so a conversation
+    // Claude's own records show was never saved is refused here, before anything is stopped. Records OpenRig can't read, or
+    // keeps no projects folder for, proceed as before.
+    if (claudeConversationNeverSaved(this.deps.db, target.seat.nodeId, token)) {
+      return { ok: false, code: "conversation_not_saved",
+        message: `Claude has no saved conversation ${token} for ${target.sessionName}: it never took a prompt, so there is no conversation to keep. Nothing was stopped.`,
+        guidance: `Let its first prompt be taken (rig capture ${target.sessionName} shows it), or start it on a blank conversation: rig seat launch ${target.sessionName} --fresh --stop --reason "<why>"` };
     }
     // The process must be on the stored conversation: its argv names it, or names the token a recorded, process-bound
     // rotation started from (#1077).

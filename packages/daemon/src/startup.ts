@@ -1,3 +1,4 @@
+import { coreLeaveOutSkills } from "./domain/plugin-vendor-service.js";
 import { HookBridge } from "./domain/hook-bridge.js";
 import { durableNodeExecutable } from "./domain/durable-node-executable.js";
 import { ompSeatLocation } from "./domain/omp-seat-location.js";
@@ -20,7 +21,7 @@ import type { ClaudeTokenIdentity } from "./domain/provider/provider-types.js";
 import { TerminalPolicyStore } from "./domain/terminal-policy.js";
 import { daemonDatabaseWarnings } from "./daemon-db-path.js";
 import { physicalSessionName } from "./domain/session-registry.js";
-import { makeWatchdogDeliver } from "./domain/watchdog-delivery.js";
+import { makeWatchdogDeliver, watchdogQueueWriters } from "./domain/watchdog-delivery.js";
 import { fileURLToPath } from "node:url";
 import { discoverTailscaleSelfNames } from "./middleware/browser-boundary.js";
 import { configureShadowCapture } from "./domain/shadow-capture.js";
@@ -28,7 +29,7 @@ import { SeatDeliveryGuard, resolveExternalCliOccupant, resolveGuardTarget } fro
 import { CLAUDE_PLUGIN_DIRS_ENV, includesPluginDir, seatCodexCorePluginDir, vendoredCorePluginDir } from "./domain/claude-core-plugin-env.js";
 import { CLAUDE_ACTIVITY_HOOKS_RESOURCE_TYPE, claudeActivityRelayPath, deriveRelayEvents } from "./domain/claude-activity-hooks.js";
 import { withClaudeLaunchTelemetry, type ClaudeLaunchTelemetry } from "./adapters/claude-launch-telemetry.js";
-import { makePermissionPromptReader, queueRecoveryOwnedAmong, queueRecoveryOwnsWake } from "./domain/queue-wake-ladder.js";
+import { makePermissionPromptReader, queueRecoveryOwnedAmong, queueRecoveryOwnsWake, resolveWakeRetryIntervalSeconds } from "./domain/queue-wake-ladder.js";
 import { HealthPolicyStore } from "./domain/health-policy.js";
 import { HealthCheckpointSource } from "./domain/health-checkpoints.js";
 import { PassiveCeremonySource } from "./domain/health-passive-ceremony.js";
@@ -195,6 +196,7 @@ import { makeParkedOwnerConsumerPolicy, makeRigAnchor, PARKED_OWNER_POLICY_NAME,
 import { makeSeatPoolPolicy } from "./domain/policies/seat-pool.js";
 import { SeatPoolSlotsRepository } from "./domain/seat-pool-slots.js";
 import { escalateUnclaimedReminder } from "./domain/parked-owner-escalation.js";
+import { missedDutyNoticeRetry, recordMissedDuty } from "./domain/watchdog-missed-duty.js";
 import { makeSeatPoolExecutor, readSeatPoolDispatchWindow, readSeatPoolHold, seatPoolQueueEffects, type SeatPoolStateReads } from "./domain/seat-pool-executor.js";
 import { armSeatPoolOnLaunch, reconcileSeatPoolsAtStartup, seatPoolArming, seatPoolNotArmedText } from "./domain/seat-pool-registration.js";
 import { DeclaredWatchdogs } from "./domain/declared-watchdogs.js";
@@ -310,6 +312,8 @@ interface DaemonResult {
   wakeRecovery: WakeRecovery;
   /** #3895: SQLite checkpoints on a worker thread; null for a memory database. index.ts stops it on shutdown. */
   walCheckpointer: WalCheckpointer | null;
+  /** The provider credential names (never values) generic seats receive, from the same startup resolution. */
+  providerCredentialNames: string[];
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   injectWebSocket: (server: any) => void;
   /** Shutdown: close the daemon's WebSocket clients, then await the terminal route's cleanup (server.ts). */
@@ -382,6 +386,13 @@ export function collectAllowlistedProviderAuthEnv(
     }
   }
   return out;
+}
+
+/** The credential names in a collected provider env, in KNOWN_PROVIDER_AUTH_ENV order. Base URLs and the OpenAI
+ *  org/project ids aren't credentials; OMP-only extras never reach generic seats, so they aren't listed. */
+export function providerAuthCredentialNames(env: Record<string, string>): string[] {
+  return [...KNOWN_PROVIDER_AUTH_ENV].filter((name) => Object.hasOwn(env, name) && !name.endsWith("_BASE_URL")
+    && name !== "OPENAI_ORG_ID" && name !== "OPENAI_PROJECT_ID");
 }
 
 /** Assemble the daemon services and runtime adapters using the selected installation assets. */
@@ -900,6 +911,10 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   const terminalTokenEnv = process.env.OPENRIG_TERMINAL_BEARER_TOKEN?.trim();
   const terminalBearerToken = opts && Object.prototype.hasOwnProperty.call(opts, "terminalBearerToken")
     ? opts.terminalBearerToken ?? null : terminalTokenEnv || null;
+  // When Core runs Studio, seats get its UI folder and config, so the Press's digests skill finds Studio's rules in a sandboxed seat.
+  const { studioSeatEnvironment } = await import("./domain/studio-startup.js");
+  const studioSeatEnv = await studioSeatEnvironment(
+    opts?.webUiEnabled ?? new ContextPackSettingsStore().resolveOne("ui.enabled").value === true, OPENRIG_HOME);
   const launchSessionEnv: Record<string, string | undefined> = {
     ...(process.platform === "win32" ? Object.fromEntries(["SystemRoot", "WINDIR", "ComSpec", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "PATHEXT", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"].map(key => [key, process.env[key]])) : {}),
     PATH: process.env.PATH,
@@ -921,6 +936,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     // socket only the seat's terminal has never takes its place.
     SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK || undefined,
     CODEX_HOME: codexHome,
+    ...studioSeatEnv,
   };
   // OPR.0.4.6.02 S1 — ONE shared tmux option-defaults applier, injected into
   // BOTH NodeLauncher and (via AppDeps → the seat-handover route) the fresh
@@ -1419,7 +1435,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   };
   const claudeAdapter = new ClaudeCodeAdapter({ tmux: tmuxAdapter, seatLaunchEnvironment, claudeManagedLaunch, restoreReadPolicy, hookBridgeLaunch: (nodeId: string, executable?: string, opts?: { preview?: boolean }) => hookBridge.launchWanted(nodeId, executable, opts), remoteControlLaunch: (nodeId: string) => rigRepo.getNodeClaudeRemoteControl(nodeId), launchTelemetry: claudeLaunchTelemetry, fsOps: { readBytes: (p: string) => fs.readFileSync(p), readFile: (p: string) => fs.readFileSync(p, "utf-8"), writeFile: (p: string, c: string) => fs.writeFileSync(p, c, "utf-8"), exists: (p: string) => fs.existsSync(p), folderPresent, replaceFragment: replaceClaudeFragment, mkdirp: (p: string) => fs.mkdirSync(p, { recursive: true }), copyFile: replaceFile, regularFileSize: (p: string) => { try { const s = fs.lstatSync(p); return s.isFile() ? s.size : null; } catch { return null; } }, listFiles: (dir: string) => { const r: string[] = []; /** Collect relative file paths recursively. */ function w(d: string, pre: string) { for (const e of fs.readdirSync(d, { withFileTypes: true })) { if (e.isDirectory()) w(nodePath.join(d, e.name), nodePath.join(pre, e.name)); else r.push(pre ? nodePath.join(pre, e.name) : e.name); } } w(dir, ""); return r; }, readdir: (dir: string) => fs.readdirSync(dir), statMode: (p: string) => fs.statSync(p).mode, chmod: (p: string, m: number) => fs.chmodSync(p, m), homedir: os.homedir() }, stateDir: OPENRIG_HOME, seatStartPath: (nodeId: string) => sessionRegistry.latestClaudeLaunch(nodeId), collectorAssetPath: claudeCollectorAssetPath, autoDriveProviderPrompts: runtimeSettings.recoveryAutoDriveProviderPrompts, activityRelayPath: nodePath.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs"), claudeHooksManifestPath: nodePath.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/claude.json"), managedBlockRecords: guidanceBlockRecords, readProjectionHash: (targetPath) => projectionManifestStore.lastHash(targetPath), recordProjection: (targetPath: string, content: string) => projectionManifestStore.record({ targetPath, lastHash: hashContent(content), writtenAt: new Date().toISOString() }), isSharedLegacyCollector });
   const codexConfigChanges = new CodexConfigChanges();
-  const codexAdapter = new CodexRuntimeAdapter({ configChanges: codexConfigChanges, managedBlockRecords: guidanceBlockRecords, prepareTeamWorkspace, prepareSeatFolder, tmux: tmuxAdapter, seatLaunchEnvironment, fsOps: { readBytes: (p: string) => fs.readFileSync(p), readFile: (p: string) => fs.readFileSync(p, "utf-8"), writeFile: (p: string, c: string) => fs.writeFileSync(p, c, "utf-8"), exists: (p: string) => fs.existsSync(p), folderPresent, mkdirp: (p: string) => fs.mkdirSync(p, { recursive: true }), copyFile: replaceFile, listFiles: (dir: string) => { const r: string[] = []; /** Collect relative file paths recursively. */ function w(d: string, pre: string) { for (const e of fs.readdirSync(d, { withFileTypes: true })) { if (e.isDirectory()) w(nodePath.join(d, e.name), nodePath.join(pre, e.name)); else r.push(pre ? nodePath.join(pre, e.name) : e.name); } } w(dir, ""); return r; }, statMode: (p: string) => fs.statSync(p).mode, chmod: (p: string, m: number) => fs.chmodSync(p, m), homedir: daemonHome }, codexHome: configuredCodexHome, seatHome: (nodeId: string, ignoreAccountHome?: boolean) => seatRuntimeHome(db, nodeId, "codex", ignoreAccountHome).home, launchPath: process.env.PATH, detectDaemonSupport: codexDaemonSupportProbe(process.env.PATH, undefined, configuredCodexHome), readNetworkDefault: readCodexNetworkDefault, codexLoginShell: readCodexLoginShell, activityRelayPath: codexActivityRelayPath ?? nodePath.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs"), resolveCorePluginDir: () => vendoredCorePluginDir(), resolveCorePluginSelected: (nodeId: string) => Boolean(seatCodexCorePluginDir({ id: nodeId, runtime: "codex" }, db)), listCodexSeats: () => db.prepare("SELECT n.id AS nodeId, b.tmux_session AS tmuxSession FROM nodes n LEFT JOIN bindings b ON b.node_id = n.id WHERE n.runtime = 'codex'").all() as Array<{ nodeId: string; tmuxSession: string | null }>,resolveHooksEnabled: async () => {
+  const codexAdapter = new CodexRuntimeAdapter({ configChanges: codexConfigChanges, managedBlockRecords: guidanceBlockRecords, prepareTeamWorkspace, prepareSeatFolder, tmux: tmuxAdapter, seatLaunchEnvironment, fsOps: { readBytes: (p: string) => fs.readFileSync(p), readFile: (p: string) => fs.readFileSync(p, "utf-8"), writeFile: (p: string, c: string) => fs.writeFileSync(p, c, "utf-8"), exists: (p: string) => fs.existsSync(p), folderPresent, mkdirp: (p: string) => fs.mkdirSync(p, { recursive: true }), copyFile: replaceFile, listFiles: (dir: string) => { const r: string[] = []; /** Collect relative file paths recursively. */ function w(d: string, pre: string) { for (const e of fs.readdirSync(d, { withFileTypes: true })) { if (e.isDirectory()) w(nodePath.join(d, e.name), nodePath.join(pre, e.name)); else r.push(pre ? nodePath.join(pre, e.name) : e.name); } } w(dir, ""); return r; }, statMode: (p: string) => fs.statSync(p).mode, chmod: (p: string, m: number) => fs.chmodSync(p, m), homedir: daemonHome }, codexHome: configuredCodexHome, seatHome: (nodeId: string, ignoreAccountHome?: boolean) => seatRuntimeHome(db, nodeId, "codex", ignoreAccountHome).home, launchPath: process.env.PATH, detectDaemonSupport: codexDaemonSupportProbe(process.env.PATH, undefined, configuredCodexHome), readNetworkDefault: readCodexNetworkDefault, codexLoginShell: readCodexLoginShell, activityRelayPath: codexActivityRelayPath ?? nodePath.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs"), resolveCorePluginDir: () => vendoredCorePluginDir(), resolveCoreLeaveOut: () => coreLeaveOutSkills(new ContextPackSettingsStore().resolveOne("skills.core_leave_out").value), resolveCorePluginSelected: (nodeId: string) => Boolean(seatCodexCorePluginDir({ id: nodeId, runtime: "codex" }, db)), listCodexSeats: () => db.prepare("SELECT n.id AS nodeId, b.tmux_session AS tmuxSession FROM nodes n LEFT JOIN bindings b ON b.node_id = n.id WHERE n.runtime = 'codex'").all() as Array<{ nodeId: string; tmuxSession: string | null }>,resolveHooksEnabled: async () => {
     const { SettingsStore } = await import("./domain/user-settings/settings-store.js");
     return new SettingsStore().resolveOne("runtime.codex.hooks_enabled").value as boolean;
   }, resolveManagedConfigSettings: async () => {
@@ -1486,7 +1502,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       fs: nodePluginVendorFs(),
       logger: (...args) => console.log("[openrig]", ...args),
     });
-    await vendorService.ensureVendored("openrig-core");
+    // skills.core_leave_out: the skills this machine keeps out of its copy (a digests skill it maintains itself, say), every start.
+    const leaveOut = coreLeaveOutSkills(new ContextPackSettingsStore().resolveOne("skills.core_leave_out").value);
+    await vendorService.ensureVendored("openrig-core", leaveOut);
     for (const skill of ["openrig-skills", "refocusing"]) {
       try {
         vendorService.ensureSkillGlobally("openrig-core", skill, [
@@ -1749,6 +1767,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     ...(standby ? { standby } : {}),
   });
   let kernelBootTracker: import("./domain/kernel-boot-tracker.js").KernelBootTracker | undefined;
+  // Whether a kernel was here before this start: one left running or restored keeps its first-launch guidance.
+  let kernelExisted = false;
+  try { kernelExisted = rigRepo.findUnarchivedRigsByName("kernel").length > 0; } catch { /* read as new: the guidance is only recorded */ }
   try {
     const { bootKernelIfNeeded } = await import("./domain/kernel-boot.js");
     const degradedRaw = readOpenRigEnv("OPENRIG_KERNEL_DEGRADED_MS");
@@ -1786,6 +1807,14 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       console.warn(`kernel-boot: skipped due to error: ${err instanceof Error ? err.message : String(err)}`);
     } catch { /* logging must never throw */ }
   }
+  // An upgraded install's operator keeps the guidance it launched with (a native resume replays no startup file): when the
+  // shipped guidance changed, OpenRig tells it once, as a row, in the background so the start never waits on it.
+  void import("./domain/operator-guidance-notice.js").then(({ noticeOperatorGuidance }) => noticeOperatorGuidance({
+    rolePath: nodePath.resolve(nodePath.dirname(fileURLToPath(new URL(import.meta.url))), "..", "specs", "rigs", "launch", "kernel", "agents", "operator", "agent", "guidance", "role.md"),
+    stateFile: nodePath.join(OPENRIG_HOME, "state", "operator-guidance.json"),
+    kernelExisted,
+    create: (row) => queueRepoInstance.create(row),
+  })).then((outcome) => { if (outcome === "sent" || outcome === "failed") console.log(`operator-guidance: ${outcome}`); }).catch(() => { /* never affects the start */ });
 
   // #2940: a seat that declares keep_alive is relaunched when it falls while the daemon runs. Built after the boot
   // reconcile and the kernel boot, which keeps boot-time recovery (a kernel's restore registered here makes the
@@ -2822,6 +2851,12 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
           auditFilePath: nodePath.join(OPENRIG_HOME, "file-edit-audit.jsonl"),
         })
       : null;
+    // The local Studio Files service: the roots it serves are saved and versioned through it. Unset: none.
+    const studioFilesSocket = String(settingsStore.resolveOne("files.studio_socket").value ?? "").trim();
+    if (studioFilesSocket) {
+      const { StudioFilesClient } = await import("./domain/files/studio-files.js");
+      deps.studioFiles = new StudioFilesClient(studioFilesSocket);
+    } else deps.studioFiles = null;
     // Slice 28 Checkpoint C-3 — SkillLibraryDiscoveryService. sharedSkillsDir
     // resolves to the daemon's bundled `specs/agents/shared/skills/`
     // directory via import.meta.url (independent of operator allowlist
@@ -2978,13 +3013,10 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         // #3076: at a queue-only seat a reminder is a note on its parked row or on the job's unclaimed cold row, or one
         // cold row in the seat's queue with no nudge; never typed.
         isQueueOnlySeat: isQueueOnlyGuardSeat,
-        createQueueRow: (row) => queueRepoInstance.create({ ...row, sourceSession: "watchdog@system", nudge: false, wakeTrigger: "openrig" })
-          .then(({ qitemId, state }) => ({ qitemId, state })),
+        ...watchdogQueueWriters(queueRepoInstance),
         resolveParkedRows: ({ jobId, targetSession }) => queueRepoInstance.parkedRowsOwnedBy(jobId, targetSession),
         notificationCurrent: jobId => !queueRepoInstance.watchdogReminderSuperseded(jobId),
         resolveSharedParkReminder: jobId => queueRepoInstance.resolveSharedParkReminder(jobId),
-        noteParkedRows: ({ owner, notes }) => queueRepoInstance.noteParkedRows(owner, notes),
-        noteQueuedRow: ({ jobId, destinationSession, note }) => queueRepoInstance.noteOpenWatchdogRow(jobId, destinationSession, note),
       }),
       // (i-c) fire-time target-generation gate: resolve the target's LIVE occupant-generation (P12
       // occupant_tenures) so a generation-bound wake is refused once the target has handed over.
@@ -3007,6 +3039,12 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       resolveQueueWait: (input) => queueRepoInstance.evaluateWaitReminder(input),
       onWakeAttempt: ({ jobId, deliveryStatus, retryAt, queuedQitemId, targetSession }) => {
         queueRepoInstance.recordWatchdogWakeAttempt(jobId, deliveryStatus, retryAt, { queuedQitemId, targetSession });
+      },
+      // A scheduled duty's missed occurrence, after its wake's accounting commits: its person's one notice opens, settles or
+      // is noted (watchdog-missed-duty.ts).
+      onMissedDuty: (input) => {
+        void recordMissedDuty(queueRepoInstance, input)
+          .catch((error) => console.error(`[watchdog] missed-duty notice for ${input.jobId} not recorded: ${(error as Error).message}`));
       },
       // Due parked-row reminders for one seat in one scheduler pass go as one message.
       resolveDigestEntry: ({ jobId, message }) => queueRepoInstance.parkReminderDigestEntry(jobId, message),
@@ -3097,6 +3135,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
               });
               return { ok: true };
             },
+            appendNotes: (qitemId: string, notes: string[]) =>
+              queueRepoInstance.appendNotesIfLive(qitemId, "watchdog@system", notes),
             recordNudgeResult: (qitemId: string, result: string) =>
               queueRepoInstance.recordNudgeAttempt(qitemId, result),
             listOpenIds: (destinationSession: string) =>
@@ -3173,10 +3213,17 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       ],
     });
     queueRepoInstance.startWaitReminders();
+    const retryMissedDutyNotices = missedDutyNoticeRetry(queueRepoInstance, { everyMs: resolveWakeRetryIntervalSeconds() * 1000,
+      onError: (jobId, error) => console.error(`[watchdog] missed-duty notice for ${jobId} not recorded: ${(error as Error).message}`) });
     const watchdogScheduler = new WatchdogScheduler({
       jobsRepo: watchdogJobsRepoInstance,
       policyEngine: watchdogPolicyEngine,
-      beforeTick: () => queueRepoInstance.reconcileWaitReminders(),
+      // A missed duty's report that no notice recorded (a failed write, a stop before its report, no one to tell yet) is
+      // offered again at the first tick and then every wake retry interval (watchdog-missed-duty.ts).
+      beforeTick: () => {
+        queueRepoInstance.reconcileWaitReminders();
+        void retryMissedDutyNotices()?.catch((error) => console.error(`[watchdog] missed-duty notices not retried: ${(error as Error).message}`));
+      },
     });
     deps.watchdogPolicyEngine = watchdogPolicyEngine;
     deps.watchdogScheduler = watchdogScheduler;
@@ -3676,7 +3723,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // OPR.0.5.6.1 — bind the delivery policies' late gateway ref.
   lateGatewayDispatch.fn = (op, ref, payload, opts) => gatewaySubsystem.dispatch(op, ref, payload, opts);
 
-  // `ui.enabled` (default off): serve the web UI pages and assets. Read once at start.
+  // `ui.enabled` (default on): serve the web UI pages and assets, and start the packaged Studio. Read once at start.
   deps.webUiEnabled = opts?.webUiEnabled ?? new ContextPackSettingsStore().resolveOne("ui.enabled").value === true;
   // /api browser boundary: this machine's exact Tailscale MagicDNS name, looked up on demand.
   deps.selfNameDiscovery = () => discoverTailscaleSelfNames({ timeoutMs: 1500 });
@@ -3714,7 +3761,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     });
   }
 
-  return { app, db, deps, contextMonitor, eventLoopMonitor, injectWebSocket, closeWebSocketConnections, closeTerminalSessions, wakeRecovery, walCheckpointer };
+  return { app, db, deps, contextMonitor, eventLoopMonitor, injectWebSocket, closeWebSocketConnections, closeTerminalSessions, wakeRecovery, walCheckpointer,
+    providerCredentialNames: providerAuthCredentialNames(providerAuthEnv) };
 }
 
 /**

@@ -59,6 +59,9 @@ export interface NodeBinding extends Binding {
   kernelAuthority?: boolean;
   /** Derived at launch only when no authored policy, seat choice or native profile applies. */
   teamPermissionDefault?: boolean;
+  /** A Claude seat on Claude's own mode (native-permission-store): its launch passes no
+   *  permission flag, so the person's settings, else Claude's built-in Auto where available, else Manual decide. */
+  claudeNativeDefault?: boolean;
   /** Reserved successor generation; current tenure remains the input fence until commit. */
   launchGeneration?: string;
   /** Slice 16: a successor staged beside the seat's current occupant on another runtime. That occupant stays the
