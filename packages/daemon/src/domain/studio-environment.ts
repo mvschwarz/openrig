@@ -18,7 +18,9 @@ export interface StudioEnvironment {
   origins: string[];
   /** The UI's preview slot ports (1 to 8, each from 1024 to 65535, distinct and not the UI's own port): stable loopback listeners, one
    *  per open preview, in place of the ones Core places beside the UI port. Absent, Core places them as without a file. */
-  previews?: number[];
+  /** The UI's preview slots: each a port, and optionally the https origin a preview on it is reached at (a door's own name for it, through
+   *  its tunnel); without one, a slot opens at its loopback address or the owner's Serve address. */
+  previews?: Array<{ port: number; origin?: string }>;
   /** Passed into the UI's config as the UI reads them (host.mjs accountLink, machinePageOf, network). Behind a door the shell
    *  Terminal is always off (environmentFileUiConfig), so there's no setting for it. */
   account?: { url: string; workspace?: string };
@@ -103,12 +105,24 @@ export async function readStudioEnvironment(file: string, { uid = process.getuid
     }
   }
   if (raw.previews !== undefined) {
-    const ports = raw.previews;
+    // Each slot: a port, or { port, origin } with the https origin a preview on it is reached at (exactly https://host[:port]).
+    const given = raw.previews;
     const port = (p: unknown) => Number.isInteger(p) && (p as number) >= 1024 && (p as number) <= 65535;
-    if (!Array.isArray(ports) || ports.length < 1 || ports.length > 8 || !ports.every(port)) throw off("has previews that aren't a list of 1 to 8 ports, each a whole number from 1024 to 65535");
+    const slot = (v: unknown): { port: number; origin?: string } | null => {
+      if (port(v)) return { port: v as number };
+      if (!isObject(v) || !port(v.port)) return null;
+      if (v.origin === undefined) return { port: v.port as number };
+      const origin = httpsOrigin(v.origin);
+      return origin ? { port: v.port as number, origin } : null;
+    };
+    const slots = Array.isArray(given) ? given.map(slot) : [];
+    if (!Array.isArray(given) || given.length < 1 || given.length > 8 || slots.some((s) => s === null)) {
+      throw off("has previews that aren't a list of 1 to 8 slots, each a port from 1024 to 65535 or { port, origin } with an https origin");
+    }
+    const ports = slots.map((s) => s!.port);
     if (new Set(ports).size !== ports.length) throw off("lists a preview port more than once");
     if (env.port !== undefined && ports.includes(env.port)) throw off(`lists the UI's own port ${env.port} among its previews`);
-    env.previews = [...ports] as number[];
+    env.previews = slots as Array<{ port: number; origin?: string }>;
   }
   if (raw.account !== undefined) {
     const a = raw.account;

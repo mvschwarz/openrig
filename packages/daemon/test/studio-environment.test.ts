@@ -58,7 +58,7 @@ describe("with an environment file", () => {
   it("its previews are the UI's preview slot ports, each with its loopback origin and the owner's Serve address for it", () => {
     const served = { origins: ["https://machine.example.ts.net"], publicOrigins: [],
       slots: { 24482: { origins: ["https://machine.example.ts.net:24482"], publicOrigins: [] } } };
-    const { uiConfig } = localStudioComposition({ ...options(), served, environmentFile: { file: "/e.json", door: "/d.mjs", origins: [], previews: [24481, 24482] } });
+    const { uiConfig } = localStudioComposition({ ...options(), served, environmentFile: { file: "/e.json", door: "/d.mjs", origins: [], previews: [{ port: 24481 }, { port: 24482 }] } });
     expect((uiConfig as { previews: unknown }).previews).toEqual({ slots: [
       { port: 24481, origin: "http://127.0.0.1:24481", origins: ["http://127.0.0.1:24481"] },
       { port: 24482, origin: "http://127.0.0.1:24482", origins: ["http://127.0.0.1:24482", "https://machine.example.ts.net:24482"] }] });
@@ -97,13 +97,21 @@ describe("reading the environment file", () => {
   it("previews: a list of 1 to 8 distinct ports from 1024 to 65535, never the UI's own; read from the file into the UI's config", async () => {
     const { doorFile, write } = setup();
     const env = await readStudioEnvironment(write({ door: doorFile, port: 24440, previews: [24491, 24492] }), quiet);
-    expect(env.previews).toEqual([24491, 24492]);
+    expect(env.previews).toEqual([{ port: 24491 }, { port: 24492 }]);
     expect((await readStudioEnvironment(write({ door: doorFile }), quiet)).previews).toBeUndefined();
     const { uiConfig } = localStudioComposition({ ...options(), environmentFile: env });
     expect((uiConfig as { previews: { slots: Array<{ port: number; origin: string }> } }).previews.slots.map((x) => [x.port, x.origin]))
       .toEqual([[24491, "http://127.0.0.1:24491"], [24492, "http://127.0.0.1:24492"]]);
     for (const previews of [[], [80], [65536], [24491.5], ["24491"], 24491, [1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => 24490 + n)])
-      await refused(write({ door: doorFile, previews }), "previews that aren't a list of 1 to 8 ports");
+      await refused(write({ door: doorFile, previews }), "previews that aren't a list of 1 to 8 slots");
+    // A slot with the https origin a preview on it is reached at (a door's own name for it, through its tunnel) opens there first.
+    const named = await readStudioEnvironment(write({ door: doorFile, previews: [{ port: 24524, origin: "https://preview-1.example.test" }, 24525] }), quiet);
+    expect(named.previews).toEqual([{ port: 24524, origin: "https://preview-1.example.test" }, { port: 24525 }]);
+    const slots = (localStudioComposition({ ...options(), environmentFile: named }).uiConfig as { previews: { slots: Array<{ port: number; origin: string; origins: string[] }> } }).previews.slots;
+    expect(slots[0]).toEqual({ port: 24524, origin: "https://preview-1.example.test", origins: ["https://preview-1.example.test", "http://127.0.0.1:24524"] });
+    expect(slots[1]!.origin).toBe("http://127.0.0.1:24525");
+    for (const previews of [[{ port: 24524, origin: "http://preview-1.example.test" }], [{ port: 24524, origin: "https://preview-1.example.test/x" }], [{ origin: "https://p.example.test" }]])
+      await refused(write({ door: doorFile, previews }), "previews that aren't a list of 1 to 8 slots");
     await refused(write({ door: doorFile, previews: [24491, 24491] }), "more than once");
     await refused(write({ door: doorFile, port: 24440, previews: [24440] }), "the UI's own port 24440");
   });
