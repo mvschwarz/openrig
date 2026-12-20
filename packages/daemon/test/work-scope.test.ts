@@ -372,6 +372,11 @@ describe("a row still in no mission: queue.scope", () => {
     expect((await f.create({ tags: ["cross-host"] })).status).toBe(422);
     // A create another host forwarded here took its sender's place there: not refused here.
     expect((await f.create({ tags: ["cross-host"] }, ME, true)).status).toBe(201);
+    // A remote client naming the cross-host tag itself, with no relay header, can't label its own tags "filed by default".
+    const claimed = await f.create({ tags: ["cross-host", "mission:docs"], scopeInherited: { tags: ["mission:docs"], from: ["qitem-20261220000000-zzzzzzzz"], basis: "work" } }, ME, true);
+    expect(claimed.status).toBe(201);
+    expect(claimed.body.scopeInherited).toBeUndefined();
+    expect(claimed.body.advisories?.find((a: any) => a.code === "scope_inherited")).toBeUndefined();
   });
 
   it("require never refuses a person's own row, by the registry too: a registered person at a seat-shaped address", async () => {
