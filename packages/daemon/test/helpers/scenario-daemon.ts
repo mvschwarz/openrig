@@ -160,12 +160,6 @@ export function readReservation(openrigHome: string): Reservation | undefined {
   } catch { return undefined; } // not there, or half written
 }
 
-/** The child a pending start's reservation names, if its start token still reads as recorded. */
-function reservedChild(openrigHome: string): number | undefined {
-  const reserved = readReservation(openrigHome);
-  return reserved && processStartToken(reserved.pid) === reserved.startToken ? reserved.pid : undefined;
-}
-
 /** Keeps the latest reservation the start command records, until the returned function is called. The reservation is
  *  gone once the start has finished, so what it names has to be taken while the start runs. */
 export function watchReservation(openrigHome: string, into: { reservation?: Reservation }): () => void {
@@ -197,13 +191,17 @@ export function publishedDaemon(
   reserved: Reservation | undefined,
   marker?: string,
   carries: (pid: number, name: string, value: string) => boolean = startedWith,
+  tokenOf: (pid: number) => string | undefined = processStartToken,
 ): OwnedProcesses["daemon"] {
   try {
     const { pid } = JSON.parse(readFileSync(join(openrigHome, "daemon.json"), "utf8"));
     if (reserved) return pid === reserved.pid ? { pid, startToken: reserved.startToken } : undefined;
-    if (!marker || !Number.isSafeInteger(pid) || pid <= 1 || !carries(pid, RUN_MARKER, marker)) return undefined;
-    const startToken = processStartToken(pid);
-    return startToken ? { pid, startToken } : undefined;
+    if (!marker || !Number.isSafeInteger(pid) || pid <= 1) return undefined;
+    // The token is read before the marker is checked and must read the same after it: a token read only afterwards
+    // could belong to a different process that took the PID while the marker was being read.
+    const startToken = tokenOf(pid);
+    if (!startToken || !carries(pid, RUN_MARKER, marker)) return undefined;
+    return tokenOf(pid) === startToken ? { pid, startToken } : undefined;
   } catch { return undefined; }
 }
 
@@ -213,30 +211,67 @@ function serverEnded(result: ReturnType<typeof spawnSync>): boolean {
   return result.status === 0 || /no server running|\(No such file or directory\)/i.test(String(result.stderr ?? ""));
 }
 
+/** What a recorded process's start token says about it now: it's still the recorded one, it's known to be gone or
+ *  replaced (no such PID, or the PID has another token), or it can't be told because the token can't be read. */
+function identity(pid: number, expected: string): "same" | "gone" | "unknown" {
+  const token = processStartToken(pid);
+  if (token === expected) return "same";
+  if (token !== undefined) return "gone";
+  try { process.kill(pid, 0); return "unknown"; }
+  catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH" ? "gone" : "unknown"; }
+}
+
 /**
  * End a scenario daemon and its tmux server, with every agent in it, for a worker that's going away: a stopped run skips
  * afterAll, and both are detached, so nothing else ends them. Only processes shown to be this run's are signalled: a
  * recorded PID alone may belong to another process by now. The daemon is signalled first. The tmux kill is waited for,
- * briefly: the test setup removes the temp home, and the tmux socket in it, as soon as this returns. Returns false when
- * the tmux server isn't confirmed ended: removing its socket path then would leave a server nothing can reach.
+ * briefly: the test setup removes the temp home, and the tmux socket in it, as soon as this returns.
+ * Returns what isn't confirmed ended, one line each, empty once everything is. A process whose start token can't be
+ * read is neither signalled nor taken as gone (an unreadable identity proves neither), and a launch whose daemon this
+ * run never identified is named too. Removing the temp home then would delete the only record of a process that may
+ * still run, so the caller keeps it. A process known to be gone, or replaced by another, needs nothing.
  */
-export function reapScenarioDaemon(
+export function reapScenarioDaemonReport(
   { openrigHome, tmuxSocketPath }: Pick<HermeticScaffold, "openrigHome" | "tmuxSocketPath">,
   { launcher, daemon }: OwnedProcesses,
-): boolean {
+): string[] {
+  const left: string[] = [];
   endStart(launcher);
-  if (daemon && processStartToken(daemon.pid) === daemon.startToken) send(daemon.pid, "SIGTERM");
-  const reserved = reservedChild(openrigHome);
-  if (reserved) send(reserved, "SIGTERM");
-  if (!existsSync(tmuxSocketPath)) return true;
-  return serverEnded(spawnSync("tmux", ["-S", tmuxSocketPath, "kill-server"], { encoding: "utf8", stdio: ["ignore", "ignore", "pipe"], timeout: 2_000 }));
+  if (daemon) {
+    const state = identity(daemon.pid, daemon.startToken);
+    if (state === "same") send(daemon.pid, "SIGTERM");
+    else if (state === "unknown") left.push(`daemon PID ${daemon.pid}: its identity can't be read, so it wasn't signalled`);
+  } else {
+    // A launch whose daemon wasn't identified (the reservation poll missed it and no marker matched): daemon.json's pid
+    // may still be this run's daemon.
+    try {
+      const { pid } = JSON.parse(readFileSync(join(openrigHome, "daemon.json"), "utf8"));
+      if (Number.isSafeInteger(pid) && pid > 1) { process.kill(pid, 0); left.push(`daemon PID ${pid}: the start wasn't resolved to a process this run identified, so it wasn't signalled`); }
+    } catch { /* no daemon.json, unreadable, or no such process */ }
+  }
+  const reserved = readReservation(openrigHome);
+  if (reserved) {
+    const state = identity(reserved.pid, reserved.startToken);
+    if (state === "same") send(reserved.pid, "SIGTERM");
+    else if (state === "unknown") left.push(`reserved child PID ${reserved.pid}: its identity can't be read, so it wasn't signalled`);
+  }
+  if (existsSync(tmuxSocketPath) &&
+    !serverEnded(spawnSync("tmux", ["-S", tmuxSocketPath, "kill-server"], { encoding: "utf8", stdio: ["ignore", "ignore", "pipe"], timeout: 2_000 }))) {
+    left.push(`tmux server on ${tmuxSocketPath} isn't confirmed ended`);
+  }
+  return left;
 }
+
+/** Whether `reapScenarioDaemonReport` found everything ended. */
+export const reapScenarioDaemon = (...args: Parameters<typeof reapScenarioDaemonReport>): boolean =>
+  reapScenarioDaemonReport(...args).length === 0;
 
 /** Reaps the daemon if this worker ends before stop(). Returns what stop() calls to let go. */
 function reapOnWorkerEnd(scaffold: HermeticScaffold, owned: OwnedProcesses): () => void {
   // Where the tmux server isn't confirmed ended, the temp home stays: the test setup's remover keeps a retained root.
   const reap = () => {
-    if (!reapScenarioDaemon(scaffold, owned)) scaffold.retain(new Error(`tmux server on ${scaffold.tmuxSocketPath} not confirmed ended; scratch evidence retained`));
+    const left = reapScenarioDaemonReport(scaffold, owned);
+    if (left.length) scaffold.retain(new Error(`not confirmed ended: ${left.join("; ")}; scratch evidence retained`));
   };
   const signals = (["SIGTERM", "SIGINT", "SIGHUP"] as const).map((signal) => {
     // Ahead of the test setup's handlers, which delete the temp home these read.

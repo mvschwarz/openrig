@@ -213,11 +213,42 @@ const launches = [];
 // The listeners stay until that's done: a second signal mustn't cut it short.
 const stopSignals = ["SIGINT", "SIGTERM", "SIGHUP"];
 const TMUX_STOP_MS = 2000;
-const startOf = (pid) => {
-  if (!Number.isSafeInteger(pid) || pid <= 1) return undefined;
-  const out = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: TMUX_STOP_MS, env: { ...process.env, LC_ALL: "C" } }).stdout ?? "";
-  return out.trim().replace(/\s+/g, " ") || undefined;
-};
+const psRun = (args) => spawnSync("ps", args, { encoding: "utf8", timeout: TMUX_STOP_MS, env: { ...process.env, LC_ALL: "C" } });
+// What `ps` says of a pid: its start, `gone` (ps ran and found no such process), or `unreadable` (it failed, timed out
+// or printed nothing it should have). Only the first two are evidence about the process; the third is not.
+function readStart(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return { unreadable: true };
+  const run = psRun(["-o", "lstart=", "-p", String(pid)]);
+  if (run.error || run.signal) return { unreadable: true };
+  const out = (run.stdout ?? "").trim().replace(/\s+/g, " ");
+  if (run.status === 0 && out) return { start: out };
+  return run.status === 1 && !out && !(run.stderr ?? "").trim() ? { gone: true } : { unreadable: true };
+}
+const startOf = (pid) => readStart(pid).start;
+// The processes of one process group, as they read now: undefined when the table can't be read.
+function groupTable() {
+  const run = psRun(["-axo", "pid=,pgid=,lstart="]);
+  if (run.error || run.signal || run.status !== 0) return undefined;
+  const rows = [];
+  for (const line of (run.stdout ?? "").split("\n")) {
+    const match = /^\s*(\d+)\s+(\d+)\s+(\S.*)$/.exec(line);
+    if (match) rows.push({ pid: Number(match[1]), pgid: Number(match[2]), start: match[3].trim().replace(/\s+/g, " ") });
+  }
+  return rows.length ? rows : undefined;
+}
+// The members of a process group while the pane that owns it is there, so a later signal can tell the group is still this launch's.
+function snapshotGroup(group) {
+  const rows = Number.isSafeInteger(group) && group > 1 ? groupTable() : undefined;
+  const members = rows?.filter((row) => row.pgid === group).map(({ pid, start }) => ({ pid, start }));
+  return members?.length ? { group, members } : undefined;
+}
+// `ours` while a process recorded in the group still runs in it as recorded, `changed` when none does (the number can be
+// another group's by now, or nothing's), `unknown` when the group can't be read.
+function groupState(snapshot) {
+  const rows = snapshot ? groupTable() : undefined;
+  if (!rows) return "unknown";
+  return rows.some((row) => row.pgid === snapshot.group && snapshot.members.some((m) => m.pid === row.pid && m.start === row.start)) ? "ours" : "changed";
+}
 // The agent a stubborn launch logged, taken as that launch's own only if it sits in its pane's process group.
 function identifyAgent(h) {
   if (h.agentProcess) return true;
@@ -229,20 +260,31 @@ function identifyAgent(h) {
   const start = startOf(pid);
   if (!pane || !start || group !== pane) return false;
   h.agentProcess = { pid, start };
+  h.paneGroup = snapshotGroup(Number(pane));
   return true;
 }
-const agentRuns = (h) => Boolean(h.agentProcess) && startOf(h.agentProcess.pid) === h.agentProcess.start;
+// `running` while the identified agent still reads as it did, `gone` once its pid is absent or is another process's, and
+// `unknown` while its identity can't be read (which proves neither). `unidentified` when none was ever identified.
+function agentState(h) {
+  if (!h.agentProcess) return "unidentified";
+  const now = readStart(h.agentProcess.pid);
+  if (now.unreadable) return "unknown";
+  return now.start === h.agentProcess.start ? "running" : "gone";
+}
+const agentRuns = (h) => agentState(h) === "running";
 for (const signal of stopSignals) process.on(signal, () => {
   for (const h of launches) try { writeFileSync(join(h.dir, "stopped"), ""); } catch { /* the folder is already gone */ }
   try {
     const stubborn = launches.filter((h) => h.stubborn);
     const panes = spawnSync("tmux", ["-L", socket, "list-panes", "-a", "-F", "#{session_name} #{pane_pid}"], { encoding: "utf8", timeout: TMUX_STOP_MS }).stdout ?? "";
-    const groups = panes.split("\n").map((line) => line.split(" ")).filter(([name]) => stubborn.some((h) => h.target === name)).map(([, pid]) => -Number(pid));
+    // A group is signalled only while its leader, the pane's process, still reads as leading it.
+    const groups = panes.split("\n").map((line) => line.split(" ")).filter(([name]) => stubborn.some((h) => h.target === name)).map(([, pid]) => Number(pid))
+      .filter((pid) => psRun(["-o", "pgid=", "-p", String(pid)]).stdout?.trim() === String(pid)).map((pid) => -pid);
     const pids = stubborn.filter(agentRuns).map((h) => h.agentProcess.pid);
     for (const pid of [...groups, ...pids]) try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
   } catch { /* nothing learned here may keep the server from being ended */ }
   spawnSync("tmux", ["-L", socket, "kill-server"], { timeout: TMUX_STOP_MS });
-  if (!opts.keep) for (const h of launches) try { rmSync(h.dir, { recursive: true, force: true }); } catch { /* left in the temp folder */ }
+  if (!opts.keep) for (const h of launches) try { if (!h.unresolved) rmSync(h.dir, { recursive: true, force: true }); } catch { /* left in the temp folder */ }
   for (const each of stopSignals) process.removeAllListeners(each);
   process.kill(process.pid, signal);
 });
@@ -874,14 +916,33 @@ const cases = {
     // The pane's process group, taken while the pane is there: what a stubborn agent left in it can be ended by it.
     const paneGroup = Number((spawnSync("tmux", ["-L", socket, "list-panes", "-a", "-F", "#{session_name} #{pane_pid}"], { encoding: "utf8", timeout: 2000 }).stdout ?? "")
       .split("\n").map((line) => line.split(" ")).find(([name]) => name === h.target)?.[1]);
+    const groupBefore = snapshotGroup(paneGroup);
     await h.stop();
-    // Judged by the process this launch identified, never by the logged pid's current holder.
-    const gone = known ? await waitFor(() => !agentRuns(h), scale(5000)) : false;
+    // Judged by the process this launch identified, never by the logged pid's current holder. A read that fails isn't
+    // evidence the agent is gone: it's retried within the wait, and if it never reads, the agent is unresolved.
+    let state = agentState(h);
+    const gone = known ? await waitFor(() => (state = agentState(h)) === "gone", scale(5000)) : false;
+    const unknownAgent = known && !gone && state === "unknown";
     r.check("closing the pane ends the agent process", gone, known
-      ? `agent pid ${known.pid} still running ${scale(5000) / 1000} s later; list it in limits if that's expected`
+      ? unknownAgent
+        ? `agent pid ${known.pid}: its identity couldn't be read for ${scale(5000) / 1000} s, so it isn't known to have ended and nothing was signalled`
+        : `agent pid ${known.pid} still running ${scale(5000) / 1000} s later; list it in limits if that's expected`
       : "the agent process couldn't be identified as this launch's own, so it was left alone");
-    if (known && !gone && agentRuns(h)) try { process.kill(known.pid, "SIGKILL"); } catch { /* already gone */ }
-    if (!known && paneGroup > 1) try { process.kill(-paneGroup, "SIGKILL"); } catch { /* nothing left in the group */ }
+    if (unknownAgent) {
+      h.unresolved = true;
+      r.unresolved = `the agent's identity couldn't be read; launch files are kept under ${h.dir}`;
+    }
+    if (known && !gone && state === "running") try { process.kill(known.pid, "SIGKILL"); } catch { /* already gone */ }
+    if (!known && paneGroup > 1) {
+      // The saved group number is signalled only while a process recorded in it still runs there: the number can be
+      // another group's by now. Otherwise it's left alone, and unread, the launch is unresolved.
+      const group = groupState(groupBefore);
+      if (group === "ours") try { process.kill(-paneGroup, "SIGKILL"); } catch { /* nothing left in the group */ }
+      else if (group === "unknown") {
+        h.unresolved = true;
+        r.unresolved = `the pane's process group couldn't be confirmed as this launch's own, so it wasn't signalled; launch files are kept under ${h.dir}`;
+      }
+    }
     h.stubborn = false; // ended: a later stop mustn't signal a pid another process may now hold
     return r;
   },
@@ -943,7 +1004,8 @@ try {
   server.close();
   // A runner or agent can still be writing its last lines as its pane closes, so cleanup waits a moment and never fails the report.
   await sleep(scale(300));
-  if (!opts.keep) for (const h of launches) try { rmSync(h.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* left in the temp folder */ }
+  // A launch whose agent couldn't be confirmed ended keeps its files: they're the record of what may still run.
+  if (!opts.keep) for (const h of launches) try { if (!h.unresolved) rmSync(h.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* left in the temp folder */ }
 }
 
 // A proposed duty's result is advisory: it says whether the runner met it, outside pass, fail and the exit status.
@@ -955,9 +1017,10 @@ if (opts.json) {
   console.log(`OpenRig runner conformance check (docs/reference/harness-runner-contract.md)\nrunner: ${opts.runner}\npreset: ${opts.name}\n`);
   for (const r of results) {
     const label = r.status === "advisory" ? "NOTE" : r.status.toUpperCase();
-    const outcome = r.status === "advisory" ? (r.met ? ": met" : ": not met") : r.reason ? `: ${r.reason}` : "";
+    const outcome = r.status === "advisory" ? (r.met ? ": met" : r.unresolved ? ": not met (unresolved)" : ": not met") : r.reason ? `: ${r.reason}` : "";
     console.log(`${label.padEnd(5)} ${r.id.padEnd(3)} ${r.title}${outcome}`);
     for (const c of r.checks.filter((c) => !c.ok)) console.log(`      x ${c.name}: ${c.detail}`);
+    if (r.unresolved) console.log(`      ! unresolved: ${r.unresolved}`);
   }
   console.log(`\n${summary.pass} pass, ${summary.fail} fail, ${summary.skip} skipped, ${summary.advisory} advisory (not counted)${opts.keep ? `; launch folders kept under ${tmpdir()}` : ""}`);
 }

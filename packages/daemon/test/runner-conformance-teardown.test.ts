@@ -1,5 +1,5 @@
 import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { promisify } from "node:util";
@@ -142,6 +142,69 @@ describe.skipIf(!hasTmux || process.platform === "win32")("runner conformance ch
       expect(JSON.stringify(report)).toContain("couldn't be identified");
       expect(alive(bystander.pid!)).toBe(true);
     } finally { bystander.kill("SIGKILL"); }
+  }, 90_000);
+
+  // The stubborn agent a 7c launch left, found by its scenario file in the check's own temp folder.
+  const stubbornAgents = (bin: string) => spawnSync("pgrep", ["-f", `${basename(bin)}/runner-check-7c-.*scenario.json`], { encoding: "utf8" })
+    .stdout.split("\n").filter(Boolean).map(Number);
+  const withShimmedPs = async (shim: (real: string, counter: string) => string, run: (env: NodeJS.ProcessEnv, bin: string) => Promise<void>) => {
+    const bin = mkdtempSync(join(tmpdir(), "ps-shim-"));
+    const real = execFileSync("/bin/sh", ["-c", "command -v ps"], { encoding: "utf8" }).trim();
+    writeFileSync(join(bin, "ps"), shim(real, join(bin, "count")), { mode: 0o755 });
+    try { await run({ ...process.env, PATH: `${bin}:${process.env.PATH}`, TMPDIR: bin }, bin); }
+    finally {
+      for (const pid of stubbornAgents(bin)) try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+      rmSync(bin, { recursive: true, force: true });
+    }
+  };
+  // The agent logs a pid that isn't in its pane, so it stays unidentified and the check falls back to the pane's group.
+  const unidentified = (bystander: number) => `echo '{"dir":"event","event":"started","pid":${bystander}}' >> ../agent.jsonl; exec `;
+
+  // The pane's group number is saved before the stop, and by the time it's signalled it can be another group's.
+  it("7c doesn't signal a saved process group that no longer reads as the launch's own", () => withShimmedPs(
+    // The first group listing is the real one; every later one shows a different process in its place.
+    (real, counter) => `#!/bin/sh\ncase "$*" in *-axo*) n=$(cat '${counter}' 2>/dev/null || echo 0); echo $((n+1)) > '${counter}'; if [ "$n" -ge 1 ]; then echo '    1 99999 Thu Jan  1 00:00:00 1970'; exit 0; fi;; esac\nexec '${real}' "$@"\n`,
+    async (env, bin) => {
+      const bystander = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+      try {
+        const { report } = await check(["--cases", "7c"], " --break leave-agent", [], 90_000, env, unidentified(bystander.pid!));
+        const result = report.results.find((r) => r.id === "7c")!;
+        expect(result.status).toBe("advisory");
+        expect(result.met).toBe(false);
+        expect(stubbornAgents(bin).length).toBeGreaterThan(0); // the group wasn't signalled
+      } finally { bystander.kill("SIGKILL"); }
+    }), 90_000);
+
+  it("7c still ends the pane's group while it reads as the launch's own", () => withShimmedPs(
+    (real) => `#!/bin/sh\nexec '${real}' "$@"\n`,
+    async (env, bin) => {
+      const bystander = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+      try {
+        await check(["--cases", "7c"], " --break leave-agent", [], 90_000, env, unidentified(bystander.pid!));
+        expect(await until(() => stubbornAgents(bin).length === 0, 5_000)).toBe(true);
+        expect(alive(bystander.pid!)).toBe(true);
+      } finally { bystander.kill("SIGKILL"); }
+    }), 90_000);
+
+  // A `ps` that fails proves nothing: an agent whose identity can't be read isn't one that has ended.
+  it("7c reports an agent it can't read after identifying it as unresolved, signals nothing and keeps the launch files", () => withShimmedPs(
+    // The first start read (the one that identifies the agent) is the real one; every later read fails.
+    (real, counter) => `#!/bin/sh\ncase "$*" in *lstart=*) n=$(cat '${counter}' 2>/dev/null || echo 0); echo $((n+1)) > '${counter}'; if [ "$n" -ge 1 ]; then exit 2; fi;; esac\nexec '${real}' "$@"\n`,
+    async (env, bin) => {
+      const { report } = await check(["--cases", "7c"], " --break leave-agent", [], 90_000, env);
+      const result = report.results.find((r) => r.id === "7c")! as typeof report.results[number] & { unresolved?: string };
+      expect(result.status).toBe("advisory");
+      expect(result.met).toBe(false);
+      expect(result.unresolved).toMatch(/identity couldn't be read/);
+      expect(stubbornAgents(bin).length).toBeGreaterThan(0); // nothing was signalled
+      expect(readdirSync(bin).some((name) => name.startsWith("runner-check-7c-"))).toBe(true); // the launch files stay
+    }), 90_000);
+
+  it("7c still counts an agent known to be gone as ended", async () => {
+    const { report } = await check(["--cases", "7c"]);
+    const result = report.results.find((r) => r.id === "7c")! as typeof report.results[number] & { unresolved?: string };
+    expect(result.status).toBe("advisory");
+    expect(result.unresolved).toBeUndefined();
   }, 90_000);
 
   // A tmux that stalls at shutdown mustn't leave the check stuck.

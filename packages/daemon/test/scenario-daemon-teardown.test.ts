@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { processStartToken } from "../../cli/src/daemon-start-lock.js";
 import type { HermeticScaffold } from "./helpers/hermetic-env.js";
-import { endStart, publishedDaemon, RUN_MARKER, startedWith, readReservation, reapScenarioDaemon, spawnScenarioDaemon, watchReservation } from "./helpers/scenario-daemon.js";
+import { endStart, publishedDaemon, RUN_MARKER, startedWith, readReservation, reapScenarioDaemon, reapScenarioDaemonReport, spawnScenarioDaemon, watchReservation } from "./helpers/scenario-daemon.js";
 
 // A run that's stopped skips afterAll. The scenario daemon and its tmux server are detached, so unless the helper ends
 // them they outlive the run, with every agent started in them.
@@ -280,6 +280,25 @@ describe.skipIf(!hasTmux || process.platform === "win32")("scenario daemon teard
         try { expect(missed(bystander.pid!, false)).toBeUndefined(); } finally { bystander.kill("SIGKILL"); }
       });
 
+      it("enrols nothing when the process changes while its marker is read", () => withHome((root) => {
+        writeFileSync(join(root, "daemon.json"), JSON.stringify({ pid: 4242 }));
+        const tokens = ["lstart:first", "lstart:second"];
+        // The PID is taken by another process between the two token reads, as the marker is being read.
+        expect(publishedDaemon(root, undefined, "run-1", () => true, () => tokens.shift())).toBeUndefined();
+      }));
+
+      it("enrols nothing when the token can't be read before the marker check", () => withHome((root) => {
+        writeFileSync(join(root, "daemon.json"), JSON.stringify({ pid: 4242 }));
+        let checked = false;
+        expect(publishedDaemon(root, undefined, "run-1", () => { checked = true; return true; }, () => undefined)).toBeUndefined();
+        expect(checked).toBe(false);
+      }));
+
+      it("enrols the process whose token reads the same before and after the marker check", () => withHome((root) => {
+        writeFileSync(join(root, "daemon.json"), JSON.stringify({ pid: 4242 }));
+        expect(publishedDaemon(root, undefined, "run-1", () => true, () => "lstart:same")).toEqual({ pid: 4242, startToken: "lstart:same" });
+      }));
+
       it("enrols nothing without a marker", () => {
         const daemon = idle();
         try { expect(missed(daemon.pid!, true, "")).toBeUndefined(); } finally { daemon.kill("SIGKILL"); }
@@ -308,6 +327,76 @@ describe.skipIf(!hasTmux || process.platform === "win32")("scenario daemon teard
         await sleep(100);
         expect(seen.reservation).toEqual({ pid: 4242, startToken: "lstart:recorded" });
       } finally { unwatch(); rmSync(root, { recursive: true, force: true }); }
+    });
+  });
+
+  // A token that can't be read proves neither that a process is this run's nor that it's gone.
+  describe("when a recorded process's identity can't be read", () => {
+    // `ps` fails for every start token read; tmux is whatever is first on the PATH.
+    const withBrokenPs = async (run: () => Promise<void> | void) => {
+      const bin = mkdtempSync(join(tmpdir(), "sd-bin-"));
+      writeFileSync(join(bin, "ps"), "#!/bin/sh\nexit 2\n");
+      chmodSync(join(bin, "ps"), 0o755);
+      const path = process.env.PATH;
+      process.env.PATH = `${bin}:${path}`;
+      try { await run(); } finally { process.env.PATH = path; rmSync(bin, { recursive: true, force: true }); }
+    };
+    const unreadable = process.platform === "linux" ? it.skip : it;
+
+    unreadable("keeps the scaffold, names the daemon, and signals nothing", () => withBrokenPs(async () => {
+      const root = mkdtempSync(join(tmpdir(), "sd-"));
+      const daemon = idle();
+      try {
+        const left = reapScenarioDaemonReport({ openrigHome: root, tmuxSocketPath: join(root, "s") },
+          { daemon: { pid: daemon.pid!, startToken: "lstart:recorded" } });
+        expect(left).toEqual([expect.stringContaining(`daemon PID ${daemon.pid}`)]);
+        await sleep(200);
+        expect(alive(daemon.pid!)).toBe(true);
+        expect(reapScenarioDaemon({ openrigHome: root, tmuxSocketPath: join(root, "s") },
+          { daemon: { pid: daemon.pid!, startToken: "lstart:recorded" } })).toBe(false);
+      } finally { daemon.kill("SIGKILL"); rmSync(root, { recursive: true, force: true }); }
+    }));
+
+    unreadable("still keeps it when the tmux cleanup succeeds, and names the reserved child", () => withBrokenPs(async () => {
+      const root = mkdtempSync(join(tmpdir(), "sd-"));
+      const socket = join(root, "s");
+      const child = idle();
+      try {
+        expect(spawnSync("tmux", ["-S", socket, "new-session", "-d", "sleep 60"]).status).toBe(0);
+        writeFileSync(join(root, "daemon-start.lock"), `${JSON.stringify({ childPid: child.pid, startToken: "lstart:recorded", pidNamespace: pidNamespace() })}\n`);
+        const left = reapScenarioDaemonReport({ openrigHome: root, tmuxSocketPath: socket }, {});
+        expect(left).toEqual([expect.stringContaining(`reserved child PID ${child.pid}`)]);
+        expect(alive(child.pid!)).toBe(true);
+      } finally {
+        child.kill("SIGKILL");
+        spawnSync("tmux", ["-S", socket, "kill-server"]);
+        rmSync(root, { recursive: true, force: true });
+      }
+    }));
+
+    it("counts a daemon known to be gone as gone", () => {
+      const root = mkdtempSync(join(tmpdir(), "sd-"));
+      try {
+        const gone = idle();
+        const pid = gone.pid!;
+        const token = processStartToken(pid)!;
+        gone.kill("SIGKILL");
+        return goes(pid).then((ended) => {
+          expect(ended).toBe(true);
+          expect(reapScenarioDaemonReport({ openrigHome: root, tmuxSocketPath: join(root, "s") }, { daemon: { pid, startToken: token } })).toEqual([]);
+        }).finally(() => rmSync(root, { recursive: true, force: true }));
+      } catch (error) { rmSync(root, { recursive: true, force: true }); throw error; }
+    });
+
+    it("names a launch whose daemon was never identified, if daemon.json's process runs", () => {
+      const root = mkdtempSync(join(tmpdir(), "sd-"));
+      const daemon = idle();
+      try {
+        writeFileSync(join(root, "daemon.json"), JSON.stringify({ pid: daemon.pid }));
+        const left = reapScenarioDaemonReport({ openrigHome: root, tmuxSocketPath: join(root, "s") }, {});
+        expect(left).toEqual([expect.stringContaining(`daemon PID ${daemon.pid}`)]);
+        expect(alive(daemon.pid!)).toBe(true);
+      } finally { daemon.kill("SIGKILL"); rmSync(root, { recursive: true, force: true }); }
     });
   });
 });
