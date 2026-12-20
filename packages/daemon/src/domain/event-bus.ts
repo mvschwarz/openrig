@@ -26,6 +26,16 @@ export class NotifyEnvelopeError extends Error {
 interface ActiveEnvelope {
   persisted: Set<PersistedEvent>;
   registered: Set<PersistedEvent>;
+  /** The events emit() stored inside this envelope, in emission order, each as it was asked to be stored. */
+  announced: Announcement[];
+}
+
+interface Announcement {
+  /** Its seq when stored. A savepoint that rolls back gives the seq to a later event, so the seq alone proves nothing. */
+  seq: number;
+  /** The payload as stored: with the seq, what the log must still hold for the announcement to have survived. Also
+   *  what a recovery stores again: the caller's object may have changed since, and a commit would have kept this. */
+  payload: string;
 }
 
 /** The SQL condition leaving `omit` out, bound as parameters: empty when there's nothing to leave out. */
@@ -60,9 +70,22 @@ export class EventBus {
   /**
    * Persist an event and notify subscribers. Use this for standalone emit
    * outside of a caller-managed transaction.
+   *
+   * Reached inside a notify envelope (a read that announces what it observed, during a writer's transaction), the event
+   * joins the envelope: it is registered with it and delivered from the log after the envelope commits, in seq order,
+   * never to a subscriber before then. It is the emitter's announcement, not the writer's work, so the writer's rollback
+   * doesn't lose it: when the envelope ends, every announcement the log no longer holds as stored (the envelope rolled
+   * back, or any savepoint inside it did, a caught one included) is stored and delivered again on its own, in emission
+   * order. Outside an envelope nothing changes.
    */
   emit(event: RigEvent): PersistedEvent {
+    const envelope = this.activeEnvelope;
     const persisted = this.persistWithinTransaction(event);
+    if (envelope) {
+      this.registerPersistedWithinActiveEnvelope(persisted);
+      envelope.announced.push({ seq: persisted.seq, payload: JSON.stringify(event) });
+      return persisted;
+    }
     this.notifySubscribers(persisted);
     return persisted;
   }
@@ -155,7 +178,7 @@ export class EventBus {
       }
     }
 
-    const envelope: ActiveEnvelope = { persisted: new Set(), registered: new Set() };
+    const envelope: ActiveEnvelope = { persisted: new Set(), registered: new Set(), announced: [] };
     const register: NotifyRegister = (token) => {
       envelope.registered.add(token);
     };
@@ -185,11 +208,40 @@ export class EventBus {
       // Drop only what this rolled-back transaction published; transients queued before it (by an enclosing fan-out)
       // stay queued for that fan-out.
       this.pendingTransient.length = queuedBefore;
+      this.announceAgain(envelope.announced);
       throw err;
     }
     this.drainNotifyRowsToQuiescence(this.notifyDrainStatus.watermark);
     if (this.pendingTransient.length > 0 && !this.notifyingSubscribers) this.flushTransientOutsideFanout();
+    this.announceAgain(this.announcementsNotStored(envelope.announced));
     return result;
+  }
+
+  /** The announcements a committed envelope's log doesn't hold as stored: a savepoint inside it rolled them back. A seq a
+   *  rolled-back one held may since hold a later one, so each stored row answers for one announcement only, the latest
+   *  stored at that seq. */
+  private announcementsNotStored(announced: readonly Announcement[]): Announcement[] {
+    if (announced.length === 0) return [];
+    const stored = this.db.prepare("SELECT 1 FROM events WHERE seq = ? AND payload = ?");
+    const answered = new Set<number>();
+    const lost: Announcement[] = [];
+    for (const announcement of [...announced].reverse()) {
+      if (!answered.has(announcement.seq) && stored.get(announcement.seq, announcement.payload)) answered.add(announcement.seq);
+      else lost.unshift(announcement);
+    }
+    return lost;
+  }
+
+  /** Store and deliver again, each on its own and in emission order, the emit() events a rollback took back. A failure
+   *  is logged, never thrown over the caller's own result or error. */
+  private announceAgain(taken: readonly Announcement[]): void {
+    for (const { payload } of taken) {
+      try {
+        this.emit(JSON.parse(payload) as RigEvent);
+      } catch (err) {
+        console.error("EventBus: an announcement a rollback took back could not be stored again:", err);
+      }
+    }
   }
 
   getNotifyDrainStatus(): NotifyDrainStatus {
