@@ -95,7 +95,7 @@ describe.skipIf(process.platform !== "win32")("native Windows local transfer", (
 
     const preview = await copy(src + path.sep, dst, true);
     expect(await readFile(target, "utf8")).toBe("old");
-    expect(await readdir(dst)).toEqual(["extra.txt", name]);
+    expect((await readdir(dst)).sort()).toEqual(["extra.txt", name]);
 
     const result = await copy(src + path.sep, dst);
     for (const report of [preview, result]) {
@@ -105,7 +105,38 @@ describe.skipIf(process.platform !== "win32")("native Windows local transfer", (
     }
     expect(await readFile(child, "utf8")).toBe("new");
     expect(await readFile(path.join(dst, "extra.txt"), "utf8")).toBe("keep");
-    expect(await readdir(dst)).toEqual(["extra.txt", name]);
+    expect((await readdir(dst)).sort()).toEqual(["extra.txt", name]);
+  }));
+
+  it("reports final destination paths when a dry-run directory stage fails", (context) => fixture(async root => {
+    const source = path.join(root, "source");
+    const destination = path.join(root, "destination");
+    const name = "folder-$&";
+    const sourceFolder = path.join(source, name);
+    const target = path.join(destination, name);
+    await mkdir(source); await mkdir(destination); await mkdir(sourceFolder);
+    // Names differing only by case coexist solely in a case-sensitive source directory.
+    const flag = spawnSync("fsutil.exe", ["file", "setCaseSensitiveInfo", sourceFolder, "enable"], { windowsHide: true });
+    if (flag.status !== 0) context.skip();
+    await writeFile(path.join(sourceFolder, "Name.txt"), "upper");
+    await writeFile(path.join(sourceFolder, "name.txt"), "lower");
+    await writeFile(target, "old");
+
+    // The staged copy fails with a collision, which dry-run reports only as the final path.
+    const preview = await copy(source + path.sep, destination, true);
+    expect(preview).toMatchObject({ ok: false, failedStep: "local-copy-failed", stderr: expect.stringContaining("names that collide on Windows") });
+    expect(preview.stdout).toContain(`cd ${target}`);
+    expect(preview.stdout).not.toContain(".openrig-copy-");
+    expect(preview.hint).toBeUndefined();
+    expect(await readFile(target, "utf8")).toBe("old");
+    expect(await readdir(destination)).toEqual([name]);
+
+    // A real failure keeps the staging path so the operator can inspect it.
+    const failed = await copy(source + path.sep, destination);
+    expect(failed).toMatchObject({ ok: false, failedStep: "local-copy-failed", stderr: expect.stringContaining("names that collide on Windows") });
+    expect(failed.hint).toMatch(/Staging path may contain incomplete data: .*\.openrig-copy-/);
+    expect(await readFile(target, "utf8")).toBe("old");
+    expect(await readdir(destination)).toEqual([name]);
   }));
 
   it("copies Unicode file data, overwrites a destination, and skips unchanged data", () => fixture(async root => {
