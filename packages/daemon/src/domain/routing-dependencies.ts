@@ -241,7 +241,9 @@ export function routingDependencies(db: Database.Database, options: RoutingRepor
       add(target, {
         code: "escalation-target",
         message: `Escalations about ${seat.address} go to ${stops(target)} (${owner.outcome === "parent" ? "its delegation parent" : "its escalates_to edge"}).`,
-        action: `Keep ${target.address} running, or declare another owner with \`rig edge add ${seat.rigName} ${seat.logicalId} <seat> --kind escalates_to\`.`,
+        action: owner.outcome === "parent"
+          ? `Keep ${target.address} running, or deliberately change ${seat.address}'s delegation parent (its delegates_to edge) so work escalates elsewhere; a declared delegation parent takes precedence over another owner.`
+          : `Keep ${target.address} running, or declare another owner with \`rig edge add ${seat.rigName} ${seat.logicalId} <seat> --kind escalates_to\`.`,
       });
     }
   }

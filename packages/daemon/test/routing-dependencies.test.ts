@@ -308,6 +308,18 @@ describe("routing dependencies (#5017): report-only", () => {
       expect(report.findings[1]!.message).toBe("Escalations about dev-worker@team go to orch-lead@team, which is stopped (its delegation parent).");
     });
 
+    it("a worker whose escalation follows its delegation parent is not told to add an escalation edge", () => {
+      const { s, lead } = team();
+      s.db.prepare("UPDATE sessions SET status = 'exited', intentionally_stopped = 1 WHERE node_id = ?").run(lead);
+      const worker = s.seat("rig-team", "dev.worker", "running");
+      s.edge("rig-team", lead, worker, "delegates_to");
+      const report = routingDependencies(s.db, { configuredReceiver: unset, now: NOW });
+      const line = report.findings.find((f) => f.code === "escalation-target")!;
+      expect(line.seat).toBe("orch-lead@team");
+      expect(line.action).toContain("deliberately change dev-worker@team's delegation parent");
+      expect(line.action).not.toMatch(/rig edge add|--kind escalates_to|escalation edge/);
+    });
+
     it("on the host, a running seat whose escalation has no single owner is reported, and top-level seats are one line", () => {
       const { s, lead } = team();
       const second = s.seat("rig-team", "orch.second", "running");
