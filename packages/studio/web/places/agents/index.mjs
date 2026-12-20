@@ -1058,14 +1058,16 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   const asRequest = /** @type {HTMLInputElement | null} */ (form.querySelector("[data-as-request]"));
   const sendRequest = async (/** @type {string} */ text) => {
     if (!text || !opts.request) return;
-    const btn = /** @type {HTMLButtonElement} */ (form.querySelector("button[type=submit]")); btn.disabled = true; out.textContent = CWORDS.requestSending;
+    // Conversation reads repaint the status too: keep a request's answer in the same state as ordinary sends.
+    const say = (/** @type {string} */ words) => { state.status = words; state.statusLink = false; out.textContent = words; };
+    const btn = /** @type {HTMLButtonElement} */ (form.querySelector("button[type=submit]")); btn.disabled = true; say(CWORDS.requestSending);
     const r = await opts.request.send(text).catch(() => null); if (signal.aborted) return;
     // An unconfirmed request may have arrived: its words stay and Send stays off until they're edited, so a second click can't send it twice
     // (as Work's Ask did).
-    if (r?.unknown) { out.textContent = r.why || CWORDS.requestFailed; requestHeld = true; form.text.addEventListener("input", () => { requestHeld = false; controls(); }, { once: true, signal }); return; }
+    if (r?.unknown) { say(r.why || CWORDS.requestFailed); requestHeld = true; form.text.addEventListener("input", () => { requestHeld = false; controls(); }, { once: true, signal }); return; }
     btn.disabled = false;
-    if (r?.ok) { form.text.value = ""; drafts.set(draftKey, ""); opts.onDraft?.(""); if (asRequest && !asRequest.disabled) asRequest.checked = false; out.textContent = CWORDS.requestSent(a.name); return; }
-    out.textContent = r?.why || CWORDS.requestFailed;
+    if (r?.ok) { form.text.value = ""; drafts.set(draftKey, ""); opts.onDraft?.(""); if (asRequest && !asRequest.disabled) asRequest.checked = false; say(CWORDS.requestSent(a.name)); return; }
+    say(r?.why || CWORDS.requestFailed);
   };
   form.onsubmit = (e) => { e.preventDefault(); const t = form.text.value.trim(); if (asRequest?.checked) { void sendRequest(t); return; } send(t, true); };
   // Enter sends, Shift+Enter starts a new line (a chat box's keys); never while an input method is composing.
