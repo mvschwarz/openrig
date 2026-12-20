@@ -103,6 +103,28 @@ esac
     expect(withPath.opened[0]!.paneCommand).not.toContain("/opt/homebrew");
   });
 
+  it.each([
+    ["missing executable", 127], ["provider execution error", 126], ["missing seat", 1], ["other probe error", 42],
+  ] as const)("an unbound SSH observer preserves %s status without waiting", (failure, status) => {
+    const root = mkdtempSync(join(tmpdir(), "saved-ssh-status-"));
+    try {
+      const waited = join(root, "waited");
+      writeFileSync(join(root, "ssh"), '#!/bin/sh\nshift 2\nexec /bin/sh -c "$1"\n', { mode: 0o755 });
+      writeFileSync(join(root, "sleep"), `#!/bin/sh\necho waited > '${waited}'\nexit 1\n`, { mode: 0o755 });
+      if (failure !== "missing executable") {
+        writeFileSync(join(root, "tmux"), `#!/bin/sh\nexit ${status}\n`, { mode: 0o755 });
+      }
+      const view = composeView("saved:remote", [{ seat: "seat", label: "seat", tmuxSession: "seat", host: "edge", readOnly: true, alive: false }],
+        { resolveHost: () => ({ id: "edge", transport: "ssh", target: "fixture" }) });
+      const result = spawnSync("/bin/sh", ["-c", view.opened[0]!.paneCommand], { encoding: "utf8", timeout: 1000,
+        env: { PATH: root } });
+      expect(result.signal).toBeNull();
+      expect(result.status).toBe(status);
+      expect(result.stdout).toBe("");
+      expect(existsSync(waited)).toBe(false);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
   it.each([false, true])("a saved SSH observer cannot learn a later foreign node after a missing first probe (bound %s)", bound => {
     const root = mkdtempSync(join(tmpdir(), "saved-ssh-first-node-"));
     try {

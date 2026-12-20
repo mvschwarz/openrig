@@ -95,7 +95,7 @@ export function tileAttachArgv(
 export function existingReadOnlyTileAttachArgv(tmux: string, server: readonly string[], session: string): string[] {
   const argv = utf8TileAttachArgv(tmux, server, session, true);
   argv[2] = argv[2]!
-    .replace('|| { open "=$target" "$@"; exec "$@" has-session -t "=$target"; };', '|| exit 1;')
+    .replace('|| { open "=$target" "$@"; exec "$@" has-session -t "=$target"; };', '|| exit $?;')
     .replace('if [ "${snapshot#*:}" != "$target" ]; then open "=$target" "$@"; exec "$@" has-session -t "=$target"; fi;',
       'if [ "${snapshot#*:}" != "$target" ]; then exit 1; fi;');
   return argv;
