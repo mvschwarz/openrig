@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { shellQuote } from "../adapters/shell-quote.js";
+import { constantTimeEqual } from "../middleware/auth-bearer-token.js";
 import { recordedQueueGraph } from "../domain/queue-recorded-graph.js";
 import type { SessionRegistry } from "../domain/session-registry.js";
 import { Hono, type Context } from "hono";
@@ -59,6 +60,8 @@ import { listProjects, namesProject, projectCatalogPaths, projectIds as projectI
 import { catalogRigClaims, inferCatalogProject, ProjectReadError, readProjectCatalog, rigFromSession, selectCatalogProject } from "../domain/workspace/project-catalog.js";
 import { physicalSessionName } from "../domain/session-registry.js";
 import type { WhoamiService } from "../domain/whoami-service.js";
+import { readSeatWorkflowPackets } from "../domain/workflow-seat-packets.js";
+import type { WorkflowRuntime } from "../domain/workflow-runtime.js";
 import type Database from "better-sqlite3";
 import { EraseRefusal, eraseQueue, QUEUE_ROW_RECORD, STAGED_PULL_STATE, keptDestinationLabel, keptSuccessorFields, sameKeptDestination, type EraseAction, type EraseRecord, type EraseScope, type HostClass } from "../domain/queue-erasure.js";
 import { HumanModeService } from "../domain/gateway/human-operating-modes.js";
@@ -349,7 +352,10 @@ export function blockerNoLocalItemAdvisory(repo: QueueRepository, item: QueueIte
   } catch { return null; }
 }
 
-export function queueRoutes(): Hono {
+export function queueRoutes(opts: {
+  /** This daemon's operator bearer (OPENRIG_AUTH_BEARER_TOKEN), which a paired machine holds: its pull lists and acks. */
+  operatorToken?: string | null;
+} = {}): Hono {
   const app = new Hono();
 
   function getRepo(c: { get: (key: string) => unknown }): QueueRepository {
@@ -1854,14 +1860,20 @@ export function queueRoutes(): Hono {
   });
 
   // #3269 — queue delivery pulled over SSH (domain/queue-pull.ts; docs/reference/queue-pull.md). The receiving host
-  // reaches a sender only through `rig` run over its own SSH access, so all three routes take a client on this
-  // machine only: another host's daemon, a proxy or an MCP HTTP caller can't list, clear or inject pulled work.
+  // reaches a sender through `rig` run over its own SSH access, so these routes take a client on this machine: another
+  // host's daemon, a proxy or an MCP HTTP caller can't list, clear or inject pulled work.
   const localPullClient = (c: Context): Response | null => fromLocalClient(c) ? null
     : c.json({ error: "pull_local_client_required", message: "Queue pull routes take a client on this machine (the rig CLI, run here or over SSH)." }, 403);
+  // A paired machine also lists and acknowledges its own rows over HTTP: it holds this daemon's operator token (pairing
+  // hands it over), which already reaches the whole API. Without a configured operator token these stay local-only.
+  const pullReceiverClient = (c: Context): Response | null => {
+    const presented = /^Bearer\s+(\S+)\s*$/i.exec(c.req.header("Authorization") ?? "")?.[1];
+    return opts.operatorToken && presented && constantTimeEqual(presented, opts.operatorToken) ? null : localPullClient(c);
+  };
 
   // GET /pull/staged — rows staged on this host for a pull receiver (for=<entry id or hostId>), or all of them.
   app.get("/pull/staged", (c) => {
-    const refused = localPullClient(c);
+    const refused = pullReceiverClient(c);
     if (refused) return refused;
     const token = c.req.query("for")?.trim();
     const stateParam = c.req.query("state") ?? "awaiting-pull";
@@ -1901,7 +1913,7 @@ export function queueRoutes(): Hono {
   // this daemon still reports the sender id the listing did. The path is new with that check, so an OpenRig without it
   // has no route here and clears nothing.
   app.post("/pull/v2/ack", async (c) => {
-    const refused = localPullClient(c);
+    const refused = pullReceiverClient(c);
     if (refused) return refused;
     const raw = await c.req.json<unknown>().catch(() => ({}));
     // A JSON root that isn't an object (null, a list) is invalid input, never read for its fields.
@@ -2024,8 +2036,8 @@ export function queueRoutes(): Hono {
     const reg = registryLoader();
     if (!reg.ok) return c.json({ error: "registry", message: reg.error }, 500);
     const entry = reg.registry.hosts.find((h) => h.id === body.entry);
-    if (!entry || entry.transport !== "ssh" || entry.queue_pull !== true) {
-      return c.json({ error: "pull_entry_not_opted_in", message: `'${body.entry}' is not an ssh entry with queue_pull: true in this host's registry.` }, 400);
+    if (!entry || (entry.transport !== "ssh" && entry.transport !== "http") || entry.queue_pull !== true) {
+      return c.json({ error: "pull_entry_not_opted_in", message: `'${body.entry}' is not an ssh or http entry with queue_pull: true in this host's registry.` }, 400);
     }
     if (pullPayloadDigest(payload) !== item.digest) {
       return c.json({ error: "pull_digest_mismatch", message: `item ${item.qitemId} does not match its digest; it was not accepted.` }, 400);
@@ -2982,6 +2994,12 @@ export function queueRoutes(): Hono {
     // OPR.0.7.0.12: labelled work candidates for the refocus packet, only on request, so the
     // default answer is unchanged. In-progress rows are the candidate evidence, so they come
     // from the same unbounded read as the derivation.
+    // The seat's current workflow packets with their step and packet-bound guidance, for the post-compaction refocus.
+    // Only on request (workflow=1), as candidates=1 and held=1 are, so the default answer is unchanged.
+    const workflowField = c.req.query("workflow") === "1"
+      ? { workflowPackets: readSeatWorkflowPackets({ queueRepo: repo, session,
+        runtime: c.get("workflowRuntime" as never) as WorkflowRuntime | undefined }) }
+      : {};
     if (c.req.query("candidates") === "1") {
       const { held, next, heldTruncated, nextTruncated } = readHeldAndNext();
       const workCandidates = deriveWorkCandidates([...inProgress, ...held, ...next], currentWorkRoot, lookups, missionsRoot);
@@ -2990,7 +3008,7 @@ export function queueRoutes(): Hono {
       const selectedMissionsRoot = workProject && "root" in workProject ? projectMissionsRoots.get(workProject.id)?.root : null;
       const projectMissions = workProject && "root" in workProject && selectedMissionsRoot
         ? listProjectMissions(workProject.id, selectedMissionsRoot) : null;
-      return c.json({ ...position, ...derived, ...choiceField, role, workRoots, ...(workProject ? { workProject } : {}),
+      return c.json({ ...position, ...derived, ...choiceField, role, workRoots, ...(workProject ? { workProject } : {}), ...workflowField,
         // heldAndNextTruncated stays for trace scripts that predate the per-list flags.
         workCandidates: { ...workCandidates, ...(projectMissions ? { projectMissions } : {}),
           heldTruncated, nextTruncated, heldAndNextTruncated: heldTruncated || nextTruncated } });
@@ -3007,7 +3025,7 @@ export function queueRoutes(): Hono {
         heldField = { heldAndPendingWork: { missionsRoot, held: scoped.held, next: scoped.next, heldTruncated, nextTruncated } };
       }
     }
-    return c.json({ ...position, ...derived, ...choiceField, ...heldField, role, workRoots, ...(workProject ? { workProject } : {}) });
+    return c.json({ ...position, ...derived, ...choiceField, ...heldField, role, workRoots, ...(workProject ? { workProject } : {}), ...workflowField });
   });
 
   // GET /list — list with filters. MUST precede /:qitemId so the literal path wins.
@@ -3107,6 +3125,8 @@ export function queueRoutes(): Hono {
       return c.json({ error: "updated_since_invalid", message: `updatedSince must be an ISO-8601 time (got "${updatedSinceRaw}")` }, 400);
     }
     const updatedSince = updatedSinceMs === undefined ? undefined : new Date(updatedSinceMs).toISOString();
+    // `party` (repeatable): only items one of these seats sent or is sent, before the limit (a network member's room).
+    const parties = c.req.queries("party")?.filter((party) => party.trim() !== "");
 
     // Trim each name so "pending, in-progress" matches like "pending,in-progress". A blank name
     // stays in the filter (it matches no row), so a filter of only commas or spaces stays explicit.
@@ -3132,6 +3152,7 @@ export function queueRoutes(): Hono {
         handedOffFrom,
         updatedSince,
         sortByUpdated: c.req.query("sort") === "updated",
+        ...(parties?.length ? { parties } : {}),
       }));
       // A seat that lists its own active inbox is checking in; the stuck sweep reads that for hosted members that pick up
       // work by polling. Another actor's read, a read with no sender, a read that can't return pending rows, a read of
@@ -3179,10 +3200,11 @@ export function queueRoutes(): Hono {
     });
     // Defense-in-depth: refine with the JS predicate so the SQL
     // LIKE superset cannot leak a malformed destination through. An ask to a registered person addressed as a seat or
-    // an alias is a member by its classification, as listAttention selected it. The page is cut and marked after the
-    // refinement, so a row it drops never reads as more rows.
+    // an alias is a member by its classification, as listAttention selected it, and so is a team's open question to the
+    // person in their own conversation. The page is cut and marked after the refinement, so a row it drops never reads
+    // as more rows.
     const repo = getRepo(c);
-    const filtered = items.filter((item) => isAttentionItem(item) || repo.isCurrentHumanAsk(item.qitemId));
+    const filtered = items.filter((item) => isAttentionItem(item) || repo.isCurrentHumanAsk(item.qitemId) || repo.isOpenConversationQuestion(item));
     // A full read that the refinement thinned to the limit or fewer can't tell whether accepted rows lie past it, so the
     // page carries no marker rather than claim either way.
     if (pageLimit >= 0 && items.length > pageLimit && filtered.length <= pageLimit) return c.json(filtered);

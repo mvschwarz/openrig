@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import { hostname as osHostname } from "node:os";
 import type { ResolvedSetting } from "../user-settings/settings-store.js";
 
@@ -34,4 +35,50 @@ export function thisMachineName(deps: {
     hostname: attempt(deps.hostname ?? osHostname) ?? null,
     rigNames: attempt(deps.rigNames) ?? [],
   });
+}
+
+/** How long the operating system gets to say its display name: the lookup runs once, at enrollment, and never holds it up long. */
+const OS_DISPLAY_NAME_TIMEOUT_MS = 2_000;
+
+export type RunNameCommand = (file: string, args: string[], timeoutMs: number) => Promise<string>;
+
+const runNameCommand: RunNameCommand = (file, args, timeoutMs) => new Promise((resolve, reject) => {
+  execFile(file, args, { timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 16 * 1024, encoding: "utf8" }, (error, stdout) => {
+    if (error) reject(error); else resolve(stdout);
+  });
+});
+
+/** The name the operating system shows for this computer, the one its owner gave it: macOS's ComputerName
+ *  (`scutil --get ComputerName`), or Linux's pretty hostname (`hostnamectl --pretty`, which prints nothing when none is set).
+ *  Null on any other platform, and when the command is missing, fails, runs past its bound or prints nothing. */
+export async function osDisplayName(opts: { platform?: NodeJS.Platform; run?: RunNameCommand; timeoutMs?: number } = {}): Promise<string | null> {
+  const platform = opts.platform ?? process.platform;
+  const command: [string, string[]] | null = platform === "darwin" ? ["/usr/sbin/scutil", ["--get", "ComputerName"]]
+    : platform === "linux" ? ["hostnamectl", ["--pretty"]] : null;
+  if (!command) return null;
+  try {
+    const name = (await (opts.run ?? runNameCommand)(command[0], command[1], opts.timeoutMs ?? OS_DISPLAY_NAME_TIMEOUT_MS)).split("\n")[0]!.trim();
+    return name || null;
+  } catch {
+    return null;
+  }
+}
+
+/** The name the person gave this computer, which an enrollment sends as `display_name` for the network to show: the display
+ *  name configured in `host.name` when someone set it, else the operating system's (osDisplayName), else null, and nothing is
+ *  sent. Display only, like machineName: never an id, an alias or a routing key. */
+export async function thisMachineDisplayName(deps: {
+  setting: () => Pick<ResolvedSetting, "value" | "source"> | null | undefined;
+  osName?: () => Promise<string | null>;
+}): Promise<string | null> {
+  try {
+    const setting = deps.setting();
+    const configured = setting?.source !== "default" && typeof setting?.value === "string" ? setting.value.trim() : "";
+    if (configured) return configured;
+  } catch { /* the setting can't be read: the operating system's name is next */ }
+  try {
+    return (await (deps.osName ?? osDisplayName)())?.trim() || null;
+  } catch {
+    return null;
+  }
 }

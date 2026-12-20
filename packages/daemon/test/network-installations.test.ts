@@ -44,6 +44,8 @@ class FakeAccount {
   instance: string | null = null;
   /** The machine name each enroll carried (undefined when it sent none). */
   readonly enrollNames: Array<string | undefined> = [];
+  /** The `display_name` each enroll carried, or undefined when it carried none. */
+  readonly enrollDisplayNames: Array<string | undefined> = [];
   names = new Map<string, { gen: number; state: "connected" | "revoked" }>();
   readonly elsewhere = new Set(["taken"]);
   readonly puts: string[][] = [];
@@ -75,13 +77,14 @@ class FakeAccount {
     if (this.redirectNext) { this.redirectNext = false; throw Object.assign(new TypeError("fetch failed"), { cause: new Error("unexpected redirect") }); }
     if (this.stallNext) { this.stallNext = false; await new Promise((_resolve, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true })); }
     const path = new URL(url).pathname;
-    const body = JSON.parse(init.body) as { code?: string; instance?: string; name?: string; participants?: string[]; leads?: string[] };
+    const body = JSON.parse(init.body) as { code?: string; instance?: string; name?: string; display_name?: string; participants?: string[]; leads?: string[] };
     const reply = (status: number, json: unknown) => ({ status, json: async () => json });
     if (path === "/api/connector/enroll" && init.method === "POST") {
       if (this.used.has(body.code!)) return reply(409, { error: "code_not_current" });
       if (!this.codes.has(body.code!)) return reply(400, { error: "code_not_current" });
       this.used.add(body.code!);
       this.enrollNames.push(body.name);
+      this.enrollDisplayNames.push(body.display_name);
       this.instance = body.instance!;
       this.enrollments++;
       this.key = `${KEY}${this.enrollments}`;
@@ -128,7 +131,7 @@ beforeEach(() => {
   account = new FakeAccount();
   app = new Hono();
   app.use("*", async (c, next) => { c.set("rigRepo" as never, rigs as never); await next(); });
-  app.route("/api/network", networkRoutes({ home, accountFetch: account.fetch, selfHostId: () => hostId, accountTimeoutMs: 1000 }));
+  app.route("/api/network", networkRoutes({ home, accountFetch: account.fetch, selfHostId: () => hostId, accountTimeoutMs: 1000, osDisplayName: async () => null }));
 });
 afterEach(() => { failRemoval.suffix = null; failRename.suffixes = []; db.close(); rmSync(home, { recursive: true, force: true }); });
 
@@ -150,14 +153,15 @@ const status = async () => (await (await app.request("/api/network/bindings")).j
 
 describe("the machine name an enroll carries", () => {
   // The account shows an installation by the name it was enrolled with; the installation's key stays `instance`.
-  async function enrollWith(opts: { hostname: string; configured?: string }): Promise<number> {
+  async function enrollWith(opts: { hostname: string; configured?: string; osName?: () => Promise<string | null> }): Promise<number> {
     const named = new Hono();
     named.use("*", async (c, next) => {
       c.set("rigRepo" as never, rigs as never);
       if (opts.configured !== undefined) c.set("settingsStore" as never, { resolveOne: () => ({ value: opts.configured, source: "file" }) } as never);
       await next();
     });
-    named.route("/api/network", networkRoutes({ home, accountFetch: account.fetch, selfHostId: () => hostId, accountTimeoutMs: 1000, hostname: () => opts.hostname }));
+    named.route("/api/network", networkRoutes({ home, accountFetch: account.fetch, selfHostId: () => hostId, accountTimeoutMs: 1000, hostname: () => opts.hostname,
+      osDisplayName: opts.osName ?? (async () => null) }));
     const res = await named.request("/api/network/installations", { method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ code: "ec1.good", site: "https://account.example" }) });
     return res.status;
@@ -178,6 +182,49 @@ describe("the machine name an enroll carries", () => {
     rigs.createRig("lab"); rigs.createRig("ops");
     expect(await enrollWith({ hostname: "localhost" })).toBe(201);
     expect(account.enrollNames).toEqual([undefined]);
+  });
+});
+
+describe("the display name an enroll carries: the name the person gave this computer", () => {
+  // The account's enroll takes a top-level `display_name` string as the new installation's name; without one, the account
+  // names it itself. `name` and `instance` go as before, whatever happens here.
+  async function enrollWith(opts: { hostname?: string; configured?: string; osName: () => Promise<string | null> }): Promise<number> {
+    const named = new Hono();
+    named.use("*", async (c, next) => {
+      c.set("rigRepo" as never, rigs as never);
+      if (opts.configured !== undefined) c.set("settingsStore" as never, { resolveOne: () => ({ value: opts.configured, source: "file" }) } as never);
+      await next();
+    });
+    named.route("/api/network", networkRoutes({ home, accountFetch: account.fetch, selfHostId: () => hostId, accountTimeoutMs: 1000,
+      hostname: () => opts.hostname ?? "lab-box-1", osDisplayName: opts.osName }));
+    const res = await named.request("/api/network/installations", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code: "ec1.good", site: "https://account.example" }) });
+    return res.status;
+  }
+
+  it("sends the operating system's name for this computer, beside the unchanged name and instance", async () => {
+    expect(await enrollWith({ osName: async () => "Sam's Mac mini" })).toBe(201);
+    expect(account.enrollDisplayNames).toEqual(["Sam's Mac mini"]);
+    expect(account.enrollNames).toEqual(["lab-box-1"]);
+    expect(account.instance).toBe("host-a");
+  });
+
+  it("sends the configured host.name first, without asking the operating system", async () => {
+    let asked = 0;
+    expect(await enrollWith({ configured: "Build box", osName: async () => { asked++; return "Sam's Mac mini"; } })).toBe(201);
+    expect(account.enrollDisplayNames).toEqual(["Build box"]);
+    expect(account.enrollNames).toEqual(["Build box"]);
+    expect(asked).toBe(0);
+  });
+
+  it.each([
+    ["the operating system has none (Linux with no pretty hostname)", async () => null],
+    ["the lookup fails", async () => { throw new Error("hostnamectl: command not found"); }],
+  ] as const)("sends no display_name when %s, and the enroll goes on as before", async (_case, osName) => {
+    expect(await enrollWith({ osName })).toBe(201);
+    expect(account.enrollDisplayNames).toEqual([undefined]);
+    expect(account.enrollNames).toEqual(["lab-box-1"]);
+    expect(account.instance).toBe("host-a");
   });
 });
 

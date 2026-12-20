@@ -1,5 +1,7 @@
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFullTestDb } from "./helpers/test-app.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
@@ -10,7 +12,7 @@ import { SeatDeliveryGuard } from "../src/domain/seat-delivery-guard.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { SessionTransport } from "../src/domain/session-transport.js";
 import { startupSubmissionEvidence } from "../src/domain/startup-submission-evidence.js";
-import { StartupOrchestrator, startupProofHeldBackWarning, type StartupInput } from "../src/domain/startup-orchestrator.js";
+import { COMMUNITY_FIRST_INPUT_BUDGET_BYTES, StartupOrchestrator, startupProofHeldBackWarning, type StartupInput } from "../src/domain/startup-orchestrator.js";
 import { STARTUP_PROOF_INSTRUCTION_LINE } from "../src/domain/startup-proof.js";
 import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
@@ -94,7 +96,8 @@ describe("startup prompt submission", () => {
     it("checks a lost Enter on each later file, with one paste per body and preserved order", async () => {
       // The actual Claude adapter delivers these files on the parent; a no-op mock would hide the gap.
       const f = fixture(new Set([2, 4]), "claude-code", false, true);
-      f.readFile.mockImplementation(p => `Body of ${p}`);
+      // first.md fills the first input to its size budget, so second.md and third.md stay later startup inputs.
+      f.readFile.mockImplementation(p => p.endsWith("first.md") ? `Body of ${p}\n${"f".repeat(COMMUNITY_FIRST_INPUT_BUDGET_BYTES)}` : `Body of ${p}`);
       const result = await f.start({ resolvedStartupFiles: [file("first.md"), file("second.md"), file("third.md")] });
       expect(result).toMatchObject({ ok: true, startupStatus: "ready" });
       expect(result.warnings).toBeUndefined();
@@ -107,7 +110,8 @@ describe("startup prompt submission", () => {
 
     it("reports a later file still staged after its retries without failing startup", async () => {
       const f = fixture(new Set([2, 3, 4]), "claude-code", false, true);
-      f.readFile.mockImplementation(p => p);
+      // first.md fills the first input to its size budget, so second.md stays a later startup input.
+      f.readFile.mockImplementation(p => p.endsWith("first.md") ? `${p}\n${"f".repeat(COMMUNITY_FIRST_INPUT_BUDGET_BYTES)}` : p);
       const result = await f.start({ resolvedStartupFiles: [file("first.md"), file("second.md")] });
       expect(result).toMatchObject({ ok: true, startupStatus: "ready", submission: { status: "staged" } });
       expect(result.warnings).toEqual([expect.stringContaining("press Enter in that pane")]);
@@ -375,7 +379,7 @@ describe("startup prompt submission", () => {
   });
 
   // The Claude proof line follows only a startup prompt observed as submitted; it is never typed onto
-  // pending input (controls from review50-r2's review of #719).
+  // pending input (controls from a review).
   const proofActions = (identity: boolean): StartupInput["startupActions"] => [
     ...(identity ? [{ type: "send_text" as const, builtin: "session_identity" as const, value: "OpenRig session identity: fixture", phase: "after_ready" as const, appliesOn: ["fresh_start" as const], idempotent: true }] : []),
     { type: "startup_proof", value: "authenticated", phase: "after_ready", appliesOn: ["fresh_start"], idempotent: true },
@@ -428,7 +432,7 @@ describe("startup prompt submission", () => {
     expect(f.submitted[1]).toBe(STARTUP_PROOF_INSTRUCTION_LINE);
   });
   // Only our own collapsed paste earns another look. Anything else keeps its first-look verdict even if the
-  // composer clears a moment later, because a person may have cleared it (review-r2's constructed controls).
+  // composer clears a moment later, because a person may have cleared it (a reviewer's constructed controls).
   const foreignFirstLooks: Array<[string, (sent: string) => string]> = [
     ["a person's draft", () => composerCrop("a person's draft")],
     ["a collapsed paste of another length", sent => composerCrop(`[Pasted text #1 +${newlines(sent) + 1} lines]`)],
@@ -461,6 +465,107 @@ describe("startup prompt submission", () => {
       { phase: "initial", look: 0, reason: "extracted_text_mismatch" },
       { phase: "initial", look: SETTLE_LOOKS, reason: "extracted_text_mismatch" },
     ] }]);
+  });
+  // Claude Code 2.1.330: a fresh seat's first paste stayed as a lone label whose count didn't match the
+  // newlines sent, its Enter lost. With nobody having typed since the paste, that label is ours: Enter is pressed again.
+  const nobodyTyped = (f: ReturnType<typeof fixture>, last: number | null = null) =>
+    Object.assign(f.tmux, { lastClientActivity: vi.fn(async () => last) });
+  const otherCount = (sent: string) => composerCrop(`[Pasted text #1 +${newlines(sent) + 1} lines]`);
+  it("presses Enter again for a lone paste label of another count when nothing was typed since the paste", async () => {
+    const f = fixture(1);
+    nobodyTyped(f);
+    f.tmux.capturePaneContent.mockImplementation(async () => f.submitted.length ? composerCrop("") : otherCount(sentPrompt(f)));
+    const result = await f.start();
+    expect(result).toMatchObject({ ok: true, startupStatus: "ready" });
+    expect(result.ok && result.submission).toBeUndefined();
+    expect(f.submitted).toHaveLength(1);
+    expect(f.tmux.sendKeys).toHaveBeenCalledTimes(2);
+  });
+  it("reports a lone label that never clears after its Enter retries as still staged, to press Enter", async () => {
+    const f = fixture(99);
+    nobodyTyped(f);
+    f.tmux.capturePaneContent.mockImplementation(async () => otherCount(sentPrompt(f)));
+    const result = await f.start();
+    expect(result).toMatchObject({ ok: true, startupStatus: "ready", submission: { status: "staged" } });
+    expect(f.tmux.sendKeys).toHaveBeenCalledTimes(1 + 2);
+    expect(f.submitted).toHaveLength(0);
+  });
+  it("leaves a lone label of another count unverified, with no second Enter, when the terminal was used since the paste", async () => {
+    const f = fixture(99);
+    nobodyTyped(f, Date.now() + 60_000);
+    f.tmux.capturePaneContent.mockImplementation(async () => otherCount(sentPrompt(f)));
+    const result = await f.start();
+    expect(result).toMatchObject({ ok: true, startupStatus: "ready", submission: { status: "unverified" } });
+    expect(f.tmux.sendKeys).toHaveBeenCalledTimes(1);
+  });
+  // A daemon started from a person's Claude Code inside tmux: startup couldn't find the composer's closing rule
+  // after its own first paste. Claude's own records then decide: its UserPromptSubmit hook, or the conversation it saves once it
+  // takes a prompt. Shown not taken: exactly one more Enter, no re-paste. Taken, even late: nothing more. Unreadable: nothing more.
+  describe("a fresh Claude's own first paste on a screen startup can't read", () => {
+    const unreadable = (body: string) => `Previous turn\n❯ ${body}\n  ⏵⏵ auto mode on (shift+tab to cycle)\n`;
+    const conversation = "11111111-2222-3333-4444-555555555555";
+    let home = "", prior: string | undefined;
+    afterEach(() => {
+      if (prior === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = prior;
+      if (home) rmSync(home, { recursive: true, force: true });
+      home = "";
+    });
+    const claudeHome = (f: ReturnType<typeof fixture>) => {
+      prior = process.env.CLAUDE_CONFIG_DIR;
+      home = mkdtempSync(join(tmpdir(), "startup-unreadable-"));
+      mkdirSync(join(home, "projects", "p"), { recursive: true });
+      process.env.CLAUDE_CONFIG_DIR = home;
+      f.db.prepare("UPDATE sessions SET resume_type = 'claude_id', resume_token = ? WHERE id = ?").run(conversation, f.session.id);
+      return () => writeFileSync(join(home, "projects", "p", `${conversation}.jsonl`), "{}\n");
+    };
+    it("presses exactly one more Enter when Claude saved no conversation, then confirms by the conversation it saves", async () => {
+      const f = fixture(1);
+      nobodyTyped(f);
+      const save = claudeHome(f);
+      f.tmux.capturePaneContent.mockImplementation(async () => unreadable(f.composer()));
+      const press = f.tmux.sendKeys.getMockImplementation()!;
+      f.tmux.sendKeys.mockImplementation(async (name: string, keys: string[]) => {
+        const result = await press(name, keys);
+        if (f.submitted.length) save();
+        return result;
+      });
+      const result = await f.start();
+      expect(result).toMatchObject({ ok: true, startupStatus: "ready" });
+      expect(result.ok && result.submission).toBeUndefined();
+      expect(f.tmux.sendKeys).toHaveBeenCalledTimes(2);
+      expect(f.tmux.sendText).toHaveBeenCalledTimes(1);
+      expect(f.submitted).toHaveLength(1);
+    });
+    it("presses nothing more when Claude saves the conversation late, within the wait", async () => {
+      const f = fixture(0);
+      nobodyTyped(f);
+      const save = claudeHome(f);
+      f.tmux.capturePaneContent.mockImplementation(async () => unreadable(""));
+      let waits = 0;
+      f.sleep.mockImplementation(async (ms: number) => { if (ms === 500 && ++waits === 4) save(); });
+      const result = await f.start();
+      expect(result).toMatchObject({ ok: true, startupStatus: "ready" });
+      expect(result.ok && result.submission).toBeUndefined();
+      expect(f.tmux.sendKeys).toHaveBeenCalledTimes(1);
+      expect(f.submitted).toHaveLength(1);
+    });
+    it("presses nothing more when Claude's records can't be read (no conversation id), and stays unverified", async () => {
+      const f = fixture(1);
+      nobodyTyped(f);
+      f.tmux.capturePaneContent.mockImplementation(async () => unreadable(f.composer()));
+      const result = await f.start();
+      expect(result).toMatchObject({ ok: true, startupStatus: "ready", submission: { status: "unverified" } });
+      expect(f.tmux.sendKeys).toHaveBeenCalledTimes(1);
+    });
+    it("presses nothing more when the terminal was used since the paste", async () => {
+      const f = fixture(1);
+      nobodyTyped(f, Date.now() + 60_000);
+      claudeHome(f);
+      f.tmux.capturePaneContent.mockImplementation(async () => unreadable(f.composer()));
+      const result = await f.start();
+      expect(result).toMatchObject({ ok: true, startupStatus: "ready", submission: { status: "unverified" } });
+      expect(f.tmux.sendKeys).toHaveBeenCalledTimes(1);
+    });
   });
   it("hands our collapsed paste that settles to the staged prompt to the guarded Enter-only retry", async () => {
     const f = fixture(1);

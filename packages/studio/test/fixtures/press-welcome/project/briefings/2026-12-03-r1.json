@@ -1,0 +1,19 @@
+{
+  "schema": "openrig.studio-briefing.v1",
+  "id": "2026-12-03-r1",
+  "date": "2026-12-03",
+  "revision": 1,
+  "kind": "welcome",
+  "title": "Welcome, Rosa. Your team is set up.",
+  "author": "harbor-lead@harbor",
+  "writtenAt": "2026-12-03T17:40Z",
+  "sections": [
+    {
+      "id": "hello",
+      "workstream": null,
+      "author": "harbor-lead@harbor",
+      "headline": "I'm harbor-lead",
+      "body": "I plan the work and write here each day.\n- Tell me what you want built.\n- I'll say what got done."
+    }
+  ]
+}

@@ -261,6 +261,8 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
   private activityRelayPath?: string;
   // The vendored openrig-core plugin directory, resolved when the install step runs (vendoring happens at startup).
   private resolveCorePluginDir?: () => string | undefined;
+  /** skills.core_leave_out: skills this machine keeps out of its vendored openrig-core (the vendor service leaves them out). */
+  private resolveCoreLeaveOut?: () => readonly string[];
   // Whether a node's resolved plugin selection includes openrig-core (the test that also gives it OPENRIG_SEAT_PROJECT_DIR).
   private resolveCorePluginSelected?: (nodeId: string) => boolean;
   // #3385: the Codex seats OpenRig records, for the check that holds an openrig-core upgrade while one runs in that home.
@@ -320,6 +322,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     resolveHooksEnabled?: () => Promise<boolean>;
     /** The vendored openrig-core directory. Absent: the plugin is never installed into Codex. */
     resolveCorePluginDir?: () => string | undefined;
+    resolveCoreLeaveOut?: () => readonly string[];
     /** Whether the node's resolved plugin selection includes openrig-core. Absent: no launch ever installs it. */
     resolveCorePluginSelected?: (nodeId: string) => boolean;
     /** #3385: every Codex seat OpenRig records, with its bound tmux session. Absent: no seat holds an upgrade. */
@@ -338,6 +341,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     this.managedBlockRecords = deps.managedBlockRecords;
     this.configChanges = deps.configChanges;
     this.resolveCorePluginDir = deps.resolveCorePluginDir;
+    this.resolveCoreLeaveOut = deps.resolveCoreLeaveOut;
     this.resolveCorePluginSelected = deps.resolveCorePluginSelected;
     this.listCodexSeats = deps.listCodexSeats;
     this.readCodexHomes = deps.readCodexHomes ?? readRunningCodexHomes;
@@ -610,11 +614,20 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       catch { return false; }
     });
     if (!matchesShipped(pluginDir)) return report("skipped", "vendored hook files differ from this daemon's shipped plugin; existing choices are left alone");
-    // Installation retains the hook-file predicate; any approval requires the complete shipped tree.
+    // Installation retains the hook-file predicate; any approval requires the complete shipped tree, or that tree without the
+    // skills this machine leaves out (skills.core_leave_out), as the vendor service copied it.
+    let leaveOut: ReadonlySet<string> = new Set();
+    try { leaveOut = new Set(this.resolveCoreLeaveOut?.() ?? []); } catch { /* no setting read: the complete tree only */ }
     const matchesShippedTree = (dir: string) => {
-      try { return codexPluginContentHash(dir, true) === shippedCodexPluginContentHash(shipped, true); }
-      catch { return false; }
+      try {
+        const installed = codexPluginContentHash(dir, true);
+        return installed === shippedCodexPluginContentHash(shipped, true)
+          || (leaveOut.size > 0 && installed === shippedCodexPluginContentHash(shipped, true, leaveOut));
+      } catch { return false; }
     };
+    // The approved content: the shipped bytes, less the left-out skills when the installed copy is without them.
+    const shippedHashFor = (dir: string) => codexPluginContentHash(shipped, false,
+      codexPluginContentHash(dir, true) === codexPluginContentHash(shipped, true) ? new Set<string>() : leaveOut);
 
     const readLayers = (): CodexConfigLayerRead[] => codexReadableConfigLayers(codexHome, this.codexSystemConfigDir).map((layer) => {
       if (!this.fs.exists(layer.path)) return { ...layer, state: "absent" as const };
@@ -660,7 +673,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       if (currentSource == null || canonical(currentSource) !== canonical(pluginsDir) || !userLayerEnablesCorePlugin(before)) return;
       let content = before;
       const mirrors = freshGrant ? grantedMirrors : readOwnedCodexApproval(configPath)?.mirrors ?? {};
-      const planned = planOwnedCodexContentApproval({ configPath, content, layers: currentLayers, shipped, installed: cachedDir, freshGrant, mirrors });
+      const planned = planOwnedCodexContentApproval({ configPath, content, layers: currentLayers, shipped, installed: cachedDir, freshGrant, mirrors, leaveOut });
       if (!planned) return;
       for (const [key, hash] of Object.entries(planned.trustedHashes)) content = upsertCodexHookTrust(content, key, hash);
       // The declaration writer ends the file with one newline; keep the owner's own ending.
@@ -727,7 +740,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
         const previous = readOwnedCodexApproval(configPath);
         this.writeCodexConfigWithOwnedApproval(configPath, before, content, {
           schema: 1, plugin: CODEX_CORE_PLUGIN_KEY,
-          contentHash: previous?.contentHash ?? codexPluginContentHash(shipped),
+          contentHash: previous?.contentHash ?? shippedHashFor(cachedDir),
           declarations: { ...previous?.declarations, ...declarations },
           mirrors: { ...previous?.mirrors, ...mirrors },
         });
@@ -885,7 +898,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
    * The relay inherits the seat's OPENRIG_* env from the tmux session.
    *
    * Fail-safe: skips + warns when the relay asset is missing — never writes a hook that
-   * points at a nonexistent script. Verified-firsthand (Codex 0.139, dev1-qa AC-2 proof):
+   * points at a nonexistent script. Verified-firsthand (Codex 0.139, a recorded proof):
    * on the OpenRig-managed launch path — managed inline hooks + trusted + the relay env
    * delivered into the seat (OPENRIG_URL + OPENRIG_ACTIVITY_HOOK_TOKEN + session/node/runtime)
    * — all four events, SessionStart included, deliver as runtime_hook activity. Without the
@@ -1038,7 +1051,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       return false;
     }
     const command = `node "${relay}"`;
-    const keySources = codexHookSourcePaths(hooksPath);
+    const keySources = [codexHookTrustSource(hooksPath)];
     const parked = this.readParkedActivityHookDisables(configPath);
     const stripped = upsertCodexFeaturesHooksEnabled(stripCodexActivityHooks(existing, command));
     let before: unknown = null;
@@ -1060,13 +1073,13 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       document.hooks[event] = groups;
       const label = CODEX_HOOK_EVENT_KEY_LABEL[event];
       const inlineIndex = openRigInlineGroupIndex(before, event);
-      const disabled = parked.has(event) || openRigActivityOff(beforeState, label, keySources, groupIndex)
+      const disabled = parked.has(event) || openRigActivityOff(beforeState, label, codexHookSourcePaths(hooksPath), groupIndex)
         || openRigActivityOff(beforeState, label, inlineSources, inlineIndex);
       const state = ((expected.hooks ??= {}).state ??= {});
       for (const keySource of keySources) {
         const { key, hash } = computeCodexHookTrust(event, { keySource, command, timeoutSec: 5, groupIndex, statusMessage: OPENRIG_ACTIVITY_STATUS });
         config = upsertCodexHookTrust(config, key, hash);
-        // A disable can fill an absent choice, never replace an explicit enable at another spelling.
+        // A disable found under any spelling fills an absent choice at the one key, and never replaces an explicit one.
         const carryDisable = disabled && state[key]?.enabled === undefined;
         if (carryDisable) config = upsertCodexHookDisabled(config, key);
         state[key] = { ...state[key], trusted_hash: hash, ...(carryDisable ? { enabled: false } : {}) };
@@ -1094,14 +1107,14 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
 
   /**
    * OPR.0.4.3.33 — compute + splice Codex's `[hooks.state."<key>"] trusted_hash` for our 4
-   * authored activity hooks into `content`. Keep the supplied, resolved-folder and resolved-file
-   * spellings compatible without choosing one native identity for every Codex release. The command
+   * authored activity hooks into `content`, keyed by the config file's resolved path (see
+   * codexHookTrustSource); an off choice recorded under any spelling (codexHookSourcePaths) is carried there. The command
    * string is the value Codex deserializes from our TOML literal `'node "<relay>"'` — i.e.
    * `node "<relay>"` WITHOUT the outer TOML quote delimiters. Retained inline handlers
    * may have a status message even when Codex has moved them outside the managed block.
    */
   private applyCodexActivityHookTrust(content: string, configPath: string, relay: string, remainingDisables: Set<string>, requireTrust = false): string {
-    const keySources = codexHookSourcePaths(configPath);
+    const keySources = [codexHookTrustSource(configPath)];
     const state = codexHookStateOf(parseToml(content));
     const command = `node "${relay}"`;
     // Both retained unmarked groups and newly filled events are keyed at their actual native positions.
@@ -1113,7 +1126,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       const groupIndex = openRigInlineGroupIndex(full, event, command);
       if (groupIndex < 0) continue;
       const label = CODEX_HOOK_EVENT_KEY_LABEL[event];
-      const disabled = remainingDisables.has(event) || openRigActivityOff(state, label, keySources, groupIndex);
+      const disabled = remainingDisables.has(event) || openRigActivityOff(state, label, codexHookSourcePaths(configPath), groupIndex);
       const statusMessage = full.hooks?.[event]?.[groupIndex]?.hooks?.[0]?.statusMessage;
       let applied = true;
       for (const keySource of keySources) {
@@ -3368,8 +3381,15 @@ function tomlSections(text: string, current?: string): TomlSection[] {
   return sections;
 }
 
+// New trust is written under one key per hook: the file's resolved path, or its plain path when it isn't on the real
+// filesystem. Codex versions may spell a linked file or folder differently; such a hook can need review again.
+function codexHookTrustSource(file: string): string {
+  try { return fs.realpathSync.native(file); } catch { return file; }
+}
+
+// Every spelling an OpenRig activity hook's state may already be recorded under (the supplied path, the resolved folder
+// plus the file name, the resolved file). Read for a person's existing choices and moved on removal; never trusted here.
 function codexHookSourcePaths(file: string): string[] {
-  // Only our existing activity hooks get compatibility aliases; no person's hook or plugin is approved here.
   const sources = new Set([file]);
   try { sources.add(nodePath.join(fs.realpathSync.native(nodePath.dirname(file)), nodePath.basename(file))); } catch { /* folder may not exist yet */ }
   try { sources.add(fs.realpathSync.native(file)); } catch { /* file may not exist yet */ }
@@ -3626,10 +3646,10 @@ function upsertCodexFeaturesHooksEnabled(content: string): string {
  *
  * Both halves were learned the hard way, each from a silent wrong answer:
  *  - strings: `\"""` inside a multiline basic string read as the string's end,
- *    promoting the next line to a header (review50-r2, 2026-09-01).
+ *    promoting the next line to a header.
  *  - nesting: a continuation row of a multi-line array (`  [1, 2],`) read as a
- *    header, so a valid fragment was split apart and refused (review50-r2,
- *    2026-09-01). Depth is what separates the two, not the line's own text.
+ *    header, so a valid fragment was split apart and refused.
+ *    Depth is what separates the two, not the line's own text.
  */
 function lineStartsAtDocumentLevel(content: string): boolean[] {
   const out: boolean[] = [true];
@@ -3643,7 +3663,7 @@ function lineStartsAtDocumentLevel(content: string): boolean[] {
       // escaped quote followed by two more — NOT the closing delimiter. A
       // multiline LITERAL string ('''), by contrast, has no escapes at all.
       // Missing this read `\"""` as the string's end and promoted the next
-      // line to a table header (review50-r2, 2026-09-01).
+      // line to a table header.
       if (multiline === '"""' && ch === "\\") {
         // Count an escaped newline so the line index stays aligned.
         if (content[i + 1] === "\n") out.push(false);
@@ -3766,7 +3786,7 @@ function assertFragmentParsesStandalone(fragment: string, sourcePath: string, id
  * paths. That scanner mishandled a backslash-escaped delimiter inside a
  * multiline basic string, so `\"""` read as the string's end, the next line read
  * as a declared table, and a genuinely non-conflicting managed table was dropped
- * while projection reported success (review50-r2, 2026-09-01, reproduced). A
+ * while projection reported success (reproduced). A
  * lexer over user input can be wrong in that silent direction; the parser cannot.
  *
  * The user's values are never merged, rewritten or overwritten — a colliding
@@ -3777,8 +3797,7 @@ function assertFragmentParsesStandalone(fragment: string, sourcePath: string, id
  * path, or the block is malformed on its own — and this predicate cannot tell
  * them apart. Left unguarded it answered both with "collides" and DELETED an
  * invalid authored fragment, turning a resource error into a clean-looking empty
- * managed block while the receipt said projected (review50-r2, 2026-09-01,
- * reproduced). `assertFragmentParsesStandalone` eliminates the second cause
+ * managed block while the receipt said projected (reproduced). `assertFragmentParsesStandalone` eliminates the second cause
  * before we get here, so a failure that survives to this point is a real
  * collision.
  *
