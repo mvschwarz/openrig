@@ -1620,6 +1620,12 @@ export function queueRoutes(opts: {
       if (local.length > 0) {
         return c.json({ error: "network_create_options", message: `Work sent through the network carries its body, summary and id only, so ${local.join(", ")} can't go with it. Nothing was sent; leave them out.` }, 400);
       }
+      // #3269: a retry keeps its identity across a change of delivery mode, so an id already staged here for a pull receiver
+      // isn't also sent through the network, as it isn't also pushed or made a queue row.
+      if (createId && getStagedPull(getRepo(c).db, createId)) {
+        return errorResponse(c, new QueueRepositoryError("qitem_id_reuse",
+          `qitem ${createId} is staged on this host for a pull receiver, so it isn't also sent through the network. Nothing was sent.`, { qitemId: createId }));
+      }
       try {
         const deps = { db: getRepo(c).db, queueRepo: getRepo(c), bindings: new NetworkBindingStore(getRepo(c).db, networkHome(c)), home: networkHome(c), connect: networkConnect(c) };
         const result = await originateNetworkRequest(deps, networkRow.binding, {
@@ -1627,7 +1633,19 @@ export function queueRoutes(opts: {
           caller: { sourceSession, ...recorded },
         });
         const routeWords = body.returnRoute !== undefined ? { returnRouteNotCarried: "This work went to the network as a request, which carries no return route; the requester reads its answer on the request item." } : {};
-        return c.json({ ...result, network: { bindingId: networkRow.binding.id, networkId: networkRow.network, address: networkRow.address }, ...routeWords }, 201);
+        // A priority, tier, tags or lineage given with it aren't sent either: the work is delivered, and the answer names
+        // them. The CLI's default priority (routine) is no choice, and a conversation's key tag goes with its return route,
+        // which the words above name, so neither is listed.
+        const tags = Array.isArray(body.tags) ? body.tags.filter((tag) => typeof tag === "string" && !isConversationKeyTag(tag)) : [];
+        const notCarried = [
+          ...(body.priority !== undefined && body.priority !== null && body.priority !== "routine" ? [`priority ${String(body.priority)}`] : []),
+          ...(body.tier !== undefined && body.tier !== null ? [`tier ${String(body.tier)}`] : []),
+          ...(tags.length > 0 ? [`tags ${tags.join(", ")}`] : []),
+          ...(Array.isArray(body.chainOfRecord) && body.chainOfRecord.length > 0 ? [`chainOfRecord ${body.chainOfRecord.map(String).join(", ")}`] : []),
+        ];
+        const optionWords = notCarried.length > 0
+          ? { optionsNotCarried: `This work went to the network as a request, which carries its body, summary and id only, so these weren't sent with it: ${notCarried.join("; ")}.` } : {};
+        return c.json({ ...result, network: { bindingId: networkRow.binding.id, networkId: networkRow.network, address: networkRow.address }, ...routeWords, ...optionWords }, 201);
       } catch (error) {
         if (error instanceof NetworkBindingError) return c.json({ error: error.code, message: error.message }, error.status);
         throw error;

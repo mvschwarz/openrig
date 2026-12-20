@@ -3541,6 +3541,18 @@ describe("network connector", () => {
       expect(hub.tokens.at(-1)).toBe("tok-1");
     });
 
+    // The account gives a binding a new key as a new credential revision, and the earlier revision's file is removed.
+    it("after the binding takes a new key for its connection, peers and a new request use that key", async () => {
+      const b = bind();
+      const renewed = bindings.reconnected(b.id, { token: "tok-renewed", hubSeat: b.hubSeat, connection: IDS.connection, network: IDS.network });
+      expect(renewed.credentialRevision).toBe(1);
+      // Red before: both read the first revision, which the new key's cleanup removed, and failed credential_missing.
+      expect(await listNetworkPeers(deps, renewed)).toMatchObject({ bindingId: b.id, hubSeat: PARTICIPANT });
+      expect(hub.tokens.at(-1)).toBe("tok-renewed");
+      expect(await send(b.id, "req-renewed")).toMatchObject({ localQitemId: "req-renewed", state: "sent" });
+      expect(hub.tokens.at(-1)).toBe("tok-renewed");
+    });
+
     it("a hub handoff-and-complete (done, handed_off_to) is a handoff, not an answer: its successor's answer closes the request", async () => {
       const b = bind();
       const hubId = networkHubRequestId(b, "req-8");
@@ -4187,6 +4199,28 @@ describe("network connector", () => {
       expect(hub.items.get("hub-switch")).toMatchObject({ state: "done", resolution: "Finished across the switch." });
       expect(runs("hub-switch")).toHaveLength(1);
       expect(db.prepare("SELECT local_qitem_id FROM network_receipts WHERE hub_qitem_id = 'hub-switch'").all()).toEqual([{ local_qitem_id: earlier }]);
+    });
+
+    // The same, when the binding that took it is replaced by a new one for the same seat and connection: the new binding
+    // finds the earlier binding's receipt, so the item isn't taken a second time.
+    it("an item taken before the switch through a binding since replaced for the same seat and connection: one local item, its receipt moved to the new binding", async () => {
+      const first = bind();
+      hub.add("hub-replaced");
+      hub.items.get("hub-replaced")!.state = "in-progress"; // claimed by the connector before the switch
+      // The local id as the connector derived it before 0.8.2: from the hub URL and the participant's address then.
+      const earlier = `qitem-net-${createHash("sha256").update([first.nodeId, first.hubUrl, "alex@team", "hub-replaced"].join("\n")).digest("hex").slice(0, 20)}`;
+      await repo.create({ qitemId: earlier, sourceSession: "daemon@kernel", destinationSession: "dev-impl@lab", body: "Taken before the switch",
+        tags: [`network-binding:${first.id}`, "network-hub-item:hub-replaced"], nudge: false });
+      const at = new Date().toISOString();
+      db.prepare("INSERT INTO network_receipts (local_qitem_id, binding_id, hub_qitem_id, created_at, queued_sent_at) VALUES (?, ?, 'hub-replaced', ?, ?)").run(earlier, first.id, at, at);
+      bindings.disconnect(first.id);
+      const second = bind();
+      expect(second.connectionId).toBe(first.connectionId);
+      // Red before: the new binding derived the new id, found no receipt for it and took the hub item again, a second local item.
+      expect(await pass(second.id)).toMatchObject({ taken: 0 });
+      expect(runs("hub-replaced")).toEqual([expect.objectContaining({ qitemId: earlier })]);
+      expect(db.prepare("SELECT local_qitem_id, binding_id FROM network_receipts WHERE hub_qitem_id = 'hub-replaced'").all())
+        .toEqual([{ local_qitem_id: earlier, binding_id: second.id }]);
     });
 
     it("an account binding whose seat breaks the network's name rule is held: the rule's words, its binding kept, and the hub never contacted", async () => {

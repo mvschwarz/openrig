@@ -195,6 +195,24 @@ describe("cross-host target resolution — the 0.8.2 address steps", () => {
     expect(r).toMatchObject({ ok: true, target: "orch-lead@acme", sugarHost: "box-c" });
   });
 
+  // An entry that declares its machine id is that machine, whatever an older learned id beside it says.
+  it("a learned id an entry's declared machine id overrides doesn't match: the alias spelled that way is the entry", async () => {
+    const overridden = () => ({
+      ok: true as const,
+      registry: {
+        hosts: [
+          { id: "box", transport: "http" as const, url: "http://box:7433", hostId: "host-new" },
+          { id: "host-old", transport: "http" as const, url: "http://host-old:7433" },
+        ],
+      },
+    });
+    const stale = (): HostBindingsFile => ({ version: 1, bindings: { box: { hostId: "host-old", firstObservedAt: "x", lastObservedAt: "x" } } });
+    const r = await resolveCrossHostTarget("orch-lead@acme@host-old", undefined, overridden, SELF, stale, noNetwork);
+    // Red before: sugarHost "box", the machine host-new, reached without a word, while a queue write to the same address takes the
+    // entry host-old.
+    expect(r).toEqual({ ok: true, target: "orch-lead@acme", sugarHost: "host-old", hint: undefined });
+  });
+
   // One machine listed twice, each entry declaring its id: the location m is the entry whose own id is m, the one typed.
   it("one machine listed twice (an ssh entry first, then an http one, both declaring m): the location m is the entry m", async () => {
     const twice = () => ({

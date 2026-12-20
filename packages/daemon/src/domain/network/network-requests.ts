@@ -167,7 +167,8 @@ function usableToken(deps: Pick<NetworkRequestDeps, "home">, binding: NetworkBin
   if (binding.unencrypted && !binding.allowHttp) {
     throw new NetworkBindingError("http_not_allowed", `${binding.hubUrl} is plain http and this binding has no --allow-http choice, so its token isn't sent.`, 409);
   }
-  return readNetworkCredential(deps.home, binding.id);
+  // The current credential: a reconnect or a replacement writes a new revision and removes the earlier one.
+  return readNetworkCredential(deps.home, binding.id, binding.credentialRevision);
 }
 
 /** A hub failure as the routes report it. */

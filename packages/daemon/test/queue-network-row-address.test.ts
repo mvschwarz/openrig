@@ -376,6 +376,39 @@ describe("the queue write route and the network address", () => {
     expect(repo.getById("req-route")?.returnRoute ?? null).toBeNull();
   });
 
+  // A create staged here for a host that receives by pull keeps its id after that host's registration is removed, when the
+  // same address goes to the network instead: a retry with the id is never also sent there.
+  it("a retry of a create staged for a pull receiver whose registration is gone isn't also sent through the network", async () => {
+    connect(SENDER);
+    registry = { hosts: [], pullReceivers: [{ id: "box", hostId: ELSEWHERE, queue_delivery: "pull" }] };
+    const staged = await create({ hostId: ELSEWHERE, qitemId: "req-staged" });
+    expect(staged.status).toBe(202);
+    registry = { hosts: [], pullReceivers: [] };
+    const retried = await create({ hostId: ELSEWHERE, qitemId: "req-staged" });
+    // Red before: 201, a network request under the staged id, so one id had two deliveries waiting.
+    expect(retried.status).toBe(409);
+    expect(await retried.json()).toMatchObject({ error: "qitem_id_reuse", qitemId: "req-staged" });
+    expect(db.prepare("SELECT count(*) AS n FROM network_requests").get()).toEqual({ n: 0 });
+    expect(hub.creates).toEqual([]);
+  });
+
+  // A priority, tier, tags or lineage given with work for the network aren't sent: a network request carries its body,
+  // summary and id. The work is delivered, and the answer names what wasn't carried; nothing is refused for them.
+  it("a create with a priority, tier and tags still goes to the network, and its answer names what wasn't carried", async () => {
+    connect(SENDER);
+    const res = await create({ hostId: ELSEWHERE, qitemId: "req-opts", priority: "critical", tier: "deep", tags: ["mission:m1"] });
+    expect(res.status).toBe(201);
+    // Red before: no optionsNotCarried; the three were dropped without a word.
+    expect(await res.json()).toMatchObject({ localQitemId: "req-opts", state: "sent",
+      optionsNotCarried: "This work went to the network as a request, which carries its body, summary and id only, so these weren't sent with it: priority critical; tier deep; tags mission:m1." });
+    expect(hub.creates).toHaveLength(1);
+    // The CLI's default priority (routine) is no choice, so nothing is said for it.
+    const plain = await create({ hostId: ELSEWHERE, qitemId: "req-default", priority: "routine" });
+    expect(plain.status).toBe(201);
+    expect(await plain.json()).not.toHaveProperty("optionsNotCarried");
+    expect(hub.creates).toHaveLength(2);
+  });
+
   describe("a location that matches a registered host only by its alias", () => {
     const refusal = `'laptop' is your alias for the machine '${LAPTOP_ID}', not the machine 'laptop'. Send there with --host laptop, or use its address sam@team@${LAPTOP_ID}.`;
 

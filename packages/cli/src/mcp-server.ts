@@ -2446,8 +2446,9 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         }
         // The daemon sent this create to the network (its destination is at a location no host here has, from a seat on a
         // network): it answers with the network request, not a row addressed to the destination. Its localQitemId is this
-        // machine's own request item, parked on the hub item until the answer closes it, so the result says so. A request
-        // the hub refused is an error, as rig_network_request's is; the others (sent, unknown) are results.
+        // machine's own request item for the hub item, so the result says so, and where to read its disposition: a same-id
+        // retry can find it already closed, so it isn't called parked. A request the hub refused is an error, as
+        // rig_network_request's is; the others (sent, unknown) are results.
         const answered = res.status < 400 && res.data && typeof res.data === "object" && !Array.isArray(res.data) ? res.data as Record<string, unknown> : undefined;
         if (answered?.network && typeof answered.network === "object") {
           const local = typeof answered.localQitemId === "string" ? answered.localQitemId : id;
@@ -2455,7 +2456,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
           const to = typeof address === "string" ? address : destination;
           const followUp = `This went to the network as a request, so no row here is addressed to ${to}. localQitemId (${local}) is this machine's own request item, `
             + (answered.state === "refused" ? "which records the hub's refusal; nothing was created for that agent."
-              : `parked on the hub's item ${typeof answered.hubQitemId === "string" ? answered.hubQitemId : "for it"} until its answer closes it: read it with rig_queue_show and qitemId ${local}.`);
+              : `for ${typeof answered.hubQitemId === "string" ? `the hub's item ${answered.hubQitemId}` : "its item on the hub"}: read its actual disposition, result and closing note with rig_queue_show and qitemId ${local}.`);
           return mapResult({ ...res, data: { ...answered, followUp } }, (value) => value.state === "refused",
             { structured: true, structuralCode: "network_request_refused" });
         }

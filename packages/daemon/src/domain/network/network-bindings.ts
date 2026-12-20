@@ -417,11 +417,18 @@ export class NetworkBindingStore {
     const revision = binding.credentialRevision + 1;
     const cleanup = writePrivateToken(networkCredentialFile(this.home, id, revision), token);
     try {
-      const changed = this.db.prepare(`UPDATE network_bindings SET state = 'active', state_reason = NULL, awaiting_reconnect_at = NULL, last_error = NULL,
-        hub_seat = ?, connection_id = ?, network_id = ?, participant_name = COALESCE(?, participant_name), credential_revision = ?, credential_cleanup_pending = 1, updated_at = ?
-        WHERE id = ? AND credential_revision = ? AND (state = 'active' OR awaiting_reconnect_at IS NOT NULL)`)
-        .run(hubSeat, connection, network, answer.participantName ?? null, revision, this.now().toISOString(), id, binding.credentialRevision);
-      if (changed.changes !== 1) throw new NetworkBindingError("binding_revision_changed", "The binding changed while its new key was stored; read it again.", 409);
+      this.db.transaction(() => {
+        const changed = this.db.prepare(`UPDATE network_bindings SET state = 'active', state_reason = NULL, awaiting_reconnect_at = NULL, last_error = NULL,
+          hub_seat = ?, connection_id = ?, network_id = ?, participant_name = COALESCE(?, participant_name), credential_revision = ?, credential_cleanup_pending = 1, updated_at = ?
+          WHERE id = ? AND credential_revision = ? AND (state = 'active' OR awaiting_reconnect_at IS NOT NULL)`)
+          .run(hubSeat, connection, network, answer.participantName ?? null, revision, this.now().toISOString(), id, binding.credentialRevision);
+        if (changed.changes !== 1) throw new NetworkBindingError("binding_revision_changed", "The binding changed while its new key was stored; read it again.", 409);
+        // As in updateFromHub: the binding's requests recorded before it had a connection are its participant's, so they take
+        // it now, settled ones too, and a same-id retry or a later binding for the connection reads them.
+        if (!binding.connectionId) {
+          this.db.prepare("UPDATE network_requests SET connection_id = ? WHERE binding_id = ? AND connection_id IS NULL").run(connection, id);
+        }
+      })();
     } catch (error) { cleanup(); throw error; }
     try { this.sweepSecretFiles(id); } catch { /* the credential sweep retries */ }
     return this.get(id)!;
