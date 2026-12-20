@@ -975,13 +975,16 @@ const HOLD_REASONS = new Set(["draft_input_busy", "draft_input_unknown", "draft_
 const RECORD_PHASES = new Set(["preparing", "turn_boundary", "restore_prompt", "compliance_prompt", "compact_uncertain", "done", "ended"]);
 /** #5073: the record shows its /compact was submitted, where that success ends an older attempt's late watch in memory. A daemon
  *  before `compactSubmitted` left that only in what follows a submitted write: a post-compact stage, the seat's report or
- *  boundary, the bound passing without one, or the finished audit. A record marked uncertain (a lost result, or a write a
- *  restart found under way) never counts, so its older watch stays. */
+ *  boundary, the bound passing without one, or the finished audit. A cancel of the sent /compact (or a handover) rewrites
+ *  the stage as `ended` without `endedAt` (only a stop writes it) and keeps `compactSending`, which a known-unsent write
+ *  removes. A stop while a write is under way does write `endedAt`, so its unknown result keeps the older watch, as does a
+ *  record marked uncertain (a lost result, or a write a restart found under way). */
 function compactSubmittedIn(record: CompactionRecord): boolean {
   if (record.compactSubmitted === true) return true;
   if (record.uncertainCompact) return false;
   return record.phase === "turn_boundary" || record.phase === "restore_prompt" || record.phase === "compliance_prompt" || record.phase === "done"
-    || record.compactSignalSeenAt !== undefined || record.compactSignalFellBackAt !== undefined || record.doneAt !== undefined;
+    || record.compactSignalSeenAt !== undefined || record.compactSignalFellBackAt !== undefined || record.doneAt !== undefined
+    || (record.phase === "ended" && record.compactSending === true && record.endedAt === undefined);
 }
 const RECORD_DELIVERIES = new Set(["pending", "not_sent", "delivered", "uncertain"]);
 const COMPACT_EVIDENCE_STATES = new Set<string>(["compacted", "ran_without_boundary", "not_run", "unknown"]);

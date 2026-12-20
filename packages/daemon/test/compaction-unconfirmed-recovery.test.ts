@@ -288,6 +288,70 @@ it('after an upgrade, a later attempt\'s finished /compact recorded without the 
   expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
 });
 
+// Red before: a cancel of the later attempt's sent /compact rewrites its stage as `ended`, so a record without the submitted mark
+// kept nothing the scan counted, and after an upgrade the older attempt's notice came back and the later report could send its
+// old restore.
+it('after an upgrade, a later attempt\'s /compact that was sent and then cancelled still ends the older watch', async () => {
+  const f = fixture(); const e = await ended(f);
+  const superseded = recordOf(e).attemptId;
+  f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT * 2);
+  await e.maybeAutoCompact(conv); const later = completeMap(e); await e.maybeAutoCompact(conv);
+  expect(compacts(f)).toHaveLength(2);
+  // Cancelled before the seat reports its compaction or the wait runs out.
+  e.cancelPreparation(seat);
+  expect(sequences(f)).toEqual({boundaries: 0, restores: 0, audits: 0});
+  const laterFile = join(dirname(later.mapPath), 'COMPACTION-STATE.json');
+  const {compactSubmitted, ...legacy} = JSON.parse(readFileSync(laterFile, 'utf8'));
+  expect(compactSubmitted).toBe(true);
+  expect(legacy).toMatchObject({phase: 'ended', reason: 'compaction_cancelled', compactSending: true});
+  expect(legacy.endedAt).toBeUndefined();
+  expect(legacy.compactSignalSeenAt).toBeUndefined();
+  writeFileSync(laterFile, JSON.stringify(legacy));
+  const restarted = f.daemon(); await tick(restarted);
+  expect(restarted.getUnconfirmedCompaction(seat)?.attemptId).not.toBe(superseded);
+  // The later attempt's report arrives: nothing is owed, so no restore goes.
+  report(f);
+  for (let i = 0; i < 6; i++) await tick(restarted);
+  expect(sequences(f)).toEqual({boundaries: 0, restores: 0, audits: 0});
+});
+
+// Control: a stop while the later attempt's /compact write was under way (here, automatic compaction turned off) writes
+// `endedAt` beside the sending mark, and the write's result stays unknown, so the older watch still comes back.
+it('a restart keeps an older watch when a later attempt stopped while its /compact write was under way', async () => {
+  const f = fixture(); const e = await ended(f);
+  const owed = recordOf(e).attemptId;
+  const write = f.tmux.sendText.getMockImplementation()!;
+  f.tmux.sendText.mockImplementation(async (target: string, text: string) => text.startsWith('/compact')
+    ? {ok: false, code: 'send_failed', message: 'tmux load-buffer failed', inputIssued: false} as any : write(target, text));
+  f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT * 2);
+  await e.maybeAutoCompact(conv); const later = completeMap(e); await e.maybeAutoCompact(conv);
+  f.policy.enabled = false; e.reconcilePreparations(); f.policy.enabled = true;
+  // The record a stop during the write leaves when the write's result is unknown: the sending mark kept, beside endedAt.
+  const laterFile = join(dirname(later.mapPath), 'COMPACTION-STATE.json');
+  const stopped = JSON.parse(readFileSync(laterFile, 'utf8'));
+  expect(stopped).toMatchObject({phase: 'ended', reason: 'disabled'});
+  expect(stopped.endedAt).toBeGreaterThan(0);
+  writeFileSync(laterFile, JSON.stringify({...stopped, compactSending: true}));
+  const restarted = f.daemon(); await tick(restarted);
+  expect(restarted.getUnconfirmedCompaction(seat)).toMatchObject({attemptId: owed, reason: 'no_compact_boundary'});
+});
+
+// Guard: a handover rewrites the later attempt's stage as `ended` too. The new occupant never gets the older watch back, whatever
+// the later record holds.
+it('after a handover, the retiring occupant\'s older watch doesn\'t come back on restart', async () => {
+  const f = fixture(); const e = await ended(f);
+  f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT * 2);
+  await e.maybeAutoCompact(conv); const later = completeMap(e); await e.maybeAutoCompact(conv);
+  e.invalidateOccupant(seat); f.generation('generation-two');
+  const laterFile = join(dirname(later.mapPath), 'COMPACTION-STATE.json');
+  const {compactSubmitted, ...legacy} = JSON.parse(readFileSync(laterFile, 'utf8'));
+  expect(compactSubmitted).toBe(true);
+  expect(legacy).toMatchObject({phase: 'ended'});
+  writeFileSync(laterFile, JSON.stringify(legacy));
+  const restarted = f.daemon(); await tick(restarted);
+  expect(restarted.getUnconfirmedCompaction(seat)).toBeNull();
+});
+
 // Red before: restart recovery took any later attempt's saved write time as its /compact written. That time is saved before the
 // write and stays when the write sends nothing (a tmux load-buffer failure), so the older watch was lost on restart, unlike in
 // memory, both while that attempt still waits and after it stopped with a newer attempt preparing.
