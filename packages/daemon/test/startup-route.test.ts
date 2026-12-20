@@ -133,6 +133,21 @@ describe("startup consent and effect boundary", () => {
     expect(setup.tmuxAdapter.probeSession).toHaveBeenCalledTimes(9);
     expect(peak).toBe(4);
   });
+  // After `rig seat stop` or `rig seat clean` (no binding row), the review looks for the seat where restore would launch it: the
+  // name its newest OpenRig-launched session ran under. An adopted newest session names nothing to keep, so it still derives.
+  it("looks for a seat with no binding under the name it last ran under; an adopted newest session still derives", async () => {
+    const { rig, node, session } = seat();
+    setup.sessionRegistry.updateStatus(session.id, "exited");
+    setup.sessionRegistry.clearBinding(node.id);
+    const chosen = setup.sessionRegistry.registerSession(node.id, "desk@selected");
+    setup.sessionRegistry.updateStatus(chosen.id, "exited");
+    const observed = async () => (await (await setup.app.request(`/api/startup/${rig.id}`)).json()).seats[0].observed;
+    expect(await observed()).toMatchObject({ state: "stopped", sessionName: "desk@selected" });
+    expect(setup.tmuxAdapter.probeSession).toHaveBeenLastCalledWith("desk@selected");
+    setup.sessionRegistry.registerClaimedSession(node.id, "found-terminal");
+    setup.sessionRegistry.clearBinding(node.id);
+    expect(await observed()).toMatchObject({ state: "stopped", sessionName: "r00-selected-operator_agent" });
+  });
   describe("a seat whose pane command reads as a shell", () => {
     function shellPane(runtime: "claude-code" | "codex", proven: boolean) {
       const { rig, node } = seat();

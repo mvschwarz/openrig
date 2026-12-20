@@ -198,7 +198,11 @@ function selectedRuntimeHome(c: Context, node: Node, snapshot: Snapshot, history
 
 async function observeSeat(c: Context, rig: RigWithRelations, node: Node) {
   const dot = node.logicalId.indexOf(".");
-  const name = sessions(c).getBindingForNode(node.id)?.tmuxSession ?? (node.podId && dot > 0
+  // Where restore would launch the seat: its binding's name, else the name its newest OpenRig-launched session ran under
+  // (restore-orchestrator.ts keeps it the same way), else the derived name.
+  const binding = sessions(c).getBindingForNode(node.id);
+  const newest = binding ? null : sessions(c).newestSession(node.id);
+  const name = binding?.tmuxSession ?? (newest?.origin === "launched" ? newest.sessionName : null) ?? (node.podId && dot > 0
     ? deriveCanonicalSessionName(node.logicalId.slice(0, dot), node.logicalId.slice(dot + 1), rig.rig.name)
     : deriveSessionName(rig.rig.name, node.logicalId));
   try {

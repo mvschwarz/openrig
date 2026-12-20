@@ -1962,7 +1962,18 @@ export class RestoreOrchestrator {
     // derived name back to the binding, defeating the pin. Selection-only — no
     // identity re-key, no schema/derive-helper change. Fallback to the existing
     // derive (below) is observable, never a silent divergence.
-    const pinnedTarget = priorState.binding?.tmuxSession ?? kernelSeat?.seat.sessionName ?? null;
+    //
+    // The seat's newest session row, on the live node the launch registers on. `rig seat stop`, `rig seat clean` and
+    // `rig down` delete the binding row but keep the session rows, and every launch registers its session under the name
+    // it binds. So with no binding row the newest session names the address the seat last ran under, a name the person
+    // chose included (an adopted name an earlier restore kept, a handover successor's), and a name the seat was given
+    // after an older snapshot wins over the snapshot's. Only a session OpenRig launched counts: an adopted one released
+    // with `rig unclaim` keeps running under its name as its owner's. A seat with no such row (none, or an adopted
+    // newest) derives below; a binding row without a tmux session keeps deriving as before. The startup review reads the
+    // same row (routes/startup.ts).
+    const latest = this.sessionRegistry.newestSession(seatNodeId);
+    const lastLaunchedName = !priorState.binding && latest?.origin === "launched" ? latest.sessionName : null;
+    const pinnedTarget = priorState.binding?.tmuxSession ?? kernelSeat?.seat.sessionName ?? lastLaunchedName;
     let pinnedTargetUsed = false;
     let unusablePin: { name: string; problem: string } | null = null;
     if (pinnedTarget) {
@@ -1981,12 +1992,11 @@ export class RestoreOrchestrator {
         unusablePin = { name: pinnedTarget, problem };
       }
     } else {
-      // A supported stop deliberately removes the binding after recording an intentional exit.
-      // Keep the warning for unclean/legacy state and incomplete binding rows.
-      const latest = this.db.prepare(
-        "SELECT status, intentionally_stopped FROM sessions WHERE node_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
-      ).get(nodeId) as { status: string; intentionally_stopped: number } | undefined;
-      if (priorState.binding || latest?.status !== "exited" || latest.intentionally_stopped !== 1) {
+      // Reached with no launched session to keep (none, or an adopted newest one) or a binding row with no tmux session.
+      // A launched seat stopped with a supported stop now keeps its name above, so this quiet case is left to a seat whose
+      // newest row OpenRig didn't launch and whose exit was recorded as intentional: it derives without a warning. Keep the
+      // warning for unclean/legacy state and incomplete binding rows.
+      if (priorState.binding || latest?.status !== "exited" || !latest.intentionallyStopped) {
         warnings?.push(`FR-5: no durably-bound session name for ${node.logicalId}; falling back to a derived session name.`);
       }
     }
