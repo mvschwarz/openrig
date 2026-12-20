@@ -206,7 +206,14 @@ export class SeatColdStarter {
   private readonly evaluations = new Map<string, number>();
   private readonly drainEvaluations = new WeakMap<object, Map<string, number>>();
 
+  private wakeGate?: import("./wake-gate.js").WakeGate;
   constructor(private readonly deps: SeatColdStartDeps) {}
+
+  /** Each launch this starts on its own (a cold start or a standby wake) is asked of the one wake decision and recorded
+   *  with how the launch ended. Recording only: the launch's own checks and ledger still decide. */
+  attachWakeGate(gate: import("./wake-gate.js").WakeGate): void {
+    this.wakeGate = gate;
+  }
 
   /** Queue hook entry: a wake for `destinationSession` found no receiver. Fire-and-forget; never throws. */
   notify(destinationSession: string, drainPass?: object): void {
@@ -355,19 +362,41 @@ export class SeatColdStarter {
       FROM nodes n LEFT JOIN sessions s ON s.node_id=n.id AND s.id=? WHERE n.id=?`).get(standby.sessionId, seat.nodeId) as { policy: string } | undefined : undefined;
     const expectsFresh = !!standby && !!policy && policy.policy !== "resume_if_possible";
     this.record(seat.nodeId, "launching", "in_flight", this.currentTime().toISOString(), standby?.stopSeq);
+    const asked = this.considerLaunch(seat, standby);
     let outcome: ColdStartLaunchOutcome;
     try {
       outcome = classifyColdStartLaunch(seat.logicalId, await this.deps.launchSingleNode(seat.rigId, seat.logicalId, standby));
     } catch (error) {
+      this.wakeGate?.complete(asked, { fact: "failed-effect-unknown", reporter: "openrig-observed" });
       if (!standby || !(error instanceof Error)) throw error;
       outcome = { kind: "failed", error: error.message };
     }
+    // The launch's own outcome: started (resumed or primed) took it; a running seat or one awaiting a person's decision
+    // launched nothing; a failed launch may have left something behind.
+    this.wakeGate?.complete(asked, { reporter: "openrig-observed",
+      fact: outcome.kind === "resumed" || outcome.kind === "fresh_primed" ? "accepted"
+        : outcome.kind === "already_running" ? "not-delivered" : outcome.kind === "awaiting_decision" ? "held" : "failed-effect-unknown" });
     const success = outcome.kind === "resumed" || (outcome.kind === "fresh_primed" && (!standby || expectsFresh))
       || (!standby && outcome.kind === "already_running");
     const label = "error" in outcome ? `${outcome.kind}:${outcome.error}` : outcome.kind;
     this.record(seat.nodeId, label, success ? "succeeded" : "failed", this.currentTime().toISOString());
     this.log(`${seat.logicalId}: ${standby ? "standby " : ""}${label}`);
     return success;
+  }
+
+  private considerLaunch(seat: SeatRow, standby?: StandbyStop): string | null {
+    if (!this.wakeGate) return null;
+    const sessionName = seat.boundSession ?? `${seat.logicalId.replace(".", "-")}@${seat.rigName}`;
+    let evidenceKey = standby ? `standby:${standby.stopSeq}` : "absent";
+    if (!standby) {
+      try {
+        const newest = this.deps.db.prepare("SELECT id FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1").get(seat.nodeId) as { id: number | string } | undefined;
+        evidenceKey = `absent:${newest?.id ?? "none"}`;
+      } catch { /* the plain absence is still the evidence */ }
+    }
+    // The seat's identity is the one this path resolved (its node), so a seat that has never run is recorded too.
+    return this.wakeGate.consider({ sessionName, decider: standby ? "standby-wake" : "cold-start", kind: "relaunch",
+      subject: seat.nodeId, evidenceKey, seat: { nodeId: seat.nodeId, generation: null, sessionName } }).attemptId;
   }
 
   /** Every maintainer-term gate; each refusal is a no-op (the queue keeps today's semantics). */

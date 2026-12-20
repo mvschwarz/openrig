@@ -1367,7 +1367,8 @@ describe("StartupOrchestrator", () => {
       const notice = "1 held message was kept for this seat and not delivered: read it with rig seat held-messages r01-impl.";
       expect(result).toMatchObject({ ok: true, startupStatus: "ready" });
       expect(result.warnings).toContain(notice);
-      expect(send.mock.calls.filter(([, text]) => text === notice)).toEqual([["r01-impl", notice, { openrigNotice: true }]]);
+      expect(send.mock.calls.filter(([, text]) => text === notice)).toEqual([["r01-impl", notice, { openrigNotice: true,
+        wake: { decider: "startup-held-notice", kind: "notice", subject: "r01-impl", evidenceKey: expect.any(String) } }]]);
     } finally { send.mockRestore(); }
   });
 

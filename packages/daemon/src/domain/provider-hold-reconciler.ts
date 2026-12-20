@@ -1,0 +1,118 @@
+// Turns a seat's own provider reports into dated holds (seat_provider_holds), one report at a time as it is recorded.
+// Every hook a seat sends (and the Codex limit banner, which records itself as a hook) is an `agent.activity` event;
+// this reads only the reason the activity store already typed for it, so it scans nothing.
+//
+//   usage limit      until the stated reset plus 30-90 s, or, with no stated reset (Codex), a next check
+//   provider error   a next check: 5 min, doubling while errors repeat, at most 60 min
+//   signed out       a next check: 15 min, doubling, at most 4 h
+//   billing stop     as signed out
+//
+// A hold is never open-ended: it ends at its date unless a newer report re-dates it. A running turn from the seat, or
+// Codex's "limit cleared", ends the holds its report is newer than. Anything this can't read creates nothing.
+//
+// Reports are read by who sent them and when, not by when they arrive, as the activity store's own reads do: a report
+// carries the occupant generation that sent it, so one from a predecessor (or one whose sender can't be told, while the
+// seat has a known occupant) changes nothing; and one older than the occupant's newest recovery, arriving late, opens no
+// hold.
+
+import type { AgentActivity, RigEvent } from "./types.js";
+import type { ProviderHoldKind } from "./wake-decision.js";
+import type { ProviderHoldsStore } from "./wake-records.js";
+
+const MINUTE = 60_000;
+const NEXT_CHECK: Record<Exclude<ProviderHoldKind, "usage_limit">, { baseMs: number; capMs: number }> = {
+  provider_error: { baseMs: 5 * MINUTE, capMs: 60 * MINUTE },
+  signed_out: { baseMs: 15 * MINUTE, capMs: 240 * MINUTE },
+  billing: { baseMs: 15 * MINUTE, capMs: 240 * MINUTE },
+};
+/** A usage limit with no stated reset is looked at again on the provider-error schedule. */
+const UNSTATED_LIMIT = NEXT_CHECK.provider_error;
+const RESET_JITTER_MS = { min: 30_000, max: 90_000 };
+
+function holdKind(activity: AgentActivity): ProviderHoldKind | null {
+  switch (activity.reason) {
+    case "usage_limit": return "usage_limit";
+    case "provider_auth_error": return "signed_out";
+    case "provider_billing_error": return "billing";
+    case "provider_error": return "provider_error";
+    default: return null;
+  }
+}
+
+function clears(activity: AgentActivity): boolean {
+  return activity.state === "running"
+    || (activity.rawEvent === "Notification" && activity.rawSubtype === "usage_limit_cleared");
+}
+
+export interface ProviderHoldReconcilerDeps {
+  holds: ProviderHoldsStore;
+  /** The seat's live occupant generation, or null when the ledger can't say (the activity store's own resolver). */
+  currentGeneration?: (nodeId: string) => string | null;
+  now?: () => Date;
+  /** For the reset jitter; injectable for tests. */
+  random?: () => number;
+}
+
+export class ProviderHoldReconciler {
+  private readonly now: () => Date;
+  private readonly random: () => number;
+  constructor(private readonly deps: ProviderHoldReconcilerDeps) {
+    this.now = deps.now ?? (() => new Date());
+    this.random = deps.random ?? Math.random;
+  }
+
+  /** An event-bus subscriber: reads `agent.activity` events and ignores everything else. Never throws. */
+  readonly onEvent = (event: RigEvent): void => {
+    if (event.type !== "agent.activity") return;
+    try {
+      this.observe({ nodeId: event.nodeId, sessionName: event.sessionName, activity: event.activity });
+    } catch (err) {
+      console.error("ProviderHoldReconciler: a provider report could not be read into a hold:", err);
+    }
+  };
+
+  observe(input: { nodeId: string; sessionName: string; activity: AgentActivity }): void {
+    const { activity } = input;
+    const now = this.now();
+    const generation = activity.generation ?? null;
+    const current = this.deps.currentGeneration?.(input.nodeId) ?? null;
+    if (current !== null && generation !== current) return; // a predecessor's report, or one whose sender can't be told
+    const observedMs = Date.parse(activity.eventAt ?? activity.sampledAt ?? "");
+    if (!Number.isFinite(observedMs)) return;
+    const observedAt = new Date(Math.min(observedMs, now.getTime()));
+    const seat = { nodeId: input.nodeId, generation, sessionName: input.sessionName };
+    if (clears(activity)) {
+      const running = activity.state === "running";
+      this.deps.holds.clear(input.nodeId, running ? "seat-running" : "limit-cleared", now,
+        { kind: running ? undefined : "usage_limit", observedAt, generation });
+      return;
+    }
+    const kind = holdKind(activity);
+    if (!kind) return;
+    if (this.deps.holds.recoveredSince(input.nodeId, generation, kind, observedAt)) return; // a late report, already over
+
+    const resetMs = kind === "usage_limit" && activity.resetsAt ? Date.parse(activity.resetsAt) : NaN;
+    let holdUntil: Date;
+    let resetStated = false;
+    if (Number.isFinite(resetMs) && resetMs > now.getTime()) {
+      const jitter = RESET_JITTER_MS.min + Math.floor(this.random() * (RESET_JITTER_MS.max - RESET_JITTER_MS.min));
+      holdUntil = new Date(resetMs + jitter);
+      resetStated = true;
+    } else {
+      const schedule = kind === "usage_limit" ? UNSTATED_LIMIT : NEXT_CHECK[kind];
+      const checks = this.deps.holds.open(seat).find((h) => h.kind === kind)?.checks ?? -1;
+      const delay = Math.min(schedule.capMs, schedule.baseMs * 2 ** Math.max(0, checks + 1));
+      holdUntil = new Date(observedAt.getTime() + delay);
+      if (holdUntil.getTime() <= now.getTime()) return; // too old to hold anything now
+    }
+    this.deps.holds.hold({
+      seat,
+      kind,
+      source: `${activity.runtime ?? "unknown"}:${activity.rawEvent ?? "hook"}`,
+      evidenceRef: activity.rawSubtype ?? null,
+      observedAt,
+      holdUntil,
+      resetStated,
+    }, now);
+  }
+}

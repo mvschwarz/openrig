@@ -517,13 +517,15 @@ export interface SendVerifyFn {
  *  hold it, it isn't sent: a held probe proves nothing and would only fill the seat's held messages. */
 export function attentionProbeSend(transport: () => {
   retentionTarget(session: string, input?: { source: "openrig" | "agent"; urgent: boolean }): unknown;
-  send(session: string, text: string, opts: { verify?: boolean; openrigNotice?: true }): Promise<{ ok: boolean; outcome?: string; verified?: boolean }>;
+  send(session: string, text: string, opts: { verify?: boolean; openrigNotice?: true;
+    wake?: { decider: string; kind: "notice"; subject: string; evidenceKey: string } }): Promise<{ ok: boolean; outcome?: string; verified?: boolean }>;
 } | undefined): SendVerifyFn {
   return async (session, text, opts) => {
     const t = transport();
     if (!t) return { ok: false, outcome: "failed" };
     if (t.retentionTarget(session, { source: "openrig", urgent: false })) return { ok: false, outcome: "failed" };
-    return t.send(session, text, { verify: opts?.verify, openrigNotice: true });
+    return t.send(session, text, { verify: opts?.verify, openrigNotice: true,
+      wake: { decider: "attention-probe", kind: "notice", subject: session, evidenceKey: text } });
   };
 }
 

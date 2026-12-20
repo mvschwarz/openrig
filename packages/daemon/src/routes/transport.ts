@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { expectedActivity, expectedConversation, EXPECTED_ACTIVITY_SUPERSEDED, type ExpectedActivity, type ExpectedConversation } from "../domain/expected-conversation.js";
 import { Hono, type Context } from "hono";
 import { CAPTURE_INPUT_BOX_DEADLINE_MS, CAPTURE_READABLE_BUDGET_MS, type SessionTransport, type TargetSpec } from "../domain/session-transport.js";
@@ -290,6 +291,12 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       // transport by the expected-staged-text precheck.
       submitOnly: body.submitOnly,
       expectedStagedText: body.expectedStagedText,
+      // A message is a sender's own new intent, recorded as explicit; raw keystrokes (interact, submit-only, unchecked
+      // typing) are input to a terminal, not a wake, and aren't recorded.
+      ...(body.dangerouslyInteract || body.submitOnly || body.typeWithoutChecking ? {} : {
+        wake: { decider: "rig-send", kind: "message" as const, explicit: true, subject: derivedActor ?? "unknown",
+          evidenceKey: body.deliveryId ?? createHash("sha256").update(text).digest("hex").slice(0, 32) },
+      }),
       expectedStagedLineCount: body.expectedStagedLineCount,
       exactText,
       // The caller's request: if it goes away while the send still waits, nothing is typed later.

@@ -129,7 +129,7 @@ import { classifyDestination, recordsNoWakeRoute, type DestinationClass } from "
 import { isAbsolute, join } from "node:path";
 import { SettingsStore } from "./user-settings/settings-store.js";
 import { hostedMembersAt, hostedWakeFor, isHostedMemberAt, type RosterMember, type RosterWake } from "./rosters.js";
-import { memberCheckInStatus, type MemberCheckIn } from "./connection-contract.js";
+import { memberCheckInStatus, readWakeOutcome, type MemberCheckIn } from "./connection-contract.js";
 import { hostedRingMayHaveArrived, ringHostedWake } from "./hosted-wake.js";
 import { effectiveGateRoles } from "./gate-predicate.js";
 import {
@@ -3491,7 +3491,8 @@ export class QueueRepository {
     let outcome: WakeAttemptOutcome;
     try {
       const result = await this.transport.send(entry.destinationSession, wrapPaneEnvelope(OPENRIG_SENDER, entry.destinationSession, entry.body),
-        { verify: true, actorSession: OPENRIG_SENDER, openrigNotice: true, auditPointer: entry.auditPointer ?? undefined, notificationCurrent });
+        { verify: true, actorSession: OPENRIG_SENDER, openrigNotice: true, auditPointer: entry.auditPointer ?? undefined, notificationCurrent,
+          wake: { decider: "held-sender-notice", kind: "notice", subject: entry.auditPointer ?? outboxId, evidenceKey: outboxId } });
       if (result.reason === "draft_wake_superseded" && !notificationCurrent()) {
         this.db.prepare("UPDATE outbox_entries SET delivery_state = ? WHERE outbox_id = ? AND delivery_state = 'sending'")
           .run(entry.deliveryState, outboxId);
@@ -3538,7 +3539,8 @@ export class QueueRepository {
     if (!notificationCurrent()) return "skipped:transfer fence";
     try {
       const res = await this.transport.send(sender, wrapPaneEnvelope(OPENRIG_SENDER, sender, body),
-        { verify: true, actorSession: OPENRIG_SENDER, openrigNotice: true, auditPointer: qitemId, notificationCurrent });
+        { verify: true, actorSession: OPENRIG_SENDER, openrigNotice: true, auditPointer: qitemId, notificationCurrent,
+          wake: { decider: "held-sender-notice", kind: "notice", subject: qitemId, evidenceKey: "held" } });
       if (res.reason === "draft_wake_superseded" && !notificationCurrent()) return "skipped:transfer fence";
       return res.verified ? "verified" : !res.ok ? `failed:${res.reason ?? res.error ?? "unknown"}` : res.outcome ?? "sent-unverified";
     } catch (error) {
@@ -3559,7 +3561,49 @@ export class QueueRepository {
    * (the "delivered-ack-pending" nudge literal). It is never promoted to
    * delivered nor demoted to failed.
    */
+  /** The one wake decision's gate (wake-gate.ts), attached at startup; absent in a bare repository. */
+  private wakeGate?: import("./wake-gate.js").WakeGate;
+  attachWakeGate(gate: import("./wake-gate.js").WakeGate): void {
+    this.wakeGate = gate;
+  }
+
+  /** Every queue wake's send, asked of the one wake decision first and recorded as an attempt with what the route said. */
   private async performWakeSend(
+    qitemId: string,
+    destinationSession: string,
+    sourceSession?: string,
+    bodyOverride?: string,
+    prebuiltText?: string,
+    committedOutboxIds?: string[],
+    trigger: WakeTrigger = "agent",
+    recheckMembers?: import("./session-transport.js").SendOpts["recheckMembers"],
+    explicit = false,
+  ): Promise<WakeAttemptOutcome> {
+    const gate = this.wakeGate;
+    const asked = gate?.consider({
+      sessionName: destinationSession,
+      decider: "queue",
+      kind: trigger === "openrig" ? "notice" : "work-wake",
+      subject: qitemId,
+      evidenceKey: committedOutboxIds && committedOutboxIds.length > 0 ? `intent:${[...committedOutboxIds].sort().join(",")}`
+        : `nudge:${createHash("sha256").update(JSON.stringify([sourceSession ?? null, bodyOverride ?? null, trigger])).digest("hex").slice(0, 16)}`,
+      explicit,
+    });
+    let transportAttemptId: string | null = null;
+    const outcome = await this.performWakeSendRoute(qitemId, destinationSession, sourceSession, bodyOverride, prebuiltText,
+      committedOutboxIds, trigger, recheckMembers, explicit, (id) => { transportAttemptId = id; });
+    if (gate && asked?.attemptId) {
+      const read = readWakeOutcome(outcome.nudgeResult);
+      if (read) {
+        gate.complete(asked.attemptId, { fact: read.fact, reporter: read.reporter, renderVerified: read.renderVerified,
+          outboxId: committedOutboxIds?.[0] ?? null, transportAttemptId,
+          route: outcome.classified === "bridged" ? "hook-bridge" : read.route === "none" ? null : read.route });
+      }
+    }
+    return outcome;
+  }
+
+  private async performWakeSendRoute(
     qitemId: string,
     destinationSession: string,
     sourceSession?: string,
@@ -3570,6 +3614,7 @@ export class QueueRepository {
     recheckMembers?: import("./session-transport.js").SendOpts["recheckMembers"],
     /** An explicit notification, which passes a rig's delivery drain (here, and if a hook bridge queues it). */
     explicit = false,
+    onDeliveryEvidence?: (attemptId: string) => void,
   ): Promise<WakeAttemptOutcome> {
     const owed = () => {
       const row = this.getById(qitemId);
@@ -3663,6 +3708,7 @@ export class QueueRepository {
       // the claim keeps its old text out of the pane, wherever the send waited (#4419).
       const noticeIds = (committedOutboxIds ?? []).filter((id) => id.startsWith(CLAIM_OVERRIDDEN_WAKE_PREFIX));
       const res = await this.transport!.send(destinationSession, text, { verify: true, stampISO, actorSession: sourceSession, committedOutboxIds,
+        ...(onDeliveryEvidence ? { onDeliveryEvidence } : {}),
         ...(noticeIds.length > 0 ? { beforeWrite: () => {
           if (noticeIds.some((id) => this.keptNoticeScrubbedSinceClaim(id))) {
             throw new DeliveryGuardError("draft_wake_superseded", "A scrub blanked this holder notice after it was claimed; its old text was not written.");
