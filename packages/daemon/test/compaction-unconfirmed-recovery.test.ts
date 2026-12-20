@@ -256,6 +256,38 @@ it('a restart keeps an older watch ended by a later attempt\'s /compact, while t
   expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
 });
 
+// Red before: the restart scan counted only the submitted mark, which a daemon before it never wrote, so a later attempt's /compact
+// recorded the older way (its report seen, its restore finished) no longer ended the older watch: after an upgrade the older
+// attempt's notice came back, and once nothing held it back, its old restore could go again.
+it('after an upgrade, a later attempt\'s finished /compact recorded without the submitted mark still ends the older watch', async () => {
+  const f = fixture(); const e = await ended(f);
+  const superseded = recordOf(e).attemptId;
+  f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT * 2);
+  await e.maybeAutoCompact(conv); const later = completeMap(e); await e.maybeAutoCompact(conv);
+  expect(compacts(f)).toHaveLength(2);
+  report(f);
+  for (let i = 0; i < 6; i++) await tick(e);
+  expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
+  f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT * 2);
+  e.rearmAutomaticThreshold(seat);
+  await e.maybeAutoCompact(conv);
+  expect(e.getPreparationState(seat)).toMatchObject({mode: 'automatic', status: 'waiting'});
+  // The later attempt's record as a daemon before the submitted mark wrote it: the same record without that one field.
+  const laterFile = join(dirname(later.mapPath), 'COMPACTION-STATE.json');
+  const {compactSubmitted, ...legacy} = JSON.parse(readFileSync(laterFile, 'utf8'));
+  expect(compactSubmitted).toBe(true);
+  expect(legacy).toMatchObject({phase: 'done'});
+  expect(legacy.compactSignalSeenAt).toBeGreaterThan(0);
+  writeFileSync(laterFile, JSON.stringify(legacy));
+  const restarted = f.daemon(); await tick(restarted);
+  expect(restarted.getUnconfirmedCompaction(seat)?.attemptId).not.toBe(superseded);
+  // The newest attempt stops without a /compact, so nothing holds a late sequence back any more.
+  f.policy.enabled = false; restarted.reconcilePreparations(); f.policy.enabled = true;
+  report(f);
+  for (let i = 0; i < 6; i++) await tick(restarted);
+  expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
+});
+
 // Red before: restart recovery took any later attempt's saved write time as its /compact written. That time is saved before the
 // write and stays when the write sends nothing (a tmux load-buffer failure), so the older watch was lost on restart, unlike in
 // memory, both while that attempt still waits and after it stopped with a newer attempt preparing.

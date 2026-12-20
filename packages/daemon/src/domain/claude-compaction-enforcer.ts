@@ -973,6 +973,16 @@ const PREPARED_AWAITING_WINDOW = "prepared_awaiting_window";
 const HOLD_REASONS = new Set(["draft_input_busy", "draft_input_unknown", "draft_input_changed", "pane_in_mode"]);
 
 const RECORD_PHASES = new Set(["preparing", "turn_boundary", "restore_prompt", "compliance_prompt", "compact_uncertain", "done", "ended"]);
+/** #5073: the record shows its /compact was submitted, where that success ends an older attempt's late watch in memory. A daemon
+ *  before `compactSubmitted` left that only in what follows a submitted write: a post-compact stage, the seat's report or
+ *  boundary, the bound passing without one, or the finished audit. A record marked uncertain (a lost result, or a write a
+ *  restart found under way) never counts, so its older watch stays. */
+function compactSubmittedIn(record: CompactionRecord): boolean {
+  if (record.compactSubmitted === true) return true;
+  if (record.uncertainCompact) return false;
+  return record.phase === "turn_boundary" || record.phase === "restore_prompt" || record.phase === "compliance_prompt" || record.phase === "done"
+    || record.compactSignalSeenAt !== undefined || record.compactSignalFellBackAt !== undefined || record.doneAt !== undefined;
+}
 const RECORD_DELIVERIES = new Set(["pending", "not_sent", "delivered", "uncertain"]);
 const COMPACT_EVIDENCE_STATES = new Set<string>(["compacted", "ran_without_boundary", "not_run", "unknown"]);
 
@@ -3088,12 +3098,12 @@ export class ClaudeCompactionEnforcer {
       return;
     }
     // #5053: an older attempt's owed late watch survives newer attempts that never wrote their /compact, so it's picked up beside
-    // the newest record, held back while one is under way. A later attempt's /compact that the transport reported submitted
-    // ended it, as in memory. A write time alone isn't that: it's saved before the write, and stays when the write sent nothing,
-    // so when a record can't tell, the owed watch stays.
+    // the newest record, held back while one is under way. A later attempt's /compact that its record shows submitted
+    // (compactSubmittedIn) ended it, as in memory. A write time alone isn't that: it's saved before the write, and stays when the
+    // write sent nothing, so when a record can't tell, the owed watch stays.
     const owedWriteAt = owedWatch?.record.compactWriteAt;
     const endedByLaterCompact = owedWriteAt === undefined
-      || seen.some((other) => other !== owedWatch!.record && other.compactSubmitted === true
+      || seen.some((other) => other !== owedWatch!.record && compactSubmittedIn(other)
         && other.compactWriteAt !== undefined && other.compactWriteAt > owedWriteAt);
     if (owedWatch && owedWatch !== newest && !endedByLaterCompact && owedWatch.record.occupantGeneration !== null) {
       if (live === owedWatch.record.occupantGeneration) this.recoverUnconfirmed(session, owedWatch);
