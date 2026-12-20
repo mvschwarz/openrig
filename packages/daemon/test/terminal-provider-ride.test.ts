@@ -1,4 +1,4 @@
-import { tileAttachArgv } from "../src/domain/terminal/tile-attach.js";
+import { existingReadOnlyTileAttachArgv, tileAttachArgv } from "../src/domain/terminal/tile-attach.js";
 import { blankShellArgv } from "../src/domain/terminal/login-shell.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
 // OPR.0.4.6.02 C2 — the terminal-provider ride core commit.
@@ -106,15 +106,21 @@ describe("view-composer partition vectors", () => {
     expect(nouser.opened[0]!.paneCommand).toBe("ssh -t '10.0.0.9' 'env OPENRIG_HOST_SELECTED=local rig terminal attach -- '\"'\"'s@r'\"'\"''");
   });
 
-  it("inherited ssh host → ssh -t '<user@target>' tmux attach -t (destination shell-quoted); read-only adds -r", () => {
+  it("inherited SSH hosts quote destinations and require an existing unbound read-only seat", () => {
     const rw = composeView("v", [member({ seat: "s@r", host: "vm1", tmuxSession: "s@r" })], ctxWith([SSH_HOST]));
     expect(rw.opened[0]!.paneCommand).toBe(`ssh -t ${shellQuote('admin@vm1.local')} ${shellQuote(tileAttachArgv("tmux", [], "s@r", false).map(shellQuote).join(" "))}`);
 
     const ro = composeView("v", [member({ seat: "s@r", host: "vm1", readOnly: true })], ctxWith([SSH_HOST]));
-    expect(ro.opened[0]!.paneCommand).toBe(`ssh -t ${shellQuote('admin@vm1.local')} ${shellQuote(tileAttachArgv("tmux", [], "s@r", true).map(shellQuote).join(" "))}`);
+    expect(ro.opened[0]!.paneCommand).toBe(`ssh -t ${shellQuote('admin@vm1.local')} ${shellQuote(existingReadOnlyTileAttachArgv("tmux", [], "s@r").map(shellQuote).join(" "))}`);
 
     const nouser = composeView("v", [member({ seat: "s@r", host: "vm2" })], ctxWith([SSH_HOST_NO_USER]));
     expect(nouser.opened[0]!.paneCommand).toBe(`ssh -t ${shellQuote('10.0.0.9')} ${shellQuote(tileAttachArgv("tmux", [], "s@r", false).map(shellQuote).join(" "))}`);
+  });
+
+  it("registered read-only SSH seats retain their identity-bound wait", () => {
+    const ro = composeView("v", [member({ seat: "s@r", host: "vm1", readOnly: true, nodeId: "node-1" })], ctxWith([SSH_HOST]));
+    expect(ro.opened[0]!.paneCommand).toBe(`ssh -t ${shellQuote('admin@vm1.local')} ${shellQuote(tileAttachArgv("tmux", [], "s@r", true, undefined, undefined, "node-1").map(shellQuote).join(" "))}`);
+    expect(ro.opened[0]!.readOnly).toBe(true);
   });
 
   // Guard G1 — the ssh destination is STRUCTURED registry data injected into a
