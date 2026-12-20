@@ -101,15 +101,16 @@ const ENDED_NOTE = "Closed by OpenRig: the network connection these standing ins
  *  left holding standing instructions for a connection that's gone. It runs where a binding ends: `rig network disconnect`
  *  (routes/network.ts) and the binding-end hook (noteEndedBindingRequests: a hub that refuses a hub-URL binding's key, an
  *  account that can't keep the seat). An unenroll or a replace doesn't run it yet. A binding waiting for its owner's
- *  Reconnect keeps its notices, since it takes the same connection back, and so does one whose key another active binding
- *  holds now (a later binding on the same connection). Why a notice couldn't be closed, or null; it never throws, since it
- *  runs while a binding ends, and `rig network disconnect` on the ended binding closes what's still open. */
+ *  Reconnect keeps its notices, since it takes the same connection back, and so does one whose key another binding holds
+ *  now, active or waiting for its owner's Reconnect (a later binding on the same connection). Why a notice couldn't be
+ *  closed, or null; it never throws, since it runs while a binding ends, and `rig network disconnect` on the ended binding
+ *  closes what's still open. */
 export function closeEndedNetworkInstructions(deps: { db: Database.Database; queueRepo: QueueRepository }, binding: NetworkBinding): string | null {
   const key = networkInstructionsKey(binding);
   if (!key || binding.state === "active" || binding.awaitingReconnectAt) return null;
   try {
-    if (deps.db.prepare("SELECT 1 FROM network_bindings WHERE id <> ? AND state = 'active' AND node_id = ? AND connection_id = ? AND network_id = ?")
-      .get(binding.id, binding.nodeId, binding.connectionId, binding.networkId)) return null;
+    if (deps.db.prepare(`SELECT 1 FROM network_bindings WHERE id <> ? AND (state = 'active' OR awaiting_reconnect_at IS NOT NULL)
+      AND node_id = ? AND connection_id = ? AND network_id = ?`).get(binding.id, binding.nodeId, binding.connectionId, binding.networkId)) return null;
     for (const id of openNotices(deps.db, key)) {
       deps.queueRepo.update({ qitemId: id, actorSession: OPENRIG_SENDER, state: "done", closureReason: "canceled",
         transitionNote: `${ENDED_NOTE} (${binding.id}). Connecting the seat to this network again gives it new ones.` });

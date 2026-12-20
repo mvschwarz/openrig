@@ -5133,6 +5133,39 @@ describe("a connected seat's standing instructions for its network, from OpenRig
     expect(notices().filter((n) => n.destinationSession === "dev-acct@lab").map((n) => n.qitemId)).toEqual([held]);
   });
 
+  it("a retried disconnect of an earlier binding leaves the notice of a later binding on the same connection that waits for its owner's Reconnect", async () => {
+    const app = new Hono();
+    app.use("*", async (c, next) => { c.set("rigRepo" as never, rigs as never); c.set("queueRepo" as never, repo as never); await next(); });
+    app.route("/api/network", networkRoutes({ home, hubConnect: hub.connect }));
+    const disconnect = async (id: string) => (await app.request(`/api/network/bindings/${id}/disconnect`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })).status;
+    const rig = rigs.listRigs().find((r) => r.name === "lab")!;
+    db.prepare("INSERT INTO pods (id, rig_id, namespace, label) VALUES ('pod-dev', ?, 'dev', 'dev')").run(rig.id);
+    const node = rigs.addNode(rig.id, "dev.acct", { runtime: "claude-code", podId: "pod-dev" });
+    db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES ('s-acct', ?, 'dev-acct@lab', 'running')").run(node.id);
+    db.prepare(`INSERT INTO network_installations (id, site, installation_id, name, allow_http, created_at, network_id, network_handle, network_label)
+      VALUES ('neti-00000000000000000001', 'https://account.example/', 'inst-1', 'lab', 0, '2026-12-01T00:00:00.000Z', ?, 'acme', 'Acme')`).run(NETWORK);
+    hub.guidance = MAYA;
+    // A: the seat's earlier binding, made with a hub URL, then disconnected; its notice closes.
+    const a = bindings.create({ session: "dev-acct@lab", hubUrl: "https://hub.example/mcp", hubSeat: "dev-acct@lab@host-1a2b3c4d", token: "tok-1",
+      connection: "con_acct", network: NETWORK });
+    await pass(a.id);
+    expect(await disconnect(a.id)).toBe(200);
+    // B: through the account, on the same seat, connection and network. It gets its own notice; then the network refuses its
+    // key, and it waits for its owner's Reconnect, keeping that notice.
+    const b = bindings.create({ session: "dev-acct@lab", hubUrl: "https://account.example/n/acme/mcp", hubSeat: "dev-acct@lab@host-1a2b3c4d", token: "tok-2",
+      connection: "con_acct", network: NETWORK, installation: { id: "neti-00000000000000000001", name: "dev-acct@lab", account: "inst-1" } });
+    await pass(b.id);
+    const kept = current(b).id;
+    hub.revoked = true;
+    expect(await pass(b.id)).toMatchObject({ error: "revoked" });
+    expect(bindings.get(b.id)!.awaitingReconnectAt).not.toBeNull();
+    expect(repo.getById(kept)!.state).toBe("pending");
+    // Someone runs A's disconnect again. Red before: only an active binding was protected, so B's notice closed with A's note.
+    expect(await disconnect(a.id)).toBe(200);
+    expect(repo.getById(kept)).toMatchObject({ state: "pending", closureReason: null });
+    expect(current(b).id).toBe(kept);
+  });
+
   it("the network's guidance is named as it is: none written, not offered, never guessed; terminal formatting in its words is dropped", async () => {
     const rig = rigs.listRigs().find((r) => r.name === "lab")!;
     const seatOn = (member: string) => {
