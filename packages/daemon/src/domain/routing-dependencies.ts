@@ -90,7 +90,7 @@ function readSeats(db: Database.Database): Seat[] {
       replace(n.logical_id, '.', '-') || '@' || r.name AS address, s.session_name AS session, s.status,
       s.intentionally_stopped AS intentional, b.attachment_type AS attachmentType
     FROM nodes n JOIN rigs r ON r.id = n.rig_id
-    LEFT JOIN sessions s ON s.rowid = (SELECT rowid FROM sessions WHERE node_id = n.id ORDER BY rowid DESC LIMIT 1)
+    LEFT JOIN sessions s ON s.id = (SELECT id FROM sessions WHERE node_id = n.id ORDER BY id DESC LIMIT 1)
     LEFT JOIN bindings b ON b.node_id = n.id
     WHERE r.archived_at IS NULL AND (n.runtime IS NULL OR n.runtime != 'terminal')
     ORDER BY r.name, n.logical_id, n.id`).all() as Array<Omit<Seat, "intentional"> & { intentional: number | null }>;

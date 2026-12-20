@@ -139,6 +139,19 @@ describe("routing dependencies (#5017): report-only", () => {
     }
   });
 
+  it("reads each seat's latest session by session id, as the escalation resolver does, not by insertion order", () => {
+    const s = store();
+    s.rig("rig-team", "team");
+    // The higher id says running; a lower-id exited row inserted later is not the latest session.
+    const worker = s.seat("rig-team", "dev.worker", "running");
+    s.db.prepare("INSERT INTO sessions (id, node_id, session_name, status, intentionally_stopped) VALUES (?, ?, ?, ?, ?)")
+      .run("session-0000", worker, "dev-worker@team", "exited", 0);
+    s.row("qitem-waiting", "dev-worker@team", "pending", null);
+    const report = routingDependencies(s.db, { configuredReceiver: unset, now: NOW });
+    expect(report.findings.filter((f) => f.kind === "dependency")).toEqual([]);
+    expect(report.findings.some((f) => f.code === "stopped" || f.code === "stopped-on-purpose")).toBe(false);
+  });
+
   it("a deliberately stopped seat something still depends on gets its state line and the dependency line", () => {
     const s = store();
     withKernel(s, "exited", true);
