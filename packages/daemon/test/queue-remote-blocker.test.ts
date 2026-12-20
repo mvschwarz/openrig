@@ -475,6 +475,44 @@ describe("the daemon's check of host: blockers on the stuck-sweep tick", () => {
     expect(wakeIntents(id)).toBe(0);
   });
 
+  it.each(["done", "canceled", "failed", "denied"] as const)(
+    "pass: handed off to another registered host whose row descends from the item but is %s there → release, not moved", async (closed) => {
+      const upstream = await remoteItem();
+      const succ = `qitem-20261214000000-${{ done: "closeddn", canceled: "closedcx", failed: "closedfl", denied: "closeddy" }[closed]}`;
+      await near.repo.create({ qitemId: succ, sourceSession: "builder@rig", destinationSession: "dev@rig", body: "carried on near",
+        chainOfRecord: [upstream], nudge: false });
+      near.db.prepare("UPDATE queue_items SET state = ? WHERE qitem_id = ?").run(closed, succ);
+      const id = await waiter();
+      parkDirect(id, `host:far/${upstream}`);
+      far.db.prepare(`UPDATE queue_items SET state = 'handed-off', handed_off_to = 'dev@rig', closure_reason = 'handed_off_to',
+        closure_target = ? WHERE qitem_id = ?`).run(`${succ}@near`, upstream);
+      await pass();
+      expect(home.repo.getById(id)).toMatchObject({ state: "pending", blockedOn: null });
+      expect(notes(id).at(-1)).toBe(`auto-unparked: blocker host:far/${upstream} reached terminal state 'handed-off'`);
+      expect(calls).toEqual([`http://far.test/api/queue/${upstream}`, `http://near.test/api/queue/${succ}`]);
+    });
+
+  it("pass: handed off to another registered host whose row descends from the item and was handed off again there → waits on it there, then on its successor", async () => {
+    const upstream = await remoteItem();
+    const succ = "qitem-20261214000000-closedho";
+    await near.repo.create({ qitemId: succ, sourceSession: "builder@rig", destinationSession: "dev@rig", body: "carried on near",
+      chainOfRecord: [upstream], nudge: false });
+    near.repo.claim({ qitemId: succ, destinationSession: "dev@rig" });
+    const { created } = await near.repo.handoff({ qitemId: succ, fromSession: "dev@rig", toSession: "ops@rig", nudge: false });
+    const id = await waiter();
+    parkDirect(id, `host:far/${upstream}`);
+    far.db.prepare(`UPDATE queue_items SET state = 'handed-off', handed_off_to = 'dev@rig', closure_reason = 'handed_off_to',
+      closure_target = ? WHERE qitem_id = ?`).run(`${succ}@near`, upstream);
+    await pass();
+    expect(home.repo.getById(id)).toMatchObject({ state: "blocked", blockedOn: `host:near/${succ}` });
+    expect(calls).toEqual([`http://far.test/api/queue/${upstream}`, `http://near.test/api/queue/${succ}`]);
+    calls = [];
+    clock += INTERVAL * 1000;
+    await pass();
+    expect(home.repo.getById(id)).toMatchObject({ state: "blocked", blockedOn: `host:near/${created.qitemId}` });
+    expect(calls).toEqual([`http://near.test/api/queue/${succ}`]);
+  });
+
   it("pass: handed off to a host that isn't registered → release", async () => {
     const upstream = await remoteItem();
     const id = await waiter();

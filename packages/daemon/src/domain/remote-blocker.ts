@@ -174,7 +174,9 @@ type OnwardSuccessor = { localId: string } | { ref: string } | null | { unknown:
 /** A handoff of the item to another host: its successor there, named by the item's closure target (`<id>@<host>`). The
  *  host in it is a name from the producing daemon's registry, so it doesn't say by itself which machine that is: a row on
  *  this daemon is the successor when it descends from the item (`localId`), whatever name the producer used; a host in
- *  this daemon's registry is followed (`ref`) only when its row descends from the item too. A name that isn't registered
+ *  this daemon's registry is followed (`ref`) only when its row descends from the item too. A row there that is live, or
+ *  was handed off again, is followed: a later pass reads it there and follows its own successor. One that is closed there
+ *  otherwise (done, canceled, failed, denied) is no successor (null: the wait is released). A name that isn't registered
  *  here is no successor (null: the wait is released, as before). Any other name, this daemon's own included, with no row
  *  that descends from the item, or a host that can't be read, leaves the item's state unknown, and the wait as it is. */
 async function onwardSuccessor(deps: RemoteBlockerPassDeps, item: RemoteBlockerItem,
@@ -196,7 +198,9 @@ async function onwardSuccessor(deps: RemoteBlockerPassDeps, item: RemoteBlockerI
   }
   const read = await readOnward(target.host, qitemId);
   if (read.kind === "unknown") return { unknown: { failureClass: read.failureClass, detail: read.detail } };
-  if (read.kind === "found" && descendsFrom(read.item.chainOfRecord, item.qitemId)) return { ref: hostBlockerRef(target.host.id, qitemId) };
+  if (read.kind === "found" && descendsFrom(read.item.chainOfRecord, item.qitemId)) {
+    return isBlockerLive(read.item.state) || read.item.state === "handed-off" ? { ref: hostBlockerRef(target.host.id, qitemId) } : null;
+  }
   return unrelated(`host '${hostId}' here ` + (read.kind === "found"
     ? `has an item ${qitemId} that doesn't come from ${item.qitemId}` : `has no item ${qitemId}`));
 }
