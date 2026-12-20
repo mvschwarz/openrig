@@ -363,9 +363,18 @@ async function createOnHub(hub: HubSession, receipt: RequestRow, payload: { body
  *  request recorded before requests were pinned to their recipient's connection, which is held (`legacyHeld`). */
 type CreateStop = "binding" | "closed" | "erased" | "requester" | "held";
 
-/** A request recorded before the address change whose create the hub never confirmed: its recipient can't be told from
- *  whoever holds its old peer name now, so it's held, out of the network flow, and never created from that name. */
-const legacyHeld = (receipt: Pick<RequestRow, "binding_id">) => `This request was recorded before the address change and never reached the network, so its recipient can't be confirmed. To send it, use rig network request ${receipt.binding_id} <pod-seat@rig@location> --id <request-id> --body-file <file>.`;
+/** A request recorded before the address change whose create the hub never confirmed, and whose saved hub id the hub
+ *  answers it doesn't have: its recipient can't be told from whoever holds its old peer name now, so it's held, out of the
+ *  network flow, and never created from that name. The words offer only what works: a new, separate request under a new id,
+ *  and the queue's own cancel-and-replace to retire this one here. The receipt keeps the first 500 characters (legacyHeldNoted). */
+/** How the held words begin, in this wording and every earlier one: a request already held is told by this, so a change of
+ *  wording never sends a held request back to the hub. */
+const LEGACY_HELD_LEAD = "This request was recorded before the address change";
+const legacyHeld = (receipt: Pick<RequestRow, "binding_id" | "local_qitem_id">) => `${LEGACY_HELD_LEAD}. No confirmation was recorded and the network has no item under its saved id, so its recipient can't be confirmed (that doesn't prove no one got it), and it isn't sent again. To send the work now, make a new, separate request with a new id to a current full address (its retries keep that id): rig network request ${receipt.binding_id} <pod-seat@rig@location> --id <new-request-id> --body-file <file>. That doesn't release a wait on this request. To retire this one here, keeping its history: rig queue update ${receipt.local_qitem_id} --state canceled --closure-reason superseded --closure-target <new-request-id> (nothing on the network is canceled).`;
+/** The held words as the receipt keeps them (noteError keeps 500 characters), so they're noted once in this wording. */
+const legacyHeldNoted = (receipt: Pick<RequestRow, "binding_id" | "local_qitem_id">) => legacyHeld(receipt).slice(0, 500);
+/** A request recorded before the address change that is held already, in any wording of its held words. */
+const isLegacyHeld = (receipt: RequestRow) => isLegacy(receipt) && (receipt.last_error?.startsWith(LEGACY_HELD_LEAD) ?? false);
 /** A request recorded before the address change whose hub item couldn't be read: whether it got there is unknown, and
  *  it's read again by the same id. Never called unsent, and never sent again. */
 const LEGACY_UNKNOWN = "OpenRig couldn't tell whether this request reached the network. It will check again by the same request id.";
@@ -448,7 +457,7 @@ function stopBeforeCreate(deps: NetworkRequestDeps, receipt: RequestRow, stop: C
   else if (stop === "held") {
     // Said once on the request itself, and kept open for the person: it's never created from its old peer name.
     const words = legacyHeld(receipt);
-    if (receipt.last_error !== words && writeLocal(deps, receipt, now, () => deps.queueRepo.update({ qitemId: receipt.local_qitem_id, actorSession: OPENRIG_SENDER, transitionNote: words }))) noteError(deps, receipt, words);
+    if (receipt.last_error !== legacyHeldNoted(receipt) && writeLocal(deps, receipt, now, () => deps.queueRepo.update({ qitemId: receipt.local_qitem_id, actorSession: OPENRIG_SENDER, transitionNote: words }))) noteError(deps, receipt, words);
   }
   else noteError(deps, receipt, "The binding wasn't active at the create, so nothing was sent through it.");
 }
@@ -939,7 +948,7 @@ export async function reconcileNetworkRequests(deps: NetworkRequestDeps, binding
     // settles the same way, which frees it from the line.
     if (LOCAL_CLOSED.has(local.state)) { settle(deps, receipt, "local_closed", now); continue; }
     // Held until the person acts: out of the network flow, never shown or created again.
-    if (isLegacy(receipt) && receipt.last_error === legacyHeld(receipt)) continue;
+    if (isLegacyHeld(receipt)) continue;
     // Only a confirmed not-found means a create never landed. Any other refusal of the show (out of scope after a lost
     // reply, say) is recorded, and the request is neither created again nor closed on it.
     const reached = await reachOnHub(deps, hub, binding.id, receipt, true, live);

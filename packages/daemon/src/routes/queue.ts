@@ -1701,7 +1701,7 @@ export function queueRoutes(opts: {
       try { networked = typeof createId === "string" && stagingRepo ? networkRequestRecordedAs(stagingRepo.db, createId) : null; } catch { networked = null; }
       if (networked) {
         return errorResponse(c, new QueueRepositoryError("qitem_id_reuse",
-          `qitem ${networked} was sent through the network as a request from this host, so it isn't also sent to host '${body.hostId}'. Nothing was sent.`, { qitemId: networked }));
+          `qitem ${networked} is already recorded here as a network request, so it isn't also sent to host '${body.hostId}'. Nothing was sent.`, { qitemId: networked }));
       }
       // The receiver and the forward read the registry the network routing above read, so the host chosen there is the
       // one written to, even if hosts.yaml is replaced meanwhile.

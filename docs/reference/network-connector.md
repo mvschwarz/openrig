@@ -351,8 +351,17 @@ A request recorded before 0.8.2 has no pinned recipient. OpenRig reads its hub i
 never creates it again from its old peer name:
 - **Found:** the connection the hub item names is pinned, and the request carries on.
 - **Can't be read:** its outcome is unknown, and it's checked again by the same id.
-- **Not found, and never confirmed:** it's held, with words saying how to send it again to a named address
-  (`rig network request <binding> <pod-seat@rig@location> --id <request-id> --body-file <file>`).
+- **Not found, and never confirmed:** no confirmation was recorded and the hub has no item under the saved id. That
+  doesn't prove nobody received it, but its recipient can't be confirmed, so it's held and never sent again from here.
+  Its words say what works:
+  - **Send the work as a new, separate request,** with a new id, to a current full address:
+    `rig network request <binding> <pod-seat@rig@location> --id <new-request-id> --body-file <file>`. Retries of that
+    request keep its new id. The held request's own id doesn't send it: with another address it's refused
+    (`request_id_reused`), and with the old name it's read again and stays held.
+  - **That doesn't release a wait on the held request.** To retire it here, record it as replaced:
+    `rig queue update <request-id> --state canceled --closure-reason superseded --closure-target <new-request-id>`. It
+    keeps its history, names the replacement, and isn't marked answered. A wait on it is woken, as for any local
+    cancellation, and nothing on the network is canceled.
 - **Not found, but confirmed earlier:** its confirmation and saved id are kept, and it's checked again. It's never
   called unsent.
 

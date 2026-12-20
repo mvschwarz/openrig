@@ -4395,8 +4395,12 @@ describe("network connector", () => {
       expect(request(requestId)).toMatchObject({ connection_id: CONNECTION, peer_connection: null });
       return { b: bindings.get(old.id)!, hubId };
     };
-    // Red before: the command named only `<address>`, not the CLI's real syntax.
-    const heldWords = (bindingId: string) => `This request was recorded before the address change and never reached the network, so its recipient can't be confirmed. To send it, use rig network request ${bindingId} <pod-seat@rig@location> --id <request-id> --body-file <file>.`;
+    // The held words offer only what works: a new, separate request under a new id, and the queue's own cancel-and-replace
+    // to retire the held one here. The receipt keeps their first 500 characters.
+    const heldWords = (bindingId: string, requestId: string) => `This request was recorded before the address change. No confirmation was recorded and the network has no item under its saved id, so its recipient can't be confirmed (that doesn't prove no one got it), and it isn't sent again. To send the work now, make a new, separate request with a new id to a current full address (its retries keep that id): rig network request ${bindingId} <pod-seat@rig@location> --id <new-request-id> --body-file <file>. That doesn't release a wait on this request. To retire this one here, keeping its history: rig queue update ${requestId} --state canceled --closure-reason superseded --closure-target <new-request-id> (nothing on the network is canceled).`;
+    const heldNoted = (bindingId: string, requestId: string) => heldWords(bindingId, requestId).slice(0, 500);
+    const heldCount = (bindingId: string) => (db.prepare("SELECT local_qitem_id AS id, last_error AS noted FROM network_requests WHERE local_qitem_id LIKE 'req-held-%' AND settled_at IS NULL")
+      .all() as Array<{ id: string; noted: string | null }>).filter((row) => row.noted === heldNoted(bindingId, row.id)).length;
     const LEGACY_UNKNOWN = "OpenRig couldn't tell whether this request reached the network. It will check again by the same request id.";
 
     it("a request recorded before 0.8.2 that the hub says it never got is held in words and never created, even after its old peer name is reused", async () => {
@@ -4405,9 +4409,9 @@ describe("network connector", () => {
       hub.duringShow = (id) => { if (id === hubId) shows.push(id); };
       await pass(b.id);
       expect(shows).toEqual([hubId]);
-      expect(request("req-legacy")).toMatchObject({ last_error: heldWords(b.id), outcome: null, hub_created_at: null, peer_connection: null });
+      expect(request("req-legacy")).toMatchObject({ last_error: heldNoted(b.id, "req-legacy"), outcome: null, hub_created_at: null, peer_connection: null });
       expect(repo.getById("req-legacy")!.state).toBe("blocked");
-      expect(repo.listTransitions("req-legacy").filter((t) => t.transitionNote === heldWords(b.id))).toHaveLength(1);
+      expect(repo.listTransitions("req-legacy").filter((t) => t.transitionNote === heldWords(b.id, "req-legacy"))).toHaveLength(1);
       // Its old peer name is taken before the next pass: it's out of the network flow, so it isn't read or created again.
       hub.seats.set(LEGACY_PEER, "con_kim");
       await pass(b.id);
@@ -4415,23 +4419,67 @@ describe("network connector", () => {
       // The command's retry by the same id says the same, and creates nothing.
       const retried = await send(b.id, "req-legacy", LEGACY_PEER);
       expect(retried.state).toBe("unknown");
-      expect(retried.message.startsWith(heldWords(b.id))).toBe(true);
+      expect(retried.message.startsWith(heldWords(b.id, "req-legacy"))).toBe(true);
       // The hub double never saw a create for it: it's only ever read by its stored id.
       expect(hub.creates).toBe(0);
       expect(hub.createDestinations).toEqual([]);
-      expect(repo.listTransitions("req-legacy").filter((t) => t.transitionNote === heldWords(b.id))).toHaveLength(1);
+      expect(repo.listTransitions("req-legacy").filter((t) => t.transitionNote === heldWords(b.id, "req-legacy"))).toHaveLength(1);
     });
 
     // The held words' command under the request's own id, with a current recipient's address, is refused as another request
     // and the request stays held; only a new id sends, as a separate request. Whether the original id should resume is a
-    // contract question (CodeRabbit review 6431763461), not changed here.
+    // contract question, not changed here.
     it("a held request from before 0.8.2, retried under its own id to a current recipient's address, is refused as another request and stays held", async () => {
       const { b } = await beforeTheSwitch("req-legacy-resume");
       await pass(b.id);
-      expect(request("req-legacy-resume")).toMatchObject({ last_error: heldWords(b.id) });
+      expect(request("req-legacy-resume")).toMatchObject({ last_error: heldNoted(b.id, "req-legacy-resume") });
       await expect(send(b.id, "req-legacy-resume", PEER)).rejects.toMatchObject({ code: "request_id_reused", status: 409 });
       expect(repo.getById("req-legacy-resume")!.state).toBe("blocked");
       expect(hub.creates).toBe(0);
+    });
+
+    // The held words' recovery, checked against the queue's own paths. The replacement is a new, separate request
+    // under a new id; it doesn't release a wait on the held one; the person retires the held one with the queue's
+    // cancel-and-replace through the update route, which keeps its history, names the replacement, never marks it answered,
+    // wakes the wait, and settles it here as closed locally. Nothing is created or read on the hub for the held one again.
+    it("a held request from before 0.8.2 is replaced under a new id and retired here with cancel-and-replace, as its words say", async () => {
+      const { b, hubId } = await beforeTheSwitch("req-legacy-old");
+      await pass(b.id);
+      const words = heldWords(b.id, "req-legacy-old");
+      expect(request("req-legacy-old")).toMatchObject({ last_error: heldNoted(b.id, "req-legacy-old") });
+      expect(repo.listTransitions("req-legacy-old").filter((t) => t.transitionNote === words)).toHaveLength(1);
+      // A wait on the held request, as the guide's manual wait makes one.
+      const wait = await repo.create({ qitemId: "req-legacy-old-wait", sourceSession: b.localSession, destinationSession: b.localSession, body: "Resume the release notes review", nudge: false });
+      repo.claim({ qitemId: wait.qitemId, destinationSession: b.localSession });
+      repo.update({ qitemId: wait.qitemId, actorSession: b.localSession, state: "blocked", blockedOn: "req-legacy-old" });
+      // The replacement: a separate request to the current full address under a new id.
+      expect((await send(b.id, "req-legacy-new", PEER)).state).toBe("sent");
+      expect(hub.creates).toBe(1);
+      expect(repo.getById("req-legacy-old-wait")).toMatchObject({ state: "blocked", blockedOn: "req-legacy-old" });
+      expect(repo.getById("req-legacy-old")!.state).toBe("blocked");
+      // The person retires the held request through the queue's update route, as the words' rig queue update sends it.
+      const server = new Hono();
+      server.use("*", async (c, next) => {
+        c.set("queueRepo" as never, repo as never);
+        c.set("eventBus" as never, new EventBus(db) as never);
+        await next();
+      });
+      server.route("/api/queue", queueRoutes());
+      const retired = await server.request("/api/queue/req-legacy-old/update", { method: "POST",
+        headers: { "Content-Type": "application/json", "X-OpenRig-Session": b.localSession },
+        body: JSON.stringify({ state: "canceled", closureReason: "superseded", closureTarget: "req-legacy-new" }) });
+      expect(retired.status).toBe(200);
+      const old = repo.getById("req-legacy-old")!;
+      expect(old).toMatchObject({ state: "canceled", closureReason: "superseded", closureTarget: "req-legacy-new" });
+      expect(old.resolution ?? null).toBeNull();
+      expect(repo.listTransitions("req-legacy-old").filter((t) => t.transitionNote === words)).toHaveLength(1);
+      expect(repo.getById("req-legacy-old-wait")!.state).not.toBe("blocked");
+      const shows: string[] = [];
+      hub.duringShow = (id) => { shows.push(id); };
+      await pass(b.id);
+      expect(request("req-legacy-old")).toMatchObject({ outcome: "local_closed" });
+      expect(shows).not.toContain(hubId);
+      expect(hub.creates).toBe(1);
     });
 
     it.each([false, true])("a request recorded before 0.8.2 that the hub holds is found by its stored id (create confirmed then: %s): its record names the recipient, with no second create", async (confirmed) => {
@@ -4471,7 +4519,7 @@ describe("network connector", () => {
       expect(retried.message).not.toContain("To send it");
       expect(hub.creates).toBe(0);
       expect(hub.createDestinations).toEqual([]);
-      expect(repo.listTransitions("req-confirmed-gone").some((t) => t.transitionNote === heldWords(b.id))).toBe(false);
+      expect(repo.listTransitions("req-confirmed-gone").some((t) => t.transitionNote === heldWords(b.id, "req-confirmed-gone"))).toBe(false);
     });
 
     it("a request recorded before 0.8.2 whose hub item can't be read is unknown and read again by the same id, never held as unsent", async () => {
@@ -4492,13 +4540,34 @@ describe("network connector", () => {
       expect(retried.message.startsWith(`${LEGACY_UNKNOWN} (The hub couldn't be reached: socket hang up)`)).toBe(true);
       expect((await pass(b.id)).error).toBe("unavailable");
       expect(shows).toEqual([hubId, hubId, hubId]);
-      expect(repo.listTransitions("req-unread").some((t) => t.transitionNote === heldWords(b.id))).toBe(false);
+      expect(repo.listTransitions("req-unread").some((t) => t.transitionNote === heldWords(b.id, "req-unread"))).toBe(false);
       expect(repo.getById("req-unread")!.state).toBe("blocked");
       // Only the hub's own not-found holds it.
       answer = "not-found";
       await pass(b.id);
       expect(shows).toHaveLength(4);
-      expect(request("req-unread")!.last_error).toBe(heldWords(b.id));
+      expect(request("req-unread")!.last_error).toBe(heldNoted(b.id, "req-unread"));
+      expect(hub.creates).toBe(0);
+    });
+
+    // A request held under an earlier wording of the held words stays held: the pass knows it by how those words begin, so
+    // it isn't read on the hub again, and a hub that can't answer never turns it unknown.
+    it("a request held under an earlier wording of its words stays held across passes, unread, even when the hub can't answer", async () => {
+      const { b, hubId } = await beforeTheSwitch("req-held-earlier");
+      const earlier = `This request was recorded before the address change and never reached the network, so its recipient can't be confirmed. To send it, use rig network request ${b.id} <pod-seat@rig@location> --id <request-id> --body-file <file>.`;
+      db.prepare("UPDATE network_requests SET last_error = ? WHERE local_qitem_id = 'req-held-earlier'").run(earlier);
+      const shows: string[] = [];
+      hub.duringShow = (id) => {
+        if (id !== hubId) return;
+        shows.push(id);
+        throw new HubError("unavailable", "The hub couldn't be reached: socket hang up");
+      };
+      expect((await pass(b.id)).error).toBeUndefined();
+      await pass(b.id);
+      // Red before this change: each pass read it on the hub, and the unavailable answer replaced the held words with unknown.
+      expect(shows).toEqual([]);
+      expect(request("req-held-earlier")).toMatchObject({ last_error: earlier, outcome: null, hub_created_at: null });
+      expect(repo.getById("req-held-earlier")!.state).toBe("blocked");
       expect(hub.creates).toBe(0);
     });
 
@@ -4519,8 +4588,7 @@ describe("network connector", () => {
       // The first pass reads each once; the hub never got them, so each is held.
       clock = new Date("2020-01-02T00:00:00.000Z");
       await pass(b.id);
-      expect(db.prepare("SELECT count(*) AS n FROM network_requests WHERE local_qitem_id LIKE 'req-held-%' AND settled_at IS NULL AND last_error = ?")
-        .get(heldWords(b.id))).toEqual({ n: 50 });
+      expect(heldCount(b.id)).toBe(50);
       // An ordinary request sent since and read once after them, which its hub item has answered: its turn comes after all fifty.
       expect((await send(b.id, "req-after")).state).toBe("sent");
       db.prepare("UPDATE network_requests SET checked_at = '2020-01-02T00:01:00.000Z' WHERE local_qitem_id = 'req-after'").run();
@@ -4541,8 +4609,7 @@ describe("network connector", () => {
       // The held ones are never shown or created again: only the ordinary request was read on the hub.
       expect(shows).toEqual([networkHubRequestId(b, "req-after")]);
       expect(hub.creates).toBe(1);
-      expect(db.prepare("SELECT count(*) AS n FROM network_requests WHERE local_qitem_id LIKE 'req-held-%' AND settled_at IS NULL AND last_error = ?")
-        .get(heldWords(b.id))).toEqual({ n: 49 });
+      expect(heldCount(b.id)).toBe(49);
     });
 
     it("a same-id retry of a request from before 0.8.2 that was answered then is read as that request, never refused as a reused id", async () => {
