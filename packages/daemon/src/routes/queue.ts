@@ -16,6 +16,7 @@ import type {
   QueueState,
 } from "../domain/queue-repository.js";
 import { QueueRepositoryError, newQitemId, deriveCrossHostSuccessorId, CROSS_HOST_SUCCESSOR_ID, stampSelfHostSuffix, classifyNudgeFailure, isTypedGateBlocker, isTerminalState, DEFAULT_RECENT_TRANSITIONS_LIMIT } from "../domain/queue-repository.js";
+import { normalizeRef } from "../domain/queue-ref.js";
 import type { QueueItem, QueueCreateInput, KeptHandoffRecord } from "../domain/queue-repository.js";
 import { decideBlocker } from "@openrig/work-rules/queue-decisions";
 import { workItemOf } from "../domain/work-rules-item.js";
@@ -3401,11 +3402,16 @@ export function queueRoutes(opts: {
     const requestedId = c.req.param("qitemId");
     const repo = getRepo(c);
     // Read-only convenience: exact local ids retain precedence and all writes still require local ids.
-    const matches = repo.exists(requestedId) ? [] : repo.list({ tag: `network-hub-item:${requestedId}`, limit: -1, compact: true });
+    // A Needs you reference ("NWX-0141", as a person or agent writes it) reads its row too.
+    const asRef = repo.exists(requestedId) ? null : normalizeRef(requestedId);
+    const byRef = asRef ? repo.findByRef(asRef) : null;
+    if (byRef && "ambiguous" in byRef) return c.json({ error: "ref_ambiguous", ref: asRef,
+      message: `${asRef} names more than one item here. Read each by its id.` }, 409);
+    const matches = repo.exists(requestedId) || byRef ? [] : repo.list({ tag: `network-hub-item:${requestedId}`, limit: -1, compact: true });
     if (matches.length > 1) return c.json({ error: "network_hub_item_ambiguous", hubQitemId: requestedId,
       localQitemIds: matches.map(item => item.qitemId),
       message: "This hub id names more than one local item. Read each by its local id." }, 409);
-    const qitemId = matches[0]?.qitemId ?? requestedId;
+    const qitemId = byRef?.qitemId ?? matches[0]?.qitemId ?? requestedId;
     const seconds = Number(c.req.query("waitSeconds") ?? "0");
     const wholeSeconds = Number.isInteger(seconds) && seconds >= 0;
     if (!wholeSeconds || seconds > DEFAULT_QUEUE_WAIT_MAX_SECONDS) {
@@ -3437,7 +3443,7 @@ export function queueRoutes(opts: {
     const transfer = repo.transferFence(qitemId);
     return c.json({
       ...item,
-      ...(qitemId !== requestedId ? { hubQitemId: requestedId } : {}),
+      ...(byRef ? { ref: asRef } : qitemId !== requestedId ? { hubQitemId: requestedId } : {}),
       ...(elsewhere ? { advisories: [{ code: "qitem_id_reassigned", message: `This row is other work here. ${sender}'s item ${qitemId} ${where}.` }], senderLocalQitemId: elsewhere } : {}),
       ...(ambiguous ? { advisories: [{ code: "sender_item_ambiguous", message: `${sender} has two items under ${qitemId} here (a local create and a relayed one): ${ambiguous.join(" and ")}. This row may be either; read each by its id.` }], senderLocalQitemIds: ambiguous } : {}),
       ...(transfer ? { transfer } : {}),

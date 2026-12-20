@@ -9,7 +9,7 @@ import path from "node:path";
 import { handle as needs } from "../server/places/needs.mjs";
 import { _closeStores, _resetAgents } from "../server/places/lib/context.mjs";
 import { idForRef } from "../server/places/lib/items.mjs";
-import { findRef, NWORDS } from "../web/places/needs/filters.mjs";
+import { findRef, NWORDS, SEVERAL } from "../web/places/needs/filters.mjs";
 
 const dirs = [];
 test.afterEach(() => { _closeStores(); _resetAgents(); for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true }); });
@@ -72,14 +72,13 @@ test("an ask closed without an answer says when; a still-open one is open (the v
   assert.deepEqual(await find(d, cfg, "not a ref"), { found: false });
 });
 
-test("idForRef: Core's ref: tag first, else this daemon's interim map; two matches are ambiguous, never a guess", async () => {
+test("idForRef: Core's ref: tag, the one source; two matches are ambiguous, never a guess", async () => {
   const { d, rows } = fake();
-  assert.deepEqual(await idForRef(d, null, "d1", "GEN-0003"), { id: OLD });
+  assert.deepEqual(await idForRef(d, "GEN-0003"), { id: OLD });
   rows.set("qitem-20261004000000-eeeeeeee", row("qitem-20261004000000-eeeeeeee", { tags: ["ref:GEN-0003"] }));
-  assert.deepEqual(await idForRef(d, null, "d1", "GEN-0003"), { ambiguous: true });
-  const store = { read: () => ({ ok: true, data: { byItem: { "d1/qitem-20261005000000-ffffffff": { ref: "GEN-0777" }, "d2/qitem-x": { ref: "GEN-0777" } } } }) };
-  assert.deepEqual(await idForRef(d, store, "d1", "GEN-0777"), { id: "qitem-20261005000000-ffffffff" }, "the map entry on THIS daemon");
-  assert.equal(await idForRef(d, store, "d1", "nope"), null);
+  assert.deepEqual(await idForRef(d, "GEN-0003"), { ambiguous: true });
+  assert.equal(await idForRef(d, "GEN-0777"), null, "no row carries it");
+  assert.equal(await idForRef(d, "nope"), null);
 });
 
 test("the page's words and matching: a qitem id finds its card; a closed item says its day, never 'on Today'", () => {
@@ -151,4 +150,12 @@ test("a still-open ask opens in Current once the list is read again; the other a
     const d = await drive(t, ref, answer);
     assert.ok(d.el.innerHTML.includes(words), `${JSON.stringify(answer)} -> ${words}`);
   }
+});
+
+test("a reference two cards carry (two machines set to the same letters) names several: Go to a ref says so, never opens the first", () => {
+  const items = [{ id: "qitem-a", machine: null, reference: { ref: "MAC-0001" } }, { id: "qitem-b", machine: "laptop", reference: { ref: "MAC-0001" } },
+    { id: "qitem-c", machine: "laptop", reference: { ref: "MAC-0002" } }];
+  assert.equal(findRef(items, "mac-1"), SEVERAL);
+  assert.equal(findRef(items, "MAC-0002")?.id, "qitem-c", "one card: that card");
+  assert.equal(NWORDS.refAmbiguous("MAC-0001"), "More than one item has the ref MAC-0001. Search for it to choose.");
 });

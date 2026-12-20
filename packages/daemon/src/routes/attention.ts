@@ -17,6 +17,7 @@ import { feedPerspective } from "../domain/feed-perspective.js";
 import { resolveRegisteredHumanAddress } from "../domain/gateway/human-registry.js";
 import { UNNAMED_PRIMARY_USER } from "../domain/mission-control/mission-control-write-contract.js";
 import { nativeAnswerAttribution, nativeAskPastWindow, nativePermissionHook, runnerPermissionOrigin } from "../domain/runner-permissions.js";
+import { refOfTags } from "../domain/queue-ref.js";
 
 export function attentionRoutes(): Hono {
   const app = new Hono();
@@ -135,6 +136,7 @@ export function attentionRoutes(): Hono {
           ...(inConversation && q.state === "done" ? (() => { const a = queue.conversationAnswer(q); return a ? { answered: nativePermissionHook(q) ? { ...a, ...nativeAnswered(q) } : a } : {}; })() : {}),
           ...(toPerson && q.state === "done" && nativePermissionHook(q) ? (() => { const a = personNativeAnswer(q); return a ? { answered: a } : {}; })() : {}),
           ...(asks ? { asker: q.sourceSession } : {}),
+          ...(refOfTags(q.tags) ? { ref: refOfTags(q.tags)! } : {}),
           ...(questions ? { humanQuestions: questions, humanAnswers: q.humanAnswers ?? {} } : {}),
           // A pairing request is also decided directly on this host's settings page, opened on this request (its row).
           ...(q.evidenceRef?.startsWith("pair-request:") ? { settingsLink: { category: "instance", focus: q.qitemId, label: "Open pairing settings (Approve or Deny directly)" } } : {}),

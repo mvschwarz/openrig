@@ -423,7 +423,7 @@ async function basisCheck(c, daemon, roots, folder, basis, scope) {
   let id = /qitem-[A-Za-z0-9][\w-]{6,160}/.exec(target)?.[0] ?? null;
   const ref = id ? null : /\b([A-Z]{2,4}-\d{4,})\b/.exec(target)?.[1] ?? null;
   if (ref) {
-    id = (await idForRef(daemon, c.store, c.daemonId, ref))?.id ?? null;
+    id = (await idForRef(daemon, ref))?.id ?? null;
     // A reference Studio can't resolve to one item is a pointer that can't be read, never "Planned from".
     if (!id) return { verified: null, unreadable: true, ref };
   }

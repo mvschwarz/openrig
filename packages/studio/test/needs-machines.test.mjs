@@ -367,15 +367,15 @@ test("the other machines' read starts beside home's own, so a slow machine never
   assert.deepEqual(new Set(starts), new Set(["start /api/queue/attention-aggregate", "start /api/attention"]), `home's read and the machines' read overlap: ${events.join(", ")}`);
 });
 
-test("low: another machine's item gets its own interim number, never home's for the same id", async () => {
+test("low: another machine's item shows its own reference (that machine's Core tagged it), never home's for the same id", async () => {
   const f = fake(), cfg = cfgOf();
-  f.home.set(REMOTE, row(REMOTE, { summary: "Home's own question with the laptop's id" }));
+  f.home.set(REMOTE, row(REMOTE, { summary: "Home's own question with the laptop's id", tags: ["ref:NWX-0007"] }));
+  f.laptop.set(REMOTE, { ...f.laptop.get(REMOTE), tags: [...(f.laptop.get(REMOTE).tags ?? []), "ref:LAP-0003"] });
   const items = (await call(f.d, cfg, { p: "items" })).body.items;
   const refOf = (m) => items.find((i) => i.id === REMOTE && (i.machine ?? null) === m)?.reference?.ref;
-  assert.ok(refOf(null) && refOf("laptop"), JSON.stringify(items.map((i) => [i.id, i.machine, i.reference])));
-  assert.notEqual(refOf(null), refOf("laptop"));
-  const again = (await call(f.d, cfg, { p: "items" })).body.items;
-  assert.equal(again.find((i) => i.id === REMOTE && i.machine === "laptop").reference.ref, refOf("laptop"), "stable across reads");
+  assert.equal(refOf(null), "NWX-0007", JSON.stringify(items.map((i) => [i.id, i.machine, i.reference])));
+  assert.equal(refOf("laptop"), "LAP-0003");
+  assert.equal(items.find((i) => i.id !== REMOTE)?.reference ?? null, null, "a row with no ref: tag has none; Studio numbers nothing");
 });
 
 test("low: 'Your replies' keeps a reply's machine and never reads home's history for it", async () => {

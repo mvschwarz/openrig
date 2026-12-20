@@ -939,8 +939,10 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const want = bareRef || r.ref;
       if (!bareRef) {   // a bare id has searched the views already
         const s = await searchViews(ctx, r, d, (items) => findRef(items, want), signal); if (!s) return;
-        if (s.item) { ctx.go(ctx.href({ needs: { layer: s.layer, open: keyOf(s.item) } }), { replace: true }); return; }
+        if (s.item?.ambiguous) refMiss = NWORDS.refAmbiguous(String(want).toUpperCase());   // several cards carry it: say so, open none
+        else if (s.item) { ctx.go(ctx.href({ needs: { layer: s.layer, open: keyOf(s.item) } }), { replace: true }); return; }
       }
+      if (!refMiss) {   // (an ambiguous ref has said so already)
       // Not in any view (Decided holds the newest 50 of 14 days): ask for that one item, at any age. Answered,
       // it opens alone as Decided shows it; closed without an answer, the view says when; nothing by that name, the view says so.
       const f = await Promise.resolve(ctx.api(`/api/places/needs/find${qs({ ref: want })}`)).catch(() => null);
@@ -964,6 +966,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
           : f && f.found === false && typeof f.why === "string" && f.why ? f.why : "";
         if (bareRef) { if (definite) { refMiss = definite; r = { ...r, open: "" }; } else if (!f || f.ok === false) viewsUnread = true; }
         else refMiss = definite || (!f || f.ok === false ? NWORDS.refUnread(shown) : NWORDS.noRef(shown));
+      }
       }
     }
     const url =`/api/places/needs/items${qs({ layer: r.layer === "current" ? "" : r.layer, window: r.window ?? "" })}`;
@@ -1195,7 +1198,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         // Decided's asks you answered for someone else: a failed or cut-short read is said, never silent.
         r.layer === "decided" && d.answeredForUnread && "Answers you gave for others couldn’t be read just now, so some may be missing.",
         r.layer === "decided" && d.answeredForBounded && "Some older answers you gave for others aren’t shown here.",
-        r.layer === "decided" && d.conversationUnread && NWORDS.conversationUnread, r.layer === "current" && teamsElsewhere(d, paired) && (machinesMissed(d, paired).length ? NWORDS.teamsOn(machinesMissed(d, paired)) : NWORDS.teamsElsewhere), r.layer === "decided" && d.conversationBounded && NWORDS.conversationBounded, d.referencesKnown === false && "Some references aren't available right now.", ...(d.notices ?? [])].filter(Boolean);
+        r.layer === "decided" && d.conversationUnread && NWORDS.conversationUnread, r.layer === "current" && teamsElsewhere(d, paired) && (machinesMissed(d, paired).length ? NWORDS.teamsOn(machinesMissed(d, paired)) : NWORDS.teamsElsewhere), r.layer === "decided" && d.conversationBounded && NWORDS.conversationBounded, ...(d.notices ?? [])].filter(Boolean);
       // An item just answered here has left the list (lists()); the newest one's line is drawn above it.
       const { justDecided, line: doneLine } = lineOf(items);
       const q = String(r.q ?? "").trim();

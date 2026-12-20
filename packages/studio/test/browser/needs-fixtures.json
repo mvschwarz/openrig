@@ -285,7 +285,6 @@
   "answerWhy": null,
   "readOnlyWhy": null,
   "layersKnown": true,
-  "referencesKnown": true,
   "notices": []
  },
  "decidedFree": {
@@ -507,7 +506,6 @@
   "answerWhy": null,
   "readOnlyWhy": null,
   "layersKnown": true,
-  "referencesKnown": true,
   "notices": []
  },
  "decidedPartial": {
@@ -591,7 +589,6 @@
   "answerWhy": null,
   "readOnlyWhy": null,
   "layersKnown": true,
-  "referencesKnown": true,
   "notices": []
  },
  "acmeEvidence": {

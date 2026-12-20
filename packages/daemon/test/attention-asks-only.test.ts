@@ -32,12 +32,12 @@ describe("the Feed's asks, read on their own for a badge", () => {
     writeFileSync(join(workspace, "a", "project.yaml"), YAML.stringify({ metadata: { id: "a" } }));
     db = createAllMigrationsTestDb();
     repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
-    for (const entityId of ["mike", "sarah"]) expect(addHumanFragment({
+    for (const entityId of ["nadia", "tomas"]) expect(addHumanFragment({
       entityId, class: "human", displayName: entityId, address: `${entityId}@external`,
       connectorBindings: [{ kind: "slack", connectorRef: "primary", secretsRef: `vault://slack/${entityId}`, role: "primary", handle: `U${entityId.toUpperCase()}` }],
       prefs: { deliveryClass: "B" },
     }, home)).toMatchObject({ ok: true });
-    expect(setDefaultPerson("mike", home).ok).toBe(true);
+    expect(setDefaultPerson("nadia", home).ok).toBe(true);
   });
   afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks(); db.close(); rmSync(home, { recursive: true, force: true }); rmSync(workspace, { recursive: true, force: true }); });
 
@@ -59,20 +59,29 @@ describe("the Feed's asks, read on their own for a badge", () => {
     return work;
   };
   const seed = async () => {
-    await askTo("mike@external", "Mike's ask");
-    await askTo("sarah@external", "Sarah's ask");
+    await askTo("nadia@external", "Nadia's ask");
+    await askTo("tomas@external", "Tomas's ask");
     // A registered person addressed as a seat: an ask to them by its classification.
-    await askTo("sarah@kernel", "Sarah's ask at a seat");
+    await askTo("tomas@kernel", "Tomas's ask at a seat");
     await askTo("human@host", "A bare human seat's ask");
-    await parkOn("sarah@external", "Parked on Sarah");
-    await parkOn("mike@external", "Parked on Mike");
+    await parkOn("tomas@external", "Parked on Tomas");
+    await parkOn("nadia@external", "Parked on Nadia");
     db.prepare("INSERT INTO queue_items(qitem_id,ts_created,ts_updated,source_session,destination_session,state,priority,body,summary,human_intent) VALUES(?,?,?,?,?,?,?,?,?,?)")
-      .run("sarah-open-update", "2026-10-25T10:00:00Z", "2026-10-25T10:00:00Z", "worker@rig", "sarah@external", "pending", "routine", "Update", "Sarah's update", "update");
+      .run("tomas-open-update", "2026-10-25T10:00:00Z", "2026-10-25T10:00:00Z", "worker@rig", "tomas@external", "pending", "routine", "Update", "Tomas's update", "update");
   };
+
+  it("each ask carries its Needs you reference, the row's own ref: tag, also for a person addressed at a seat or parked on", async () => {
+    repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, refCode: () => "NWX" });
+    await seed();
+    const asks = (await read("?kind=action&view=all")).items.filter((i) => i.kind === "action");
+    // Every ask seeded: two to people, one to a person at a seat, two parked on people (the bare human seat's is the Feed's, not a person's).
+    expect(asks.filter((i) => /^NWX-\d{4}$/.test(i.ref ?? "")).length).toBeGreaterThanOrEqual(5);
+    expect(new Set(asks.map((i) => i.ref).filter(Boolean)).size).toBe(asks.filter((i) => i.ref).length);
+  });
 
   it("kind=action gives exactly the full Feed's asks and perspective, in every view", async () => {
     await seed();
-    for (const view of ["", "view=all", "view=default", "view=mike", "view=sarah", "view=sarah%40external"]) {
+    for (const view of ["", "view=all", "view=default", "view=nadia", "view=tomas", "view=tomas%40external"]) {
       const full = await read(view ? `?${view}` : "");
       const asks = await read(`?kind=action${view ? `&${view}` : ""}`);
       expect(full.items.filter((i) => i.kind === "action").length).toBeGreaterThan(0);
@@ -85,9 +94,9 @@ describe("the Feed's asks, read on their own for a badge", () => {
       const updates = await read(`?kind=update${view ? `&${view}` : ""}`);
       expect(updates.items).toEqual(full.items.filter((i) => i.kind === "update"));
     }
-    // Sarah's view counts her seat-addressed ask and the row parked on her.
-    const sarah = (await read("?kind=action&view=sarah")).items.map((i) => i.summary).sort();
-    expect(sarah).toEqual(["Parked on Sarah", "Sarah's ask", "Sarah's ask at a seat"]);
+    // Tomas's view counts her seat-addressed ask and the row parked on her.
+    const tomas = (await read("?kind=action&view=tomas")).items.map((i) => i.summary).sort();
+    expect(tomas).toEqual(["Parked on Tomas", "Tomas's ask", "Tomas's ask at a seat"]);
   });
 
   it("any other kind reads the whole Feed, as no kind does", async () => {
@@ -101,13 +110,13 @@ describe("the Feed's asks, read on their own for a badge", () => {
   it("a view reads no further into a row outside it", async () => {
     await seed();
     const revisions = vi.spyOn(repo, "decisionRevision");
-    const sarah = await read("?kind=action&view=sarah");
-    expect(revisions).toHaveBeenCalledTimes(sarah.items.length);
+    const tomas = await read("?kind=action&view=tomas");
+    expect(revisions).toHaveBeenCalledTimes(tomas.items.length);
     // A row outside the view, opened by id, is still read in full.
-    const mike = (await read("?kind=action")).items.find((i) => i.summary === "Mike's ask")!;
-    const opened = await read(`?kind=action&view=sarah&item=${encodeURIComponent(mike.id)}`);
-    expect(opened.detail?.item).toEqual(mike);
-    expect(opened.items.map((i) => i.id)).not.toContain(mike.id);
+    const nadia = (await read("?kind=action")).items.find((i) => i.summary === "Nadia's ask")!;
+    const opened = await read(`?kind=action&view=tomas&item=${encodeURIComponent(nadia.id)}`);
+    expect(opened.detail?.item).toEqual(nadia);
+    expect(opened.items.map((i) => i.id)).not.toContain(nadia.id);
   });
 
   it("a view naming no registered person answers at once, with its perspective and no items", async () => {
@@ -117,11 +126,11 @@ describe("the Feed's asks, read on their own for a badge", () => {
     expect(listed).not.toHaveBeenCalled();
     expect(r.items).toEqual([]);
     expect(r.perspective).toEqual({ viewing: null, basis: "unknown", requested: "ana", defaultSource: "chosen",
-      actingAs: { person: "mike@external", authority: "primary-user" } });
+      actingAs: { person: "nadia@external", authority: "primary-user" } });
     expect(r.sources).toEqual([expect.objectContaining({ source: "view", state: "available" })]);
     expect(await read("?kind=action&view=ana")).toMatchObject({ items: [], perspective: r.perspective });
     // An item opened by id is shown in full whatever the view, so that read still happens.
-    const mike = (await read()).items.find((i) => i.summary === "Mike's ask")!;
-    expect((await read(`?view=ana&item=${encodeURIComponent(mike.id)}`)).detail?.item).toEqual(mike);
+    const nadia = (await read()).items.find((i) => i.summary === "Nadia's ask")!;
+    expect((await read(`?view=ana&item=${encodeURIComponent(nadia.id)}`)).detail?.item).toEqual(nadia);
   });
 });

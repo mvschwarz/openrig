@@ -1,9 +1,9 @@
 // Needs you: the place server (/api/places/needs/*).
 // Core decides what waits on the person (needs-me: /api/attention) and records every answer (mission-control). Studio keeps only the
-// person's Later / Withdrawn and the interim references. Every action re-checks the person here and reports what was observed.
+// person's Later / Withdrawn; a card's reference is its row's own ref: tag (Core's). Every action re-checks the person here and reports what was observed.
 import crypto from "node:crypto";
 import { requestContext, normalize, storeFor, agentsOf, personAddress } from "./lib/context.mjs";
-import { allocate, reserve, REF, classify, recordedViaSlack, systemRow, itemKey, idForRef, OPEN, addressIdentity } from "./lib/items.mjs";
+import { REF, classify, recordedViaSlack, systemRow, itemKey, idForRef, OPEN, addressIdentity } from "./lib/items.mjs";
 import { projectDirOf } from "./work.mjs";
 import { resolveFileReference } from "../file-reference.mjs";
 import nodePath from "node:path";
@@ -613,21 +613,6 @@ export function homeOf(w, id) {
   return it ? { home: "needs", layer: it.layer } : { home: "work" };
 }
 
-// Give each waiting item its reference: its own ref: tag, else the interim map, allocating once (idempotent per item).
-async function numbered(c, items) {
-  if (!c.canWrite || !c.daemonId || !c.referencesKnown) return items;
-  for (const it of items) {
-    if (it.reference) continue;
-    // GEN is only for items with no workstream. An item in a workstream that isn't registered yet gets its number once the stream
-    // has a code.
-    if (it.workstream && !(it.stream?.code && REF.test(`${it.stream.code}-0001`))) continue;
-    const code = it.workstream ? it.stream.code : "GEN";
-    const r = await c.store.update("references", (m) => allocate(m, { daemonId: c.daemonId, id: itemKey(it.id, it.machine), code }));
-    if (r.ok && typeof r.result === "string") it.reference = { ref: r.result, source: "map" };
-  }
-  return items;
-}
-
 // The order used to be the count of rows each holds up, then oldest first, with nothing on the page saying so. Now two groups the page names: what holds up other work, then the rest,
 // each newest first (by its last change); urgent first within a group.
 const sortWaiting = (a, b) => ((b.holdsUp > 0 ? 1 : 0) - (a.holdsUp > 0 ? 1 : 0)) || ((b.urgency ? 1 : 0) - (a.urgency ? 1 : 0))
@@ -758,10 +743,6 @@ export async function handle(req, res, args) {
     const settled = (/** @type {any} */ i) => !i.permission || !(Date.now() - Date.parse(i.createdAt ?? i.at ?? "") < PERMISSION_SETTLE_MS);
     // The badge is routing: what waits on the viewed person (everything, with nobody chosen). The list below is the whole team's.
     if (sub === "badge") return json(res, 200, { count: (w.refresh === "failed" ? 0 : own.filter((i) => i.layer === "current" && settled(i) && (everyone || ownItem(c, i))).length) + recNow.length, ...(machinesUnread || w.refresh === "failed" || !!w.partial || conditionsUnknown ? { partial: true } : {}) });   // a failed or partial read: 'n+', never a sure count
-    // References go on the team's served items themselves (allocated once each), then this view takes them.
-    await numbered(c, team.items);
-    const refOf = new Map(team.items.map((i) => [itemKey(i.id, i.machine ?? null), i.reference]));
-    own = own.map((i) => (i.reference ? i : { ...i, reference: refOf.get(itemKey(i.id, i.machine ?? null)) ?? i.reference }));
     // A person's open UPDATES: Core serves them as attention kind 'update', beside its proof and workflow updates, and that read takes
     // seconds, so the waiting read above (actions only) never sees them (on Core 0.7.32: FYI empty while Core held 7 open
     // updates). The viewed person's own open rows are one cheap list read: their open updates join FYI, counted there.
@@ -970,7 +951,7 @@ export async function handle(req, res, args) {
       none: streams.get("") ?? 0,
       // Everyone admitted answers any card: as themselves, or as the card's person with who acted recorded (writerFor, actedByOf).
       canWrite: c.canWrite, canAnswer: true, answerWhy: null,
-      readOnlyWhy: c.readOnlyWhy, layersKnown: c.layersKnown, referencesKnown: c.referencesKnown,
+      readOnlyWhy: c.readOnlyWhy, layersKnown: c.layersKnown,
       notices: c.missing,
     });
   }
@@ -999,7 +980,7 @@ export async function handle(req, res, args) {
     const text = String(new URL(req.url, "http://x").searchParams.get("ref") ?? "").trim().replace(/^#/, "");
     // As a person types it, the way findRef reads it: "pay-146" and "PAY-0146" are the same ref.
     const m = /^([A-Z]{2,4})-?0*(\d{1,6})$/.exec(text.toUpperCase()), upper = m ? `${m[1]}-${m[2].padStart(4, "0")}` : "";
-    const hit = upper && REF.test(upper) ? await idForRef(daemon, c.store, c.daemonId, upper) : /^qitem-[\w-]{6,160}$/.test(text) ? { id: text } : null;
+    const hit = upper && REF.test(upper) ? await idForRef(daemon, upper) : /^qitem-[\w-]{6,160}$/.test(text) ? { id: text } : null;
     if (!hit?.id) return json(res, 200, { found: false, ...(hit?.ambiguous ? { ambiguous: true } : {}) });
     const one = await daemon(`/api/queue/${encodeURIComponent(hit.id)}`).catch(() => null);
     const row = one?.status === 200 && one.body?.qitemId === hit.id ? one.body : null;
@@ -1148,14 +1129,7 @@ export async function handle(req, res, args) {
     if (r.ok) publishStreams(cfg, c.store);
     return json(res, r.ok ? 200 : 409, r.ok ? { ok: true, stream: r.result } : { ok: false, why: r.why });
   }
-  if (sub === "references") {
-    const s = c.streams.find((x) => x.id === body.workstream);
-    const code = body.workstream === null || body.workstream === undefined ? "GEN" : s?.code;
-    if (!code) return json(res, 400, { ok: false, why: "That workstream isn't registered, so it has no code yet." });
-    if (!c.referencesKnown) return json(res, 503, { ok: false, why: "References aren't available right now." });
-    const r = await c.store.update("references", (m) => reserve(m, { code, requestKey: body.requestKey }));
-    return json(res, r.ok ? 200 : 409, r.ok ? { ok: true, ref: r.result, tag: `ref:${r.result}` } : { ok: false, why: r.why });
-  }
+
   return false;
 }
 

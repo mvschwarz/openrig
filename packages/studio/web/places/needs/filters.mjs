@@ -176,7 +176,8 @@ export function searchHit(i, q) {
   const who = [i.asker, i.from, i.assignee].filter(Boolean).flatMap((w) => [w.name, w.address]);
   const hay = [i.reference?.ref, i.title, ...who, i.network?.from, i.machineName, i.ask?.detail, i.body, ...(i.ask?.questions ?? []).flatMap((x) => [x.question, ...(x.options ?? []).map((o) => o.label)])]
     .filter((x) => typeof x === "string").join("\n").toLowerCase();
-  return words.every((w) => hay.includes(w));
+  // Search accepts the same typed reference as a link or Go to a ref (pay-146, #PAY146).
+  return words.every((w) => hay.includes(w) || !!findRef([i], w));
 }
 
 /** The filters in an address (all optional; empty is All). @typedef {{ kind?: string, stream?: string, from?: string, q?: string, sort?: string, fresh?: boolean }} Filters */
@@ -237,7 +238,11 @@ export function sortItems(items, sort = "newest") {
   return [...items].sort((a, b) => pr(b) - pr(a) || askedAt(b) - askedAt(a));
 }
 
-/** A ref as a person types it: "pay-146", "PAY-0146", "#PAY-0146" or "0146" find PAY-0146. @param {any[]} items @param {string} text */
+/** What findRef answers when a reference names more than one card (two machines set to the same letters): the page says so and opens
+ *  neither, never the first it meets. */
+export const SEVERAL = Object.freeze({ ambiguous: true });
+/** A ref as a person types it: "pay-146", "PAY-0146", "#PAY-0146" or "0146" find PAY-0146; SEVERAL when it names more than one card.
+ *  @param {any[]} items @param {string} text */
 export function findRef(items, text) {
   const raw = String(text ?? "").trim().replace(/^#/, "");
   // A qitem id (a Press link's or a pasted one) is the card's own id.
@@ -245,12 +250,13 @@ export function findRef(items, text) {
   const t = raw.toUpperCase();
   if (!t) return null;
   const m = /^(?:([A-Z]{2,4})-?)?0*(\d+)$/.exec(t);
-  return items.find((i) => {
+  const hits = items.filter((i) => {
     const r = String(i.reference?.ref ?? "").toUpperCase(); if (!r) return false;
     if (r === t) return true;
     const p = /^([A-Z]{2,4})-0*(\d+)$/.exec(r);
     return !!(m && p && (!m[1] || m[1] === p[1]) && Number(m[2]) === Number(p[2]));
-  }) ?? null;
+  });
+  return hits.length > 1 ? SEVERAL : hits[0] ?? null;
 }
 
 /** New items never move the page: the cards in a newer read that this entry of the page hasn't shown (never the open one), to hold behind

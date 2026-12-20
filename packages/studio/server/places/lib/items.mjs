@@ -428,62 +428,18 @@ export function toItem(row, { who = {}, refs = () => null, layer = () => "curren
   };
 }
 
-/** The item's reference: its own ref: tag first (Core, always wins), else the interim map entry for (daemonId, id), else null. */
-export function referenceOf(id, tags, { daemonId = null, map = null } = {}) {
+/** The item's reference: its own ref: tag, which Core puts on a person's ask once, at the source (the same on every surface), else null. */
+export function referenceOf(id, tags) {
   const own = tagValues(tags, "ref").filter((v) => REF.test(v));
-  if (own.length) return { ref: own[0], source: "tag", ...(own.length > 1 ? { conflict: own.slice(1) } : {}) };
-  const hit = daemonId && map?.byItem?.[`${daemonId}/${id}`];
-  return hit && typeof hit.ref === "string" && REF.test(hit.ref) ? { ref: hit.ref, source: "map" } : null;
+  return own.length ? { ref: own[0], source: "tag", ...(own.length > 1 ? { conflict: own.slice(1) } : {}) } : null;
 }
 
-/** The one Core item a reference names, as Work's citations and the Press's links find it: its own ref:
- *  tag through Core's list first, else this daemon's interim map. { id } for exactly one, { ambiguous: true } for several, else null.
- *  @param {(p: string) => Promise<any>} daemon @param {any} store @param {string|null} daemonId @param {string} ref */
-export async function idForRef(daemon, store, daemonId, ref) {
+/** The one Core item a reference names, as Work's citations and the Press's links find it: its own ref: tag, through Core's list.
+ *  { id } for exactly one, { ambiguous: true } for several, else null.
+ *  @param {(p: string) => Promise<any>} daemon @param {string} ref */
+export async function idForRef(daemon, ref) {
   if (!REF.test(ref)) return null;
   const r = await daemon(`/api/queue/list?${new URLSearchParams({ tag: `ref:${ref}`, limit: "3", compact: "1" })}`).catch(() => null);
   const hits = r?.status === 200 && Array.isArray(r.body) ? r.body.filter((x) => typeof x?.qitemId === "string") : [];
-  if (hits.length === 1) return { id: hits[0].qitemId };
-  if (hits.length > 1) return { ambiguous: true };
-  const map = store?.read?.("references");
-  const byItem = map?.ok ? map.data?.byItem ?? {} : {};
-  const keys = Object.keys(byItem).filter((k) => byItem[k]?.ref === ref && (!daemonId || k.startsWith(daemonId + "/")));
-  return keys.length === 1 ? { id: keys[0].slice(keys[0].indexOf("/") + 1) } : keys.length > 1 ? { ambiguous: true } : null;
-}
-
-/**
- * Allocate (or return) the interim reference for an existing item: idempotent per (daemonId, id); counters only go up; never reused.
- * code: the item's workstream code, or "GEN". Pure: returns { data, result } for store.update().
- */
-export function allocate(map, { daemonId, id, code, now = new Date().toISOString() }) {
-  if (!daemonId) return { error: "This machine has no daemon id configured, so it can't number items." };
-  if (!/^[A-Z]{2,4}$/.test(code)) return { error: "That workstream has no code." };
-  const key = `${daemonId}/${id}`;
-  const existing = map.byItem?.[key];
-  if (existing?.ref) return { data: null, result: existing.ref };
-  const { counters, ref } = next(map, code);
-  return { data: { ...map, counters, byItem: { ...(map.byItem ?? {}), [key]: { ref, at: now } } }, result: ref };
-}
-
-/**
- * Reserve a number for an item an agent is about to create (it puts `ref:<number>` on the item at creation, which is the end state:
- * the tag is then the item's reference and no map entry is needed). Each call is a new number; requestKey makes a retry of the same
- * request return the same number. Pure, for store.update().
- */
-export function reserve(map, { code, requestKey, now = new Date().toISOString() }) {
-  if (!/^[A-Z]{2,4}$/.test(code)) return { error: "That workstream has no code." };
-  if (typeof requestKey !== "string" || !/^[A-Za-z0-9_-]{8,80}$/.test(requestKey)) return { error: "A request key is required (8-80 letters, digits, - or _)." };
-  const had = map.reserved?.[requestKey];
-  if (had?.ref) return { data: null, result: had.ref };
-  const { counters, ref } = next(map, code);
-  return { data: { ...map, counters, reserved: { ...(map.reserved ?? {}), [requestKey]: { ref, at: now } } }, result: ref };
-}
-
-function next(map, code) {
-  const counters = { ...(map.counters ?? {}) };
-  // The counter never goes below a number already handed out (a missing or hand-edited counter can't reissue one).
-  const used = [...Object.values(map.byItem ?? {}), ...Object.values(map.reserved ?? {})].map((e) => REF.exec(e?.ref ?? "")).filter((m) => m && m[1] === code).map((m) => Number(m[2]));
-  const n = Math.max(0, Number(counters[code] ?? 0), ...used) + 1;
-  counters[code] = n;
-  return { counters, ref: `${code}-${String(n).padStart(4, "0")}` };
+  return hits.length === 1 ? { id: hits[0].qitemId } : hits.length > 1 ? { ambiguous: true } : null;
 }

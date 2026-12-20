@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { takeWriterLease, createStore, readRecord, processStartedAt, holderAlive, START_SLACK_MS, machineId } from "../server/places/lib/store.mjs";
-import { toItem, classify, referenceOf, allocate, reserve, cut, tagValues } from "../server/places/lib/items.mjs";
+import { toItem, classify, referenceOf, cut, tagValues } from "../server/places/lib/items.mjs";
 import { parseEdition, readEditions, editionsDir, markers } from "../server/places/lib/briefing.mjs";
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "places-"));
@@ -145,7 +145,7 @@ test("the holder touches its lock (the heartbeat) and can tell when it's no long
 test("a read-only store says so once in the log, tries again after a minute, and a writer that lost its lock stops writing", async () => {
   let t = 0, held = true; const logs = [], dir = tmp();
   const s = createStore(dir, { now: () => t, log: (m) => logs.push(m), lease: () => (held ? { writer: false, why: "Another Studio is saving here." } : { writer: true, owns: () => !held, release() {} }) });
-  assert.equal(logs.length, 1); assert.match(logs[0], /can't save its records \(Another Studio is saving here\.\) Later, Withdrawn, references and owner emails wait/);
+  assert.equal(logs.length, 1); assert.match(logs[0], /can't save its records \(Another Studio is saving here\.\) Later, Withdrawn, workstreams and owner emails wait/);
   assert.equal(s.writable, false); t = 30_000; held = false;
   assert.equal(s.writable, false, "not before a minute"); assert.equal(logs.length, 1, "said once");
   t = 61_000; assert.equal(s.writable, true, "after a minute it takes the lease");
@@ -202,7 +202,7 @@ test("another machine's lock, or an older Studio's with no machine id, still wai
     fs.writeFileSync(lock, JSON.stringify({ pid: 45994, host: "box-old.local", startedAt: "2026-12-15T13:00:00Z", ...held })); fs.utimesSync(lock, recent, recent);
     const r = takeWriterLease(dir, { pid: 9003, host: "box-new.local", machine: "a".repeat(32), alive: () => false, now: () => t0, beatMs: 0 });
     assert.equal(r.writer, false, JSON.stringify(held));
-    assert.equal(r.why, "Another Studio (on box-old.local) saved here in the last 10 minutes, so this one can't change Later, Withdrawn or references yet. If that Studio has stopped, this one takes over once it's been quiet for 10 minutes.");
+    assert.equal(r.why, "Another Studio (on box-old.local) saved here in the last 10 minutes, so this one can't change Later, Withdrawn or workstreams yet. If that Studio has stopped, this one takes over once it's been quiet for 10 minutes.");
     const later = takeWriterLease(dir, { pid: 9004, host: "box-new.local", machine: "a".repeat(32), alive: () => false, now: () => t0 + 60_000, beatMs: 0 });
     assert.equal(later.writer, true, "quiet for 10 minutes: taken"); later.release();
   }
@@ -240,11 +240,11 @@ test("records: missing = empty; writes are atomic, in order, keep unknown keys; 
   const w = s.read("workstreams").data;
   assert.deepEqual(w.streams.map((x) => x.id), ["s1", "s2", "s3"], "no lost update"); assert.equal(w.keepMe, 7, "unknown keys kept");
   assert.equal(fs.readdirSync(dir).filter((f) => f.includes(".tmp-")).length, 0, "no temp files left");
-  fs.writeFileSync(path.join(dir, "references.json"), "{oops");
-  const r = await s.update("references", () => ({ data: { counters: {}, byItem: {} } }));
+  fs.writeFileSync(path.join(dir, "notify.json"), "{oops");
+  const r = await s.update("notify", () => ({ data: { cards: {} } }));
   assert.equal(r.ok, false); assert.match(r.why, /nothing was changed/);
-  assert.equal(fs.readFileSync(path.join(dir, "references.json"), "utf8"), "{oops");
-  assert.equal(readRecord(dir, "references").ok, false);
+  assert.equal(fs.readFileSync(path.join(dir, "notify.json"), "utf8"), "{oops");
+  assert.equal(readRecord(dir, "notify").ok, false);
 });
 
 test("a read-only store refuses every write with its reason; no folder means nothing is writable", async () => {
@@ -278,27 +278,11 @@ test("Core rows → items: Core's fields as they are, missing values stay missin
   assert.equal(cut("ab😀cd", 4), "ab😀…"); assert.deepEqual(tagValues(["ref:A", "x", "ref:B"], "ref"), ["A", "B"]);
 });
 
-test("references: the item's own ref: tag wins; then the interim map, scoped to its daemon; a second tag is flagged", () => {
-  const map = { byItem: { "d1/qitem-1": { ref: "NWX-0007" } } };
-  assert.deepEqual(referenceOf("qitem-1", ["ref:NWX-0142"], { daemonId: "d1", map }), { ref: "NWX-0142", source: "tag" });
-  assert.deepEqual(referenceOf("qitem-1", [], { daemonId: "d1", map }), { ref: "NWX-0007", source: "map" });
-  assert.equal(referenceOf("qitem-1", [], { daemonId: "d2", map }), null, "another daemon's item of the same id isn't this one");
-  assert.deepEqual(referenceOf("qitem-1", ["ref:NWX-0142", "ref:NWX-0150"], {}).conflict, ["NWX-0150"]);
-  assert.equal(referenceOf("qitem-1", ["ref:nope"], {}), null);
-});
-
-test("allocation: once per item, counters only go up, never reused; reservations are idempotent per request key", () => {
-  let m = { counters: {}, byItem: {} };
-  const a = allocate(m, { daemonId: "d1", id: "qitem-1", code: "NWX" }); m = a.data;
-  assert.equal(a.result, "NWX-0001");
-  assert.deepEqual(allocate(m, { daemonId: "d1", id: "qitem-1", code: "NWX" }), { data: null, result: "NWX-0001" });
-  const b = allocate(m, { daemonId: "d1", id: "qitem-2", code: "NWX" }); m = b.data; assert.equal(b.result, "NWX-0002");
-  const g = allocate(m, { daemonId: "d1", id: "qitem-3", code: "GEN" }); m = g.data; assert.equal(g.result, "GEN-0001");
-  const r1 = reserve(m, { code: "NWX", requestKey: "req-aaaaaaaa" }); m = r1.data; assert.equal(r1.result, "NWX-0003");
-  assert.deepEqual(reserve(m, { code: "NWX", requestKey: "req-aaaaaaaa" }), { data: null, result: "NWX-0003" });
-  assert.equal(allocate(m, { daemonId: "d1", id: "qitem-4", code: "NWX" }).result, "NWX-0004", "a reserved number is never reissued");
-  assert.match(allocate(m, { daemonId: null, id: "q", code: "NWX" }).error, /daemon id/);
-  assert.match(reserve(m, { code: "NWX", requestKey: "x" }).error, /request key/);
+test("references: the item's own ref: tag (Core's, the same on every surface); a second tag is flagged; nothing else numbers an item", () => {
+  assert.deepEqual(referenceOf("qitem-1", ["ref:NWX-0142"]), { ref: "NWX-0142", source: "tag" });
+  assert.equal(referenceOf("qitem-1", []), null);
+  assert.deepEqual(referenceOf("qitem-1", ["ref:NWX-0142", "ref:NWX-0150"]).conflict, ["NWX-0150"]);
+  assert.equal(referenceOf("qitem-1", ["ref:nope"]), null);
 });
 
 const ED = (o = {}) => JSON.stringify({ schema: "openrig.studio-briefing.v1", id: "2026-11-14-r1", date: "2026-11-14", revision: 1, kind: "daily", title: "Your briefing",
