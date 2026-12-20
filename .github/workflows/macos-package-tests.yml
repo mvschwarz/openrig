@@ -89,6 +89,11 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
+      # Diagnostic branch only: the job's start, for v3's limit that a D4v3 block doesn't start after 80 min of job time.
+      - if: matrix.package == 'cli'
+        name: "Diagnostic: record the job's start time"
+        continue-on-error: true
+        run: date -u +%s | tee "$RUNNER_TEMP/diag-job-start"
       - if: matrix.package == 'none'
         name: Nothing to test for this event
         run: echo "The macOS package suites run for an approval of the pull request's current head; the plan job's summary says why this event didn't."
@@ -122,11 +127,12 @@ jobs:
         run: npm run build
       # Diagnostic branch only (one manual run): the proxy-reset arms for the cli job, scripts/diag/run-arms.sh. They
       # never decide the suite step: the two before it can't fail the job, and the ones after it run whatever it did.
-      - if: always() && matrix.package == 'cli'
+      # v3: the v2 arms (E0 to D4) are switched off with `if: false`; the v3 blocks after D4 run instead.
+      - if: false
         name: "Diagnostic E0: environment record"
         continue-on-error: true
         run: scripts/diag/run-arms.sh e0
-      - if: always() && matrix.package == 'cli'
+      - if: false
         name: "Diagnostic D1: start the process sampler for the suite step"
         continue-on-error: true
         run: scripts/diag/run-arms.sh sampler-start d1
@@ -153,30 +159,104 @@ jobs:
           test "$(command -v ps)" = "$TMPDIR/bin/ps"
           exec npm run test -w "packages/$1"
           SUITE
-      - if: always() && matrix.package == 'cli'
+      - if: false
         name: "Diagnostic D1: stop the process sampler"
         run: scripts/diag/run-arms.sh sampler-stop d1
-      - if: always() && matrix.package == 'cli'
+      - if: false
         name: "Diagnostic D2: the proxy test file alone, 20 consecutive runs"
         run: scripts/diag/run-arms.sh d2
-      - if: always() && matrix.package == 'cli'
+      - if: false
         name: "Diagnostic D3: the independent probe alone"
         run: scripts/diag/run-arms.sh d3
-      - if: always() && matrix.package == 'cli'
+      - if: false
         name: "Diagnostic D3-debug: the probe's DaemonClient arm with NODE_DEBUG"
         run: scripts/diag/run-arms.sh d3-debug
-      - if: always() && matrix.package == 'cli'
+      - if: false
         name: "Diagnostic PC: positive controls for the reset classification"
         run: scripts/diag/run-arms.sh pc
-      - if: always() && matrix.package == 'cli'
+      - if: false
         name: "Diagnostic PC-split: positive controls for the split-process DaemonClient arm"
         run: scripts/diag/run-arms.sh pc-split
-      - if: always() && matrix.package == 'cli'
+      - if: false
         name: "Diagnostic D4: the full cli suite again, with the probe's DaemonClient arm alongside"
         run: scripts/diag/run-arms.sh d4
+      # v3 (one manual run): under the same suite load, the probe's raw-Node client (C3-split) beside its DaemonClient client
+      # (C1-split), on Node 22.24.0 (A) and 22.23.5 (B), in the order A1 B1 A2 B2 on this one VM. An arm whose Node isn't
+      # set up, or a D4v3 that would start after 80 min of job time, reports NOT RUN with the reason. Nothing is retried.
+      - if: always() && matrix.package == 'cli'
+        name: "Diagnostic E0: environment record"
+        run: scripts/diag/run-arms.sh e0
+      - if: always() && matrix.package == 'cli'
+        id: node-a1
+        name: "Diagnostic A1: set up Node 22.24.0"
+        continue-on-error: true
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.24.0
+      - if: always() && matrix.package == 'cli'
+        name: "Diagnostic A1 PC: positive controls for the reset classification, on Node 22.24.0"
+        env:
+          SETUP_NODE_OUTCOME: ${{ steps.node-a1.outcome }}
+        run: scripts/diag/run-arms.sh v3 a1 22.24.0 pc
+      - if: always() && matrix.package == 'cli'
+        name: "Diagnostic A1 PC-split: positive controls for the split-process DaemonClient arm, on Node 22.24.0"
+        env:
+          SETUP_NODE_OUTCOME: ${{ steps.node-a1.outcome }}
+        run: scripts/diag/run-arms.sh v3 a1 22.24.0 pc-split
+      - if: always() && matrix.package == 'cli'
+        name: "Diagnostic A1 D4v3: the full cli suite, with C1-split and C3-split probes in both modes alongside, on Node 22.24.0"
+        env:
+          SETUP_NODE_OUTCOME: ${{ steps.node-a1.outcome }}
+        run: scripts/diag/run-arms.sh v3 a1 22.24.0 d4v3
+      - if: always() && matrix.package == 'cli'
+        id: node-b1
+        name: "Diagnostic B1: set up Node 22.23.5"
+        continue-on-error: true
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.23.5
+      - if: always() && matrix.package == 'cli'
+        name: "Diagnostic B1 PC: positive controls for the reset classification, on Node 22.23.5"
+        env:
+          SETUP_NODE_OUTCOME: ${{ steps.node-b1.outcome }}
+        run: scripts/diag/run-arms.sh v3 b1 22.23.5 pc
+      - if: always() && matrix.package == 'cli'
+        name: "Diagnostic B1 PC-split: positive controls for the split-process DaemonClient arm, on Node 22.23.5"
+        env:
+          SETUP_NODE_OUTCOME: ${{ steps.node-b1.outcome }}
+        run: scripts/diag/run-arms.sh v3 b1 22.23.5 pc-split
+      - if: always() && matrix.package == 'cli'
+        name: "Diagnostic B1 D4v3: the full cli suite, with C1-split and C3-split probes in both modes alongside, on Node 22.23.5"
+        env:
+          SETUP_NODE_OUTCOME: ${{ steps.node-b1.outcome }}
+        run: scripts/diag/run-arms.sh v3 b1 22.23.5 d4v3
+      - if: always() && matrix.package == 'cli'
+        id: node-a2
+        name: "Diagnostic A2: set up Node 22.24.0"
+        continue-on-error: true
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.24.0
+      - if: always() && matrix.package == 'cli'
+        name: "Diagnostic A2 D4v3: the full cli suite, with C1-split and C3-split probes in both modes alongside, on Node 22.24.0"
+        env:
+          SETUP_NODE_OUTCOME: ${{ steps.node-a2.outcome }}
+        run: scripts/diag/run-arms.sh v3 a2 22.24.0 d4v3
+      - if: always() && matrix.package == 'cli'
+        id: node-b2
+        name: "Diagnostic B2: set up Node 22.23.5"
+        continue-on-error: true
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.23.5
+      - if: always() && matrix.package == 'cli'
+        name: "Diagnostic B2 D4v3: the full cli suite, with C1-split and C3-split probes in both modes alongside, on Node 22.23.5"
+        env:
+          SETUP_NODE_OUTCOME: ${{ steps.node-b2.outcome }}
+        run: scripts/diag/run-arms.sh v3 b2 22.23.5 d4v3
       - if: always() && matrix.package == 'cli'
         name: "Diagnostic: summary and file hashes"
-        run: scripts/diag/run-arms.sh summary
+        run: scripts/diag/run-arms.sh summary-v3
       - if: always() && matrix.package == 'cli'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
