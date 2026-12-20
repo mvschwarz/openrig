@@ -26,6 +26,20 @@ const dependency = { kind: "dependency", code: "receiver", seat: "operator-agent
   action: "Keep it running, or choose another receiving agent with `rig config set agents.operator_session <seat>`." };
 const state = { kind: "state", code: "top-level", seat: "orch-lead@team", seats: ["orch-lead@team"], message: "Top-level seats (...): orch-lead@team." };
 
+async function runDoctor(routing: () => Promise<Answer>, json: boolean) {
+  const logs: string[] = [];
+  vi.spyOn(console, "log").mockImplementation((...a) => { logs.push(a.join(" ")); });
+  const origExit = process.exitCode;
+  process.exitCode = undefined;
+  try {
+    await new Command().addCommand(doctorCommand(deps(routing))).parseAsync(["node", "rig", "doctor", ...(json ? ["--json"] : [])]);
+    return { text: logs.join("\n"), exitCode: process.exitCode };
+  } finally {
+    process.exitCode = origExit;
+    vi.restoreAllMocks();
+  }
+}
+
 afterEach(() => { vi.restoreAllMocks(); });
 
 describe("routing_dependencies", () => {
@@ -43,7 +57,18 @@ describe("routing_dependencies", () => {
     const partial = await buildRoutingDependenciesCheck(deps(answer({ scope: "host", findings: [], unavailable: ["open rows"] })));
     expect(partial.status).toBe("warn");
     expect(partial.message).toContain("Not checked: open rows.");
+    expect(partial.message).toContain("sections that could be read");
+    expect(partial.message).not.toContain("Nothing here depends");
     expect(partial).not.toHaveProperty("findings");
+    const partialJson = await runDoctor(answer({ scope: "host", findings: [], unavailable: ["open rows"] }), true);
+    const parsed = JSON.parse(partialJson.text).checks.find((c: { name: string }) => c.name === "routing_dependencies");
+    expect(parsed.status).toBe("warn");
+    expect(parsed.message).toContain("Not checked: open rows.");
+    expect(parsed.message).not.toContain("Nothing here depends");
+    const partialHuman = await runDoctor(answer({ scope: "host", findings: [], unavailable: ["open rows"] }), false);
+    expect(partialHuman.text).toContain("[WARN] routing_dependencies:");
+    expect(partialHuman.text).toContain("Not checked: open rows.");
+    expect(partialHuman.text).not.toContain("Nothing here depends");
   });
 
   it.each([
@@ -61,26 +86,13 @@ describe("routing_dependencies", () => {
   });
 
   it("rig doctor prints the lines under the check and its health and exit code don't depend on them", async () => {
-    const run = async (routing: () => Promise<Answer>, json: boolean) => {
-      const logs: string[] = [];
-      vi.spyOn(console, "log").mockImplementation((...a) => { logs.push(a.join(" ")); });
-      const origExit = process.exitCode;
-      process.exitCode = undefined;
-      try {
-        await new Command().addCommand(doctorCommand(deps(routing))).parseAsync(["node", "rig", "doctor", ...(json ? ["--json"] : [])]);
-        return { text: logs.join("\n"), exitCode: process.exitCode };
-      } finally {
-        process.exitCode = origExit;
-        vi.restoreAllMocks();
-      }
-    };
-    const none = await run(answer({ error: "not found" }, 404), true);
-    const some = await run(answer({ scope: "host", findings: [dependency], unavailable: [] }), true);
+    const none = await runDoctor(answer({ error: "not found" }, 404), true);
+    const some = await runDoctor(answer({ scope: "host", findings: [dependency], unavailable: [] }), true);
     expect(JSON.parse(some.text).healthy).toBe(JSON.parse(none.text).healthy);
     expect(some.exitCode).toBe(none.exitCode);
     const parsed = JSON.parse(some.text).checks.find((c: { name: string }) => c.name === "routing_dependencies");
     expect(parsed).toMatchObject({ status: "warn", findings: [dependency] });
-    const human = await run(answer({ scope: "host", findings: [dependency], unavailable: [] }), false);
+    const human = await runDoctor(answer({ scope: "host", findings: [dependency], unavailable: [] }), false);
     expect(human.text).toContain("[WARN] routing_dependencies: 1 routing dependency");
     expect(human.text).toContain(`       ${dependency.message}`);
     expect(human.text).toContain(`         Possible action: ${dependency.action}`);

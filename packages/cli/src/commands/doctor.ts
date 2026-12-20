@@ -871,7 +871,9 @@ export async function buildRoutingDependenciesCheck(deps: DoctorDeps): Promise<D
     status: dependencies || unavailable.length ? "warn" : "pass",
     message: (dependencies
       ? `${dependencies} routing ${dependencies === 1 ? "dependency" : "dependencies"} on stopped seats, or escalations with no single owner (report only; nothing was changed).`
-      : "Nothing here depends on a stopped seat, and every seat's escalation has an owner or is top-level.") + incomplete,
+      : unavailable.length
+        ? "No routing dependencies were found in the sections that could be read; the sections named below were not checked."
+        : "Nothing here depends on a stopped seat, and every seat's escalation has an owner or is top-level.") + incomplete,
     ...(dependencies ? {
       reason: "Rows, the receiving agent and escalations that name a stopped seat wait for it. Intentionally stopped seats are reported too when something still depends on them.",
       fix: "Each line below names a possible action; which one fits is your call.",
