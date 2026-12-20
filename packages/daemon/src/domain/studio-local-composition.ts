@@ -221,7 +221,8 @@ export function localStudioComposition(options: LocalStudioCompositionOptions) {
     // marker can't be relied on (a TCP forward, a tailscaled before 1.72 or of unknown version).
     ...(served.funnel ? { funnel: served.funnel } : {}),
     // Studio UI's preview slots: each slot's loopback origin first, then the owner's Serve address for it (never a funneled one). `origin` stays for a Studio UI that reads only that one (before previews.slots[].origins).
-    previews: { slots: previewSlotPorts(options.uiPort).map((port) => {
+    // An environment file's previews names the slot ports itself; without one, Core places them beside the UI port.
+    previews: { slots: (options.environmentFile?.previews ?? previewSlotPorts(options.uiPort)).map((port) => {
       const local = `http://127.0.0.1:${port}`;
       return { port, origin: local, origins: [local, ...admitted(served.slots?.[port] ?? { origins: [], publicOrigins: [] })] };
     }) },

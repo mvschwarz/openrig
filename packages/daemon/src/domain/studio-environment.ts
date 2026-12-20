@@ -16,6 +16,9 @@ export interface StudioEnvironment {
   port?: number;
   /** Extra https origins the UI accepts as Host and Origin, each exactly `https://host[:port]`. */
   origins: string[];
+  /** The UI's preview slot ports (1 to 8, each from 1024 to 65535, distinct and not the UI's own port): stable loopback listeners, one
+   *  per open preview, in place of the ones Core places beside the UI port. Absent, Core places them as without a file. */
+  previews?: number[];
   /** Passed into the UI's config as the UI reads them (host.mjs accountLink, machinePageOf, network). Behind a door the shell
    *  Terminal is always off (environmentFileUiConfig), so there's no setting for it. */
   account?: { url: string; workspace?: string };
@@ -23,7 +26,7 @@ export interface StudioEnvironment {
   network?: false | { module: string; binding?: string };
 }
 
-export const STUDIO_ENVIRONMENT_KEYS = ["door", "port", "origins", "account", "machinePage", "network"] as const;
+export const STUDIO_ENVIRONMENT_KEYS = ["door", "port", "origins", "previews", "account", "machinePage", "network"] as const;
 const MAX_FILE_BYTES = 64 * 1024;
 const UNSET = 'rig config set studio.environment_file ""';
 
@@ -98,6 +101,14 @@ export async function readStudioEnvironment(file: string, { uid = process.getuid
       if (!origin) throw off(`has an origin that isn't exactly https://host[:port] (${JSON.stringify(o)})`);
       if (!env.origins.includes(origin)) env.origins.push(origin);
     }
+  }
+  if (raw.previews !== undefined) {
+    const ports = raw.previews;
+    const port = (p: unknown) => Number.isInteger(p) && (p as number) >= 1024 && (p as number) <= 65535;
+    if (!Array.isArray(ports) || ports.length < 1 || ports.length > 8 || !ports.every(port)) throw off("has previews that aren't a list of 1 to 8 ports, each a whole number from 1024 to 65535");
+    if (new Set(ports).size !== ports.length) throw off("lists a preview port more than once");
+    if (env.port !== undefined && ports.includes(env.port)) throw off(`lists the UI's own port ${env.port} among its previews`);
+    env.previews = [...ports] as number[];
   }
   if (raw.account !== undefined) {
     const a = raw.account;
