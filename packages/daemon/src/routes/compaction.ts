@@ -222,15 +222,19 @@ export function compactionRoutes(opts?: { bearerToken?: string | null; home?: st
     const body = await c.req.json<{ session?: string }>().catch(() => ({} as { session?: string }));
     if (!body.session) return c.json({ ok: false, error: "Missing required field: session" }, 400);
     const db = c.get("db" as never) as Database.Database | undefined;
-    const seat = db ? resolveSeatNode(db, body.session) : undefined;
-    const resolved = await transport.resolveSessions({ session: seat?.sessionName ?? body.session });
+    // The enforcer keeps a seat's attempts under its physical session name, as the context monitor polls it: resolve that name
+    // first, as /rearm does, so a cancel under the seat's alias ends that seat's attempt instead of answering ok for nothing.
+    const physical = db ? physicalSessionName(db, body.session) : body.session;
+    const seat = db ? resolveSeatNode(db, physical) : undefined;
+    const session = seat?.sessionName ?? physical;
+    const resolved = await transport.resolveSessions({ session });
     if (!resolved.ok) return c.json({ ok: false, error: resolved.error }, resolved.code === "ambiguous" ? 409 : 404);
     if (seat?.node.runtime === "pi") return c.json({ ok: false, session: body.session, runtime: "pi", reason: "runtime_filter" }, 422);
     if (!enforcer) return c.json({ ok: false, reason: "compaction_unavailable" }, 503);
     // #5053: pick the seat's record up first, as a state read does, so a cancel right after a restart ends the late-report
     // watch that record keeps instead of leaving it for the next poll to bring back.
-    if (seat) enforcer.recoverSeat({ sessionName: body.session, cwd: seat.node.cwd, runtime: seat.node.runtime });
-    const preparation = enforcer.cancelPreparation(body.session);
+    if (seat) enforcer.recoverSeat({ sessionName: session, cwd: seat.node.cwd, runtime: seat.node.runtime });
+    const preparation = enforcer.cancelPreparation(session);
     return c.json({ ok: true, session: body.session, preparation,
       ...(preparation ? { compact: compactResultText(preparation.compact) } : {}),
       guidance: "Managed preparation and pending restore/audit are disarmed. Cancellation sent no input. It cannot undo a submitted /compact or confirm whether it ran. No restore request follows cancellation: check the pane before retrying. If it compacted or you cannot tell, send a normal restore request naming preparation.mapPath from --state (or the unconfirmedCompaction.mapPath kept from --state before cancelling), asking it to skip reading if it did not compact; a retry would compact it again. An explicit retry still requires the live pane to be idle.",

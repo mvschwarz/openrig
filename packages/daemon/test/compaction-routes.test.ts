@@ -525,6 +525,29 @@ describe("compaction routes — POST /api/compaction/trigger", () => {
     expect(recover.mock.invocationCallOrder[0]).toBeLessThan(cancelled.mock.invocationCallOrder[0]!);
   });
 
+  // Red before: the route cancelled under the seat's address, while the attempt is kept under its physical session name (the
+  // context monitor's), so it answered ok and the attempt went on.
+  it("cancel by a seat's address ends the attempt kept under its physical session name", async () => {
+    const rig = rigRepo.createRig("my-rig");
+    const node = rigRepo.addNode(rig.id, "dev.impl", { role: "worker", runtime: "claude-code" });
+    const s = sessionRegistry.registerSession(node.id, "phys-dev-tmux", "initial", null, { keptBoundName: true });
+    sessionRegistry.updateStatus(s.id, "running");
+    sessionRegistry.updateBinding(node.id, { tmuxSession: "phys-dev-tmux" });
+    const { app, sentTexts, enforcer } = buildApp({ completeMap: false });
+    await enforcer.maybeAutoCompact({ sessionName: "phys-dev-tmux", runtime: "claude-code", usedPercentage: 90 });
+    expect(enforcer.getPreparationState("phys-dev-tmux")).not.toBeNull();
+    const cancelled = vi.spyOn(enforcer, "cancelPreparation");
+    const cancel = await app.request("/api/compaction/cancel", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session: "dev-impl@my-rig" }),
+    });
+    expect(cancel.status).toBe(200);
+    expect(cancelled).toHaveBeenCalledWith("phys-dev-tmux");
+    expect((await cancel.json()).preparation).toMatchObject({ status: "stopped", reason: "preparation_cancelled" });
+    expect(enforcer.getPreparationState("phys-dev-tmux")).toMatchObject({ status: "stopped", reason: "preparation_cancelled" });
+    expect(sentTexts.filter(t => t.startsWith("/compact"))).toHaveLength(0);
+  });
+
   it("skip-map and cancel preserve bearer authorization and reject malformed opt-in", async () => {
     seed();
     const { app, sentTexts } = buildApp({ bearerToken: "fixture-token" });

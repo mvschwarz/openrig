@@ -6,7 +6,7 @@ import {mkdirSync, writeFileSync, rmSync, mkdtempSync, readFileSync} from 'node:
 import {tmpdir} from 'node:os';
 import {join, dirname} from 'node:path';
 import {randomUUID} from 'node:crypto';
-import {ClaudeCompactionEnforcer, COMPACT_SIGNAL_WAIT_MS_DEFAULT, POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT, buildPostCompactTurnBoundaryPrompt, type CompactSignal} from '../src/domain/claude-compaction-enforcer.js';
+import {ClaudeCompactionEnforcer, COMPACT_SIGNAL_WAIT_MS_DEFAULT, POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT, RESTART_RECOVERY_WINDOW_MS_DEFAULT, buildPostCompactTurnBoundaryPrompt, type CompactSignal} from '../src/domain/claude-compaction-enforcer.js';
 import {SessionTransport} from '../src/domain/session-transport.js';
 import {SeatDeliveryGuard} from '../src/domain/seat-delivery-guard.js';
 
@@ -111,6 +111,13 @@ it.each([false, true])('a cancel of an attempt held while the occupant could not
   for (let i = 0; i < 6; i++) await tick(e);
   expect(sequences(f)).toEqual({boundaries: 0, restores: 0, audits: 0});
   expect(f.writes.filter((t) => !t.startsWith('/compact') && !t.includes('restore map'))).toEqual([]);
+  // And no automatic preparation follows the cancel. Red before (restart=true): the restart dropped the stop, so a high sample
+  // sent a new preparation request.
+  f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT * 3);
+  const sent = f.writes.length;
+  await e.maybeAutoCompact(conv);
+  expect(f.writes.length).toBe(sent);
+  expect(e.getPreparationState(seat)).toMatchObject({status: 'stopped', reason: 'compaction_cancelled'});
 });
 
 it('a restart right after the first durable write of the end keeps the notice, the retry spacing and the late restore', async () => {
@@ -385,4 +392,76 @@ it.each([false, true])('a restart keeps an older watch when a later attempt\'s /
   report(f);
   for (let i = 0; i < 3; i++) await tick(restarted);
   expect(sequences(f)).toEqual({boundaries: 0, restores: 0, audits: 0});
+});
+
+// Red before: the cancelled stop lived only in memory, so after a restart the first high sample sent a new preparation request.
+// No elapsed time undoes it, the recovery window included; an explicit request still replaces it.
+it.each([
+  ['a cancel of its late watch', false, false],
+  ['a cancel of its late watch, after the recovery window', false, true],
+  ['a cancel of the sent /compact', true, false],
+])('%s still holds back automatic preparation after a restart', async (_case, whileSent, late) => {
+  const f = fixture();
+  const e = whileSent ? await compact(f) : await ended(f);
+  e.cancelPreparation(seat);
+  if (whileSent) expect(recordOf(e)).toMatchObject({phase: 'ended', reason: 'compaction_cancelled', compactSending: true});
+  f.advance(late ? RESTART_RECOVERY_WINDOW_MS_DEFAULT + 60_000 : POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT * 3);
+  const restarted = f.daemon();
+  const sent = f.writes.length;
+  await restarted.maybeAutoCompact(conv);
+  expect(f.writes.length).toBe(sent);
+  expect(restarted.getPreparationState(seat)).toMatchObject({status: 'stopped', reason: 'compaction_cancelled'});
+  const retry = restarted.startManualCompact(conv, {operatorInitiated: true});
+  expect(retry).toHaveProperty('attemptId');
+  if ('completion' in retry) await retry.completion;
+  expect(f.writes.length).toBeGreaterThan(sent);
+});
+
+// The same occupant read only after the restart still holds the cancel; another occupant, read then or at the restart, isn't
+// bound by it.
+it.each([
+  ['the same occupant, unreadable at the restart', null, 'generation-one', true],
+  ['another occupant, unreadable at the restart', null, 'generation-two', false],
+  ['another occupant at the restart', 'generation-two', 'generation-two', false],
+])('a cancel across a restart, %s', async (_case, atRestart, after, holds) => {
+  const f = fixture(); const e = await ended(f);
+  e.cancelPreparation(seat);
+  f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT * 3);
+  f.generation(atRestart);
+  const sent = f.writes.length;
+  const restarted = f.daemon();
+  await restarted.maybeAutoCompact(conv);
+  f.generation(after);
+  f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT * 3);
+  await restarted.maybeAutoCompact(conv);
+  expect(f.writes.length > sent).toBe(!holds);
+  if (holds) expect(restarted.getPreparationState(seat)).toMatchObject({status: 'stopped', reason: 'compaction_cancelled'});
+});
+
+// Red before: the restart scan took the record written last as the newest, so a transcript path written to the older watch's
+// record made that ended attempt outrank the newer one still preparing, which was then not recovered.
+it('a restart keeps the newer preparing attempt after a write to the older watch\'s record, and the older watch beside it', async () => {
+  const f = fixture(); const e = f.daemon();
+  const noPath = {...conv, transcriptPath: undefined};
+  await e.maybeAutoCompact(noPath); const older = completeMap(e); await e.maybeAutoCompact(noPath);
+  expect(compacts(f)).toHaveLength(1);
+  const olderFile = join(dirname(older.mapPath), 'COMPACTION-STATE.json');
+  f.advance(COMPACT_SIGNAL_WAIT_MS_DEFAULT); await tick(e);
+  expect(JSON.parse(readFileSync(olderFile, 'utf8'))).toMatchObject({phase: 'ended', reason: 'no_compact_boundary'});
+  f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT * 3);
+  await e.maybeAutoCompact(noPath);
+  const newer = e.getPreparationState(seat)!;
+  expect(newer).toMatchObject({mode: 'automatic', status: 'waiting'});
+  expect(newer.attemptId).not.toBe(older.attemptId);
+  const newerFile = join(dirname(newer.mapPath), 'COMPACTION-STATE.json');
+  // The seat's transcript path reaches the older watch, whose /compact carried none: its record is written last.
+  f.advance(1_000);
+  (e as any).noteTranscriptPath({sessionName: seat, transcriptPath: conv.transcriptPath});
+  const olderRecord = JSON.parse(readFileSync(olderFile, 'utf8')), newerRecord = JSON.parse(readFileSync(newerFile, 'utf8'));
+  expect(olderRecord.compactTranscriptPath).toBe(conv.transcriptPath);
+  expect(olderRecord.updatedAt).toBeGreaterThan(newerRecord.updatedAt);
+  expect(olderRecord.startedAt).toBeLessThan(newerRecord.startedAt);
+  const restarted = f.daemon(); await tick(restarted);
+  expect(restarted.getPreparationState(seat)).toMatchObject({attemptId: newer.attemptId, mode: 'automatic'});
+  expect(restarted.getUnconfirmedCompaction(seat)).toMatchObject({attemptId: older.attemptId, reason: 'no_compact_boundary'});
 });

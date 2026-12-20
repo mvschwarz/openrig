@@ -979,6 +979,19 @@ const RECORD_PHASES = new Set(["preparing", "turn_boundary", "restore_prompt", "
  *  the stage as `ended` without `endedAt` (only a stop writes it) and keeps `compactSending`, which a known-unsent write
  *  removes. A stop while a write is under way does write `endedAt`, so its unknown result keeps the older watch, as does a
  *  record marked uncertain (a lost result, or a write a restart found under way). */
+/** An operator's cancel of an attempt whose /compact was sent: a cancel of its late watch, or of the sent /compact itself. */
+function cancelledAfterCompact(record: CompactionRecord): boolean {
+  return record.phase === "ended" && record.reason === "compaction_cancelled" && compactSubmittedIn(record);
+}
+
+/** Which of two attempt records began later: by `startedAt` when both record it, else by `updatedAt` (older records have no
+ *  start). A later write to an older attempt's record, such as its late watch taking a transcript path, never makes it the newer. */
+function startedLater(a: CompactionRecord, b: CompactionRecord): boolean {
+  const start = (r: CompactionRecord) => (typeof r.startedAt === "number" && Number.isFinite(r.startedAt) ? r.startedAt : undefined);
+  const sa = start(a), sb = start(b);
+  return sa !== undefined && sb !== undefined ? sa > sb : a.updatedAt > b.updatedAt;
+}
+
 function compactSubmittedIn(record: CompactionRecord): boolean {
   if (record.compactSubmitted === true) return true;
   if (record.uncertainCompact) return false;
@@ -2742,7 +2755,18 @@ export class ClaudeCompactionEnforcer {
     const live = this.liveGeneration(session);
     if (live === null) return;
     this.deferredUnconfirmed.delete(session);
-    if (live === held.record.occupantGeneration) this.recoverUnconfirmed(session, held);
+    if (live !== held.record.occupantGeneration) return;
+    if (cancelledAfterCompact(held.record)) this.holdCancelledAttempt(session, held.record);
+    else this.recoverUnconfirmed(session, held);
+  }
+
+  /** A cancel of an attempt whose /compact was sent, read back from its record: the stopped, cancelled attempt that holds back
+   *  automatic preparation, as cancelPreparation leaves it in memory. It replaces only an attempt that stopped before sending
+   *  anything; an explicit request (startManualCompact) still replaces it under its normal checks. */
+  private holdCancelledAttempt(session: string, record: CompactionRecord): void {
+    const existing = this.pendingPreCompactPrep.get(session);
+    if (existing && !stoppedBeforeSending(existing)) return;
+    this.pendingPreCompactPrep.set(session, cancelledUnconfirmedAttempt(record, this.now()));
   }
 
   /** The report that belongs to this wait: from the same occupant generation the /compact went to (a report with no
@@ -3082,7 +3106,7 @@ export class ClaudeCompactionEnforcer {
         const record = readCompactionRecord(file);
         if (!record || record.session !== session || record.attemptId !== entry) continue;
         seen.push(record);
-        if (!newest || record.updatedAt > newest.record.updatedAt) newest = { file, record };
+        if (!newest || startedLater(record, newest.record)) newest = { file, record };
         if (record.phase === "ended" && record.reason === "no_compact_boundary" && record.lateSignalWatchUntil !== undefined
           && this.now() < record.lateSignalWatchUntil && (!owedWatch || record.updatedAt > owedWatch.record.updatedAt)) owedWatch = { file, record };
       }
@@ -3136,6 +3160,13 @@ export class ClaudeCompactionEnforcer {
         if (live === record.occupantGeneration) this.recoverUnconfirmed(session, newest);
         // #5053: an occupant that can't be read yet is not a replacement (that returned above): keep the attempt
         // until a poll reads it.
+        else if (live === null) this.deferredUnconfirmed.set(session, newest);
+      }
+      // An operator's cancel of a /compact that was sent stays a stop on automatic preparation across a restart, as in memory,
+      // with no time limit: only an explicit request replaces it. For this occupant it's put back now; one that can't be read
+      // yet is held, as above, and another occupant isn't bound by it.
+      if (cancelledAfterCompact(record) && record.occupantGeneration !== null) {
+        if (live === record.occupantGeneration) this.holdCancelledAttempt(session, record);
         else if (live === null) this.deferredUnconfirmed.set(session, newest);
       }
       if (record.occupantGeneration !== null && live === record.occupantGeneration
