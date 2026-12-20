@@ -31,10 +31,10 @@ interface ActiveEnvelope {
 }
 
 interface Announcement {
-  event: RigEvent;
   /** Its seq when stored. A savepoint that rolls back gives the seq to a later event, so the seq alone proves nothing. */
   seq: number;
-  /** The payload as stored: with the seq, what the log must still hold for the announcement to have survived. */
+  /** The payload as stored: with the seq, what the log must still hold for the announcement to have survived. Also
+   *  what a recovery stores again: the caller's object may have changed since, and a commit would have kept this. */
   payload: string;
 }
 
@@ -83,7 +83,7 @@ export class EventBus {
     const persisted = this.persistWithinTransaction(event);
     if (envelope) {
       this.registerPersistedWithinActiveEnvelope(persisted);
-      envelope.announced.push({ event, seq: persisted.seq, payload: JSON.stringify(event) });
+      envelope.announced.push({ seq: persisted.seq, payload: JSON.stringify(event) });
       return persisted;
     }
     this.notifySubscribers(persisted);
@@ -235,9 +235,9 @@ export class EventBus {
   /** Store and deliver again, each on its own and in emission order, the emit() events a rollback took back. A failure
    *  is logged, never thrown over the caller's own result or error. */
   private announceAgain(taken: readonly Announcement[]): void {
-    for (const { event } of taken) {
+    for (const { payload } of taken) {
       try {
-        this.emit(event);
+        this.emit(JSON.parse(payload) as RigEvent);
       } catch (err) {
         console.error("EventBus: an announcement a rollback took back could not be stored again:", err);
       }

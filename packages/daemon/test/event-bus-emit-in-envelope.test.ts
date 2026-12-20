@@ -158,6 +158,42 @@ describe("EventBus.emit inside a notify envelope", () => {
     expect(spy).toHaveBeenCalledWith(expect.stringContaining("could not be stored again"), expect.any(Error));
     spy.mockRestore();
   });
+
+  describe("an event object its caller changes after emitting it", () => {
+    let names: string[];
+    beforeEach(() => {
+      names = [];
+      bus.subscribe((event) => { if (event.type === "view.changed") names.push((event as { viewName: string }).viewName); });
+    });
+    const storedNames = () => stored("view.changed").map((r) => r.payload.viewName);
+    const emitTwiceChangingBetween = () => {
+      const event = view("a") as { viewName: string } & RigEvent;
+      bus.emit(event);
+      event.viewName = "b";
+      bus.emit(event);
+    };
+
+    it("commits what each emit held: a, then b", () => {
+      bus.withNotifyEnvelope(() => { emitTwiceChangingBetween(); });
+      expect(storedNames()).toEqual(["a", "b"]);
+      expect(names).toEqual(["a", "b"]);
+    });
+
+    it("recovers the same a, then b, when the envelope rolls back", () => {
+      expect(() => bus.withNotifyEnvelope(() => { emitTwiceChangingBetween(); throw new Error("writer failed"); }))
+        .toThrow("writer failed");
+      expect(storedNames()).toEqual(["a", "b"]);
+      expect(names).toEqual(["a", "b"]);
+    });
+
+    it("recovers the same a, then b, when a caught savepoint inside a committed envelope rolls back", () => {
+      bus.withNotifyEnvelope(() => {
+        try { db.transaction(() => { emitTwiceChangingBetween(); throw new Error("staging failed"); })(); } catch { /* caught */ }
+      });
+      expect(storedNames()).toEqual(["a", "b"]);
+      expect(names).toEqual(["a", "b"]);
+    });
+  });
 });
 
 describe("a queue create whose wake staging observes a seat's activity change", () => {
