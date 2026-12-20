@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
@@ -126,9 +126,9 @@ describe("the running Codex observation home", () => {
   function running() {
     const d = db({ members: { a: { CODEX_HOME: "/next-launch" } } });
     d.exec(`CREATE TABLE sessions(id TEXT, node_id TEXT, session_name TEXT, status TEXT);
-      CREATE TABLE bindings(node_id TEXT, tmux_session TEXT, tmux_pane TEXT);
+      CREATE TABLE bindings(node_id TEXT, tmux_session TEXT, tmux_pane TEXT, id TEXT, updated_at TEXT);
       INSERT INTO sessions VALUES ('session', 'a', 'seat@rig', 'running');
-      INSERT INTO bindings VALUES ('a', 'seat@rig', '%1');`);
+      INSERT INTO bindings VALUES ('a', 'seat@rig', '%1', 'binding', 'first');`);
     return d;
   }
 
@@ -140,6 +140,39 @@ describe("the running Codex observation home", () => {
       readHome: async pid => { expect(pid).toBe(42); return "/running"; },
     })).toEqual({ kind: "home", home: "/running" });
     expect(targets).toEqual(["%1", "%1"]);
+  });
+
+  it.each(["process", "binding", "session"])("reuses a home only for a verified unchanged identity, then recaptures after %s replacement", async changed => {
+    const d = running();
+    let fingerprint = "42:original", actualHome = "/running";
+    const readHome = vi.fn(async () => actualHome);
+    const observe = vi.fn(async () => ({ pid: 42, fingerprint }));
+    const io = { observe, readHome, cache: new Map<string, { identity: string; home: string }>() };
+    expect(await codexObservationHomeForSession(d, "seat@rig", io)).toEqual({ kind: "home", home: "/running" });
+    d.exec(`UPDATE nodes SET env_json = '{"CODEX_HOME":"/copied-next-home"}'`);
+    expect(await codexObservationHomeForSession(d, "seat@rig", io)).toEqual({ kind: "home", home: "/running" });
+    expect(readHome).toHaveBeenCalledTimes(1);
+    expect(observe).toHaveBeenCalledTimes(4);
+    actualHome = "/replacement";
+    if (changed === "process") fingerprint = "42:reused";
+    if (changed === "binding") d.exec("UPDATE bindings SET updated_at = 'changed'");
+    if (changed === "session") d.exec("INSERT INTO sessions VALUES ('replacement', 'a', 'seat@rig', 'running')");
+    expect(await codexObservationHomeForSession(d, "seat@rig", io)).toEqual({ kind: "home", home: "/replacement" });
+    expect(readHome).toHaveBeenCalledTimes(2);
+  });
+
+  it("a failed post-check evicts the cached home, even if the old identity returns", async () => {
+    const d = running();
+    let invalid = false;
+    const readHome = vi.fn(async () => "/running");
+    const io = { cache: new Map<string, { identity: string; home: string }>(), readHome,
+      observe: async (_target: string, fresh?: boolean) => ({ pid: 42, fingerprint: invalid && fresh ? "42:replacement" : "42:original" }) };
+    await codexObservationHomeForSession(d, "seat@rig", io);
+    invalid = true;
+    expect(await codexObservationHomeForSession(d, "seat@rig", io)).toEqual({ kind: "unknown" });
+    invalid = false;
+    await codexObservationHomeForSession(d, "seat@rig", io);
+    expect(readHome).toHaveBeenCalledTimes(2);
   });
 
   it.each(["process", "binding", "session", "missing home"])("does not select a home after a changed %s observation", async changed => {
@@ -161,7 +194,7 @@ describe("the running Codex observation home", () => {
     const d = running(); d.exec("UPDATE sessions SET status = 'exited'");
     expect(await codexObservationHomeForSession(d, "seat@rig", {
       observe: async () => { throw new Error("must not probe"); }, readHome: async () => { throw new Error("must not read"); },
-    })).toEqual({ kind: "home", home: "/next-launch" });
+    })).toEqual({ kind: "stopped", home: "/next-launch" });
   });
 
   it("returns unknown for an unregistered session instead of selecting the daemon's default", async () => {

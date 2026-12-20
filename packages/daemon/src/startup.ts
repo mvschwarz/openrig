@@ -13,7 +13,7 @@ import { EnvironmentStartup } from "./domain/environment-startup.js";
 import { EnvironmentPlatform } from "./domain/environment-platform.js";
 import { OpenShellDriver } from "./adapters/openshell-driver.js";
 import { isBoundTerminalSeat } from "./domain/terminal-seat.js";
-import { seatRuntimeHomeBySession, codexObservationHomeForSession, seatAccountHome, effectiveRuntimeHome, type HomeRuntime } from "./domain/seat-runtime-home.js";
+import { seatRuntimeHomeBySession, codexObservationHomeForSession, seatAccountHome, effectiveRuntimeHome, type HomeRuntime, type CodexObservationHomeCache } from "./domain/seat-runtime-home.js";
 import { recheckHeldNotices, recordedRecoveryInability, reportPreparationFailure, reportRestoreDeliveryFailure, reportRestoreUptakeUnknown, seatNameCarried, settleCompactionNotices, wireCompactionNoticeSeatRemoval } from "./domain/compaction-restore-notice.js";
 import { readPlatformEnv } from "./domain/platform-env.js";
 import { ClaudeTokenUsage, claudeTokenUsageReader } from "./domain/provider/claude-token-usage.js";
@@ -1449,6 +1449,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   } });
   // Readiness and model readers share one bounded census, not one OS spawn per seat.
   const { ProcessCensus: ModelProcessCensus } = await import("./domain/process-census.js");
+  // The running-home proof also consumes this census outside a poll. It needs the foreground process fields
+  // (pgid/tpgid and executable/argv) the resume-metadata lister projects away, and fresh rechecks must stay strict.
   const modelCensus = new ModelProcessCensus({ list: opts => listNativeProcessesOrThrow(opts) });
   // OPR.0.4.6.PI1 — the RPC-first Pi adapter (runner-in-a-pane). Same fsOps
   // shape as the Codex adapter; seat isolation roots under piStateRoot.
@@ -1861,6 +1863,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // adoption-boundary capture (ClaimService) and FR-4 snapshot null-fill (refresher).
   // Also threaded through WhoamiService + routes below (same single instance).
   const { ContextUsageStore } = await import("./domain/context-usage-store.js");
+  const codexObservationHomes: CodexObservationHomeCache = new Map();
   const contextUsageStore = new ContextUsageStore(db, {
     stateDir: OPENRIG_HOME,
     runnerObservations: agentActivityStore,
@@ -1870,6 +1873,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       // can reuse a table while every post-capture recheck still starts a later observation.
       const listProcesses = pass?.lister(defaultListProcessesOrThrow);
       return codexObservationHomeForSession(db, sessionName, {
+        cache: codexObservationHomes,
         observe: async (target, fresh) => {
           const observed = await observeCodexPaneProcess({ target, tmux: tmuxAdapter,
             listProcesses: listProcesses ?? (() => fresh ? modelCensus.listFresh() : modelCensus.list()) });

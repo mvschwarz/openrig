@@ -87,7 +87,8 @@ it("the composed context poll shares fresh process tables with readiness, and ev
     expect(list).toHaveBeenCalledTimes(7);
     expect(list.mock.calls.every(([options]) => options?.fresh === true)).toBe(true);
     await daemon.contextMonitor.pollOnce();
-    expect(captures).toEqual([1, 3, 5, 8, 10, 12]);
+    expect(captures).toEqual([1, 3, 5]);
+    expect(homes).toHaveBeenCalledTimes(3);
     expect(list).toHaveBeenCalledTimes(14);
   } finally { await closeComposedDaemon(daemon); }
 }, 60000);

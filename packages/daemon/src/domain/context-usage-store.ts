@@ -108,7 +108,8 @@ interface CodexTokenCountEvent {
 const CODEX_STATE_PATHS_TTL_MS = 5_000;
 /** A kept connection nobody has read for this long is closed by a later thread lookup, even when its selected home
  *  has no database left. The sweep runs at most once per CODEX_STATE_PATHS_TTL_MS. With no later lookup, unused
- *  connections stay open until the process exits. A seat read on every poll keeps its connection. */
+ *  connections stay open until the process exits. Running seats retain readers; stopped-seat observations use
+ *  short-lived reads and release the seat's earlier claims. */
 const CODEX_STATE_READER_IDLE_MS = 120_000;
 interface CodexStateReader {
   dev: number;
@@ -116,7 +117,9 @@ interface CodexStateReader {
   db: Database.Database;
   select: Database.Statement;
   used: number;
+  sessions: Set<string>;
 }
+type CodexReaderUse = { kind: "cached"; session?: string } | { kind: "short-lived" };
 
 export class ContextUsageStore {
   readonly db: Database.Database;
@@ -212,10 +215,11 @@ export class ContextUsageStore {
     return this.readCodexInHome(input, seatRuntimeHomeBySession(this.db, input.sessionName, "codex"));
   }
 
-  private readCodexInHome(input: { threadId: string | null | undefined; sessionName: string }, home?: string): ContextUsage {
+  private readCodexInHome(input: { threadId: string | null | undefined; sessionName: string }, home?: string,
+    use: CodexReaderUse = { kind: "cached", session: input.sessionName }): ContextUsage {
     const threadId = input.threadId?.trim();
     if (!threadId) return this.unknownUsage("no_data");
-    const thread = this.readCodexThread(threadId, home);
+    const thread = this.readCodexThread(threadId, home, use);
     if (!thread?.rollout_path) return this.unknownUsage("no_data");
 
     const tokenEvent = this.readLatestCodexTokenCount(thread.rollout_path);
@@ -235,7 +239,9 @@ export class ContextUsageStore {
     if (!input.threadId?.trim()) return this.unknownUsage("no_data");
     if (!this.resolveCodexObservationHome) return this.readCodexAndNormalize(input);
     const selected = await this.resolveCodexObservationHome(input.sessionName, pass);
-    return selected.kind === "home" ? this.readCodexInHome(input, selected.home) : this.unknownUsage("no_data");
+    if (selected.kind !== "home") this.releaseCodexSessionReaders(input.sessionName);
+    return selected.kind === "unknown" ? this.unknownUsage("no_data") : this.readCodexInHome(input, selected.home,
+      selected.kind === "stopped" ? { kind: "short-lived" } : { kind: "cached", session: input.sessionName });
   }
 
   async readObservedCodexTranscriptPathForSession(threadId: string | null | undefined, sessionName: string): Promise<string | null> {
@@ -243,7 +249,9 @@ export class ContextUsageStore {
     if (!threadId) return null;
     if (!this.resolveCodexObservationHome) return this.readCodexTranscriptPathForSession(threadId, sessionName);
     const selected = await this.resolveCodexObservationHome(sessionName);
-    return selected.kind === "home" ? this.readCodexTranscriptPath(threadId, selected.home) : null;
+    if (selected.kind !== "home") this.releaseCodexSessionReaders(sessionName);
+    return selected.kind === "unknown" ? null : this.readCodexThread(threadId, selected.home,
+      selected.kind === "stopped" ? { kind: "short-lived" } : { kind: "cached", session: sessionName })?.rollout_path ?? null;
   }
 
   /** Read a Pi seat's own spend from the usage entries its runner already posts, and normalize it. Pi posts no
@@ -305,7 +313,7 @@ export class ContextUsageStore {
    *  A copied thread UUID in another seat's home is not evidence for this session. */
   readCodexTranscriptPathForSession(threadId: string | null | undefined, sessionName: string): string | null {
     if (!threadId) return null;
-    return this.readCodexTranscriptPath(threadId, seatRuntimeHomeBySession(this.db, sessionName, "codex"));
+    return this.readCodexThread(threadId, seatRuntimeHomeBySession(this.db, sessionName, "codex"), { kind: "cached", session: sessionName })?.rollout_path ?? null;
   }
 
   /** Normalize raw sidecar data into a ContextUsage record. */
@@ -653,20 +661,31 @@ export class ContextUsageStore {
     }
   }
 
-  private readCodexThread(threadId: string, codexHome?: string): CodexThreadRow | null {
+  private readCodexThread(threadId: string, codexHome?: string, use: CodexReaderUse = { kind: "cached" }): CodexThreadRow | null {
     // A known seat supplies its own home. Without seat evidence, only the daemon's default is searched;
     // unrelated declarations (including stopped seats) must not open and keep private databases.
     const selected = codexHome ?? this.codexHome;
     const paths = selected || this.codexHomeDir
       ? resolveCodexDbPaths(this.codexHomeDir ?? "", "state", undefined, selected)
       : [];
-    return this.findCodexThread(threadId, paths);
+    if (use.kind === "cached" && use.session) this.releaseCodexSessionReaders(use.session, new Set(paths));
+    return this.findCodexThread(threadId, paths, use);
   }
 
-  private findCodexThread(threadId: string, paths: string[]): CodexThreadRow | null {
+  private findCodexThread(threadId: string, paths: string[], use: CodexReaderUse): CodexThreadRow | null {
     this.sweepCodexStateReaders();
     for (const dbPath of paths) {
-      const reader = this.codexStateReader(dbPath);
+      if (use.kind === "short-lived") {
+        let db: Database.Database | undefined;
+        try {
+          db = new Database(dbPath, { readonly: true });
+          const row = db.prepare("SELECT id, rollout_path FROM threads WHERE id = ? LIMIT 1").get(threadId) as CodexThreadRow | undefined;
+          if (row?.rollout_path) return row;
+        } catch { /* A missing or unreadable historical database is no reading. */ }
+        finally { db?.close(); }
+        continue;
+      }
+      const reader = this.codexStateReader(dbPath, use.session);
       if (!reader) continue;
       try {
         const row = reader.select.get(threadId) as CodexThreadRow | undefined;
@@ -678,6 +697,13 @@ export class ContextUsageStore {
     return null;
   }
 
+  /** A stopped/unknown seat releases its claim without evicting readers another running seat still uses. */
+  private releaseCodexSessionReaders(session: string, keep = new Set<string>()): void {
+    for (const [path, reader] of this.codexStateReaders) {
+      if (!keep.has(path) && reader.sessions.delete(session) && reader.sessions.size === 0) this.dropCodexStateReader(path);
+    }
+  }
+
   private sweepCodexStateReaders(): void {
     const now = Date.now();
     if (now - this.codexStateSweptAt >= CODEX_STATE_PATHS_TTL_MS || now < this.codexStateSweptAt) {
@@ -686,7 +712,7 @@ export class ContextUsageStore {
     }
   }
 
-  private codexStateReader(dbPath: string): CodexStateReader | null {
+  private codexStateReader(dbPath: string, session?: string): CodexStateReader | null {
     const now = Date.now();
     let file: { dev: number; ino: number };
     try {
@@ -698,13 +724,15 @@ export class ContextUsageStore {
     const kept = this.codexStateReaders.get(dbPath);
     if (kept && kept.dev === file.dev && kept.ino === file.ino) {
       kept.used = now;
+      if (session) kept.sessions.add(session);
       return kept;
     }
     this.dropCodexStateReader(dbPath);
     try {
       const db = new Database(dbPath, { readonly: true });
       try {
-        const reader = { dev: file.dev, ino: file.ino, db, select: db.prepare("SELECT id, rollout_path FROM threads WHERE id = ? LIMIT 1"), used: now };
+        const reader = { dev: file.dev, ino: file.ino, db, select: db.prepare("SELECT id, rollout_path FROM threads WHERE id = ? LIMIT 1"), used: now,
+          sessions: new Set(session ? [session] : []) };
         this.codexStateReaders.set(dbPath, reader);
         return reader;
       } catch {

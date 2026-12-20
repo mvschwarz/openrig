@@ -146,31 +146,41 @@ export function seatRuntimeHomeBySession(db: Database.Database, sessionName: str
 
 /** A stopped seat uses its configured home. A running seat needs a home observed on the same native process
  *  on both sides of the read; a next-launch selection is never evidence for it. Undefined home means native default. */
-export type CodexObservationHome = { kind: "home"; home: string | undefined } | { kind: "unknown" };
+export type CodexObservationHome = { kind: "home" | "stopped"; home: string | undefined } | { kind: "unknown" };
+/** Launch environments are immutable for a verified process. No failed or unverified capture is cached. */
+export type CodexObservationHomeCache = Map<string, { identity: string; home: string }>;
 
 export async function codexObservationHomeForSession(db: Database.Database, sessionName: string, io: {
   observe: (target: string, fresh?: boolean) => Promise<{ pid: number; fingerprint: string } | null>;
   readHome: (pid: number) => Promise<string | undefined>;
+  cache?: CodexObservationHomeCache;
 }): Promise<CodexObservationHome> {
+  const unknown = (): CodexObservationHome => { io.cache?.delete(sessionName); return { kind: "unknown" }; };
   try {
-    const current = () => db.prepare(`SELECT s.id, s.node_id, s.status, b.tmux_pane, b.tmux_session
+    const current = () => db.prepare(`SELECT s.id, s.node_id, s.status, b.tmux_pane, b.tmux_session, b.id AS binding_id, b.updated_at AS binding_updated_at
       FROM sessions s LEFT JOIN bindings b ON b.node_id = s.node_id
       WHERE s.session_name = ? ORDER BY s.rowid DESC LIMIT 1`).get(sessionName) as
-      { id: string; node_id: string; status: string; tmux_pane: string | null; tmux_session: string | null } | undefined;
+      { id: string; node_id: string; status: string; tmux_pane: string | null; tmux_session: string | null;
+        binding_id: string | null; binding_updated_at: string | null } | undefined;
     const before = current();
-    if (!before) return { kind: "unknown" };
-    if (["exited", "superseded", "detached"].includes(before.status)) return { kind: "home", home: seatRuntimeHomeBySession(db, sessionName, "codex") };
+    if (!before) return unknown();
+    if (["exited", "superseded", "detached"].includes(before.status)) {
+      io.cache?.delete(sessionName);
+      return { kind: "stopped", home: seatRuntimeHomeBySession(db, sessionName, "codex") };
+    }
     const target = before.tmux_pane ?? before.tmux_session;
-    if (!target || before.tmux_session !== sessionName) return { kind: "unknown" };
+    if (!target || before.tmux_session !== sessionName) return unknown();
     const first = await io.observe(target);
-    if (!first) return { kind: "unknown" };
-    const home = await io.readHome(first.pid);
+    if (!first) return unknown();
+    const registration = JSON.stringify(before), identity = JSON.stringify([registration, first.pid, first.fingerprint]);
+    const kept = io.cache?.get(sessionName);
+    const home = kept?.identity === identity ? kept.home : await io.readHome(first.pid);
     const last = await io.observe(target, true), after = current();
     if (!home || !path.isAbsolute(home) || /[\0\r\n]/.test(home) || last?.fingerprint !== first.fingerprint
-      || after?.id !== before.id || after.node_id !== before.node_id || after.status !== before.status
-      || after.tmux_pane !== before.tmux_pane || after.tmux_session !== before.tmux_session) return { kind: "unknown" };
+      || JSON.stringify(after) !== registration) return unknown();
+    io.cache?.set(sessionName, { identity, home });
     return { kind: "home", home };
-  } catch { return { kind: "unknown" }; }
+  } catch { return unknown(); }
 }
 
 /** A one-off launch env without the runtime-home variables. A seat's home comes only from its stored `env:`, which restore,

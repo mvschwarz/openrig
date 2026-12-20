@@ -732,11 +732,6 @@ record command with those values. It works for Claude Code and Codex seats.
 - **What changes.** Only the seat's home and an audit record (`seat.runtime_home_recorded`). No running process,
   pane, login, credential, conversation, model, effort or cwd changes; nothing is copied, switched or launched.
 
-A fresh Codex handover reads the predecessor recap from its verified running home,
-using the departing conversation's recorded thread. The next-launch home can hold
-an older copy of that thread without selecting it for the recap. If the running
-home cannot be verified, the packet names the missing recap instead of searching
-another home.
 - **Where it's stored, and credentials.** In the place that decides the seat's home today, so credential handling
   stays as it is. A seat on a home chosen by an account switch keeps that, with provider credentials still unset at
   launch, and gets the new path. Any other seat gets its own `env:` value for the home variable, as a seat that declares
@@ -771,6 +766,12 @@ another home.
 
   A recording made after the review, even to the same home, changes the review's revision, so a resume reviewed before
   it doesn't run. Review again and decide.
+
+A fresh Codex handover reads the predecessor recap from its verified running home,
+using the departing conversation's recorded thread. The next-launch home can hold
+an older copy of that thread without selecting it for the recap. If the running
+home cannot be verified, the packet names the missing recap instead of searching
+another home.
 
 ### Codex guidance at launch
 
