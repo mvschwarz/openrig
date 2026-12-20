@@ -226,7 +226,7 @@ export function refuseRawShellLine(
   if (!body.split(/\r\n|\r|\n/).some((line) => /^\s*!/.test(line))) return false;
   const fact = `rig ${verb}: a line of this --raw message starts with "!", which a Claude Code prompt runs as a shell command.`;
   const consequence = "The message transport did not run and nothing was delivered.";
-  const action = "Send it without --raw (the From/To envelope makes it plain text), reword the line, or, to type it into a prompt on purpose, use --dangerously-interact --reason \"<why>\".";
+  const action = "Reword the line, or send it without --raw to an agent seat (the From/To envelope makes it plain text there; a bound terminal seat gets the exact text with no envelope), or, to type it into a prompt on purpose, use --dangerously-interact --reason \"<why>\".";
   if (json) {
     console.log(JSON.stringify({ ok: false, error: { fact, consequence, action } }));
   } else {
