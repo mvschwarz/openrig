@@ -184,6 +184,19 @@ describe("registerBundleProject", () => {
     expect(fs.readFileSync(catalogPath, "utf-8")).toBe(after);
   });
 
+  it("adds a second rig to the usable entry when an earlier incomplete entry has the same id", () => {
+    fs.mkdirSync(workspace, { recursive: true });
+    const original = 'projects:\n  - id: openrig\n    root: "" # keep this entry\n    rigs: [old]\n';
+    fs.writeFileSync(catalogPath, original);
+
+    expect(register().status).toBe("registered");
+    expect(register("openrig-dev-pi").status).toBe("associated");
+    expect(fs.readFileSync(catalogPath, "utf-8")).toBe(
+      original + "  - id: openrig\n    root: projects/openrig\n    rigs: [openrig-dev, openrig-dev-pi]\n",
+    );
+    expect(register("openrig-dev-pi").status).toBe("already_registered");
+  });
+
   it("a second rig joins the existing entry by a one-line edit", () => {
     fs.mkdirSync(workspace, { recursive: true });
     fs.writeFileSync(catalogPath, USER_CATALOG);

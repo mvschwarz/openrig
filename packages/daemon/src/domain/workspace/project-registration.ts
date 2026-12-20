@@ -148,25 +148,18 @@ function appendEntryText(source: string, entry: { id: string; root: string; rigs
  * null when the entry has no such line, or when re-parsing does not give the
  * old catalog with only that rig added.
  */
-function addRigText(source: string, projectId: string, rigName: string): string | null {
-  const lines = source.split(/(?<=\n)/);
-  const escaped = projectId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const idLine = lines.findIndex((line) => new RegExp(`^\\s*(-\\s+)?id:\\s*["']?${escaped}["']?\\s*(#.*)?\\r?\\n?$`).test(line));
-  if (idLine < 0) return null;
-  const itemColumn = lines[idLine]!.search(/\S/);
-  let rigsLine = -1;
-  for (let i = idLine + 1; i < lines.length; i++) {
-    const line = lines[i]!;
-    if (/^\S/.test(line) || (/^\s*-\s/.test(line) && line.search(/\S/) <= itemColumn)) break;
-    if (/^\s*rigs:\s*\[[^\]]*\]\s*(#.*)?\r?\n?$/.test(line)) { rigsLine = i; break; }
-  }
-  if (rigsLine < 0) return null;
-  lines[rigsLine] = lines[rigsLine]!.replace(/\[([^\]]*)\]/, (_m, inside: string) => `[${inside.trim() ? `${inside.trimEnd()}, ` : ""}${scalar(rigName)}]`);
-  const edited = lines.join("");
-  const before = (parseDocument(source).toJS() as { projects?: Array<Record<string, unknown>> } | null)?.projects;
+function addRigText(source: string, doc: Document, target: YAMLMap, rigName: string): string | null {
+  const rigs = target.get("rigs");
+  if (target.flow || !isSeq(rigs) || !rigs.flow || !rigs.range) return null;
+  const [start, end] = rigs.range;
+  const inside = source.slice(start + 1, end - 1);
+  if (/[\r\n]/.test(inside)) return null;
+  const edited = source.slice(0, start + 1) + (inside.trim() ? inside.trimEnd() + ", " : "") + scalar(rigName) + source.slice(end - 1);
+  const index = (doc.get("projects") as YAMLSeq).items.indexOf(target);
+  const before = (doc.toJS() as { projects: Array<Record<string, unknown>> }).projects;
   const after = parseDocument(edited);
   if (!Array.isArray(before) || after.errors.length > 0) return null;
-  const expected = before.map((p) => (p["id"] === projectId ? { ...p, rigs: [...((p["rigs"] as unknown[]) ?? []), rigName] } : p));
+  const expected = before.map((p, i) => (i === index ? { ...p, rigs: [...((p["rigs"] as unknown[]) ?? []), rigName] } : p));
   return JSON.stringify((after.toJS() as { projects?: unknown[] }).projects) === JSON.stringify(expected) ? edited : null;
 }
 
@@ -256,7 +249,7 @@ export function registerBundleProject(input: ProjectRegistrationInput, opts: { p
 
   if (target) {
     if (entryRigs(target).includes(input.rigName)) return { ...base, ...placeFolder(), projectId: targetId!, status: "already_registered" };
-    const edited = existingText !== undefined ? addRigText(existingText, targetId!, input.rigName) : null;
+    const edited = existingText !== undefined ? addRigText(existingText, doc, target, input.rigName) : null;
     if (edited === null) {
       return {
         ...base, projectId: targetId!, status: "conflict",
