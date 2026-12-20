@@ -7,8 +7,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import net from "node:net";
+import crypto from "node:crypto";
 import { createHost, attachHost, PUBLIC_WORDS } from "../server/host.mjs";
 import { studioServer, MAX_HEADER_BYTES } from "../server/http-server.mjs";
+import { previewGateway } from "../server/preview-gateway.mjs";
 
 const FILLERS = 1500;
 const fillers = Array.from({ length: FILLERS }, (_, i) => `x${i}:1\r\n`);
@@ -56,10 +58,19 @@ for (const chunked of [false, true]) {
     assert.match(up, /x-openrig-refused: public/i);
   });
 
-  test(`/healthz still answers a padded request (${how})`, async (t) => {
+  test(`/healthz still answers a padded request (${how}), and a preview slot refuses one with the marker`, async (t) => {
     const port = await desk(t);
     const health = await send(port, `GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n`, `${MARKER}Connection: close\r\n\r\n`, chunked);
     assert.match(health, /^HTTP\/1\.1 200/, health.slice(0, 200));
+    // A preview slot with the local Studio's guard: the marker refuses (403) before anything reaches the app.
+    const slotPort = await new Promise((r) => { const s = net.createServer(); s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => r(p)); }); });
+    const gw = previewGateway({ slots: [{ port: slotPort, origin: `http://127.0.0.1:${slotPort}` }], key: crypto.randomBytes(32), reg: { get: () => null }, live: async () => null, studioOrigin: "https://studio.example.test" });
+    const servers = gw.listen((req) => (req.headers["tailscale-funnel-request"] !== undefined ? PUBLIC_WORDS.api : null));
+    t.after(() => servers.forEach((s) => { s.closeAllConnections(); s.close(); }));
+    await sleep(30);
+    const slot = await send(slotPort, `GET / HTTP/1.1\r\nHost: 127.0.0.1:${slotPort}\r\n`, `${MARKER}Connection: close\r\n\r\n`, chunked);
+    assert.match(slot, /^HTTP\/1\.1 403/, slot.slice(0, 200));
+    assert.ok(slot.includes(PUBLIC_WORDS.api));
   });
 
   test(`without the marker, every one of the ${FILLERS} headers reaches the handler (${how})`, async (t) => {

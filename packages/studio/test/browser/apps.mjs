@@ -20,6 +20,7 @@ const ctxOf = (list, kept = {}, lead = null) => ({
   store: { get: (k, d = null) => (k in kept ? kept[k] : d), set: (k, v) => { kept[k] = v; } },
   api: async (p, o = {}) => {
     if (o.method === "POST") { H.posts.push(p); return { ok: true, archived: /\/archive$/.test(p) }; }
+    if (p === "/api/studio/previews") return { previews: [] };   // the Previews group's own read: not the apps list
     H.reads++; if (H.gate) await H.gate;
     return typeof list === "function" ? list(H.reads) : list;
   },
@@ -197,6 +198,31 @@ window.harness.run = async () => {
   ab.click(); await wait(30);
   check("Archive: posted, the bar says archived, Restore offered, the rail refreshed", H.posts.join() === "/api/studio/apps/tool/archive" && main.querySelector("#archstate").textContent === "archived"
     && ab.textContent === "Restore" && /Moved to Archived\. The app is still open\./.test(main.querySelector("#archmsg").textContent) && H.refreshed === 1, `${H.posts} ${ab.textContent} ${H.refreshed}`);
+
+  // 11. A running preview that listens on every address isn't opened until the person chooses Preview anyway (kept for this tab);
+  // one on this machine's own address, or a stopped one, is drawn as before.
+  const held = { id: "shed-site/main", project: "shed-site", branch: "main", label: "shed-site · main", state: "running", folder: "shed", open: true };
+  const pctx = (pv) => ({ ...ctxOf({}), api: async (p) => (p.endsWith("/open") ? { preview: pv, to: "https://shed.fixture.test/?t=1" } : { previews: [] }) });
+  try { sessionStorage.removeItem("openrig.preview.anyway.shed-site/main"); } catch { /* storage off */ }
+  main = fresh("main"); H.went = [];
+  await apps.main(main, { app: "", preview: held.id }, pctx(held), sig());
+  const hn = main.querySelector("[data-preview-held]");
+  check("held: no frame and no new tab; the line, the fix and Preview anyway", !main.querySelector("iframe") && !main.querySelector("[data-preview-newtab]")
+    && /Not opened yet\. It listens on every address/.test(hn?.textContent ?? "") && /restart it for this machine only/.test(hn?.textContent ?? "")
+    && main.querySelector("[data-preview-anyway]")?.textContent === "Preview anyway" && !main.querySelector("[data-preview-line]"), clean(main).slice(0, 300));
+  main.querySelector("[data-preview-anyway]")?.click();
+  check("Preview anyway: the page draws again in place", H.went.length === 1 && H.went[0][1] === true, JSON.stringify(H.went));
+  main = fresh("main");
+  await apps.main(main, { app: "", preview: held.id }, pctx(held), sig());
+  check("chosen for this tab: framed, the new tab offered, and the open note kept", main.querySelector("iframe")?.getAttribute("src") === "https://shed.fixture.test/?t=1"
+    && main.querySelector("[data-preview-newtab]") && main.querySelector("[data-preview-public]") && !main.querySelector("[data-preview-held]"));
+  try { sessionStorage.removeItem("openrig.preview.anyway.shed-site/main"); } catch { /* storage off */ }
+  main = fresh("main");
+  await apps.main(main, { app: "", preview: "shed-site/own" }, pctx({ ...held, id: "shed-site/own", open: false }), sig());
+  check("this machine only: framed straight away, no note", main.querySelector("iframe") && !main.querySelector("[data-preview-held]") && !main.querySelector("[data-preview-public]"));
+  main = fresh("main");
+  await apps.main(main, { app: "", preview: "shed-site/stopped" }, pctx({ ...held, id: "shed-site/stopped", state: "stopped" }), sig());
+  check("stopped: its own line, never held", !main.querySelector("[data-preview-held]") && main.querySelector("[data-preview-line]"));
 
   // 10. Leaving: an aborted draw draws nothing; the frame bridge is removed.
   main = fresh("main"); const lc = new AbortController();

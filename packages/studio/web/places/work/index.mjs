@@ -21,6 +21,7 @@ import { updatedWords, dayClock } from "../../shell/times.mjs";
 import { windowLine } from "../../shell/window.mjs";
 import { olderUnlabelled, isProjected, whereWords, missionMap, fitMissionMap, slicePage, spacePage, shippedPage, releasePage, stageWords, endedWord, endedBanner, missionIntent, endingHtml, itemEndingHtml } from "./plan.mjs";
 import { blockerLabel, waitWords } from "./blocker.mjs";
+import { previewLinked } from "../apps/preview-id.mjs";   // a closing answer's "Preview: <project>/<branch>" line links its preview
 import { workState, netName } from "../agents/index.mjs";   // the agent's own Work tab's words, so both tables read the same
 import { hereName, hhmm } from "../agents/machines.mjs";
 import { NWORDS } from "../agents/network-words.mjs";   // the outage line on Sent
@@ -238,7 +239,7 @@ async function itemPage(el, id, ctx, signal) {
   // closing answer can link the app it made ([Candle stock](/apps/candle-stock)) or a file (relative to the first Files root, as in
   // Conversation). Plain text with its http(s) links if the renderer can't run.
   let endingMd = null;
-  if (d.ending?.resolution) { try { endingMd = await markdown(d.ending.resolution, { ctx, signal, studioFallback: true }); } catch { endingMd = null; } if (signal.aborted) return; }
+  if (d.ending?.resolution) { try { endingMd = await markdown(previewLinked(d.ending.resolution), { ctx, signal, studioFallback: true }); } catch { endingMd = null; } if (signal.aborted) return; }
   const agent = i.assignee?.kind === "agent" ? i.assignee : null;
   // The lead by name, never "your lead"; with neither an agent nor a lead, just "Ask about this".
   const w = d.waitingOn;

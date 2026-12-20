@@ -87,7 +87,7 @@ test("the page draws 'How it ended', the line, then the whole answer as text", (
   assert.doesNotMatch(opened, /qbody clip/); assert.match(opened, />Show less</);
   assert.ok(src.includes("data-full-answer"), "the page toggles it");
   assert.ok(src.includes("s.ending ? legacy(itemEndingHtml(s.ending, ctx, (t) => (endingMd != null ? trusted(endingMd) : textHtml(t)), "), "the item page draws it, as Markdown when it can");
-  assert.ok(src.includes("markdown(d.ending.resolution, { ctx, signal, studioFallback: true })"), "with Studio paths as links where no file matches");
+  assert.ok(src.includes("markdown(previewLinked(d.ending.resolution), { ctx, signal, studioFallback: true })"), "with Studio paths as links where no file matches, and a leading Preview: line linked");
 });
 
 test("Done: a network request handed on to an item in a slice says where it continued, not 'not in a slice'", async () => {

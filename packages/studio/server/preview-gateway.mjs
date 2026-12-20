@@ -1,0 +1,349 @@
+// Preview what your team builds: each preview on its OWN origin. A slot is a separate listener (a loopback port, and any other address
+// the config gives it, such as the owner's Tailscale Serve name for that port); opening a preview in Studio gives it a slot (sticky by id) and a
+// short-lived ticket; the slot turns that into its own host-only cookie and from then on streams HTTP AND websocket upgrades (a framework's
+// hot reload, Next's /_next/webpack-hmr) to that preview's CURRENT loopback port, found by its worktree (previews.mjs).
+//
+// The boundary: the slot isn't Studio's origin, so Studio's session cookie and the daemon's tokens never reach the app; the
+// gateway forwards the app's own cookies on its own origin (a dev app keeps its own login) and never adds Studio's; it proxies a preview
+// id to 127.0.0.1:<that preview's port> and nothing else: no address is ever taken from a request. A slot that changed hands answers its
+// old cookie with "Open this from Studio", never the other preview. Stopped and removed previews get an honest page, never another one.
+import http from "node:http";
+import net from "node:net";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { PREVIEW_ID } from "./previews.mjs";
+import { studioServer } from "./http-server.mjs";
+
+const TICKET_MS = 2 * 60_000, COOKIE_MS = 12 * 3_600_000;
+const HOP = new Set(["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade", "proxy-connection"]);
+const b64 = (s) => Buffer.from(s).toString("base64url");
+const unb64 = (s) => { try { return Buffer.from(String(s), "base64url").toString("utf8"); } catch { return ""; } };
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+
+/**
+ * A preview's cookie tag: "orp" + 12 hex of an HMAC of its id under the gateway's own key + "_" (each worktree's app
+ * session its own). Keyed, so no page can compute another preview's tag from its public id and plant a cookie under it (sha256(id) could be
+ * computed in one worktree's page script). Page scripts can't read HttpOnly names, and an app never
+ * receives another preview's tagged cookies, so the tag isn't learnable either.
+ */
+export const cookieTag = (id, key) => `orp${crypto.createHmac("sha256", key).update(`cookie-tag\0${String(id)}`).digest("hex").slice(0, 12)}_`;
+const TAGGED = /^orp[0-9a-f]{12}_/;
+/**
+ * A Set-Cookie line as it goes to the browser for preview id: an HttpOnly cookie's name tagged (after any __Host-/__Secure- prefix); any
+ * other line as it is. Returns the lines to send:
+ * - ALWAYS tagged, even a name that already looks tagged, so one preview's app can't plant a cookie under another preview's tag: A's
+ *   orp<B>_x comes back only to A, as orp<B>_x.
+ * - A deletion (Max-Age <= 0, or Expires in the past) without HttpOnly, the common way to clear a cookie (Express clearCookie(name),
+ *   Next's cookies().delete(name)), also goes out under the tagged name, so an app's logout signs ITS worktree out.
+ */
+export function tagCookie(line, tag, now = Date.now()) {
+  const i = line.indexOf("="); if (!tag || i <= 0) return [line];
+  const name = line.slice(0, i).trim(), pre = /^__(?:Host|Secure)-/.exec(name)?.[0] ?? "";
+  const tagged = `${pre}${tag}${name.slice(pre.length)}${line.slice(i)}`;
+  if (/;\s*httponly\s*(?:;|$)/i.test(line)) return [tagged];
+  return expires(line, now) ? [line, tagged] : [line];
+}
+function expires(line, now) {
+  const age = /;\s*max-age\s*=\s*(-?\d+)/i.exec(line);
+  if (age) return Number(age[1]) <= 0;
+  const at = /;\s*expires\s*=\s*([^;]+)/i.exec(line);
+  return !!at && Date.parse(at[1]) <= now;
+}
+
+export const PREVIEW_WORDS = Object.freeze({
+  stopped: (label) => `${label} isn't running now. Start it again, then reload.`,
+  removed: (label) => `${label}'s worktree is gone, so there's nothing to show. Ask your team for the current one.`,
+  enter: "Open this preview from Studio's Apps. It opens here once Studio has let you in.",
+  unknown: "This preview isn't one Studio knows on this machine. Open Apps in Studio to see your team's previews.",
+  reload: "Reload",
+});
+
+/**
+ * Slots from config: [{ port, origin, origins }]. Core writes them: each slot's loopback `origin` plus `origins` with the owner's Tailscale
+ * Serve address for that port (Core keeps the single `origin` so an older UI still reads it). A desk Studio with no list gets four loopback
+ * slots beside its own port. The single origin or the array, read here only. Every origin is exact (scheme, host, port), never a pattern.
+ */
+const ORIGIN = /^https?:\/\/[A-Za-z0-9.-]+(:\d{1,5})?$/;
+export function slotsOf(c, { port, frontDoor } = {}) {
+  const given = Array.isArray(c?.previews?.slots) ? c.previews.slots : null;
+  const portOk = (p) => Number.isInteger(p) && p >= 1024 && p <= 65535;
+  if (given) return given.flatMap((s) => {
+    const origins = [...new Set([s?.origin, ...(Array.isArray(s?.origins) ? s.origins : [])].filter((o) => typeof o === "string" && ORIGIN.test(o)))].slice(0, 4);
+    return portOk(s?.port) && origins.length ? [{ port: s.port, origin: origins[0], origins }] : [];
+  }).slice(0, 8);
+  if (frontDoor !== "desk" || !Number.isInteger(port)) return [];
+  return [1, 2, 3, 4].map((n) => { const o = `http://127.0.0.1:${port + 40 + n}`; return { port: port + 40 + n, origin: o, origins: [o] }; });
+}
+
+const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]"]);
+/**
+ * Which of a slot's origins serves a person who reached Studio at host `from` (the Host they used): the same name (a machine's ts.net name
+ * on its Serve port); loopback for loopback; else a slot of its own https name (one the config gives it). null: this slot can't be reached
+ * from there (a desk Studio opened from another device whose previews aren't shared on its tailnet yet).
+ */
+export function faceFor(slot, from) {
+  const name = String(from ?? "").toLowerCase().replace(/:\d+$/, "");
+  const us = (slot?.origins ?? [slot?.origin]).filter(Boolean).map((o) => new URL(o));
+  return (us.find((u) => u.hostname === name) ?? (LOOPBACK.has(name) ? us.find((u) => LOOPBACK.has(u.hostname))
+    : us.find((u) => u.protocol === "https:" && !LOOPBACK.has(u.hostname))))?.origin ?? null;
+}
+
+/** A key for tickets and cookies, kept in the data folder (0600) so a restart keeps people in; random per process without one. */
+export function previewKey(dataDir) {
+  if (!dataDir) return crypto.randomBytes(32);
+  const f = path.join(dataDir, "preview.key");
+  try { const k = fs.readFileSync(f); if (k.length >= 32) return k; } catch { /* none yet */ }
+  const k = crypto.randomBytes(32);
+  try { fs.mkdirSync(dataDir, { recursive: true }); fs.writeFileSync(f, k, { mode: 0o600, flag: "wx" }); return k; }
+  catch { try { return fs.readFileSync(f); } catch { return k; } }
+}
+
+/**
+ * The gateway. reg: previews.mjs's registry (get(id) -> { id, project, branch, worktree, port, gone }); live(id): the preview's current port
+ * or null (a fresh look, so a restart on a new port is followed). studioOrigin: where "Open Studio" goes.
+ */
+export function previewGateway({ slots = [], key, reg, live, studioOrigin = "", studioOrigins = [], dataDir = null, now = () => Date.now() } = {}) {
+  slots = slots.map((s) => ({ ...s, origins: s.origins?.length ? s.origins : [s.origin] }));
+  // Studio's own addresses: a top-level first entry may return only to one of them (and only to its /apps/preview/ page).
+  const studios = new Set([studioOrigin, ...studioOrigins].filter(Boolean));
+  const studioFor = (from) => [...studios].find((o) => { try { return new URL(o).host === String(from ?? "").toLowerCase(); } catch { return false; } }) ?? studioOrigin;
+  const sign = (s) => crypto.createHmac("sha256", key).update(s).digest("base64url");
+  const same = (a, b) => { const x = Buffer.from(String(a)), y = Buffer.from(String(b)); return x.length === y.length && crypto.timingSafeEqual(x, y); };
+  // Sticky slot assignments: slot index -> { id, at }; the least recently opened gives way when all are taken.
+  const file = dataDir ? path.join(dataDir, "preview-slots.json") : null;
+  let held = (() => { try { const j = JSON.parse(fs.readFileSync(file, "utf8")); return Array.isArray(j) ? j : []; } catch { return []; } })();
+  const save = () => { if (!file) return; try { fs.mkdirSync(dataDir, { recursive: true }); fs.writeFileSync(file, JSON.stringify(held), { mode: 0o600 }); } catch { /* best effort */ } };
+  const tagOf = (id) => cookieTag(id, key);
+  // The names apps set HttpOnly (names only, never values), kept with the slots: such a name only ever reaches a browser tagged, so a PLAIN
+  // cookie of that name was set by some page's script, and it reaches no preview (one worktree's script
+  // setting "shed_session=…" for a signed-out other). Kept across restarts, so the guard holds before an app sets its cookie again.
+  const namesFile = dataDir ? path.join(dataDir, "preview-cookie-names.json") : null;
+  const guarded = new Set((() => { try { const j = JSON.parse(fs.readFileSync(namesFile, "utf8")); return Array.isArray(j) ? j.filter((x) => typeof x === "string") : []; } catch { return []; } })());
+  const guard = (line) => {
+    if (!/;\s*httponly\s*(?:;|$)/i.test(line)) return;
+    const i = line.indexOf("="), name = i > 0 ? line.slice(0, i).trim() : "";
+    if (!name || guarded.has(name) || guarded.size >= 256) return;
+    guarded.add(name);
+    if (namesFile) try { fs.mkdirSync(dataDir, { recursive: true }); fs.writeFileSync(namesFile, JSON.stringify([...guarded]), { mode: 0o600 }); } catch { /* best effort */ }
+  };
+
+  function assign(id) {
+    let i = held.findIndex((h) => h?.id === id);
+    if (i < 0) i = slots.findIndex((_, n) => !held[n]?.id);
+    if (i < 0) i = held.reduce((m, h, n) => (h.at < held[m].at ? n : m), 0);
+    if (i < 0 || i >= slots.length) return null;
+    held[i] = { id, at: now() }; save();
+    return { index: i, ...slots[i] };
+  }
+  const slotOf = (id) => { const i = held.findIndex((h) => h?.id === id); return i >= 0 && i < slots.length ? { index: i, ...slots[i] } : null; };
+
+  /** A ticket for opening preview id in its slot: short-lived, bound to the slot and the id. */
+  function ticket(id, slot) {
+    const body = b64(JSON.stringify({ s: slot.index, id, exp: now() + TICKET_MS }));
+    return `${body}.${sign(`t.${body}`)}`;
+  }
+  const readSigned = (tok, kind) => {
+    const [body, mac] = String(tok ?? "").split(".");
+    if (!body || !mac || !same(mac, sign(`${kind}.${body}`))) return null;
+    try { const j = JSON.parse(unb64(body)); return j && Number.isFinite(j.exp) && j.exp > now() ? j : null; } catch { return null; }
+  };
+  // One cookie name PER SLOT: a browser keeps one jar per host whatever the port, so on a desk (http://127.0.0.1:<port>
+  // slots) a shared name let B's entry sign A out. The port names it; on https each slot is its own host and the name is __Host- too.
+  const cookieName = (slot) => `${slot.origin.startsWith("https:") ? "__Host-" : ""}openrig_preview_${new URL(slot.origin).port || slot.index}`;
+  const cookieOf = (req, slot) => {
+    const want = cookieName(slot);
+    for (const part of String(req.headers.cookie ?? "").split(/;\s*/)) { const i = part.indexOf("="); if (i > 0 && part.slice(0, i) === want) return part.slice(i + 1); }
+    return "";
+  };
+  // The request's own cookies, minus the gateway's (every slot's) and Studio's own desk cookies, which share the jar on a desk: the app
+  // sees only its own.
+  const NOT_THE_APPS = /^(?:__Host-)?(?:openrig_preview(?:_[A-Za-z0-9]+)?|studio_person|studio_agent)=/;
+  // Each preview's own app session: a browser keeps ONE cookie jar per host whatever the port, so every preview on one
+  // name (127.0.0.1, or a machine's ts.net name) would share the app's cookies, and signing into worktree A would sign B in as the same
+  // session. The app's HttpOnly cookies are kept per preview: Set-Cookie "name" goes to the browser as "<tag>name" (after any __Host- or
+  // __Secure- prefix), and only this preview's come back, un-tagged. Page scripts can't see an HttpOnly cookie, so the rename can't break
+  // the app's own JS; a cookie set from script stays as it is, shared (a named limit). The tag is per preview id, not per slot, so a
+  // preview keeps its session when it moves slots.
+  const appCookies = (req, id) => {
+    const tag = tagOf(id), mine = new Map(), plain = [];
+    for (const p of String(req.headers.cookie ?? "").split(/;\s*/)) {
+      if (!p || NOT_THE_APPS.test(p)) continue;
+      const i = p.indexOf("="), name = i > 0 ? p.slice(0, i) : p, value = i > 0 ? p.slice(i) : "";
+      const pre = /^__(?:Host|Secure)-/.exec(name)?.[0] ?? "", core = name.slice(pre.length);
+      const t = TAGGED.exec(core)?.[0];
+      if (!t) { if (!guarded.has(name)) plain.push([name, value]); continue; }   // a plain copy of an HttpOnly name: a page's script, never
+      if (t === tag) mine.set(pre + core.slice(t.length), value);   // this preview's: back to the app's own name
+    }                                                                  // another preview's: never
+    const out = [...[...mine].map(([n, v]) => `${n}${v}`), ...plain.filter(([n]) => !mine.has(n)).map(([n, v]) => `${n}${v}`)];
+    return out.join("; ");
+  };
+
+  const page = (res, code, title, line, { reload = false } = {}) => {
+    res.writeHead(code, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff",
+      "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors *" });
+    res.end(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)}</title>`
+      + `<body style="font:15px/1.5 system-ui,sans-serif;margin:2rem;color:#222"><p data-preview-state>${esc(line)}</p>`
+      + (reload ? `<p><a href="" data-preview-reload>${esc(PREVIEW_WORDS.reload)}</a></p>` : "")
+      + (studioOrigin ? `<p><a href="${esc(studioOrigin)}/apps" target="_top">Open Studio</a></p>` : "") + `</body>`);
+  };
+  const labelOf = (p) => `${p.project} · ${p.branch}`;
+
+  /** Which preview a slot request is for, after admission: { slot, id, p } or a reason to answer with. */
+  function admit(req, slot) {
+    const c = readSigned(cookieOf(req, slot), "c");
+    const h = held[slot.index];
+    if (!c || c.s !== slot.index || !h || c.id !== h.id) return { why: "enter" };
+    const p = reg.get(c.id);
+    if (!p) return { why: "unknown" };
+    return { id: c.id, p };
+  }
+
+  // Where the preview listens now: live(id) gives { port, host } (the address it was found on: 127.0.0.1, or ::1 for a listener bound only
+  // there, such as Vite's localhost on macOS), or a bare port (127.0.0.1), or nothing (stopped).
+  const target = (t) => (Number.isInteger(t) ? { port: t, host: "127.0.0.1" } : t && Number.isInteger(t.port) ? { port: t.port, host: t.host === "::1" ? "::1" : "127.0.0.1" } : { port: null, host: "" });
+
+  /** The slot listener's request handler (one per slot). */
+  function handle(slot0) {
+    // A slot answers at each of its origins (loopback, and the machine's Serve name when shared); a request is served as the origin it came to.
+    const faces = new Map((slot0.origins ?? [slot0.origin]).map((o) => [new URL(o).host, o]));
+    const at_ = (req) => { const o = faces.get(String(req.headers.host ?? "")); return o ? { ...slot0, origin: o } : null; };
+    const fn = async (req, res) => {
+      const slot = at_(req);
+      if (!slot) { res.writeHead(421, { "content-type": "text/plain" }); return res.end("This preview isn't reached at that address."); }
+      const url = new URL(req.url, slot.origin);
+      if (url.pathname === "/_openrig/preview-enter" && req.method === "GET") {
+        const t = readSigned(url.searchParams.get("t"), "t");
+        if (!t || t.s !== slot.index || held[slot.index]?.id !== t.id) return page(res, 403, "Preview", PREVIEW_WORDS.enter);
+        const body = b64(JSON.stringify({ s: slot.index, id: t.id, exp: now() + COOKIE_MS }));
+        const secure = slot.origin.startsWith("https:");
+        // back: a top-level first entry (a slot behind a sign-in signs the person in at top level, never inside a frame) returns to Studio's
+        // own page for this preview; only to studioOrigin, never anywhere else. Otherwise to a path on this slot.
+        const back = (() => { try { const b = new URL(url.searchParams.get("back") ?? ""); return studios.has(b.origin) && b.pathname.startsWith("/apps/preview/") ? b.href : null; } catch { return null; } })();
+        const to = back ?? (/^\/(?![\/\\])[^\s\\]*$/.test(url.searchParams.get("to") ?? "") ? url.searchParams.get("to") : "/");
+        res.writeHead(303, { location: to, "cache-control": "no-store",
+          "set-cookie": `${cookieName(slot)}=${body}.${sign(`c.${body}`)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${COOKIE_MS / 1000}${secure ? "; Secure" : ""}` });
+        return res.end();
+      }
+      const a = admit(req, slot);
+      if (a.why === "enter") return page(res, 403, "Preview", PREVIEW_WORDS.enter);
+      if (a.why === "unknown") return page(res, 404, "Preview", PREVIEW_WORDS.unknown);
+      if (a.p.gone) return page(res, 410, labelOf(a.p), PREVIEW_WORDS.removed(labelOf(a.p)));
+      const { port, host: at } = target(await live(a.id));
+      if (!port) return page(res, 503, labelOf(a.p), PREVIEW_WORDS.stopped(labelOf(a.p)), { reload: true });
+      const headers = forwardHeaders(req, slot, port, { id: a.id });
+      const up = http.request({ host: at, port, method: req.method, path: req.url, headers }, (r) => {
+        res.writeHead(r.statusCode ?? 502, backHeaders(r.headers, slot, port, a.id));
+        // A preview server that resets mid-answer makes its response emit 'error'; with no listener that exits the host. It ends this answer.
+        r.on("error", () => res.destroy());
+        r.pipe(res);
+      });
+      up.on("error", () => { if (!res.headersSent) page(res, 503, labelOf(a.p), PREVIEW_WORDS.stopped(labelOf(a.p)), { reload: true }); else res.destroy(); });
+      req.on("error", () => up.destroy());   // the browser going away mid-upload ends the upstream request, never the host
+      req.pipe(up);
+    };
+    fn.upgrade = async (req, socket, head) => {
+      const fail = (code, msg) => { try { socket.end(`HTTP/1.1 ${code} ${msg}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n`); } catch { /* closed */ } };
+      const slot = at_(req);
+      if (!slot) return fail(421, "Misdirected Request");
+      const a = admit(req, slot);
+      if (a.why || a.p.gone) return fail(403, "Forbidden");
+      const { port, host: at } = target(await live(a.id));
+      if (!port) return fail(503, "Service Unavailable");
+      const up = net.connect(port, at, () => {
+        const h = forwardHeaders(req, slot, port, { upgrade: true, id: a.id });
+        up.write(`${req.method} ${req.url} HTTP/1.1\r\n${Object.entries(h).flatMap(([k, v]) => (Array.isArray(v) ? v : [v]).map((x) => `${k}: ${x}`)).join("\r\n")}\r\n\r\n`);
+        if (head?.length) up.write(head);
+        up.pipe(socket); socket.pipe(up);
+      });
+      up.on("error", () => fail(503, "Service Unavailable"));
+      // Either side going away ends both (an upgraded socket allows half-open, so an end alone would leave it open): a closed tab never
+      // leaves a socket to the dev server, nor the reverse.
+      const both = () => { up.destroy(); socket.destroy(); };
+      for (const s of [up, socket]) { s.on("end", both); s.on("close", both); }
+      socket.on("error", both);
+    };
+    return fn;
+  }
+
+  /** What the app receives: its own request with the dev server as its host (so a framework's dev-origin checks pass), its own cookies only. */
+  function forwardHeaders(req, slot, port, { upgrade = false, id = "" } = {}) {
+    const dev = `localhost:${port}`, out = {};
+    for (const [k, v] of Object.entries(req.headers)) {
+      const lk = k.toLowerCase();
+      if (HOP.has(lk) && !(upgrade && (lk === "connection" || lk === "upgrade"))) continue;
+      // Studio's sign-in headers (the door's pass, an Access assertion) never reach the app; its own Authorization and cookies do.
+      if (lk === "cookie" || lk === "host" || lk.startsWith("x-openrig") || lk === "cf-access-jwt-assertion") continue;
+      // No forwarded-host story at all: the dev server sees ONE coherent self, host = origin = localhost:<port>. Next's
+      // Server Actions compare the Origin with x-forwarded-host when present, so a slot host there (ours, or one an edge added) aborts
+      // every action. Redirects to its own address still come back to the slot (backHeaders).
+      if (lk.startsWith("x-forwarded-") || lk === "forwarded") continue;
+      // Nor an edge proxy's own headers about the person and the path: a tunnel in front can add cf-connecting-ip (the person's
+      // real IP), cf-ipcountry, cf-ray, cf-visitor, cf-warp-tag-id, cf-worker, cf-ew-via and more as the request crosses it. The app gets
+      // none of them, nor true-client-ip, x-real-ip or cdn-loop.
+      if (lk.startsWith("cf-") || lk === "cdn-loop" || lk === "true-client-ip" || lk === "x-real-ip") continue;
+      out[lk] = v;
+    }
+    out.host = dev;
+    const cookies = appCookies(req, id); if (cookies) out.cookie = cookies;
+    // The slot's own origin becomes the dev server's (so its own origin checks pass); any OTHER origin goes as it came, so the app's CSRF and
+    // websocket-origin checks still refuse a different page on the desk.
+    if (out.origin === slot.origin) out.origin = `http://${dev}`;
+    if (typeof out.referer === "string") { try { const r = new URL(out.referer); if (r.origin === slot.origin) out.referer = `http://${dev}${r.pathname}${r.search}`; } catch { delete out.referer; } }
+    if (upgrade) { out.connection = "Upgrade"; out.upgrade = req.headers.upgrade; }
+    return out;
+  }
+  /** What the person receives: the app's answer, with its own-address redirects pointed at the slot and no cookie for another domain. */
+  function backHeaders(h, slot, port, id = "") {
+    const out = {};
+    for (const [k, v] of Object.entries(h)) {
+      const lk = k.toLowerCase();
+      if (HOP.has(lk) || lk === "clear-site-data") continue;   // it would wipe Studio's own desk cookies
+      if (lk === "location" && typeof v === "string") { out[lk] = v.replace(new RegExp(`^https?://(localhost|127\\.0\\.0\\.1|\\[::1\\]):${port}`), slot.origin); continue; }
+      if (lk === "set-cookie") { out[lk] = (Array.isArray(v) ? v : [v]).flatMap((c) => { const line = String(c).replace(/;\s*domain\s*=[^;]*/gi, ""); guard(line); return tagCookie(line, id ? tagOf(id) : ""); }); continue; }
+      out[lk] = v;
+    }
+    return out;
+  }
+
+  /** Start one listener per slot (127.0.0.1 only). guard(req) -> a refusal's words or null: the host's rule for a Studio with no sign-in
+   *  (the Funnel marker, or shared through Funnel where it can't guard), applied before anything reaches the app. */
+  function listen(guard = null) {
+    return slots.map((s0, index) => {
+      const slot = { index, ...s0 }, h = handle(slot);
+      const refused = (req) => { try { return typeof guard === "function" ? guard(req) : null; } catch { return "This preview isn't available."; } };
+      const srv = studioServer((req, res) => {
+        const why = refused(req);
+        if (why) { res.writeHead(403, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" }); return res.end(why); }
+        return h(req, res);
+      });
+      srv.on("upgrade", (req, socket, head) => (refused(req) ? socket.end("HTTP/1.1 403 Forbidden\r\nconnection: close\r\ncontent-length: 0\r\n\r\n") : h.upgrade(req, socket, head)));
+      srv.on("error", (e) => console.error(`studio-ui: preview slot ${s0.origins.join(" ")} can't listen on ${s0.port}: ${e.code ?? e.message}`));
+      srv.listen(s0.port, "127.0.0.1");
+      return srv;
+    });
+  }
+
+  return {
+    slots, assign, slotOf, ticket, handle, listen, origins: () => [...new Set(slots.flatMap((s) => s.origins))],
+    /** Can every slot be reached by a person who reached Studio at host `from`? */
+    reachableFrom: (from) => slots.length > 0 && slots.every((s) => !!faceFor(s, from)),
+    /**
+     * Studio's "open" for preview id, for a person who reached Studio at host `from` (its Host; none: the slot's first origin):
+     * { to, origin, top? } (the slot's enter URL on the origin they can reach, with a fresh ticket) or { why }. not_here: its slot isn't
+     * reachable from there (a desk Studio's previews not shared on its tailnet yet).
+     */
+    openUrl(id, to = "/", { from } = {}) {
+      if (!PREVIEW_ID.test(String(id)) || !reg.get(id)) return { why: "unknown" };
+      const slot = assign(id);
+      if (!slot) return { why: "no_slot" };
+      const face = from === undefined ? slot.origin : faceFor(slot, from);
+      if (!face) return { why: "not_here" };
+      const path_ = /^\/(?![\/\\])[^\s\\]*$/.test(String(to)) ? to : "/";
+      const enter = (extra = "") => `${face}/_openrig/preview-enter?t=${encodeURIComponent(ticket(id, slot))}&to=${encodeURIComponent(path_)}${extra}`;
+      // top: the same entry made at top level, coming back to Studio's page for the preview (a door-protected slot's first visit in a tab).
+      const home = from === undefined ? studioOrigin : studioFor(from);
+      return { to: enter(), origin: face, ...(home ? { top: enter(`&back=${encodeURIComponent(`${home}/apps/preview/${id}`)}`) } : {}) };
+    },
+  };
+}

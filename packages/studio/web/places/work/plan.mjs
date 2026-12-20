@@ -8,6 +8,7 @@ import { html, svg, render, nothing, repeat } from "../../shell/tpl.mjs";
 import { glyph, whoWords, when, TOUR_WORDS, titleHtml, namedWords, namesFor, partyAddress } from "./view.mjs";
 import { pairedNow } from "../../shell/paired.mjs";   // other machines paired: an empty view here isn't the fleet's, so no empty-success line
 import { peekDoc } from "./services.mjs";
+import { previewHref, previewToken } from "../apps/preview-id.mjs";
 import { waitParts, blockerOf } from "./blocker.mjs";   // what a row waits on, in plain words (never a raw id)   // a document card's plain click reads it in the one drawer
 
 // Template twins of view.mjs's string helpers, with the same markup and words (view.mjs converts on its own; these keep this file working
@@ -172,7 +173,9 @@ const firstSentence = (t) => { const s = String(t ?? "").trim(); const m = /^[\s
 export function endingHtml(e, ctx, named = null) {
   if (!e?.reason) return "";
   const first = e.resolution ? firstSentence(e.resolution) : "";
-  const tail = (w) => `${w}${first ? `: ${first}` : ""}`;
+  // A closing answer that starts "Preview: <project>/<branch>" links its preview here too.
+  const pv = previewToken(first);
+  const tail = (w) => (pv ? html`${w}: <a class="or-link" href="${previewHref(pv.id)}" data-preview-link>Preview: ${pv.id}</a>${pv.rest}` : `${w}${first ? `: ${first}` : ""}`);
   const next = (w, label) => (e.successor ? html`<a class="lnk" href="${ctx.href({ item: e.successor.id })}">${w} ${label ? label : "the next item"} →</a>` : tail(w));
   const line = e.reason === "no-follow-on" ? tail("Ended here") : e.reason === "canceled" ? tail("Canceled") : e.reason === "denied" ? tail("Declined")
     : e.reason === "superseded" ? next("Replaced by", e.successor?.title)
@@ -202,6 +205,7 @@ const pathLabel = (e) => { const ref = String(e.ref ?? ""), name = ref.replace(/
 function evidenceHtml(e, ctx) {
   if (e.kind === "app") return e.registered === true ? html`<a class="lnk" href="${ctx.href({ app: e.ref })}">${e.label}</a>`
     : html`<span>${e.label} <span class="sub" style="display:inline">${e.registered === false ? "(not found)" : "(can't check right now)"}</span></span>`;
+  if (e.kind === "preview") return html`<a class="lnk" href="${previewHref(e.ref)}" data-preview-link>${e.label}</a>${e.rest ? html` <span>${e.rest}</span>` : nothing}`;
   if (e.kind === "url") return html`<a class="lnk" href="${e.ref}" target="_blank" rel="noopener noreferrer">${e.label}</a>`;
   // An item Core doesn't find is marked like a missing file; one it can't be asked about now says so.
   if (e.kind === "item" && (e.missing || e.unchecked)) return html`<span>${e.label} <span class="sub" style="display:inline">${e.missing ? "(not found)" : "(can't check right now)"}</span></span>`;

@@ -33,6 +33,7 @@ rig config set studio.environment_file /absolute/path/studio-environment.json
 | `door` | Required. The absolute path of the door module. It must be a regular file (links are resolved), not writable by every user, owned by the daemon's user or root, in a folder not writable by every user. |
 | `port` | Optional. A stable loopback port for the UI, from 1024 to 65535: the endpoint your tunnel or proxy points at. Without it OpenRig chooses a port, saves it and keeps it while it's free, but moves it if it's taken; a declared port never moves, and if it's taken Studio stays off and says so. Studio still listens on 127.0.0.1 only. |
 | `origins` | Optional. The https addresses people open Studio at, each exactly `https://host` or `https://host:port`. Studio accepts them as Host and Origin. |
+| `previews` | Optional. The ports of the UI's preview slots, a list of 1 to 8, each from 1024 to 65535: the loopback listeners Studio opens your team's running dev servers on, one per open preview, each on its own origin. Without it they're the UI port +41 to +44. |
 | `account`, `machinePage`, `network` | Optional. Passed into the UI's config as the UI reads them. |
 
 Other keys are ignored, with one log line each. OpenRig reads and checks the file every time it starts Studio. If the
@@ -125,6 +126,15 @@ The UI host forwards the apps' requests and sockets to the SDK on loopback. Thos
 loopback `Host` and the browser's `Origin`, `Cookie`, `Authorization` and `x-openrig-signin` (a signed pass a sign-in proxy in front of
 the machine adds), so decide by the credentials, not the
 `Host`. A `Set-Cookie` from the SDK's answer isn't passed on; set cookies from the UI host's call.
+
+### Previews behind a door
+
+Apps lists your team's running dev servers under Previews and opens each on its own origin, a preview slot. The list and
+the way into a preview go through your door like every other request. The slot listeners don't: a slot lets a browser in
+only with a two-minute ticket that Studio gives an admitted person when they open the preview, which the slot swaps for
+its own cookie. Slots listen on 127.0.0.1 only, and a preview opens at a slot's loopback address or at the owner's
+Tailscale Serve address for its port. From one of your `origins`, a preview opens at its slot's Serve address when the
+slot has one; otherwise Apps says that previews open only on the computer that runs them.
 
 ### No shell Terminal behind a door
 
