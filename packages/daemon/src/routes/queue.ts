@@ -474,9 +474,10 @@ export function queueRoutes(opts: {
   }
   type RemoteBlockerUnknown = { blockedOn: string; blockerHost: string; failureClass: string; detail: string };
   /** A park on another host's item (`host:<host>/<id>`) reads that item from its host before the park is written, as a
-   *  local blocker is looked up: a host this daemon can't read items from, an item that host doesn't have, or one that has
-   *  closed is refused. A host that gives no answer about it doesn't stop the park: its state is unknown, and this daemon
-   *  reads it again on its stuck-sweep tick. Null for any other blocker. */
+   *  local blocker is looked up: an unknown host, no host registry at all, this daemon itself, an item that host doesn't
+   *  have, or one that has closed is refused. An unreadable registry, an ssh or pull-only entry, or a host that gives no
+   *  answer about the item doesn't stop the park: its state is unknown, and this daemon reads it again on its stuck-sweep
+   *  tick. Null for any other blocker. */
   async function remoteBlockerParkCheck(c: { get: (key: string) => unknown; json: (body: unknown, status?: number) => Response },
     blockedOn: unknown): Promise<{ refusal: Response } | { unknown: RemoteBlockerUnknown } | null> {
     const ref = parseHostBlockerRef(blockedOn);

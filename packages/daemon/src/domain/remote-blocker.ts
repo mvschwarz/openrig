@@ -53,7 +53,8 @@ export type RemoteBlockerRead =
   /** No answer about the item: the host couldn't be reached, refused this daemon, or answered something else; or this
    *  daemon can't tell which machine the host is (its registry can't be read, or the entry is ssh or pull-only). */
   | { kind: "unknown"; failureClass: "unreachable" | "auth-failed" | "remote-error" | "host-unresolved"; detail: string }
-  /** The reference can't be read from here at all: an unknown host, one with no address, or this daemon itself. */
+  /** The reference can't be read from here at all: an unknown host, no host registry at all, or this daemon itself. (An
+   *  unreadable registry, or an ssh or pull-only entry, is `unknown` above.) */
   | { kind: "refused"; code: string; message: string };
 
 /** How this daemon reaches its registered hosts: the same registry, bindings and fetch every remote path reads. */
@@ -99,7 +100,8 @@ export async function readRemoteBlocker(deps: RemoteHostReads, ref: { hostId: st
   const target = resolveRemoteBlockerHost(deps, ref);
   if (!target.ok) {
     // A registry that can't be read, or an entry this daemon doesn't read items through, says nothing about the item:
-    // its state is unknown, as for a host that doesn't answer. An unknown host and this daemon itself stay refused.
+    // its state is unknown, as for a host that doesn't answer. An unknown host, no host registry at all and this daemon
+    // itself stay refused.
     return target.code === "blocker_host_registry_unreadable" || target.code === "blocker_host_unsupported"
       ? { kind: "unknown", failureClass: "host-unresolved", detail: target.message }
       : { kind: "refused", code: target.code, message: target.message };

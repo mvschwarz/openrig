@@ -667,6 +667,23 @@ describe("the daemon's check of host: blockers on the stuck-sweep tick", () => {
     expect(calls.sort()).toEqual(ids.map((u) => `http://far.test/api/queue/${u}`).sort());
   });
 
+  it("pass: the onward host is the item's own host and can't be reached on that read → that host backs off", async () => {
+    const upstream = await remoteItem();
+    const id = await waiter();
+    parkDirect(id, `host:far/${upstream}`);
+    handOffFar(upstream, "qitem-20261214000000-samehost@far");
+    // far answers the item's read, then can't be reached on the onward read.
+    const farDropsAfterFirst = (async (url: string | URL | Request, init?: RequestInit) => {
+      if (new URL(String(url)).hostname === "far.test" && calls.length > 0) down.add("far.test");
+      return spyFetch(url, init);
+    }) as typeof fetch;
+    await pass({ fetchImpl: farDropsAfterFirst });
+    expect(calls).toEqual([`http://far.test/api/queue/${upstream}`, "http://far.test/api/queue/qitem-20261214000000-samehost"]);
+    expect(home.repo.getById(id)).toMatchObject({ state: "blocked", blockedOn: `host:far/${upstream}` });
+    expect(home.repo.getById(id)!.waiting!.blocker!.remote).toMatchObject({ status: "unknown", reason: "unreachable", state: null });
+    expect(home.repo.remoteBlockerHostBackoff.has("far")).toBe(true);
+  });
+
   it("pass: the onward host's read counts toward the pass's reads", async () => {
     for (const n of [1, 2]) {
       const upstream = await remoteItem();
