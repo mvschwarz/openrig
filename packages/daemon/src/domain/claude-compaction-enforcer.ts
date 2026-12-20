@@ -857,6 +857,12 @@ interface CompactionRecord {
    *  `done`: the post-restore audit was sent. `ended`: the attempt stopped or was cancelled. */
   phase: "preparing" | PendingPostCompactStage | "compact_uncertain" | "done" | "ended";
   startedAt?: number;
+  /** This attempt's place in the order of the seat's admissions and operator cancels, written once when its record starts
+   *  (eventOrder). A later write, a persistence retry included, never moves it. Older records have none. */
+  admittedOrder?: number;
+  /** Written once by an operator's cancel of this attempt's sent /compact or late watch, in the same order as admittedOrder, so a
+   *  restart compares the cancel with requests on one basis however late the record was written. Older records have none. */
+  cancelledOrder?: number;
   /** Diagnostic only; older records may omit the reason an attempt stopped. */
   reason?: string;
   delivery: PreparationState["delivery"];
@@ -1000,6 +1006,15 @@ function beganAt(record: CompactionRecord): number {
   return typeof record.startedAt === "number" && Number.isFinite(record.startedAt) ? record.startedAt : record.updatedAt;
 }
 
+/** Whether an attempt was admitted after an operator's cancel of another: by their written-once orders when both have one, else
+ *  (an older daemon's record) by the attempt's start against the cancelled record's last write, a legacy ordering that a
+ *  persistence retry or a same-millisecond admission can misplace. */
+function admittedAfterCancel(record: CompactionRecord, cancelled: CompactionRecord): boolean {
+  return record.admittedOrder !== undefined && cancelled.cancelledOrder !== undefined
+    ? record.admittedOrder > cancelled.cancelledOrder
+    : beganAt(record) > cancelled.updatedAt;
+}
+
 function compactSubmittedIn(record: CompactionRecord): boolean {
   if (record.compactSubmitted === true) return true;
   if (record.uncertainCompact) return false;
@@ -1032,6 +1047,7 @@ function readCompactionRecord(file: string): CompactionRecord | null {
       && (r.afterEnded === undefined || Number.isFinite(r.afterEnded))
       && (r.afterEndedSessionId === undefined || textOrNull(r.afterEndedSessionId))
       && (r.compactWriteAt === undefined || Number.isFinite(r.compactWriteAt))
+      && (r.admittedOrder === undefined || Number.isFinite(r.admittedOrder)) && (r.cancelledOrder === undefined || Number.isFinite(r.cancelledOrder))
       && (r.compactSignalSeenAt === undefined || Number.isFinite(r.compactSignalSeenAt))
       && (r.compactSignalFellBackAt === undefined || Number.isFinite(r.compactSignalFellBackAt))
       && (r.lateSignalWatchUntil === undefined || Number.isFinite(r.lateSignalWatchUntil))
@@ -1082,6 +1098,14 @@ export class ClaudeCompactionEnforcer {
   private readonly pendingStageGeneration = new Map<string, string | null>();
   /** Each seat's current attempt record; dirty means the latest journal write must be retried. */
   private readonly records = new Map<string, { file: string; record: CompactionRecord; dirty?: boolean }>();
+  /** The order of admissions and operator cancels this process records (admittedOrder, cancelledOrder): each is a clock reading
+   *  in microseconds, bumped past the last one, so two in the same millisecond keep the order they happened in. A restart's
+   *  scan raises it past every order the journal holds. */
+  private eventOrder = 0;
+  private nextEventOrder(): number {
+    this.eventOrder = Math.max(this.eventOrder + 1, this.now() * 1000);
+    return this.eventOrder;
+  }
   /** Seats whose records this daemon has already looked for after starting. */
   private readonly recovered = new Set<string>();
   /** Open records too old to resume: the seat's restore may still be owed. */
@@ -2870,8 +2894,9 @@ export class ClaudeCompactionEnforcer {
     if (!holder) return undefined;
     const held = this.records.get(session);
     this.records.set(session, holder);
-    // One record write: the cancellation and the closed watch go together.
-    this.persistStageFields(session, { phase: "ended", reason: "compaction_cancelled", lastDelivery: undefined, lateSignalWatchUntil: undefined });
+    // One record write: the cancellation and the closed watch go together. The cancel's place in the order is taken now, once.
+    this.persistStageFields(session, { phase: "ended", reason: "compaction_cancelled", lastDelivery: undefined, lateSignalWatchUntil: undefined,
+      cancelledOrder: holder.record.cancelledOrder ?? this.nextEventOrder() });
     if (held) this.records.set(session, held); else this.records.delete(session);
     return holder;
   }
@@ -3039,7 +3064,7 @@ export class ClaudeCompactionEnforcer {
       ? previous?.preparationFailures : undefined;
     this.records.set(sessionName, { file: path.join(path.dirname(attempt.mapPath), COMPACTION_RECORD_FILE), record: {
       daemon: this.daemonInstance, attemptId: attempt.attemptId, session: sessionName, occupantGeneration: attempt.occupantGeneration, mode: attempt.mode,
-      phase: "preparing", startedAt: attempt.startedAt, delivery: attempt.delivery, deadlineAt: attempt.deadlineAt, sends: attempt.sends, preparationFailures,
+      phase: "preparing", startedAt: attempt.startedAt, admittedOrder: this.nextEventOrder(), delivery: attempt.delivery, deadlineAt: attempt.deadlineAt, sends: attempt.sends, preparationFailures,
       mapPath: attempt.mapPath, marker: attempt.marker, compactInstruction: attempt.compactInstruction,
       preparationRoot: attempt.preparationRoot, ...(attempt.sessionId ? { sessionId: attempt.sessionId } : {}),
       ...(attempt.afterEnded !== undefined ? { afterEnded: attempt.afterEnded, afterEndedSessionId: attempt.afterEndedSessionId ?? null } : {}),
@@ -3117,6 +3142,8 @@ export class ClaudeCompactionEnforcer {
         const record = readCompactionRecord(file);
         if (!record || record.session !== session || record.attemptId !== entry) continue;
         seen.push(record);
+        // Orders taken after this restart come after every order the journal holds, whatever the clock reads.
+        this.eventOrder = Math.max(this.eventOrder, record.admittedOrder ?? 0, record.cancelledOrder ?? 0);
         if (!newest || startedLater(record, newest.record)) newest = { file, record };
         if (cancelledAfterCompact(record) && (!cancelStop || startedLater(record, cancelStop.record))) cancelStop = { file, record };
         if (record.phase === "ended" && record.reason === "no_compact_boundary" && record.lateSignalWatchUntil !== undefined
@@ -3181,11 +3208,11 @@ export class ClaudeCompactionEnforcer {
         if (live === record.occupantGeneration) this.holdCancelledAttempt(session, record);
         else if (live === null) this.deferredUnconfirmed.set(session, newest);
       } else if (cancelStop && cancelStop !== newest && cancelStop.record.occupantGeneration !== null
-        // The stop holds unless an attempt that began after the cancel replaced it: an explicit request that wasn't itself
-        // cancelled, or any attempt that sent /compact, as in memory. Nothing that began before the cancel releases it, whatever
-        // its mode or how it ended. The cancel's own write is the cancelled record's last, and every write stamps updatedAt, so
-        // that is when the cancel happened.
-        && !seen.some((other) => beganAt(other) > cancelStop!.record.updatedAt && (compactSubmittedIn(other)
+        // The stop holds unless an attempt admitted after the cancel replaced it: an explicit request that wasn't itself
+        // cancelled, or any attempt that sent /compact, as in memory. Nothing admitted before the cancel releases it, whatever
+        // its mode or how it ended. Both sides are compared by their written-once orders; a record without one (an older
+        // daemon's) falls back to its start against the cancelled record's last write.
+        && !seen.some((other) => other !== cancelStop!.record && admittedAfterCancel(other, cancelStop!.record) && (compactSubmittedIn(other)
           || (other.mode === "manual" && other.reason !== "preparation_cancelled" && other.reason !== "compaction_cancelled")))) {
         if (live === cancelStop.record.occupantGeneration) this.holdCancelledAttempt(session, cancelStop.record);
         else if (live === null) this.deferredUnconfirmed.set(session, cancelStop);
@@ -3409,7 +3436,9 @@ export class ClaudeCompactionEnforcer {
         attempt.reason = "compaction_cancelled";
         attempt.controller.abort();
       }
-      this.persistStage(session, "ended", "compaction_cancelled");
+      // The cancel's place in the order is taken now, once; a retried write keeps it.
+      this.persistStageFields(session, { phase: "ended", reason: "compaction_cancelled", lastDelivery: undefined,
+        cancelledOrder: this.records.get(session)?.record.cancelledOrder ?? this.nextEventOrder() });
       this.awaitingCompactSignal.delete(session);
       this.lateCompactSignal.delete(session);
       this.pendingPostCompactRestore.delete(session);

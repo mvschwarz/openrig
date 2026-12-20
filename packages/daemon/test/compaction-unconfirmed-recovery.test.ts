@@ -2,7 +2,7 @@
 // a restart, an unreadable occupant, a later attempt that stopped before sending anything, and a cancel. The real enforcer,
 // delivery guard and session transport over a fake tmux; the seat's report is the injected `compactSignalSince`.
 import {afterEach, expect, it, vi} from 'vitest';
-import {mkdirSync, writeFileSync, rmSync, mkdtempSync, readFileSync} from 'node:fs';
+import {chmodSync, mkdirSync, writeFileSync, rmSync, mkdtempSync, readFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join, dirname} from 'node:path';
 import {randomUUID} from 'node:crypto';
@@ -478,6 +478,59 @@ it('a cancel after an earlier explicit request failed still holds back automatic
   expect(retry).toHaveProperty('attemptId');
   if ('completion' in retry) await retry.completion;
   expect(f.writes.length).toBeGreaterThan(sent);
+});
+
+// The order of a cancel and an explicit request is the order they happened in, written once: a retried record write, or a
+// request in the same millisecond, never reorders them across a restart.
+const stopBeforeSending = (e: ClaudeCompactionEnforcer) =>
+  (e as unknown as {stopPreparation: (session: string, reason: string) => void}).stopPreparation(seat, 'session_missing');
+
+it('a cancel whose record write is retried at the next explicit request still counts as before that request, after a restart', async () => {
+  const f = fixture(); const e = await compact(f);
+  // The cancel's record write fails (its folder can't be written for a moment), so the record stays dirty in memory.
+  const folder = dirname(recordFiles.get(e)!);
+  chmodSync(folder, 0o500);
+  try { e.cancelPreparation(seat); } finally { chmodSync(folder, 0o700); }
+  expect(recordOf(e).reason).not.toBe('compaction_cancelled');
+  f.advance(60_000);
+  // B: an explicit request after the cancel. Its admission retries the cancel's write first; then B stops without a /compact.
+  const b = e.startManualCompact(conv, {operatorInitiated: true});
+  expect(b).toHaveProperty('attemptId');
+  if ('completion' in b) void Promise.resolve(b.completion).catch(() => {});
+  expect(recordOf(e)).toMatchObject({phase: 'ended', reason: 'compaction_cancelled'});
+  stopBeforeSending(e);
+  f.advance(RESTART_RECOVERY_WINDOW_MS_DEFAULT + 60_000);
+  const restarted = f.daemon();
+  const sent = f.writes.length;
+  // Red before this change: the retried write stamped the cancel after B's start, so B read as earlier and the stop came back.
+  await restarted.maybeAutoCompact(conv);
+  expect(f.writes.length).toBeGreaterThan(sent);
+});
+
+it.each([
+  ['an explicit request admitted right after the cancel, in the same millisecond, replaces the stop', true],
+  ['a cancel right after an explicit request, in the same millisecond, still stops it', false],
+] as const)('%s, after a restart', async (_case, requestLater) => {
+  const f = fixture(); const e = await ended(f);
+  f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT * 3);
+  const request = () => {
+    const r = e.startManualCompact(conv, {operatorInitiated: true});
+    expect(r).toHaveProperty('attemptId');
+    if ('completion' in r) void Promise.resolve(r.completion).catch(() => {});
+    stopBeforeSending(e);
+  };
+  // No time passes between the two: the clock reads the same millisecond for both.
+  if (requestLater) { e.cancelPreparation(seat); request(); } else { request(); e.cancelPreparation(seat); }
+  f.advance(RESTART_RECOVERY_WINDOW_MS_DEFAULT + 60_000);
+  const restarted = f.daemon();
+  const sent = f.writes.length;
+  // Red before this change, for the request after the cancel: equal times read as not later, and the stop came back.
+  await restarted.maybeAutoCompact(conv);
+  if (requestLater) expect(f.writes.length).toBeGreaterThan(sent);
+  else {
+    expect(f.writes.length).toBe(sent);
+    expect(restarted.getPreparationState(seat)).toMatchObject({status: 'stopped', reason: 'compaction_cancelled'});
+  }
 });
 
 // Two attempts that started in the same millisecond: the one written last, the replacement, is the newer. Here the newer one is
