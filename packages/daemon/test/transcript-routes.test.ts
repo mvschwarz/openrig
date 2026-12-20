@@ -259,8 +259,8 @@ describe("transcript routes", () => {
     expect(body.matches[1]).toBe("decision final");
   });
 
-  it("GET /grep with an empty pattern matches every line", async () => {
-    const { store } = seedRigWithTranscript("first\nsecond");
+  it("GET /grep with an empty pattern matches every non-empty line", async () => {
+    const { store } = seedRigWithTranscript("first\n\nsecond");
     const app = createApp({ db, rigRepo, sessionRegistry, transcriptStore: store });
     const res = await app.request("/api/transcripts/dev-impl@my-rig/grep?pattern=");
     expect(res.status).toBe(200);

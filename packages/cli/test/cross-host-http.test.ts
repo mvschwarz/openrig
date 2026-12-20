@@ -663,6 +663,15 @@ describe("transcript --host (net-new, CLI-direct GET)", () => {
     expect(captured.stdoutLines).toContain("hit two");
   });
 
+  it("an empty --grep takes precedence over --tail on the selected host", async () => {
+    const h = mockClient(() => ({ status: 200, data: { matches: ["first line", "last line"] } }));
+    const cmd = transcriptCommand(httpDeps(h));
+    await cmd.parseAsync(["--host", "vps-b", "dev-impl@my-rig", "--tail", "1", "--grep", ""], { from: "user" });
+    expect(h.calls[0]!.path).toBe("/api/transcripts/dev-impl%40my-rig/grep?pattern=");
+    expect(captured.stdoutLines).toEqual(["[via host=vps-b (http://vps-b:7433)]", "first line", "last line"]);
+    expect(process.exitCode).toBeUndefined();
+  });
+
   it("ssh host: the structured transport-requirement error (http-only verb, never silent)", async () => {
     const h = mockClient(() => ({ status: 200, data: {} }));
     const cmd = transcriptCommand(httpDeps(h));
