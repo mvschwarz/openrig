@@ -31,6 +31,7 @@ function bindTileToNode(argv: string[], nodeId?: string, retrySeconds = 30): str
     'attachment_marker=$("$@" show-environment -t "$attachment_target" OPENRIG_NODE_ID 2>/dev/null) || attachment_marker=;',
     'case "$attachment_marker" in OPENRIG_NODE_ID=?*) printf "%s\\n" "$attachment_marker"; return;; esac;',
     'attachment_marker=$("$@" show-options -qv -t "$attachment_target" @rigged_node_id 2>/dev/null) || attachment_marker=;',
+    '[ -n "$attachment_marker" ] || return 1;',
     'printf "OPENRIG_NODE_ID=%s\\n" "$attachment_marker"; };',
   ].join(" ");
   // Non-pinned writable clients used to attach immediately when the first probe was missing. A bound command

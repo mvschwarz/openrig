@@ -58,6 +58,84 @@ exit 1
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+it.each(["pinned", "observer", "writable"].flatMap(kind => ["managed", "adopted"].map(source => ({ kind, source }))))(
+  "a bound tile waits through missing, unset and empty replacement identity ($kind, $source)", async ({ kind, source }) => {
+    const dir = mkdtempSync(path.join(tmpdir(), "tile-replacement-metadata-"));
+    let child: ReturnType<typeof execFile> | undefined;
+    try {
+      const provider = path.join(dir, "tmux"), detached = path.join(dir, "detached"), probes = path.join(dir, "probes");
+      const forbidden = path.join(dir, "forbidden");
+      writeFileSync(provider, `#!/bin/sh
+case "$*" in *'#{pid} #{session_id}:#{session_name}'*)
+  [ -f '${detached}' ] || { echo '123 $1:seat'; exit 0; }
+  n=0; [ ! -f '${probes}' ] || read -r n < '${probes}'; n=$((n + 1)); echo "$n" > '${probes}'
+  echo '123 $2:seat'; exit 0;;
+*'#{pid} #{session_id}'*) [ -f '${detached}' ] && echo '123 $2' || echo '123 $1'; exit 0;;
+*'#{pid} #{window_activity}'*) echo '123 1'; exit 0;; esac
+if [ "$1" = show-environment ]; then
+  if [ "$3" = '$2' ]; then
+    read -r n < '${probes}'
+    case "$n" in 1) exit 1;; 2) echo -OPENRIG_NODE_ID; exit 0;; 3) echo OPENRIG_NODE_ID=; exit 0;; esac
+  fi
+  ${source === "managed" ? 'echo OPENRIG_NODE_ID=intended-node; exit 0' : 'exit 1'}
+fi
+case "$*" in *'@rigged_node_id'*)
+  if [ "$4" = '$2' ]; then
+    read -r n < '${probes}'; [ "$n" -gt 3 ] || { [ "$n" -eq 3 ] && exit 0; exit 1; }
+  fi
+  ${source === "adopted" ? 'echo intended-node; exit 0' : 'exit 1'};; esac
+if [ "$1" = capture-pane ] || [ "$1" = attach ] || { [ "$1" = -u ] && [ "$2" = attach ]; }; then
+  [ -f '${detached}' ] || { echo detached > '${detached}'; ${kind === "observer" ? 'exit 1' : 'exit 0'}; }
+  read -r n < '${probes}'
+  [ "$n" -gt 3 ] || { echo forbidden > '${forbidden}'; exit 99; }
+  echo 'replacement output'; /bin/sleep 1; exit 0
+fi
+exit 1
+`, { mode: 0o755 });
+      // Accelerate backoff only; all identity and attachment commands still execute as generated.
+      writeFileSync(path.join(dir, "sleep"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      const argv = kind === "pinned" ? pinnedTileAttachArgv(provider, [], "seat", 30, "intended-node")
+        : tileAttachArgv(provider, [], "seat", kind === "observer", 30, 30, "intended-node");
+      const execution = promisify(execFile)(argv[0]!, argv.slice(1), { timeout: 8000,
+        env: { ...process.env, PATH: `${dir}:${process.env.PATH}` } }); child = execution.child;
+      let stdout = ""; child.stdout?.on("data", chunk => { stdout += String(chunk); });
+      const completed = execution.then(result => ({ code: 0, stdout: result.stdout }), error => ({ code: error.code, stdout: String(error.stdout) }));
+      await expect.poll(() => stdout, { timeout: 3500 }).toContain("replacement output");
+      child.kill("SIGTERM");
+      expect(await completed).toMatchObject({ code: 0, stdout: expect.stringContaining("replacement output") });
+      expect(Number(readFileSync(probes, "utf8"))).toBeGreaterThanOrEqual(4);
+      expect(() => readFileSync(forbidden)).toThrow();
+    } finally { child?.kill("SIGKILL"); rmSync(dir, { recursive: true, force: true }); }
+  }, 10000,
+);
+
+it("unknown observer identity prevents capture before returning to the replacement wait", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "tile-frame-metadata-"));
+  let child: ReturnType<typeof execFile> | undefined;
+  try {
+    const provider = path.join(dir, "tmux"), reads = path.join(dir, "reads"), captured = path.join(dir, "captured");
+    writeFileSync(provider, `#!/bin/sh
+case "$*" in *'#{pid} #{session_id}:#{session_name}'*) echo '123 $1:seat'; exit 0;;
+*'#{pid} #{window_activity}'*) echo '123 1'; exit 0;; esac
+if [ "$1" = show-environment ]; then
+  n=0; [ ! -f '${reads}' ] || read -r n < '${reads}'; n=$((n + 1)); echo "$n" > '${reads}'
+  [ "$n" -le 2 ] || exit 1
+  echo OPENRIG_NODE_ID=intended-node; exit 0
+fi
+case "$*" in *capture-pane*) echo captured > '${captured}'; echo 'unknown output'; exit 0;; esac
+exit 1
+`, { mode: 0o755 });
+    const argv = tileAttachArgv(provider, [], "seat", true, 1, 30, "intended-node");
+    const execution = promisify(execFile)(argv[0]!, argv.slice(1), { timeout: 5000 }); child = execution.child;
+    const completed = execution.then(() => "closed", () => "failed");
+    // The fourth identity read is in the replacement loop, after the first frame was rejected.
+    await expect.poll(() => { try { return Number(readFileSync(reads, "utf8")); } catch { return 0; } }, { timeout: 2000 }).toBeGreaterThanOrEqual(4);
+    child.kill("SIGTERM");
+    expect.soft(() => readFileSync(captured)).toThrow();
+    expect(await completed).toBe("closed");
+  } finally { child?.kill("SIGKILL"); rmSync(dir, { recursive: true, force: true }); }
+});
+
 it.each([false, true].flatMap(observer => [false, true].map(late => ({ observer, late }))))(
   "a restored tile rejects a foreign first node before output or input (observer $observer, late $late)", async ({ observer, late }) => {
     const dir = mkdtempSync(path.join(tmpdir(), "tile-first-node-"));
