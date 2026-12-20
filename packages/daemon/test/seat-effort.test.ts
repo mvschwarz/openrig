@@ -247,6 +247,7 @@ describe("SeatLifecycleService.effortReport: four values, each from its own sour
   let sidecarSession: string | null;
   let logsThread: string | undefined;
   let transcriptReads: Array<[string, string]>;
+  let onTranscriptRead: (() => void) | undefined;
 
   beforeEach(() => {
     db = createFullTestDb();
@@ -257,12 +258,13 @@ describe("SeatLifecycleService.effortReport: four values, each from its own sour
     sidecarSession = null;
     logsThread = undefined;
     transcriptReads = [];
+    onTranscriptRead = undefined;
     const tmux = { getPanePid: async () => 100 } as unknown as TmuxAdapter;
     service = new SeatLifecycleService({
       db, rigRepo, sessionRegistry, eventBus: new EventBus(db), tmuxAdapter: tmux, listProcesses: () => rows,
       transcripts: {
         readSidecar: () => (transcript ? { ok: true as const, data: { transcript_path: transcript, session_id: sidecarSession } } : { ok: false as const }),
-        readCodexTranscriptPathForSession: (thread, session) => { transcriptReads.push([thread, session]); return transcript; },
+        readCodexTranscriptPathForSession: (thread, session) => { transcriptReads.push([thread, session]); onTranscriptRead?.(); return transcript; },
       },
       inPlaceRestartIo: {
         readProcess: async () => ({ cwd: "/w", exe: "/usr/local/bin/codex", env: { CODEX_HOME: "/scratch/.codex" } }),
@@ -279,7 +281,7 @@ describe("SeatLifecycleService.effortReport: four values, each from its own sour
     sessionRegistry.updateStatus(session.id, opts.running === false ? "exited" : "running");
     sessionRegistry.updateBinding(node.id, { attachmentType: "tmux", tmuxSession: "dev-codex@eff", tmuxPane: "%1" });
     sessionRegistry.updateResumeToken(session.id, "codex_id", "019a-thread", "scrape");
-    return node;
+    return { ...node, sessionId: session.id };
   }
   function running(args: string, argv = ["/usr/local/bin/codex", ...args.split(" ")]) {
     rows = [
@@ -310,6 +312,37 @@ describe("SeatLifecycleService.effortReport: four values, each from its own sour
     expect((report as { summary: string }).summary).toContain("medium, not the high the launch sent");
     expect((report as { summary: string }).summary).toContain("accepted by the service for that turn");
   });
+
+  it.each(["registration", "binding", "process", "process-start", "conversation"] as const)(
+    "does not pair the earlier launch with a replacement turn after a %s change during transcript lookup", async change => {
+      const node = codexSeat({ authored: "low" });
+      running('-c model_reasoning_effort="low" resume 019a-thread');
+      transcript = file("old-home-rollout.jsonl", [{ type: "turn_context", timestamp: at(5), payload: { effort: "low" } }]);
+      const replacement = file("new-home-rollout.jsonl", [
+        { type: "turn_context", timestamp: at(10), payload: { turn_id: "replacement", effort: "high" } },
+        { type: "event_msg", timestamp: at(12), payload: { type: "task_complete", turn_id: "replacement" } },
+      ]);
+      onTranscriptRead = () => {
+        transcript = replacement;
+        if (change === "registration") {
+          const next = sessionRegistry.registerSession(node.id, "dev-codex@eff");
+          sessionRegistry.updateStatus(next.id, "running");
+          sessionRegistry.updateResumeToken(next.id, "codex_id", "019a-thread", "scrape");
+        } else if (change === "binding") {
+          sessionRegistry.updateBinding(node.id, { attachmentType: "tmux", tmuxSession: "dev-codex@eff", tmuxPane: "%2" });
+        } else if (change === "process") {
+          rows[0]!.tpgid = 201;
+          rows[1] = { ...rows[1]!, pid: 201, pgid: 201, tpgid: 201 };
+        } else if (change === "process-start") {
+          rows[1] = { ...rows[1]!, startedAt: "Tue Oct 13 05:49:18 2026" };
+        } else {
+          sessionRegistry.updateResumeToken(node.sessionId, "codex_id", "019b-other", "scrape");
+        }
+      };
+      expect(await service.effortReport("dev-codex@eff")).toMatchObject({
+        emitted: { state: "unknown" }, observed: { state: "not_verified" },
+      });
+    });
 
   it("before the seat takes a turn, and before a continuation, says so instead of claiming the saved value", async () => {
     codexSeat({ authored: "medium" });

@@ -452,6 +452,10 @@ predecessor's own conversation and process, without adding fresh-launch grants. 
 or policy choice, or a differing declared successor profile, takes precedence. Missing, stale or unsupported observations keep the existing launch
 behaviour and are reported as unverified in the handover result; requested modes and profiles alone don't prove
 preservation. The result reports what was emitted, not native successor equivalence.
+Permission carry also requires proof of the predecessor's running Codex home. If that proof is unavailable,
+OpenRig does not fall back to a matching thread in the daemon's home or another declared home: a copied thread
+can carry a different policy. The rebuild can still proceed with existing launch behaviour, explicitly unverified;
+it does not guarantee that the successor's permissions equal the predecessor's.
 
 **Adopt it promptly.** The saved directory doesn't move the running process, but background work can use it before
 adoption. Saved configuration isn't the live process's directory, and these examples aren't the only consumers. For a

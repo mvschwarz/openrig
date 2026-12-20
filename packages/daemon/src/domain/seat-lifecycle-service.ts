@@ -1150,6 +1150,10 @@ export class SeatLifecycleService {
     } else if (runtime === "pi") {
       ({ emitted, observed } = await this.piEffort(seat.nodeId, session.session_name, saved));
     } else {
+      const originalBinding = JSON.stringify(binding);
+      const originalToken = this.sessionResumeToken(session.id);
+      const originalGeneration = this.sessionRegistry.currentOccupantTenure(seat.nodeId)?.generationUuid;
+      const originalNameGeneration = this.sessionRegistry.currentOccupantGenerationForSession(session.session_name);
       const launch = await readLaunchedEffort({ runtime, target, tmux: this.tmuxAdapter, listProcesses: this.listProcesses });
       if (!launch) {
         emitted = { state: "unknown", detail: `No single ${runtime === "claude-code" ? "Claude" : "Codex"} process could be read in the seat's pane.` };
@@ -1167,6 +1171,19 @@ export class SeatLifecycleService {
           const native = "detail" in joined ? { state: "not_verified" as const, detail: joined.detail }
             : readNativeEffort(runtime, joined.path, process.startedAt ?? null);
           observed = native.state === "observed" ? { ...native, matchesEmitted: native.value === value } : native;
+          // The async transcript lookup selects by name. A replacement can have the same thread
+          // in another home, so recheck the original launch and registration before joining them.
+          const after = await readLaunchedEffort({ runtime, target, tmux: this.tmuxAdapter, listProcesses: this.listProcesses });
+          const current = this.latestSession(seat.nodeId);
+          if (after?.fingerprint !== launch.fingerprint || current?.id !== session.id
+            || current.session_name !== session.session_name || TERMINAL_SESSION_STATUSES.has(current.status)
+            || this.sessionResumeToken(session.id) !== originalToken
+            || JSON.stringify(this.sessionRegistry.getBindingForNode(seat.nodeId)) !== originalBinding
+            || this.sessionRegistry.currentOccupantTenure(seat.nodeId)?.generationUuid !== originalGeneration
+            || this.sessionRegistry.currentOccupantGenerationForSession(session.session_name) !== originalNameGeneration) {
+            emitted = { state: "unknown", detail: "The seat or its native process changed while effort was read." };
+            observed = { state: "not_verified", detail: "The launch and native turn could not be tied to the same current occupant." };
+          }
         }
       }
     }
