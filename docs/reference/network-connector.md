@@ -320,9 +320,11 @@ agent that takes the address later never receives it:
 - **A limit in 0.8.2: a create pushed to one of your hosts first.** A push records nothing here for the network. So when
   a push's answer was lost or timed out, or the destination's routing changed so that a retry with the same id goes
   through the network instead (for example, after the host's entry was removed), the network request can be a second
-  delivery of the same work. When a push's outcome is unknown, settle it with the original destination and the same id:
-  send the same create to the same host again, which answers with the item it already holds, or check that host. Don't
-  switch the route or use a new id to resolve it.
+  delivery of the same work. When a push's outcome is unknown, check the original destination for that request before
+  sending again, keeping the original id. If that host can match the recorded sender and id, the same create can return
+  the item it already holds. Without that match, a resend may create another item under a new id, reported as a possible
+  duplicate. A retry can also be refused, including when the earlier work was erased or the create must keep its id.
+  Don't switch the route or use a new id to resolve the uncertainty.
 - **The request is recorded here first,** as a local queue item from the seat to OpenRig, parked on the hub item
   (`external:network-request/<hub item>`). It's addressed to OpenRig rather than the seat, so the seat owes nothing on it
   and isn't reminded about it while it waits. Find it with `rig queue list --mine`.
