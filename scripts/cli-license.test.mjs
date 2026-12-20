@@ -17,11 +17,17 @@ test("the CLI build carries the unchanged repository LICENSE and README into npm
     copyFileSync("packages/cli/package.json", join(cli, "package.json"));
     mkdirSync(join(root, "scripts"), { recursive: true });
     copyFileSync("scripts/prepare-workspace-build.mjs", join(root, "scripts/prepare-workspace-build.mjs"));
+    copyFileSync("scripts/generate-cli-root-help.mjs", join(root, "scripts/generate-cli-root-help.mjs"));
     writeFileSync(join(cli, "src/schemas/fixture.json"), "{}\n");
     writeFileSync(join(cli, "src/lib/scope-templates/fixture.md"), "fixture\n");
     // Compilation is outside this packaging regression. Run the actual build
     // script with its expected compiler output, then npm's real file selection.
-    writeFileSync(join(bin, "tsc"), "#!/bin/sh\nmkdir -p dist\nprintf '%s\\n' '// compiler fixture' > dist/bin-wrapper.js\n");
+    writeFileSync(join(bin, "tsc"), `#!/bin/sh
+mkdir -p dist
+echo '// compiler fixture' > dist/bin-wrapper.js
+echo 'export function createProgram() { return {}; }' > dist/index.js
+echo 'export function rootHelpEntries() { return []; }' > dist/root-help.js
+`);
     chmodSync(join(bin, "tsc"), 0o755);
     const env = { ...process.env, PATH: `${bin}${delimiter}${process.env.PATH ?? ""}` };
     execFileSync("npm", ["run", "build"], { cwd: cli, env, stdio: "pipe" });
@@ -29,6 +35,7 @@ test("the CLI build carries the unchanged repository LICENSE and README into npm
     assert.deepEqual(readFileSync(join(cli, "LICENSE")), source, "build must stage the repository license verbatim");
     const packed = packEntry(execFileSync("npm", ["pack", "--ignore-scripts", "--json"], { cwd: cli, env, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"] }));
     assert.ok(packed.files.some((file) => file.path === "LICENSE"), "npm archive must include LICENSE");
+    assert.ok(packed.files.some((file) => file.path === "dist/root-help.json"), "npm archive must include generated root help");
     const bytes = execFileSync("tar", ["-xOf", join(cli, packed.filename), "package/LICENSE"]);
     assert.deepEqual(bytes, source, "packed license must equal the existing root bytes");
     // npm shows the package-root README on the registry page; without it the page reads "No README data found".

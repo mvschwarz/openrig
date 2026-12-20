@@ -34,7 +34,7 @@ import { MARK_FILES, MARK_HEAD, markBytes, markManifest } from "../web/kit/mark.
 import { seatKnowledge, seatFile } from "./places/lib/seatknow.mjs";
 import { seatCwdOf, storeFor } from "./places/lib/context.mjs";
 import { publishStreams } from "./places/lib/press-streams.mjs";   // at start: the workstreams' copy in this Studio's own Press, for a Studio showing it from another machine
-import machinesPlace, { startupOf, agentOf, contextPendingOf } from "./places/machines.mjs";
+import machinesPlace, { startupOf, agentOf, contextPendingOf, usageLimitOf } from "./places/machines.mjs";
 import { ANSWER_HERE } from "./places/machinetalk.mjs";   // the line this Studio adds to a Talk send to another machine (deliveredBlocks)
 import { conditionsOf, createConditionHistory, machineRead } from "./places/recovery.mjs";
 import { signinEvidence, signinLostWithAccount, NOTES_WORDS } from "../web/places/agents/recovery.mjs";
@@ -264,6 +264,8 @@ export function loadConfig(file, env = process.env, { log = (line) => console.lo
     // The network module: which module file (under modules/) and which binding. The browser never names either.
     // false is kept as false: this Studio has no network, so it never discovers Core's bindings; anything else not a module is null.
     network: c.network === false ? false : c.network && typeof c.network.module === "string" && /^modules\/[a-z0-9/_-]+\.mjs$/.test(c.network.module) ? { module: c.network.module, binding: c.network.binding ?? null } : null,
+    // No shell Terminal on this machine: the person has no terminal here, so the page never offers a command to run in one.
+    noShell: c.noShell === true,
     // The SDK runtime serving the registered apps' pages and their providers (an SDK studio on loopback), proxied behind this origin.
     sdkRuntime: typeof c.sdkRuntime === "string" && /^http:\/\/127\.0\.0\.1:\d+$/.test(c.sdkRuntime) ? c.sdkRuntime : null,
     apps: Array.isArray(c.apps) ? c.apps.filter((a) => a && /^[a-z0-9][a-z0-9-]{0,63}$/.test(String(a.id ?? "")) && typeof a.name === "string") : [],
@@ -661,6 +663,13 @@ export function workdirOf(cwd, home = homedir(), { platform = process.platform, 
   const shown = under ? (c.length === under.length ? "~" : `~/${c.slice(under.length + 1)}`) : c;
   return shown.length > 300 ? `${shown.slice(0, 299)}…` : shown;
 }
+/** Whether an agent is up, from Core's own startup state for its node (startupStatus, routes/rigs.ts; about.startupStatus carries it):
+ *  true once "ready"; false while its node has no session yet (null) or it's "pending" (Core creates a node before it launches it); null
+ *  when it says neither (attention_required, failed) or doesn't say (a Core without it). @param {any} n a node, or an agent's about */
+export const startupUp = (n) => {
+  const st = n && typeof n === "object" && Object.hasOwn(n, "startupStatus") ? n.startupStatus : undefined;
+  return st === "ready" ? true : st === null || st === "pending" ? false : null;
+};
 export function aboutOf(node, { logicalId = null, networkAlias = null, network = null, roots = null, home = homedir(), current = null } = {}) {
   // network (the lead only, when its binding exists and the module answered): { name, as }, both display words, never a hub address.
   const base = { logicalId: str(logicalId), rigName: null, runtime: null, model: null, modelObservation: null, lastActivity: null, hostSelfId: null, thisMachine: null, networkAlias: str(networkAlias),
@@ -690,6 +699,12 @@ export function aboutOf(node, { logicalId = null, networkAlias = null, network =
     signinNeeded: startup?.signinNeeded ?? null, signinLost: signinLostFor(startup, current), ...(startup?.signinErrorAt ? { signinErrorAt: startup.signinErrorAt } : {}),
     // Started without its setup notes (signed in since, answering, but Core never delivered its startup): the card and page say so, with Give it its notes.
     ...((cp) => (cp ? { contextPending: cp } : {}))(contextPendingOf(node)),
+    // Its provider stopped it for usage (Core's typed usage limit) and when that resets, for the agent's line: why it stopped, and when it
+    // resumes. A sign-in it waits on says more.
+    ...((u) => (u && !startup ? { usageLimit: u } : {}))(usageLimitOf(node)),
+    // Core's startup state for it ("pending", "ready", "attention_required", "failed"; null: no session yet), when Core says it: Home calls
+    // the lead ready only once it's "ready" (startupUp).
+    ...(Object.hasOwn(node, "startupStatus") ? { startupStatus: ["pending", "ready", "attention_required", "failed"].includes(node.startupStatus) ? node.startupStatus : null } : {}),
     // The daemon only inventories its own seats, and it's this workspace's daemon: a node it lists runs on this workspace's machine.
     thisMachine: true };
 }
@@ -1982,6 +1997,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
             if (!held || over) about.activity = ["working", "idle", "needs-input", "unknown"].includes(raw.activity.state) ? raw.activity.state : null;
             if (over && held) { about.needsInput = null; about.promptCommand = null; about.promptProgram = null; }
             if (over && startupOf(node)) { about.signinNeeded = null; about.signinLost = false; }
+            if (over) delete about.usageLimit;   // working again since Core's read: the limit is over
             about.lastActivity = at;
           }
           // A "stopped working" line right under "Started the agent that was waiting for this sign-in" said the wrong thing while the
@@ -2039,8 +2055,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // The lead's coding agent as Core runs it ("claude" | "codex" | null), for a roster that couldn't list the team: Home and Sign-ins then
   // ask for the lead's own sign-in, never a guess by the page's order. Core's own node for the lead's address, through the same node read
   // as the roster's enrichment (localNodes), kept a minute per lead (a failed read 10 s), so a config reload that changes the lead reads again.
-  // up: whether Core lists the lead's own node (null when Core's nodes couldn't be read).
-  let leadRt = { lead: "", at: 0, ttl: 0, v: /** @type {"claude" | "codex" | null} */ (null), up: /** @type {boolean | null} */ (null) };
+  // up: whether the lead is ready, from Core's own startup state for its node (startupStatus, routes/rigs.ts): true once "ready"; false
+  // while Core lists no node for it, or its node has no session yet or is still "pending" (Core creates a node before it launches it);
+  // null when Core's nodes couldn't be read, or its state says neither (attention_required, failed, or a Core that doesn't say).
+  let leadRt = { lead: "", at: 0, ttl: 0, v: /** @type {"claude" | "codex" | null} */ (null), up: /** @type {boolean | null} */ (null), exists: /** @type {boolean | null} */ (null) };
   // Whether Core's kernel (the machine's team) couldn't start because no coding agent is signed in: Core's own state
   // (GET /api/kernel/status kernel_state "auth_blocked", kernel-boot-tracker.ts), never inferred from an empty roster. Core checks this
   // only when its daemon starts, so a sign-in alone doesn't start the team: the page says to start OpenRig again (Core's own fix text).
@@ -2049,11 +2067,17 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // withheld or unavailable) is providers: null, never [] (read, and none chosen): the page then names no coding agent as the fix.
   // Every outcome is kept 10 s (a failed read as nothing) and two reads at once share one call, so it's at most one Core call per 10 s.
   /** @typedef {{ why: "auth", providers: string[] | null } | null} KernelBlock */
-  let kernelKept = /** @type {{ at: number, v: KernelBlock } | null} */ (null), kernelFlight = /** @type {Promise<KernelBlock> | null} */ (null);
+  // The same read keeps Core's kernel_state ("ready", "booting", "partial_ready", ...; null when it couldn't be read): Home calls the kernel
+  // ready only on "ready" (every kernel node has a session and its agents are ready), and says it's starting only while it is (kernelStarting).
+  // unread: Core didn't answer (no answer, a timeout or a 5xx), so nothing is known about the kernel. Never the same as a Core that answered
+  // with no kernel state (an older Core, say), which says nothing about a team.
+  let kernelKept = /** @type {{ at: number, v: KernelBlock, state: string | null, agents: any[] | null, unread: boolean } | null} */ (null), kernelFlight = /** @type {Promise<KernelBlock> | null} */ (null);
   const kernelBlocked = async () => {
     if (kernelKept && now() - kernelKept.at < 10_000) return kernelKept.v;
     return (kernelFlight ??= (async () => {
       const r = await daemon("/api/kernel/status", 1500).catch(() => null);
+      const state = r?.status === 200 && typeof r.body?.kernel_state === "string" ? r.body.kernel_state : null;
+      const agents = r?.status === 200 && Array.isArray(r.body?.agents) ? r.body.agents : null;
       /** @type {KernelBlock} */ let v = null;
       if (r?.status === 200 && r.body?.kernel_state === "auth_blocked") {
         const c = await daemon("/api/config?view=browser", 1500).catch(() => null);
@@ -2064,9 +2088,31 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const chosen = raw && raw.filter((x) => x === "claude" || x === "codex");
         v = { why: "auth", providers: !raw ? null : !raw.length ? [] : chosen?.length ? [...new Set(chosen)] : null };
       }
-      kernelKept = { at: now(), v };
+      kernelKept = { at: now(), v, state, agents, unread: !r || !r.status || r.status >= 500 };
       return v;
     })().finally(() => { kernelFlight = null; }));
+  };
+  /** Core's kernel_state, through kernelBlocked's kept read: null when it couldn't be read. */
+  const kernelState = async () => { await kernelBlocked().catch(() => null); return kernelKept?.state ?? null; };
+  /** Core's kernel_state for the agents answer, never holding it past 1.5 s: { state, unread }. unread: the read failed or is still on its
+   *  way (its answer is kept for the next request when it lands), so readiness is unknown, never "no team" or "not starting". */
+  const kernelReadiness = () => within(kernelState().then((state) => ({ state, unread: !kernelKept || kernelKept.unread })), 1500)
+    .catch(() => ({ state: /** @type {string | null} */ (null), unread: true }));
+  // Whether the kernel is still STARTING, from Core's own status: "booting", or "partial_ready" while every kernel agent that isn't ready is
+  // still starting (startupStatus pending or none, and not down). Core's partial_ready also covers an agent that's down, failed or waiting
+  // for attention, and that team isn't starting: it gets no "ready" claim and no starting line. null when unread.
+  // Core's /api/kernel/status sends each agent as { session_name, runtime, startup_status, down? } (routes/kernel-status.ts). "booting" also
+  // means no agent is ready for ANY reason (both waiting for attention at a first boot, say), so it gets the same rule: starting only with
+  // no agents listed yet, or while every agent that isn't ready is still starting.
+  /** Core's kernel states for a boot that failed (kernel-boot-tracker.ts): not starting, and not ready. */
+  const KERNEL_FAILED = new Set(["bootstrap_failed", "spec_missing"]);
+  // Core's "degraded" is only "still booting past its deadline" (90 s by default, while a first boot takes about a minute per agent), and it
+  // turns ready by itself once every agent is: a slow start, so the same starting rule as booting, never "couldn't start".
+  const kernelStarting = (/** @type {string | null} */ ks) => {
+    if (ks !== "booting" && ks !== "partial_ready" && ks !== "degraded") return false;
+    const agents = kernelKept?.agents;
+    if (!agents) return null;
+    return agents.filter((/** @type {any} */ a) => a?.startup_status !== "ready" || a?.down).every((/** @type {any} */ a) => !a?.down && (a?.startup_status === "pending" || a?.startup_status == null));
   };
   const leadRuntime = async () => {
     const lead = String(cfg.lead ?? ""), m = /^[^\s@/]{1,120}@([^\s@/]{1,120})$/.exec(lead);
@@ -2078,7 +2124,12 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     const node = Array.isArray(nodes) ? nodes.find((x) => x?.canonicalSessionName === lead) : undefined;
     const rt = node?.runtime ?? cfg.leadRuntime;
     const v = rt === "codex" ? "codex" : rt === "claude-code" ? "claude" : null;
-    leadRt = { lead, at: now(), ttl: Array.isArray(nodes) ? 60_000 : 10_000, v, up: Array.isArray(nodes) ? !!node : null };
+    // Whether Core lists the lead's node at all (exists), apart from whether its agent is ready (up): a node that exists but is still
+    // starting means the team has started. A lead with no node yet, or one still starting, is read again in 10 s (as a failed read is),
+    // so Home's "starting" gives way soon after it's ready.
+    const exists = !Array.isArray(nodes) ? null : !!node;
+    const up = !Array.isArray(nodes) ? null : !node ? false : startupUp(node);
+    leadRt = { lead, at: now(), ttl: node && up !== false ? 60_000 : 10_000, v, up, exists };
     return v;
   };
   const servedAgents = async (viewer, signin = undefined) => {
@@ -2313,7 +2364,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   };
   const movedChat = (had) => ({ cursor: had ?? null, changed: false, messages: null, unavailable: "unreadable", why: "This agent's conversation changed. Checking again." });
   const latestOne = async (viewer, a, raw, had, deadline, labels = null) => {
-    const base = { id: a.id, state: a.state, activity: a.about?.activity ?? null, lastActivity: a.about?.lastActivity ?? null, ...(a.readAt ? { readAt: a.readAt } : {}) };
+    // Its usage limit rides along (null: none), so an open page's note follows it; a rig that couldn't be read (no about) says nothing.
+    const base = { id: a.id, state: a.state, activity: a.about?.activity ?? null, lastActivity: a.about?.lastActivity ?? null, ...(a.about ? { usageLimit: a.about.usageLimit ?? null } : {}), ...(a.readAt ? { readAt: a.readAt } : {}) };
     if (a.why) return { ...base, chat: { cursor: had ?? null, changed: false, messages: null, unavailable: "unreadable", why: a.why } };   // its rig couldn't be read
     if (!a.capabilities?.conversation || !raw?.conversation) return { ...base, chat: { cursor: null, changed: false, messages: null, unavailable: "no-chat-record" } };
     // transient: a budget miss, not a failure. The wall keeps a tile's drawn messages quietly through it (with every read
@@ -2575,7 +2627,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         // A machine page has no lead of its own to ask (the lead lives in the account's Studio): no lead, and it says where home is.
         // home: false when this Studio has no folder for the Press (no Files root): Home stays hidden until the Press has something there.
         const account = await accountOf();
-        return json(res, 200, { ...UI, ...(exposed().length ? { exposed: { why: EXPOSED_WORDS.band } } : {}), ...(networkUnread.length ? { networkUnread } : {}), workspace: cfg.workspace, lead: !cfg.machinePage ? cfg.lead : null, owner: true, ...(cfg.machinePage ? { machinePage: cfg.machinePage, onMachinePage: true } : {}), me: { name: viewer.name }, person, choosable: (list?.length ?? 0) > 1, ...(account ? { account } : {}), ...(cfg.fleet ? { fleet: true } : {}), ...(pressDir(cfg).dir ? {} : { home: false }), ...(cfg.terminalWs === true ? { terminalWs: true } : {}), ...(zoneOf(cfg) ? { teamZone: zoneOf(cfg) } : {}), ...(deskNet.known && !deskNet.none ? { network: true, networks: deskNetworks(deskNet.networks), ...(deskNet.stale ? { networksStale: true, networksAsOf: Number.isFinite(deskNet.asOf) ? new Date(deskNet.asOf).toISOString() : null } : {}),
+        return json(res, 200, { ...UI, ...(exposed().length ? { exposed: { why: EXPOSED_WORDS.band } } : {}), ...(networkUnread.length ? { networkUnread } : {}), workspace: cfg.workspace, lead: !cfg.machinePage ? cfg.lead : null, owner: true, ...(cfg.machinePage ? { machinePage: cfg.machinePage, onMachinePage: true } : {}), me: { name: viewer.name }, person, choosable: (list?.length ?? 0) > 1, ...(account ? { account } : {}), ...(cfg.fleet ? { fleet: true } : {}), ...(pressDir(cfg).dir ? {} : { home: false }), ...(cfg.terminalWs === true ? { terminalWs: true } : {}), ...(cfg.noShell === true ? { noShell: true } : {}), ...(zoneOf(cfg) ? { teamZone: zoneOf(cfg) } : {}), ...(deskNet.known && !deskNet.none ? { network: true, networks: deskNetworks(deskNet.networks), ...(deskNet.stale ? { networksStale: true, networksAsOf: Number.isFinite(deskNet.asOf) ? new Date(deskNet.asOf).toISOString() : null } : {}),
           // The live binding (Core's, the one the roster reads) beside the enrollments: the header names it when no enrollment is connected
           // or the list is stale (old enrollments that read disconnected while the team's binding is live). The list stays as it is.
           // Only a binding read live now: a hub out of reach (stale: Core's last roster) adds nothing here, so the header says what the list
@@ -2798,12 +2850,40 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const listed = Array.isArray(body?.agents) && body.agents.length > 0;
         const leadApp = cfg.lead && !listed ? await leadRuntime().catch(() => null) : null;
         // leadNotUp: Core read fine and lists no node for the lead: its team hasn't started (before the first sign-in, where
-        // Core starts the kernel only then). Said as that, with Sign-ins, never as a roster that couldn't be read.
-        const leadNotUp = !!cfg.lead && !listed && leadRt.lead === String(cfg.lead) && leadRt.up === false;
+        // Core starts the kernel only then). Said as that, with Sign-ins, never as a roster that couldn't be read. A node that exists
+        // but is still starting isn't that: its team has started, so the roster's own reason stands (leadUp says it isn't ready yet).
+        const leadNotUp = !!cfg.lead && !listed && leadRt.lead === String(cfg.lead) && leadRt.exists === false;
+        // leadUp, for Home: whether the lead is ready, from Core's own readiness facts, never from a node or a roster entry merely existing
+        // (Core creates a node before it launches it). The kernel (a lead @kernel, the Advisor and Operator): Core's kernel_state, true
+        // only on "ready", false while it's still starting (kernelStarting). Any other lead: its node's startupStatus (leadRuntime's up). Left out
+        // when neither can say (a failed read, or a state that's neither), so Home claims nothing is ready.
+        // A listed lead's own startup state rides on its roster entry (about.startupStatus, from the same node read), so no read is added.
+        // The kernel's status is read at most once per 10 s, shared with kernelBlocked, and never holds this answer past 1.5 s.
+        const kernelLead = /@kernel$/.test(String(cfg.lead ?? ""));
+        const leadEntry = !!cfg.lead && listed ? body.agents.find((/** @type {any} */ a) => a?.id === cfg.lead) : undefined;
+        // A lead missing from a roster that lists others: its node's readiness, read with the kernel's cap, so a slow Core never holds the
+        // served roster. A read still on its way leaves readiness unsaid (its answer is kept for the next request when it lands).
+        const leadRead = cfg.lead && listed && !leadEntry && !kernelLead ? await within(leadRuntime(), 1500).then(() => true, () => false) : true;
+        const kr = kernelLead ? await kernelReadiness() : null, ks = kr?.state ?? null;
+        const leadUp = !cfg.lead ? null : kernelLead ? (ks === "ready" ? true : kernelStarting(ks) === true ? false : null)
+          : leadEntry ? startupUp(leadEntry.about ?? {})
+          : leadRead && leadRt.lead === String(cfg.lead) && typeof leadRt.up === "boolean" ? leadRt.up : null;
         // Core's own reason when its team couldn't start: no coding agent signed in (kernelBlocked above). Only with no agent listed.
         const blocked = !listed ? await kernelBlocked().catch(() => null) : null;
-        return json(res, 200, !cfg.lead && body?.why ? { ...body, noLead: true, ...((await ownRigsCount()) > 0 ? { ownRigs: true } : {}), ...(blocked ? { kernelBlocked: blocked.why, ...(blocked.providers === null ? { kernelProvidersUnread: true } : blocked.providers.length ? { kernelProviders: blocked.providers } : {}) } : {}) }
-          : { ...body, ...(leadApp ? { leadApp } : {}), ...(leadNotUp ? { leadNotUp: true } : {}), ...(blocked ? { kernelBlocked: blocked.why, ...(blocked.providers === null ? { kernelProvidersUnread: true } : blocked.providers.length ? { kernelProviders: blocked.providers } : {}) } : {}) });
+        // No lead configured yet (the kernel boots before this Studio's config names its lead): whether Core's kernel is starting, from its
+        // own status (kernelStarting), so Home says it's starting rather than that there's no lead. Never inferred from an empty lead.
+        const krNoLead = !cfg.lead ? await kernelReadiness() : null, ksNoLead = krNoLead?.state ?? null;
+        const startingNoLead = kernelStarting(ksNoLead) === true;
+        // The kernel's readiness couldn't be read this time (kernelUnknown): said outright, so Home keeps what it last knew and looks again,
+        // never turning a slow read during the team's start into "no team lead" or a lead with no "starting" line.
+        const kernelUnknown = !!(kr?.unread || krNoLead?.unread);
+        // A kernel whose boot failed (Core's bootstrap_failed, spec_missing, or degraded: booting too long) is neither starting nor a machine
+        // with no lead: said as that (kernelFailed), with no lead configured yet or the kernel's own lead.
+        const failedKernel = KERNEL_FAILED.has(String((!cfg.lead ? ksNoLead : kernelLead ? ks : null) ?? ""));
+        // The lead this answer is for, so an open page that drew before the lead was configured can aim its Ask (its address, as info says it).
+        const leadOf = cfg.lead ? { lead: String(cfg.lead) } : {};
+        return json(res, 200, !cfg.lead && body?.why ? { ...body, noLead: true, ...(startingNoLead ? { kernelStarting: true } : {}), ...(kernelUnknown ? { kernelUnknown: true } : {}), ...(failedKernel ? { kernelFailed: true } : {}), ...((await ownRigsCount()) > 0 ? { ownRigs: true } : {}), ...(blocked ? { kernelBlocked: blocked.why, ...(blocked.providers === null ? { kernelProvidersUnread: true } : blocked.providers.length ? { kernelProviders: blocked.providers } : {}) } : {}) }
+          : { ...body, ...leadOf, ...(startingNoLead ? { kernelStarting: true } : {}), ...(kernelUnknown ? { kernelUnknown: true } : {}), ...(failedKernel ? { kernelFailed: true } : {}), ...(leadApp ? { leadApp } : {}), ...(leadNotUp ? { leadNotUp: true } : {}), ...(leadUp !== null ? { leadUp } : {}), ...(blocked ? { kernelBlocked: blocked.why, ...(blocked.providers === null ? { kernelProvidersUnread: true } : blocked.providers.length ? { kernelProviders: blocked.providers } : {}) } : {}) });
       }
       // Follow the work: the agents on a mission, slice or task, from Core's own terminal view resolution
       // (GET /api/terminal/preview?view=<kind>:<id>, read-only; members = current obligation owners). Recorded membership only; an

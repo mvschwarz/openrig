@@ -251,3 +251,11 @@ test("the installed Studio SDK's own release code accepts the output", { skip },
     if (id === "studioSdk") assert.equal(modes["tools/start.sh"], 0o755);
   }
 });
+
+// The shipped inputs, not a fixture: Studio first shipped in 0.8.0, so every later release keeps 0.8.0 as a supported upgrade source.
+// Without it the packaged SDK's planRelease refuses an existing 0.8.0 workspace ("No supported upgrade edge from 0.8.0").
+test("the shipped release inputs keep the upgrade edge from 0.8.0, the first published Studio release", () => {
+  const inputs = JSON.parse(fs.readFileSync(new URL("./studio-release-inputs.json", import.meta.url), "utf8"));
+  assert.ok(Array.isArray(inputs.release.upgradeFrom), "upgradeFrom is a list");
+  assert.ok(inputs.release.upgradeFrom.includes("0.8.0"), `upgradeFrom ${JSON.stringify(inputs.release.upgradeFrom)} must name 0.8.0`);
+});
