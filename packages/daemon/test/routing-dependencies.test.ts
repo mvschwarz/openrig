@@ -209,6 +209,58 @@ describe("routing dependencies (#5017): report-only", () => {
     ]);
   });
 
+  it("keeps a known return route when no candidate of an ambiguous destination is the route's seat", () => {
+    // Two rigs named other give both dev.worker seats the address dev-worker@other; neither is in this rig down's scope.
+    const s = store();
+    s.rig("rig-team", "team");
+    s.rig("rig-b", "other");
+    s.rig("rig-c", "other");
+    s.seat("rig-team", "orch.lead", "running");
+    s.seat("rig-b", "dev.worker", "running");
+    s.seat("rig-c", "dev.worker", "running");
+    s.row("qitem-known-route", "dev-worker@other", "pending", "orch-lead@team");
+    const report = routingDependencies(s.db, { rigId: "rig-team", configuredReceiver: unset, now: NOW });
+    expect(report.findings.filter((f) => f.code === "return-routes")).toEqual([
+      expect.objectContaining({ kind: "dependency", seat: "orch-lead@team", rows: ["qitem-known-route"], count: 1 }),
+    ]);
+    // Neither candidate is in scope, so the ambiguity can't change this report: it isn't noted.
+    expect(report.unavailable).toEqual([]);
+    expect(report.findings.some((f) => f.code === "addressed-rows")).toBe(false);
+  });
+
+  it("notes an ambiguous reference only when one of its candidates is in the report's scope", () => {
+    const s = store();
+    s.rig("rig-team", "team");
+    s.rig("rig-b", "other");
+    s.rig("rig-c", "other");
+    s.seat("rig-team", "orch.lead", "running");
+    const b = s.seat("rig-b", "dev.worker", "running");
+    const c = s.seat("rig-c", "dev.worker", "running");
+    s.row("qitem-unrelated", "dev-worker@other", "pending", null);
+    // A rig down of an unrelated rig, and the host with both candidates running: nothing in scope is affected.
+    expect(routingDependencies(s.db, { rigId: "rig-team", configuredReceiver: unset, now: NOW }).unavailable).toEqual([]);
+    expect(routingDependencies(s.db, { configuredReceiver: unset, now: NOW }).unavailable).toEqual([]);
+    // A rig down of one candidate's rig: the row may be addressed to a seat it stops, so the ambiguity is named.
+    const own = routingDependencies(s.db, { rigId: "rig-b", configuredReceiver: unset, now: NOW });
+    expect(own.unavailable).toEqual([expect.stringContaining('ambiguous seat reference "dev-worker@other"')]);
+    expect(own.unavailable[0]).toContain(b);
+    expect(own.unavailable[0]).toContain(c);
+    expect(own.findings.some((f) => f.code === "addressed-rows")).toBe(false);
+  });
+
+  it("keeps a handed-on row's route when no candidate of its ambiguous holder is the route's seat", () => {
+    const s = store();
+    withKernel(s, "exited", true);
+    s.rig("rig-b", "other");
+    s.rig("rig-c", "other");
+    s.seat("rig-b", "dev.build", "running");
+    s.seat("rig-c", "dev.build", "running");
+    s.row("qitem-handed", "dev-build@other", "handed-off", KERNEL_OPERATOR_SESSION, minutesAgo(10));
+    const report = routingDependencies(s.db, { configuredReceiver: () => "dev-build@other", now: NOW });
+    expect(report.findings.find((f) => f.code === "handed-on")).toMatchObject({ seat: KERNEL_OPERATOR_SESSION, rows: ["qitem-handed"] });
+    expect(report.unavailable).toEqual([]);
+  });
+
   it("resolves an exact session name before a derived address", () => {
     const s = store();
     s.rig("rig-team", "team");

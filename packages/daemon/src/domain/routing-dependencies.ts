@@ -69,6 +69,13 @@ interface Seat {
   origin: string | null;
 }
 
+/** A name more than one seat answers to. */
+interface Ambiguous { ambiguous: Seat[] }
+
+function isAmbiguous(resolved: Seat | Ambiguous): resolved is Ambiguous {
+  return "ambiguous" in resolved;
+}
+
 function isLive(seat: Seat): boolean {
   return LIVE.has(seat.status ?? "");
 }
@@ -127,8 +134,9 @@ export function routingDependencies(db: Database.Database, options: RoutingRepor
     }
   };
   /** A route, destination or session resolves against all seats, exact session name before derived address. More than one
-   *  match is reported as unresolved, never attributed to a candidate or narrowed to the seats in scope. */
-  const resolveSeat = (name: string | null | undefined): Seat | "ambiguous" | undefined => {
+   *  match is unresolved: never attributed to a candidate or narrowed to the seats in scope. It is noted as unavailable
+   *  when a candidate is in scope, since only then can it change what the report says about the scope. */
+  const resolveSeat = (name: string | null | undefined): Seat | Ambiguous | undefined => {
     if (!name) return undefined;
     const local = routeOnThisHost(name);
     if (local === null) return undefined;
@@ -137,14 +145,18 @@ export function routingDependencies(db: Database.Database, options: RoutingRepor
     const matches = sameLocal.length ? sameLocal : seats.filter((seat) => seat.address === local);
     if (matches.length === 0) return undefined;
     if (matches.length === 1) return matches[0]!;
-    noteAmbiguous(name, matches);
-    return "ambiguous";
+    if (matches.some((seat) => scopeIds.has(seat.nodeId))) noteAmbiguous(name, matches);
+    return { ambiguous: matches };
   };
   /** The seat in scope a route, destination or session names (a route carried from another host names none here). */
   const inScopeSeat = (name: string | null | undefined): Seat | undefined => {
     const seat = resolveSeat(name);
-    return seat && seat !== "ambiguous" && scopeIds.has(seat.nodeId) ? seat : undefined;
+    return seat && !isAmbiguous(seat) && scopeIds.has(seat.nodeId) ? seat : undefined;
   };
+  /** A row's own seat, when its destination may be the seat its route names: a row routed to itself depends on nothing
+   *  else. An ambiguous destination may be the route's seat only if that seat is one of its candidates. */
+  const mayBeRouteSeat = (destination: Seat | Ambiguous | undefined, routeSeat: Seat) =>
+    destination !== undefined && (isAmbiguous(destination) ? destination.ambiguous.includes(routeSeat) : destination === routeSeat);
   const externalSeatRemoved = (seat: Seat) => scope === "rig" && options.delete === true && isExternal(seat);
   // A live session OpenRig didn't launch is released by `rig down`, as `rig unclaim` does, and keeps running as its owner's.
   const claimedSeatReleased = (seat: Seat) => scope === "rig" && !isExternal(seat) && isLive(seat) && seat.origin === "claimed";
@@ -187,11 +199,10 @@ export function routingDependencies(db: Database.Database, options: RoutingRepor
     for (const row of open) {
       const routeSeat = inScopeSeat(row.return_route);
       const destinationSeat = resolveSeat(row.destination_session);
-      // A seat's own row routed to itself depends on nothing else; an ambiguous destination can't say which seat it is.
-      if (routeSeat && destinationSeat !== "ambiguous" && destinationSeat !== routeSeat) {
+      if (routeSeat && !mayBeRouteSeat(destinationSeat, routeSeat)) {
         routed.set(routeSeat, [...(routed.get(routeSeat) ?? []), row.qitem_id]);
       }
-      if (destinationSeat && destinationSeat !== "ambiguous" && scopeIds.has(destinationSeat.nodeId)) {
+      if (destinationSeat && !isAmbiguous(destinationSeat) && scopeIds.has(destinationSeat.nodeId)) {
         addressed.set(destinationSeat, [...(addressed.get(destinationSeat) ?? []), row.qitem_id]);
       }
     }
@@ -222,13 +233,11 @@ export function routingDependencies(db: Database.Database, options: RoutingRepor
     const byRoute = new Map<Seat, string[]>();
     for (const { destination_session: holder } of holders) {
       const resolvedHolder = resolveSeat(holder);
-      if (resolvedHolder === "ambiguous") continue;
       // The reading the native permission ask and the prompt relay use, so the report and delivery agree. It returns null
       // on a read error of its own, as delivery does; the prefilter above reads the same rows, and a failure there is named.
       const row = handedOnRoutedRow(db, holder, now);
       const routeSeat = row ? inScopeSeat(row.route) : undefined;
-      const holderSeat = resolvedHolder && scopeIds.has(resolvedHolder.nodeId) ? resolvedHolder : undefined;
-      if (row && routeSeat && holderSeat !== routeSeat) byRoute.set(routeSeat, [...(byRoute.get(routeSeat) ?? []), row.qitemId]);
+      if (row && routeSeat && !mayBeRouteSeat(resolvedHolder, routeSeat)) byRoute.set(routeSeat, [...(byRoute.get(routeSeat) ?? []), row.qitemId]);
     }
     for (const [seat, ids] of byRoute) {
       add(seat, {
