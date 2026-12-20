@@ -15,7 +15,7 @@ import type { SeatPoolSpec } from "../src/domain/seat-pool-spec.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
 import { WatchdogHistoryLog } from "../src/domain/watchdog-history-log.js";
 import { WatchdogPolicyEngine } from "../src/domain/watchdog-policy-engine.js";
-import { makeSeatPoolPolicy, planSeatPool, seatPoolOwnedRows, type SeatPoolAgentFacts, type SeatPoolPendingRow } from "../src/domain/policies/seat-pool.js";
+import { makeSeatPoolPolicy, planSeatPool, SEAT_POOL_OWNED_EVALUATIONS, seatPoolOwnedRows, type SeatPoolAgentFacts, type SeatPoolPendingRow } from "../src/domain/policies/seat-pool.js";
 import { reconcileSeatPoolNode, resolveSeatPoolModel, type SeatPoolReconcileResult } from "../src/domain/seat-pool-registration.js";
 import { makeSeatPoolExecutor, readSeatPoolState, seatPoolQueueEffects, type SeatPoolExecutorDeps } from "../src/domain/seat-pool-executor.js";
 import type { ArbitratedSeatState } from "../src/domain/activity-taxonomy.js";
@@ -1087,11 +1087,11 @@ describe("seat-pool dispatch window and the parked-owner reminder (#4502)", () =
     }
   });
 
-  it("Scale-up: with no free agent but room under max, the row is left out inside the window while the pool adds an agent.", async () => {
+  it("Scale-up: with no free agent and no live agent but room under max, the row is left out inside the window while the pool adds an agent.", async () => {
     const w = poolWorld();
     try {
       const m = w.model({ ...SPEC, max: 2 });
-      w.working(w.agent(m, 1, "live"));
+      w.working(w.agent(m, 1, "draining"));
       w.jobFor(m);
       const q = await w.row(m.session);
       at(w, q, 10);
@@ -1415,6 +1415,49 @@ describe("seat-pool dispatch window and the parked-owner reminder (#4502)", () =
     }
   });
 
+  it("Rows behind a row the guard vetoes every evaluation remind too: once an agent has been free a whole evaluation, every row past its window is the model seat's.", async () => {
+    const w = poolWorld();
+    try {
+      const m = w.model({ ...SPEC, dispatchTag: "pool", dispatchGuard: ["/usr/local/bin/pool-guard"] });
+      w.idle(w.agent(m, 1, "live"));
+      const job = w.jobFor(m);
+      const front = await w.row(m.session, ["pool"]);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      const behind = await w.row(m.session, ["pool"]);
+      w.hooks.guard = async (input) => (input.qitemId === front ? { verdict: "veto", message: "leased by another seat" } : { verdict: "allow" });
+
+      // both can move: the plan hands the free agent the front row, which the guard vetoes; the row behind gets no agent
+      at(w, behind, SPEC.dispatchAfterSeconds + 10);
+      await w.evaluate(job.jobId);
+      expect([w.destinationOf(front), w.destinationOf(behind)]).toEqual([m.session, m.session]);
+      at(w, behind, SPEC.dispatchAfterSeconds + (job.scanIntervalSeconds ?? job.intervalSeconds));
+      const result = await remind(w, m);
+      expect({ action: result.action, named: [...(result.named ?? [])].sort() }).toEqual({ action: "send", named: [front, behind].sort() });
+    } finally {
+      w.db.close();
+    }
+  });
+
+  it("A live agent that never frees up keeps the row the pool's only for a bounded time: past SEAT_POOL_OWNED_EVALUATIONS evaluations after its window, the row reminds.", async () => {
+    const w = poolWorld();
+    try {
+      const m = w.model({ ...SPEC, max: 1, dispatchTag: "pool" });
+      w.working(w.agent(m, 1, "live"));
+      const job = w.jobFor(m);
+      const q = await w.row(m.session, ["pool"]);
+      const cadence = job.scanIntervalSeconds ?? job.intervalSeconds;
+      // SEAT_POOL_OWNED_EVALUATIONS (5) evaluations past the window
+      const ownedFor = SPEC.dispatchAfterSeconds + (1 + 5) * cadence;
+
+      at(w, q, ownedFor - 1);
+      expect(await remind(w, m)).toEqual(LEFT_OUT(m));
+      at(w, q, ownedFor);
+      expect(await remind(w, m)).toMatchObject({ action: "send", named: [q] });
+    } finally {
+      w.db.close();
+    }
+  });
+
   /** The model seat running in an adopted physical session (a tmux name of its own, outside the rig's canonical names), as
    *  adopting it records the session and its binding. */
   const adoptSeat = (w: World, nodeId: string, name: string) => {
@@ -1523,7 +1566,7 @@ describe("seatPoolOwnedRows: the model's rows the pool owns whatever its capacit
 
   it("a busy live agent at max: every tagged row to the model is the pool's, past the window too; an untagged one and a drained agent's are not", () => {
     const agents = [agentFacts(), agentFacts({ slotNumber: 2, sessionName: "dev-impl-s2@r", phase: "drained", running: false, openRows: 0 })];
-    const rows = [pending("q-tagged"), pending("q-late", 3600), pending("q-untagged", 10, []), pending("q-drained", 10, ["pool"], "dev-impl-s2@r")];
+    const rows = [pending("q-tagged"), pending("q-late", 300), pending("q-untagged", 10, []), pending("q-drained", 10, ["pool"], "dev-impl-s2@r")];
     expect(owned(spec, agents, rows)).toEqual(["q-late", "q-tagged"]);
     expect(owned({ ...spec, dispatchTag: null }, agents, rows)).toEqual(["q-late", "q-tagged", "q-untagged"]);
   });
@@ -1545,17 +1588,27 @@ describe("seatPoolOwnedRows: the model's rows the pool owns whatever its capacit
     expect(owned(spec, [agentFacts(), agentFacts({ slotNumber: 2, sessionName: "dev-impl-s2@r" })], rows)).toEqual(["q-1"]);
   });
 
-  it("a row an agent free for a whole evaluation could have taken is the model's again once its window has passed, oldest first", () => {
+  it("once an agent has been free a whole evaluation, every row past its window is the model's again", () => {
     const free = [freeFor(3600)];
     // inside its window the row stays the pool's, free agent or not
     expect(owned(spec, free, [pending("q-1", 119)])).toEqual(["q-1"]);
     // past its window, with that agent free all along: the pool did not move it, so it is the model's
     expect(owned(spec, free, [pending("q-1", 120)])).toEqual([]);
-    // one such agent, two rows past their windows: the older is the model's, the other still waits for the pool
-    expect(owned({ ...spec, max: 2 }, free, [pending("q-old", 600), pending("q-new", 300)])).toEqual(["q-new"]);
+    // one such agent, two rows past their windows (the guard vetoes the older, say): both are the model's, the one behind
+    // too, and a row inside its window stays the pool's
+    expect(owned({ ...spec, max: 2 }, free, [pending("q-old", 300), pending("q-new", 200), pending("q-young", 30)])).toEqual(["q-young"]);
+    // a row whose waiting time can't be read ahead of them changes nothing
+    expect(owned(spec, free, [{ ...pending("q-bad"), waitingSince: "not a time" }, pending("q-1", 200)])).toEqual([]);
     // an agent free for less than an evaluation, or with no known idle time: the pool hasn't had its turn yet
-    expect(owned(spec, [freeFor(EVAL - 1)], [pending("q-1", 600)])).toEqual(["q-1"]);
-    expect(owned(spec, [freeFor(0, { idleSince: null })], [pending("q-1", 600)])).toEqual(["q-1"]);
+    expect(owned(spec, [freeFor(EVAL - 1)], [pending("q-1", 300)])).toEqual(["q-1"]);
+    expect(owned(spec, [freeFor(0, { idleSince: null })], [pending("q-1", 300)])).toEqual(["q-1"]);
+  });
+
+  it("no row stays the pool's for more than SEAT_POOL_OWNED_EVALUATIONS evaluations past its window, even with no free agent", () => {
+    const ownedFor = spec.dispatchAfterSeconds + (1 + 5) * EVAL;
+    expect(owned(spec, [agentFacts()], [pending("q-1", ownedFor - 1)])).toEqual(["q-1"]);
+    expect(owned(spec, [agentFacts()], [pending("q-1", ownedFor)])).toEqual([]);
+    expect(SEAT_POOL_OWNED_EVALUATIONS).toBe(5);
   });
 
   it("a row whose waiting time can't be read never moves and is not owned", () => {

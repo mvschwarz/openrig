@@ -3116,7 +3116,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
             recoveryOwnedAmong: (qitemIds) =>
               queueRecoveryOwnedAmong(db, qitemIds, (qitemId) => queueRepoInstance.getById(qitemId, { waiting: false })),
             // #4502: a row an armed seat pool is about to move is the pool's while inside its dispatch window, or while the
-            // pool has a live agent and owns the row by its tag. An unarmed pool's job moves nothing, so it has neither.
+            // pool has a live agent within max and owns the row by its tag, for a bounded time past the window
+            // (seatPoolOwnedRows). An unarmed pool's job moves nothing, so it has neither.
             ...(seatPoolArmed.armed
               ? { inPoolDispatchWindow: (sessionName: string, qitemIds: string[]) => readSeatPoolDispatchWindow(
                 { ...seatPoolReads, rigRepo, slots: seatPoolSlots, jobsRepo: watchdogJobsRepoInstance }, sessionName, qitemIds) }

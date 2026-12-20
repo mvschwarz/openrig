@@ -527,8 +527,8 @@ export type SeatPoolDispatchWindowReads = SeatPoolStateReads & {
  * #4502: which of `qitemIds`, rows to `sessionName`, are inside the dispatch window of an active pool whose model seat
  * that is (seatPoolDispatchWindow, with the job's cadence as the scheduler reads it, `scanIntervalSeconds` or else
  * `intervalSeconds`, as its next scheduled evaluation), or are the pool's whatever its capacity: pending rows to the
- * model the pool's by its tag while it has a live agent within `max`, unless a free agent could already have taken them
- * (seatPoolOwnedRows). Only a pool that can dispatch counts: an active job whose model
+ * model the pool's by its tag while it has a live agent within `max`, and, past the window, until an agent has been free
+ * for a whole evaluation or SEAT_POOL_OWNED_EVALUATIONS more evaluations have passed (seatPoolOwnedRows). Only a pool that can dispatch counts: an active job whose model
  * is found, with a stored block and its rig not held by `rig.stopped`. A pool whose block was removed drains, and one
  * whose block can't be read holds: neither has a window. Its room under `max` counts only while it can add: no add
  * refusal from the model member and no failed add holding new numbers. The latest drain step is read as the cycle reads
@@ -556,7 +556,8 @@ export function readSeatPoolDispatchWindow(deps: SeatPoolDispatchWindowReads, se
       if (asked.has(qitemId)) inWindow.add(qitemId);
     }
     // A pool with a live agent owns its tagged rows to the model whatever its capacity: it moves them once an agent frees
-    // up or it can add one, past the window too, unless a free agent could already have taken them.
+    // up or it can add one. Past the window, a row goes back once an agent has been free for a whole evaluation, or after
+    // SEAT_POOL_OWNED_EVALUATIONS more evaluations.
     for (const qitemId of seatPoolOwnedRows(block.spec, read, cadence, deps.now().getTime())) {
       if (asked.has(qitemId)) inWindow.add(qitemId);
     }
