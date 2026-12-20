@@ -544,7 +544,8 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
             const stillOpen = ids.filter((id) => fresh.has(id));
             const owned = deps.rows.recoveryOwnedAmong?.(stillOpen)
               ?? new Set(stillOpen.filter((id) => deps.rows.recoveryOwnsWake?.(id)));
-            // #4502: a row the seat's pool is about to move stays the pool's while it is inside the pool's dispatch window.
+            // #4502: a row the seat's pool is about to move stays the pool's while it is inside the pool's dispatch window, or
+            // while the pool has a live agent and the row is the pool's by its tag, whatever the pool's capacity now.
             let pooled: ReadonlySet<string> = new Set();
             try {
               if (deps.rows.inPoolDispatchWindow && stillOpen.length > 0) pooled = deps.rows.inPoolDispatchWindow(seat.sessionName, stillOpen);

@@ -243,6 +243,27 @@ export function seatPoolDispatchWindow(
   return window;
 }
 
+/**
+ * The pending rows to the model the pool owns whatever its capacity now: the pool's by its tag matching (every row to the
+ * model with no `dispatch_tag`), while the pool is not draining and has a live agent (phase `live`, its session running).
+ * Such a pool moves the row once an agent frees up or it can add one, so the model seat, which can't take it, is not
+ * reminded of it. A row the model has claimed is no longer pending and is not here. Under `drain`, or with no live agent
+ * (only agents being added, draining, drained or not running), none is: the row is the model's again. Pure, as the plan.
+ */
+export function seatPoolOwnedRows(
+  spec: Pick<SeatPoolPlanSpec, "drain" | "dispatchTag">,
+  state: Pick<SeatPoolPlanState, "modelSession" | "agents" | "pending">,
+): Set<string> {
+  const owned = new Set<string>();
+  if (spec.drain || !state.agents.some(isLive)) return owned;
+  for (const row of state.pending) {
+    if (row.destination === state.modelSession && (spec.dispatchTag === null || row.tags.includes(spec.dispatchTag))) {
+      owned.add(row.qitemId);
+    }
+  }
+  return owned;
+}
+
 /** The plan for one cycle. Pure: the same spec, state and clock always give the same plan. */
 export function planSeatPool(spec: SeatPoolPlanSpec, state: SeatPoolPlanState, nowMs: number): SeatPoolPlan {
   const { agents } = state;
