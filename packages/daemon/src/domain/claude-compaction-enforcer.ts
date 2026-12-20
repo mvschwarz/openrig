@@ -985,8 +985,10 @@ function cancelledAfterCompact(record: CompactionRecord): boolean {
 }
 
 /** Which of two attempt records began later: by `startedAt` when both record it and they differ, else by `updatedAt` (older
- *  records have no start; two attempts can start in the same millisecond, and the replacement is written last). A later write
- *  to an older attempt's record, such as its late watch taking a transcript path, never makes it the newer. */
+ *  records have no start; two attempts can start in the same millisecond, and the replacement is usually written last). While
+ *  the start times differ, a later write to an older attempt's record, such as its late watch taking a transcript path, never
+ *  makes it the newer. With equal starts the later write wins, and with equal writes too neither is later, so the directory
+ *  listing decides. */
 function startedLater(a: CompactionRecord, b: CompactionRecord): boolean {
   const start = (r: CompactionRecord) => (typeof r.startedAt === "number" && Number.isFinite(r.startedAt) ? r.startedAt : undefined);
   const sa = start(a), sb = start(b);
@@ -3174,10 +3176,12 @@ export class ClaudeCompactionEnforcer {
         if (live === record.occupantGeneration) this.holdCancelledAttempt(session, record);
         else if (live === null) this.deferredUnconfirmed.set(session, newest);
       } else if (cancelStop && cancelStop !== newest && cancelStop.record.occupantGeneration !== null
-        // Only automatic attempts that ended without sending /compact came after it: an explicit request, or any attempt that
-        // sent /compact, has replaced the stop, as in memory.
+        // Every attempt after it ended without sending /compact, and any explicit request among them was itself cancelled: an
+        // explicit request that went on, or any attempt that sent /compact, has replaced the stop, as in memory. A cancel that
+        // came after an explicit request is a stop too.
         && seen.every((other) => !startedLater(other, cancelStop!.record)
-          || (other.mode === "automatic" && other.phase === "ended" && !compactSubmittedIn(other)))) {
+          || (other.phase === "ended" && !compactSubmittedIn(other)
+            && (other.mode === "automatic" || other.reason === "preparation_cancelled" || other.reason === "compaction_cancelled")))) {
         if (live === cancelStop.record.occupantGeneration) this.holdCancelledAttempt(session, cancelStop.record);
         else if (live === null) this.deferredUnconfirmed.set(session, cancelStop);
       }

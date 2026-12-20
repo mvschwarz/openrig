@@ -417,18 +417,27 @@ it.each([
   expect(f.writes.length).toBeGreaterThan(sent);
 });
 
-// The same cancel also ending a newer automatic attempt that hadn't sent /compact: the newest record is that attempt's, and the
-// older attempt's cancelled stop is still read back after a restart, the recovery window included.
-it.each([false, true])('a cancel that ends an older late watch and a newer preparation still holds back automatic preparation after a restart; after the recovery window=%s', async (late) => {
+// The same cancel also ending a newer attempt that hadn't sent /compact, automatic or an explicit request: the newest record is
+// that attempt's, and the older attempt's cancelled stop is still read back after a restart, the recovery window included. A cancel
+// that comes after an explicit request is a stop too; a new explicit request after it still goes.
+it.each([
+  ['automatic', false], ['automatic', true], ['manual', false], ['manual', true],
+] as const)('a cancel that ends an older late watch and a newer %s preparation still holds back automatic preparation after a restart; after the recovery window=%s', async (mode, late) => {
   const f = fixture(); const e = await ended(f);
   f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT * 3);
-  await e.maybeAutoCompact(conv);
-  expect(e.getPreparationState(seat)).toMatchObject({mode: 'automatic', status: 'waiting'});
+  if (mode === 'automatic') await e.maybeAutoCompact(conv);
+  else {
+    const started = e.startManualCompact(conv, {operatorInitiated: true});
+    expect(started).toHaveProperty('attemptId');
+    if ('completion' in started) void Promise.resolve(started.completion).catch(() => {});
+    await tick(e);
+  }
+  expect(e.getPreparationState(seat)).toMatchObject({mode});
   e.cancelPreparation(seat);
   f.advance(late ? RESTART_RECOVERY_WINDOW_MS_DEFAULT + 60_000 : POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT * 3);
   const restarted = f.daemon();
   const sent = f.writes.length;
-  // Red before this change: only the newest record, the newer attempt's, was read for the stop, so a preparation request went.
+  // Red before this change (manual): the explicit request's mode was read as having replaced the stop, so a preparation went.
   await restarted.maybeAutoCompact(conv);
   expect(f.writes.length).toBe(sent);
   expect(restarted.getPreparationState(seat)).toMatchObject({status: 'stopped', reason: 'compaction_cancelled'});
