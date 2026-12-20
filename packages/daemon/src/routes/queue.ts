@@ -1377,6 +1377,8 @@ export function queueRoutes(opts: {
       scopeInherited?: unknown;
       /** Suggestions decided by the sending daemon for a request in no mission; only forwarded new rows use them. */
       scopeChoices?: unknown;
+      /** The sending machine requires a place only if the receiver creates a genuinely new row. A relay may only strengthen policy. */
+      requireScopeIfNew?: unknown;
       expiresAt?: string;
       blockedOn?: unknown;
       wakeAfterSeconds?: number;
@@ -1500,10 +1502,9 @@ export function queueRoutes(opts: {
     // queue.scope require: an agent's new request in no mission is refused with where it could go and the one-line way out (--no-scope),
     // so it's never stuck mid-job. A person's own request (any address of theirs, by the registry) is never refused for it.
     const personSource = isHumanSeatSessionRef(sourceSession) || (() => { try { return getRepo(c).isPersonAddress(sourceSession); } catch { return false; } })();
-    const scopeRequired = unfiled && scopeMode === "require" && !personSource;
-    if (scopeRequired && typeof body.hostId === "string" && !resolvesToLocalHost(body.hostId, getSelfHostId())) {
-      return c.json({ error: "scope_required", message: scopeRequiredWords(choices), choices }, 422);
-    }
+    const carriedRequirement = forwardedHere && !!c.req.header(RELAY_HEADER)?.trim() && body.requireScopeIfNew === true
+      && !noScope && given !== "conflict" && !given.mission;
+    const scopeRequired = (unfiled && scopeMode === "require" && !personSource) || carriedRequirement;
     const recorded = resolveQueueWriterIdentity(c, identity);
     const lateAnswerRecipient = body.lateAnswerRecipient;
     if (lateAnswerRecipient !== undefined && (recorded.identityPrincipal === null
@@ -1530,11 +1531,12 @@ export function queueRoutes(opts: {
       // the work goes without the route, and the response and the row say so.
       const carried = route ? hostQualifiedRoute(route.address) : null;
       const routeNotCarried = routeNotKept ?? (route && !carried ? routeNotCarriedMessage(route.address) : null);
-      const { hostId: _dropped, returnRoute: _route, returnRouteBasis: _basis, scopeInherited: _scope, scopeChoices: _choices, ...rest } = body;
+      const { hostId: _dropped, returnRoute: _route, returnRouteBasis: _basis, scopeInherited: _scope, scopeChoices: _choices, requireScopeIfNew: _require, ...rest } = body;
       const forwardBody: Record<string, unknown> = {
         ...rest,
         ...(scopeInherited ? { scopeInherited } : {}),
         ...(showUnfiled && choices.length ? { scopeChoices: choices } : {}),
+        ...(scopeRequired ? { requireScopeIfNew: true } : {}),
         // An older receiving daemon may ignore park fields. Suppress its ordinary
         // create nudge so a requested park never wakes the owner immediately.
         ...(parkRequested ? { nudge: false } : {}),

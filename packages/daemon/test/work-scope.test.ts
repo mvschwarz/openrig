@@ -140,7 +140,8 @@ describe("scope across retries and projects", () => {
     vi.stubEnv("SCOPE_EDGE_BEARER", "fixture-only");
     const receiver = fixture({ "queue.scope": "require" });
     receiver.repo.attachOutbox(new OutboxHandler(receiver.db));
-    const origin = fixture({}, {
+    const settings = { "queue.scope": "remind" };
+    const origin = fixture(settings, {
       hostRegistryLoader: () => ({ ok: true, registry: { hosts: [{ id: "edge", transport: "http", url: "http://edge.test", bearer_env: "SCOPE_EDGE_BEARER" }] } }),
       remoteFetchImpl: async (url: string, init: RequestInit) => {
         setSelfHostId("host-edge");
@@ -161,10 +162,20 @@ describe("scope across retries and projects", () => {
     expect(wake.body).toContain(`${ME}@host-origin's work on`);
     expect(wake.body).toContain("mission:checkout");
     expect(wake.body).toContain("mission:articles");
+    settings["queue.scope"] = "require";
     const retry = await origin.create(request);
     expect(retry.status).toBe(201);
     expect(retry.body.advisories?.find((a: any) => a.code === "scope_unfiled")).toBeUndefined();
     expect(receiver.db.prepare("SELECT COUNT(*) AS n FROM outbox_entries").get()).toEqual({ n: 1 });
+    const before = ["queue_items", "queue_item_origins", "queue_pull_receipts", "outbox_entries"].map((table) =>
+      receiver.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get());
+    const refused = await origin.create({ ...request, qitemId: "qitem-20261220000000-66666666" });
+    expect(refused.status).toBe(422);
+    expect(refused.body.error).toBe("scope_required");
+    expect(refused.body.message).toContain("--mission checkout");
+    expect(refused.body.choices.map((c: any) => c.mission).sort()).toEqual(["articles", "checkout"]);
+    expect(["queue_items", "queue_item_origins", "queue_pull_receipts", "outbox_entries"].map((table) =>
+      receiver.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get())).toEqual(before);
   });
 
   it("a retry of an accepted unfiled request survives a later require policy", async () => {
