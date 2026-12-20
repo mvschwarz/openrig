@@ -826,11 +826,15 @@ relay is a reason to inspect the available routing, not to surrender judgment to
   the existing redrive without duplicating work. `--owner <session>` sends the redrive to that seat
   instead of re-resolving the step's owner from its role.
 - **A refused change to a running workflow tells someone** (since 0.8.0). When `rig workflow abort`,
-  `route`, `project`, `resume` or `revise` is refused on a running workflow, OpenRig sends one urgent
+  `route`, `project`, `resume` or `revise` is refused on a running workflow, OpenRig can send one urgent
   task to the seat that gets the workflow's failed steps, with why it was refused, the workflow's
-  current state and a next step that state supports, and the command prints the same. The same
-  refusal again sends nothing new, and a refusal that only asks you to correct your own request
-  notifies no one.
+  current state and a next step that state supports. If the workflow already has an open failed-step
+  notice, that notice is reused instead, without the refusal's details, and no second one is sent.
+  The same refusal of the same operation against the same committed state (status and version)
+  reuses its notice; after the workflow's state changes, it can send a new one. When no owner can be
+  resolved or the notice can't be written, nothing is sent. The command prints which of these
+  happened (created, reused, owner unresolved or not recorded), so read that result rather than
+  assume someone was told. A refusal that only asks you to correct your own request notifies no one.
 - **`rig workflow run` / `watch` / `list`** — run to completion with an exit code you can act on,
   watch it happen, or see what exists. Since 0.7.16 `list` filters by mission, project, rig,
   workflow, slice or tag.
@@ -1235,8 +1239,10 @@ not have to tear one down to change it, and you rarely have to start from nothin
   the rig, but still stops it if the snapshot fails.
   Since 0.8.0 `rig launch <rig> <seat> --snapshot-id <id> --keep-model <model>` brings one seat back on the model its
   original process ran, for that launch only; its saved model is unchanged. Since 0.7.32 a seat stopped before it ever
-  started, whose runtime finds no conversation to resume, starts fresh with its saved startup context and says so,
-  and a forked conversation that a restore can't reopen fails that restore instead of quietly starting fresh.
+  started, whose runtime finds no conversation to resume, starts fresh with its saved startup context and says so.
+  Without saved startup context, or with its required startup files missing, it isn't started fresh: the
+  missing conversation stays that restore's failure, and the restore says why. A forked conversation that
+  a restore can't reopen fails that restore instead of quietly starting fresh.
 - **`keep_alive: true`** (rig spec member, or an AgentSpec's `lifecycle.keep_alive`; off by default)
   — the daemon relaunches that seat through the same one-seat launch when it falls while the daemon
   runs, and leaves it down after `rig seat stop` or `rig down`, which record the stop before stopping
@@ -1753,10 +1759,12 @@ version, from checking the environment to a useful report to the OpenRig team.
   before commit settles as `abandoned` at daemon start or on `--recover` once its deadline has
   passed, its staging session is gone and no observed pane shows the successor; sends then go
   through again. Since 0.8.0, when a Claude Code successor (including one an account move starts) stops at a
-  permission prompt, the question goes where the seat's own prompts go, and the
+  permission prompt that OpenRig records as a native permission question with a readable answer-by time
+  that hasn't passed, the question goes where the seat's own prompts go, and the
   switch waits for the answer until an hour after it started; `set-runtime` returns at once and says
-  where the question went, and the seat's messages and queue wakes are held meanwhile. A Codex
-  successor's prompts aren't carried yet. An account move within one runtime keeps the seat's model
+  where the question went, and the seat's messages and queue wakes are held meanwhile. Without such a
+  recorded question, a prompt on the successor's screen doesn't extend anything: the switch keeps its
+  normal confirmation window (180 seconds by default). A Codex successor's prompts aren't carried yet. An account move within one runtime keeps the seat's model
   and effort.
 - **`rig seat runtime-home <seat>`** / **`rig seat record-runtime-home <seat> --home <abs>
   --expect-occupant <gen> --expect-original <id> --expect-revision <n> --reason <text>`** (since
@@ -1974,8 +1982,9 @@ version, from checking the environment to a useful report to the OpenRig team.
   trust when they move, so they can move between those files when the daemon starts with a Codex seat
   or one launches. Since 0.7.32 OpenRig trusts each of its activity hooks under one spelling of the
   config file's path (its resolved path, or the plain path when that can't be resolved), and reads your
-  choices under every spelling: an off choice under another spelling is carried to that one key, a choice
-  already at the key wins, and two spellings that disagree keep the hook off. Where Codex spells the
+  choices under every spelling: an off choice under another spelling is carried to that one key only when
+  the key has no choice of its own, so an explicit choice already at the key wins, on or off. When the key
+  has none, an off choice under any spelling keeps the hook off, even if another spelling says on. Where Codex spells the
   path another way, it may ask you to review the hooks again; make the choice again in Codex. The profile check before a
   fresh Codex launch runs in the seat's working directory, so a project's own Codex profile is found,
   and names a missing working directory; a resume's check still runs in the daemon's directory when
