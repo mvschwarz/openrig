@@ -899,6 +899,13 @@ export function queueRoutes(opts: {
       case "network":
         return fail(res.detail, "unreachable", res.status, res.outcome);
       case "http":
+        // The receiver applied this sender's new-row-only scope policy. Keep that refusal and its validated places useful to the
+        // caller; other remote errors retain the established cross-host failure taxonomy.
+        if (path === "/api/queue/create" && forwardBody.requireScopeIfNew === true && res.status === 422
+          && isObjectRecord(res.payload) && res.payload.error === "scope_required") {
+          const choices = carriedScopeChoices(res.payload.choices);
+          return { ok: false, response: c.json({ error: "scope_required", message: scopeRequiredWords(choices), choices }, 422) };
+        }
         // The origin refused (its own validation/auth/conflict) — its
         // structured error rides through; NO fake success.
         return fail(
