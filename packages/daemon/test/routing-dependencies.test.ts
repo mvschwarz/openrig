@@ -530,6 +530,23 @@ describe("routing dependencies (#5017): report-only", () => {
       expect(line.action).toContain("exactly one escalates_to destination");
     });
 
+    it("a declared delegation parent with no recorded session is reported, not taken as an owner", () => {
+      const s = store();
+      s.rig("rig-team", "team");
+      const lead = s.seat("rig-team", "orch.lead", null);
+      const worker = s.seat("rig-team", "dev.worker", "running");
+      s.edge("rig-team", lead, worker, "delegates_to");
+      // The resolver keeps the declared parent with no session to deliver to.
+      expect(resolveEscalationOwnerOfNode(s.db, worker, "dev-worker@team")).toMatchObject({ outcome: "parent", owner: null });
+      const report = routingDependencies(s.db, { configuredReceiver: unset, now: NOW });
+      const line = report.findings.find((f) => f.code === "escalation-outcome" && f.seat === "dev-worker@team")!;
+      expect(line.kind).toBe("dependency");
+      expect(line.message).toBe("Escalations about dev-worker@team go to its delegation parent, which has no recorded session to receive them.");
+      expect(line.action).not.toMatch(/rig edge add|--kind escalates_to/);
+      // Not top-level: it has a parent.
+      expect(report.findings.some((f) => f.code === "top-level" && (f.seats ?? []).includes("dev-worker@team"))).toBe(false);
+    });
+
     it("on the host, a running seat whose escalation has no single owner is reported, and top-level seats are one line", () => {
       const { s, lead } = team();
       const second = s.seat("rig-team", "orch.second", "running");

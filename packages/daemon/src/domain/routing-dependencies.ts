@@ -268,6 +268,13 @@ export function routingDependencies(db: Database.Database, options: RoutingRepor
             ? `Declare one with \`rig edge add ${seat.rigName} ${seat.logicalId} <seat> --kind escalates_to\` (a logical ID in ${seat.rigName}, or a seat address).`
             : "Its declared escalates_to edge doesn't resolve to one running seat; fixing or replacing that edge is your call.",
         });
+      } else if (owner.outcome === "parent" && !owner.owner) {
+        // The resolver keeps a declared parent even when it has no recorded session; then nothing can wake it.
+        add(seat, {
+          code: "escalation-outcome",
+          message: `Escalations about ${seat.address} go to its delegation parent, which has no recorded session to receive them.`,
+          action: `Start ${seat.address}'s delegation parent, or deliberately change its delegates_to edge.`,
+        });
       }
     }
     // A seat that is itself stopped (or stopping with the rig) depends on nothing live, so only the others count.
