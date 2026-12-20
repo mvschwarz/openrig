@@ -291,7 +291,10 @@ describe("routing dependencies (#5017): report-only", () => {
       const line = report.findings.find((f) => f.code === "escalation-target")!;
       expect(line).toMatchObject({ kind: "dependency", seat: "orch-lead@team" });
       expect(line.message).toBe("Escalations about dev-worker@other go to orch-lead@team, which this rig down stops (its escalates_to edge).");
+      expect(line.action).toContain("remove or replace the existing escalates_to edge");
       expect(line.action).toContain("rig edge add other dev.worker <seat> --kind escalates_to");
+      expect(line.action).toContain("exactly one escalates_to destination");
+      expect(line.action).not.toContain("declare another owner");
       // Stopping the other rig instead: its own seat's escalation goes to a running seat, so nothing depends on it.
       const other = routingDependencies(s.db, { rigId: "rig-other", configuredReceiver: unset, now: NOW });
       expect(other.findings).toEqual([]);
