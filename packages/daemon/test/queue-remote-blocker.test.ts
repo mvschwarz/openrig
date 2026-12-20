@@ -551,13 +551,15 @@ describe("the daemon's check of host: blockers on the stuck-sweep tick", () => {
       expect(calls).toEqual([`http://far.test/api/queue/${upstream}`]);
     });
 
-  it("pass: a successor here that came through a destination fallback still descends from the item → rebind to it", async () => {
+  it("pass: a successor here that a destination fallback moved to another session still descends from the item → rebind to it", async () => {
     const upstream = await remoteItem();
+    // The handoff went to gone@rig; this daemon's destination fallback put the successor with dev@rig instead.
     const successor = await home.repo.create({ qitemId: "qitem-20261214000000-fellback", sourceSession: "builder@rig",
       destinationSession: "dev@rig", body: "carried on here", chainOfRecord: [upstream, "fallback-from:gone@rig"], nudge: false });
     const id = await waiter();
     parkDirect(id, `host:far/${upstream}`);
-    handOffFar(upstream, `${successor.qitemId}@near`);
+    far.db.prepare(`UPDATE queue_items SET state = 'handed-off', handed_off_to = 'gone@rig', closure_reason = 'handed_off_to',
+      closure_target = ? WHERE qitem_id = ?`).run(`${successor.qitemId}@near`, upstream);
     await pass();
     expect(home.repo.getById(id)).toMatchObject({ state: "blocked", blockedOn: successor.qitemId });
     expect(calls).toEqual([`http://far.test/api/queue/${upstream}`]);

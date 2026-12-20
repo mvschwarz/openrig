@@ -260,6 +260,8 @@ export async function runRemoteBlockerPass(deps: RemoteBlockerPassDeps): Promise
         : answered.kind === "found" && answered.item.state === "handed-off" && !answered.item.successors
           ? { kind: "unknown", failureClass: "remote-error", detail: `host '${parsed.hostId}' didn't say which row its handoff of ${parsed.qitemId} made` }
           : answered;
+      // The item's own host is noted first, so an onward read of the same host that can't reach it keeps its backoff.
+      if (read.kind !== "refused") noteHost(parsed.hostId, read.kind === "unknown" && read.failureClass === "unreachable", now());
       // A closed handoff to another host: its successor there is identified (and read) before the wait moves; one that
       // can't be identified or read leaves the item's state unknown, and the wait as it is.
       let onward: OnwardSuccessor = null;
@@ -285,7 +287,6 @@ export async function runRemoteBlockerPass(deps: RemoteBlockerPassDeps): Promise
       }
       const decided: RemoteBlockerRead = onward && "unknown" in onward ? { kind: "unknown", ...onward.unknown } : read;
       const at = now();
-      if (read.kind !== "refused") noteHost(parsed.hostId, read.kind === "unknown" && read.failureClass === "unreachable", at);
       seen.set(ref, remoteBlockerObservation(seen.get(ref), decided, at, new Date(backoff.get(parsed.hostId)?.dueAt ?? at + interval * 1000).toISOString()));
       if (decided.kind === "found" && !isBlockerLive(decided.item.state) && !(onward && "unknown" in onward)) {
         for (const { qitemId, parkTransitionId } of parks) {

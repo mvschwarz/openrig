@@ -6989,8 +6989,10 @@ export class QueueRepository {
       if (!rebindTo && onward && "ref" in onward) rebindTo = onward.ref;
       else if (!rebindTo && onward && "localId" in onward) {
         const local = this.getById(onward.localId, { waiting: false });
-        // A handoff to this host names the session here it went to: compared as one of this host's.
-        const here = local ? decide(work(input.remote), [work(local)]) : null;
+        // A handoff to this host names the session here it went to: compared as one of this host's. The row was identified
+        // by its chain of record, so it is the handoff's successor even when a destination fallback moved it to another
+        // session; whether it is live and held by someone else is still the shared rule's to decide.
+        const here = local ? decide({ ...work(input.remote), handedOffTo: local.destinationSession }, [work(local)]) : null;
         rebindTo = here?.kind === "rebind" ? here.to : null;
       }
       events.push(this.releaseOrRebindWaiter({ qitem_id: row.qitemId, destination_session: row.destinationSession }, {
