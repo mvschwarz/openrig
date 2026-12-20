@@ -105,6 +105,13 @@ export class WakeAttemptsStore {
   flush(): void {
     this.flushScheduled = false;
     if (this.unwritten.size === 0 && this.unwrittenReceipts.size === 0) return;
+    // A deferred flush can run after its connection closed (a shutdown, or a test's teardown between the record and
+    // its turn). A closed handle can't write and never reopens, so what waits for it is dropped, not thrown.
+    if (!this.db.open) {
+      this.unwritten.clear();
+      this.unwrittenReceipts.clear();
+      return;
+    }
     const busyTimeout = this.deferWrites ? Number(this.db.pragma("busy_timeout", { simple: true })) : null;
     if (busyTimeout !== null) this.db.pragma("busy_timeout = 0");
     try {

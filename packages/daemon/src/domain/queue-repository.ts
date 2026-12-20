@@ -3568,7 +3568,7 @@ export class QueueRepository {
   }
 
   /** Every queue wake's send, asked of the one wake decision first and recorded as an attempt with what the route said. */
-  private async performWakeSend(
+  private performWakeSend(
     qitemId: string,
     destinationSession: string,
     sourceSession?: string,
@@ -3589,18 +3589,23 @@ export class QueueRepository {
         : `nudge:${createHash("sha256").update(JSON.stringify([sourceSession ?? null, bodyOverride ?? null, trigger])).digest("hex").slice(0, 16)}`,
       explicit,
     });
+    const attemptId = asked?.attemptId;
+    // Without an attempt to complete, the route's own promise is returned as is: the record adds no turn to a wake.
+    if (!gate || !attemptId) {
+      return this.performWakeSendRoute(qitemId, destinationSession, sourceSession, bodyOverride, prebuiltText,
+        committedOutboxIds, trigger, recheckMembers, explicit);
+    }
     let transportAttemptId: string | null = null;
-    const outcome = await this.performWakeSendRoute(qitemId, destinationSession, sourceSession, bodyOverride, prebuiltText,
-      committedOutboxIds, trigger, recheckMembers, explicit, (id) => { transportAttemptId = id; });
-    if (gate && asked?.attemptId) {
+    return this.performWakeSendRoute(qitemId, destinationSession, sourceSession, bodyOverride, prebuiltText,
+      committedOutboxIds, trigger, recheckMembers, explicit, (id) => { transportAttemptId = id; }).then((outcome) => {
       const read = readWakeOutcome(outcome.nudgeResult);
       if (read) {
-        gate.complete(asked.attemptId, { fact: read.fact, reporter: read.reporter, renderVerified: read.renderVerified,
+        gate.complete(attemptId, { fact: read.fact, reporter: read.reporter, renderVerified: read.renderVerified,
           outboxId: committedOutboxIds?.[0] ?? null, transportAttemptId,
           route: outcome.classified === "bridged" ? "hook-bridge" : read.route === "none" ? null : read.route });
       }
-    }
-    return outcome;
+      return outcome;
+    });
   }
 
   private async performWakeSendRoute(

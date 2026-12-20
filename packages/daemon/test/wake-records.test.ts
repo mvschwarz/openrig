@@ -75,4 +75,12 @@ describe("wake records", () => {
     holds.clear("node-1", "working-again", t("2026-04-02T00:00:00Z"));
     expect(holds.prune("2026-05-01T00:00:00Z", 100)).toBe(1);
   });
+
+  it("drops deferred records whose connection closed before their turn, without throwing", () => {
+    const own = cloneAllMigrationsTestDb();
+    const deferred = new WakeAttemptsStore(own, { deferWrites: true });
+    deferred.record({ request: request(), decision: decideWake(request(), reader()), enforced: false, route: "typed" });
+    own.close();
+    expect(() => deferred.flush()).not.toThrow();
+  });
 });
