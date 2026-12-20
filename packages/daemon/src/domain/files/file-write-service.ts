@@ -295,6 +295,16 @@ export class FileWriteService {
     return { absolutePath: target, newMtime, newContentHash, byteCountDelta: newContent.byteLength };
   }
 
+  /**
+   * One audit row for a save another writer made for this daemon's files route: the local Studio Files service, on a
+   * root Studio keeps in its history. The same file as every other save, so the route's record stays whole; the row
+   * says which writer saved it. The save has already landed, so a failed append throws for the caller to report, never
+   * to undo it.
+   */
+  recordDelegatedWrite(row: Record<string, unknown>): void {
+    this.appendAuditRow({ ts: this.now().toISOString(), ...row });
+  }
+
   private appendAuditRow(row: Record<string, unknown>): void {
     fs.mkdirSync(path.dirname(this.auditFilePath), { recursive: true });
     fs.appendFileSync(this.auditFilePath, `${JSON.stringify(row)}\n`);

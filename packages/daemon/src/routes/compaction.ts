@@ -234,6 +234,24 @@ export function compactionRoutes(opts?: { bearerToken?: string | null; home?: st
     });
   });
 
+  router.post("/rearm", async (c) => {
+    const enforcer = c.get("compactionEnforcer" as never) as ClaudeCompactionEnforcer | undefined;
+    const transport = c.get("sessionTransport" as never) as SessionTransport | undefined;
+    const db = c.get("db" as never) as Database.Database | undefined;
+    if (!enforcer || !transport || !db) return c.json({ ok: false, reason: "compaction_unavailable" }, 503);
+    const body = await c.req.json<{ session?: string }>().catch(() => ({} as { session?: string }));
+    if (!body.session) return c.json({ ok: false, error: "Missing required field: session" }, 400);
+    const seat = resolveSeatNode(db, physicalSessionName(db, body.session));
+    const session = seat?.sessionName ?? body.session;
+    const resolved = await transport.resolveSessions({ session });
+    if (!resolved.ok) return c.json({ ok: false, error: resolved.error }, resolved.code === "ambiguous" ? 409 : 404);
+    if (!seat) return c.json({ ok: false, reason: "session_missing" }, 404);
+    if (seat.node.runtime !== "claude-code") return c.json({ ok: false, reason: "runtime_filter" }, 422);
+    enforcer.recoverSeat({ sessionName: session, cwd: seat.node.cwd, runtime: seat.node.runtime });
+    if (!enforcer.rearmAutomaticThreshold(session)) return c.json({ ok: false, reason: "already_in_progress" }, 409);
+    return c.json({ ok: true, session, guidance: "Threshold deduplication cleared. Other policy, cooldown and idle gates still apply; no input was sent." });
+  });
+
   router.get("/state", (c) => {
     const enforcer = c.get("compactionEnforcer" as never) as ClaudeCompactionEnforcer | undefined;
     const session = c.req.query("session");
@@ -242,7 +260,7 @@ export function compactionRoutes(opts?: { bearerToken?: string | null; home?: st
     }
     // After a restart, the first look at a seat picks up its record, as the context monitor's first poll would.
     const db = c.get("db" as never) as Database.Database | undefined;
-    const resolved = db ? resolveSeatNode(db, session) : undefined;
+    const resolved = db ? resolveSeatNode(db, physicalSessionName(db, session)) : undefined;
     const seat = resolved?.node;
     if (resolved?.node.runtime === "pi") {
       const service = c.get("piCompactionService" as never) as PiCompactionService | undefined;
@@ -260,7 +278,7 @@ export function compactionRoutes(opts?: { bearerToken?: string | null; home?: st
     const preparationNotice = enforcer.getPreparationNotice(session);
     // #4839: why a new automatic preparation is waiting and until when, or that its maximum delay expired.
     const liveConversationDelay = enforcer.getLiveConversationDelay(physical);
-    return c.json({ ok: true, session, state: enforcer.getManualCompactionState(session), preparation,
+    return c.json({ ok: true, session, automaticThresholdLatched: enforcer.getAutomaticThresholdLatch(physical), state: enforcer.getManualCompactionState(session), preparation,
       ...(liveConversationDelay ? { liveConversationDelay } : {}),
       ...(owedRestore ? { owedRestore } : {}),
       ...(preparationNotice ? { preparationNotice } : {}),

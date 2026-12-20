@@ -1,0 +1,77 @@
+{
+  "schema": "studio.phase-catalog/v1",
+  "profile": "release-boundary-v0",
+  "phases": [
+    {
+      "id": "plan",
+      "name": "Plan",
+      "source": "workflow",
+      "steps": [
+        "mission-planning",
+        "cleanup-slice",
+        "release-slices",
+        "test-plan",
+        "mission-outcome"
+      ]
+    },
+    {
+      "id": "build-and-merge",
+      "name": "Build and merge",
+      "source": "slice-work",
+      "steps": []
+    },
+    {
+      "id": "candidate",
+      "name": "Candidate",
+      "source": "workflow",
+      "steps": [
+        "exact-release-candidate",
+        "capability-delta",
+        "docs-and-help",
+        "exact-cut-substance"
+      ]
+    },
+    {
+      "id": "verify",
+      "name": "Verify",
+      "source": "workflow",
+      "steps": [
+        "release-verification",
+        "first-user-check",
+        "codex-journey",
+        "slack-check",
+        "regression-testing",
+        "dogfood-soak",
+        "quality-verdict",
+        "promised-vs-delivered"
+      ]
+    },
+    {
+      "id": "publish",
+      "name": "Publish",
+      "source": "workflow",
+      "steps": [
+        "git-canonicalization",
+        "public-release"
+      ]
+    },
+    {
+      "id": "adopt-and-close",
+      "name": "Adopt and close",
+      "source": "workflow",
+      "steps": [
+        "devrel-handoff",
+        "next-release-start",
+        "close-fixed-issues",
+        "vm-adoption",
+        "fleet-adoption",
+        "primary-machine-adoption",
+        "record-shipped",
+        "public-roadmap",
+        "release-boundary",
+        "workflow-audit",
+        "global-self-scout"
+      ]
+    }
+  ]
+}

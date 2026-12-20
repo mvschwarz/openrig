@@ -1,0 +1,688 @@
+// Decisions you can point to. A person's Decide in Needs you becomes a record in Core's stream; Work › Decisions lists it with
+// where it's been cited; a change writes a replacement and tells the rows that cited the old one; an agent's page lists what it uses.
+// The fake Core's stream follows Core's own rules (v0.7.15-0.7.21 routes/stream.ts, stream-store.ts, stream-reader-actions.ts):
+// - emit is idempotent by id and answers an existing id with the OLD item;
+// - act needs the linked queue row to exist;
+// - archive hides an item from plain lists;
+// - list is chronological, filters by one hint tag, and pages by afterSortKey.
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { handle as decisions, NOTICE } from "../server/places/decisions.mjs";
+import { handle as needs } from "../server/places/needs.mjs";
+import { _closeStores, _resetAgents } from "../server/places/lib/context.mjs";
+import { recordFromAnswer } from "../server/places/lib/decision-from-answer.mjs";
+import { writeRecord } from "../server/places/lib/decisions.mjs";
+import { createHost } from "../server/host.mjs";
+
+const dirs = [];
+test.afterEach(() => { _closeStores(); _resetAgents(); for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true }); });
+
+const ASK = "qitem-20261123044100-aaaaaaaa", BUILD = "qitem-20261123045000-bbbbbbbb", REVIEW = "qitem-20261123045500-cccccccc", DONE_ROW = "qitem-20261123040000-dddddddd";
+const askRow = () => ({
+  qitemId: ASK, summary: "Importer database", body: "Which database should the importer use?\nDecision title: Importer database: SQLite\nStanding: yes",
+  state: "pending", destinationSession: "maya@external", sourceSession: "dev-review@greystone", humanIntent: "decision",
+  humanQuestions: [{ id: "q1", question: "Which database should the importer use?", options: [{ id: "sqlite", label: "SQLite" }, { id: "pg", label: "Postgres" }] }],
+  tags: ["project:importer"], tsUpdated: "2026-11-23T04:41:00Z", decisionRevision: "r1", answers: [],
+});
+
+export function fakeCore() {
+  const rows = new Map([[ASK, askRow()],
+    [BUILD, { qitemId: BUILD, summary: "Importer tests", body: "Switched the importer tests to SQLite, per Importer database: SQLite. Next: CI.", state: "in-progress", destinationSession: "dev-build@greystone", sourceSession: "lead@greystone", tags: ["project:importer"], tsUpdated: "2026-11-23T04:50:00Z" }],
+    [REVIEW, { qitemId: REVIEW, summary: "README", body: "README now says no database setup is needed, per Importer database: SQLite.", state: "done", destinationSession: "dev-review@greystone", sourceSession: "lead@greystone", tags: [], tsUpdated: "2026-11-23T04:55:00Z" }],
+    [DONE_ROW, { qitemId: DONE_ROW, summary: "old", state: "done", destinationSession: "x@greystone", sourceSession: "y@greystone", tags: [] }]]);
+  const stream = [], actions = [], posts = [];
+  let seq = 0;
+  const d = async (p) => {
+    const u = new URL(p, "http://d");
+    if (u.pathname === "/api/team-operations/capabilities") return { status: 200, body: { capabilities: { "needs-me.read": "supported" } } };
+    if (u.pathname === "/api/attention") return { status: 200, body: { readAt: "x", perspective: { basis: "chosen-here" }, items: [...rows.values()].filter((r) => r.state === "pending" && r.destinationSession === "maya@external").map((r) => ({ id: `queue:${r.qitemId}`, kind: "action", asker: r.sourceSession, revision: r.decisionRevision })), sources: [{ source: "queue", state: "available" }] } };
+    if (u.pathname === "/api/stream/list") {
+      const tag = u.searchParams.get("hintTag"), inc = u.searchParams.get("includeArchived") === "true", lim = Number(u.searchParams.get("limit") ?? 100), after = u.searchParams.get("afterSortKey");
+      let list = stream.filter((s) => (!tag || (s.hintTags ?? []).includes(tag)) && (inc || !s.archivedAt));
+      if (after) list = list.filter((s) => s.streamSortKey > after);
+      return { status: 200, body: list.slice(0, lim).map((s) => ({ ...s })) };
+    }
+    let m = u.pathname.match(/^\/api\/stream\/([^/]+)\/actions$/);
+    if (m) { const id = decodeURIComponent(m[1]); const history = actions.filter((a) => a.streamItemId === id); return { status: 200, body: { streamItemId: id, current: history, history } }; }
+    if (u.pathname === "/api/queue/list") {
+      const dd = u.searchParams.get("destinationSession"), st = u.searchParams.get("state");
+      return { status: 200, body: [...rows.values()].filter((r) => (!dd || r.destinationSession === dd) && (!st || r.state === st)) };
+    }
+    m = u.pathname.match(/^\/api\/queue\/([^/]+)\/transitions$/);
+    if (m) { const r = rows.get(decodeURIComponent(m[1])); return r ? { status: 200, body: (r.notes ?? []).map((n, k) => ({ transitionId: k + 1, qitemId: r.qitemId, transitionNote: n.text, actorSession: n.by })) } : { status: 404, body: null }; }
+    m = u.pathname.match(/^\/api\/queue\/([^/]+)$/);
+    if (m) { const r = rows.get(decodeURIComponent(m[1])); return r ? { status: 200, body: r } : { status: 404, body: null }; }
+    return { status: 404, body: null };
+  };
+  d.post = async (p, b) => {
+    posts.push({ p, b });
+    if (p === "/api/stream/emit") {
+      const had = stream.find((s) => s.streamItemId === b.streamItemId);
+      if (had) return { status: 201, body: { ...had } };   // Core: the same id returns the OLD item, body unchanged
+      const it = { streamItemId: b.streamItemId, streamSortKey: String(++seq).padStart(8, "0"), tsEmitted: new Date().toISOString(), sourceSession: b.sourceSession, body: b.body, hintType: b.hintType, hintTags: b.hintTags, archivedAt: null };
+      stream.push(it); return { status: 201, body: { ...it } };
+    }
+    let m = p.match(/^\/api\/stream\/([^/]+)\/act$/);
+    if (m) {
+      const id = decodeURIComponent(m[1]);
+      if (!stream.some((s) => s.streamItemId === id)) return { status: 404, body: { error: "stream_item_not_found" } };
+      if (b.action === "act" && !rows.has(b.workQitemId)) return { status: 404, body: { error: "work_not_found" } };
+      if (b.action === "decline" && !b.reason) return { status: 400, body: { error: "reason_required" } };
+      actions.push({ streamItemId: id, readerSession: b.reader, action: b.action, workQitemId: b.action === "act" ? b.workQitemId : null, reason: b.reason ?? null, actedAt: new Date().toISOString() });
+      return { status: 201, body: { ok: true } };
+    }
+    m = p.match(/^\/api\/stream\/([^/]+)\/archive$/);
+    if (m) { const s = stream.find((x) => x.streamItemId === decodeURIComponent(m[1]) && !x.archivedAt); if (!s) return { status: 404, body: { error: "not found or already archived" } }; s.archivedAt = new Date().toISOString(); return { status: 200, body: { ok: true } }; }
+    if (p === "/api/queue/create") {   // Core: a row needs a destination and a body; it's delivered to the destination's terminal
+      if (!b.destinationSession || !b.body) return { status: 400, body: { error: "destination_and_body_required" } };
+      const q = `qitem-20261123050000-${String(rows.size).padStart(8, "0")}`;
+      rows.set(q, { qitemId: q, state: "pending", sourceSession: b.sourceSession, destinationSession: b.destinationSession, summary: b.summary, body: b.body, tags: b.tags ?? [], tsUpdated: new Date().toISOString() });
+      return { status: 201, body: { qitemId: q } };
+    }
+    if (p === "/api/mission-control/action") {
+      const r = rows.get(b.qitemId); if (!r) return { status: 404, body: { error: "not found" } };
+      if (b.verb === "answer") { if (b.expectedRevision !== undefined && b.expectedRevision !== r.decisionRevision) return { status: 409, body: { message: "stale" } }; rows.set(r.qitemId, { ...r, state: "done", decisionRevision: "r2", humanAnswers: { [b.questionId]: b.optionId }, answers: [{ by: b.actorSession, at: "2026-11-23T04:41:07Z", text: "SQLite" }] }); }
+      return { status: 200, body: { ok: true } };
+    }
+    return { status: 403, body: { error: "not a write this machine makes" } };
+  };
+  // An agent cites a decision as the skill says: `rig stream act <id> --work <row>`.
+  const cite = (id, reader, work) => actions.push({ streamItemId: id, readerSession: reader, action: "act", workQitemId: work, actedAt: new Date().toISOString() });
+  return { d, rows, stream, actions, posts, cite };
+}
+
+const cfgOf = () => { const x = fs.mkdtempSync(path.join(os.tmpdir(), "decisions-")); dirs.push(x); return { daemon: `http://f-${path.basename(x)}`, dataDir: path.join(x, "data"), daemonId: "d-decisions", roots: { work: x } }; };
+const viewer = { owner: true, entityId: "maya", actorEntityId: "maya", people: [{ id: "maya", name: "Maya" }, { id: "ada", name: "Ada" }] };
+async function call(place, d, cfg, { method = "GET", p, body, who = viewer }) {
+  const r = {};
+  // The host's shape (server/host.mjs): the path a place gets has no query; the query is only on req.url.
+  await place({ method, url: `http://x/api/places/x${p}` }, {}, { path: p.split("?")[0], viewer: who, daemon: d, cfg,
+    json: (_r, c, b) => { r.code = c; r.body = b; return true; }, readBody: async () => JSON.stringify(body ?? {}) });
+  return r;
+}
+
+async function decideInNeeds(core, cfg, decision) {
+  const items = await call(needs, core.d, cfg, { p: "/items" });
+  const it = items.body.items.find((i) => i.id === ASK);
+  assert.ok(it, "the ask is in Needs you");
+  // As the card does: it sends the kind it showed (this ask proposes "Standing: yes", which the card prefills), unless the test says otherwise.
+  const sent = decision === null ? undefined : { kind: "standing", ...(decision ?? {}) };
+  return call(needs, core.d, cfg, { method: "POST", p: "/answer", body: { id: ASK, revision: it.revision, choices: { q1: "sqlite" }, operationId: "op-decide-0001", viewKey: "maya", ...(sent ? { decision: sent } : {}) } });
+}
+
+test("the list marks the viewer's own decisions as theirs (Decisions says 'you'); another viewer's read of the same record doesn't", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  assert.equal((await decideInNeeds(core, cfg)).body.outcome, "recorded");
+  const own = await call(decisions, core.d, cfg, { p: "/" });
+  assert.equal(own.body.decisions[0].decidedBy.you, true, "maya decided it, maya reads it");
+  const other = await call(decisions, core.d, cfg, { p: "/", who: { ...viewer, entityId: "ada", actorEntityId: "ada" } });
+  assert.equal(other.body.decisions[0].decidedBy.you, undefined, "ada reads Maya's decision by her name");
+  assert.equal(other.body.decisions[0].decidedBy.name, "Maya");
+});
+
+test("a Decide in Needs you becomes a record: the agent's proposed title and Standing, who decided, the source row, kept by Core", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  const r = await decideInNeeds(core, cfg);
+  assert.equal(r.code, 200); assert.equal(r.body.outcome, "recorded");
+  assert.equal(r.body.decision.title, "Importer database: SQLite");
+  assert.match(r.body.decision.id, /^decision-\d{8}-\d{4}-importer-database$/);
+  const item = core.stream.find((s) => s.streamItemId === r.body.decision.id);
+  assert.deepEqual(item.hintTags, ["decision", "standing", "scope:importer", "rig:greystone"]);
+  assert.equal(item.sourceSession, "maya@external");
+  const rec = JSON.parse(item.body);
+  assert.equal(rec.decision, "SQLite"); assert.equal(rec.decidedBy.name, "Maya"); assert.equal(rec.askedBy, "dev-review@greystone"); assert.equal(rec.source.qitemId, ASK);
+  // Linked to its source row, so Core's retention keeps it at any age.
+  assert.deepEqual(core.actions.map((a) => [a.streamItemId, a.readerSession, a.workQitemId]), [[rec.id, "maya@external", ASK]]);
+});
+
+test("the person's edits on the card win over the agent's proposal", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  const r = await decideInNeeds(core, cfg, { title: "Importer DB: SQLite for local", kind: "one-time", reason: "No setup for people trying it." });
+  const rec = JSON.parse(core.stream.find((s) => s.streamItemId === r.body.decision.id).body);
+  assert.equal(rec.title, "Importer DB: SQLite for local"); assert.equal(rec.kind, "one-time"); assert.equal(rec.reason, "No setup for people trying it.");
+});
+
+test("Work › Decisions lists it with its status and cite count; the detail shows CITED IN with each agent's sentence", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  const id = (await decideInNeeds(core, cfg)).body.decision.id;
+  core.cite(id, "dev-build@greystone", BUILD); core.cite(id, "dev-review@greystone", REVIEW);
+  const list = await call(decisions, core.d, cfg, { p: "/" });
+  assert.equal(list.code, 200);
+  assert.equal(list.body.decisions.length, 1);
+  assert.equal(list.body.decisions[0].status, "active"); assert.equal(list.body.decisions[0].cited, 2, "the writer's own source link isn't a citation");
+  const one = await call(decisions, core.d, cfg, { p: `/${id}` });
+  assert.deepEqual(one.body.decision.citedIn.map((c) => [c.agent, c.sentence]), [
+    ["dev-build@greystone", "Switched the importer tests to SQLite, per Importer database: SQLite."],
+    ["dev-review@greystone", "README now says no database setup is needed, per Importer database: SQLite."]]);
+  assert.deepEqual(one.body.decision.history.map((h) => h.id), [id]);
+});
+
+test("Change writes a replacement (the old one reads changed), tells only the OPEN rows that cited it, and keeps the history", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  const id = (await decideInNeeds(core, cfg)).body.decision.id;
+  core.cite(id, "dev-build@greystone", BUILD); core.cite(id, "dev-review@greystone", REVIEW);
+  const ch = await call(decisions, core.d, cfg, { method: "POST", p: `/${id}/change`, body: { viewKey: "maya", title: "Importer database: Postgres", decision: "Postgres everywhere.", reason: "Parity with production." }, who: { ...viewer, actorEntityId: "ada" } });
+  assert.equal(ch.code, 200, JSON.stringify(ch.body)); assert.equal(ch.body.outcome, "changed");
+  const nu = ch.body.decision;
+  assert.equal(nu.replaces, id); assert.equal(nu.decidedBy.name, "Ada", "the verified actor is recorded, not the viewed person");
+  assert.deepEqual(ch.body.told, { told: 1, missed: 0 }, "the open row is told; the done one isn't");
+  const note = core.posts.find((x) => x.b?.verb === "annotate");
+  assert.equal(note.b.qitemId, BUILD);
+  assert.equal(note.b.annotation, NOTICE.changed({ title: "Importer database: SQLite", id }, nu, "Ada"));
+  // The agent working that row is actually told: a queue row from the person, which Core delivers to its terminal (an annotate alone
+  // reaches no one). The done row's owner gets nothing.
+  const sent = core.posts.filter((x) => x.p === "/api/queue/create");
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].b.destinationSession, "dev-build@greystone"); assert.equal(sent[0].b.sourceSession, "ada@external", "from the verified actor");
+  assert.equal(sent[0].b.summary, "Decision changed: Importer database: Postgres");
+  assert.ok(sent[0].b.body.startsWith(note.b.annotation)); assert.match(sent[0].b.body, new RegExp(`Your open row ${BUILD} \\("Importer tests"\\) cited it`));
+  assert.deepEqual(sent[0].b.tags, ["project:importer", "decision-notice"]);
+  const list = (await call(decisions, core.d, cfg, { p: "/" })).body.decisions;
+  assert.deepEqual(list.map((x) => [x.id, x.status]), [[nu.id, "active"], [id, "changed"]]);
+  assert.equal(list[1].replacedBy, nu.id);
+  const one = await call(decisions, core.d, cfg, { p: `/${nu.id}` });
+  assert.deepEqual(one.body.decision.history.map((h) => h.id), [nu.id, id]);
+  // A changed one can't be changed again; the newer one is the one to change.
+  const again = await call(decisions, core.d, cfg, { method: "POST", p: `/${id}/change`, body: { viewKey: "maya", decision: "x" } });
+  assert.equal(again.code, 409);
+});
+
+test("Retire archives it: it reads retired, citing open rows are told, and agents no longer get it", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  const id = (await decideInNeeds(core, cfg)).body.decision.id;
+  core.cite(id, "dev-build@greystone", BUILD);
+  const r = await call(decisions, core.d, cfg, { method: "POST", p: `/${id}/retire`, body: { viewKey: "maya" } });
+  assert.equal(r.code, 200); assert.equal(r.body.outcome, "retired"); assert.deepEqual(r.body.told, { told: 1, missed: 0 });
+  assert.equal(core.posts.find((x) => x.b?.verb === "annotate").b.annotation, NOTICE.retired({ title: "Importer database: SQLite", id }, "Maya"));
+  const sent = core.posts.filter((x) => x.p === "/api/queue/create");
+  assert.deepEqual(sent.map((x) => [x.b.destinationSession, x.b.summary]), [["dev-build@greystone", "Decision retired: Importer database: SQLite"]]);
+  assert.equal((await call(decisions, core.d, cfg, { p: "/" })).body.decisions[0].status, "retired");
+  // Who retired it is kept in Core (a decline by the person, since archive records nobody) and shown on the detail.
+  const one = (await call(decisions, core.d, cfg, { p: `/${id}` })).body.decision;
+  assert.equal(one.retiredBy, "Maya"); assert.ok(one.retiredAt);
+  assert.equal(one.cited, 1, "the retirement record isn't a citation");
+  assert.deepEqual((await call(decisions, core.d, cfg, { p: "/agent/dev-build@greystone" })).body.decisions, []);
+});
+
+test("an agent's decisions: Standing ones covering its open work or rig, plus any it cited; one-time ones only when cited", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  const id = (await decideInNeeds(core, cfg)).body.decision.id;   // Standing, scope project:importer
+  // A one-time decision in the same project: not inherited, but listed for the agent that cited it.
+  const one = await writeRecord(core.d, { title: "v0.4 release notes: publish", decision: "Publish them.", kind: "one-time", "decided-by": "Maya", at: "2026-11-23T04:40:00Z", source: DONE_ROW, project: "importer" }, "maya@external");
+  assert.equal(one.ok, true);
+  core.cite(one.id, "dev-review@greystone", REVIEW);
+  const build = (await call(decisions, core.d, cfg, { p: "/agent/dev-build@greystone" })).body;
+  assert.deepEqual(build.decisions.map((x) => [x.id, x.uses]), [[id, ["scope"]]], "its open row is in project importer");
+  // dev-review has no open work in project importer, so the project's Standing decision isn't its to inherit; it cited the one-time one.
+  const review = (await call(decisions, core.d, cfg, { p: "/agent/dev-review@greystone" })).body;
+  assert.deepEqual(review.decisions.map((x) => [x.id, x.uses]), [[one.id, ["cited"]]]);
+  assert.ok(review.decisions[0].lastCitedAt);
+  const stranger = (await call(decisions, core.d, cfg, { p: "/agent/ops@elsewhere" })).body;
+  assert.deepEqual(stranger.decisions, []);
+});
+
+test("two decisions with the same title in one minute get separate ids; a retried write is the same record, not a second", async () => {
+  const core = fakeCore();
+  const input = { title: "Importer database: SQLite", decision: "SQLite.", kind: "one-time", "decided-by": "Maya", at: "2026-11-23T04:41:00Z", source: ASK };
+  const a = await writeRecord(core.d, input, "maya@external");
+  const again = await writeRecord(core.d, input, "maya@external");
+  const b = await writeRecord(core.d, { ...input, decision: "Postgres." }, "maya@external");
+  assert.equal(again.id, a.id, "the same body under the same id is the earlier write");
+  assert.equal(b.id, `${a.id}-2`, "Core answered the taken id with the old item, so the writer took the next suffix");
+  assert.equal(core.stream.length, 2);
+});
+
+test("nothing invalid reaches Core: a bad record is refused before any write", async () => {
+  const core = fakeCore();
+  const r = await writeRecord(core.d, { title: "", decision: "x", kind: "one-time", "decided-by": "Maya", at: "2026-11-23T04:41:00Z" }, "maya@external");
+  assert.equal(r.ok, false); assert.equal(core.posts.length, 0);
+});
+
+test("an update or an answer on another machine writes no record; a Decide's answer stands even when Decisions can't be saved", async () => {
+  const core = fakeCore();
+  assert.equal((await recordFromAnswer(core.d, { it: { id: ASK, ask: { intent: "update" } }, choices: {}, person: { entityId: "maya" }, name: "Maya", actor: "maya@external" })).ok, false);
+  // Core refusing the emit: the answer is still recorded, and the response says the decision wasn't saved.
+  const cfg = cfgOf(), post = core.d.post;
+  core.d.post = async (p, b) => (p === "/api/stream/emit" ? { status: 500, body: null } : post(p, b));
+  const r = await decideInNeeds(core, cfg);
+  assert.equal(r.body.outcome, "recorded"); assert.equal(r.body.decision, undefined); assert.match(r.body.decisionWhy, /didn't save/);
+});
+
+test("Change and Retire need no pick: anyone admitted retires, recorded by who they are; a stale view does nothing", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  const id = (await decideInNeeds(core, cfg)).body.decision.id;
+  const before = core.posts.length;
+  assert.equal((await call(decisions, core.d, cfg, { method: "POST", p: `/${id}/retire`, body: { viewKey: "ada" } })).code, 409);
+  assert.equal(core.posts.length, before, "a stale view: nothing sent");
+  const visitor = { owner: true, actorEntityId: null, actorLocal: false, admittedEmail: "visitor@example.com" };
+  const r = await call(decisions, core.d, cfg, { method: "POST", p: `/${id}/retire`, body: { viewKey: null }, who: visitor });
+  assert.equal(r.code, 200, JSON.stringify(r.body)); assert.equal(r.body.decision.retiredBy, "visitor@example.com", "who retired it is the email they signed in with");
+  assert.ok(core.posts.length > before);
+});
+
+// Keep Studio light on the daemon: Work's count reads no actions, and screens within CACHE_MS share one set of reads.
+test("light on the daemon: the count reads only the list; screens share the reads; a write drops the cache", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  const id = (await decideInNeeds(core, cfg)).body.decision.id;
+  const reads = [], d = Object.assign(async (p) => { reads.push(new URL(p, "http://d").pathname); return core.d(p); }, { post: core.d.post });
+  const n = (p) => reads.filter((x) => x === p).length;
+  const light = await call(decisions, d, cfg, { p: "/?light=1" });
+  assert.deepEqual(light.body, { ok: true, active: 1 });
+  assert.equal(n("/api/stream/list"), 1); assert.equal(n(`/api/stream/${id}/actions`), 0, "the count reads no actions");
+  await call(decisions, d, cfg, { p: "/" }); await call(decisions, d, cfg, { p: "/agent/dev-build@greystone" }); await call(decisions, d, cfg, { p: "/" });
+  assert.equal(n("/api/stream/list"), 1, "one list read serves the count, the list and the agent column");
+  assert.equal(n(`/api/stream/${id}/actions`), 1, "one actions read per decision, shared");
+  // Change reads fresh and drops the cache, so the next screen sees the new decision at once.
+  const ch = await call(decisions, d, cfg, { method: "POST", p: `/${id}/change`, body: { viewKey: "maya", decision: "Postgres." } });
+  assert.equal(ch.code, 200);
+  const after = await call(decisions, d, cfg, { p: "/" });
+  assert.deepEqual(after.body.decisions.map((x) => x.status), ["active", "changed"]);
+});
+
+// Option B (on the measured cost): citations are read only for the loaded rows, 50 at a time.
+test("option B: the list loads the newest 50 with their citations, then the next page; the agent column reads at most 50", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  for (let i = 0; i < 120; i++) {
+    const w = await writeRecord(core.d, { title: `Topic ${i}: choice`, decision: "Choice.", kind: "standing", "decided-by": "Maya", at: new Date(Date.UTC(2026, 10, 23, 0, i)).toISOString(), source: BUILD, project: "importer" }, "maya@external");
+    assert.equal(w.ok, true);
+  }
+  const reads = [], d = Object.assign(async (p) => { reads.push(new URL(p, "http://d").pathname); return core.d(p); }, { post: core.d.post });
+  const actions = () => reads.filter((x) => /^\/api\/stream\/[^/]+\/actions$/.test(x)).length;
+  const first = (await call(decisions, d, cfg, { p: "/" })).body;
+  assert.equal(first.decisions.length, 50); assert.equal(first.total, 120); assert.equal(first.more, true); assert.equal(first.activeTotal, 120);
+  assert.equal(first.decisions[0].title, "Topic 119: choice", "newest first");
+  assert.equal(actions(), 50, "citations read for the loaded rows only");
+  const last = (await call(decisions, d, cfg, { p: "/?from=100" })).body;
+  assert.deepEqual([last.decisions.length, last.from, last.more], [20, 100, false]);
+  assert.equal(last.decisions.at(-1).title, "Topic 0: choice");
+  reads.length = 0; const { invalidateDecisions } = await import("../server/places/lib/decisions.mjs"); invalidateDecisions();
+  const agent = (await call(decisions, d, cfg, { p: "/agent/dev-build@greystone" })).body;
+  assert.ok(actions() <= 50, `the agent column read ${actions()} actions`);
+  assert.equal(agent.decisions.length, 120, "Standing ones covering its work are all listed (no citations needed for that)");
+});
+
+// On a real Studio Work never showed the Decisions count. The host hands a place its path WITHOUT the query
+// (url.pathname), so '?light=1' never reached the decisions server: Work got the whole list (with one actions read per decision) and no
+// 'active'. Through the real host this time.
+test("through the host: Work's count (?light=1) gets 'active' and reads no actions", async (t) => {
+  const core = fakeCore(), cfg0 = cfgOf();
+  const id = (await decideInNeeds(core, cfg0)).body.decision.id;
+  const reads = [];
+  const cfg = { port: 0, origins: [], daemon: "http://daemon.invalid", bearer: "", owner: { name: "Maya" }, person: "maya",
+    people: {}, roots: {}, appsRoot: null, dataDir: cfg0.dataDir };
+  const handler = await createHost(cfg, {
+    fetchImpl: async (u) => {
+      const url = new URL(String(u)); reads.push(url.pathname);
+      if (url.pathname === "/api/humans" || url.pathname.startsWith("/api/gateway/humans")) return new Response(JSON.stringify({ humans: [{ entityId: "maya", displayName: "Maya" }] }));
+      const r = await core.d(url.pathname + url.search);
+      return new Response(JSON.stringify(r.body), { status: r.status });
+    },
+    accessGate: null,
+    places: { decisions },
+  });
+  const server = http.createServer(handler); await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => server.close()); cfg.port = server.address().port;
+  const light = await (await fetch(`http://127.0.0.1:${cfg.port}/api/places/decisions/?light=1`)).json();
+  assert.deepEqual(light, { ok: true, active: 1 }, "the count, not the list");
+  assert.equal(reads.filter((p) => p === `/api/stream/${id}/actions`).length, 0, "the count reads no actions");
+});
+
+test("the host lets a place create only a decision notice: tagged decision-notice, with one of its two summaries", async (t) => {
+  const creates = [], results = [];
+  const cfg = { port: 0, origins: [], daemon: "http://daemon.invalid", bearer: "", owner: { name: "Maya" }, person: "maya",
+    people: {}, roots: {}, appsRoot: null, dataDir: null };
+  const tries = [
+    { tags: ["decision-notice"], summary: "Decision changed: Importer database: Postgres" },
+    { tags: ["project:importer", "decision-notice"], summary: "Decision retired: Importer database: SQLite" },
+    { tags: ["project:importer"], summary: "Decision changed: x" },
+    { tags: ["decision-notice"], summary: "Deploy to production" },
+    { summary: "Decision changed: x" },
+  ];
+  const handler = await createHost(cfg, {
+    fetchImpl: async (u, init) => {
+      const url = new URL(String(u));
+      if (url.pathname === "/api/queue/create") { creates.push(JSON.parse(init.body)); return new Response(JSON.stringify({ qitemId: "q" }), { status: 201 }); }
+      return new Response(JSON.stringify({ humans: [{ entityId: "maya", displayName: "Maya" }] }));
+    },
+    accessGate: null,
+    places: { probe: async (_req, _res, args) => {
+      for (const b of tries) results.push((await args.daemon.post("/api/queue/create", { destinationSession: "a@b", body: "x", ...b })).status);
+      return args.json(200, { ok: true });
+    } },
+  });
+  const server = http.createServer(handler); await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => server.close()); cfg.port = server.address().port;
+  await fetch(`http://127.0.0.1:${cfg.port}/api/places/probe/`);
+  assert.deepEqual(results, [201, 201, 403, 403, 403]);
+  assert.deepEqual(creates.map((b) => b.summary), [tries[0].summary, tries[1].summary]);
+});
+
+// Real agents say it in their notes on the row (`rig queue update --note`), not in its body or resolution, so every
+// citation on a real Studio read "(no sentence names it)".
+test("cited in: the citing agent's sentence is found in its own notes on the row", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  const id = (await decideInNeeds(core, cfg)).body.decision.id;
+  const NOTED = "qitem-20261123045800-eeeeeeee";
+  core.rows.set(NOTED, { qitemId: NOTED, summary: "CI job", body: "Write the CI job.", state: "blocked", destinationSession: "dev-ci@greystone", sourceSession: "lead@greystone", tags: ["project:importer"],
+    notes: [{ by: "lead@greystone", text: "created" }, { by: "someone@greystone", text: "Mentions Importer database: SQLite but isn't the agent." },
+      { by: "dev-ci@greystone", text: "Wrote ci/test-db.yml. The job uses SQLite, per Importer database: SQLite. Waiting on Maya." }] });
+  core.cite(id, "dev-ci@greystone", NOTED);
+  const one = await call(decisions, core.d, cfg, { p: `/${id}` });
+  assert.deepEqual(one.body.decision.citedIn.map((c) => [c.agent, c.sentence]), [["dev-ci@greystone", "The job uses SQLite, per Importer database: SQLite."]]);
+});
+
+test("a write that doesn't name the view it was made from is refused, like a stale one; nothing changes", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  const id = (await decideInNeeds(core, cfg)).body.decision.id;
+  const before = core.posts.length;
+  for (const body of [{ decision: "Postgres." }, { viewKey: "ada", decision: "Postgres." }, { viewKey: null, decision: "Postgres." }]) {
+    const r = await call(decisions, core.d, cfg, { method: "POST", p: `/${id}/change`, body });
+    assert.equal(r.code, 409, JSON.stringify(body)); assert.equal(r.body.outcome, "changed");
+  }
+  assert.equal((await call(decisions, core.d, cfg, { method: "POST", p: `/${id}/retire`, body: {} })).code, 409);
+  assert.equal(core.posts.length, before, "no write reached Core");
+  assert.equal((await call(decisions, core.d, cfg, { p: `/${id}` })).body.decision.status, "active");
+});
+
+test("a proposed topic (or template) is completed by the person's answer; a full proposed title is kept when it was the answer, else takes the answer", async () => {
+  const core = fakeCore();
+  const it = (body) => ({ id: ASK, title: "Importer retry policy?", from: { address: "builder@importer" }, body, ask: { intent: "decision", questions: [] }, project: "importer" });
+  const r1 = await recordFromAnswer(core.d, { it: it("Need a call. Decision title: Importer retry policy: <attempts> tries. Standing: yes"), text: "5 tries, exponential from 30s", edit: { kind: "standing" }, person: { entityId: "maya" }, name: "Maya", actor: "maya@external" });   // the card sends the kind it showed (the inline proposal's, proposalOf's test)
+  assert.equal(r1.ok, true, JSON.stringify(r1)); assert.equal(r1.decision.title, "Importer retry policy: 5 tries, exponential from 30s"); assert.equal(r1.decision.kind, "standing");
+  const r2 = await recordFromAnswer(core.d, { it: it("Decision title: Importer retry policy: 3 tries\nStanding: no"), text: "3 tries", person: { entityId: "maya" }, name: "Maya", actor: "maya@external", now: Date.now() + 120e3 });
+  assert.equal(r2.decision.title, "Importer retry policy: 3 tries"); assert.equal(r2.decision.kind, "one-time");
+  // The card sends the proposal back as the title when the person leaves it; a title they changed is theirs.
+  const r3 = await recordFromAnswer(core.d, { it: it("Decision title: Importer retry policy. Standing: yes"), text: "5 tries", edit: { title: "Importer retry policy", kind: "standing" }, person: { entityId: "maya" }, name: "Maya", actor: "maya@external", now: Date.now() + 240e3 });
+  assert.equal(r3.decision.title, "Importer retry policy: 5 tries");
+  const r4 = await recordFromAnswer(core.d, { it: it("Decision title: Importer retry policy. Standing: yes"), text: "5 tries", edit: { title: "Import retries: five", kind: "standing" }, person: { entityId: "maya" }, name: "Maya", actor: "maya@external", now: Date.now() + 360e3 });
+  assert.equal(r4.decision.title, "Import retries: five");
+  // A full proposed title answered otherwise was saved as proposed ("Workspace scripts: Node" with
+  // decision "Python"). The card sends the proposal back unchanged; the record takes its topic and the answer given.
+  const r5 = await recordFromAnswer(core.d, { it: { ...it("Decision title: Workspace scripts: Node\nStanding: yes"), title: "Workspace scripts: Node or Python?", ask: { intent: "decision", questions: [{ id: "q", question: "Which?", options: [{ id: "n", label: "Node" }, { id: "p", label: "Python" }] }] } }, choices: { q: "p" }, edit: { title: "Workspace scripts: Node", kind: "standing" }, person: { entityId: "maya" }, name: "Maya", actor: "maya@external", now: Date.now() + 480e3 });
+  assert.equal(r5.decision.title, "Workspace scripts: Python"); assert.equal(r5.decision.decision, "Python");
+});
+
+// A Standing decision applies to the whole mission unless the person picks otherwise, a one-time
+// one keeps the ask's tags, and the reach can be changed later within the ask's area, by the real names.
+function sliceAsk(core) {
+  const r = core.rows.get(ASK);
+  core.rows.set(ASK, { ...r, tags: ["project:importer", "mission:cli", "slice:s2-cli"] });
+}
+function projectFiles(cfg) {
+  const root = cfg.roots.work, m = path.join(root, "importer", "missions", "cli");
+  fs.mkdirSync(path.join(m, "slices", "s2-cli"), { recursive: true });
+  fs.writeFileSync(path.join(root, "importer", "project.yaml"), "schema: openrig.project/v0alpha1\nkind: project\nmetadata:\n  id: importer\n  name: Importer\n");
+  fs.writeFileSync(path.join(m, "mission.yaml"), "apiVersion: openrig.mission/v0alpha1\nmetadata:\n  id: cli\nslices:\n  - ref: s2-cli\n");
+  fs.writeFileSync(path.join(m, "SPEC.md"), "---\ntitle: Command line\n---\n# Command line\n");
+  fs.writeFileSync(path.join(m, "slices", "s2-cli", "SPEC.md"), "---\ntitle: Import from a file\n---\n# Import from a file\n");
+}
+const recOf = (core, id) => JSON.parse(core.stream.find((s) => s.streamItemId === id).body);
+
+test("a Standing Decide applies to the whole mission by default; the person can pick the slice or the project; one-time keeps the ask's tags", async () => {
+  for (const [decision, scope] of [[undefined, { project: "importer", mission: "cli", rig: "greystone" }],
+    [{ reach: "slice" }, { project: "importer", mission: "cli", slice: "s2-cli", rig: "greystone" }],
+    [{ reach: "project" }, { project: "importer", rig: "greystone" }],
+    [{ kind: "one-time", reach: "project" }, { project: "importer", mission: "cli", slice: "s2-cli", rig: "greystone" }]]) {
+    const core = fakeCore(), cfg = cfgOf(); sliceAsk(core);
+    const r = await decideInNeeds(core, cfg, decision);
+    assert.equal(r.code, 200, JSON.stringify(r.body));
+    const rec = recOf(core, r.body.decision.id);
+    assert.deepEqual(rec.scope, scope, JSON.stringify(decision));
+    assert.deepEqual(rec.askedIn, { project: "importer", mission: "cli", slice: "s2-cli" }, "the ask's whole area is kept");
+  }
+});
+
+test("the detail says where it applies by the real names; changing only that keeps the decision, moves the scope and tells citers", async () => {
+  const core = fakeCore(), cfg = cfgOf(); sliceAsk(core); projectFiles(cfg);
+  const id = (await decideInNeeds(core, cfg)).body.decision.id;
+  core.cite(id, "dev-build@greystone", BUILD);
+  const one = await call(decisions, core.d, cfg, { p: `/${id}` });
+  assert.equal(one.body.decision.reach, "mission");
+  assert.deepEqual(one.body.decision.reaches, ["slice", "mission", "project"]);
+  assert.deepEqual(one.body.decision.names, { project: "Importer", mission: "Command line", slice: "Import from a file" });
+  const names = await call(decisions, core.d, cfg, { p: "/names?project=importer&mission=cli&slice=s2-cli" });
+  assert.deepEqual(names.body.names, one.body.decision.names, "the card reads the same names");
+  assert.equal((await call(decisions, core.d, cfg, { p: "/names?project=../x" })).code, 400);
+  const same = await call(decisions, core.d, cfg, { method: "POST", p: `/${id}/change`, body: { viewKey: "maya", reach: "mission" } });
+  assert.equal(same.code, 400); assert.equal(same.body.why, "It already applies there.");
+  const ch = await call(decisions, core.d, cfg, { method: "POST", p: `/${id}/change`, body: { viewKey: "maya", reach: "project" } });
+  assert.equal(ch.code, 200, JSON.stringify(ch.body));
+  const nu = recOf(core, ch.body.decision.id), old = recOf(core, id);
+  assert.equal(nu.replaces, id);
+  assert.deepEqual([nu.title, nu.decision, nu.kind, nu.reason], [old.title, old.decision, old.kind, old.reason], "the decision itself is unchanged");
+  assert.deepEqual(nu.scope, { project: "importer", rig: "greystone" });
+  assert.deepEqual(nu.askedIn, old.askedIn, "the area is kept, so it can be narrowed again");
+  assert.deepEqual(ch.body.told, { told: 1, missed: 0 }, "the open citing row is told it changed");
+  const back = await call(decisions, core.d, cfg, { method: "POST", p: `/${ch.body.decision.id}/change`, body: { viewKey: "maya", reach: "slice" } });
+  assert.deepEqual(recOf(core, back.body.decision.id).scope, { project: "importer", mission: "cli", slice: "s2-cli", rig: "greystone" });
+});
+
+test("a one-time decision, or work with no project, offers no reach and refuses one", async () => {
+  const core = fakeCore(), cfg = cfgOf(); sliceAsk(core);
+  const id = (await decideInNeeds(core, cfg, { kind: "one-time" })).body.decision.id;
+  const one = await call(decisions, core.d, cfg, { p: `/${id}` });
+  assert.equal(one.body.decision.reach, undefined); assert.equal(one.body.decision.names, undefined);
+  const ch = await call(decisions, core.d, cfg, { method: "POST", p: `/${id}/change`, body: { viewKey: "maya", reach: "project" } });
+  assert.equal(ch.code, 400); assert.equal(ch.body.why, "It can't apply there.");
+});
+
+// A Withdraw is the person taking the question back; nobody decided,
+// so it never becomes a decision record, however it reaches Core (an annotate, or mission control's answer 'Declined by <person>: …' with
+// a 'wd-' operation id). Only Needs you's answer route writes records (decide), and Withdraw is its own route.
+test("a Withdraw writes no decision record, whichever way it reaches Core", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  const items = await call(needs, core.d, cfg, { p: "/items" });
+  const it = items.body.items.find((i) => i.id === ASK);
+  assert.ok(it, "the ask is in Needs you");
+  const r = await call(needs, core.d, cfg, { method: "POST", p: "/layer", body: { id: ASK, layer: "withdrawn", reason: "Not needed any more.", viewKey: "maya" } });
+  assert.equal(r.code, 200, JSON.stringify(r.body));
+  assert.ok(core.posts.some((x) => x.p === "/api/mission-control/action" && ["annotate", "answer"].includes(x.b?.verb) && x.qitemId !== null), "the Withdraw really reached Core");
+  assert.equal(core.stream.length, 0, "nothing emitted to the stream");
+  assert.ok(!core.posts.some((x) => x.p === "/api/stream/emit"), "no decision write was attempted");
+  const list = await call(decisions, core.d, cfg, { p: "/" });
+  assert.deepEqual(list.body.decisions ?? [], []);
+});
+
+// At the server too: a Standing decision is never saved unless the person chose it. An answer that sends no kind
+// (a quick path, a script) is a one-time record even when the asker proposed "Standing: yes"; the proposal's title is still used.
+test("an answer that says no kind saves a one-time decision, whatever the asker proposed", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  const r = await decideInNeeds(core, cfg, null);
+  assert.equal(r.code, 200); assert.equal(r.body.outcome, "recorded");
+  const item = core.stream.find((s) => s.streamItemId === r.body.decision.id);
+  const rec = JSON.parse(item.body);
+  assert.equal(rec.kind, "one-time"); assert.equal(rec.title, "Importer database: SQLite", "the proposed title still stands");
+  assert.ok(item.hintTags.includes("one-time") && !item.hintTags.includes("standing"), JSON.stringify(item.hintTags));
+});
+
+
+// On the path agents take: Core's messaging skill tags nothing, so an ask can carry no work tags of its own. Its area is
+// the asker's open work (decision-area.mjs): the record reaches that mission, and the card's names route names it.
+import { _resetAskerAreas } from "../server/places/lib/decision-area.mjs";
+const SIB = "qitem-20261123044000-eeeeeeee";
+function untaggedAsk(core, asksOwnRows) {
+  _resetAskerAreas();
+  core.rows.set(ASK, { ...core.rows.get(ASK), tags: [] });
+  for (const [i, tags] of asksOwnRows.entries())
+    core.rows.set(`${SIB.slice(0, -1)}${i}`, { qitemId: `${SIB.slice(0, -1)}${i}`, summary: "Set up the importer tests", state: "in-progress", destinationSession: "dev-review@greystone", sourceSession: "lead@greystone", tags, tsUpdated: "2026-11-23T04:40:00Z" });
+}
+test("an ask with no work tags: a Standing Decide reaches the mission of the asker's own open work, and keeps that area", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  untaggedAsk(core, [["project:importer", "mission:m1-import", "slice:s1-tests"]]);
+  const r = await decideInNeeds(core, cfg);
+  assert.equal(r.code, 200); assert.equal(r.body.outcome, "recorded");
+  const rec = JSON.parse(core.stream.find((s) => s.streamItemId === r.body.decision.id).body);
+  assert.deepEqual([rec.scope?.project ?? rec.project, rec.scope?.mission ?? rec.mission, rec.scope?.slice ?? rec.slice], ["importer", "m1-import", undefined], JSON.stringify(rec));
+  const names = await call(decisions, core.d, cfg, { p: "/names?asker=dev-review%40greystone" });
+  assert.equal(names.code, 200);
+  assert.deepEqual(names.body.area, { project: "importer", mission: "m1-import", slice: "s1-tests" });
+  assert.deepEqual(names.body.reaches, ["slice", "mission", "project"]);
+});
+
+test("the asker's work only names an area it agrees on: two slices give the mission, two missions the project, two projects or none give no area (the rig, as before)", async () => {
+  let core = fakeCore(), cfg = cfgOf();
+  untaggedAsk(core, [["project:importer", "mission:m1-import", "slice:s1-tests"], ["project:importer", "mission:m1-import", "slice:s2-cli"]]);
+  let names = await call(decisions, core.d, cfg, { p: "/names?asker=dev-review%40greystone" });
+  assert.deepEqual(names.body.area, { project: "importer", mission: "m1-import" });
+  assert.deepEqual(names.body.reaches, ["mission", "project"]);
+  // Two missions of one project: their common project, never one row's mission picked at random.
+  core = fakeCore(); cfg = cfgOf();
+  untaggedAsk(core, [["project:importer", "mission:m1-import", "slice:s1-tests"], ["project:importer", "mission:m2-export"]]);
+  names = await call(decisions, core.d, cfg, { p: "/names?asker=dev-review%40greystone" });
+  assert.deepEqual(names.body.area, { project: "importer" });
+  assert.deepEqual(names.body.reaches, ["project"]);
+  // No open rows: no area, so the rig, as before.
+  core = fakeCore(); cfg = cfgOf(); untaggedAsk(core, []);
+  names = await call(decisions, core.d, cfg, { p: "/names?asker=dev-review%40greystone" });
+  assert.equal(names.body.area, null);
+  core = fakeCore(); cfg = cfgOf();
+  untaggedAsk(core, [["project:importer", "mission:m1-import"], ["project:billing"]]);
+  names = await call(decisions, core.d, cfg, { p: "/names?asker=dev-review%40greystone" });
+  // no area means the asker's whole rig, and the card is told so (it shows it, with no choice).
+  assert.deepEqual(names.body, { ok: true, names: { rig: "greystone" }, reaches: [], area: null, reach: "rig" });
+  const r = await decideInNeeds(core, cfg);
+  const rec = JSON.parse(core.stream.find((s) => s.streamItemId === r.body.decision.id).body);
+  assert.equal(rec.scope?.project ?? rec.project, undefined, "no project: the rig, as before");
+  // An ask that has its own tags keeps them, whatever the asker's other work says.
+  core = fakeCore(); cfg = cfgOf(); _resetAskerAreas();
+  core.rows.set(`${SIB}`, { qitemId: SIB, summary: "x", state: "in-progress", destinationSession: "dev-review@greystone", sourceSession: "lead@greystone", tags: ["project:billing"], tsUpdated: "2026-11-23T04:40:00Z" });
+  const r2 = await decideInNeeds(core, cfg);
+  const rec2 = JSON.parse(core.stream.find((s) => s.streamItemId === r2.body.decision.id).body);
+  assert.equal(rec2.scope?.project ?? rec2.project, "importer");
+});
+
+// Narrowing where a decision applies can leave a citing row outside it. That row is told so, never "follow it from now
+// on"; a row still inside gets the usual notice. (Otherwise an agent told "follow" keeps citing a decision that no longer
+// covers its slice.)
+test("a change of where it applies tells each open citing row what it means for ITS work: outside, not 'follow it'", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  core.rows.set(ASK, { ...core.rows.get(ASK), tags: ["project:importer", "mission:m1-import", "slice:s1-tests"] });
+  const S1 = "qitem-20261123045100-ffffff01", S2 = "qitem-20261123045200-ffffff02";
+  core.rows.set(S1, { qitemId: S1, summary: "Test fixtures", state: "in-progress", destinationSession: "dev-build@greystone", sourceSession: "lead@greystone", tags: ["project:importer", "mission:m1-import", "slice:s1-tests"], tsUpdated: "2026-11-23T04:51:00Z" });
+  core.rows.set(S2, { qitemId: S2, summary: "CLI export", state: "in-progress", destinationSession: "dev-cli@greystone", sourceSession: "lead@greystone", tags: ["project:importer", "mission:m1-import", "slice:s2-cli"], tsUpdated: "2026-11-23T04:52:00Z" });
+  const id = (await decideInNeeds(core, cfg)).body.decision.id;
+  core.cite(id, "dev-build@greystone", S1); core.cite(id, "dev-cli@greystone", S2);
+  const ch = await call(decisions, core.d, cfg, { method: "POST", p: `/${id}/change`, body: { viewKey: "maya", reach: "slice" } });
+  assert.equal(ch.code, 200, JSON.stringify(ch.body)); assert.deepEqual(ch.body.told, { told: 2, missed: 0 });
+  const nu = ch.body.decision, old = { title: "Importer database: SQLite", id };
+  const sent = Object.fromEntries(core.posts.filter((x) => x.p === "/api/queue/create").map((x) => [x.b.destinationSession, x.b]));
+  const notes = Object.fromEntries(core.posts.filter((x) => x.b?.verb === "annotate").map((x) => [x.b.qitemId, x.b.annotation]));
+  assert.equal(sent["dev-build@greystone"].summary, "Decision changed: Importer database: SQLite", "inside: the usual notice");
+  assert.equal(notes[S1], NOTICE.changed(old, nu, "Maya"));
+  assert.equal(sent["dev-cli@greystone"].summary, "Decision changed: Importer database: SQLite", "the host's own notice summary (its guard allows only its two)");
+  assert.equal(notes[S2], NOTICE.uncovered(old, nu, "Maya", "s1-tests"), "outside: where it applies now, and that it settles nothing on this row");
+  assert.doesNotMatch(notes[S2], /from now on/);
+  assert.ok(sent["dev-cli@greystone"].body.startsWith(notes[S2]));
+});
+
+// A citing row with no project tag has no known work, so a narrowing never tells it it's outside; it gets the
+// plain notice (being told "this doesn't include your work" would be a guess).
+test("a citing row with no work tags gets the plain notice when a decision is narrowed, never 'outside'", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  core.rows.set(ASK, { ...core.rows.get(ASK), tags: ["project:importer", "mission:m1-import", "slice:s1-tests"] });
+  const S3 = "qitem-20261123045300-ffffff03";
+  core.rows.set(S3, { qitemId: S3, summary: "Untagged work", state: "in-progress", destinationSession: "dev-misc@greystone", sourceSession: "lead@greystone", tags: [], tsUpdated: "2026-11-23T04:53:00Z" });
+  const id = (await decideInNeeds(core, cfg)).body.decision.id;
+  core.cite(id, "dev-misc@greystone", S3);
+  const ch = await call(decisions, core.d, cfg, { method: "POST", p: `/${id}/change`, body: { viewKey: "maya", reach: "slice" } });
+  assert.equal(ch.code, 200, JSON.stringify(ch.body)); assert.deepEqual(ch.body.told, { told: 1, missed: 0 });
+  const note = core.posts.find((x) => x.b?.verb === "annotate" && x.b.qitemId === S3)?.b.annotation;
+  assert.equal(note, NOTICE.changed({ title: "Importer database: SQLite", id }, ch.body.decision, "Maya"), "the plain notice");
+});
+
+// ---- Review follow-ups ----
+const recOfId = (core, id) => JSON.parse(core.stream.find((s) => s.streamItemId === id).body);
+
+test("a Change records the ACTOR as who decided, name and id, not the viewed person", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  const id = (await decideInNeeds(core, cfg)).body.decision.id;
+  const ch = await call(decisions, core.d, cfg, { method: "POST", p: `/${id}/change`, body: { viewKey: "maya", decision: "Postgres." }, who: { ...viewer, actorEntityId: "ada" } });
+  assert.equal(ch.code, 200, JSON.stringify(ch.body));
+  assert.deepEqual(recOfId(core, ch.body.decision.id).decidedBy, { name: "Ada", entityId: "ada" });
+});
+
+test("with no work area a Standing answer reaches the rig only when the person was shown it; the page says so", async () => {
+  // An untagged ask from a seat with no tagged open work: no area.
+  let core = fakeCore(), cfg = cfgOf();
+  core.rows.set(ASK, { ...core.rows.get(ASK), tags: [] });
+  const names = await call(decisions, core.d, cfg, { p: "/names?asker=dev-review%40greystone" });
+  assert.deepEqual([names.body.reach, names.body.names, names.body.reaches], ["rig", { rig: "greystone" }, []], "the card is told: the whole rig");
+  const quiet = await decideInNeeds(core, cfg, { kind: "standing" });   // a Standing answer that didn't acknowledge the rig
+  assert.equal(recOfId(core, quiet.body.decision.id).kind, "one-time", "never a reach the person wasn't shown");
+  core = fakeCore(); cfg = cfgOf();
+  core.rows.set(ASK, { ...core.rows.get(ASK), tags: [] });
+  const shown = await decideInNeeds(core, cfg, { kind: "standing", reach: "rig" });
+  const rec = recOfId(core, shown.body.decision.id);
+  assert.deepEqual([rec.kind, rec.scope], ["standing", { rig: "greystone" }]);
+  const one = await call(decisions, core.d, cfg, { p: `/${rec.id}` });
+  assert.deepEqual([one.body.decision.reach, one.body.decision.names, one.body.decision.reaches], ["rig", { rig: "greystone" }, []], "the detail shows it, with no choice");
+});
+
+test("two Changes at the same moment leave one active replacement; the later one is told it was changed meanwhile", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  const id = (await decideInNeeds(core, cfg)).body.decision.id;
+  const [a, b] = await Promise.all([
+    call(decisions, core.d, cfg, { method: "POST", p: `/${id}/change`, body: { viewKey: "maya", title: "Importer database: Postgres", decision: "Postgres." } }),
+    call(decisions, core.d, cfg, { method: "POST", p: `/${id}/change`, body: { viewKey: "maya", title: "Importer database: DuckDB", decision: "DuckDB." } })]);
+  assert.deepEqual([a.code, b.code].sort(), [200, 409], `${a.code} ${b.code}`);
+  const list = await call(decisions, core.d, cfg, { p: "/" });
+  const actives = list.body.decisions.filter((d) => d.status === "active" && d.replaces === id);
+  assert.equal(actives.length, 1, "one replacement stands");
+  assert.equal(actives[0].id, (a.code === 200 ? a : b).body.decision.id);
+});
+
+test("right after a Change, the list and the new decision's page find it (the cache is dropped after the write too)", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  const id = (await decideInNeeds(core, cfg)).body.decision.id;
+  // A read lands while the Change's emit is still in flight, and caches the list from before the write.
+  const post = core.d.post;
+  let emitting = null;
+  core.d.post = async (p, b) => { if (p === "/api/stream/emit") { emitting = new Promise((r) => setTimeout(r, 30)); await emitting; } return post(p, b); };
+  const changing = call(decisions, core.d, cfg, { method: "POST", p: `/${id}/change`, body: { viewKey: "maya", decision: "Postgres." } });
+  while (!emitting) await new Promise((r) => setTimeout(r, 1));
+  await call(decisions, core.d, cfg, { p: "/" });   // mid-write: caches the old list
+  const ch = await changing;
+  core.d.post = post;
+  const page = await call(decisions, core.d, cfg, { p: `/${ch.body.decision.id}` });
+  assert.equal(page.code, 200, JSON.stringify(page.body));
+});
+
+test("a multi-question ask answered over two requests records both answers, in question order", async () => {
+  const core = fakeCore();
+  const it = { id: ASK, title: "Importer setup", from: { address: "dev-review@greystone" }, project: "importer",
+    ask: { intent: "decision", answers: { q1: "sqlite" }, questions: [{ id: "q1", question: "Database?", options: [{ id: "sqlite", label: "SQLite" }] }, { id: "q2", question: "Retries?", options: [{ id: "five", label: "5 tries" }] }] } };
+  const r = await recordFromAnswer(core.d, { it, choices: { q2: "five" }, edit: { kind: "one-time" }, person: { entityId: "maya" }, name: "Maya", actor: "maya@external" });
+  assert.equal(r.ok, true, JSON.stringify(r)); assert.equal(r.decision.decision, "SQLite; 5 tries");
+});
+
+test("notices reach at most 25 citing rows (the rest counted); a detail page reads at most 50 citations (the rest counted)", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  const id = (await decideInNeeds(core, cfg)).body.decision.id;
+  for (let i = 0; i < 60; i++) {
+    const q = `qitem-20261123060000-${String(i).padStart(8, "0")}`;
+    core.rows.set(q, { qitemId: q, summary: `row ${i}`, state: "in-progress", destinationSession: `dev-${i}@greystone`, sourceSession: "lead@greystone", tags: ["project:importer"], tsUpdated: "2026-11-23T06:00:00Z" });
+    core.cite(id, `dev-${i}@greystone`, q);
+  }
+  const one = await call(decisions, core.d, cfg, { p: `/${id}` });
+  assert.deepEqual([one.body.decision.cited, one.body.decision.citedIn.length, one.body.decision.citedMore], [60, 50, 10]);
+  const ch = await call(decisions, core.d, cfg, { method: "POST", p: `/${id}/change`, body: { viewKey: "maya", decision: "Postgres." } });
+  assert.deepEqual(ch.body.told, { told: 25, missed: 0, skipped: 35 });
+});
+
+
+// Through Change: a decision with no work area becomes Standing only when the page showed it reaches the whole
+// rig and sent reach 'rig'; otherwise the Change is refused with the reason, never saved with a reach nobody saw.
+test("via Change: making a no-area decision Standing needs reach 'rig'; with it, it applies to the rig", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  core.rows.set(ASK, { ...core.rows.get(ASK), tags: [] });
+  const id = (await decideInNeeds(core, cfg, { kind: "one-time" })).body.decision.id;
+  const quiet = await call(decisions, core.d, cfg, { method: "POST", p: `/${id}/change`, body: { viewKey: "maya", decision: "SQLite.", kind: "standing" } });
+  assert.equal(quiet.code, 400); assert.match(quiet.body.why, /all of the rig's work/);
+  const shown = await call(decisions, core.d, cfg, { method: "POST", p: `/${id}/change`, body: { viewKey: "maya", decision: "SQLite.", kind: "standing", reach: "rig" } });
+  assert.equal(shown.code, 200, JSON.stringify(shown.body));
+  assert.deepEqual([recOfId(core, shown.body.decision.id).kind, recOfId(core, shown.body.decision.id).scope], ["standing", { rig: "greystone" }]);
+});

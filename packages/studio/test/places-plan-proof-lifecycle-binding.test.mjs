@@ -1,0 +1,33 @@
+// Test only. Independent contract controls over invented Core response records; no real workflow GET.
+import fs from 'node:fs';import path from 'node:path';import os from 'node:os';import test from 'node:test';import assert from 'node:assert/strict';import {fileURLToPath,pathToFileURL}from'node:url';
+const src=fileURLToPath(new URL('..',import.meta.url)),priv=fs.mkdtempSync(path.join(os.tmpdir(),'lifecycle-qa-')),root=priv+'/files';
+const {handle}=await import(pathToFileURL(src+'/server/places/work.mjs')),{releasePage}=await import(pathToFileURL(src+'/test/browser/work-plan-static.mjs')),{_closeStores,_resetAgents}=await import(pathToFileURL(src+'/server/places/lib/context.mjs'));
+const put=(p,s)=>{fs.mkdirSync(path.dirname(p),{recursive:true});fs.writeFileSync(p,s);};
+put(root+'/qa/project.yaml','schema: openrig.project/v0alpha1\nmetadata:\n  id: qa\n');
+put(root+'/qa/missions/release/mission.yaml','schema: openrig.mission/v0alpha1\nmetadata:\n  id: REL\n  shape: release\n  status: active\ncomposition:\n  slices:\n    - ref: slices/a/slice.yaml\n');
+put(root+'/qa/missions/release/slices/a/SPEC.md','---\nid: REL.a\ndepends_on: []\n---\n# Invented release check\n## Requirements\n- R1 Keep the invented result.\n');
+const cfg={daemon:'http://invented-lifecycle',daemonId:'invented-lifecycle-probe',dataDir:priv+'/store',roots:{work:root}};
+const cat=JSON.parse(fs.readFileSync(src+'/test/fixtures/release-phases.json','utf8')),ids=cat.phases.flatMap(p=>p.steps);
+const ref=()=>({instanceId:'wf-qa',status:'active',identity:{project:'qa',mission:'REL'},scope:{project:'qa',mission:'REL'}});
+const view=()=>({rows:[{lifecycle_instances:[ref()]}]});
+const wf=()=>({instanceId:'wf-qa',status:'active',scope:{project:'qa',mission:'REL'},startedSpec:null,lifecycleBinding:{identity:{project:'qa',mission:'REL',lifecycleProfile:'release-boundary-v0'},dependencies:ids.map(stepId=>({stepId,dependsOn:[]})),graphSource:{requiredSteps:ids},sources:[]},boundaryObligations:ids.map(stepId=>({stepId,state:'closed',required:true,receiptState:'recorded'})),frontierPackets:[]});
+const ctx={href:t=>JSON.stringify(t),lead:'lead@qa'},cases=[];
+async function run(label,change,expected){let rows=[],v=view(),w=wf(),item={qitemId:'qitem-publish',humanIntent:'decision',state:'pending',destinationSession:'maya@external'};({v,w,item,rows=[]}=change({v,w,item,rows})??{v,w,item,rows});let body;
+ try{await handle({method:'GET',url:'http://invented/api/places/work/plan?project=qa&mission=release'},{},{path:'/plan',viewer:{owner:true,entityId:'maya'},cfg,json:(_r,_s,b)=>{body=b;return true;},daemon:async p=>{const u=new URL(p,'http://fake');if(u.pathname==='/api/views/execution')return{status:200,body:v};if(u.pathname==='/api/workflow/wf-qa')return{status:200,body:w};if(u.pathname==='/api/queue/list')return{status:200,body:rows};if(u.pathname==='/api/queue/qitem-publish')return{status:200,body:item};return{status:200,body:[]};}});
+ const lc=body?.mission?.lifecycle,html=body?.ok?releasePage(body,ctx):'';const pass=!!expected(lc,html);cases.push({label,pass,seen:{ok:body?.ok,id:lc?.id??null,none:!!lc?.none,unreadable:!!lc?.unreadable,phases:lc?.view?.phases?.map(p=>({id:p.id,state:p.state}))??null,steps:lc?.steps?.length??null,now:lc?.view?.now?.length??0,raw:!!lc?.view?.raw,youDecide:html.includes('you decide'),nowVisible:html.includes('class="lab">Now')}});
+ }catch(e){cases.push({label,pass:false,error:e.name+': '+e.message});}}
+const mutate=f=>x=>{f(x);return x;};
+await run('positive exact scoped complete bound graph is readable',mutate(()=>{}),(lc)=>lc?.id==='wf-qa'&&lc.steps.length===ids.length&&lc.view.raw===true);
+await run('missing bound obligation cannot disappear or make Plan done',mutate(x=>x.w.boundaryObligations.shift()),lc=>lc?.steps?.some(s=>s.id===ids[0]&&s.state==='missing-step'));
+await run('duplicate contradictory obligation cannot choose the final closed record',mutate(x=>x.w.boundaryObligations.unshift({...x.w.boundaryObligations[0],state:'failed',receiptState:'missing'})),lc=>!lc?.view?.phases||lc.view.phases[0].state!=='done');
+await run('execution reference conflicting scope project is refused',mutate(x=>x.v.rows[0].lifecycle_instances[0].scope.project='other'),lc=>!lc?.id);
+await run('execution reference missing project is not a scoped match',mutate(x=>{delete x.v.rows[0].lifecycle_instances[0].identity.project;delete x.v.rows[0].lifecycle_instances[0].scope.project;}),lc=>!lc?.id);
+await run('workflow body conflicting scope is refused after discovery',mutate(x=>x.w.scope.project='other'),lc=>!lc?.id);
+await run('workflow body conflicting binding identity is refused',mutate(x=>x.w.lifecycleBinding.identity.mission='OTHER'),lc=>!lc?.id);
+await run('truncated empty discovery cannot establish no steps',mutate(x=>{x.v.rows=[];x.v.truncated=true;}),lc=>!lc?.none&&!lc?.id);
+await run('truncated one-match discovery cannot establish uniqueness',mutate(x=>x.v.truncated=true),lc=>!lc?.id);
+await run('invalid discovery shape cannot establish no steps',x=>({...x,v:{}}),lc=>!lc?.none&&!lc?.id);
+await run('missing obligation state remains unknown rather than pending',mutate(x=>delete x.w.boundaryObligations[0].state),lc=>lc?.steps?.[0]?.state!=='pending');
+await run('unknown profile preserves actual Now owner state and reminder',mutate(x=>{x.w.lifecycleBinding.identity.lifecycleProfile='other-profile';x.w.boundaryObligations[0].state='waiting';x.w.frontierPackets=[{stepId:ids[0],ownerSession:'maya@external',queueState:'blocked',waiting:{nextBackstop:{mechanism:'watchdog:invented',dueAt:'2026-11-16T09:00:00Z'}}}];}),(lc,html)=>lc?.view?.raw&&html.includes('class="lab">Now')&&html.includes('blocked')&&html.includes('The next check is'));
+for(const c of cases) test(c.label,()=>assert.equal(c.pass,true,JSON.stringify(c.seen??c.error)));
+test.after(()=>{_closeStores();_resetAgents();fs.rmSync(priv,{recursive:true,force:true});});

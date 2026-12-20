@@ -34,6 +34,7 @@ function makeDeps(answers: { get?: (path: string) => Answer; post?: (path: strin
     clientFactory: (baseUrl: string) => ({
       baseUrl,
       isLocalInstance: vi.fn(async () => answers.localInstance ?? true),
+      localInstanceId: vi.fn(async () => (answers.localInstance ?? true) ? "laptop-home" : undefined),
       get: vi.fn(async (path: string) => { calls.push({ method: "GET", path }); return answers.get?.(path) ?? { status: 200, data: {} }; }),
       getText: vi.fn(async () => ({ status: 200, data: "" })),
       post: vi.fn(async (path: string, body: unknown) => { calls.push({ method: "POST", path, body }); return answers.post?.(path, body) ?? { status: 200, data: {} }; }),
@@ -168,7 +169,7 @@ describe("rig queue pull", () => {
     await rig(deps, ["pull", "--host", "vm-a", "--host", "vm-z", "--json"]);
 
     expect(process.exitCode).toBe(1);
-    expect(JSON.parse(stdout.join("\n"))).toEqual({ ok: false, error: "not an ssh entry with queue_pull: true: vm-z. Opt an entry in with: rig host edit <id> --queue-pull" });
+    expect(JSON.parse(stdout.join("\n"))).toEqual({ ok: false, error: "not an ssh or http entry with queue_pull: true: vm-z. Opt an entry in with: rig host edit <id> --queue-pull" });
     expect(remote).toEqual([]);
     expect(calls.filter((c) => c.method === "POST")).toEqual([]);
   });
@@ -473,7 +474,7 @@ describe("rig queue staged and staged-ack refuse a daemon that isn't this home's
   it("the laptop reports such a sender as failed, not unsupported, and clears nothing", async () => {
     const { runQueuePull } = await import("../src/queue-pull.js");
     const report = await runQueuePull({
-      isLocalDaemon: async () => true,
+      localDaemonHostId: async () => "laptop-home",
       loadRegistry: () => ({ ok: true, registry: { hosts: [{ id: "team-a", transport: "ssh", target: "a", queue_pull: true, queue_pull_as: "laptop" }], pullReceivers: [] } }),
       crossHostRun: async () => ({ ok: false, failedStep: "remote-command-failed", remoteExitCode: 1, stderr: "",
         stdout: JSON.stringify({ error: "pull_sender_not_local", message: "x" }) }),

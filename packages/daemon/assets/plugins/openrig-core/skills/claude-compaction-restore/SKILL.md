@@ -120,8 +120,8 @@ You are about to lose every connection you have built. Spend this turn making th
    compaction folder ignores itself in Git because maps hold private working context. Unknown or
    unwritable launch directories retain the instance-home fallback named in the request; it may need
    permission if outside your working directories. When there is **no named path**, use your durable seat
-   folder instead: `<topology root>/rigs/<rig>/seats/<seat>/RESTORE-MAP-<UTC yyyymmdd-hhmm>.md`, derived
-   from `rig whoami --json` and `rig config get topology.root`. **Run `date -u` for the timestamp and every
+   folder instead: `<topology root>/rigs/<rig>/seats/<seat>/RESTORE-MAP-<UTC yyyymmdd-hhmm>.md`, where `<seat>` is the part
+   of your session name before `@` (not your logical id), derived from `rig whoami --json` and `rig config get topology.root`. **Run `date -u` for the timestamp and every
    time you write in the map. Do not estimate times**: an estimated time can land before events it describes.
 3. **Open the map with a summary** of 10 to 20 lines: who you are, what you hold, what mattered in this
    window, what is next and who authorizes it, and any hold in force. **Publish that summary as your seat

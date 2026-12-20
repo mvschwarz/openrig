@@ -206,20 +206,30 @@ export class OutboxHandler {
     return row?.guard_delivery ? JSON.parse(row.guard_delivery) : undefined;
   }
 
-  bindExpectedIdentity(input: OutboxRecordInput & { outboxId: string }, expected: ExpectedConversation, activity?: ExpectedActivity): void {
+  /** `identityText` is the message a relayed send wraps in its envelope: a retry's re-stamped envelope around the same message
+   *  is the same input. Its digest is kept from the first bind; a plain send compares its text. */
+  bindExpectedIdentity(input: OutboxRecordInput & { outboxId: string; identityText?: string }, expected: ExpectedConversation, activity?: ExpectedActivity): void {
     if (!this.hasGuardDeliveryColumn) throw new OutboxHandlerError("expected_identity_unavailable", "The durable conditional-delivery schema is unavailable.");
     this.db.transaction(() => {
       const prior = this.getById(input.outboxId), bound = this.expectedIdentity(input.outboxId);
       if (this.runnerReceipt(input.outboxId) && !bound)
         throw new OutboxHandlerError("delivery_identity_conflict", "This native ID already selects a different original-conversation constraint.");
-      if (prior && (prior.senderSession !== input.senderSession || prior.destinationSession !== input.destinationSession || prior.body !== input.body)
+      const digest = input.identityText === undefined ? undefined : createHash("sha256").update(input.identityText).digest("hex");
+      const kept = prior ? this.db.prepare("SELECT guard_delivery FROM outbox_entries WHERE outbox_id=?").get(input.outboxId) as { guard_delivery: string | null } : null;
+      const keptDigest = kept?.guard_delivery ? (JSON.parse(kept.guard_delivery) as { inputDigest?: string }).inputDigest : undefined;
+      const sameInput = !prior || prior.body === input.body || (digest !== undefined && keptDigest === digest);
+      if (prior && (prior.senderSession !== input.senderSession || prior.destinationSession !== input.destinationSession || !sameInput)
         || bound && ["nodeId", "sessionName", "runtime", "nativeId"].some(key => bound[key as keyof ExpectedConversation] !== expected[key as keyof ExpectedConversation]))
         throw new OutboxHandlerError("delivery_identity_conflict", "This delivery ID already selects different input or an original conversation.");
       if (!prior) this.record(input);
+      // A retry after a positive no-input result, or of a held send, types the envelope it carries now; the record keeps that.
+      else if (prior.body !== input.body) this.db.prepare("UPDATE outbox_entries SET body=? WHERE outbox_id=? AND delivery_state IN ('failed','retained')")
+        .run(input.body, input.outboxId);
       const row = this.db.prepare("SELECT guard_delivery FROM outbox_entries WHERE outbox_id=?").get(input.outboxId) as { guard_delivery: string | null };
       const receipt = row.guard_delivery ? JSON.parse(row.guard_delivery) : { ids: [input.outboxId] };
       this.db.prepare("UPDATE outbox_entries SET guard_delivery=? WHERE outbox_id=?")
-        .run(JSON.stringify({ ...receipt, expectedIdentity: expected, ...(activity ? { expectedActivity: activity } : {}) }), input.outboxId);
+        .run(JSON.stringify({ ...receipt, expectedIdentity: expected, ...(activity ? { expectedActivity: activity } : {}),
+          ...(!prior && digest !== undefined ? { inputDigest: digest } : {}) }), input.outboxId);
     })();
   }
 

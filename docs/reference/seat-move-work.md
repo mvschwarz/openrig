@@ -59,15 +59,20 @@ transitions keep their actors.
 
 An active, operator-managed `periodic-reminder`, `artifact-pool-ready` or `edge-artifact-required` job whose recipient
 is the source moves with the work: the move gives it the destination as its recipient and changes nothing else in its
-spec. It keeps its id, schedule, history and last evaluation and fire times, and the move's result reports where its
-last occurrence went. A job attached to a moved row moves with it when the job can move and every live row attached to
-it moves in the same attempt.
+spec. Only the recipient's name changes in the stored YAML, and every other byte stays as written. When that name is
+not a plain or quoted value of its own (a YAML alias, a block scalar, or no name yet), or another field reads it
+through an alias, the spec is edited as a YAML document instead: a field that read the old value gets a copy of it,
+and comments, values, scalar styles and key order stay, but line breaks and indentation can change. (A spec that uses
+a YAML alias as a key, or whose target contains itself, is written again from its values, which stay the same.) It
+keeps its id, schedule, history and last evaluation and fire times, and the move's result reports where its last
+occurrence went. A job attached to a moved row moves with it when the job can move and every live row attached to it
+moves in the same attempt.
 
 Other jobs stay where they are, each listed with why: one that watches the seat, computes its recipient, is daemon- or
 rig-managed or external, or is queue-controlled (a park timer or a repeating wait, which follow their rows as described
-above); one shared with a live row outside the move; and one whose recipient is an address an archived or earlier seat
-also derives, since a job has no claim to show it is this seat's. A row attached to a job that stays is skipped; detach
-it, or move all of the job's live rows together.
+above); one shared with a live row outside the move; and one whose recipient or stored target is an address an archived
+or earlier seat also derives, since a job has no claim to show it is this seat's. A row attached to a job that stays is
+skipped; detach it, or move all of the job's live rows together.
 
 Before each send, a job that can move reads its current recipient again, so a reminder due after the move goes to the
 destination, once, at its usual time. The job keeps its schedule, so the destination gets no burst of missed ticks.
