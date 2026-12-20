@@ -965,6 +965,44 @@ describe("the person answers their conversation's prompt from its Needs you card
     expect((await f.read(askId)).body).toMatchObject({ state: "pending" });
   });
 
+  // A retry Core reconciled from its record said judging only: the "wasn't notified" warning and its message were lost, so a retried
+  // receipt read as if the agent had the words. The replay now carries both from what Core recorded (the words' row and its wake), and
+  // Core's card for the prompt says the same, so a caller that checks the card instead of sending again agrees. Nothing is sent twice.
+  it("control: a retried words answer whose agent wasn't notified says so again, from Core's record, and the card says it too", async () => {
+    const f = fixture({ people: [], decider: DECIDER });
+    await f.routedWork();
+    const askId = askIdOf(await f.submit());
+    const expectedRevision = f.queueRepo.decisionRevision(f.queueRepo.getById(askId)!);
+    const send = () => f.app.request("/api/mission-control/action", { method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "human@host" },
+      body: JSON.stringify({ verb: "answer", qitemId: askId, actorSession: "human@host", decision: "only if docs", expectedRevision, auditNotes: { operationId: "words-retry-02" } }) });
+    const full = vi.spyOn(f.queueRepo as unknown as { stageWakeIntent: (...args: unknown[]) => void }, "stageWakeIntent").mockImplementation(() => {
+      throw Object.assign(new Error("Held-message quota is full. Retire a specific held message to release active quota; no input was written."), { code: "retained_quota_full" });
+    });
+    const first = await send();
+    full.mockRestore();
+    const firstBody = await first.json() as { createdQitemId: string; answer: { message?: string } };
+    expect(firstBody).toMatchObject({ answer: { outcome: "answered", judging: true, notNotified: true } });
+    const retry = await send();
+    expect(retry.status).toBe(200);
+    const retried = await retry.json() as { answer?: { message?: string } };
+    expect(retried).toMatchObject({ reconciled: true, answer: { outcome: "answered", judging: true, notNotified: true } });
+    expect(retried.answer?.message).toBe(firstBody.answer.message);
+    // Sent once: one row to the conversation, and its wake tried once.
+    expect(answersTo(f, askId)).toHaveLength(1);
+    expect(await f.card(askId, true)).toMatchObject({ answered: { answeredAs: "words", notNotified: true } });
+    // With its wake kept, neither the replay nor the card says it.
+    const other = askIdOf(await f.submit({}, { input: { command: "npm run build" } }));
+    const rev2 = f.queueRepo.decisionRevision(f.queueRepo.getById(other)!);
+    const send2 = () => f.app.request("/api/mission-control/action", { method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "human@host" },
+      body: JSON.stringify({ verb: "answer", qitemId: other, actorSession: "human@host", decision: "only if docs", expectedRevision: rev2, auditNotes: { operationId: "words-retry-03" } }) });
+    expect((await send2()).status).toBe(200);
+    const kept = await (await send2()).json() as { answer?: { notNotified?: boolean; message?: string } };
+    expect(kept).toMatchObject({ reconciled: true, answer: { judging: true } });
+    expect(kept.answer).not.toHaveProperty("notNotified");
+    expect(kept.answer?.message).toMatch(/^Your words went to your conversation with the team as /);
+    expect((await f.card(other, true))!.answered).not.toHaveProperty("notNotified");
+  });
+
   it("never lets the person's words press a permission button: words that merely mention yes or allow stay undecided", async () => {
     const f = fixture({ people: [] });
     await f.routedWork();

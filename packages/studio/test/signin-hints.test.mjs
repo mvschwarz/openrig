@@ -45,7 +45,7 @@ test("the sign-in lines show only while Accounts doesn't read the provider as si
   assert.match(page, /signinReads\.set\(signal, r\)/);
   // The header line goes once Accounts says signed in; the Conversation's lines go at once, and redraws don't bring them back.
   assert.match(page, /if \(!signal\.aborted && signedInNow\(cur, need\)\) clearHead\(\);/);
-  assert.match(page, /const clearHead = \(\) => el\.querySelector\("\.v2a-note\[data-signin-hint\]"\)\?\.remove\(\);/);
+  assert.match(page, /const clearHead = \(\) => \{ el\.querySelector\("\.v2a-note\[data-signin-hint\]"\)\?\.remove\(\); if \(a\.about\) delete a\.about\.signinNeeded; drawLimit\(\); \};/);
   assert.match(page, /claudeNow = signedInNow\(cur, "claude"\); if \(claudeNow\) cv\.querySelectorAll\("\[data-signin-hint\]"\)\.forEach\(\(n\) => n\.remove\(\)\)/);
 });
 

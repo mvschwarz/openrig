@@ -340,13 +340,15 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // Its own render root, kept current while the page is open (followLimit): a limit reached or over (the Now read, onState below), and
     // its stated reset passing.
     const limitSlot = el.querySelector("[data-limit-slot]");
-    const drawLimit = followLimit(a, (line) => { if (limitSlot) render(line && !need ? html`<p class="v2a-note" role="status" data-limit>${line}</p>` : nothing, limitSlot); }, signal);
+    // The sign-in it waits on is read live (a.about.signinNeeded, cleared once it's done), never only as it was when the page opened.
+    const drawLimit = followLimit(a, (line) => { if (limitSlot) render(line && !a.about?.signinNeeded ? html`<p class="v2a-note" role="status" data-limit>${line}</p>` : nothing, limitSlot); }, signal);
     // The header's sign-in line goes once Accounts reads that provider as signed in (the Conversation's own line reads the same answer), and
     // again whenever a sign-in happens anywhere, without a reload. A sign-in that stopped working follows Core instead: the
     // Sign in app can still read an expired login as signed in, so the line goes when Core no longer reports it (it's cleared once the agent
     // works again), or when this page sees it working.
     if (need) {
-      const clearHead = () => el.querySelector(".v2a-note[data-signin-hint]")?.remove();
+      // Signed in: the line goes, and the agent no longer waits on it, so a usage limit it then reaches can say so (drawLimit).
+      const clearHead = () => { el.querySelector(".v2a-note[data-signin-hint]")?.remove(); if (a.about) delete a.about.signinNeeded; drawLimit(); };
       const check = async (/** @type {boolean} */ fresh) => {
         if (lost) {
           const r = await ctx.api("/api/studio/agents", { signal, fresh: true }).catch(() => null);

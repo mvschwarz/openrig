@@ -108,9 +108,10 @@ test("the host's agents answer carries the limit on the agent's about", async (t
 test("the agent's own page says it under its name, unless a sign-in or a stop says more (as the sign-in line is checked)", async () => {
   const fs = await import("node:fs");
   const page = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
-  // Its own render root under the name, drawn and kept current by followLimit; a sign-in it needs (need) says more.
+  // Its own render root under the name, drawn and kept current by followLimit; a sign-in it needs says more, read live (signinNeeded),
+  // never the page's mount-time need.
   assert.match(page, /<div data-limit-slot><\/div>/);
-  assert.match(page, /const drawLimit = followLimit\(a, \(line\) => \{ if \(limitSlot\) render\(line && !need \? html`<p class="v2a-note" role="status" data-limit>\$\{line\}<\/p>` : nothing, limitSlot\); \}, signal\);/);
+  assert.match(page, /const drawLimit = followLimit\(a, \(line\) => \{ if \(limitSlot\) render\(line && !a\.about\?\.signinNeeded \? html`<p class="v2a-note" role="status" data-limit>\$\{line\}<\/p>` : nothing, limitSlot\); \}, signal\);/);
   // A limit reached or over while the page is open: the Now read's onState draws it again.
   assert.match(page, /onState: \(\) => \{\n\s+chip\(\); refreshAsks\(\); drawLimit\(\);/);
 });
@@ -194,4 +195,61 @@ test("a paired machine's agent's page says it's out of usage, and follows it as 
   delete list.agents[0].usageLimit;
   t.mock.timers.tick(10_000); await flushAll();
   assert.doesNotMatch(limitSlot.html, /out of usage/, "working again: the note goes");
+});
+
+// The paired page read its state again only on the Conversation tab (after a supported probe), and the Terminal's 'agent-state' redrew
+// only the chip: on Terminal, Work, What it knows and About a limit with no stated reset stayed after the agent resumed, and a new one
+// never showed. Its state is now read again on every tab, and 'agent-state' redraws the note too.
+test("control: a paired machine's agent's page follows its usage limit on every tab, and redraws it on 'agent-state'", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const { machineAgent, forgetMachines } = await import("../web/places/agents/machines.mjs");
+  forgetMachines();   // this page's kept machine reads, from earlier tests
+  const far = { seat: "build@team", name: "Builder", app: "claude-code", rig: "team", pod: "dev", state: "running", activity: "unknown", usageLimit: { resetsAt: null } };
+  let list = { ok: true, machine: { id: "box2", name: "Box two" }, agents: [far] };
+  const limitSlot = slot(), listeners = {};
+  const el = { innerHTML: "", dataset: {}, addEventListener(k, f) { listeners[k] = f; }, querySelector: (q) => (q === "[data-limit-slot]" ? limitSlot : null) };
+  el.ownerDocument = { createElement: () => ({ style: {}, parentNode: null, _$litPart$: { _$AI: (v) => { el.innerHTML = toHtml(v); }, _$AN: () => {} } }) };
+  el.replaceChildren = (root) => { if (root) root.parentNode = el; };
+  const ctx = { workspace: "Bench", href: () => "/x", go() {}, has: () => false,
+    api: async (p) => (String(p).startsWith("/api/places/machines/box2/agents") ? list : { items: [] }) };
+  const ui = { APP: { "claude-code": "Claude Code" }, stateWord: () => "", missing: (s) => s, terminal: null, conversation: () => {}, tabsLabel: "Agent" };
+  const ac = new AbortController(); t.after(() => ac.abort());
+  await machineAgent(el, { agent: "m:box2:build@team", tab: "about" }, ctx, ac.signal, ui);
+  await flushAll();
+  assert.match(limitSlot.html, /Builder ran out of usage on its plan\./, "said on About");
+  list = { ...list, agents: [{ seat: "build@team", name: "Builder", app: "claude-code", rig: "team", pod: "dev", state: "running", activity: "working" }] };
+  t.mock.timers.tick(10_000); await flushAll();
+  assert.doesNotMatch(limitSlot.html, /out of usage/, "working again, on About: the note goes");
+  // A new limit, then the agent stops (the Terminal's 'agent-state'): the note follows the stop at once.
+  list = { ...list, agents: [{ ...list.agents[0], usageLimit: { resetsAt: null } }] };
+  t.mock.timers.tick(10_000); await flushAll();
+  assert.match(limitSlot.html, /out of usage/, "a new limit shows");
+  const a = list.agents[0];
+  a.state = "exited";
+  far.state = "exited";
+  listeners["agent-state"]?.();
+  await flushAll();
+  assert.doesNotMatch(limitSlot.html, /out of usage/, "a stop says more than the limit: redrawn on 'agent-state'");
+});
+
+// The page tested the sign-in as it was when it opened (need, read once): after a sign-in on the open page only the hint went, so a usage
+// limit reached later never showed its note on Terminal (only Conversation remounts). Clearing the sign-in now clears the agent's own
+// signinNeeded and redraws the note, which reads that field live.
+test("control: a sign-in done on the open agent page clears signinNeeded and redraws the usage-limit note, which reads it live", async () => {
+  const fs = await import("node:fs");
+  const page = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
+  const clear = /const clearHead = \(\) => \{([^\n]*)\};/.exec(page)?.[1] ?? "";
+  assert.match(clear, /el\.querySelector\("\.v2a-note\[data-signin-hint\]"\)\?\.remove\(\)/, "the line goes");
+  assert.match(clear, /if \(a\.about\) delete a\.about\.signinNeeded;/, "the agent no longer waits on a sign-in");
+  assert.match(clear, /drawLimit\(\);/, "the note is drawn again");
+  const paint = /const drawLimit = followLimit\(a, \(line\) => \{([^\n]*)\}, signal\);/.exec(page)?.[1] ?? "";
+  assert.match(paint, /line && !a\.about\?\.signinNeeded \?/, "the note reads the sign-in live");
+  assert.doesNotMatch(paint, /!need\b/, "never the mount-time need");
+  // And what it reads: with signinNeeded gone, the limit line says the limit (recoveryOf gives a sign-in precedence while it's there).
+  const { limitLine } = await import("../web/places/agents/recovery.mjs");
+  const a = { name: "Builder", state: "running", about: { signinNeeded: "claude", usageLimit: { resetsAt: null } } };
+  const before = limitLine(a);
+  delete a.about.signinNeeded;
+  assert.match(String(limitLine(a) ?? ""), /Builder ran out of usage/, "the note once the sign-in is done");
+  assert.ok(!before || !/ran out of usage/.test(String(before)), "a sign-in it waits on says more first");
 });

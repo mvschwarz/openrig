@@ -79,7 +79,8 @@ export function codexHumanText(rec) {
  *  cited one. @param {any} rec */
 export function codexImageTurn(rec) {
   const p = rec?.payload, c = p?.content;
-  if (rec?.type !== "response_item" || p?.type !== "message" || p.role !== "user" || !Array.isArray(c) || codexUserText(p)) return false;
+  // Words that are only whitespace are no words (codexHumanText trims them away too), so an image beside them is still an image-only turn.
+  if (rec?.type !== "response_item" || p?.type !== "message" || p.role !== "user" || !Array.isArray(c) || codexUserText(p)?.trim()) return false;
   const kinds = p.internal_chat_message_metadata_passthrough?.content_item_kinds;
   return (Array.isArray(kinds) && kinds.length === c.length ? c.filter((_, i) => !CODEX_CONTEXT_KINDS.has(kinds[i])) : c).some((x) => x?.type === "input_image");
 }

@@ -6783,8 +6783,12 @@ export class QueueRepository {
     this.announceAnswerRows(events, wakes, envelope);
     // The row is queued either way; a recipient whose held-message quota was full has its wake recorded as not retained.
     const deliveredQitemId = wakes[0]!.qitemId!;
-    return { item: this.getByIdOrThrow(input.qitemId), deliveredQitemId,
-      wakeNotRetained: !!this.getById(deliveredQitemId)?.lastNudgeResult?.startsWith(WAKE_NOT_RETAINED) };
+    return { item: this.getByIdOrThrow(input.qitemId), deliveredQitemId, wakeNotRetained: this.wakeNotRetained(deliveredQitemId) };
+  }
+
+  /** Whether a row's wake couldn't be kept (its recipient's held messages were full): queued, but its recipient wasn't notified. */
+  wakeNotRetained(qitemId: string): boolean {
+    return !!this.getById(qitemId)?.lastNudgeResult?.startsWith(WAKE_NOT_RETAINED);
   }
 
   /** OPR.0.5.6.26 — THE ONE PROPAGATION SITE. blocked_on promises "A waits until B

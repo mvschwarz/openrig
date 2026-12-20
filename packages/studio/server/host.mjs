@@ -2069,7 +2069,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   /** @typedef {{ why: "auth", providers: string[] | null } | null} KernelBlock */
   // The same read keeps Core's kernel_state ("ready", "booting", "partial_ready", ...; null when it couldn't be read): Home calls the kernel
   // ready only on "ready" (every kernel node has a session and its agents are ready), and says it's starting only while it is (kernelStarting).
-  let kernelKept = /** @type {{ at: number, v: KernelBlock, state: string | null, agents: any[] | null } | null} */ (null), kernelFlight = /** @type {Promise<KernelBlock> | null} */ (null);
+  // unread: Core didn't answer (no answer, a timeout or a 5xx), so nothing is known about the kernel. Never the same as a Core that answered
+  // with no kernel state (an older Core, say), which says nothing about a team.
+  let kernelKept = /** @type {{ at: number, v: KernelBlock, state: string | null, agents: any[] | null, unread: boolean } | null} */ (null), kernelFlight = /** @type {Promise<KernelBlock> | null} */ (null);
   const kernelBlocked = async () => {
     if (kernelKept && now() - kernelKept.at < 10_000) return kernelKept.v;
     return (kernelFlight ??= (async () => {
@@ -2086,12 +2088,16 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const chosen = raw && raw.filter((x) => x === "claude" || x === "codex");
         v = { why: "auth", providers: !raw ? null : !raw.length ? [] : chosen?.length ? [...new Set(chosen)] : null };
       }
-      kernelKept = { at: now(), v, state, agents };
+      kernelKept = { at: now(), v, state, agents, unread: !r || !r.status || r.status >= 500 };
       return v;
     })().finally(() => { kernelFlight = null; }));
   };
   /** Core's kernel_state, through kernelBlocked's kept read: null when it couldn't be read. */
   const kernelState = async () => { await kernelBlocked().catch(() => null); return kernelKept?.state ?? null; };
+  /** Core's kernel_state for the agents answer, never holding it past 1.5 s: { state, unread }. unread: the read failed or is still on its
+   *  way (its answer is kept for the next request when it lands), so readiness is unknown, never "no team" or "not starting". */
+  const kernelReadiness = () => within(kernelState().then((state) => ({ state, unread: !kernelKept || kernelKept.unread })), 1500)
+    .catch(() => ({ state: /** @type {string | null} */ (null), unread: true }));
   // Whether the kernel is still STARTING, from Core's own status: "booting", or "partial_ready" while every kernel agent that isn't ready is
   // still starting (startupStatus pending or none, and not down). Core's partial_ready also covers an agent that's down, failed or waiting
   // for attention, and that team isn't starting: it gets no "ready" claim and no starting line. null when unread.
@@ -2858,7 +2864,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         // A lead missing from a roster that lists others: its node's readiness, read with the kernel's cap, so a slow Core never holds the
         // served roster. A read still on its way leaves readiness unsaid (its answer is kept for the next request when it lands).
         const leadRead = cfg.lead && listed && !leadEntry && !kernelLead ? await within(leadRuntime(), 1500).then(() => true, () => false) : true;
-        const ks = kernelLead ? await within(kernelState(), 1500).catch(() => null) : null;
+        const kr = kernelLead ? await kernelReadiness() : null, ks = kr?.state ?? null;
         const leadUp = !cfg.lead ? null : kernelLead ? (ks === "ready" ? true : kernelStarting(ks) === true ? false : null)
           : leadEntry ? startupUp(leadEntry.about ?? {})
           : leadRead && leadRt.lead === String(cfg.lead) && typeof leadRt.up === "boolean" ? leadRt.up : null;
@@ -2866,15 +2872,18 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const blocked = !listed ? await kernelBlocked().catch(() => null) : null;
         // No lead configured yet (the kernel boots before this Studio's config names its lead): whether Core's kernel is starting, from its
         // own status (kernelStarting), so Home says it's starting rather than that there's no lead. Never inferred from an empty lead.
-        const ksNoLead = !cfg.lead ? await within(kernelState(), 1500).catch(() => null) : null;
+        const krNoLead = !cfg.lead ? await kernelReadiness() : null, ksNoLead = krNoLead?.state ?? null;
         const startingNoLead = kernelStarting(ksNoLead) === true;
+        // The kernel's readiness couldn't be read this time (kernelUnknown): said outright, so Home keeps what it last knew and looks again,
+        // never turning a slow read during the team's start into "no team lead" or a lead with no "starting" line.
+        const kernelUnknown = !!(kr?.unread || krNoLead?.unread);
         // A kernel whose boot failed (Core's bootstrap_failed, spec_missing, or degraded: booting too long) is neither starting nor a machine
         // with no lead: said as that (kernelFailed), with no lead configured yet or the kernel's own lead.
         const failedKernel = KERNEL_FAILED.has(String((!cfg.lead ? ksNoLead : kernelLead ? ks : null) ?? ""));
         // The lead this answer is for, so an open page that drew before the lead was configured can aim its Ask (its address, as info says it).
         const leadOf = cfg.lead ? { lead: String(cfg.lead) } : {};
-        return json(res, 200, !cfg.lead && body?.why ? { ...body, noLead: true, ...(startingNoLead ? { kernelStarting: true } : {}), ...(failedKernel ? { kernelFailed: true } : {}), ...((await ownRigsCount()) > 0 ? { ownRigs: true } : {}), ...(blocked ? { kernelBlocked: blocked.why, ...(blocked.providers === null ? { kernelProvidersUnread: true } : blocked.providers.length ? { kernelProviders: blocked.providers } : {}) } : {}) }
-          : { ...body, ...leadOf, ...(startingNoLead ? { kernelStarting: true } : {}), ...(failedKernel ? { kernelFailed: true } : {}), ...(leadApp ? { leadApp } : {}), ...(leadNotUp ? { leadNotUp: true } : {}), ...(leadUp !== null ? { leadUp } : {}), ...(blocked ? { kernelBlocked: blocked.why, ...(blocked.providers === null ? { kernelProvidersUnread: true } : blocked.providers.length ? { kernelProviders: blocked.providers } : {}) } : {}) });
+        return json(res, 200, !cfg.lead && body?.why ? { ...body, noLead: true, ...(startingNoLead ? { kernelStarting: true } : {}), ...(kernelUnknown ? { kernelUnknown: true } : {}), ...(failedKernel ? { kernelFailed: true } : {}), ...((await ownRigsCount()) > 0 ? { ownRigs: true } : {}), ...(blocked ? { kernelBlocked: blocked.why, ...(blocked.providers === null ? { kernelProvidersUnread: true } : blocked.providers.length ? { kernelProviders: blocked.providers } : {}) } : {}) }
+          : { ...body, ...leadOf, ...(startingNoLead ? { kernelStarting: true } : {}), ...(kernelUnknown ? { kernelUnknown: true } : {}), ...(failedKernel ? { kernelFailed: true } : {}), ...(leadApp ? { leadApp } : {}), ...(leadNotUp ? { leadNotUp: true } : {}), ...(leadUp !== null ? { leadUp } : {}), ...(blocked ? { kernelBlocked: blocked.why, ...(blocked.providers === null ? { kernelProvidersUnread: true } : blocked.providers.length ? { kernelProviders: blocked.providers } : {}) } : {}) });
       }
       // Follow the work: the agents on a mission, slice or task, from Core's own terminal view resolution
       // (GET /api/terminal/preview?view=<kind>:<id>, read-only; members = current obligation owners). Recorded membership only; an

@@ -273,7 +273,18 @@ export async function machineAgent(el, route, ctx, signal, ui) {
   const limitSlot = el.querySelector("[data-limit-slot]");
   const drawLimit = followLimit(a, (line) => { if (limitSlot) render(line ? html`<p class="v2a-note" role="status" data-limit style="padding:0 24px">${line}</p>` : nothing, limitSlot); }, signal);
   Promise.resolve(ctx.api("/api/places/needs/items", { signal })).then((d) => { if (signal.aborted) return; asks = new Map([...asksFrom(d)].map(([k, v]) => [k, v?.at ?? ""])); chip(); }).catch(() => {});
-  el.addEventListener("agent-state", chip, { signal });
+  // A stop the Terminal hears changes what the note may say (limitLine says nothing for a stop), so both follow it.
+  el.addEventListener("agent-state", () => { chip(); drawLimit(); }, { signal });
+  // Its state (the chip and the usage-limit note) is read again, fresh, every PAIRED_STATE_MS while the page is visible, on every tab, as a
+  // local agent's follows its seat (the chip kept 'Idle' through a 45 s task, a stop or start showed only after a reload, and a limit with no
+  // stated reset stayed after the agent resumed).
+  const freshState = () => Promise.resolve(ctx.api(`/api/places/machines/${encodeURIComponent(machine)}/agents`, { signal, fresh: true })).then((/** @type {any} */ d) => {
+    const now = !signal.aborted && d?.ok !== false && Array.isArray(d?.agents) ? d.agents.find((/** @type {any} */ x) => x?.seat === seat) : null;
+    // A limit that's over is absent from the new read, so it's taken off too (assigning the new read alone would keep it).
+    if (now) { if (!Object.hasOwn(now, "usageLimit")) delete a.usageLimit; Object.assign(a, now); chip(); drawLimit(); }
+  }).catch(() => {});
+  const stateTick = setInterval(() => { if (globalThis.document?.visibilityState !== "hidden") void freshState(); }, PAIRED_STATE_MS);
+  signal.addEventListener("abort", () => clearInterval(stateTick), { once: true });
   // Watch by default, Type on choice, as a local terminal; no size poll (its pane size isn't known here, and the view says so).
   if (tab === "term" && canTerm) return ui.terminal(el.querySelector("[data-machine-term]"), a, ctx, signal, null, { info: pairedTermInfo(r.machine?.id ?? machine, a.seat), typingAt: pairedTypingAt(r.machine?.id ?? machine, a.seat), machine: name, typed: ui.typed === true });
   // An agent this Studio never types into (its machine's list): the Terminal tab says typing is off here, not "yet", with the same
@@ -302,15 +313,7 @@ export async function machineAgent(el, route, ctx, signal, ui) {
     // The seat stopping or starting while the tab is open enters the page again: its chip, its conversation and its earlier sessions are
     // read anew (a stopped seat's last conversation is its newest earlier one). Drafts are kept across the entry.
     const onSession = () => { if (!signal.aborted) ctx.go(ctx.href({ agent: route.agent, ...(route.tab ? { tab: route.tab } : {}) }), { replace: true }); };
-    // Its state (the chip) is read again, fresh, every PAIRED_STATE_MS while the page is visible, as a local agent's follows its seat (the
-    // The chip kept 'Idle' through a 45 s task, and a stop or start showed only after a reload).
-    const freshState = () => Promise.resolve(ctx.api(`/api/places/machines/${encodeURIComponent(machine)}/agents`, { signal, fresh: true })).then((/** @type {any} */ d) => {
-      const now = !signal.aborted && d?.ok !== false && Array.isArray(d?.agents) ? d.agents.find((/** @type {any} */ x) => x?.seat === seat) : null;
-      // A limit that's over is absent from the new read, so it's taken off too (assigning the new read alone would keep it).
-      if (now) { if (!Object.hasOwn(now, "usageLimit")) delete a.usageLimit; Object.assign(a, now); chip(); drawLimit(); }
-    }).catch(() => {});
-    const stateTick = setInterval(() => { if (globalThis.document?.visibilityState !== "hidden") void freshState(); }, PAIRED_STATE_MS);
-    signal.addEventListener("abort", () => clearInterval(stateTick), { once: true });
+    // Read its state at once as the Conversation opens (it's followed on every tab, above).
     void freshState();
     // One place to write (an Ask box under Work beside the Conversation's box left people guessing which to use): the chat box
     // can send as a tracked request too, the same request Work's Ask made (machineask); its answer shows in Work.

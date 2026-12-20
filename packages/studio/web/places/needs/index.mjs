@@ -1515,8 +1515,9 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const was = !landed && !res.ok && res.outcome === "changed" && res.already && typeof res.already.place === "string" ? res.already : null;
       const sh0 = lists().shown, at0 = sh0.findIndex((x) => keyOf(x) === keyOf(i)), after0 = at0 < 0 ? null : sh0[at0 + 1] ?? sh0[at0 - 1] ?? null;
       const notSent = !landed && !was && !res.ok && res.outcome === "changed" && res.item?.open === false;
-      // An answer in the person's own words may be one of Your replies now: its count is read again on the next sidebar draw.
-      if (closed && res.ok === true && typeof body.text === "string" && body.text.trim()) primingReplies = null;
+      // An answer in the person's own words may be one of Your replies now, confirmed on its first send or found landed on a retry: its
+      // count is read again on the next sidebar draw (the sidebar reads it only while it has none).
+      if (closed && typeof body.text === "string" && body.text.trim()) { primingReplies = null; repliesCount = null; }
       notes.set(keyOf(i), was ? { outcome: "elsewhere", title: i.title, layer: r.layer, workstream: i.workstream, words: typeof was.words === "string" ? was.words : "",
           place: was.place, at: typeof was.at === "string" ? was.at : null, asker: agentName(i.asker ?? i.from),
           typed: typeof body.text === "string" && body.text.trim() ? body.text.trim() : (Object.keys(body.choices ?? {}).length ? words.replace(/\.$/, "") : "") }

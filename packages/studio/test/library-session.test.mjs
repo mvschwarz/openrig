@@ -357,6 +357,26 @@ test("a Codex image-only prompt still ends the cited turn: its folder stays the 
   assert.deepEqual(z.messages.map((m) => [m.who, m.text]), [["you", "Add a dark mode"], ["codex", "Done in A."], ["codex", "Done in B."]]);
 });
 
+// An image beside a text block that's only whitespace showed no words and wasn't a turn either (its text " " read as words), so the
+// replies on either side of it merged into one. Whitespace is no words: it's an image-only turn.
+test("control: a Codex image beside whitespace-only text is still the person's turn: the replies around it stay apart", async () => {
+  const imageBlank = (n) => ({ timestamp: at(n), type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "  \n " }, { type: "input_image", image_url: "data:image/png;base64,AAAA" }] } });
+  const records = [
+    cx(0, "session_meta", { cwd: "/work/a" }),
+    cxYou("Add a dark mode", 1),
+    cx(1, "turn_context", { cwd: "/work/a" }),
+    cxSaid("Done in A.", 2),
+    imageBlank(3),
+    cx(3, "turn_context", { cwd: "/work/b" }),
+    cxSaid("Done in B.", 4),
+  ];
+  const c = codexSessionsDir(records), claude = sessions();
+  const x = await readExchange(await sessionFile(`${c.file}#${c.offsets[3]}`, claude.root, c.root));
+  assert.deepEqual(x.messages.map((m) => [m.who, m.text, !!m.cited]), [["you", "Add a dark mode", false], ["codex", "Done in A.", true], ["codex", "Done in B.", false]],
+    "two replies, never one");
+  assert.equal(x.folder, "/work/a");
+});
+
 // A Codex prompt with an image and words was left out of the drawer entirely (only an all-text message was read): the replies either
 // side merged into one, and a cited prompt marked the next reply. Its words are kept; the image isn't shown.
 test("a Codex prompt with an image keeps the person's words; one with only an image shows nothing", async () => {

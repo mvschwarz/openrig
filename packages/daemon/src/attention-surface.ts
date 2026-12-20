@@ -35,9 +35,10 @@ export interface AttentionItem {
    *  said (`reported`), as the prompt's own read keeps them apart. A seat's own permission prompt asked of a person carries
    *  the same, once it's answered: `studio` for a person's answer, `elsewhere` for an agent's. With `answeredAs: "words"`,
    *  `ended` says the prompt then ended before any agent decided on those words, and why (`answered_in_terminal`: it was
-   *  answered or cancelled in the seat's terminal), so the words decided nothing. */
+   *  answered or cancelled in the seat's terminal), so the words decided nothing; and `notNotified` says those words were
+   *  queued for the conversation's agent but it wasn't notified (its held messages were full). */
   answered?: { place: "conversation" | "studio" | "elsewhere"; by: string; at: string; words: string | null;
-    answeredAs?: "person" | "relayed" | "agent" | "words"; said?: string; reported?: string; ended?: string };
+    answeredAs?: "person" | "relayed" | "agent" | "words"; said?: string; reported?: string; ended?: string; notNotified?: true };
   /** The row's questions and the answers recorded so far, as the queue row holds them. */
   humanQuestions?: HumanQuestion[];
   humanAnswers?: HumanAnswers;
