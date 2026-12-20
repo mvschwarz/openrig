@@ -28,7 +28,8 @@ export const NETWORK_INSTRUCTIONS_TAG = "openrig-notice:network-instructions";
 const UNREAD_TAG = "network-guidance:unread";
 /** The tag that says which version of the network's guidance a notice words (a hash of those words). */
 const WORDS_TAG = "network-guidance-words:";
-/** How long one read of the guidance may take, so a slow hub never holds up the pass's work. */
+/** How long one read of the guidance may take in all, finding rig_policy in the hub's tool list included, so a slow hub never
+ *  holds up the pass's work. */
 export const GUIDANCE_READ_TIMEOUT_MS = 10_000;
 /** How much of the owner's sharing guidance the notice quotes. */
 const GUIDANCE_MAX = 4000;
@@ -64,6 +65,12 @@ export function currentNetworkInstructions(db: Database.Database, binding: Pick<
   return { ...rest, unread: list.includes(UNREAD_TAG), words: words ? words.slice(WORDS_TAG.length) : null };
 }
 
+/** How many ids under a key the queue has erased. Each erasure adds one and the queue never removes one, so an id made with
+ *  this count wasn't made before and then erased: that one's own erasure raised the count. */
+function erasedUnder(db: Database.Database, key: string): number {
+  return (db.prepare("SELECT COUNT(*) AS n FROM queue_erased_ids WHERE qitem_id > ? AND qitem_id < ?").get(`${key}-`, `${key}.`) as { n: number }).n;
+}
+
 /** The seat's other notices under a key still open (an earlier one whose close as replaced didn't land), closed now as
  *  replaced by `current`. Why one couldn't be closed, or null. */
 function closeReplaced(deps: { db: Database.Database; queueRepo: QueueRepository }, key: string, current: string): string | null {
@@ -95,18 +102,19 @@ function plainGuidance(text: string): string {
 }
 const oneLine = (text: string) => plainGuidance(text).replace(/\n/g, " ");
 
-/** Reads it through the hub session the pass already holds, for at most `timeoutMs`. A refused credential stops the pass, as
+/** Reads it through the hub session the pass already holds, for at most `timeoutMs` in all: finding rig_policy in the hub's
+ *  tool list, which can mean reading more of its pages, and then the read itself. A refused credential stops the pass, as
  *  anywhere else in it; anything else that keeps the answer from being read is said as unreadable. */
 async function readGuidance(hub: HubSession, timeoutMs: number): Promise<Guidance> {
   if (!hub.policy) return { kind: "not_offered" };
   let answer: HubPolicy;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(`the hub didn't answer within ${timeoutMs >= 1000 ? `${Math.round(timeoutMs / 1000)} s` : `${timeoutMs} ms`}`)), timeoutMs);
+    timer.unref?.();
+  });
   try {
-    if (!(await hub.offers("rig_policy"))) return { kind: "not_offered" };
-    const late = new Promise<never>((_resolve, reject) => {
-      timer = setTimeout(() => reject(new Error(`the hub didn't answer within ${timeoutMs >= 1000 ? `${Math.round(timeoutMs / 1000)} s` : `${timeoutMs} ms`}`)), timeoutMs);
-      timer.unref?.();
-    });
+    if (!(await Promise.race([hub.offers("rig_policy"), late]))) return { kind: "not_offered" };
     answer = await Promise.race([hub.policy(), late]);
   } catch (error) {
     if (error instanceof HubError && error.kind === "revoked") throw error;
@@ -156,7 +164,7 @@ export function networkInstructionsText(input: { id: string; address: string; ne
       "3. Check who's on this rig (rig whoami --json lists your teammates). Give the work to the teammates whose roles fit it, for example one to make it and one to check it. If you're the only agent here, do it yourself.",
       "4. Wait until everyone you asked is done. If someone is blocked, keep the request open and add a note saying what's blocking; a note isn't the answer.",
       "5. Then close the request once, with your answer as its resolution: the request says the command. Start with one plain sentence saying what was done. If other agents helped, add what each did and where to look.",
-      "Your notes stay on this computer; only the answer goes back to whoever asked. Don't put keys, passwords or private file contents in it.",
+      "The requester gets back only the request's progress (queued, picked up, closed, an explicit wait on a requester question, or an outcome that isn't known) and your answer: the resolution you close it with, or without one, your own note on the close. The connector does not copy other notes, unrelated items or files to the hub. Don't put keys, passwords or private file contents in your answer.",
       "",
       input.guidance,
       "",
@@ -197,7 +205,8 @@ export async function giveNetworkInstructions(deps: { db: Database.Database; que
   if (current?.words === wordsHash) { lastRead.set(key, now()); return kept(); }
   const tags = [NETWORK_INSTRUCTIONS_TAG, `network-binding:${binding.id}`, `${WORDS_TAG}${wordsHash}`, ...(guidance.kind === "unreadable" ? [UNREAD_TAG] : [])];
   // One id per version after the latest, so guidance that changes back to earlier words still gives a new notice. An id the
-  // queue erased can't be used again: the next one in the same line is.
+  // queue erased can't be used again: the one tried next is made with how many of the key's ids the queue has erased, so it
+  // is new after every erasure, however many there have been.
   let id = `${key}-${hex([words, current?.id ?? ""], 8)}`;
   for (let attempt = 0; ; attempt++) {
     const text = networkInstructionsText({ id, address: binding.hubSeat, network: networkWords(deps.db, binding), guidance: words,
@@ -209,7 +218,7 @@ export async function giveNetworkInstructions(deps: { db: Database.Database; que
     } catch (error) {
       // The same notice made for this seat under an earlier name: it has it already.
       if (error instanceof QueueRepositoryError && error.code === "qitem_id_reuse" && deps.queueRepo.getById(id)) break;
-      if (error instanceof QueueRepositoryError && error.code === "qitem_erased" && attempt === 0) { id = `${key}-${hex([words, id], 8)}`; continue; }
+      if (error instanceof QueueRepositoryError && error.code === "qitem_erased" && attempt === 0) { id = `${key}-${hex([words, id, String(erasedUnder(deps.db, key))], 8)}`; continue; }
       const problem = oneLine(error instanceof Error ? error.message : String(error)).slice(0, 300);
       return current ? { id: current.id, problem } : { id: null, problem };
     }

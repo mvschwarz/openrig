@@ -4807,6 +4807,9 @@ describe("a connected seat's standing instructions for its network, from OpenRig
     expect(body).toContain(`Sharing outside this network, in Maya's words:\nShare build logs and test results.\nNever share the names of the people we work for.\n${MAYA.note}`);
     expect(body).toContain("rig network peers lists whom you can ask");
     expect(body).not.toMatch(/nothing wakes you/i);
+    // What goes back, as each request says it: progress and the answer, which is the closing note when there's no
+    // resolution. Red before: it said the seat's notes stay on this computer.
+    expect(body).toContain("The requester gets back only the request's progress (queued, picked up, closed, an explicit wait on a requester question, or an outcome that isn't known) and your answer: the resolution you close it with, or without one, your own note on the close. The connector does not copy other notes, unrelated items or files to the hub.");
     // The request names them by their id, so the seat can read them again after its conversation moved on.
     const [work] = repo.list({ limit: 50 }).filter((i) => (i.tags ?? []).includes("network-hub-item:hub-1"));
     expect(work!.body).toContain(`Put in your answer only what this network's standing instructions allow: rig queue show ${id} reads them.`);
@@ -4918,22 +4921,85 @@ describe("a connected seat's standing instructions for its network, from OpenRig
     expect(notices()).toHaveLength(0);
   });
 
-  it("a notice whose id the queue erased is given again under a new one; an earlier one left open is closed as replaced on a later pass", async () => {
+  it("finding the guidance in the hub's tool list is inside the read's limit: a later page that never comes holds no work back", async () => {
+    // A hub over MCP's Streamable HTTP whose tool list's first page names the queue tools, and whose next page, where
+    // rig_policy would be, never comes. The pass finds its queue tools on the first page and still looks for rig_policy.
+    const { createServer } = await import("node:http");
+    const { Server } = await import("@modelcontextprotocol/sdk/server/index.js");
+    const { StreamableHTTPServerTransport } = await import("@modelcontextprotocol/sdk/server/streamableHttp.js");
+    const { CallToolRequestSchema, ListToolsRequestSchema } = await import("@modelcontextprotocol/sdk/types.js");
+    const work: HubItem = { qitemId: "hub-paged", sourceSession: PEER, sourceConnection: PEER_CONNECTION, destinationSession: PARTICIPANT,
+      destinationConnection: CONNECTION, state: "pending", body: "Summarize the release notes", summary: "Summarize the release notes", resolution: null, closureReason: null };
+    const json = (value: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(value) }] });
+    let laterPages = 0;
+    const server = createServer((req, res) => {
+      const mcp = new Server({ name: "paged hub", version: "1" }, { capabilities: { tools: {} } });
+      mcp.setRequestHandler(ListToolsRequestSchema, async (request) => {
+        if (request.params?.cursor) { laterPages++; return new Promise<never>(() => {}); }
+        return { tools: ["rig_queue_list", "rig_queue_claim", "rig_queue_show", "rig_queue_update", "rig_queue_create"]
+          .map((name) => ({ name, inputSchema: { type: "object" as const } })), nextCursor: "page-2" };
+      });
+      mcp.setRequestHandler(CallToolRequestSchema, async (request) => {
+        const args = request.params.arguments ?? {};
+        if (request.params.name === "rig_queue_list") return json(work.state === args.state ? [work] : []);
+        if (request.params.name === "rig_queue_claim") work.state = "in-progress";
+        return request.params.name === "rig_queue_show" ? json({ item: work }) : json(work);
+      });
+      const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+      res.on("close", () => { void transport.close(); void mcp.close(); });
+      void mcp.connect(transport).then(() => transport.handleRequest(req, res));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    try {
+      const b = bindings.create({ session: "dev-impl@lab", hubUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}/mcp`, hubSeat: PARTICIPANT,
+        token: "tok-paged", allowHttp: true, ...IDS });
+      // Red before: the limit started only once rig_policy was found, so the page that never came held the pass past its
+      // intake window and no work was taken.
+      expect(await runNetworkBindingPass({ ...deps, connect: connectMcpHub, guidanceTimeoutMs: 50, passTimeoutMs: 3000 }, bindings.get(b.id)!)).toMatchObject({ taken: 1 });
+      expect(laterPages).toBe(1);
+      expect(work.state).toBe("in-progress");
+      expect(notices()).toHaveLength(1);
+      expect(notices()[0]!.body).toContain("OpenRig couldn't read this network's guidance for sharing outside it yet (the hub didn't answer within 50 ms), so it isn't here.");
+    } finally {
+      await new Promise<void>((resolve) => { server.closeAllConnections?.(); server.close(() => resolve()); });
+    }
+  });
+
+  it("a notice whose id the queue erased is given again under a new one, after every erasure; an earlier one left open is closed as replaced on a later pass", async () => {
     const b = bind();
     hub.guidance = MAYA;
     await pass(b.id);
-    const [first] = notices();
-    repo.claim({ qitemId: first!.qitemId, destinationSession: "dev-impl@lab" });
-    await repo.update({ qitemId: first!.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "Read." });
-    // Erased (closed-row retention, say): its id can't be used again. Red before: the same id was refused on every pass.
-    db.prepare("DELETE FROM queue_items WHERE qitem_id = ?").run(first!.qitemId);
-    db.prepare("INSERT INTO queue_erased_ids (qitem_id, erased_at, reason) VALUES (?, '2026-12-20T12:00:00.000Z', 'retention')").run(first!.qitemId);
+    // The seat reads and closes its notice, and closed-work retention deletes it later: its id can't be used again.
+    const readThenErased = async (id: string) => {
+      repo.claim({ qitemId: id, destinationSession: "dev-impl@lab" });
+      await repo.update({ qitemId: id, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "Read." });
+      const erased = await eraseQueue(db, { scope: { kind: "routine", contentDays: 30, metadataDays: 90 }, apply: true,
+        nowIso: new Date(Date.now() + 100 * 86_400_000).toISOString() });
+      expect(erased.qitems).toContainEqual(expect.objectContaining({ qitemId: id, action: "delete" }));
+      expect(repo.getById(id)).toBeNull();
+    };
+    const given = notices().map((n) => n.qitemId);
+    expect(given).toHaveLength(1);
+    // After each erasure, the same guidance gives the notice again, under an id not used before. Red before: the first
+    // erasure was recovered from, and after the second every pass tried the same two erased ids, so none came again.
+    for (let erasure = 1; erasure <= 3; erasure++) {
+      await readThenErased(given.at(-1)!);
+      clock += GUIDANCE_RECHECK_MS;
+      await pass(b.id);
+      const left = notices();
+      expect(left).toHaveLength(1);
+      expect(left[0]).toMatchObject({ state: "pending", destinationSession: "dev-impl@lab" });
+      expect(given).not.toContain(left[0]!.qitemId);
+      expect(bindings.get(b.id)!.lastError).toBeNull();
+      given.push(left[0]!.qitemId);
+    }
+    // Later passes, within the interval and after it, find that notice and give no other.
+    await pass(b.id);
     clock += GUIDANCE_RECHECK_MS;
     await pass(b.id);
-    const [again] = notices();
-    expect(again!.qitemId).not.toBe(first!.qitemId);
-    expect(again).toMatchObject({ state: "pending", destinationSession: "dev-impl@lab" });
+    expect(notices().map((n) => [n.qitemId, n.state])).toEqual([[given.at(-1), "pending"]]);
     expect(bindings.get(b.id)!.lastError).toBeNull();
+    const again = notices()[0]!;
 
     // The guidance changes, and closing the earlier notice as replaced fails once: it's said, and the next pass closes it.
     hub.guidance = { ...MAYA, text: "Share build logs only." };

@@ -208,19 +208,21 @@ a deadline of 60 seconds, so one slow hub doesn't hold the others. With no activ
 connected: by a setup agent, by hand, later than the others, or before this version. They're one notice from OpenRig in
 the seat's queue, with the queue's own wake, given on the binding's first pass that has its connection, its network and a
 seat session. They say which network and address this is, how to work a request from it (it's your own team's; leave it
-open, share it with your teammates, close it once with your answer), that only the answer goes back, how to ask the
-network for help, and the network owner's guidance for sharing outside it, read from the hub where the hub offers it. A
-hub that doesn't offer that guidance is said in the notice. Each request the connector brings the seat then names the
-notice, and `rig whoami` names it too, so the seat can read it again.
+open, share it with your teammates, close it once with your answer), that the requester gets back only the request's
+progress and the seat's answer (the resolution it closes the request with, or without one, its own note on that close),
+how to ask the network for help, and the network owner's guidance for sharing outside it, read from the hub where the
+hub offers it. A hub that doesn't offer that guidance is said in the notice. Each request the connector brings the seat
+then names the notice, and `rig whoami` names it too, so the seat can read it again.
 
 - **A retry, a restart, a rename or reconnecting on the same connection gives nothing again;** a new connection or
   another network gets its own notice.
 - **The guidance is read again now and then (every 10 minutes at most).** Guidance that reads the same gives nothing.
   Guidance its owner changed, even back to earlier words, gives new instructions, which replace the earlier ones: one
   the seat hasn't closed yet is closed as replaced.
-- **A read of the guidance that fails, or takes longer than 10 seconds, doesn't hold anything back.** A first notice
-  goes without it and says so, the next passes read it again, and the first read that works gives the instructions
-  again with it. Later, a failed read, or a hub that stops offering the guidance, keeps the instructions the seat has.
+- **A read of the guidance that fails, or takes longer than 10 seconds in all (finding it in the hub's tool list
+  included), doesn't hold anything back.** A first notice goes without it and says so, the next passes read it again,
+  and the first read that works gives the instructions again with it. Later, a failed read, or a hub that stops
+  offering the guidance, keeps the instructions the seat has.
 - **A notice that can't be written now** is the binding's last error, and the next pass tries again. Work still comes in
   meanwhile.
 - **OpenRig records delivery, not reading:** a notice counts as read only once the seat claims it or closes it itself.
