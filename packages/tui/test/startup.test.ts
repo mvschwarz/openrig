@@ -26,7 +26,7 @@ function fixture() {
   const controller = new StartupController({ client, home: "/private/instance", startDaemon, onWork, onNative, onChange: () => {},
     probe: async () => JSON.stringify(probeState === "down" ? { state: "down", discovery: { header: { lastActivityAt: null }, foundOnHost: [], whereWorkStopped: [] } } : { state: probeState }),
   });
-  return { controller, seat, posts, startDaemon, onWork, onNative, response: (fn: typeof response) => { response = fn; }, down: () => { probeState = "down"; } };
+  return { controller, client, seat, posts, startDaemon, onWork, onNative, response: (fn: typeof response) => { response = fn; }, down: () => { probeState = "down"; } };
 }
 async function chooseOperator(f: ReturnType<typeof fixture>) { await f.controller.open(); await f.controller.key("enter"); }
 
@@ -124,6 +124,16 @@ describe("TUI startup choices", () => {
   it("with no kernel rig, a daemon-only start points at choosing a rig or setting up a kernel", () => {
     expect(daemonOnlyNotice([{ name: "work" }])).toBe("Daemon started; this start didn't start any seats. Choose a rig, or press k to set up a kernel.");
   });
+  it("leaves a removed rig behind when returning to work after refresh", async () => {
+    const f = fixture();
+    await chooseOperator(f);
+    vi.spyOn(f.client, "rigsSummary").mockResolvedValue([]);
+    await f.controller.key("r");
+    expect(f.controller.state.page).toBe("rigs");
+    await f.controller.key("w");
+    expect(f.onWork).toHaveBeenCalledWith(undefined);
+  });
+
   it("decline and refresh invalidate fresh consent with no launch effect", async () => {
     const f = fixture(); await chooseOperator(f);
     await f.controller.key("f"); expect(f.controller.state.page).toBe("confirm");
