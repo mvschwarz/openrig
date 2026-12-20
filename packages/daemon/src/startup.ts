@@ -1894,7 +1894,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         [modelThreads, ...declaredRuntimeHomes(db, "codex").filter(home => home !== configuredCodexHome).map(modelThreadsFor)], pid, identity),
     },
     codexRollout: (threadId, sessionName, reporting) => reporting
-      ? contextUsageStore.readCodexTranscriptPath(threadId)
+      ? contextUsageStore.readCodexTranscriptPathForSession(threadId, sessionName)
       : contextUsageStore.readCodexAndNormalize({ threadId, sessionName }).transcriptPath,
     piRunner: (sessionName, runtime) => (runtime === "omp" ? ompAdapter : piAdapter).readRunnerSidecar(sessionName),
     ompTuiState: sessionName => ompTuiAdapter.readSeatState(sessionName),

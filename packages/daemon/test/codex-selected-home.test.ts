@@ -12,6 +12,8 @@ import { CodexRuntimeAdapter } from "../src/adapters/codex-runtime-adapter.js";
 import { CodexResumeAdapter } from "../src/adapters/codex-resume.js";
 import { CodexThreadIdResolver } from "../src/domain/codex-thread-id.js";
 import { ContextUsageStore } from "../src/domain/context-usage-store.js";
+import { RigRepository } from "../src/domain/rig-repository.js";
+import { SessionRegistry } from "../src/domain/session-registry.js";
 import { codexDaemonSupportProbe } from "../src/domain/codex-daemon-support.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
 
@@ -167,6 +169,44 @@ it("the startup current-model reader reads the daemon's home, then each declared
     expect(await read(42, identity)).toBe('daemon');
     expect(await read(42, 'Sat Oct  3 00:00:00 2037')).toBeUndefined();
   } finally { await closeComposedDaemon(daemon); }
+}, 60000);
+
+it.each(["member", "rig", "account-switch"])("startup model reporting reads the recorded seat's %s home before any token-count event", async selection => {
+  const f = fixture(), own = path.join(f.root, "reporting seat home");
+  fs.mkdirSync(own); seed(own, "reporting-thread");
+  vi.spyOn(os, "homedir").mockReturnValue(f.home);
+  for (const [key, value] of Object.entries(f.env)) vi.stubEnv(key, value);
+  vi.stubEnv("OPENRIG_DB", path.join(f.root, "reporting.sqlite"));
+  vi.stubEnv("OPENRIG_NO_KERNEL", "1");
+  vi.stubEnv("OPENRIG_URL", undefined); vi.stubEnv("OPENRIG_PORT", undefined);
+  const { createDaemon } = await import("../src/startup.js");
+  const daemon = await createDaemon({ dbPath: process.env.OPENRIG_DB, tmuxExec: async () => "",
+    cmuxFactory: async () => { throw Error("fixture: no cmux"); } });
+  try {
+    const rigs = new RigRepository(daemon.db), sessions = new SessionRegistry(daemon.db);
+    const rig = rigs.createRig("reporting"), node = rigs.addNode(rig.id, "reporter", { runtime: "codex", cwd: f.cwd });
+    if (selection === "member") daemon.db.prepare("UPDATE nodes SET env_json = ? WHERE id = ?").run(JSON.stringify({ CODEX_HOME: own }), node.id);
+    else if (selection === "rig") daemon.db.prepare("UPDATE rigs SET env_json = ? WHERE id = ?").run(JSON.stringify({ CODEX_HOME: own }), rig.id);
+    else daemon.db.prepare("UPDATE nodes SET account_home = ? WHERE id = ?").run(own, node.id);
+    const sessionName = "reporter@reporting", session = sessions.registerSession(node.id, sessionName);
+    sessions.updateStatus(session.id, "running");
+    sessions.updateBinding(node.id, { tmuxSession: sessionName, tmuxPane: "%reporting" });
+    const reader = daemon.deps.currentModelReader;
+    if (!reader) throw Error("startup did not compose the current-model reader");
+    vi.spyOn(daemon.deps.tmuxAdapter, "getPanePid").mockResolvedValue(41);
+    const now = Date.now();
+    vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(now + 5_000);
+    fs.writeFileSync(path.join(own, "rollout.jsonl"), JSON.stringify({ timestamp: new Date(now + 2_000).toISOString(),
+      type: "turn_context", payload: { model: "seat-model" } }) + "\n");
+    const startedAt = "Sat Oct  3 00:00:00 2026";
+    const processes = async () => [
+      { pid: 41, ppid: 1, command: "-sh", startedAt },
+      { pid: 42, ppid: 41, command: "codex resume reporting-thread", argv: ["/opt/codex", "resume", "reporting-thread"], startedAt },
+    ];
+    // Public reporting API on the actual startup-composed reader: no copied callback or private-field access.
+    expect(await reader.observe({ nodeId: node.id, canonicalSessionName: sessionName, runtime: "codex", sessionStatus: "running" }, processes))
+      .toMatchObject({ status: "observed", model: "seat-model", source: "codex-turn-context", reason: null });
+  } finally { vi.useRealTimers(); await closeComposedDaemon(daemon); }
 }, 60000);
 
 it.each([
