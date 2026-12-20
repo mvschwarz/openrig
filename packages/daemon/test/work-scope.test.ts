@@ -211,6 +211,17 @@ describe("scope across retries and projects", () => {
     expect(r.body.scopeInherited.from).toEqual([own]);
   });
 
+  it("a mission-only held row cannot hide disagreement between two known projects", async () => {
+    const f = fixture();
+    await f.working(["mission:release", "slice:docs"]);
+    await f.working(["project:shop", "mission:release", "slice:docs"]);
+    expect((await f.create()).body.tags).toEqual(["project:shop", "mission:release", "slice:docs"]);
+    await f.working(["project:blog", "mission:release", "slice:docs"]);
+    const r = await f.create();
+    expect(r.body.tags ?? []).toEqual([]);
+    expect(r.body.scopeInherited).toBeUndefined();
+  });
+
   it("two projects with the same mission and slice remain distinct filing choices", async () => {
     const f = fixture();
     await f.working(["project:shop", "mission:release", "slice:docs"]);

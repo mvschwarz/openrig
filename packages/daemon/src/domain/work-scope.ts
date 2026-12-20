@@ -94,8 +94,9 @@ export function inheritedScope(db: Database.Database, holder: string, opts: { ta
     }
     if (!scoped.length) return null;
     const first = scoped[0]!.scope;
-    if (scoped.some((x) => x.scope.mission !== first.mission || (x.scope.project ?? first.project) !== (first.project ?? x.scope.project))) return null;
-    const project = scoped.map((x) => x.scope.project).find(Boolean) ?? null;
+    const projects = [...new Set(scoped.map((x) => x.scope.project).filter(Boolean))];
+    if (scoped.some((x) => x.scope.mission !== first.mission) || projects.length > 1) return null;
+    const project = projects[0] ?? null;
     const scope: Scope = { project, mission: first.mission, slice: first.slice };
     if (!fits(scope)) return null;
     const sameSlice = scoped.every((x) => x.scope.slice === first.slice);
