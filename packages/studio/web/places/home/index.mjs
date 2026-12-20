@@ -116,7 +116,7 @@ export const WWORDS = Object.freeze({
     ["work", "Work", "What's being worked on, what's done and what's stuck.", "work"],
     ["files", "Files", "What your team made. A page opens as a page.", "files"],
   ]),
-  pressCard: "Each evening your team posts what it did; each morning a front page sums up the day. It's all here on Home, by day.",
+  pressCard: "Your team posts what it did, and each morning a front page sums up the last 24 hours. It's all here on Home, by day.",
 });
 
 // Home before the Press exists: it opens on what the team did and made, with one way to ask, instead of
