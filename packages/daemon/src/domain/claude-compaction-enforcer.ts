@@ -995,6 +995,11 @@ function startedLater(a: CompactionRecord, b: CompactionRecord): boolean {
   return sa !== undefined && sb !== undefined && sa !== sb ? sa > sb : a.updatedAt > b.updatedAt;
 }
 
+/** When an attempt began, for comparing it with an operator's cancel: its start, else (older records have none) its last write. */
+function beganAt(record: CompactionRecord): number {
+  return typeof record.startedAt === "number" && Number.isFinite(record.startedAt) ? record.startedAt : record.updatedAt;
+}
+
 function compactSubmittedIn(record: CompactionRecord): boolean {
   if (record.compactSubmitted === true) return true;
   if (record.uncertainCompact) return false;
@@ -3176,12 +3181,12 @@ export class ClaudeCompactionEnforcer {
         if (live === record.occupantGeneration) this.holdCancelledAttempt(session, record);
         else if (live === null) this.deferredUnconfirmed.set(session, newest);
       } else if (cancelStop && cancelStop !== newest && cancelStop.record.occupantGeneration !== null
-        // Every attempt after it ended without sending /compact, and any explicit request among them was itself cancelled: an
-        // explicit request that went on, or any attempt that sent /compact, has replaced the stop, as in memory. A cancel that
-        // came after an explicit request is a stop too.
-        && seen.every((other) => !startedLater(other, cancelStop!.record)
-          || (other.phase === "ended" && !compactSubmittedIn(other)
-            && (other.mode === "automatic" || other.reason === "preparation_cancelled" || other.reason === "compaction_cancelled")))) {
+        // The stop holds unless an attempt that began after the cancel replaced it: an explicit request that wasn't itself
+        // cancelled, or any attempt that sent /compact, as in memory. Nothing that began before the cancel releases it, whatever
+        // its mode or how it ended. The cancel's own write is the cancelled record's last, and every write stamps updatedAt, so
+        // that is when the cancel happened.
+        && !seen.some((other) => beganAt(other) > cancelStop!.record.updatedAt && (compactSubmittedIn(other)
+          || (other.mode === "manual" && other.reason !== "preparation_cancelled" && other.reason !== "compaction_cancelled")))) {
         if (live === cancelStop.record.occupantGeneration) this.holdCancelledAttempt(session, cancelStop.record);
         else if (live === null) this.deferredUnconfirmed.set(session, cancelStop);
       }

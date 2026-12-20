@@ -447,6 +447,39 @@ it.each([
   expect(f.writes.length).toBeGreaterThan(sent);
 });
 
+// The operator's cancel is what counts, not when the older attempt began: an explicit request that failed before the cancel
+// doesn't release the stop the cancel made, and a new explicit request after it still goes.
+it('a cancel after an earlier explicit request failed still holds back automatic preparation after a restart', async () => {
+  const f = fixture(); const e = await ended(f);
+  f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT * 3);
+  // B: an explicit request that stops before sending anything, for a reason that isn't a cancel (the writer a failed delivery uses).
+  const failed = e.startManualCompact(conv, {operatorInitiated: true});
+  expect(failed).toHaveProperty('attemptId');
+  if ('completion' in failed) void Promise.resolve(failed.completion).catch(() => {});
+  (e as unknown as {stopPreparation: (session: string, reason: string) => void}).stopPreparation(seat, 'session_missing');
+  const b = e.getPreparationState(seat)!;
+  expect(b).toMatchObject({mode: 'manual', status: 'stopped', reason: 'session_missing'});
+  f.advance(60_000);
+  // C: another explicit request, cancelled together with the older attempt's watch.
+  const started = e.startManualCompact(conv, {operatorInitiated: true});
+  expect(started).toHaveProperty('attemptId');
+  if ('completion' in started) void Promise.resolve(started.completion).catch(() => {});
+  await tick(e);
+  expect(e.getPreparationState(seat)!.attemptId).not.toBe(b.attemptId);
+  e.cancelPreparation(seat);
+  f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT * 3);
+  const restarted = f.daemon();
+  const sent = f.writes.length;
+  // Red before this change: B began after the older attempt and wasn't a cancel, so it was read as having replaced the stop.
+  await restarted.maybeAutoCompact(conv);
+  expect(f.writes.length).toBe(sent);
+  expect(restarted.getPreparationState(seat)).toMatchObject({status: 'stopped', reason: 'compaction_cancelled'});
+  const retry = restarted.startManualCompact(conv, {operatorInitiated: true});
+  expect(retry).toHaveProperty('attemptId');
+  if ('completion' in retry) await retry.completion;
+  expect(f.writes.length).toBeGreaterThan(sent);
+});
+
 // Two attempts that started in the same millisecond: the one written last, the replacement, is the newer. Here the newer one is
 // still preparing, so after a restart the older attempt's late report still owes nothing, as in memory.
 it('a restart reads the replacement as the newer attempt when both started in the same millisecond', async () => {
