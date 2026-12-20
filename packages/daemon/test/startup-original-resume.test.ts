@@ -230,6 +230,23 @@ describe("opt-in original conversation resume", () => {
         + "The seat's current record couldn't be read, so whether this request matches the current review couldn't be checked." });
     expect(launch).not.toHaveBeenCalled();
   });
+  it("a request to an already-running original still gets the known answer when the first read of the seat's record fails", async () => {
+    const f = fixture(); const b = await review(f); live.original = true;
+    // The first read of the seat's node row in this request fails, once.
+    let failed = 0;
+    const prepare = db.prepare.bind(db);
+    const failing = vi.spyOn(db, "prepare").mockImplementation((sql: string) => {
+      if (!sql.startsWith("SELECT * FROM nodes WHERE id = ? AND rig_id = ?")) return prepare(sql);
+      failed++; failing.mockRestore(); throw new Error("fixture read failure");
+    });
+    const launch = vi.spyOn(setup.restoreOrchestrator, "launchSingleNode");
+    const r = await request(f.path, apply(f, b.revision));
+    expect(r.status).toBe(200);
+    // That first read is now the one after the identity lookup, so the comparison reads unknown.
+    expect(await r.json()).toMatchObject({ ok: true, code: "already_running_original", nativeEffect: false, review: "unknown" });
+    expect(failed).toBe(1);
+    expect(launch).not.toHaveBeenCalled();
+  });
   it("leaves a different or unconfirmed current occupant untouched", async () => {
     const f = fixture(); const b = await review(f);
     setup.tmuxAdapter.probeSession = vi.fn(async () => ({ state: "present" as const }));

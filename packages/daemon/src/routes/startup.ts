@@ -526,7 +526,6 @@ async function applySelectedHistory(c: Context, original = false) {
     const selection = listSharedHistories(sharedHistoryDeps(c), rigId, nodeId, refs);
     if (!selection.ok) return original ? partial(selection.code, selection.message) : c.json(selection, selection.code === "seat_unavailable" ? 404 : 409);
     const facts = selectedFacts(c, rigId, nodeId, refs);
-    const state = facts && selectedState(c, rigId, nodeId, refs, facts.snapshot);
     if (original) {
       const captured = facts?.snapshot.data.sessions.find(row => row.nodeId === nodeId && row.id === refs.historySessionId);
       if (!captured || captured.resumeToken !== expected!.nativeId || facts?.node.runtime !== expected!.runtime)
@@ -554,6 +553,7 @@ async function applySelectedHistory(c: Context, original = false) {
       // A persisted operation is never dispatched twice, including after restart or an uncertain effect.
       if (originalOperation?.state === "replay") return partial("operation_unconfirmed", "The original-only operation is recorded but its current native outcome is unconfirmed. Inspect this seat; no second launch was attempted.");
     }
+    const state = facts && selectedState(c, rigId, nodeId, refs, facts.snapshot);
     if (state && "permissionUnavailable" in state) return original
       ? partial("permission_unavailable", "The selected seat's current permission choice could not be resolved.")
       : c.json({ ok: false, code: "permission_unavailable", message: "The selected seat's saved permission choice needs repair before launch." }, 409);
