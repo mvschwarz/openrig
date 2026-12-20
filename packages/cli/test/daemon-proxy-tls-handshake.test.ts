@@ -32,13 +32,47 @@ function certificate() {
   return { key: fs.readFileSync(keyFile, "utf8"), cert: fs.readFileSync(certFile, "utf8") };
 }
 
+/** How a test holds this thread on the daemon's TLS connection over the tunnel, and the session tickets it received. */
+interface TunnelTls { holdAfterStartMs?: number; holdAsFinishingMs?: number; tickets: number }
+
+/** Wraps tls.connect for one test. With `ca`, each TLS connection the client makes (the daemon's through the tunnel, and an
+ *  HTTPS proxy's own) trusts the fixture's certificate through tls.connect's `ca` option, with verification on; this works
+ *  on every supported Node, unlike changing the process-wide default certificates. On the daemon's connection over the
+ *  tunnel it can hold this thread, as a busy machine would:
+ *  - holdAfterStartMs: right after the TLS handshake starts, so the daemon's handshake reply arrives meanwhile (the
+ *    reproduction in nodejs/node#68144);
+ *  - holdAsFinishingMs: as the handshake finishes, before the request takes the socket, counting the session tickets the
+ *    daemon sends. Were the client's last handshake message already on the wire by then, the tickets would arrive meanwhile
+ *    and trip Node's check the same way the handshake reply did. */
+function wrapTlsConnect(ca: string | undefined): TunnelTls {
+  const connect = tls.connect as (...args: unknown[]) => tls.TLSSocket;
+  const tunnel: TunnelTls = { tickets: 0 };
+  const busy = (ms: number) => {
+    const until = Date.now() + ms;
+    while (Date.now() < until);
+  };
+  vi.spyOn(tls, "connect").mockImplementation(((...args: unknown[]) => {
+    const options = args[0];
+    if (ca && options && typeof options === "object" && (options as tls.ConnectionOptions).ca === undefined) {
+      args[0] = { ...(options as tls.ConnectionOptions), ca };
+    }
+    const socket = connect(...args);
+    if ((args[0] as tls.ConnectionOptions | undefined)?.socket) {
+      const finishing = tunnel.holdAsFinishingMs;
+      if (finishing !== undefined) {
+        socket.on("session", () => { tunnel.tickets++; });
+        socket.once("secureConnect", () => process.nextTick(() => busy(finishing)));
+      }
+      if (tunnel.holdAfterStartMs !== undefined) busy(tunnel.holdAfterStartMs);
+    }
+    return socket;
+  }) as typeof tls.connect);
+  return tunnel;
+}
+
 async function fixture(daemon: "https" | "http" | "silent", proxy: "http" | "https" = "http", { trusted = true } = {}) {
   const { key, cert } = certificate();
-  if (trusted) {
-    const defaults = tls.getCACertificates("default");
-    tls.setDefaultCACertificates([...defaults, cert]);
-    cleanup.push(() => tls.setDefaultCACertificates(defaults));
-  }
+  const tunnel = wrapTlsConnect(trusted ? cert : undefined);
   const worker = new Worker(new URL("./fixtures/sandbox-proxy-worker.mjs", import.meta.url), { workerData: { key, cert, daemon, proxy } });
   cleanup.push(() => worker.terminate());
   const { daemonPort, proxyPort } = await new Promise<{ daemonPort: number; proxyPort: number }>((resolve, reject) => {
@@ -54,60 +88,26 @@ async function fixture(daemon: "https" | "http" | "silent", proxy: "http" | "htt
     worker.once("message", (message: { stats: Stats }) => resolve(message.stats));
     worker.postMessage("stats");
   });
-  return { url: `${daemon === "http" ? "http" : "https"}://127.0.0.1:${daemonPort}`, stats };
-}
-
-/** Holds this thread for `ms` right after a TLS handshake starts over an existing socket (the proxy tunnel), as a busy
- *  machine would: the daemon's handshake reply arrives meanwhile. The reproduction in nodejs/node#68144. */
-function holdAfterTunnelTlsStarts(ms: number) {
-  const connect = tls.connect as (...args: unknown[]) => tls.TLSSocket;
-  vi.spyOn(tls, "connect").mockImplementation(((...args: unknown[]) => {
-    const socket = connect(...args);
-    if ((args[0] as tls.ConnectionOptions | undefined)?.socket) {
-      const until = Date.now() + ms;
-      while (Date.now() < until);
-    }
-    return socket;
-  }) as typeof tls.connect);
-}
-
-/** Holds this thread for `ms` as the tunnel's TLS handshake finishes, before the request takes the socket, and counts the
- *  session tickets the daemon sends. Were the client's last handshake message already on the wire by then, the daemon's
- *  tickets would arrive meanwhile and trip Node's check the same way the handshake reply did. */
-function holdAsTunnelTlsFinishes(ms: number) {
-  const connect = tls.connect as (...args: unknown[]) => tls.TLSSocket;
-  const seen = { tickets: 0 };
-  vi.spyOn(tls, "connect").mockImplementation(((...args: unknown[]) => {
-    const socket = connect(...args);
-    if ((args[0] as tls.ConnectionOptions | undefined)?.socket) {
-      socket.on("session", () => { seen.tickets++; });
-      socket.once("secureConnect", () => process.nextTick(() => {
-        const until = Date.now() + ms;
-        while (Date.now() < until);
-      }));
-    }
-    return socket;
-  }) as typeof tls.connect);
-  return seen;
+  return { url: `${daemon === "http" ? "http" : "https"}://127.0.0.1:${daemonPort}`, stats, tunnel };
 }
 
 describe("the daemon's TLS connection through the sandbox's proxy", () => {
   it.each(["http", "https"] as const)("reaches the daemon from a client busy as the handshake finishes (%s proxy)", async (proxy) => {
     const f = await fixture("https", proxy);
-    const seen = holdAsTunnelTlsFinishes(20);
+    f.tunnel.holdAsFinishingMs = 20;
     const outcomes: string[] = [];
     for (let i = 0; i < 3; i++) {
       outcomes.push(await new DaemonClient(f.url, { timeoutMs: 5_000 }).get("/healthz")
         .then((response) => String(response.status), (error: unknown) => String(error)));
     }
     expect(outcomes).toEqual(["200", "200", "200"]);
-    expect(seen.tickets).toBeGreaterThan(0);
+    expect(f.tunnel.tickets).toBeGreaterThan(0);
     expect(await f.stats()).toMatchObject({ connects: 3, requests: 3 });
   });
 
   it.each(["http", "https"] as const)("reaches the daemon from a busy client (%s proxy)", async (proxy) => {
     const f = await fixture("https", proxy);
-    holdAfterTunnelTlsStarts(20);
+    f.tunnel.holdAfterStartMs = 20;
     const outcomes: string[] = [];
     for (let i = 0; i < 3; i++) {
       outcomes.push(await new DaemonClient(f.url, { timeoutMs: 5_000 }).get("/healthz")
