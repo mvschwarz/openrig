@@ -1,7 +1,7 @@
 {
   "name": "openrig",
-  "displayName": "OpenRig for Claude Code",
-  "version": "0.1.7",
+  "displayName": "OpenRig",
+  "version": "0.1.8",
   "description": "For Claude Code on a computer where OpenRig is running: hand work to your rig, follow it, answer its questions and read what it returns, through the rig command. To put your Claude chats on an OpenRig network instead, add the OpenRig connector.",
   "author": {
     "name": "OpenRig Inc.",
