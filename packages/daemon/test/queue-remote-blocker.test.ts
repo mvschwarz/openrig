@@ -734,6 +734,26 @@ describe("the daemon's check of host: blockers on the stuck-sweep tick", () => {
     expect(calls[1]).toMatch(/^http:\/\/near\.test\/api\/queue\/qitem-20261214000000-onbudg0/);
   });
 
+  it("pass: the item's read takes the pass's last read → the onward host isn't read past the limit, and the reference is read first on the next pass", async () => {
+    const [first, second] = [await remoteItem(), await remoteItem()].sort((a, b) => `host:far/${a}`.localeCompare(`host:far/${b}`));
+    const live = await waiter();
+    parkDirect(live, `host:far/${first}`);
+    const id = await waiter();
+    parkDirect(id, `host:far/${second}`);
+    const succ = "qitem-20261214000000-onbudlim";
+    await near.repo.create({ qitemId: succ, sourceSession: "builder@rig", destinationSession: "dev@rig", body: "carried on near",
+      chainOfRecord: [second], nudge: false });
+    handOffFar(second, `${succ}@near`);
+    await pass({ maxReads: 2 });
+    expect(calls).toEqual([`http://far.test/api/queue/${first}`, `http://far.test/api/queue/${second}`]);
+    expect(home.repo.getById(id)).toMatchObject({ state: "blocked", blockedOn: `host:far/${second}` });
+    calls = [];
+    clock += INTERVAL * 1000;
+    await pass({ maxReads: 2 });
+    expect(calls).toEqual([`http://far.test/api/queue/${second}`, `http://near.test/api/queue/${succ}`]);
+    expect(home.repo.getById(id)).toMatchObject({ state: "blocked", blockedOn: `host:near/${succ}` });
+  });
+
   it("pass: an onward host that never answers is given up on at the pass deadline; the wait stays, unreachable", async () => {
     const upstream = await remoteItem();
     const id = await waiter();

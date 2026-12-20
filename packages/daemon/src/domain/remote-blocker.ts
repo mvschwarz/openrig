@@ -273,10 +273,15 @@ export async function runRemoteBlockerPass(deps: RemoteBlockerPassDeps): Promise
       let onward: OnwardSuccessor = null;
       let onwardHost = null as string | null; // set inside readOnward
       let onwardTimedOut = false;
+      let onwardOverBudget = false;
       if (read.kind === "found" && !isBlockerLive(read.item.state)) {
         // The onward host's read counts toward the pass's reads, and that host backs off as any other one does.
         const readOnward = async (host: HttpHostEntry, qitemId: string): Promise<RemoteBlockerRead> => {
           if (holds(host.id)) return { kind: "unknown", failureClass: "unreachable", detail: `host '${host.id}' couldn't be reached; it is read again later` };
+          if (reads >= maxReads) {
+            onwardOverBudget = true;
+            return { kind: "unknown", failureClass: "unreachable", detail: `the pass's reads were spent before host '${host.id}' was read` };
+          }
           reads++;
           onwardHost = host.id;
           const onwardRead = await readFromHost(deps, host, { hostId: host.id, qitemId }, { signal: controller.signal });
@@ -290,6 +295,9 @@ export async function runRemoteBlockerPass(deps: RemoteBlockerPassDeps): Promise
         onward = found ? found.value
           : { unknown: { failureClass: "unreachable", detail: "the check's deadline passed before the onward host answered" } };
         if (onwardTimedOut && onwardHost) noteHost(onwardHost, true, now());
+        // The pass's reads ran out before the onward host was read: nothing is decided or recorded for this reference, so
+        // it keeps its place and is read first on the next pass.
+        if (onwardOverBudget) break;
       }
       const decided: RemoteBlockerRead = onward && "unknown" in onward ? { kind: "unknown", ...onward.unknown } : read;
       const at = now();
