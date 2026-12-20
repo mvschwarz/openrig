@@ -91,6 +91,15 @@ export function networkHubRequestId(binding: Pick<NetworkBinding, "nodeId" | "co
   return `qitem-netout-${createHash("sha256").update([binding.nodeId, binding.connectionId, requestId].join("\n")).digest("hex").slice(0, 20)}`;
 }
 
+/** The local id a network request is recorded under for an id as a caller gave it (a request keeps its id without
+ *  surrounding spaces), or null when no request is recorded under either spelling. */
+export function networkRequestRecordedAs(db: Database.Database, requestId: string): string | null {
+  for (const id of new Set([requestId, requestId.trim()])) {
+    if (id && db.prepare("SELECT 1 FROM network_requests WHERE local_qitem_id = ?").get(id)) return id;
+  }
+  return null;
+}
+
 /** What a request's local item waits on: the hub item, outside this daemon. */
 export function networkRequestBlocker(hubQitemId: string): string {
   return `external:network-request/${hubQitemId}`;

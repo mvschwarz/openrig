@@ -81,6 +81,8 @@ describe("the queue write route and the network address", () => {
   let registryFailure: { ok: false; error: string; missing?: true } | null;
   let learned: Record<string, { hostId: string; observedUrl?: string; conflict?: { hostId: string } }>;
   let forwarded: string[];
+  /** A hosts.yaml that replaces `registry` once the next read has been answered, as another process rewriting it would. */
+  let replacedAfterRead: HostRegistry | null;
 
   beforeEach(() => {
     setSelfHostId(SELF);
@@ -100,6 +102,7 @@ describe("the queue write route and the network address", () => {
     learned = { laptop: { hostId: LAPTOP_ID, observedUrl: LAPTOP_URL } };
     registryFailure = null;
     forwarded = [];
+    replacedAfterRead = null;
   });
   afterEach(() => {
     setSelfHostId(null);
@@ -115,7 +118,11 @@ describe("the queue write route and the network address", () => {
       set("eventBus", bus);
       set("networkHome", home);
       set("networkHubConnect", hub.connect);
-      set("hostRegistryLoader", () => registryFailure ?? { ok: true, registry });
+      set("hostRegistryLoader", () => {
+        const read = registryFailure ?? { ok: true as const, registry };
+        if (replacedAfterRead) { registry = replacedAfterRead; replacedAfterRead = null; }
+        return read;
+      });
       set("hostBindingsLoader", () => ({ version: 1, bindings: learned }));
       // A registered host's daemon: it stores the forwarded create and answers with its row.
       set("remoteFetchImpl", (async (url: string | URL | Request) => {
@@ -394,6 +401,59 @@ describe("the queue write route and the network address", () => {
     expect(retried.status).toBe(409);
     expect(await retried.json()).toMatchObject({ error: "qitem_id_reuse", qitemId: "req-staged" });
     expect(db.prepare("SELECT count(*) AS n FROM network_requests").get()).toEqual({ n: 0 });
+    expect(hub.creates).toEqual([]);
+  });
+
+  // The same identity the other way round: a create first sent through the network keeps its id once its location becomes
+  // a host here. The hub holds the request under an id of its own, so the host's daemon couldn't tell a push from it.
+  const BOX_URL = "http://box.example:7433";
+  const ID_CASES = [
+    ["the same id", "req-net-first", "req-net-first"],
+    ["an id with surrounding spaces, sent as given both times", "  req-net-padded  ", "  req-net-padded  "],
+  ] as const;
+
+  it.each(ID_CASES)("a retry of a create sent through the network isn't also pushed once its location is a registered host: %s", async (_case, firstId, retryId) => {
+    connect(SENDER);
+    expect((await create({ hostId: ELSEWHERE, qitemId: firstId })).status).toBe(201);
+    registry = { hosts: [...registry.hosts, { id: "box", transport: "http", url: BOX_URL, hostId: ELSEWHERE }] };
+    const retried = await create({ hostId: ELSEWHERE, qitemId: retryId });
+    // Red before: 201, forwarded to the box's daemon, so the hub and the box each held the work.
+    expect(retried.status).toBe(409);
+    expect(await retried.json()).toMatchObject({ error: "qitem_id_reuse", qitemId: firstId.trim() });
+    expect(forwarded).toEqual([]);
+    expect(hub.creates).toHaveLength(1);
+  });
+
+  it.each(ID_CASES)("a retry of a create sent through the network isn't also staged once its location receives by pull: %s", async (_case, firstId, retryId) => {
+    connect(SENDER);
+    expect((await create({ hostId: ELSEWHERE, qitemId: firstId })).status).toBe(201);
+    registry = { hosts: [], pullReceivers: [{ id: "box", hostId: ELSEWHERE, queue_delivery: "pull" }] };
+    const retried = await create({ hostId: ELSEWHERE, qitemId: retryId });
+    // Red before: 202, staged for the box under the id the hub already holds (the padded one under its spaces).
+    expect(retried.status).toBe(409);
+    expect(await retried.json()).toMatchObject({ error: "qitem_id_reuse", qitemId: firstId.trim() });
+    expect(db.prepare("SELECT count(*) AS n FROM queue_pull_staged").get()).toEqual({ n: 0 });
+    expect(hub.creates).toHaveLength(1);
+  });
+
+  it("a create first pushed to a host keeps that path: nothing is recorded for the network", async () => {
+    connect(SENDER);
+    registry = { hosts: [...registry.hosts, { id: "box", transport: "http", url: BOX_URL, hostId: ELSEWHERE }] };
+    expect((await create({ hostId: ELSEWHERE, qitemId: "req-push-first" })).status).toBe(201);
+    expect((await create({ hostId: ELSEWHERE, qitemId: "req-push-first" })).status).toBe(201);
+    expect(forwarded).toEqual([`${BOX_URL}/api/queue/create`, `${BOX_URL}/api/queue/create`]);
+    expect(db.prepare("SELECT count(*) AS n FROM network_requests").get()).toEqual({ n: 0 });
+  });
+
+  // The host the routing chose is the one written to: hosts.yaml replaced after that read can't move the write.
+  it("a create goes to the host the routing chose even if hosts.yaml gains a conflicting entry before the forward", async () => {
+    connect(SENDER);
+    registry = { hosts: [...registry.hosts, { id: "box", transport: "http", url: BOX_URL, hostId: ELSEWHERE }] };
+    replacedAfterRead = { hosts: [...registry.hosts, { id: ELSEWHERE, transport: "http", url: "http://other.example:7433" }] };
+    const res = await create({ hostId: ELSEWHERE });
+    // Red before: the forward read hosts.yaml again and resolved the location to the new entry, other.example.
+    expect(res.status).toBe(201);
+    expect(forwarded).toEqual([`${BOX_URL}/api/queue/create`]);
     expect(hub.creates).toEqual([]);
   });
 

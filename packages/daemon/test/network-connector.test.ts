@@ -4422,6 +4422,18 @@ describe("network connector", () => {
       expect(repo.listTransitions("req-legacy").filter((t) => t.transitionNote === heldWords(b.id))).toHaveLength(1);
     });
 
+    // The held words' command under the request's own id, with a current recipient's address, is refused as another request
+    // and the request stays held; only a new id sends, as a separate request. Whether the original id should resume is a
+    // contract question (CodeRabbit review 6431763461), not changed here.
+    it("a held request from before 0.8.2, retried under its own id to a current recipient's address, is refused as another request and stays held", async () => {
+      const { b } = await beforeTheSwitch("req-legacy-resume");
+      await pass(b.id);
+      expect(request("req-legacy-resume")).toMatchObject({ last_error: heldWords(b.id) });
+      await expect(send(b.id, "req-legacy-resume", PEER)).rejects.toMatchObject({ code: "request_id_reused", status: 409 });
+      expect(repo.getById("req-legacy-resume")!.state).toBe("blocked");
+      expect(hub.creates).toBe(0);
+    });
+
     it.each([false, true])("a request recorded before 0.8.2 that the hub holds is found by its stored id (create confirmed then: %s): its record names the recipient, with no second create", async (confirmed) => {
       const { b, hubId } = await beforeTheSwitch("req-landed", confirmed);
       // The hub stored it then and addressed it to the peer's connection; its answer never came back here.
