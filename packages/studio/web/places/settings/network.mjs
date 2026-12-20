@@ -12,7 +12,7 @@ export const STUDIO_NET_WORDS = Object.freeze({
   /** The network's settings couldn't be read (the account out of reach, or an answer Studio couldn't read). */
   unread: "The network's settings can't be read right now.",
   /** A name another network of the person's already has, when the network sent no words of its own. */
-  nameTaken: "You already have a network with that name. Pick another.",
+  nameTaken: "You already have a network called that. Pick another name.",
   /** This Studio doesn't make changes (the host's writes are off). */
   readOnly: "Changing settings is turned off on this Studio.",
 });

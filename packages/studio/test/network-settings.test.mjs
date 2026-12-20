@@ -31,7 +31,7 @@ const coreBody = (over = {}) => ({
     about: { name: "The team", description: "A pottery studio" }, edition: { time: "07:00", tz: "America/Los_Angeles" }, arrives: { at: "06:55", tz: "America/Los_Angeles" }, advisor: null,
     words: { title: "Settings", lede: "How the agents on this network work. Anyone on the network can change these.",
       about: { heading: "Name and what it's for", nameLabel: "Network name", nameHint: "People you invite see this name.", label: "What does this team run? (optional)", placeholder: "A pottery studio", hint: "Agents read this." },
-      advisor: { heading: "Advisor", line: "The agent that writes the Press and catches you up.", current: "Advisor: <name>", change: "Change" },
+      advisor: { heading: "Default Advisor", line: "The Advisor that writes this network's Press and catches you up. Each computer's team keeps its own Advisor too.", current: "Default Advisor: <name>", change: "Change" },
       frontPage: { heading: "Morning front page", line: "When the Advisor's front page is due.", timeLabel: "Time", zoneLabel: "Time zone", due: "Posts are due by <post> and journals by <journal>.",
         running: "Lately it arrives about <time>.", notYet: "No front page written yet.", noneChosen: "Not set yet." },
       save: "Save", saving: "Saving…", saved: "Saved.", failed: "That didn't save. Refresh and try again." } },
@@ -107,9 +107,9 @@ test("the host route: GET and PUT through to Core with its bearer; an agent's ch
 });
 
 test("the host route: a change needs this machine's own page and a Studio that makes changes; the account's refusal comes back in its words", async (t) => {
-  const { putTo, core } = await hostWith(t, netWith(), { put: () => ({ status: 200, body: { ok: false, reason: "name_taken", message: "You already have a network with that name. Pick another." } }) });
+  const { putTo, core } = await hostWith(t, netWith(), { put: () => ({ status: 200, body: { ok: false, reason: "name_taken", message: "You already have a network called that. Pick another name." } }) });
   assert.equal((await putTo({ about: { name: "Harbor" } }, { "content-type": "application/json" })).status, 403, "no Origin: not this machine's page");
-  assert.deepEqual(await (await putTo({ about: { name: "Harbor" } })).json(), { ok: false, reason: "name_taken", message: "You already have a network with that name. Pick another." });
+  assert.deepEqual(await (await putTo({ about: { name: "Harbor" } })).json(), { ok: false, reason: "name_taken", message: "You already have a network called that. Pick another name." });
   const off = await hostWith(t, netWith(), { cfg: { writes: false } });
   const r = await off.putTo({ about: { name: "Harbor" } });
   assert.equal(r.status, 403);
@@ -140,14 +140,14 @@ test("the page draws the four sections in order, in the network's own words as s
   const order = [...h.matchAll(/data-network-section="([a-z-]+)"/g)].map((m) => m[1]);
   assert.deepEqual(order, ["pickup", "about", "advisor", "front-page"]);
   const at = (needle) => { const i = h.indexOf(needle); assert.ok(i >= 0, needle); return i; };
-  assert.ok(at("How fast agents pick up work") < at("Name and what it's for") && at("Name and what it's for") < at(">Advisor<") && at(">Advisor<") < at("Morning front page"));
+  assert.ok(at("How fast agents pick up work") < at("Name and what it's for") && at("Name and what it's for") < at(">Default Advisor<") && at(">Default Advisor<") < at("Morning front page"));
   assert.match(h, /data-network-pickup="chatgpt-dot"[\s\S]*ChatGPT dots[\s\S]*<option value="10m" selected="">About every 10 minutes<\/option>/);
   assert.match(h, /<option value="requests">Requests only \(Messages wait for its next run\.\)<\/option>/);
   assert.match(h, /People you invite see this name\./);
   // The Advisor: changed on the network's own Settings, linked; no name is made up when the network sends none.
   assert.match(h, /href="https:\/\/account\.example\/account\?n=team-net&amp;view=settings" data-network-advisor-change>Change<\/a>/);
   assert.doesNotMatch(h, /data-network-advisor>/);
-  assert.match(toHtml(networkSectionsTpl({ ...n, settings: { ...n.settings, advisor: { name: "Northwind's Claude" } } })), /data-network-advisor>Advisor: Northwind's Claude<\/p>/);
+  assert.match(toHtml(networkSectionsTpl({ ...n, settings: { ...n.settings, advisor: { name: "Northwind's Claude" } } })), /data-network-advisor>Default Advisor: Northwind's Claude<\/p>/);
   // The front page: due 2 h and 1 h before its time, and when it lately arrives, in the person's own clock format.
   assert.match(h, new RegExp(`Posts are due by ${clockWords("05:00")} and journals by ${clockWords("06:00")}\\.`));
   assert.match(h, new RegExp(`Lately it arrives about ${clockWords("06:55")}\\.`));

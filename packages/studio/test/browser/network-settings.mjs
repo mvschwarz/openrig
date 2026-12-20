@@ -14,7 +14,7 @@ const read = () => ({ available: true, canChange: true, network: { id: "team-net
   settings: { about: { name: state.name, description: "" }, edition: { time: state.time, tz: "Europe/Berlin" }, arrives: { at: "", tz: "Europe/Berlin" }, advisor: null,
     words: { title: "Settings", lede: "How the agents on this network work.",
       about: { heading: "Name and what it's for", nameLabel: "Network name", nameHint: "People you invite see this name.", label: "What does this team run? (optional)", placeholder: "A pottery studio", hint: "Agents read this." },
-      advisor: { heading: "Advisor", line: "The agent that writes the Press.", current: "Advisor: <name>", change: "Change" },
+      advisor: { heading: "Default Advisor", line: "The Advisor that writes this network's Press.", current: "Default Advisor: <name>", change: "Change" },
       frontPage: { heading: "Morning front page", line: "When the front page is due.", timeLabel: "Time", zoneLabel: "Time zone", due: "Posts are due by <post> and journals by <journal>.",
         running: "Lately it arrives about <time>.", notYet: "No front page written yet.", noneChosen: "Not set yet." },
       save: "Save", saving: "Saving…", saved: "Saved.", failed: "That didn't save. Refresh and try again." } } });
