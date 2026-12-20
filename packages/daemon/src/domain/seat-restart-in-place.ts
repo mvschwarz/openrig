@@ -54,7 +54,7 @@ export type InPlaceRestartTmux = Pick<TmuxAdapter,
 export interface InPlaceCodexLauncher {
   /** `preview` builds the same command without bringing the Codex config to OpenRig's managed state. */
   buildResumeCommand(binding: NodeBinding, opts: { name: string; resumeToken: string; running?: RunningCodexLaunch; launchShell?: string; preview?: boolean }):
-    Promise<{ ok: true; command: string; core: string; warnings?: string[] } | { ok: false; error: string }>;
+    Promise<{ ok: true; command: string; core: string; omittedDefaultWritableRoots?: boolean; warnings?: string[] } | { ok: false; error: string }>;
   /** `nodeId` lets the resume proof read the seat's own CODEX_HOME when it declares one; `home`, the one the running
    *  Codex was read using, wins over both that and the daemon's. */
   verifyResumeInPane(tmuxSession: string, resumeToken: string, nodeId?: string, home?: string): Promise<HarnessLaunchResult>;
@@ -608,9 +608,15 @@ export class CodexInPlaceRestart {
     // a manual resume can carry a person's override too. This restart doesn't rebuild startup guidance or preserve that
     // override. Let the restart proceed, and name the change in its plan/result instead of claiming ownership or retention.
     const changedSettings = settingsDrift(effective, relaunched);
+    const dropLegacyDefaultWritableRoots = Boolean(relaunch.omittedDefaultWritableRoots)
+      && effective.config.includes("sandbox_workspace_write.writable_roots=[]")
+      && !effective.config.some((entry) => entry.startsWith("sandbox_workspace_write.writable_roots=") && entry !== "sandbox_workspace_write.writable_roots=[]")
+      && !relaunched.config.some((entry) => entry.startsWith("sandbox_workspace_write.writable_roots="));
     const guidanceChanges = changedSettings.includes(DEVELOPER_INSTRUCTIONS_DRIFT);
     const drift = [
-      ...changedSettings.filter((key) => (key !== "effort" || !applyChoice) && key !== DEVELOPER_INSTRUCTIONS_DRIFT),
+      ...changedSettings.filter((key) => (key !== "effort" || !applyChoice)
+        && key !== DEVELOPER_INSTRUCTIONS_DRIFT
+        && (!dropLegacyDefaultWritableRoots || key !== "config sandbox_workspace_write.writable_roots")),
       ...(facts.cwd && facts.cwd !== cwd ? ["cwd"] : []),
       ...(relaunchHome !== codexHome ? ["codex home"] : []),
     ];

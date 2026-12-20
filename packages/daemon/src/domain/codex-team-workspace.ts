@@ -47,16 +47,17 @@ export type PrepareCodexSeatFolder = (sessionName: string) => string | undefined
 
 /** Only called for the derived team default. No permission/config files are written. */
 export function prepareCodexTeamWorkspace(
-  sessionName: string, workspaceRoot: string, sharedDocsRoot: string, home: string,
+  sessionName: string, workspaceRoot: string, sharedDocsRoot: string, home: string, createDirs = true,
 ): string[] {
   const roots = [workspaceRoot, codexQueueStateRoot(sessionName, sharedDocsRoot)].filter((p): p is string => !!p);
   const homePath = fs.realpathSync(home);
   return [...new Set(roots)].flatMap(root => {
     try {
       if (!path.isAbsolute(root)) throw new Error("workspace path must be absolute");
+      if (!createDirs && !fs.existsSync(root)) return [root];
       // Codex cannot create missing ancestors outside its writable roots. Prepare exactly
       // the selected roots before it starts, including the previously missing pod state leaf.
-      fs.mkdirSync(root, { recursive: true });
+      if (createDirs) fs.mkdirSync(root, { recursive: true });
       const resolved = fs.realpathSync(root);
       const relativeHome = path.relative(resolved, homePath);
       if (!relativeHome || (!relativeHome.startsWith(`..${path.sep}`) && relativeHome !== ".." && !path.isAbsolute(relativeHome))) {
@@ -70,7 +71,7 @@ export function prepareCodexTeamWorkspace(
   });
 }
 
-export type PrepareCodexTeamWorkspace = (sessionName: string) => string[];
+export type PrepareCodexTeamWorkspace = (sessionName: string, createDirs?: boolean) => string[];
 
 /** A failed optional scope preparation leaves the existing launch available, with a warning. */
 export function codexTeamWorkspaceArg(prepare: PrepareCodexTeamWorkspace | undefined, sessionName: string): string {
