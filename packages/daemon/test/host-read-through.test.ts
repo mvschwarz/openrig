@@ -89,9 +89,11 @@ function withBearerEnv<T>(fn: () => Promise<T>): Promise<T> {
 describe("READ_THROUGH_ALLOWLIST matcher (arch P1 — the named closed set)", () => {
   it("matches every allowlisted screen read", () => {
     const positives = [
-      "/api/files/roots", // a paired machine's shared folders, read only
+      "/api/files/roots", // a paired machine's shared folders
       "/api/files/list",
       "/api/files/read",
+      "/api/files/versions", // a file's saved versions
+      "/api/files/asset", // a file's raw bytes
       "/api/rigs/summary",
       "/api/rigs/factory-fleet/graph",
       "/api/rigs/factory-fleet/nodes",
@@ -106,11 +108,16 @@ describe("READ_THROUGH_ALLOWLIST matcher (arch P1 — the named closed set)", ()
       "/api/specs/library",
       "/api/specs/library/rig-spec-1/review",
       "/api/scopes/slice", // #3093 fleet Projects: a fleet slice's detail keeps its origin host
+      "/api/scopes", // a fleet Studio's mission page: the paired machine's slice list
+      "/api/scopes/narrative", // ...a slice's PROGRESS narrative
+      "/api/views/execution", // ...and the mission's execution view
       "/api/queue/open-human-updates",
       "/api/queue/list", // a paired machine's queue
       "/api/queue/qitem-123", // ...and one of its rows
       "/api/rigs/factory-fleet/nodes/orch-lead/native-sessions", // a paired seat's earlier conversations
       "/api/sessions/orch-lead@factory-fleet/generation-record-session", // ...and one earlier session's record
+      "/api/sessions/lead-a@factory-fleet/generation-record", // its current conversation, named
+      "/api/sessions/lead-a@factory-fleet/generation-record-expected", // ...and read while it's still the seat's
     ];
     for (const p of positives) expect(isReadThroughPath(p), p).toBe(true);
   });
@@ -121,9 +128,9 @@ describe("READ_THROUGH_ALLOWLIST matcher (arch P1 — the named closed set)", ()
       "/api/queue/qitem-123/lineage",
       "/api/queue/sse", // the queue's other single-segment GETs (READ_THROUGH_EXCLUDED)
       "/api/queue/whoami",
-      "/api/files/asset", // raw bytes — text transport only (the shared-folder reads cross; see below)
-      "/api/files/write", // a write (and refused by the method tooth besides)
-      "/api/files/read/extra", // strict shape: the three reads exactly
+      "/api/files/write", // a save, not a read: it crosses only as a POST (READ_THROUGH_WRITES)
+      "/api/files/read/extra", // strict shape: the named reads exactly
+      "/api/files/search", // not part of the shared-folder surface
       "/api/files", // the bare prefix is not a read
       "/api/slices/x/proof-asset/img.png", // binary — text transport only
       "/api/specs/library/active-lens/review/extra", // shape mismatch
@@ -138,10 +145,13 @@ describe("READ_THROUGH_ALLOWLIST matcher (arch P1 — the named closed set)", ()
       "/api/rigs/x/nodes/y/focus",
       "/api/rigs/x/nodes/y/open-cmux",
       "/api/rigs/x/nodes/y/anything/deeper",
-      "/api/scopes", // the fleet list read is aggregated daemon-side (/api/scopes/fleet), not per-request read-through
-      "/api/scopes/fleet", // never re-forwarded: a forwarded request structurally cannot re-forward
-      "/api/scopes/narrative", // not part of the #3093 increment
+      "/api/scopes/fleet", // the fleet list is aggregated daemon-side, never re-forwarded
+      "/api/scopes/narrative/extra", // strict shape: the narrative read exactly
       "/api/scopes/slice/extra/deeper", // strict shape: exactly mission+slice, nothing deeper
+      "/api/views/execution/sse", // a view's stream stays local
+      "/api/views/list", // only the execution view crosses
+      "/api/views/sse",
+      "/api/views/other-view",
     ];
     for (const p of negatives) expect(isReadThroughPath(p), p).toBe(false);
   });
@@ -172,6 +182,9 @@ describe("READ_THROUGH_ALLOWLIST matcher (arch P1 — the named closed set)", ()
       "/api/specs/library",
       "/api/specs/library/:id/review",
       "/api/scopes/slice", // #3093 fleet Projects read-view
+      "/api/scopes", // a fleet Studio's mission page: slice list, narrative, execution view
+      "/api/scopes/narrative",
+      "/api/views/execution",
       "/api/queue/open-human-updates",
       "/api/queue/list", // a paired machine's queue
       "/api/queue/commit-transitions",
@@ -179,16 +192,21 @@ describe("READ_THROUGH_ALLOWLIST matcher (arch P1 — the named closed set)", ()
       "/api/transcripts/:session/tail", // Talk: a paired seat's answer is its terminal transcript
       "/api/rigs/:rigId/nodes/:logicalId/native-sessions", // a paired seat's earlier conversations
       "/api/sessions/:sessionName/generation-record-session", // one earlier session's raw record (terminal-class)
-      "/api/files/roots", // a paired machine's shared folders, read only
+      "/api/sessions/:sessionName/generation-record", // its current conversation, named (terminal-class)
+      "/api/sessions/:sessionName/generation-record-expected", // ...read while it's still the seat's (terminal-class)
+      "/api/files/roots", // a paired machine's shared folders
       "/api/files/list",
       "/api/files/read",
+      "/api/files/versions",
+      "/api/files/asset",
     ]);
   });
 });
 
-// A paired machine's shared folders: roots, a folder's entries and a text file
-// cross the edge; the origin's own allowlist and path checks answer each read
-// verbatim. Writes and raw bytes never cross.
+// A paired machine's shared folders: roots, a folder's entries, a text file, its
+// versions and raw bytes cross the edge, and so does a save; the origin's own
+// allowlist and path checks answer each, verbatim (files-write-through-edge.test.ts
+// pins the save, the versions and the bytes).
 describe("hostReadThrough — a paired machine's shared folders", () => {
   it("forwards a file read with its query, answered by the origin", () =>
     withBearerEnv(async () => {
@@ -236,15 +254,27 @@ describe("hostReadThrough — a paired machine's shared folders", () => {
       expect((await res.text()).length).toBe(text.length);
     }));
 
-  it("a write never crosses (405 cross_host_write_refused) and raw bytes never cross (asset: 403), before any dial", () =>
+  it("a save crosses as a POST and raw bytes cross as a read, each forwarded with the registry's bearer", () =>
     withBearerEnv(async () => {
       const { app, fetchCalls } = makeApp();
       const write = await app.request("/api/files/write?host=vps-a", { method: "POST", body: "{}", headers: { "Content-Type": "application/json" } });
-      expect(write.status).toBe(405);
-      expect(await write.json()).toMatchObject({ error: "cross_host_write_refused" });
+      expect(write.status).toBe(200);
       const asset = await app.request("/api/files/asset?root=work&path=a.png&host=vps-a");
-      expect(asset.status).toBe(403);
-      expect(await asset.json()).toMatchObject({ error: "read_through_path_not_allowed" });
+      expect(asset.status).toBe(200);
+      expect(fetchCalls).toEqual([
+        { url: "http://vps-a:7433/api/files/write", method: "POST", authorization: "Bearer test-token" },
+        { url: "http://vps-a:7433/api/files/asset?root=work&path=a.png", method: "GET", authorization: "Bearer test-token" },
+      ]);
+    }));
+
+  it("every other non-GET on the shared folders stays refused (405) before any dial", () =>
+    withBearerEnv(async () => {
+      const { app, fetchCalls } = makeApp();
+      for (const [method, path] of [["PUT", "/api/files/write"], ["DELETE", "/api/files/write"], ["POST", "/api/files/read"]] as const) {
+        const res = await app.request(`${path}?host=vps-a`, { method, body: "{}", headers: { "Content-Type": "application/json" } });
+        expect(res.status, `${method} ${path}`).toBe(405);
+        expect(await res.json()).toMatchObject({ error: "cross_host_write_refused" });
+      }
       expect(fetchCalls).toHaveLength(0);
     }));
 });
@@ -294,6 +324,46 @@ describe("hostReadThrough — a paired seat's earlier conversations", () => {
         fetchResponse: () => new Response(JSON.stringify(refusal), { status: 401, headers: { "Content-Type": "application/json" } }) });
       const res = await app.request(`${record}&host=vps-a`, { headers: { Authorization: "Bearer terminal-secret" } });
       expect(res.status).toBe(401);
+      expect(await res.json()).toEqual(refusal);
+    }));
+});
+
+// A paired seat's current conversation, read as its own machine's Conversation reads it: the plain record names the bound
+// conversation, and the expected-identity record is checked by the seat's own machine. Both are terminal-class.
+describe("hostReadThrough — a paired seat's current conversation", () => {
+  const named = "/api/sessions/lead-a@factory-fleet/generation-record";
+  const expected = "/api/sessions/lead-a@factory-fleet/generation-record-expected?expectedNodeId=n1&expectedRuntime=claude-code&expectedNativeId=s1&sinceBytes=10";
+
+  it("refuses both reads without the local terminal credential, before any dial", () =>
+    withBearerEnv(async () => {
+      const { app, fetchCalls } = makeApp({ terminalToken: "terminal-secret" });
+      for (const path of [`${named}?host=vps-a`, `${expected}&host=vps-a`]) {
+        expect((await app.request(path)).status, path).toBe(401);
+        expect((await app.request(path, { headers: { Authorization: "Bearer operator-secret" } })).status, path).toBe(401);
+      }
+      expect(fetchCalls).toHaveLength(0);
+    }));
+
+  it("forwards both with the terminal credential: the expected identity and byte offset reach the seat's machine unchanged", () =>
+    withBearerEnv(async () => {
+      const { app, fetchCalls } = makeApp({ terminalToken: "terminal-secret" });
+      const auth = { headers: { Authorization: "Bearer terminal-secret" } };
+      expect((await app.request(`${named}?host=vps-a`, auth)).status).toBe(200);
+      expect((await app.request(`${expected}&host=vps-a`, auth)).status).toBe(200);
+      expect(fetchCalls).toEqual([
+        { url: "http://vps-a:7433/api/sessions/lead-a@factory-fleet/generation-record", method: "GET", authorization: "Bearer test-token" },
+        { url: "http://vps-a:7433/api/sessions/lead-a@factory-fleet/generation-record-expected?expectedNodeId=n1&expectedRuntime=claude-code&expectedNativeId=s1&sinceBytes=10",
+          method: "GET", authorization: "Bearer test-token" },
+      ]);
+    }));
+
+  it("the seat's machine checks the identity: its refusal of another conversation comes back as it answered", () =>
+    withBearerEnv(async () => {
+      const refusal = { error: "expected_identity_mismatch", message: "The opened record does not identify the selected native conversation." };
+      const { app } = makeApp({ terminalToken: "terminal-secret",
+        fetchResponse: () => new Response(JSON.stringify(refusal), { status: 409, headers: { "Content-Type": "application/json" } }) });
+      const res = await app.request(`${expected}&host=vps-a`, { headers: { Authorization: "Bearer terminal-secret" } });
+      expect(res.status).toBe(409);
       expect(await res.json()).toEqual(refusal);
     }));
 });

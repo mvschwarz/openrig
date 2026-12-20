@@ -38,7 +38,7 @@ import { RigSpecSchema } from "../domain/rigspec-schema.js";
 import { seatLifecycleService } from "./seat.js";
 import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
 import { readFreshOccupantRelations } from "../domain/fresh-occupant-relation.js";
-import { NativePermissionStore } from "../domain/native-permission-store.js";
+import { CLAUDE_DEFAULT_MODE, NativePermissionStore } from "../domain/native-permission-store.js";
 import { readSeatEffort, resolveSeatEffort } from "../domain/seat-effort.js";
 
 export const startupRoutes = new Hono();
@@ -110,7 +110,8 @@ function selectedPermissionFacts(c: Context, rigId: string, nodeId: string, runt
     ? null : plannedOverride.launchPosture ?? dep<RestoreOrchestrator>(c, "restoreOrchestrator").resolveRestorePosture(nodeId, rigId);
   const mode = plannedOverride.codexPermissions ? null : plannedOverride.permissionMode
     ?? (plannedLaunchPosture === "auto" && runtime !== "claude-code" ? "floor"
-      : plannedLaunchPosture === "floor" && runtime === "claude-code" ? "acceptEdits" : plannedLaunchPosture);
+      : plannedLaunchPosture === "floor" && runtime === "claude-code" ? (plannedOverride.claudeNativeDefault ? CLAUDE_DEFAULT_MODE : "acceptEdits")
+      : plannedLaunchPosture);
   return { mode,
     source: plannedOverride.codexPermissions ? "member_envelope" : choice ? "saved_choice" : resolved.source,
     plannedOverride, plannedLaunchPosture,

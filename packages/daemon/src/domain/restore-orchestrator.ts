@@ -3675,6 +3675,7 @@ export class RestoreOrchestrator {
     const nonInterruptive = node ? this.rigRepo.getRigNonInterruptive(node.rig_id) : false;
     let kernelAuthority = false;
     let teamPermissionDefault = false;
+    let claudeNativeDefault = false;
     let claudePermissions: import("./claude-permission-rules.js").ClaudePermissionRules | undefined;
     let claudeAutoMode: import("./claude-auto-mode.js").ClaudeAutoModeChoice | undefined;
     let claudeMcp: ClaudeMcp | undefined;
@@ -3690,6 +3691,7 @@ export class RestoreOrchestrator {
       automaticPermissionFallback = override.automaticPermissionFallback;
       kernelAuthority = override.kernelAuthority === true;
       teamPermissionDefault = override.teamPermissionDefault === true;
+      claudeNativeDefault = override.claudeNativeDefault === true;
       claudePermissions = override.claudePermissions;
       claudeAutoMode = override.claudeAutoMode;
       claudeMcp = runtime === "claude-code" ? readSeatClaudeMcp(this.db, nodeId) : undefined;
@@ -3726,11 +3728,15 @@ export class RestoreOrchestrator {
         launchGeneration,
         ...(observeClaudeReopen ? [true] : []),
       ];
-      if (automaticPermissionFallback) {
-        resumeTail.push(...Array(Math.max(0, 16 - resumeTail.length)).fill(undefined), automaticPermissionFallback);
-      }
+      // A seat on Claude's own mode resumes without a permission flag, as it launched (native-permission-store), and OpenRig's
+      // new-team Auto default carries its fallback. Their slots follow the reopen observation (14) and the script (15) that the
+      // resume signature carries before them: the native default at 16, the fallback at 17.
+      const nativeTail = claudeNativeDefault || automaticPermissionFallback
+        ? [...resumeTail, ...Array(Math.max(0, 16 - resumeTail.length)).fill(undefined), claudeNativeDefault ? true : undefined,
+          ...(automaticPermissionFallback ? [automaticPermissionFallback] : [])]
+        : resumeTail;
       const result = await this.claudeResume.resume(sessionName, resumeType, resumeToken, cwd, resolvedPosture, model, permissionMode, nodeId,
-        ...(resumeTail as [...typeof launchTail, advisor?: string, launchAdditions?: SeatLaunchAdditions, claudePermissions?: import("./claude-permission-rules.js").ClaudePermissionRules, beforeNativeDispatch?: () => boolean, executable?: string, claudeMcp?: ClaudeMcp, launchWrapper?: readonly string[], continuation?: ClaudeContinuationLaunch, claudeAutoMode?: import("./claude-auto-mode.js").ClaudeAutoModeChoice, occupantGeneration?: string, observeClaudeReopen?: boolean, script?: string, automaticPermissionFallback?: import("./native-permission-selection.js").AutomaticPermissionFallback]));
+        ...(nativeTail as [...typeof launchTail, advisor?: string, launchAdditions?: SeatLaunchAdditions, claudePermissions?: import("./claude-permission-rules.js").ClaudePermissionRules, beforeNativeDispatch?: () => boolean, executable?: string, claudeMcp?: ClaudeMcp, launchWrapper?: readonly string[], continuation?: ClaudeContinuationLaunch, claudeAutoMode?: import("./claude-auto-mode.js").ClaudeAutoModeChoice, occupantGeneration?: string, observeClaudeReopen?: boolean, script?: string, claudeNativeDefault?: boolean, automaticPermissionFallback?: import("./native-permission-selection.js").AutomaticPermissionFallback]));
       if (result.ok) {
         // OPR.0.7.0.9: the resumed conversation's own start, as on the pod-aware path.
         const promptNote = launch.additions?.appendSystemPromptFile && nodeId && resumeToken ? systemPromptPendingNoteForNode(this.db, nodeId, resumeToken) : undefined;

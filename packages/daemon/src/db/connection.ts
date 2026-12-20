@@ -1,6 +1,7 @@
 import Database from "better-sqlite3";
 import fs from "node:fs";
 import { dirname } from "node:path";
+import { withUnplannedBoundLimits } from "./bound-limit.js";
 import { withSqliteTiming } from "./sqlite-timing.js";
 import { withStatementCache } from "./statement-cache.js";
 
@@ -69,6 +70,6 @@ export function createDb(filePath?: string): Database.Database {
   if (filePath) db.pragma(`mmap_size = ${DAEMON_SQLITE_MMAP_BYTES}`);
 
   // Slow statements, pragmas and transactions are named in the slow-operations log (#3895). Each SQL text is compiled
-  // and wrapped for timing once per connection.
-  return withStatementCache(withSqliteTiming(db, { transactionDefault: "immediate" }));
+  // and wrapped for timing once per connection, and a bound LIMIT doesn't compile it again on each run (bound-limit.ts).
+  return withStatementCache(withSqliteTiming(withUnplannedBoundLimits(db), { transactionDefault: "immediate" }));
 }

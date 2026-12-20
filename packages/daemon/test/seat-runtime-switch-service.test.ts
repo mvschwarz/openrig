@@ -1553,7 +1553,7 @@ ${summary !== undefined ? `summary: ${JSON.stringify(summary)}\n` : ""}profiles:
     // The switch's own reads of its question, while it waits: the open-question read and the question's state. Its first look
     // after the question exists sees it; every read after that fails.
     const unreadable = vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
-      const openRead = sql.includes("SELECT qitem_id, destination_session, tags FROM queue_items");
+      const openRead = sql.includes("destination_session, tags FROM queue_items");   // the open-question read, whatever else it selects
       if (askRead && waiting() && (openRead || sql.includes("SELECT state FROM queue_items WHERE qitem_id"))) {
         throw new Error("database is locked");
       }
