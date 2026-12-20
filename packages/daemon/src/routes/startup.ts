@@ -531,7 +531,26 @@ async function applySelectedHistory(c: Context, original = false) {
       const captured = facts?.snapshot.data.sessions.find(row => row.nodeId === nodeId && row.id === refs.historySessionId);
       if (!captured || captured.resumeToken !== expected!.nativeId || facts?.node.runtime !== expected!.runtime)
         return partial("original_changed", "The retained source does not establish the expected original conversation.");
-      if (await matchesRunning()) return c.json({ ok: true, code: "already_running_original", operationId: body.operationId, rigId, nodeId, nativeEffect: false });
+      if (await matchesRunning()) {
+        // A retry of the same operation keeps its answer: its own launch changed what the review covers. Any other request
+        // also says whether it matches the current review, since a running original applies nothing from it. The review is
+        // read again after the identity lookup; a record that can't be read leaves the answer unknown, not an error.
+        const reread = () => {
+          try { return facts && selectedState(c, rigId, nodeId, refs, facts.snapshot); } catch { return "unreadable" as const; }
+        };
+        const now = originalOperation?.state === "replay" ? undefined : reread();
+        const review = now === undefined ? null : now === "unreadable" || now && "permissionUnavailable" in now ? "unknown"
+          : now && refs.revision === now.review ? "current" : "changed";
+        const message = review === "changed" ? "The original is already running, so nothing was launched. This request doesn't match the "
+            + "current review (the seat changed since it was reviewed, or the request differs from what was reviewed), so any model kept "
+            + "in it wasn't applied."
+          : review === "unknown" ? "The original is already running, so nothing was launched, and any model kept in this request wasn't "
+            + `applied. The seat's ${now === "unreadable" ? "current record" : "permission choice"} couldn't be read, so whether this request `
+            + "matches the current review couldn't be checked."
+          : null;
+        return c.json({ ok: true, code: "already_running_original", operationId: body.operationId, rigId, nodeId, nativeEffect: false,
+          ...(review ? { review } : {}), ...(message ? { message } : {}) });
+      }
       // A persisted operation is never dispatched twice, including after restart or an uncertain effect.
       if (originalOperation?.state === "replay") return partial("operation_unconfirmed", "The original-only operation is recorded but its current native outcome is unconfirmed. Inspect this seat; no second launch was attempted.");
     }

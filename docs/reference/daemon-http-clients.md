@@ -863,8 +863,11 @@ permission choices. The reviewed
 revision before launch, rather than using the current home reported by `settingsSource.accountHome`.
 Its original-only native effect uses the retained history and existing selected-history ownership checks.
 A positively established matching original already running returns `code: "already_running_original"`
-and `nativeEffect: false`. A confirmed resume returns
-`code: "resumed"`, with `sourceSessionId`, `resultSessionId` and `operationId`.
+and `nativeEffect: false`. A retry of the same operation (same `operationId` and input) gets just that. Any other
+request also gets `review`: `"current"` when it matches the current review, `"changed"` with a `message` when it doesn't,
+or `"unknown"` with a `message` when it can't be checked because the seat's record, such as its permission choice,
+can't be read.
+A confirmed resume returns `code: "resumed"`, with `sourceSessionId`, `resultSessionId` and `operationId`.
 
 An unavailable source, changed selection, different occupant, restoring-only result or unconfirmed native
 identity returns a partial result. Existing occupants stay in place. This selected operation never substitutes

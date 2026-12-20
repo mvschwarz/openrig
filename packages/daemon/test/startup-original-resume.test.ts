@@ -7,6 +7,7 @@ import Database from "better-sqlite3";
 import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
 import { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
 import { CodexResumeAdapter } from "../src/adapters/codex-resume.js";
+import { NativePermissionStore } from "../src/domain/native-permission-store.js";
 import { ProcessCensus } from "../src/domain/process-census.js";
 import { deriveSessionName } from "../src/domain/session-name.js";
 const live = vi.hoisted(() => ({ original: false, reason: "The exact current native identity is unavailable", code: undefined as string | undefined, afterResolve: undefined as (() => void) | undefined }));
@@ -144,6 +145,89 @@ describe("opt-in original conversation resume", () => {
     const launch = vi.spyOn(setup.restoreOrchestrator, "launchSingleNode");
     const r = await request(f.path, apply(f, b.revision));
     expect(await r.json()).toMatchObject({ ok: true, code: "already_running_original" });
+    expect(launch).not.toHaveBeenCalled();
+  });
+  // An already-running original applies nothing from a request, so a request that doesn't match the current review says so.
+  const notReviewed = "The original is already running, so nothing was launched. This request doesn't match the current review (the seat "
+    + "changed since it was reviewed, or the request differs from what was reviewed), so any model kept in it wasn't applied.";
+  it("a new request with a stale revision to an already-running original reads changed, with nothing launched", async () => {
+    const f = fixture(); const b = await review(f);
+    db.prepare("UPDATE nodes SET model='changed-after-review' WHERE id=?").run(f.node.id);
+    live.original = true;
+    const launch = vi.spyOn(setup.restoreOrchestrator, "launchSingleNode");
+    const r = await request(f.path, apply(f, b.revision));
+    expect(r.status).toBe(200);
+    expect(await r.json()).toMatchObject({ ok: true, code: "already_running_original", nativeEffect: false, review: "changed", message: notReviewed });
+    expect(launch).not.toHaveBeenCalled();
+  });
+  it("a new request with a kept model its revision wasn't reviewed with reads changed; one reviewed with it reads current", async () => {
+    const f = fixture(); const plain = await review(f);
+    const kept = await (await request(f.path + `?snapshotId=${f.refs.snapshotId}&historySessionId=${f.refs.historySessionId}&keepModel=old-model`)).json() as { revision: string };
+    expect(kept.revision).toMatch(/^[a-f0-9]{64}$/); expect(kept.revision).not.toBe(plain.revision);
+    live.original = true;
+    const launch = vi.spyOn(setup.restoreOrchestrator, "launchSingleNode");
+    expect(await (await request(f.path, { ...apply(f, plain.revision), keepModel: "old-model" })).json())
+      .toMatchObject({ ok: true, code: "already_running_original", nativeEffect: false, review: "changed", message: notReviewed });
+    const matched = await (await request(f.path, { ...apply(f, kept.revision), keepModel: "old-model" })).json() as Record<string, unknown>;
+    expect(matched).toMatchObject({ ok: true, code: "already_running_original", nativeEffect: false, review: "current" });
+    expect(matched.message).toBeUndefined();
+    expect(launch).not.toHaveBeenCalled();
+  });
+  it("a retry of the same operation after the original started keeps the plain answer", async () => {
+    const f = fixture(); const b = await review(f);
+    const native = vi.spyOn(ClaudeResumeAdapter.prototype, "resume").mockImplementation(async () => { live.original = true; return { ok: true }; });
+    const args = apply(f, b.revision);
+    expect(await (await request(f.path, args)).json()).toMatchObject({ ok: true, code: "resumed" });
+    expect(await (await request(f.path, args)).json()).toEqual({ ok: true, code: "already_running_original", operationId: args.operationId,
+      rigId: f.rig.id, nodeId: f.node.id, nativeEffect: false });
+    expect(native).toHaveBeenCalledOnce();
+  });
+  it("a new request matching the current review of an already-running original reads current, with no message", async () => {
+    const f = fixture(); const b = await review(f); live.original = true;
+    const launch = vi.spyOn(setup.restoreOrchestrator, "launchSingleNode");
+    const out = await (await request(f.path, apply(f, b.revision))).json() as Record<string, unknown>;
+    expect(out).toMatchObject({ ok: true, code: "already_running_original", operationId: expect.any(String), nativeEffect: false, review: "current" });
+    expect(out.message).toBeUndefined();
+    expect(launch).not.toHaveBeenCalled();
+  });
+  it("a new request reads changed when the seat changes while the running original is being identified", async () => {
+    const f = fixture(); const b = await review(f); live.original = true;
+    live.afterResolve = () => db.prepare("UPDATE nodes SET model='changed-during-lookup' WHERE id=?").run(f.node.id);
+    const launch = vi.spyOn(setup.restoreOrchestrator, "launchSingleNode");
+    expect(await (await request(f.path, apply(f, b.revision))).json())
+      .toMatchObject({ ok: true, code: "already_running_original", nativeEffect: false, review: "changed", message: notReviewed });
+    expect(launch).not.toHaveBeenCalled();
+  });
+  const unchecked = "The original is already running, so nothing was launched, and any model kept in this request wasn't applied. "
+    + "The seat's permission choice couldn't be read, so whether this request matches the current review couldn't be checked.";
+  it("a new request reads unknown, not changed, while the seat's permission choice can't be read, and current once it can", async () => {
+    const f = fixture(); const b = await review(f); live.original = true;
+    const launch = vi.spyOn(setup.restoreOrchestrator, "launchSingleNode");
+    const unreadable = vi.spyOn(NativePermissionStore.prototype, "read").mockImplementation(() => { throw new Error("fixture read failure"); });
+    expect(await (await request(f.path, apply(f, b.revision))).json())
+      .toMatchObject({ ok: true, code: "already_running_original", nativeEffect: false, review: "unknown", message: unchecked });
+    unreadable.mockRestore();
+    const readable = await (await request(f.path, apply(f, b.revision))).json() as Record<string, unknown>;
+    expect(readable).toMatchObject({ ok: true, code: "already_running_original", nativeEffect: false, review: "current" });
+    expect(readable.message).toBeUndefined();
+    expect(launch).not.toHaveBeenCalled();
+  });
+  it("a new request still gets the known answer, reading unknown, when the seat's record can't be read after the identity lookup", async () => {
+    const f = fixture(); const b = await review(f); live.original = true;
+    // The next read of the seat's node row, after the running original is identified, fails once.
+    live.afterResolve = () => {
+      const prepare = db.prepare.bind(db);
+      const failing = vi.spyOn(db, "prepare").mockImplementation((sql: string) => {
+        if (!sql.startsWith("SELECT * FROM nodes WHERE id = ? AND rig_id = ?")) return prepare(sql);
+        failing.mockRestore(); throw new Error("fixture read failure");
+      });
+    };
+    const launch = vi.spyOn(setup.restoreOrchestrator, "launchSingleNode");
+    const r = await request(f.path, apply(f, b.revision));
+    expect(r.status).toBe(200);
+    expect(await r.json()).toMatchObject({ ok: true, code: "already_running_original", nativeEffect: false, review: "unknown",
+      message: "The original is already running, so nothing was launched, and any model kept in this request wasn't applied. "
+        + "The seat's current record couldn't be read, so whether this request matches the current review couldn't be checked." });
     expect(launch).not.toHaveBeenCalled();
   });
   it("leaves a different or unconfirmed current occupant untouched", async () => {
