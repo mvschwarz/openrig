@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { spawn, type ChildProcess } from "node:child_process";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { delimiter, dirname, join, relative } from "node:path";
+import { CONNECTOR_MARKER, findRunProcesses } from "../src/acp/run-processes.js";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { processStart } from "../src/commands/acp.js";
 import { claimRow, HARNESSES, readRun, resolveHarness, rowRun, settleRun, type ExecRun } from "../src/commands/exec.js";
@@ -14,6 +15,7 @@ import { readRows, writeRows } from "./fixtures/exec-file-queue.js";
 const FAKE_AGENT = fileURLToPath(new URL("./fixtures/fake-acp-agent.mjs", import.meta.url));
 const RUNNER = fileURLToPath(new URL("./fixtures/exec-cli-runner.ts", import.meta.url));
 const CONNECTOR_ENTRY = fileURLToPath(new URL("./fixtures/exec-connector-entry.ts", import.meta.url));
+const PRIVATE_CONSOLE = fileURLToPath(new URL("./fixtures/exec-private-console.py", import.meta.url));
 const SEAT = "builder@studio";
 const cleanup: Array<() => void> = [];
 afterEach(() => { for (const fn of cleanup.splice(0)) fn(); });
@@ -21,18 +23,20 @@ afterEach(() => { for (const fn of cleanup.splice(0)) fn(); });
 function install(root: string, pkg: string, version: string, bin?: string, extra: Record<string, unknown> = {}) {
   const dir = join(root, "node_modules", pkg);
   mkdirSync(join(dir, "dist"), { recursive: true });
-  writeFileSync(join(dir, "package.json"), JSON.stringify({ name: pkg, version, ...extra }));
+  writeFileSync(join(dir, "package.json"), JSON.stringify({ name: pkg, version, ...(bin ? { bin: { [bin]: "dist/index.mjs" } } : {}), ...extra }));
   if (!bin) return;
   const program = join(dir, "dist", "index.mjs");
   writeFileSync(program, `#!/usr/bin/env node\nawait import(${JSON.stringify(pathToFileURL(FAKE_AGENT).href)});\n`);
   chmodSync(program, 0o755);
   mkdirSync(join(root, "node_modules", ".bin"), { recursive: true });
-  symlinkSync(program, join(root, "node_modules", ".bin", bin));
+  if (process.platform === "win32") {
+    writeFileSync(join(root, "node_modules", ".bin", bin + ".cmd"), `@echo off\r\n@set "dp0=%~dp0"\r\n@set "_prog=node"\r\n"%_prog%" "%dp0%\\..\\${pkg.replaceAll("/", "\\")}\\dist\\index.mjs" %*\r\n`);
+  } else symlinkSync(program, join(root, "node_modules", ".bin", bin));
 }
 
 /** An OpenRig home with both adapters installed and one row owned by this seat, whose body picks the agent's scenario. */
-function setup(body = "scenario:reply PONG", env: Record<string, string> = {}) {
-  const home = mkdtempSync(join(tmpdir(), "rig-exec-"));
+function setup(body = "scenario:reply PONG", env: Record<string, string> = {}, parent = tmpdir()) {
+  const home = mkdtempSync(join(parent, "rig-exec-"));
   cleanup.push(() => rmSync(home, { recursive: true, force: true }));
   install(home, "@agentclientprotocol/claude-agent-acp", "0.101.0", "claude-agent-acp");
   install(home, "@anthropic-ai/claude-agent-sdk", "0.3.318", undefined, { claudeCodeVersion: "2.1.318" });
@@ -50,13 +54,24 @@ function setup(body = "scenario:reply PONG", env: Record<string, string> = {}) {
 type Home = ReturnType<typeof setup>;
 
 function start(h: Home, args: string[], options: { group?: boolean } = {}) {
-  const child: ChildProcess = spawn(process.execPath, ["--import", "tsx", RUNNER, ...args], { env: h.env, stdio: ["ignore", "pipe", "pipe"], detached: options.group });
+  const privateConsole = options.group && process.platform === "win32";
+  const command = [process.execPath, "--import", "tsx", RUNNER, ...args];
+  const child: ChildProcess = privateConsole
+    ? spawn("python", [PRIVATE_CONSOLE, ...command], { env: h.env, windowsHide: true })
+    : spawn(command[0]!, command.slice(1), { env: h.env, stdio: ["ignore", "pipe", "pipe"], detached: options.group });
   let out = "";
   child.stdout!.on("data", (data: Buffer) => { out += data.toString(); });
   child.stderr!.on("data", (data: Buffer) => { out += data.toString(); });
-  const exited = new Promise<number | null>((resolve) => child.once("exit", (code) => resolve(code)));
-  cleanup.push(() => { if (child.exitCode === null) child.kill("SIGKILL"); });
-  return { child, exited, out: () => out };
+  const exited = new Promise<number | null>((resolve) => child.once("close", (code) => resolve(code)));
+  cleanup.push(() => {
+    if (privateConsole) child.stdin!.end();
+    else if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+  });
+  function interrupt() {
+    if (privateConsole) child.stdin!.end("interrupt\n");
+    else process.kill(-child.pid!, "SIGINT");
+  }
+  return { exited, interrupt, out: () => out };
 }
 async function rig(h: Home, args: string[]) {
   const run = start(h, args);
@@ -72,7 +87,14 @@ async function until<T>(check: () => T | undefined, timeoutMs = 20_000): Promise
   throw new Error("timed out");
 }
 const runFile = (h: Home, runId: string) => JSON.parse(readFileSync(join(h.home, "acp", "runs", `${runId}.json`), "utf8")) as ExecRun;
-const ended = (h: Home, runId: string) => until(() => { const run = runFile(h, runId); return run.endedAt ? run : undefined; });
+const ended = async (h: Home, runId: string) => {
+  try {
+    return await until(() => { const run = runFile(h, runId); return run.endedAt ? run : undefined; });
+  } catch (error) {
+    const run = runFile(h, runId);
+    throw new Error(`Waiting for ${runId} in state ${run.state}:\n${readFileSync(run.connectorLog, "utf8")}`, { cause: error });
+  }
+};
 const notes = (h: Home) => readRows(h.queueFile)["qitem-task"]!.notes;
 const runIds = (h: Home) => readdirSync(join(h.home, "acp", "runs")).filter((f) => /^exec-[^.]+\.json$/.test(f)).map((f) => f.slice(0, -5));
 const startedId = (out: string) => /\[rig exec\] (exec-\S+) for qitem-task/.exec(out)?.[1];
@@ -95,6 +117,30 @@ function record(h: Home, runId: string, fields: Partial<ExecRun>): string {
 }
 
 describe("rig exec", () => {
+  it("keeps the adapter from a relative PATH entry when the run changes directory", async () => {
+    const h = setup(undefined, {}, process.cwd());
+    const cwd = join(h.home, "work");
+    mkdirSync(cwd);
+    const bin = join(h.home, "node_modules", ".bin");
+    h.env.PATH = [relative(process.cwd(), bin), dirname(process.execPath), process.env.PATH].join(delimiter);
+    const result = await rig(h, ["run", "qitem-task", "--harness", "claude", "--cwd", cwd, "--wait"]);
+    expect(result.code).toBe(0);
+    const run = runFile(h, startedId(result.out)!);
+    expect(run).toMatchObject({ cwd, outcome: "completed" });
+    expect(run.agent).toEqual([join(bin, "claude-agent-acp" + (process.platform === "win32" ? ".CMD" : ""))]);
+  }, 40_000);
+
+  it.skipIf(process.platform !== "win32")("keeps the starting connector discoverable without marking its agent", async () => {
+    const h = setup("scenario:slow", { EXEC_TEST_HOOK: "scan-before-start" });
+    const result = await rig(h, ["run", "qitem-task", "--harness", "claude"]);
+    const runId = startedId(result.out)!;
+    expect(runFile(h, runId).state).toBe("started");
+    await until(() => (notes(h).some((note) => note.includes("executor")) ? true : undefined));
+    expect(await findRunProcesses(runId, CONNECTOR_MARKER)).toEqual([{ pid: runFile(h, runId).pid }]);
+    expect((await rig(h, ["cancel", runId])).code).toBe(0);
+    expect(await ended(h, runId)).toMatchObject({ outcome: "cancelled" });
+  }, 40_000);
+
   it.skipIf(process.platform === "win32")("skips a non-executable adapter ahead of the installed one on PATH", async () => {
     const h = setup();
     writeFileSync(join(h.home, "claude-agent-acp"), "", { mode: 0o644 });
@@ -108,7 +154,7 @@ describe("rig exec", () => {
     const h = setup();
     const claude = resolveHarness(HARNESSES.claude!, { PATH: h.env.PATH });
     expect(claude).toMatchObject({ adapterVersion: "0.101.0", native: "Claude Code 2.1.318, from @anthropic-ai/claude-agent-sdk 0.3.318" });
-    expect(claude.command).toBe(join(h.home, "node_modules", ".bin", "claude-agent-acp"));
+    expect(claude.command).toBe(join(h.home, "node_modules", ".bin", "claude-agent-acp" + (process.platform === "win32" ? ".CMD" : "")));
     expect(resolveHarness(HARNESSES.claude!, { PATH: h.env.PATH, CLAUDE_CODE_EXECUTABLE: "/opt/claude" }).native)
       .toBe("the Claude Code at /opt/claude (CLAUDE_CODE_EXECUTABLE; its version isn't read here), not Claude Code 2.1.318, from @anthropic-ai/claude-agent-sdk 0.3.318");
     expect(resolveHarness(HARNESSES.codex!, { PATH: h.env.PATH })).toMatchObject({ adapterVersion: "2.5.0", native: "Codex 0.165.0 (@openai/codex)" });
@@ -172,27 +218,28 @@ describe("rig exec", () => {
     expect(status.out).toContain("Usage as the agent reported it: tokens unknown");
   }, 40_000);
 
-  it("leaving --wait, even by a Ctrl-C to its whole process group, stops only the wait", async () => {
-    const h = setup("scenario:slow");
+  it.each([
+    { when: "while polling", stall: "0" },
+    { when: "while stalled just after announcing the run", stall: "1500" },
+  ])("Ctrl-C $when stops only the wait", async ({ stall }) => {
+    const h = setup(undefined, { EXEC_TEST_STALL_MS: stall });
+    const release = join(h.home, "release-agent");
+    const rows = readRows(h.queueFile);
+    rows["qitem-task"]!.body = `scenario:wait-file ${release}`;
+    writeRows(h.queueFile, rows);
     const waiter = start(h, ["run", "qitem-task", "--harness", "codex", "--wait"], { group: true });
     await until(() => (/for qitem-task on codex: started/.test(waiter.out()) ? true : undefined));
-    process.kill(-waiter.child.pid!, "SIGINT"); // what a terminal's Ctrl-C sends: the connector is in its own session
-    expect(await waiter.exited).toBe(3);
-    expect(waiter.out()).toMatch(/stopped waiting; exec-\S+ keeps running/);
-    const run = await ended(h, startedId(waiter.out())!);
-    expect(run.outcome).toBe("completed");
-    expect(notes(h).join("\n")).not.toContain("cancel requested");
-  }, 40_000);
-
-  it("a Ctrl-C that lands just after the run is announced, while the CLI is stalled there, still stops only the wait", async () => {
-    const h = withEnv(setup("scenario:slow"), { EXEC_TEST_STALL_MS: "1500" });
-    const waiter = start(h, ["run", "qitem-task", "--harness", "codex", "--wait"], { group: true });
-    await until(() => (/for qitem-task on codex: started/.test(waiter.out()) ? true : undefined));
-    process.kill(-waiter.child.pid!, "SIGINT"); // arrives during the stall, before the CLI's next step
-    expect(await waiter.exited).toBe(3);
-    expect(waiter.out()).toMatch(/stopped waiting; exec-\S+ keeps running/);
+    try {
+      waiter.interrupt();
+      expect(await waiter.exited, waiter.out()).toBe(3);
+      expect(waiter.out()).toMatch(/stopped waiting; exec-\S+ keeps running/);
+      expect(runFile(h, startedId(waiter.out())!).endedAt).toBeUndefined();
+    } finally {
+      writeFileSync(release, "");
+    }
     expect((await ended(h, startedId(waiter.out())!)).outcome).toBe("completed");
-  }, 40_000);
+    expect(notes(h).join("\n")).not.toContain("cancel requested");
+  }, 55_000);
 
   it("starts a row's task once: a second start or a retry returns the same run, and --again starts another after it ends", async () => {
     const h = setup();

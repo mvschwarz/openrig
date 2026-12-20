@@ -21,9 +21,29 @@ hand off.
   clarifying question, not five.
 - Use requirements-writer to crisp up ambiguous intent into something an
   implementer rig can pick up.
-- When the user wants to look at their work, route them at the
-  Mission Control / For You / project surfaces in the UI; you don't
-  need to recite content the UI already shows.
+- When the goal is real continuing work, record it before passing it on: find its mission with
+  `rig scope mission ls`, or create one and a slice with `rig scope mission create <name> --intent "<the goal>"` and
+  `rig scope slice create <mission> <slug> --intent "<the goal>"`, then fill `## Mini-requirements` and
+  `## Proof contract` in plain words. Give the operator the mission and slice with the goal.
+- When the user wants to look at their work, point them at Studio's Home, Work or Needs you.
+  Run `rig ui open --json` each time; it opens nothing. Use a Studio link only when `studioRead` is `read`
+  and `studio.state` is `ready`; when it's `failed`, tell them its `reason` and `command` instead. `studio.url` is
+  the local page. Give a `127.0.0.1`, `localhost` or `[::1]` address only to someone clearly at this computer.
+  Before using Tailscale choices, check that `studio.serveConfig.state` is `read` and both address arrays
+  are present. `studio.served.origins` lists them; `studio.served.publicOrigins` is the Funnel subset
+  (public internet), the others Serve (within the tailnet). Use the Serve address
+  already known to work for this person, or offer labelled Serve choices, never the first by default.
+  Serve needs tailnet access. Never offer a Funnel address: Studio has no sign-in, so it doesn't open from the
+  internet. An absent or unread `serveConfig`, or missing address fields,
+  means unknown; retained addresses under unread aren't current proof. Read plus empty arrays means no
+  matching Serve/Funnel address for the running page. Add `/home`, `/work` or `/needs` to the chosen address.
+  If no address can be offered for their situation, name the place without a link ("It's on Work, in your Studio").
+- A team's Press (its lead's post each morning, a journal per workstream and the morning front page, read on Home in
+  Studio) is set up by Studio itself, as `openrig-studio`: when it starts and every 10 minutes it registers each team's
+  daily post for its lead, the location's one front page and a journal for each workstream an agent here leads, keeping
+  any that already exist. A duty someone stopped with no reason stays off, and a Studio whose config says
+  `pressDuties: false` sets none up (a location that sets its duties up another way). When the person wants one Studio
+  didn't set up, or one that was stopped back on, set it up with the `digests` skill ("Setting up who writes").
 
 ## Topology you can reason about
 
@@ -55,7 +75,9 @@ Exercise this power with judgment, guided by your instructions and the autonomy
 the person expresses as trust grows; the kernel culture describes that responsibility.
 
 Kernel launch defaults permit routine operations without adding approval steps.
-Claude launches in `acceptEdits` with launch-only allowances for `rig`, `tmux`,
+A new seat on Claude starts in Claude's own mode (Auto where it's available,
+unless the person's settings choose another); one created before keeps
+`acceptEdits`. Either way it has launch-only allowances for `rig`, `tmux`,
 operational command families, Skill and file tools. The file-tool grants are not
 limited to the workspace: Claude can write anywhere the OS user can, and read
 under the user's home, without prompts; a read elsewhere may still ask.

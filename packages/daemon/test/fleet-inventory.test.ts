@@ -361,7 +361,7 @@ it("the network routes: status carries the export's view, and an enroll asks for
     c.set("fleetInventory" as never, { status: () => view, kick: (id: string) => { kicks.push(id); } } as never);
     await next();
   });
-  app.route("/api/network", networkRoutes({ home, accountFetch: account.fetch, selfHostId: () => SELF, accountTimeoutMs: 1000 }));
+  app.route("/api/network", networkRoutes({ home, accountFetch: account.fetch, selfHostId: () => SELF, accountTimeoutMs: 1000, osDisplayName: async () => null }));
   const enroll = await app.request("/api/network/installations", { method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ code: "ec1.good", site: "https://account.example" }) });
   expect(enroll.status).toBe(201);
@@ -616,7 +616,7 @@ it.each([false, true])("an accepted key recovery resumes its own stopped invento
     c.set("fleetInventory" as never, exp as never);
     await next();
   });
-  app.route("/api/network", networkRoutes({ home, accountFetch: account.fetch, selfHostId: () => SELF, accountTimeoutMs: 1000 }));
+  app.route("/api/network", networkRoutes({ home, accountFetch: account.fetch, selfHostId: () => SELF, accountTimeoutMs: 1000, osDisplayName: async () => null }));
   const response = await app.request("/api/network/installations", {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ code: "ec1.good", site: "https://account.example", replace: true }),
@@ -938,7 +938,7 @@ it("the sharing route sets the choice and starts that enrollment's export over; 
     c.set("fleetInventory" as never, { status: () => null, kick: (id: string, opts?: unknown) => { kicks.push([id, opts]); } } as never);
     await next();
   });
-  app.route("/api/network", networkRoutes({ home, accountFetch: account.fetch, selfHostId: () => SELF, accountTimeoutMs: 1000 }));
+  app.route("/api/network", networkRoutes({ home, accountFetch: account.fetch, selfHostId: () => SELF, accountTimeoutMs: 1000, osDisplayName: async () => null }));
   const post = (path: string, body: unknown) => app.request(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
   const made = await (await post("/api/network/installations", { code: "ec1.good", site: "https://account.example", shareInventory: true })).json() as { id: string; inventorySharing: string | null };
   expect(made.inventorySharing).toBe("on");
@@ -1124,7 +1124,7 @@ it("a replace whose code renewed another enrollment wakes that one's export, whi
     c.set("fleetInventory" as never, exp as never);
     await next();
   });
-  app.route("/api/network", networkRoutes({ home, accountFetch: account.fetch, selfHostId: () => SELF, accountTimeoutMs: 1000 }));
+  app.route("/api/network", networkRoutes({ home, accountFetch: account.fetch, selfHostId: () => SELF, accountTimeoutMs: 1000, osDisplayName: async () => null }));
   // A code for B's installation, given to replace A: the account renews B, and A isn't replaced.
   const response = await app.request("/api/network/installations", { method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ code: "ec1.b-again", site: "https://account.example", replace: "lab" }) });
