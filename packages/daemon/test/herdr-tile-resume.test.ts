@@ -73,7 +73,7 @@ function herdr(opts: {
 }
 
 describe("Herdr tiles carry their reattach command, so a Herdr restart brings them back", () => {
-  it.each(["terminal", "agy-client-advisor"])("a local %s tile keeps a restart command without claiming to detect its agent", async runtime => {
+  it.each(["terminal", "custom-harness"])("a local %s tile keeps a restart command without claiming to detect its agent", async runtime => {
     const { adapter, requests } = herdr();
     await adapter.openView(compose(member("local@r", runtime)));
     expect(requests.filter(r => r.method === "pane.report_agent").map(r => r.params)).toEqual([{
