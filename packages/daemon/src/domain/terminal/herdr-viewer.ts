@@ -49,9 +49,17 @@ async function inspectSeat(argv: string[]): Promise<{ sessionId: string; nodeId:
   const call = async (args: string[]) => (await runFile(argv[5]!, [...argv.slice(6), ...args], { encoding: "utf8", timeout: 3000 })).stdout.trim();
   const sessionId = await call(["display-message", "-p", "-t", `=${argv[4]}:`, "#{session_id}"]);
   if (!/^\$\d+$/.test(sessionId)) throw new Error("Seat session identity is unknown.");
-  const node = await call(["show-environment", "-t", sessionId, "OPENRIG_NODE_ID"]);
-  if (!node.startsWith("OPENRIG_NODE_ID=")) throw new Error("Seat node identity is unknown.");
-  return { sessionId, nodeId: node.slice("OPENRIG_NODE_ID=".length) };
+  // Adoption records an attachment identity without claiming managed-launch ownership. An existing nonempty
+  // managed marker always wins, so an adopted option cannot mask a different managed node.
+  let node = "";
+  try { node = await call(["show-environment", "-t", sessionId, "OPENRIG_NODE_ID"]); }
+  catch { /* A missing environment entry is normal on an adopted session; read its adoption option below. */ }
+  if (node.startsWith("OPENRIG_NODE_ID=") && node.length > "OPENRIG_NODE_ID=".length) {
+    return { sessionId, nodeId: node.slice("OPENRIG_NODE_ID=".length) };
+  }
+  const adopted = await call(["show-options", "-qv", "-t", sessionId, "@rigged_node_id"]);
+  if (!adopted) throw new Error("Seat node identity is unknown.");
+  return { sessionId, nodeId: adopted };
 }
 function body(raw: string): Record<string, unknown> {
   const parsed = JSON.parse(raw) as Record<string, unknown>;

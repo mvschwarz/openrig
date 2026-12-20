@@ -21,9 +21,27 @@ export function tileAttachmentNodeId(argv: readonly string[]): string | undefine
   return tag?.startsWith("openrig-tile:") ? tag.slice("openrig-tile:".length) || undefined : undefined;
 }
 
-function bindTileToNode(argv: string[], nodeId?: string): string[] {
+function bindTileToNode(argv: string[], nodeId?: string, retrySeconds = 30): string[] {
   if (!nodeId) return argv;
   argv[3] = `openrig-tile:${nodeId}`;
+  // Adopted sessions carry @rigged_node_id, deliberately not the managed-launch environment marker:
+  // setting that marker would also grant lifecycle ownership. Prefer a nonempty managed marker, even when foreign.
+  const readNode = [
+    'attachment_node() { attachment_target=$1; shift;',
+    'attachment_marker=$("$@" show-environment -t "$attachment_target" OPENRIG_NODE_ID 2>/dev/null) || attachment_marker=;',
+    'case "$attachment_marker" in OPENRIG_NODE_ID=?*) printf "%s\\n" "$attachment_marker"; return;; esac;',
+    'attachment_marker=$("$@" show-options -qv -t "$attachment_target" @rigged_node_id 2>/dev/null) || attachment_marker=;',
+    'printf "OPENRIG_NODE_ID=%s\\n" "$attachment_marker"; };',
+  ].join(" ");
+  // Non-pinned writable clients used to attach immediately when the first probe was missing. A bound command
+  // must wait for both the terminal and its identity before attaching, just like pinned clients and observers.
+  argv[2] = argv[2]!.replace('snapshot=$("$@" -u display-message -p -t "=$target:" "#{pid} #{session_id}:#{session_name}" 2>/dev/null) || { exec "$@" -u attach -t "=$target"; }; if [ "${snapshot#*:}" != "$target" ]; then exec "$@" -u attach -t "=$target"; fi;', [
+    'snapshot=; backoff=1; trap "exit 0" HUP TERM INT;',
+    'printf "%s\\n" "Waiting for $target; close this tile to stop waiting.";',
+    'while [ -z "$snapshot" ]; do', seatProbe("probe"),
+    'if [ "${probe#*:}" = "$target" ]; then snapshot=$probe; break; fi;',
+    waitBackoff, `if [ "$backoff" -lt ${retrySeconds} ]; then backoff=$((backoff + 1)); fi;`, 'done;',
+  ].join(" "));
   argv[2] = argv[2]!.replace('case "$node" in OPENRIG_NODE_ID=?*) ;; *) node=;; esac;', [
     'case "$node" in OPENRIG_NODE_ID=?*) ;; *) node=;; esac;',
     'if [ "$node" != "OPENRIG_NODE_ID=${0#openrig-tile:}" ]; then printf "%s\\n" "Seat identity changed for $target; reopen its view."; exit 1; fi;',
@@ -38,6 +56,14 @@ function bindTileToNode(argv: string[], nodeId?: string): string[] {
     'if [ "$probe_node" != "OPENRIG_NODE_ID=${0#openrig-tile:}" ]; then printf "%s\\n" "Seat identity changed for $target; reopen its view."; exit 1; fi;',
     'snapshot=$probe; break; fi; fi;',
   ].join(" "));
+  // Keep observers' server/activity/identity/capture frame, using the same identity source as attach and giveback.
+  argv[2] = argv[2]!.replace(
+    'r=$("$@" display-message -p -t "$t" "#{pid} #{window_activity}" \\; show-environment -t "$t" OPENRIG_NODE_ID \\; capture-pane -p -e -t "$t" 2>/dev/null)',
+    'r=$({ "$@" display-message -p -t "$t" "#{pid} #{window_activity}" && attachment_node "$t" "$@" && "$@" capture-pane -p -e -t "$t"; } 2>/dev/null)',
+  ).replace('if [ "$a" != "$last" ] || [ -n "$again" ]; then',
+    'here "$@" || break; if [ "$a" != "$last" ] || [ -n "$again" ]; then')
+    .replaceAll(/"\$@" show-environment -t ("[^"]*") OPENRIG_NODE_ID/g, 'attachment_node $1 "$@"');
+  argv[2] = `${readNode} ${argv[2]}`;
   return argv;
 }
 
@@ -50,7 +76,7 @@ export function tileAttachArgv(
   tmux: string, server: readonly string[], session: string, readOnly: boolean,
   retrySeconds = 30, idleSeconds = 30, nodeId?: string,
 ): string[] {
-  return bindTileToNode(waitingTileAttachArgv(tmux, server, session, readOnly, retrySeconds, idleSeconds), nodeId);
+  return bindTileToNode(waitingTileAttachArgv(tmux, server, session, readOnly, retrySeconds, idleSeconds), nodeId, retrySeconds);
 }
 
 /** Pre-identity persistent-wait command, retained exactly for kept-tile recognition. */
@@ -144,7 +170,7 @@ export function pinnedTileAttachArgv(
   tmux: string, server: readonly string[], session: string,
   retrySeconds = 30, nodeId?: string,
 ): string[] {
-  return bindTileToNode(makePinnedTileAttachArgv(tmux, server, session, retrySeconds, true, true, true), nodeId);
+  return bindTileToNode(makePinnedTileAttachArgv(tmux, server, session, retrySeconds, true, true, true), nodeId, retrySeconds);
 }
 
 function makePinnedTileAttachArgv(

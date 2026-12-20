@@ -6,13 +6,15 @@ import { promisify } from "node:util";
 import { expect, it } from "vitest";
 import { pinnedTileAttachArgv, tileAttachArgv } from "../src/domain/terminal/tile-attach.js";
 
-it.each([false, true])("a restored bound tile waits for missing managed metadata, then shows only its intended node (observer %s)", async observer => {
+it.each(["pinned", "observer", "writable"])("a restored bound tile waits for missing managed metadata, then shows only its intended node (%s)", async kind => {
   const dir = mkdtempSync(path.join(tmpdir(), "tile-known-node-"));
   let child: ReturnType<typeof execFile> | undefined;
   try {
     const provider = path.join(dir, "tmux"), count = path.join(dir, "count"), visible = path.join(dir, "visible");
     writeFileSync(provider, `#!/bin/sh
 case "$*" in *'#{pid} #{session_id}:#{session_name}'*) echo '123 $1:seat'; exit 0;; esac
+case "$*" in *'#{pid} #{session_id}'*) echo '123 $1'; exit 0;; esac
+case "$*" in *'#{pid} #{window_activity}'*) echo '123 1'; exit 0;; esac
 if [ "$1" = show-environment ]; then
   n=0; [ ! -f "${count}" ] || read -r n < "${count}"; n=$((n + 1)); echo "$n" > "${count}"
   case "$n" in 1) exit 1;; 2) echo -OPENRIG_NODE_ID; exit 0;; 3) echo OPENRIG_NODE_ID=; exit 0;; esac
@@ -20,18 +22,41 @@ if [ "$1" = show-environment ]; then
 fi
 case "$*" in *attach*|*capture-pane*)
   read -r n < "${count}"; [ "$n" -gt 3 ] || exit 99
-  echo visible > "${visible}"; printf '123 1\\nOPENRIG_NODE_ID=intended-node\\nintended output\\n'; exit 0;;
+  echo visible > "${visible}"; printf 'intended output\\n'; exit 0;;
 esac
 exit 1
 `, { mode: 0o755 });
-    const argv = observer ? tileAttachArgv(provider, [], "seat", true, 1, 30, "intended-node")
-      : pinnedTileAttachArgv(provider, [], "seat", 1, "intended-node");
+    const argv = kind === "pinned" ? pinnedTileAttachArgv(provider, [], "seat", 1, "intended-node")
+      : tileAttachArgv(provider, [], "seat", kind === "observer", 1, 30, "intended-node");
     const execution = promisify(execFile)(argv[0]!, argv.slice(1), { timeout: 8000 }); child = execution.child;
-    const completed = execution.then(() => "closed", () => "failed");
+    let stdout = ""; child.stdout?.on("data", chunk => { stdout += String(chunk); });
+    const completed = execution.then(result => result.stdout, () => "failed");
     await expect.poll(() => { try { return readFileSync(visible, "utf8").trim(); } catch { return ""; } }, { timeout: 5000 }).toBe("visible");
-    child.kill("SIGTERM"); expect(await completed).toBe("closed");
+    await expect.poll(() => stdout, { timeout: 2000 }).toContain("intended output");
+    child.kill("SIGTERM"); expect(await completed).toContain("intended output");
   } finally { child?.kill("SIGKILL"); rmSync(dir, { recursive: true, force: true }); }
 }, 10000);
+
+it("an observer discards a captured frame if adoption identity changes before it is displayed", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "tile-adoption-race-"));
+  try {
+    const provider = path.join(dir, "tmux"), changed = path.join(dir, "changed");
+    writeFileSync(provider, `#!/bin/sh
+case "$*" in *'#{pid} #{session_id}:#{session_name}'*) echo '123 $1:seat'; exit 0;;
+*'#{pid} #{session_id}'*) echo '123 $1'; exit 0;;
+*'#{pid} #{window_activity}'*) echo '123 1'; exit 0;; esac
+[ "$1" != show-environment ] || exit 1
+case "$*" in *'@rigged_node_id'*) [ ! -f '${changed}' ] && echo intended-node || echo foreign-node; exit 0;;
+*capture-pane*) echo changed > '${changed}'; echo FOREIGN-FRAME; exit 0;; esac
+exit 1
+`, { mode: 0o755 });
+    const argv = tileAttachArgv(provider, [], "seat", true, 1, 30, "intended-node");
+    const result = await promisify(execFile)(argv[0]!, argv.slice(1), { timeout: 4000 }).then(
+      output => output.stdout, error => String(error.stdout));
+    expect(result).not.toContain("FOREIGN-FRAME");
+    expect(readFileSync(changed, "utf8")).toContain("changed");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
 
 it.each([false, true].flatMap(observer => [false, true].map(late => ({ observer, late }))))(
   "a restored tile rejects a foreign first node before output or input (observer $observer, late $late)", async ({ observer, late }) => {

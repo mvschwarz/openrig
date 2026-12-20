@@ -95,7 +95,10 @@ session remains alive still ends that tile.
 New local managed views save the registered node identity before dispatching
 their tile command, including local saved views. Restoring that command cannot
 adopt a different node that first appears under the same session name. A session
-whose managed metadata is not ready stays hidden while the tile waits. After a
+whose identity metadata is not ready stays hidden while the tile waits, including
+non-pinned writable tiles. Adopted sessions use their registered `@rigged_node_id`
+when no nonempty managed-launch marker exists; this does not grant lifecycle
+ownership. A nonempty managed marker always takes precedence. After a
 writable attachment ends, the waiting tile releases its pin cleanup responsibility;
 closing it cannot resize a session whose server or session ID was reused.
 
