@@ -1558,7 +1558,7 @@ describe("seatPoolOwnedRows: the model's rows the pool owns whatever its capacit
   const pending = (qitemId: string, waitedSeconds = 10, tags: string[] = ["pool"], destination = MODEL): SeatPoolPendingRow => ({
     qitemId, destination, waitingSince: ago(waitedSeconds), tags,
   });
-  const spec = { drain: false, dispatchTag: "pool" as string | null, max: 1, dispatchAfterSeconds: 60 };
+  const spec = { drain: false, dispatchTag: "pool" as string | null, max: 1, dispatchAfterSeconds: 60, cooldownSeconds: 60 };
   /** The job's next scheduled evaluation, in seconds: a row's window is 60 + 60 s. */
   const EVAL = 60;
   const owned = (s: typeof spec, agents: SeatPoolAgentFacts[], rows: SeatPoolPendingRow[]) =>
@@ -1604,11 +1604,16 @@ describe("seatPoolOwnedRows: the model's rows the pool owns whatever its capacit
     expect(owned(spec, [freeFor(0, { idleSince: null })], [pending("q-1", 300)])).toEqual(["q-1"]);
   });
 
-  it("no row stays the pool's for more than SEAT_POOL_OWNED_EVALUATIONS evaluations past its window, even with no free agent", () => {
+  it("no row stays the pool's for more than SEAT_POOL_OWNED_EVALUATIONS evaluations (or one cooldown) past its window, even with no free agent", () => {
     const ownedFor = spec.dispatchAfterSeconds + (1 + 5) * EVAL;
     expect(owned(spec, [agentFacts()], [pending("q-1", ownedFor - 1)])).toEqual(["q-1"]);
     expect(owned(spec, [agentFacts()], [pending("q-1", ownedFor)])).toEqual([]);
     expect(SEAT_POOL_OWNED_EVALUATIONS).toBe(5);
+    // a cooldown longer than those evaluations holds the row until the pool can add again
+    const cooling = { ...spec, cooldownSeconds: 600 };
+    const ownedForCooling = spec.dispatchAfterSeconds + EVAL + 600;
+    expect(owned(cooling, [agentFacts()], [pending("q-1", ownedForCooling - 1)])).toEqual(["q-1"]);
+    expect(owned(cooling, [agentFacts()], [pending("q-1", ownedForCooling)])).toEqual([]);
   });
 
   it("a row whose waiting time can't be read never moves and is not owned", () => {

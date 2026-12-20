@@ -243,7 +243,8 @@ export function seatPoolDispatchWindow(
   return window;
 }
 
-/** How many of the job's evaluations past a row's window the pool may keep the row with no capacity to move it. */
+/** How many of the job's evaluations past a row's window the pool may keep the row with no capacity to move it (at least
+ *  one `cooldown_s`, so a pool in cooldown can still add before the row goes back). */
 export const SEAT_POOL_OWNED_EVALUATIONS = 5;
 
 /**
@@ -253,13 +254,13 @@ export const SEAT_POOL_OWNED_EVALUATIONS = 5;
  * an agent to free up or for room to add one, and moves the row then. Past its window (`dispatch_after_s` plus
  * `evaluationSeconds`, the job's next scheduled evaluation) a row is the model's again in two cases: an agent has been
  * free for a whole evaluation, so the pool could have moved rows and did not (its guard vetoed one, say), which gives back
- * every row past its window; or the row has waited `SEAT_POOL_OWNED_EVALUATIONS` more evaluations, so no row stays the
- * pool's for good behind an agent that never frees up. A row whose waiting time can't be read never moves and is not
+ * every row past its window; or the row has waited `SEAT_POOL_OWNED_EVALUATIONS` more evaluations, or one `cooldown_s` if
+ * that is longer, so no row stays the pool's for good behind an agent that never frees up. A row whose waiting time can't be read never moves and is not
  * owned. A row the model claimed is no longer pending and is not here. Under `drain`, or with no live agent within
  * `max`, none is owned. Pure, as the plan.
  */
 export function seatPoolOwnedRows(
-  spec: Pick<SeatPoolPlanSpec, "drain" | "dispatchTag" | "max" | "dispatchAfterSeconds">,
+  spec: Pick<SeatPoolPlanSpec, "drain" | "dispatchTag" | "max" | "dispatchAfterSeconds" | "cooldownSeconds">,
   state: Pick<SeatPoolPlanState, "modelSession" | "agents" | "pending">,
   evaluationSeconds: number,
   nowMs: number,
@@ -274,7 +275,7 @@ export function seatPoolOwnedRows(
     const waitingSinceMs = Date.parse(row.waitingSince);
     if (row.destination !== state.modelSession || !Number.isFinite(waitingSinceMs)) continue;
     const windowEndMs = waitingSinceMs + (spec.dispatchAfterSeconds + evaluationSeconds) * 1000;
-    const ownedUntilMs = windowEndMs + SEAT_POOL_OWNED_EVALUATIONS * evaluationSeconds * 1000;
+    const ownedUntilMs = windowEndMs + Math.max(SEAT_POOL_OWNED_EVALUATIONS * evaluationSeconds, spec.cooldownSeconds) * 1000;
     if (nowMs >= ownedUntilMs || (freeAWholeEvaluation && nowMs >= windowEndMs)) continue;
     owned.add(row.qitemId);
   }
