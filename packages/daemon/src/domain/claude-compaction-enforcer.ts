@@ -870,6 +870,9 @@ interface CompactionRecord {
   operatorInitiated?: boolean;
   /** The /compact send had begun (its map published) when this was written; its outcome isn't known. */
   compactSending?: true;
+  /** The transport reported this attempt's /compact submitted (#5073), where its success ends an older attempt's late-report
+   *  watch in memory. `compactWriteAt` is written before the write, so a restart counts only this as that later /compact. */
+  compactSubmitted?: true;
   /** The owed restore steps follow a /compact whose outcome is unknown; the command is never replayed. */
   uncertainCompact?: true;
   /** A `preparing` attempt held with its map complete until a window (#2682); see `PreparationState.prepared`. */
@@ -986,7 +989,7 @@ function readCompactionRecord(file: string): CompactionRecord | null {
       && (r.deadlineAt === null || Number.isFinite(r.deadlineAt)) && Number.isInteger(r.sends) && r.sends >= 0 && r.sends <= PREP_SEND_ATTEMPTS_MAX
       && text(r.mapPath) && text(r.marker) && text(r.compactInstruction) && textOrNull(r.preparationRoot) && Number.isFinite(r.updatedAt)
       && (r.operatorInitiated === undefined || typeof r.operatorInitiated === "boolean") && (r.compactSending === undefined || r.compactSending === true)
-      && (r.uncertainCompact === undefined || r.uncertainCompact === true)
+      && (r.uncertainCompact === undefined || r.uncertainCompact === true) && (r.compactSubmitted === undefined || r.compactSubmitted === true)
       && (r.prepared === undefined || r.prepared === true) && (r.preparedAt === undefined || Number.isFinite(r.preparedAt))
       && (r.preparedReason === undefined || text(r.preparedReason)) && (r.belowSince === undefined || Number.isFinite(r.belowSince))
       && (r.mapReadyAt === undefined || Number.isFinite(r.mapReadyAt)) && (r.mapUsedPercentage === undefined || Number.isFinite(r.mapUsedPercentage))
@@ -2579,7 +2582,7 @@ export class ClaudeCompactionEnforcer {
     if (attempt.controller.signal.aborted) return { ok: false, reason: attempt.reason };
     attempt.status = "compact-sent";
     this.owePostCompactRestore(input.sessionName, attempt, carry);
-    this.persist(input.sessionName, attempt.attemptId, { phase: "turn_boundary", restoreCarry: carry, operatorInitiated });
+    this.persist(input.sessionName, attempt.attemptId, { phase: "turn_boundary", restoreCarry: carry, operatorInitiated, compactSubmitted: true });
     // #3389: the write was accepted, which says nothing about the seat having compacted: Claude Code holds a /compact
     // behind the turn it is running. The first step waits for the seat's own report of its compaction.
     if (this.compactSignalSince && attempt.compactWriteAt !== undefined) {
@@ -3085,10 +3088,13 @@ export class ClaudeCompactionEnforcer {
       return;
     }
     // #5053: an older attempt's owed late watch survives newer attempts that never wrote their /compact, so it's picked up beside
-    // the newest record, held back while one is under way. Any later attempt's /compact write ended it, as in memory.
+    // the newest record, held back while one is under way. A later attempt's /compact that the transport reported submitted
+    // ended it, as in memory. A write time alone isn't that: it's saved before the write, and stays when the write sent nothing,
+    // so when a record can't tell, the owed watch stays.
     const owedWriteAt = owedWatch?.record.compactWriteAt;
     const endedByLaterCompact = owedWriteAt === undefined
-      || seen.some((other) => other !== owedWatch!.record && other.compactWriteAt !== undefined && other.compactWriteAt > owedWriteAt);
+      || seen.some((other) => other !== owedWatch!.record && other.compactSubmitted === true
+        && other.compactWriteAt !== undefined && other.compactWriteAt > owedWriteAt);
     if (owedWatch && owedWatch !== newest && !endedByLaterCompact && owedWatch.record.occupantGeneration !== null) {
       if (live === owedWatch.record.occupantGeneration) this.recoverUnconfirmed(session, owedWatch);
       else if (live === null) this.deferredUnconfirmed.set(session, owedWatch);

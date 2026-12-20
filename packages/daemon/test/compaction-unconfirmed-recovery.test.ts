@@ -42,7 +42,7 @@ function fixture() {
   // A daemon process: a new one shares the instance home, the seat, the clock and the recorded reports, and nothing in memory.
   const daemon = () => new ClaudeCompactionEnforcer(settings as any, transport, {openrigHome: home, daemonInstance: randomUUID(), now: () => clock,
     sleep: async (ms) => { clock += ms; }, resolveOccupantGeneration: () => generation, compactSignalSince: since});
-  return {daemon, transport, writes, signals, policy, now: () => clock, advance: (ms: number) => { clock += ms; }, generation: (g: string | null) => { generation = g; }};
+  return {daemon, transport, tmux, writes, signals, policy, now: () => clock, advance: (ms: number) => { clock += ms; }, generation: (g: string | null) => { generation = g; }};
 }
 type F = ReturnType<typeof fixture>;
 const compacts = (f: F) => f.writes.filter((t) => t.startsWith('/compact'));
@@ -254,4 +254,39 @@ it('a restart keeps an older watch ended by a later attempt\'s /compact, while t
   report(f);
   for (let i = 0; i < 6; i++) await tick(restarted);
   expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
+});
+
+// Red before: restart recovery took any later attempt's saved write time as its /compact written. That time is saved before the
+// write and stays when the write sends nothing (a tmux load-buffer failure), so the older watch was lost on restart, unlike in
+// memory, both while that attempt still waits and after it stopped with a newer attempt preparing.
+it.each([false, true])('a restart keeps an older watch when a later attempt\'s /compact write sent nothing; a newer attempt after it=%s', async (newer) => {
+  const f = fixture(); const e = await ended(f);
+  const owed = recordOf(e).attemptId;
+  const write = f.tmux.sendText.getMockImplementation()!;
+  f.tmux.sendText.mockImplementation(async (target: string, text: string) => text.startsWith('/compact')
+    ? {ok: false, code: 'send_failed', message: 'tmux load-buffer failed', inputIssued: false} as any : write(target, text));
+  // The later attempt's request goes and its map completes; its /compact write fails before any input reaches the seat.
+  f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT * 2);
+  await e.maybeAutoCompact(conv); const failed = completeMap(e); await e.maybeAutoCompact(conv);
+  expect(compacts(f)).toHaveLength(1);
+  expect(e.getPreparationState(seat)).toMatchObject({attemptId: failed.attemptId, status: 'waiting', compact: 'not_sent'});
+  const failedRecord = () => JSON.parse(readFileSync(join(dirname(failed.mapPath), 'COMPACTION-STATE.json'), 'utf8'));
+  expect(failedRecord().compactWriteAt).toBeGreaterThan(recordOf(e).compactWriteAt);
+  expect(failedRecord().compactSending).toBeUndefined();
+  if (newer) {
+    // It ends without a /compact ever written, and a newer attempt's request goes; that one writes no /compact either.
+    f.policy.enabled = false; e.reconcilePreparations(); f.policy.enabled = true;
+    expect(failedRecord()).toMatchObject({phase: 'ended', reason: 'disabled'});
+    f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT * 2);
+    e.rearmAutomaticThreshold(seat);
+    await e.maybeAutoCompact(conv);
+    expect(e.getPreparationState(seat)).toMatchObject({mode: 'automatic', status: 'waiting'});
+    expect(e.getPreparationState(seat)!.attemptId).not.toBe(failed.attemptId);
+  }
+  const restarted = f.daemon(); await tick(restarted);
+  expect(restarted.getUnconfirmedCompaction(seat)).toMatchObject({attemptId: owed, reason: 'no_compact_boundary'});
+  // An attempt is still under way, so the late report owes nothing yet, as in memory.
+  report(f);
+  for (let i = 0; i < 3; i++) await tick(restarted);
+  expect(sequences(f)).toEqual({boundaries: 0, restores: 0, audits: 0});
 });
