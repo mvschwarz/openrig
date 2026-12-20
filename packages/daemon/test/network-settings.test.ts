@@ -38,7 +38,7 @@ const ANSWER = {
     { agent: "flat@n-team01", typeId: "claude-ai", type: "Claude chats", step: "1h", from: "default", default: "1h" },
   ],
   settings: {
-    about: { name: "The team", description: "Glazeyard, a pottery studio" },
+    about: { name: "The team", description: "A pottery studio" },
     edition: { time: "07:00", tz: "America/Los_Angeles" },
     arrives: { at: "06:55", tz: "America/Los_Angeles" },
     words: {
@@ -138,7 +138,7 @@ describe("the network's settings, through the enrolled account", () => {
       { agent: "ada@chats@chatgpt", typeId: "chatgpt-dot", type: "ChatGPT dots", step: "now", from: "agent", default: "1h", by: "Ada" },
       { agent: "bo@chats@claude", typeId: "claude-ai", type: "Claude chats", step: "1h", from: "default", default: "1h" },
     ]);
-    expect(r.data.settings.about).toEqual({ name: "The team", description: "Glazeyard, a pottery studio" });
+    expect(r.data.settings.about).toEqual({ name: "The team", description: "A pottery studio" });
     expect(r.data.settings.edition).toEqual({ time: "07:00", tz: "America/Los_Angeles" });
     expect(r.data.settings.arrives).toEqual({ at: "06:55", tz: "America/Los_Angeles" });
     expect(r.data.settings.advisor).toBeNull();
