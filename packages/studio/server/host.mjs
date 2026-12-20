@@ -1662,24 +1662,24 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     if (!fresh(d)) return null;
     const byName = new Map(d.rigs.filter((r) => r && typeof r.rigName === "string" && typeof r.rigId === "string").map((r) => [r.rigName, r]));
     if (![...rigs].every((n) => byName.has(n))) return null;
-    const val = [];
+    const val = []; let complete = true;
     for (const name of rigs) {
       const r = byName.get(name), got = Array.isArray(r.nodes) ? r.nodes.filter((n) => n && typeof n === "object").map((n) => ({ rigName: name, rigId: r.rigId, ...n })) : null;
       if (got) { const at = Number.isFinite(r.at) ? r.at : d.at; for (const n of got) nodeReadAt.set(n, at); nodesByRig.set(r.rigId, got); }
+      else complete = false;
       val.push(...(got ?? nodesByRig.get(r.rigId) ?? []));
     }
-    return { val, at: d.at };
+    return { val, at: d.at, complete };
   };
   const localNodes = async (rigs) => {
     const want = JSON.stringify([...rigs].sort());
     if (cfg.agentRigs === "all" && nodesRecent?.key === want && now() - nodesRecent.at < ENRICH_ALL_MS) return nodesRecent.val;
     const shared = await sharedNodes(rigs);
-    if (shared) { nodesReadOk.set(want, true); nodesRecent = { key: want, at: shared.at, val: shared.val }; return shared.val; }   // kept only as long as the discovery is young
+    if (shared) { nodesReadOk.set(want, shared.complete); nodesRecent = { key: want, at: shared.at, val: shared.val }; return shared.val; }   // kept only as long as the discovery is young
     nodesReadOk.set(want, false);
     if (nodesReadOk.size > 50) nodesReadOk.delete(nodesReadOk.keys().next().value);
     const ps = await daemon("/api/ps");
     if (ps.status !== 200 || !Array.isArray(ps.body)) return null;
-    nodesReadOk.set(want, true);
     const direct = [], reads = [];
     for (const e of ps.body.slice(0, 100)) {
       if (!e || typeof e !== "object") continue;
@@ -1691,6 +1691,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     // The all-rigs list also enriches About from Core. Bound these inventory projections just like box-chat's roster reads.
     const groups = new Array(reads.length); let next = 0;
     await Promise.all(Array.from({ length: Math.min(5, reads.length) }, async () => { while (next < reads.length) { const i = next++; groups[i] = await reads[i](); } }));
+    nodesReadOk.set(want, groups.every((nodes) => nodes !== null));
     const ids = reads.map((r) => r.rigId);
     groups.forEach((nodes, i) => { if (nodes) nodesByRig.set(ids[i], nodes); });
     const readNow = now();
