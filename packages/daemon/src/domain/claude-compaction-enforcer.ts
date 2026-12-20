@@ -771,6 +771,27 @@ interface LateCompactSignalWatch extends CompactSignalWait {
   record: { file: string; record: CompactionRecord } | undefined;
 }
 
+/** An operator's own request keeps its authority with its own watch: the record the watch was kept under says whose attempt
+ *  it is. Only a watch with no record falls back to the seat's manual stage, which a later request can replace. */
+function watchedOperatorRequest(watch: LateCompactSignalWatch, manual: ManualCompactionStatus | undefined): boolean {
+  const own = watch.record?.record;
+  return own ? own.mode === "manual" && own.operatorInitiated === true : manual?.operatorInitiated === true;
+}
+
+/** The stopped attempt a cancel leaves for one that ended unconfirmed: its /compact was submitted, so it is never retried, and
+ *  a stopped attempt is passed over by every poll (its map stays where it is). */
+function cancelledUnconfirmedAttempt(record: CompactionRecord, now: number): PreparationAttempt {
+  return {
+    attemptId: record.attemptId, occupantGeneration: record.occupantGeneration, mapPath: record.mapPath, marker: record.marker,
+    mode: record.mode, status: "stopped", reason: "compaction_cancelled", cancelled: true, stoppedAt: now,
+    delivery: record.delivery === "pending" ? "uncertain" : record.delivery, compact: "submitted_unconfirmed", sends: record.sends,
+    deadlineAt: null, policyWasEnabled: true, preparationRoot: record.preparationRoot, controller: new AbortController(),
+    compactInstruction: record.compactInstruction,
+    ...(record.compactWriteAt !== undefined ? { compactWriteAt: record.compactWriteAt } : {}),
+    ...(record.sessionId !== undefined ? { sessionId: record.sessionId } : {}),
+  };
+}
+
 /** Under --skip-map, a map the seat completed at the attempt path anyway, or null. Nothing publishes the .tmp under
  *  --skip-map, so the final path is checked first, then the .tmp, and whichever ends with the marker is named. */
 function completedSkippedMap({ mapPath, marker }: { mapPath: string; marker: string }): string | null {
@@ -2743,9 +2764,12 @@ export class ClaudeCompactionEnforcer {
     if (later) this.pendingPreCompactPrep.delete(session);
     this.lateCompactSignal.delete(session);
     this.unconfirmed.delete(session);
-    // #5053: a manual request that ended boundary-unconfirmed is confirmed after all: its stage follows the steps again.
+    // #5053: a manual request that ended boundary-unconfirmed is confirmed after all: its stage follows the steps again, with
+    // the authority its own record kept (a later request that stopped before sending may have replaced the seat's stage).
+    const own = watch.record?.record;
     const manual = this.manualCompactionState.get(session);
-    if (manual?.stage === "skipped-or-failed" && manual.reason === "no_compact_boundary") this.setManualStage(session, "compact-sent", undefined, manual.operatorInitiated);
+    if (own?.mode === "manual") this.setManualStage(session, "compact-sent", undefined, own.operatorInitiated);
+    else if (manual?.stage === "skipped-or-failed" && manual.reason === "no_compact_boundary") this.setManualStage(session, "compact-sent", undefined, manual.operatorInitiated);
     if (watch.carry) this.restoreCarry.set(session, watch.carry); else this.restoreCarry.delete(session);
     if (watch.record) this.records.set(session, watch.record);
     this.lastAutoCompactAt.set(session, this.now());
@@ -2777,16 +2801,17 @@ export class ClaudeCompactionEnforcer {
    *  operator's own request (a disabled system drains nothing: the ghost-stage rule). */
   private reseedIfOwed(session: string): void {
     this.reconcileDeferredUnconfirmed(session);
-    if (!this.lateCompactSignal.has(session)) return;
+    const watch = this.lateCompactSignal.get(session);
+    if (!watch) return;
     let enabled = false;
     try { enabled = this.settingsStore.resolveClaudeCompactionPolicy().enabled; } catch { /* unreadable policy: owes nothing now */ }
-    if (enabled || this.manualCompactionState.get(session)?.operatorInitiated === true) this.reseedFromLateCompactSignal(session);
+    if (enabled || watchedOperatorRequest(watch, this.manualCompactionState.get(session))) this.reseedFromLateCompactSignal(session);
   }
 
   /** A cancel ends the late-report watch, and the record it was kept under says so, so a restart does not bring it back.
    *  That includes a watch still held after a restart because the occupant couldn't be read yet: it is ended on its own
    *  attempt's record, so neither the occupant reading again nor another restart brings it back. */
-  private endLateCompactSignalWatch(session: string): void {
+  private endLateCompactSignalWatch(session: string): { file: string; record: CompactionRecord } | undefined {
     const watch = this.lateCompactSignal.get(session);
     const deferred = this.deferredUnconfirmed.get(session);
     this.awaitingCompactSignal.delete(session);
@@ -2794,12 +2819,13 @@ export class ClaudeCompactionEnforcer {
     this.deferredUnconfirmed.delete(session);
     this.unconfirmed.delete(session);
     const holder = watch?.record ?? deferred;
-    if (!holder) return;
+    if (!holder) return undefined;
     const held = this.records.get(session);
     this.records.set(session, holder);
     // One record write: the cancellation and the closed watch go together.
     this.persistStageFields(session, { phase: "ended", reason: "compaction_cancelled", lastDelivery: undefined, lateSignalWatchUntil: undefined });
     if (held) this.records.set(session, held); else this.records.delete(session);
+    return holder;
   }
 
   /** Start the uptake check for an attempt that just reached `done`. Only a map that doesn't exist (a --skip-map attempt
@@ -3287,7 +3313,7 @@ export class ClaudeCompactionEnforcer {
     const record = this.records.get(session)?.record;
     if (record) this.persist(session, record.attemptId, { preparationFailures: undefined,
       ...(!attempt && record.phase === "ended" ? { reason: "preparation_cancelled" } : {}) });
-    this.endLateCompactSignalWatch(session);
+    const endedWatch = this.endLateCompactSignalWatch(session);
     if (attempt?.status === "compact-sent" || this.pendingPostCompactRestore.has(session)) {
       // Abandon management, not the provider command: keep its unconfirmed receipt and map.
       // Do not clear automatic dedup/re-arm state or send any input. A later explicit retry
@@ -3310,6 +3336,11 @@ export class ClaudeCompactionEnforcer {
       this.stopPreparation(session, "preparation_cancelled");
       // A cancel also ends an uncertain /compact's owed restore, so a restart doesn't resume it.
       if (attempt?.compact === "uncertain") this.persistStage(session, "ended");
+    }
+    // #5053: an attempt that ended unconfirmed has already left preparation. A cancel of its late watch leaves it stopped as
+    // cancelled, as a cancel of a live attempt does, so no automatic preparation follows; an explicit request still replaces it.
+    if (!attempt && endedWatch && !this.pendingPreCompactPrep.has(session)) {
+      this.pendingPreCompactPrep.set(session, cancelledUnconfirmedAttempt(endedWatch.record, this.now()));
     }
     if (ended) this.noticeDebtEnded({ sessionName: session, reason: noticeReason, attemptId: ended });
     return this.getPreparationState(session);

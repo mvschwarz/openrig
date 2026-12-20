@@ -227,6 +227,9 @@ export function compactionRoutes(opts?: { bearerToken?: string | null; home?: st
     if (!resolved.ok) return c.json({ ok: false, error: resolved.error }, resolved.code === "ambiguous" ? 409 : 404);
     if (seat?.node.runtime === "pi") return c.json({ ok: false, session: body.session, runtime: "pi", reason: "runtime_filter" }, 422);
     if (!enforcer) return c.json({ ok: false, reason: "compaction_unavailable" }, 503);
+    // #5053: pick the seat's record up first, as a state read does, so a cancel right after a restart ends the late-report
+    // watch that record keeps instead of leaving it for the next poll to bring back.
+    if (seat) enforcer.recoverSeat({ sessionName: body.session, cwd: seat.node.cwd, runtime: seat.node.runtime });
     const preparation = enforcer.cancelPreparation(body.session);
     return c.json({ ok: true, session: body.session, preparation,
       ...(preparation ? { compact: compactResultText(preparation.compact) } : {}),
