@@ -1473,7 +1473,9 @@ export function queueRoutes(opts: {
     const replyToId = typeof body.replyTo === "string" ? body.replyTo : null;
     // A forwarded row already stored here takes no new filing label. Local creates resolve their actual id below (a sender's id may
     // map to another local id); only a genuinely created row gets the filing metadata or the require check.
-    const storedRetry = typeof body.qitemId === "string" && !!getRepo(c).getById(body.qitemId);
+    // Existence only, straight from the table: no row read here, so the create's own post-commit read stays the first (and its warning path).
+    const rowStored = (id: string | null | undefined) => { try { return !!id && !!getRepo(c).db.prepare("SELECT 1 FROM queue_items WHERE qitem_id = ?").get(id); } catch { return false; } };
+    const storedRetry = typeof body.qitemId === "string" && rowStored(body.qitemId);
     const scopeInherited = noScope ? null : forwardedHere ? (!storedRetry && c.req.header(RELAY_HEADER)?.trim() ? carriedInheritedScope(body.scopeInherited, body.tags ?? []) : null)
       : inheritedScope(getRepo(c).db, sourceSession, { tags: body.tags ?? [], replyTo: replyToId });
     if (scopeInherited && !forwardedHere) body.tags = [...(body.tags ?? []), ...scopeInherited.tags];
@@ -1781,7 +1783,7 @@ export function queueRoutes(opts: {
         // The decision and all reference mapping above only read. Refuse before a new row, origin, receipt or wake is written, while
         // an existing row (including one kept under another local id) keeps the ordinary repository retry checks and answer.
         const keptId = decision?.kind === "retry-at" ? decision.localQitemId : createId;
-        if (scopeRequired && !(keptId && repo.getById(keptId) && decision?.kind !== "reassign")) {
+        if (scopeRequired && !(keptId && rowStored(keptId) && decision?.kind !== "reassign")) {
           return c.json({ error: "scope_required", message: scopeRequiredWords(choices), choices }, 422);
         }
         finalId = decision?.kind === "retry-at" ? decision.localQitemId : decision?.kind === "reassign" ? newLocalQitemId() : createId;

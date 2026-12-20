@@ -166,6 +166,10 @@ export interface RunnerObservation {
   observations: RunnerObservations;
 }
 
+/** queue.created's scopeInherited: the tags a row took from the work it continues, from which rows, on what basis (work-scope.ts). A named
+ *  type, so each event's declaration stays one flat union member (the events-retention guard reads them that way). */
+export interface QueueScopeInherited { tags: string[]; from: string[]; basis: "reply" | "work" }
+
 export type RigEvent =
   | { type: "scope.sources_changed"; scope: string }
   | { type: "proof.judged" | "proof.sources_changed"; scope: string; revision: string }
@@ -416,7 +420,7 @@ export type RigEvent =
   // can title feed cards without a second fetch).
   | { type: "queue.created"; qitemId: string; sourceSession: string; destinationSession: string; priority: string; tier: string | null; summary: string | null;
       /** Its place was filled by default from the work it continues (work-scope.ts), not given: which tags, from which rows, on what basis. */
-      scopeInherited?: { tags: string[]; from: string[]; basis: "reply" | "work" };
+      scopeInherited?: QueueScopeInherited;
       /** The creator's reason this row belongs to no mission (`--no-scope "<reason>"`). */
       noScope?: string }
   // #3728: a queue write or send the daemon refused or could not settle, so it stays diagnosable when the caller loses
