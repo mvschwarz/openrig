@@ -400,7 +400,7 @@ describe("rig queue: the daemon's answers for network destinations (0.8.2)", () 
   // A return route given with work for the network is delivered without (a network request carries none), and the daemon
   // says so beside its answer. Red before: text output printed only the message, so the person never saw it.
   it("the daemon's words that a return route wasn't carried print on stderr beside the result", async () => {
-    const words = "This work went to the network as a request, which carries no return route; the requester reads its answer on the request item.";
+    const words = "A network request carries no return route; the requester reads its answer on the request item.";
     const { deps } = answering(201, { ...NETWORK_ANSWER, returnRouteNotCarried: words });
     await create(deps);
     expect(stdout).toEqual(["Sent to orch-lead@acme@box-c over the network."]);
@@ -410,7 +410,7 @@ describe("rig queue: the daemon's answers for network destinations (0.8.2)", () 
 
   // So are its words that a priority, tier, tags or lineage weren't carried. Red before: text output never printed them.
   it("the daemon's words that options weren't carried print on stderr beside the result", async () => {
-    const words = "This work went to the network as a request, which carries its body, summary and id only, so these weren't sent with it: priority critical.";
+    const words = "Network requests carry only their body, summary and id, so these options aren't carried: priority critical.";
     const { deps } = answering(201, { ...NETWORK_ANSWER, optionsNotCarried: words });
     await create(deps, "--priority", "critical");
     expect(stdout).toEqual(["Sent to orch-lead@acme@box-c over the network."]);

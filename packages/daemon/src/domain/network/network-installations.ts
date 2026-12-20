@@ -982,11 +982,12 @@ export class NetworkInstallationStore {
       // participant for it, or its address is taken): the account's words say what to do, and the binding stays as it is
       // (no connection is stored, its credential is kept) until the person acts.
       if (entry.kind === "refused" && !participant.connection && participant.previous !== null) {
-        // The kept binding is still active, so a connect for its seat is refused until it's disconnected: that step is said
-        // after the account's own words, which we don't change.
+        // The kept binding is still active, so a connect for its seat is refused until it's disconnected. That step is said
+        // before the account's own words, which we don't change: they can take 400 of the 500 characters the binding's
+        // stored error keeps, so said after them, the step would be cut off.
         const disconnectFirst = `Its binding here (${binding.id}) is still active, so run rig network disconnect ${binding.id} first, then rig network connect ${participant.local ?? "<seat>"}.`;
         const said = entry.message?.replace(/[.!\s]+$/, "") || null;
-        this.note(bindings, binding, entry.refused === "not_found" && said ? `${said}. ${disconnectFirst}`
+        this.note(bindings, binding, entry.refused === "not_found" && said ? `${disconnectFirst} ${said}.`
           : entry.refused === "not_found" ? `The account has no earlier participant for ${who} on this computer, so it wasn't connected. ${disconnectFirst}`
           : `${refusedWords(entry, location)} Nothing was changed here.`);
         continue;

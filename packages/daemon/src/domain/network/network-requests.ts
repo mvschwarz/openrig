@@ -455,7 +455,11 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
      *  that agent, whatever its address is now. */
     peerConnection?: unknown;
     /** The route records the actual caller; direct/internal callers keep the binding seat as before. */
-    caller?: Pick<Parameters<QueueRepository["create"]>[0], "sourceSession" | "identityProvenance" | "identityPrincipal" | "writerRuntime" | "returnRoute" | "returnRouteBasis" | "tags"> }): Promise<NetworkRequestResult> {
+    caller?: Pick<Parameters<QueueRepository["create"]>[0], "sourceSession" | "identityProvenance" | "identityPrincipal" | "writerRuntime" | "returnRoute" | "returnRouteBasis" | "tags">;
+    /** The caller's own check of a new request, run again inside the local commit that records it, before anything is
+     *  written, since the hub's peer lookup is awaited first. What it throws reaches the caller as thrown, and nothing is
+     *  recorded. */
+    beforeRecord?: () => void }): Promise<NetworkRequestResult> {
   const now = deps.now ?? (() => new Date());
   if (input.requesterOf !== undefined && !text(input.requesterOf)) {
     throw new NetworkBindingError("invalid_request_route", "--requester-of needs a non-empty work id; it never falls back to a named peer.");
@@ -529,11 +533,14 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
     }
     // Creation, the blocker, the recovery receipt and any requester wait are one local commit. A failed write cannot
     // leave a new queue item with no receipt for the connector to read. No hub create or subscriber runs in this transaction.
+    let callerRefusal: unknown;
     const prepareLocal = deps.db.transaction(() => {
       // A caller may have completed preparation while requester discovery awaited the hub. Keep its original receipt.
       const raced = deps.db.prepare("SELECT * FROM network_requests WHERE local_qitem_id = ?").get(requestId) as RequestRow | undefined;
       const events: Parameters<QueueRepository["notifyCommitted"]>[0][number][] = [];
       if (raced) return { existing: raced, events };
+      // What may have changed for the caller while the hub was asked is checked where the request is recorded.
+      try { input.beforeRecord?.(); } catch (error) { callerRefusal = error; throw error; }
       let requesterHub: string | null = null;
       let firstWaitVersion: string | undefined;
       let firstWaitPrior: string | undefined;
@@ -632,6 +639,7 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
     for (let attempt = 1; ; attempt++) {
       try { committed = prepareLocal(); break; }
       catch (error) {
+        if (error === callerRefusal) throw error;
         if (error instanceof QueueRepositoryError && (error.code === "qitem_id_reuse" || error.code === "qitem_erased")) throw reused();
         const code = (error as { code?: unknown } | null)?.code;
         // Retrying an UPDATE within its stale WAL snapshot cannot succeed. The transaction must have rolled back;

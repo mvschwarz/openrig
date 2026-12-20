@@ -14,7 +14,7 @@ import { RigRepository } from "../src/domain/rig-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { NetworkBindingStore } from "../src/domain/network/network-bindings.js";
-import { HubError, type HubConnect, type HubItem } from "../src/domain/network/hub-client.js";
+import { HubError, type HubConnect, type HubItem, type HubSession } from "../src/domain/network/hub-client.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
 import type { HostRegistry } from "../src/domain/hosts/hosts-registry-reader.js";
@@ -137,6 +137,11 @@ describe("the queue write route and the network address", () => {
   const create = (fields: Record<string, unknown>, sender = SENDER) =>
     post("/create", { destinationSession: "sam@team", body: "Review the release notes", nudge: false, ...("hostId" in fields ? { hostExplicit: false } : {}), ...fields }, sender);
   const items = () => (db.prepare("SELECT count(*) AS n FROM queue_items").get() as { n: number }).n;
+  /** The hub with some of its answers changed for one test; the rest are fakeHub's. */
+  const hubAnswers = (change: (session: HubSession) => Partial<HubSession>) => {
+    const original = hub.connect;
+    hub.connect = async (...args) => { const session = await original(...args); return { ...session, ...change(session) }; };
+  };
   /** Work in hand for the sender: in progress, as a handoff would find it. */
   const work = async () => {
     const item = await repo.create({ sourceSession: OTHER_SEAT, destinationSession: SENDER, body: "Work in hand", nudge: false });
@@ -370,7 +375,7 @@ describe("the queue write route and the network address", () => {
     // Red before: refused 400 network_create_options for returnRoute (which MCP adds on its own), and nothing was sent.
     expect(res.status).toBe(201);
     expect(await res.json()).toMatchObject({ localQitemId: "req-route", state: "sent", network: { bindingId: own.id, address: PEER },
-      returnRouteNotCarried: "This work went to the network as a request, which carries no return route; the requester reads its answer on the request item." });
+      returnRouteNotCarried: "A network request carries no return route; the requester reads its answer on the request item." });
     expect(hub.creates).toHaveLength(1);
     // Not stored on the local item either: the row has no return route at all.
     expect(repo.getById("req-route")?.returnRoute ?? null).toBeNull();
@@ -392,6 +397,30 @@ describe("the queue write route and the network address", () => {
     expect(hub.creates).toEqual([]);
   });
 
+  // The same retry staged for a pull receiver while a network create still waits on the hub's peer lookup: the create is
+  // checked again where its request is recorded, so the id keeps the one delivery that was staged.
+  it("a same-id create staged for a pull receiver while a network create waits on the peer lookup: the stage stays, and nothing goes to the network", async () => {
+    connect(SENDER);
+    let atLookup!: () => void, resume!: () => void;
+    const reached = new Promise<void>((resolve) => { atLookup = resolve; });
+    const held = new Promise<void>((resolve) => { resume = resolve; });
+    hubAnswers((session) => ({ team: async () => { atLookup(); await held; return session.team(); } }));
+    const first = create({ hostId: ELSEWHERE, qitemId: "req-overlap" });
+    await reached;
+    registry = { hosts: [], pullReceivers: [{ id: "box", hostId: ELSEWHERE, queue_delivery: "pull" }] };
+    const staged = await create({ hostId: ELSEWHERE, qitemId: "req-overlap" });
+    expect(staged.status).toBe(202);
+    resume();
+    const res = await first;
+    // Red before: 201, a network request recorded and created on the hub under the id just staged for the pull receiver.
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ error: "qitem_id_reuse", qitemId: "req-overlap" });
+    expect(db.prepare("SELECT count(*) AS n FROM queue_pull_staged WHERE qitem_id = 'req-overlap'").get()).toEqual({ n: 1 });
+    expect(db.prepare("SELECT count(*) AS n FROM network_requests").get()).toEqual({ n: 0 });
+    expect(items()).toBe(0);
+    expect(hub.creates).toEqual([]);
+  });
+
   // A priority, tier, tags or lineage given with work for the network aren't sent: a network request carries its body,
   // summary and id. The work is delivered, and the answer names what wasn't carried; nothing is refused for them.
   it("a create with a priority, tier and tags still goes to the network, and its answer names what wasn't carried", async () => {
@@ -400,13 +429,29 @@ describe("the queue write route and the network address", () => {
     expect(res.status).toBe(201);
     // Red before: no optionsNotCarried; the three were dropped without a word.
     expect(await res.json()).toMatchObject({ localQitemId: "req-opts", state: "sent",
-      optionsNotCarried: "This work went to the network as a request, which carries its body, summary and id only, so these weren't sent with it: priority critical; tier deep; tags mission:m1." });
+      optionsNotCarried: "Network requests carry only their body, summary and id, so these options aren't carried: priority critical; tier deep; tags mission:m1." });
     expect(hub.creates).toHaveLength(1);
     // The CLI's default priority (routine) is no choice, so nothing is said for it.
     const plain = await create({ hostId: ELSEWHERE, qitemId: "req-default", priority: "routine" });
     expect(plain.status).toBe(201);
     expect(await plain.json()).not.toHaveProperty("optionsNotCarried");
     expect(hub.creates).toHaveLength(2);
+  });
+
+  // Those words hold for any result: one the hub refused, or one whose outcome isn't known, isn't said to have gone anywhere.
+  it.each([
+    ["refused", new HubError("refused", "No agent holds that connection on this network, so nothing was written.", "destination_not_found")],
+    ["unknown", new HubError("unavailable", "The hub couldn't be reached: connection reset")],
+  ])("a create with a priority whose result is %s: the words about it don't say it went to the network", async (state, failure) => {
+    connect(SENDER);
+    hubAnswers(() => ({ create: async () => { throw failure; } }));
+    const res = await create({ hostId: ELSEWHERE, qitemId: `req-opts-${state}`, priority: "critical" });
+    expect(res.status).toBe(201);
+    const answer = await res.json() as { state: string; optionsNotCarried?: string };
+    expect(answer.state).toBe(state);
+    // Red before: "This work went to the network as a request, ...", beside a result that says it was refused or unknown.
+    expect(answer.optionsNotCarried).toBe("Network requests carry only their body, summary and id, so these options aren't carried: priority critical.");
+    expect(answer.optionsNotCarried).not.toContain("went to the network");
   });
 
   describe("a location that matches a registered host only by its alias", () => {

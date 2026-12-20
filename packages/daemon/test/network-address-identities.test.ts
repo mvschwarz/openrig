@@ -25,7 +25,7 @@ const MCP = "https://account.example/n/acme/mcp";
 // Red before: the rule's words said pod-member@rig.
 const RULE = "A seat's name on a network is pod-seat@rig with exactly one dash: its pod and its member are each lowercase letters and digits only (a-z, 0-9), and its rig is letters, digits, dashes and underscores, at most 128 characters in all.";
 const renamed = (part: string) => `It can join once its ${part} is renamed in its rig spec. That's the person's choice; OpenRig doesn't rename it.`;
-/** Said after a refusal that keeps a binding active: its seat connects again only once that binding is disconnected. */
+/** Said first in a refusal that keeps a binding active: its seat connects again only once that binding is disconnected. */
 const disconnectFirst = (id: string, seat = "<seat>") => `Its binding here (${id}) is still active, so run rig network disconnect ${id} first, then rig network connect ${seat}.`;
 /** The kernel's seats, as `specs/rigs/launch/kernel/rig.yaml` declares them: pod and member. */
 const KERNEL = [["advisor", "lead"], ["operator", "agent"], ["queue", "worker"]] as const;
@@ -420,7 +420,7 @@ it("each answer is matched by the key its entry echoes, never by its place: two 
   // The one the hub can't match is refused as not found: its binding is kept as it is, with no connection, in the hub's words.
   // Red before: that refusal ended beta's binding.
   expect(c.bindings.get(ids.beta)).toMatchObject({ state: "active", connectionId: null, hubSeat: "beta@n-net7f3a9c",
-    lastError: `OpenRig has no agent from before for dev-beta@lab on this computer, so it wasn't connected. Connect it again with: rig network connect dev-beta@lab. ${disconnectFirst(ids.beta, "dev-beta@lab")}` });
+    lastError: `${disconnectFirst(ids.beta, "dev-beta@lab")} OpenRig has no agent from before for dev-beta@lab on this computer, so it wasn't connected. Connect it again with: rig network connect dev-beta@lab.` });
 });
 
 it("a renamed seat keeps its connection and its binding: the next list sends its new name by that connection, and its address moves", async () => {
@@ -553,12 +553,25 @@ describe("an entry sent by the name it had before 0.8.2", () => {
     // Red before: the refusal ended the binding and removed its credential.
     // Red before: the words named only rig network connect, which a binding still active for the seat refuses.
     expect(c.bindings.get(id)).toMatchObject({ ...asItWas,
-      lastError: `OpenRig has no agent from before for dev-alpha@lab on this computer, so it wasn't connected. Connect it again with: rig network connect dev-alpha@lab. ${disconnectFirst(id, "dev-alpha@lab")}` });
+      lastError: `${disconnectFirst(id, "dev-alpha@lab")} OpenRig has no agent from before for dev-alpha@lab on this computer, so it wasn't connected. Connect it again with: rig network connect dev-alpha@lab.` });
     expect(readNetworkCredential(c.home, id)).toBe("tok-before");
     // The steps as written: the connect alone is refused while the binding is active, and goes through once it's disconnected.
     await expect(c.store.connect(c.bindings, { session: "dev-alpha@lab" })).rejects.toMatchObject({ code: "seat_already_connected" });
     c.bindings.disconnect(id);
     expect(await c.store.connect(c.bindings, { session: "dev-alpha@lab" })).toMatchObject({ state: "active", hubSeat: "dev-alpha@lab@host-a" });
+  });
+
+  it("refused as not found in long words: the stored error keeps the whole disconnect and connect step, then the account's words", async () => {
+    const { c, id } = await before082(null);
+    // 420 characters of plain advice: it's shown as its first 400, and the binding's stored error keeps 500.
+    const advice = `OpenRig has no agent from before for dev-alpha@lab on this computer, so it wasn't connected. ${Array(6).fill("The account page lists the participants it knows for this computer.").join(" ")}`.slice(0, 420);
+    account.rewrite = (answer) => ({ ...answer, participants: answer.participants.map((p) => ({ ...p, message: advice })) });
+    await c.store.resync(c.bindings);
+    const stored = c.bindings.get(id)!;
+    expect(stored).toMatchObject(asItWas);
+    // Red before: the step came after the account's 400 characters, so the 500 kept cut it off inside the binding id.
+    expect(stored.lastError).toContain(disconnectFirst(id, "dev-alpha@lab"));
+    expect(stored.lastError).toContain("OpenRig has no agent from before for dev-alpha@lab on this computer, so it wasn't connected.");
   });
 
   it("refused because its address is taken: kept as it is, with the network's words", async () => {
@@ -606,7 +619,7 @@ describe("an entry sent by the name it had before 0.8.2", () => {
     expect(account.bodies.at(-1)!.participants).toEqual([{ held: "name_rule", previous: "helper" }]);
     // Red before: read as held without a connection, so the binding said only that, never the hub's words.
     expect(c.bindings.get(id)).toMatchObject({ id, state: "active", connectionId: null, hubSeat: "helper@n-net7f3a9c",
-      lastError: `OpenRig has no agent for this seat on this computer. Rename it in its rig spec and connect it again. ${disconnectFirst(id)}` });
+      lastError: `${disconnectFirst(id)} OpenRig has no agent for this seat on this computer. Rename it in its rig spec and connect it again.` });
   });
 });
 
