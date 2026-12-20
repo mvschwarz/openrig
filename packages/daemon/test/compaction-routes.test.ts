@@ -509,6 +509,22 @@ describe("compaction routes — POST /api/compaction/trigger", () => {
     expect(sentTexts.filter(t => t.startsWith("/compact"))).toHaveLength(0);
   });
 
+  // Red before: the cancel route called cancelPreparation without picking the seat's record up, so after a restart, before any
+  // poll reached the seat, an unconfirmed attempt's late watch stayed armed on disk (compaction-unconfirmed-recovery.test.ts).
+  it("cancel picks the seat's record up before cancelling, as a state read does", async () => {
+    seed();
+    const { app, enforcer } = buildApp();
+    const recover = vi.spyOn(enforcer, "recoverSeat");
+    const cancelled = vi.spyOn(enforcer, "cancelPreparation");
+    const cancel = await app.request("/api/compaction/cancel", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session: "dev-impl@my-rig" }),
+    });
+    expect(cancel.status).toBe(200);
+    expect(recover).toHaveBeenCalledWith(expect.objectContaining({ sessionName: "dev-impl@my-rig", runtime: "claude-code" }));
+    expect(recover.mock.invocationCallOrder[0]).toBeLessThan(cancelled.mock.invocationCallOrder[0]!);
+  });
+
   it("skip-map and cancel preserve bearer authorization and reject malformed opt-in", async () => {
     seed();
     const { app, sentTexts } = buildApp({ bearerToken: "fixture-token" });

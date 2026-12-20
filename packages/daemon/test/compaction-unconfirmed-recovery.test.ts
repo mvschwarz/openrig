@@ -6,7 +6,7 @@ import {mkdirSync, writeFileSync, rmSync, mkdtempSync, readFileSync} from 'node:
 import {tmpdir} from 'node:os';
 import {join, dirname} from 'node:path';
 import {randomUUID} from 'node:crypto';
-import {ClaudeCompactionEnforcer, COMPACT_SIGNAL_WAIT_MS_DEFAULT, buildPostCompactTurnBoundaryPrompt, type CompactSignal} from '../src/domain/claude-compaction-enforcer.js';
+import {ClaudeCompactionEnforcer, COMPACT_SIGNAL_WAIT_MS_DEFAULT, POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT, buildPostCompactTurnBoundaryPrompt, type CompactSignal} from '../src/domain/claude-compaction-enforcer.js';
 import {SessionTransport} from '../src/domain/session-transport.js';
 import {SeatDeliveryGuard} from '../src/domain/seat-delivery-guard.js';
 
@@ -42,7 +42,7 @@ function fixture() {
   // A daemon process: a new one shares the instance home, the seat, the clock and the recorded reports, and nothing in memory.
   const daemon = () => new ClaudeCompactionEnforcer(settings as any, transport, {openrigHome: home, daemonInstance: randomUUID(), now: () => clock,
     sleep: async (ms) => { clock += ms; }, resolveOccupantGeneration: () => generation, compactSignalSince: since});
-  return {daemon, transport, writes, signals, now: () => clock, advance: (ms: number) => { clock += ms; }, generation: (g: string | null) => { generation = g; }};
+  return {daemon, transport, writes, signals, policy, now: () => clock, advance: (ms: number) => { clock += ms; }, generation: (g: string | null) => { generation = g; }};
 }
 type F = ReturnType<typeof fixture>;
 const compacts = (f: F) => f.writes.filter((t) => t.startsWith('/compact'));
@@ -164,4 +164,70 @@ it.each([true, false])('the recovery steps cancel the armed watch before the nor
   // Without the cancel, a late report also sends the managed restore: the reason the steps cancel first.
   expect(sequences(f).restores).toBe(followed ? 0 : 1);
   expect(readFileSync(notice.mapPath!, 'utf8')).toContain('Current work and next step.');
+});
+
+// Red before: the later request's stop replaced the seat's manual stage without the operator's authority, so with automatic
+// compaction off the late report drained nothing (sequences all 0).
+it('with automatic compaction off, a later request that stops before sending keeps the operator attempt\'s late restore', async () => {
+  const f = fixture(); f.policy.enabled = false; const e = f.daemon();
+  const a = e.startManualCompact(conv, {operatorInitiated: true, skipMap: true});
+  if (!('completion' in a)) throw new Error('not admitted');
+  await a.completion;
+  f.advance(COMPACT_SIGNAL_WAIT_MS_DEFAULT); await tick(e);
+  expect(e.getUnconfirmedCompaction(seat)).toMatchObject({attemptId: a.attemptId, reason: 'no_compact_boundary'});
+  // An operator's second request while the occupant can't be read stops before sending anything.
+  f.generation(null);
+  expect(e.startManualCompact(conv, {operatorInitiated: true})).toMatchObject({triggered: false, stage: 'skipped-or-failed'});
+  f.generation('generation-one'); report(f);
+  for (let i = 0; i < 6; i++) await tick(e);
+  expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
+  expect(compacts(f)).toHaveLength(1);
+});
+
+// The cancel route picks the seat's record up before cancelling, as a state read does (compaction-routes.test.ts). This is why:
+// a cancel after a restart, before anything reached the seat, otherwise leaves the record armed for the next poll to bring back.
+it.each([true, false])('a cancel after a restart ends the recorded late watch when the record is picked up first; first=%s', async (first) => {
+  const f = fixture(); const before = await ended(f);
+  const e = f.daemon();
+  if (first) e.recoverSeat({sessionName: seat, cwd: null, runtime: 'claude-code'});
+  e.cancelPreparation(seat);
+  report(f);
+  for (let i = 0; i < 6; i++) await tick(e);
+  expect(sequences(f).restores).toBe(first ? 0 : 1);
+  if (first) expect(recordOf(before)).toMatchObject({phase: 'ended', reason: 'compaction_cancelled'});
+});
+
+// Red before (cancelled=true): the unconfirmed attempt had already left preparation, so the cancel left no stopped attempt and the
+// first high sample after the cooldown sent a new preparation request. Without a cancel, that spaced retry is unchanged.
+it.each([true, false])('after a cancel of an unconfirmed attempt no automatic preparation follows; cancelled=%s', async (cancelled) => {
+  const f = fixture(); const e = await ended(f);
+  if (cancelled) e.cancelPreparation(seat);
+  f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT * 3);
+  const sent = f.writes.length;
+  await e.maybeAutoCompact(conv);
+  expect(f.writes.length > sent).toBe(!cancelled);
+  if (cancelled) expect(e.getPreparationState(seat)).toMatchObject({status: 'stopped', reason: 'compaction_cancelled'});
+  // An explicit request still goes: the stop holds back only automatic preparation.
+  if (cancelled) {
+    const retry = e.startManualCompact(conv, {operatorInitiated: true});
+    expect(retry).toHaveProperty('attemptId');
+    if ('completion' in retry) await retry.completion;
+  }
+});
+
+// Red before: restart recovery read only the newest record, the newer attempt's, so the older attempt's owed watch and its notice
+// were lost (getUnconfirmedCompaction null).
+it('a restart while a newer attempt is still preparing keeps the older attempt\'s owed late watch, held back as in memory', async () => {
+  const f = fixture(); const e = await ended(f);
+  const owed = recordOf(e).attemptId;
+  f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT * 3);
+  await e.maybeAutoCompact(conv);
+  expect(e.getPreparationState(seat)).toMatchObject({mode: 'automatic', status: 'waiting'});
+  expect(e.getPreparationState(seat)!.attemptId).not.toBe(owed);
+  const restarted = f.daemon(); await tick(restarted);
+  expect(restarted.getUnconfirmedCompaction(seat)).toMatchObject({attemptId: owed, reason: 'no_compact_boundary'});
+  // The newer attempt is still preparing, so the late report owes nothing yet, as in memory.
+  report(f);
+  for (let i = 0; i < 3; i++) await tick(restarted);
+  expect(sequences(f)).toEqual({boundaries: 0, restores: 0, audits: 0});
 });
