@@ -32,6 +32,7 @@ import { promptCommandOf, promptProgramOf } from "./places/lib/prompt-command.mj
 const UNATTRIBUTED_PERSON = "human@host", UNATTRIBUTED_VIEW = "human";
 import createCoreNetwork, { ADDRESS as NETWORK_ADDRESS } from "../modules/network/core.mjs";
 import { readNetworkMessages } from "./places/lib/network-messages.mjs";   // a network agent's direct messages, for its Conversation
+import { createNetworkSettings } from "./places/lib/network-settings.mjs";   // the network's own settings, for Settings and a network agent's page
 import { MARK_FILES, MARK_HEAD, markBytes, markManifest } from "../web/kit/mark.mjs";
 import { seatKnowledge, seatFile } from "./places/lib/seatknow.mjs";
 import { seatCwdOf, storeFor } from "./places/lib/context.mjs";
@@ -1293,6 +1294,17 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       return { status: r.status, body: await r.json().catch(() => null) };
     } catch { return { status: 0, body: null }; }   // sent and no answer: it may have been changed (the place reads it again)
   };
+  // The network's own settings (places/lib/network-settings.mjs): Core's PUT /api/network/settings, with exactly one change, and the
+  // network named only by its id. Core checks the change's every field before the account sees it. No other path.
+  const networkSettingsPut = async (/** @type {string} */ p, /** @type {any} */ body) => {
+    if (!/^\/api\/network\/settings(\?network=[A-Za-z0-9_-]{1,80})?$/.test(p) || !body || typeof body !== "object" || Array.isArray(body)) return { status: 403, body: { error: "not a write this machine makes" } };
+    try {
+      const r = await fetchImpl(cfg.daemon + p, { method: "PUT", headers: { "content-type": "application/json", accept: "application/json", ...(cfg.bearer ? { authorization: `Bearer ${cfg.bearer}` } : {}) },
+        body: JSON.stringify(body), signal: AbortSignal.timeout(15000) });
+      return { status: r.status, body: await r.json().catch(() => null) };
+    } catch { return { status: 503, body: null }; }
+  };
+  const netSettings = createNetworkSettings({ net, get: (q) => daemon(q), put: networkSettingsPut });
   const settingsCore = { get: daemon, post: (/** @type {string} */ p, /** @type {any} */ b) => settingCall("POST", p, b), del: (/** @type {string} */ p) => settingCall("DELETE", p, null) };
   const mfCore = {
     get: daemon,
@@ -2773,6 +2785,21 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         if (!net) return json(res, 200, { available: false, messages: [], why: "unavailable" });
         try { await refreshOwnSeats(viewer); return json(res, 200, await readNetworkMessages({ net, get: (q) => daemon(q) }, dmm[1])); }
         catch { return json(res, 200, { available: false, messages: [], why: "unavailable" }); }
+      }
+      // The network's own settings, for Settings and a network agent's page (places/lib/network-settings.mjs): every value is the network's,
+      // through Core's enrollment. A read is for anyone admitted and never an error: anything but a good read is { available: false, why },
+      // and no network shows nothing. A change is a write like any other here (this machine's own page, where this Studio makes changes).
+      if (p === "/api/studio/network/settings" && req.method === "GET") {
+        if (!net) return json(res, 200, { available: false, why: "no_network" });
+        try { await refreshOwnSeats(viewer); return json(res, 200, { ...(await netSettings.read()), canChange: cfg.writes === true }); }
+        catch { return json(res, 200, { available: false, why: "unavailable" }); }
+      }
+      if (p === "/api/studio/network/settings" && req.method === "PUT") {
+        if (cfg.writes !== true) return json(res, 403, { ok: false, why: "This Studio doesn't make changes." });
+        if (!net) return json(res, 404, { ok: false, reason: "no_network" });
+        let b; try { b = JSON.parse(await readBody(req, 8 * 1024) || "null"); } catch { b = null; }
+        try { return json(res, 200, await netSettings.write(b)); }
+        catch { return json(res, 200, { ok: false, reason: "unavailable" }); }
       }
       if (p === "/api/studio/network/sent" && req.method === "GET") {
         if (!net || typeof net.sent !== "function") return json(res, 404, { ok: false, why: "Network agents aren't available in Studio yet." });
