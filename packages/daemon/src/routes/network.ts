@@ -5,7 +5,7 @@ import { NetworkBindingError, NetworkBindingStore } from "../domain/network/netw
 import { networkClosedElsewhere } from "../domain/network/network-connector.js";
 import { directAddressProblem, networkLocalOf, NetworkInstallationStore, RenewedElsewhere, type AccountFetch } from "../domain/network/network-installations.js";
 import { listNetworkPeers, noteEndedBindingRequests, originateNetworkRequest } from "../domain/network/network-requests.js";
-import { networkInstructionsState } from "../domain/network/network-instructions.js";
+import { closeEndedNetworkInstructions, networkInstructionsState } from "../domain/network/network-instructions.js";
 import type { HubConnect } from "../domain/network/hub-client.js";
 import type { QueueRepository } from "../domain/queue-repository.js";
 import { getSelfHostId } from "../domain/hosts/fanout-contract.js";
@@ -158,6 +158,11 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
     if (!target) return refused(c, new NetworkBindingError("binding_not_found", `No network binding or connected seat is named '${c.req.param("id")}'.`, 404));
     let cleanup: unknown = null;
     try { bindings.disconnect(target.id, typeof body.reason === "string" ? body.reason : undefined); } catch (error) { cleanup = error; }
+    // The seat's open standing instructions were for this connection: they close with it. One that can't is said on the binding.
+    const queueRepo = c.get("queueRepo" as never) as QueueRepository | undefined;
+    const left = bindings.get(target.id);
+    const unclosed = queueRepo && left ? closeEndedNetworkInstructions({ db: db(c), queueRepo }, left) : null;
+    if (unclosed) bindings.recordError(target.id, unclosed);
     try {
       const enrolled = installations(c);
       const ended = await enrolled.removeAtAccount(bindings, bindings.get(target.id)!);

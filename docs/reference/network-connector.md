@@ -216,6 +216,11 @@ then names the notice, and `rig whoami` names it too, so the seat can read it ag
 
 - **A retry, a restart, a rename or reconnecting on the same connection gives nothing again;** a new connection or
   another network gets its own notice.
+- **When a binding ends, its open notice is closed** as canceled, with a note that its connection ended: on
+  `rig network disconnect`, when the hub refuses a hub-URL binding's key, or when the account can't keep the seat. A
+  later binding for the seat gets its own notice, on the same connection too. A binding waiting for its owner's
+  Reconnect on the account keeps its notice, since it takes the same connection back. An unenroll or a replace doesn't
+  close it yet.
 - **The guidance is read again now and then (every 10 minutes at most).** Guidance that reads the same gives nothing.
   Guidance its owner changed, even back to earlier words, gives new instructions, which replace the earlier ones: one
   the seat hasn't closed yet is closed as replaced.

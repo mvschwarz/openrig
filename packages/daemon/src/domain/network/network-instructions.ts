@@ -8,11 +8,12 @@
 //
 // The notices for one seat on one network through one connection share a key, and each says one version of the network's
 // guidance: a retry, a restart, a rename or a reconnect on the same connection finds the notice it has and gives nothing
-// again, while a new connection or another network gets its own. The guidance is read again on a later pass (soon, when
-// the last read failed; otherwise now and then). Only the hub's own answer that reads differently from the seat's latest
-// notice gives a new one, which replaces it; a read that fails, or a hub that stops offering the guidance, never replaces
-// a notice that has the hub's answer. What OpenRig records is delivery: the notice is in the seat's queue and its wake
-// went the queue's way. That the seat read it is known only once the seat claims it, or closes it itself.
+// again, while a new connection or another network gets its own. A binding that ends closes its open notice
+// (closeEndedNetworkInstructions), and a later binding on that same connection gives its own. The guidance is read again on
+// a later pass (soon, when the last read failed; otherwise now and then). Only the hub's own answer that reads differently
+// from the seat's latest notice gives a new one, which replaces it; a read that fails, or a hub that stops offering the
+// guidance, never replaces a notice that has the hub's answer. What OpenRig records is delivery: the notice is in the seat's
+// queue and its wake went the queue's way. That the seat read it is known only once the seat claims it, or closes it itself.
 import type Database from "better-sqlite3";
 import { createHash } from "node:crypto";
 import { stripVTControlCharacters } from "node:util";
@@ -50,13 +51,14 @@ export function networkInstructionsKey(binding: Pick<NetworkBinding, "nodeId" | 
 /** The seat's latest notice under a key, whatever its state, or null. */
 export function currentNetworkInstructions(db: Database.Database, binding: Pick<NetworkBinding, "nodeId" | "connectionId" | "networkId">):
   { id: string; state: string; destination: string; claimedAt: string | null; createdAt: string; updatedAt: string; wake: string | null; unread: boolean;
-    words: string | null } | null {
+    words: string | null; closureReason: string | null } | null {
   const key = networkInstructionsKey(binding);
   if (!key) return null;
   // The ids under a key sort between `<key>-` and `<key>.`, so the queue's own id index finds them, however long the queue.
   const row = db.prepare(`SELECT qitem_id AS id, state, destination_session AS destination, claimed_at AS claimedAt, ts_created AS createdAt, ts_updated AS updatedAt,
-    last_nudge_result AS wake, tags FROM queue_items WHERE qitem_id > ? AND qitem_id < ? ORDER BY ts_created DESC, rowid DESC LIMIT 1`).get(`${key}-`, `${key}.`) as
-    { id: string; state: string; destination: string; claimedAt: string | null; createdAt: string; updatedAt: string; wake: string | null; tags: string | null } | undefined;
+    last_nudge_result AS wake, closure_reason AS closureReason, tags FROM queue_items WHERE qitem_id > ? AND qitem_id < ? ORDER BY ts_created DESC, rowid DESC LIMIT 1`)
+    .get(`${key}-`, `${key}.`) as { id: string; state: string; destination: string; claimedAt: string | null; createdAt: string; updatedAt: string; wake: string | null;
+      closureReason: string | null; tags: string | null } | undefined;
   if (!row) return null;
   const { tags, ...rest } = row;
   let list: unknown[] = [];
@@ -74,9 +76,7 @@ function erasedUnder(db: Database.Database, key: string): number {
 /** The seat's other notices under a key still open (an earlier one whose close as replaced didn't land), closed now as
  *  replaced by `current`. Why one couldn't be closed, or null. */
 function closeReplaced(deps: { db: Database.Database; queueRepo: QueueRepository }, key: string, current: string): string | null {
-  const open = deps.db.prepare(`SELECT qitem_id AS id FROM queue_items WHERE qitem_id > ? AND qitem_id < ? AND qitem_id <> ?
-    AND state IN ('pending', 'in-progress', 'blocked')`).all(`${key}-`, `${key}.`, current) as Array<{ id: string }>;
-  for (const { id } of open) {
+  for (const id of openNotices(deps.db, key, current)) {
     try {
       deps.queueRepo.update({ qitemId: id, actorSession: OPENRIG_SENDER, state: "done", closureReason: "canceled",
         transitionNote: `Replaced by ${current}: the seat's current standing instructions for this network.` });
@@ -85,6 +85,46 @@ function closeReplaced(deps: { db: Database.Database; queueRepo: QueueRepository
     }
   }
   return null;
+}
+
+/** The seat's notices under a key still open, but `except`. */
+function openNotices(db: Database.Database, key: string, except = ""): string[] {
+  return (db.prepare(`SELECT qitem_id AS id FROM queue_items WHERE qitem_id > ? AND qitem_id < ? AND qitem_id <> ?
+    AND state IN ('pending', 'in-progress', 'blocked')`).all(`${key}-`, `${key}.`, except) as Array<{ id: string }>).map((row) => row.id);
+}
+
+/** How the note on a notice closed because its connection ended starts: a later binding on the same connection reads it to
+ *  tell that close from the seat's own, and gives its own notice. */
+const ENDED_NOTE = "Closed by OpenRig: the network connection these standing instructions were for has ended";
+
+/** A binding that ended: the seat's open notices for its connection are closed as canceled, saying so, so the seat isn't
+ *  left holding standing instructions for a connection that's gone. It runs where a binding ends: `rig network disconnect`
+ *  (routes/network.ts) and the binding-end hook (noteEndedBindingRequests: a hub that refuses a hub-URL binding's key, an
+ *  account that can't keep the seat). An unenroll or a replace doesn't run it yet. A binding waiting for its owner's
+ *  Reconnect keeps its notices, since it takes the same connection back, and so does one whose key another active binding
+ *  holds now (a later binding on the same connection). Why a notice couldn't be closed, or null; it never throws, since it
+ *  runs while a binding ends, and `rig network disconnect` on the ended binding closes what's still open. */
+export function closeEndedNetworkInstructions(deps: { db: Database.Database; queueRepo: QueueRepository }, binding: NetworkBinding): string | null {
+  const key = networkInstructionsKey(binding);
+  if (!key || binding.state === "active" || binding.awaitingReconnectAt) return null;
+  try {
+    if (deps.db.prepare("SELECT 1 FROM network_bindings WHERE id <> ? AND state = 'active' AND node_id = ? AND connection_id = ? AND network_id = ?")
+      .get(binding.id, binding.nodeId, binding.connectionId, binding.networkId)) return null;
+    for (const id of openNotices(deps.db, key)) {
+      deps.queueRepo.update({ qitemId: id, actorSession: OPENRIG_SENDER, state: "done", closureReason: "canceled",
+        transitionNote: `${ENDED_NOTE} (${binding.id}). Connecting the seat to this network again gives it new ones.` });
+    }
+    return null;
+  } catch (error) {
+    return `The seat's standing instructions for this connection couldn't be closed (${oneLine(error instanceof Error ? error.message : String(error)).slice(0, 200)}); run rig network disconnect ${binding.id} to try again.`;
+  }
+}
+
+/** Whether a notice was closed because its connection ended (closeEndedNetworkInstructions), not by the seat or anyone else. */
+function closedAsEnded(queueRepo: QueueRepository, notice: { id: string; state: string; closureReason: string | null }): boolean {
+  if (notice.state !== "done" || notice.closureReason !== "canceled") return false;
+  const close = queueRepo.closingTransition(notice.id, notice.state);
+  return close?.actorSession === OPENRIG_SENDER && !!close.transitionNote?.startsWith(ENDED_NOTE);
 }
 
 /** The network's guidance for sharing outside it, as far as this pass could read it. */
@@ -186,7 +226,10 @@ export async function giveNetworkInstructions(deps: { db: Database.Database; que
   const now = opts.now ?? Date.now;
   const key = networkInstructionsKey(binding);
   if (!key) return { id: null, problem: "the binding doesn't have its connection and network yet" };
-  const current = currentNetworkInstructions(deps.db, binding);
+  const latest = currentNetworkInstructions(deps.db, binding);
+  // A notice closed because its connection ended isn't the seat's any more: a later binding on that same connection gives its
+  // own, as a first notice, whose id still follows that one's.
+  const current = latest && !closedAsEnded(deps.queueRepo, latest) ? latest : null;
   // An earlier notice whose close as replaced didn't land is closed now.
   const leftOpen = current ? closeReplaced(deps, key, current.id) : null;
   const kept = (): { id: string; problem?: string } => ({ id: current!.id, ...(leftOpen ? { problem: leftOpen } : {}) });
@@ -207,7 +250,7 @@ export async function giveNetworkInstructions(deps: { db: Database.Database; que
   // One id per version after the latest, so guidance that changes back to earlier words still gives a new notice. An id the
   // queue erased can't be used again: the one tried next is made with how many of the key's ids the queue has erased, so it
   // is new after every erasure, however many there have been.
-  let id = `${key}-${hex([words, current?.id ?? ""], 8)}`;
+  let id = `${key}-${hex([words, latest?.id ?? ""], 8)}`;
   for (let attempt = 0; ; attempt++) {
     const text = networkInstructionsText({ id, address: binding.hubSeat, network: networkWords(deps.db, binding), guidance: words,
       replaces: current ? { id: current.id, unread: current.unread } : null });

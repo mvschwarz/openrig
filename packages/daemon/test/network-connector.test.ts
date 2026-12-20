@@ -5059,6 +5059,80 @@ describe("a connected seat's standing instructions for its network, from OpenRig
     expect(notices().map((n) => [n.qitemId, n.destinationSession])).toEqual([[first, "dev-impl@lab"], [second, "dev-impl2@lab"]]);
   });
 
+  it("a disconnect closes the seat's open notice, saying its connection ended; a later binding gets its own single open notice, on a new connection or the same one", async () => {
+    const app = new Hono();
+    app.use("*", async (c, next) => { c.set("rigRepo" as never, rigs as never); c.set("queueRepo" as never, repo as never); await next(); });
+    app.route("/api/network", networkRoutes({ home, hubConnect: hub.connect }));
+    const disconnect = async (id: string) => (await app.request(`/api/network/bindings/${id}/disconnect`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })).status;
+    const open = () => notices().filter((n) => ["pending", "in-progress", "blocked"].includes(n.state));
+    const ended = (bindingId: string) => `Closed by OpenRig: the network connection these standing instructions were for has ended (${bindingId}). Connecting the seat to this network again gives it new ones.`;
+    hub.guidance = MAYA;
+    const b = bind();
+    await pass(b.id);
+    const first = current(b).id;
+    // Red before: the notice stayed open after its connection was gone, as unclaimed work for the seat.
+    expect(await disconnect(b.id)).toBe(200);
+    expect(repo.getById(first)).toMatchObject({ state: "done", closureReason: "canceled" });
+    expect(repo.listTransitions(first).at(-1)).toMatchObject({ actorSession: "daemon@kernel", transitionNote: ended(b.id) });
+    expect(open()).toHaveLength(0);
+    // A new connection for the seat: its own notice, and the only open one.
+    hub.you = { address: PARTICIPANT, connection: "con_alex_2", network: NETWORK };
+    const again = bind({ connection: "con_alex_2" });
+    await pass(again.id);
+    const second = current(again).id;
+    expect(open().map((n) => n.qitemId)).toEqual([second]);
+    // The same connection again after a disconnect: the key is the same, and the closed notice isn't the seat's any more, so
+    // the new binding gets its own, worded as a first notice.
+    expect(await disconnect(again.id)).toBe(200);
+    expect(repo.getById(second)).toMatchObject({ state: "done", closureReason: "canceled" });
+    const third = bind({ connection: "con_alex_2" });
+    await pass(third.id);
+    const [now] = open();
+    expect(open()).toHaveLength(1);
+    expect(now!.qitemId).not.toBe(second);
+    expect(now!.qitemId.slice(0, 43)).toBe(second.slice(0, 43));
+    expect(now!.body).not.toContain("They replace your earlier ones");
+    expect(current(third).id).toBe(now!.qitemId);
+    // Later passes give nothing more.
+    await pass(third.id);
+    clock += GUIDANCE_RECHECK_MS;
+    await pass(third.id);
+    expect(open().map((n) => n.qitemId)).toEqual([now!.qitemId]);
+  });
+
+  it("a hub that refuses a hub-URL binding's key closes its notice; an account binding waiting for its owner's Reconnect keeps its notice, and keeps it once reconnected", async () => {
+    const rig = rigs.listRigs().find((r) => r.name === "lab")!;
+    db.prepare("INSERT INTO pods (id, rig_id, namespace, label) VALUES ('pod-dev', ?, 'dev', 'dev')").run(rig.id);
+    const node = rigs.addNode(rig.id, "dev.acct", { runtime: "claude-code", podId: "pod-dev" });
+    db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES ('s-acct', ?, 'dev-acct@lab', 'running')").run(node.id);
+    db.prepare(`INSERT INTO network_installations (id, site, installation_id, name, allow_http, created_at, network_id, network_handle, network_label)
+      VALUES ('neti-00000000000000000001', 'https://account.example/', 'inst-1', 'lab', 0, '2026-12-01T00:00:00.000Z', ?, 'acme', 'Acme')`).run(NETWORK);
+    const viaAccount = bindings.create({ session: "dev-acct@lab", hubUrl: "https://account.example/n/acme/mcp", hubSeat: "dev-acct@lab@host-1a2b3c4d", token: "tok-1",
+      connection: "con_acct", network: NETWORK, installation: { id: "neti-00000000000000000001", name: "dev-acct@lab", account: "inst-1" } });
+    const plain = bind();
+    hub.guidance = MAYA;
+    await pass(viaAccount.id);
+    await pass(plain.id);
+    const held = current(viaAccount).id;
+    const gone = current(plain).id;
+    hub.revoked = true;
+    expect(await pass(viaAccount.id)).toMatchObject({ error: "revoked" });
+    expect(await pass(plain.id)).toMatchObject({ error: "revoked" });
+    expect(bindings.get(viaAccount.id)!.awaitingReconnectAt).not.toBeNull();
+    expect(bindings.get(plain.id)!.state).toBe("revoked");
+    // Red before: the revoked binding's notice stayed open.
+    expect(repo.getById(gone)).toMatchObject({ state: "done", closureReason: "canceled" });
+    expect(repo.listTransitions(gone).at(-1)!.transitionNote).toContain(`has ended (${plain.id})`);
+    // The account binding takes the same connection back once its owner reconnects it: its notice stays, and is still the one.
+    expect(repo.getById(held)!.state).toBe("pending");
+    hub.revoked = false;
+    bindings.reconnected(viaAccount.id, { token: "tok-2", hubSeat: "dev-acct@lab@host-1a2b3c4d", connection: "con_acct", network: NETWORK });
+    clock += GUIDANCE_RECHECK_MS;
+    await pass(viaAccount.id);
+    expect(current(viaAccount)).toMatchObject({ id: held, state: "pending" });
+    expect(notices().filter((n) => n.destinationSession === "dev-acct@lab").map((n) => n.qitemId)).toEqual([held]);
+  });
+
   it("the network's guidance is named as it is: none written, not offered, never guessed; terminal formatting in its words is dropped", async () => {
     const rig = rigs.listRigs().find((r) => r.name === "lab")!;
     const seatOn = (member: string) => {
