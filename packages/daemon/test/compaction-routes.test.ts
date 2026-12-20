@@ -426,6 +426,35 @@ describe("compaction routes — POST /api/compaction/trigger", () => {
     expect((await state.json()).preparation.status).toBe("compact-sent");
   });
 
+  it("rearm rejects an active attempt and unsupported runtimes without sending input", async () => {
+    seed();
+    const { app, sentTexts, enforcer } = buildApp();
+    await enforcer.maybeAutoCompact({ sessionName: "dev-impl@my-rig", runtime: "claude-code", usedPercentage: 90 });
+    const sent = sentTexts.length;
+    const request = (session: string) => app.request("/api/compaction/rearm", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ session }) });
+    expect((await request("dev-impl@my-rig")).status).toBe(409);
+    expect((await request("dev-qa@my-rig")).status).toBe(422);
+    expect(sentTexts).toHaveLength(sent);
+    enforcer.cancelPreparation("dev-impl@my-rig");
+    expect((await request("dev-impl@my-rig")).status).toBe(200);
+    expect(sentTexts).toHaveLength(sent);
+  });
+
+  it("rearms the current physical session when the logical address has a historical row", async () => {
+    const rig = rigRepo.createRig("my-rig");
+    const node = rigRepo.addNode(rig.id, "dev.impl", { role: "worker", runtime: "claude-code" });
+    const old = sessionRegistry.registerSession(node.id, "dev-impl@my-rig");
+    sessionRegistry.updateStatus(old.id, "stopped");
+    const current = sessionRegistry.registerSession(node.id, "phys-dev-tmux", "initial", null, { keptBoundName: true });
+    sessionRegistry.updateStatus(current.id, "running");
+    sessionRegistry.updateBinding(node.id, { tmuxSession: "phys-dev-tmux" });
+    const { app, enforcer } = buildApp();
+    const rearm = vi.spyOn(enforcer, "rearmAutomaticThreshold");
+    const res = await app.request("/api/compaction/rearm", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ session: "dev-impl@my-rig" }) });
+    expect(res.status).toBe(200);
+    expect(rearm).toHaveBeenCalledWith("phys-dev-tmux");
+  });
+
   it("state shows why a new automatic preparation waits for a live conversation, and until when (#4839)", async () => {
     seed();
     let messageAt = 0;

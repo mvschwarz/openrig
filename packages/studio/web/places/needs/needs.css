@@ -1,0 +1,123 @@
+/* Needs you. The parts are the kit's (.or-tiles, .or-chip-rows, .or-search, .or-searchbar,
+   .or-tabs.segmented, .or-ref, .or-tree, .or-act); this is only the page's own layout on the kit's tokens. The cards keep home.css. */
+.nd-page{max-width:960px;gap:14px}
+.nd-head{align-items:flex-start}
+.nd-sub{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 4px;color:var(--or-text-2)}
+.nd-sub .or-act.main{font-size:inherit;line-height:inherit}
+.nd-keys{margin:6px 0 0;color:var(--or-muted);font:400 var(--or-micro-size)/var(--or-micro-lh) var(--or-sans);white-space:nowrap}
+.nd-rows .or-chip[data-zero]{color:var(--or-placeholder)}
+.nd-rows .or-chip[data-zero] .or-chip-count{color:var(--or-placeholder)}
+.nd-searchbar{gap:10px 12px}
+.nd-searchbar > .or-search{max-width:400px}
+.nd-searchbar > .nd-sort{flex:none}
+.nd-note{color:var(--or-muted);font-size:var(--or-meta-size);line-height:var(--or-meta-lh)}
+/* "3 new · Show": a quiet pill over the list; the list itself never moves until it's pressed. */
+.nd-heldbar{display:flex;justify-content:center;margin:-6px 0 -8px}
+.nd-held{display:inline-flex;align-items:center;gap:6px;padding:3px 12px;border:0;border-radius:999px;background:var(--or-amber-surface,var(--or-panel));box-shadow:inset 0 0 0 1px var(--or-amber-ring,var(--or-wait));color:var(--or-signal);font:500 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans);cursor:pointer}
+.nd-held:hover{color:var(--or-signal-hover,var(--or-signal))}
+.nd-held:focus-visible{outline:var(--or-focus);outline-offset:2px}
+/* The card head (home.css's .ask-card), with the ref chip, the workstream link, "new" and the asker's priority. */
+.nd-page .ask-card .hd .meta{flex-wrap:wrap;align-items:center}
+.nd-page .ask-card .hd .meta .or-ref{flex:none}
+.nd-page .ask-card .nd-stream{color:inherit;text-decoration:none}
+.nd-page .ask-card .nd-stream:hover{color:var(--or-text);text-decoration:underline;text-underline-offset:3px}
+.nd-new{color:var(--or-signal)}
+.nd-urgent{color:var(--or-wait)}
+.nd-page .ask-card .row{align-items:center}
+.nd-withdraw{margin-left:auto}
+.nd-grouph{display:flex;align-items:baseline;gap:8px;margin:12px 0 2px;color:var(--or-muted);font:400 var(--or-tag-size)/var(--or-tag-lh) var(--or-mono);letter-spacing:.12em;text-transform:uppercase}
+.nd-grouph > span{font-family:var(--or-sans);letter-spacing:0;text-transform:none}
+.nd-more{display:block;width:100%;padding:10px 12px;text-align:center;border:0;border-radius:var(--or-radius-card);background:var(--or-panel);box-shadow:var(--or-card-edge);color:var(--or-text-2);font:400 var(--or-body-size)/var(--or-body-lh) var(--or-sans);cursor:pointer}
+.nd-more:hover{color:var(--or-text);box-shadow:inset 0 0 0 1px var(--or-muted)}
+.nd-more:focus-visible{outline:var(--or-focus);outline-offset:2px}
+/* An answer that wasn't sent because its item closed: the person's own words, kept readable to copy (any width). */
+.nd-unsent{margin:8px 0 4px;padding:6px 10px;border-left:2px solid var(--or-row-line);white-space:pre-wrap;overflow-wrap:anywhere}
+/* The words a question from the person's conversation was answered with (O1): as written, line breaks kept. */
+.nd-words{white-space:pre-wrap;overflow-wrap:anywhere}
+.nd-quiet{margin:6px 8px}
+.nd-newws{display:block;margin:2px 8px;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans);text-decoration:none}
+.nd-newws:hover{color:var(--or-text)}
+.nd-active{display:none}
+.nd-phonemore{margin:4px 0 0;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+.nd-phonemore a{color:var(--or-text-2);text-decoration:none}
+
+/* Phone: no sidebar; the views as a segmented control in the head; the tiles scroll sideways; search with Filters, which
+   opens the chip rows; what's chosen as chips you can clear, with "3 of 14 · Newest first"; the card's actions under it. */
+openrig-shell[narrow] .nd-page{gap:10px}
+openrig-shell[narrow] .nd-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:2px 8px}
+openrig-shell[narrow] .nd-head > .v2-headtext{display:contents}
+openrig-shell[narrow] .nd-head .v2-title{order:1;flex:0 0 auto;font-size:24px;line-height:30px;white-space:nowrap}
+openrig-shell[narrow] .nd-head .nd-views{order:2}
+openrig-shell[narrow] .nd-head .v2-sub{order:3;flex:1 0 100%;font-size:var(--or-meta-size);line-height:var(--or-meta-lh)}
+/* On a phone the search comes before the chip rows it opens. */
+openrig-shell[narrow] .nd-head{order:-3}
+openrig-shell[narrow] .nd-searchbar{order:-1}
+openrig-shell[narrow] .nd-keys{display:none}
+openrig-shell[narrow] .nd-views{flex:none;align-self:flex-start}
+openrig-shell[narrow] .nd-views{padding:2px}
+openrig-shell[narrow] .nd-views > a{min-height:28px;padding:2px 8px;font-size:var(--or-micro-size)}
+openrig-shell[narrow] .nd-rows:not(.open){display:none}
+openrig-shell[narrow] .or-chip-row-label{width:100%}
+openrig-shell[narrow] .nd-searchbar{flex-wrap:wrap}
+openrig-shell[narrow] .nd-searchbar > .or-search{flex:1 1 0;width:auto;min-width:0}
+openrig-shell[narrow] .nd-searchbar > .nd-sort{display:none}
+openrig-shell[narrow] .nd-searchbar:has(> .nd-filterbtn[aria-expanded="true"]) > .nd-sort{display:inline-flex;order:3}
+openrig-shell[narrow] .nd-filterbtn{flex:none;gap:6px}
+openrig-shell[narrow] .nd-active{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+openrig-shell[narrow] .nd-of{margin-left:auto;color:var(--or-muted);font:400 var(--or-micro-size)/var(--or-micro-lh) var(--or-sans)}
+openrig-shell[narrow] .nd-page .ask-card .hd{flex-direction:column;align-items:stretch;gap:10px}
+openrig-shell[narrow] .nd-page .ask-card .hd b.ttl{font-size:16px;line-height:22px}
+openrig-shell[narrow] .nd-page .ask-card .prevw,openrig-shell[narrow] .nd-page .ask-card .hd .path,openrig-shell[narrow] .nd-page .ask-card .hd .tagline{margin-left:0}
+openrig-shell[narrow] .nd-page .ask-card .hd .path{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+openrig-shell[narrow] .nd-page .ask-card .chev{display:none}
+openrig-shell[narrow] .nd-page .ask-card .qa{align-self:flex-start}
+/* A long answer on the quick button wraps inside its card, never past it. */
+openrig-shell[narrow] .nd-page .ask-card .qa{max-width:100%}
+openrig-shell[narrow] .nd-page .ask-card.open .bd{padding:0 16px 16px}
+
+/* Layout grammar: one left edge for the card (the caret hangs in the margin, so the meta line, the question, its
+   excerpt and its tags all start at the same x); the ref reads as plain mono text, not a ringed chip beside the ringed kind tag; the
+   filter rows sit on the page, not in a box of their own; spacing on the 4/8/16 rhythm. */
+.nd-page{gap:var(--or-space-4)}
+.nd-page .ask-card .hd{padding:var(--or-space-4) var(--or-space-4) var(--or-space-4) 40px}
+.nd-page .ask-card .hd b.ttl{position:relative;display:block;text-wrap:pretty}
+.nd-page .ask-card .hd b.ttl > .chev{position:absolute;top:0;left:-22px}
+.nd-page .ask-card .hd .meta{align-items:baseline;gap:var(--or-space-2);margin-bottom:var(--or-space-1)}   /* one baseline per row: tag, ref and words share it */
+.nd-page .ask-card .hd .meta .or-ref{box-shadow:none;padding-inline:0;background:none;color:var(--or-placeholder)}
+.nd-page .ask-card .prevw{margin:var(--or-space-1) 0 0;text-wrap:pretty}
+.nd-page .ask-card .hd .path{margin:var(--or-space-2) 0 0}
+.nd-page .ask-card .hd .tagline{margin:var(--or-space-2) 0 0}
+/* A held answer (an open card's A): its own row under the head, "Answering in 5 s · Undo". */
+.nd-page .ask-card .nd-quick{display:flex;flex-wrap:wrap;align-items:center;gap:var(--or-space-2);padding:0 var(--or-space-4) var(--or-space-4) 40px;color:var(--or-text-2);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+openrig-shell[narrow] .nd-page .ask-card .nd-quick{padding:0 var(--or-space-4) var(--or-space-4)}
+.nd-page .ask-card.open .hd{padding:var(--or-space-5) var(--or-space-5) var(--or-space-3) 40px}
+.nd-page .ask-card.open .bd{padding:0 var(--or-space-5) var(--or-space-5) 40px}
+.nd-page .nd-rows{padding:0;background:none;box-shadow:none}
+openrig-shell[narrow] .nd-page .ask-card .hd{padding:var(--or-space-4)}
+openrig-shell[narrow] .nd-page .ask-card .hd b.ttl > .chev{display:none}
+
+/* The one line after an answer or a Later: what was decided and who it went to, then the way to History; a Later has Undo. */
+.nd-done{margin:0 0 12px}
+.nd-done[data-answered-line]{display:flex;flex-direction:column;gap:4px}
+.nd-inhistory{align-self:flex-start;padding:0 12px;font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+/* A closed card reads top to bottom at any width. The title has the card's whole width; the quick
+   answers sit in one compact row under it (they used to take up to 60% beside it, so a title wrapped to four lines in a narrow column).
+   One amber on a card: Recommended. The Decide tag, "new" and "Holds up" are quiet. The top line reads "from front-a · on Computer 1 · 9 h ago", without the host name. */
+.nd-page .ask-card:not(.open) .hd{flex-direction:column;align-items:stretch;gap:var(--or-space-3)}
+.nd-page .ask-card .qa{align-self:flex-start;justify-content:flex-start;max-width:none;margin:0}
+.nd-page .ask-card .qa .btn{min-height:32px;padding:4px 12px;font-size:var(--or-meta-size);line-height:var(--or-meta-lh)}
+.nd-page .ask-card .qa .btn .rec{margin-left:8px}
+.nd-page .ask-card .hd .meta .chip.hot{color:var(--or-text-2);box-shadow:inset 0 0 0 1px var(--or-line)}
+.nd-page .ask-card .nd-new{display:inline-flex;align-items:center;gap:4px;color:var(--or-text-2)}
+.nd-page .ask-card .nd-new::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--or-signal)}
+.nd-page .ask-card .blk{color:var(--or-text-2);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+/* Item 9: one quiet status line over the cards, its details one click away. */
+.nd-status{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 10px;color:var(--or-text-2);font-size:var(--or-meta-size);line-height:var(--or-meta-lh)}
+.nd-status::before{content:"";flex:none;align-self:center;width:6px;height:6px;border-radius:50%;background:var(--or-wait)}
+.nd-statusd{flex:1 0 100%}
+.nd-statusd summary{width:fit-content;color:var(--or-muted);cursor:pointer}
+.nd-statusd p{margin:4px 0 0;color:var(--or-muted)}
+/* Item 11: the chip rows and the search with its order share one band, wrapping only when the page is narrow. */
+.nd-tools{display:flex;flex-wrap:wrap;align-items:center;gap:var(--or-space-2) var(--or-space-4)}
+.nd-tools > .nd-rows{flex:0 1 auto}
+.nd-tools > .nd-searchbar{flex:1 1 360px}

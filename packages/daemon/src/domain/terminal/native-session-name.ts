@@ -45,3 +45,25 @@ export function logicalNameFromNativeBinding(physical: string, marker: string | 
     return binding.marker === marker && binding.physical === physical ? logical : undefined;
   } catch { return undefined; }
 }
+
+/** A probe completed, but no session can safely be attached under this logical name. */
+export class NativeSessionBindingError extends Error {}
+
+/** Resolve only an observed binding, preserving the pre-codec legacy name and ambiguity rules. */
+export async function resolveNativeSessionName(logical: string, probe: {
+  exists(name: string): Promise<boolean>;
+  marker(name: string): Promise<string | undefined>;
+}): Promise<string> {
+  const binding = bindNativeSessionName(logical);
+  if (!binding.marker) return logical;
+  const present = await probe.exists(binding.physical);
+  const marker = present ? await probe.marker(binding.physical) : undefined;
+  const legacy = nativeSessionNameMayBeLegacy(logical) && await probe.exists(logical) && !await probe.marker(logical);
+  if (logicalNameFromNativeBinding(binding.physical, marker) === logical) {
+    if (legacy) throw new NativeSessionBindingError("Ambiguous native logical session name; legacy and mapped sessions both exist");
+    return binding.physical;
+  }
+  if (legacy) return logical;
+  if (!present) throw new NativeSessionBindingError(`can't find session: ${logical}`);
+  throw new NativeSessionBindingError("Native session name has no matching logical identity marker");
+}

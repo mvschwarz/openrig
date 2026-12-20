@@ -55,7 +55,7 @@ export function coreAppRoutes(opts: { access?: CoreAppAccess; operatorToken?: st
   });
   const job = () => { if (!opts.job) throw new CoreAppError("app_job_unavailable", 503); return opts.job; };
   const actor = (c: Context) => job().actor(credential(c), c.req.query("actor"));
-  app.get("/v1/needs-me", c => c.json(job().needsMe(credential(c), actor(c))));
+  app.get("/v1/needs-me", c => c.json(job().needsMe(credential(c), actor(c), c.req.query("view"))));
   app.get("/v1/requests/:requestId", c => c.json(job().snapshot(() => job().request(credential(c), c.req.param("requestId"), actor(c)))));
   app.get("/v1/requests/:requestId/result", c => c.json(job().result(credential(c), c.req.param("requestId"), actor(c))));
   app.get("/v1/work/:qitemId", c => c.json(job().work(credential(c), c.req.param("qitemId"), c.req.query("requestId") ?? "", actor(c))));

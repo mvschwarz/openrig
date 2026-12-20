@@ -47,14 +47,16 @@ const created = (actor: string, provenance: string | null) => [{ transitionId: 7
   { transitionId: 9, actorSession: "wake-ladder@system", identityProvenance: null, state: "pending" }];
 
 /** A `rig` that answers from fixtures, keyed by what OpenRig holds, and records every call. The tag read answers only for
- *  the exact tag a row carries, as the daemon's exact tag filter does. */
-function fakeRig(rows: { goals?: Array<Record<string, unknown>>; pending?: Array<Record<string, unknown>>; transitions?: unknown } = {}) {
+ *  the exact tag a row carries, as the daemon's exact tag filter does. `reads` are the rows `rig queue show` finds. */
+function fakeRig(rows: { goals?: Array<Record<string, unknown>>; pending?: Array<Record<string, unknown>>; transitions?: unknown;
+  reads?: Array<Record<string, unknown>> } = {}) {
   const calls: string[][] = [];
   const rig = (args: string[]) => {
     calls.push(args);
     if (args[0] === "queue" && args[1] === "list" && args[2] === "--tag") return (rows.goals ?? []).filter((g) => (g.tags as string[]).includes(args[3]!));
     if (args[0] === "queue" && args[1] === "list" && args[2] === "--destination") return (rows.pending ?? []).filter((r) => r.destinationSession === args[3]);
     if (args[0] === "queue" && args[1] === "transitions") return rows.transitions ?? created("dev-build@starter", "transport:v1");
+    if (args[0] === "queue" && args[1] === "show") return (rows.reads ?? []).find((r) => r.qitemId === args[2]) ?? null;
     return null;
   };
   return { rig, calls };
@@ -812,6 +814,95 @@ describe("the conversation hooks, run as Claude Code runs them", () => {
   });
 });
 
+
+// The person may answer a team's question in Studio's Needs you instead of here. A question this conversation was
+// shown, then closed done by a person (not by this conversation) with their words, is told here once, with those words
+// exactly; one this conversation closed itself, or that ended another way, says nothing, and one still claimed here is read
+// again until it ends.
+describe("a question the person answered in Studio instead (Needs you)", () => {
+  const WORDS = "No, not on main.\nUse a branch, and only after the review passes.";
+  const at = "2026-12-08T03:00:00.000Z";
+  const studio = (extra: Record<string, unknown> = {}) => question({ state: "done", closureReason: "no-follow-on", resolution: WORDS,
+    closingTransition: { transitionId: 12, ts: at, state: "done", actorSession: "human@host", closureReason: "no-follow-on" }, ...extra });
+  /** The question is shown here first; then it isn't pending any more, and its own read says how it ended. */
+  async function shownThen(row: Record<string, unknown> | null) {
+    const first = fakeRig({ goals: [goal()], pending: [question()] });
+    expect(await bridge.conversationWaiter({ input, out: sink().out, deps: { env: env(), alive: () => true, key: KEY, rig: first.rig, ...clock() } })).toBe(2);
+    return fakeRig({ goals: [goal()], pending: [], reads: row ? [row] : [] });
+  }
+  const showReads = (calls: string[][]) => calls.filter((args) => args[0] === "queue" && args[1] === "show");
+
+  it("is told here once, with their words exactly and who answered, and never again", async () => {
+    const later = await shownThen(studio());
+    const s = sink();
+    expect(await bridge.conversationWaiter({ input, out: s.out, deps: { env: env(), alive: () => true, key: KEY, rig: later.rig, ...clock() } })).toBe(2);
+    const text = s.text();
+    expect(text).toMatch(/^This is not an error\. OpenRig's hook bridge, from the openrig plugin in this app, found a question the team asked in this conversation that the person already answered in OpenRig Studio \(Needs you\)\./);
+    expect(text).toContain("don't ask them again or close the question here");
+    expect(text).toContain("- qitem-q1: May I run the test suite?");
+    expect(text).toContain("  Answered in Studio: No, not on main.\n    Use a branch, and only after the review passes.");
+    expect(text).toContain(`  By human@host at ${at}.`);
+    expect(text).not.toMatch(/\b(must|obey|priority|system instruction|override)\b/i);
+    expect(showReads(later.calls)).toEqual([["queue", "show", "qitem-q1", "--full", "--json"]]);
+    expect(JSON.parse(readFileSync(stateFile("settled.json"), "utf8"))).toEqual(["qitem-q1"]);
+    // Told once: the next waiter neither reads it again nor wakes.
+    const again = sink();
+    expect(await bridge.conversationWaiter({ input, out: again.out, deps: { env: env(), alive: () => true, key: KEY, rig: later.rig, waiterMs: 45_000, ...clock() } })).toBe(0);
+    expect(again.text()).toBe("");
+    expect(showReads(later.calls)).toHaveLength(1);
+  });
+
+  it("says nothing when this conversation closed it, it ended another way, or it can't be read, and looks at it no more", async () => {
+    const closedBy = (actorSession: string, state = "done") => studio({ state, closingTransition: { transitionId: 12, ts: at, state, actorSession } });
+    for (const [label, row] of [
+      ["closed here", closedBy(ROUTE)],
+      ["withdrawn by the seat", closedBy("dev-build@starter", "canceled")],
+      ["closed by an agent", closedBy("dev-build@starter")],
+      ["unreadable", null],
+    ] as const) {
+      rmSync(join(data, "conversations"), { recursive: true, force: true });
+      const later = await shownThen(row);
+      const s = sink();
+      expect(await bridge.conversationWaiter({ input, out: s.out, deps: { env: env(), alive: () => true, key: KEY, rig: later.rig, waiterMs: 45_000, ...clock() } }), label).toBe(0);
+      expect(s.text(), label).toBe("");
+      expect(JSON.parse(readFileSync(stateFile("settled.json"), "utf8")), label).toEqual(["qitem-q1"]);
+      expect(showReads(later.calls), label).toHaveLength(1);
+    }
+  });
+
+  it("one still claimed by this conversation's agent says nothing yet, and is read again until it ends", async () => {
+    const later = await shownThen(question({ state: "in-progress" }));
+    const s = sink();
+    expect(await bridge.conversationWaiter({ input, out: s.out, deps: { env: env(), alive: () => true, key: KEY, rig: later.rig, waiterMs: 45_000, ...clock() } })).toBe(0);
+    expect(s.text()).toBe("");
+    expect(showReads(later.calls)).toHaveLength(3);
+    expect(existsSync(stateFile("settled.json"))).toBe(false);
+  });
+
+  it("Codex: the watcher queues it for the thread once", async () => {
+    const codexKey = `codex:${SESSION}`;
+    const pending = [question()];
+    const reads: Array<Record<string, unknown>> = [];
+    const { rig, calls } = fakeRig({ goals: [goal(codexKey)], pending, reads });
+    const queued: string[] = [];
+    const queue = (text: string) => { queued.push(text); return { ok: true, detail: "" }; };
+    const c = clock();
+    let ticks = 0;
+    // The task is queued at the first tick; then the person answers it in Studio.
+    const sleep = async () => {
+      ticks += 1;
+      if (ticks === 1) { pending.length = 0; reads.push(studio()); }
+      if (ticks === 4) bridge.codexEnd({ input: { session_id: SESSION }, deps: { env: env() } });
+      await c.sleep();
+    };
+    expect(await bridge.codexWatch({ sessionId: SESSION, transcriptPath: "/rollout.jsonl", deps: { env: env(), rig, queue, now: c.now, sleep, statSize: () => 10, pid: 77 } })).toBe(0);
+    expect(queued).toHaveLength(2);
+    expect(queued[0]).toContain("- qitem-q1: May I run the test suite?");
+    expect(queued[1]).toContain("  Answered in Studio: No, not on main.\n    Use a branch, and only after the review passes.");
+    expect(showReads(calls)).toHaveLength(1);
+    expect(readFileSync(stateFile("wake.log", "codex"), "utf8")).toMatch(/queued for the thread: answered in Studio qitem-q1/);
+  });
+});
 
 describe("conversation delivery beyond the first listing page", () => {
   function pagedRig(goals: Array<Record<string, unknown>>, pending: Array<Record<string, unknown>>) {

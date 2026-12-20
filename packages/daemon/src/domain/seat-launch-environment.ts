@@ -10,7 +10,7 @@ import { shellQuote } from "../adapters/shell-quote.js";
 import { getOpenRigHome } from "../openrig-compat.js";
 import type { CodexRigReachPaths } from "./codex-member-permissions.js";
 import { SEAT_NODE_ENV, SEAT_PROJECT_DIR_ENV } from "./claude-core-plugin-env.js";
-import { parseLiteralLaunchWords, powershellQuote, renderWindowsLaunch, renderWindowsArgvForwarder } from "../adapters/windows-launch.js";
+import { parseLiteralLaunchWords, powershellQuote, renderWindowsLaunch, renderWindowsLaunchArgv, renderWindowsArgvForwarder } from "../adapters/windows-launch.js";
 import { resolveWindowsProviderCommand } from "./windows-provider-command.js";
 import { resolveWindowsCommand } from "./windows-command.js";
 import { buildWindowsOmpLaunch, type OmpLaunchOpts } from "../adapters/omp-seat-protocol.js";
@@ -24,6 +24,8 @@ export const SEAT_PUBLIC_ENV_KEYS = [
   "OPENRIG_NODE_ID", "OPENRIG_SESSION_NAME", "OPENRIG_RUNTIME",
   "OPENRIG_OCCUPANT_GENERATION", "OPENRIG_TRANSCRIPTS_LINES",
   "OPENRIG_TRANSCRIPTS_POLL_INTERVAL_SECONDS",
+  // When Core runs Studio: its UI folder and config (studioSeatEnvironment), for skills that check work with Studio's own rules.
+  "OPENRIG_STUDIO_UI_DIR", "OPENRIG_STUDIO_UI_CONFIG",
 ] as const;
 
 /** The absolute working directory a seat's launch used (#3328): launch metadata for seat-scoped tools such as an MCP
@@ -37,27 +39,41 @@ export function launchDirEnv(cwd: string | null | undefined): Record<string, str
   return cwd && path.isAbsolute(cwd) ? { [SEAT_LAUNCH_DIR_ENV]: cwd } : {};
 }
 
-/** The seat-folder variables a launch gives its process, which the tmux session's own copy must follow (#3870).
+/** The seat-identity variables a launch gives its process, which the tmux session's own copy must follow (#3870).
  *  OPENRIG_NODE goes with the project dir: every launch sets or drops the two together, and the Codex plugin hooks run
- *  only when both are there, so the session's copy must never hold one launch's project dir beside another's interpreter. */
-export const SEAT_FOLDER_ENV_NAMES = [SEAT_LAUNCH_DIR_ENV, SEAT_PROJECT_DIR_ENV, SEAT_NODE_ENV] as const;
+ *  only when both are there, so the session's copy must never hold one launch's project dir beside another's
+ *  interpreter. OPENRIG_PERMISSION_POLICY is included for the same reason: a keep-pane relaunch gives
+ *  the replacement pane its new value with `-e` alone, which tmux doesn't store in the session - without recording it
+ *  here too, a later bare respawn or a new pane in that session would start with an earlier, possibly more permissive,
+ *  policy. */
+export const SEAT_FOLDER_ENV_NAMES = [SEAT_LAUNCH_DIR_ENV, SEAT_PROJECT_DIR_ENV, SEAT_NODE_ENV, "OPENRIG_PERMISSION_POLICY"] as const;
+
+const SEAT_FOLDER_ENV_RETRY_DELAY_MS = 150;
 
 /** #3870: make the tmux session's stored copy of each seat-folder variable this launch's value: set where the launch
  *  gives one, unset where it doesn't. A replacement process gets its own value with `-e`, which tmux doesn't store in the
  *  session, so without this a later bare respawn (a Codex restart in place) or a new pane in the session would start
  *  from an earlier launch's folder. Called after the old process has ended, right before the respawn. Every name is
- *  tried; the names that couldn't be updated are returned for the caller's warning, and never fail the launch. */
+ *  tried, with one retry after a short delay to absorb a transient failure before giving up on it; the names that
+ *  still couldn't be updated are returned for the caller's warning, and never fail the launch. */
 export async function recordSeatFolderEnvInSession(tmux: Pick<TmuxAdapter, "setSessionEnv" | "unsetSessionEnv">,
-  session: string, launchEnv: Readonly<Record<string, string | undefined>>): Promise<string[]> {
+  session: string, launchEnv: Readonly<Record<string, string | undefined>>,
+  opts: { sleep?: (ms: number) => Promise<void> } = {}): Promise<string[]> {
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const failed: string[] = [];
   for (const name of SEAT_FOLDER_ENV_NAMES) {
     const value = launchEnv[name];
-    try {
-      if (value) await tmux.setSessionEnv(session, name, value);
-      else await tmux.unsetSessionEnv(session, name);
-    } catch {
-      failed.push(name);
+    let ok = false;
+    for (let attempt = 0; attempt < 2 && !ok; attempt++) {
+      try {
+        if (value) await tmux.setSessionEnv(session, name, value);
+        else await tmux.unsetSessionEnv(session, name);
+        ok = true;
+      } catch {
+        if (attempt === 0) await sleep(SEAT_FOLDER_ENV_RETRY_DELAY_MS);
+      }
     }
+    if (!ok) failed.push(name);
   }
   return failed;
 }
@@ -405,6 +421,27 @@ export class SeatLaunchEnvironment {
         if (target.nativeOmp) {
           return buildWindowsOmpLaunch(target.nativeOmp, { searchPath, pathExt: readPlatformEnv(this.sessionEnv, "PATHEXT", platform),
             resolveCwd: this.daemonCwd, seatEnv: env, wrapper: wrapperArgv, prependPath: binDir });
+        }
+        if (target.launcherPrefix) {
+          // The community adapter emits nested /usr/bin/env calls. Apply their
+          // assignments and removals to the native child instead.
+          const words = parseLiteralLaunchWords(target.launcherPrefix);
+          const remove: string[] = accountHome ? [...scrub] : [];
+          for (let i = 0; i < words.length; i++) {
+            const word = words[i]!;
+            if (word === "/usr/bin/env") continue;
+            if (word === "-u") {
+              const key = words[++i]!;
+              delete env[key];
+              remove.push(key);
+            } else {
+              const equals = word.indexOf("=");
+              env[word.slice(0, equals)] = word.slice(equals + 1);
+            }
+          }
+          const argv = resolveWindowsCommand(parseLiteralLaunchWords(command), `${binDir}${path.delimiter}${searchPath}`,
+            readPlatformEnv(this.sessionEnv, "PATHEXT", platform), target.cwd);
+          return renderWindowsLaunchArgv([...wrapperArgv, ...argv], env, { prependPath: binDir, remove });
         }
         env.PATH = `${binDir}${path.delimiter}${searchPath}`;
         // Classic Claude prefixes command-scoped assignments (renderer, resume

@@ -30,6 +30,7 @@ export function reserveOperation(
   const hash = createHash("sha256").update(JSON.stringify(["v1", kind, targets, body, headers])).digest("hex");
   const inserted = db.prepare("INSERT OR IGNORE INTO operation_correlations (operation_id, request_hash) VALUES (?, ?)")
     .run(operationId, hash).changes === 1;
+  // A read only, so deferred: it takes no writer (createDb's default reserves one).
   const read = () => db.transaction(() => {
     const row = db.prepare("SELECT request_hash, rig_id, node_ids_json FROM operation_correlations WHERE operation_id = ?")
       .get(operationId) as Row;
@@ -46,7 +47,7 @@ export function reserveOperation(
     });
     return { contract: OPERATION_CONTRACT, operationId, rigId: row.rig_id, nodeIds,
       current: { rig: row.rig_id ? { id: row.rig_id, exists: !!rig, archivedAt: rig?.archivedAt ?? null } : null, nodes } };
-  })();
+  }).deferred();
   if (!inserted) {
     const existing = db.prepare("SELECT request_hash FROM operation_correlations WHERE operation_id = ?")
       .get(operationId) as Pick<Row, "request_hash">;

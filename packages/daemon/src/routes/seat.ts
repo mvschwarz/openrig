@@ -231,7 +231,13 @@ seatRoutes.get("/status/:seatRef", async (c) => {
   if (result.ok) {
     const guard = (c.get("tmuxAdapter" as never) as TmuxAdapter | undefined)?.deliveryGuard;
     const target = guard?.maybeTarget(c.req.param("seatRef")!);
-    const node = rigRepo.getRig(result.status.rig_id)?.nodes.find((candidate) => candidate.logicalId === result.status.logical_id);
+    const node = rigRepo.db.prepare(`
+      SELECT n.id, b.tmux_pane
+      FROM nodes n JOIN rigs r ON r.id = n.rig_id
+      LEFT JOIN bindings b ON b.node_id = n.id
+      WHERE n.rig_id = ? AND n.logical_id = ?
+      ORDER BY n.created_at LIMIT 1
+    `).get(result.status.rig_id, result.status.logical_id) as { id: string; tmux_pane: string | null } | undefined;
     const nodeId = node?.id;
     const runtimeSwitch = nodeId ? runtimeSwitchSummary(rigRepo.db, { nodeId }) : null;
     // #3253: a seat with process limits says where they stand, read back from its process, never from the spec alone. A
@@ -244,7 +250,7 @@ seatRoutes.get("/status/:seatRef", async (c) => {
     catch (error) { limitsError = (error as Error).message; }
     const tmux = c.get("tmuxAdapter" as never) as TmuxAdapter | undefined;
     const running = result.status.session_status === "running";
-    const pane = node?.binding?.tmuxPane ?? null;
+    const pane = node?.tmux_pane ?? null;
     const readTarget = pane ?? result.status.current_occupant;
     const readFrom = pane ? "the seat's pane" : "the session's active pane (no pane is recorded for the seat)";
     const processLimits: import("../adapters/tmux.js").SeatProcessLimitsReport | null = limitsError

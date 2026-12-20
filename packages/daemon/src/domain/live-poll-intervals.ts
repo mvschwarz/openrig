@@ -1,13 +1,10 @@
-import { closeSync, openSync, readSync, statSync } from "node:fs";
-import { createHash } from "node:crypto";
+import { configFileStamp } from "./config-file-stamp.js";
 import { resolveSeatPollIntervalMs, SEAT_POLL_INTERVAL_KEY } from "./seat-activity-service.js";
 import { resolveIdentityPollIntervalMs, IDENTITY_POLL_INTERVAL_KEY } from "./seat-identity-reconciler.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
 
 /** How often the daemon checks whether config.json changed, so a saved poll setting applies within about a second. */
 export const POLL_SETTINGS_CHECK_MS = 1000;
-/** Config files at or below this size also get a content check; larger files keep stat-based detection. */
-const CONTENT_CHECK_BYTES = 64 * 1024;
 
 interface Poller {
   runningIntervalMs(): number | null;
@@ -42,29 +39,7 @@ export function followPollIntervals(opts: {
   const store = opts.store ?? new SettingsStore();
   const log = opts.log ?? ((message: string) => console.log(message));
   const warn = opts.warn ?? ((message: string) => console.warn(message));
-  const fileStamp = opts.fileStamp ?? (() => {
-    try {
-      const st = statSync(store.configPath);
-      const stamp = `${st.size}:${st.mtimeMs}`;
-      if (st.size > CONTENT_CHECK_BYTES) return stamp;
-      const fd = openSync(store.configPath, "r");
-      try {
-        // One extra byte detects growth past the budget between stat and read, without reading the whole large file.
-        const content = Buffer.alloc(CONTENT_CHECK_BYTES + 1);
-        let size = 0;
-        while (size < content.length) {
-          const read = readSync(fd, content, size, content.length - size, null);
-          if (read === 0) break;
-          size += read;
-        }
-        if (size > CONTENT_CHECK_BYTES) return stamp;
-        return `${stamp}:${createHash("sha256").update(content.subarray(0, size)).digest("hex")}`;
-      } finally { closeSync(fd); }
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") return "missing";
-      throw err;
-    }
-  });
+  const fileStamp = opts.fileStamp ?? (() => configFileStamp(store.configPath));
   let lastStamp: string | null = null;
   // The failure last reported, as the file stamp and the store's message (or "stat" and the check's own error when the
   // file couldn't be checked), so each one is reported once.

@@ -215,6 +215,23 @@ describe("SeatHandoverService", () => {
       .toEqual({ origin: "launched", launched_cwd: "/project" });
   });
 
+  it("carries a dynamically added member's logical ID through handover, not just one declared in the original spec", async () => {
+    // "worker.dynamic" is added via addNode directly in this test, the same way a rig adds a member at
+    // runtime that was never in the RigSpec the rig booted from - the handover must still read this
+    // node's own logical_id (not a spec-time default) and pass it to the successor's launch.
+    const rig = rigRepo.createRig("dynamic-rig");
+    const node = rigRepo.addNode(rig.id, "worker.dynamic", { runtime: "codex", cwd: "/project" });
+    const session = sessionRegistry.registerSession(node.id, `worker-dynamic@${rig.name}`);
+    sessionRegistry.updateStatus(session.id, "running");
+    sessionRegistry.updateStartupStatus(session.id, "ready", "2026-04-20T12:00:00Z");
+    sessionRegistry.updateBinding(node.id, { tmuxSession: `worker-dynamic@${rig.name}`, tmuxPane: "%0" });
+
+    const result = await service.handover({ seatRef: `worker-dynamic@${rig.name}`, reason: "replace occupant", source: "fresh" });
+
+    expect(result).toMatchObject({ ok: true });
+    expect(respawnPane.mock.calls[0]![2]!.env).toMatchObject({ OPENRIG_AGENT_LOGICAL_ID: "worker.dynamic" });
+  });
+
   describe("#4265 expected occupant", () => {
     function checkedService() {
       listPanes.mockResolvedValue([{ id: "%0", index: 0, cwd: "/project", width: 80, height: 24, active: true }]);

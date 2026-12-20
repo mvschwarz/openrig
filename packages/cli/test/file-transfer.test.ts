@@ -105,7 +105,8 @@ describe("parseFilePathArg — the explicit-or-local grammar", () => {
     const http = { id: "web.dev", transport: "http" as const, url: "http://h:7433" };
     const badUser = { ...VPS, id: "bad.dev", user: "invalid user" };
     const registryLoader = () => ({ ok: true as const, registry: { hosts: [ssh, http, badUser] } });
-    for (const [operand, code] of [["edge.dev:", "bad_operand"], ["edge.dev:relative", "denied_path"], ["edge.dev:/srv/a b", "denied_path"], ["edge.dev:/srv/.ssh/key", "denied_path"], ["web.dev:/srv/x", "unsupported_transport"], ["bad.dev:/srv/x", "invalid_registry_user"]]) {
+    const invalidPath = process.platform === "win32" ? "edge.dev:/srv/a\nb" : "edge.dev:/srv/a b";
+    for (const [operand, code] of [["edge.dev:", "bad_operand"], ["edge.dev:relative", "denied_path"], [invalidPath, "denied_path"], ["edge.dev:/srv/.ssh/key", "denied_path"], ["web.dev:/srv/x", "unsupported_transport"], ["bad.dev:/srv/x", "invalid_registry_user"]]) {
       for (const [src, dst] of [[operand, "./out.md"], ["./in.md", operand]]) {
         expect(planFileCopy(src!, dst!, { registryLoader })).toMatchObject({ ok: false, code });
       }

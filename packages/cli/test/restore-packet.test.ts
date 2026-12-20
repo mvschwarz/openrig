@@ -1419,6 +1419,33 @@ describe("M2c-CLI R2 --source-jsonl provenance from parsed session_meta", () => 
     expect(fs.existsSync(path.join(target, "transcript.md"))).toBe(true);
   });
 
+  it("rejects an unknown target runtime without writing a packet", async () => {
+    const { restorePacketCommand } = await import("../src/commands/restore-packet.js");
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const src = path.join(tmpRoot, "source.jsonl");
+    const target = path.join(tmpRoot, "packet");
+    fs.writeFileSync(src, jsonlWithSessionMeta(), "utf8");
+    const stderr = vi.spyOn(console, "error").mockImplementation(() => {});
+    const previousExitCode = process.exitCode;
+    try {
+      await restorePacketCommand().parseAsync([
+        "write",
+        "--source-jsonl", src,
+        "--target", target,
+        "--target-runtime", "Codex",
+      ], { from: "user" });
+      expect(fs.existsSync(target)).toBe(false);
+      expect(process.exitCode).toBe(2);
+      expect(stderr).toHaveBeenCalledWith(
+        "rig restore-packet write: --target-runtime must be 'codex' or 'claude-code'; got 'Codex'.",
+      );
+    } finally {
+      process.exitCode = previousExitCode;
+      stderr.mockRestore();
+    }
+  });
+
   it("without --target-rig or --role-pointer, restores the seat to its own rig and points at its notes", async () => {
     const { createProgram } = await import("../src/index.js");
     const fs = await import("node:fs");
@@ -1443,6 +1470,7 @@ describe("M2c-CLI R2 --source-jsonl provenance from parsed session_meta", () => 
     const summary = JSON.parse(fs.readFileSync(path.join(target, "restore-summary.json"), "utf-8"));
     expect(validateRestoreSummary(summary).valid).toBe(true);
     expect(summary.target_rig).toBe("starter");
+    expect(summary.target_runtime).toBe("claude-code");
     expect(summary.role_pointer).toBe("rigs/starter/seats/dev-build/LEARNED.md");
   });
 
