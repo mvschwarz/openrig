@@ -284,6 +284,8 @@ const ALLOWED_NODE_FIELDS = new Set([
   "startedWithoutRequired",
   "storedSessionStatus",
   "identityVerdict",
+  "agentSummary",
+  "label",
 ]);
 
 interface PsCliOptions {

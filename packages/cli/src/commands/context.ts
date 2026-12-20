@@ -18,11 +18,12 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { dirname } from "node:path";
+import { basename, dirname } from "node:path";
 import { join, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { assertSafeInstallRef, assertTreeHasNoSymlinks, assertDestinationNamespaceContained, validateContextPackManifestForInstall } from "../lib/context-install.js";
@@ -33,6 +34,7 @@ import { enumArg, renderCaughtTransportError } from "../cli-error.js";
 import { getDaemonStatus, getDaemonUrl, startDaemon, statusGuardMessage } from "../daemon-lifecycle.js";
 import { daemonMayAnswer } from "../daemon-reachability.js";
 import { resolveWorkPosition, type WorkInstallPlan } from "../lib/work-install.js";
+import { composeWorlds, worldContentLines, type WorldContent, type WorldWork } from "../lib/world-content.js";
 import {
   reconcileSkillLoadout,
   resolveSkillLoadout,
@@ -267,13 +269,13 @@ Examples:
     .option("--project <id>", "Exact project id from workspace.yaml")
     .option("--mission <id>", "Exact mission id under the selected project")
     .option("--slice <id>", "Exact slice id under the selected mission")
-    .option("--deliver", "Include the exact content of each extant planned file")
+    .option("--deliver", "Include the exact content of each extant planned file, then each System World and project world's composed fresh context")
     .option("--runtime <runtime>", "Inspect skills for claude-code (alias: claude) or codex", contextRuntimeArg)
     .option("--cwd <path>", "Agent working directory that receives skill projections (default: current directory)")
     .option("--topology <ids>", "Comma-separated topology/profile skill identities")
     .option("--apply-skills", "Reconcile selected skills into the runtime harness directory")
     .option("--json", "JSON output")
-    .action((opts: { project?: string; mission?: string; slice?: string; deliver?: boolean; runtime?: string; cwd?: string; topology?: string; applySkills?: boolean; json?: boolean }) => {
+    .action(async (opts: { project?: string; mission?: string; slice?: string; deliver?: boolean; runtime?: string; cwd?: string; topology?: string; applySkills?: boolean; json?: boolean }) => {
       if (opts.applySkills && opts.runtime === undefined) {
         console.error("invalid_runtime: --apply-skills requires --runtime claude-code (alias: claude) or codex");
         process.exitCode = 1;
@@ -342,6 +344,10 @@ Examples:
         });
         if (!skillProjection.ok) process.exitCode = 1;
       }
+      // --deliver also loads each selected world's content: the System World's refs (none when it's disabled, the
+      // replacement's when it's replaced), then the project's install.worlds. A world that couldn't be delivered is named.
+      const worldContent = opts.deliver ? await deliverWorlds(result, opts.runtime) : undefined;
+      if (worldContent?.some((world) => world.error)) process.exitCode = 1;
       if (opts.json) {
         const output = opts.deliver
           ? {
@@ -349,6 +355,7 @@ Examples:
               pieces: result.pieces.map((piece) => piece.exists
                 ? { ...piece, content: readFileSync(piece.path, "utf8") }
                 : piece),
+              worldContent,
               ...(skillLoadout ? { skillLoadout, skillProjection } : {}),
             }
           : { ...result, ...(skillLoadout ? { skillLoadout, skillProjection } : {}) };
@@ -364,6 +371,7 @@ Examples:
           console.log(`=== ${planned.altitude} ${planned.address} ===`);
           console.log(readFileSync(planned.path, "utf8"));
         }
+        for (const line of worldContentLines(worldContent ?? [])) console.log(line);
         printWorkInstallSelectors(result, (opts.topology ?? "").split(",").map((id) => id.trim()).filter(Boolean));
         if (skillProjection) {
           for (const receipt of skillProjection.receipts) {
@@ -424,6 +432,56 @@ Examples:
       const gm = statusGuardMessage(status); throw new Error(`${gm.fact} ${gm.action}`);
     }
     return deps.clientFactory(getDaemonUrl(status));
+  }
+
+  /** Each selected world's composed fresh context, for `work-install --deliver`. Never starts the daemon: when it isn't
+   *  answering, every world is named as not delivered with the reason. */
+  async function deliverWorlds(result: WorkInstallPlan, runtimeOpt: string | undefined): Promise<WorldContent[]> {
+    const selections = [
+      ...result.systemWorld.context.map((selection) => ({ selection, from: "system" as const })),
+      ...(result.worlds ?? []).map((selection) => ({ selection, from: "project" as const })),
+    ];
+    if (selections.length === 0) return [];
+    const requested = runtimeOpt ?? process.env["OPENRIG_RUNTIME"];
+    const runtime = requested === "codex" ? "codex" : "claude";
+    let client: DaemonClient;
+    try {
+      client = await getClient();
+    } catch (err) {
+      const reason = `OpenRig isn't answering (${(err as Error).message})`;
+      return selections.map(({ selection, from }) => ({ ref: selection.ref, from, profile: null, pieces: [], error: reason }));
+    }
+    const sessionName = readOpenRigEnv("OPENRIG_SESSION_NAME", "RIGGED_SESSION_NAME")?.trim();
+    const own = sessionName ? parseSessionName(sessionName) : undefined;
+    const work = selectedWork(result);
+    return composeWorlds({
+      client,
+      selections,
+      runtime,
+      ...(own?.kind === "canonical" ? { seat: { rig: own.rig, seat: own.member } } : {}),
+      ...(work ? { work } : {}),
+      resolveRef: async (ref) => (await resolvePack(client, ref)).relativePath,
+    });
+  }
+
+  /** The selected mission and slice, for a world profile that composes them. The profile route reads them only from the
+   *  default workspace's own missions folder (`<workspace.root>/missions/<mission>/slices/<slice>`, with
+   *  workspace.slices_root set to it), so a mission elsewhere, or a mission without a slice, is named as the limit. */
+  function selectedWork(result: WorkInstallPlan): WorldWork | undefined {
+    const position = result.position;
+    if (!position.missionRoot) return undefined;
+    if (!position.sliceRoot) return { limit: "the profile route needs a slice as well as the mission; pass --slice" };
+    const store = new ConfigStore();
+    const real = (path: string) => { try { return realpathSync(path); } catch { return resolve(path); } };
+    const workspaceRoot = real(String(store.resolveWithSource("workspace.root").value));
+    const slicesRoot = real(String(store.resolveWithSource("workspace.slices_root").value));
+    const missionRoot = real(position.missionRoot);
+    const sliceRoot = real(position.sliceRoot);
+    const readable = real(position.projectRoot) === workspaceRoot && slicesRoot === join(workspaceRoot, "missions")
+      && dirname(missionRoot) === slicesRoot && dirname(sliceRoot) === join(missionRoot, "slices");
+    return readable
+      ? { mission: basename(missionRoot), slice: basename(sliceRoot) }
+      : { limit: `the profile route reads missions only under ${join(workspaceRoot, "missions")}, and the selected mission is at ${missionRoot}` };
   }
 
   /** A rig's seats as the daemon records them, for mapping a recap's --seat by identity. Never starts the daemon. */

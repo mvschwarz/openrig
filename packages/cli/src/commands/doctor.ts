@@ -247,7 +247,7 @@ export function runDoctorChecks(deps: DoctorDeps, providerChecks: DoctorCheck[] 
       fix: tmuxInstallGuidance(deps.platform),
     });
   } else if (tmuxProbe.code === "not_runnable" || tmuxProbe.code === "check_failed") {
-    const failure = buildTmuxVersionCheckFailure(tmuxProbe.code, tmuxProbe.detail ?? "no detail");
+    const failure = buildTmuxVersionCheckFailure(tmuxProbe.code, tmuxProbe.detail ?? "no detail", platform);
     checks.push({ name: "tmux", status: "fail", message: failure.message, reason: failure.reason, fix: failure.fix });
   } else if (tmuxProbe.available && tmuxProbe.version) {
     checks.push({ name: "tmux", status: "pass", message: tmuxProbe.version });
@@ -255,7 +255,7 @@ export function runDoctorChecks(deps: DoctorDeps, providerChecks: DoctorCheck[] 
     const capture = probeTmuxCapture((cmd, opts) => deps.exec(cmd, opts), undefined, platform);
     if (capture.cleanupWarning) checks.push({ name: "tmux_capture_cleanup", status: "skipped", message: capture.cleanupWarning });
     if (capture.status === "fail") {
-      const failure = buildTmuxCaptureFailure(tmuxProbe.version, capture.detail);
+      const failure = buildTmuxCaptureFailure(tmuxProbe.version, capture.detail, deps.platform);
       checks.push({ name: "tmux_capture", status: "fail", message: failure.message, reason: failure.reason, fix: failure.fix });
     } else {
       checks.push(capture.status === "pass"

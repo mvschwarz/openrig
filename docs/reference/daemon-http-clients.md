@@ -49,11 +49,20 @@ in the case named:
 | `listeners` | The daemon's HTTP sockets as bound, each with `address` and `port`. The guest activity listener isn't included. |
 | `stuckSweep`, `wakeLadder` | The heartbeats of the stuck sweep and the wake ladder, when they run. In `stuckSweep`, `findingsRouted` counts the findings created since the daemon started (an open finding a later pass finds again is not counted again), `findingsOpen` is how many finding rows were still open after the last pass, and `lastOutcome` is `findings` when the last pass created, found again or closed one, with no failed create, no finding left without a route and no task left for a later pass (otherwise it's `failed` or `partial`, as below). A complete pass with none of those actions is `clean`. Since 0.7.31 a pass with no failed create is `partial` when it left findings without a route (`findingsUndelivered`) or left tasks for later passes under `queue.stuck_sweep_max_rows_per_pass` (default 200; 0 means no cap), and `candidatesDeferred` counts the tasks left for later passes. The cap bounds the tasks a pass routes findings for: the pass still reads every task and records the overdue ones, except a task whose seat's delivery is held by an active [delivery drain](#per-rig-delivery-drain), which it skips. |
 | `terminals` | Whether the daemon reaches its tmux server, from what it last observed (healthz doesn't call tmux). `state` is `ok`, `degraded` (a server doesn't answer) or `unknown` (none observed yet, or a server's last reading couldn't be made); each entry of `servers` has `socket`, `state` (`reachable`, `unreachable`, or `unknown` when the return probe couldn't be read: not held, with the loss it was watching in `lastLoss`), `since` (when that state began), `lastCheckedAt`, `transitions`, and in `cause` the tmux diagnostic while unreachable or why the reading is unknown. `status` stays `"ok"`: the daemon is up even when its terminals can't be reached. |
+| `studio` | While the web UI is on and the daemon manages Studio. `state` is `starting`, `ready`, `failed` or `stopping`. A ready Studio has `url`, the address a person opens, `upstream` (the running Studio page's own local address), `mode` (always `local`), `apps.version` and `served` (`origins` and `publicOrigins`). A failed one has `reason`, and `command` when there's a command to run. `notice` and `serveConfig` appear when Core has one. [Local Studio](studio-local-install.md#finding-the-address-for-another-computer) describes the address fields. |
 | `backgroundWork` | Running seats with a positively observed missing pane or session. Each entry has `nodeId`, `rigId`, `sessionName`, `state: "unknown"`, `reason`, `observedAt`, and `processes`: previously sampled descendants still matching their process identity, with PID, start time and executable name only. Arguments and paths are omitted. The list is not exhaustive: sampling gaps, unavailable process information, unobserved descendants, restarts and reparenting can leave it empty even when work remains. No process is stopped. `backgroundWorkUnavailable: true` means the diagnostic itself could not be read. |
 
 ## Node detail
 
 `GET /api/rigs/<rigId>/nodes/<logicalId>` includes `latestHookActivity` when the runtime hook store is available and the seat has a canonical session. The field keeps the accepted event sequence and occupant provenance independently of the pane and motion projection in `agentActivity`. A missing hook reads `null`. The [browser access boundary](browser-access.md) applies to this read.
+
+## Bulk rig nodes
+
+`GET /api/rigs/nodes` returns `{ rigs: Record<string, NodeInventoryEntry[]> }`, projecting the same per-rig payload as `GET /api/rigs/<rigId>/nodes` for each selected rig. It accepts `?full=true`, `?refresh=true`, `?model=false`, `?includeArchived=true`, and `?ids=...`:
+
+- Omitted `ids` or empty/whitespace-only `ids` (`?ids=`): selects all non-archived rigs (or includes archived rigs when `?includeArchived=true`).
+- Non-empty `ids` (`?ids=a,b`): splits on `,`, trims each token, drops empty tokens, and deduplicates preserving first-seen order. `?ids=,` has no non-empty tokens and selects no rigs (`{ rigs: {} }`).
+- Unknown rig IDs in `ids` are omitted from `rigs`; existing rigs with no nodes are included with `[]`; explicit `ids` can select archived rigs even without `?includeArchived=true`.
 
 ## Bearer tokens
 
@@ -140,8 +149,8 @@ The `GET /api/terminal/<name>` routes, the websocket included, answer `{ "error"
 for a well-formed but unaccepted Host. It cannot pass a malformed Host or a refused Origin; see
 [Browser access](browser-access.md).
 
-The terminal WebSocket API is available even when `ui.enabled` is false. That setting controls Core's own
-web UI pages and assets, so a separate UI or client can use terminals while those remain off. The existing
+The terminal WebSocket API is available even when `ui.enabled` is false. That setting controls Studio and
+the older web UI's pages and assets, so a separate UI or client can use terminals while those remain off. The existing
 terminal bearer and [Browser access](browser-access.md) rules still apply.
 
 ## Bearer tokens for another machine
@@ -168,7 +177,21 @@ When a machine's daemon sits behind something that needs its own headers, such a
 
 ## Conditional terminal input
 
-`POST /api/transport/send-expected` accepts `session`, `text`, `expectedIdentity` and an optional `expectedActivity`.
+`POST /api/transport/send-expected` accepts `session`, `text`, `expectedIdentity`, optional `expectedActivity`,
+and optional `deliverNowOrNotAtAll` (boolean, default false).
+An older daemon can accept this endpoint while ignoring `deliverNowOrNotAtAll`. A client requiring now-or-not-at-all
+delivery must establish support for the option before sending, for example from a known build containing it.
+If support is unknown or absent, the client must report that limitation and not send the input.
+With `deliverNowOrNotAtAll: true`, a new admission that would have to wait returns HTTP 409 with `ok: false`, `sent: false`
+and a reason identifying the hold, draft, busy input lease, idle wait or pending native input. For that new admission,
+no message or expected-identity constraint is kept for later delivery, and no input is issued.
+Reusing an existing native request ID returns its existing receipt before this new-admission refusal, unless the ID
+has a stored activity condition: that reuse returns `delivery_already_attempted` before receipt lookup, even when
+the retry omits the condition. Neither result withdraws or cancels the original input still pending for the runner.
+Immediate delivery keeps the ordinary input checks. If input may already have started before a later check refuses it,
+the response instead reports `inputPhase: "attempted"` or `"written"`; it does not claim cancellation and never retries that input.
+Omitting the option or setting it to false preserves ordinary retention behavior. An ordinary activity-bound send whose load-buffer fails is recorded as `failed` (retryable) rather than `indeterminate`, because no input was issued.
+
 Use the event's `seq` and `activity.generation` from the daemon's event stream as `expectedActivity.eventSeq` and
 `expectedActivity.occupantGeneration`. The node detail exposes the latest stored hook's identity as
 `agentActivity.eventSeq` when it can read that hook.
@@ -449,7 +472,8 @@ recorded answer and linked work". The steps below add no route and no promise; e
 3. **Check support, then read what needs the person.** Every app call sends `Authorization: Bearer orapp_…`.
    `GET /api/apps/v1/capabilities` returns `contract: openrig.core-app` and `version: 1`. An older daemon may return an
    ordinary 404, which means the job is unavailable. `GET /api/apps/v1/needs-me?actor=<person>` lists the current
-   structured asks in that person's Feed perspective. `GET /api/apps/v1/requests/<requestId>?actor=<person>` gives one
+   structured asks in that person's Feed perspective, and `&view=all` adds everyone else's, which a colleague may answer
+   as themselves. `GET /api/apps/v1/requests/<requestId>?actor=<person>` gives one
    in full: its body, the actual question and option ids, the answers so far, the opaque `decisionRevision` and the
    episode. Show the options as they are: an ask with no structured questions has `answer: null` and an
    `unsupportedReason`, and no questions are inferred from its text.
@@ -587,6 +611,11 @@ Detail reads remain separate; clients need not fetch every body just to label co
 - **A seat's new work:** since 0.7.31, `GET /api/queue/wait?seat=<session>&since=<cursor>&waitSeconds=<0-50>` returns
   the seat's new pending work without claiming it, as `rig queue wait` does. A `waitSeconds` that isn't a whole number from 0 to 50
   returns `invalid_wait_seconds`, and a `since` that isn't empty or a whole number returns `invalid_since` (an empty one counts as none).
+- **Several seats' items, before the limit:** `party=<seat>` (repeatable) on `GET /api/queue/list` keeps only the
+  items one of those seats sent or is sent, each by its current addresses, and applies with the other filters before
+  `limit`, so other seats' items never fill the page. `seat=<seat>` (repeatable) on `GET /api/attention` does the same
+  for the queue's asks and parks: only the asks one of those seats sent, and the rows one of them holds parked on a
+  person, before its 1,000-row bound. A network member's MCP connection reads its room this way.
 - **A rig's queue history:** `GET /api/queue/list?rig=<rig>&updatedSince=<ISO time>&sort=updated` returns the
   rig's queue items (any whose source or destination seat is in the rig) updated at or after that time: open items
   (`pending`, `in-progress`, `blocked`) first, then the rest by latest update. `limit` defaults to 100 and has no
@@ -643,7 +672,13 @@ Detail reads remain separate; clients need not fetch every body just to label co
       before sending again;
     - `unavailable` (the machine wasn't reached), `auth-failed`, or `refused` (the machine's own error).
   - **Refused before any connection:** an unknown host (404) or an ssh-registered one (409), and on a send to another
-    machine `expectedIdentity`, `submitOnly` and `deliveryId` (400).
+    machine `submitOnly` and `expectedActivity` (400).
+  - **A checked send** (`expectedIdentity`, with a `deliveryId`) goes to that machine's `/api/transport/send-expected`,
+    which checks the conversation and gives the id one effect as it does for its own seats. A machine without that route
+    answers 404, nothing is sent, and the outcome is `unsupported`. `identityContract`, `checkedIdentity` and `outboxIds`
+    come back at the top level. A refused repeat (`refused`, with that machine's `reason` under `remote`) carries
+    `guidance`; its `sent:false` and `inputPhase` describe this request, not the earlier send under the id, so branch on
+    `reason` and never make a fresh id from them. A `deliveryId` without `expectedIdentity` is forwarded but not claimed.
   - **The seat's reply:** read `GET /api/transcripts/<session>/tail?host=<id>`, which the read-through passes to that
     machine.
   - Without `host`, or with one naming this machine, both routes work as before.

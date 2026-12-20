@@ -124,6 +124,19 @@ describe.skipIf(process.platform === "win32")("native tmux session launch enviro
       });
     });
 
+    // Unlike an ordinary name, a member's permission-policy override should never fall back to a value seeded
+    // on the tmux server globally (daemon startup, or a stray `set-environment -g`) - a later respawn or new
+    // pane with no override must come up with no policy set, not an unrelated global one.
+    it(`${mode}: unsetting OPENRIG_PERMISSION_POLICY never reveals a server-global value`, async () => {
+      await withServer(mode, async (adapter, home, tmux) => {
+        await tmux(["set-environment", "-g", "OPENRIG_PERMISSION_POLICY", "global-leak"]);
+        await tmux(["set-environment", "-t", "=worker-long", "OPENRIG_PERMISSION_POLICY", "seat-override"]);
+        await adapter.unsetSessionEnv("worker-long", "OPENRIG_PERMISSION_POLICY");
+        const env = await nextPaneEnv(home, tmux, "worker-long");
+        expect(env.some(line => line.startsWith("OPENRIG_PERMISSION_POLICY="))).toBe(false);
+      });
+    });
+
     it(`${mode}: unsetting credential names never reveals a server-global value`, async () => {
       await withServer(mode, async (adapter, home, tmux) => {
         const keys = [...TMUX_CREDENTIAL_ENV_KEYS, "OPENRIG_RUN_GRANT_SYNTHETIC"];

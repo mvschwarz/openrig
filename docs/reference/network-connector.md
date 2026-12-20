@@ -28,7 +28,10 @@ rig network connect <seat> --as <name>
 - `enroll` trades the code, with this daemon's host id and, when it has one, this machine's name, for an installation
   key. The name is `host.name` if set, else the hostname unless it's `localhost`, else the name of the one unarchived
   rig other than `kernel` (stopped or running), and with none of those no name is sent. Set `host.name` first if
-  you'd rather not share the hostname; if the settings can't be read when you enroll, `host.name` is skipped and the rest of that order applies. The key is stored like a participant's
+  you'd rather not share the hostname; if the settings can't be read when you enroll, `host.name` is skipped and the rest of that order applies.
+  The enroll also sends, as `display_name`, the name you gave this computer, for the network to show it by: `host.name`
+  if set, else the Mac's computer name (`scutil --get ComputerName`) or Linux's pretty hostname (`hostnamectl --pretty`),
+  and nothing when none is set or the lookup fails. The lookup runs once, at enroll, for at most 2 s. The key is stored like a participant's
   token, under `<OpenRig home>/network-secrets/<installation>/key.json`, and is never returned or shown. A refused
   code says why; get a new one from the account page. If the account doesn't answer,
   whether it took the code is unknown: try again with the same code, and get a new one if that's refused.

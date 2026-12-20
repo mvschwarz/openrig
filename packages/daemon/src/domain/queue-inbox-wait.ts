@@ -35,6 +35,7 @@ export function readInboxWork(repo: QueueRepository, seat: string, since: number
   const db = repo.db;
   // The seat's current addresses, as list and claim read them, so work addressed to an attached seat's physical name counts.
   const addresses = repo.sessionAddresses(seat);
+  // Not deferred: getById's waiting view runs seat-activity arbitration, which can emit an event.
   return db.transaction(() => {
     const cursor = (db.prepare("SELECT COALESCE(MAX(transition_id), 0) AS id FROM queue_transitions").get() as { id: number }).id;
     const pending = db.prepare(`

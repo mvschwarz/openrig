@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -6,6 +6,9 @@ import { join, relative } from "node:path";
 import { Command } from "commander";
 import { contextCommand } from "../src/commands/context.js";
 import { applyExitOverride } from "../src/cli-error.js";
+import type { DaemonClient } from "../src/client.js";
+import { STATE_FILE, type DaemonState, type LifecycleDeps } from "../src/daemon-lifecycle.js";
+import type { StatusDeps } from "../src/commands/status.js";
 
 function captureLogs(fn: () => Promise<void>): Promise<{ logs: string[]; errLogs: string[]; exitCode: number | undefined }> {
   return new Promise(async (resolve) => {
@@ -26,10 +29,68 @@ function captureLogs(fn: () => Promise<void>): Promise<{ logs: string[]; errLogs
   });
 }
 
+/** A daemon for `--deliver`'s world content: its pack list and profile route, recording each request. onboarding-width
+ *  has no atoms; the guided and codex-coverage profiles need a seat's mission and slice, as the real route says. */
+interface FakeDaemon { answering: boolean; packs: string[]; requests: string[] }
+
+function fakeDaemonDeps(daemon: FakeDaemon): StatusDeps {
+  const answer = (path: string): { status: number; data: unknown } => {
+    const url = new URL(path, "http://daemon.invalid");
+    if (url.pathname === "/api/context-packs/library") {
+      return { status: 200, data: daemon.packs.map((name) => ({ name, relativePath: name })) };
+    }
+    const ref = url.searchParams.get("ref") ?? "";
+    if (url.pathname === "/api/context-packs/library/by-ref/preview") {
+      return { status: 200, data: { estimatedTokens: ref === "onboarding-width" ? 66000 : 6, bundleText: `${ref} whole text`, files: [],
+        missingFiles: ref === "plain-world" ? [{ path: "gone.md", role: "notes" }] : [] } };
+    }
+    if (url.pathname !== "/api/context-packs/library/by-ref/profile") return { status: 404, data: { error: "not_found" } };
+    if (ref === "onboarding-width" || ref === "plain-world") return { status: 422, data: { error: "no_atoms", message: `pack '${ref}' declares no atoms` } };
+    const profile = url.searchParams.get("profile");
+    const mission = url.searchParams.get("mission");
+    const slice = url.searchParams.get("slice");
+    if (profile === "guided" || profile === "codex-coverage" || (profile === "work-guided" && (!mission || !slice))) {
+      return { status: 400, data: { error: "profile_context_missing", message: `profile '${profile}' needs situated project/mission/task context; pass both mission and slice` } };
+    }
+    const runtime = url.searchParams.get("runtime");
+    const piece = { atomId: `${ref}-fresh`, address: `${ref}:FRESH.md`, sourceKind: "library",
+      text: `${ref} for ${runtime}${profile ? ` via ${profile}` : ""}${mission ? ` on ${mission}/${slice}` : ""}`, estimatedTokens: 5 };
+    if (ref === "warned-world") return { status: 200, data: { pieces: [piece], warnings: ["an advisory"], provenanceWarnings: ["a provenance note"] } };
+    return { status: 200, data: { pieces: [piece] } };
+  };
+  const client = {
+    baseUrl: "http://127.0.0.1:7433",
+    get: async (path: string) => { daemon.requests.push(path); return answer(path); },
+  } as unknown as DaemonClient;
+  return {
+    lifecycleDeps: {
+      spawn: vi.fn(() => ({ pid: 1, unref: vi.fn() }) as never),
+      // A daemon that isn't answering refuses the connection, which the status check reads as stopped.
+      fetch: vi.fn(async () => {
+        if (!daemon.answering) throw Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:7433"), { code: "ECONNREFUSED" });
+        return { ok: true };
+      }),
+      kill: vi.fn(() => true),
+      readFile: vi.fn((p: string) => p === STATE_FILE && daemon.answering
+        ? JSON.stringify({ pid: 123, port: 7433, db: "test.sqlite", startedAt: "2026-12-16T00:00:00Z" } as DaemonState)
+        : null),
+      writeFile: vi.fn(),
+      removeFile: vi.fn(),
+      exists: vi.fn((p: string) => p === STATE_FILE && daemon.answering),
+      mkdirp: vi.fn(),
+      openForAppend: vi.fn(() => 3),
+      isProcessAlive: vi.fn(() => daemon.answering),
+    } as LifecycleDeps,
+    clientFactory: () => client,
+  };
+}
+
+let daemon: FakeDaemon = { answering: true, packs: [], requests: [] };
+
 function makeCommand(): Command {
   const command = new Command();
   command.exitOverride();
-  command.addCommand(contextCommand());
+  command.addCommand(contextCommand(fakeDaemonDeps(daemon)));
   applyExitOverride(command);
   return command;
 }
@@ -48,6 +109,7 @@ describe("rig context work-install", () => {
   let savedContextRoot: string | undefined;
   let savedSystemWorld: string | undefined;
   let savedSessionName: string | undefined;
+  let savedRuntime: string | undefined;
 
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), "openrig-context-work-install-"));
@@ -147,6 +209,9 @@ skills: [system-skill]
     savedSystemWorld = process.env["OPENRIG_CONTEXT_SYSTEM_WORLD"];
     savedSessionName = process.env["OPENRIG_SESSION_NAME"];
     delete process.env["OPENRIG_SESSION_NAME"];
+    savedRuntime = process.env["OPENRIG_RUNTIME"];
+    delete process.env["OPENRIG_RUNTIME"];
+    daemon = { answering: true, packs: ["onboarding-width", "world-public"], requests: [] };
     process.env["OPENRIG_WORKSPACE_ROOT"] = catalogRoot;
     delete process.env["OPENRIG_WORKSPACE_CATALOG_PATH"];
     process.env["OPENRIG_SKILLS_ROOT"] = skillsRoot;
@@ -167,6 +232,8 @@ skills: [system-skill]
     else process.env["OPENRIG_CONTEXT_SYSTEM_WORLD"] = savedSystemWorld;
     if (savedSessionName === undefined) delete process.env["OPENRIG_SESSION_NAME"];
     else process.env["OPENRIG_SESSION_NAME"] = savedSessionName;
+    if (savedRuntime === undefined) delete process.env["OPENRIG_RUNTIME"];
+    else process.env["OPENRIG_RUNTIME"] = savedRuntime;
     rmSync(root, { recursive: true, force: true });
   });
 
@@ -408,6 +475,234 @@ ${worlds}`);
     });
   });
 
+  describe("--deliver loads each world's content", () => {
+    type World = { ref: string; from: string; profile: string | null; pieces: Array<{ atomId: string; text: string }>; note?: string; error?: string };
+    const deliver = (...args: string[]) => captureLogs(async () => {
+      await makeCommand().parseAsync(["node", "rig", "context", "work-install", "--project", "alpha", "--deliver", ...args]);
+    });
+    const worldsOf = (logs: string[]) => (JSON.parse(logs.join("")) as { worldContent: World[] }).worldContent;
+    const profileRequests = () => daemon.requests.filter((path) => path.startsWith("/api/context-packs/library/by-ref/profile?"))
+      .map((path) => Object.fromEntries(new URL(path, "http://daemon.invalid").searchParams));
+
+    it("default System World: a pack without atoms is named with its size, and a profile that needs a seat's mission falls back to the pack's fresh context", async () => {
+      const result = await deliver("--json");
+      expect(result.exitCode).toBeUndefined();
+      expect(worldsOf(result.logs)).toEqual([
+        { ref: "onboarding-width", from: "system", profile: null, pieces: [],
+          note: "no profile to compose (the pack declares no atoms); it's about 66000 tokens whole, so load it when it's needed: rig context get onboarding-width" },
+        { ref: "world-public", from: "system", profile: null,
+          pieces: [{ atomId: "world-public-fresh", address: "world-public:FRESH.md", sourceKind: "library", text: "world-public for claude", estimatedTokens: 5 }],
+          note: "its claude profile \"guided\" didn't compose here (profile 'guided' needs situated project/mission/task context; pass both mission and slice), so this is the pack's own fresh context" },
+      ]);
+      expect(profileRequests()).toEqual([
+        { ref: "onboarding-width", situation: "fresh", runtime: "claude" },
+        { ref: "world-public", situation: "fresh", runtime: "claude", profile: "guided" },
+        { ref: "world-public", situation: "fresh", runtime: "claude" },
+      ]);
+
+      const text = await deliver();
+      expect(text.exitCode).toBeUndefined();
+      const at = text.logs.indexOf("=== System World world-public ===");
+      expect(text.logs.slice(at, at + 4)).toEqual([
+        "=== System World world-public ===",
+        "(its claude profile \"guided\" didn't compose here (profile 'guided' needs situated project/mission/task context; pass both mission and slice), so this is the pack's own fresh context)",
+        "--- world-public-fresh [library] world-public:FRESH.md (~5 tokens)",
+        "world-public for claude",
+      ]);
+    });
+
+    it("a replaced System World delivers the replacement's refs, with the seat's runtime and seat", async () => {
+      writeFileSync(join(contextRoot, "replacement.yaml"), `schema: openrig.system-world/v0alpha1
+id: replacement
+version: "1"
+context: [{ ref: team-world, profiles: { codex: team-codex } }]
+skills: []
+`);
+      process.env["OPENRIG_CONTEXT_SYSTEM_WORLD"] = "replacement.yaml";
+      process.env["OPENRIG_RUNTIME"] = "codex";
+      process.env["OPENRIG_SESSION_NAME"] = "driver@dev-rig";
+      daemon.packs = ["team-world"];
+      const result = await deliver("--json");
+      expect(result.exitCode).toBeUndefined();
+      expect(worldsOf(result.logs)).toEqual([{ ref: "team-world", from: "system", profile: "team-codex",
+        pieces: [{ atomId: "team-world-fresh", address: "team-world:FRESH.md", sourceKind: "library", text: "team-world for codex via team-codex", estimatedTokens: 5 }] }]);
+      expect(profileRequests()).toEqual([
+        { ref: "team-world", situation: "fresh", runtime: "codex", profile: "team-codex", rig: "dev-rig", seat: "driver" },
+      ]);
+    });
+
+    it("a disabled System World delivers nothing of its own and asks the daemon nothing", async () => {
+      process.env["OPENRIG_CONTEXT_SYSTEM_WORLD"] = "disabled";
+      const result = await deliver("--json");
+      expect(result.exitCode).toBeUndefined();
+      expect(worldsOf(result.logs)).toEqual([]);
+      expect(daemon.requests).toEqual([]);
+      expect((await deliver()).logs.some((line) => line.startsWith("=== System World"))).toBe(false);
+    });
+
+    it("the project's install.worlds follow the System World; one the library doesn't have is named and fails the command", async () => {
+      writeFileSync(join(alphaRoot, "project.yaml"), `schema: openrig.project/v0alpha1
+kind: project
+id: alpha
+install:
+  intent: SPEC.md
+  worlds:
+    - ref: private-overlay
+      profiles: { claude: overlay-guide }
+    - ref: missing-world
+`);
+      daemon.packs.push("private-overlay");
+      const result = await deliver("--json");
+      expect(result.exitCode).toBe(1);
+      const worlds = worldsOf(result.logs);
+      expect(worlds.map(({ ref, from, profile, error }) => ({ ref, from, profile, error }))).toEqual([
+        { ref: "onboarding-width", from: "system", profile: null, error: undefined },
+        { ref: "world-public", from: "system", profile: null, error: undefined },
+        { ref: "private-overlay", from: "project", profile: "overlay-guide", error: undefined },
+        { ref: "missing-world", from: "project", profile: null,
+          error: "Context pack 'missing-world' not found in library. Run 'rig context list' to see what's available." },
+      ]);
+      expect(worlds[2]!.pieces.map((piece) => piece.text)).toEqual(["private-overlay for claude via overlay-guide"]);
+      const text = await deliver();
+      expect(text.logs.filter((line) => line.startsWith("=== System World ") || line.startsWith("=== project world "))).toEqual([
+        "=== System World onboarding-width ===",
+        "=== System World world-public ===",
+        "=== project world private-overlay, profile overlay-guide ===",
+        "=== project world missing-world (not delivered: Context pack 'missing-world' not found in library. Run 'rig context list' to see what's available.) ===",
+      ]);
+    });
+
+    it("when OpenRig isn't answering, the plan's files are still delivered and each world is named as not delivered", async () => {
+      daemon.answering = false;
+      const result = await deliver();
+      expect(result.exitCode).toBe(1);
+      expect(result.logs).toContain("=== project project:SPEC.md ===");
+      const worlds = result.logs.filter((line) => line.startsWith("=== System World"));
+      expect(worlds).toHaveLength(2);
+      for (const line of worlds) expect(line).toMatch(/^=== System World (onboarding-width|world-public) \(not delivered: OpenRig isn't answering \(.+\)\) ===$/);
+      expect(daemon.requests).toEqual([]);
+    });
+
+    const alphaWithWorlds = (worlds: string) => writeFileSync(join(alphaRoot, "project.yaml"), `schema: openrig.project/v0alpha1
+kind: project
+id: alpha
+install:
+  intent: SPEC.md
+  worlds:
+${worlds}`);
+
+    it("a project world with no atoms is delivered whole, with its missing-file notice; the System World's stays named", async () => {
+      alphaWithWorlds("    - ref: plain-world\n");
+      daemon.packs.push("plain-world");
+      const result = await deliver("--json");
+      expect(result.exitCode).toBeUndefined();
+      const worlds = worldsOf(result.logs);
+      expect(worlds[0]).toMatchObject({ ref: "onboarding-width", from: "system", pieces: [] });
+      expect(worlds[2]).toEqual({ ref: "plain-world", from: "project", profile: null,
+        note: "the pack declares no atoms, so this is its whole text, as rig context get serves it",
+        pieces: [{ atomId: "whole-pack", address: "plain-world", sourceKind: "library", text: "plain-world whole text", estimatedTokens: 6 }],
+        warnings: ["gone.md (notes) is listed by the pack but missing"] });
+      const text = await deliver();
+      const at = text.logs.indexOf("=== project world plain-world ===");
+      expect(text.logs.slice(at, at + 5)).toEqual([
+        "=== project world plain-world ===",
+        "(the pack declares no atoms, so this is its whole text, as rig context get serves it)",
+        "(warning: gone.md (notes) is listed by the pack but missing)",
+        "--- whole-pack [library] plain-world (~6 tokens)",
+        "plain-world whole text",
+      ]);
+    });
+
+    it("the route's warnings reach the delivery", async () => {
+      alphaWithWorlds("    - ref: warned-world\n");
+      daemon.packs.push("warned-world");
+      const result = await deliver("--json");
+      expect(worldsOf(result.logs)[2]).toMatchObject({ ref: "warned-world", warnings: ["an advisory", "a provenance note"] });
+      const text = await deliver();
+      expect(text.logs).toContain("(warning: an advisory)");
+      expect(text.logs).toContain("(warning: a provenance note)");
+    });
+
+    it("a declared profile composes with the selected mission and slice when the profile route can read them", async () => {
+      const saved = process.env["OPENRIG_WORKSPACE_SLICES_ROOT"];
+      process.env["OPENRIG_WORKSPACE_SLICES_ROOT"] = join(catalogRoot, "missions");
+      try {
+        writeFileSync(join(catalogRoot, "workspace.yaml"), `schema: openrig.workspace/v0alpha1\nprojects:\n  - id: home\n    root: .\n`);
+        writeFileSync(join(catalogRoot, "SPEC.md"), "# Home project\n");
+        writeFileSync(join(catalogRoot, "project.yaml"), `schema: openrig.project/v0alpha1
+kind: project
+id: home
+install:
+  intent: SPEC.md
+  worlds:
+    - ref: work-world
+      profiles: { claude: work-guided }
+`);
+        mkdirSync(join(catalogRoot, "missions", "home-m", "slices", "01-s"), { recursive: true });
+        writeFileSync(join(catalogRoot, "missions", "home-m", "SPEC.md"), "# Home mission\n");
+        writeFileSync(join(catalogRoot, "missions", "home-m", "mission.yaml"), "schema: openrig.mission/v0alpha1\nkind: mission\ncomposition:\n  mission_markdown:\n    spec: SPEC.md\n");
+        writeFileSync(join(catalogRoot, "missions", "home-m", "slices", "01-s", "SPEC.md"), "# Home slice\n");
+        daemon.packs.push("work-world");
+        const result = await captureLogs(async () => {
+          await makeCommand().parseAsync(["node", "rig", "context", "work-install", "--project", "home", "--mission", "home-m", "--slice", "01-s", "--deliver", "--json"]);
+        });
+        expect(result.exitCode).toBeUndefined();
+        const world = worldsOf(result.logs).find((entry) => entry.ref === "work-world")!;
+        expect(world).toMatchObject({ from: "project", profile: "work-guided", pieces: [{ text: "work-world for claude via work-guided on home-m/01-s" }] });
+        expect(world.note).toBeUndefined();
+        const requests = profileRequests();
+        expect(requests.filter((request) => request.ref === "work-world")).toEqual([
+          { ref: "work-world", situation: "fresh", runtime: "claude", profile: "work-guided", mission: "home-m", slice: "01-s" },
+        ]);
+        // The System World's guided profile still falls back here (no seat); its fallback request carries no work.
+        expect(requests.filter((request) => request.ref === "world-public")).toEqual([
+          { ref: "world-public", situation: "fresh", runtime: "claude", profile: "guided", mission: "home-m", slice: "01-s" },
+          { ref: "world-public", situation: "fresh", runtime: "claude" },
+        ]);
+      } finally {
+        if (saved === undefined) delete process.env["OPENRIG_WORKSPACE_SLICES_ROOT"];
+        else process.env["OPENRIG_WORKSPACE_SLICES_ROOT"] = saved;
+      }
+    });
+
+    it("a selected mission the profile route can't read, or one without a slice, is named as the limit", async () => {
+      alphaWithWorlds("    - ref: work-world\n      profiles: { claude: work-guided }\n");
+      daemon.packs.push("work-world");
+      const elsewhere = await captureLogs(async () => {
+        await makeCommand().parseAsync(["node", "rig", "context", "work-install", "--project", "alpha", "--mission", "alpha-active", "--slice", "01-live-work", "--deliver", "--json"]);
+      });
+      expect(elsewhere.exitCode).toBeUndefined();
+      const world = worldsOf(elsewhere.logs).find((entry) => entry.ref === "work-world")!;
+      expect(world.profile).toBeNull();
+      expect(world.note).toContain(`the profile route reads missions only under ${join(catalogRoot, "missions")}, and the selected mission is at ${join(alphaRoot, "missions", "alpha-active")}`);
+      expect(profileRequests().filter((request) => request.ref === "work-world").every((request) => !("mission" in request))).toBe(true);
+
+      daemon.requests = [];
+      const noSlice = await captureLogs(async () => {
+        await makeCommand().parseAsync(["node", "rig", "context", "work-install", "--project", "alpha", "--mission", "alpha-active", "--deliver", "--json"]);
+      });
+      expect(worldsOf(noSlice.logs).find((entry) => entry.ref === "work-world")!.note).toContain("the profile route needs a slice as well as the mission; pass --slice");
+    });
+
+    it("an ambiguous project is refused with its choices before any world is loaded", async () => {
+      writeFileSync(join(catalogRoot, "workspace.yaml"), `schema: openrig.workspace/v0alpha1\nprojects:\n`
+        + `  - id: alpha\n    root: ${relative(catalogRoot, alphaRoot)}\n    rigs: [dev-rig]\n`
+        + `  - id: beta\n    root: ${relative(catalogRoot, betaRoot)}\n    rigs: [dev-rig]\n`);
+      process.env["OPENRIG_SESSION_NAME"] = "driver@dev-rig";
+      const result = await captureLogs(async () => {
+        await makeCommand().parseAsync(["node", "rig", "context", "work-install", "--cwd", workingRoot, "--deliver"]);
+      });
+      expect(result.exitCode).toBe(1);
+      expect(result.errLogs[0]).toMatch(/^project_required: /);
+      expect(result.errLogs.slice(1)).toEqual([
+        "Run one of:",
+        expect.stringContaining("rig context work-install --project alpha"),
+        expect.stringContaining("rig context work-install --project beta"),
+      ]);
+      expect(daemon.requests).toEqual([]);
+    });
+  });
+
   it("selects two declared roots and returns stable intent with current progress", async () => {
     const alpha = await captureLogs(async () => {
       await makeCommand().parseAsync([
@@ -606,12 +901,19 @@ ${worlds}`);
     expect(delivered.exitCode).toBeUndefined();
     const delivery = JSON.parse(delivered.logs.join("")) as {
       pieces: Array<{ altitude: string; address: string; path: string; exists: boolean; content?: string }>;
+      worldContent?: Array<{ ref: string; from: string }>;
     };
     expect(delivery.pieces.map(({ path, content }) => ({ path, content }))).toEqual(
       delivery.pieces.map(({ path }) => ({ path, content: readFileSync(path, "utf8") })),
     );
+    // The System World's content follows the plan's own files; the rest is the plan as listed.
+    expect(delivery.worldContent?.map(({ ref, from }) => ({ ref, from }))).toEqual([
+      { ref: "onboarding-width", from: "system" },
+      { ref: "world-public", from: "system" },
+    ]);
+    const { worldContent: _worlds, ...planOnlyFields } = delivery;
     const planShape = {
-      ...delivery,
+      ...planOnlyFields,
       pieces: delivery.pieces.map(({ content: _content, ...piece }) => piece),
     };
     expect(JSON.stringify(planShape, null, 2)).toBe(planOnly.logs.join(""));
@@ -664,6 +966,8 @@ ${worlds}`);
       "=== project project:SPEC.md ===",
       "=== mission mission:SPEC.md ===",
       `=== mission:PROGRESS.md (absent: ${join(betaRoot, "missions", "beta-scaffold", "PROGRESS.md")}) ===`,
+      "=== System World onboarding-width ===",
+      "=== System World world-public ===",
     ]);
   });
 
