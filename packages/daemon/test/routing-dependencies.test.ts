@@ -185,6 +185,30 @@ describe("routing dependencies (#5017): report-only", () => {
     expect(sessionReport.unavailable.some((u) => u.includes('ambiguous seat reference "shared-session@team-a"') && u.includes(c) && u.includes(d))).toBe(true);
   });
 
+  it("does not count an open row with an ambiguous destination against its return route", () => {
+    // Two rigs named team give both dev.worker seats the derived address dev-worker@team, but distinct exact session names.
+    const s = store();
+    s.rig("rig-a", "team");
+    s.rig("rig-b", "team");
+    const a = s.seat("rig-a", "dev.worker", "exited", true);
+    const b = s.seat("rig-b", "dev.worker", "running");
+    s.db.prepare("UPDATE sessions SET session_name = ? WHERE node_id = ?").run("worker-a@team", a);
+    s.db.prepare("UPDATE sessions SET session_name = ? WHERE node_id = ?").run("worker-b@team", b);
+    s.row("qitem-mixed", "dev-worker@team", "pending", "worker-a@team");
+    const report = routingDependencies(s.db, { rigId: "rig-a", configuredReceiver: unset, now: NOW });
+    expect(report.findings.some((f) => f.code === "return-routes" && f.seat === "dev-worker@team")).toBe(false);
+    expect(report.findings.filter((f) => f.kind === "dependency")).toEqual([]);
+    expect(report.unavailable.some((u) => u.includes('ambiguous seat reference "dev-worker@team"') && u.includes(a) && u.includes(b))).toBe(true);
+
+    // Control: a unique destination other than A still leaves A's unique return route counted.
+    s.seat("rig-a", "other.seat", "running");
+    s.row("qitem-control", "other-seat@team", "pending", "worker-a@team");
+    const control = routingDependencies(s.db, { rigId: "rig-a", configuredReceiver: unset, now: NOW });
+    expect(control.findings.filter((f) => f.code === "return-routes")).toEqual([
+      expect.objectContaining({ kind: "dependency", seat: "dev-worker@team", rows: ["qitem-control"], count: 1 }),
+    ]);
+  });
+
   it("resolves an exact session name before a derived address", () => {
     const s = store();
     s.rig("rig-team", "team");

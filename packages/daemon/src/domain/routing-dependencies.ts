@@ -186,10 +186,14 @@ export function routingDependencies(db: Database.Database, options: RoutingRepor
     const addressed = new Map<Seat, string[]>();
     for (const row of open) {
       const routeSeat = inScopeSeat(row.return_route);
-      const destinationSeat = inScopeSeat(row.destination_session);
-      // A seat's own row routed to itself depends on nothing else.
-      if (routeSeat && destinationSeat !== routeSeat) routed.set(routeSeat, [...(routed.get(routeSeat) ?? []), row.qitem_id]);
-      if (destinationSeat) addressed.set(destinationSeat, [...(addressed.get(destinationSeat) ?? []), row.qitem_id]);
+      const destinationSeat = resolveSeat(row.destination_session);
+      // A seat's own row routed to itself depends on nothing else; an ambiguous destination can't say which seat it is.
+      if (routeSeat && destinationSeat !== "ambiguous" && destinationSeat !== routeSeat) {
+        routed.set(routeSeat, [...(routed.get(routeSeat) ?? []), row.qitem_id]);
+      }
+      if (destinationSeat && destinationSeat !== "ambiguous" && scopeIds.has(destinationSeat.nodeId)) {
+        addressed.set(destinationSeat, [...(addressed.get(destinationSeat) ?? []), row.qitem_id]);
+      }
     }
     for (const [seat, ids] of routed) {
       add(seat, {
