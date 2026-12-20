@@ -35,6 +35,25 @@ interface Binding {
   accountRemoval?: "confirmed" | "unconfirmed" | "old-installation" | null;
   /** For a binding made through an enrollment: which one, its network when known, and whether it was unenrolled. */
   network?: { enrollment: string; network: Network | null; ended?: boolean } | null;
+  /** The seat's standing instructions for its network, which OpenRig gives it: not given yet, given (in its queue, not read
+   *  yet), read (the seat claimed or closed them), or closed some other way. Null before the binding has its ids. */
+  instructions?: { item: string | null; state: "not_given" | "given" | "read" | "closed"; at: string | null; closedAs?: string | null; withoutGuidance?: boolean } | null;
+  /** A seat on an account's network whose name breaks the network's rule: why, in the rule's words. */
+  held?: string | null;
+}
+
+/** Where an active binding's standing instructions stand, on their own line: given isn't read. */
+function instructionsNote(b: Binding): string {
+  const i = b.instructions;
+  // A held seat takes no network work until it's renamed, and its last error says why.
+  if (!i || b.state !== "active" || b.held) return "";
+  const at = i.at ? ` ${i.at}` : "";
+  if (i.state === "not_given") return "\n  standing instructions: not given yet; OpenRig gives them on the connector's next pass";
+  // Given without the network's sharing guidance, because the hub's answer couldn't be read: OpenRig reads it again.
+  const without = i.withoutGuidance ? "; without the network's sharing guidance, which OpenRig reads again" : "";
+  if (i.state === "given") return `\n  standing instructions: given${at}, not read yet (rig queue show ${i.item})${without}`;
+  if (i.state === "read") return `\n  standing instructions: read by the seat${at} (${i.item})`;
+  return `\n  standing instructions: ${i.closedAs ?? "closed"} without being read (${i.item})`;
 }
 
 interface Network { id: string; handle: string | null; label: string | null }
@@ -155,7 +174,7 @@ function line(b: Binding): string {
   const through = b.network?.network ? `  in ${networkName(b.network.network)}` : b.networkId ? `  in ${b.networkId}` : "";
   // A binding the hub hasn't given its ids yet takes no work: said where the person reads the binding.
   const ids = b.state === "active" && (b.connectionId === null || b.networkId === null) ? "  waiting for the hub's ids" : "";
-  return `${b.id}  ${b.localSession} -> ${b.hubSeat} at ${shownHubUrl(b.hubUrl)}${through}${plain}${ids}  ${state}${b.lastError && b.state === "active" ? `  last error: ${b.lastError}` : ""}${conflicts}${accountNote(b)}${cleanup}`;
+  return `${b.id}  ${b.localSession} -> ${b.hubSeat} at ${shownHubUrl(b.hubUrl)}${through}${plain}${ids}  ${state}${b.lastError && b.state === "active" ? `  last error: ${b.lastError}` : ""}${instructionsNote(b)}${conflicts}${accountNote(b)}${cleanup}`;
 }
 
 /** An exact local connection identity, never a display name or a claim about the hub's thread: the participant is its
@@ -354,7 +373,9 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
         const waiting = !bound.connectionId || !bound.networkId
           ? `\nIt takes no work until the hub gives its ids (its connection and network), which the connector asks for on its first pass; rig network status shows where it stands.`
           : `\nWork for ${bound.hubSeat} reaches ${seat} once the connector runs; rig network status shows its last contact.`;
-        return `Connected ${line(bound)}${waiting}`;
+        // Nobody else has to send the seat its instructions: OpenRig does, before its first network work.
+        const instructions = `\nOpenRig gives ${seat} this network's standing instructions itself, before its first network work; rig network status shows whether it has read them.`;
+        return `Connected ${line(bound)}${waiting}${instructions}`;
       });
     });
 

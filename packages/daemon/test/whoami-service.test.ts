@@ -20,6 +20,7 @@ import { TranscriptStore } from "../src/domain/transcript-store.js";
 import { WhoamiService, ROSTER_BUILDING_NOTE } from "../src/domain/whoami-service.js";
 import { markRigBuilding, unmarkRigBuilding } from "../src/domain/rigs-being-built.js";
 import { createFullTestDb } from "./helpers/test-app.js";
+import { NETWORK_INSTRUCTIONS_TAG, networkInstructionsKey } from "../src/domain/network/network-instructions.js";
 
 function setupDb(): Database.Database {
   return createFullTestDb();
@@ -343,6 +344,19 @@ describe("WhoamiService", () => {
     expect(svc.resolve({ nodeId: nodeB.id })!.identity).not.toHaveProperty("networkBinding");
     db.prepare("UPDATE network_bindings SET state = 'revoked' WHERE id = 'netb-00000000000000000002'").run();
     expect(svc.resolve({ nodeId: nodeA.id })!.identity).not.toHaveProperty("networkBinding");
+  });
+
+  it("names the standing instructions OpenRig gave the seat for its network, so it can read them again", () => {
+    const { nodeA } = seedRig();
+    bind(nodeA.id, "netb-00000000000000000003", "active");
+    expect(svc.resolve({ nodeId: nodeA.id })!.identity.networkBinding).not.toHaveProperty("instructions");
+    const key = networkInstructionsKey({ nodeId: nodeA.id, connectionId: "con_03", networkId: "net7f3a9c" })!;
+    const notice = (id: string, at: string) => db.prepare(`INSERT INTO queue_items (qitem_id, ts_created, ts_updated, source_session, destination_session, state, body, tags)
+      VALUES (?, ?, ?, 'daemon@kernel', 'dev-impl@my-rig', 'pending', 'Standing instructions', ?)`).run(id, at, at, JSON.stringify([NETWORK_INSTRUCTIONS_TAG]));
+    notice(`${key}-00000001`, "2026-01-02T00:00:00.000Z");
+    notice(`${key}-00000002`, "2026-01-03T00:00:00.000Z");
+    // The latest one; red before: whoami named none.
+    expect(svc.resolve({ nodeId: nodeA.id })!.identity.networkBinding).toMatchObject({ id: "netb-00000000000000000003", instructions: `${key}-00000002` });
   });
 
   it("a binding still waiting for the hub's ids says so with a null connection and network", () => {

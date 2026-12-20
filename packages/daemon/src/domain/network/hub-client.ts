@@ -87,7 +87,24 @@ export interface HubSession {
   /** Whether the hub offers this participant the tool, as its tool list says. A grant offers only the tools its
    *  object/action pairs name; one it doesn't name isn't served at all. */
   offers(tool: string, inputProperty?: string): Promise<boolean>;
+  /** The network's guidance for sharing outside it, as its owner wrote it (rig_policy, where the hub offers it): its text
+   *  (empty when none is written), who wrote it, when it last changed, and the hub's own note on what it covers. */
+  policy?(): Promise<HubPolicy>;
   end(): Promise<void>;
+}
+
+/** A network's sharing guidance as the hub's rig_policy answers it. */
+export interface HubPolicy { text: string; writtenBy: string | null; updatedAt: string | null; note: string | null }
+
+/** rig_policy's answer as the connector reads it. One without its text as a string isn't an answer that the owner wrote
+ *  nothing: it's one that can't be read, and it throws. */
+export function readHubPolicy(value: unknown): HubPolicy {
+  const answer = (value ?? null) as { text?: unknown; writtenBy?: unknown; updatedAt?: unknown; note?: unknown } | null;
+  if (!answer || typeof answer !== "object" || Array.isArray(answer) || typeof answer.text !== "string") {
+    throw new HubError("refused", "The hub's answer to rig_policy had no guidance text, so it couldn't be read.");
+  }
+  const text = (field: unknown) => (typeof field === "string" && field.trim() ? field : null);
+  return { text: answer.text, writtenBy: text(answer.writtenBy), updatedAt: text(answer.updatedAt), note: text(answer.note) };
 }
 
 /** `signal` closes the connection when it aborts, which ends any call still waiting on the hub. */
@@ -239,6 +256,7 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
       const warning = (created?.createWarning ?? null) as { code?: unknown } | null;
       return { ...item(created), ...(typeof warning?.code === "string" ? { createWarning: warning.code } : {}) };
     },
+    policy: async () => readHubPolicy(await call("rig_policy", {})),
     offers: async (tool, inputProperty) => {
       const pages = catalog ??= [];
       try {

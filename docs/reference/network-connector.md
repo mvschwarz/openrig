@@ -204,6 +204,27 @@ The daemon runs the connector for every active binding. It normally polls every 
 (`OPENRIG_NETWORK_POLL_SECONDS`; a value under 5 is ignored); a failing hub, backoff or a backlog can delay it. Each binding's pass has
 a deadline of 60 seconds, so one slow hub doesn't hold the others. With no active binding it makes no network call.
 
+**Before any work, the seat gets its standing instructions for the network from OpenRig itself,** however it was
+connected: by a setup agent, by hand, later than the others, or before this version. They're one notice from OpenRig in
+the seat's queue, with the queue's own wake, given on the binding's first pass that has its connection, its network and a
+seat session. They say which network and address this is, how to work a request from it (it's your own team's; leave it
+open, share it with your teammates, close it once with your answer), that only the answer goes back, how to ask the
+network for help, and the network owner's guidance for sharing outside it, read from the hub where the hub offers it. A
+hub that doesn't offer that guidance is said in the notice. Each request the connector brings the seat then names the
+notice, and `rig whoami` names it too, so the seat can read it again.
+
+- **A retry, a restart, a rename or reconnecting on the same connection gives nothing again;** a new connection or
+  another network gets its own notice.
+- **The guidance is read again now and then (every 10 minutes at most).** Guidance that reads the same gives nothing.
+  Guidance its owner changed, even back to earlier words, gives new instructions, which replace the earlier ones: one
+  the seat hasn't closed yet is closed as replaced.
+- **A read of the guidance that fails, or takes longer than 10 seconds, doesn't hold anything back.** A first notice
+  goes without it and says so, the next passes read it again, and the first read that works gives the instructions
+  again with it. Later, a failed read, or a hub that stops offering the guidance, keeps the instructions the seat has.
+- **A notice that can't be written now** is the binding's last error, and the next pass tries again. Work still comes in
+  meanwhile.
+- **OpenRig records delivery, not reading:** a notice counts as read only once the seat claims it or closes it itself.
+
 1. It lists the participant's own items on the hub, claims each pending one, and creates a local queue item for the
    seat's current address. The local item comes from OpenRig itself, and it says where the work came from first: its
    list shows `networkRequester` beside the unchanged `sourceSession: daemon@kernel`, and the pane wake adds a
@@ -512,7 +533,9 @@ rig network status [--json]
 ```
 
 Each binding shows its seat, its address on the network, its hub and network, its state, and its last contact or last
-error. A binding without its connection and network yet shows "waiting for the hub's ids", and a held seat shows why
+error, and an active one shows where its standing instructions stand: not given yet, given and not read yet (and whether
+without the network's sharing guidance), or read by the seat (it claimed them, or closed them itself). `--json` carries
+the same as `instructions`. A binding without its connection and network yet shows "waiting for the hub's ids", and a held seat shows why
 in its last error. An ended binding made through
 the account also says when the account hasn't confirmed it dropped the name, or when the name may still be listed under
 a replaced installation. `--json` adds the connector's view: each binding's next pass, backoff and last pass.

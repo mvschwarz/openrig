@@ -17,11 +17,12 @@ import { HELD_QUOTA_COUNT, OutboxHandler } from "../src/domain/outbox-handler.js
 import { NetworkBindingStore, networkCredentialFile } from "../src/domain/network/network-bindings.js";
 import { Hono } from "hono";
 import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { connectMcpHub, HubError, hubFailure, parseHubToolResult, type HubConnect, type HubItem, type HubSession } from "../src/domain/network/hub-client.js";
+import { connectMcpHub, HubError, hubFailure, parseHubToolResult, readHubPolicy, type HubConnect, type HubItem, type HubSession } from "../src/domain/network/hub-client.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import { networkRoutes } from "../src/routes/network.js";
 import { checkNetworkInbound, NetworkConnectorService, networkBindingsReadyAfter, networkClosedElsewhere, networkLocalItemId, runNetworkBindingPass, type NetworkConnectorDeps } from "../src/domain/network/network-connector.js";
 import { listNetworkPeers, networkHubRequestId, networkRequestBlocker, noteEndedBindingRequests, originateNetworkRequest } from "../src/domain/network/network-requests.js";
+import { currentNetworkInstructions, GUIDANCE_RECHECK_MS, NETWORK_INSTRUCTIONS_TAG } from "../src/domain/network/network-instructions.js";
 import type { HumanFragment } from "../src/domain/gateway/human-registry.js";
 import { OPENRIG_SENDER } from "../src/lib/pane-envelope.js";
 import { deriveWorkCandidates } from "../src/domain/current-work.js";
@@ -84,6 +85,15 @@ class FakeHub {
   readonly teamCalls: Array<string | undefined> = [];
   /** The hub's tool list can't be read. */
   failToolList = false;
+  /** The network's sharing guidance its rig_policy answers. Undefined: a hub without rig_policy. */
+  guidance: { text: string; writtenBy: string | null; updatedAt: string | null; note: string | null } | undefined = undefined;
+  /** rig_policy is offered, but reading it fails. */
+  guidanceFails = false;
+  /** rig_policy is offered, but its answer never comes. */
+  guidanceHangs = false;
+  /** Runs while a rig_policy read waits on the hub, before it answers. */
+  duringPolicy: (() => void) | null = null;
+  policyCalls = 0;
 
   private get self(): { address: string; connection: string; network: string } {
     return this.you ?? { address: PARTICIPANT, ...IDS };
@@ -203,6 +213,13 @@ class FakeHub {
         if (this.failToolList) throw new HubError("unavailable", "The hub couldn't be reached: tools/list failed");
         return property === undefined || (property === "requesterOf" && this.requesterQuestions);
       },
+      ...(this.guidance !== undefined || this.guidanceFails || this.guidanceHangs ? { policy: async () => {
+        this.policyCalls++;
+        this.duringPolicy?.();
+        if (this.guidanceHangs) return new Promise<never>(() => {});
+        if (this.guidanceFails) throw new HubError("unavailable", "The hub couldn't be reached: socket hang up");
+        return { ...this.guidance! };
+      } } : {}),
       end: async () => {},
     };
     return session;
@@ -230,6 +247,18 @@ describe("a refused hub call's explanation", () => {
       expect(error.message).not.toContain("{");
     }
     expect(refused("").message).toBe("The hub refused this call.");
+  });
+});
+
+describe("the hub's rig_policy answer", () => {
+  it("is the owner's text, or an empty text for none; an answer without its text as a string can't be read, and isn't read as none", () => {
+    expect(readHubPolicy({ text: "Share logs.", writtenBy: "Maya", updatedAt: "2026-12-12T10:00:00.000Z", note: "Inside it, share what the work needs." }))
+      .toEqual({ text: "Share logs.", writtenBy: "Maya", updatedAt: "2026-12-12T10:00:00.000Z", note: "Inside it, share what the work needs." });
+    expect(readHubPolicy({ text: "", note: "No guidance yet." })).toEqual({ text: "", writtenBy: null, updatedAt: null, note: "No guidance yet." });
+    // Red before: each of these read as an owner who wrote nothing.
+    for (const answer of [null, "Share logs.", [], { note: "No guidance yet." }, { text: 3 }]) {
+      expect(() => readHubPolicy(answer)).toThrow(HubError);
+    }
   });
 });
 
@@ -290,13 +319,15 @@ describe("network connector", () => {
     // The id the requester knows, beside this OpenRig's own, so a seat cites the one the requester can look up.
     expect(local!.body!.split("\n")[1]).toBe(`The requester knows this work as hub-1: use that id when you mention it to them or anywhere outside this OpenRig, not ${local!.qitemId}.`);
     expect(local!.body).toContain("Summarize the release notes");
-    // After the requester's words: what goes back to them, that sharing instructions apply, and how to answer, in that order.
+    // After the requester's words: what goes back to them, that the network's standing instructions apply (which OpenRig gave
+    // the seat, by their id), and how to answer, in that order.
     const after = local!.body!.split("\n---\n")[1]!.split("\n");
+    const instructions = currentNetworkInstructions(db, b)!.id;
     expect(after).toEqual([
       "The requester gets back only this item's progress (queued, picked up, closed, an explicit wait on a requester question, or an outcome that isn't known) and your answer: the resolution you close it with, or without one, your own note on the close. The connector does not copy other notes, unrelated items or files to the hub.",
-      "Put in your answer only what this seat's sharing instructions allow.",
+      `Put in your answer only what this network's standing instructions allow: rig queue show ${instructions} reads them.`,
       `Answer by closing this item with your result: rig queue update ${local!.qitemId} --state done --closure-reason no-follow-on --resolution "<your answer>".`,
-      "This request comes from inside your network: your own team asked for it. Do it as you would a request from your own person, within this seat's sharing instructions.",
+      "This request comes from inside your network: your own team asked for it. Do it as you would a request from your own person, within those standing instructions.",
       `If you need a decision or an OK before you act (a commit, a change outside what was asked, anything you'd ask your person about), ask the requester: rig network request --requester-of ${local!.qitemId} --id <question-id> --body-file <question-file>. Its person answers there; on a supporting hub this keeps this same work blocked on the question receipt. Never ask only in your own pane or a private note: nobody on the network sees those. An unsupported hub writes no question or wait; keep the work open and report that limit. Never substitute your own answer for the person's decision.`,
       "OpenRig returns the resolution to the hub item.",
     ]);
@@ -640,7 +671,8 @@ describe("network connector", () => {
       await vi.waitFor(() => expect(counts.looks).toBeGreaterThanOrEqual(3), PROMPT);
       expect(counts.passes).toBe(1);
       expect(s.snapshot().bindings[0]!.nextPassAt).toBe(nextPass);
-      expect(repo.list({ limit: 50 })).toHaveLength(0);
+      // The pass gave the seat only its standing instructions; the looks made nothing.
+      expect(repo.list({ limit: 50 }).map((i) => i.qitemId)).toEqual([currentNetworkInstructions(db, bindings.list()[0]!)!.id]);
     });
 
     it("work that arrives while a pass runs is found by the next look, with no look during the pass", async () => {
@@ -1366,6 +1398,8 @@ describe("network connector", () => {
 
   it("a failure here is recorded as local, not as the hub's", async () => {
     const b = bind();
+    // The seat has its standing instructions from an earlier pass, so the failing write is the work's own.
+    await pass(b.id);
     hub.add("hub-l1");
     vi.spyOn(repo, "create").mockRejectedValueOnce(new Error("disk I/O error"));
     expect(await pass(b.id)).toMatchObject({ error: "local" });
@@ -1645,7 +1679,7 @@ describe("network connector", () => {
     finding("qitem-recovery-0000000000000001", "hub-f1");
     expect(await pass(b.id)).toMatchObject({ taken: 0, findingsAnswered: 1 });
     expect(runs("qitem-recovery-0000000000000001")).toHaveLength(0);
-    expect(repo.list({ limit: 50 })).toHaveLength(1);
+    expect(repo.list({ limit: 50 }).filter((i) => !(i.tags ?? []).includes(NETWORK_INSTRUCTIONS_TAG))).toHaveLength(1);
     expect(hub.items.get("qitem-recovery-0000000000000001")).toMatchObject({ state: "done", closureReason: "no-follow-on",
       resolution: `${PARTICIPANT} holds hub-f1 through a connected OpenRig: it's queued for the seat there and not picked up yet. That OpenRig follows it and brings its result back to hub-f1.` });
 
@@ -3085,9 +3119,11 @@ describe("network connector", () => {
         recovering.attachTransport({ send: async (session, text) => { delivered.push(session + "\n" + text); return { ok: true, verified: true }; } });
         const drain = await recovering.drainPendingWakeIntents();
         await recovering.drainPendingWakeIntents();
-        expect(delivered, JSON.stringify({ drain, entries: db.prepare("SELECT outbox_id, delivery_state, guard_delivery FROM outbox_entries WHERE audit_pointer=?").all(waiting.qitemId), last: recovering.getById(waiting.qitemId)?.lastNudgeResult })).toHaveLength(1);
-        expect(delivered[0]).toContain(waiting.qitemId);
-        expect(delivered[0]).toContain(b.localSession);
+        // The one wake for the waiting task; the only other wake is the seat's standing instructions for its network.
+        const mine = delivered.filter((d) => d.includes(waiting.qitemId));
+        expect(mine, JSON.stringify({ drain, entries: db.prepare("SELECT outbox_id, delivery_state, guard_delivery FROM outbox_entries WHERE audit_pointer=?").all(waiting.qitemId), last: recovering.getById(waiting.qitemId)?.lastNudgeResult })).toHaveLength(1);
+        expect(delivered.filter((d) => !d.includes(waiting.qitemId)).every((d) => d.includes("qitem-network-instructions-"))).toBe(true);
+        expect(mine[0]).toContain(b.localSession);
       });
 
       it("a protected receiver retains the ordinary wake without typing or activating it", async () => {
@@ -4710,5 +4746,380 @@ describe("network connector", () => {
     for (const code of ["daemon_unreachable", "daemon_timeout", "request_failed"]) expect(failure({ code })).toMatchObject({ kind: "unavailable", code });
     expect(failure({ code: "destination_not_found" })).toMatchObject({ kind: "refused", code: "destination_not_found" });
     expect(parseHubToolResult({ content: [{ type: "text", text: "{\"qitemId\":\"x\"}" }] })).toEqual({ qitemId: "x" });
+  });
+});
+
+describe("a connected seat's standing instructions for its network, from OpenRig itself", () => {
+  let db: Database.Database;
+  let home: string;
+  let repo: QueueRepository;
+  let bindings: NetworkBindingStore;
+  let hub: FakeHub;
+  let deps: NetworkConnectorDeps;
+  let rigs: RigRepository;
+  let clock: number;
+  beforeEach(() => {
+    db = cloneAllMigrationsTestDb();
+    rigs = new RigRepository(db);
+    const node = rigs.addNode(rigs.createRig("lab").id, "impl", { runtime: "claude-code" });
+    db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES ('s1', ?, 'dev-impl@lab', 'running')").run(node.id);
+    home = mkdtempSync(join(tmpdir(), "openrig-instructions-"));
+    repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+    bindings = new NetworkBindingStore(db, home);
+    hub = new FakeHub();
+    clock = Date.parse("2026-12-20T12:00:00.000Z");
+    deps = { db, queueRepo: repo, bindings, home, connect: hub.connect, now: () => new Date(clock) };
+  });
+  afterEach(() => { vi.restoreAllMocks(); db.close(); rmSync(home, { recursive: true, force: true }); });
+
+  const bind = (over: { session?: string; hubSeat?: string; connection?: string | null; network?: string | null } = {}) => bindings.create({ session: over.session ?? "dev-impl@lab",
+    hubUrl: "https://hub.example/mcp", hubSeat: over.hubSeat ?? PARTICIPANT, token: "tok-1",
+    connection: over.connection === undefined ? CONNECTION : over.connection, network: over.network === undefined ? NETWORK : over.network });
+  const pass = (bindingId: string) => runNetworkBindingPass(deps, bindings.get(bindingId)!);
+  /** The seat's notices in the order they were made. */
+  const notices = () => (db.prepare("SELECT qitem_id AS id FROM queue_items WHERE qitem_id LIKE 'qitem-network-instructions-%' ORDER BY rowid").all() as Array<{ id: string }>)
+    .map((row) => repo.getById(row.id)!).filter((i) => (i.tags ?? []).includes(NETWORK_INSTRUCTIONS_TAG));
+  const current = (b: { nodeId: string; connectionId: string | null; networkId: string | null }) => currentNetworkInstructions(db, b)!;
+  const MAYA = { text: "Share build logs and test results.\nNever share the names of the people we work for.", writtenBy: "Maya", updatedAt: "2026-12-12T10:00:00.000Z",
+    note: "This is Maya's guidance for sharing outside this network. Inside it, share what the work needs." };
+
+  it("are given once, before the seat's first network work, with the network's own sharing guidance, and each request points to them", async () => {
+    const b = bind();
+    hub.guidance = MAYA;
+    hub.add("hub-1");
+    // When the connector claims the seat's first request, its instructions are already in its queue.
+    let atClaim: unknown = "unset";
+    hub.duringClaim = () => { atClaim = currentNetworkInstructions(db, b)?.state ?? null; };
+    expect(await pass(b.id)).toMatchObject({ taken: 1 });
+    expect(atClaim).toBe("pending");
+    // Red before: a seat connected by hand had none, so it declined network work.
+    const [notice] = notices();
+    const id = notice!.qitemId;
+    expect(id).toMatch(/^qitem-network-instructions-[0-9a-f]{16}-[0-9a-f]{8}$/);
+    expect(notice).toMatchObject({ sourceSession: "daemon@kernel", destinationSession: "dev-impl@lab", state: "pending",
+      summary: `OpenRig: your standing instructions for the network ${NETWORK}` });
+    // Marked as OpenRig's notice, for its binding, with which version of the network's guidance it words.
+    expect(notice!.tags).toEqual([NETWORK_INSTRUCTIONS_TAG, `network-binding:${b.id}`, expect.stringMatching(/^network-guidance-words:[0-9a-f]{8}$/)]);
+    const body = notice!.body!;
+    expect(body.split("\n")[0]).toBe(`OpenRig: you're connected to the network ${NETWORK} as ${PARTICIPANT}. Its other agents can send you requests through it, and you can ask them for help. These are your standing instructions for it, from OpenRig itself: read them now and follow them for every request from this network. Mark this notice done once you've read them: rig queue update ${id} --state done --closure-reason no-follow-on --resolution "Read." Read them again any time with rig queue show ${id}.`);
+    expect(body).toContain("1. It comes from inside your network: your own team asked for it. Do it as you would a request from your own person.");
+    expect(body).toContain("Check who's on this rig (rig whoami --json lists your teammates).");
+    expect(body).toContain(`Sharing outside this network, in Maya's words:\nShare build logs and test results.\nNever share the names of the people we work for.\n${MAYA.note}`);
+    expect(body).toContain("rig network peers lists whom you can ask");
+    expect(body).not.toMatch(/nothing wakes you/i);
+    // The request names them by their id, so the seat can read them again after its conversation moved on.
+    const [work] = repo.list({ limit: 50 }).filter((i) => (i.tags ?? []).includes("network-hub-item:hub-1"));
+    expect(work!.body).toContain(`Put in your answer only what this network's standing instructions allow: rig queue show ${id} reads them.`);
+    expect(work!.body).not.toContain("this seat's sharing instructions");
+    // Given to an already connected seat in place: the same binding, connection and key, so its work and conversation stay.
+    expect(bindings.get(b.id)).toMatchObject({ id: b.id, state: "active", connectionId: CONNECTION, networkId: NETWORK, credentialRevision: b.credentialRevision });
+
+    // Another pass, another store and more work: still one notice, and the hub isn't asked again soon.
+    hub.add("hub-2");
+    await pass(b.id);
+    await runNetworkBindingPass({ ...deps, bindings: new NetworkBindingStore(db, home) }, bindings.get(b.id)!);
+    expect(notices()).toHaveLength(1);
+    expect(hub.policyCalls).toBe(1);
+    // A notice the seat has read and closed isn't given again either, even when the guidance is read again.
+    repo.claim({ qitemId: id, destinationSession: "dev-impl@lab" });
+    await repo.update({ qitemId: id, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "Read." });
+    clock += GUIDANCE_RECHECK_MS;
+    await pass(b.id);
+    expect(hub.policyCalls).toBe(2);
+    expect(notices().map((n) => [n.qitemId, n.state])).toEqual([[id, "done"]]);
+  });
+
+  it("a read of the guidance that fails gives the instructions now, saying so; the next successful read gives them again with it, replacing the first", async () => {
+    const b = bind();
+    hub.guidanceFails = true;
+    expect((await pass(b.id)).error).toBeUndefined();
+    const [first] = notices();
+    expect(first!.body).toContain("OpenRig couldn't read this network's guidance for sharing outside it yet (The hub couldn't be reached: socket hang up), so it isn't here. OpenRig reads it again and gives you updated instructions once it can. Inside the network, share what the work needs.");
+    // Still failing: nothing new, and it's read again on every pass meanwhile.
+    await pass(b.id);
+    expect(hub.policyCalls).toBe(2);
+    expect(notices()).toHaveLength(1);
+    // The next read that works brings the owner's words, as new instructions, and the first ones close as replaced.
+    hub.guidanceFails = false;
+    hub.guidance = MAYA;
+    await pass(b.id);
+    const [old, now] = notices();
+    expect(old).toMatchObject({ qitemId: first!.qitemId, state: "done", closureReason: "canceled" });
+    expect(repo.listTransitions(first!.qitemId).at(-1)!.transitionNote).toBe(`Replaced by ${now!.qitemId}: the seat's current standing instructions for this network.`);
+    expect(now).toMatchObject({ state: "pending", destinationSession: "dev-impl@lab" });
+    expect(now!.body).toContain(`They replace your earlier ones for this network (${first!.qitemId}), now that OpenRig could read the network's guidance.`);
+    expect(now!.body).toContain("Sharing outside this network, in Maya's words:");
+    expect(current(b).id).toBe(now!.qitemId);
+    // From now on it's read only now and then.
+    await pass(b.id);
+    expect(hub.policyCalls).toBe(3);
+    expect(notices()).toHaveLength(2);
+  });
+
+  it("guidance its owner changes gives new instructions at the next read, replacing the ones the seat hasn't read; guidance that reads the same gives nothing", async () => {
+    const b = bind();
+    hub.guidance = MAYA;
+    await pass(b.id);
+    const [first] = notices();
+    // Read again after the interval, unchanged: nothing new.
+    clock += GUIDANCE_RECHECK_MS;
+    await pass(b.id);
+    expect(hub.policyCalls).toBe(2);
+    expect(notices()).toHaveLength(1);
+    // Before the interval, a change isn't seen yet.
+    hub.guidance = { ...MAYA, text: "Share build logs only.", updatedAt: "2026-12-20T12:30:00.000Z" };
+    clock += GUIDANCE_RECHECK_MS - 1;
+    await pass(b.id);
+    expect(notices()).toHaveLength(1);
+    // At the next read: new instructions with the new words; the earlier ones, unread, close as replaced.
+    clock += 1;
+    await pass(b.id);
+    const [old, now] = notices();
+    expect(old).toMatchObject({ qitemId: first!.qitemId, state: "done" });
+    expect(now!.body).toContain("Sharing outside this network, in Maya's words:\nShare build logs only.\n");
+    expect(now!.body).toContain(`They replace your earlier ones for this network (${first!.qitemId}), because the network's guidance changed.`);
+    // A read that fails later keeps the instructions the seat has; so does a hub that stops offering the guidance.
+    hub.guidanceFails = true;
+    clock += GUIDANCE_RECHECK_MS;
+    await pass(b.id);
+    hub.guidanceFails = false;
+    const offered = hub.guidance;
+    hub.guidance = undefined;
+    clock += GUIDANCE_RECHECK_MS;
+    await pass(b.id);
+    expect(notices().map((n) => n.qitemId)).toEqual([first!.qitemId, now!.qitemId]);
+    expect(current(b)).toMatchObject({ id: now!.qitemId, state: "pending" });
+    // The owner changes it back to the earlier words: new instructions again, never the earlier notice's id. Red before: the
+    // seat stayed on the second version for good.
+    hub.guidance = { ...offered!, text: MAYA.text };
+    clock += GUIDANCE_RECHECK_MS;
+    await pass(b.id);
+    const all = notices();
+    expect(all).toHaveLength(3);
+    expect(all[2]!.qitemId).not.toBe(first!.qitemId);
+    expect(all[2]!.body).toContain(`Sharing outside this network, in Maya's words:\n${MAYA.text}\n`);
+    expect(all.map((n) => n.state)).toEqual(["done", "done", "pending"]);
+    expect(current(b).id).toBe(all[2]!.qitemId);
+  });
+
+  it("a read of the guidance that takes too long holds no work back, and a pass that ended during the read writes nothing", async () => {
+    const b = bind();
+    deps.guidanceTimeoutMs = 50;
+    hub.guidanceHangs = true;
+    hub.add("hub-slow");
+    // Red before: the read had no limit of its own, so a hub that never answered it kept the pass from taking its work.
+    expect(await pass(b.id)).toMatchObject({ taken: 1 });
+    expect(notices()[0]!.body).toContain("OpenRig couldn't read this network's guidance for sharing outside it yet (the hub didn't answer within 50 ms), so it isn't here.");
+    // The binding ends while the next read waits: nothing is written for it.
+    const other = notices()[0]!.qitemId;
+    db.prepare("DELETE FROM queue_items WHERE qitem_id = ?").run(other);
+    hub.duringPolicy = () => { bindings.disconnect(b.id); };
+    await pass(b.id);
+    expect(notices()).toHaveLength(0);
+  });
+
+  it("a notice whose id the queue erased is given again under a new one; an earlier one left open is closed as replaced on a later pass", async () => {
+    const b = bind();
+    hub.guidance = MAYA;
+    await pass(b.id);
+    const [first] = notices();
+    repo.claim({ qitemId: first!.qitemId, destinationSession: "dev-impl@lab" });
+    await repo.update({ qitemId: first!.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "Read." });
+    // Erased (closed-row retention, say): its id can't be used again. Red before: the same id was refused on every pass.
+    db.prepare("DELETE FROM queue_items WHERE qitem_id = ?").run(first!.qitemId);
+    db.prepare("INSERT INTO queue_erased_ids (qitem_id, erased_at, reason) VALUES (?, '2026-12-20T12:00:00.000Z', 'retention')").run(first!.qitemId);
+    clock += GUIDANCE_RECHECK_MS;
+    await pass(b.id);
+    const [again] = notices();
+    expect(again!.qitemId).not.toBe(first!.qitemId);
+    expect(again).toMatchObject({ state: "pending", destinationSession: "dev-impl@lab" });
+    expect(bindings.get(b.id)!.lastError).toBeNull();
+
+    // The guidance changes, and closing the earlier notice as replaced fails once: it's said, and the next pass closes it.
+    hub.guidance = { ...MAYA, text: "Share build logs only." };
+    const update = repo.update.bind(repo);
+    let fail = true;
+    vi.spyOn(repo, "update").mockImplementation((input) => {
+      if (fail && input.actorSession === "daemon@kernel") { fail = false; throw new Error("database is locked"); }
+      return update(input);
+    });
+    clock += GUIDANCE_RECHECK_MS;
+    await pass(b.id);
+    expect(notices().map((n) => n.state)).toEqual(["pending", "pending"]);
+    expect(bindings.get(b.id)!.lastError).toContain(`the earlier notice ${again!.qitemId} couldn't be closed as replaced (database is locked)`);
+    // Red before: it was left open for good.
+    await pass(b.id);
+    expect(notices().map((n) => n.state)).toEqual(["done", "pending"]);
+    expect(repo.listTransitions(again!.qitemId).at(-1)!.transitionNote).toBe(`Replaced by ${notices()[1]!.qitemId}: the seat's current standing instructions for this network.`);
+  });
+
+  it("new instructions that can't be written now are tried again on the next pass, not after the next read's interval", async () => {
+    const b = bind();
+    hub.guidance = MAYA;
+    await pass(b.id);
+    hub.guidance = { ...MAYA, text: "Share build logs only." };
+    const create = repo.create.bind(repo);
+    let refuse = true;
+    vi.spyOn(repo, "create").mockImplementation(async (input) => {
+      if (refuse && input.qitemId?.startsWith("qitem-network-instructions-")) { refuse = false; throw new Error("database is locked"); }
+      return create(input);
+    });
+    clock += GUIDANCE_RECHECK_MS;
+    await pass(b.id);
+    expect(notices()).toHaveLength(1);
+    // Red before: the read was recorded before the write failed, so the change waited ten more minutes.
+    await pass(b.id);
+    expect(notices()).toHaveLength(2);
+    expect(notices()[1]!.body).toContain("Share build logs only.");
+  });
+
+  it("one key per seat, connection and network: a rename keeps the notice; a new connection gets its own", async () => {
+    const b = bind();
+    await pass(b.id);
+    const first = current(b).id;
+    expect(notices().map((n) => n.qitemId)).toEqual([first]);
+    // A rename moves the seat's session; the same connection keeps the one notice.
+    db.prepare("INSERT INTO sessions (id, node_id, session_name, status, created_at) VALUES ('s2', ?, 'dev-impl2@lab', 'running', '2999-01-01 00:00:00')").run(b.nodeId);
+    clock += GUIDANCE_RECHECK_MS;
+    await pass(b.id);
+    expect(notices().map((n) => n.qitemId)).toEqual([first]);
+    // A new connection for the same seat: its own notice, to the seat at its current address.
+    bindings.disconnect(b.id);
+    hub.you = { address: PARTICIPANT, connection: "con_alex_2", network: NETWORK };
+    const again = bind({ session: "dev-impl2@lab", connection: "con_alex_2" });
+    await pass(again.id);
+    const second = current(again).id;
+    expect(second.slice(0, 43)).not.toBe(first.slice(0, 43));
+    expect(notices().map((n) => [n.qitemId, n.destinationSession])).toEqual([[first, "dev-impl@lab"], [second, "dev-impl2@lab"]]);
+  });
+
+  it("the network's guidance is named as it is: none written, not offered, never guessed; terminal formatting in its words is dropped", async () => {
+    const rig = rigs.listRigs().find((r) => r.name === "lab")!;
+    const seatOn = (member: string) => {
+      const node = rigs.addNode(rig.id, member, { runtime: "claude-code" });
+      db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES (?, ?, ?, 'running')").run(`s-${member}`, node.id, `dev-${member}@lab`);
+      return bind({ session: `dev-${member}@lab`, hubSeat: `dev-${member}@lab@host-1a2b3c4d`, connection: `con_${member}` });
+    };
+    const bodyOf = (b: { nodeId: string; connectionId: string | null; networkId: string | null }) => repo.getById(current(b).id)!.body!;
+    // A hub without rig_policy.
+    const plain = bind();
+    await pass(plain.id);
+    expect(bodyOf(plain)).toContain("This network's hub doesn't give its owner's guidance for sharing outside it, so it isn't here. Inside the network, share what the work needs.");
+    // Offered, with nothing written: the hub's own words.
+    hub.guidance = { text: "", writtenBy: null, updatedAt: null, note: "No guidance for sharing outside this network yet. Inside it, share what the work needs." };
+    const none = seatOn("none");
+    await pass(none.id);
+    expect(bodyOf(none)).toContain("\nNo guidance for sharing outside this network yet. Inside it, share what the work needs.\n");
+    // Terminal formatting in an owner's words is dropped; their line breaks stay.
+    hub.guidance = { text: "Line one\u001b[31m red\u001b[0m\r\nLine two\u0007", writtenBy: "Maya", updatedAt: null, note: null };
+    const esc = seatOn("esc");
+    await pass(esc.id);
+    expect(bodyOf(esc)).toContain("Sharing outside this network, in Maya's words:\nLine one red\nLine two\nInside the network, share what the work needs.");
+  });
+
+  it("a notice that can't be written now is said on the binding and tried again; the work still comes in, with its earlier words", async () => {
+    const b = bind();
+    hub.add("hub-1");
+    const create = repo.create.bind(repo);
+    let refuse = true;
+    vi.spyOn(repo, "create").mockImplementation(async (input) => {
+      if (refuse && input.qitemId?.startsWith("qitem-network-instructions-")) throw new Error("database is locked");
+      return create(input);
+    });
+    expect(await pass(b.id)).toMatchObject({ taken: 1 });
+    expect(notices()).toHaveLength(0);
+    expect(bindings.get(b.id)!.lastError).toBe("OpenRig couldn't give dev-impl@lab this network's standing instructions yet (database is locked); it tries again on the next pass.");
+    const [work] = repo.list({ limit: 50 }).filter((i) => (i.tags ?? []).includes("network-hub-item:hub-1"));
+    expect(work!.body).toContain("Put in your answer only what this seat's sharing instructions allow.");
+    refuse = false;
+    await pass(b.id);
+    expect(notices()).toHaveLength(1);
+    expect(bindings.get(b.id)!.lastError).toBeNull();
+  });
+
+  it("a binding still waiting for the hub's ids, or a seat with no session, gets none yet", async () => {
+    hub.you = null;
+    const waiting = bind({ connection: null, network: null });
+    await pass(waiting.id);
+    expect(notices()).toHaveLength(0);
+    bindings.disconnect(waiting.id);
+    hub.you = { address: PARTICIPANT, connection: CONNECTION, network: NETWORK };
+    const b = bind();
+    db.prepare("DELETE FROM sessions WHERE node_id = ?").run(b.nodeId);
+    await pass(b.id);
+    expect(notices()).toHaveLength(0);
+  });
+
+  it("a binding made with a hub URL gets them once it learns its ids from the hub", async () => {
+    const b = bind({ connection: null, network: null });
+    await pass(b.id);
+    const learned = bindings.get(b.id)!;
+    expect(learned).toMatchObject({ connectionId: CONNECTION, networkId: NETWORK });
+    expect(notices().map((n) => n.qitemId)).toEqual([current(learned).id]);
+  });
+
+  it("through an account: the notice names the network as its enrollment knows it", async () => {
+    const rig = rigs.listRigs().find((r) => r.name === "lab")!;
+    db.prepare("INSERT INTO pods (id, rig_id, namespace, label) VALUES ('pod-dev', ?, 'dev', 'dev')").run(rig.id);
+    const node = rigs.addNode(rig.id, "dev.acct", { runtime: "claude-code", podId: "pod-dev" });
+    db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES ('s-acct', ?, 'dev-acct@lab', 'running')").run(node.id);
+    db.prepare(`INSERT INTO network_installations (id, site, installation_id, name, allow_http, created_at, network_id, network_handle, network_label)
+      VALUES ('neti-00000000000000000001', 'https://account.example/', 'inst-1', 'lab', 0, '2026-12-01T00:00:00.000Z', ?, 'acme', 'Acme')`).run(NETWORK);
+    const b = bindings.create({ session: "dev-acct@lab", hubUrl: "https://account.example/n/acme/mcp", hubSeat: "dev-acct@lab@host-1a2b3c4d", token: "tok-1",
+      connection: CONNECTION, network: NETWORK, installation: { id: "neti-00000000000000000001", name: "dev-acct@lab", account: "inst-1" } });
+    hub.you = { address: "dev-acct@lab@host-1a2b3c4d", connection: CONNECTION, network: NETWORK };
+    hub.guidance = MAYA;
+    expect((await pass(b.id)).error).toBeUndefined();
+    const [notice] = notices();
+    expect(notice!.summary).toBe("OpenRig: your standing instructions for the network Acme (acme)");
+    expect(notice!.body!.split("\n")[0]).toContain("you're connected to the network Acme (acme) as dev-acct@lab@host-1a2b3c4d.");
+    expect(notice!.destinationSession).toBe("dev-acct@lab");
+  });
+
+  it("status says where they stand, keeping given apart from read", async () => {
+    const app = new Hono();
+    app.use("*", async (c, next) => { c.set("rigRepo" as never, rigs as never); await next(); });
+    app.route("/api/network", networkRoutes({ home, hubConnect: hub.connect }));
+    const state = async () => ((await (await app.request("/api/network/bindings")).json()) as { bindings: Array<{ instructions: unknown }> }).bindings[0]!.instructions;
+    hub.you = null;
+    const waiting = bind({ connection: null, network: null });
+    // Without its ids, there's nothing to say yet.
+    expect(await state()).toBeNull();
+    bindings.disconnect(waiting.id);
+    hub.you = { address: PARTICIPANT, connection: CONNECTION, network: NETWORK };
+    const b = bind();
+    const live = async () => ((await (await app.request("/api/network/bindings")).json()) as { bindings: Array<{ id: string; instructions: unknown }> }).bindings.find((x) => x.id === b.id)!.instructions;
+    expect(await live()).toEqual({ item: null, state: "not_given", at: null, wake: null, closedAs: null, withoutGuidance: false });
+    hub.guidanceFails = true;
+    await pass(b.id);
+    const id = current(b).id;
+    // In its queue isn't read; given without the guidance says so.
+    expect(await live()).toMatchObject({ item: id, state: "given", withoutGuidance: true });
+    repo.claim({ qitemId: id, destinationSession: "dev-impl@lab" });
+    expect(await live()).toMatchObject({ item: id, state: "read" });
+    await repo.update({ qitemId: id, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "Read." });
+    expect(await live()).toMatchObject({ item: id, state: "read" });
+  });
+
+  it("status calls a notice read only when the seat claimed it or closed it itself; someone else's close isn't the seat's read", async () => {
+    const app = new Hono();
+    app.use("*", async (c, next) => { c.set("rigRepo" as never, rigs as never); await next(); });
+    app.route("/api/network", networkRoutes({ home, hubConnect: hub.connect }));
+    const live = async (id: string) => ((await (await app.request("/api/network/bindings")).json()) as { bindings: Array<{ id: string; instructions: unknown }> })
+      .bindings.find((x) => x.id === id)!.instructions;
+    // The seat closes it straight from its queue, unclaimed, as the notice says to.
+    const b = bind();
+    await pass(b.id);
+    const id = current(b).id;
+    await repo.update({ qitemId: id, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "Read." });
+    expect(await live(b.id)).toMatchObject({ item: id, state: "read" });
+    // Someone else closes the seat's next one unclaimed. Red before: any done read as the seat's own read.
+    hub.guidance = MAYA;
+    clock += GUIDANCE_RECHECK_MS;
+    await pass(b.id);
+    const next = current(b).id;
+    expect(next).not.toBe(id);
+    await repo.update({ qitemId: next, actorSession: "dev-other@lab", state: "done", closureReason: "no-follow-on", resolution: "Closed for the seat." });
+    expect(await live(b.id)).toMatchObject({ item: next, state: "closed", closedAs: "done" });
   });
 });

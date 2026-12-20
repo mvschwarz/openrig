@@ -5,6 +5,7 @@ import { NetworkBindingError, NetworkBindingStore } from "../domain/network/netw
 import { networkClosedElsewhere } from "../domain/network/network-connector.js";
 import { directAddressProblem, networkLocalOf, NetworkInstallationStore, RenewedElsewhere, type AccountFetch } from "../domain/network/network-installations.js";
 import { listNetworkPeers, noteEndedBindingRequests, originateNetworkRequest } from "../domain/network/network-requests.js";
+import { networkInstructionsState } from "../domain/network/network-instructions.js";
 import type { HubConnect } from "../domain/network/hub-client.js";
 import type { QueueRepository } from "../domain/queue-repository.js";
 import { getSelfHostId } from "../domain/hosts/fanout-contract.js";
@@ -70,8 +71,9 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
       const named = networkLocalOf(db(c), b.nodeId);
       return named.ok ? null : named.message;
     };
+    // Where each binding's standing instructions stand (network-instructions.ts): given isn't read.
     const bindings = store(c).list().map((b) => ({ ...b, closedElsewhere: networkClosedElsewhere(db(c), b.id), accountRemoval: enrolled.removalOf(b),
-      network: enrolled.networkOf(b), held: held(b) }));
+      network: enrolled.networkOf(b), held: held(b), instructions: networkInstructionsState(db(c), b) }));
     return c.json({ bindings, installations: enrolled.list(), connector: connector?.snapshot() ?? null, inventory: inventory?.status() ?? null });
   });
 
