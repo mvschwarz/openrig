@@ -222,6 +222,11 @@ export function nowLine(el, /** @type {any} */ a, /** @type {any} */ ctx, /** @t
     // chip and the Terminal banner follow (onState), instead of saying 'waiting' after the person answered.
     let moved = false;
     for (const k of /** @type {const} */ (["state", "activity", "lastActivity"])) if (x[k] !== undefined && (k === "state" ? a.state : a.about?.[k]) !== x[k]) { if (k === "state") a.state = x[k]; else if (a.about) a.about[k] = x[k]; moved = true; }
+    // And its usage limit (null: none now), so the page's note follows a limit reached or over while it's open.
+    if (x.usageLimit !== undefined && a.about && JSON.stringify(a.about.usageLimit ?? null) !== JSON.stringify(x.usageLimit)) {
+      if (x.usageLimit) a.about.usageLimit = x.usageLimit; else delete a.about.usageLimit;
+      moved = true;
+    }
     if (moved) onState?.();
     if (x.chat?.cursor) cursor = x.chat.cursor;
     // What it's doing for the person (saysOf: never its upkeep, a notice's answer or queue bookkeeping); a read with only upkeep keeps the line.

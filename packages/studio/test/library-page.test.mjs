@@ -30,6 +30,20 @@ test("the progress line while reading, 'starting' before, nothing once read; nev
   assert.match(toHtml(firstLookTpl(null)), /No missions yet\./, "a status with other words still says something");
 });
 
+test("'Your Operator is starting' shows only on the empty first look, never next to projects already filed", () => {
+  assert.match(toHtml(firstLookTpl({ notStarted: true })), /Your Operator is starting/);
+  assert.equal(toHtml(progressTpl({ notStarted: true })), "", "over filed projects: no starting line");
+  assert.equal(progressWords({ notStarted: true }, { firstLook: false }), "");
+  assert.match(toHtml(progressTpl({ read: 3, total: 48, reading: true })), /3 of 48 so far/, "the reading line still shows over projects");
+  let out = ""; const draw = (_el, t) => { out = toHtml(t); };
+  const lib = { status: { notStarted: true }, projects: [{ id: "deck", title: "Mission — Client deck" }], name: "Claude work" };
+  libraryHome({}, { project: "mine" }, { items: [] }, { ok: true, title: "Claude work", library: lib, missions: [{ id: "deck", ok: true, title: "Mission — Client deck", workshape: "sdlc", slices: [] }] }, ctx, draw);
+  assert.match(out, /<b>Client deck<\/b>/); assert.doesNotMatch(out, /Your Operator is starting/, "the library's page with a project filed");
+  libraryMission({}, { mission: "deck", project: "mine" }, { items: [] }, { ok: true, mission: { id: "deck", folderKey: "deck", project: "mine", title: "Mission — Client deck", library: lib },
+    slices: [], items: [] }, ctx, draw);
+  assert.match(out, /Client deck/); assert.doesNotMatch(out, /Your Operator is starting/, "a project's own page");
+});
+
 test("titles and counts as the person reads them", () => {
   assert.equal(plainTitle("Mission — Client deck"), "Client deck");
   assert.equal(plainTitle("Slice 01 — Slides"), "Slides");

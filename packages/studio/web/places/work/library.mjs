@@ -46,8 +46,9 @@ export const LWORDS = Object.freeze({
   undone: "Undone. Nothing was sent.",
   again: "Try again",
   sending: "Sending…",
-  session: { kind: "Code session", more: "Show more", copy: "Copy the session's path", copied: "Copied", notCopied: "Couldn't copy", you: "You", claude: "Claude", cited: "The cited part",
-    unread: "This session can't be read right now.", none: "Nothing in this part of the session is shown here: no messages from you or Claude." },
+  session: { kind: "Code session", more: "Show more", copy: "Copy the session's path", copied: "Copied", notCopied: "Couldn't copy", you: "You", claude: "Claude", codex: "Codex", cited: "The cited part",
+    unread: "This session can't be read right now.", none: "Nothing in this part of the session is shown here: no messages from you or Claude.",
+    noneCodex: "Nothing in this part of the session is shown here: no messages from you or Codex." },
 });
 export const SECTIONS = /** @type {const} */ (["done", "open", "next"]);
 /** A mission's or thread's title as the person reads it: the scaffold's "Mission — " or "Slice 01 — " prefix isn't theirs. */
@@ -55,21 +56,24 @@ export const plainTitle = (/** @type {unknown} */ t) => (typeof t === "string" ?
 const day = (/** @type {unknown} */ iso) => { const t = Date.parse(String(iso ?? "")); return Number.isFinite(t) ? new Date(t).toLocaleDateString(undefined, { month: "short", day: "numeric" }) : ""; };
 
 // ---- The progress line, and the first look ----
-/** The first-pass line while reading is still going, or nothing. @param {any} status SOURCES.md's (server sourcesStatus) */
-export function progressWords(status) {
-  if (status?.notStarted) return LWORDS.starting;
+/** The first-pass line while reading is still going, or nothing. "Your Operator is starting" only on the empty first look (firstLook): next
+ *  to projects already filed it isn't true of what the person sees. @param {any} status SOURCES.md's (server sourcesStatus)
+ *  @param {{ firstLook?: boolean }} [o] */
+export function progressWords(status, { firstLook = true } = {}) {
+  if (status?.notStarted) return firstLook ? LWORDS.starting : "";
   if (status?.reading && Number.isFinite(status.read) && Number.isFinite(status.total)) return LWORDS.reading(status.read, status.total);
   return "";
 }
 /** The offer to add Claude chats, quietly, under the progress line (or where it would be): only with a project, and only while the
  *  server says this machine has no network connection. @param {any} lib the page's library @param {boolean} hasProject */
 export const chatsTpl = (lib, hasProject) => (hasProject && lib?.offerChats === true ? html`<p class="lib-offer" data-chats-offer>${LWORDS.chats}</p>` : nothing);
-export const progressTpl = (/** @type {any} */ status) => { const w = progressWords(status);
+/** The progress line over filed projects, or over the empty first look (firstLook). @param {any} status @param {{ firstLook?: boolean }} [o] */
+export const progressTpl = (/** @type {any} */ status, { firstLook = false } = {}) => { const w = progressWords(status, { firstLook });
   return w ? html`<p class="lib-progress" role="status"><span class="or-dot waiting" aria-hidden="true"></span><span>${w}</span></p>` : nothing; };
 /** Before any project exists: the progress line and one plain sentence, never an empty page. @param {any} status */
 export function firstLookTpl(status) {
-  if (status?.notStarted) return progressTpl(status);   // its own words already say the projects are coming
-  return html`${progressTpl(status)}<p class="v2-none lib-first">${status?.reading ? LWORDS.soon : LWORDS.none}</p>`;
+  if (status?.notStarted) return progressTpl(status, { firstLook: true });   // its own words already say the projects are coming
+  return html`${progressTpl(status, { firstLook: true })}<p class="v2-none lib-first">${status?.reading ? LWORDS.soon : LWORDS.none}</p>`;
 }
 /** "3 open · 1 next · 2 done" over a project's threads (the project list's counts), or "". @param {any[]} slices */
 export function countsWords(slices) {
@@ -292,14 +296,15 @@ export function libraryThread(el, r, d, plan, ctx, draw) {
 export function sessionModel(a) {
   if (!a || a.ok === false) return { ok: false, why: a?.why ?? LWORDS.session.unread, title: "" };
   const title = [a.folder, day(a.at)].filter(Boolean).join(" · ");
-  return { ok: true, title, path: typeof a.path === "string" ? a.path : "", more: a.more === true,
-    messages: (Array.isArray(a.messages) ? a.messages : []).map((x) => ({ who: x.who === "you" ? LWORDS.session.you : LWORDS.session.claude, mine: x.who === "you", text: String(x.text ?? ""), cited: x.cited === true, when: day(x.at) })) };
+  const codex = a.runtime === "codex", agent = codex ? LWORDS.session.codex : LWORDS.session.claude;
+  return { ok: true, title, path: typeof a.path === "string" ? a.path : "", more: a.more === true, none: codex ? LWORDS.session.noneCodex : LWORDS.session.none,
+    messages: (Array.isArray(a.messages) ? a.messages : []).map((x) => ({ who: x.who === "you" ? LWORDS.session.you : agent, mine: x.who === "you", text: String(x.text ?? ""), cited: x.cited === true, when: day(x.at) })) };
 }
 /** The drawer: the messages; "Show more" under the last one whenever the read was cut; then "Copy the session's path", a button that reads
  *  "Copied" for a moment after a click. @param {any} v sessionModel's @param {() => void} more @param {{ busy?: boolean, copy?: () => void, copied?: string }} [o] */
 export const sessionTpl = (v, more, { busy = false, copy = () => {}, copied = "" } = {}) => !v.ok ? html`<div class="lib-sess"><p class="muted">${v.why}</p></div>`
   : html`<div class="lib-sess">${v.messages.length ? html`<ol class="lib-msgs">${v.messages.map((x) => html`<li class=${`lib-msg ${x.mine ? "you" : "claude"}${x.cited ? " cited" : ""}`} ?data-cited=${x.cited}><span class="lib-who">${x.who}${
-      x.cited ? html`<span class="or-sr"> · ${LWORDS.session.cited}</span>` : nothing}</span><div class="lib-say">${x.text}</div></li>`)}</ol>` : html`<p class="muted">${LWORDS.session.none}</p>`}${
+      x.cited ? html`<span class="or-sr"> · ${LWORDS.session.cited}</span>` : nothing}</span><div class="lib-say">${x.text}</div></li>`)}</ol>` : html`<p class="muted">${v.none ?? LWORDS.session.none}</p>`}${
     v.more ? html`<p class="lib-sessline"><button class="or-link lib-linkbtn" type="button" data-more ?disabled=${busy} @click=${more}>${LWORDS.session.more}</button></p>` : nothing}${
     v.path ? html`<p class="lib-sessline"><button class="or-link lib-linkbtn" type="button" data-copy-path aria-live="polite" @click=${copy}>${copied || LWORDS.session.copy}</button></p>` : nothing}</div>`;
 /** "Copied" (or "Couldn't copy") stays this long on the button, then its words come back. */

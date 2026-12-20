@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { sessionFile, readExchange, createLibrary, WINDOW, NOT_OPENED, humanText, assistantText } from "../server/places/library.mjs";
+import { sessionFile, readExchange, createLibrary, WINDOW, NOT_OPENED, humanText, assistantText, codexHumanText } from "../server/places/library.mjs";
 import { sessionModel, sessionTpl } from "../web/places/work/library.mjs";
 import { toHtml } from "./browser/tpl-string.mjs";
 
@@ -185,4 +185,209 @@ test("the file read is the file checked: a different file swapped in at that pat
   const x = await readExchange(f);
   assert.equal(x.ok, false); assert.equal(x.why, NOT_OPENED.why);
   assert.equal((await readExchange(await sessionFile(`${s.file}#${s.offsets[6]}`, s.root))).ok, true, "checked afresh, it opens");
+});
+
+// ---- Codex sessions: rollout files under $CODEX_HOME/sessions/YYYY/MM/DD/ open in the same drawer, with the same bounds ----
+const cx = (n, type, payload) => ({ timestamp: at(n), type, payload });
+const cxYou = (text, n) => cx(n, "response_item", { type: "message", role: "user", content: [{ type: "input_text", text }] });
+/** Codex's own context as a rollout writes it: a user message whose block is labelled as that context (content_item_kinds). */
+const cxContext = (text, kind, n) => cx(n, "response_item", { type: "message", role: "user", content: [{ type: "input_text", text }],
+  internal_chat_message_metadata_passthrough: { content_item_kinds: [kind] } });
+const cxSaid = (text, n) => cx(n, "response_item", { type: "message", role: "assistant", content: [{ type: "output_text", text }] });
+const CODEX_RECORDS = [
+  cx(0, "session_meta", { id: "s1", cwd: "/work/app" }),
+  cxContext("# AGENTS.md instructions for /work/app\n\n<INSTRUCTIONS>CONTEXT NEVER SHOWS</INSTRUCTIONS>", "agents_md.instructions", 0),
+  cxContext("<environment_context>\n  <cwd>/work/app</cwd>\n</environment_context>", "environments.environment_context", 0),
+  cx(1, "turn_context", { cwd: "/work/app" }),
+  cxYou("Add a dark mode", 1),
+  cx(1, "event_msg", { type: "user_message", message: "Add a dark mode" }),
+  cx(2, "response_item", { type: "reasoning", summary: [{ type: "summary_text", text: "REASONING NEVER SHOWS" }] }),
+  cx(3, "response_item", { type: "function_call", name: "shell", arguments: "{\"command\":\"TOOL CALL NEVER SHOWS\"}", call_id: "c1" }),
+  cx(4, "response_item", { type: "function_call_output", call_id: "c1", output: "TOOL OUTPUT NEVER SHOWS" }),
+  cxSaid("Dark mode is on the settings page.", 5),
+  cx(5, "event_msg", { type: "agent_message", message: "Dark mode is on the settings page." }),
+  cxSaid("I also kept the light theme as the default.", 6),
+  cxYou("Make it follow the system", 7),
+  cxSaid("It follows the system setting now.", 8),
+];
+/** A Codex sessions folder with one rollout file in its dated layout; each record's byte offset. */
+function codexSessionsDir(records = CODEX_RECORDS) {
+  const root = tmp("codex-sessions-"), day = path.join(root, "2026", "12", "09"); fs.mkdirSync(day, { recursive: true });
+  const file = path.join(day, "rollout-2026-12-09T10-00-00-0001.jsonl"), offsets = []; let text = "";
+  for (const r of records) { offsets.push(Buffer.byteLength(text)); text += JSON.stringify(r) + "\n"; }
+  fs.writeFileSync(file, text);
+  return { root, file, offsets, size: Buffer.byteLength(text) };
+}
+
+test("a Codex session opens: the person's words and Codex's, never its context, reasoning, tool calls or repeated events", async () => {
+  const c = codexSessionsDir(), claude = sessions();
+  const f = await sessionFile(`${c.file}#${c.offsets[4]}`, claude.root, c.root);
+  assert.ok("file" in f, f.why); assert.equal(f.kind, "codex");
+  const x = await readExchange(f);
+  assert.equal(x.ok, true); assert.equal(x.runtime, "codex");
+  assert.deepEqual(x.messages.map((m) => [m.who, m.text, !!m.cited]), [
+    ["you", "Add a dark mode", true],
+    ["codex", "Dark mode is on the settings page.\n\nI also kept the light theme as the default.", false],
+    ["you", "Make it follow the system", false], ["codex", "It follows the system setting now.", false]]);
+  assert.equal(x.folder, "/work/app");
+  assert.equal(x.at, at(1));
+  const all = JSON.stringify(x);
+  for (const never of ["CONTEXT NEVER", "environment_context", "REASONING", "TOOL CALL", "TOOL OUTPUT"]) assert.ok(!all.includes(never), never);
+  // Its dated place relative to the Codex folder opens too; the drawer names Codex, not Claude.
+  assert.ok("file" in (await sessionFile(`2026/12/09/${path.basename(c.file)}#0`, claude.root, c.root)));
+  const v = sessionModel(x);
+  assert.deepEqual(v.messages.map((m) => m.who), ["You", "Codex", "You", "Codex"]);
+  assert.match(toHtml(sessionTpl(sessionModel({ ...x, messages: [] }), () => {})), /from you or Codex/);
+});
+
+test("the Codex path guard: only a rollout file in its dated layout, by real path under the Codex folder; ../ and links out refused", async () => {
+  const c = codexSessionsDir(), claude = sessions(), outside = tmp("elsewhere-");
+  const refused = async (ref) => { const r = await sessionFile(ref, claude.root, c.root); assert.ok(!("file" in r), `${ref} was opened`); assert.deepEqual(r, { why: NOT_OPENED.why }); };
+  await refused(`2026/12/09/../../../${path.basename(outside)}/rollout-x.jsonl#0`);
+  await refused(`${path.join(c.root, "2026", "12", "09", "..", "..", "..", "..", path.basename(outside), "rollout-x.jsonl")}#0`);
+  const secret = path.join(outside, "rollout-secret.jsonl"); fs.writeFileSync(secret, JSON.stringify(cxYou("not yours to read", 0)) + "\n");
+  await refused(`${secret}#0`);
+  fs.symlinkSync(secret, path.join(c.root, "2026", "12", "09", "rollout-link-out.jsonl"));
+  await refused(`${path.join(c.root, "2026", "12", "09", "rollout-link-out.jsonl")}#0`);
+  fs.writeFileSync(path.join(c.root, "notes.jsonl"), "{}\n");   // not a rollout file, not in the dated layout
+  await refused(`${path.join(c.root, "notes.jsonl")}#0`);
+  fs.writeFileSync(path.join(c.root, "2026", "12", "09", "other.jsonl"), "{}\n");
+  await refused(`${path.join(c.root, "2026", "12", "09", "other.jsonl")}#0`);
+  // And the HTTP route answers it the same way, with the one refusal for everything outside.
+  const handler = createLibrary({ claudeRoot: () => claude.root, codexRoot: () => c.root });
+  const ok = await call(handler, { p: "/session", q: `ref=${encodeURIComponent(`${c.file}#${c.offsets[4]}`)}` });
+  assert.equal(ok.code, 200); assert.equal(ok.body.messages.find((m) => m.cited)?.text, "Add a dark mode");
+  const no = await call(handler, { p: "/session", q: `ref=${encodeURIComponent(`${secret}#0`)}` });
+  assert.deepEqual([no.code, no.body.why], [NOT_OPENED.status, NOT_OPENED.why]);
+});
+
+test("a Claude session reads exactly as before with a Codex folder beside it", async () => {
+  const c = codexSessionsDir(), s = sessions();
+  const withCodex = await readExchange(await sessionFile(`${s.file}#${s.offsets[6]}`, s.root, c.root));
+  const alone = await readExchange(await sessionFile(`${s.file}#${s.offsets[6]}`, s.root, ""));
+  assert.deepEqual(withCodex, alone);
+  assert.equal(withCodex.runtime, undefined);
+  assert.equal(withCodex.messages.find((m) => m.cited)?.text, "Second ask, the cited one");
+  assert.deepEqual(sessionModel(withCodex).messages.map((m) => m.who).slice(0, 2), ["You", "Claude"]);
+});
+
+// Codex can send its context and the person's own words as blocks of one user message: only the context's blocks are left out (labelled
+// by the record, or starting as the context does), so the person's words still show.
+test("a Codex user message with Codex's context and the person's words keeps their words, block by block", () => {
+  const msg = (content, kinds) => ({ timestamp: at(0), type: "response_item", payload: { type: "message", role: "user", content,
+    ...(kinds ? { internal_chat_message_metadata_passthrough: { content_item_kinds: kinds } } : {}) } });
+  const block = (text) => ({ type: "input_text", text });
+  const env = block("<environment_context>\n  <cwd>/work/app</cwd>\n</environment_context>"), agents = block("# AGENTS.md instructions for /work/app\n\nCONTEXT");
+  assert.equal(codexHumanText(msg([agents, env, block("Add a dark mode")], ["agents_md.instructions", "environments.environment_context", "user_input"])), "Add a dark mode", "by its labels");
+  assert.equal(codexHumanText(msg([agents, env, block("Add a dark mode")])), `${agents.text}\n${env.text}\nAdd a dark mode`, "no labels: its origin isn't shown, so all of it is kept (Core's rule)");
+  assert.equal(codexHumanText(msg([block("PROJECT NOTES"), block("Add a dark mode")], ["agents_md.instructions", "user_input"])), "Add a dark mode", "by its label");
+  assert.equal(codexHumanText(msg([agents, env], ["agents_md.instructions", "environments.environment_context"])), null, "only labelled context: nothing");
+  assert.equal(codexHumanText(msg([block("Add a dark mode"), block("and keep light as default")])), "Add a dark mode\nand keep light as default");
+  assert.equal(codexHumanText(msg([env, block("From: a@b\nTo: c@d\nwork")], ["environments.environment_context", "user_input"])), null, "OpenRig's delivery, after labelled context, still never shows");
+  // A person's own block that quotes Codex's tags is theirs: kept where the label says so, and where an unlabelled record has it after their words.
+  const quote = "Why does my <environment_context> block show twice?";
+  assert.equal(codexHumanText(msg([block(quote)], ["user_input"])), quote, "labelled theirs: kept, even starting with the tag");
+  assert.equal(codexHumanText(msg([block("Look at this:"), block("<environment_context>\n  <cwd>/x</cwd>\n</environment_context>")])),
+    "Look at this:\n<environment_context>\n  <cwd>/x</cwd>\n</environment_context>", "unlabelled, after their words: kept");
+  assert.equal(codexHumanText(msg([block(quote)])), quote, "unlabelled, starting with the tag: kept");
+  assert.equal(codexHumanText(msg([block(quote)], ["environments.environment_context", "user_input"])), quote, "labels that don't match the blocks show no origin: kept");
+});
+
+// A Codex session's folder is where its session_meta or a turn_context says, never another record's cwd (a tool call's, say).
+test("a Codex session's folder comes from its session_meta or turn_context only", async () => {
+  const records = [
+    cx(0, "response_item", { type: "function_call_output", call_id: "c0", output: "x", cwd: "/elsewhere/tool" }),
+    cxYou("Add a dark mode", 1),
+    cx(1, "turn_context", { cwd: "/work/app" }),
+    cxSaid("Done.", 2),
+  ];
+  const c = codexSessionsDir(records), claude = sessions();
+  const x = await readExchange(await sessionFile(`${c.file}#${c.offsets[1]}`, claude.root, c.root));
+  assert.equal(x.ok, true); assert.equal(x.folder, "/work/app");
+  const none = codexSessionsDir([records[0], records[1], records[3]]);
+  assert.equal((await readExchange(await sessionFile(`${none.file}#${none.offsets[1]}`, claude.root, none.root))).folder, null, "no session_meta or turn_context: no folder");
+});
+
+// A cited reply whose session moved to another folder at the next turn: its drawer named the later turn's folder (that turn's
+// turn_context came first in the read forward from the cited byte). The cited turn's own folder is the nearest record at or before it,
+// or one later within the cited turn itself (Codex writes a turn's turn_context after the person's message).
+test("a Codex drawer names the cited turn's folder, not a later turn's", async () => {
+  const records = [
+    cx(0, "session_meta", { cwd: "/work/a" }),
+    cxYou("Add a dark mode", 1),
+    cx(1, "turn_context", { cwd: "/work/a" }),
+    cxSaid("Done in A.", 2),
+    cxYou("Now the other project", 3),
+    cx(3, "turn_context", { cwd: "/work/b" }),
+    cxSaid("Done in B.", 4),
+  ];
+  const c = codexSessionsDir(records), claude = sessions();
+  const read = async (i) => readExchange(await sessionFile(`${c.file}#${c.offsets[i]}`, claude.root, c.root));
+  assert.equal((await read(3)).folder, "/work/a", "the reply in A: A, though B's turn_context follows in the read");
+  assert.equal((await read(1)).folder, "/work/a", "the person's message in A");
+  assert.equal((await read(4)).folder, "/work/b", "the message that starts B's turn: its own turn_context, just after it");
+  assert.equal((await read(6)).folder, "/work/b", "the reply in B");
+});
+
+// An image the person sent alone shows no words, and it's still their turn: the next turn's folder never names the cited one's, and the
+// replies either side of it stay two messages (review: the forward folder search and the fold looked only for words).
+test("a Codex image-only prompt still ends the cited turn: its folder stays the cited turn's, and the replies around it don't join", async () => {
+  const imageOnly = (n) => ({ timestamp: at(n), type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_image", image_url: "data:image/png;base64,AAAA" }] } });
+  const records = [
+    cx(0, "session_meta", { cwd: "/work/a" }),
+    cxYou("Add a dark mode", 1),
+    cx(1, "turn_context", { cwd: "/work/a" }),
+    cxSaid("Done in A.", 2),
+    imageOnly(3),
+    cx(3, "turn_context", { cwd: "/work/b" }),
+    cxSaid("Done in B.", 4),
+  ];
+  const c = codexSessionsDir(records), claude = sessions();
+  const x = await readExchange(await sessionFile(`${c.file}#${c.offsets[3]}`, claude.root, c.root));
+  assert.equal(x.folder, "/work/a", "the reply in A: A, though B's turn_context follows the image");
+  assert.deepEqual(x.messages.map((m) => [m.who, m.text, !!m.cited]), [["you", "Add a dark mode", false], ["codex", "Done in A.", true], ["codex", "Done in B.", false]],
+    "two replies, never one: the image's turn sits between them, showing nothing");
+  // Citing the later reply: the image's turn is in the read before the cited byte, and the two reads' replies still stay apart.
+  const y = await readExchange(await sessionFile(`${c.file}#${c.offsets[6]}`, claude.root, c.root));
+  assert.equal(y.folder, "/work/b", "the reply in B: B");
+  assert.deepEqual(y.messages.map((m) => [m.who, m.text, !!m.cited]), [["you", "Add a dark mode", false], ["codex", "Done in A.", false], ["codex", "Done in B.", true]],
+    "only B is cited, and A stays its own message");
+  // Citing the image's own record: the read after it starts with that turn, and nothing before it joins what follows.
+  const z = await readExchange(await sessionFile(`${c.file}#${c.offsets[4]}`, claude.root, c.root));
+  assert.deepEqual(z.messages.map((m) => [m.who, m.text]), [["you", "Add a dark mode"], ["codex", "Done in A."], ["codex", "Done in B."]]);
+});
+
+// An image beside a text block that's only whitespace showed no words and wasn't a turn either (its text " " read as words), so the
+// replies on either side of it merged into one. Whitespace is no words: it's an image-only turn.
+test("control: a Codex image beside whitespace-only text is still the person's turn: the replies around it stay apart", async () => {
+  const imageBlank = (n) => ({ timestamp: at(n), type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "  \n " }, { type: "input_image", image_url: "data:image/png;base64,AAAA" }] } });
+  const records = [
+    cx(0, "session_meta", { cwd: "/work/a" }),
+    cxYou("Add a dark mode", 1),
+    cx(1, "turn_context", { cwd: "/work/a" }),
+    cxSaid("Done in A.", 2),
+    imageBlank(3),
+    cx(3, "turn_context", { cwd: "/work/b" }),
+    cxSaid("Done in B.", 4),
+  ];
+  const c = codexSessionsDir(records), claude = sessions();
+  const x = await readExchange(await sessionFile(`${c.file}#${c.offsets[3]}`, claude.root, c.root));
+  assert.deepEqual(x.messages.map((m) => [m.who, m.text, !!m.cited]), [["you", "Add a dark mode", false], ["codex", "Done in A.", true], ["codex", "Done in B.", false]],
+    "two replies, never one");
+  assert.equal(x.folder, "/work/a");
+});
+
+// A Codex prompt with an image and words was left out of the drawer entirely (only an all-text message was read): the replies either
+// side merged into one, and a cited prompt marked the next reply. Its words are kept; the image isn't shown.
+test("a Codex prompt with an image keeps the person's words; one with only an image shows nothing", async () => {
+  const mixed = (kinds) => ({ timestamp: at(1), type: "response_item", payload: { type: "message", role: "user",
+    content: [{ type: "input_image", image_url: "data:image/png;base64,AAAA" }, { type: "input_text", text: "Make it look like this" }],
+    ...(kinds ? { internal_chat_message_metadata_passthrough: { content_item_kinds: kinds } } : {}) } });
+  assert.equal(codexHumanText(mixed()), "Make it look like this");
+  assert.equal(codexHumanText(mixed(["user_input", "user_input"])), "Make it look like this", "labelled, one label per block");
+  assert.equal(codexHumanText({ ...mixed(), payload: { ...mixed().payload, content: [{ type: "input_image", image_url: "x" }] } }), null, "only an image: no words to show");
+  const records = [cx(0, "session_meta", { cwd: "/work/a" }), cxSaid("Send me a picture.", 0), mixed(), cxSaid("Got it.", 2)];
+  const c = codexSessionsDir(records), claude = sessions();
+  const x = await readExchange(await sessionFile(`${c.file}#${c.offsets[2]}`, claude.root, c.root));
+  assert.deepEqual(x.messages.map((m) => [m.who, m.text, !!m.cited]), [["codex", "Send me a picture.", false], ["you", "Make it look like this", true], ["codex", "Got it.", false]]);
 });
