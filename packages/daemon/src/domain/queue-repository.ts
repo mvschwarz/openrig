@@ -186,6 +186,15 @@ const owedHeldSenderNoticesSql = (from: string) => `SELECT rowid, outbox_id, des
 /** A page of owed held-sender notices after a (ts_dispatched, rowid) cursor, oldest first. Left to choose, SQLite picks the
  *  delivery-state index over the partial one, so INDEXED BY holds it there. */
 export const OWED_HELD_SENDER_NOTICES_SQL = owedHeldSenderNoticesSql(`outbox_entries INDEXED BY ${OWED_HELD_SENDER_NOTICE_INDEX}`);
+/** Owed wake intents: byte-identical to idx_outbox_entries_owed_wake_intent's WHERE (migration 238). 12 is the length of
+ *  WAKE_INTENT_PREFIX (a test pins both). */
+export const OWED_WAKE_INTENT_ROWS = "substr(outbox_id, 1, 12) = 'wake-intent-' AND delivery_state IN ('pending','failed','indeterminate')";
+/** A returned result's other owed wake intents for one destination, in outbox_id order: the group claim's peers. Through
+ *  the partial index it reads only the destination's owed wake intents, not every entry ever sent to it. */
+export const WAKE_INTENT_GROUP_PEERS_SQL = `SELECT outbox_id FROM outbox_entries
+   WHERE ${OWED_WAKE_INTENT_ROWS} AND destination_session = ?
+     AND EXISTS (SELECT 1 FROM json_each(outbox_entries.tags) WHERE value = ?)
+   ORDER BY outbox_id`;
 /** The same page on a database migrated without 226 (a fixture that builds the outbox inline): same rows, unindexed. */
 const OWED_HELD_SENDER_NOTICES_UNINDEXED_SQL = owedHeldSenderNoticesSql("outbox_entries");
 const WAKE_NOT_RETAINED = "failed:wake not retained: ";
@@ -2740,10 +2749,7 @@ export class QueueRepository {
       };
       const firstOutcome = outcome(first);
       if (correlation) {
-        const peers = this.db.prepare(`SELECT outbox_id FROM outbox_entries
-          WHERE delivery_state IN ('pending','failed','indeterminate') AND destination_session = ? AND substr(outbox_id, 1, ?) = ?
-          AND EXISTS (SELECT 1 FROM json_each(outbox_entries.tags) WHERE value = ?)
-          ORDER BY outbox_id`).all(first.destinationSession, WAKE_INTENT_PREFIX.length, WAKE_INTENT_PREFIX, correlation) as Array<{ outbox_id: string }>;
+        const peers = this.db.prepare(WAKE_INTENT_GROUP_PEERS_SQL).all(first.destinationSession, correlation) as Array<{ outbox_id: string }>;
         for (const peer of peers) {
           const entry = this.outbox!.getById(peer.outbox_id)!;
           // Only a wake for the same recipient, as with a window's members below.
