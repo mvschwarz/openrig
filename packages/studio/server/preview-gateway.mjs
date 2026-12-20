@@ -4,7 +4,7 @@
 // hot reload, Next's /_next/webpack-hmr) to that preview's CURRENT loopback port, found by its worktree (previews.mjs).
 //
 // The boundary: the slot isn't Studio's origin, so Studio's session cookie and the daemon's tokens never reach the app; the
-// gateway forwards the app's own cookies on its own origin (a dev app keeps its own login) and never adds Studio's; it proxies a preview
+// gateway forwards only the cookies an app set (a dev app keeps its own login) and never Studio's or anything else the browser holds; it proxies a preview
 // id to 127.0.0.1:<that preview's port> and nothing else: no address is ever taken from a request. A slot that changed hands answers its
 // old cookie with "Open this from Studio", never the other preview. Stopped and removed previews get an honest page, never another one.
 import http from "node:http";
@@ -118,14 +118,19 @@ export function previewGateway({ slots = [], key, reg, live, studioOrigin = "", 
   // The names apps set HttpOnly (names only, never values), kept with the slots: such a name only ever reaches a browser tagged, so a PLAIN
   // cookie of that name was set by some page's script, and it reaches no preview (one worktree's script
   // setting "shed_session=…" for a signed-out other). Kept across restarts, so the guard holds before an app sets its cookie again.
+  // And the names apps set WITHOUT HttpOnly (names only): only those plain cookies ever reach an app. A preview runs code an agent wrote, so
+  // nothing the browser holds for this host that no app set (a door's own sign-in cookie on a shared host name, say) is passed on. A
+  // cookie a page sets only from script, never through the app's Set-Cookie, doesn't reach the app's server (a named limit).
   const namesFile = dataDir ? path.join(dataDir, "preview-cookie-names.json") : null;
-  const guarded = new Set((() => { try { const j = JSON.parse(fs.readFileSync(namesFile, "utf8")); return Array.isArray(j) ? j.filter((x) => typeof x === "string") : []; } catch { return []; } })());
+  const kept = (() => { try { const j = JSON.parse(fs.readFileSync(namesFile, "utf8")); return j && typeof j === "object" ? j : {}; } catch { return {}; } })();
+  const names = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === "string") : []);
+  const guarded = new Set(Array.isArray(kept) ? names(kept) : names(kept.httpOnly)), owned = new Set(Array.isArray(kept) ? [] : names(kept.plain));
   const guard = (line) => {
-    if (!/;\s*httponly\s*(?:;|$)/i.test(line)) return;
     const i = line.indexOf("="), name = i > 0 ? line.slice(0, i).trim() : "";
-    if (!name || guarded.has(name) || guarded.size >= 256) return;
-    guarded.add(name);
-    if (namesFile) try { fs.mkdirSync(dataDir, { recursive: true }); fs.writeFileSync(namesFile, JSON.stringify([...guarded]), { mode: 0o600 }); } catch { /* best effort */ }
+    const into = /;\s*httponly\s*(?:;|$)/i.test(line) ? guarded : owned;
+    if (!name || into.has(name) || into.size >= 256) return;
+    into.add(name);
+    if (namesFile) try { fs.mkdirSync(dataDir, { recursive: true }); fs.writeFileSync(namesFile, JSON.stringify({ httpOnly: [...guarded], plain: [...owned] }), { mode: 0o600 }); } catch { /* best effort */ }
   };
 
   function assign(id) {
@@ -172,7 +177,7 @@ export function previewGateway({ slots = [], key, reg, live, studioOrigin = "", 
       const i = p.indexOf("="), name = i > 0 ? p.slice(0, i) : p, value = i > 0 ? p.slice(i) : "";
       const pre = /^__(?:Host|Secure)-/.exec(name)?.[0] ?? "", core = name.slice(pre.length);
       const t = TAGGED.exec(core)?.[0];
-      if (!t) { if (!guarded.has(name)) plain.push([name, value]); continue; }   // a plain copy of an HttpOnly name: a page's script, never
+      if (!t) { if (!guarded.has(name) && owned.has(name)) plain.push([name, value]); continue; }   // only a plain name an app set; a plain copy of an HttpOnly name: a page's script, never
       if (t === tag) mine.set(pre + core.slice(t.length), value);   // this preview's: back to the app's own name
     }                                                                  // another preview's: never
     const out = [...[...mine].map(([n, v]) => `${n}${v}`), ...plain.filter(([n]) => !mine.has(n)).map(([n, v]) => `${n}${v}`)];

@@ -59,13 +59,19 @@ test("two worktrees open on two origins; each shows its own app; the app keeps i
   assert.notEqual(ea.o.origin, eb.o.origin, "two origins");
   assert.equal(ea.status, 303); assert.equal(ea.location, "/");
   assert.match(ea.cookie, /^openrig_preview_\d+=/, "the slot's own cookie, named by its port");
-  const ra = await fetch(`${ea.o.origin}/page`, { headers: { cookie: `${ea.cookie}; ${eb.cookie}; app_session=mine; __Host-studio_person=SECRET; studio_person=p1; studio_agent=abcdefghijklmnop`, "x-openrig-signin": "pass", authorization: "Bearer app-own" } });
+  // The app sets its own cookie first (app_session, on its first answer); only then does a cookie of that name pass back.
+  const first = await fetch(`${ea.o.origin}/start`, { headers: { cookie: `${ea.cookie}; app_session=early` } });
+  assert.equal(first.headers.get("set-cookie"), "app_session=keep; Path=/");
+  assert.equal(a.seen.find((x) => x.url === "/start").headers.cookie, undefined, "a cookie no app has set yet never passes");
+  // A door's own sign-in cookie on the shared host name, and Studio's desk cookies, never reach a preview's app: it runs code an agent wrote.
+  const ra = await fetch(`${ea.o.origin}/page`, { headers: { cookie: `${ea.cookie}; ${eb.cookie}; app_session=mine; door_pass=SIGNIN-SECRET; __Host-door=SIGNIN; __Host-studio_person=SECRET; studio_person=p1; studio_agent=abcdefghijklmnop`, "x-openrig-signin": "pass", authorization: "Bearer app-own" } });
   assert.equal(await ra.text(), "main /page");
   const rb = await fetch(`${eb.o.origin}/page`, { headers: { cookie: eb.cookie } });
   assert.equal(await rb.text(), "feature /page");
   const got = a.seen.find((x) => x.url === "/page").headers;
   assert.equal(got.host, `localhost:${a.port}`, "the dev server sees itself as the host (a framework's dev-origin check passes)");
-  assert.equal(got.cookie, "app_session=mine", "the app's own cookies pass; every slot's cookie and Studio's desk cookies (one jar per host on a desk) don't");
+  assert.equal(got.cookie, "app_session=mine", "only the cookies an app set pass; every slot's cookie, Studio's desk cookies and a door's sign-in cookie don't");
+  assert.ok(!String(got.cookie).includes("SIGNIN"), "the door's sign-in cookie never reaches the app");
   assert.ok(!String(got.cookie).includes("openrig_preview"), "the gateway's own cookie never reaches the app");
   assert.equal(got["x-openrig-signin"], undefined, "Studio's sign-in header never reaches the app");
   assert.equal(got.authorization, "Bearer app-own", "the app's own login passes");
@@ -496,7 +502,7 @@ test("one worktree's PAGE SCRIPT can't plant a session in another, under a compu
   assert.equal(await (await fetch(`${eb.o.origin}/`, { headers: { cookie: send() } })).text(), "signed in as b-user");
 });
 
-test("the guarded names survive a restart (kept with the slots, names only): a script's plain cookie stays out before any app signs in again", async (t) => {
+test("the kept names survive a restart (kept with the slots, names only): a plain copy of an app's HttpOnly name, or a cookie no app set, stays out", async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pv-names-")); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const port = await new Promise((r) => { const x = net.createServer(); x.listen(0, "127.0.0.1", () => { const p = x.address().port; x.close(() => r(p)); }); });
   const seen = []; const app = http.createServer((req, res) => { seen.push(req.headers.cookie ?? ""); if (req.url === "/login") { res.writeHead(200, { "set-cookie": "sid=v1; HttpOnly" }); return res.end(); } res.end("ok"); });
@@ -505,11 +511,11 @@ test("the guarded names survive a restart (kept with the slots, names only): a s
   let gw = mkgw(); let servers = gw.listen(); await new Promise((r) => setTimeout(r, 30));
   let e = await enter(gw, "shed/main"); await fetch(`${e.o.origin}/login`, { headers: { cookie: e.cookie } });
   servers.forEach((x) => { x.closeAllConnections(); x.close(); });
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, "preview-cookie-names.json"), "utf8")), ["sid"], "the name only, never its value");
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, "preview-cookie-names.json"), "utf8")), { httpOnly: ["sid"], plain: [] }, "the name only, never its value");
   gw = mkgw(); servers = gw.listen(); t.after(() => servers.forEach((x) => { x.closeAllConnections(); x.close(); })); await new Promise((r) => setTimeout(r, 30));
   e = await enter(gw, "shed/main");
   await fetch(`${e.o.origin}/`, { headers: { cookie: `${e.cookie}; sid=mallory; theme=dark` } });
-  assert.ok(!seen.at(-1).includes("sid=") && seen.at(-1).includes("theme=dark"), "after a restart: the plain copy is still kept out; an ordinary script cookie still passes");
+  assert.ok(!seen.at(-1).includes("sid=") && !seen.at(-1).includes("theme=dark"), "after a restart: the plain copy is still kept out, and a cookie no app set doesn't pass either");
 });
 
 test("another device: a slot answers at each of its origins (loopback, and the machine's Serve name); open picks the one the person can reach", async (t) => {
