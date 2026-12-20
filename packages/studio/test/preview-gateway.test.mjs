@@ -181,9 +181,9 @@ test("a slot that changed hands answers its old cookie with 'open from Studio', 
 test("slots: a configured list (exact origins), else four loopback slots beside a desk Studio; none for a Studio not marked desk without config", () => {
   assert.deepEqual(slotsOf({ previews: { slots: [{ port: 7524, origin: "https://p1.example.test" }, { port: 99, origin: "x" }] } }, { port: 7470, frontDoor: null }), [{ port: 7524, origin: "https://p1.example.test", origins: ["https://p1.example.test"] }]);
   // Core's shape: the loopback `origin` beside `origins` with the owner's Serve address.
-  assert.deepEqual(slotsOf({ previews: { slots: [{ port: 9481, origin: "http://127.0.0.1:9481", origins: ["http://127.0.0.1:9481", "https://machine.tail1.ts.net:9481", "javascript:x"] }] } }, { port: 9440, frontDoor: "desk" }),
-    [{ port: 9481, origin: "http://127.0.0.1:9481", origins: ["http://127.0.0.1:9481", "https://machine.tail1.ts.net:9481"] }]);
-  assert.deepEqual(slotsOf({ previews: { slots: [{ port: 9481, origins: ["https://machine.tail1.ts.net:9481"] }] } }, {})[0].origin, "https://machine.tail1.ts.net:9481", "origins alone works too");
+  assert.deepEqual(slotsOf({ previews: { slots: [{ port: 9481, origin: "http://127.0.0.1:9481", origins: ["http://127.0.0.1:9481", "https://machine.example.ts.net:9481", "javascript:x"] }] } }, { port: 9440, frontDoor: "desk" }),
+    [{ port: 9481, origin: "http://127.0.0.1:9481", origins: ["http://127.0.0.1:9481", "https://machine.example.ts.net:9481"] }]);
+  assert.deepEqual(slotsOf({ previews: { slots: [{ port: 9481, origins: ["https://machine.example.ts.net:9481"] }] } }, {})[0].origin, "https://machine.example.ts.net:9481", "origins alone works too");
   assert.deepEqual(slotsOf({}, { port: 9440, frontDoor: "desk" }).map((s) => s.origin), ["http://127.0.0.1:9481", "http://127.0.0.1:9482", "http://127.0.0.1:9483", "http://127.0.0.1:9484"]);
   assert.deepEqual(slotsOf({}, { port: 7470, frontDoor: null }), []);
 });
@@ -466,7 +466,7 @@ test("an app's logout without HttpOnly signs ITS worktree out; one preview's app
   assert.equal(await (await fetch(`${ea.o.origin}/`, { headers: { cookie: send() } })).text(), "signed in as a-user");
   keep(await fetch(`${ea.o.origin}/logout`, { headers: { cookie: send() } }));
   assert.equal(await (await fetch(`${ea.o.origin}/`, { headers: { cookie: send() } })).text(), "signed out", "the plain deletion reaches the tagged session");
-  // Fold 2: A's app sets a cookie under B's tag; it is tagged again as A's, so B's app never receives it.
+  // A's app sets a cookie under B's tag; it is tagged again as A's, so B's app never receives it.
   keep(await fetch(`${ea.o.origin}/plant`, { headers: { cookie: send() } }));
   assert.ok(!jar.has(`${tagB}session`), "the browser never holds a cookie under B's tag that A's app set");
   assert.equal(await (await fetch(`${eb.o.origin}/`, { headers: { cookie: send() } })).text(), "signed out", "B is not signed in as mallory");
@@ -521,16 +521,16 @@ test("the kept names survive a restart (kept with the slots, names only): a plai
 test("another device: a slot answers at each of its origins (loopback, and the machine's Serve name); open picks the one the person can reach", async (t) => {
   const a = await devServer(t, "main");
   const port = await new Promise((r) => { const x = net.createServer(); x.listen(0, "127.0.0.1", () => { const p = x.address().port; x.close(() => r(p)); }); });
-  const TS = `https://machine.tail1.ts.net:${port}`, LOOP = `http://127.0.0.1:${port}`;
+  const TS = `https://machine.example.ts.net:${port}`, LOOP = `http://127.0.0.1:${port}`;
   const slots = [{ port, origin: LOOP, origins: [LOOP, TS] }];
   const reg = { get: (id) => (id === "shed/main" ? { id, project: "shed", branch: "main", worktree: "/w/a" } : null) };
-  const gw = previewGateway({ slots, key: crypto.randomBytes(32), reg, live: async () => a.port, studioOrigin: "https://machine.tail1.ts.net", studioOrigins: ["https://machine.tail1.ts.net", "http://127.0.0.1:9440"] });
+  const gw = previewGateway({ slots, key: crypto.randomBytes(32), reg, live: async () => a.port, studioOrigin: "https://machine.example.ts.net", studioOrigins: ["https://machine.example.ts.net", "http://127.0.0.1:9440"] });
   const servers = gw.listen(); t.after(() => servers.forEach((x) => { x.closeAllConnections(); x.close(); }));
   await new Promise((r) => setTimeout(r, 30));
-  // From the other device (Studio reached at machine.tail1.ts.net): the Serve origin, a __Host- cookie, and the way back to THAT Studio.
-  const remote = gw.openUrl("shed/main", "/", { from: "machine.tail1.ts.net" });
+  // From the other device (Studio reached at machine.example.ts.net): the Serve origin, a __Host- cookie, and the way back to THAT Studio.
+  const remote = gw.openUrl("shed/main", "/", { from: "machine.example.ts.net" });
   assert.equal(remote.origin, TS); assert.ok(remote.to.startsWith(`${TS}/_openrig/preview-enter?`));
-  assert.ok(decodeURIComponent(remote.top).includes("back=https://machine.tail1.ts.net/apps/preview/shed/main"));
+  assert.ok(decodeURIComponent(remote.top).includes("back=https://machine.example.ts.net/apps/preview/shed/main"));
   // On the machine itself: loopback.
   assert.equal(gw.openUrl("shed/main", "/", { from: "127.0.0.1:9440" }).origin, LOOP);
   assert.equal(gw.openUrl("shed/main", "/", { from: "localhost:9440" }).origin, LOOP);
@@ -548,15 +548,15 @@ test("another device: a slot answers at each of its origins (loopback, and the m
 });
 
 test("another device: faceFor (same name; loopback for loopback; a slot's own https name; else not from here)", () => {
-  const desk = { origins: ["http://127.0.0.1:9481"] }, shared = { origins: ["http://127.0.0.1:9481", "https://machine.tail1.ts.net:9481"] }, named = { origins: ["https://p1.studio.example.test"] };
+  const desk = { origins: ["http://127.0.0.1:9481"] }, shared = { origins: ["http://127.0.0.1:9481", "https://machine.example.ts.net:9481"] }, named = { origins: ["https://p1.studio.example.test"] };
   assert.equal(faceFor(desk, "127.0.0.1:9440"), "http://127.0.0.1:9481");
-  assert.equal(faceFor(desk, "machine.tail1.ts.net"), null, "a desk preview not shared on the tailnet can't open from another device");
-  assert.equal(faceFor(shared, "machine.tail1.ts.net"), "https://machine.tail1.ts.net:9481");
+  assert.equal(faceFor(desk, "machine.example.ts.net"), null, "a desk preview not shared on the tailnet can't open from another device");
+  assert.equal(faceFor(shared, "machine.example.ts.net"), "https://machine.example.ts.net:9481");
   assert.equal(faceFor(shared, "[::1]:9440"), "http://127.0.0.1:9481");
   assert.equal(faceFor(named, "studio.example.test"), "https://p1.studio.example.test", "a slot with its own https name: that name");
   const gw = previewGateway({ slots: [{ port: 9481, origin: "http://127.0.0.1:9481" }], key: crypto.randomBytes(32), reg: { get: () => ({ project: "p", branch: "b" }) }, live: async () => null });
-  assert.deepEqual(gw.openUrl("p/b", "/", { from: "machine.tail1.ts.net" }), { why: "not_here" });
-  assert.equal(gw.reachableFrom("machine.tail1.ts.net"), false); assert.equal(gw.reachableFrom("127.0.0.1:9440"), true);
+  assert.deepEqual(gw.openUrl("p/b", "/", { from: "machine.example.ts.net" }), { why: "not_here" });
+  assert.equal(gw.reachableFrom("machine.example.ts.net"), false); assert.equal(gw.reachableFrom("127.0.0.1:9440"), true);
 });
 
 

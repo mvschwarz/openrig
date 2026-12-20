@@ -42,9 +42,9 @@ export const PWORDS = Object.freeze({
   group: "Previews", lede: "What your team is building, running now on this machine",
   running: "Running", stopped: "Stopped", removed: "Worktree removed",
   reload: "Reload", newTab: "Open in a new tab",
-  stoppedLine: "It isn’t running now. Start it again, then reload.",
-  removedLine: "Its worktree is gone, so there’s nothing to show. Ask your team for the current one.",
-  unknown: "This preview isn’t one Studio knows on this machine. It may have a different name now.",
+  stoppedLine: "It isn't running now. Start it again, then reload.",
+  removedLine: "Its worktree is gone, so there's nothing to show. Ask your team for the current one.",
+  unknown: "This preview isn't one Studio knows on this machine. It may have a different name now.",
   seeAll: "See your previews",
   // From another device: previews open only where they run until the person shares them on their tailnet.
   onlyHere: "Previews open only on the computer that runs them.",

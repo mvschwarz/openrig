@@ -16,9 +16,8 @@ export interface StudioEnvironment {
   port?: number;
   /** Extra https origins the UI accepts as Host and Origin, each exactly `https://host[:port]`. */
   origins: string[];
-  /** The UI's preview slot ports (1 to 8, each from 1024 to 65535, distinct and not the UI's own port): stable loopback listeners, one
-   *  per open preview, in place of the ones Core places beside the UI port. Absent, Core places them as without a file. */
-  /** The UI's preview slots: each a port, and optionally the https origin a preview on it is reached at (a door's own name for it, through
+  /** The UI's preview slots (1 to 8, distinct ports from 1024 to 65535, never the UI's own), in place of the ones Core places beside the
+   *  UI port: each a port, and optionally the https origin a preview on it is reached at (a door's own name for it, through
    *  its tunnel); without one, a slot opens at its loopback address or the owner's Serve address. */
   previews?: Array<{ port: number; origin?: string }>;
   /** Passed into the UI's config as the UI reads them (host.mjs accountLink, machinePageOf, network). Behind a door the shell

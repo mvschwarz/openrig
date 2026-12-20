@@ -3765,7 +3765,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   let stopNotify = () => {};
   const needsNotify = { start: () => { if (cfg.needsNotify === false || !coreNet || typeof net?.notifyOwner !== "function" || !cfg.dataDir) return;
     stopNotify = startNotify({ cfg, get: (p) => daemon(p), net, prompts: () => promptsOf((p) => daemon(p)) }); }, stop: () => stopNotify() };
-  // The preview slots' own listeners. REVIEW: they are NOT behind the door. A door admits requests to Studio's own origins; a slot is a
+  // The preview slots' own listeners. Note: they are NOT behind the door. A door admits requests to Studio's own origins; a slot is a
   // separate origin that serves the team's own app. What guards a slot instead: it serves nothing without
   // its own HttpOnly cookie, which it gives only for a 2-minute HMAC ticket bound to that slot and preview, and a ticket comes only from
   // /api/studio/previews/<id>/open, which IS behind the door. A slot also listens on 127.0.0.1 only. On top of that, the same Funnel

@@ -93,28 +93,28 @@ test("mounted: a desk Studio serves the list, and its page admits exactly the fo
 
 test("another device: from a tailnet name with previews not yet shared, the list and open say so and give the commands; shared, it opens there", async (t) => {
   const w = world(t);
-  const base = { port: 9440, frontDoor: "desk", roots: { work: w.root }, dataDir: w.data, origins: ["https://machine.tail1.ts.net"] };
+  const base = { port: 9440, frontDoor: "desk", roots: { work: w.root }, dataDir: w.data, origins: ["https://machine.example.ts.net"] };
   const svc = previewService(base, { listeners: w.listeners, git: w.git, everyMs: 0, key: crypto.randomBytes(32) });
   const at = (svc, p, host) => svc.route({ method: "GET", url: p, headers: { host } }, new URL(p, "http://x"));
-  const list = await at(svc, "/api/studio/previews", "machine.tail1.ts.net");
+  const list = await at(svc, "/api/studio/previews", "machine.example.ts.net");
   assert.equal(list.body.here.reachable, false);
   assert.deepEqual(list.body.here.share, [9481, 9482, 9483, 9484].map((p) => `tailscale serve --bg --https=${p} http://127.0.0.1:${p}`));
-  const o = await at(svc, "/api/studio/previews/shed-site/main/open", "machine.tail1.ts.net");
+  const o = await at(svc, "/api/studio/previews/shed-site/main/open", "machine.example.ts.net");
   assert.equal(o.status, 409); assert.equal(o.body.why, PREVIEW_API_WORDS.not_here); assert.equal(o.body.here.share.length, 4);
   assert.deepEqual((await at(svc, "/api/studio/previews", "127.0.0.1:9440")).body.here, { reachable: true }, "on the machine itself, nothing to share");
   assert.equal((await at(svc, "/api/studio/previews", "studio.example.com")).body.here.share, undefined, "commands only for a tailnet name");
   // Shared (Core wrote the Serve origins): it opens on the tailnet address.
-  const shared = previewService({ ...base, previews: { slots: [9481, 9482, 9483, 9484].map((p) => ({ port: p, origin: `http://127.0.0.1:${p}`, origins: [`http://127.0.0.1:${p}`, `https://machine.tail1.ts.net:${p}`] })) } },
+  const shared = previewService({ ...base, previews: { slots: [9481, 9482, 9483, 9484].map((p) => ({ port: p, origin: `http://127.0.0.1:${p}`, origins: [`http://127.0.0.1:${p}`, `https://machine.example.ts.net:${p}`] })) } },
     { listeners: w.listeners, git: w.git, everyMs: 0, key: crypto.randomBytes(32) });
-  const s2 = await at(shared, "/api/studio/previews/shed-site/main/open", "machine.tail1.ts.net");
-  assert.equal(s2.status, 200); assert.equal(s2.body.origin, "https://machine.tail1.ts.net:9481");
-  assert.deepEqual((await at(shared, "/api/studio/previews", "machine.tail1.ts.net")).body.here, { reachable: true });
+  const s2 = await at(shared, "/api/studio/previews/shed-site/main/open", "machine.example.ts.net");
+  assert.equal(s2.status, 200); assert.equal(s2.body.origin, "https://machine.example.ts.net:9481");
+  assert.deepEqual((await at(shared, "/api/studio/previews", "machine.example.ts.net")).body.here, { reachable: true });
 });
 
 test("another device: the page's frame-src admits every slot origin, the tailnet ones included", () => {
-  const cfg = { port: 9440, frontDoor: "desk", previews: { slots: [{ port: 9481, origin: "http://127.0.0.1:9481", origins: ["http://127.0.0.1:9481", "https://machine.tail1.ts.net:9481"] }] } };
+  const cfg = { port: 9440, frontDoor: "desk", previews: { slots: [{ port: 9481, origin: "http://127.0.0.1:9481", origins: ["http://127.0.0.1:9481", "https://machine.example.ts.net:9481"] }] } };
   const fs_ = pageSec(cfg)["content-security-policy"].match(/frame-src [^;]*/)[0];
-  assert.equal(fs_, "frame-src 'self' http://127.0.0.1:9481 https://machine.tail1.ts.net:9481");
+  assert.equal(fs_, "frame-src 'self' http://127.0.0.1:9481 https://machine.example.ts.net:9481");
 });
 
 
