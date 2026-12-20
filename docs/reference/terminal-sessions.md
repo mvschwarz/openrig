@@ -81,8 +81,11 @@ an SSH tile when the local tmux server is isolated: it runs
 which attaches with tmux once (`tmux attach -r` for a read-only tile). It
 doesn't follow a replaced session or a restarted tmux server; reopen the view.
 
-Herdr's local writable tiles and local read-only observers keep waiting when
-their seat is missing, including when Herdr restores before OpenRig starts.
+Herdr's local writable tiles and read-only tiles in every provider (Herdr,
+cmux, Rex and plain tmux) keep waiting when their seat is missing. This also
+applies to SSH read-only tiles using the shared tmux command; the isolated
+SSH attach path described above remains one-shot. A restored Herdr tile can
+therefore wait for OpenRig to start and its seat to return.
 Their retry interval grows to at most 30 seconds; it is not an expiry time.
 When a known seat returns, its managed identity must still match. A different
 identity ends the tile. Waiting never launches a seat, and closing the tile
@@ -114,8 +117,8 @@ which OpenRig doesn't change); without it the agent simply keeps its size, and a
 tile smaller than it shows the part around the cursor. Read-only tiles remain observers: they neither
 resize nor type into another seat. An ordinary tmux detach ends the writable
 tile without stopping the agent. A replacement with a different managed seat
-identity is not followed. If no replacement returns in time, or a
-session has no managed identity, reopen the rig view with
+identity is not followed. If a writable tile with the 30-second wait expires,
+or a session has no managed identity, reopen the rig view with
 `rig terminal open rig:<name> --window` (or your explicit provider). Views
 opened before this change must be closed and reopened to get this behavior.
 
