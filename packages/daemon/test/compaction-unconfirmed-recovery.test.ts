@@ -231,3 +231,27 @@ it('a restart while a newer attempt is still preparing keeps the older attempt\'
   for (let i = 0; i < 3; i++) await tick(restarted);
   expect(sequences(f)).toEqual({boundaries: 0, restores: 0, audits: 0});
 });
+
+// Red before: restart recovery checked only the newest attempt for a /compact, so it brought the older watch back beside a newest
+// attempt still preparing, although a /compact written in between had already ended that watch (as it does in memory).
+it('a restart keeps an older watch ended by a later attempt\'s /compact, while the newest attempt is still preparing', async () => {
+  const f = fixture(); const e = await ended(f);
+  const superseded = recordOf(e).attemptId;
+  // A later attempt writes its /compact, which ends the older watch, and its sequence goes.
+  f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT * 2);
+  await e.maybeAutoCompact(conv); completeMap(e); await e.maybeAutoCompact(conv);
+  expect(compacts(f)).toHaveLength(2);
+  report(f);
+  for (let i = 0; i < 6; i++) await tick(e);
+  expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
+  // The newest attempt is still preparing: its request is sent, and it has written no /compact.
+  f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT * 2);
+  e.rearmAutomaticThreshold(seat);
+  await e.maybeAutoCompact(conv);
+  expect(e.getPreparationState(seat)).toMatchObject({mode: 'automatic', status: 'waiting'});
+  const restarted = f.daemon(); await tick(restarted);
+  expect(restarted.getUnconfirmedCompaction(seat)?.attemptId).not.toBe(superseded);
+  report(f);
+  for (let i = 0; i < 6; i++) await tick(restarted);
+  expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
+});
