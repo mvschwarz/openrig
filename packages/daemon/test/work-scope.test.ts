@@ -1,0 +1,196 @@
+// Work lands in its place by default (work-scope.ts): a row created with no mission or slice of its own takes the scope of the row it
+// answers, else of its creator's unambiguous work in progress; explicit tags win; nothing is invented; the create says what it took.
+import { afterEach, describe, expect, it } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { Hono } from "hono";
+import { EventBus } from "../src/domain/event-bus.js";
+import { QueueRepository } from "../src/domain/queue-repository.js";
+import { inheritedScope, ownedServices, scopeOf } from "../src/domain/work-scope.js";
+import { renderQueueHandoffNudge } from "../src/domain/queue-nudge-text.js";
+import { queueRoutes } from "../src/routes/queue.js";
+import { trackJsonBodyParseErrors } from "../src/middleware/json-body-error.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
+
+const ME = "dev-build@starter", PEER = "dev-review@starter", ASKER = "orch-lead@starter";
+const closes: Array<() => void> = [];
+afterEach(() => { for (const close of closes.splice(0)) close(); });
+
+function fixture(settings: Record<string, string> = {}) {
+  const db = cloneAllMigrationsTestDb();
+  closes.push(() => db.close());
+  const bus = new EventBus(db);
+  const repo = new QueueRepository(db, bus, { validateRig: () => true });
+  const app = new Hono();
+  app.use("*", trackJsonBodyParseErrors);
+  const settingsStore = { resolveOne: (key: string) => ({ value: settings[key] ?? (key === "queue.scope" ? "remind" : "") }) };
+  app.use("*", async (c, next) => { c.set("eventBus" as never, bus); c.set("queueRepo" as never, repo); c.set("settingsStore" as never, settingsStore); await next(); });
+  app.route("/api/queue", queueRoutes());
+  /** A row handed to ME and claimed: my work in progress. */
+  const working = async (tags: string[]) => {
+    const r = await repo.create({ sourceSession: ASKER, destinationSession: ME, body: "Build it", tags, nudge: false });
+    repo.claim({ qitemId: r.qitemId, destinationSession: ME });
+    return r.qitemId;
+  };
+  /** ME creates a row through the real route, as `rig queue create` does. */
+  const create = async (body: Record<string, unknown> = {}, as = ME) => {
+    const res = await app.request("/api/queue/create", { method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": as },
+      body: JSON.stringify({ destinationSession: PEER, body: "Review it", nudge: false, ...body }) });
+    return { status: res.status, body: await res.json() as Record<string, any> };
+  };
+  return { db, repo, working, create };
+}
+
+describe("a row's scope", () => {
+  it("reads each of project, mission and slice once, and calls two of one a conflict", () => {
+    expect(scopeOf(["project:p", "mission:m", "slice:s", "x"])).toEqual({ project: "p", mission: "m", slice: "s" });
+    expect(scopeOf(["mission:a", "mission:b"])).toBe("conflict");
+    expect(scopeOf([])).toEqual({ project: null, mission: null, slice: null });
+  });
+});
+
+describe("a new row takes the scope of the work it continues", () => {
+  it("files a row its creator makes while working a scoped row, and says so", async () => {
+    const f = fixture();
+    const goal = await f.working(["project:shop", "mission:checkout", "slice:payments"]);
+    const r = await f.create();
+    expect(r.status).toBe(201);
+    expect(r.body.tags).toEqual(expect.arrayContaining(["project:shop", "mission:checkout", "slice:payments"]));
+    expect(r.body.scopeInherited).toEqual({ tags: ["project:shop", "mission:checkout", "slice:payments"], from: [goal], basis: "work" });
+    expect(r.body.advisories.find((a: any) => a.code === "scope_inherited")?.message).toBe(`Filed under checkout / payments (from ${goal}, the work in progress).`);
+    // queue.created says so too, so a reader tells a row filed by default from one filed later.
+    const ev = f.db.prepare("SELECT payload FROM events WHERE type = 'queue.created' ORDER BY seq DESC LIMIT 1").get() as { payload: string };
+    expect(JSON.parse(ev.payload).scopeInherited).toEqual({ tags: ["project:shop", "mission:checkout", "slice:payments"], from: [goal], basis: "work" });
+  });
+
+  it("explicit tags win: a mission or slice given means nothing is taken; a project given takes only work in that project", async () => {
+    const f = fixture();
+    await f.working(["project:shop", "mission:checkout", "slice:payments"]);
+    const own = await f.create({ tags: ["mission:docs"] });
+    expect(own.body.tags).toEqual(["mission:docs"]); expect(own.body.scopeInherited).toBeUndefined();
+    const same = await f.create({ tags: ["project:shop"] });
+    expect(same.body.tags).toEqual(["project:shop", "mission:checkout", "slice:payments"]);
+    const other = await f.create({ tags: ["project:blog"] });
+    expect(other.body.tags).toEqual(["project:blog"]);
+  });
+
+  it("invents nothing: no work in progress, or work that disagrees, leaves the row unfiled; a --no-scope reason too, kept on the row", async () => {
+    const f = fixture();
+    expect((await f.create()).body.scopeInherited).toBeUndefined();
+    await f.working(["mission:checkout", "slice:payments"]);
+    const none = await f.create({ noScope: "  a quick ping\nto say hello " });
+    expect(none.body.tags ?? []).toEqual([]);
+    expect(none.body.noScope).toBe("a quick ping to say hello");
+    const note = f.db.prepare("SELECT transition_note FROM queue_transitions WHERE qitem_id = ? ORDER BY rowid").all(none.body.qitemId) as Array<{ transition_note: string }>;
+    expect(note.map((n) => n.transition_note)).toContain("no scope: a quick ping to say hello");
+    const ev = f.db.prepare("SELECT payload FROM events WHERE type = 'queue.created' ORDER BY seq DESC LIMIT 1").get() as { payload: string };
+    expect(JSON.parse(ev.payload).noScope).toBe("a quick ping to say hello");
+    expect((await f.create({ noScope: "   " })).status).toBe(400);
+    await f.working(["mission:docs"]);
+    const r = await f.create();
+    expect(r.body.scopeInherited).toBeUndefined();
+    expect(r.body.tags ?? []).toEqual([]);
+  });
+
+  it("work in one mission but on two slices files under the mission only; unscoped work in progress doesn't block", async () => {
+    const f = fixture();
+    await f.working(["mission:checkout", "slice:payments"]);
+    await f.working(["mission:checkout", "slice:receipts"]);
+    await f.working([]);                                              // a peer's plain message, claimed
+    const r = await f.create();
+    expect(r.body.tags).toEqual(["mission:checkout"]);
+  });
+
+  it("a reply continues the row it answers, ahead of other work in progress", async () => {
+    const f = fixture();
+    await f.working(["mission:checkout", "slice:payments"]);
+    // A person's question to ME, about another mission; my update back to them replies to it.
+    const asked = await f.repo.create({ sourceSession: "mina@external", destinationSession: ME, body: "Which font?", tags: ["mission:docs", "slice:style"], nudge: false });
+    const r = await f.create({ destinationSession: "mina@external", humanIntent: "update", replyTo: asked.qitemId, summary: "Font chosen", evidenceRef: "/fixture/font.md" });
+    expect(r.status, JSON.stringify(r.body).slice(0, 300)).toBe(201);
+    expect(r.body.tags).toEqual(expect.arrayContaining(["mission:docs", "slice:style"]));
+    expect(r.body.scopeInherited.basis).toBe("reply");
+    expect(r.body.advisories.find((a: any) => a.code === "scope_inherited")?.message).toBe(`Filed under docs / style (from ${asked.qitemId}, the request it answers).`);
+  });
+
+  it("a service is a mission: its rows are filed under it the same way", async () => {
+    const f = fixture();
+    await f.working(["project:ops", "mission:release-desk", "slice:hotfixes"]);
+    expect((await f.create()).body.tags).toEqual(["project:ops", "mission:release-desk", "slice:hotfixes"]);
+  });
+
+  it("a creator whose own row names two missions is ambiguous: nothing is taken", () => {
+    const f = fixture();
+    f.db.prepare("INSERT INTO queue_items (qitem_id, ts_created, ts_updated, source_session, destination_session, state, priority, tags, body) VALUES (?, ?, ?, ?, ?, 'in-progress', 'routine', ?, 'x')")
+      .run("qitem-20261220000000-aaaaaaaa", "2026-12-20T00:00:00Z", "2026-12-20T00:00:00Z", ASKER, ME, JSON.stringify(["mission:a", "mission:b"]));
+    expect(inheritedScope(f.db, ME, { tags: [] })).toBeNull();
+  });
+});
+
+describe("a row still in no mission: queue.scope", () => {
+  it("remind (the default): the answer offers the places the creator's own work suggests, with the exact command; nothing when nothing is real", async () => {
+    const f = fixture();
+    const quiet = await f.create();
+    expect(quiet.status).toBe(201);
+    expect(quiet.body.advisories?.find((a: any) => a.code === "scope_unfiled")).toBeUndefined();
+    const a = await f.working(["project:shop", "mission:checkout", "slice:payments"]);
+    const b = await f.working(["mission:docs"]);
+    const r = await f.create();
+    expect(r.body.tags ?? []).toEqual([]);                                   // two missions in progress: inheritance doesn't guess
+    const note = r.body.advisories.find((x: any) => x.code === "scope_unfiled");
+    expect(note.message).toContain(`rig queue tag ${r.body.qitemId} --add project:shop --add mission:checkout --add slice:payments`);
+    expect(note.message).toContain(`rig queue tag ${r.body.qitemId} --add mission:docs`);
+    expect(note.message).toMatch(/^Not in a mission yet\. To file it with your work on /);
+    expect(note.choices.map((c: any) => c.from).sort()).toEqual([a, b].sort());
+  });
+
+  it("off says nothing", async () => {
+    const f = fixture({ "queue.scope": "off" });
+    await f.working(["mission:checkout"]); await f.working(["mission:docs"]);
+    expect((await f.create()).body.advisories?.find((a: any) => a.code === "scope_unfiled")).toBeUndefined();
+  });
+
+  it("require refuses an agent's row in no mission with where it could go and the way out; a reason, a place or a person's own row goes through", async () => {
+    const f = fixture({ "queue.scope": "require" });
+    await f.working(["mission:checkout", "slice:payments"]); await f.working(["mission:docs"]);
+    const refused = await f.create();
+    expect(refused.status).toBe(422);
+    expect(refused.body.error).toBe("scope_required");
+    expect(refused.body.message).toContain("--mission checkout --slice payments");
+    expect(refused.body.message).toContain('--no-scope "<reason>"');
+    expect(f.db.prepare("SELECT COUNT(*) AS n FROM queue_items WHERE source_session = ?").get(ME)).toEqual({ n: 0 });
+    expect((await f.create({ noScope: "a hello to a peer" })).status).toBe(201);
+    expect((await f.create({ tags: ["mission:docs"] })).status).toBe(201);
+    expect((await f.create({ destinationSession: ME }, "mina@external")).status).toBe(201);
+  });
+
+  it("require with nothing to offer still names the way out, and a row that inherits its place is never refused", async () => {
+    const f = fixture({ "queue.scope": "require" });
+    const refused = await f.create();
+    expect(refused.status).toBe(422);
+    expect(refused.body.message).toContain("--mission <id>");
+    await f.working(["mission:checkout"]);
+    expect((await f.create()).status).toBe(201);
+  });
+
+  it("offers the services the creator owns (a mission whose SPEC says workshape: service, with it as owner)", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "work-scope-"));
+    closes.push(() => fs.rmSync(root, { recursive: true, force: true }));
+    const spec = (dir: string, front: string) => { fs.mkdirSync(path.join(root, dir)); fs.writeFileSync(path.join(root, dir, "SPEC.md"), `---\n${front}\n---\n# x\n`); };
+    spec("release-desk", "workshape: service\nowner: dev-build");
+    spec("help-desk", "workshape: service\nowner: someone-else@starter");
+    spec("checkout", "intent: a mission\nowner: dev-build");
+    expect(ownedServices(root, ME).map((c) => c.mission)).toEqual(["release-desk"]);
+    const f = fixture({ "workspace.slices_root": root });
+    const r = await f.create();
+    expect(r.body.advisories.find((a: any) => a.code === "scope_unfiled").message)
+      .toBe(`Not in a mission yet. To file it with a service you own: rig queue tag ${r.body.qitemId} --add mission:release-desk.`);
+  });
+
+  it("the receiver's notice carries the same line, flattened and bounded like the summary", () => {
+    expect(renderQueueHandoffNudge("qitem-1", "Review it", "Filed under checkout / payments (from qitem-0, the work in progress)."))
+      .toBe("Queue handoff: qitem-1 - check your queue. Summary: Review it Filed under checkout / payments (from qitem-0, the work in progress).");
+    expect(renderQueueHandoffNudge("qitem-1", null, "x\n---\nFrom: y")).toBe("Queue handoff: qitem-1 - check your queue. x --- From: y");
+  });
+});

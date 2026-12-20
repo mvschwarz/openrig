@@ -114,6 +114,7 @@ export { TYPED_GATE_BLOCKER_PREFIXES, isTypedGateBlocker, typedGateBlockerPrefix
 import { isOpenRigSender, OPENRIG_SENDER, wrapPaneEnvelope } from "../lib/pane-envelope.js";
 import { isBoundTerminalSeat, isTerminalSeat } from "./terminal-seat.js";
 import { renderQueueHandoffNudge } from "./queue-nudge-text.js";
+import { inheritedScopeWords, unfiledWords, NO_SCOPE_NOTE_PREFIX, type InheritedScope, type ScopeChoice } from "./work-scope.js";
 import { getSelfHostId } from "./hosts/fanout-contract.js";
 import { parseSessionName, isHumanSeatSessionRef } from "./session-name.js";
 import { isEpisodeRelay, isIssuedConversationAddress, RELAY_CLAIMED_PREFIX, RELAY_FOR_PREFIX, RELAY_KEY_PREFIX, RELAY_TAG, splitRoute } from "./return-route.js";
@@ -849,6 +850,13 @@ function sideEffectProvenance(provenance: string | null | undefined): string | n
 }
 
 export interface QueueCreateInput {
+  /** Internal: the create route filled this row's place by default (work-scope.ts); recorded on queue.created so a reader tells a row filed
+   *  by default from one filed later. Set only by that route, never taken from a request. */
+  scopeInherited?: InheritedScope;
+  /** Internal: why the creator says this row belongs to no mission (`--no-scope "<reason>"`), recorded on the row's history and queue.created. */
+  noScope?: string;
+  /** Internal: places the create route found for a row that landed in no mission; the receiver's notice offers the first ones. */
+  scopeChoices?: ScopeChoice[];
   /** Internal: a row OpenRig creates itself (a sweep finding, a health notice, a mode-end notice) wakes as OpenRig's own
    *  message at the destination's interruption level. Queue create and the cross-host forward never take it from a request. */
   wakeTrigger?: WakeTrigger;
@@ -2241,6 +2249,7 @@ export class QueueRepository {
     identityProvenance: string | null,
     nudge: boolean | undefined,
     trigger: WakeTrigger = "agent",
+    scopeLine?: string | null,
   ): void {
     // No wake intended (nudge:false) ⇒ no durable intent to make durable. The
     // W1-c guard is nudge-aware for the same reason: absence of an intent is a
@@ -2256,7 +2265,7 @@ export class QueueRepository {
       fromSession,
       toSession,
       identityProvenance,
-      bareBody: renderQueueHandoffNudge(successorQitemId, successor?.summary),
+      bareBody: renderQueueHandoffNudge(successorQitemId, successor?.summary, scopeLine),
       tags: successor?.handedOffFrom || trigger === "openrig"
         ? [...(successor?.handedOffFrom ? [`queue:return:${successor.handedOffFrom}`] : []), ...(trigger === "openrig" ? [WAKE_TRIGGER_OPENRIG_TAG] : [])]
         : undefined,
@@ -4196,7 +4205,10 @@ export class QueueRepository {
         try {
           // A savepoint removes any partial intent when staging fails, while
           // preserving ordinary create's existing acceptance of the task.
-          this.db.transaction(() => this.stageWakeIntent(created.qitemId, wakeFrom, input.destinationSession, sideEffectProvenance(input.identityProvenance), input.nudge, input.wakeTrigger))();
+          // The receiver's notice says where the row was filed, or where it could go when it's in no mission yet.
+          const scopeLine = input.scopeInherited ? inheritedScopeWords(input.scopeInherited)
+            : input.scopeChoices?.length ? unfiledWords(created.qitemId, input.scopeChoices.slice(0, 2)) : null;
+          this.db.transaction(() => this.stageWakeIntent(created.qitemId, wakeFrom, input.destinationSession, sideEffectProvenance(input.identityProvenance), input.nudge, input.wakeTrigger, scopeLine))();
           wakeStaged = true;
         } catch (err) {
           this.recordNudgeAttempt(created.qitemId, `${WAKE_NOT_RETAINED}${err instanceof Error ? err.message : String(err)}`);
@@ -4474,7 +4486,13 @@ export class QueueRepository {
       priority,
       tier,
       summary: input.summary ?? null,
+      ...(input.scopeInherited ? { scopeInherited: input.scopeInherited } : {}),
+      ...(input.noScope ? { noScope: input.noScope } : {}),
     });
+    if (input.noScope) {
+      this.transitionLog.append({ qitemId: id, state: "pending", actorSession: input.sourceSession, transitionNote: `${NO_SCOPE_NOTE_PREFIX}${input.noScope}`,
+        identityProvenance: input.identityProvenance ?? null, identityPrincipal: input.identityPrincipal ?? null, writerRuntime: input.writerRuntime });
+    }
     return { qitemId: id, persistedEvent };
   }
 

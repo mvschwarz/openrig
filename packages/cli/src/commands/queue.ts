@@ -1812,6 +1812,8 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
     .option("--body-context <ref>", "Snapshot a context pack by its path-like ref into the qitem body (the resolved content rides the handoff + a body-context:<ref> provenance tag). Mutually exclusive with --body / --body-file.")
     .option("--mission <id>", "First-class mission scope; translated to a mission:<id> tag (composes with --tags)")
     .option("--slice <id>", "First-class slice scope; translated to a slice:<id> tag (composes with --tags)")
+    .option("--service <id>", "File it under a service: a mission whose SPEC says workshape: service (translated to mission:<id>; composes with --slice for one of its areas)")
+    .option("--no-scope <reason>", "This request belongs to no mission, and why (short). Without it, a row with no mission or slice of its own takes the place of the row it answers, else of your unambiguous work in progress; where queue.scope is require, a row in no mission needs this")
     .option("--gate <role>", "OPR.0.4.3.16: mark this as a gate qitem; translated to a gate:<role> tag (role e.g. guard | spec-review | pm-lead | qa | human). The idle-gate watchdog reads this predicate. Composes with --tags.")
     .option("--priority <priority>", "Priority: routine | urgent | critical", queuePriorityArg, "routine")
     .option("--tier <tier>", "Tier (e.g. fast, routine, deep, critical) — drives SLA")
@@ -1843,6 +1845,8 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
       bodyContext?: string;
       mission?: string;
       slice?: string;
+      service?: string;
+      scope?: string | boolean;
       gate?: string;
       priority: string;
       tier?: string;
@@ -1960,6 +1964,8 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
       const fromTagsArg = opts.tags ? opts.tags.split(",").map((s) => s.trim()).filter(Boolean) : [];
       const fromFlags: string[] = [];
       if (opts.mission) fromFlags.push(`mission:${opts.mission}`);
+      // A service is a mission (workshape: service): --service files the row under it the same way.
+      if (opts.service) fromFlags.push(`mission:${opts.service}`);
       if (opts.slice) fromFlags.push(`slice:${opts.slice}`);
       // OPR.0.4.3.16 — first-class --gate <role> stamps a gate:<role> tag
       // (the queue-gate-predicate the idle-gate watchdog reads). Same
@@ -2045,6 +2051,7 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
           priority: opts.priority,
           tier: opts.tier,
           tags,
+          ...(typeof opts.scope === "string" ? { noScope: opts.scope } : {}),
           expiresAt: opts.expiresAt,
           blockedOn: opts.blockedOn,
           wakeAfterSeconds: opts.wakeAfter,
@@ -2074,7 +2081,11 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
                 console.error(`Reachability: ${advisory.message}`);
                 break;
               case "scope_check_skipped":
+              case "scope_unfiled":
                 console.error(`Note: ${advisory.message}`);
+                break;
+              case "scope_inherited":
+                console.error(advisory.message);
                 break;
               case "unresolved_scope":
               case "ambiguous_scope":

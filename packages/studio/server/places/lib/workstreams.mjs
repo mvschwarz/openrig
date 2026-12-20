@@ -48,7 +48,8 @@ export function factsOf(row, session = undefined) {
   const pod = member ? member.split("-")[0] : "";
   return {
     tags, workstreams: valuesOf(tags, "workstream").filter((x) => STREAM.test(x) && x.length <= LIMITS.id),
-    slice: valuesOf(tags, "slice")[0] ?? null, mission: valuesOf(tags, "mission")[0] ?? null, service: valuesOf(tags, "service")[0] ?? null,
+    // A service is a mission whose SPEC says workshape: service (running-a-service), so a row's service is its mission: one shape, read once.
+    slice: valuesOf(tags, "slice")[0] ?? null, mission: valuesOf(tags, "mission")[0] ?? null, service: valuesOf(tags, "mission")[0] ?? null,
     team: pod && rig ? `${pod}@${rig}` : null, rig: rig || null,
   };
 }

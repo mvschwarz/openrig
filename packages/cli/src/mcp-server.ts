@@ -2274,9 +2274,12 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         returnRoute: z.string().optional().describe("Where this work's questions and its seats' prompts come back to you as tasks (as rig queue create --return-route): auto issues an address for this conversation, and is the default in a person's own Claude Code or Codex conversation whose key this server can read, even with a seat configured here, but not in a seat OpenRig launched; self takes this seat's own address."),
         alert: z.boolean().optional().describe("For an ask to a person that's urgent: something only they can do, or an approval whose wait costs now (as rig queue create --alert). It stands out in Slack. Without it the ask still posts to Slack unless the person's Slack subscription is urgent-only, in which case it waits on Steering and the TUI"),
         host: z.string().min(1).optional().describe("Act on a REGISTERED remote host's daemon instead of this one (rig host list shows the hosts; as --host on the matching rig verb); a write there names this server's seat (rig_whoami) as its sender, as a local write does"),
+        mission: z.string().min(1).optional().describe("The mission (or service) this request belongs to (a mission:<id> tag). Without one, it takes the place of the work it continues, and the answer says where"),
+        slice: z.string().min(1).optional().describe("The slice (or a service's area) it belongs to (a slice:<id> tag)"),
+        noScope: z.string().min(1).optional().describe("It belongs to no mission, and why, in a few words (as rig queue create --no-scope). Needed for a request in no mission where this machine requires one"),
       }),
     },
-    async ({ destination, body, summary, tags, priority, tier, qitemId, revises, lateAnswer, alert, host, returnRoute }) => {
+    async ({ destination, body, summary, tags, priority, tier, qitemId, revises, lateAnswer, alert, host, returnRoute, mission, slice, noScope }) => {
       const target = hostTarget(host);
       if ("content" in target) return target;
       const recipient = lateAnswer ? personOf(access) : undefined;
@@ -2402,9 +2405,11 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
       const route = returnRoute ?? (key ? "auto" : undefined);
       const taskNote = note && route === "auto"
         ? note.replace(/ There's no return address: it follows this by its task id\.\]$/, " Its team's questions come back to this conversation's issued return route.]") : note;
-      const sentTags = callerTags(tags, !!access?.external);
+      const placed = [...(tags ?? []), ...(mission ? [`mission:${mission}`] : []), ...(slice ? [`slice:${slice}`] : [])];
+      const sentTags = callerTags(placed.length || tags ? placed : undefined, !!access?.external);
       try {
         const res = await hostPost(target, "/api/queue/create", {
+          ...(noScope ? { noScope } : {}),
           qitemId: id, destinationSession: destination, body: taskNote ? `${taskNote}\n\n${lineage?.body ?? body}` : lineage?.body ?? body,
           ...(note && route !== "auto" ? { sourceSession: unknownSender } : {}), summary, priority, tier,
           ...(route !== undefined ? { returnRoute: route } : {}),

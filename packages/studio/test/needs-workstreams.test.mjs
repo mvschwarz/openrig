@@ -99,7 +99,8 @@ test("the rule: a row's own workstream tags first, then each workstream that cov
   assert.deepEqual(f(["slice:refunds", "mission:mission-x"]), { workstream: "payments", alsoIn: ["launch"] });
   assert.deepEqual(f(["slice:refunds", "workstream:growth"]), { workstream: "growth", alsoIn: ["payments"] }, "a tag wins, registered or not");
   assert.deepEqual(f(["press", "slice:refunds"]), { workstream: "press", alsoIn: ["payments"] }, "a covered tag is the most specific");
-  assert.deepEqual(f(["service:help-desk"], "web-dev@shop"), { workstream: "support", alsoIn: ["launch"] }, "service, then team");
+  assert.deepEqual(f(["mission:help-desk"], "web-dev@shop"), { workstream: "support", alsoIn: ["launch"] }, "a service is a mission (its rows carry mission:<service>), then team");
+  assert.deepEqual(f(["service:help-desk"], "web-dev@shop"), { workstream: "launch", alsoIn: [] }, "no separate service: tag kind");
   assert.deepEqual(f([], "ops-a@ops"), { workstream: "kitchen-ops", alsoIn: [] }, "a rig; a bad registry id is never matched");
   assert.deepEqual(f(["slice:unlisted"], "x@nowhere"), { workstream: null, alsoIn: [] }, "nothing covers it: none, never guessed");
   assert.deepEqual(factsOf({ tags: [], sourceSession: "web-dev@shop" }, "web-dev@shop").team, "web@shop", "the seat whose work it is can be named");
