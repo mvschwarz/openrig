@@ -1,0 +1,13 @@
+{
+  "about": "One table of door-module file cases, run by both the daemon's checkDoorModule and Studio's checkDoorFile, so the two stay the same. A file that can't be used stops Studio; its owner and modes only warn (the operator chose the module).",
+  "cases": [
+    { "name": "a readable regular file of this user's", "file": "644", "dir": "755", "owner": "self", "ok": true, "warnings": [] },
+    { "name": "a file that isn't there", "missing": true, "ok": false, "why": "can't be read" },
+    { "name": "a folder, not a file", "directory": true, "ok": false, "why": "isn't a regular file" },
+    { "name": "a file every user can write", "file": "666", "dir": "755", "owner": "self", "ok": true, "warnings": ["writable by every user"] },
+    { "name": "another user's file", "file": "644", "dir": "755", "owner": "other", "ok": true, "warnings": ["belongs to another user"] },
+    { "name": "a file in a folder every user can write", "file": "644", "dir": "777", "owner": "self", "ok": true, "warnings": ["folder"] },
+    { "name": "a file in a shared sticky folder", "file": "644", "dir": "1777", "owner": "self", "ok": true, "warnings": [] },
+    { "name": "a link to a readable regular file", "file": "644", "dir": "755", "owner": "self", "link": true, "ok": true, "warnings": [] }
+  ]
+}

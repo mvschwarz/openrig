@@ -3,7 +3,7 @@
 // off with the reason. All data here is invented.
 import { describe, expect, it } from "vitest";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -97,14 +97,34 @@ describe("reading the environment file", () => {
     await refused(write({ door: "door.mjs" }), "door must be an absolute path");
     await refused(write({ door: join(dir, "absent.mjs") }), "can't be read");
     await refused(write({ door: dir }), "isn't a regular file");
-    chmodSync(doorFile, 0o666);
-    await refused(write({ door: doorFile }), "writable by every user");
-    chmodSync(doorFile, 0o644);
-    const owner = statSync(doorFile).uid;
-    if (owner !== 0) await refused(write({ door: doorFile }), "belongs to another user", { uid: owner + 1 });
-    const open = join(dir, "open"); mkdirSync(open); const inOpen = join(open, "door.mjs"); writeFileSync(inOpen, "export default () => ({});\n");
-    chmodSync(inOpen, 0o644); chmodSync(open, 0o777);
-    await refused(write({ door: inOpen }), "folder");
+  });
+
+  // The shared table of door-module file cases (test/fixtures/door-file-cases.json): Core's check and Studio's agree on every one.
+  // What can't be used keeps Studio off; an owner or mode only warns, once, and Studio runs.
+  it("the door file cases: what can't be used stops it, and an owner or mode only warns", async () => {
+    const { cases } = JSON.parse(readFileSync(join(__dirname, "fixtures", "door-file-cases.json"), "utf8")) as { cases: Array<{
+      name: string; file?: string; dir?: string; owner?: string; missing?: boolean; directory?: boolean; link?: boolean; ok: boolean; why?: string; warnings?: string[] }> };
+    for (const c of cases) {
+      const d = mkdtempSync(join(tmpdir(), "door-case-")), folder = join(d, "door"); mkdirSync(folder);
+      let file = join(folder, "door.mjs");
+      if (c.directory) mkdirSync(file);
+      else if (!c.missing) { writeFileSync(file, "export default () => ({});\n"); chmodSync(file, parseInt(c.file!, 8)); }
+      if (c.dir) chmodSync(folder, parseInt(c.dir, 8));
+      if (c.link) { const l = join(d, "link.mjs"); symlinkSync(file, l); file = l; }
+      const owner = c.missing || c.directory ? 0 : statSync(file).uid;
+      if (c.owner === "other" && owner === 0) continue;   // root's file is always accepted
+      const env = join(d, "studio-environment.json"); writeFileSync(env, JSON.stringify({ door: file }));
+      const lines: string[] = [];
+      const uid = c.owner === "other" ? owner + 1 : owner;
+      try {
+        if (!c.ok) { await expect(readStudioEnvironment(env, { uid, log: (l) => lines.push(l) }), c.name).rejects.toThrow(c.why!); continue; }
+        const got = await readStudioEnvironment(env, { uid, log: (l) => lines.push(l) });
+        expect(got.door, c.name).toBe(realpathSync(file));
+        const warned = lines.filter((l) => l.includes("warning:"));
+        expect(warned, c.name).toHaveLength(c.warnings!.length);
+        for (const w of c.warnings!) expect(warned.some((l) => l.includes(w)), `${c.name}: warns ${w}`).toBe(true);
+      } finally { if (c.dir) chmodSync(folder, 0o755); }
+    }
   });
 
   it("a bad port, origin or passed-through setting", async () => {

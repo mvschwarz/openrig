@@ -374,26 +374,46 @@ test("the SDK loads the same door through its own server hooks loader, and it de
   assert.equal(ui.describe, "a test sign-in"); assert.equal(typeof ui.admission.upgrade, "function");
 });
 
-test("a door that can't be used stops the host: not absolute, missing, world-writable, or not install(ctx)", async () => {
+test("a door that can't be used stops the host: not absolute, missing, or not install(ctx)", async () => {
   assert.throws(() => doorOf("door.mjs"), /absolute path/);
   assert.equal(doorOf(undefined), null);
   assert.throws(() => checkDoorFile(path.join(tmp(), "absent.mjs")), /can't be read/);
-  const open = doorFile("cookie"); fs.chmodSync(open, 0o666);
-  assert.throws(() => checkDoorFile(open), /writable by every user/);
-  const owner = fs.statSync(open).uid;
-  fs.chmodSync(open, 0o644);
-  if (owner !== 0) assert.throws(() => checkDoorFile(open, { uid: owner + 1 }), /belongs to another user/);
+  const open = doorFile("cookie");
   await assert.rejects(loadDoor(doorFile("noInstall"), {}), /default export must be install/);
   await assert.rejects(createHost({ port: 0, origins: [], daemon: "http://127.0.0.1:9", door: open + ".missing" }), /refusing to start/);
 });
 
+// The shared table of door-module file cases (daemon/test/fixtures/door-file-cases.json): Studio's check and Core's agree on every one.
+test("the door file cases, as Core checks them: what can't be used stops the host, and an owner or mode only warns", () => {
+  const { cases } = JSON.parse(fs.readFileSync(new URL("../../daemon/test/fixtures/door-file-cases.json", import.meta.url), "utf8"));
+  for (const c of cases) {
+    const d = tmp(), dir = path.join(d, "door"); fs.mkdirSync(dir);
+    let file = path.join(dir, "door.mjs");
+    if (c.directory) fs.mkdirSync(file);
+    else if (!c.missing) { fs.writeFileSync(file, "export default () => ({ admission: { http() {}, upgrade() {} } });\n"); fs.chmodSync(file, parseInt(c.file, 8)); }
+    if (c.dir) fs.chmodSync(dir, parseInt(c.dir, 8));
+    if (c.link) { const l = path.join(d, "link.mjs"); fs.symlinkSync(file, l); file = l; }
+    const owner = c.missing || c.directory ? 0 : fs.statSync(file).uid;
+    if (c.owner === "other" && owner === 0) continue;   // root's file is always accepted
+    const warned = [];
+    const run = () => checkDoorFile(file, { uid: c.owner === "other" ? owner + 1 : owner, warn: (line) => warned.push(line) });
+    try {
+      if (!c.ok) { assert.throws(run, new RegExp(c.why.replace(/'/g, "'")), c.name); continue; }
+      const real = run();
+      assert.equal(real, fs.realpathSync(file), c.name);
+      assert.equal(warned.length, c.warnings.length, `${c.name}: ${JSON.stringify(warned)}`);
+      for (const w of c.warnings) assert.ok(warned.some((x) => x.includes(w)), `${c.name}: warns ${w}`);
+    } finally { if (c.dir) fs.chmodSync(dir, 0o755); }
+  }
+});
+
 test("the real host with an unusable door stops with one plain line and never listens", () => {
-  const d = tmp(), bad = doorFile("cookie"); fs.chmodSync(bad, 0o666);
+  const d = tmp(), bad = path.join(d, "door-folder.mjs"); fs.mkdirSync(bad);
   const f = path.join(d, "studio-ui.json"); fs.writeFileSync(f, JSON.stringify({ port: 0, daemon: "http://127.0.0.1:9", door: bad }));
   const r = spawnSync(process.execPath, [HOST, "--config", f], { env: { PATH: process.env.PATH, HOME: d }, encoding: "utf8", timeout: 20_000 });
   assert.equal(r.status, 1, r.stderr);
   assert.equal(r.stderr.trim().split("\n").length, 1, r.stderr);
-  assert.match(r.stderr, /writable by every user on this computer: refusing to start/);
+  assert.match(r.stderr, /isn't a regular file: refusing to start/);
   assert.doesNotMatch(r.stdout, /studio-ui: http:/);
 });
 

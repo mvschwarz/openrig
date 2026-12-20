@@ -38,20 +38,21 @@ export function httpsOrigin(v: unknown): string | null {
   return u.origin;
 }
 
-/** The admission module's file, checked: a regular file (after resolving links), not writable by everyone, owned by `uid` or root,
- *  and in a folder not writable by everyone (unless sticky). Answers its real path, or a reason it can't be used. */
-export async function checkDoorModule(file: string, uid: number | undefined = process.getuid?.()): Promise<{ ok: true; real: string } | { ok: false; why: string }> {
+/** The admission module's file, checked: an absolute path to a readable regular file (after resolving links). The operator chose this
+ *  module on purpose, so its owner and modes never stop Studio: a file another user owns, or one every user (or every user's folder) can
+ *  write, is a warning, said once at start, and Studio runs. Answers its real path and any warnings, or a reason it can't be used. */
+export async function checkDoorModule(file: string, uid: number | undefined = process.getuid?.()): Promise<{ ok: true; real: string; warnings: string[] } | { ok: false; why: string }> {
   if (!path.isAbsolute(file)) return { ok: false, why: `door must be an absolute path to an ES module, got ${JSON.stringify(file)}` };
   let real: string;
   try { real = await fs.realpath(file); } catch { return { ok: false, why: `the door module ${file} can't be read` }; }
   const st = await fs.stat(real).catch(() => null);
   if (!st || !st.isFile()) return { ok: false, why: `the door module ${file} isn't a regular file` };
-  if (st.mode & 0o002) return { ok: false, why: `the door module ${file} is writable by every user on this computer` };
-  if (uid !== undefined && st.uid !== uid && st.uid !== 0) return { ok: false, why: `the door module ${file} belongs to another user (it must be this user's or root's)` };
+  const warnings: string[] = [];
+  if (st.mode & 0o002) warnings.push(`the door module ${file} is writable by every user on this computer`);
+  if (uid !== undefined && st.uid !== uid && st.uid !== 0) warnings.push(`the door module ${file} belongs to another user`);
   const dir = await fs.stat(path.dirname(real)).catch(() => null);
-  if (!dir) return { ok: false, why: `the door module's folder ${path.dirname(real)} can't be read` };
-  if ((dir.mode & 0o002) && !(dir.mode & 0o1000)) return { ok: false, why: `the door module's folder ${path.dirname(real)} is writable by every user on this computer` };
-  return { ok: true, real };
+  if (dir && (dir.mode & 0o002) && !(dir.mode & 0o1000)) warnings.push(`the door module's folder ${path.dirname(real)} is writable by every user on this computer`);
+  return { ok: true, real, warnings };
 }
 
 /** Reads and checks a Studio environment file. Unknown keys are ignored, each with one log line. A file that can't be read, isn't a
@@ -83,6 +84,7 @@ export async function readStudioEnvironment(file: string, { uid = process.getuid
   if (typeof raw.door !== "string") throw off("has a door that isn't a path");
   const door = await checkDoorModule(raw.door, uid);
   if (!door.ok) throw off(`has an unusable door: ${door.why}`);
+  for (const w of door.warnings) log(`[studio] environment file ${file}: warning: ${w}`);
   const env: StudioEnvironment = { file, door: door.real, origins: [] };
 
   if (raw.port !== undefined) {

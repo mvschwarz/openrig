@@ -389,17 +389,19 @@ export function doorOf(v) {
   if (typeof v !== "string" || !path.isAbsolute(v)) throw new Error(`door must be an absolute path to a server hooks module (got ${JSON.stringify(v)}): refusing to start`);
   return v;
 }
-/** The door's file, checked as Core checks it before start: a regular file (links resolved), not writable by every user, owned by
- *  this user or root, in a folder not writable by every user (unless sticky). Answers its real path; anything else throws. */
-export function checkDoorFile(file, { uid = process.getuid?.(), fsi = fs } = {}) {
+/** The door's file, checked as Core checks it before start: a readable regular file (links resolved). The operator chose it on purpose,
+ *  so its owner and modes never stop the host: one another user owns, or one every user (or every user's folder) can write, is a warning,
+ *  said once through `warn`. Answers its real path; a file that can't be used throws. */
+export function checkDoorFile(file, { uid = process.getuid?.(), fsi = fs, warn = (/** @type {string} */ line) => console.warn(line) } = {}) {
   const bad = (why) => { throw new Error(`the door ${file} ${why}: refusing to start`); };
   let real; try { real = fsi.realpathSync(file); } catch { bad("can't be read"); }
   const st = fsi.statSync(real);
   if (!st.isFile()) bad("isn't a regular file");
-  if (st.mode & 0o002) bad("is writable by every user on this computer");
-  if (uid !== undefined && st.uid !== uid && st.uid !== 0) bad("belongs to another user");
-  const dir = fsi.statSync(path.dirname(real));
-  if ((dir.mode & 0o002) && !(dir.mode & 0o1000)) bad("is in a folder every user on this computer can write");
+  const say = (why) => warn(`[studio] warning: the door ${file} ${why}`);
+  if (st.mode & 0o002) say("is writable by every user on this computer");
+  if (uid !== undefined && st.uid !== uid && st.uid !== 0) say("belongs to another user");
+  let dir = null; try { dir = fsi.statSync(path.dirname(real)); } catch { dir = null; }
+  if (dir && (dir.mode & 0o002) && !(dir.mode & 0o1000)) say("is in a folder every user on this computer can write");
   return real;
 }
 /** Loads the door once: checks its file, imports it, calls its default export install(ctx) and checks the answer (admission.http and
