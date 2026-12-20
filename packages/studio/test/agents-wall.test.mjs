@@ -213,7 +213,7 @@ test("the Wall across machines: another machine's item names its tile; a prompt 
 });
 
 test("OpenRig's own footer and an unknown sender read 'From OpenRig'; the network-hub prefix is dropped", () => {
-  const own = deliveredBlocks("From: daemon@kernel\nTo: a@b\nSent: now\n---\nFrom cus-abc@n-cus-xyz via network hub: A quick check that your team can answer\n---\n\u21a9 Sent by OpenRig itself, not by a seat. Act on the row it names.");
+  const own = deliveredBlocks("From: daemon@kernel\nTo: a@b\nSent: now\n---\nFrom research-lead@northwind@host-1a2b3c4d via network hub: A quick check that your team can answer\n---\n\u21a9 Sent by OpenRig itself, not by a seat. Act on the row it names.");
   assert.deepEqual(own.map((b) => [b.sender, b.summary]), [["OpenRig", "A quick check that your team can answer"]]);
   const unknown = deliveredBlocks("From: <unknown sender>\nTo: a@b\nSent: now\n---\nNothing to do.\n---\n\u21a9 Reply: rig send <unknown sender> \"...\"");
   assert.deepEqual(unknown.map((b) => [b.sender, b.summary]), [["OpenRig", "Nothing to do."]]);

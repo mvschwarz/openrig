@@ -629,9 +629,7 @@ const ROOM_SEAT_IDENTITY = ["rigId", "rigName", "nodeId", "logicalId", "attachme
 
 /** How a member's binding was known to be its grant's, in words, beside `basis` in its rig_whoami. */
 const ROOM_BINDING_BASIS: Record<NonNullable<McpAccess["room"]>["binding"]["basis"], string> = {
-  installation: "The grant named the installation this binding was made through, so this seat is that network's participant.",
-  "hub-binding": "This binding was made with a hub URL, so it records no installation to check the grant's against; it's the one such binding here with this participant's address.",
-  assumed: "The grant service named no installation, so this seat was taken as the one binding here with this participant's address, without checking which network's it is.",
+  connection: "The grant named this participant's connection, the hub's id for it, and this is the one binding here that holds it.",
 };
 
 /** rig_whoami for a network member, chosen field by field rather than passed through, so this instance's own workspace (its
@@ -652,7 +650,7 @@ function roomWhoami(data: unknown, room: NonNullable<McpAccess["room"]>): Record
   // The binding this connection was admitted by, and how it was known to be the grant's, so an assumed one shows as
   // assumed. The daemon's own view of the seat's binding comes with it only while it's that same binding.
   const shown = identity.networkBinding && typeof identity.networkBinding === "object" ? identity.networkBinding as Record<string, unknown> : {};
-  (out.identity as Record<string, unknown>).networkBinding = { ...(shown.id === room.binding.id ? shown : {}), id: room.binding.id, hubSeat: room.hubSeat,
+  (out.identity as Record<string, unknown>).networkBinding = { ...(shown.id === room.binding.id ? shown : {}), id: room.binding.id, hubSeat: room.hubSeat, connection: room.connection,
     ...(room.binding.enrollment ? { enrollment: room.binding.enrollment } : {}), basis: room.binding.basis, basisNote: ROOM_BINDING_BASIS[room.binding.basis] };
   const edges = source.edges as { outgoing?: unknown; incoming?: unknown } | null | undefined;
   const kept = (list: unknown, end: "to" | "from") => (Array.isArray(list) ? list : [])
@@ -666,7 +664,7 @@ function roomWhoami(data: unknown, room: NonNullable<McpAccess["room"]>): Record
   out.peersNote = "This connection is a network member's agent. peers are the seats of this network's room on this seat's rig, "
     + "and room.seats is the whole room on this instance, this seat included, each by its session and its queue address. A seat "
     + "that only shares a rig with a room seat isn't in the room. rig_team lists a room rig's seats.";
-  out.room = { hubSeat: room.hubSeat, networks: room.networks, seats: room.seats,
+  out.room = { hubSeat: room.hubSeat, connection: room.connection, networks: room.networks, seats: room.seats,
     // A room seat that couldn't be read for this request is left out of it: said, never read as no such seat.
     ...(room.unreadSeats ? { unreadSeats: room.unreadSeats, unreadNote: `${room.unreadSeats} of the room's seats couldn't be read just now, so this request's room leaves them out. Ask again shortly.` } : {}) };
   return out;
@@ -900,12 +898,12 @@ export type McpAccess = {
    *  current name (its session and its queue address); `rigs`, the rigs they're on; and `person`, when the grant service
    *  names one, is the member's own person, for routing and attribution only. `binding` is the binding it was admitted
    *  by: its id, the enrollment it was made through or, for one made with a hub URL, that URL, and how it was known to be
-   *  the grant's (`basis`: "installation" when the grant named that enrollment's installation, "hub-binding" for a
-   *  binding with no installation to compare, "assumed" when the grant named no installation and one binding had its
-   *  address). `unreadSeats`: how many of the room's other seats couldn't be read for this request, and so are left out
-   *  of it. Never beside `external`. See roomScope. */
-  room?: { seats: readonly string[]; rigs: readonly string[]; hubSeat: string; networks: readonly string[]; person?: string; unreadSeats?: number;
-    binding: { id: string; basis: "installation" | "hub-binding" | "assumed"; enrollment?: string; hubUrl?: string } };
+   *  the grant's (`basis`: "connection", the grant's connection, which this binding alone holds). `hubSeat` is the
+   *  member's address and `connection` its connection; `networks` is that binding's network. `unreadSeats`: how many of
+   *  the room's other seats couldn't be read for this request, and so are left out of it. Never beside `external`. See
+   *  roomScope. */
+  room?: { seats: readonly string[]; rigs: readonly string[]; hubSeat: string; connection: string; networks: readonly string[]; person?: string; unreadSeats?: number;
+    binding: { id: string; basis: "connection"; enrollment?: string; hubUrl?: string } };
 };
 
 /** The tool each external object/action pair offers. A pair not listed here offers nothing. */
@@ -1469,6 +1467,17 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
   };
   const offered = offeredTools(access);
   const scope = access && !access.owner ? scopeFor(access, seatOf) : null;
+  /** A scoped caller's destination given as an agent address: at this machine's own id it's this machine's `x@rig`,
+   *  checked and sent as that; at any other location, or with a network id after it, it names another machine or the
+   *  network, which a scoped grant doesn't reach, as `host` needs the daemon's owner. False then. An owner's destination
+   *  goes to the daemon whole, whose queue route decides it. */
+  const scopedDestination = async (value: string | undefined): Promise<string | undefined | false> => {
+    if (!scope || typeof value !== "string") return value;
+    const parts = value.split("@");
+    if (parts.length < 3) return value;
+    return parts.length === 3 && parts.every((part) => part !== "") && parts[2] === await selfHostId() ? `${parts[0]}@${parts[1]}` : false;
+  };
+  const ELSEWHERE = "An address at another location, or naming a network, reaches another machine or the network, which this connection doesn't.";
   /** A tool's title and plain opening for a connected assistant (an external grant), whose client shows a person these;
    *  rig_whoami's are true for every caller, so it has them everywhere. Another caller keeps the tool's own text, which
    *  covers what only it can do (listing its rig's work, reaching a person, reading a named shared file). The same title
@@ -2347,6 +2356,9 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         }
         destination = reachable[0]!;
       }
+      const here = await scopedDestination(destination);
+      if (here === false) return outOfScope(`Destination ${destination}`, ELSEWHERE);
+      destination = here;
       if (scope && !scope.destination(destination)) {
         // A network member also sends to a person the daemon's registry knows by another spelling (roomDestination).
         const toPerson = access?.room && typeof destination === "string" ? await roomDestination(destination) : false;
@@ -2431,6 +2443,21 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         if (scope?.shows && res.status === 409 && conflict.error === "qitem_id_reuse"
           && !scope.item({ sourceSession: conflict.existingSource, destinationSession: conflict.existingDestination })) {
           return mapResult({ status: 409, data: { error: "qitem_id_reuse", message: `qitemId ${id} is already taken. Retry with a new one.` } }, undefined, { structured: true });
+        }
+        // The daemon sent this create to the network (its destination is at a location no host here has, from a seat on a
+        // network): it answers with the network request, not a row addressed to the destination. Its localQitemId is this
+        // machine's own request item, parked on the hub item until the answer closes it, so the result says so. A request
+        // the hub refused is an error, as rig_network_request's is; the others (sent, unknown) are results.
+        const answered = res.status < 400 && res.data && typeof res.data === "object" && !Array.isArray(res.data) ? res.data as Record<string, unknown> : undefined;
+        if (answered?.network && typeof answered.network === "object") {
+          const local = typeof answered.localQitemId === "string" ? answered.localQitemId : id;
+          const address = (answered.network as { address?: unknown }).address;
+          const to = typeof address === "string" ? address : destination;
+          const followUp = `This went to the network as a request, so no row here is addressed to ${to}. localQitemId (${local}) is this machine's own request item, `
+            + (answered.state === "refused" ? "which records the hub's refusal; nothing was created for that agent."
+              : `parked on the hub's item ${typeof answered.hubQitemId === "string" ? answered.hubQitemId : "for it"} until its answer closes it: read it with rig_queue_show and qitemId ${local}.`);
+          return mapResult({ ...res, data: { ...answered, followUp } }, (value) => value.state === "refused",
+            { structured: true, structuralCode: "network_request_refused" });
         }
         // A create's return, a retry's stored row included, goes through the same external projection as show and list.
         const view = externalView(scope);
@@ -3503,7 +3530,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
           // A member's person is its association, never the actor; any other grant answers as its person. A member's names
           // the participant it was admitted as and the binding it was admitted by (its id, its enrollment or hub URL, and
           // how it was known to be the grant's), which the daemon checks its seat still holds when it records.
-          ...(room ? { association: room.person ? `${room.person}@external` : null, hubSeat: room.hubSeat, binding: room.binding } : { person: personAddress }) };
+          ...(room ? { association: room.person ? `${room.person}@external` : null, hubSeat: room.hubSeat, connection: room.connection, binding: room.binding } : { person: personAddress }) };
         // One operation per submission, one id per step: a retry of the same answer to the same revision is recognised by
         // these ids, never by equal answers. A member's names its own seat too, since two members' grants can share a
         // principal and each answers as its own seat.
@@ -3683,6 +3710,10 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
     async ({ qitemId, to, body, note, summary, tags, priority, evidenceRef, host }) => {
       const target = hostTarget(host);
       if ("content" in target) return target;
+      // An agent address at this machine's id is this machine's seat; elsewhere, a scoped caller doesn't reach it.
+      const here = await scopedDestination(to);
+      if (here === false) return outOfScope(`Destination ${to}`, ELSEWHERE);
+      to = here!;
       // A network member hands work on where it sends work: a room seat or a person (roomDestination). Any other scoped
       // caller hands it only to a seat it reaches, as before. The item's owner is checked below either way.
       const reaches = !scope ? true : access?.room ? await roomDestination(to) : scope.session(to);

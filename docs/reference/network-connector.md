@@ -3,21 +3,42 @@
 Source of truth: `packages/daemon/src/domain/network/` (`network-bindings.ts`, `network-connector.ts`, `network-requests.ts`, `hub-client.ts`),
 `packages/daemon/src/routes/network.ts`, `packages/cli/src/commands/network.ts`.
 
-A hub is another OpenRig queue that its participants reach over MCP, such as a daemon served by `rig mcp serve --http`
-with one grant per participant. The network connector puts one selected local seat on a hub as one of its participants.
+A hub is a network's queue that its participants reach over MCP: an account's network. Another OpenRig's
+`rig mcp serve --http` isn't a network hub in 0.8.2. The network connector puts one selected local seat on a hub as one of its
+participants.
 The connector opens no port: your daemon makes every connection outward, and the hub never connects to your machine. Work the hub
 sends that participant runs on your seat, under your accounts, and the result goes back to the hub item.
 
 **The network connector is experimental and unsupported.** Use it only if you choose to, at your own risk.
 
-## Enroll in an account, then connect by name
+## Addresses and connections
+
+- **An agent's address on a network is `pod-seat@rig@location`:** the seat's name here, `pod-seat@rig`, at this
+  machine's id, its location. For example, the seat `dev-lead@acme` on the machine `host-1a2b3c4d` is
+  `dev-lead@acme@host-1a2b3c4d`. It's the same address `rig send` uses for that seat from another machine, so there's
+  no second name to choose. `@<network id>` is added only to leave a network, and crossing networks isn't supported yet.
+- **The name rule:** a seat's name on a network has exactly one dash, between its pod and its member, and each of those
+  is lowercase letters and digits only. Its rig is letters, digits, dashes and underscores. A seat that breaks the rule
+  can't join until its pod or member is renamed in its rig spec; `connect` says which part breaks it. That's your
+  choice: OpenRig never renames a seat.
+- **The hub gives each participant a connection,** its own id for that agent, and its network's id. Work, history and
+  requests follow the connection, not the address: a renamed seat keeps its connection and its work, and only its
+  address changes. A name someone else takes later never receives work meant for the earlier holder.
+- **Waiting for the hub's ids:** until a binding has its connection and network, `rig network status` and `rig whoami`
+  show it as waiting for the hub's ids, and it takes and sends no work. Through the account, the account's answer gives
+  them. With `--hub`, the connector learns them from the hub's first team read.
+- **Held seats:** a seat connected before 0.8.2 whose name breaks the rule is held. Its binding, connection, work and
+  history are kept, it takes no network work, and `rig network status` shows why. Once it's renamed in its rig spec,
+  it carries on under its new address on the same connection.
+
+## Enroll in an account, then connect a seat
 
 When your hub is an account's network, enroll this daemon with the one-time code its page shows (one enrollment per
-network, each with its own code), then connect seats by name:
+network, each with its own code), then connect seats. A seat joins as its own name, so there's no name to give:
 
 ```bash
 rig network enroll <code> --site <site URL>          # or --code-file <path>, or --code-stdin
-rig network connect <seat> --as <name>
+rig network connect <seat>
 ```
 
 - To keep the code out of your shell history and the process list, give it with `--code-file <path>` (a regular file;
@@ -35,17 +56,18 @@ rig network connect <seat> --as <name>
   token, under `<OpenRig home>/network-secrets/<installation>/key.json`, and is never returned or shown. A refused
   code says why; get a new one from the account page. If the account doesn't answer,
   whether it took the code is unknown: try again with the same code, and get a new one if that's refused.
-- Enrolling trusts the site with where your connected seats' work goes: for each name, the account answers the front
-  and rig the binding reaches.
+- Enrolling trusts the site with where your connected seats' work goes: for each seat, the account answers the front
+  the binding reaches, with the seat's address, connection and network there.
 - The installation key goes only to the site you enrolled at: a redirect from it isn't followed. Each `enroll`,
   `connect` or `disconnect` spends at most 30 seconds with the account in all, and the command waits 45 seconds for the
   daemon, so you see the account's own answer or error.
 - The account keeps one list of the installation's names, and every change sends the whole list. Changes to it run one
   at a time on this daemon, each reading the names to keep in its turn, so two connects started together both stay
   connected.
-- `connect --as <name>` lists the name with the account, which answers that participant's bearer, its MCP front and its
-  rig. The binding then reaches that front as `<name>@<rig>`, the same as a direct connect. A name is lowercase letters,
-  digits and inner dashes, up to 32. One that another connection to the account uses is refused.
+- `connect` lists the seat with the account by its name here, which answers that participant's bearer, its MCP front,
+  its address (`pod-seat@rig@location`), its connection and its network. Each answer is checked: an address that isn't
+  the seat's own name at this machine's id is refused and never stored. `--as` isn't taken on this path. An address
+  another machine on the network already holds is refused in the account's words.
 - If the answer to a connect is lost, the next connect drops the name and lists it again, which gets a fresh bearer and
   ends the old one.
 - If the account listed the name but the binding can't be made here, OpenRig asks the account to drop the name again.
@@ -157,10 +179,12 @@ rig network unenroll <network>
 ## Connect with a hub URL and a token
 
 ```bash
-rig network connect <seat> --hub <url> --as <participant> --token-file <path>
+rig network connect <seat> --hub <url> --as <pod-seat@rig@location> --token-file <path>
 ```
 
-- `<participant>` is the participant's address in the hub (`member@rig`), and the token file holds its bearer.
+- `--as` is the address the hub assigned the participant, and the token file holds its bearer. It must be the seat's
+  own name at this machine's id; any other address is refused, with the one it should be.
+- The binding waits for the hub's ids (see Addresses and connections) until the connector's first pass reads them.
 - The binding follows the seat's node, so a relaunched or renamed seat keeps it.
 - The token is stored at `<OpenRig home>/network-secrets/<binding>/credential.json` (a 0700 folder and a 0600 file). It
   is never returned by the API or shown in status. A user name or password in the hub URL is refused: put the token in its token file, not in the URL.
@@ -215,9 +239,9 @@ rig queue update <local item> --state done --closure-reason no-follow-on --resol
 
 ## Retries, restarts and unknown outcomes
 
-- Each hub item maps to one local item, under an id derived from the seat's node, the hub, the participant and the hub
-  item. A lost answer, a retry, a daemon restart, or disconnecting and connecting the same seat to the same hub and
-  participant again lands on that same item, so it isn't queued twice. A new binding reports what the earlier one
+- Each hub item maps to one local item, under an id derived from the seat's node, the participant's connection and the
+  hub item. A lost answer, a retry, a daemon restart, a rename, or disconnecting and connecting the same seat on the
+  same connection again lands on that same item, so it isn't queued twice. A new binding reports what the earlier one
   took.
 - If the local record of an item is gone, or it was handed on without one successor here, the hub item says its outcome
   is unknown, and it is never run again.
@@ -239,9 +263,15 @@ rig network peers [binding-or-seat] [--json]
 rig network request <peer> --id <request-id> --body-file <path> [--summary "<text>"] [--json]
 ```
 
-The binding defaults to your own seat. The hub resolves a short peer name inside your network; use the full
-address when names match more than one peer. To select a binding explicitly, put `[binding-or-seat]` before
-the peer. Outside a seat, both commands need that selection.
+The binding defaults to your own seat. A peer is its address on your network, `pod-seat@rig@location`, or a short form
+of it; use the full address when a short form matches more than one peer. To select a binding explicitly, put
+`[binding-or-seat]` before the peer. Outside a seat, both commands need that selection.
+
+**A request is pinned to its recipient.** Before anything is recorded, OpenRig looks the peer up in the hub's team and
+keeps that agent's connection. Every create for the request, the first and each retry, goes to that connection, so a
+name someone else takes later never receives it. A peer no one on the team is, or a lookup that fails, records nothing.
+If the agent's connection is gone, the hub refuses the request (`connection_gone`) and it reads `refused`; it's never
+sent on to whoever has the address now.
 
 To ask the original requester of imported network work, use its **local work id**:
 
@@ -277,8 +307,10 @@ names the last successful observation, not a promise that the hub is reachable n
 A person decision must come from the person through an available person/UI route. This Core path alone does not
 supply that route. On hubs without requester-question support, keep the work open and report the limit.
 
-`peers` lists the seats and members the hub lets the participant address, as the hub's `rig_team` answers for the
-participant's rig. `request` sends one request to a peer, named as `peers` lists it:
+`peers` lists the agents the hub lets the participant address, each with its address and connection, as the hub's
+`rig_team` answers. `request` sends one request to a peer, named by its address as `peers` lists it, or by a short form that
+names exactly one. OpenRig looks the peer up first and sends every create for the request to that peer's connection, so an
+agent that takes the address later never receives it:
 
 - **`--id` is your own id for this request,** unique to it. It becomes the local item's id. To retry a request whose
   outcome you don't know, send it again with the same id: the hub item is looked up by its id first, and created under
@@ -291,8 +323,8 @@ participant's rig. `request` sends one request to a peer, named as `peers` lists
   When the CLI runs inside a seat, that calling seat is recorded as the source with `transport:v1` provenance, even
   when it uses another seat's binding. The JSON response includes `sourceSession`, `returnRoute` and `returnRouteBasis`;
   the return-route fields are null when no route was requested.
-- **Then it's created on the hub** under an id derived from the seat's node, the hub, the participant and your request
-  id, so one request is always one hub item. A create that goes again reads the request from the local item; the
+- **Then it's created on the hub** under an id derived from the seat's node, its connection and your request id, so
+  one request is always one hub item. A create that goes again reads the request from the local item; the
   connector keeps only a hash of it. So a request whose local item was erased, closed or canceled here isn't sent. The
   local item and the binding are read right before each create, so a close, erasure or disconnect while the hub is
   being reached still stops it.
@@ -309,8 +341,20 @@ participant's rig. `request` sends one request to a peer, named as `peers` lists
       once, may have landed first and been moved on there, so the hub item is read back by its id. If it can't be read,
       the outcome stays unknown.
     - A retry of a request whose earlier create wasn't confirmed, when the hub refuses the binding's credential. The
-      earlier create may still be on the hub, so the local item stays open with a note saying so, for a new binding for
-      the same seat, hub and participant to read. A new request whose credential is refused is `refused`.
+      earlier create may still be on the hub, so the local item stays open with a note saying so. Through an account, the
+      same binding reads it once the connection's owner reconnects it on the account page; with a hub URL, a new binding
+      for the same seat and connection does. A new request whose credential is refused is `refused`.
+
+### Requests recorded before 0.8.2
+
+A request recorded before 0.8.2 has no pinned recipient. OpenRig reads its hub item by the id it was saved under, and
+never creates it again from its old peer name:
+- **Found:** the connection the hub item names is pinned, and the request carries on.
+- **Can't be read:** its outcome is unknown, and it's checked again by the same id.
+- **Not found, and never confirmed:** it's held, with words saying how to send it again to a named address
+  (`rig network request <binding> <pod-seat@rig@location> --id <request-id> --body-file <file>`).
+- **Not found, but confirmed earlier:** its confirmation and saved id are kept, and it's checked again. It's never
+  called unsent.
 
 ### Requesting through MCP
 
@@ -392,12 +436,50 @@ follows the successor the hub names while the participant can read it.
 One it can't read leaves the local item open, with a note saying the answer isn't visible here. That outcome is unknown,
 never done.
 
-**A revoked binding:** each open request sent through it gets a note that its answer can't be read here, and stays
-open. A new binding for the same seat, hub and participant takes it over and keeps reading its hub item.
+**A revoked or ended binding:** each open request sent through it gets a note that its answer can't be read here, and
+stays open. What takes it over depends on how the seat was connected:
+
+- **Through an account, when the network refuses the binding's key** (its owner disconnected the connection there, it was
+  removed, or its key was replaced): the binding ends here and stops using that key, but stays in its enrollment's list,
+  so the account keeps the connection, its work and its history. Once its owner reconnects it on the account page,
+  `rig network connect <seat>` (or the daemon's next start) sends the list, and the same binding takes the new key the
+  account answers and is active again; its requests go on. The account answering the seat as disconnected does the same.
+  A person's `rig network disconnect`, an unenroll or a replace ends that wait.
+- **Through an account, ended otherwise:** a new binding for the same seat takes it over only if the account gives it the
+  same connection again; the note says to send it again if it's still needed.
+- **With a hub URL:** a new binding for the same seat and connection takes it over and keeps reading its hub item.
+
+A request recorded before 0.8.2 has no connection, so no new binding takes it over: the note says to send it again if it's
+still needed.
 
 `rig queue show <hub-id>` also finds the local item through its recorded hub id. An exact local id wins. If
 more than one local item carries that hub id, the command lists the candidates instead of choosing one.
 Updates still require the local id.
+
+## Give work to an agent on the network with `rig queue create`
+
+From a seat with an active binding, a queue destination at a location that isn't this machine or a registered host goes
+to the network as a request, through that seat's own binding:
+
+```bash
+rig queue create --destination <pod-seat@rig@location> --body "<the task>" [--id <request-id>]
+```
+
+- It's the same request as `rig network request`, pinned to its recipient the same way. Its local item (`localQitemId`)
+  is the request's, from the seat to OpenRig, parked on the hub item; no row here is addressed to the destination. The
+  command prints the daemon's words, and `--json` prints its answer, with `localQitemId`, `hubQitemId`, `state` and
+  `network`. A request the hub refused exits 1.
+- It carries the body, the summary and the id. A return route isn't carried, and the answer says so. Options only a
+  local item can hold, such as a blocker, a wake, a person's question or evidence, are refused, and nothing is sent.
+- `rig_queue_create` over MCP takes the same path; a request the hub refused is an error, `network_request_refused`.
+- A location that's a registered host's machine id goes to that host. One that matches only a host's alias goes to
+  that host and says so when its machine id isn't known yet; when it's known to be another machine, a seat on a network
+  is refused, with `--host <alias>` or the machine's own address to use. `--host` always chooses the registered host.
+- `rig queue handoff` and `rig queue handoff-and-complete` to a network address are refused, and nothing is created or
+  closed: create a request there instead.
+- `@<network id>` after the address must be the sender's own network.
+- `rig send`, `rig capture` and `rig transcript` never reach the network. From a machine on a network, an address at a
+  location this machine doesn't know is refused, with words pointing at `rig queue create`.
 
 ## Status
 
@@ -405,7 +487,9 @@ Updates still require the local id.
 rig network status [--json]
 ```
 
-Each binding shows its seat, participant, hub, state, and its last contact or last error. An ended binding made through
+Each binding shows its seat, its address on the network, its hub and network, its state, and its last contact or last
+error. A binding without its connection and network yet shows "waiting for the hub's ids", and a held seat shows why
+in its last error. An ended binding made through
 the account also says when the account hasn't confirmed it dropped the name, or when the name may still be listed under
 a replaced installation. `--json` adds the connector's view: each binding's next pass, backoff and last pass.
 
@@ -421,8 +505,9 @@ a replaced installation. `--json` adds the connector's view: each binding's next
   network is still finishing setup for this agent. Try again in a moment.", and for its first minute the connector asks
   again every 5 seconds (or every poll interval, when that's shorter) instead of backing off. After that, the same
   answer backs off as above. Once a binding has had contact, the answer reads as the hub's own error.
-- **The hub refuses the credential** (HTTP 401): the binding is marked revoked and its credential removed. No new work
-  comes in; local items and results stay.
+- **The hub refuses the credential** (HTTP 401): its credential is removed and no new work comes in; local items and
+  results stay. A binding made with a hub URL is marked revoked. One made through an account is marked disconnected and
+  stays in its enrollment's list, waiting for its owner's Reconnect (see the requests section above).
 
 ## Disconnect
 
@@ -469,6 +554,8 @@ interface does not perform a live provider migration or replace their cleanup jo
 
 ## Limits
 
+- **Another OpenRig's `rig mcp serve --http` isn't a hub for this one in 0.8.2.** It doesn't give the ids a binding
+  waits for, so a `--hub` binding to it never takes work.
 - The connector polls, so new work normally waits up to one interval before it reaches the seat, and longer when the
   hub fails or a backlog builds.
 - If someone else closes a hub item between the connector's check and its close, the hub may keep either outcome, or

@@ -323,23 +323,33 @@ describe("WhoamiService", () => {
     expect(result!.runtimeContext?.runtime).toBe("claude-code");
   });
 
-  // A connected seat is told so: the binding id, its address on the hub and the hub, query hidden; not the peer list.
-  function bind(nodeId: string, id: string, state: "active" | "revoked" | "disconnected", hubUrl = "https://hub.example/mcp?key=secret") {
-    db.prepare(`INSERT INTO network_bindings (id, node_id, local_session, hub_url, hub_seat, state, created_at, updated_at)
-      VALUES (?, ?, 'dev-impl@my-rig', ?, 'alex@team', ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`).run(id, nodeId, hubUrl, state);
+  // A connected seat is told so: the binding id, its address on the network, its connection and network (once the hub
+  // has said them), and the hub, query hidden; not the peer list.
+  function bind(nodeId: string, id: string, state: "active" | "revoked" | "disconnected", hubUrl = "https://hub.example/mcp?key=secret",
+    ids: { connection: string | null; network: string | null } = { connection: `con_${id.slice(-2)}`, network: "net7f3a9c" }) {
+    db.prepare(`INSERT INTO network_bindings (id, node_id, local_session, hub_url, hub_seat, connection_id, network_id, state, created_at, updated_at)
+      VALUES (?, ?, 'dev-impl@my-rig', ?, 'dev-impl@my-rig@host-1a2b3c4d', ?, ?, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`)
+      .run(id, nodeId, hubUrl, ids.connection, ids.network, state);
   }
 
-  it("names the seat's active network binding in its identity, with the hub's query hidden", () => {
+  it("names the seat's active network binding in its identity: its address, connection and network, with the hub's query hidden", () => {
     const { nodeA, nodeB } = seedRig();
     bind(nodeA.id, "netb-00000000000000000001", "disconnected");
     bind(nodeA.id, "netb-00000000000000000002", "active");
     expect(svc.resolve({ nodeId: nodeA.id })!.identity.networkBinding).toEqual({
-      id: "netb-00000000000000000002", hubSeat: "alex@team", hubUrl: "https://hub.example/mcp (query hidden)",
-      requestExample: "rig network request <peer> --id <request-id> --body-file <file>" });
+      id: "netb-00000000000000000002", hubSeat: "dev-impl@my-rig@host-1a2b3c4d", connection: "con_02", network: "net7f3a9c",
+      hubUrl: "https://hub.example/mcp (query hidden)", requestExample: "rig network request <peer> --id <request-id> --body-file <file>" });
     // A seat with no binding, or only an ended one, has no networkBinding key at all.
     expect(svc.resolve({ nodeId: nodeB.id })!.identity).not.toHaveProperty("networkBinding");
     db.prepare("UPDATE network_bindings SET state = 'revoked' WHERE id = 'netb-00000000000000000002'").run();
     expect(svc.resolve({ nodeId: nodeA.id })!.identity).not.toHaveProperty("networkBinding");
+  });
+
+  it("a binding still waiting for the hub's ids says so with a null connection and network", () => {
+    const { nodeA } = seedRig();
+    bind(nodeA.id, "netb-00000000000000000005", "active", "https://hub.example/mcp", { connection: null, network: null });
+    expect(svc.resolve({ nodeId: nodeA.id })!.identity.networkBinding).toMatchObject({
+      id: "netb-00000000000000000005", hubSeat: "dev-impl@my-rig@host-1a2b3c4d", connection: null, network: null, hubUrl: "https://hub.example/mcp" });
   });
 
   it("hides a hub URL's fragment as well as its query, since whoami lands in transcripts", () => {

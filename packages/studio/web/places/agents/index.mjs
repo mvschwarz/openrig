@@ -1431,6 +1431,9 @@ export function raceTimeout(read, ms) {
 /** True when the host says this Studio has no network (ctx.has, from /api/studio/info): Agents asks for no network agents (views.mjs).
  *  An older shell without ctx.has keeps asking. */
 export const noNetwork = (ctx) => typeof ctx?.has === "function" && !ctx.has("network");
+/** The agent's name on an exchange matched to it by address alone (the module's addressOnly): the same words as Sent's.
+ *  @param {string} name */
+export const byAddressOnly = (name) => `${name} (matched by address only)`;
 // A sent message's RECORDED state in the network's own words: Waiting, "Claimed by <agent> · <when>",
 // Done. An agent behind a rig's connector (its app 'openrig') is claimed by that connector
 // before the seat starts, so its claim reads "Delivered to <agent>'s rig", never "Claimed". A request passed on to someone else reads
@@ -1469,6 +1472,9 @@ export function workState(q, app = null) {
 // from: through Core's binding a request is the team's lead agent's, so its row says "From <lead> · <time>".
 export function threadItem(q, name, answer = /** @type {unknown} */ (""), renderedMessage = "", app = /** @type {unknown} */ (null), from = /** @type {string | null} */ (null)) {
   const at = q?.at ? when(q.at) : "";
+  // An exchange from before rows carried the agent's connection is this agent's by its address only, which another agent may
+  // have held then: every line that names the agent says so, never that this agent wrote it.
+  name = q?.addressOnly === true ? byAddressOnly(name) : name;
   const value = typeof q?.text === "string" ? q.text : q?.summary;
   // An older message outside the 12 newest (textNotLoaded: never read) is drawn compactly, with no error: a retry wouldn't load it, and
   // its state and time are in Work. Only a read that was tried and failed (textUnavailable) says so and offers Check again.
@@ -1560,7 +1566,7 @@ export async function networkAgent(el, id, route, ctx, signal, opts = {}) {
   if (tab === "work") {
     const rows = netReadOf(reqs).rows ? (reqs.requests ?? []).filter((q) => q.direction === "sent") : [];
     render(html`<div class="pad"><div class="card tblw"><table class="tbl qtbl"><thead><tr><th>Item</th><th>State</th><th class="hide-p">Sent</th></tr></thead><tbody>${
-      rows.length ? rows.map((q) => html`<tr><td><a href=${ctx.href({ agent: "net:" + id, tab: "conv", ref: q.id })}>${netWorkTitle(q)}</a></td><td><span class="chip">${workState(q, a.app)}</span></td><td class="hide-p muted">${q.at ? when(q.at) : ""}</td></tr>`)
+      rows.length ? rows.map((q) => html`<tr><td><a href=${ctx.href({ agent: "net:" + id, tab: "conv", ref: q.id })}>${netWorkTitle(q)}</a>${q.addressOnly === true ? html` <span class="muted">· matched by address only</span>` : nothing}</td><td><span class="chip">${workState(q, a.app)}</span></td><td class="hide-p muted">${q.at ? when(q.at) : ""}</td></tr>`)
         : html`<tr><td colspan="3" class="muted">${reqs.ok === false || reqs.why ? reqs.why : `You haven't sent ${name} anything yet.`}</td></tr>`}</tbody></table></div><p class="sub" style="margin-top:8px">What you've sent ${name}</p>${reqs.bounded ? html`<p class="sub">Showing the most recent messages; there are more.</p>` : nothing}</div>`, body);
     return;
   }

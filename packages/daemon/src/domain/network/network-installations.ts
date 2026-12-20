@@ -1,7 +1,9 @@
-// This daemon enrolled in an account, so the person connects a seat by a name instead of a hub URL and a token file.
-// Enrolling trades a one-time code from the account page for this installation's key. Connecting a seat lists the
-// installation's participants with the account, which answers a bearer for a newly listed name, and the account's MCP
-// front and rig, where the binding then reaches. A name the installation stops listing is revoked there.
+// This daemon enrolled in an account, so the person connects a seat by its own name instead of a hub URL and a token
+// file. Enrolling trades a one-time code from the account page for this installation's key. Connecting a seat lists the
+// installation's participants with the account, each by its own session name (`local`, `pod-seat@rig`) and, once it has
+// one, the connection the hub issued it. The account answers each participant's address on the network
+// (`<local>@<this machine's id>`), its connection, a bearer for a newly listed one, the network, and the MCP front the
+// binding then reaches. A participant the installation stops listing is revoked there.
 //
 // The account replaces the whole list on every change, so changes to one installation's list, and a replaced enrollment,
 // run one at a time, each reading what it needs inside its turn. One enroll, connect or disconnect spends at most one
@@ -64,17 +66,95 @@ export function networkName(installation: Pick<NetworkInstallation, "network">):
   return `${network.label ?? network.id}${handle}`;
 }
 
-/** The network an account answer names: its explicit `network` field, or, from an answer without one, the network id in
- *  the rig (`n-<id>`) and the handle in the MCP front (`<site>/n/<handle>/mcp`). Null when neither says. */
-export function answeredNetwork(body: unknown): (EnrolledNetwork & { explicit: boolean }) | null {
-  const answer = (body ?? {}) as { network?: { id?: unknown; handle?: unknown; label?: unknown }; rig?: unknown; mcp?: unknown };
+/** The network an account answer names: its `network` field. Null when it names none; nothing else in an answer is
+ *  read as a network. */
+export function answeredNetwork(body: unknown): EnrolledNetwork | null {
+  const answer = (body ?? {}) as { network?: { id?: unknown; handle?: unknown; label?: unknown } | null };
   const text = (value: unknown) => (typeof value === "string" && value.trim() ? value.trim() : null);
-  const explicit = text(answer.network?.id);
-  if (explicit) return { id: explicit, handle: text(answer.network?.handle), label: text(answer.network?.label), explicit: true };
-  const rig = typeof answer.rig === "string" ? /^n-(.+)$/.exec(answer.rig.trim())?.[1] ?? null : null;
-  if (!rig) return null;
-  const mcp = typeof answer.mcp === "string" ? /\/n\/([^/]+)\/mcp\/?$/.exec(answer.mcp.trim())?.[1] ?? null : null;
-  return { id: rig, handle: mcp, label: null, explicit: false };
+  const id = text(answer.network?.id);
+  return id ? { id, handle: text(answer.network?.handle), label: text(answer.network?.label) } : null;
+}
+
+/** The name a computer seat joins a network as (`local`): its pod and member, each lowercase letters and digits only, with
+ *  the one dash between them, then its rig. At most 128 characters. Compared byte for byte, never folded. */
+const NETWORK_LOCAL = /^[a-z0-9]+-[a-z0-9]+@[A-Za-z0-9_-]+$/;
+const NETWORK_LOCAL_MAX = 128;
+const POD_OR_MEMBER = /^[a-z0-9]+$/;
+const NETWORK_RIG = /^[A-Za-z0-9_-]+$/;
+/** This machine's location on a network is its own id: a registry id of at most 64 characters (a network constraint,
+ *  not a cap on every registry id), and none of the names OpenRig keeps for itself. */
+const NETWORK_LOCATION = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const RESERVED_LOCATIONS = new Set(["kernel", "host", "local", "external", "localhost"]);
+
+const POD_MEMBER_RULE = "A seat's name on a network is pod-seat@rig with exactly one dash: its pod and its member are each lowercase letters and digits only (a-z, 0-9), and its rig is letters, digits, dashes and underscores, at most 128 characters in all.";
+const renameInSpec = (part: string) => `It can join once its ${part} is renamed in its rig spec. That's the person's choice; OpenRig doesn't rename it.`;
+
+/** The seat's current session name: the node's latest session, as the connector reads it. */
+function currentSessionOf(db: Database.Database, nodeId: string): string | null {
+  const row = db.prepare("SELECT session_name FROM sessions WHERE node_id = ? ORDER BY created_at DESC, id DESC LIMIT 1")
+    .get(nodeId) as { session_name: string } | undefined;
+  return row?.session_name ?? null;
+}
+
+/** The name a seat joins a network as, read from Core's own records of its node: the pod's namespace and the member id
+ *  (the node's logical id is `<pod>.<member>`), never split from the session string, where a dashed member can't be told
+ *  from a dashed pod. It must be the seat's canonical session name. Otherwise why not, in words that name the seat, the
+ *  part that breaks the rule and the rule itself. */
+export function networkLocalOf(db: Database.Database, nodeId: string): { ok: true; local: string } | { ok: false; message: string } {
+  const row = db.prepare(`SELECT n.logical_id AS logicalId, p.namespace AS pod, r.name AS rig FROM nodes n JOIN rigs r ON r.id = n.rig_id
+    LEFT JOIN pods p ON p.id = n.pod_id WHERE n.id = ?`).get(nodeId) as { logicalId: string; pod: string | null; rig: string } | undefined;
+  const session = currentSessionOf(db, nodeId);
+  const seat = session ?? row?.logicalId ?? nodeId;
+  const refuse = (why: string, rename: string | null) => ({ ok: false as const,
+    message: `${seat} can't join the network: ${why} ${POD_MEMBER_RULE}${rename ? ` ${renameInSpec(rename)}` : ""}` });
+  if (!row) return refuse("its seat isn't on this machine any more.", null);
+  const pod = row.pod ?? "";
+  if (!pod) return refuse("it isn't in a pod, so it has no pod-seat name.", "pod");
+  if (!row.logicalId.startsWith(`${pod}.`)) return refuse(`its records name its pod '${pod}', but its logical id is '${row.logicalId}'.`, null);
+  const member = row.logicalId.slice(pod.length + 1);
+  if (!POD_OR_MEMBER.test(pod)) return refuse(`its pod '${pod}' ${breaks(pod)}.`, "pod");
+  if (!POD_OR_MEMBER.test(member)) return refuse(`its member '${member}' ${breaks(member)}.`, "member");
+  if (!NETWORK_RIG.test(row.rig)) {
+    return refuse(`its rig '${row.rig}' ${row.rig.includes("@") ? "has an @" : "has a character other than letters, digits, dashes and underscores"}.`, "rig");
+  }
+  const local = `${pod}-${member}@${row.rig}`;
+  if (local.length > NETWORK_LOCAL_MAX) return refuse(`its name is ${local.length} characters.`, "pod, member or rig");
+  if (session !== null && session !== local) return refuse(`its session name '${session}' isn't '${local}', the name its records give it.`, null);
+  // Every check above is a part of this one rule; it's kept whole so the two can't drift apart.
+  if (!NETWORK_LOCAL.test(local)) return refuse(`'${local}' doesn't fit the rule.`, null);
+  return { ok: true, local };
+}
+
+/** Why `--hub --as <address>` can't bind this seat, or null: the address the hub assigned must be the seat's own name (its
+ *  parts 1 and 2, from Core's records, under the network's rule) at this machine's id (part 3), byte for byte, as the
+ *  account path checks the address it's answered. */
+export function directAddressProblem(db: Database.Database, nodeId: string, hubSeat: unknown, selfHostId: string | null): string | null {
+  const named = networkLocalOf(db, nodeId);
+  if (!named.ok) return named.message;
+  if (!selfHostId) return "This daemon hasn't resolved its host id yet. Try again once it's fully up.";
+  const location = networkLocationProblem(selfHostId);
+  if (location) return location;
+  const expected = `${named.local}@${selfHostId}`;
+  const given = typeof hubSeat === "string" ? hubSeat.trim() : "";
+  if (given === expected) return null;
+  if (!given) return `No address was given. A seat joins as its own name at this machine's id, ${expected}: connect with --as ${expected}.`;
+  return `'${given}' isn't this seat's address on the network: a seat joins as its own name at this machine's id, ${expected}. Connect with --as ${expected}, the address the hub must have assigned it.`;
+}
+
+/** What in a pod or member breaks the lowercase-letters-and-digits rule, in words. */
+function breaks(part: string): string {
+  if (part.includes("-")) return "has a dash";
+  if (/[A-Z]/.test(part)) return "has an uppercase letter";
+  if (part.includes(".")) return "has a dot";
+  if (part.includes("_")) return "has an underscore";
+  return "has a character other than lowercase letters and digits";
+}
+
+/** Why this machine's id can't be its location on a network, or null when it can. */
+export function networkLocationProblem(id: string): string | null {
+  // The reserved words in any case, as the boot seed check reads them: `Kernel` is refused too.
+  if (NETWORK_LOCATION.test(id) && !RESERVED_LOCATIONS.has(id.trim().toLowerCase())) return null;
+  return `This machine's id, '${id}', can't be its location on a network: a location starts with a letter or digit, then up to 63 letters, digits, dots, dashes or underscores, and isn't kernel, host, local, external or localhost in any case. The id is set once, at the daemon's first start (from host.name, when that's set then), and this version of OpenRig can't change it afterwards, so this machine can't join a network.`;
 }
 
 /** Where the installation key lives: `<home>/network-secrets/<installation>/key.json`, private to this user. */
@@ -83,13 +163,17 @@ export function networkInstallationKeyFile(home: string, id: string): string {
   return join(home, "network-secrets", id, "key.json");
 }
 
-const NAME = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
-
 /** The state reason of a binding a replaced enrollment ended: its name belongs to the old installation. */
 export const REPLACED_REASON = "replaced by a new enrollment";
 
 /** The state reason of a binding its enrollment's unenroll ended. */
 export const UNENROLLED_REASON = "its network was unenrolled";
+
+/** The words for a binding made through an account that waits for its owner's Reconnect: why (the account's answer, or the
+ *  network's refusal of its key), what that means here, and what brings it back on the same connection. */
+export function awaitingReconnectWords(local: string, why: string): string {
+  return `${why} It takes no network work here, and its key isn't used. OpenRig keeps it listed with the account, so the connection keeps its work and history: once its owner reconnects it on the account page, run rig network connect ${local} (or restart this daemon) and it takes its new key.`;
+}
 
 /** An unenroll's answer: the enrollment as it now stands (ended), the bindings it ended, whether the account confirmed it
  *  ended the installation there, why not when it didn't, and any local cleanup that didn't finish. */
@@ -140,7 +224,8 @@ const choices = (among: NetworkInstallation[]): string => [...among].sort((a, b)
  *  which this daemon's key can neither drop nor confirm. `accountInstallationNow` is the account's id for the binding's
  *  enrollment as it is now. */
 export function accountRemoval(binding: NetworkBinding, accountInstallationNow: string | null | undefined): "confirmed" | "unconfirmed" | "old-installation" | null {
-  if (!binding.installationId || binding.state === "active") return null;
+  // One waiting for its owner's Reconnect is still listed there, on purpose: nothing is being removed.
+  if (!binding.installationId || binding.state === "active" || binding.awaitingReconnectAt) return null;
   if (binding.accountRemovedAt) return "confirmed";
   // The hub refused its credential, so nothing live is left there.
   if (binding.state === "revoked") return null;
@@ -151,8 +236,25 @@ export function accountRemoval(binding: NetworkBinding, accountInstallationNow: 
 /** The command's time with the account ran out before a call was sent. */
 class NotSent extends NetworkBindingError {}
 
+/** One participant as the account answers it, echoing the key its entry was sent with: listed, with its address on the
+ *  network, its connection and, when newly listed, its bearer; refused, with the account's words and who holds the address
+ *  (a live entry by its `local`, a held one by its `connection` or `previous`); held (its seat's name breaks the network's
+ *  rule), with its connection only; or unreadable, an entry with no key this version can read, which matches nothing. */
+type AnsweredParticipant =
+  | { kind: "listed"; local: string; hubSeat: string | null; connection: string | null; bearer: string | null; previous: string | null; state: string | null }
+  | { kind: "refused"; local: string | null; previous: string | null; connection: string | null; refused: string; message: string | null; holder: string | null }
+  | { kind: "held"; local?: undefined; held: string; connection: string | null; previous: string | null }
+  | { kind: "unreadable"; local?: undefined; connection?: undefined; previous?: undefined };
+
 /** What the account answers for the installation's participant list. */
-interface Identities { participants: Array<{ name: string; state?: string; bearer?: string }>; mcp: string; rig: string }
+interface Identities { participants: AnsweredParticipant[]; mcp: string; network: EnrolledNetwork }
+
+/** A participant as it's sent. A seat whose name keeps the network's rule goes by its own name (`local`), and one whose
+ *  name breaks it is `held` (the words why), with no name: either way with its connection once the hub has issued one,
+ *  or, once only, for a binding made before connections were kept, the participant name it was listed as then
+ *  (`previous`), which the account matches to that connection. Every binding is sent, held or not: a participant left
+ *  out of the list is removed there. `bindingId` is the binding it's listed for (none for the seat being connected). */
+interface Listed { nodeId: string; local: string | null; held: string | null; connection: string | null; previous: string | null; bindingId: string | null }
 
 export type AccountFetch = (url: string, init: { method: string; headers: Record<string, string>; body?: string; redirect: "error"; signal: AbortSignal })
   => Promise<{ status: number; json(): Promise<unknown>; headers?: { get(name: string): string | null } }>;
@@ -183,10 +285,16 @@ export class NetworkInstallationStore {
     private readonly db: Database.Database,
     private readonly home: string,
     private readonly opts: { fetch?: AccountFetch; selfHostId: () => string | null; now?: () => Date; newId?: () => string; timeoutMs?: number;
-      /** The name a person knows this machine by (machine-name.ts), sent with an enroll so the account can show it. */
+      /** The name a person knows this machine by (machine-name.ts), sent with an enroll so the account can show it, and
+       *  with each participant list as `hostLabel`, display only. */
       machineName?: () => string | null;
       /** The name the person gave this computer (thisMachineDisplayName), sent with an enroll as `display_name` when there is one. */
-      displayName?: () => Promise<string | null> },
+      displayName?: () => Promise<string | null>;
+      /** Where a binding this store changes on its own (ended, or an answer it couldn't store) is said, beside its record. */
+      log?: (line: string) => void;
+      /** A binding this store ended on its own (the account refused its seat): its open requests say their answer can't be
+       *  read through it (network-requests.ts noteEndedBindingRequests). */
+      onBindingEnded?: (binding: NetworkBinding) => void },
   ) {
     this.fetch = opts.fetch ?? ((url, init) => fetch(url, init));
   }
@@ -267,7 +375,7 @@ export class NetworkInstallationStore {
         cleanup();
         throw error;
       }
-      this.recordNetwork(id, next.network && { ...next.network, explicit: true });
+      this.recordNetwork(id, next.network);
       return this.get(id);
     });
   }
@@ -280,7 +388,7 @@ export class NetworkInstallationStore {
     writePrivateToken(staged, key);
     renameSync(staged, file);
     if (share) this.db.prepare("UPDATE network_installations SET inventory_sharing = 'on' WHERE id = ?").run(installation.id);
-    this.recordNetwork(installation.id, network && { ...network, explicit: true });
+    this.recordNetwork(installation.id, network);
     return this.get(installation.id);
   }
 
@@ -295,11 +403,10 @@ export class NetworkInstallationStore {
       try {
         await inListTurn(unknown.id, async () => {
           const current = this.get(unknown.id);
-          // Never an empty list: it would ask the account to drop nothing and, before the account names networks in its
-          // answers, it reads back no network (`rig` is '' for an installation with no participants). One with no names
-          // stays not yet known until a connect or a newer account answer names it.
-          if (!current.network && !current.endedAt && this.listedNames(bindings, current).length > 0) {
-            await this.setParticipants(bindings, current, () => this.listedNames(bindings, current), by);
+          // Never an empty list: it would ask the account to drop nothing. One with no seats listed stays not yet known
+          // until a connect names it.
+          if (!current.network && !current.endedAt && this.listParticipants(bindings, current).length > 0) {
+            await this.setParticipants(bindings, current, by);
           }
         });
       } catch { /* best effort: it stays not yet known */ }
@@ -359,8 +466,7 @@ export class NetworkInstallationStore {
     if (answer.status !== 200) {
       const error = errorCode(answer.body);
       if (answer.status === 409 && error === "already_enrolled") {
-        const network = answeredNetwork(answer.body);
-        throw new AlreadyEnrolled("The account says this OpenRig is already connected to this code's network.", network && { id: network.id, handle: network.handle, label: network.label });
+        throw new AlreadyEnrolled("The account says this OpenRig is already connected to this code's network.", answeredNetwork(answer.body));
       }
       if (answer.status === 400 || answer.status === 409) {
         throw new NetworkBindingError(error ?? "enroll_refused", `The account refused the code (${error ?? answer.status}). Get a new code from your account page.`, answer.status);
@@ -371,9 +477,8 @@ export class NetworkInstallationStore {
     if (typeof body.installation?.id !== "string" || typeof body.key !== "string" || !body.key || /\s/.test(body.key)) {
       throw new NetworkBindingError("account_unexpected", "The account's answer to the enroll had no installation or key.", 502);
     }
-    const network = answeredNetwork(answer.body);
     return { installation: { id: body.installation.id, name: typeof body.installation.name === "string" ? body.installation.name : null }, key: body.key,
-      network: network?.explicit ? { id: network.id, handle: network.handle, label: network.label } : null };
+      network: answeredNetwork(answer.body) };
   }
 
   /** The new key goes in beside the old one and takes its place, then the row and the old installation's active bindings
@@ -393,7 +498,7 @@ export class NetworkInstallationStore {
     const file = networkInstallationKeyFile(this.home, old.id);
     const staged = `${file}.next`;
     const kept = `${file}.prev`;
-    const ending = bindings.active().filter((b) => b.installationId === old.id);
+    const ending = bindings.listed().filter((b) => b.installationId === old.id);
     rmSync(staged, { force: true });
     const cleanup = writePrivateToken(staged, key);
     const hadKey = existsSync(file);
@@ -505,47 +610,70 @@ export class NetworkInstallationStore {
     return this.selectionNeeded(all, "--network <network>", `This OpenRig is enrolled in ${all.length} networks, and ${seat.session} hasn't connected through any of them.`);
   }
 
-  /** Connect a seat as a participant name: list it with the account, then bind to the account's MCP front with the new
-   *  bearer. The seat is checked first, so a refusal here sends nothing. A name the account keeps without a bearer had
-   *  its answer lost earlier: it's dropped and listed again for a fresh one. */
-  async connect(bindings: NetworkBindingStore, input: { session: unknown; name: unknown; network?: unknown }): Promise<NetworkBinding> {
+  /** Connect a seat as itself: its own name (`networkLocalOf`) is listed with the account, and the binding then reaches
+   *  the account's MCP front with the new bearer, as the address, connection and network the account answered. There's
+   *  no other name to choose: a seat's network address is its own name at this machine's id, the name a cross-host send
+   *  reaches it by too. The seat, its name and this machine's id are checked first, so a refusal here sends nothing. An
+   *  answer that lists the seat without a bearer had an earlier answer lost: it's dropped and listed again for a fresh one. */
+  async connect(bindings: NetworkBindingStore, input: { session: unknown; network?: unknown }): Promise<NetworkBinding> {
     // One deadline with the account covers the whole connect, waiting for a turn included: a connect whose enrollment
     // ended while it waited chooses again from the enrollments as they are now, within the time it has left.
     let deadline: number | undefined;
     for (;;) {
       const installation = this.choose(bindings, input.session, input.network);
-      bindings.freeSeat(input.session);
-      const name = typeof input.name === "string" ? input.name.trim() : "";
-      if (!NAME.test(name)) throw new NetworkBindingError("invalid_name", `'${name}' isn't a participant name: lowercase letters, digits and inner dashes, up to 32.`);
+      this.joinable(bindings.freeSeat(input.session).nodeId);
+      this.location();
       const until = (deadline ??= this.deadline());
       const made = await inListTurn(installation.id, async () => {
         // In this installation's turn: checked again, with the enrollment as it is now (a replace may have run while this
-        // waited), and every list sent reads the names to keep afresh.
+        // waited), and every list sent reads the seats to keep afresh.
         const current = this.get(installation.id);
         // Unenrolled while this waited: nothing is sent with its key, and the connect is answered as one made after it.
         if (current.endedAt) return null;
-        const connecting = { ...bindings.freeSeat(input.session), name };
-        if (this.listedNames(bindings, current).includes(name)) throw new NetworkBindingError("participant_already_connected", `${name} is already connected here.`, 409);
-        const others = () => this.listedNames(bindings, current).filter((n) => n !== name);
-        let answer = await this.setParticipants(bindings, current, () => [...others(), name], until, connecting);
-        let bearer = answer.participants.find((p) => p.name === name)?.bearer;
-        if (!bearer) {
-          await this.setParticipants(bindings, current, others, until);
-          answer = await this.setParticipants(bindings, current, () => [...others(), name], until, connecting);
-          bearer = answer.participants.find((p) => p.name === name)?.bearer;
-          if (!bearer) throw new NetworkBindingError("account_unexpected", `The account listed ${name} without a bearer, twice.`, 502);
+        const { nodeId } = bindings.freeSeat(input.session);
+        const local = this.joinable(nodeId);
+        const location = this.location();
+        const already = this.listParticipants(bindings, current).find((p) => p.local === local);
+        // Its binding waits for its owner's Reconnect: the list goes again, and an answer with a new key for its connection
+        // brings the same binding back (applyAnswer). No second participant is made for it.
+        const waiting = already?.bindingId ? bindings.get(already.bindingId) : null;
+        if (waiting?.awaitingReconnectAt) {
+          await this.setParticipants(bindings, current, until);
+          const now = bindings.get(waiting.id)!;
+          if (now.state === "active") return now;
+          throw new NetworkBindingError("awaiting_reconnect", now.lastError ?? now.stateReason ?? awaitingReconnectWords(local, `${local}'s connection is disconnected on the network.`), 409);
         }
+        if (already) {
+          throw new NetworkBindingError("participant_already_connected", `${local} is already connected here.`, 409);
+        }
+        const connecting = { nodeId, local };
+        const find = (answer: Identities) => answer.participants.find((p) => p.local === local);
+        let answer = await this.setParticipants(bindings, current, until, connecting);
+        let entry = find(answer);
+        if (entry?.kind === "listed" && !entry.bearer) {
+          await this.setParticipants(bindings, current, until);
+          answer = await this.setParticipants(bindings, current, until, connecting);
+          entry = find(answer);
+          if (entry?.kind === "listed" && !entry.bearer) throw new NetworkBindingError("account_unexpected", `The account listed ${local} without a bearer, twice.`, 502);
+        }
+        if (!entry) throw new NetworkBindingError("account_unexpected", `The account's answer didn't list ${local}, so no binding was made.`, 502);
+        if (entry.kind === "refused") throw new NetworkBindingError(entry.refused === "address_taken" ? "address_taken" : "participant_refused", `${refusedWords(entry, location)} No binding was made.`, 409);
+        if (entry.kind === "held") throw new NetworkBindingError("account_unexpected", `The account held ${local}, which this machine sent by a name that keeps the network's rule. No binding was made.`, 502);
+        if (entry.kind !== "listed") throw new NetworkBindingError("account_unexpected", `The account's answer for ${local} couldn't be read, so no binding was made.`, 502);
+        const listed = entry;
         try {
-          return bindings.create({ session: input.session, hubUrl: answer.mcp, hubSeat: `${name}@${answer.rig}`, token: bearer,
-            allowHttp: current.allowHttp, installation: { id: current.id, name, account: current.installationId } });
+          const problem = listedProblem(listed, local, location);
+          if (problem) throw new NetworkBindingError("account_unexpected", problem, 502);
+          return bindings.create({ session: input.session, hubUrl: answer.mcp, hubSeat: listed.hubSeat, connection: listed.connection, network: answer.network.id,
+            token: listed.bearer, allowHttp: current.allowHttp, installation: { id: current.id, name: local, account: current.installationId } });
         } catch (error) {
-          // Best effort: nothing here holds that bearer, so the account is asked to stop listing the name. If that fails,
+          // Best effort: nothing here holds that bearer, so the account is asked to stop listing the seat. If that fails,
           // the error says so, whatever failed here; the account may still list it.
           let unconfirmed = "";
           try {
-            await this.setParticipants(bindings, current, others, until);
+            await this.setParticipants(bindings, current, until);
           } catch (drop) {
-            unconfirmed = ` OpenRig couldn't confirm the account dropped ${name} again (${(drop as Error).message}); it may still list it.`;
+            unconfirmed = ` OpenRig couldn't confirm the account dropped ${local} again (${(drop as Error).message}); it may still list it.`;
           }
           if (!unconfirmed) throw error;
           if (error instanceof NetworkBindingError) throw new NetworkBindingError(error.code, `${error.message}${unconfirmed}`, error.status);
@@ -554,6 +682,45 @@ export class NetworkInstallationStore {
       });
       if (made) return made;
     }
+  }
+
+  /** At the daemon's start, each active enrollment that lists a seat sends its identities again, so the account answers
+   *  every listed seat's address, connection and network, and each binding is brought up to date in place: a binding
+   *  made before connections were kept gets its connection, and a renamed seat's address moves. Each enrollment takes
+   *  its own turn and deadline; one that fails is reported and leaves the others to go on. `only` names one enrollment
+   *  (the connector's, for a seat renamed since its last list). */
+  async resync(bindings: NetworkBindingStore, only?: string): Promise<{ resynced: string[]; problems: string[] }> {
+    const out = { resynced: [] as string[], problems: [] as string[] };
+    for (const installation of this.list().filter((i) => only === undefined || i.id === only)) {
+      if (!bindings.listed().some((b) => b.installationId === installation.id)) continue;
+      const until = this.deadline();
+      try {
+        await inListTurn(installation.id, async () => {
+          const current = this.get(installation.id);
+          if (current.endedAt || !bindings.listed().some((b) => b.installationId === current.id)) return;
+          await this.setParticipants(bindings, current, until);
+          out.resynced.push(current.id);
+        });
+      } catch (error) {
+        out.problems.push(`${installation.id} (${networkName(installation)}): ${(error as Error).message}`);
+      }
+    }
+    return out;
+  }
+
+  /** The name a seat joins as, or a refusal in words that sends nothing. */
+  private joinable(nodeId: string): string {
+    const named = networkLocalOf(this.db, nodeId);
+    if (!named.ok) throw new NetworkBindingError("seat_name_not_allowed", named.message, 400);
+    return named.local;
+  }
+
+  /** This machine's location on the network, its own id, or a refusal in words that sends nothing. */
+  private location(): string {
+    const instance = this.instance();
+    const problem = networkLocationProblem(instance);
+    if (problem) throw new NetworkBindingError("location_not_allowed", problem, 409);
+    return instance;
   }
 
   /** After a binding made through the account ended here, the account stops listing its name, which revokes it there.
@@ -570,7 +737,7 @@ export class NetworkInstallationStore {
       const fresh = bindings.get(binding.id)!;
       if (current.endedAt || accountRemoval(fresh, current.installationId) !== "unconfirmed") return fresh;
       try {
-        await this.setParticipants(bindings, current, () => this.listedNames(bindings, current), until);
+        await this.setParticipants(bindings, current, until);
       } catch (error) {
         throw new NetworkBindingError("account_update_unconfirmed",
           `${fresh.id} is ${fresh.state} here, but OpenRig couldn't confirm that the account dropped ${fresh.participantName} (${(error as Error).message}). Run \`rig network disconnect ${fresh.id}\` again.`, 502);
@@ -652,7 +819,7 @@ export class NetworkInstallationStore {
       const current = this.get(target.id);
       // Another unenroll ended it while this waited: its outcome is the answer, and nothing is asked again or recorded over it.
       if (current.endedAt) return { ...current, endedBindings: [], account: current.accountUnenroll ?? "unconfirmed" };
-      const ending = bindings.active().filter((b) => b.installationId === current.id);
+      const ending = bindings.listed().filter((b) => b.installationId === current.id);
       bindings.markDisconnected(ending.map((b) => b.id), UNENROLLED_REASON);
       const file = networkInstallationKeyFile(this.home, current.id);
       let accountProblem: string | null;
@@ -690,8 +857,30 @@ export class NetworkInstallationStore {
     return project(this.db.prepare("SELECT * FROM network_installations WHERE id = ?").get(id) as Row);
   }
 
-  private listedNames(bindings: NetworkBindingStore, installation: NetworkInstallation): string[] {
-    return bindings.active().filter((b) => b.installationId === installation.id && b.participantName).map((b) => b.participantName!);
+  /** The seats this installation lists now: every active binding made through it, and every one waiting for its owner's
+   *  Reconnect (leaving it out would tell the account to drop its connection), each by its seat's own name as Core's
+   *  records give it now (a rename moves it; never the name it was bound with), or held when that name breaks the
+   *  network's rule, with the connection the hub issued it (or, the first time, the name it was listed as). A held
+   *  binding is kept, with its work, and shown refused in the rule's words; it's never left out. */
+  private listParticipants(bindings: NetworkBindingStore, installation: NetworkInstallation): Listed[] {
+    return bindings.listed().filter((b) => b.installationId === installation.id && b.participantName).map((binding) => {
+      const named = networkLocalOf(this.db, binding.nodeId);
+      const key = { connection: binding.connectionId, previous: binding.connectionId ? null : binding.participantName, bindingId: binding.id, nodeId: binding.nodeId };
+      return named.ok ? { ...key, local: named.local, held: null } : { ...key, local: null, held: named.message };
+    });
+  }
+
+  /** A listed seat the network can't keep: its binding ends here with why, so status says it and the seat can connect
+   *  again once that's resolved. Its local items, receipts and requests stay. */
+  private endListed(bindings: NetworkBindingStore, binding: NetworkBinding, why: string): void {
+    this.opts.log?.(`network ${binding.id}: ended: ${why}`);
+    try { bindings.disconnect(binding.id, why); } catch (error) {
+      // Ended either way; only its credential's removal failed, which the credential sweep retries.
+      if (!(error instanceof NetworkBindingError) || error.code !== "credential_cleanup_failed") throw error;
+    }
+    try { this.opts.onBindingEnded?.(bindings.get(binding.id) ?? binding); } catch (error) {
+      this.opts.log?.(`network ${binding.id}: its open requests couldn't be told it ended: ${(error as Error).message}`);
+    }
   }
 
   private instance(): string {
@@ -704,23 +893,31 @@ export class NetworkInstallationStore {
     return Date.now() + (this.opts.timeoutMs ?? ACCOUNT_DEADLINE_MS);
   }
 
-  private async setParticipants(bindings: NetworkBindingStore, installation: NetworkInstallation, names: () => string[], until: number, connecting?: { nodeId: string; name: string }): Promise<Identities> {
+  /** Send this installation's whole participant list (`listParticipants`, and the seat being connected, which has no
+   *  connection yet), as `{instance, host, hostLabel, participants: [{local, connection?}], leads}`: `host` is this
+   *  machine's id, the address's location, and `hostLabel` its name for display only. The answer is what this account
+   *  installation now lists. Each listed seat's binding is brought up to date from it (`applyAnswer`), and a binding that
+   *  ended while listed under it, missing from it, is confirmed dropped. A name listed under an earlier installation is
+   *  never confirmed here. */
+  private async setParticipants(bindings: NetworkBindingStore, installation: NetworkInstallation, until: number, connecting?: { nodeId: string; local: string }): Promise<Identities> {
     const instance = this.instance();
     const repair = `Get a new code from the account page and run rig network enroll <code> --site ${installation.site} --replace.`;
     const key = readPrivateToken(networkInstallationKeyFile(this.home, installation.id),
       (file) => `The installation key for ${installation.id} isn't at ${file}. ${repair}`);
+    // Display only: the account keys the installation on `instance`, and the address on `host`.
+    const hostLabel = (() => { try { return this.opts.machineName?.() ?? null; } catch { return null; } })();
+    let sent: Listed[] = [];
     const put = () => {
-      const participants = names();
-      const candidates = bindings.active().filter((binding) => binding.installationId === installation.id && binding.participantName)
-        .map((binding) => ({ name: binding.participantName!, nodeId: binding.nodeId }));
-      if (connecting) candidates.push(connecting);
-      const leads = [...new Set(candidates.filter((candidate) => {
-        if (!participants.includes(candidate.name)) return false;
-        const node = this.db.prepare("SELECT rig_id FROM nodes WHERE id = ?").get(candidate.nodeId) as { rig_id: string } | undefined;
-        return node && resolveRigRepresentativeNodeId(this.db, node.rig_id) === candidate.nodeId;
-      }).map((candidate) => candidate.name))];
-      // Keep the existing string list: older services ignore the additive top-level lead declarations.
-      return this.call(installation.site, "PUT", "/api/connector/identities", key, { instance, participants, ...(leads.length ? { leads } : {}) }, until);
+      sent = [...this.listParticipants(bindings, installation),
+        ...(connecting ? [{ ...connecting, held: null, connection: null, previous: null, bindingId: null }] : [])];
+      const leads = [...new Set(sent.filter((participant) => {
+        if (!participant.local) return false;
+        const node = this.db.prepare("SELECT rig_id FROM nodes WHERE id = ?").get(participant.nodeId) as { rig_id: string } | undefined;
+        return node && resolveRigRepresentativeNodeId(this.db, node.rig_id) === participant.nodeId;
+      }).map((participant) => participant.local!))];
+      const idOf = (p: Listed) => (p.connection ? { connection: p.connection } : p.previous ? { previous: p.previous } : {});
+      return this.call(installation.site, "PUT", "/api/connector/identities", key, { instance, host: instance, ...(hostLabel ? { hostLabel } : {}),
+        participants: sent.map((p) => (p.local ? { local: p.local, ...idOf(p) } : { held: "name_rule", ...idOf(p) })), leads }, until);
     };
     let answer = await put();
     // The account couldn't apply a drop while something else changed this installation: the list is read and sent once more.
@@ -731,40 +928,156 @@ export class NetworkInstallationStore {
         throw new NetworkBindingError("account_busy", "The account was changing this installation's participants at the same time. Try again.", 503);
       }
       if (answer.status === 409) {
-        const message = error === "name_taken" ? refusalMessage(answer.body) : null;
-        throw new NetworkBindingError(error ?? "name_taken", message ?? "Another connection to the account already uses that name. Choose another.", 409);
+        throw new NetworkBindingError(error ?? "participants_refused", refusalMessage(answer.body) ?? `The account refused this installation's participant list (${error ?? answer.status}).`, 409);
       }
       if (answer.status === 401) throw new NetworkBindingError(error ?? "not_enrolled", `The account doesn't recognize this installation any more. ${repair}`, 401);
-      if (answer.status === 400) throw new NetworkBindingError(error ?? "bad_names", "The account refused the participant names.", 400);
+      if (answer.status === 400) {
+        throw new NetworkBindingError(error ?? "bad_names", refusalMessage(answer.body) ?? "The account refused the participant list.", 400);
+      }
       throw new NetworkBindingError("account_unavailable", `The account couldn't answer (${answer.status}). Try again.`, 503);
     }
-    const body = (answer.body ?? {}) as Partial<Identities>;
-    if (!Array.isArray(body.participants) || typeof body.mcp !== "string" || typeof body.rig !== "string") {
-      throw new NetworkBindingError("account_unexpected", "The account's answer had no participants, MCP front or rig.", 502);
-    }
-    // The answer is what this account installation now lists: a binding that ended while listed under it, whose name
-    // isn't in the answer, is confirmed dropped. A name listed under an earlier installation is never confirmed here.
-    const listed = new Set(body.participants.map((p) => p.name));
+    const body = readIdentities(answer.body);
+    // A held participant is still listed there: only one the answer doesn't have at all is dropped.
+    const listedConnections = new Set(body.participants.flatMap((p) => ((p.kind === "listed" || p.kind === "held") && p.connection ? [p.connection] : [])));
+    const listedLocals = new Set(body.participants.flatMap((p) => (p.kind === "listed" ? [p.local] : [])));
     for (const ended of bindings.list()) {
-      if (ended.installationId === installation.id && ended.participantName && !listed.has(ended.participantName)
-        && accountRemoval(ended, installation.installationId) === "unconfirmed") {
+      if (ended.installationId === installation.id && ended.participantName && accountRemoval(ended, installation.installationId) === "unconfirmed"
+        && !(ended.connectionId ? listedConnections.has(ended.connectionId) : listedLocals.has(ended.participantName))) {
         bindings.markAccountRemoved(ended.id);
       }
     }
-    this.recordNetwork(installation.id, answeredNetwork(body));
-    return body as Identities;
+    this.recordNetwork(installation.id, body.network);
+    this.applyAnswer(bindings, sent, body, instance);
+    return body;
   }
 
-  /** Keep what an account answer says this enrollment's network is. An explicit `network` field is the account's word and
-   *  wins; one read from the rig and MCP front only fills what isn't known. A network another active enrollment here already
-   *  holds is left unrecorded, so this one stays not yet known rather than failing the call the answer came with. */
-  private recordNetwork(id: string, network: ReturnType<typeof answeredNetwork>): void {
+  /** Each listed seat's binding as the account answered it, written in place, so the binding keeps its id, receipts and
+   *  requests: its address, connection and network. The account answers one entry per entry sent, echoing the key that
+   *  entry was sent by, and each answer is matched by that echo, never by its place in the list: `local` for a seat sent
+   *  by its name, and for a held one its `connection`, or the `previous` name it was sent by. A held binding stores the
+   *  connection it's answered and stays kept, refused in the rule's words, until its seat is renamed. A seat the account
+   *  refused or didn't answer isn't on the network any more: its binding ends here with the words why, keeping its work,
+   *  and the seat connects again. An answer with no key keeps the key the binding holds. One that says the account has the
+   *  seat disconnected (its owner holds it there) ends the binding here and keeps it listed, waiting for its owner's
+   *  Reconnect; an answer with a new key for the binding's own connection gives the same binding that key, active again.
+   *  An answer that can't be stored (an address that isn't the seat's own name at this machine's id, a missing or different
+   *  connection) changes nothing and is recorded on the binding in words; never stored, never taken on trust. */
+  private applyAnswer(bindings: NetworkBindingStore, sent: Listed[], answer: Identities, location: string): void {
+    for (const participant of sent) {
+      if (!participant.bindingId) continue;
+      const binding = bindings.get(participant.bindingId);
+      if (!binding || (binding.state !== "active" && !binding.awaitingReconnectAt)) continue;
+      // The answer for this entry, by the key it was sent with: its name, or for a held one its connection or earlier name.
+      const entry = participant.local ? answer.participants.find((p) => p.local === participant.local)
+        : answer.participants.find((p) => (p.kind === "held" || p.kind === "refused") && !p.local
+          && (participant.connection ? p.connection === participant.connection : p.previous !== null && p.previous === participant.previous));
+      const who = participant.local ?? "this held seat";
+      // No answer for an entry that was sent isn't a removal: the answer is incomplete. The binding, its credential and its
+      // work stay, it's said here, and the entry is sent again next time.
+      if (!entry) {
+        this.note(bindings, binding, `The account's answer had no entry for ${who}, which this machine sent, so nothing was changed for it here; it's sent again with the next list.`);
+        continue;
+      }
+      // An entry sent by its earlier name, from before connections were kept, that the account refused (it found no earlier
+      // participant for it, or its address is taken): the account's words say what to do, and the binding stays as it is
+      // (no connection is stored, its credential is kept) until the person acts.
+      if (entry.kind === "refused" && !participant.connection && participant.previous !== null) {
+        this.note(bindings, binding, entry.refused === "not_found" && entry.message ? entry.message
+          : entry.refused === "not_found" ? `The account has no earlier participant for ${who} on this computer, so it wasn't connected. Connect it again with: rig network connect ${participant.local ?? "<seat>"}`
+          : `${refusedWords(entry, location)} Nothing was changed here.`);
+        continue;
+      }
+      if (participant.held) {
+        if (entry.kind !== "held" || !entry.connection) {
+          this.note(bindings, binding, `${participant.held} The account's answer ${entry.kind === "held" ? "held it without giving its connection" : "for this held seat couldn't be used"}, so nothing was stored.`);
+          continue;
+        }
+        try {
+          bindings.updateFromHub(binding.id, { connection: entry.connection, network: answer.network.id });
+        } catch (error) {
+          if (!(error instanceof NetworkBindingError)) throw error;
+          this.note(bindings, binding, error.message);
+          continue;
+        }
+        // Kept, with its work, and shown refused: the account holds it until its seat is renamed.
+        bindings.recordError(binding.id, participant.held);
+        continue;
+      }
+      const local = participant.local!;
+      const again = `Connect it again with rig network connect ${local}.`;
+      // An explicit refusal of a seat this machine keeps: it isn't on the network any more, and its binding ends here.
+      if (entry.kind === "refused") { this.endListed(bindings, binding, `${refusedWords(entry, location)} Its binding here ended. ${again}`); continue; }
+      if (entry.kind !== "listed") continue;
+      // Sent by its earlier name, a seat is matched to the participant it already is. One answered with a bearer is that
+      // participant revived by the account after a plain drop, on its connection with a new key: the old key is dead there,
+      // so the same binding takes the connection and the key, and is active on them.
+      if (participant.previous !== null && !participant.connection && entry.bearer) {
+        try {
+          bindings.reconnected(binding.id, { token: entry.bearer, hubSeat: entry.hubSeat!, connection: entry.connection!, network: answer.network.id, participantName: local });
+          this.opts.log?.(`network ${binding.id}: the account revived ${local} on its connection with a new key, so it takes network work again`);
+        } catch (error) {
+          if (!(error instanceof NetworkBindingError)) throw error;
+          this.note(bindings, binding, error.message);
+        }
+        continue;
+      }
+      const problem = participant.connection && entry.connection && entry.connection !== participant.connection
+        ? `The account answered the connection ${entry.connection} for ${local}, but this binding is the connection ${participant.connection}. Nothing was changed.`
+        : listedProblem(entry, local, location, false);
+      if (problem) { this.note(bindings, binding, problem); continue; }
+      try {
+        // A new key for this binding's own connection: its owner reconnected it on the account, or the network replaced its
+        // key. The same binding takes it, active again. With no key, the binding keeps the one it holds.
+        if (entry.bearer && participant.connection) {
+          bindings.reconnected(binding.id, { token: entry.bearer, hubSeat: entry.hubSeat!, connection: entry.connection!, network: answer.network.id, participantName: local });
+          this.opts.log?.(`network ${binding.id}: the account gave ${local} a new key for its connection, so it takes network work again`);
+          continue;
+        }
+        if (binding.state !== "active") {
+          // Still waiting: its owner hasn't reconnected it yet, or the account answered no key for it.
+          this.note(bindings, binding, entry.state === "disconnected"
+            ? awaitingReconnectWords(local, `The account has ${local} disconnected: its owner holds it there.`)
+            : `The account lists ${local}, but its answer gave no new key for it, and the network refused the last one, so it still takes no network work here. OpenRig keeps it listed, with its connection, work and history, and takes a new key when the account gives one.`);
+          continue;
+        }
+        bindings.updateFromHub(binding.id, { hubSeat: entry.hubSeat!, connection: entry.connection!, network: answer.network.id, participantName: local });
+      } catch (error) {
+        if (!(error instanceof NetworkBindingError)) throw error;
+        this.note(bindings, binding, error.message);
+        continue;
+      }
+      // The same participant, which its owner disconnected on the account: its ids are kept here. Its key no longer works
+      // there, so it isn't used: the binding ends here and stays listed, waiting for its owner's Reconnect.
+      if (entry.state === "disconnected") this.awaitReconnect(bindings, binding, awaitingReconnectWords(local, `The account has ${local} disconnected: its owner holds it there.`));
+    }
+  }
+
+  /** A binding whose key the network no longer takes: it ends here and stays listed, and its open requests say so. */
+  private awaitReconnect(bindings: NetworkBindingStore, binding: NetworkBinding, why: string): void {
+    this.opts.log?.(`network ${binding.id}: waiting for its owner's Reconnect: ${why}`);
+    try { bindings.awaitReconnect(binding.id, why); } catch (error) {
+      // Ended either way; only its credential's removal failed, which the credential sweep retries.
+      if (!(error instanceof NetworkBindingError) || error.code !== "credential_cleanup_failed") throw error;
+    }
+    try { this.opts.onBindingEnded?.(bindings.get(binding.id) ?? binding); } catch (error) {
+      this.opts.log?.(`network ${binding.id}: its open requests couldn't be told it's waiting: ${(error as Error).message}`);
+    }
+  }
+
+  /** An answer this store couldn't apply to a binding, said beside its record and in the log. */
+  private note(bindings: NetworkBindingStore, binding: NetworkBinding, words: string): void {
+    this.opts.log?.(`network ${binding.id}: ${words}`);
+    bindings.recordError(binding.id, words);
+  }
+
+  /** Keep what an account answer says this enrollment's network is: the account's word. A network another active
+   *  enrollment here already holds is left unrecorded, so this one stays not yet known rather than failing the call the
+   *  answer came with. */
+  private recordNetwork(id: string, network: EnrolledNetwork | null): void {
     if (!network) return;
-    const sql = network.explicit
-      ? "UPDATE network_installations SET network_id = ?, network_handle = COALESCE(?, network_handle), network_label = COALESCE(?, network_label) WHERE id = ?"
-      : "UPDATE network_installations SET network_id = COALESCE(network_id, ?), network_handle = COALESCE(network_handle, ?), network_label = COALESCE(network_label, ?) WHERE id = ?";
     try {
-      this.db.prepare(sql).run(network.id, network.handle, network.label, id);
+      this.db.prepare("UPDATE network_installations SET network_id = ?, network_handle = COALESCE(?, network_handle), network_label = COALESCE(?, network_label) WHERE id = ?")
+        .run(network.id, network.handle, network.label, id);
     } catch (error) {
       if (!String((error as { code?: unknown }).code ?? "").startsWith("SQLITE_CONSTRAINT")) throw error;
     }
@@ -797,6 +1110,72 @@ export class NetworkInstallationStore {
     const retryAfter = res.headers?.get("retry-after")?.trim() ?? "";
     return { status: res.status, body, retryAfterSeconds: /^\d{1,6}$/.test(retryAfter) ? Number(retryAfter) : null };
   }
+}
+
+/** The account's identities answer, read as OpenRig 0.8.2 takes it: each participant by its own name (`local`), listed or
+ *  refused, the MCP front and the network. An answer of the earlier shape (participants by `name`, or no `network`) is
+ *  refused in words naming what's missing, never read another way. */
+function readIdentities(raw: unknown): Identities {
+  const body = (raw ?? {}) as { participants?: unknown; mcp?: unknown };
+  if (!Array.isArray(body.participants) || typeof body.mcp !== "string" || !body.mcp) {
+    throw new NetworkBindingError("account_unexpected", "The account's answer had no participants or MCP front.", 502);
+  }
+  const network = answeredNetwork(raw);
+  if (!network) {
+    throw new NetworkBindingError("account_unexpected", "The account's answer named no network (its network field), which this version of OpenRig needs to know which network its seats are on. Nothing was stored; the account may not support this version's network addresses yet.", 502);
+  }
+  const exact = (value: unknown): string | null => (typeof value === "string" && value !== "" ? value : null);
+  const participants = body.participants.map((value): AnsweredParticipant => {
+    const entry = (value ?? {}) as Record<string, unknown>;
+    const local = exact(entry.local), previous = exact(entry.previous), connection = exact(entry.connection);
+    if (typeof entry.refused === "string" && entry.refused && (local || previous || connection)) {
+      return { kind: "refused", local, previous, connection, refused: entry.refused, message: accountText(entry.message), holder: exact(entry.holder) };
+    }
+    if (!local && typeof entry.held === "string" && entry.held) return { kind: "held", held: entry.held, connection, previous };
+    // An entry this version can't read matches no binding: the rest of the answer still applies, and the binding it was
+    // for is told its answer didn't come (applyAnswer).
+    if (!local) return { kind: "unreadable" };
+    return { kind: "listed", local, hubSeat: exact(entry.hubSeat), connection, bearer: exact(entry.bearer), previous, state: exact(entry.state) };
+  });
+  // An answer none of whose entries can be read is the earlier shape (participants by name), not an incomplete one.
+  if (participants.length > 0 && participants.every((p) => p.kind === "unreadable")) {
+    throw new NetworkBindingError("account_unexpected", "The account answered its participants without their local names (local), the shape earlier OpenRig versions used. Nothing was stored; the account may not support this version's network addresses yet.", 502);
+  }
+  return { participants, mcp: body.mcp, network };
+}
+
+/** What's wrong with a listed participant's answer for the seat sent as `local` from this machine (`location`), or null:
+ *  its connection must be there, and its address must be exactly `<local>@<location>`, the seat's own name at this
+ *  machine's id, compared byte for byte. `bearer`: whether a new participant's bearer must be there too. */
+function listedProblem(entry: Extract<AnsweredParticipant, { kind: "listed" }>, local: string, location: string, bearer = true):
+  string | null {
+  const expected = `${local}@${location}`;
+  if (!entry.connection) return `The account listed ${local} without its connection (connection), which this version of OpenRig matches its work by. Nothing was stored.`;
+  if (!entry.hubSeat) return `The account listed ${local} without its address on the network (hubSeat). Nothing was stored.`;
+  if (entry.hubSeat !== expected) return `The account answered the address ${entry.hubSeat} for ${local}, but this seat's address is ${expected}: its own name at this machine's id. Nothing was stored.`;
+  if (bearer && !entry.bearer) return `The account listed ${local} without a bearer.`;
+  return null;
+}
+
+/** A participant the account refused, in words: the account's own, or what its code says, and what the person can do. */
+function refusedWords(entry: Extract<AnsweredParticipant, { kind: "refused" }>, location: string): string {
+  const seat = entry.local ?? "this seat";
+  const address = `${seat}@${location}`;
+  const holder = entry.holder && entry.holder !== address ? ` (${entry.holder} holds it)` : "";
+  // The account's own sentence, without its closing stop: one is added after what follows it.
+  const said = entry.message?.replace(/[.!\s]+$/, "") || null;
+  if (entry.refused === "address_taken") {
+    return `The network refused ${seat}: ${said ?? `the address ${address} is already taken there`}${holder}. Another machine on this network has this machine's id (${location}), so their seats would share addresses.`;
+  }
+  return `The network refused ${seat} (${entry.refused})${said ? `: ${said}` : ""}${holder}.`;
+}
+
+/** Account text as plain display text: bounded, one line, never a serialized error body. */
+function accountText(value: unknown): string | null {
+  if (typeof value !== "string" || value.length > 4096) return null;
+  const text = displayLine(value);
+  if (!text) return null;
+  try { JSON.parse(text); return null; } catch { return displayText(text); }
 }
 
 function errorCode(body: unknown): string | null {

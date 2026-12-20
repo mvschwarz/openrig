@@ -1,0 +1,594 @@
+// Where the queue's write route sends a destination `x@rig@L` (the CLI sends `x@rig` with L as `hostId` and `hostExplicit: false`,
+// and a fourth `@<network>` part as `networkId`), decided in the daemon before anything is written: this machine; a registered host,
+// by its known machine id (that entry, even where another entry's alias spells the same word); a host that matches only by its alias, which from a seat on a network is refused when its
+// machine is known to be another one, and otherwise delivers and says what it did; or the network, through the sender
+// seat's own binding and no other, for a create only. A handoff to the network is refused in words, and nothing is
+// created or closed. Today's paths stay as they were for a sender with no binding.
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type Database from "better-sqlite3";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Hono } from "hono";
+import { RigRepository } from "../src/domain/rig-repository.js";
+import { EventBus } from "../src/domain/event-bus.js";
+import { QueueRepository } from "../src/domain/queue-repository.js";
+import { NetworkBindingStore } from "../src/domain/network/network-bindings.js";
+import { HubError, type HubConnect, type HubItem } from "../src/domain/network/hub-client.js";
+import { queueRoutes } from "../src/routes/queue.js";
+import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
+import type { HostRegistry } from "../src/domain/hosts/hosts-registry-reader.js";
+import { OPENRIG_SENDER } from "../src/lib/pane-envelope.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
+
+/** This machine's id, and two seats on it. */
+const SELF = "host-0c1d2e3f";
+const SENDER = "dev-impl@lab";
+const OTHER_SEAT = "dev-review@lab";
+/** A location no registry entry here names: another machine on the network, and an agent there. */
+const ELSEWHERE = "host-9e8d7c6b";
+const PEER = `sam@team@${ELSEWHERE}`;
+const PEER_CONNECTION = "con_sam";
+const NETWORK = "net7f3a9c";
+const OTHER_NETWORK = "net0b1c2d";
+/** A registered host known here as `laptop`, which `rig host doctor` learned is the machine `host-1a2b3c4d`, and one known
+ *  as `cloud1` whose machine id isn't known yet. */
+const LAPTOP_URL = "http://laptop.example:7433";
+const CLOUD_URL = "http://cloud1.example:7433";
+const LAPTOP_ID = "host-1a2b3c4d";
+
+/** The network's hub as a sender's binding reaches it: its team names the peer with its connection, and a create addressed
+ *  to that connection is stored. */
+function fakeHub() {
+  const items = new Map<string, HubItem>();
+  const creates: Array<{ qitemId: string; destination?: string }> = [];
+  const connect: HubConnect = async () => ({
+    listOwned: async () => [],
+    claim: async () => {},
+    show: async (id) => {
+      const item = items.get(id);
+      if (!item) throw new HubError("refused", `qitem ${id} not found`, "qitem_not_found");
+      return { ...item };
+    },
+    note: async () => {},
+    close: async () => {},
+    block: async () => {},
+    team: async () => ({ seats: [{ session: PEER, connection: PEER_CONNECTION }], you: { address: `${SENDER}@${SELF}`, connection: "con_alex", network: NETWORK } }),
+    create: async (input) => {
+      creates.push({ qitemId: input.qitemId, destination: input.destination });
+      if (input.destination !== PEER_CONNECTION) throw new HubError("refused", `No agent holds ${String(input.destination)} on this network, so nothing was written.`, "destination_not_found");
+      const item: HubItem = { qitemId: input.qitemId, sourceSession: `${SENDER}@${SELF}`, sourceConnection: "con_alex", destinationSession: PEER,
+        destinationConnection: PEER_CONNECTION, claimedByConnection: null, state: "pending", body: input.body, summary: input.summary ?? null,
+        resolution: null, closureReason: null };
+      items.set(input.qitemId, item);
+      return { ...item };
+    },
+    offers: async () => true,
+    end: async () => {},
+  });
+  return { items, creates, connect };
+}
+
+describe("the queue write route and the network address", () => {
+  let db: Database.Database;
+  let bus: EventBus;
+  let repo: QueueRepository;
+  let bindings: NetworkBindingStore;
+  let home: string;
+  let hub: ReturnType<typeof fakeHub>;
+  let registry: HostRegistry;
+  /** A hosts.yaml that couldn't be loaded, as loadHostRegistry answers it; null: `registry` was read. */
+  let registryFailure: { ok: false; error: string; missing?: true } | null;
+  let learned: Record<string, { hostId: string; observedUrl?: string; conflict?: { hostId: string } }>;
+  let forwarded: string[];
+
+  beforeEach(() => {
+    setSelfHostId(SELF);
+    db = cloneAllMigrationsTestDb();
+    const rigs = new RigRepository(db);
+    const rig = rigs.createRig("lab");
+    for (const [id, logical, session] of [["s1", "impl", SENDER], ["s2", "review", OTHER_SEAT]] as const) {
+      const node = rigs.addNode(rig.id, logical, { runtime: "claude-code" });
+      db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES (?, ?, ?, 'running')").run(id, node.id, session);
+    }
+    bus = new EventBus(db);
+    repo = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
+    home = mkdtempSync(join(tmpdir(), "openrig-queue-network-row-"));
+    bindings = new NetworkBindingStore(db, home);
+    hub = fakeHub();
+    registry = { hosts: [{ id: "laptop", transport: "http", url: LAPTOP_URL }, { id: "cloud1", transport: "http", url: CLOUD_URL }] };
+    learned = { laptop: { hostId: LAPTOP_ID, observedUrl: LAPTOP_URL } };
+    registryFailure = null;
+    forwarded = [];
+  });
+  afterEach(() => {
+    setSelfHostId(null);
+    db.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  function app(): Hono {
+    const server = new Hono();
+    server.use("*", async (c, next) => {
+      const set = c.set.bind(c) as (key: string, value: unknown) => void;
+      set("queueRepo", repo);
+      set("eventBus", bus);
+      set("networkHome", home);
+      set("networkHubConnect", hub.connect);
+      set("hostRegistryLoader", () => registryFailure ?? { ok: true, registry });
+      set("hostBindingsLoader", () => ({ version: 1, bindings: learned }));
+      // A registered host's daemon: it stores the forwarded create and answers with its row.
+      set("remoteFetchImpl", (async (url: string | URL | Request) => {
+        forwarded.push(String(url));
+        return new Response(JSON.stringify({ qitemId: "qitem-forwarded-1", state: "pending" }), { status: 201, headers: { "Content-Type": "application/json" } });
+      }) as unknown as typeof fetch);
+      await next();
+    });
+    server.route("/api/queue", queueRoutes());
+    return server;
+  }
+
+  /** A seat on a network: its binding with the hub's ids. */
+  const connect = (session: string, network = NETWORK, connection = "con_alex") => bindings.create({ session, hubUrl: "https://hub.example/mcp",
+    hubSeat: `${session}@${SELF}`, token: "tok-1", connection, network });
+  const post = (path: string, body: Record<string, unknown>, sender = SENDER) => app().request(`/api/queue${path}`, { method: "POST",
+    headers: { "Content-Type": "application/json", "X-OpenRig-Session": sender }, body: JSON.stringify(body) });
+  /** `rig queue create --destination sam@team@<hostId>`, as the CLI sends it: the location, said to be one (hostExplicit false). */
+  const create = (fields: Record<string, unknown>, sender = SENDER) =>
+    post("/create", { destinationSession: "sam@team", body: "Review the release notes", nudge: false, ...("hostId" in fields ? { hostExplicit: false } : {}), ...fields }, sender);
+  const items = () => (db.prepare("SELECT count(*) AS n FROM queue_items").get() as { n: number }).n;
+  /** Work in hand for the sender: in progress, as a handoff would find it. */
+  const work = async () => {
+    const item = await repo.create({ sourceSession: OTHER_SEAT, destinationSession: SENDER, body: "Work in hand", nudge: false });
+    repo.claim({ qitemId: item.qitemId, destinationSession: SENDER });
+    return item.qitemId;
+  };
+  const VERBS = ["handoff", "handoff-and-complete"] as const;
+
+  it("a create to an agent at a location no host here has goes to the network through the sender's own binding, as a network request", async () => {
+    const own = connect(SENDER);
+    const res = await create({ hostId: ELSEWHERE, qitemId: "req-network" });
+    expect(res.status).toBe(201);
+    const answer = await res.json() as Record<string, unknown>;
+    expect(answer).toMatchObject({ localQitemId: "req-network", peer: PEER, state: "sent", network: { bindingId: own.id, networkId: NETWORK, address: PEER } });
+    // Pinned to the peer's connection through the team read, and created there.
+    expect(hub.creates).toEqual([{ qitemId: answer.hubQitemId, destination: PEER_CONNECTION }]);
+    expect(repo.getById("req-network")).toMatchObject({ sourceSession: SENDER, destinationSession: OPENRIG_SENDER, state: "blocked" });
+    expect(db.prepare("SELECT binding_id, peer, peer_connection FROM network_requests WHERE local_qitem_id = 'req-network'").get())
+      .toEqual({ binding_id: own.id, peer: PEER, peer_connection: PEER_CONNECTION });
+    expect(forwarded).toEqual([]);
+  });
+
+  it.each(VERBS)("a %s to an agent on the network is refused in words, and nothing is created or closed", async (verb) => {
+    connect(SENDER);
+    const qitemId = await work();
+    const before = items();
+    const res = await post(`/${qitemId}/${verb}`, { toSession: "sam@team", hostExplicit: false, hostId: ELSEWHERE, nudge: false });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: "network_handoff_unsupported",
+      message: `A handoff across the network isn't supported yet. Nothing was created or closed, and this work stays with its current owner. To ask that seat for something, create a request there with rig queue create --destination ${PEER}. That doesn't move this work.` });
+    expect(repo.getById(qitemId)).toMatchObject({ state: "in-progress", destinationSession: SENDER });
+    expect(items()).toBe(before);
+    expect(hub.creates).toEqual([]);
+    expect(forwarded).toEqual([]);
+  });
+
+  it("from a seat that isn't on a network while another seat here is, the network location is refused: that seat isn't connected", async () => {
+    connect(OTHER_SEAT);
+    const res = await create({ hostId: ELSEWHERE });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ error: "not_connected",
+      message: `${SENDER} isn't connected to a network: rig network connect ${SENDER}. '${ELSEWHERE}' isn't a host this machine knows, so ${PEER} could only be reached through the network.` });
+    expect(hub.creates).toEqual([]);
+    expect(items()).toBe(0);
+  });
+
+  it("with no seat here on a network, an unknown location keeps today's unknown-host refusal", async () => {
+    const res = await create({ hostId: ELSEWHERE });
+    expect(res.status).toBe(502);
+    expect(await res.json()).toMatchObject({ error: "remote_queue_write_failed", hostId: ELSEWHERE, failureClass: "unknown-host" });
+    expect(hub.creates).toEqual([]);
+    expect(forwarded).toEqual([]);
+  });
+
+  it("with no hosts.yaml at all, the machine has no hosts: a location goes to the network as with an empty registry", async () => {
+    registryFailure = { ok: false, missing: true, error: "no hosts.yaml at this OpenRig home" };
+    const own = connect(SENDER);
+    const res = await create({ hostId: ELSEWHERE, qitemId: "req-no-hosts" });
+    // Red before: a missing file decided nothing, so the forward refused it (502 remote_queue_write_failed, failureClass registry).
+    expect(res.status).toBe(201);
+    expect(await res.json()).toMatchObject({ localQitemId: "req-no-hosts", state: "sent", network: { bindingId: own.id, address: PEER } });
+    expect(hub.creates).toHaveLength(1);
+    expect(forwarded).toEqual([]);
+  });
+
+  it("a hosts.yaml that can't be read decides nothing: today's path, which says so, and nothing reaches the network", async () => {
+    registryFailure = { ok: false, error: "hosts.yaml couldn't be parsed" };
+    connect(SENDER);
+    const res = await create({ hostId: ELSEWHERE });
+    // Control: this passed before the change too.
+    expect(res.status).toBe(502);
+    expect(await res.json()).toMatchObject({ error: "remote_queue_write_failed", hostId: ELSEWHERE, failureClass: "registry", detail: "hosts.yaml couldn't be parsed" });
+    expect(hub.creates).toEqual([]);
+    expect(forwarded).toEqual([]);
+    expect(items()).toBe(0);
+  });
+
+  it("a location that is a registered host's known machine id goes to that host, not the network", async () => {
+    connect(SENDER);
+    const res = await create({ hostId: LAPTOP_ID });
+    expect(res.status).toBe(201);
+    expect(await res.json()).not.toHaveProperty("notice");
+    expect(forwarded).toEqual([`${LAPTOP_URL}/api/queue/create`]);
+    expect(hub.creates).toEqual([]);
+  });
+
+  // Entry cloud1, whose machine id isn't known, beside entry c1, which is the machine cloud1: the location cloud1 names c1's
+  // machine, and the write goes there, never to the entry whose alias spells the same word. Both are reachable.
+  describe("a location that is one entry's machine id and another entry's alias", () => {
+    const C1_URL = "http://c1.example:7433";
+    beforeEach(() => { registry = { hosts: [...registry.hosts, { id: "c1", transport: "http", url: C1_URL, hostId: "cloud1" }] }; });
+
+    it("a create goes to the entry whose machine it is", async () => {
+      connect(SENDER);
+      const res = await create({ hostId: "cloud1" });
+      // Red before: the check passed on c1's machine id, then the forward resolved 'cloud1' alias-first and wrote to cloud1.example.
+      expect(res.status).toBe(201);
+      expect(await res.json()).not.toHaveProperty("notice");
+      expect(forwarded).toEqual([`${C1_URL}/api/queue/create`]);
+      expect(hub.creates).toEqual([]);
+    });
+
+    it.each(VERBS)("a %s goes there too, and the work closes toward the successor there", async (verb) => {
+      connect(SENDER);
+      const qitemId = await work();
+      const res = await post(`/${qitemId}/${verb}`, { toSession: "sam@team", hostExplicit: false, hostId: "cloud1", nudge: false });
+      // Red before: the successor was created on cloud1.example, and the work closed toward it as 'qitem-forwarded-1@cloud1'.
+      expect(res.status).toBe(201);
+      expect(forwarded).toEqual([`${C1_URL}/api/queue/create`]);
+      expect(repo.getById(qitemId)).toMatchObject({ state: verb === "handoff" ? "handed-off" : "done", closureTarget: "qitem-forwarded-1@c1" });
+    });
+
+    // An older CLI's --host cloud1 sends no hostExplicit at all: it's still --host, and reaches the registered host it names,
+    // as it did before this version. This version's CLI says which it means: true for --host, false for a location.
+    it("an older CLI's --host (no hostExplicit) reaches the host it names; true does too; false is the location", async () => {
+      connect(SENDER);
+      const older = await post("/create", { destinationSession: "sam@team", hostId: "cloud1", body: "Review the release notes", nudge: false });
+      // Red before: read as a location, so the older CLI's --host cloud1 went to c1, a machine the person didn't name.
+      expect(older.status).toBe(201);
+      expect(await older.json()).not.toHaveProperty("notice");
+      await create({ hostId: "cloud1", hostExplicit: true });
+      await create({ hostId: "cloud1", hostExplicit: false });
+      expect(forwarded).toEqual([`${CLOUD_URL}/api/queue/create`, `${CLOUD_URL}/api/queue/create`, `${C1_URL}/api/queue/create`]);
+      expect(hub.creates).toEqual([]);
+    });
+
+    it.each(VERBS)("an older CLI's %s --host (no hostExplicit) reaches the host it names, and the work closes toward it there", async (verb) => {
+      connect(SENDER);
+      const qitemId = await work();
+      const res = await post(`/${qitemId}/${verb}`, { toSession: "sam@team", hostId: "cloud1", nudge: false });
+      // Red before: read as a location, so the successor was created on c1 and the work closed toward 'qitem-forwarded-1@c1'.
+      expect(res.status).toBe(201);
+      expect(forwarded).toEqual([`${CLOUD_URL}/api/queue/create`]);
+      expect(repo.getById(qitemId)).toMatchObject({ closureTarget: "qitem-forwarded-1@cloud1" });
+    });
+
+    // An address given whole (an MCP tool, or any caller that doesn't split it) carries its location in the address, so it's
+    // a location whether or not a host comes beside it: never read as an older CLI's --host.
+    it("a whole address is a location, with or without its host beside it, for a create and both handoffs", async () => {
+      connect(SENDER);
+      const whole = await post("/create", { destinationSession: "sam@team@cloud1", body: "Review the release notes", nudge: false });
+      // Red before (with only the no-flag rule above): the split left no hostExplicit, which reads as --host cloud1, so all
+      // four went to cloud1.example.
+      expect(whole.status).toBe(201);
+      await post("/create", { destinationSession: "sam@team@cloud1", hostId: "cloud1", body: "Review the release notes", nudge: false });
+      for (const verb of VERBS) await post(`/${await work()}/${verb}`, { toSession: "sam@team@cloud1", nudge: false });
+      expect(forwarded).toEqual(Array(4).fill(`${C1_URL}/api/queue/create`));
+    });
+  });
+
+  // One machine listed twice (an ssh and an http entry for it, or a LAN and a VPN address), each declaring its id, beside
+  // nothing else: the location m is the entry whose own id is m, the one the person typed, never another of its entries.
+  describe("a location that one machine's two entries both name", () => {
+    const M_URL = "http://m.example:7433", LAN_URL = "http://192.0.2.10:7433";
+    it("with an ssh entry listed first, a create goes over http to the entry m, as before this version", async () => {
+      registry = { hosts: [{ id: "m-ssh", transport: "ssh", target: "m.example", hostId: "m" }, { id: "m", transport: "http", url: M_URL, hostId: "m" }] };
+      connect(SENDER);
+      const res = await create({ hostId: "m" });
+      // Red before: the token became 'm-ssh', refused 502 "host 'm-ssh' is SSH-declared", an id the person never typed.
+      expect(res.status).toBe(201);
+      expect(await res.json()).not.toHaveProperty("notice");
+      expect(forwarded).toEqual([`${M_URL}/api/queue/create`]);
+    });
+
+    it.each(VERBS)("with an ssh entry listed first, a %s goes over http to the entry m, and the work closes toward it", async (verb) => {
+      registry = { hosts: [{ id: "m-ssh", transport: "ssh", target: "m.example", hostId: "m" }, { id: "m", transport: "http", url: M_URL, hostId: "m" }] };
+      connect(SENDER);
+      const qitemId = await work();
+      const res = await post(`/${qitemId}/${verb}`, { toSession: "sam@team", hostExplicit: false, hostId: "m", nudge: false });
+      // Red before: refused 502 for 'm-ssh', and the work stayed in progress.
+      expect(res.status).toBe(201);
+      expect(forwarded).toEqual([`${M_URL}/api/queue/create`]);
+      expect(repo.getById(qitemId)).toMatchObject({ closureTarget: "qitem-forwarded-1@m" });
+    });
+
+    it("with two http entries, a create goes to the entry m, not the one listed first", async () => {
+      registry = { hosts: [{ id: "m-lan", transport: "http", url: LAN_URL, hostId: "m" }, { id: "m", transport: "http", url: M_URL, hostId: "m" }] };
+      connect(SENDER);
+      await create({ hostId: "m" });
+      // Red before: written to the LAN address of m-lan, the first entry in the file.
+      expect(forwarded).toEqual([`${M_URL}/api/queue/create`]);
+    });
+
+    it("a declared machine id outranks a learned one, as resolveHost orders them, when another entry's alias spells it", async () => {
+      // a learned that it's m; b declares it; the entry m is an alias whose machine id isn't known.
+      registry = { hosts: [{ id: "a", transport: "http", url: "http://a.example:7433" }, { id: "b", transport: "http", url: "http://b.example:7433", hostId: "m" },
+        { id: "m", transport: "http", url: M_URL }] };
+      learned = { a: { hostId: "m", observedUrl: "http://a.example:7433" } };
+      connect(SENDER);
+      await create({ hostId: "m" });
+      // Red before: the first entry in the file whose machine id is m took it, the learned one, a.
+      expect(forwarded).toEqual(["http://b.example:7433/api/queue/create"]);
+    });
+  });
+
+  // An older CLI's --host to a name no host here has, from a seat on a network: --host, so today's unknown-host answer, never
+  // the network. A host beside a network id comes only from an address, so it's a location with no flag too.
+  it("an older CLI's --host to an unknown name never goes to the network; a host beside a network id is a location", async () => {
+    const own = connect(SENDER);
+    const older = await post("/create", { destinationSession: "sam@team", hostId: ELSEWHERE, body: "Review the release notes", nudge: false });
+    // Red before: read as a location, it went to the network as a request to sam@team@host-9e8d7c6b.
+    expect(older.status).toBe(502);
+    expect(await older.json()).toMatchObject({ error: "remote_queue_write_failed", hostId: ELSEWHERE, failureClass: "unknown-host" });
+    expect(hub.creates).toEqual([]);
+    const addressed = await post("/create", { destinationSession: "sam@team", hostId: ELSEWHERE, networkId: NETWORK, body: "Review the release notes", nudge: false, qitemId: "req-four-part" });
+    // Control: this passed before the change too.
+    expect(addressed.status).toBe(201);
+    expect(await addressed.json()).toMatchObject({ localQitemId: "req-four-part", network: { bindingId: own.id, address: PEER } });
+    expect(hub.creates).toHaveLength(1);
+  });
+
+  // The learned machine id the forward itself would route by is the only learned evidence: one with a recorded conflict, or
+  // learned at a URL its entry no longer has, makes no location an entry's machine.
+  it.each([
+    ["has a recorded conflict", { hostId: ELSEWHERE, observedUrl: LAPTOP_URL, conflict: { hostId: "host-0000beef" } }],
+    ["was learned at a URL its entry no longer has", { hostId: ELSEWHERE, observedUrl: "http://old-laptop.example:7433" }],
+  ])("a learned machine id that %s is no evidence: from a seat on a network, that location goes to the network", async (_case, binding) => {
+    learned = { laptop: binding };
+    const own = connect(SENDER);
+    const res = await create({ hostId: ELSEWHERE, qitemId: "req-stale-learning" });
+    // Red before: the location passed as laptop's machine on the unfiltered learning, then the forward couldn't use it (502 unknown-host).
+    expect(res.status).toBe(201);
+    expect(await res.json()).toMatchObject({ localQitemId: "req-stale-learning", state: "sent", network: { bindingId: own.id, address: PEER } });
+    expect(hub.creates).toHaveLength(1);
+    expect(forwarded).toEqual([]);
+  });
+
+  it("a create with a return route still goes to the network, and its answer says the route wasn't carried", async () => {
+    const own = connect(SENDER);
+    const res = await create({ hostId: ELSEWHERE, qitemId: "req-route", returnRoute: "auto" });
+    // Red before: refused 400 network_create_options for returnRoute (which MCP adds on its own), and nothing was sent.
+    expect(res.status).toBe(201);
+    expect(await res.json()).toMatchObject({ localQitemId: "req-route", state: "sent", network: { bindingId: own.id, address: PEER },
+      returnRouteNotCarried: "This work went to the network as a request, which carries no return route; the requester reads its answer on the request item." });
+    expect(hub.creates).toHaveLength(1);
+    // Not stored on the local item either: the row has no return route at all.
+    expect(repo.getById("req-route")?.returnRoute ?? null).toBeNull();
+  });
+
+  describe("a location that matches a registered host only by its alias", () => {
+    const refusal = `'laptop' is your alias for the machine '${LAPTOP_ID}', not the machine 'laptop'. Send there with --host laptop, or use its address sam@team@${LAPTOP_ID}.`;
+
+    it("whose machine is known to be another is refused as a create's destination from a seat on a network", async () => {
+      connect(SENDER);
+      const res = await create({ hostId: "laptop" });
+      expect(res.status).toBe(409);
+      expect(await res.json()).toEqual({ error: "alias_not_a_location", message: refusal });
+      expect(forwarded).toEqual([]);
+      expect(hub.creates).toEqual([]);
+      expect(items()).toBe(0);
+    });
+
+    it.each(VERBS)("whose machine is known to be another is refused as a %s's destination from a seat on a network, and nothing moves", async (verb) => {
+      connect(SENDER);
+      const qitemId = await work();
+      const res = await post(`/${qitemId}/${verb}`, { toSession: "sam@team", hostExplicit: false, hostId: "laptop", nudge: false });
+      expect(res.status).toBe(409);
+      expect(await res.json()).toEqual({ error: "alias_not_a_location", message: refusal });
+      expect(repo.getById(qitemId)).toMatchObject({ state: "in-progress", destinationSession: SENDER });
+      expect(forwarded).toEqual([]);
+    });
+
+    it("whose machine is known to be another takes the alias route from a seat with no binding, and its answer names that machine", async () => {
+      connect(OTHER_SEAT); // another seat here is on a network; the sender isn't
+      const res = await create({ hostId: "laptop" });
+      expect(res.status).toBe(201);
+      expect(await res.json()).toMatchObject({ qitemId: "qitem-forwarded-1",
+        notice: `Sent through your registered host 'laptop', which is the machine '${LAPTOP_ID}', not a machine named 'laptop'. To reach a different machine, use its address sam@team@<machine id>.` });
+      expect(forwarded).toEqual([`${LAPTOP_URL}/api/queue/create`]);
+      expect(hub.creates).toEqual([]);
+    });
+
+    it("whose machine id isn't known yet delivers through that registered host, from a seat on a network too, and says so", async () => {
+      connect(SENDER);
+      const res = await create({ hostId: "cloud1" });
+      expect(res.status).toBe(201);
+      expect(await res.json()).toMatchObject({ qitemId: "qitem-forwarded-1",
+        notice: "Sent through your registered host 'cloud1'. Its machine id isn't known yet, so OpenRig can't confirm it's the machine 'cloud1' on your network. To choose it explicitly, use --host cloud1. To learn its id, run rig host doctor cloud1." });
+      expect(forwarded).toEqual([`${CLOUD_URL}/api/queue/create`]);
+      expect(hub.creates).toEqual([]);
+    });
+
+    it("whose machine id isn't known yet delivers with nothing said on a machine with no seat on a network; any seat on one brings the words back", async () => {
+      const res = await create({ hostId: "cloud1" });
+      // Red before: the words about 'your network' were said with no network here.
+      expect(res.status).toBe(201);
+      expect(await res.json()).not.toHaveProperty("notice");
+      connect(OTHER_SEAT);
+      const bound = await create({ hostId: "cloud1" });
+      expect(await bound.json()).toMatchObject({ notice: expect.stringContaining("Its machine id isn't known yet, so OpenRig can't confirm it's the machine 'cloud1' on your network.") });
+      expect(forwarded).toEqual([`${CLOUD_URL}/api/queue/create`, `${CLOUD_URL}/api/queue/create`]);
+    });
+
+    it("named with --host is never refused: it goes to that registered host", async () => {
+      connect(SENDER);
+      const res = await create({ hostId: "laptop", hostExplicit: true });
+      expect(res.status).toBe(201);
+      expect(await res.json()).not.toHaveProperty("notice");
+      expect(forwarded).toEqual([`${LAPTOP_URL}/api/queue/create`]);
+      expect(hub.creates).toEqual([]);
+    });
+  });
+
+  describe("an address that names its network", () => {
+    it("must name the sender binding's own network: another is refused as crossing networks", async () => {
+      connect(SENDER);
+      const res = await create({ hostId: ELSEWHERE, networkId: OTHER_NETWORK });
+      expect(res.status).toBe(409);
+      expect(await res.json()).toEqual({ error: "crossing_networks",
+        message: `${PEER}@${OTHER_NETWORK} names the network ${OTHER_NETWORK}, but ${SENDER} is on ${NETWORK}: crossing networks isn't supported yet. Nothing was sent.` });
+      expect(hub.creates).toEqual([]);
+      expect(items()).toBe(0);
+    });
+
+    it("from a seat with no binding is refused: that seat isn't connected", async () => {
+      const res = await create({ hostId: ELSEWHERE, networkId: NETWORK });
+      expect(res.status).toBe(409);
+      expect(await res.json()).toEqual({ error: "not_connected",
+        message: `${SENDER} isn't connected to a network, so it can't send to ${PEER}@${NETWORK}: rig network connect ${SENDER}.` });
+      expect(hub.creates).toEqual([]);
+    });
+
+    it("with two seats here on different networks, goes only through the sender's own binding, never the other seat's", async () => {
+      const own = connect(SENDER, NETWORK, "con_alex");
+      connect(OTHER_SEAT, OTHER_NETWORK, "con_rev");
+      const res = await create({ hostId: ELSEWHERE, networkId: NETWORK, qitemId: "req-own-network" });
+      expect(res.status).toBe(201);
+      expect(await res.json()).toMatchObject({ localQitemId: "req-own-network", network: { bindingId: own.id, networkId: NETWORK, address: PEER } });
+      // The other seat's network, named by this sender, isn't borrowed.
+      const crossing = await create({ hostId: ELSEWHERE, networkId: OTHER_NETWORK });
+      expect(crossing.status).toBe(409);
+      expect((await crossing.json() as { error: string }).error).toBe("crossing_networks");
+      expect(hub.creates).toHaveLength(1);
+    });
+
+    it.each(VERBS)("in a %s, is checked the same way, and the sender's own network is still refused as a handoff", async (verb) => {
+      connect(SENDER, NETWORK, "con_alex");
+      connect(OTHER_SEAT, OTHER_NETWORK, "con_rev");
+      const qitemId = await work();
+      const crossing = await post(`/${qitemId}/${verb}`, { toSession: "sam@team", hostExplicit: false, hostId: ELSEWHERE, networkId: OTHER_NETWORK, nudge: false });
+      expect(crossing.status).toBe(409);
+      expect((await crossing.json() as { error: string }).error).toBe("crossing_networks");
+      const own = await post(`/${qitemId}/${verb}`, { toSession: "sam@team", hostExplicit: false, hostId: ELSEWHERE, networkId: NETWORK, nudge: false });
+      expect(own.status).toBe(400);
+      expect((await own.json() as { error: string }).error).toBe("network_handoff_unsupported");
+      expect(repo.getById(qitemId)).toMatchObject({ state: "in-progress", destinationSession: SENDER });
+      expect(hub.creates).toEqual([]);
+    });
+  });
+
+  // An MCP tool (or any caller that doesn't split it) posts the agent address whole, with no host beside it. The route splits
+  // it once, as the CLI does, so the same address means the same thing from every client.
+  describe("a destination given whole as an agent address", () => {
+    it("x@rig@L with an unknown L from a seat on a network goes to the network, as with the host given beside it", async () => {
+      const own = connect(SENDER);
+      const res = await post("/create", { destinationSession: PEER, body: "Review the release notes", nudge: false, qitemId: "req-whole" });
+      // Red before (08516bc75): the bind above was refused there (a hub seat was member@rig); past it, the whole address was
+      // recorded here as a row to the literal 'sam@team@host-9e8d7c6b', which no seat claims, and nothing reached the network.
+      expect(res.status).toBe(201);
+      expect(await res.json()).toMatchObject({ localQitemId: "req-whole", peer: PEER, state: "sent", network: { bindingId: own.id, networkId: NETWORK, address: PEER } });
+      expect(hub.creates).toHaveLength(1);
+      expect(db.prepare("SELECT count(*) AS n FROM queue_items WHERE destination_session = ?").get(PEER)).toEqual({ n: 0 });
+    });
+
+    it.each(VERBS)("a %s to x@rig@L on the network is refused in the same words, and nothing moves", async (verb) => {
+      connect(SENDER);
+      const qitemId = await work();
+      const before = items();
+      const res = await post(`/${qitemId}/${verb}`, { toSession: PEER, nudge: false });
+      // Red before (08516bc75): the bind above was refused there (a hub seat was member@rig); past it, the work was handed off
+      // here to the literal address, a successor nobody claims.
+      expect(res.status).toBe(400);
+      expect((await res.json() as { error: string }).error).toBe("network_handoff_unsupported");
+      expect(repo.getById(qitemId)).toMatchObject({ state: "in-progress", destinationSession: SENDER });
+      expect(items()).toBe(before);
+    });
+
+    it("x@rig at this machine's own id is this machine's x@rig", async () => {
+      const res = await post("/create", { destinationSession: `sam@team@${SELF}`, body: "Review the release notes", nudge: false, qitemId: "req-here" });
+      // Red before: the row was addressed to 'sam@team@host-0c1d2e3f', a name no seat here has.
+      expect(res.status).toBe(201);
+      expect(repo.getById("req-here")).toMatchObject({ destinationSession: "sam@team" });
+      expect(hub.creates).toEqual([]);
+      expect(forwarded).toEqual([]);
+    });
+
+    it("x@rig@L@<network> names the network: another network is refused, and nothing is written", async () => {
+      connect(SENDER);
+      const res = await post("/create", { destinationSession: `${PEER}@${OTHER_NETWORK}`, body: "Review the release notes", nudge: false });
+      // Red before (08516bc75): the bind above was refused there (a hub seat was member@rig); past it, recorded here as a row
+      // to the four-part string.
+      expect(res.status).toBe(409);
+      expect((await res.json() as { error: string }).error).toBe("crossing_networks");
+      expect(items()).toBe(0);
+      expect(hub.creates).toEqual([]);
+    });
+
+    it("a two-part destination and a destination that came with its host are left as they are", async () => {
+      // Controls: nothing to split.
+      const local = await post("/create", { destinationSession: "sam@team", body: "Review the release notes", nudge: false, qitemId: "req-local" });
+      expect(local.status).toBe(201);
+      expect(repo.getById("req-local")).toMatchObject({ destinationSession: "sam@team" });
+      const hosted = await post("/create", { destinationSession: "sam@team", hostId: LAPTOP_ID, body: "Review the release notes", nudge: false });
+      expect(hosted.status).toBe(201);
+      expect(forwarded).toEqual([`${LAPTOP_URL}/api/queue/create`]);
+    });
+
+    // The route refuses what the CLI refuses, so an MCP tool's whole address means the same as the CLI's.
+    it.each([
+      ["five parts", `${PEER}@${NETWORK}@extra`],
+      ["an empty location", "sam@team@"],
+      ["an empty rig", `sam@@${ELSEWHERE}`],
+    ])("a destination of %s isn't an address: refused in words, and nothing is written", async (_case, destination) => {
+      const res = await post("/create", { destinationSession: destination, body: "Review the release notes", nudge: false });
+      // Red before: left whole, and recorded here as a row to that string.
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: "invalid_host_qualified_destination",
+        message: `destination '${destination}' isn't an agent's address: an address is pod-seat@rig@location, with @<network id> added only to leave a network. Nothing was written.` });
+      expect(items()).toBe(0);
+      expect(forwarded).toEqual([]);
+    });
+
+    it("a host given beside a whole address must be its location: another is refused, and the same one is taken once", async () => {
+      const own = connect(SENDER);
+      const conflict = await post("/create", { destinationSession: PEER, hostId: LAPTOP_ID, body: "Review the release notes", nudge: false });
+      // Red before: with a host beside it the address wasn't split, so the whole address went to laptop as the destination.
+      expect(conflict.status).toBe(400);
+      expect(await conflict.json()).toEqual({ error: "host_qualifier_conflict",
+        message: `host '${LAPTOP_ID}' conflicts with the destination '${PEER}', whose location is '${ELSEWHERE}': name one. Nothing was written.` });
+      expect(items()).toBe(0);
+      expect(forwarded).toEqual([]);
+      const same = await post("/create", { destinationSession: PEER, hostId: ELSEWHERE, body: "Review the release notes", nudge: false, qitemId: "req-same-host" });
+      // Red before: refused 400 invalid_destination, the location read twice ('sam@team@host-9e8d7c6b@host-9e8d7c6b').
+      expect(same.status).toBe(201);
+      expect(await same.json()).toMatchObject({ localQitemId: "req-same-host", state: "sent", network: { bindingId: own.id, address: PEER } });
+      expect(hub.creates).toHaveLength(1);
+    });
+
+    it.each(VERBS)("a %s is refused the same way, and nothing moves", async (verb) => {
+      const qitemId = await work();
+      const before = items();
+      const broken = await post(`/${qitemId}/${verb}`, { toSession: `${PEER}@${NETWORK}@extra`, nudge: false });
+      // Red before: the work was handed off here to the five-part string.
+      expect(broken.status).toBe(400);
+      expect((await broken.json() as { error: string }).error).toBe("invalid_host_qualified_destination");
+      const conflict = await post(`/${qitemId}/${verb}`, { toSession: PEER, hostId: LAPTOP_ID, nudge: false });
+      // Red before: handed off to laptop with the whole address as the successor's destination.
+      expect(conflict.status).toBe(400);
+      expect((await conflict.json() as { error: string }).error).toBe("host_qualifier_conflict");
+      expect(repo.getById(qitemId)).toMatchObject({ state: "in-progress", destinationSession: SENDER });
+      expect(items()).toBe(before);
+      expect(forwarded).toEqual([]);
+    });
+  });
+});

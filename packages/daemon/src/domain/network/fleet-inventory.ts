@@ -117,19 +117,16 @@ export function loadInventoryRegistry(path: string = defaultHostRegistryPath()):
  *  installation id at the time. Only that enrollment's copy of the snapshot carries the seat's participant. */
 export interface ParticipantEnrollment { enrollment: string; account: string }
 
-/** The participant a local seat is connected as through an enrollment: the account's network (its rig, `n-<network>`,
- *  without the prefix), the name, and the enrollment it was made through. A `--hub` binding, or an account rig of
- *  another form, has none. */
+/** The participant a local seat is connected as through an enrollment: the network the hub said it's on (the binding's
+ *  own network id, never read from its address), the name it's listed as, and the enrollment it was made through. A
+ *  `--hub` binding, or one whose network the hub hasn't said yet, has none. */
 function participantsByNode(bindings: NetworkBinding[]): Map<string, { network: string; name: string; through: ParticipantEnrollment }> {
   const out = new Map<string, { network: string; name: string; through: ParticipantEnrollment }>();
   for (const binding of bindings) {
     if (binding.state !== "active" || !binding.installationId || !binding.accountInstallationId || !binding.participantName
-      || out.has(binding.nodeId)) continue;
-    const rig = binding.hubSeat.slice(binding.hubSeat.lastIndexOf("@") + 1);
-    if (rig.startsWith("n-") && rig.length > 2) {
-      out.set(binding.nodeId, { network: rig.slice(2), name: binding.participantName,
-        through: { enrollment: binding.installationId, account: binding.accountInstallationId } });
-    }
+      || !binding.networkId || out.has(binding.nodeId)) continue;
+    out.set(binding.nodeId, { network: binding.networkId, name: binding.participantName,
+      through: { enrollment: binding.installationId, account: binding.accountInstallationId } });
   }
   return out;
 }

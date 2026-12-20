@@ -4811,30 +4811,31 @@ export class QueueRepository {
   /** The network rooms a seat here is in: one for each active binding of the node its address names now, as a member
    *  grant's room is read. A binding made through an enrollment is in that enrollment's room: the hub URL it stores is
    *  the account's front for the network's handle, which a rename changes, so it doesn't name the room. A binding made
-   *  with a hub URL is in the room of that hub and the network in its hub address (`member@<network>`): an active
-   *  participant is unique by hub and address, so two hubs' networks with the same name are two rooms. The two kinds
-   *  never share a room. The address is the node's current session, or the queue address that node is known by now
+   *  with a hub URL is in the room of that hub and the network the hub said it's on (the binding's network id, never read
+   *  from its address); one whose network the hub hasn't said yet is in no room. Two hubs' networks with the same id are
+   *  two rooms. The two kinds never share a room. The address is the node's current session, or the queue address that node is known by now
    *  (pod-member@rig, whoami's senderAddress); an address the node had before, or one that names two seats, names none. */
   private boundRooms(address: string): Set<string> {
-    return new Set(this.activeBindingsOf(address).map(({ enrollment, hubUrl, hubSeat }) => JSON.stringify(enrollment !== null
-      ? ["enrollment", enrollment] : ["hub", hubUrl, hubSeat.slice(hubSeat.lastIndexOf("@") + 1)])));
+    return new Set(this.activeBindingsOf(address).flatMap(({ enrollment, hubUrl, network }) => enrollment !== null
+      ? [JSON.stringify(["enrollment", enrollment])] : network !== null ? [JSON.stringify(["hub", hubUrl, network])] : []));
   }
 
-  /** Whether a seat here, by its current address, holds an active network binding to this hub address now: the
-   *  participant a network member's request was admitted as, checked again when it's recorded. With `binding`, it must be
-   *  that same binding (its id), still made through the same enrollment or, for one made with a hub URL, still to that
-   *  URL: a binding ended and made again to the same address through another enrollment or hub is another binding. */
-  holdsNetworkBinding(session: string, hubSeat: string, binding?: { id: string; enrollment?: string; hubUrl?: string }): boolean {
-    return this.activeBindingsOf(session).some((held) => held.hubSeat === hubSeat && (!binding || (held.id === binding.id
+  /** Whether a seat here, by its current address, holds an active network binding to this participant's connection now
+   *  (the hub's id for it, which its address can move away from): the participant a network member's request was admitted
+   *  as, checked again when it's recorded. With `binding`, it must be that same binding (its id), still made through the
+   *  same enrollment or, for one made with a hub URL, still to that URL: a binding ended and made again for the same
+   *  connection through another enrollment or hub is another binding. */
+  holdsNetworkBinding(session: string, connection: string, binding?: { id: string; enrollment?: string; hubUrl?: string }): boolean {
+    return this.activeBindingsOf(session).some((held) => held.connection === connection && (!binding || (held.id === binding.id
       && (binding.enrollment !== undefined ? held.enrollment === binding.enrollment : held.enrollment === null && held.hubUrl === binding.hubUrl))));
   }
 
   /** The active network bindings of the node an address names now, with the enrollment each was made through (null for
    *  one made with a hub URL): its current session, or its current queue address (see boundRooms). */
-  private activeBindingsOf(address: string): Array<{ id: string; enrollment: string | null; hubUrl: string; hubSeat: string }> {
+  private activeBindingsOf(address: string): Array<{ id: string; enrollment: string | null; hubUrl: string; connection: string | null; network: string | null }> {
     try {
       const bound = (where: string, value: string) => this.db.prepare(`SELECT b.id AS id, b.installation_id AS enrollment, b.hub_url AS hubUrl,
-        b.hub_seat AS hubSeat FROM network_bindings b WHERE b.state = 'active' AND ${where}`).all(value) as Array<{ id: string; enrollment: string | null; hubUrl: string; hubSeat: string }>;
+        b.connection_id AS connection, b.network_id AS network FROM network_bindings b WHERE b.state = 'active' AND ${where}`).all(value) as Array<{ id: string; enrollment: string | null; hubUrl: string; connection: string | null; network: string | null }>;
       const rows = bound("(SELECT s.session_name FROM sessions s WHERE s.node_id = b.node_id ORDER BY s.id DESC LIMIT 1) = ?", address);
       if (rows.length > 0) return rows;
       const current = resolveCurrentSessionAddress(this.db, address);

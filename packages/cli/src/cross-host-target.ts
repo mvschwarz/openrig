@@ -1,4 +1,5 @@
-import { loadHostRegistry, resolveHost } from "./host-registry.js";
+import { DaemonClient } from "./client.js";
+import { loadHostRegistry, resolveHost, type HostRegistry } from "./host-registry.js";
 import { loadHostBindings, describeBindingConflict, type HostBindingsFile } from "./host-bindings.js";
 
 /**
@@ -8,27 +9,53 @@ import { loadHostBindings, describeBindingConflict, type HostBindingsFile } from
  * message text, which must never be sugar-parsed — so it takes `--host` +
  * the persisted selection only).
  *
- * Sugar parse rule (CLI edge ONLY — BR-1: the daemon never sees a 3-part
- * session string either way):
- *   - A target of the form `X@Y@Z` is host-qualified IFF `Z` matches a
- *     REGISTERED host id after registry load; then target=`X@Y`, host=`Z`.
- *   - If `Z` matches no registered host (or the registry cannot load), the
- *     string passes through UNCHANGED — it fails exactly as today
- *     (adopted/raw session names containing `@` keep working). The returned
- *     `hint` is appended to the eventual failure surface so a mistyped
- *     3-part form always dies LOUD with the host named (never a silent
- *     fallthrough). This is deliberately DIFFERENT from MH-3's queue rule
- *     (canonical-only destinations always-strip post-classifier); the
- *     per-verb-class split is documented in cli-reference.md.
- *   - Reserved ids (kernel/host/local) can never be registered
- *     (RESERVED_HOST_IDS), so `@kernel`/`@host` human-seat forms can never
- *     be captured by the sugar.
+ * 0.8.2: an agent's address is `pod-seat@rig@location`; `@<network id>` is
+ * added only to leave a network. A 3-part target `X@Y@L` resolves in this
+ * order (CLI edge ONLY — the daemon never sees a 3-part session string):
+ *   1. `L` is this daemon's own self-host id: this machine (the suffix is
+ *      stripped, no cross-host route).
+ *   2. `L` equals a registry entry's KNOWN MACHINE ID — its declared `hostId`,
+ *      then a learned binding's — across the whole registry: that host. One
+ *      machine listed twice (an ssh and an http entry, say) is the entry whose
+ *      own id is also `L` when there is one: the one the person typed.
+ *   3. `L` equals a registry entry's alias `id`: that host, as today. These
+ *      verbs never reach the network, so an alias keeps routing whatever
+ *      machine id its entry has learned, and a `notice` says what was reached:
+ *      the machine the alias names when its id is known (it isn't a machine
+ *      named `L`), or, on a machine with an active network binding, that its
+ *      id isn't known yet, so `L` might also name a machine on that network.
+ *      With no network here there's nothing to mistake it for, and nothing
+ *      is said; when the network connections can't be read, the route is
+ *      said and so is what wasn't checked. An explicit `--host` is the
+ *      person's own choice and gets no notice.
+ *   4. Anything else (a mistyped host, another machine on the network, a
+ *      provider location like `claude`): when this machine has an ACTIVE
+ *      network binding the target is refused in words (the network carries
+ *      work, not terminal input; the words name `rig queue create`). With no
+ *      active binding the string passes through UNCHANGED with the loud
+ *      `hint`, exactly as before.
+ * A 4-part target `X@Y@L@N` names the network `N`: when `N` is the network
+ * of an active binding here it is stripped and the steps above apply to
+ * `X@Y@L`; otherwise it is refused (crossing networks isn't supported yet).
+ * A target with more parts than that isn't an address and is refused.
+ *
+ * The network view is read lazily, only when a target needs it (an alias
+ * whose machine id isn't known, a location nothing here knows, or any 4-part
+ * target), through the injected loader. When the daemon can't say which
+ * bindings exist, nothing is refused on that: these verbs never reach the
+ * network, so the target goes as it would off a network, and a `notice`
+ * says the network connections couldn't be read.
+ *
+ * Reserved ids (kernel/host/local) can never be registered
+ * (RESERVED_HOST_IDS), so `@kernel`/`@host` human-seat forms can never be
+ * captured by the sugar.
  *
  * Precedence (the caller composes with the persisted selection):
  *   explicit `--host` > target sugar > persisted selection
  *   (`resolveEffectiveHost`). `--host X` + sugar `@Y` where X≠Y is a
  *   structured conflict — never a silent precedence pick. The same host
- *   named twice is fine.
+ *   named twice is fine. `--host` itself stays the explicit transport
+ *   selector, resolved as before.
  */
 export interface CrossHostTargetResolution {
   ok: true;
@@ -50,6 +77,13 @@ export interface CrossHostTargetResolution {
    * print it to stderr and proceed — a contradiction warns, it never blocks.
    */
   warning?: string;
+  /**
+   * Words about the route taken, which callers print to stderr and proceed: when the target's location
+   * matched a registry entry only by its alias, the machine it reached, or that its machine id isn't
+   * known yet so it can't be confirmed; and when this machine's network connections couldn't be read,
+   * that they weren't (one line each).
+   */
+  notice?: string;
 }
 
 export interface CrossHostTargetConflict {
@@ -57,21 +91,143 @@ export interface CrossHostTargetConflict {
   error: string;
 }
 
-export function resolveCrossHostTarget(
+/** One of this machine's network bindings, as GET /api/network/bindings lists it. */
+export interface CrossHostNetworkBinding {
+  state: string;
+  /** The bare network id (`net…`), or null when the binding hasn't learned it yet. */
+  networkId: string | null;
+}
+
+/** What the daemon says about this machine's network bindings, or why it couldn't be read. */
+export type CrossHostNetworkView =
+  | { ok: true; bindings: readonly CrossHostNetworkBinding[] }
+  | { ok: false; error: string };
+
+export type CrossHostNetworkLoader = () => Promise<CrossHostNetworkView>;
+
+/** Read this machine's network bindings from its daemon. Only a 200 with a `bindings` list counts as read. */
+export async function loadCrossHostNetworkView(client: Pick<DaemonClient, "get">): Promise<CrossHostNetworkView> {
+  try {
+    const res = await client.get<{ bindings?: unknown; error?: unknown }>("/api/network/bindings");
+    if (res.status >= 400) {
+      const why = typeof res.data?.error === "string" && res.data.error.length > 0 ? `: ${res.data.error}` : "";
+      return { ok: false, error: `the daemon answered HTTP ${res.status}${why}` };
+    }
+    const list = res.data?.bindings;
+    if (!Array.isArray(list)) return { ok: false, error: "the daemon's answer had no list of network connections" };
+    const bindings = list
+      .filter((b): b is Record<string, unknown> => b !== null && typeof b === "object")
+      .map((b) => ({
+        state: typeof b["state"] === "string" ? b["state"] : "",
+        networkId: typeof b["networkId"] === "string" && b["networkId"].length > 0 ? b["networkId"] : null,
+      }));
+    return { ok: true, bindings };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+const defaultNetworkLoader: CrossHostNetworkLoader = () => loadCrossHostNetworkView(new DaemonClient());
+
+/** Refused for send, capture and transcript: the location matches nothing here, and this machine is on a network. */
+function networkAddressRefusal(address: string, location: string): string {
+  return `'${location}' isn't a machine this one knows. If \`${address}\` is on your network, give it work with \`rig queue create --destination ${address}\`.`;
+}
+
+/** Said beside a target sent on when this machine's network connections couldn't be read: what wasn't checked. */
+function networkUnreadNotice(error: string, unchecked: string): string {
+  return `This machine's network connections couldn't be read from its daemon (${error}), so OpenRig didn't check ${unchecked}.`;
+}
+
+/** How a notice names what went through the alias: work sent (send, queue writes), or a read reached (capture, transcript). */
+export type AliasRouteWord = "Sent" | "Reached";
+
+/** The alias route taken for an entry whose machine id isn't known yet, on a machine that's on a network: never silent. */
+export function unconfirmedAliasNotice(alias: string, word: AliasRouteWord = "Sent"): string {
+  return `${word} through your registered host '${alias}'. Its machine id isn't known yet, so OpenRig can't confirm it's the machine '${alias}' on your network. To choose it explicitly, use --host ${alias}. To learn its id, run rig host doctor ${alias}.`;
+}
+
+/** The alias route taken for an entry whose machine id isn't known yet, when this machine's network connections couldn't be
+ *  read: what was reached, never that this machine is on a network (an unread line beside it says what wasn't checked). */
+export function unreadAliasNotice(alias: string, word: AliasRouteWord = "Sent"): string {
+  return `${word} through your registered host '${alias}', whose machine id isn't known yet. To choose it explicitly, use --host ${alias}. To learn its id, run rig host doctor ${alias}.`;
+}
+
+/** The alias route taken for an entry whose known machine id is a different string: names that machine. */
+export function knownMachineAliasNotice(alias: string, machineId: string, seatAtRig: string, word: AliasRouteWord = "Sent"): string {
+  return `${word} through your registered host '${alias}', which is the machine '${machineId}', not a machine named '${alias}'. To reach a different machine, use its address ${seatAtRig}@<machine id>.`;
+}
+
+/** The registry entry (by alias id) whose KNOWN MACHINE ID is `location`: the entry whose own id is also `location` (one machine
+ *  listed twice is the entry the person typed), then a declared `hostId`, then a learned binding, as resolveHost orders them. */
+function canonicalEntryId(
+  registry: HostRegistry,
+  location: string,
+  learned: HostBindingsFile["bindings"],
+): string | undefined {
+  // Direct entries before reverse ones at each step, and hosts.yaml order within them, as resolveHost picks.
+  const entries = [...registry.hosts, ...(registry.reverseHosts ?? [])];
+  return entries.find((h) => h.id === location && (h.hostId ?? learned[h.id]?.hostId) === location)?.id
+    ?? entries.find((h) => h.hostId === location)?.id
+    ?? entries.find((h) => learned[h.id]?.hostId === location)?.id;
+}
+
+export async function resolveCrossHostTarget(
   rawTarget: string,
   explicitHost: string | undefined,
   registryLoader?: () => ReturnType<typeof loadHostRegistry>,
   selfHostId?: string | undefined | null,
   bindingsLoader?: () => HostBindingsFile,
-): CrossHostTargetResolution | CrossHostTargetConflict {
-  const atCount = rawTarget.split("@").length - 1;
-  if (atCount < 2) {
+  networkLoader?: CrossHostNetworkLoader,
+  /** "Reached" for capture and transcript, which read through the host; "Sent" (the default) for send. */
+  routeWord: AliasRouteWord = "Sent",
+): Promise<CrossHostTargetResolution | CrossHostTargetConflict> {
+  const parts = rawTarget.split("@");
+  if (parts.length < 3) {
     return { ok: true, target: rawTarget, sugarHost: undefined, hint: undefined };
   }
+  const notAnAddress = `'${rawTarget}' isn't an agent's address: an address is pod-seat@rig@location, with @<network id> added only to leave a network.`;
+  if (parts.length > 4) return { ok: false, error: notAnAddress };
 
-  const lastAt = rawTarget.lastIndexOf("@");
-  const base = rawTarget.slice(0, lastAt);
-  const suffix = rawTarget.slice(lastAt + 1);
+  // The network view is read at most once, and only when a target needs it. One the daemon can't give refuses nothing
+  // (these verbs never reach the network): the target goes on as it would off a network, and that's said once.
+  let view: Promise<CrossHostNetworkView> | undefined;
+  const network = () => (view ??= (networkLoader ?? defaultNetworkLoader)());
+  let unread: string | undefined;
+  /** The route's words, one line each, for the caller to print. */
+  const noticed = (...lines: Array<string | undefined>): { notice?: string } => {
+    const said = [...lines, unread].filter((line): line is string => line !== undefined);
+    return said.length > 0 ? { notice: said.join("\n") } : {};
+  };
+
+  let target = rawTarget;
+  if (parts.length === 4) {
+    if (parts.some((p) => p.length === 0)) return { ok: false, error: notAnAddress };
+    const networkId = parts[3]!;
+    target = parts.slice(0, 3).join("@");
+    const known = await network();
+    if (!known.ok) {
+      // Whether it's this machine's network can't be told, so the address goes on without it.
+      unread = networkUnreadNotice(known.error, `that '${networkId}' is your network`);
+    } else {
+      const active = known.bindings.filter((b) => b.state === "active");
+      if (!active.some((b) => b.networkId === networkId)) {
+        const named = `'${rawTarget}' names the network '${networkId}'`;
+        const ids = [...new Set(active.map((b) => b.networkId).filter((id): id is string => id !== null))];
+        const unlearned = active.some((b) => b.networkId === null);
+        const where = active.length === 0
+          ? "but this machine isn't connected to any network"
+          : unlearned
+            ? `and this machine has a network connection whose network id OpenRig hasn't learned yet, so it can't tell whether that's '${networkId}'`
+            : `but this machine is connected only to ${ids.map((id) => `'${id}'`).join(", ")}`;
+        return { ok: false, error: `${named}, ${where}. Crossing networks isn't supported yet. For a seat on your own network, use ${target}.` };
+      }
+    }
+  }
+
+  const lastAt = target.lastIndexOf("@");
+  const base = target.slice(0, lastAt);
+  const suffix = target.slice(lastAt + 1);
 
   const unregisteredHint = suffix.length > 0
     ? `no registered host '${suffix}' — if '${suffix}' is another machine's self-id (the address a cross-host message shows), `
@@ -80,7 +236,7 @@ export function resolveCrossHostTarget(
     : undefined;
 
   if (suffix.length === 0 || base.length === 0) {
-    return { ok: true, target: rawTarget, sugarHost: undefined, hint: unregisteredHint };
+    return { ok: true, target, sugarHost: undefined, hint: unregisteredHint };
   }
 
   // 51-09 increment 3 (arch ruling 2e1b737f): a suffix EQUAL to the daemon's
@@ -91,11 +247,9 @@ export function resolveCrossHostTarget(
   // and without this strip that 3-part string would dead-letter as
   // unknown_destination_rig (the reverse dead-letter). C2: LITERAL, case-SENSITIVE self-id match ONLY — no
   // alias/prefix/registry fallback, never 'local' aliasing (matches
-  // resolvesToLocalHost's self-id branch). Rider (a): a NON-self suffix is NOT
-  // matched here and falls through to the registry lookup + loud unregistered
-  // hint below — the sugar never becomes any-unknown-falls-through-to-local. C1
-  // fail-open: when selfHostId is absent (daemon down / pre-reconcile / unknown),
-  // this branch is skipped and the string passes through EXACTLY as today.
+  // resolvesToLocalHost's self-id branch). A NON-self suffix is NOT matched here
+  // and goes on to the registry steps below. C1 fail-open: when selfHostId is
+  // absent (daemon down / pre-reconcile / unknown), this branch is skipped.
   if (typeof selfHostId === "string" && selfHostId.length > 0 && suffix === selfHostId) {
     if (explicitHost !== undefined && explicitHost !== suffix) {
       return {
@@ -104,47 +258,75 @@ export function resolveCrossHostTarget(
       };
     }
     // Routes home: strip the self-suffix, no cross-host sugarHost (local send).
-    return { ok: true, target: base, sugarHost: undefined, localHost: true, hint: undefined };
+    return { ok: true, target: base, sugarHost: undefined, localHost: true, hint: undefined, ...noticed() };
   }
 
   const loader = registryLoader ?? loadHostRegistry;
   const registry = loader();
-  if (!registry.ok) {
-    // No registry = no registered suffix can match; pass through unchanged
-    // (the plain-target behavior must not gain a new failure mode).
-    return { ok: true, target: rawTarget, sugarHost: undefined, hint: unregisteredHint };
+  if (registry.ok) {
+    // Sidecar-learned bindings join the match set (fail-open — a missing/corrupt sidecar is just an empty set).
+    const bindings = (bindingsLoader ?? loadHostBindings)().bindings;
+    // Canonical first: a known machine id names that machine before any alias spelled the same way does.
+    const canonicalId = canonicalEntryId(registry.registry, suffix, bindings);
+    const aliasEntry = canonicalId === undefined
+      ? [...registry.registry.hosts, ...(registry.registry.reverseHosts ?? [])].find((h) => h.id === suffix)
+      : undefined;
+    const entryId = canonicalId ?? aliasEntry?.id;
+    if (entryId !== undefined) {
+      // TWO SPELLINGS OF ONE HOST ARE NOT A CONFLICT. `--host remote-host` beside a target suffix of
+      // `@host-84c37990` names the SAME machine once the suffix can match a join key — rejecting it
+      // would punish an operator for pasting back the reply hint we printed them. Compare the
+      // RESOLVED entries, not the raw strings. A genuinely different host, or an explicit host that
+      // resolves to nothing, still conflicts loudly.
+      const explicitResolved = explicitHost !== undefined
+        ? resolveHost(registry.registry, explicitHost, bindings)
+        : undefined;
+      const namesSameEntry = explicitResolved?.ok === true && explicitResolved.host.id === entryId;
+      if (explicitHost !== undefined && explicitHost !== suffix && !namesSameEntry) {
+        return {
+          ok: false,
+          error: `ambiguous host: --host ${explicitHost} conflicts with the target's host qualifier @${suffix} — name one host`,
+        };
+      }
+      // NORMALIZE TO THE ALIAS. Everything downstream treats sugarHost as a registry id and compares it
+      // against `h.id`, so hand back the entry's alias, not what was typed. A resolved entry whose learned
+      // binding carries a recorded contradiction warns loudly (never blocks).
+      const binding = bindings[entryId];
+      const warning = binding?.conflict ? describeBindingConflict(entryId, binding) : undefined;
+      // The alias route is taken (these verbs never reach the network) and said, unless --host chose it (--host is the
+      // explicit selector): the machine the alias names when its id is known, which isn't a machine named L (a match on
+      // that id was taken above). When its id isn't known yet, L could be mistaken for a machine on a network only where
+      // this machine is on one, so that's said only with an active binding here. A view that can't be read refuses
+      // nothing: the route is said, and one line says whether L is another machine on a network wasn't checked.
+      let aliasNotice: string | undefined;
+      if (aliasEntry !== undefined && explicitHost === undefined) {
+        const knownId = aliasEntry.hostId ?? binding?.hostId;
+        if (knownId !== undefined) {
+          aliasNotice = knownMachineAliasNotice(suffix, knownId, base, routeWord);
+        } else {
+          const known = await network();
+          if (known.ok && known.bindings.some((b) => b.state === "active")) aliasNotice = unconfirmedAliasNotice(suffix, routeWord);
+          else if (!known.ok) {
+            aliasNotice = unreadAliasNotice(suffix, routeWord);
+            unread ??= networkUnreadNotice(known.error, `whether a machine on a network is also called '${suffix}'`);
+          }
+        }
+      }
+      return { ok: true, target: base, sugarHost: entryId, hint: undefined, ...(warning ? { warning } : {}), ...noticed(aliasNotice) };
+    }
   }
 
-  // Sidecar-learned bindings join the match set: a suffix equal to a LEARNED self-id resolves the
-  // alias it was learned for (fail-open — a missing/corrupt sidecar is just an empty set).
-  const bindings = (bindingsLoader ?? loadHostBindings)().bindings;
-  const resolved = resolveHost(registry.registry, suffix, bindings);
-  if (!resolved.ok) {
-    return { ok: true, target: rawTarget, sugarHost: undefined, hint: unregisteredHint };
+  // The location matches nothing this machine knows. Whether this machine is on a network decides.
+  const known = await network();
+  if (!known.ok) {
+    // These verbs never reach the network, so a view that can't be read refuses nothing: today's pass-through and hint, said.
+    unread ??= networkUnreadNotice(known.error, `whether '${suffix}' is a machine on your network`);
+    return { ok: true, target, sugarHost: undefined, hint: unregisteredHint, ...noticed() };
   }
-
-  // TWO SPELLINGS OF ONE HOST ARE NOT A CONFLICT. `--host remote-host` beside a target suffix of
-  // `@host-84c37990` names the SAME machine once the suffix can match a join key — rejecting it
-  // would punish an operator for pasting back the reply hint we printed them, which is the exact
-  // workflow this slice exists to make work. Compare the RESOLVED entries, not the raw strings.
-  // A genuinely different host, or an explicit host that resolves to nothing, still conflicts loudly.
-  const explicitResolved = explicitHost !== undefined
-    ? resolveHost(registry.registry, explicitHost, bindings)
-    : undefined;
-  const namesSameEntry = explicitResolved?.ok === true && explicitResolved.host.id === resolved.host.id;
-
-  if (explicitHost !== undefined && explicitHost !== suffix && !namesSameEntry) {
-    return {
-      ok: false,
-      error: `ambiguous host: --host ${explicitHost} conflicts with the target's host qualifier @${suffix} — name one host`,
-    };
+  if (known.bindings.some((b) => b.state === "active")) {
+    const unreadRegistry = registry.ok ? "" : ` This machine's host list couldn't be read: ${registry.error}`;
+    return { ok: false, error: `${networkAddressRefusal(target, suffix)}${unreadRegistry}` };
   }
-
-  // NORMALIZE TO THE ALIAS. The suffix may have matched the entry's join key rather than its id
-  // (a peer's reply hint carries that peer's self-id). Everything downstream treats sugarHost as a
-  // registry id and compares it against `h.id`, so hand back the canonical alias, not what was typed.
-  // A resolved entry whose learned binding carries a recorded contradiction warns loudly (never blocks).
-  const binding = bindings[resolved.host.id];
-  const warning = binding?.conflict ? describeBindingConflict(resolved.host.id, binding) : undefined;
-  return { ok: true, target: base, sugarHost: resolved.host.id, hint: undefined, ...(warning ? { warning } : {}) };
+  // No network here: today's behaviour. The string passes through unchanged and the hint rides any failure.
+  return { ok: true, target, sugarHost: undefined, hint: unregisteredHint };
 }
