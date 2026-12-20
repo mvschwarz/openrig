@@ -69,12 +69,31 @@ function fixture() {
 }
 
 describe("owned Herdr viewer", () => {
+  it.each(["other-error", "wrong-status", "signal", "timeout", "blank-success"])("a viewer cannot use adoption after a failed managed marker read (%s)", async failure => {
+    const f = fixture(), tmux = path.join(f.root, "tmux");
+    const fail = failure === "blank-success" ? "exit 0" : failure === "timeout" ? "exec /bin/sleep 10" : failure === "signal" ? "kill -TERM $$" :
+      failure === "wrong-status" ? 'echo "unknown variable: OPENRIG_NODE_ID" >&2; exit 2' : 'echo "no such session: $1" >&2; exit 1';
+    writeFileSync(tmux, `#!/bin/sh
+case "$*" in *'#{session_id}'*) echo '$1'; exit 0;; esac
+[ "$1" != show-environment ] || { ${fail}; }
+case "$*" in *'@rigged_node_id'*) echo node-a; exit 0;; esac
+exit 1
+`, { mode: 0o755 });
+    const target = composeView("saved:adopted", [{ seat: "a@team", label: "a", tmuxSession: "a@team", host: null,
+      nodeId: key.nodeId, alive: true, readOnly: false }], { resolveHost: () => null, localTmux: tmux }).opened[0]!;
+    f.setForeground([tmux, "-u", "attach", "-t", "$1"]);
+    const viewer = new HerdrViewer(socket, async args => args[0] === "status"
+      ? JSON.stringify({ running: true, protocol: 22, socket }) : f.run(args), "linux", f.root);
+    expect((await viewer.ensure(key, target)).ok).toBe(false);
+    expect(f.calls.some(args => args[0] === "workspace" && args[1] === "create")).toBe(false);
+  });
+
   it.each([false, true])("a viewer accepts an adopted marker without masking a foreign managed marker (foreign %s)", async foreign => {
     const f = fixture();
     const tmux = path.join(f.root, "tmux");
     writeFileSync(tmux, `#!/bin/sh
 case "$*" in *'#{session_id}'*) echo '$1'; exit 0;; esac
-[ "$1" != show-environment ] || { ${foreign ? 'echo OPENRIG_NODE_ID=foreign-node; exit 0' : 'exit 1'}; }
+[ "$1" != show-environment ] || { ${foreign ? 'echo OPENRIG_NODE_ID=foreign-node; exit 0' : 'echo \"unknown variable: OPENRIG_NODE_ID\" >&2; exit 1'}; }
 case "$*" in *'@rigged_node_id'*) echo node-a; exit 0;; esac
 exit 1
 `, { mode: 0o755 });

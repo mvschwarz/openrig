@@ -6,6 +6,75 @@ import { promisify } from "node:util";
 import { expect, it } from "vitest";
 import { pinnedTileAttachArgv, tileAttachArgv } from "../src/domain/terminal/tile-attach.js";
 
+it.each(["pinned", "observer", "writable"].flatMap(kind => [false, true].map(foreign => ({ kind, foreign }))))(
+  "a bound tile retries unknown identity after preflight and rejects a known foreign one ($kind, foreign $foreign)", async ({ kind, foreign }) => {
+    const dir = mkdtempSync(path.join(tmpdir(), "tile-final-preflight-"));
+    let child: ReturnType<typeof execFile> | undefined;
+    try {
+      const provider = path.join(dir, "tmux"), reads = path.join(dir, "reads"), visible = path.join(dir, "visible");
+      writeFileSync(provider, `#!/bin/sh
+case "$*" in *'#{pid} #{session_id}:#{session_name}'*) echo '123 $1:seat'; exit 0;;
+*'#{pid} #{session_id}'*) echo '123 $1'; exit 0;;
+*'#{pid} #{window_activity}'*) echo '123 1'; exit 0;; esac
+if [ "$1" = show-environment ]; then
+  n=0; [ ! -f '${reads}' ] || read -r n < '${reads}'; n=$((n + 1)); echo "$n" > '${reads}'
+  [ "$n" -ne 2 ] || { ${foreign ? 'echo OPENRIG_NODE_ID=foreign-node; exit 0' : 'exit 1'}; }
+  echo OPENRIG_NODE_ID=intended-node; exit 0
+fi
+if [ "$1" = capture-pane ] || [ "$1" = attach ] || { [ "$1" = -u ] && [ "$2" = attach ]; }; then
+  echo visible > '${visible}'; echo 'recovered output'; /bin/sleep 1; exit 0
+fi
+exit 1
+`, { mode: 0o755 });
+      writeFileSync(path.join(dir, "sleep"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      const argv = kind === "pinned" ? pinnedTileAttachArgv(provider, [], "seat", 1, "intended-node")
+        : tileAttachArgv(provider, [], "seat", kind === "observer", 1, 30, "intended-node");
+      const execution = promisify(execFile)(argv[0]!, argv.slice(1), { timeout: 6000,
+        env: { ...process.env, PATH: `${dir}:${process.env.PATH}` } }); child = execution.child;
+      let stdout = ""; child.stdout?.on("data", chunk => { stdout += String(chunk); });
+      const completed = execution.then(() => ({ code: 0 }), error => ({ code: error.code }));
+      if (foreign) {
+        expect(await completed).toEqual({ code: 1 });
+        expect(() => readFileSync(visible)).toThrow();
+      } else {
+        await expect.poll(() => stdout, { timeout: 2500 }).toContain("recovered output");
+        child.kill("SIGTERM"); expect(await completed).toEqual({ code: 0 });
+        expect(Number(readFileSync(reads, "utf8"))).toBeGreaterThanOrEqual(4);
+      }
+    } finally { child?.kill("SIGKILL"); rmSync(dir, { recursive: true, force: true }); }
+  }, 8000,
+);
+
+it.each(["pinned", "observer", "writable"].flatMap(kind => [1, 2].map(status => ({ kind, status }))))(
+  "a failed managed marker read never authorizes an adopted tile ($kind, status $status)", async ({ kind, status }) => {
+    const dir = mkdtempSync(path.join(tmpdir(), "tile-failed-marker-"));
+    let child: ReturnType<typeof execFile> | undefined;
+    try {
+      const provider = path.join(dir, "tmux"), waiting = path.join(dir, "waiting"), visible = path.join(dir, "visible");
+      writeFileSync(provider, `#!/bin/sh
+case "$*" in *'#{pid} #{session_id}:#{session_name}'*) echo '123 $1:seat'; exit 0;;
+*'#{pid} #{session_id}'*) echo '123 $1'; exit 0;;
+*'#{pid} #{window_activity}'*) echo '123 1'; exit 0;; esac
+[ "$1" != show-environment ] || { echo '${status === 1 ? "no such session: $1" : "unknown variable: OPENRIG_NODE_ID"}' >&2; exit ${status}; }
+case "$*" in *'@rigged_node_id'*) echo intended-node; exit 0;; esac
+if [ "$1" = capture-pane ] || [ "$1" = attach ] || { [ "$1" = -u ] && [ "$2" = attach ]; }; then
+  echo visible > '${visible}'; echo 'unverified output'; exit 0
+fi
+exit 1
+`, { mode: 0o755 });
+      writeFileSync(path.join(dir, "sleep"), `#!/bin/sh\necho waiting > '${waiting}'\nexec /bin/sleep 1\n`, { mode: 0o755 });
+      const argv = kind === "pinned" ? pinnedTileAttachArgv(provider, [], "seat", 1, "intended-node")
+        : tileAttachArgv(provider, [], "seat", kind === "observer", 1, 30, "intended-node");
+      const execution = promisify(execFile)(argv[0]!, argv.slice(1), { timeout: 5000,
+        env: { ...process.env, PATH: `${dir}:${process.env.PATH}` } }); child = execution.child;
+      const completed = execution.then(() => "closed", () => "failed");
+      await expect.poll(() => { try { return readFileSync(waiting, "utf8").trim(); } catch { return ""; } }).toBe("waiting");
+      child.kill("SIGTERM"); expect(await completed).toBe("closed");
+      expect(() => readFileSync(visible)).toThrow();
+    } finally { child?.kill("SIGKILL"); rmSync(dir, { recursive: true, force: true }); }
+  }, 8000,
+);
+
 it.each(["pinned", "observer", "writable"])("a restored bound tile waits for missing managed metadata, then shows only its intended node (%s)", async kind => {
   const dir = mkdtempSync(path.join(tmpdir(), "tile-known-node-"));
   let child: ReturnType<typeof execFile> | undefined;
@@ -45,7 +114,7 @@ it("an observer discards a captured frame if adoption identity changes before it
 case "$*" in *'#{pid} #{session_id}:#{session_name}'*) echo '123 $1:seat'; exit 0;;
 *'#{pid} #{session_id}'*) echo '123 $1'; exit 0;;
 *'#{pid} #{window_activity}'*) echo '123 1'; exit 0;; esac
-[ "$1" != show-environment ] || exit 1
+[ "$1" != show-environment ] || { echo "unknown variable: OPENRIG_NODE_ID" >&2; exit 1; }
 case "$*" in *'@rigged_node_id'*) [ ! -f '${changed}' ] && echo intended-node || echo foreign-node; exit 0;;
 *capture-pane*) echo changed > '${changed}'; echo FOREIGN-FRAME; exit 0;; esac
 exit 1
@@ -77,7 +146,7 @@ if [ "$1" = show-environment ]; then
     read -r n < '${probes}'
     case "$n" in 1) exit 1;; 2) echo -OPENRIG_NODE_ID; exit 0;; 3) echo OPENRIG_NODE_ID=; exit 0;; esac
   fi
-  ${source === "managed" ? 'echo OPENRIG_NODE_ID=intended-node; exit 0' : 'exit 1'}
+  ${source === "managed" ? 'echo OPENRIG_NODE_ID=intended-node; exit 0' : 'echo \"unknown variable: OPENRIG_NODE_ID\" >&2; exit 1'}
 fi
 case "$*" in *'@rigged_node_id'*)
   if [ "$4" = '$2' ]; then

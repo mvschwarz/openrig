@@ -19,7 +19,7 @@
 // (ssh vs http vs unknown) is resolved through the operator's read-only hosts
 // registry via the injected `resolveHost`.
 
-import { pinnedTileAttachArgv, tileAttachArgv } from "./tile-attach.js";
+import { existingReadOnlyTileAttachArgv, pinnedTileAttachArgv, tileAttachArgv } from "./tile-attach.js";
 import type { HostEntry } from "../hosts/hosts-registry-reader.js";
 import type {
   AbsentSeat,
@@ -183,7 +183,8 @@ export function composeView(
         ? `env OPENRIG_HOST_SELECTED=local rig terminal attach${m.readOnly ? " --read-only" : ""} -- ${shellQuote(m.tmuxSession)}`
         : `tmux attach ${attachFlag}-t ${shellQuote(m.tmuxSession)}`;
       const remoteCommand = isolated ? recoveryCommand
-        : tileAttachArgv("tmux", [], m.tmuxSession, m.readOnly, undefined, undefined, m.nodeId).map(shellQuote).join(" ");
+        : (m.readOnly && !m.nodeId ? existingReadOnlyTileAttachArgv("tmux", [], m.tmuxSession)
+          : tileAttachArgv("tmux", [], m.tmuxSession, m.readOnly, undefined, undefined, m.nodeId)).map(shellQuote).join(" ");
       opened.push({
         seat: m.seat,
         ...(m.runtime ? { runtime: m.runtime } : {}),

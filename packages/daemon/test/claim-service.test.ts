@@ -195,7 +195,7 @@ describe("ClaimService", () => {
 case "$*" in *'#{pid} #{session_id}:#{session_name}'*) echo '123 $1:adopted-seat'; exit 0;; esac
 case "$*" in *'#{pid} #{session_id}'*) echo '123 $1'; exit 0;; esac
 case "$*" in *'#{pid} #{window_activity}'*) echo '123 1'; exit 0;; esac
-[ "$1" != show-environment ] || { ${foreign ? 'echo OPENRIG_NODE_ID=foreign-node; exit 0' : 'exit 1'}; }
+[ "$1" != show-environment ] || { ${foreign ? 'echo OPENRIG_NODE_ID=foreign-node; exit 0' : 'echo \"unknown variable: OPENRIG_NODE_ID\" >&2; exit 1'}; }
 case "$*" in *'@rigged_node_id'*) printf '%s\\n' '${marker}'; exit 0;; esac
 case "$*" in *capture-pane*|*attach*) echo visible > '${visible}'; printf 'adopted output\\n'; exit 0;; esac
 exit 1

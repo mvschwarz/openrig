@@ -108,8 +108,11 @@ describe("SSH tiles follow the viewing instance's effective server mode", () => 
         // A read-only tile only views its seat: it never attaches.
         expect(command).toContain('open() { t=$1; shift; stty -echo -isig -ixon 2>/dev/null; view "$t" "" "$@"; };');
         expect(command).not.toMatch(/attach -r|while use/);
-        expect(command).toContain("Waiting for $target; close this tile to stop waiting.");
-        expect(command).not.toContain("No replacement for $target;");
+        // A saved SSH member has no registered node ID. It must exist on the first probe rather than
+        // accepting an unrelated future session by name; an already-known session keeps bounded following.
+        expect(command).not.toContain("Waiting for $target; close this tile to stop waiting.");
+        expect(command).toContain('|| exit 1;');
+        expect(command).toContain("No replacement for $target;");
         expect(command).not.toContain("rig terminal attach");
         expect(herdr.lastView!.opened[0]!.recoveryCommand).toBe("ssh -t 'fixture' 'tmux attach -r -t '\"'\"'worker@edge'\"'\"''");
       }

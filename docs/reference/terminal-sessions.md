@@ -83,7 +83,9 @@ doesn't follow a replaced session or a restarted tmux server; reopen the view.
 
 Herdr's local writable tiles and read-only tiles in every provider (Herdr,
 cmux, Rex and plain tmux) keep waiting when their seat is missing. This also
-applies to SSH read-only tiles using the shared tmux command; the isolated
+applies to SSH read-only tiles using the shared tmux command when the member
+carries a registered node ID. A saved SSH member without that identity requires
+its seat to exist on the first probe; reopen the view after it returns. The isolated
 SSH attach path described above remains one-shot. A restored Herdr tile can
 therefore wait for OpenRig to start and its seat to return.
 Their retry interval grows to at most 30 seconds; it is not an expiry time.
@@ -656,6 +658,13 @@ reconciling pane absence, so closing a pane after downgrading is insufficient.
 If already downgraded, return to a version that recognizes the commands to retire
 those records. Do not delete the ownership journal or edit a saved command to
 bypass that refusal.
+
+A following workspace also persists its own tile targets. One target from a newer
+version can prevent the older daemon from reconciling the whole workspace,
+including otherwise healthy members. Retiring an individual owner-viewer record
+does not retire that separate following-workspace record. Return to a recognizing
+version to reconcile or retire it before rollback; an older daemon cannot safely
+interpret a future attachment command.
 
 A lost create reply is reconciled before starting anything else; a lost run
 reply is checked against the actual foreground process, never blindly repeated. Unknown or

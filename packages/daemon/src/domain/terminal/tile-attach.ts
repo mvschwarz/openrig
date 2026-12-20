@@ -10,6 +10,8 @@ export const SEAT_PIN_WIDTH_OPTION = "@openrig-pin-width";
 export const SEAT_PIN_HEIGHT_OPTION = "@openrig-pin-height";
 /** OpenRig's index in each of the seat session's hook arrays, so a person's own hooks on it are kept. */
 export const SEAT_PIN_HOOK_INDEX = 93;
+/** tmux's named-variable miss, distinct from a failed session lookup, command or transport. */
+export const TMUX_MISSING_NODE_MARKER = "unknown variable: OPENRIG_NODE_ID";
 
 // Keep the probe backoff without postponing a shell's HUP/TERM trap for the entire interval.
 const waitBackoff = 'pause_left=$backoff; while [ "$pause_left" -gt 0 ]; do sleep 1 || exit 1; pause_left=$((pause_left - 1)); done;';
@@ -28,8 +30,9 @@ function bindTileToNode(argv: string[], nodeId?: string, retrySeconds = 30): str
   // setting that marker would also grant lifecycle ownership. Prefer a nonempty managed marker, even when foreign.
   const readNode = [
     'attachment_node() { attachment_target=$1; shift;',
-    'attachment_marker=$("$@" show-environment -t "$attachment_target" OPENRIG_NODE_ID 2>/dev/null) || attachment_marker=;',
-    'case "$attachment_marker" in OPENRIG_NODE_ID=?*) printf "%s\\n" "$attachment_marker"; return;; esac;',
+    'attachment_marker=$("$@" show-environment -t "$attachment_target" OPENRIG_NODE_ID 2>&1); attachment_status=$?;',
+    'case "$attachment_status:$attachment_marker" in 0:OPENRIG_NODE_ID=?*) printf "%s\\n" "$attachment_marker"; return;;',
+    `0:OPENRIG_NODE_ID=|0:-OPENRIG_NODE_ID|1:"${TMUX_MISSING_NODE_MARKER}") ;; *) return 1;; esac;`,
     'attachment_marker=$("$@" show-options -qv -t "$attachment_target" @rigged_node_id 2>/dev/null) || attachment_marker=;',
     '[ -n "$attachment_marker" ] || return 1;',
     'printf "OPENRIG_NODE_ID=%s\\n" "$attachment_marker"; };',
@@ -47,6 +50,9 @@ function bindTileToNode(argv: string[], nodeId?: string, retrySeconds = 30): str
     'case "$node" in OPENRIG_NODE_ID=?*) ;; *) node=;; esac;',
     'if [ "$node" != "OPENRIG_NODE_ID=${0#openrig-tile:}" ]; then printf "%s\\n" "Seat identity changed for $target; reopen its view."; exit 1; fi;',
   ].join(" "));
+  // The final startup read belongs to the retry transition too. Its verified result is carried out of the loop;
+  // losing identity between the two preflight reads must wait, not end a restored tile.
+  argv[2] = argv[2]!.replace('node=$("$@" show-environment -t "${snapshot#* }" OPENRIG_NODE_ID 2>/dev/null) || node=;', 'node=$probe_node;');
   // A restored command can see a newly created tmux session before its managed environment is ready.
   // Keep that unknown private; neither an observer nor a writable client may bind to it yet.
   argv[2] = argv[2]!.replace('if [ "${probe#*:}" = "$target" ]; then snapshot=$probe; break; fi;', [
@@ -55,7 +61,11 @@ function bindTileToNode(argv: string[], nodeId?: string, retrySeconds = 30): str
     'case "$probe_node" in OPENRIG_NODE_ID=?*) ;; *) probe_node=;; esac;',
     'if [ -n "$probe_node" ]; then',
     'if [ "$probe_node" != "OPENRIG_NODE_ID=${0#openrig-tile:}" ]; then printf "%s\\n" "Seat identity changed for $target; reopen its view."; exit 1; fi;',
-    'snapshot=$probe; break; fi; fi;',
+    'probe_node=$("$@" show-environment -t "${probe_session#* }" OPENRIG_NODE_ID 2>/dev/null) || probe_node=;',
+    'case "$probe_node" in OPENRIG_NODE_ID=?*) ;; *) probe_node=;; esac;',
+    'if [ -n "$probe_node" ]; then',
+    'if [ "$probe_node" != "OPENRIG_NODE_ID=${0#openrig-tile:}" ]; then printf "%s\\n" "Seat identity changed for $target; reopen its view."; exit 1; fi;',
+    'snapshot=$probe; break; fi; fi; fi;',
   ].join(" "));
   // Keep observers' server/activity/identity/capture frame, using the same identity source as attach and giveback.
   argv[2] = argv[2]!.replace(
@@ -78,6 +88,17 @@ export function tileAttachArgv(
   retrySeconds = 30, idleSeconds = 30, nodeId?: string,
 ): string[] {
   return bindTileToNode(waitingTileAttachArgv(tmux, server, session, readOnly, retrySeconds, idleSeconds), nodeId, retrySeconds);
+}
+
+/** An SSH saved member without a registered node cannot authorize a future first session by name.
+ * It may observe an existing session, but a missing first probe ends before any name-based capture. */
+export function existingReadOnlyTileAttachArgv(tmux: string, server: readonly string[], session: string): string[] {
+  const argv = utf8TileAttachArgv(tmux, server, session, true);
+  argv[2] = argv[2]!
+    .replace('|| { open "=$target" "$@"; exec "$@" has-session -t "=$target"; };', '|| exit 1;')
+    .replace('if [ "${snapshot#*:}" != "$target" ]; then open "=$target" "$@"; exec "$@" has-session -t "=$target"; fi;',
+      'if [ "${snapshot#*:}" != "$target" ]; then exit 1; fi;');
+  return argv;
 }
 
 /** Pre-identity persistent-wait command, retained exactly for kept-tile recognition. */
