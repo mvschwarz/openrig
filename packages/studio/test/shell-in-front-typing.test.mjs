@@ -50,15 +50,16 @@ test("no shell here, the agent dropped to its shell: Core gets the screen's sock
   assert.ok(asked.length > 0 && asked.every((s) => s === "lead@team"), "asked about this seat, the roster's, never the page's bytes");
 });
 
-test("the agent running: everything passes; it drops to its shell mid-socket: typing stops on the same socket; a failed check isn't a shell", async () => {
+test("the agent running: everything passes; it drops to its shell mid-socket: typing stops on the same socket; a failed check fails closed", async () => {
   const on = await through({ gone: async () => false, head: KEYS, later: [TEXT, SCROLL] });
   assert.ok(has(on, KEYS) && has(on, TEXT) && has(on, SCROLL));
   let shell = false, n = 0;
   const before = frame({ type: "text", text: "BEFORE" }), after = frame({ type: "text", text: "AFTER" });
   const flip = await through({ gone: async () => shell, later: [before, after], between: async () => { if (++n === 1) shell = true; } });
   assert.ok(has(flip, before), "typed while the agent ran"); assert.ok(!has(flip, after), "refused once it dropped to its shell");
-  const err = await through({ gone: async () => { throw new Error("Core unread"); }, later: [TEXT] });
-  assert.ok(has(err, TEXT), "a check that fails keeps typing (the host's reading keeps its last answer)");
+  const err = await through({ gone: async () => { throw new Error("Core unread"); }, later: [TEXT, SCROLL] });
+  assert.ok(!has(err, TEXT), "a check that fails is taken as a shell: no keys or text into a pane that may be one");
+  assert.ok(has(err, SCROLL), "the screen and scroll-back still stream");
   // No gone check at all (a Studio that offers a shell): no filter, everything passes.
   const plain = await through({ gone: null, head: KEYS, later: [TEXT] });
   assert.ok(has(plain, KEYS) && has(plain, TEXT));
@@ -74,11 +75,12 @@ const seat = { key: "k-lead", seat: "lead@team", runtime: "claude-code", logical
 const node = (over = {}) => ({ logicalId: "x.lead", canonicalSessionName: "lead@team", runtime: "claude-code", sessionStatus: "running", startupStatus: "ready",
   lastActivity: "2026-01-01T15:00:00.000Z", activityState: { activity: "idle-at-prompt", display: "idle" }, ...over });
 const SHELL = { agentLiveness: { state: "not_verified", reason: "shell_foreground", command: "zsh", observedAt: "2026-01-01T15:01:00.000Z" } };
-async function host(t, { noShell, n, pane = async () => null }) {
+async function host(t, { noShell, n, pane = async () => null, psFails = false }) {
   const cfg = { port: 0, daemon: "http://daemon.invalid", bearer: "", workspace: "Bench", lead: "lead@team", customer: null, owner: { name: "Ada" }, writes: false, appsRoot: null,
     roots: {}, origins: [], dataDir: null, terminalWs: true, ...(noShell === undefined ? {} : { noShell }), paneGeometry: async () => null, paneCommand: pane };
   const chat = { handle: async (_req, verb) => (verb === "roster" ? [200, { groups: [{ agents: [seat] }] }] : /curtain$/.test(String(verb)) ? [200, { text: "% " }] : [404, {}]) };
-  const handler = await createHost(cfg, { boxChat: chat, fetchImpl: async (url) => new Response(JSON.stringify(String(url).endsWith("/api/ps") ? [n] : {}), { status: String(url).endsWith("/api/ps") ? 200 : 404 }) });
+  const handler = await createHost(cfg, { boxChat: chat, fetchImpl: async (url) => (psFails && String(url).endsWith("/api/ps") ? new Response("{}", { status: 503 })
+    : new Response(JSON.stringify(String(url).endsWith("/api/ps") ? [n] : {}), { status: String(url).endsWith("/api/ps") ? 200 : 404 })) });
   const server = http.createServer(handler); await new Promise((r) => server.listen(0, "127.0.0.1", r)); t.after(() => server.close()); cfg.port = server.address().port;
   const get = async (p) => { const r = await fetch(`http://127.0.0.1:${cfg.port}${p}`); assert.equal(r.status, 200, p); return r.json(); };
   return { agents: (await get("/api/studio/agents")).agents, term: await get("/api/studio/agents/lead%40team/terminal"), typing: async () => (await get("/api/studio/agents/lead%40team/typing")).typing };
@@ -136,3 +138,15 @@ test("a shell's prompt isn't the agent waiting on an answer (the Work tab's noti
   assert.equal(atPermission({ ...a, about: { ...a.about, agentGone: true } }), false);
   assert.equal(WATCH_WORDS.gone("lead"), "Nothing was sent. lead has stopped. Restart it above to write to it again.");
 });
+
+test("no shell here, and neither the pane nor Core can be read: typing waits (unknown), the screen still streams", async (t) => {
+  const h = await host(t, { noShell: true, n: node(SHELL), pane: async () => null, psFails: true });
+  assert.equal(h.term.watch, true); assert.equal(h.term.type, false); assert.equal(h.term.typing, "unknown");
+  assert.match(String(h.term.ws), /\/terminal\/ws$/, "watch still streams");
+  assert.equal(await h.typing(), "unknown");
+  // A Studio that offers a shell never asks: typing on, whatever can be read.
+  const desk = await host(t, { noShell: false, n: node(SHELL), pane: async () => null, psFails: true });
+  assert.equal(desk.term.type, true); assert.equal(await desk.typing(), "on");
+  assert.equal(WATCH_WORDS.unsure("lead"), "Nothing was sent. Studio can't tell right now whether lead is running, so typing is off until it can.");
+});
+

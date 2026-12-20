@@ -1739,13 +1739,20 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     if (k && now() - k.at < GONE_TTL_MS) return k.gone;
     const rig = String(seat).split("@")[1];
     const nodes = rig ? await localNodes(new Set([rig])).catch(() => null) : null;
-    if (!Array.isArray(nodes)) return k?.gone ?? false;
+    // Neither the pane nor Core could be read, and nothing was read before: not known (null). Where there's no shell, that's watch only.
+    if (!Array.isArray(nodes)) return k ? k.gone : null;
     const gone = shellInFront(nodes.find((n) => n?.canonicalSessionName === seat || n?.sessionName === seat));
     goneSeats.set(seat, { gone, at: now() }); if (goneSeats.size > 200) goneSeats.delete(goneSeats.keys().next().value);
     return gone;
   };
-  /** Whether this agent's terminal takes no typing now: only where this machine offers no shell, and only while its pane shows a shell. */
-  const shellBlockedNow = async (/** @type {string} */ seat) => cfg.noShell === true && await seatShell(seat);
+  /** Whether this agent's terminal takes typing now: "on" everywhere a shell is allowed. Where this machine offers no shell (noShell), "gone"
+   *  while its pane shows a shell, and "unknown" while that can't be read: a line this machine holds fails closed, so a pane that may be a
+   *  shell never takes keys (the screen still streams). */
+  const typingOf = async (/** @type {string} */ seat) => {
+    if (cfg.noShell !== true) return "on";
+    const shell = await seatShell(seat).catch(() => null);
+    return shell === true ? "gone" : shell === null ? "unknown" : "on";
+  };
   // "Who you are": whose Needs you view THIS browser shows, and the person its
   // answers are attributed to. Not authentication. Precedence: this browser's pick > config person > the
   // ONE human Core lists > none (a choice still to make).
@@ -3254,14 +3261,14 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           if (code !== 200 || typeof t?.text !== "string") return json(res, 200, { ok: false, why: t?.reason ?? "This agent's terminal couldn't be read." });
           // No shell on this machine and the agent has dropped to its shell: watch only (typing "gone"); its socket drops keys and text too.
           // There the page asks again while it types (typingAt), so a tab open in Type goes back to Watch once the agent exits.
-          const blocked = await shellBlockedNow(a.seat);
-          return json(res, 200, { watch: true, type: cfg.terminalWs === true && !blocked, ...(blocked ? { typing: "gone" } : {}),
+          const typing = await typingOf(a.seat), blocked = typing !== "on";
+          return json(res, 200, { watch: true, type: cfg.terminalWs === true && !blocked, ...(blocked ? { typing } : {}),
             ...(cfg.noShell === true ? { typingAt: `/api/studio/agents/${encodeURIComponent(a.seat)}/typing` } : {}), ws: cfg.terminalWs === true ? `/api/studio/agents/${encodeURIComponent(a.seat)}/terminal/ws` : null, session: a.seat, text: t.text.slice(-64 * 1024),
             geometry: await geometryOfSeat(a.seat), herdr: (await herdrDesktop(req)) ? "desktop" : herdrForwarded(cfg) ? "forwarded" : cfg.sdkRuntime ? "not-yet" : null });
         }
         // Whether the open Terminal tab may still type (no shell on this machine: not once the agent's pane has dropped to its shell). Read
         // whatever the roster says of the agent, since Core may already list it as not running.
-        if (what === "typing") return json(res, 200, { typing: (await shellBlockedNow(a.seat)) ? "gone" : "on" });
+        if (what === "typing") return json(res, 200, { typing: await typingOf(a.seat) });
         // The pane size alone: the Terminal tab polls it while open, so a resize of the agent's real terminal reaches the view.
         if (what === "terminal-size") {
           if (!a.available) return json(res, 200, { ok: false, why: "This agent isn't running." });
@@ -3389,7 +3396,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const terminal = terminalUpgrade(cfg, (viewer, id) => {
     const a = cfg.agentRigs === "all" ? agentsList?.find((x) => x.seat === id) : null;
     return a ? roster(viewer, { key: a.key, seat: id }) : roster(viewer);
-  }, undefined, pairedSeat, pairedTyping, cfg.noShell === true ? seatShell : null);   // the default connect (`net` here is the network module)
+  }, undefined, pairedSeat, pairedTyping, cfg.noShell === true ? async (/** @type {string} */ seat) => (await seatShell(seat).catch(() => null)) !== false : null);   // the default connect (`net` here is the network module)
   const team = teamUpgrade(cfg), shell = shellUpgrade(cfg);
   // Every upgrade passes the same Funnel check first (door); a refusal closes before any handshake.
   handler.upgrade = async (req, socket, head) => {
@@ -3570,7 +3577,8 @@ export function terminalUpgrade(cfg, roster, connect = net.connect, paired = nul
       target = `/api/terminal/${encodeURIComponent(a.seat)}`;
       if (typeof gone === "function") {
         const seatId = a.seat;
-        filter = wsInputFilter({ allow: async (payload) => !(await Promise.resolve(gone(seatId)).catch(() => false)) || watchFrame(payload) });
+        // A check that fails is taken as a shell (fails closed): keys and text wait, the screen still streams.
+        filter = wsInputFilter({ allow: async (payload) => !(await Promise.resolve(gone(seatId)).catch(() => true)) || watchFrame(payload) });
         filter.on("error", () => socket.destroy()); filter.on("close", () => socket.destroy());
       }
     } else {
