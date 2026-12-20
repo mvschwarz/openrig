@@ -3054,8 +3054,10 @@ export class ClaudeCompactionEnforcer {
       path.join(this.openrigHome, "compaction", "preparation", key),
     ]);
     let newest: { file: string; record: CompactionRecord } | null = null;
-    // #5053: the newest attempt that ended unconfirmed with its late-report watch still open.
+    // #5053: the newest attempt that ended unconfirmed with its late-report watch still open, and every attempt's record, to
+    // tell whether a later /compact ended that watch.
     let owedWatch: { file: string; record: CompactionRecord } | null = null;
+    const seen: CompactionRecord[] = [];
     for (const dir of dirs) {
       let entries: string[];
       try { entries = fs.readdirSync(dir); } catch { continue; }
@@ -3063,6 +3065,7 @@ export class ClaudeCompactionEnforcer {
         const file = path.join(dir, entry, COMPACTION_RECORD_FILE);
         const record = readCompactionRecord(file);
         if (!record || record.session !== session || record.attemptId !== entry) continue;
+        seen.push(record);
         if (!newest || record.updatedAt > newest.record.updatedAt) newest = { file, record };
         if (record.phase === "ended" && record.reason === "no_compact_boundary" && record.lateSignalWatchUntil !== undefined
           && this.now() < record.lateSignalWatchUntil && (!owedWatch || record.updatedAt > owedWatch.record.updatedAt)) owedWatch = { file, record };
@@ -3081,9 +3084,12 @@ export class ClaudeCompactionEnforcer {
         observedGeneration: { live, when: "restart" } });
       return;
     }
-    // #5053: a newer attempt that never wrote its /compact doesn't end an older attempt's owed late watch (a /compact it wrote
-    // would, as in memory), so the older one is picked up beside it, held back while the newer one is under way.
-    if (owedWatch && owedWatch !== newest && record.compactWriteAt === undefined && owedWatch.record.occupantGeneration !== null) {
+    // #5053: an older attempt's owed late watch survives newer attempts that never wrote their /compact, so it's picked up beside
+    // the newest record, held back while one is under way. Any later attempt's /compact write ended it, as in memory.
+    const owedWriteAt = owedWatch?.record.compactWriteAt;
+    const endedByLaterCompact = owedWriteAt === undefined
+      || seen.some((other) => other !== owedWatch!.record && other.compactWriteAt !== undefined && other.compactWriteAt > owedWriteAt);
+    if (owedWatch && owedWatch !== newest && !endedByLaterCompact && owedWatch.record.occupantGeneration !== null) {
       if (live === owedWatch.record.occupantGeneration) this.recoverUnconfirmed(session, owedWatch);
       else if (live === null) this.deferredUnconfirmed.set(session, owedWatch);
     }
