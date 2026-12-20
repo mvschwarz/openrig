@@ -1380,6 +1380,86 @@ describe("Send CLI", () => {
     expect(lastSendBody).toBeNull();
   });
 
+  // A line typed into a Claude Code prompt that starts with `!` runs as a shell command there. The envelope keeps
+  // ordinary sends safe; --raw drops it, so a raw send refuses any line of its FINAL payload whose first
+  // non-whitespace character is `!`. CR acts as Enter in the pane, so CR, LF and CRLF all start a line.
+  describe("--raw refuses a line that a Claude Code prompt would run as a shell command", () => {
+    it.each([
+      ["leading !", "!echo hi"],
+      ["indented !", "  \t!echo hi"],
+      ["! after LF", "status ok\n!echo hi"],
+      ["! after CR", "status ok\r!echo hi"],
+      ["! after CRLF", "status ok\r\n  !echo hi"],
+    ])("single seat: %s is refused and nothing is sent", async (_name, text) => {
+      const { stderr, exitCode } = await captureChannels(async () => {
+        await makeCmd().parseAsync(["node", "rig", "send", "dev-impl@my-rig", text, "--raw"]);
+      });
+      expect(exitCode).toBe(1);
+      expect(lastSendBody).toBeNull();
+      expect(stderr.join("\n")).toMatch(/shell command/);
+      expect(stderr.join("\n")).toContain("--dangerously-interact");
+    });
+
+    it.each([["! later in the line", "hello! world"], ["no !", "/compact"], ["! after other text", "a !b"]])(
+      "single seat: %s still sends",
+      async (_name, text) => {
+        await captureLogs(async () => {
+          await makeCmd().parseAsync(["node", "rig", "send", "dev-impl@my-rig", text, "--raw"]);
+        });
+        expect(lastSendBody?.text).toBe(text);
+      },
+    );
+
+    it("the default (enveloped) send is unchanged: a leading ! is message text after the From: line", async () => {
+      await captureLogs(async () => {
+        await makeCmd().parseAsync(["node", "rig", "send", "dev-impl@my-rig", "!echo hi"]);
+      });
+      expect(String(lastSendBody?.text)).toContain("---\n!echo hi\n---");
+    });
+
+    it("--dangerously-interact --reason is the explicit opt-in and still sends", async () => {
+      await captureLogs(async () => {
+        await makeCmd().parseAsync(["node", "rig", "send", "dev-impl@my-rig", "!", "--dangerously-interact", "--reason", "answer a prompt"]);
+      });
+      expect(lastSendBody?.text).toBe("!");
+    });
+
+    it("checks the final payload: a --context pack line is refused too", async () => {
+      const posts: unknown[] = [];
+      const client = {
+        get: async () => ({ status: 200, data: { ref: "packs/brief", text: "BRIEF\n!echo hi", bytes: 14, missingFiles: [] } }),
+        post: async (_path: string, body: unknown) => { posts.push(body); return { status: 200, data: { ok: true, sessionName: "dev@rig" } }; },
+      } as unknown as DaemonClient;
+      const { exitCode } = await captureChannels(async () => {
+        await makeCmd(runningDeps(port, () => client)).parseAsync(["node", "rig", "send", "dev@rig", "--context", "packs/brief", "--raw"]);
+      });
+      expect(exitCode).toBe(1);
+      expect(posts).toHaveLength(0);
+    });
+
+    it("fan-out --raw is refused before the broadcast", async () => {
+      const { exitCode } = await captureChannels(async () => {
+        await makeCmd().parseAsync(["node", "rig", "send", "--to", "dev-impl@my-rig,dev-qa@my-rig", "ok\r!echo hi", "--raw"]);
+      });
+      expect(exitCode).toBe(1);
+      expect(lastBroadcastBody).toBeNull();
+    });
+
+    it("--host --raw is refused before the remote call", async () => {
+      let called = false;
+      const deps: SendDeps = {
+        ...runningDeps(port),
+        hostRegistryLoader: () => ({ ok: true, registry: { hosts: [{ id: "vm-test", transport: "ssh", target: "vm.local" }] } }),
+        crossHostRun: async () => { called = true; return { ok: true, stdout: "", stderr: "" }; },
+      };
+      const { exitCode } = await captureChannels(async () => {
+        await makeCmd(deps).parseAsync(["node", "rig", "send", "dev-impl@my-rig", "!echo hi", "--host", "vm-test", "--raw"]);
+      });
+      expect(exitCode).toBe(1);
+      expect(called).toBe(false);
+    });
+  });
+
   // Slice-03 Atom 6b QA fix — the agent@rig@host SUGAR host folds in AFTER the
   // early --context guard, so --context must be re-rejected after the fold: it
   // must NEVER reach the cross-host argv (which would ship literal null with no
