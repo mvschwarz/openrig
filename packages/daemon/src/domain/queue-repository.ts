@@ -5902,8 +5902,10 @@ export class QueueRepository {
   /** `tags` with this computer's next reference added when the row is a person's ask (queue-ref.ts). `ask` is asked only when this
    *  computer numbers asks at all. Inside the caller's transaction. */
   private withRef(tags: string[] | null | undefined, ask: () => boolean): string[] | null | undefined {
-    const code = this.hasRefCounters ? this.refCode?.() ?? null : null;
-    if (!code || refOfTags(tags) || !ask()) return tags;
+    // The cheap checks first: most rows aren't a person's ask, and reading the letters reads the settings.
+    if (!this.hasRefCounters || refOfTags(tags) || !ask()) return tags;
+    const code = this.refCode?.() ?? null;
+    if (!code) return tags;
     return [...(tags ?? []), `ref:${mintRef(this.db, code)}`];
   }
 
@@ -5922,7 +5924,9 @@ export class QueueRepository {
     return refOfTags(next);
   }
 
-  /** Number every open ask that has no reference yet, oldest first (daemon start: the cards waiting from before this Core). */
+  /** Number every open ask that has no reference yet, oldest first (daemon start: the cards waiting from before this Core). The ids come
+   *  from humanAskAttention, which reads at most 1,000 asks: a queue with more waiting numbers the rest as they're created, parked or
+   *  rerouted, or at a later start. */
   assignRefs(qitemIds: readonly string[]): number {
     if (!this.hasRefCounters || !this.refCode?.()) return 0;
     const read = this.db.prepare("SELECT qitem_id, ts_created, tags FROM queue_items WHERE qitem_id = ?");
@@ -9481,6 +9485,8 @@ export class QueueRepository {
            WHERE qitem_id = ?`
         )
         .run(fallbackDestination, ts, newChain, nextResolution, qitemId);
+      // Rerouted to a person (a fallback to human@host, or a seat move to one), the row is now their ask: it gets its reference here.
+      if (this.hasRefCounters && this.isPersonAddress(fallbackDestination)) this.assignRefWithinTransaction(qitemId);
       // A park timer targets the owner that parked the row. Once the row belongs to someone else it must not keep
       // waking the old owner, so it ends here like any other exit from the park. A repeating wait is left running:
       // it resolves its recipient from the row's current owner at delivery (evaluateQueueWait).

@@ -30,20 +30,20 @@ export function normalizeRef(text: string): string | null {
   return REF.test(ref) ? ref : null;
 }
 
-/** This computer's code when the person hasn't set one: the first three letters of its name ("studio-box1" → STU,
- *  "macbook-pro" → MAC). A name with fewer than three letters, a reserved code, or the generated host-<hex> name falls back
- *  to three letters drawn from the host id, so two unnamed computers don't share a code. */
+/** This computer's code when the person hasn't set one: its name's first letter, then two letters drawn from its host id
+ *  ("studio-box1" → S and two more), so two computers named alike ("Mac mini 1", "Mac mini 2") don't share a code. A name with no letter, or
+ *  the generated host-<hex> name, takes all three from the id. Never GEN. A person can set friendlier letters (queue.ref_code); two
+ *  computers set to the same letters still work, and a reference both carry is reported as ambiguous, never guessed. */
 export function defaultRefCode(hostName: string | null | undefined, hostId: string | null | undefined): string | null {
   const name = typeof hostName === "string" && hostName !== "localhost" && !/^host-[0-9a-f]{8}$/.test(hostName) ? hostName : "";
-  const letters = name.replace(/[^A-Za-z]/g, "").toUpperCase().slice(0, 3);
-  if (REF_CODE.test(letters) && !RESERVED_CODES.has(letters)) return letters;
+  const first = name.replace(/[^A-Za-z]/g, "").toUpperCase().slice(0, 1);
   const id = typeof hostId === "string" && hostId ? hostId : name;
   if (!id) return null;
   let h = 0x811c9dc5;                                   // FNV-1a over the id: stable for this computer
   for (const ch of id) { h ^= ch.charCodeAt(0); h = Math.imul(h, 0x01000193) >>> 0; }
-  let code = "";
-  for (let i = 0; i < 3; i++) { code += String.fromCharCode(65 + (h % 26)); h = Math.floor(h / 26); }
-  return RESERVED_CODES.has(code) ? "GEX" : code;
+  const letter = () => { const c = String.fromCharCode(65 + (h % 26)); h = Math.floor(h / 26); return c; };
+  const code = (first || letter()) + letter() + letter();
+  return RESERVED_CODES.has(code) ? `${code.slice(0, 2)}X` : code;
 }
 
 /** The code to mint with: the person's own setting when it is three capital letters, else the default. */
@@ -58,21 +58,18 @@ export function isValidRefCode(value: string): boolean {
 }
 
 /**
- * The next number for `code`, inside the caller's transaction. Numbers only go up and are never reused: the counter never
- * goes below a number already on a `ref:` tag of that code (a hand-edited row, a code changed away and back, rows brought
- * in by a transfer).
+ * The next number for `code`, inside the caller's transaction: one more than the highest of the counter and every number of that code
+ * already on a row's ref: tag, so a number is never handed out twice, whatever brought a row in (a transfer keeps rows as they were, a
+ * counter can be lost or behind). The tags are read as an exact range on the tag index, which only holds this code's references.
  */
 export function mintRef(db: Database.Database, code: string): string {
   const row = db.prepare("SELECT last FROM queue_ref_counters WHERE code = ?").get(code) as { last: number } | undefined;
   let last = row?.last ?? 0;
-  if (!row) {
-    // The first number for this code here: start above any ref: tag of it already on a row (an exact range on the tag index).
-    const tags = db.prepare("SELECT tag FROM queue_item_tags WHERE tag >= ? AND tag < ?")
-      .all(`${REF_TAG_PREFIX}${code}-`, `${REF_TAG_PREFIX}${code}.`) as Array<{ tag: string }>;
-    for (const { tag } of tags) {
-      const m = REF.exec(tag.slice(REF_TAG_PREFIX.length));
-      if (m && m[1] === code) last = Math.max(last, Number(m[2]));
-    }
+  const tags = db.prepare("SELECT tag FROM queue_item_tags WHERE tag >= ? AND tag < ?")
+    .all(`${REF_TAG_PREFIX}${code}-`, `${REF_TAG_PREFIX}${code}.`) as Array<{ tag: string }>;
+  for (const { tag } of tags) {
+    const m = REF.exec(tag.slice(REF_TAG_PREFIX.length));
+    if (m && m[1] === code) last = Math.max(last, Number(m[2]));
   }
   const n = last + 1;
   db.prepare("INSERT INTO queue_ref_counters (code, last) VALUES (?, ?) ON CONFLICT(code) DO UPDATE SET last = excluded.last").run(code, n);

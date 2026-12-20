@@ -9,7 +9,7 @@ import path from "node:path";
 import { handle as needs } from "../server/places/needs.mjs";
 import { _closeStores, _resetAgents } from "../server/places/lib/context.mjs";
 import { idForRef } from "../server/places/lib/items.mjs";
-import { findRef, NWORDS } from "../web/places/needs/filters.mjs";
+import { findRef, NWORDS, SEVERAL } from "../web/places/needs/filters.mjs";
 
 const dirs = [];
 test.afterEach(() => { _closeStores(); _resetAgents(); for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true }); });
@@ -150,4 +150,12 @@ test("a still-open ask opens in Current once the list is read again; the other a
     const d = await drive(t, ref, answer);
     assert.ok(d.el.innerHTML.includes(words), `${JSON.stringify(answer)} -> ${words}`);
   }
+});
+
+test("a reference two cards carry (two machines set to the same letters) names several: Go to a ref says so, never opens the first", () => {
+  const items = [{ id: "qitem-a", machine: null, reference: { ref: "MAC-0001" } }, { id: "qitem-b", machine: "laptop", reference: { ref: "MAC-0001" } },
+    { id: "qitem-c", machine: "laptop", reference: { ref: "MAC-0002" } }];
+  assert.equal(findRef(items, "mac-1"), SEVERAL);
+  assert.equal(findRef(items, "MAC-0002")?.id, "qitem-c", "one card: that card");
+  assert.equal(NWORDS.refAmbiguous("MAC-0001"), "More than one item has the ref MAC-0001. Search for it to choose.");
 });

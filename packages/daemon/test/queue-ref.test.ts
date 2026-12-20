@@ -31,21 +31,25 @@ function fixture(code: string | null = "NWX") {
 }
 
 describe("this computer's reference code", () => {
-  it("takes three letters from the computer's name, else three drawn from its id, never GEN", () => {
-    expect(defaultRefCode("studio-box1", "studio-box1")).toBe("STU");
-    expect(defaultRefCode("macbook-pro", "x")).toBe("MAC");
+  it("the name's first letter and two from the host id, so computers named alike differ; else three from the id; never GEN", () => {
+    const a = defaultRefCode("Mac mini 1", "host-mac-mini-1"), b = defaultRefCode("Mac mini 2", "host-mac-mini-2");
+    expect(a).toMatch(/^M[A-Z]{2}$/); expect(b).toMatch(/^M[A-Z]{2}$/);
+    expect(a).not.toBe(b);                                                              // two computers named alike never share letters
+    expect(defaultRefCode("studio-box1", "id-1")).not.toBe(defaultRefCode("studio-box2", "id-2"));
+    expect(defaultRefCode("Mac mini 1", "host-mac-mini-1")).toBe(a);                    // stable for this computer
     const unnamed = defaultRefCode("host-1a2b3c4d", "host-1a2b3c4d");
     expect(unnamed).toMatch(/^[A-Z]{3}$/);
-    expect(defaultRefCode("host-1a2b3c4d", "host-1a2b3c4d")).toBe(unnamed);           // stable
     expect(defaultRefCode("host-9f9f9f9f", "host-9f9f9f9f")).not.toBe(unnamed);       // two unnamed computers differ
     expect(defaultRefCode("localhost", "box-7")).toMatch(/^[A-Z]{3}$/);
-    expect(defaultRefCode("general", "x")).not.toBe("GEN");
+    const many = new Set(Array.from({ length: 200 }, (_, i) => defaultRefCode(`gen${i}`, `host-${i}`)));
+    expect(many.has("GEN")).toBe(false);
   });
   it("uses the person's own letters when set, and ignores a setting that isn't three capitals or is GEN", () => {
+    const own = defaultRefCode("studio-box1", "id");
     expect(resolveRefCode("nwx", "studio-box1", "id")).toBe("NWX");
-    expect(resolveRefCode("GEN", "studio-box1", "id")).toBe("STU");
-    expect(resolveRefCode("AB", "studio-box1", "id")).toBe("STU");
-    expect(resolveRefCode("", "studio-box1", "id")).toBe("STU");
+    expect(resolveRefCode("GEN", "studio-box1", "id")).toBe(own);
+    expect(resolveRefCode("AB", "studio-box1", "id")).toBe(own);
+    expect(resolveRefCode("", "studio-box1", "id")).toBe(own);
   });
   it("reads a reference as a person types it", () => {
     expect(normalizeRef("nwx-141")).toBe("NWX-0141");
@@ -152,5 +156,27 @@ describe("a reference reads its row", () => {
     }
     expect((await app.request(`/api/queue/${a.qitemId}`).then((r) => r.json())).ref).toBeUndefined();
     expect((await app.request("/api/queue/NWX-0099")).status).toBe(404);
+  });
+});
+
+describe("numbers are never handed out twice", () => {
+  it("a counter behind the references already on rows starts above them (a transfer brought them in, or the counter was lost)", async () => {
+    const f = fixture();
+    await f.ask(); await f.ask();
+    const code = f.ref((await f.ask()).qitemId)!.split("-")[0]!;
+    // A row arriving as it was (a transfer keeps rows verbatim) with a higher number of these letters, after the counter exists.
+    f.db.prepare("UPDATE queue_items SET tags = ? WHERE qitem_id = (SELECT qitem_id FROM queue_items ORDER BY ts_created LIMIT 1)").run(JSON.stringify([`ref:${code}-0042`]));
+    expect(f.ref((await f.ask()).qitemId)).toBe(`${code}-0043`);
+    // The counter itself set back below a stored number: still above it.
+    f.db.prepare("UPDATE queue_ref_counters SET last = 1 WHERE code = ?").run(code);
+    expect(f.ref((await f.ask()).qitemId)).toBe(`${code}-0044`);
+    expect(f.repo.findByRef(`${code}-0043`)).not.toHaveProperty("ambiguous");
+  });
+  it("a row rerouted to a person (a fallback to a person, or a seat move) is numbered then", async () => {
+    const f = fixture();
+    const w = await f.work();
+    expect(f.ref(w.qitemId)).toBeNull();
+    f.repo.routeToFallback(w.qitemId, PERSON, "its seat is gone");
+    expect(f.ref(w.qitemId)).toMatch(/^[A-Z]{3}-0001$/);
   });
 });

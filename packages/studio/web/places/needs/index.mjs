@@ -939,8 +939,10 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const want = bareRef || r.ref;
       if (!bareRef) {   // a bare id has searched the views already
         const s = await searchViews(ctx, r, d, (items) => findRef(items, want), signal); if (!s) return;
-        if (s.item) { ctx.go(ctx.href({ needs: { layer: s.layer, open: keyOf(s.item) } }), { replace: true }); return; }
+        if (s.item?.ambiguous) refMiss = NWORDS.refAmbiguous(String(want).toUpperCase());   // several cards carry it: say so, open none
+        else if (s.item) { ctx.go(ctx.href({ needs: { layer: s.layer, open: keyOf(s.item) } }), { replace: true }); return; }
       }
+      if (!refMiss) {   // (an ambiguous ref has said so already)
       // Not in any view (Decided holds the newest 50 of 14 days): ask for that one item, at any age. Answered,
       // it opens alone as Decided shows it; closed without an answer, the view says when; nothing by that name, the view says so.
       const f = await Promise.resolve(ctx.api(`/api/places/needs/find${qs({ ref: want })}`)).catch(() => null);
@@ -964,6 +966,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
           : f && f.found === false && typeof f.why === "string" && f.why ? f.why : "";
         if (bareRef) { if (definite) { refMiss = definite; r = { ...r, open: "" }; } else if (!f || f.ok === false) viewsUnread = true; }
         else refMiss = definite || (!f || f.ok === false ? NWORDS.refUnread(shown) : NWORDS.noRef(shown));
+      }
       }
     }
     const url =`/api/places/needs/items${qs({ layer: r.layer === "current" ? "" : r.layer, window: r.window ?? "" })}`;
