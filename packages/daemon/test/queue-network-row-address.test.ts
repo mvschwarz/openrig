@@ -421,6 +421,54 @@ describe("the queue write route and the network address", () => {
     expect(hub.creates).toEqual([]);
   });
 
+  // The network request records its id without surrounding spaces, so a retry that adds them is the same id as the stage.
+  it.each([
+    ["an id with surrounding spaces, staged without them", "req-padded", "  req-padded  "],
+    ["the same padded id, staged as given", "  req-padded-as-given  ", "  req-padded-as-given  "],
+  ])("a retry of a staged create isn't also sent through the network: %s", async (_case, stagedId, retryId) => {
+    connect(SENDER);
+    registry = { hosts: [], pullReceivers: [{ id: "box", hostId: ELSEWHERE, queue_delivery: "pull" }] };
+    expect((await create({ hostId: ELSEWHERE, qitemId: stagedId })).status).toBe(202);
+    registry = { hosts: [], pullReceivers: [] };
+    const retried = await create({ hostId: ELSEWHERE, qitemId: retryId });
+    // Red before, for the first: 201, a network request recorded as req-padded beside the stage under that id.
+    expect(retried.status).toBe(409);
+    expect(await retried.json()).toMatchObject({ error: "qitem_id_reuse" });
+    expect(db.prepare("SELECT count(*) AS n FROM queue_pull_staged WHERE qitem_id = ?").get(stagedId)).toEqual({ n: 1 });
+    expect(db.prepare("SELECT count(*) AS n FROM network_requests").get()).toEqual({ n: 0 });
+    expect(items()).toBe(0);
+    expect(hub.creates).toEqual([]);
+  });
+
+  it("a stage made during the peer lookup holds against a network create whose id has surrounding spaces", async () => {
+    connect(SENDER);
+    let atLookup!: () => void, resume!: () => void;
+    const reached = new Promise<void>((resolve) => { atLookup = resolve; });
+    const held = new Promise<void>((resolve) => { resume = resolve; });
+    hubAnswers((session) => ({ team: async () => { atLookup(); await held; return session.team(); } }));
+    const first = create({ hostId: ELSEWHERE, qitemId: "  req-overlap-padded  " });
+    await reached;
+    registry = { hosts: [], pullReceivers: [{ id: "box", hostId: ELSEWHERE, queue_delivery: "pull" }] };
+    expect((await create({ hostId: ELSEWHERE, qitemId: "req-overlap-padded" })).status).toBe(202);
+    resume();
+    const res = await first;
+    // Red before: 201, a network request recorded and created on the hub as req-overlap-padded, the id just staged.
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ error: "qitem_id_reuse", qitemId: "req-overlap-padded" });
+    expect(db.prepare("SELECT count(*) AS n FROM queue_pull_staged WHERE qitem_id = 'req-overlap-padded'").get()).toEqual({ n: 1 });
+    expect(db.prepare("SELECT count(*) AS n FROM network_requests").get()).toEqual({ n: 0 });
+    expect(items()).toBe(0);
+    expect(hub.creates).toEqual([]);
+  });
+
+  it("a new request whose id has surrounding spaces is still sent, recorded under the id without them", async () => {
+    const own = connect(SENDER);
+    const res = await create({ hostId: ELSEWHERE, qitemId: "  req-new-padded  " });
+    expect(res.status).toBe(201);
+    expect(await res.json()).toMatchObject({ localQitemId: "req-new-padded", state: "sent", network: { bindingId: own.id, address: PEER } });
+    expect(hub.creates).toHaveLength(1);
+  });
+
   // A priority, tier, tags or lineage given with work for the network aren't sent: a network request carries its body,
   // summary and id. The work is delivered, and the answer names what wasn't carried; nothing is refused for them.
   it("a create with a priority, tier and tags still goes to the network, and its answer names what wasn't carried", async () => {

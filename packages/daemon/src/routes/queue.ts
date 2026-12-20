@@ -1622,11 +1622,14 @@ export function queueRoutes(opts: {
       }
       // #3269: a retry keeps its identity across a change of delivery mode, so an id already staged here for a pull receiver
       // isn't also sent through the network, as it isn't also pushed or made a queue row. It's checked again where the
-      // request is recorded: a retry can be staged while the peer lookup waits on the hub.
-      const stagedForPull = (): QueueRepositoryError | null => createId && getStagedPull(getRepo(c).db, createId)
-        ? new QueueRepositoryError("qitem_id_reuse",
-          `qitem ${createId} is staged on this host for a pull receiver, so it isn't also sent through the network. Nothing was sent.`, { qitemId: createId })
-        : null;
+      // request is recorded: a retry can be staged while the peer lookup waits on the hub. The request records its id without
+      // surrounding spaces, so a stage under that id counts as well as one under the id as given.
+      const stagedForPull = (): QueueRepositoryError | null => {
+        const staged = createId ? [createId, createId.trim()].find((id) => id && getStagedPull(getRepo(c).db, id)) : undefined;
+        return staged ? new QueueRepositoryError("qitem_id_reuse",
+          `qitem ${staged} is staged on this host for a pull receiver, so it isn't also sent through the network. Nothing was sent.`, { qitemId: staged })
+          : null;
+      };
       { const staged = stagedForPull(); if (staged) return errorResponse(c, staged); }
       try {
         const deps = { db: getRepo(c).db, queueRepo: getRepo(c), bindings: new NetworkBindingStore(getRepo(c).db, networkHome(c)), home: networkHome(c), connect: networkConnect(c) };
