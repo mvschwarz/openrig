@@ -5,7 +5,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { HELLO, helloShows, setConversationDraft, takeArrival, ARRIVE_WORDS } from "../web/places/agents/index.mjs";
-import home, { WWORDS, TWORDS, madeApps, doneOf, todayTpl, todayTitle } from "../web/places/home/index.mjs";
+import home, { WWORDS, TWORDS, madeApps, doneOf, todayTpl, todayTitle, askTargetOf } from "../web/places/home/index.mjs";
 import { needsCount } from "../web/places/home/find.mjs";
 import { fakeEl, toHtml } from "./browser/tpl-string.mjs";
 
@@ -44,7 +44,7 @@ test("Home before the first post opens on Today: the machine's name, one ask box
   const draw = async (lead) => {
     const el = fakeEl({ innerHTML: "", addEventListener() {}, querySelector: () => null });
     const went = [];
-    const ctx = { lead, workspace: "General team", api: async (u) => (String(u).startsWith("/api/places/home/press") ? { ok: true, empty: true, groups: [] } : String(u) === "/api/studio/agents" ? { agents: [{ id: LEAD, name: "workshop-lead" }] }
+    const ctx = { lead, workspace: "General team", api: async (u) => (String(u).startsWith("/api/places/home/press") ? { ok: true, empty: true, groups: [] } : String(u) === "/api/studio/agents" ? { agents: [{ id: LEAD, name: "workshop-lead" }], leadUp: true }
       : String(u) === "/api/studio/apps" ? APPS : String(u) === "/api/places/work/latest" ? LATEST : String(u) === "/api/places/needs/badge" ? { ok: true, count: 2 } : {}),
       href: (t) => (t.agent ? `/agents/${t.agent}?tab=${t.tab}` : t.app ? `/apps/${t.app}` : t.item ? `/work/item/${t.item}` : t.needs ? "/needs" : "/"), go: (to) => went.push(to), live() {}, store: { get: () => null, set() {} } };
     await home.main(el, {}, ctx, new AbortController().signal);
@@ -54,7 +54,7 @@ test("Home before the first post opens on Today: the machine's name, one ask box
   assert.match(h, /<h2>General team<\/h2>/, "the machine's name, not 'Welcome to your Studio'");
   assert.doesNotMatch(h, /Welcome to your Studio/);
   assert.match(h, new RegExp(TWORDS.line.replace(/\./g, "\\.")));
-  assert.match(h, /<form class="press-ask" data-today-ask action="\/agents\/workshop-lead@hosted\?tab=conv">/);
+  assert.match(h, /<form class="press-ask" data-today-ask action="\/agents\/workshop-lead@hosted\?tab=conv" data-ask-to="workshop-lead@hosted">/);
   assert.match(h, /placeholder="Ask your team for something…"/);
   assert.match(h, /<button class="or-btn primary" type="submit">Ask your team<\/button>/);
   for (const x of WWORDS.asks) assert.ok(h.includes(`data-welcome-ask="${x.replace(/'/g, "&#39;")}"`) || h.includes(`data-welcome-ask="${x}"`), x);
@@ -67,14 +67,14 @@ test("Home before the first post opens on Today: the machine's name, one ask box
   assert.match(h, /Your team's posts land here by day/, "the Press's line, at the foot");
   // The ask box: the words go in the lead's Conversation box, and the Conversation opens; nothing is sent from Home.
   const stored = new Map(); ctx.store = { get: (k, d) => (stored.has(k) ? stored.get(k) : d), set: (k, v) => stored.set(k, v) };
-  const form = { getAttribute: (k) => (k === "action" ? `/agents/${LEAD}?tab=conv` : null), querySelector: () => ({ value: "  Plan a beach weekend  " }), closest: (q) => (q === "[data-today-ask]" ? form : null) };
+  const form = { getAttribute: (k) => (k === "action" ? `/agents/${LEAD}?tab=conv` : k === "data-ask-to" ? LEAD : null), querySelector: () => ({ value: "  Plan a beach weekend  " }), closest: (q) => (q === "[data-today-ask]" ? form : null) };
   let prevented = false;
   el.onsubmit({ target: form, preventDefault: () => { prevented = true; } });
   assert.ok(prevented);
   assert.equal(stored.get("draft:" + JSON.stringify([LEAD, ""])), "Plan a beach weekend");
   assert.deepEqual(went, [`/agents/${LEAD}?tab=conv`]);
   // An example ask still puts its words in the box (the Welcome's behaviour).
-  const ask = { getAttribute: () => WWORDS.asks[1], closest: (q) => (q === "[data-welcome-ask]" ? ask : null) };
+  const ask = { getAttribute: (k) => (k === "data-welcome-ask" ? WWORDS.asks[1] : k === "data-ask-to" ? LEAD : null), closest: (q) => (q === "[data-welcome-ask]" ? ask : null) };
   stored.clear(); el.onclick({ target: ask });
   assert.equal(stored.get("draft:" + JSON.stringify([LEAD, ""])), WWORDS.asks[1]);
   const none = (await draw(null)).h;
@@ -174,7 +174,7 @@ test("an example ask opens the Conversation ready to send: the box takes focus o
   assert.ok(WEB.includes("if (go && words) send(words, true);"));
   assert.equal(WEB.match(/arrival = null; focusEnd\(form\.text\);/g).length, 1, "consumed in one place, after the wait");
   const HOME = fs.readFileSync(new URL("../web/places/home/index.mjs", import.meta.url), "utf8");
-  assert.ok(HOME.includes("setConversationDraft(ctx, ctx.lead, words, { send: true });"), "Today's Ask your team asks to send");
+  assert.ok(HOME.includes("setConversationDraft(ctx, askTo, words, { send: true });"), "Today's Ask your team asks to send");
   assert.ok(!/data-welcome-ask[^\n]*send: true/.test(HOME), "a Welcome example only fills the box");
   assert.ok(WEB.includes("if (arrival?.send && !arrival.kept && box.value.trim() === String(arrival.words).trim()) queueMicrotask(() => { if (!signal.aborted && !btn.disabled) form.requestSubmit?.(); });"), "the first composer through its own submit");
 });
@@ -221,4 +221,39 @@ test("Home's sign-in line names the lead's own coding agent: Core's leadApp when
   assert.match(await run(unread, { claude: { signedIn: true }, codex: { signedIn: false } }), /data-today-ask/);
   // Signed in to the lead's app: the usual line and box, whatever the other app says.
   assert.match(await run({ ...unread, leadApp: "codex" }, { claude: { signedIn: false }, codex: { signedIn: true } }), /data-today-ask/);
+});
+
+test("Home's Ask goes to the kernel's Advisor when the agents answer lists it; the lead stays the lead; no Advisor: the lead", async () => {
+  const OPERATOR = "operator-agent@kernel", ADVISOR = "advisor-lead@kernel";
+  const roster = { agents: [{ id: OPERATOR, rig: "kernel", about: { logicalId: "operator.agent" } }, { id: ADVISOR, rig: "kernel", about: { logicalId: "advisor.lead" } }] };
+  assert.equal(askTargetOf(roster, OPERATOR), ADVISOR);
+  assert.equal(askTargetOf({ agents: [roster.agents[0]] }, OPERATOR), OPERATOR, "no Advisor listed: the lead");
+  assert.equal(askTargetOf({ agents: [{ id: "advisor-lead@team", rig: "team", about: { logicalId: "advisor.lead" } }] }, OPERATOR), OPERATOR, "only the kernel's Advisor");
+  assert.equal(askTargetOf(null, OPERATOR), OPERATOR, "a failed read: the lead");
+  // An Advisor that's listed but offline would leave the first ask with nobody: the lead, while it's down.
+  for (const state of ["stopped", "exited", "detached", "offline"]) {
+    assert.equal(askTargetOf({ agents: [roster.agents[0], { ...roster.agents[1], state }] }, OPERATOR), OPERATOR, `an Advisor ${state}: the lead`);
+  }
+  assert.equal(askTargetOf({ agents: [roster.agents[0], { ...roster.agents[1], state: "running" }] }, OPERATOR), ADVISOR, "a running Advisor");
+  const draw = async (agents) => {
+    const el = fakeEl({ innerHTML: "", addEventListener() {}, querySelector: () => null });
+    const stored = new Map(), went = [];
+    const ctx = { lead: OPERATOR, workspace: "Bench", api: async (u) => (String(u).startsWith("/api/places/home/press") ? { ok: true, empty: true, groups: [] } : String(u) === "/api/studio/agents" ? agents
+      : String(u) === "/api/places/needs/badge" ? { count: 0 } : {}),
+      href: (t) => (t.agent ? `/agents/${t.agent}?tab=${t.tab}` : t.needs ? "/needs" : "/"), go: (to) => went.push(to), live() {}, store: { get: (k, d) => (stored.has(k) ? stored.get(k) : d), set: (k, v) => stored.set(k, v) } };
+    await home.main(el, {}, ctx, new AbortController().signal);
+    const to = /data-today-ask action="([^"]*)" data-ask-to="([^"]*)"/.exec(el.innerHTML);
+    const form = { getAttribute: (k) => (k === "action" ? to?.[1] : k === "data-ask-to" ? to?.[2] : null), querySelector: () => ({ value: "Catch me up" }), closest: (q) => (q === "[data-today-ask]" ? form : null) };
+    el.onsubmit({ target: form, preventDefault() {} });
+    return { h: el.innerHTML, to, stored, went, ctx };
+  };
+  const a = await draw(roster);
+  assert.deepEqual(a.to?.slice(1), [`/agents/${ADVISOR}?tab=conv`, ADVISOR], "the box and its Conversation are the Advisor's");
+  assert.equal(a.stored.get("draft:" + JSON.stringify([ADVISOR, ""])), "Catch me up");
+  assert.deepEqual(a.went, [`/agents/${ADVISOR}?tab=conv`]);
+  assert.equal(a.ctx.lead, OPERATOR, "the lead itself is unchanged");
+  assert.match(a.h, new RegExp(`data-welcome-ask="[^"]+" data-ask-to="${ADVISOR}"`), "the examples go to the Advisor too");
+  const b = await draw({ agents: [roster.agents[0]] });
+  assert.deepEqual(b.to?.slice(1), [`/agents/${OPERATOR}?tab=conv`, OPERATOR], "no Advisor: the lead, as before");
+  assert.equal(b.stored.get("draft:" + JSON.stringify([OPERATOR, ""])), "Catch me up");
 });

@@ -106,6 +106,21 @@ export function startupOf(n) {
   if (app && answeredSince(n)) return null;
   return { needsInput: app ? "sign_in" : "startup", signinNeeded: app, signinLost: !!app && !!SIGNIN_LOST[n.runtime]?.test(err) };
 }
+/** A seat its provider stopped for usage: Core's arbitrated typed usage limit (activityState.usageLimit: a limit ended its last turn and no
+ *  newer turn started), with the reset Core read, or null when Core stated none: { resetsAt }. An older Core with no arbitrated state
+ *  (activityState absent) is read from its latest activity's usage_limit reason; a present activityState without one is no limit.
+ *  null when nothing says so. A stopped seat has no limit to report. @param {any} n */
+export function usageLimitOf(n) {
+  if (!n || typeof n !== "object") return null;
+  const st = nodeState(n); if (st === "stopped" || st === "exited" || st === "detached") return null;
+  const at = (/** @type {unknown} */ v) => (typeof v === "string" && v && !Number.isNaN(Date.parse(v)) ? v : null);
+  if (n.activityState && typeof n.activityState === "object") {
+    const u = n.activityState.usageLimit;
+    return u && typeof u === "object" ? { resetsAt: at(u.resetsAt) } : null;
+  }
+  if (n.activityState === undefined && n.agentActivity?.reason === "usage_limit") return { resetsAt: at(n.agentActivity.resetsAt) };
+  return null;
+}
 /** A seat that started without its setup notes. Its startup was held at Claude's or Codex's sign-in (Core's own words), the person signed in,
  *  and it has answered since (answeredSince). But Core doesn't deliver the startup context it held back, so it stays
  *  attention_required and the seat works without it. So it isn't signed out, and it isn't fine: { continuable, why? }, where
@@ -189,6 +204,7 @@ export function agentOf(n, machineId) {
     promptProgram: startup ? null : promptProgramOf(n),   // the program a Claude prompt names (its arguments hidden)
     signinNeeded: startup?.signinNeeded ?? null, signinLost: startup?.signinLost === true, ...(startup?.signinErrorAt ? { signinErrorAt: startup.signinErrorAt } : {}),
     ...((cp) => (cp ? { contextPending: cp } : {}))(contextPendingOf(n)),
+    ...((u) => (u && !startup ? { usageLimit: u } : {}))(usageLimitOf(n)),   // out of usage on its plan: why it stopped, and when it resumes
     lastActivity: [n.lastActivityAt, n.lastActivity].find((v) => typeof v === "string" && !Number.isNaN(Date.parse(v))) ?? null };
 }
 

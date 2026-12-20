@@ -85,6 +85,14 @@ export const NWORDS = {
   // The conversation that answered isn't necessarily the viewer's.
   answeredInThe: (/** @type {string} */ asker, /** @type {string} */ at) => `Answered in the conversation with ${asker}${at ? ` · ${at}` : ""}`,
   answeredWith: (/** @type {string} */ who, /** @type {string} */ words, /** @type {string} */ at) => `${who} answered: ${words}${at ? ` · ${at}` : ""}`,
+  // A seat's permission prompt answered in the person's own words (Core's answeredAs "words"): their words as sent, never a yes, and who
+  // decides on them now. Nothing was allowed or denied by the words themselves. That agent is the person's conversation's, whose address
+  // never reaches the page, so it's named by its role, not the asker's name (the asker isn't who gets the words).
+  wordsSent: (/** @type {string} */ who, /** @type {string} */ words, /** @type {string} */ at) =>
+    `${who} answered: “${words}”${at ? ` · ${at}` : ""}. The agent you were talking to has your words. It acts on them, or asks you if it isn't sure.`,
+  // The same words, whose prompt then ended before any agent acted on them (Core's ended): answered in its terminal, or ended another way.
+  wordsEnded: (/** @type {string} */ who, /** @type {string} */ words, /** @type {string} */ at, /** @type {boolean} */ inTerminal) =>
+    `${who} answered: “${words}”${at ? ` · ${at}` : ""}. ${inTerminal ? "The prompt was then answered in its terminal, before anyone acted on your words." : "The prompt ended before anyone acted on your words."}`,
   answeredAtTerminal: (/** @type {string} */ words, /** @type {string} */ at) => `Answered at the terminal: ${words}${at ? ` · ${at}` : ""}`,
   answeredElsewhere: (/** @type {string} */ at) => `Answered elsewhere${at ? ` · ${at}` : ""}`,
   conversationUnread: "Questions from your conversations couldn't all be read just now, so some may be missing.",
@@ -116,6 +124,10 @@ const answererOf = (by) => (!by || by.kind === "you" ? "You" : by.kind === "pers
  *  ("Answered in the conversation with <asker>" behind a sign-in door), "You answered: <words>" in Studio, with " · <when>" when given. @param {any} i @param {string} [at] */
 export function conversationAnsweredLine(i, at = "") {
   const a = i?.answeredIn; if (!a) return "";
+  // Their words whole: Core's words (its untruncated record of the same words); the trimmed said only where Core gave no words.
+  const own = String(a.words ?? a.said ?? "").trim();
+  if (a.answeredAs === "words" && a.ended) return NWORDS.wordsEnded(a.by?.kind === "terminal" ? "Someone" : answererOf(a.by), own, at, a.ended === "answered_in_terminal");
+  if (a.answeredAs === "words") return NWORDS.wordsSent(a.by?.kind === "terminal" ? "Someone" : answererOf(a.by), own, at);
   if (a.answeredAs === "relayed" || a.answeredAs === "agent") {
     const who = a.decider ? agentName(a.decider) : NWORDS.yourAgent;
     return a.answeredAs === "relayed" ? NWORDS.passedOn(who, a.reported ?? a.said ?? "", at) : NWORDS.decidedFor(who, chosenLabel(i), a.reported ?? a.said ?? "", at);
