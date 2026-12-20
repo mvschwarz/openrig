@@ -4012,7 +4012,8 @@ export async function defaultListProcesses(): Promise<CodexProcess[]> {
 /** The default listing for a shared observation pass: a failed enumeration rejects, so the pass can retry each agent
  *  on its own instead of caching an empty table as a success. */
 export async function defaultListProcessesOrThrow(): Promise<CodexProcess[]> {
-  return listNativeProcessesOrThrow();
+  // ObservationPass owns reuse. Each new base call must start a new OS observation.
+  return listNativeProcessesOrThrow({ fresh: true });
 }
 
 function findCodexDescendantPids(
@@ -4077,12 +4078,14 @@ function paneCodexProcesses(rows: CodexProcess[], panePid: number): CodexProcess
   return found;
 }
 
-/** Only the two home variables leave the transient OS capture; credentials and other environment values do not. */
+/** Only the selected home leaves the transient OS capture; credentials and other environment values do not. */
 export async function readRunningCodexHomes(pids: number[]): Promise<ReadonlyMap<number, string>> {
   const homes = new Map<number, string>();
+  const paths = process.platform === "win32" ? nodePath.win32 : nodePath;
   for (const [pid, launch] of await readNativeProcessLaunches(pids)) {
-    const home = launch.env.CODEX_HOME ?? (launch.env.HOME ? nodePath.join(launch.env.HOME, ".codex") : undefined);
-    if (home && nodePath.isAbsolute(home)) homes.set(pid, home);
+    const nativeHome = launch.env.HOME || (process.platform === "win32" ? launch.env.USERPROFILE : undefined);
+    const home = launch.env.CODEX_HOME ?? (nativeHome ? paths.join(nativeHome, ".codex") : undefined);
+    if (home && paths.isAbsolute(home)) homes.set(pid, home);
   }
   return homes;
 }

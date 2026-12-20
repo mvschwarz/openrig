@@ -18,6 +18,7 @@ import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { codexDaemonSupportProbe } from "../src/domain/codex-daemon-support.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
+import { ObservationPass } from "../src/domain/process-observation-pass.js";
 
 const exec = promisify(execFile), roots: string[] = [];
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); for (const r of roots.splice(0)) fs.rmSync(r, { recursive: true, force: true }); });
@@ -39,6 +40,57 @@ function fixture() {
   const run = (cmd: string) => exec('/bin/bash', ['--noprofile', '--norc', '-c', `. ${shellQuote(rc)}; ${cmd}`], { cwd, env, timeout: 5000 });
   return { root, home, selected, cwd, bin, env, tmux, fsOps, launch, run, firstConfig };
 }
+
+it("the composed context poll shares fresh process tables with readiness, and every home capture keeps its own later identity check", async () => {
+  const f = fixture();
+  vi.spyOn(os, "homedir").mockReturnValue(f.home);
+  for (const [key, value] of Object.entries(f.env)) vi.stubEnv(key, value);
+  vi.stubEnv("OPENRIG_DB", path.join(f.root, "poll.sqlite")); vi.stubEnv("OPENRIG_NO_KERNEL", "1");
+  vi.stubEnv("OPENRIG_URL", undefined); vi.stubEnv("OPENRIG_PORT", undefined);
+  let listing = 0;
+  const rows = [
+    { pid: 41, ppid: 1, pgid: 41, tpgid: 42, executableName: "sh", command: "-sh", startedAt: "Sat Oct  3 00:00:00 2026" },
+    { pid: 42, ppid: 41, pgid: 42, tpgid: 42, executableName: "codex", command: "codex", argv: ["/opt/codex"], startedAt: "Sat Oct  3 00:00:00 2026" },
+  ];
+  const list = vi.spyOn(nativeProcesses, "listNativeProcessesOrThrow").mockImplementation(async () => { listing++; return rows; });
+  const homes = vi.spyOn(codexRuntime, "readRunningCodexHomes").mockImplementation(async () => {
+    // The second observation must start after this capture, even if the first used an earlier seat's table.
+    const atCapture = listing;
+    captures.push(atCapture);
+    return new Map([[42, f.selected]]);
+  });
+  const captures: number[] = [];
+  const { createDaemon } = await import("../src/startup.js");
+  const daemon = await createDaemon({ dbPath: process.env.OPENRIG_DB, tmuxExec: async () => "",
+    cmuxFactory: async () => { throw Error("fixture: no cmux"); } });
+  try {
+    const repo = new RigRepository(daemon.db), registry = new SessionRegistry(daemon.db), rig = repo.createRig("poll");
+    for (const member of ["one", "two", "three"]) {
+      const node = repo.addNode(rig.id, member, { runtime: "codex", cwd: f.cwd });
+      const name = `${member}@poll`, session = registry.registerSession(node.id, name);
+      registry.updateStatus(session.id, "running"); registry.updateStartupStatus(session.id, "failed");
+      registry.updateBinding(node.id, { tmuxSession: name, tmuxPane: `%${member}` });
+      daemon.db.prepare("UPDATE sessions SET resume_token = 'fixture-thread' WHERE id = ?").run(session.id);
+    }
+    vi.spyOn(daemon.deps.tmuxAdapter, "getPanePid").mockResolvedValue(41);
+    const adapter = daemon.deps.runtimeAdapters!.codex;
+    vi.spyOn(adapter, "checkReady").mockImplementation(async (_binding, options) => {
+      expect(options?.observationPass).toBeInstanceOf(ObservationPass);
+      const read = options!.observationPass!.lister(codexRuntime.defaultListProcessesOrThrow);
+      await read(); await read();
+      return { ready: false, code: "awaiting_runtime", reason: "fixture waiting" };
+    });
+    list.mockClear(); listing = 0;
+    await daemon.contextMonitor.pollOnce();
+    expect(homes).toHaveBeenCalledTimes(3);
+    expect(captures).toEqual([1, 3, 5]);
+    expect(list).toHaveBeenCalledTimes(7);
+    expect(list.mock.calls.every(([options]) => options?.fresh === true)).toBe(true);
+    await daemon.contextMonitor.pollOnce();
+    expect(captures).toEqual([1, 3, 5, 8, 10, 12]);
+    expect(list).toHaveBeenCalledTimes(14);
+  } finally { await closeComposedDaemon(daemon); }
+}, 60000);
 
 it.each(["fresh", "resume", "fork", "legacy"])("explicit home wins over pane rc for %s; executable PATH is retained", async kind => {
   const f = fixture(), launch = f.launch(true);

@@ -8,6 +8,7 @@ import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, sta
 import { resolveCodexDbPaths } from "./codex-thread-id.js";
 import { seatRuntimeHomeBySession, type CodexObservationHome } from "./seat-runtime-home.js";
 import type { ContextUsage, ContextUnknownReason } from "./types.js";
+import type { ObservationPass } from "./process-observation-pass.js";
 import { hasPiUsageEntriesTable } from "./pi-usage-entries-store.js";
 import { parseSqliteUtcMs } from "./sqlite-time.js";
 import { contextSampleOwnership } from "./context-sample-ownership.js";
@@ -27,7 +28,7 @@ export interface ContextUsageStoreOpts {
   /** Explicit CODEX_HOME. codexHomeDir above is the legacy OS-home input. */
   codexHome?: string;
   /** The running process's observed Codex home, separately from its next-launch selection. */
-  resolveCodexObservationHome?: (sessionName: string) => Promise<CodexObservationHome>;
+  resolveCodexObservationHome?: (sessionName: string, pass?: ObservationPass) => Promise<CodexObservationHome>;
   /** Legacy option retained for callers; ownership no longer follows timestamps. */
   resolveOccupantBootAt?: (nodeId: string) => string | null;
   /** Resolve the current writer generation; defaults to the session registry. */
@@ -229,11 +230,11 @@ export class ContextUsageStore {
   }
 
   /** Live callers resolve the running home before reading; explicit/historical reads stay synchronous. */
-  async readObservedCodexAndNormalize(input: { threadId: string | null | undefined; sessionName: string }): Promise<ContextUsage> {
+  async readObservedCodexAndNormalize(input: { threadId: string | null | undefined; sessionName: string }, pass?: ObservationPass): Promise<ContextUsage> {
     this.sweepCodexStateReaders();
     if (!input.threadId?.trim()) return this.unknownUsage("no_data");
     if (!this.resolveCodexObservationHome) return this.readCodexAndNormalize(input);
-    const selected = await this.resolveCodexObservationHome(input.sessionName);
+    const selected = await this.resolveCodexObservationHome(input.sessionName, pass);
     return selected.kind === "home" ? this.readCodexInHome(input, selected.home) : this.unknownUsage("no_data");
   }
 

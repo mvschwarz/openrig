@@ -118,7 +118,8 @@ export class ContextMonitor {
       const canReadContextUsage = session.runtime !== "codex" || !!session.resume_token;
       if (canReadContextUsage) {
         try {
-          const sample = await this.readContextUsage(session);
+          const sample = await this.readContextUsage(session, pass);
+          if (!this.isCurrentSession(session, true)) continue;
           observed = this.store.persist(session.node_id, sample);
           sampleAccepted = observed === sample;
           // 51-08 A1: the over-time twin — advance-only append on the SAME tick
@@ -145,6 +146,7 @@ export class ContextMonitor {
           }
         } catch {
           observed = null;
+          if (!this.isCurrentSession(session, true)) continue;
           // One bad session must not crash polling for others
           try {
             this.store.persist(session.node_id, this.store.unknownUsage("parse_error"));
@@ -332,7 +334,7 @@ export class ContextMonitor {
     `).all(...(nodeId === undefined ? [] : [nodeId])) as EligibleSession[];
   }
 
-  private readContextUsage(session: EligibleSession) {
+  private readContextUsage(session: EligibleSession, pass: ObservationPass) {
     // A Pi seat's usage arrives as persisted entries its runner posts (no sidecar to poll), so the same tick
     // reads the store the runner already wrote — one sampler, not a second one.
     if (session.runtime === "pi") {
@@ -343,7 +345,7 @@ export class ContextMonitor {
       return this.store.readObservedCodexAndNormalize({
         threadId: session.resume_token,
         sessionName: session.session_name,
-      });
+      }, pass);
     }
 
     // Launched Claude seats receive the collector in launch settings. Only an adopted session needs its cwd updated.

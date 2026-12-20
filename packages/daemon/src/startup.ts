@@ -1384,7 +1384,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       "projection-manifest UNREADABLE at boot — every projection will degrade to PROTECT (no overwrites apply) until the DB is repaired; investigate projection_manifest (migration 064).",
     );
   }
-  const { CodexRuntimeAdapter, readRunningCodexHomes } = await import("./adapters/codex-runtime-adapter.js");
+  const { CodexRuntimeAdapter, readRunningCodexHomes, defaultListProcessesOrThrow } = await import("./adapters/codex-runtime-adapter.js");
   const { PiRuntimeAdapter } = await import("./adapters/pi-runtime-adapter.js");
   const { OmpRuntimeAdapter } = await import("./adapters/omp-runtime-adapter.js");
 
@@ -1865,14 +1865,19 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     stateDir: OPENRIG_HOME,
     runnerObservations: agentActivityStore,
     codexHome: configuredCodexHome,
-    resolveCodexObservationHome: sessionName => codexObservationHomeForSession(db, sessionName, {
-      observe: async (target, fresh) => {
-        const observed = await observeCodexPaneProcess({ target, tmux: tmuxAdapter,
-          listProcesses: () => fresh ? modelCensus.listFresh() : modelCensus.list() });
-        return observed ? { pid: observed.process.pid, fingerprint: observed.fingerprint } : null;
-      },
-      readHome: async pid => (await readRunningCodexHomes([pid])).get(pid),
-    }),
+    resolveCodexObservationHome: (sessionName, pass) => {
+      // One lister per seat; share the adapter's base identity so home and readiness checks
+      // can reuse a table while every post-capture recheck still starts a later observation.
+      const listProcesses = pass?.lister(defaultListProcessesOrThrow);
+      return codexObservationHomeForSession(db, sessionName, {
+        observe: async (target, fresh) => {
+          const observed = await observeCodexPaneProcess({ target, tmux: tmuxAdapter,
+            listProcesses: listProcesses ?? (() => fresh ? modelCensus.listFresh() : modelCensus.list()) });
+          return observed ? { pid: observed.process.pid, fingerprint: observed.fingerprint } : null;
+        },
+        readHome: async pid => (await readRunningCodexHomes([pid])).get(pid),
+      });
+    },
     // GHOST-STAGE (c-id): reject context readings from before the live occupant booted (prior
     // generation) so a frozen pre-handover sample can't drive the threshold. null = UNKNOWN (inert).
     resolveOccupantBootAt: (nodeId) => sessionRegistry.currentOccupantTenure(nodeId)?.bootAt ?? null,
