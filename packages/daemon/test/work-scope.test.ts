@@ -7,7 +7,7 @@ import path from "node:path";
 import { Hono } from "hono";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
-import { carriedInheritedScope, inheritedScope, ownedServices, scopeChoices, scopeOf, unfiledWords } from "../src/domain/work-scope.js";
+import { carriedInheritedScope, carriedScopeChoices, inheritedScope, ownedServices, scopeChoices, scopeOf, unfiledWords } from "../src/domain/work-scope.js";
 import { renderQueueHandoffNudge } from "../src/domain/queue-nudge-text.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import { trackJsonBodyParseErrors } from "../src/middleware/json-body-error.js";
@@ -92,6 +92,15 @@ describe("scope across retries and projects", () => {
     expect(carriedInheritedScope({ ...value, basis: "reply", from: ["qitem-a", "qitem-b"] }, value.tags)).toBeNull();
   });
 
+  it("carried suggestions validate each printed field and count, and never carry a creator name", () => {
+    const c = { project: "shop", mission: "checkout", slice: "payments", why: "work", from: "qitem-goal" };
+    expect(carriedScopeChoices([{ ...c, creator: "someone-else@other" }])).toEqual([c]);
+    for (const bad of [{ ...c, mission: "two words" }, { ...c, project: "two words" }, { ...c, slice: "two words" },
+      { ...c, why: "unknown" }, { ...c, from: "not an id" }, { ...c, from: null }]) expect(carriedScopeChoices([bad])).toEqual([]);
+    expect(carriedScopeChoices(Array(5).fill(c))).toEqual([]);
+    expect(carriedScopeChoices([{ ...c, why: "service", from: null }])).toEqual([{ ...c, why: "service", from: null }]);
+  });
+
   it("a forwarded request keeps its sender's place and says so without scanning mission folders on the sender", async () => {
     vi.stubEnv("SCOPE_EDGE_BEARER", "fixture-only");
     const receiver = fixture({ "queue.scope": "require" });
@@ -124,6 +133,37 @@ describe("scope across retries and projects", () => {
     expect(retry.status).toBe(201);
     expect(retry.body.qitemId).toBe(r.body.qitemId);
     expect(retry.body.scopeInherited).toBeUndefined();
+    expect(receiver.db.prepare("SELECT COUNT(*) AS n FROM outbox_entries").get()).toEqual({ n: 1 });
+  });
+
+  it("an unfiled forwarded request carries the sender's real suggestions in its response and receiver notice", async () => {
+    vi.stubEnv("SCOPE_EDGE_BEARER", "fixture-only");
+    const receiver = fixture({ "queue.scope": "require" });
+    receiver.repo.attachOutbox(new OutboxHandler(receiver.db));
+    const origin = fixture({}, {
+      hostRegistryLoader: () => ({ ok: true, registry: { hosts: [{ id: "edge", transport: "http", url: "http://edge.test", bearer_env: "SCOPE_EDGE_BEARER" }] } }),
+      remoteFetchImpl: async (url: string, init: RequestInit) => {
+        setSelfHostId("host-edge");
+        try { return await receiver.app.request(new Request(url, init), {}); }
+        finally { setSelfHostId("host-origin"); }
+      },
+    });
+    await origin.working(["project:shop", "mission:checkout", "slice:payments"]);
+    await origin.working(["project:blog", "mission:articles"]);
+    setSelfHostId("host-origin");
+    const request = { qitemId: "qitem-20261220000000-55555555", hostId: "edge", nudge: true };
+    const r = await origin.create(request);
+    expect(r.status).toBe(201);
+    const note = r.body.advisories?.find((a: any) => a.code === "scope_unfiled");
+    expect(note?.choices.map((c: any) => c.mission).sort()).toEqual(["articles", "checkout"]);
+    expect(note.message).toContain(`rig queue tag ${r.body.qitemId} --add project:shop --add mission:checkout --add slice:payments`);
+    const wake = receiver.db.prepare("SELECT body FROM outbox_entries WHERE audit_pointer = ?").get(r.body.qitemId) as { body: string };
+    expect(wake.body).toContain(`${ME}@host-origin's work on`);
+    expect(wake.body).toContain("mission:checkout");
+    expect(wake.body).toContain("mission:articles");
+    const retry = await origin.create(request);
+    expect(retry.status).toBe(201);
+    expect(retry.body.advisories?.find((a: any) => a.code === "scope_unfiled")).toBeUndefined();
     expect(receiver.db.prepare("SELECT COUNT(*) AS n FROM outbox_entries").get()).toEqual({ n: 1 });
   });
 

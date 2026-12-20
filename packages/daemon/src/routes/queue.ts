@@ -24,7 +24,7 @@ import { parseSessionName, isHumanSeatSessionRef } from "../domain/session-name.
 import { requireSenderIdentity, resolveRecordedProvenance, resolveRecordedIdentity, ORIGIN_UNKNOWN_HEADER, SENDER_IDENTITY_HEADER, RELAY_HEADER, MINTED_BY_HEADER, IDENTITY_PROVENANCE_HEADER, transportSenderSession, canonicalSenderSession, evidenceRefRootsFrom, fromLocalClient, fromLocalCaller } from "./require-sender-identity.js";
 import { conversationIssuedAddress, heldWorkReturnRoute, inheritedReturnRoute, isConversationKeyTag, issuedReturnAddress, isRouteAddress, ownAddressRouteMessage, RETURN_ROUTE_BASES, RETURN_ROUTE_NOT_CARRIED, RETURN_ROUTE_NOT_CARRIED_TAG, RETURN_ROUTE_NOTE_PREFIX,
   RETURN_ROUTE_OWN_ADDRESS, routeIsPersonMessage, routeNotCarriedMessage, splitRoute, type ReturnRouteBasis } from "../domain/return-route.js";
-import { carriedInheritedScope, inheritedScope, inheritedScopeWords, NO_SCOPE_REASON_MAX_CHARS, NO_SCOPE_TAG, ownedServices, scopeChoices, scopeModeOf, scopeOf, scopeRequiredWords,
+import { carriedInheritedScope, carriedScopeChoices, inheritedScope, inheritedScopeWords, NO_SCOPE_REASON_MAX_CHARS, NO_SCOPE_TAG, ownedServices, scopeChoices, scopeModeOf, scopeOf, scopeRequiredWords,
   unfiledWords, type ScopeChoice } from "../domain/work-scope.js";
 import { hostname as osHostname } from "node:os";
 import type { InboxHandler } from "../domain/inbox-handler.js";
@@ -1375,6 +1375,8 @@ export function queueRoutes(opts: {
       noScope?: unknown;
       /** Filing decided by the sending daemon, accepted only on a forwarded create and only for tags this row keeps. */
       scopeInherited?: unknown;
+      /** Suggestions decided by the sending daemon for a request in no mission; only forwarded new rows use them. */
+      scopeChoices?: unknown;
       expiresAt?: string;
       blockedOn?: unknown;
       wakeAfterSeconds?: number;
@@ -1473,7 +1475,9 @@ export function queueRoutes(opts: {
     const scopeMode = scopeModeOf((c.get("settingsStore" as never) as SettingsStore | undefined)?.resolveOne("queue.scope").value);
     const unfiled = !noScope && !forwardedHere && scopeMode !== "off"
       && !(body.tags ?? []).flatMap((t) => typeof t === "string" ? t.split(",") : []).some((t) => /^mission:\S/.test(t.trim()));
-    let choices: ScopeChoice[] = [];
+    let choices: ScopeChoice[] = forwardedHere && c.req.header(RELAY_HEADER)?.trim() && !storedRetry && !noScope
+      && given !== "conflict" && !given.mission ? carriedScopeChoices(body.scopeChoices) : [];
+    const showUnfiled = unfiled || choices.length > 0;
     if (unfiled) {
       try {
         const project = (body.tags ?? []).find((t) => typeof t === "string" && t.startsWith("project:"))?.slice("project:".length).trim() || null;
@@ -1526,10 +1530,11 @@ export function queueRoutes(opts: {
       // the work goes without the route, and the response and the row say so.
       const carried = route ? hostQualifiedRoute(route.address) : null;
       const routeNotCarried = routeNotKept ?? (route && !carried ? routeNotCarriedMessage(route.address) : null);
-      const { hostId: _dropped, returnRoute: _route, returnRouteBasis: _basis, scopeInherited: _scope, ...rest } = body;
+      const { hostId: _dropped, returnRoute: _route, returnRouteBasis: _basis, scopeInherited: _scope, scopeChoices: _choices, ...rest } = body;
       const forwardBody: Record<string, unknown> = {
         ...rest,
         ...(scopeInherited ? { scopeInherited } : {}),
+        ...(showUnfiled && choices.length ? { scopeChoices: choices } : {}),
         // An older receiving daemon may ignore park fields. Suppress its ordinary
         // create nudge so a requested park never wakes the owner immediately.
         ...(parkRequested ? { nudge: false } : {}),
@@ -1788,7 +1793,7 @@ export function queueRoutes(opts: {
           tags: withRouteNotCarriedTag(body.tags, routeNotKept),
           ...(scopeInherited ? { scopeInherited } : {}),
           ...(noScope ? { noScope } : {}),
-          ...(unfiled && choices.length ? { scopeChoices: choices } : {}),
+          ...(showUnfiled && choices.length ? { scopeChoices: choices } : {}),
           expiresAt: body.expiresAt,
           blockedOn: typeof body.blockedOn === "string" ? body.blockedOn : undefined,
           wakeAfterSeconds: body.wakeAfterSeconds,
@@ -1907,7 +1912,7 @@ export function queueRoutes(opts: {
         // Where the row was filed when it took its scope from the work it continues: said, so it can be corrected.
         created === true && scopeInherited && scopeInherited.tags.every((t) => (responseItem.tags ?? []).includes(t)) ? { code: "scope_inherited", message: inheritedScopeWords(scopeInherited) } : null,
         // In no mission, with real places to offer: where, and the exact command that files it there.
-        created === true && unfiled && choices.length && !(responseItem.tags ?? []).some((t) => t.startsWith("mission:"))
+        created === true && showUnfiled && choices.length && !(responseItem.tags ?? []).some((t) => t.startsWith("mission:"))
           ? { code: "scope_unfiled", message: unfiledWords(responseItem.qitemId, choices), choices } : null].filter(Boolean);
       // Read the late-answer status from the row this response returns: a park snapshot can be newer than the create.
       const lateAnswer = getRepo(c).lateAnswerStatus(responseItem);

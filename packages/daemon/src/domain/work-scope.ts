@@ -122,6 +122,20 @@ export const scopeModeOf = (value: unknown): ScopeMode => value === "off" || val
 /** A place a row could be filed, and why it's offered. */
 export interface ScopeChoice { project: string | null; mission: string; slice: string | null; why: "reply" | "work" | "service"; from: string | null }
 
+/** The sending daemon's bounded suggestions, for a forwarded unfiled request. Invalid metadata supplies no advice. */
+export function carriedScopeChoices(value: unknown): ScopeChoice[] {
+  if (!Array.isArray(value) || value.length > CHOICES_SHOWN) return [];
+  const out: ScopeChoice[] = [];
+  for (const c of value) {
+    if (!c || typeof c !== "object" || !["reply", "work", "service"].includes(c.why)
+      || (c.project !== null && typeof c.project !== "string") || typeof c.mission !== "string"
+      || (c.slice !== null && typeof c.slice !== "string") || !plain(c)
+      || (c.why === "service" ? c.from !== null : typeof c.from !== "string" || !/^qitem-[\w.-]+$/.test(c.from))) return [];
+    out.push({ project: c.project, mission: c.mission, slice: c.slice, why: c.why, from: c.from });
+  }
+  return out;
+}
+
 const CHOICES_SHOWN = 4;
 
 /** The services a seat owns under one missions root: mission folders whose SPEC.md front matter says `workshape: service` and names
