@@ -4416,7 +4416,7 @@ export class QueueRepository {
     const tier = input.tier ?? null;
     // A person's ask gets this computer's next reference here, in its own create; a caller's ref: tags are dropped.
     const taggedAsk = this.withRef(withHumanAlertTag(dropRefTags(input.tags), input.humanAlert),
-      () => this.isPersonAddress(input.destinationSession) || conversationQuestion);
+      () => input.humanIntent !== "update" && (this.isPersonAddress(input.destinationSession) || conversationQuestion));
     const tags = taggedAsk ? JSON.stringify(taggedAsk) : null;
     const chain = input.chainOfRecord ? JSON.stringify(input.chainOfRecord) : null;
     const expiresAt = input.expiresAt ?? null;
@@ -5924,9 +5924,8 @@ export class QueueRepository {
     return refOfTags(next);
   }
 
-  /** Number every open ask that has no reference yet, oldest first (daemon start: the cards waiting from before this Core). The ids come
-   *  from humanAskAttention, which reads at most 1,000 asks: a queue with more waiting numbers the rest as they're created, parked or
-   *  rerouted, or at a later start. */
+  /** Number the supplied open asks that have no reference yet, oldest first. Startup supplies every attention page through
+   *  assignWaitingAskReferences; changing a tag never moves a card or adds a transition. */
   assignRefs(qitemIds: readonly string[]): number {
     if (!this.hasRefCounters || !this.refCode?.()) return 0;
     const read = this.db.prepare("SELECT qitem_id, ts_created, tags FROM queue_items WHERE qitem_id = ?");
@@ -8352,6 +8351,9 @@ export class QueueRepository {
 
   listAttention(opts?: {
     limit?: number;
+    /** Internal startup backfill: stable bounded pages, oldest first, without changing the display's default order. */
+    offset?: number;
+    oldestFirst?: boolean;
     state?: QueueState | QueueState[];
     tag?: string | string[];
     destinationSession?: string;
@@ -8436,13 +8438,13 @@ export class QueueRepository {
       params.push(...addresses);
     }
     pushFollowThroughFilters(opts, conditions, params);
-    params.push(limit);
+    params.push(limit, opts?.offset ?? 0);
 
     const sql = `
       SELECT * FROM queue_items
       WHERE ${conditions.join(" AND ")}
-      ORDER BY ts_created DESC
-      LIMIT ?
+      ORDER BY ts_created ${opts?.oldestFirst ? "ASC, qitem_id ASC" : "DESC"}
+      LIMIT ? OFFSET ?
     `;
     const rows = this.db.prepare(sql).all(...params) as QueueItemRow[];
     return rows.map((r) => this.rowToItem(r, opts?.includeWaiting ?? true));
