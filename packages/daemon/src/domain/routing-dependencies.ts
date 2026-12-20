@@ -65,6 +65,8 @@ interface Seat {
   status: string | null;
   intentional: boolean;
   attachmentType: string | null;
+  /** `claimed`: a session OpenRig didn't launch, which `rig down` releases as `rig unclaim` does and leaves running. */
+  origin: string | null;
 }
 
 function isLive(seat: Seat): boolean {
@@ -88,7 +90,7 @@ function count(n: number, one: string, many = `${one}s`): string {
 function readSeats(db: Database.Database): Seat[] {
   const rows = db.prepare(`SELECT n.id AS nodeId, n.rig_id AS rigId, r.name AS rigName, n.logical_id AS logicalId,
       replace(n.logical_id, '.', '-') || '@' || r.name AS address, s.session_name AS session, s.status,
-      s.intentionally_stopped AS intentional, b.attachment_type AS attachmentType
+      s.intentionally_stopped AS intentional, b.attachment_type AS attachmentType, s.origin AS origin
     FROM nodes n JOIN rigs r ON r.id = n.rig_id
     LEFT JOIN sessions s ON s.id = (SELECT id FROM sessions WHERE node_id = n.id ORDER BY id DESC LIMIT 1)
     LEFT JOIN bindings b ON b.node_id = n.id
@@ -144,10 +146,14 @@ export function routingDependencies(db: Database.Database, options: RoutingRepor
     return seat && seat !== "ambiguous" && scopeIds.has(seat.nodeId) ? seat : undefined;
   };
   const externalSeatRemoved = (seat: Seat) => scope === "rig" && options.delete === true && isExternal(seat);
+  // A live session OpenRig didn't launch is released by `rig down`, as `rig unclaim` does, and keeps running as its owner's.
+  const claimedSeatReleased = (seat: Seat) => scope === "rig" && !isExternal(seat) && isLive(seat) && seat.origin === "claimed";
   const stops = (seat: Seat) => externalSeatRemoved(seat)
     ? `${seat.address}, whose seat this rig down removes while leaving its external CLI process running`
+    : claimedSeatReleased(seat) ? `${seat.address}, which this rig down releases from its seat as \`rig unclaim\` does, leaving its session running`
     : scope === "rig" ? `${seat.address}, which this rig down stops` : `${seat.address}, which is stopped`;
-  const waitFor = (seat: Seat) => externalSeatRemoved(seat) ? "while its seat is removed" : "while it's stopped";
+  const waitFor = (seat: Seat) => externalSeatRemoved(seat) ? "while its seat is removed"
+    : claimedSeatReleased(seat) ? "while it's released" : "while it's stopped";
   // Lines by the seat they're about (node id: two rigs may share a name).
   const lines = new Map<string, RoutingFinding[]>();
   const add = (seat: Seat, finding: Omit<RoutingFinding, "kind" | "seat">) => {

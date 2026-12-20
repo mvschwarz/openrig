@@ -92,6 +92,24 @@ describe("routing dependencies (#5017): report-only", () => {
     expect(receiver.message).not.toMatch(/stopped|killed/);
   });
 
+  it("says rig down releases a claimed seat, leaving its session running, rather than that it stops it", () => {
+    const s = store();
+    s.rig("rig-team", "team");
+    const claimed = s.seat("rig-team", "orch.lead", "running");
+    s.db.prepare("UPDATE sessions SET origin = 'claimed' WHERE node_id = ?").run(claimed);
+    const launched = s.seat("rig-team", "dev.worker", "running");
+    s.row("qitem-for-launched", "dev-worker@team", "pending", null);
+    const report = routingDependencies(s.db, { rigId: "rig-team", configuredReceiver: () => "orch-lead@team", now: NOW });
+    const receiver = report.findings.find((f) => f.code === "receiver")!;
+    expect(receiver.seat).toBe("orch-lead@team");
+    expect(receiver.message).toContain("which this rig down releases from its seat as `rig unclaim` does, leaving its session running");
+    expect(receiver.message).toContain("wait for it while it's released");
+    expect(receiver.message).not.toMatch(/which this rig down stops|stopped|killed/);
+    // A seat OpenRig launched is still one this rig down stops.
+    expect(report.findings.find((f) => f.code === "addressed-rows")!.message).toBe("1 open row is addressed to dev-worker@team, which this rig down stops.");
+    expect(launched).not.toBe(claimed);
+  });
+
   it("names the receiving agent as something that depends on a seat rig down stops", () => {
     const s = store();
     withKernel(s, "running");
