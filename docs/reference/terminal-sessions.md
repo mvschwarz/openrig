@@ -93,8 +93,9 @@ Herdr keeps these attach commands as its own restart commands. Local runtimes
 without Herdr screen detection report an unknown-state OpenRig tile, so they
 restore the view without claiming the agent is idle or resuming it outside
 OpenRig. Existing views keep their old commands: upgrading does not rewrite
-or close an existing workspace. Reopen an older view once to adopt the new
-wait policy. This does not add an automatic workspace cleaner: modified or
+or close an existing workspace. After inspecting it, close the older workspace
+in Herdr and open that view again once to adopt the new wait policy. This does
+not add an automatic workspace cleaner: modified or
 unconfirmed old workspaces are still kept, and an ordinary open can add a
 numbered copy beside one.
 
