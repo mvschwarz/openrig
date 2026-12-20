@@ -948,16 +948,21 @@ function runsForThisSeatsProject(env = process.env) {
   });
   // Reserve the existing completion guard before emitting. Acquiring it only in
   // the stdout callback can leave a delivered revision pending when it is busy.
-  const finish = claimed ? openRefocusState(stateFile) : null;
-  if (finish && !finish.exclusive) {
+  // A delivery that couldn't take the start guard reserves it too, and records its
+  // completion when it gets it; otherwise a start guard that was only briefly busy
+  // leaves this same refocus due for the next prompt as well. Without the guard it
+  // still writes the refocus and records nothing, as before.
+  const finish = openRefocusState(stateFile);
+  if (claimed && !finish.exclusive) {
     process.stderr.write("refocus: completion state is busy; the refocus remains pending\n");
     return;
   }
   process.stdout.write(output, (error) => {
     try {
-      if (!finish) return;
+      if (!finish.exclusive) return;
       const latest = finish.read();
-      if (latest?.deliveryClaim?.id !== claim.id) return;
+      // A claimed delivery completes only its own claim; an unclaimed one only while no claim is recorded.
+      if (!latest || (claimed ? latest.deliveryClaim?.id !== claim.id : latest.deliveryClaim)) return;
       delete latest.deliveryClaim;
       if (!error && promptId && !prepareForOmp) latest.lastPromptId = promptId;
       const samePending = latest.pendingRevision === state.pendingRevision;
@@ -979,7 +984,7 @@ function runsForThisSeatsProject(env = process.env) {
       }
       finish.write(latest);
     } finally {
-      finish?.close();
+      finish.close();
       // Report after releasing the completion guard; the daemon lookup must not hold it.
       recordRefocusResult({ home, seat, identity, failed: failed || Boolean(error), env: childEnv,
         deadlineMs: Math.max(BUDGET_MS, Math.floor(process.uptime() * 1_000)) + REPORT_MS });
