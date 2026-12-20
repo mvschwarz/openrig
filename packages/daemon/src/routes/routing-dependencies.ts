@@ -11,6 +11,7 @@ routingDependenciesRoutes.get("/", (c) => {
   const repo = c.get("queueRepo" as never) as QueueRepository | undefined;
   if (!repo) return c.json({ error: "queue_unavailable" }, 503);
   const rigId = c.req.query("rigId");
+  const deleting = c.req.query("delete") === "1" || c.req.query("delete") === "true";
   if (rigId !== undefined) {
     if (!rigId) return c.json({ error: "rigId is empty" }, 400);
     let known: unknown;
@@ -18,5 +19,5 @@ routingDependenciesRoutes.get("/", (c) => {
     catch { return c.json({ error: "rigs_unreadable" }, 500); }
     if (!known) return c.json({ error: `No rig with id ${rigId}` }, 404);
   }
-  return c.json(routingDependencies(repo.db, rigId ? { rigId } : {}));
+  return c.json(routingDependencies(repo.db, rigId ? { rigId, ...(deleting ? { delete: true } : {}) } : {}));
 });

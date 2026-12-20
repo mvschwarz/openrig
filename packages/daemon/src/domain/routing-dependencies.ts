@@ -6,6 +6,7 @@ import type Database from "better-sqlite3";
 import { resolveDefaultReceiver, type DefaultReceiver } from "./default-receiver.js";
 import { resolveEscalationOwnerOfNode, type EscalationOwner } from "./escalation-owner.js";
 import { HANDED_ON_ROUTE_MINUTES, HANDED_ON_STATE_SQL, handedOnRoutedRow, routeOnThisHost } from "./return-route.js";
+import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
 
 /** A state line describes a seat (informational, no action). A dependency line describes something that relies on a seat
  *  in scope, or a seat's escalation that has no single owner, with a possible action. The two are decided separately;
@@ -43,6 +44,8 @@ export interface RoutingReport {
 export interface RoutingReportOptions {
   /** Report on this rig's seats, as `rig down` stops them; without it, on this host's stopped seats. */
   rigId?: string;
+  /** With `rigId`: the rig is being deleted. An external-CLI seat's record is removed while its process stays running. */
+  delete?: boolean;
   now?: number;
   /** The receiving agent's setting (tests); default: `agents.operator_session`, as resolveDefaultReceiver reads it. */
   configuredReceiver?: Parameters<typeof resolveDefaultReceiver>[1];
@@ -61,10 +64,15 @@ interface Seat {
   session: string | null;
   status: string | null;
   intentional: boolean;
+  attachmentType: string | null;
 }
 
 function isLive(seat: Seat): boolean {
   return LIVE.has(seat.status ?? "");
+}
+
+function isExternal(seat: Seat): boolean {
+  return seatProcessOwner(resolveSeatKind(seat.attachmentType)) === "external";
 }
 
 function sample(ids: string[]): Pick<RoutingFinding, "rows" | "count"> {
@@ -80,9 +88,10 @@ function count(n: number, one: string, many = `${one}s`): string {
 function readSeats(db: Database.Database): Seat[] {
   const rows = db.prepare(`SELECT n.id AS nodeId, n.rig_id AS rigId, r.name AS rigName, n.logical_id AS logicalId,
       replace(n.logical_id, '.', '-') || '@' || r.name AS address, s.session_name AS session, s.status,
-      s.intentionally_stopped AS intentional
+      s.intentionally_stopped AS intentional, b.attachment_type AS attachmentType
     FROM nodes n JOIN rigs r ON r.id = n.rig_id
     LEFT JOIN sessions s ON s.rowid = (SELECT rowid FROM sessions WHERE node_id = n.id ORDER BY rowid DESC LIMIT 1)
+    LEFT JOIN bindings b ON b.node_id = n.id
     WHERE r.archived_at IS NULL AND (n.runtime IS NULL OR n.runtime != 'terminal')
     ORDER BY r.name, n.logical_id, n.id`).all() as Array<Omit<Seat, "intentional"> & { intentional: number | null }>;
   return rows.map((row) => ({ ...row, intentional: row.intentional === 1 }));
@@ -101,8 +110,11 @@ export function routingDependencies(db: Database.Database, options: RoutingRepor
 
   const seats = part(unavailable, "seats", () => readSeats(db));
   if (!seats) return report();
-  // The seats the report is about: the rig `rig down` stops, or the seats stopped on this host.
-  const inScope = seats.filter((seat) => options.rigId ? seat.rigId === options.rigId : !isLive(seat));
+  // The seats the report is about: the rig `rig down` stops, or the seats stopped on this host. External-CLI seats are
+  // left running by an ordinary down; with --delete the seat record is removed while the process is still left running.
+  const inScope = seats.filter((seat) => options.rigId
+    ? seat.rigId === options.rigId && (options.delete === true || !isExternal(seat))
+    : !isLive(seat));
   const scopeByName = new Map<string, Seat>();
   for (const seat of inScope) {
     scopeByName.set(seat.address, seat);
@@ -114,7 +126,11 @@ export function routingDependencies(db: Database.Database, options: RoutingRepor
     const local = routeOnThisHost(name);
     return local === null ? undefined : scopeByName.get(local);
   };
-  const stops = (seat: Seat) => scope === "rig" ? `${seat.address}, which this rig down stops` : `${seat.address}, which is stopped`;
+  const externalSeatRemoved = (seat: Seat) => scope === "rig" && options.delete === true && isExternal(seat);
+  const stops = (seat: Seat) => externalSeatRemoved(seat)
+    ? `${seat.address}, whose seat this rig down removes while leaving its external CLI process running`
+    : scope === "rig" ? `${seat.address}, which this rig down stops` : `${seat.address}, which is stopped`;
+  const waitFor = (seat: Seat) => externalSeatRemoved(seat) ? "while its seat is removed" : "while it's stopped";
   // Lines by the seat they're about (node id: two rigs may share a name).
   const lines = new Map<string, RoutingFinding[]>();
   const add = (seat: Seat, finding: Omit<RoutingFinding, "kind" | "seat">) => {
@@ -132,7 +148,7 @@ export function routingDependencies(db: Database.Database, options: RoutingRepor
     add(receiverSeat, {
       code: "receiver",
       message: `The receiving agent is ${stops(receiverSeat)} (${how}): what a person answers with nothing else reading it, `
-        + "and the permission answers it settles, wait for it while it's stopped.",
+        + `and the permission answers it settles, wait for it ${waitFor(receiverSeat)}.`,
       action: "Keep it running, or choose another receiving agent with `rig config set agents.operator_session <seat>`. That also "
         + "changes who settles permission answers and receives alerts, so it's your choice.",
     });

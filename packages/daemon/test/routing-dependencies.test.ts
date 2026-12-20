@@ -46,6 +46,10 @@ function store() {
     edgeTo(rigId: string, source: string, ref: string) {
       db.prepare("INSERT INTO edges (id, rig_id, source_id, target_ref, kind) VALUES (?, ?, ?, ?, 'escalates_to')").run(`edge-${++edges}`, rigId, source, ref);
     },
+    /** Record how the seat is attached (`external_cli` is the one OpenRig doesn't stop). */
+    binding(nodeId: string, attachmentType: string) {
+      db.prepare("INSERT INTO bindings (id, node_id, attachment_type) VALUES (?, ?, ?)").run(`binding-${nodeId}`, nodeId, attachmentType);
+    },
     row(id: string, destination: string, state: string, returnRoute: string | null, updated = minutesAgo(5)) {
       db.prepare(`INSERT INTO queue_items (qitem_id, ts_created, ts_updated, source_session, destination_session, state, body, return_route)
         VALUES (?, ?, ?, 'someone@elsewhere', ?, ?, 'work', ?)`).run(id, updated, updated, destination, state, returnRoute);
@@ -63,6 +67,31 @@ function withKernel(s: ReturnType<typeof store>, status: string, intentional = f
 }
 
 describe("routing dependencies (#5017): report-only", () => {
+  it("does not report a retained external-CLI seat as stopped by an ordinary rig down; with --delete it is removed, not stopped", () => {
+    const s = store();
+    s.rig("rig-team", "team");
+    const external = s.seat("rig-team", "dev.external", "exited");
+    s.binding(external, "external_cli");
+    s.seat("rig-team", "orch.lead", "running");
+    // The managed receiver is a seat this rig down stops; the external seat is left running and not part of the scope.
+    const ordinary = routingDependencies(s.db, { rigId: "rig-team", configuredReceiver: () => "orch-lead@team", now: NOW });
+    expect(ordinary.findings.find((f) => f.code === "receiver")).toMatchObject({ seat: "orch-lead@team" });
+    expect(ordinary.findings.some((f) => f.seat === "dev-external@team")).toBe(false);
+    // Even configured as the receiver, an external seat is left running by an ordinary down.
+    const externalReceiver = routingDependencies(s.db, { rigId: "rig-team", configuredReceiver: () => "dev-external@team", now: NOW });
+    expect(externalReceiver.findings.some((f) => f.seat === "dev-external@team")).toBe(false);
+    // Host scope still includes any non-live seat on this host, external or not.
+    const host = routingDependencies(s.db, { configuredReceiver: () => "orch-lead@team", now: NOW });
+    expect(host.findings.some((f) => f.seat === "dev-external@team" && f.kind === "state")).toBe(true);
+    // With --delete the seat record is removed, its process is still left running, and its dependents are still reported.
+    const deleted = routingDependencies(s.db, { rigId: "rig-team", delete: true, configuredReceiver: () => "dev-external@team", now: NOW });
+    const receiver = deleted.findings.find((f) => f.code === "receiver")!;
+    expect(receiver.seat).toBe("dev-external@team");
+    expect(receiver.message).toContain("removes while leaving its external CLI process running");
+    expect(receiver.message).toContain("while its seat is removed");
+    expect(receiver.message).not.toMatch(/stopped|killed/);
+  });
+
   it("names the receiving agent as something that depends on a seat rig down stops", () => {
     const s = store();
     withKernel(s, "running");
