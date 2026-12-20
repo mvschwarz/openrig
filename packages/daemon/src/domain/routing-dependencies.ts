@@ -115,16 +115,33 @@ export function routingDependencies(db: Database.Database, options: RoutingRepor
   const inScope = seats.filter((seat) => options.rigId
     ? seat.rigId === options.rigId && (options.delete === true || !isExternal(seat))
     : !isLive(seat));
-  const scopeByName = new Map<string, Seat>();
-  for (const seat of inScope) {
-    scopeByName.set(seat.address, seat);
-    if (seat.session) scopeByName.set(seat.session, seat);
-  }
-  /** The seat in scope a route, destination or session names (a route carried from another host names none here). */
-  const inScopeSeat = (name: string | null | undefined): Seat | undefined => {
+  const scopeIds = new Set(inScope.map((seat) => seat.nodeId));
+  const ambiguousRefs = new Set<string>();
+  const noteAmbiguous = (name: string, matches: Seat[]) => {
+    const label = `ambiguous seat reference "${name}" (${matches.length} seats match: ${matches.map((seat) => seat.nodeId).join(", ")})`;
+    if (!ambiguousRefs.has(label)) {
+      ambiguousRefs.add(label);
+      unavailable.push(label);
+    }
+  };
+  /** A route, destination or session resolves against all seats, exact session name before derived address. More than one
+   *  match is reported as unresolved, never attributed to a candidate or narrowed to the seats in scope. */
+  const resolveSeat = (name: string | null | undefined): Seat | "ambiguous" | undefined => {
     if (!name) return undefined;
     const local = routeOnThisHost(name);
-    return local === null ? undefined : scopeByName.get(local);
+    if (local === null) return undefined;
+    const exact = seats.filter((seat) => seat.session === name);
+    const sameLocal = exact.length || name === local ? exact : seats.filter((seat) => seat.session === local);
+    const matches = sameLocal.length ? sameLocal : seats.filter((seat) => seat.address === local);
+    if (matches.length === 0) return undefined;
+    if (matches.length === 1) return matches[0]!;
+    noteAmbiguous(name, matches);
+    return "ambiguous";
+  };
+  /** The seat in scope a route, destination or session names (a route carried from another host names none here). */
+  const inScopeSeat = (name: string | null | undefined): Seat | undefined => {
+    const seat = resolveSeat(name);
+    return seat && seat !== "ambiguous" && scopeIds.has(seat.nodeId) ? seat : undefined;
   };
   const externalSeatRemoved = (seat: Seat) => scope === "rig" && options.delete === true && isExternal(seat);
   const stops = (seat: Seat) => externalSeatRemoved(seat)
@@ -194,11 +211,14 @@ export function routingDependencies(db: Database.Database, options: RoutingRepor
         AND return_route IS NOT NULL AND ts_updated >= ?`).all(since) as Array<{ destination_session: string }>;
     const byRoute = new Map<Seat, string[]>();
     for (const { destination_session: holder } of holders) {
+      const resolvedHolder = resolveSeat(holder);
+      if (resolvedHolder === "ambiguous") continue;
       // The reading the native permission ask and the prompt relay use, so the report and delivery agree. It returns null
       // on a read error of its own, as delivery does; the prefilter above reads the same rows, and a failure there is named.
       const row = handedOnRoutedRow(db, holder, now);
       const routeSeat = row ? inScopeSeat(row.route) : undefined;
-      if (row && routeSeat && inScopeSeat(holder) !== routeSeat) byRoute.set(routeSeat, [...(byRoute.get(routeSeat) ?? []), row.qitemId]);
+      const holderSeat = resolvedHolder && scopeIds.has(resolvedHolder.nodeId) ? resolvedHolder : undefined;
+      if (row && routeSeat && holderSeat !== routeSeat) byRoute.set(routeSeat, [...(byRoute.get(routeSeat) ?? []), row.qitemId]);
     }
     for (const [seat, ids] of byRoute) {
       add(seat, {
@@ -232,7 +252,6 @@ export function routingDependencies(db: Database.Database, options: RoutingRepor
       }
     }
     // A seat that is itself stopped (or stopping with the rig) depends on nothing live, so only the others count.
-    const scopeIds = new Set(inScope.map((seat) => seat.nodeId));
     for (const seat of seats) {
       if (scopeIds.has(seat.nodeId)) continue;
       const owner = outcomes.get(seat.nodeId)!;

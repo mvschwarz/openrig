@@ -139,6 +139,49 @@ describe("routing dependencies (#5017): report-only", () => {
     }
   });
 
+  it("does not attribute duplicate addresses or session names to one candidate, even when only one candidate is in scope", () => {
+    // Two rigs with the same name give two seats the same derived address; only rig-a is in scope for a rig down.
+    const sameRig = store();
+    sameRig.rig("rig-a", "team");
+    sameRig.rig("rig-b", "team");
+    const a = sameRig.seat("rig-a", "dev.worker", "exited", true);
+    const b = sameRig.seat("rig-b", "dev.worker", "running");
+    sameRig.row("qitem-duplicate-address", "dev-worker@team", "pending", null);
+    const addressReport = routingDependencies(sameRig.db, { rigId: "rig-a", configuredReceiver: unset, now: NOW });
+    expect(addressReport.findings.filter((f) => f.kind === "dependency")).toEqual([]);
+    const sameNames = sameRig.db.prepare("SELECT session_name FROM sessions WHERE node_id IN (?, ?) ORDER BY node_id").all(a, b) as Array<{ session_name: string }>;
+    expect(sameNames.map((row) => row.session_name)).toEqual(["dev-worker@team", "dev-worker@team"]);
+    expect(addressReport.unavailable.some((u) => u.includes('ambiguous seat reference "dev-worker@team"') && u.includes(a) && u.includes(b))).toBe(true);
+
+    // Two seats in different rigs with the same session name: only rig-a is in scope, but the name still names both.
+    const sameSession = store();
+    sameSession.rig("rig-a", "team-a");
+    sameSession.rig("rig-b", "team-b");
+    const c = sameSession.seat("rig-a", "dev.worker", "exited", true);
+    const d = sameSession.seat("rig-b", "dev.worker", "running");
+    sameSession.db.prepare("UPDATE sessions SET session_name = ? WHERE node_id IN (?, ?)").run("shared-session@team-a", c, d);
+    sameSession.row("qitem-duplicate-session", "shared-session@team-a", "pending", null);
+    const sessionReport = routingDependencies(sameSession.db, { rigId: "rig-a", configuredReceiver: unset, now: NOW });
+    expect(sessionReport.findings.filter((f) => f.kind === "dependency")).toEqual([]);
+    expect(sessionReport.unavailable.some((u) => u.includes('ambiguous seat reference "shared-session@team-a"') && u.includes(c) && u.includes(d))).toBe(true);
+  });
+
+  it("resolves an exact session name before a derived address", () => {
+    const s = store();
+    s.rig("rig-team", "team");
+    s.rig("rig-other", "other");
+    const byAddress = s.seat("rig-team", "named", "exited", true);
+    const bySession = s.seat("rig-other", "worker", "running");
+    s.db.prepare("UPDATE sessions SET session_name = ? WHERE node_id = ?").run("older-name@team", byAddress);
+    s.db.prepare("UPDATE sessions SET session_name = ? WHERE node_id = ?").run("named@team", bySession);
+    s.row("qitem-exact-session", "named@team", "pending", null);
+    const report = routingDependencies(s.db, { configuredReceiver: unset, now: NOW });
+    // The exact session name resolves outside the host scope; it is not ambiguous with the seat whose derived address is named@team.
+    expect(report.unavailable).toEqual([]);
+    expect(report.findings.filter((f) => f.kind === "dependency")).toEqual([]);
+    expect(byAddress).not.toBe(bySession);
+  });
+
   it("reads each seat's latest session by session id, as the escalation resolver does, not by insertion order", () => {
     const s = store();
     s.rig("rig-team", "team");
