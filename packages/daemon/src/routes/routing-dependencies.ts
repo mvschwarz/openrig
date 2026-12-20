@@ -14,10 +14,13 @@ routingDependenciesRoutes.get("/", (c) => {
   const deleting = c.req.query("delete") === "1" || c.req.query("delete") === "true";
   if (rigId !== undefined) {
     if (!rigId) return c.json({ error: "rigId is empty" }, 400);
-    let known: unknown;
-    try { known = repo.db.prepare("SELECT 1 FROM rigs WHERE id = ?").get(rigId); }
+    let rig: { archived_at: string | null } | undefined;
+    try { rig = repo.db.prepare("SELECT archived_at FROM rigs WHERE id = ?").get(rigId) as { archived_at: string | null } | undefined; }
     catch { return c.json({ error: "rigs_unreadable" }, 500); }
-    if (!known) return c.json({ error: `No rig with id ${rigId}` }, 404);
+    if (!rig) return c.json({ error: `No rig with id ${rigId}` }, 404);
+    if (rig.archived_at) {
+      return c.json({ scope: "rig", rigId, findings: [], unavailable: [`rig ${rigId} is archived; this report covers active rigs only`] });
+    }
   }
   return c.json(routingDependencies(repo.db, rigId ? { rigId, ...(deleting ? { delete: true } : {}) } : {}));
 });

@@ -473,6 +473,21 @@ describe("GET /api/routing-dependencies", () => {
     expect((await app(s.db).request("/api/routing-dependencies?rigId=")).status).toBe(400);
   });
 
+  it("says an archived rig is archived instead of returning an empty complete report, while host scope still excludes it", async () => {
+    const s = store();
+    s.rig("rig-old", "old");
+    s.seat("rig-old", "dev.worker", "exited", true);
+    s.db.prepare("UPDATE rigs SET archived_at = datetime('now') WHERE id = ?").run("rig-old");
+    const response = await app(s.db).request("/api/routing-dependencies?rigId=rig-old");
+    expect(response.status).toBe(200);
+    const body = await response.json() as { scope: string; rigId: string; findings: unknown[]; unavailable: string[] };
+    expect(body).toMatchObject({ scope: "rig", rigId: "rig-old", findings: [] });
+    expect(body.unavailable).toHaveLength(1);
+    expect(body.unavailable[0]).toMatch(/archived/);
+    const host = await (await app(s.db).request("/api/routing-dependencies")).json() as { findings: unknown[]; unavailable: string[] };
+    expect(host).toEqual({ scope: "host", findings: [], unavailable: [] });
+  });
+
   it("is 503 without a queue store", async () => {
     expect((await app(null).request("/api/routing-dependencies")).status).toBe(503);
   });
