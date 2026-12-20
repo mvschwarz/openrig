@@ -48,3 +48,14 @@ test("the Welcome in the Press's look: what Studio is, today's front page when t
   assert.match(none, /<a class="or-btn" href="\/agents" data-welcome-agents>Open your agents →<\/a>/);
   assert.doesNotMatch(none, /data-welcome-talk|data-welcome-ask/);
 });
+
+
+test("Today's front page never names another day's page when the owner day has none", async () => {
+  const today = '2026-12-19', front = date => ({ title: 'Front '+date, link: '/home/'+date+'/front-page' });
+  const press = { ok: true, empty: false, today, groups: [{ days: [{ date: '2026-12-20', day: { front: front('2026-12-20') } }, { date: '2026-12-18', day: { front: front('2026-12-18') } }] }] };
+  assert.equal(latestFront(press), null);
+  assert.doesNotMatch(await drawMain(press, { welcome: true }), /data-welcome-today/);
+  press.groups[0].days.push({ date: today, day: { front: front(today) } });
+  assert.deepEqual(latestFront(press), front(today));
+  assert.match(await drawMain(press, { welcome: true }), /href="\/home\/2026-12-19\/front-page" data-welcome-today/);
+});

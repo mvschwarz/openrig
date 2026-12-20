@@ -496,9 +496,12 @@ export function missedTpl(p, ctx, name = (s) => s.split("@")[0], now = Date.now(
     return html`<p class="press-missed" role="status" data-press-missed=${m.piece}>${MISSED_WORDS.line(missedPiece(m, now), m.ended !== false)}: ${why} ${to}</p>`;
   })}`;
 }
-/** The newest front page in the Press read ({ title, link }), for the Welcome's "Today's front page", or null. @param {any} p */
+/** The owner's day's front page ({ title, link }), for the Welcome's "Today's front page", or null. @param {any} p */
 export function latestFront(p) {
-  for (const g of p?.groups ?? []) for (const d of g?.days ?? []) { const f = d?.day?.front; if (f?.title && f?.link) return { title: f.title, link: f.link }; }
+  for (const g of p?.groups ?? []) for (const d of g?.days ?? []) {
+    if (d?.date !== p?.today) continue;
+    const f = d?.day?.front; if (f?.title && f?.link) return { title: f.title, link: f.link };
+  }
   return null;
 }
 export const pressOff = (/** @type {any} */ p) => !!(p?.off?.posts?.length && (p.off.front || !p.schedule?.front) && !p.schedule?.post);
