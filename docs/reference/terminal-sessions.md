@@ -92,6 +92,13 @@ identity ends the tile. Waiting never launches a seat, and closing the tile
 stops its wait. An ordinary explicit detach while the original writable
 session remains alive still ends that tile.
 
+New local managed views save the registered node identity before dispatching
+their tile command, including local saved views. Restoring that command cannot
+adopt a different node that first appears under the same session name. A session
+whose managed metadata is not ready stays hidden while the tile waits. After a
+writable attachment ends, the waiting tile releases its pin cleanup responsibility;
+closing it cannot resize a session whose server or session ID was reused.
+
 Herdr keeps these attach commands as its own restart commands. Local runtimes
 without Herdr screen detection report an unknown-state OpenRig tile, so they
 restore the view without claiming the agent is idle or resuming it outside
@@ -638,6 +645,14 @@ workspace and its scripts; stopping Herdr is not proof that its panes are gone.
 Core removes only an exact, unedited owned script after confirming its viewer
 is absent. Old views that are never reconciled again can therefore accumulate
 scripts; there is no cleanup based only on an unreachable provider.
+
+Before downgrading to a daemon that does not recognize these attachment commands,
+close the owned viewer panes and reconcile their confirmed absence with the
+version that created them. An older daemon refuses unknown saved commands before
+reconciling pane absence, so closing a pane after downgrading is insufficient.
+If already downgraded, return to a version that recognizes the commands to retire
+those records. Do not delete the ownership journal or edit a saved command to
+bypass that refusal.
 
 A lost create reply is reconciled before starting anything else; a lost run
 reply is checked against the actual foreground process, never blindly repeated. Unknown or

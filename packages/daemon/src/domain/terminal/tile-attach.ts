@@ -15,12 +15,46 @@ export const SEAT_PIN_HOOK_INDEX = 93;
 const waitBackoff = 'pause_left=$backoff; while [ "$pause_left" -gt 0 ]; do sleep 1 || exit 1; pause_left=$((pause_left - 1)); done;';
 const seatProbe = (variable: "probe" | "next") => `${variable}=$("$@" -u display-message -p -t "=$target:" "#{pid} #{session_id}:#{session_name}" 2>/dev/null) || { status=$?; case "$status" in 126|127) exit "$status";; esac; ${variable}=; };`;
 
+/** The shell's positional $0 carries the intended node without changing the tmux/server argument contract. */
+export function tileAttachmentNodeId(argv: readonly string[]): string | undefined {
+  const tag = argv[3];
+  return tag?.startsWith("openrig-tile:") ? tag.slice("openrig-tile:".length) || undefined : undefined;
+}
+
+function bindTileToNode(argv: string[], nodeId?: string): string[] {
+  if (!nodeId) return argv;
+  argv[3] = `openrig-tile:${nodeId}`;
+  argv[2] = argv[2]!.replace('case "$node" in OPENRIG_NODE_ID=?*) ;; *) node=;; esac;', [
+    'case "$node" in OPENRIG_NODE_ID=?*) ;; *) node=;; esac;',
+    'if [ "$node" != "OPENRIG_NODE_ID=${0#openrig-tile:}" ]; then printf "%s\\n" "Seat identity changed for $target; reopen its view."; exit 1; fi;',
+  ].join(" "));
+  // A restored command can see a newly created tmux session before its managed environment is ready.
+  // Keep that unknown private; neither an observer nor a writable client may bind to it yet.
+  argv[2] = argv[2]!.replace('if [ "${probe#*:}" = "$target" ]; then snapshot=$probe; break; fi;', [
+    'if [ "${probe#*:}" = "$target" ]; then',
+    'probe_session=${probe%%:*}; probe_node=$("$@" show-environment -t "${probe_session#* }" OPENRIG_NODE_ID 2>/dev/null) || probe_node=;',
+    'case "$probe_node" in OPENRIG_NODE_ID=?*) ;; *) probe_node=;; esac;',
+    'if [ -n "$probe_node" ]; then',
+    'if [ "$probe_node" != "OPENRIG_NODE_ID=${0#openrig-tile:}" ]; then printf "%s\\n" "Seat identity changed for $target; reopen its view."; exit 1; fi;',
+    'snapshot=$probe; break; fi; fi;',
+  ].join(" "));
+  return argv;
+}
+
 /** Every view's writable tiles and observers use UTF-8, local and SSH, including when the tile shell has no locale.
  * Writable tiles are native sizing clients: tmux's latest active client controls the PTY, including on resize.
  * Once attached, tmux handles keys/paste directly; no capture mirror, replay buffer or idle detacher.
  * A Herdr view's writable tiles pin their seat instead (`pinnedTileAttachArgv`).
  * Cross-rig read-only tiles retain their observer view and never type into or resize the source seat. */
 export function tileAttachArgv(
+  tmux: string, server: readonly string[], session: string, readOnly: boolean,
+  retrySeconds = 30, idleSeconds = 30, nodeId?: string,
+): string[] {
+  return bindTileToNode(waitingTileAttachArgv(tmux, server, session, readOnly, retrySeconds, idleSeconds), nodeId);
+}
+
+/** Pre-identity persistent-wait command, retained exactly for kept-tile recognition. */
+function waitingTileAttachArgv(
   tmux: string, server: readonly string[], session: string, readOnly: boolean,
   retrySeconds = 30, idleSeconds = 30,
 ): string[] {
@@ -72,10 +106,11 @@ export function earlierTileAttachment(kept: readonly string[], current: readonly
   const pinned0730 = (t: string, s: readonly string[], n: string, ro: boolean) => ro ? [] : makePinnedTileAttachArgv(t, s, n, 30, false);
   const pinned080 = (t: string, s: readonly string[], n: string, ro: boolean) => ro ? [] : makePinnedTileAttachArgv(t, s, n, 30, true);
   const observer080 = (t: string, s: readonly string[], n: string, ro: boolean) => ro ? utf8TileAttachArgv(t, s, n, true) : [];
+  const previousPinned = (t: string, s: readonly string[], n: string, ro: boolean) => ro ? [] : makePinnedTileAttachArgv(t, s, n, 30, true, true);
   const pinned0726 = (t: string, s: readonly string[], n: string, ro: boolean) => ro ? [] : pinnedTileAttachArgv0726(t, s, n);
   const pinned0724 = (t: string, s: readonly string[], n: string, ro: boolean) => ro ? [] : pinnedTileAttachArgv0724(t, s, n);
   const pinned0723 = (t: string, s: readonly string[], n: string, ro: boolean) => ro ? [] : pinnedTileAttachArgv0723(t, s, n);
-  return [observer080, pinned080, pinned0730, pinned0726, pinned0724, pinned0723, tileAttachArgv0711, tileAttachArgv0710, tileAttachArgv079, tileAttachArgv078].some((make) => {
+  return [waitingTileAttachArgv, previousPinned, observer080, pinned080, pinned0730, pinned0726, pinned0724, pinned0723, tileAttachArgv0711, tileAttachArgv0710, tileAttachArgv079, tileAttachArgv078].some((make) => {
     const earlier = make(tmux, server, session, readOnly);
     return earlier.length === kept.length && earlier.every((word, i) => word === kept[i]);
   });
@@ -107,13 +142,13 @@ export function earlierTileAttachment(kept: readonly string[], current: readonly
 // Herdr is a UTF-8 terminal even when its tile has no locale. Each attaching client must request UTF-8.
 export function pinnedTileAttachArgv(
   tmux: string, server: readonly string[], session: string,
-  retrySeconds = 30,
+  retrySeconds = 30, nodeId?: string,
 ): string[] {
-  return makePinnedTileAttachArgv(tmux, server, session, retrySeconds, true, true);
+  return bindTileToNode(makePinnedTileAttachArgv(tmux, server, session, retrySeconds, true, true, true), nodeId);
 }
 
 function makePinnedTileAttachArgv(
-  tmux: string, server: readonly string[], session: string, retrySeconds: number, followResizes: boolean, waitForSeat = false,
+  tmux: string, server: readonly string[], session: string, retrySeconds: number, followResizes: boolean, waitForSeat = false, ownedGiveback = false,
 ): string[] {
   const w = SEAT_PIN_WIDTH_OPTION;
   const h = SEAT_PIN_HEIGHT_OPTION;
@@ -135,6 +170,12 @@ function makePinnedTileAttachArgv(
     String.raw`#{?hook_client,\$(\"$1\" -S \"#{socket_path}\" display-message -c \"#{hook_client}\" -p \"#{l:#{${format}}}\" 2>/dev/null),#{${format}}}`;
   const fit = resize(focused("client_width"), focused("client_height"));
   const restore = (followResizes ? forget + " ; " : "") + resize(own(w), own(h));
+  const givebackGuard = ownedGiveback ? [
+    '[ "$pin_owned" = 1 ] || return 0; pin_owned=;',
+    'current=$("$@" display-message -p -t "${snapshot#* }:" "#{pid} #{session_id}" 2>/dev/null) || return 0;',
+    '[ "$current" = "$snapshot" ] || return 0;',
+    '[ -z "$node" ] || [ "$("$@" show-environment -t "${snapshot#* }" OPENRIG_NODE_ID 2>/dev/null)" = "$node" ] || return 0; ',
+  ].join(" ") : "";
   // No apostrophes or control characters in the script: Herdr also stores this
   // argv as its restart command. All external values stay positional arguments; the hooks' quote comes from printf.
   const script = [
@@ -161,7 +202,9 @@ function makePinnedTileAttachArgv(
     '}; };',
     // giveback <tmux and server args...>: the seat's recorded size back, under the hooks' guard. Each value is read with a
     // letter before it, so an empty one can't shift the rest.
-    `giveback() { "$@" display-message -p -t "\${snapshot#* }:" "#{window_id} #{window-size} w#{${w}} h#{${h}} p#{${WINDOW_SIZE_PRIOR_OPTION}}" 2>/dev/null | {`,
+    // Once an attach ends, cleanup no longer owns a pin. Also reject a server/session-ID reuse
+    // while an attach is ending, before reading or restoring any recorded dimensions.
+    `giveback() { ${givebackGuard}"$@" display-message -p -t "\${snapshot#* }:" "#{window_id} #{window-size} w#{${w}} h#{${h}} p#{${WINDOW_SIZE_PRIOR_OPTION}}" 2>/dev/null | {`,
     'read -r gid gws gw gh gp || exit 0;',
     '[ "$gws" = manual ] && [ "$gw" != w ] && [ "$gp" = p ] && "$@" resize-window -t "$gid" -x "${gw#w}" -y "${gh#h}" 2>/dev/null; }; };',
     ...(waitForSeat ? [
@@ -184,9 +227,9 @@ function makePinnedTileAttachArgv(
     'case "$node" in OPENRIG_NODE_ID=?*) ;; *) node=;; esac;',
     'if [ -z "$node" ]; then',
     'printf "%s\\n" "No managed identity for $target; reopen this view after replacement.";',
-    'pin "${snapshot#* }:" "$@"; "$@" -u attach -t "${snapshot#* }"; status=$?; giveback "$@"; exit $status; fi;',
+    `${ownedGiveback ? "pin_owned=1; " : ""}pin "\${snapshot#* }:" "$@"; "$@" -u attach -t "\${snapshot#* }"; status=$?; giveback "$@"; exit $status; fi;`,
     'while :; do',
-    'pin "${snapshot#* }:" "$@"; "$@" -u attach -t "${snapshot#* }"; giveback "$@";',
+    `${ownedGiveback ? "pin_owned=1; " : ""}pin "\${snapshot#* }:" "$@"; "$@" -u attach -t "\${snapshot#* }"; giveback "$@";`,
     ...(waitForSeat ? ['backoff=1; same=0;', 'while :; do'] : [`left=${retrySeconds}; same=0;`, 'while [ "$left" -gt 0 ]; do']),
     waitForSeat ? seatProbe("next") : 'next=$("$@" -u display-message -p -t "=$target:" "#{pid} #{session_id}:#{session_name}" 2>/dev/null) || next=;',
     'if [ "${next#*:}" = "$target" ]; then next=${next%%:*}; else next=; fi;',

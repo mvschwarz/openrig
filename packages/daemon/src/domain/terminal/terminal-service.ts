@@ -1,5 +1,5 @@
 import type { ScopeViewError } from "./scope-task-terminal-view.js";
-import { pinnedTileAttachArgv, tileAttachArgv } from "./tile-attach.js";
+import { pinnedTileAttachArgv, tileAttachArgv, tileAttachmentNodeId } from "./tile-attach.js";
 import { shellQuote } from "../../adapters/shell-quote.js";
 import { parseTmuxViewerProof, TMUX_VIEWER_PROOF_OPTION, tmuxViewerCloseArgs, TMUX_VIEWER_OPTION_SNAPSHOT, TMUX_VIEWER_KEPT } from "./tmux-viewer-guard.js";
 import type { ViewerKey, ViewerResult } from "./herdr-viewer.js";
@@ -250,6 +250,8 @@ export interface TerminalServiceDeps {
   resolveHost(id: string): HostEntry | null;
   /** Local liveness refine — has-session for a local tmux session; remote members are not probed here. */
   hasSession(tmuxSession: string): Promise<boolean> | boolean;
+  /** Resolve a saved local member's current registered node before persisting its restart command. */
+  resolveLocalNodeId?(tmuxSession: string): Promise<string | null> | string | null;
   /**
    * The tmux executable the daemon itself resolves, for local pane commands (#707). Only an
    * absolute path is used; anything else, or no resolver, keeps the bare `tmux` token.
@@ -1048,8 +1050,9 @@ export class TerminalService {
   private viewerPane(pane: import("./terminal-provider.js").ComposedPane, provider: TileProvider) {
     const original = pane.attachArgv;
     if (!original) return pane;
-    const attachArgv = provider.pinsWritableSeats ? pinnedTileAttachArgv(original[5]!, original.slice(6), original[4]!)
-      : tileAttachArgv(original[5]!, original.slice(6), original[4]!, false);
+    const nodeId = tileAttachmentNodeId(original);
+    const attachArgv = provider.pinsWritableSeats ? pinnedTileAttachArgv(original[5]!, original.slice(6), original[4]!, undefined, nodeId)
+      : tileAttachArgv(original[5]!, original.slice(6), original[4]!, false, undefined, undefined, nodeId);
     return { ...pane, readOnly: false, attachArgv, paneCommand: attachArgv.map(shellQuote).join(" ") };
   }
 
@@ -1272,7 +1275,9 @@ export class TerminalService {
     const out: ViewMemberInput[] = [];
     for (const m of members) {
       if (m.host === null && m.tmuxSession) {
-        out.push({ ...m, alive: await this.deps.hasSession(m.tmuxSession) });
+        const alive = await this.deps.hasSession(m.tmuxSession);
+        const nodeId = m.nodeId ?? (alive ? await this.deps.resolveLocalNodeId?.(m.tmuxSession) : null);
+        out.push({ ...m, ...(nodeId ? { nodeId } : {}), alive });
       } else {
         out.push(m);
       }

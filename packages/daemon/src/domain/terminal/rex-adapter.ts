@@ -11,6 +11,7 @@ import type {
 import { REQUEST_TIMEOUT_MS, RexError, type RexProbeResult, type RexTransport } from "./rex-transport.js";
 import { buildRexGrid, REX_LABEL_LIMIT, rexLabel } from "./rex-layout.js";
 import { namedTabLabel, planTileLabels } from "./tile-layout.js";
+import { tileAttachmentNodeId } from "./tile-attach.js";
 import { readClients, type Client } from "./herdr-live-workspace.js";
 import { REX_TILE_SHELL, rexTileDir, rexTileOwner, rexTrustRule, writeRexTileFile } from "./rex-tile-files.js";
 
@@ -131,7 +132,7 @@ type Processes = { clients: Map<string, Client>; table: Map<string, { ppid: stri
  */
 function tileLive(owner: number | null, pane: ComposedPane, { clients, table }: Processes): boolean {
   const argv = pane.attachArgv;
-  if (owner === null || !argv || argv[3] !== "openrig-tile") return false;
+  if (owner === null || !argv || (argv[3] !== "openrig-tile" && !tileAttachmentNodeId(argv))) return false;
   const pid = String(owner);
   if (pane.readOnly) return table.get(pid)?.args.endsWith(` ${argv.slice(3).join(" ")}`) ?? false;
   return [...clients].some(([client, { session, readOnly }]) =>

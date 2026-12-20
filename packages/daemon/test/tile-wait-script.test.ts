@@ -6,6 +6,117 @@ import { promisify } from "node:util";
 import { expect, it } from "vitest";
 import { pinnedTileAttachArgv, tileAttachArgv } from "../src/domain/terminal/tile-attach.js";
 
+it.each([false, true])("a restored bound tile waits for missing managed metadata, then shows only its intended node (observer %s)", async observer => {
+  const dir = mkdtempSync(path.join(tmpdir(), "tile-known-node-"));
+  let child: ReturnType<typeof execFile> | undefined;
+  try {
+    const provider = path.join(dir, "tmux"), count = path.join(dir, "count"), visible = path.join(dir, "visible");
+    writeFileSync(provider, `#!/bin/sh
+case "$*" in *'#{pid} #{session_id}:#{session_name}'*) echo '123 $1:seat'; exit 0;; esac
+if [ "$1" = show-environment ]; then
+  n=0; [ ! -f "${count}" ] || read -r n < "${count}"; n=$((n + 1)); echo "$n" > "${count}"
+  case "$n" in 1) exit 1;; 2) echo -OPENRIG_NODE_ID; exit 0;; 3) echo OPENRIG_NODE_ID=; exit 0;; esac
+  echo OPENRIG_NODE_ID=intended-node; exit 0
+fi
+case "$*" in *attach*|*capture-pane*)
+  read -r n < "${count}"; [ "$n" -gt 3 ] || exit 99
+  echo visible > "${visible}"; printf '123 1\\nOPENRIG_NODE_ID=intended-node\\nintended output\\n'; exit 0;;
+esac
+exit 1
+`, { mode: 0o755 });
+    const argv = observer ? tileAttachArgv(provider, [], "seat", true, 1, 30, "intended-node")
+      : pinnedTileAttachArgv(provider, [], "seat", 1, "intended-node");
+    const execution = promisify(execFile)(argv[0]!, argv.slice(1), { timeout: 8000 }); child = execution.child;
+    const completed = execution.then(() => "closed", () => "failed");
+    await expect.poll(() => { try { return readFileSync(visible, "utf8").trim(); } catch { return ""; } }, { timeout: 5000 }).toBe("visible");
+    child.kill("SIGTERM"); expect(await completed).toBe("closed");
+  } finally { child?.kill("SIGKILL"); rmSync(dir, { recursive: true, force: true }); }
+}, 10000);
+
+it.each([false, true].flatMap(observer => [false, true].map(late => ({ observer, late }))))(
+  "a restored tile rejects a foreign first node before output or input (observer $observer, late $late)", async ({ observer, late }) => {
+    const dir = mkdtempSync(path.join(tmpdir(), "tile-first-node-"));
+    try {
+      const provider = path.join(dir, "tmux"), touched = path.join(dir, "foreign"), count = path.join(dir, "count");
+      writeFileSync(provider, `#!/bin/sh
+case "$*" in *'#{pid} #{session_id}:#{session_name}'*)
+  n=0; [ ! -f "${count}" ] || read -r n < "${count}"; n=$((n + 1)); echo "$n" > "${count}"
+  [ "$n" -gt ${late ? 3 : 0} ] || exit 1
+  echo '123 $1:seat'; exit 0;;
+esac
+[ "$1" != show-environment ] || { echo OPENRIG_NODE_ID=foreign-node; exit 0; }
+case "$*" in *attach*|*capture-pane*|*resize-window*|*set-hook*) echo touched > "${touched}"; exit 126;; esac
+exit 1
+`, { mode: 0o755 });
+      writeFileSync(path.join(dir, "sleep"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      const argv = observer ? tileAttachArgv(provider, [], "seat", true, 1, 30, "intended-node")
+        : pinnedTileAttachArgv(provider, [], "seat", 1, "intended-node");
+      await expect(promisify(execFile)(argv[0]!, argv.slice(1), { timeout: 3000,
+        env: { ...process.env, PATH: `${dir}:${process.env.PATH}` } })).rejects.toMatchObject({ code: 1 });
+      expect(() => readFileSync(touched)).toThrow();
+      expect(Number(readFileSync(count, "utf8"))).toBe(late ? 4 : 1);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  },
+);
+
+it("closing a detached waiting tile cannot give back a foreign pin after server/session-id reuse", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "tile-giveback-owner-"));
+  let child: ReturnType<typeof execFile> | undefined;
+  try {
+    const provider = path.join(dir, "tmux"), detached = path.join(dir, "detached"), waiting = path.join(dir, "waiting");
+    const reused = path.join(dir, "reused"), writes = path.join(dir, "writes");
+    writeFileSync(provider, `#!/bin/sh
+case "$*" in *'#{pid} #{session_id}:#{session_name}'*)
+  [ ! -f "${detached}" ] || { echo waiting > "${waiting}"; exit 1; }
+  echo '123 $1:seat'; exit 0;;
+*'#{pid} #{session_id}'*) [ ! -f "${reused}" ] && echo '123 $1' || echo '456 $1'; exit 0;;
+esac
+[ "$1" != show-environment ] || { echo OPENRIG_NODE_ID=intended-node; exit 0; }
+case "$*" in *attach*) echo detached > "${detached}"; exit 0;;
+*'#{window_id} #{window-size}'*)
+  [ ! -f "${reused}" ] && echo '@original manual w80 h24 p' || echo '@foreign manual w80 h24 p'; exit 0;;
+*resize-window*) echo "$*" >> "${writes}"; exit 0;;
+esac
+exit 1
+`, { mode: 0o755 });
+    const argv = pinnedTileAttachArgv(provider, [], "seat", 1, "intended-node");
+    const execution = promisify(execFile)(argv[0]!, argv.slice(1), { timeout: 5000 }); child = execution.child;
+    const completed = execution.then(() => "closed", () => "failed");
+    await expect.poll(() => { try { return readFileSync(waiting, "utf8").trim(); } catch { return ""; } }).toBe("waiting");
+    // The original attach has ended and given its pin back. A different server now reuses $1.
+    expect(readFileSync(writes, "utf8")).toContain("@original");
+    writeFileSync(reused, "reused\n"); child.kill("SIGTERM");
+    expect(await completed).toBe("closed");
+    expect(readFileSync(writes, "utf8")).not.toContain("@foreign");
+  } finally { child?.kill("SIGKILL"); rmSync(dir, { recursive: true, force: true }); }
+});
+
+it.each([false, true])("an ending attachment gives back only its original server's pin (foreign server %s)", async foreign => {
+  const dir = mkdtempSync(path.join(tmpdir(), "tile-active-pin-"));
+  let child: ReturnType<typeof execFile> | undefined;
+  try {
+    const provider = path.join(dir, "tmux"), active = path.join(dir, "active"), reused = path.join(dir, "reused"), writes = path.join(dir, "writes");
+    writeFileSync(writes, "");
+    writeFileSync(provider, `#!/bin/sh
+case "$*" in *'#{pid} #{session_id}:#{session_name}'*) echo '123 $1:seat'; exit 0;;
+*'#{pid} #{session_id}'*) [ ! -f "${reused}" ] && echo '123 $1' || echo '456 $1'; exit 0;; esac
+[ "$1" != show-environment ] || { echo OPENRIG_NODE_ID=intended-node; exit 0; }
+case "$*" in *attach*) echo active > "${active}"; /bin/sleep 1; exit 0;;
+*'#{window_id} #{window-size}'*) echo '@original manual w80 h24 p'; exit 0;;
+*resize-window*) echo "$*" >> "${writes}"; exit 0;; esac
+exit 1
+`, { mode: 0o755 });
+    const argv = pinnedTileAttachArgv(provider, [], "seat", 1, "intended-node");
+    const execution = promisify(execFile)(argv[0]!, argv.slice(1), { timeout: 5000 }); child = execution.child;
+    const completed = execution.then(() => "closed", () => "failed");
+    await expect.poll(() => { try { return readFileSync(active, "utf8").trim(); } catch { return ""; } }).toBe("active");
+    if (foreign) writeFileSync(reused, "reused\n");
+    child.kill("SIGTERM"); expect(await completed).toBe("closed");
+    if (foreign) expect(readFileSync(writes, "utf8")).toBe("");
+    else expect(readFileSync(writes, "utf8")).toContain("resize-window -t @original -x 80 -y 24");
+  } finally { child?.kill("SIGKILL"); rmSync(dir, { recursive: true, force: true }); }
+});
+
 // Run the actual generated POSIX shell, with a scripted tmux boundary. This is not native tmux/Herdr proof.
 it.each([
   { observer: false, legacy: false }, { observer: true, legacy: false },

@@ -392,5 +392,12 @@ describe("viewers kept from an earlier release", () => {
     expect(await f.viewer().lookup(key, f.target)).toMatchObject({ ok: false, code: "viewer_unconfirmed" });
     expect(await f.viewer().ensure(key, f.target)).toMatchObject({ ok: false, code: "viewer_unconfirmed" });
     expect(stored()).toEqual(before);
+    // A daemon which cannot recognise this command must refuse even after the pane is gone.
+    // Absence alone cannot turn unknown future/edited provenance into an owned attachment.
+    f.lose(false);
+    const callsBefore = f.calls.length;
+    expect(await f.viewer().ensure(key, f.target)).toMatchObject({ ok: false, code: "viewer_unconfirmed" });
+    expect(stored()).toEqual(before);
+    expect(f.calls.slice(callsBefore).some(call => call[0] === "pane" || call[1] === "create")).toBe(false);
   });
 });
