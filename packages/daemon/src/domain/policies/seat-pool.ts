@@ -244,22 +244,34 @@ export function seatPoolDispatchWindow(
 }
 
 /**
- * The pending rows to the model the pool owns whatever its capacity now: the pool's by its tag matching (every row to the
- * model with no `dispatch_tag`), while the pool is not draining and has a live agent (phase `live`, its session running).
- * Such a pool moves the row once an agent frees up or it can add one, so the model seat, which can't take it, is not
- * reminded of it. A row the model has claimed is no longer pending and is not here. Under `drain`, or with no live agent
- * (only agents being added, draining, drained or not running), none is: the row is the model's again. Pure, as the plan.
+ * The pending rows to the model the pool owns whatever its capacity now, so the model seat, which can't take them, is
+ * not reminded of them: the rows its tag selects (every row to the model with no `dispatch_tag`), while the pool is not
+ * draining and has a live agent within `max` (phase `live`, its session running, not above `max`). Such a pool waits for
+ * an agent to free up or for room to add one, and moves the row then. A row the pool could already have moved is the
+ * model's again: oldest first, as the plan hands rows out, a row past `dispatch_after_s` plus `evaluationSeconds` (the
+ * job's next scheduled evaluation) that one of the agents free for at least `evaluationSeconds` would have taken (its
+ * guard vetoed it, say). A row whose waiting time can't be read never moves and is not owned. A row the model claimed is
+ * no longer pending and is not here. Under `drain`, or with no live agent within `max`, none is owned. Pure, as the plan.
  */
 export function seatPoolOwnedRows(
-  spec: Pick<SeatPoolPlanSpec, "drain" | "dispatchTag">,
+  spec: Pick<SeatPoolPlanSpec, "drain" | "dispatchTag" | "max" | "dispatchAfterSeconds">,
   state: Pick<SeatPoolPlanState, "modelSession" | "agents" | "pending">,
+  evaluationSeconds: number,
+  nowMs: number,
 ): Set<string> {
   const owned = new Set<string>();
-  if (spec.drain || !state.agents.some(isLive)) return owned;
-  for (const row of state.pending) {
-    if (row.destination === state.modelSession && (spec.dispatchTag === null || row.tags.includes(spec.dispatchTag))) {
-      owned.add(row.qitemId);
-    }
+  if (spec.drain) return owned;
+  const aboveMax = seatPoolAboveMax(spec, state.agents);
+  if (!state.agents.some((agent) => isLive(agent) && !aboveMax.has(agent.slotNumber))) return owned;
+  // The agents a whole evaluation has seen free: the pool would have handed each of them a row that could move.
+  const missedBy = state.agents
+    .filter((agent) => canReceive(spec, aboveMax, agent) && elapsed(agent.idleSince, evaluationSeconds, nowMs)).length;
+  for (const [index, row] of poolRows(spec, state).entries()) {
+    const waitingSinceMs = Date.parse(row.waitingSince);
+    if (row.destination !== state.modelSession || !Number.isFinite(waitingSinceMs)) continue;
+    const windowEndMs = waitingSinceMs + (spec.dispatchAfterSeconds + evaluationSeconds) * 1000;
+    if (index < missedBy && nowMs >= windowEndMs) continue;
+    owned.add(row.qitemId);
   }
   return owned;
 }

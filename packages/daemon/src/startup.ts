@@ -3115,8 +3115,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
             // outside the index, the pass held the loop 5-6 s for a seat with 233 open rows. Preferred over the per-row read.
             recoveryOwnedAmong: (qitemIds) =>
               queueRecoveryOwnedAmong(db, qitemIds, (qitemId) => queueRepoInstance.getById(qitemId, { waiting: false })),
-            // #4502: a row an armed seat pool is about to move is the pool's while inside its dispatch window. An unarmed
-            // pool's job moves nothing, so it has no window.
+            // #4502: a row an armed seat pool is about to move is the pool's while inside its dispatch window, or while the
+            // pool has a live agent and owns the row by its tag. An unarmed pool's job moves nothing, so it has neither.
             ...(seatPoolArmed.armed
               ? { inPoolDispatchWindow: (sessionName: string, qitemIds: string[]) => readSeatPoolDispatchWindow(
                 { ...seatPoolReads, rigRepo, slots: seatPoolSlots, jobsRepo: watchdogJobsRepoInstance }, sessionName, qitemIds) }

@@ -86,8 +86,10 @@ export interface ParkedOwnerConsumerDeps {
     /** The same answer as recoveryOwnsWake for all of a seat's rows at once, the ids it owns: one read pass for the
      *  whole set instead of one per row. Preferred when present. */
     recoveryOwnedAmong?: (qitemIds: string[]) => ReadonlySet<string>;
-    /** #4502: the seat's rows inside the dispatch window of an active seat pool whose model the seat is: the pool acts on
-     *  them, so they are left out of the reminder. Without it, or when it throws, every row counts. */
+    /** #4502: the seat's rows an active seat pool whose model the seat is acts on: those inside its dispatch window and,
+     *  while the pool is not draining and has a live agent, those it owns by its tag whatever its capacity, unless a free
+     *  agent could already have taken them. They are left out of the reminder. Without it, or when it throws, every row
+     *  counts. */
     inPoolDispatchWindow?: (sessionName: string, qitemIds: string[]) => ReadonlySet<string>;
   };
   /** Optional attempt provenance; the transport still binds the actual recipient. */
@@ -545,7 +547,8 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
             const owned = deps.rows.recoveryOwnedAmong?.(stillOpen)
               ?? new Set(stillOpen.filter((id) => deps.rows.recoveryOwnsWake?.(id)));
             // #4502: a row the seat's pool is about to move stays the pool's while it is inside the pool's dispatch window, or
-            // while the pool has a live agent and the row is the pool's by its tag, whatever the pool's capacity now.
+            // while the pool has a live agent and the row is the pool's by its tag, whatever the pool's capacity now (the
+            // skip reads `pool-dispatch-window` in both cases).
             let pooled: ReadonlySet<string> = new Set();
             try {
               if (deps.rows.inPoolDispatchWindow && stillOpen.length > 0) pooled = deps.rows.inPoolDispatchWindow(seat.sessionName, stillOpen);
