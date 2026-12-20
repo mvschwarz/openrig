@@ -315,7 +315,7 @@ function handoverDeps(c: Context): ConstructorParameters<typeof SeatHandoverServ
     claudeProcessStartedAt: (sessionName: string) => observeClaudePaneStartedAt({ target: sessionName, tmux: c.get("tmuxAdapter" as never) as TmuxAdapter }),
     // Wire the predecessor-recap resolver so the successor boot packet fires
     // with a bounded from-record recap. Reuses the full ContextUsageStore from context (readAndNormalize
-    // = claude transcript_path; readCodexAndNormalize = codex rollout_path) + a resume-token lookup for
+    // = claude transcript_path; the observed Codex record path) + a resume-token lookup for
     // the codex thread id; parseJsonlExchanges is the resolver's default. Absent store → resolver omitted
     // (recap sections omitted honestly). Firing proven live in the money-proof e2e.
     predecessorRecapResolver: (() => {
@@ -329,10 +329,10 @@ function handoverDeps(c: Context): ConstructorParameters<typeof SeatHandoverServ
           const usage = store.readAndNormalize(sessionName);
           return { transcriptPath: usage.transcriptPath, sessionId: usage.sessionId ?? null };
         },
-        readCodexTranscriptPath: (args) => store.readCodexAndNormalize(args).transcriptPath,
+        readCodexTranscriptPath: ({ threadId, sessionName }) => store.readObservedCodexTranscriptPathForSession(threadId, sessionName),
         lookupResumeToken: (nodeId, sessionName) => {
           const row = db
-            .prepare("SELECT resume_token FROM sessions WHERE node_id = ? AND session_name = ? ORDER BY id DESC LIMIT 1")
+            .prepare("SELECT resume_token FROM sessions WHERE node_id = ? AND session_name = ? ORDER BY rowid DESC LIMIT 1")
             .get(nodeId, sessionName) as { resume_token: string | null } | undefined;
           return row?.resume_token ?? null;
         },

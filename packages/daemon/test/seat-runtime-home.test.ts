@@ -163,6 +163,13 @@ describe("the running Codex observation home", () => {
       observe: async () => { throw new Error("must not probe"); }, readHome: async () => { throw new Error("must not read"); },
     })).toEqual({ kind: "home", home: "/next-launch" });
   });
+
+  it("returns unknown for an unregistered session instead of selecting the daemon's default", async () => {
+    const d = running();
+    expect(await codexObservationHomeForSession(d, "not-registered@rig", {
+      observe: async () => { throw new Error("must not probe"); }, readHome: async () => { throw new Error("must not read"); },
+    })).toEqual({ kind: "unknown" });
+  });
 });
 
 

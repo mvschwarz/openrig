@@ -158,7 +158,8 @@ export async function codexObservationHomeForSession(db: Database.Database, sess
       WHERE s.session_name = ? ORDER BY s.rowid DESC LIMIT 1`).get(sessionName) as
       { id: string; node_id: string; status: string; tmux_pane: string | null; tmux_session: string | null } | undefined;
     const before = current();
-    if (!before || ["exited", "superseded", "detached"].includes(before.status)) return { kind: "home", home: seatRuntimeHomeBySession(db, sessionName, "codex") };
+    if (!before) return { kind: "unknown" };
+    if (["exited", "superseded", "detached"].includes(before.status)) return { kind: "home", home: seatRuntimeHomeBySession(db, sessionName, "codex") };
     const target = before.tmux_pane ?? before.tmux_session;
     if (!target || before.tmux_session !== sessionName) return { kind: "unknown" };
     const first = await io.observe(target);
