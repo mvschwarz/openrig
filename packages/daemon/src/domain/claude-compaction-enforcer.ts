@@ -504,6 +504,8 @@ export function buildPostCompactRestorePrompt(input: {
         : "restored from packet at <path>; resumed at step <X>";
   pieces.push(`Load/read the claude-compaction-restore skill, follow ${followed}${reads.length > 0 ? `, ${reads.join(" and ")}` : ""}, then reply with: ${acknowledgement}.`);
   pieces.push(`During this restore, read ${path.join(input.openrigHome, "plugins", "openrig-core", "skills", "refocusing", "SKILL.md")} and consume the current topology and work traces delivered with this restore request, if present; do not rerun Python just to duplicate a delivered trace. Missing trace delivery is a named gap. Read required notes and full sources with the native file-read tool; a pointer, compact summary or truncated extract is not a full source read. Name any missing source, the current user outcome, and your next action from the files you actually read, not from the compact summary.`);
+  // The refocus delivered with this request opens with the seat's project install and current workflow packet (refocus.cjs).
+  pieces.push("That delivery opens with a short summary of your selected project's install and your current workflow packet, or says plainly that there is none or that it is ambiguous: take your goal and owed next step from it, and expand it with the commands it names. If it did not arrive, name that gap too.");
   return pieces.join("\n");
 }
 
@@ -829,12 +831,16 @@ function sameDecision(a: LiveConversationEpisode["decision"], b: LiveConversatio
   return a.reason === b.reason && a.deadlineAt === b.deadlineAt && a.activity?.at === b.activity?.at
     && a.activity?.sender === b.activity?.sender && a.activity?.route === b.activity?.route;
 }
+/** A recorded time the state can show: a number that is a valid date. */
+function isRecordedTime(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(new Date(value).getTime());
+}
 /** A recorded decision only in the shape this daemon writes; anything else is read as none. */
 function readLiveConversationDecision(value: unknown): LiveConversationEpisode["decision"] {
   const d = value as { reason?: unknown; deadlineAt?: unknown; activity?: { at?: unknown; sender?: unknown; route?: unknown } | null } | null;
-  if (!d || typeof d.reason !== "string" || !LIVE_CONVERSATION_REASONS.has(d.reason) || typeof d.deadlineAt !== "number") return undefined;
+  if (!d || typeof d.reason !== "string" || !LIVE_CONVERSATION_REASONS.has(d.reason) || !isRecordedTime(d.deadlineAt)) return undefined;
   const a = d.activity;
-  const activity = a && typeof a.at === "number" && typeof a.sender === "string" && typeof a.route === "string" && LIVE_CONVERSATION_ROUTES.has(a.route)
+  const activity = a && isRecordedTime(a.at) && typeof a.sender === "string" && typeof a.route === "string" && LIVE_CONVERSATION_ROUTES.has(a.route)
     ? { at: a.at, sender: a.sender, route: a.route as ConversationActivity["route"] } : null;
   if (a && !activity) return undefined;
   return { reason: d.reason as "live_conversation_delayed" | "live_conversation_delay_expired", deadlineAt: d.deadlineAt, activity };
@@ -2000,9 +2006,11 @@ export class ClaudeCompactionEnforcer {
       if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return;
     }
     const occupantGeneration = recorded?.occupantGeneration, dueSince = recorded?.dueSince;
-    if (recorded?.session === session && typeof occupantGeneration === "string" && typeof dueSince === "number"
-      && Number.isFinite(dueSince) && dueSince <= this.now()) {
-      this.liveConversation.set(session, { dueSince, occupantGeneration, saved: true, retained: true, decision: readLiveConversationDecision(recorded.decision) });
+    // A recorded decision this daemon can't read back (a time that isn't a date included) leaves the record unreadable.
+    const decision = readLiveConversationDecision(recorded?.decision);
+    if (recorded?.session === session && typeof occupantGeneration === "string" && isRecordedTime(dueSince) && dueSince <= this.now()
+      && (recorded.decision == null || decision !== undefined)) {
+      this.liveConversation.set(session, { dueSince, occupantGeneration, saved: true, retained: true, decision });
     } else {
       this.liveConversationUnreadable.add(session);
     }
@@ -3041,6 +3049,20 @@ export class ClaudeCompactionEnforcer {
     }
     if (ended) this.noticeDebtEnded({ sessionName: session, reason: noticeReason, attemptId: ended });
     return this.getPreparationState(session);
+  }
+
+  /** This latch only describes threshold deduplication, not whether all other gates permit a run. */
+  getAutomaticThresholdLatch(session: string): boolean {
+    return this.triggeredAboveThreshold.has(session);
+  }
+
+  /** Re-arm threshold deduplication without bypassing cooldowns or an owed restore. */
+  rearmAutomaticThreshold(session: string): boolean {
+    if (this.pendingPostCompactRestore.has(session)) return false;
+    const attempt = this.pendingPreCompactPrep.get(session);
+    if (attempt && attempt.status !== "stopped") return false;
+    this.triggeredAboveThreshold.delete(session);
+    return true;
   }
 
   getPreparationState(session: string): PreparationState | null {

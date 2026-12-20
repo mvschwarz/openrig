@@ -12,14 +12,14 @@ import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
 import { conversationIssuedAddress, issuedReturnAddress, isConversationKeyTag } from "../domain/return-route.js";
 import { fromLocalClient, requireSenderIdentity } from "./require-sender-identity.js";
 import { OPENRIG_HOME } from "../openrig-compat.js";
-import { thisMachineName } from "../domain/hosts/machine-name.js";
+import { thisMachineDisplayName, thisMachineName } from "../domain/hosts/machine-name.js";
 import type { SettingsStore } from "../domain/user-settings/settings-store.js";
 
 /** A local seat's connections to a remote hub (`rig network`). Reads list every binding with its state and last contact,
  *  and the account enrollments; tokens and keys are accepted and never returned. Writes are gated like the hosts routes:
  *  enforced when an operator bearer is configured, passed through on a loopback or tailnet-trusted daemon. */
 export function networkRoutes(opts?: { bearerToken?: string | null; home?: string; accountFetch?: AccountFetch; selfHostId?: () => string | null; accountTimeoutMs?: number;
-  hubConnect?: HubConnect; hostname?: () => string }): Hono {
+  hubConnect?: HubConnect; hostname?: () => string; osDisplayName?: () => Promise<string | null> }): Hono {
   const router = new Hono();
   const requireAuth = authBearerTokenMiddleware({ expectedToken: opts?.bearerToken ?? null });
   router.use("/bindings", async (c, next) => (c.req.method === "GET" ? next() : requireAuth(c, next)));
@@ -39,6 +39,10 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
       setting: () => (c.get("settingsStore" as never) as SettingsStore | undefined)?.resolveOne("host.name"),
       rigNames: () => (c.get("rigRepo" as never) as RigRepository | undefined)?.listUnarchivedRigNames() ?? [],
       hostname: opts?.hostname,
+    }),
+    displayName: () => thisMachineDisplayName({
+      setting: () => (c.get("settingsStore" as never) as SettingsStore | undefined)?.resolveOne("host.name"),
+      osName: opts?.osDisplayName,
     }) });
   const refused = (c: Context, error: unknown) => {
     if (error instanceof NetworkBindingError) return c.json({ error: error.code, message: error.message }, error.status);

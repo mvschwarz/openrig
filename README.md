@@ -4,7 +4,7 @@
 
 A harness wraps a model. A rig wraps your harnesses. Define your agent team in YAML, boot it with one command. Claude Code and Codex in the same rig, managed as one system.
 
-OpenRig is open-source software for building and running your own network of agents. It turns AI coding agents from a pile of terminal sessions into a persistent, organized team. Talk to a lead agent about the outcome you want; it can coordinate specialists across teams and bring you results and decisions that need your attention. Start with a repository and one useful change, then keep the team's work and context at the same addresses.
+OpenRig is open-source software for building and running your own team of agents. It turns AI coding agents from a pile of terminal sessions into a persistent, organized team. Talk to a lead agent about the outcome you want; it can coordinate specialists across teams and bring you results and decisions that need your attention. Start with a repository and one useful change, and your team keeps its work and context from one day to the next.
 
 It's the open-source system behind my AI civilization experiments.
 
@@ -12,13 +12,64 @@ It's the open-source system behind my AI civilization experiments.
 
 ## See it running
 
+When OpenRig starts, it serves **Studio**, a web page on your own computer. That's where you see your agents and drop down to any of them, answer what they need from you in **Needs you**, and read **the Press**, your team's posts and front page about its work.
+
+`rig daemon start` prints Studio's address (`http://127.0.0.1:<port>`), and `rig ui open` opens it in your browser. The terminal dashboard (`rig tui`) is still there too.
+
+### What you do in Studio
+
+Studio comes with OpenRig and is on by default. It needs no separate install or account.
+
+**Home** is where the Press and anything waiting on you appear. **The Press** holds your team's posts, a journal for each workstream and a morning front page. Each post and front page is written by one of your agents, on its Claude or Codex account.
+
+![Studio's home page, showing the Press front page](assets/ui/screenshots/studio-home.png)
+*Studio's home, with the team's front page from the Press.*
+
+**Needs you** holds your team's questions and any permission prompt an agent is waiting at. Answer there, or answer a prompt in that agent's terminal.
+
+![Studio's Needs you page, showing one question from the team](assets/ui/screenshots/studio-needs-you.png)
+*Needs you, with a question from the team waiting for your answer.*
+
+**Work** shows each mission: your intent, the plan, what was delivered and who is on it. When you give OpenRig a goal for ongoing work, its agents record it as a mission.
+
+![Studio's Work page, showing one mission](assets/ui/screenshots/studio-work.png)
+*Work, showing a mission.*
+
+**Each agent has its own page**, with its terminal.
+
+![An agent's page in Studio, showing its terminal](assets/ui/screenshots/studio-agent.png)
+*An agent's page, with its terminal.*
+
+**Files, Writing and Terminal** are the apps Studio comes with. Files opens your teams' folders, and when work is done, your team's lead gives you the result as a link that opens there. Writing is for documents you write and keep in Studio, with their version history. Terminal's Shell tab is a shell on your computer (it needs `ttyd`).
+
+![Studio's Files app, showing a file from the team's folder](assets/ui/screenshots/studio-files.png)
+*Files, showing a file from the team's folder.*
+
+**Sign-ins** is where you sign this computer's agents in to Claude, Codex, GitHub, Vercel and Tailscale, and connect 1Password. Signing in to Claude and Codex needs Python 3, and GitHub's sign-in needs `gh`.
+
+Studio listens only on your computer and has no sign-in. To use it from another machine, forward its port over SSH or put Tailscale Serve in front of it; [Local Studio](docs/reference/studio-local-install.md) says who can use it then. To turn the web UI off, run `rig config set ui.enabled false` and restart the daemon.
+
+To have OpenRig start by itself when you log in or your computer starts, run the daemon under systemd or launchd: [Run the daemon under a supervisor](docs/reference/getting-started.md#run-the-daemon-under-a-supervisor) has a unit file and a plist to install.
+
+### The terminal dashboard
+
 ![The OpenRig TUI: the build rig as a graph, then as a table of seats with runtime, model, context and state, then one seat in detail (real recording, 10 seconds)](assets/readme/openrig-agents-working.gif)
 
-**Start here:** [the guided first-use path](docs/reference/quickstart.md): install, talk to OpenRig's operator, then choose a team for your first useful change.
+New here? The [quickstart](docs/reference/quickstart.md) takes you from install to a team at work.
 
 Not setting this up today? Get the next walkthrough and occasional OpenRig updates → https://openrig.dev/follow
 
 ## Install and first run
+
+**In three commands:** install OpenRig, set it up, and start a team in your project folder.
+
+```sh
+npm install -g @openrig/cli
+rig setup
+rig up starter --cwd .
+```
+
+`rig setup` checks that Claude Code and Codex are installed and signed in, and says what to fix (for Codex, `codex login`); run it again after a fix. Its output also has steps for an installing agent, which you can skip. `starter` is a builder and a reviewer, and as shipped it uses both Claude Code and Codex; with only one of them, run `rig daemon start` and ask the Operator, OpenRig's own agent, to adapt the team. Then open Studio with `rig ui open`. The first time the Codex reviewer runs a `rig` command, Codex asks you to approve it in that agent's terminal, and Studio shows the agent under Needs a look until you do. The [quickstart](docs/reference/quickstart.md) walks through each step, and the sections below cover letting your coding agent set it up for you.
 
 **Let your coding agent set it up.** First check `node --version`. The command below needs Node.js 22 (22.14.0 or
 newer) or 24 and the `npx` that comes with it. Then, in your project folder, add OpenRig's `rigs` skill to the agent
@@ -26,14 +77,14 @@ you use:
 
 ```sh
 # Claude Code
-npx skills add https://github.com/mvschwarz/openrig/tree/v0.7.32/skills/rigs --skill rigs --agent claude-code
+npx skills add https://github.com/mvschwarz/openrig/tree/v0.8.0/skills/rigs --skill rigs --agent claude-code
 # Codex
-npx skills add https://github.com/mvschwarz/openrig/tree/v0.7.32/skills/rigs --skill rigs --agent codex
+npx skills add https://github.com/mvschwarz/openrig/tree/v0.8.0/skills/rigs --skill rigs --agent codex
 # OMP (Oh My Pi): the pi target installs to .agents/skills, which OMP reads
-npx skills add https://github.com/mvschwarz/openrig/tree/v0.7.32/skills/rigs --skill rigs --agent pi
+npx skills add https://github.com/mvschwarz/openrig/tree/v0.8.0/skills/rigs --skill rigs --agent pi
 ```
 
-**OMP:** this pin installs the shared skill only. The `v0.7.32` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
+**OMP:** this pin installs the shared skill only. The `v0.8.0` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
 but complete setup from OMP has not been verified. OMP isn't a kernel provider; Claude Code or Codex must still be
 signed in.
 
@@ -41,20 +92,20 @@ skills.sh may show **Snyk FAIL / HIGH with four issues**, followed by **Proceed 
 
 Then type `/rigs` in Claude Code, `$rigs` in Codex, or `/skill:rigs` in OMP (after `/reload-plugins` if OMP was already
 open), and say what you want built. The skill has your agent tell you what it will run and change before it does,
-install OpenRig, open the OpenRig view and pass your goal to OpenRig's operator. If Claude Code was already running
+install OpenRig, open the OpenRig view and pass your goal to OpenRig's Operator. If Claude Code was already running
 when you added the skill, type `/reload-skills` first, or start
 a new session: a session doesn't see a skills folder created after it started.
 
 **Agents: if you ran that command yourself, in the session that's running now,** your skill tool may not list the
 skill yet, and `/reload-skills` is the person's to type. Read the `SKILL.md` the command just wrote (it prints the
 folder, such as `~/project/.claude/skills/rigs`) with your file-read tool now, and follow it from there. It carries the
-install, the OpenRig view and the handoff to the operator, so adding it isn't the last setup step: it's the first.
+install, the OpenRig view and the handoff to the Operator, so adding it isn't the last setup step: it's the first.
 
 **Or install OpenRig directly, without installing the skill first.** Follow [Before you start](docs/reference/getting-started.md#before-you-start) first, including the Node.js instructions for a Mac where you aren't an administrator. In a terminal:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.32/scripts/install.sh | sh -s -- --dry-run
-curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.32/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.8.0/scripts/install.sh | sh -s -- --dry-run
+curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.8.0/scripts/install.sh | sh
 ```
 
 The first line shows the plan and changes nothing. The second installs the latest published OpenRig and runs setup. It checks both Claude Code and Codex; to set up only one provider, use [the step-by-step route](#install-it-yourself).
@@ -63,14 +114,14 @@ If setup reports that it isn't complete, follow the fixes for the provider you i
 
 If `npm install -g` reports `EACCES`, check the failed path in npm's error. Only if it is inside npm's global prefix (shown by `npm prefix -g`), follow [Before you start](docs/reference/getting-started.md#before-you-start) to install Node/npm for your own account, using nvm where described, then retry. For a cache path or another location, follow npm's error for that path; changing Node/npm may not fix it.
 
-**Before starting:** OpenRig also starts its operator and other kernel agents. Their default permissions allow work without asking at every step and can reach beyond your project. Review [the defaults and settings that change them](#what-openrig-changes-on-your-machine).
+**Before starting:** OpenRig also starts the Operator and other kernel agents. Their default permissions allow work without asking at every step and can reach beyond your project. Review [the defaults and settings that change them](#what-openrig-changes-on-your-machine).
 
 ```sh
 rig daemon start
 rig terminal open saved:kernel --window
 ```
 
-On a desktop, the last command requests a terminal window or tab with the OpenRig view and operator. If it cannot open one, follow the printed next step. Over SSH, no desktop window opens; use the connection and attachment command it prints. Tell the operator what you want to build.
+On a desktop, the last command requests a terminal window or tab with the OpenRig view and the Operator. If it cannot open one, follow the printed next step. Over SSH, no desktop window opens; use the connection and attachment command it prints. Tell the Operator what you want to build.
 
 Starting OpenRig also adds the `rigs` skill for Claude Code and Codex. In a new session, type `/rigs` in Claude Code or `$rigs` in Codex, or ask your agent for OpenRig.
 
@@ -111,11 +162,11 @@ Setting up Node.js on Linux, on a Mac where you aren't an administrator, or on W
 
 ### Install it yourself
 
-This runs OpenRig's install script from the `v0.7.32` release. It checks Node.js and npm, installs the latest published `@openrig/cli` with `npm install -g`, runs the Node.js and SQLite check, then runs `rig setup --dry-run` and `rig setup`. The first line prints that plan and changes nothing:
+This runs OpenRig's install script from the `v0.8.0` release. It checks Node.js and npm, installs the latest published `@openrig/cli` with `npm install -g`, runs the Node.js and SQLite check, then runs `rig setup --dry-run` and `rig setup`. The first line prints that plan and changes nothing:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.32/scripts/install.sh | sh -s -- --dry-run
-curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.32/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.8.0/scripts/install.sh | sh -s -- --dry-run
+curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.8.0/scripts/install.sh | sh
 ```
 
 If the last step isn't ready, the installer reports `INSTALLED, SETUP NOT COMPLETE` and points to the details from `rig setup` above. Follow that output and any reported Fix, then rerun `rig setup`; the CLI does not need reinstalling. If the only remaining failures are provider sign-ins, sign in to each selected provider as below and continue.
@@ -148,7 +199,7 @@ to an unused provider.
 
 ### Your agent opens OpenRig for you
 
-After installing, your agent opens the OpenRig TUI and the operator for you. To get back to them later, ask your
+After installing, your agent opens the OpenRig TUI and the Operator for you. To get back to them later, ask your
 agent for OpenRig or your agents in any words. After checking the selected login, it starts the daemon if it's stopped
 and opens the view:
 
@@ -159,13 +210,13 @@ rig terminal open saved:kernel --window
 
 `--window` opens a new terminal tab or window itself, or a space in your current
 Herdr session. Below 120 measured columns,
-the **operator** fills the first page; from 120, the dashboard and operator share
-it equally. The advisor has a separate tab or tmux window.
+the **Operator** fills the first page; from 120, the dashboard and the Operator share
+it equally. Your Advisor, the agent that helps you think through what you want, has a separate tab or tmux window.
 An installing agent can run it from its shell on the daemon's
 desktop; the person copies nothing. It uses Herdr when installed, otherwise
 the same layout in plain tmux, and preserves existing conversations. `rig tui`
 is the team dashboard. Installation is finished when you are talking to the
-operator; if you choose to talk later, that handoff remains pending.
+Operator; if you choose to talk later, that handoff remains pending.
 
 If setup stops, read the named step: missing tools and selected-provider logins
 need their specific setup action. A harness permission rule, sandbox or automatic
@@ -183,20 +234,20 @@ it has desktop access and says what it could not verify otherwise. Over headless
 SSH, it asks you to open a new terminal window or tab and gives the exact connection
 and attachment command for the current view. If you choose a manual attachment
 after a failure,
-ask the installing agent for the exact command using your current operator
+ask the installing agent for the exact command using your current Operator
 session; run that in a new terminal window.
 
-The kernel's operator helps you pick a first team. It asks what you want to build,
+The kernel's Operator helps you pick a first team. It asks what you want to build,
 recommends one of three, and fits it to the providers you have.
 
 | Team | Talk to | Agents and purpose |
 | --- | --- | --- |
 | `starter` | `dev-build@starter` | A Claude Code builder and Codex reviewer for one bounded change |
-| `workshop` | `orch-lead@workshop` | A lead, builder, QA and reviewer for ongoing work in one repository; a rig bundle the operator installs from its pinned listing |
+| `workshop` | `orch-lead@workshop` | A lead, builder, QA and reviewer for ongoing work in one repository; a rig bundle the Operator installs from its pinned listing |
 | `factory` | `orch-lead@factory` | Seven: a lead, advisor, build, QA, design and two independent reviewers for sustained product work |
 
 As shipped, `starter` uses both Claude Code and Codex. With only one of them, ask
-the kernel operator to adapt it: it writes a copy of the team for your providers
+the kernel Operator to adapt it: it writes a copy of the team for your providers
 under the same name. [The naming guide](docs/reference/topology-naming.md) explains
 how their pods and roles grow and how to name your own team. `first-project` is
 starter's old name and still starts it,
@@ -207,7 +258,7 @@ account supports the model instead of silently falling back. The kernel starts
 automatically and selects from available authenticated providers independently of
 these teams. A missing unused provider is not a setup requirement.
 
-To launch the starter yourself instead (the manual path, without the operator):
+To launch the starter yourself instead (the manual path, without the Operator):
 
 ```bash
 cd /path/to/your/repository
@@ -216,7 +267,7 @@ rig up starter --cwd . --plan
 rig up starter --cwd .
 ```
 
-To see your agents, use `rig terminal open saved:kernel --window`. If that window cannot open, `rig tui --shared` is the named dashboard-only fallback; it does not show the operator conversation. The installing agent should resolve or explain the window failure, not finish by suggesting a command for you to type. Closing a viewing terminal does not mean you should relaunch the team.
+To see your agents, use `rig terminal open saved:kernel --window`. If that window cannot open, `rig tui --shared` is the named dashboard-only fallback; it does not show the Operator conversation. The installing agent should resolve or explain the window failure, not finish by suggesting a command for you to type. Closing a viewing terminal does not mean you should relaunch the team.
 
 Check project-seat readiness with `rig ps --nodes --rig starter` and resolve any authentication, trust or permission prompt before assigning work. If a seat stopped at such a prompt before its startup context arrived, `rig ps` shows the `rig seat continue <seat>` command that delivers it once the prompt is answered. Then give the builder one bounded outcome from your repository:
 
@@ -382,7 +433,7 @@ Every terminal seat runs in a tmux session you can attach to, inspect, and work 
 
 ## Teams
 
-Three teams grow with you, and the kernel operator helps you pick one:
+Three teams grow with you, and the kernel Operator helps you pick one:
 
 - **`starter`**: a builder and a reviewer for one bounded change.
 - **`workshop`**: a lead, a builder, QA and a reviewer for ongoing work in one repository. It's a rig bundle, installed from its pinned listing.
@@ -405,10 +456,10 @@ rig specs ls
 
 ## How It Works
 
-OpenRig is a local daemon + CLI + terminal UI + MCP server, built on tmux. OpenRig itself is under active development; only the older React web UI is in maintenance mode, with best-effort support.
+OpenRig is a local daemon, CLI, terminal UI, web Studio and MCP server, built on tmux, and under active development. The older React web UI, now the classic UI, still ships for a browser on this computer, at `http://127.0.0.1:7433/classic/`, and is in maintenance mode with best-effort support. It stays available on this machine at `/classic` for now; its removal will be announced ahead of a later minor release. See [Moving from the classic UI](docs/reference/classic-ui-migration.md).
 
 ```
-CLI / TUI / MCP
+CLI / TUI / MCP / Studio
       |
 Hono HTTP daemon
       |
@@ -420,6 +471,7 @@ Hono HTTP daemon
 - **CLI**: Commands for both humans and agents to launch teams, inspect state, send messages, track tasks in the queue, and manage context.
 - **TUI**: Topology explorer, table and graph views, seat details, Specs, Projects, Terminals, Feed, and System. Navigate with the keyboard, mouse, or command bar.
 - **MCP**: Tools so agents can manage their own topology (`rig_up`, `rig_ps`, `rig_send`, `rig_chatroom_send`, etc.)
+- **Studio**: The web page OpenRig serves on your computer: your agents and their terminals, Needs you, Work, the Press, Sign-ins, and the Files, Writing and Terminal apps. Its source is in `packages/studio`. It runs its apps with the Studio SDK, built from the `@openrig/studio` npm package at the exact version OpenRig pins (`0.9.0-pre.5`) and shipped inside `@openrig/cli`.
 - **Runtimes**: Native Claude Code and Codex sessions, terminal nodes, and Pi and Oh My Pi via RPC runners. An Oh My Pi seat can also use its native terminal UI with `runtime: omp-tui`.
 
 ## Terminal UI and Workspaces
@@ -544,6 +596,8 @@ seat, plugin, and release lifecycle actions remain agent-owned.
 Optional:
 - herdr or cmux for terminal workspaces showing the agents together
 - Docker for service-backed rigs and managed apps
+- `ttyd` for the Shell tab of Studio's Terminal app ([what Studio needs](docs/reference/studio-local-install.md#what-studio-needs))
+- Python 3 (the `python3` command) for signing agents in to Claude and Codex from Studio's Sign-ins ([what Studio needs](docs/reference/studio-local-install.md#what-studio-needs))
 
 ## Setup and Troubleshooting
 
@@ -557,7 +611,7 @@ Before setup or managed launch, review [what OpenRig changes on your machine](#w
 
 Already-running adopted sessions may need restart before they pick up newly written runtime config.
 
-**For agents:** First ask which available provider(s) the user wants, reusing an explicit choice, and pass it to setup (`rig setup --providers claude`, `codex` or `both`). Recommend the working account they already have and follow the selected-provider guide above. Offer core setup (`rig setup`) or the fuller workstation path (`rig setup --full`) only when they want those additional tools. Inspect the result with `--json` and use `rig doctor` to finish any remaining machine-specific issues. After setup, unless the person's app already has the openrig plugin, offer it as its own question and wait for the answer: it brings the team's questions into their conversation (step 1 of the [rigs skill](skills/rigs/SKILL.md) has the words). Apart from that offer, starting OpenRig and opening its view are the last steps of installing, not extras, so do them without stopping to ask whether to go on: start the daemon if it is stopped, open the OpenRig TUI and operator for them (say so, then run `rig terminal open saved:kernel --window --json`; no commands for the person to copy), and hand the person's goal and project folder to the kernel operator ([installing-agent handoff](docs/reference/getting-started.md#installing-agent-handoff)). Installation is finished when the person is talking to the operator; don't implement the project yourself. When OpenRig itself misbehaves, read [docs/reference/help.md](docs/reference/help.md) (installed agents can run `rig context get help`; the same text is at [openrig.dev/help/agents](https://www.openrig.dev/help/agents)): it covers the next step, known problems, and how to reach the team if you're still stuck.
+**For agents:** First ask which available provider(s) the user wants, reusing an explicit choice, and pass it to setup (`rig setup --providers claude`, `codex` or `both`). Recommend the working account they already have and follow the selected-provider guide above. Offer core setup (`rig setup`) or the fuller workstation path (`rig setup --full`) only when they want those additional tools. Inspect the result with `--json` and use `rig doctor` to finish any remaining machine-specific issues. After setup, unless the person's app already has the openrig plugin, offer it as its own question and wait for the answer: it brings the team's questions into their conversation (step 1 of the [rigs skill](skills/rigs/SKILL.md) has the words). Apart from that offer, starting OpenRig and opening its view are the last steps of installing, not extras, so do them without stopping to ask whether to go on: start the daemon if it is stopped, open the OpenRig TUI and the Operator for them (say so, then run `rig terminal open saved:kernel --window --json`; no commands for the person to copy), and hand the person's goal and project folder to the kernel Operator ([installing-agent handoff](docs/reference/getting-started.md#installing-agent-handoff)). Installation is finished when the person is talking to the Operator; don't implement the project yourself. When OpenRig itself misbehaves, read [docs/reference/help.md](docs/reference/help.md) (installed agents can run `rig context get help`; the same text is at [openrig.dev/help/agents](https://www.openrig.dev/help/agents)): it covers the next step, known problems, and how to reach the team if you're still stuck.
 
 ## Comparison with Claude Managed Agents
 

@@ -12,7 +12,7 @@ import { QueueRepository } from "../src/domain/queue-repository.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { SessionTransport, type SendResult } from "../src/domain/session-transport.js";
-import { makeWatchdogDeliver } from "../src/domain/watchdog-delivery.js";
+import { makeWatchdogDeliver, watchdogQueueWriters } from "../src/domain/watchdog-delivery.js";
 import { withWatchdogReceipts } from "../src/domain/watchdog-delivery-receipts.js";
 import type { DeliveryOutcome, WatchdogDeliverySource } from "../src/domain/watchdog-policy-engine.js";
 import { WatchdogHistoryLog } from "../src/domain/watchdog-history-log.js";
@@ -124,14 +124,22 @@ describe("an undelivered scheduled occurrence remains owed", () => {
     expect(send).toHaveBeenCalledTimes(1);
   });
 
-  it("exhausts definite no-input retries instead of churning forever", async () => {
+  it("tries a scheduled duty's definite no-input occurrence for the rest of its service day at a bounded pace, then ends it, never churning past its next regular occurrence", async () => {
     const send = vi.fn(async () => unavailable), f = boot(database(), send), job = arm(f);
+    const outboxIds = () => new Set(f.outbox.listForSender("watchdog@system").filter(e => e.auditPointer === job.jobId).map(e => e.outboxId));
     await f.scheduler.runTickNow();
-    for (let i = 0; i < 6; i++) { later(300); await f.scheduler.runTickNow(); }
-    expect(send).toHaveBeenCalledTimes(4); // Original attempt and the existing three-retry cap.
+    // The original attempt and the three-retry cap (to +900 s), then owed tries every 300 s while the next one fits before
+    // the next regular occurrence at +3600 s: the last at +3300 s, twelve in all, one occurrence.
+    for (let i = 0; i < 11; i++) { later(300); await f.scheduler.runTickNow(); }
+    expect(send).toHaveBeenCalledTimes(12);
+    expect(outboxIds().size).toBe(1);
+    expect(f.history.listForJob(job.jobId)[0]?.evaluationNotes?.nextAction).toContain("was missed");
     expect(f.jobs.getByIdOrThrow(job.jobId).state).toBe("active");
-    expect(f.history.listForJob(job.jobId)[0]?.evaluationNotes?.nextAction).toContain("exhausted");
     expect(f.jobs.getByIdOrThrow(job.jobId).lastFireAt).not.toBeNull();
+    // Nothing more for it: the next try is the next regular occurrence, on its own schedule and under a new identity.
+    later(299); await f.scheduler.runTickNow(); expect(send).toHaveBeenCalledTimes(12);
+    later(1); await f.scheduler.runTickNow(); expect(send).toHaveBeenCalledTimes(13);
+    expect(outboxIds().size).toBe(2);
   });
 
   // #4707 review: an artifact job keeps its receipt for custody only. A refusal before input leaves it active and owed, as
@@ -465,18 +473,42 @@ describe("an undelivered scheduled occurrence remains owed", () => {
   });
 
   it.each([
-    ["an uncertain earlier attempt's receipt is kept as it is", "indeterminate", "indeterminate", seat],
-    ["an owed receipt from a no-input attempt at another seat is delivered at the queue-only seat", "failed", "delivered", "queue-only-successor@test"],
-  ] as const)("when an artifact wake is written at a queue-only seat, %s", async (_case, before, after, destination) => {
+    // As the engine's own reconcile does before it delivers: the unconfirmed input ends the occurrence, with no row.
+    ["an uncertain earlier attempt's receipt is kept as it is, and no row is written", "indeterminate", "indeterminate", seat,
+      { status: "failed", occurrenceComplete: true, inputPhase: "attempted" }, 0],
+    ["an owed receipt from a no-input attempt at another seat is delivered at the queue-only seat", "failed", "delivered", "queue-only-successor@test",
+      { status: "ok", code: "queued_as_row" }, 1],
+    // The #4420 follow-up: a receipt that already shows the occurrence delivered as typed input is its delivery.
+    ["a receipt already delivered as typed input is the delivery, and no row is written", "delivered", "delivered", seat,
+      { status: "ok", reconciled: true }, 0],
+  ] as const)("when an artifact wake is written at a queue-only seat, %s", async (_case, before, after, destination, outcome, writes) => {
     const f = boot(database(), async () => delivered);
     const id = "watchdog-occurrence-typed-then-queued", successor = "queue-only-successor@test";
     f.outbox.record({ outboxId: id, senderSession: "watchdog@system", destinationSession: seat, body: "artifact ready", auditPointer: "typed-then-queued" });
     f.db.prepare("UPDATE outbox_entries SET delivery_state = ? WHERE outbox_id = ?").run(before, id);
-    const deliver = withWatchdogReceipts(async () => ({ status: "ok" as const, code: "queued_as_row" as const, queuedQitemId: "qitem-watchdog-x", targetSession: successor }),
-      { outbox: f.outbox, isQueueOnlySeat: () => true });
+    let written = 0;
+    const deliver = withWatchdogReceipts(async () => {
+      written++;
+      return { status: "ok" as const, code: "queued_as_row" as const, queuedQitemId: "qitem-watchdog-x", targetSession: successor };
+    }, { outbox: f.outbox, isQueueOnlySeat: () => true });
     const source: WatchdogDeliverySource = { jobId: "typed-then-queued", policy: "edge-artifact-required", occurrenceId: "typed-then-queued" };
-    expect(await deliver({ targetSession: successor, message: "artifact ready" }, source)).toMatchObject({ status: "ok", code: "queued_as_row" });
+    expect(await deliver({ targetSession: successor, message: "artifact ready" }, source)).toMatchObject(outcome);
+    expect(written).toBe(writes);
     expect(f.outbox.getById(id)).toMatchObject({ deliveryState: after, destinationSession: destination });
+  });
+
+  // The #4420 follow-up: a queue write that fails before input at a queue-only seat writes no delivered receipt; the
+  // occurrence stays owed.
+  it("a failed artifact queue write at a queue-only seat records no receipt and leaves the occurrence owed", async () => {
+    const f = boot(database(), async () => delivered);
+    const deliver = withWatchdogReceipts(async () => ({ status: "failed" as const, sent: false, inputPhase: "not_reached" as const,
+      error: "row not written" }), { outbox: f.outbox, isQueueOnlySeat: () => true });
+    const source: WatchdogDeliverySource = { jobId: "queued-write-failed", policy: "artifact-pool-ready", occurrenceId: "queued-write-failed" };
+
+    expect(await deliver({ targetSession: seat, message: "artifact ready" }, source))
+      .toMatchObject({ status: "failed", inputPhase: "not_reached", targetSession: seat });
+    expect(f.outbox.getById("watchdog-occurrence-queued-write-failed")).toBeFalsy();
+    expect(deliver.reconcile?.(source)).toBeNull();
   });
 
   it.each([
@@ -489,6 +521,26 @@ describe("an undelivered scheduled occurrence remains owed", () => {
       { jobId: "late-change", policy: "artifact-pool-ready", occurrenceId: "late-change" });
     expect(outcome).toMatchObject({ status: "failed", inputPhase: "attempted" });
     expect(outcome.deferred).toBeUndefined();
+  });
+
+  // The #4420 follow-up: a caller that passes its own refresh (the receipts, after a claim) chose the attempt's
+  // recipient. A different recipient at the first refresh is a move: nothing is typed. Without that refresh, the attempt
+  // starts at the current recipient, as before.
+  it.each([
+    { name: "with the caller's refresh, a different recipient is a move and nothing is typed", own: true, sent: [] as string[],
+      outcome: { status: "failed", recipientChanged: true, sent: false, inputPhase: "not_reached", targetSession: seat } },
+    { name: "without it, the attempt starts at the current recipient", own: false, sent: ["moved@test"],
+      outcome: { status: "ok", targetSession: "moved@test" } },
+  ])("the first recipient refresh: $name", async ({ own, sent, outcome }) => {
+    const typed: string[] = [];
+    const deliver = makeWatchdogDeliver({ sessionTransport: { send: async (session: string) => { typed.push(session); return delivered; } } } as never);
+    const source: WatchdogDeliverySource = { jobId: "first-refresh", policy: "periodic-reminder", occurrenceId: "first-refresh" };
+    Object.defineProperty(source, "resolveTarget", { value: () => "moved@test", enumerable: false });
+
+    const result = await deliver({ targetSession: seat, message: "check CI", ...(own ? { refreshTarget: () => "moved@test" } : {}) }, source);
+
+    expect(result).toMatchObject(outcome);
+    expect(typed).toEqual(sent);
   });
 
   it("defers a queue-only artifact send that a draining seat stops before any input, with no row written", async () => {
@@ -636,6 +688,77 @@ describe("an undelivered scheduled occurrence remains owed", () => {
     later(3600);
     await f.scheduler.runTickNow();
     expect(send).not.toHaveBeenCalled();
+  });
+
+  it.each(["row", "note", "parked note"] as const)("commits an artifact %s and receipt together before the writer returns, then moves without typing", async kind => {
+    const artifactPolicy = { name: "artifact-pool-ready", async evaluate(job: { target: { session: string } }) {
+      return { action: "send" as const, target: job.target, message: "artifact ready", conditionReceipt: "manifest:atomic" };
+    } };
+    const db = database(), queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+    const writers = watchdogQueueWriters(queue);
+    let snapshot: Buffer | undefined;
+    const send = vi.fn(async () => delivered);
+    const f = boot(db, send, false, [artifactPolicy], { isQueueOnlySeat: () => true, ...writers,
+      resolveParkedRows: ({ jobId, targetSession }: { jobId: string; targetSession: string }) => queue.parkedRowsOwnedBy(jobId, targetSession),
+      noteParkedRows: (input: Parameters<typeof writers.noteParkedRows>[0]) => {
+        const noted = writers.noteParkedRows(input);
+        if (noted.length) {
+          snapshot = db.serialize();
+          throw new Error("stop after committed parked note, before returning to receipt wrapper");
+        }
+        return noted;
+      },
+      createQueueRow: async (input: Parameters<typeof writers.createQueueRow>[0]) => {
+        await writers.createQueueRow(input);
+        snapshot = db.serialize();
+        throw new Error("stop after committed row, before returning to receipt wrapper");
+      },
+      noteQueuedRow: (input: Parameters<typeof writers.noteQueuedRow>[0]) => {
+        const noted = writers.noteQueuedRow(input);
+        if (noted) {
+          snapshot = db.serialize();
+          throw new Error("stop after committed note, before returning to receipt wrapper");
+        }
+        return noted;
+      },
+    });
+    const job = f.jobs.register({ policy: "artifact-pool-ready", specYaml: `target: { session: ${seat} }\nmessage: artifact\n`,
+      targetSession: seat, intervalSeconds: 3600, registeredBySession: "owner@test" });
+    queue.attachWatchdogJobsRepository(f.jobs);
+    if (kind === "parked note") {
+      const row = await queue.create({ sourceSession: "owner@test", destinationSession: seat, body: "parked work", nudge: false });
+      queue.update({ qitemId: row.qitemId, actorSession: seat, state: "blocked", blockedOn: "external:artifact",
+        transitionNote: "continue when ready", wakeWatchdogId: job.jobId });
+    }
+    if (kind === "note") await queue.create({ qitemId: "qitem-prior-artifact", sourceSession: "watchdog@system",
+      destinationSession: seat, body: "earlier occurrence", tags: ["queue-only", `watchdog-job:${job.jobId}`], nudge: false });
+    later(3600); await f.scheduler.runTickNow();
+    expect(snapshot).toBeDefined();
+    const resumed = boot(database(snapshot), send, false, [artifactPolicy]);
+    const current = resumed.jobs.getByIdOrThrow(job.jobId);
+    expect(resumed.jobs.retargetForMove({ jobId: job.jobId, expectedTargetSession: seat,
+      expectedSpecHash: createHash("sha256").update(current.specYaml).digest("hex"), destinationSession: "typed@test" })).toBe(true);
+    later(1); await resumed.scheduler.runTickNow();
+    expect(send).not.toHaveBeenCalled();
+    expect(occurrence(resumed, job.jobId)).toMatchObject({ destinationSession: seat, deliveryState: "delivered" });
+    expect(resumed.history.listForJob(job.jobId)[0]?.skipReason).toBe("delivery_receipt_reconciled");
+  });
+
+  it("rolls back a new artifact queue row when its receipt cannot be written", async () => {
+    const db = database(), queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+    const outbox = new OutboxHandler(db), send = vi.fn(async () => delivered);
+    const deliver = makeWatchdogDeliver({ outbox, sessionTransport: { send }, isQueueOnlySeat: () => true,
+      ...watchdogQueueWriters(queue) });
+    vi.spyOn(outbox, "record").mockImplementationOnce(() => { throw new Error("receipt write failed"); });
+    await Promise.resolve(deliver({ targetSession: seat, message: "artifact ready" },
+      { policy: "artifact-pool-ready", jobId: "artifact-job", occurrenceId: "atomic-write" })).catch(() => {});
+    expect(db.prepare("SELECT count(*) AS count FROM queue_items").get()).toEqual({ count: 0 });
+    expect(outbox.listForSender("watchdog@system")).toEqual([]);
+    expect(send).not.toHaveBeenCalled();
+    const retried = await deliver({ targetSession: seat, message: "artifact ready" },
+      { policy: "artifact-pool-ready", jobId: "artifact-job", occurrenceId: "atomic-write" });
+    expect(retried.status).toBe("ok");
+    expect(db.prepare("SELECT count(*) AS count FROM queue_items").get()).toEqual({ count: 1 });
   });
 
   it("ends an artifact send intent with no result as indeterminate and never replays it", async () => {

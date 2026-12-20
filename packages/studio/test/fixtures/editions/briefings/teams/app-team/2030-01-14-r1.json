@@ -1,0 +1,63 @@
+{
+  "schema": "openrig.studio-briefing.v1",
+  "id": "2030-01-14-r1",
+  "date": "2030-01-14",
+  "revision": 1,
+  "kind": "team",
+  "team": "app-team",
+  "label": "App team",
+  "author": "builder@demo",
+  "writtenAt": "2030-01-14T06:40Z",
+  "fixture": true,
+  "lines": [
+    {
+      "who": "builder@demo",
+      "at": "2030-01-14T02:10Z",
+      "workstream": "launch",
+      "what": "Built the checkout flow and opened [the change](mention:1).",
+      "links": [
+        {
+          "kind": "url",
+          "target": "https://example.com/demo/app/pull/42",
+          "text": "The change"
+        }
+      ]
+    },
+    {
+      "who": "checker@demo",
+      "at": "2030-01-14T04:30Z",
+      "workstream": "launch",
+      "what": "Tested checkout like a customer; [the test run](mention:1) passed and [the preview](mention:2) is up.",
+      "links": [
+        {
+          "kind": "url",
+          "target": "https://example.com/demo/app/runs/7",
+          "text": "Test run"
+        },
+        {
+          "kind": "url",
+          "target": "https://preview.example.com/checkout",
+          "text": "Preview"
+        }
+      ]
+    },
+    {
+      "who": "reviewer@demo",
+      "at": "2030-01-14T05:50Z",
+      "workstream": "launch",
+      "what": "Reviewed the change per [the payments decision](mention:1); merged as [abc1234](mention:2).",
+      "links": [
+        {
+          "kind": "decision",
+          "target": "decision-20300113-0900-payments-provider",
+          "text": "Decision: Payments provider"
+        },
+        {
+          "kind": "change",
+          "target": "github.com/demo/app@abc1234",
+          "text": "The change"
+        }
+      ]
+    }
+  ]
+}

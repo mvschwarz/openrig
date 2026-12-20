@@ -17,7 +17,7 @@ import { planPermissionAccount, type PermissionAccount } from "./permission-acco
 import { seatAccountHome, RUNTIME_HOME_VAR, seatRuntimeHome, type HomeRuntime } from "./seat-runtime-home.js";
 import { claudeSeatTokenFallbackNotice, claudeSeatTokenFileProblem, readClaudeSeatTokenRef } from "./claude-seat-token.js";
 import { unavailablePermissionStop, type PermissionStopStatus } from "./permission-stop-observation.js";
-import type { AgentActivityStore } from "./agent-activity-store.js";
+import { latestClaudePermissionMode, type AgentActivityStore } from "./agent-activity-store.js";
 import { readRefocusRecord, type RefocusRecord } from "./refocus-record.js";
 import { readGuidanceProjection, type GuidanceProjection, type GuidanceSession } from "./guidance-projection.js";
 import { readNodeStartupSnapshot, seatGuidanceFile } from "./restore-guidance.js";
@@ -379,8 +379,11 @@ export class SeatStatusService {
     try { desired = store.read(nodeId); } catch (error) { errors.push((error as Error).message); }
     try { if (runtime) effective = store.resolve(nodeId, runtime); } catch (error) { errors.push((error as Error).message); }
     try { account = planPermissionAccount(this.rigRepo.db, nodeId, seat, runtime ?? null); } catch (error) { errors.push((error as Error).message); }
+    // The mode Claude itself reports from this occupant's hooks: what the seat runs in, not what its launch asked for.
+    const claudeModeNow = runtime === "claude-code" ? latestClaudePermissionMode(this.rigRepo.db, nodeId) : null;
     return { selectionState: desired === undefined ? "unknown" : isNewTeamAutoDefault(desired) ? "automatic" : desired ? "explicit" : "inherit", desired: desired ?? null, lastLaunchArguments,
       nativeEffect: "unverified", ...(effective ? { effective } : {}), ...(account ? { account } : {}),
+      ...(claudeModeNow ? { claudeModeNow } : {}),
       ...(errors.length ? { error: errors.join("; ") } : {}), ...autoModeStatus(account) };
   }
 

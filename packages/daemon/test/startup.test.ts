@@ -13,7 +13,7 @@ import { describe, it, expect, vi, beforeAll, afterAll } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { collectAllowlistedProviderAuthEnv, createDaemon } from "../src/startup.js";
+import { collectAllowlistedProviderAuthEnv, createDaemon, providerAuthCredentialNames } from "../src/startup.js";
 import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
 import { StreamStore } from "../src/domain/stream-store.js";
@@ -1485,6 +1485,21 @@ printf '%s' "\${CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY-absent}"
     expect(collectAllowlistedProviderAuthEnv("ANTHROPIC_API_KEY", env)).toEqual({
       ANTHROPIC_API_KEY: "gateway-test-key",
     });
+  });
+
+  it("providerAuthCredentialNames names only the credentials generic seats receive, never their values", () => {
+    const env = { CLAUDE_CODE_OAUTH_TOKEN: "fake-token", ANTHROPIC_BASE_URL: "http://127.0.0.1:11434", CODEX_API_KEY: "fake-codex-token" };
+    const names = providerAuthCredentialNames(collectAllowlistedProviderAuthEnv(
+      "CLAUDE_CODE_OAUTH_TOKEN,ANTHROPIC_BASE_URL,OPENAI_API_KEY,NOT_KNOWN,CODEX_API_KEY", env));
+    // Base URL excluded, unset excluded, unknown excluded.
+    expect(names).toEqual(["CLAUDE_CODE_OAUTH_TOKEN"]);
+    expect(JSON.stringify(names)).not.toContain("fake-");
+    // Known-list order, whatever the allowlist's; org/project ids aren't credentials; OMP-only extras stay out.
+    expect(providerAuthCredentialNames(collectAllowlistedProviderAuthEnv(
+      "OPENAI_PROJECT_ID,OPENAI_API_KEY,OPENAI_ORG_ID,ANTHROPIC_API_KEY,LITELLM_API_KEY",
+      { OPENAI_PROJECT_ID: "p", OPENAI_API_KEY: "fake-openai", OPENAI_ORG_ID: "o", ANTHROPIC_API_KEY: "fake-anthropic", LITELLM_API_KEY: "fake-litellm" },
+    ))).toEqual(["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]);
+    expect(providerAuthCredentialNames({})).toEqual([]);
   });
 
   it("createDaemon wires node cmux service for POST /api/rigs/:rigId/nodes/:logicalId/open-cmux", async () => {

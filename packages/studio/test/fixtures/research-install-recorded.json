@@ -1,0 +1,155 @@
+{
+ "_source": "Core 0.7.21: `rig bundle install --plan --json` (02-plan.out) and the install answer kept in research's install receipt; status and stages verbatim.",
+ "plan": {
+  "status": "planned",
+  "stages": [
+   {
+    "stage": "resolve_spec",
+    "status": "ok",
+    "detail": {
+     "specName": "research",
+     "source": "pod_bundle"
+    }
+   },
+   {
+    "stage": "resolve_spec",
+    "status": "ok",
+    "detail": {
+     "specName": "research",
+     "specVersion": "0.2"
+    }
+   },
+   {
+    "stage": "preflight",
+    "status": "ok",
+    "detail": {
+     "errors": [],
+     "warnings": [
+      "research.tester: login-shell PATH check could not confirm 'rig'; launch continues. For tarball/manual Node, put its bin directory on PATH in ~/.profile (or the login file your shell reads), then check: bash -lc 'command -v node rig'.",
+      "research.lead: permission_policy ref=\"builtin:yolo\" origin=builtin launch_posture=full_bypass",
+      "research.scout: permission_policy ref=\"builtin:yolo\" origin=builtin launch_posture=full_bypass",
+      "research.tester: permission_policy ref=\"builtin:yolo\" origin=builtin launch_posture=full_bypass"
+     ]
+    }
+   }
+  ]
+ },
+ "answer": {
+  "status": "partial",
+  "rigId": "01M82W9MEE0000000000000000",
+  "stages": [
+   {
+    "stage": "resolve_spec",
+    "status": "ok",
+    "detail": {
+     "specName": "research",
+     "source": "pod_bundle"
+    }
+   },
+   {
+    "stage": "route_bundle_contents",
+    "status": "ok",
+    "detail": {
+     "skillsRouting": {
+      "records": [
+       {
+        "declaredPath": "skills/tavily-research/SKILL.md",
+        "status": "routed",
+        "installedAt": "/home/tenant1306/.openrig-cat/packages/tavily-research/SKILL.md"
+       },
+       {
+        "declaredPath": "skills/scientific-critical-thinking/SKILL.md",
+        "status": "routed",
+        "installedAt": "/home/tenant1306/.openrig-cat/packages/scientific-critical-thinking/SKILL.md"
+       },
+       {
+        "declaredPath": "skills/research/SKILL.md",
+        "status": "routed",
+        "installedAt": "/home/tenant1306/.openrig-cat/packages/research/SKILL.md"
+       },
+       {
+        "declaredPath": "skills/tavily-search/SKILL.md",
+        "status": "routed",
+        "installedAt": "/home/tenant1306/.openrig-cat/packages/tavily-search/SKILL.md"
+       },
+       {
+        "declaredPath": "skills/exa-search/SKILL.md",
+        "status": "routed",
+        "installedAt": "/home/tenant1306/.openrig-cat/packages/exa-search/SKILL.md"
+       },
+       {
+        "declaredPath": "skills/exa-contents/SKILL.md",
+        "status": "routed",
+        "installedAt": "/home/tenant1306/.openrig-cat/packages/exa-contents/SKILL.md"
+       },
+       {
+        "declaredPath": "skills/video-transcript-downloader/SKILL.md",
+        "status": "routed",
+        "installedAt": "/home/tenant1306/.openrig-cat/packages/video-transcript-downloader/SKILL.md"
+       },
+       {
+        "declaredPath": "skills/repro/SKILL.md",
+        "status": "routed",
+        "installedAt": "/home/tenant1306/.openrig-cat/packages/repro/SKILL.md"
+       },
+       {
+        "declaredPath": "skills/systematic-debugging/SKILL.md",
+        "status": "routed",
+        "installedAt": "/home/tenant1306/.openrig-cat/packages/systematic-debugging/SKILL.md"
+       },
+       {
+        "declaredPath": "skills/verification-before-completion/SKILL.md",
+        "status": "routed",
+        "installedAt": "/home/tenant1306/.openrig-cat/packages/verification-before-completion/SKILL.md"
+       }
+      ],
+      "routedCount": 10,
+      "rejectedCount": 0
+     },
+     "projectRegistration": {
+      "projectId": "research",
+      "projectRoot": "/home/tenant1306/.openrig-cat/workspace/projects/research",
+      "catalogPath": "/home/tenant1306/.openrig-cat/workspace/workspace.yaml",
+      "rigName": "research",
+      "status": "registered"
+     }
+    }
+   },
+   {
+    "stage": "import_rig",
+    "status": "blocked",
+    "detail": {
+     "code": "attention_required",
+     "message": "1 node requires attention before becoming interactive. Inspect the affected sessions and reasons before choosing recovery.",
+     "rigId": "01M82W9MEE0000000000000000",
+     "specName": "research",
+     "nodes": [
+      {
+       "logicalId": "research.lead",
+       "status": "launched",
+       "sessionName": "research-lead@research"
+      },
+      {
+       "logicalId": "research.scout",
+       "status": "launched",
+       "sessionName": "research-scout@research"
+      },
+      {
+       "logicalId": "research.tester",
+       "status": "attention_required",
+       "error": "Startup requires attention: Codex is waiting for you to sign in or configure provider credentials before the session can become interactive.; After resolving it in research-tester@research, run: rig seat continue 'research-tester@research'",
+       "sessionName": "research-tester@research"
+      }
+     ],
+     "attentionNodes": [
+      {
+       "logicalId": "research.tester",
+       "sessionName": "research-tester@research",
+       "reason": "Startup requires attention: Codex is waiting for you to sign in or configure provider credentials before the session can become interactive.; After resolving it in research-tester@research, run: rig seat continue 'research-tester@research'"
+      }
+     ]
+    }
+   }
+  ]
+ }
+}

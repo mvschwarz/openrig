@@ -38,6 +38,8 @@ const EXPECTED_SKILLS = [
   "applying-a-permission-policy",
   "claude-compaction-restore",
   "delegating-work",
+  // The Press writer: one copy, the one Studio's host registers duties with.
+  "digests",
   "forming-an-openrig-mental-model",
   "loading-addressable-markdown",
   "messaging-the-human",

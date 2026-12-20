@@ -212,10 +212,42 @@ describe("NodeLauncher", () => {
       OPENRIG_NODE_ID: expect.any(String),
       OPENRIG_SESSION_NAME: "r00-test-rig-dev-qa",
       OPENRIG_RUNTIME: "codex",
+      OPENRIG_AGENT_LOGICAL_ID: "dev-qa",
       OPENRIG_OCCUPANT_GENERATION: expect.any(String),
       OPENRIG_URL: "http://127.0.0.1:7644",
       OPENRIG_ACTIVITY_HOOK_TOKEN: "secret-token",
     });
+  });
+
+  it("passes a dynamically added node's logicalId and permissionPolicy to its launch", async () => {
+    const rig = rigRepo.createRig("r03");
+    rigRepo.addNode(rig.id, "investigator", {
+      role: "worker",
+      runtime: "kimchi-tui",
+      permissionPolicy: "builtin:auto",
+    });
+    const createSpy = vi.fn<(name: string, cwd?: string, env?: Record<string, string>) => Promise<TmuxResult>>()
+      .mockResolvedValue({ ok: true });
+    const launcher = createLauncher(mockTmuxAdapter({ createSession: createSpy }));
+
+    await launcher.launchNode(rig.id, "investigator");
+
+    expect(createSpy.mock.calls[0]![2]).toMatchObject({
+      OPENRIG_AGENT_LOGICAL_ID: "investigator",
+      OPENRIG_PERMISSION_POLICY: "builtin:auto",
+    });
+  });
+
+  it("omits OPENRIG_PERMISSION_POLICY (not an empty string) when the node has no member-level override", async () => {
+    const { rig } = seedRigWithNode(); // seeded with no permissionPolicy
+    const createSpy = vi.fn<(name: string, cwd?: string, env?: Record<string, string>) => Promise<TmuxResult>>()
+      .mockResolvedValue({ ok: true });
+    const launcher = createLauncher(mockTmuxAdapter({ createSession: createSpy }));
+
+    await launcher.launchNode(rig.id, "dev1-impl");
+
+    expect(createSpy.mock.calls[0]![2]).toMatchObject({ OPENRIG_AGENT_LOGICAL_ID: "dev1-impl" });
+    expect(createSpy.mock.calls[0]![2]).not.toHaveProperty("OPENRIG_PERMISSION_POLICY");
   });
 
   it("carries the exact prelaunch reservation into tmux and registers that same generation", async () => {
@@ -636,16 +668,16 @@ describe("NodeLauncher", () => {
   describe("tmux option defaults (OPR.0.4.6.02 S1)", () => {
     it("applies option defaults to the created session and folds applier warnings", async () => {
       const { rig } = seedRigWithNode();
-      const applyToFreshSession = vi.fn(async () => ['tmux "mouse" option not set for r01-dev1-impl: boom']);
-      const applier = { applyToFreshSession } as unknown as TmuxOptionDefaultsApplier;
+      const applyToFreshSessionByScope = vi.fn(async () => ({ session: ['tmux "mouse" option not set for r01-dev1-impl: boom'], server: [] }));
+      const applier = { applyToFreshSessionByScope } as unknown as TmuxOptionDefaultsApplier;
 
       const result = await createLauncher(undefined, undefined, applier).launchNode(rig.id, "dev1-impl");
 
       expect(result.ok).toBe(true);
       if (!result.ok) throw new Error("expected ok");
       // Applied exactly once, to the just-created session name (never a pre-existing one).
-      expect(applyToFreshSession).toHaveBeenCalledTimes(1);
-      expect(applyToFreshSession).toHaveBeenCalledWith(result.sessionName);
+      expect(applyToFreshSessionByScope).toHaveBeenCalledTimes(1);
+      expect(applyToFreshSessionByScope).toHaveBeenCalledWith(result.sessionName);
       // The applier's non-fatal warnings ride the launch result.
       expect(result.warnings).toContain('tmux "mouse" option not set for r01-dev1-impl: boom');
     });
