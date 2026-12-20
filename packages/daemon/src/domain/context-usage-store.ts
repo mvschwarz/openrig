@@ -6,7 +6,7 @@ import { join } from "node:path";
 import os from "node:os";
 import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, statSync, unlinkSync } from "node:fs";
 import { resolveCodexDbPaths } from "./codex-thread-id.js";
-import { declaredRuntimeHomes } from "./seat-runtime-home.js";
+import { seatRuntimeHomeBySession } from "./seat-runtime-home.js";
 import type { ContextUsage, ContextUnknownReason } from "./types.js";
 import { hasPiUsageEntriesTable } from "./pi-usage-entries-store.js";
 import { parseSqliteUtcMs } from "./sqlite-time.js";
@@ -101,33 +101,13 @@ interface CodexTokenCountEvent {
   };
 }
 
-/** How long one unqualified Codex state database search list is reused: within a single 30-second poll, not across polls. */
+/** Minimum interval between sweeps of idle Codex state readers. */
 const CODEX_STATE_PATHS_TTL_MS = 5_000;
 /** A kept connection nobody has read for this long is closed by a later lookup that reaches a state database (the sweep runs
  *  there, at most once per CODEX_STATE_PATHS_TTL_MS). With no such lookup (no Codex home left, or no more Codex reads) the last
  *  unused connections stay open until one comes, or the process exits. Several polls long, so a seat read on every poll keeps
  *  its connection. */
 const CODEX_STATE_READER_IDLE_MS = 120_000;
-/** A home's listing made within this long of its folder's last change is listed again on the next lookup: some file systems
- *  keep coarse folder times, so a later change in the same tick wouldn't show. */
-const CODEX_STATE_LISTING_SETTLE_MS = 2_000;
-
-interface CodexStateHome {
-  /** The folder the state databases are listed from. */
-  dir: string;
-  homeDir: string;
-  codexHome?: string;
-  /** The folder's modification time when it was listed, or null when it couldn't be read. */
-  mtimeMs: number | null;
-  listedAt: number;
-  /** The home's state databases, newest first (resolveCodexDbPaths). */
-  paths: string[];
-}
-
-function codexFolderMtime(dir: string): number | null {
-  try { return statSync(dir).mtimeMs; } catch { return null; }
-}
-
 interface CodexStateReader {
   dev: number;
   ino: number;
@@ -150,9 +130,6 @@ export class ContextUsageStore {
   private readonly codexStateReaders = new Map<string, CodexStateReader>();
   /** When idle kept connections were last looked for (at most once per CODEX_STATE_PATHS_TTL_MS). */
   private codexStateSweptAt = 0;
-  /** The unqualified Codex search list's homes (the costly part: every node's and rig's env), reused within one poll's run of
-   *  seats. Each home's own listing is checked against its folder on every lookup. */
-  private codexStateHomesCache: { at: number; homes: CodexStateHome[] } | null = null;
   constructor(db: Database.Database, opts: ContextUsageStoreOpts) {
     this.db = db;
     this.runnerObservations = opts.runnerObservations;
@@ -231,7 +208,8 @@ export class ContextUsageStore {
     const threadId = input.threadId?.trim();
     if (!threadId) return this.unknownUsage("no_data");
 
-    const thread = this.readCodexThread(threadId);
+    const home = seatRuntimeHomeBySession(this.db, input.sessionName, "codex");
+    const thread = this.readCodexThread(threadId, home);
     if (!thread?.rollout_path) return this.unknownUsage("no_data");
 
     const tokenEvent = this.readLatestCodexTokenCount(thread.rollout_path);
@@ -298,6 +276,13 @@ export class ContextUsageStore {
   /** Resolve an explicitly selected native thread, even before its first token count. */
   readCodexTranscriptPath(threadId: string, codexHome?: string): string | null {
     return this.readCodexThread(threadId, codexHome)?.rollout_path ?? null;
+  }
+
+  /** Read the recorded seat's transcript in its effective home, even before its first token count.
+   *  A copied thread UUID in another seat's home is not evidence for this session. */
+  readCodexTranscriptPathForSession(threadId: string | null | undefined, sessionName: string): string | null {
+    if (!threadId) return null;
+    return this.readCodexTranscriptPath(threadId, seatRuntimeHomeBySession(this.db, sessionName, "codex"));
   }
 
   /** Normalize raw sidecar data into a ContextUsage record. */
@@ -646,49 +631,13 @@ export class ContextUsageStore {
   }
 
   private readCodexThread(threadId: string, codexHome?: string): CodexThreadRow | null {
-    // A qualified seat read is confined to the same home as its PID/start-time evidence.
-    // Unqualified telemetry readers keep their existing multi-home discovery.
-    if (codexHome) return this.findCodexThread(threadId, resolveCodexDbPaths("", "state", undefined, codexHome));
-    const cached = this.codexStateHomesCache;
-    const now = Date.now();
-    const fresh = !cached || now - cached.at >= CODEX_STATE_PATHS_TTL_MS || now < cached.at;
-    const homes = fresh ? this.resolveCodexStateHomes() : cached.homes;
-    if (fresh) this.codexStateHomesCache = { at: now, homes };
-    const searched = new Set<string>();
-    const row = this.findCodexThreadInHomes(threadId, homes, searched);
-    if (row || fresh) return row;
-    // A home declared since the list was made may hold the thread: search afresh before answering none.
-    const current = this.resolveCodexStateHomes();
-    this.codexStateHomesCache = { at: Date.now(), homes: current };
-    return this.findCodexThreadInHomes(threadId, current, searched);
-  }
-
-  /** Searches the homes in order, each home's state databases newest first, as a fresh discovery would: a home's listing is
-   *  made again when its folder changed since it was listed, so a newer state database that appears is preferred at once. */
-  private findCodexThreadInHomes(threadId: string, homes: CodexStateHome[], searched: Set<string>): CodexThreadRow | null {
-    for (const home of homes) {
-      const paths = this.currentCodexStateHome(home).paths.filter(path => !searched.has(path));
-      for (const path of paths) searched.add(path);
-      const row = this.findCodexThread(threadId, paths);
-      if (row) return row;
-    }
-    return null;
-  }
-
-  /** A home's state databases, newest first, listed again when the home's folder changed since it was listed (a new state
-   *  database changes it), or when the listing was made so soon after the folder's last change that a coarse file-system
-   *  timestamp could hide a later one. */
-  private currentCodexStateHome(home: CodexStateHome): CodexStateHome {
-    const mtimeMs = codexFolderMtime(home.dir);
-    if (mtimeMs === home.mtimeMs && (mtimeMs === null || home.listedAt - mtimeMs > CODEX_STATE_LISTING_SETTLE_MS)) return home;
-    return Object.assign(home, this.listCodexStateHome(home.homeDir, home.codexHome));
-  }
-
-  private listCodexStateHome(homeDir: string, codexHome?: string): CodexStateHome {
-    const dir = codexHome || join(homeDir, ".codex");
-    // The folder's time is read before its listing, so a change made while it's listed shows as a change next time.
-    const mtimeMs = codexFolderMtime(dir), listedAt = Date.now();
-    return { dir, homeDir, codexHome, mtimeMs, listedAt, paths: resolveCodexDbPaths(homeDir, "state", undefined, codexHome) };
+    // A known seat supplies its own home. Without seat evidence, only the daemon's default is searched;
+    // unrelated declarations (including stopped seats) must not open and keep private databases.
+    const selected = codexHome ?? this.codexHome;
+    const paths = selected || this.codexHomeDir
+      ? resolveCodexDbPaths(this.codexHomeDir ?? "", "state", undefined, selected)
+      : [];
+    return this.findCodexThread(threadId, paths);
   }
 
   private findCodexThread(threadId: string, paths: string[]): CodexThreadRow | null {
@@ -744,21 +693,6 @@ export class ContextUsageStore {
     if (!kept) return;
     this.codexStateReaders.delete(dbPath);
     try { kept.db.close(); } catch { /* Already closed. */ }
-  }
-
-  /** Every unqualified search path, in search order (the daemon's home, then declared homes), each home newest first: the
-   *  same list a fresh discovery gives. */
-  private resolveCodexStateDbPaths(): string[] {
-    return [...new Set(this.resolveCodexStateHomes().flatMap(home => home.paths))];
-  }
-
-  private resolveCodexStateHomes(): CodexStateHome[] {
-    const homes = this.codexHome || this.codexHomeDir ? [this.listCodexStateHome(this.codexHomeDir ?? "", this.codexHome)] : [];
-    // Unqualified telemetry discovery searches declared homes after the daemon's.
-    // Qualified native-identity reads supply one explicit home instead (copies may share a UUID).
-    for (const home of declaredRuntimeHomes(this.db, "codex")) homes.push(this.listCodexStateHome("", home));
-    const seen = new Set<string>();
-    return homes.filter(home => !seen.has(home.dir) && !!seen.add(home.dir));
   }
 
   /** The newest token_count with a context measurement in the rollout's last CODEX_TOKEN_TAIL_BYTES. The context

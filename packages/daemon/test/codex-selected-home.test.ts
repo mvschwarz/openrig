@@ -101,7 +101,7 @@ it("adapter capture and context usage read the selected root", async () => {
   const a = new CodexRuntimeAdapter({ tmux: f.tmux as any, fsOps: f.fsOps, codexHome: f.selected, resolveHomeDirByPid: () => f.home });
   expect(await (a as any).readThreadIdFromLogs(42)).toBe('second');
   const db = new Database(':memory:');
-  try { const s = new ContextUsageStore(db, { stateDir: f.root, codexHomeDir: f.home, codexHome: f.selected } as any); expect((s as any).resolveCodexStateDbPaths()).toEqual([path.join(f.selected, 'state_5.sqlite')]); }
+  try { const s = new ContextUsageStore(db, { stateDir: f.root, codexHomeDir: f.home, codexHome: f.selected }); expect(s.readCodexTranscriptPath('second')).toBe(path.join(f.selected, 'rollout.jsonl')); }
   finally { db.close(); }
 });
 it("seatless startup, disable and projection preserve the other home's bytes; startup readers share the selection", async () => {
@@ -130,7 +130,7 @@ it("seatless startup, disable and projection preserve the other home's bytes; st
     expect(fs.readFileSync(config, 'utf8')).toContain(f.cwd);
     expect((first.deps.pluginDiscoveryService as any).opts.codexCacheDir).toBe(path.join(f.selected, 'plugins/cache'));
     seed(f.selected, 'second');
-    expect((first.deps.contextUsageStore as any).resolveCodexStateDbPaths()).toEqual([path.join(f.selected, 'state_5.sqlite')]);
+    expect(first.deps.contextUsageStore?.readCodexTranscriptPath('second')).toBe(path.join(f.selected, 'rollout.jsonl'));
     expect(await (first.deps.resumeMetadataRefresher as any).readCodexThreadIdByPid(42, 'Sat Oct  3 00:00:00 2026')).toBe('second');
     expect(fs.readFileSync(f.firstConfig)).toEqual(before);
   } finally { await closeComposedDaemon(first); }

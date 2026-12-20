@@ -1,5 +1,5 @@
 // The context monitor reads every Codex seat's thread on every poll. The store keeps its readonly connections to
-// Codex state databases and reuses one poll's search list, and still answers as a fresh search would.
+// Codex state databases in the selected home, and still answers as a fresh read would.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import BetterSqlite3 from "better-sqlite3";
 import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -37,59 +37,18 @@ function declare(dir: string, id = dir): void {
   db.prepare("INSERT INTO nodes (id, rig_id, env_json, runtime) VALUES (?, 'rig', ?, 'codex')").run(id, JSON.stringify({ CODEX_HOME: dir }));
 }
 
-function store(): ContextUsageStore {
-  return new ContextUsageStore(db as never, { stateDir: root, codexHomeDir: join(root, "no-user-home") });
+function store(dir: string): ContextUsageStore {
+  return new ContextUsageStore(db, { stateDir: root, codexHome: dir });
 }
 
-const rollout = (s: ContextUsageStore, id: string) => (s as unknown as { readCodexThread(id: string): { rollout_path: string } | null })
-  .readCodexThread(id)?.rollout_path ?? null;
+const rollout = (s: ContextUsageStore, id: string) => s.readCodexTranscriptPath(id);
 
 describe("Codex state database reads kept across a poll", () => {
-  it("answers like a fresh search for threads in any declared home, and for none", () => {
-    declare(home("a", [["t-a", "/r/a"]]));
-    declare(home("b", [["t-b", "/r/b"], ["shared", "/r/b-shared"]]));
-    const s = store();
-    for (let i = 0; i < 3; i++) {
-      expect(rollout(s, "t-a")).toBe("/r/a");
-      expect(rollout(s, "t-b")).toBe("/r/b");
-      expect(rollout(s, "shared")).toBe("/r/b-shared");
-      expect(rollout(s, "missing")).toBeNull();
-    }
-  });
-
-  it("does not search the declared homes again for each seat within a poll", () => {
-    for (const n of ["a", "b", "c"]) declare(home(n, [[`t-${n}`, `/r/${n}`]]));
-    const s = store();
-    const prepare = vi.spyOn(db, "prepare");
-    for (const n of ["a", "b", "c", "a", "b", "c"]) expect(rollout(s, `t-${n}`)).toBe(`/r/${n}`);
-    const searches = prepare.mock.calls.filter(([sql]) => String(sql).includes("env_json")).length;
-    expect(searches).toBe(1);
-  });
-
-  it("searches afresh on the next poll", () => {
-    vi.useFakeTimers({ toFake: ["Date"] });
-    declare(home("a", [["t-a", "/r/a"]]));
-    const s = store();
-    expect(rollout(s, "t-a")).toBe("/r/a");
-    const prepare = vi.spyOn(db, "prepare");
-    vi.setSystemTime(Date.now() + 30_000);
-    expect(rollout(s, "t-a")).toBe("/r/a");
-    expect(prepare.mock.calls.filter(([sql]) => String(sql).includes("env_json")).length).toBe(1);
-  });
-
-  it("finds a thread in a home declared after the list was made", () => {
-    declare(home("a", [["t-a", "/r/a"]]));
-    const s = store();
-    expect(rollout(s, "t-a")).toBe("/r/a");
-    declare(home("late", [["t-late", "/r/late"]]));
-    expect(rollout(s, "t-late")).toBe("/r/late");
-  });
-
   it("sees rows written after the connection was opened, in rollback and WAL databases", () => {
     for (const wal of [false, true]) {
       const dir = home(wal ? "wal" : "rollback", [["first", "/r/first"]], wal);
       declare(dir);
-      const s = store();
+      const s = store(dir);
       expect(rollout(s, "first")).toBe("/r/first");
       expect(rollout(s, "later")).toBeNull();
       home(wal ? "wal" : "rollback", [["later", "/r/later"]], wal);
@@ -101,7 +60,7 @@ describe("Codex state database reads kept across a poll", () => {
   it("reads a database replaced at the same path, not the file it had open", () => {
     const dir = home("a", [["t", "/r/old"]]);
     declare(dir);
-    const s = store();
+    const s = store(dir);
     expect(rollout(s, "t")).toBe("/r/old");
     const next = home("next", [["t", "/r/new"]]);
     renameSync(join(next, "state_5.sqlite"), join(dir, "state_5.sqlite"));
@@ -111,7 +70,7 @@ describe("Codex state database reads kept across a poll", () => {
   it("recovers when a database disappears or is not a database", () => {
     const dir = home("a", [["t", "/r/a"]]);
     declare(dir);
-    const s = store();
+    const s = store(dir);
     expect(rollout(s, "t")).toBe("/r/a");
     rmSync(join(dir, "state_5.sqlite"));
     expect(rollout(s, "t")).toBeNull();
@@ -130,17 +89,17 @@ describe("Codex state database reads kept across a poll", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const gone = home("gone", [["t-gone", "/r/gone"]]);
     declare(gone, "gone");
-    declare(home("live", [["t-live", "/r/live"]]), "live");
-    const s = store();
+    const live = home("live", [["t-live", "/r/live"]]);
+    const s = store(gone);
     expect(rollout(s, "t-gone")).toBe("/r/gone");
     const held = keptFor(s, gone);
     expect(held?.open).toBe(true);
-    // The seat retires: its home is no longer declared, and its folder is removed.
+    // This home is no longer read; other selected-home lookups still sweep its idle reader.
     db.prepare("DELETE FROM nodes WHERE id = 'gone'").run();
     rmSync(gone, { recursive: true, force: true });
     for (let poll = 1; poll <= 5; poll++) {
       vi.setSystemTime(Date.now() + 30_000);
-      expect(rollout(s, "t-live")).toBe("/r/live");
+      expect(s.readCodexTranscriptPath("t-live", live)).toBe("/r/live");
     }
     expect(held?.open).toBe(false);
     expect(keptFor(s, gone)).toBeUndefined();
@@ -150,7 +109,7 @@ describe("Codex state database reads kept across a poll", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const dir = home("a", [["t-a", "/r/a"]]);
     declare(dir);
-    const s = store();
+    const s = store(dir);
     expect(rollout(s, "t-a")).toBe("/r/a");
     const first = keptFor(s, dir);
     for (let poll = 1; poll <= 10; poll++) {
@@ -172,7 +131,7 @@ describe("Codex state database reads kept across a poll", () => {
   it("prefers a newer state database that appears in a home after a warm read, at once", () => {
     const dir = home("a", [["t", "/r/old"]]);
     declare(dir);
-    const s = store();
+    const s = store(dir);
     expect(rollout(s, "t")).toBe("/r/old");
     newerStateDb(dir, [["t", "/r/new"]]);
     expect(rollout(s, "t")).toBe("/r/new");
@@ -181,9 +140,7 @@ describe("Codex state database reads kept across a poll", () => {
     expect(rollout(s, "t")).toBe("/r/new");
     expect(kept(s).find(d => d.name.endsWith("state_6.sqlite"))).toBe(newer);
     expect(newer?.open ?? true).toBe(true);
-    // A qualified read of the same home agrees.
-    const q = s as unknown as { readCodexThread(id: string, home?: string): { rollout_path: string } | null };
-    expect(q.readCodexThread("t", dir)?.rollout_path).toBe("/r/new");
+    expect(s.readCodexTranscriptPath("t", dir)).toBe("/r/new");
   });
 
   it("notices the folder change even when its listing had settled", () => {
@@ -192,17 +149,18 @@ describe("Codex state database reads kept across a poll", () => {
     declare(dir);
     // Well after the folder's last change, so the listing counts as settled and only the folder's time can show the new file.
     vi.setSystemTime(Date.now() + 10_000);
-    const s = store();
+    const s = store(dir);
     expect(rollout(s, "t")).toBe("/r/old");
     newerStateDb(dir, [["t", "/r/new"]]);
     expect(rollout(s, "t")).toBe("/r/new");
   });
 
-  it("keeps a qualified read to its own home", () => {
-    declare(home("a", [["t", "/r/a"]]));
+  it("keeps an explicit read to its own home and an unqualified read to the daemon's", () => {
+    const a = home("a", [["t", "/r/a"]]);
+    declare(a);
     const b = home("b", [["t", "/r/b"]]);
-    const s = store() as unknown as { readCodexThread(id: string, home?: string): { rollout_path: string } | null };
-    expect(s.readCodexThread("t", b)?.rollout_path).toBe("/r/b");
-    expect(s.readCodexThread("t")?.rollout_path).toBe("/r/a");
+    const s = store(a);
+    expect(s.readCodexTranscriptPath("t", b)).toBe("/r/b");
+    expect(s.readCodexTranscriptPath("t")).toBe("/r/a");
   });
 });

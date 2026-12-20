@@ -246,6 +246,7 @@ describe("SeatLifecycleService.effortReport: four values, each from its own sour
   let transcript: string | null;
   let sidecarSession: string | null;
   let logsThread: string | undefined;
+  let transcriptReads: Array<[string, string]>;
 
   beforeEach(() => {
     db = createFullTestDb();
@@ -255,12 +256,13 @@ describe("SeatLifecycleService.effortReport: four values, each from its own sour
     transcript = null;
     sidecarSession = null;
     logsThread = undefined;
+    transcriptReads = [];
     const tmux = { getPanePid: async () => 100 } as unknown as TmuxAdapter;
     service = new SeatLifecycleService({
       db, rigRepo, sessionRegistry, eventBus: new EventBus(db), tmuxAdapter: tmux, listProcesses: () => rows,
       transcripts: {
         readSidecar: () => (transcript ? { ok: true as const, data: { transcript_path: transcript, session_id: sidecarSession } } : { ok: false as const }),
-        readCodexTranscriptPath: () => transcript,
+        readCodexTranscriptPathForSession: (thread, session) => { transcriptReads.push([thread, session]); return transcript; },
       },
       inPlaceRestartIo: {
         readProcess: async () => ({ cwd: "/w", exe: "/usr/local/bin/codex", env: { CODEX_HOME: "/scratch/.codex" } }),
@@ -296,6 +298,7 @@ describe("SeatLifecycleService.effortReport: four values, each from its own sour
     ]);
 
     const report = await service.effortReport("dev-codex@eff");
+    expect(transcriptReads).toEqual([["019a-thread", "dev-codex@eff"]]);
     expect(report).toMatchObject({
       ok: true, runtime: "codex",
       requested: { value: "high", reason: "long refactor", operator: "op" },
