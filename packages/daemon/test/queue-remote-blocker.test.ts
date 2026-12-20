@@ -241,18 +241,28 @@ describe("a park on host:<host>/<id> (the reference and the park check)", () => 
     }
   });
 
-  it("a pull or ssh host → blocker_host_unsupported; an unreadable registry → blocker_host_registry_unreadable; none → blocker_host_unknown", async () => {
-    registry = () => ({ ok: true, registry: { hosts: [...REGISTRY.hosts,
-      { id: "pulled", transport: "http", url: "http://pulled.test", queue_delivery: "pull" }, { id: "shell", transport: "ssh", target: "shell.test" }] } });
-    const id = await waiter();
-    for (const hostId of ["pulled", "shell"]) {
-      const { status, body } = await park(id, `host:${hostId}/qitem-x`);
-      expect(status).toBeGreaterThanOrEqual(400);
-      expect(body).toMatchObject({ error: "blocker_host_unsupported", rejectedBlocker: `host:${hostId}/qitem-x`, blockerHost: hostId });
+  it("a pull or ssh host, or an unreadable registry → parked with its state unknown (host-unresolved) and the wake asked for", async () => {
+    const withUnsupported = () => ({ ok: true as const, registry: { hosts: [...REGISTRY.hosts,
+      { id: "pulled", transport: "http" as const, url: "http://pulled.test", queue_delivery: "pull" as const },
+      { id: "shell", transport: "ssh" as const, target: "shell.test" }] } });
+    const unreadable = () => ({ ok: false as const, error: "hosts.yaml: hosts[0].url: required" });
+    for (const [loader, hostId] of [[withUnsupported, "pulled"], [withUnsupported, "shell"], [unreadable, "far"]] as const) {
+      registry = loader;
+      const id = await waiter();
+      const { status, body } = await park(id, `host:${hostId}/qitem-x`, { wakeAfterSeconds: 1800 });
+      expect(status).toBe(200);
+      expect(body).toMatchObject({ state: "blocked", blockedOn: `host:${hostId}/qitem-x`, backstopArmed: true });
+      const unknown = advisory(body, "remote_blocker_state_unknown");
+      expect(unknown).toMatchObject({ blockerHost: hostId, failureClass: "host-unresolved" });
+      expect(unknown.message).toMatch(/backstop: armed/);
+      expect(body.waiting.blocker.remote).toMatchObject({ status: "unknown", reason: "host-unresolved", state: null });
     }
-    registry = () => ({ ok: false, error: "hosts.yaml: hosts[0].url: required" });
-    expect((await park(id, "host:far/qitem-x")).body).toMatchObject({ error: "blocker_host_registry_unreadable", blockerHost: "far" });
+    expect(calls).toEqual([]);
+  });
+
+  it("no host registry at all → blocker_host_unknown, as before", async () => {
     registry = () => ({ ok: false, error: "host registry not found", missing: true });
+    const id = await waiter();
     expect((await park(id, "host:far/qitem-x")).body).toMatchObject({ error: "blocker_host_unknown", blockerHost: "far" });
     expect(home.repo.getById(id)).toMatchObject({ state: "in-progress", blockedOn: null });
     expect(calls).toEqual([]);
@@ -402,7 +412,7 @@ describe("the daemon's check of host: blockers on the stuck-sweep tick", () => {
   it("pass: cross-host successor on this host → rebind to the bare local id", async () => {
     const upstream = await remoteItem();
     const successor = await home.repo.create({ qitemId: "qitem-20261214000000-succ0001", sourceSession: "builder@rig",
-      destinationSession: "dev@rig", body: "carried on here", nudge: false });
+      destinationSession: "dev@rig", body: "carried on here", chainOfRecord: [upstream], nudge: false });
     const id = await waiter();
     parkDirect(id, `host:far/${upstream}`);
     far.db.prepare(`UPDATE queue_items SET state = 'handed-off', handed_off_to = 'dev@rig', closure_reason = 'handed_off_to',
@@ -450,8 +460,10 @@ describe("the daemon's check of host: blockers on the stuck-sweep tick", () => {
     expect(home.repo.getById(id)).toMatchObject({ state: "blocked", blockedOn: `host:far/${created.qitemId}` });
   });
 
-  it("pass: handed off to another registered host → waits on host:<that host>/<id>, not read in the same pass", async () => {
+  it("pass: handed off to another registered host → waits on host:<that host>/<id> once that host's row descends from the item", async () => {
     const upstream = await remoteItem();
+    await near.repo.create({ qitemId: "qitem-20261214000000-onnear01", sourceSession: "builder@rig", destinationSession: "dev@rig",
+      body: "carried on near", chainOfRecord: [upstream], nudge: false });
     const id = await waiter();
     parkDirect(id, `host:far/${upstream}`);
     far.db.prepare(`UPDATE queue_items SET state = 'handed-off', handed_off_to = 'dev@rig', closure_reason = 'handed_off_to',
@@ -459,7 +471,7 @@ describe("the daemon's check of host: blockers on the stuck-sweep tick", () => {
     await pass();
     expect(home.repo.getById(id)).toMatchObject({ state: "blocked", blockedOn: "host:near/qitem-20261214000000-onnear01" });
     expect(notes(id).at(-1)).toBe(`blocker custody moved from host:far/${upstream} to host:near/qitem-20261214000000-onnear01`);
-    expect(calls).toEqual([`http://far.test/api/queue/${upstream}`]);
+    expect(calls).toEqual([`http://far.test/api/queue/${upstream}`, "http://near.test/api/queue/qitem-20261214000000-onnear01"]);
     expect(wakeIntents(id)).toBe(0);
   });
 
@@ -477,7 +489,8 @@ describe("the daemon's check of host: blockers on the stuck-sweep tick", () => {
   it("pass: a successor on this host that is closed, or held by the waiter's owner → release", async () => {
     for (const [owner, closed] of [["dev@rig", true], ["worker@rig", false]] as const) {
       const upstream = await remoteItem();
-      const successor = await home.repo.create({ sourceSession: "builder@rig", destinationSession: owner, body: "carried on here", nudge: false });
+      const successor = await home.repo.create({ sourceSession: "builder@rig", destinationSession: owner, body: "carried on here",
+        chainOfRecord: [upstream], nudge: false });
       if (closed) {
         home.repo.claim({ qitemId: successor.qitemId, destinationSession: owner });
         home.repo.update({ qitemId: successor.qitemId, actorSession: owner, state: "done", closureReason: "no-follow-on" });
@@ -490,6 +503,203 @@ describe("the daemon's check of host: blockers on the stuck-sweep tick", () => {
       expect(home.repo.getById(id)).toMatchObject({ state: "pending", blockedOn: null });
       expect(notes(id).at(-1)).toBe(`auto-unparked: blocker host:far/${upstream} reached terminal state 'handed-off'`);
     }
+  });
+
+  // The host in a handoff's closure target (`<id>@<host>`) is a name from the producing daemon's registry. A row here only
+  // counts as its successor when it descends from the item (its chain of record ends with the item's id), whatever name
+  // the producer used; a name in this daemon's registry is followed only to a row there that descends from the item.
+  const handOffFar = (upstream: string, target: string) => far.db.prepare(`UPDATE queue_items SET state = 'handed-off',
+    handed_off_to = 'dev@rig', closure_reason = 'handed_off_to', closure_target = ? WHERE qitem_id = ?`).run(target, upstream);
+
+  /** The waiter's wait stays on host:far/<upstream>, its state unknown (host-unresolved), with nothing written. */
+  const expectWaitKept = (id: string, upstream: string, before: number) => {
+    expect(home.repo.getById(id)).toMatchObject({ state: "blocked", blockedOn: `host:far/${upstream}` });
+    expect(home.repo.getById(id)!.waiting!.blocker!.remote).toMatchObject({ status: "unknown", reason: "host-unresolved", state: null });
+    expect(transitionCount(id)).toBe(before);
+    expect(wakeIntents(id)).toBe(0);
+  };
+
+  // This daemon's 'near' has no such row, or has one with that id that doesn't come from the item.
+  it.each([["has no row with that id", false], ["has a row with that id that doesn't come from the item", true]] as const)(
+    "pass: the producer's 'near' is another machine than this daemon's 'near', which %s → the wait stays, its state unknown", async (_case, unrelated) => {
+      const upstream = await remoteItem();
+      const succ = "qitem-20261214000000-samename";
+      if (unrelated) await near.repo.create({ qitemId: succ, sourceSession: "builder@rig", destinationSession: "dev@rig", body: "other work", nudge: false });
+      const id = await waiter();
+      parkDirect(id, `host:far/${upstream}`);
+      handOffFar(upstream, `${succ}@near`);
+      const before = transitionCount(id);
+      await pass();
+      expectWaitKept(id, upstream, before);
+      expect(calls).toEqual([`http://far.test/api/queue/${upstream}`, `http://near.test/api/queue/${succ}`]);
+    });
+
+  // A name for this daemon (its own id, or an entry of its registry with its hostId) is the producer's name too.
+  it.each([["its own id (home), with no row here", "home", false], ["an alias of it (homebox), with no row here", "homebox", false],
+    ["its own id (home), with a live row of that id here that doesn't come from the item", "home", true]] as const)(
+    "pass: handed off to %s → the wait stays, its state unknown, not released", async (_case, name, liveRow) => {
+      registry = () => ({ ok: true, registry: { hosts: [...REGISTRY.hosts, { id: "homebox", transport: "http", url: "http://homebox.test", hostId: "home" }] } });
+      const upstream = await remoteItem();
+      const succ = "qitem-20261214000000-selfname";
+      if (liveRow) await home.repo.create({ qitemId: succ, sourceSession: "builder@rig", destinationSession: "dev@rig", body: "other work", nudge: false });
+      const id = await waiter();
+      parkDirect(id, `host:far/${upstream}`);
+      handOffFar(upstream, `${succ}@${name}`);
+      const before = transitionCount(id);
+      await pass();
+      expectWaitKept(id, upstream, before);
+      expect(calls).toEqual([`http://far.test/api/queue/${upstream}`]);
+    });
+
+  it("pass: a successor here that came through a destination fallback still descends from the item → rebind to it", async () => {
+    const upstream = await remoteItem();
+    const successor = await home.repo.create({ qitemId: "qitem-20261214000000-fellback", sourceSession: "builder@rig",
+      destinationSession: "dev@rig", body: "carried on here", chainOfRecord: [upstream, "fallback-from:gone@rig"], nudge: false });
+    const id = await waiter();
+    parkDirect(id, `host:far/${upstream}`);
+    handOffFar(upstream, `${successor.qitemId}@near`);
+    await pass();
+    expect(home.repo.getById(id)).toMatchObject({ state: "blocked", blockedOn: successor.qitemId });
+    expect(calls).toEqual([`http://far.test/api/queue/${upstream}`]);
+  });
+
+  it("pass: the onward host's row came from the item through the producer's relay to itself (pushed:<host>:<id>) → waits on it there", async () => {
+    const upstream = await remoteItem();
+    const succ = "qitem-20261214000000-relayed1";
+    await near.repo.create({ qitemId: succ, sourceSession: "builder@rig", destinationSession: "dev@rig", body: "carried on near",
+      chainOfRecord: [`pushed:far:${upstream}`], nudge: false });
+    const id = await waiter();
+    parkDirect(id, `host:far/${upstream}`);
+    handOffFar(upstream, `${succ}@near`);
+    await pass();
+    expect(home.repo.getById(id)).toMatchObject({ state: "blocked", blockedOn: `host:near/${succ}` });
+  });
+
+  it("pass: the producer's 'near' is this daemon (the row here descends from the item) → rebind to the bare local id, near not read", async () => {
+    const upstream = await remoteItem();
+    const successor = await home.repo.create({ qitemId: "qitem-20261214000000-nearisme", sourceSession: "builder@rig",
+      destinationSession: "dev@rig", body: "carried on here", chainOfRecord: [upstream], nudge: false });
+    const id = await waiter();
+    parkDirect(id, `host:far/${upstream}`);
+    handOffFar(upstream, `${successor.qitemId}@near`);
+    await pass();
+    expect(home.repo.getById(id)).toMatchObject({ state: "blocked", blockedOn: successor.qitemId });
+    expect(calls).toEqual([`http://far.test/api/queue/${upstream}`]);
+  });
+
+  it("pass: handed off to an alias of this daemon (homebox, hostId home) with a live successor here → rebind to it, not released", async () => {
+    registry = () => ({ ok: true, registry: { hosts: [...REGISTRY.hosts, { id: "homebox", transport: "http", url: "http://homebox.test", hostId: "home" }] } });
+    const upstream = await remoteItem();
+    const successor = await home.repo.create({ qitemId: "qitem-20261214000000-viaalias", sourceSession: "builder@rig",
+      destinationSession: "dev@rig", body: "carried on here", chainOfRecord: [upstream], nudge: false });
+    const id = await waiter();
+    parkDirect(id, `host:far/${upstream}`);
+    handOffFar(upstream, `${successor.qitemId}@homebox`);
+    await pass();
+    expect(home.repo.getById(id)).toMatchObject({ state: "blocked", blockedOn: successor.qitemId });
+    expect(calls).toEqual([`http://far.test/api/queue/${upstream}`]);
+    home.repo.claim({ qitemId: successor.qitemId, destinationSession: "dev@rig" });
+    home.repo.update({ qitemId: successor.qitemId, actorSession: "dev@rig", state: "done", closureReason: "no-follow-on" });
+    expect(home.repo.getById(id)).toMatchObject({ state: "pending", blockedOn: null });
+  });
+
+  it("pass: handed off to an ssh host → the wait stays, its state unknown (host-unresolved), the host not read", async () => {
+    registry = () => ({ ok: true, registry: { hosts: [...REGISTRY.hosts, { id: "shell", transport: "ssh" as const, target: "shell.test" }] } });
+    const upstream = await remoteItem();
+    const id = await waiter();
+    parkDirect(id, `host:far/${upstream}`);
+    handOffFar(upstream, "qitem-20261214000000-onward01@shell");
+    const before = transitionCount(id);
+    await pass();
+    expectWaitKept(id, upstream, before);
+    expect(calls).toEqual([`http://far.test/api/queue/${upstream}`]);
+  });
+
+  it("pass: this daemon's registry unreadable when the onward host is looked up → the wait stays, its state unknown (host-unresolved)", async () => {
+    const upstream = await remoteItem();
+    // near has the successor: only the unreadable registry keeps it from being followed.
+    await near.repo.create({ qitemId: "qitem-20261214000000-onward02", sourceSession: "builder@rig", destinationSession: "dev@rig",
+      body: "carried on near", chainOfRecord: [upstream], nudge: false });
+    const id = await waiter();
+    parkDirect(id, `host:far/${upstream}`);
+    handOffFar(upstream, "qitem-20261214000000-onward02@near");
+    const before = transitionCount(id);
+    // Read once for far (the item), then for the onward host: unreadable from the second read.
+    let readsOfRegistry = 0;
+    registry = () => (++readsOfRegistry > 1 ? { ok: false as const, error: "hosts.yaml: hosts[0].url: required" } : { ok: true as const, registry: REGISTRY });
+    await pass();
+    expectWaitKept(id, upstream, before);
+    expect(calls).toEqual([`http://far.test/api/queue/${upstream}`]);
+    expect(readsOfRegistry).toBe(2);
+  });
+
+  it("pass: the onward host's row can't be read (unreachable) → the wait stays, its state unknown, not followed", async () => {
+    const upstream = await remoteItem();
+    const id = await waiter();
+    parkDirect(id, `host:far/${upstream}`);
+    handOffFar(upstream, "qitem-20261214000000-ondown01@near");
+    down.add("near.test");
+    await pass();
+    expect(home.repo.getById(id)).toMatchObject({ state: "blocked", blockedOn: `host:far/${upstream}` });
+    expect(home.repo.getById(id)!.waiting!.blocker!.remote).toMatchObject({ status: "unknown", reason: "unreachable", state: null });
+  });
+
+  it("pass: an onward host that can't be reached is not read again in the pass, and backs off", async () => {
+    const ids: string[] = [];
+    for (const n of [1, 2]) {
+      const upstream = await remoteItem();
+      const id = await waiter();
+      parkDirect(id, `host:far/${upstream}`);
+      handOffFar(upstream, `qitem-20261214000000-ondown0${n}@near`);
+      ids.push(upstream);
+    }
+    down.add("near.test");
+    await pass();
+    expect(calls.filter((url) => url.startsWith("http://near.test"))).toHaveLength(1);
+    expect(calls.filter((url) => url.startsWith("http://far.test"))).toHaveLength(2);
+    // Still backing off at the next tick: far is read again, near isn't.
+    calls = [];
+    down.clear();
+    clock += INTERVAL * 1000;
+    await pass();
+    expect(calls.sort()).toEqual(ids.map((u) => `http://far.test/api/queue/${u}`).sort());
+  });
+
+  it("pass: the onward host's read counts toward the pass's reads", async () => {
+    for (const n of [1, 2]) {
+      const upstream = await remoteItem();
+      parkDirect(await waiter(), `host:far/${upstream}`);
+      handOffFar(upstream, `qitem-20261214000000-onbudg0${n}@near`);
+    }
+    await pass({ maxReads: 2 });
+    expect(calls).toHaveLength(2);
+    expect(calls[0]).toMatch(/^http:\/\/far\.test\//);
+    expect(calls[1]).toMatch(/^http:\/\/near\.test\/api\/queue\/qitem-20261214000000-onbudg0/);
+  });
+
+  it("pass: an onward host that never answers is given up on at the pass deadline; the wait stays, unreachable", async () => {
+    const upstream = await remoteItem();
+    const id = await waiter();
+    parkDirect(id, `host:far/${upstream}`);
+    handOffFar(upstream, "qitem-20261214000000-onhang01@near");
+    vi.useFakeTimers();
+    const nearHangs = (async (url: string | URL | Request, init?: RequestInit) => {
+      const u = new URL(String(url));
+      if (u.hostname !== "near.test") return spyFetch(url, init);
+      calls.push(u.href);
+      return new Promise<Response>(() => {});
+    }) as typeof fetch;
+    let settled = false;
+    const running = pass({ fetchImpl: nearHangs, deadlineMs: 2_000 }).then(() => { settled = true; });
+    await vi.advanceTimersByTimeAsync(1_900);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(200);
+    await running;
+    expect(settled).toBe(true);
+    expect(calls).toEqual([`http://far.test/api/queue/${upstream}`, "http://near.test/api/queue/qitem-20261214000000-onhang01"]);
+    expect(home.repo.getById(id)).toMatchObject({ state: "blocked", blockedOn: `host:far/${upstream}` });
+    expect(home.repo.getById(id)!.waiting!.blocker!.remote).toMatchObject({ status: "unknown", reason: "unreachable", state: null });
+    expect(home.repo.remoteBlockerHostBackoff.has("near")).toBe(true);
   });
 
   it("pass: the item gone from its host (404) keeps the wait, reason missing", async () => {
@@ -733,6 +943,15 @@ describe("the backstop a host: park keeps", () => {
     const created = await post(home.app, "/api/queue/create", { sourceSession: "orch@rig", destinationSession: "worker@rig",
       body: "starts parked", blockedOn: `host:far/${upstream}`, wakeAfterSeconds: 1800, nudge: false }, "orch@rig");
     expect(created.body).toMatchObject({ state: "blocked", blockedOn: `host:far/${upstream}`, backstopArmed: true });
+  });
+
+  it("a create that starts parked on an ssh host's item with wakeAfterSeconds → parked, its state unknown, backstopArmed true", async () => {
+    registry = () => ({ ok: true, registry: { hosts: [...REGISTRY.hosts, { id: "shell", transport: "ssh" as const, target: "shell.test" }] } });
+    const created = await post(home.app, "/api/queue/create", { sourceSession: "orch@rig", destinationSession: "worker@rig",
+      body: "starts parked", blockedOn: "host:shell/qitem-x", wakeAfterSeconds: 1800, nudge: false }, "orch@rig");
+    expect(created.status).toBe(201);
+    expect(created.body).toMatchObject({ state: "blocked", blockedOn: "host:shell/qitem-x", backstopArmed: true });
+    expect(advisory(created.body, "remote_blocker_state_unknown")).toMatchObject({ blockerHost: "shell", failureClass: "host-unresolved" });
   });
 
   it("a park on a local item carries no backstopArmed (only a host: park does)", async () => {
