@@ -471,6 +471,22 @@ describe("compaction routes — POST /api/compaction/trigger", () => {
     expect(sentTexts).toHaveLength(0);
   });
 
+  it("state asked by a seat's address shows the preparation kept under its physical session name", async () => {
+    const rig = rigRepo.createRig("my-rig");
+    const node = rigRepo.addNode(rig.id, "dev.impl", { role: "worker", runtime: "claude-code" });
+    const s = sessionRegistry.registerSession(node.id, "phys-dev-tmux", "initial", null, { keptBoundName: true });
+    sessionRegistry.updateStatus(s.id, "running");
+    sessionRegistry.updateBinding(node.id, { tmuxSession: "phys-dev-tmux" });
+    const { app, enforcer } = buildApp();
+    await enforcer.maybeAutoCompact({ sessionName: "phys-dev-tmux", runtime: "claude-code", usedPercentage: 90 });
+    const kept = enforcer.getPreparationState("phys-dev-tmux");
+    expect(kept).not.toBeNull();
+    const body = await (await app.request("/api/compaction/state?session=dev-impl@my-rig")).json();
+    // Red before this change: the address's own name was read, so no preparation showed.
+    expect(body.session).toBe("dev-impl@my-rig");
+    expect(body.preparation).toMatchObject({ attemptId: kept!.attemptId });
+  });
+
   it("state asked by a seat's address shows the delay kept under its physical session name (#4839)", async () => {
     // The context monitor polls by the physical session name; `rig compact <seat> --state` asks by the address.
     const rig = rigRepo.createRig("my-rig");

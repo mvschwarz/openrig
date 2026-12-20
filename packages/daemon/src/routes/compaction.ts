@@ -279,16 +279,17 @@ export function compactionRoutes(opts?: { bearerToken?: string | null; home?: st
     const physical = resolved?.sessionName ?? session;
     if (seat) enforcer.recoverSeat({ sessionName: session, cwd: seat.cwd, runtime: seat.runtime });
     if (seat && physical !== session) enforcer.recoverSeat({ sessionName: physical, cwd: seat.cwd, runtime: seat.runtime });
-    const preparation = enforcer.getPreparationState(session);
-    const stranded = enforcer.getStrandedCompaction(session);
-    const owedRestore = enforcer.getOwedRestore(session);
-    const preparationNotice = enforcer.getPreparationNotice(session);
+    // Attempts and manual requests are kept under the physical session name too, as /request and /cancel resolve it.
+    const preparation = enforcer.getPreparationState(physical);
+    const stranded = enforcer.getStrandedCompaction(physical);
+    const owedRestore = enforcer.getOwedRestore(physical);
+    const preparationNotice = enforcer.getPreparationNotice(physical);
     // #5053: a /compact with no confirmed compaction, which no preparation or owed restore shows any more.
     // Keyed, like the context monitor's attempts, by the physical session name.
     const unconfirmedCompaction = enforcer.getUnconfirmedCompaction(physical);
     // #4839: why a new automatic preparation is waiting and until when, or that its maximum delay expired.
     const liveConversationDelay = enforcer.getLiveConversationDelay(physical);
-    return c.json({ ok: true, session, automaticThresholdLatched: enforcer.getAutomaticThresholdLatch(physical), state: enforcer.getManualCompactionState(session), preparation,
+    return c.json({ ok: true, session, automaticThresholdLatched: enforcer.getAutomaticThresholdLatch(physical), state: enforcer.getManualCompactionState(physical), preparation,
       ...(liveConversationDelay ? { liveConversationDelay } : {}),
       ...(owedRestore ? { owedRestore } : {}),
       ...(preparationNotice ? { preparationNotice } : {}),

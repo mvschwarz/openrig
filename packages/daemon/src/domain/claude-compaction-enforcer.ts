@@ -984,12 +984,13 @@ function cancelledAfterCompact(record: CompactionRecord): boolean {
   return record.phase === "ended" && record.reason === "compaction_cancelled" && compactSubmittedIn(record);
 }
 
-/** Which of two attempt records began later: by `startedAt` when both record it, else by `updatedAt` (older records have no
- *  start). A later write to an older attempt's record, such as its late watch taking a transcript path, never makes it the newer. */
+/** Which of two attempt records began later: by `startedAt` when both record it and they differ, else by `updatedAt` (older
+ *  records have no start; two attempts can start in the same millisecond, and the replacement is written last). A later write
+ *  to an older attempt's record, such as its late watch taking a transcript path, never makes it the newer. */
 function startedLater(a: CompactionRecord, b: CompactionRecord): boolean {
   const start = (r: CompactionRecord) => (typeof r.startedAt === "number" && Number.isFinite(r.startedAt) ? r.startedAt : undefined);
   const sa = start(a), sb = start(b);
-  return sa !== undefined && sb !== undefined ? sa > sb : a.updatedAt > b.updatedAt;
+  return sa !== undefined && sb !== undefined && sa !== sb ? sa > sb : a.updatedAt > b.updatedAt;
 }
 
 function compactSubmittedIn(record: CompactionRecord): boolean {
@@ -3097,6 +3098,9 @@ export class ClaudeCompactionEnforcer {
     // #5053: the newest attempt that ended unconfirmed with its late-report watch still open, and every attempt's record, to
     // tell whether a later /compact ended that watch.
     let owedWatch: { file: string; record: CompactionRecord } | null = null;
+    // The latest attempt whose sent /compact an operator cancelled: its stop on automatic preparation is read back even when
+    // the same cancel also ended a newer automatic attempt that hadn't sent /compact, whose record is then the newest.
+    let cancelStop: { file: string; record: CompactionRecord } | null = null;
     const seen: CompactionRecord[] = [];
     for (const dir of dirs) {
       let entries: string[];
@@ -3107,6 +3111,7 @@ export class ClaudeCompactionEnforcer {
         if (!record || record.session !== session || record.attemptId !== entry) continue;
         seen.push(record);
         if (!newest || startedLater(record, newest.record)) newest = { file, record };
+        if (cancelledAfterCompact(record) && (!cancelStop || startedLater(record, cancelStop.record))) cancelStop = { file, record };
         if (record.phase === "ended" && record.reason === "no_compact_boundary" && record.lateSignalWatchUntil !== undefined
           && this.now() < record.lateSignalWatchUntil && (!owedWatch || record.updatedAt > owedWatch.record.updatedAt)) owedWatch = { file, record };
       }
@@ -3168,6 +3173,13 @@ export class ClaudeCompactionEnforcer {
       if (cancelledAfterCompact(record) && record.occupantGeneration !== null) {
         if (live === record.occupantGeneration) this.holdCancelledAttempt(session, record);
         else if (live === null) this.deferredUnconfirmed.set(session, newest);
+      } else if (cancelStop && cancelStop !== newest && cancelStop.record.occupantGeneration !== null
+        // Only automatic attempts that ended without sending /compact came after it: an explicit request, or any attempt that
+        // sent /compact, has replaced the stop, as in memory.
+        && seen.every((other) => !startedLater(other, cancelStop!.record)
+          || (other.mode === "automatic" && other.phase === "ended" && !compactSubmittedIn(other)))) {
+        if (live === cancelStop.record.occupantGeneration) this.holdCancelledAttempt(session, cancelStop.record);
+        else if (live === null) this.deferredUnconfirmed.set(session, cancelStop);
       }
       if (record.occupantGeneration !== null && live === record.occupantGeneration
         && this.now() - (record.endedAt ?? record.updatedAt) < this.restartRecoveryWindowMs) this.records.set(session, newest);

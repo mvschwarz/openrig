@@ -417,6 +417,47 @@ it.each([
   expect(f.writes.length).toBeGreaterThan(sent);
 });
 
+// The same cancel also ending a newer automatic attempt that hadn't sent /compact: the newest record is that attempt's, and the
+// older attempt's cancelled stop is still read back after a restart, the recovery window included.
+it.each([false, true])('a cancel that ends an older late watch and a newer preparation still holds back automatic preparation after a restart; after the recovery window=%s', async (late) => {
+  const f = fixture(); const e = await ended(f);
+  f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT * 3);
+  await e.maybeAutoCompact(conv);
+  expect(e.getPreparationState(seat)).toMatchObject({mode: 'automatic', status: 'waiting'});
+  e.cancelPreparation(seat);
+  f.advance(late ? RESTART_RECOVERY_WINDOW_MS_DEFAULT + 60_000 : POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT * 3);
+  const restarted = f.daemon();
+  const sent = f.writes.length;
+  // Red before this change: only the newest record, the newer attempt's, was read for the stop, so a preparation request went.
+  await restarted.maybeAutoCompact(conv);
+  expect(f.writes.length).toBe(sent);
+  expect(restarted.getPreparationState(seat)).toMatchObject({status: 'stopped', reason: 'compaction_cancelled'});
+  const retry = restarted.startManualCompact(conv, {operatorInitiated: true});
+  expect(retry).toHaveProperty('attemptId');
+  if ('completion' in retry) await retry.completion;
+  expect(f.writes.length).toBeGreaterThan(sent);
+});
+
+// Two attempts that started in the same millisecond: the one written last, the replacement, is the newer. Here the newer one is
+// still preparing, so after a restart the older attempt's late report still owes nothing, as in memory.
+it('a restart reads the replacement as the newer attempt when both started in the same millisecond', async () => {
+  const f = fixture(); const e = await ended(f);
+  const older = recordOf(e);
+  f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT * 3);
+  await e.maybeAutoCompact(conv);
+  const newer = e.getPreparationState(seat)!;
+  expect(newer).toMatchObject({mode: 'automatic', status: 'waiting'});
+  const newerFile = join(dirname(newer.mapPath!), 'COMPACTION-STATE.json');
+  writeFileSync(newerFile, JSON.stringify({...JSON.parse(readFileSync(newerFile, 'utf8')), startedAt: older.startedAt}));
+  const restarted = f.daemon(); await tick(restarted);
+  expect(restarted.getUnconfirmedCompaction(seat)).toMatchObject({attemptId: older.attemptId});
+  // Red before this change, when the directory listed the older attempt first: it was taken as the newest, the newer attempt
+  // wasn't held, and the late report sent the sequence.
+  report(f);
+  for (let i = 0; i < 3; i++) await tick(restarted);
+  expect(sequences(f)).toEqual({boundaries: 0, restores: 0, audits: 0});
+});
+
 // The same occupant read only after the restart still holds the cancel; another occupant, read then or at the restart, isn't
 // bound by it.
 it.each([
