@@ -5,6 +5,7 @@ import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { KERNEL_OPERATOR_SESSION } from "../src/domain/default-receiver.js";
 import { routingDependencies, type RoutingFinding } from "../src/domain/routing-dependencies.js";
+import { resolveEscalationOwnerOfNode } from "../src/domain/escalation-owner.js";
 import { routingDependenciesRoutes } from "../src/routes/routing-dependencies.js";
 
 const NOW = Date.parse("2026-12-18T08:00:00.000Z");
@@ -213,6 +214,24 @@ describe("routing dependencies (#5017): report-only", () => {
     expect(report.findings.some((f) => f.code === "stopped" || f.code === "stopped-on-purpose")).toBe(false);
   });
 
+  it("the report and the escalation resolver read the same latest session for a seat", () => {
+    const s = store();
+    s.rig("rig-team", "team");
+    s.rig("rig-other", "other");
+    const lead = s.seat("rig-team", "orch.lead", "running");
+    // A lower-id exited row for the same seat, inserted after its running session.
+    s.db.prepare("INSERT INTO sessions (id, node_id, session_name, status, intentionally_stopped) VALUES (?, ?, ?, ?, ?)")
+      .run("session-0000", lead, "orch-lead@team", "exited", 0);
+    const worker = s.seat("rig-other", "dev.worker", "running");
+    s.edgeTo("rig-other", worker, "orch-lead@team");
+    expect(resolveEscalationOwnerOfNode(s.db, worker, "dev-worker@other")).toMatchObject({ outcome: "routed", owner: "orch-lead@team" });
+    // The report agrees the lead is running: on the host it is no stopped seat, and nothing is said to wait for it.
+    const report = routingDependencies(s.db, { configuredReceiver: unset, now: NOW });
+    expect(report.findings.filter((f) => f.kind === "dependency")).toEqual([]);
+    expect(report.findings.some((f) => (f.code === "stopped" || f.code === "stopped-on-purpose")
+      && (f.seats ?? [f.seat]).includes("orch-lead@team"))).toBe(false);
+  });
+
   it("a deliberately stopped seat something still depends on gets its state line and the dependency line", () => {
     const s = store();
     withKernel(s, "exited", true);
@@ -395,6 +414,44 @@ describe("routing dependencies (#5017): report-only", () => {
       expect(line.seat).toBe("orch-lead@team");
       expect(line.action).toContain("deliberately change dev-worker@team's delegation parent");
       expect(line.action).not.toMatch(/rig edge add|--kind escalates_to|escalation edge/);
+    });
+
+    it("with one delegation parent and an escalates_to edge, the parent stays the owner and the edge isn't offered", () => {
+      const { s, lead } = team();
+      s.db.prepare("UPDATE sessions SET status = 'exited', intentionally_stopped = 1 WHERE node_id = ?").run(lead);
+      const other = s.seat("rig-team", "orch.other", "running");
+      const worker = s.seat("rig-team", "dev.worker", "running");
+      s.edge("rig-team", lead, worker, "delegates_to");
+      s.edge("rig-team", worker, other, "escalates_to");
+      expect(resolveEscalationOwnerOfNode(s.db, worker, "dev-worker@team")).toMatchObject({ outcome: "parent", owner: "orch-lead@team" });
+      const line = routingDependencies(s.db, { configuredReceiver: unset, now: NOW }).findings.find((f) => f.code === "escalation-target")!;
+      expect(line.seat).toBe("orch-lead@team");
+      expect(line.message).toContain("(its delegation parent)");
+      expect(line.action).not.toMatch(/rig edge add|--kind escalates_to/);
+    });
+
+    it("two escalates_to edges are ambiguous with no add-edge action; after replacing them with one, its line says replace", () => {
+      const s = store();
+      s.rig("rig-team", "team");
+      s.rig("rig-other", "other");
+      s.seat("rig-team", "orch.lead", "running");
+      s.seat("rig-team", "orch.second", "running");
+      const worker = s.seat("rig-other", "dev.worker", "running");
+      s.edgeTo("rig-other", worker, "orch-lead@team");
+      s.edgeTo("rig-other", worker, "orch-second@team");
+      expect(resolveEscalationOwnerOfNode(s.db, worker, "dev-worker@other")).toMatchObject({ outcome: "ambiguous" });
+      const ambiguous = routingDependencies(s.db, { configuredReceiver: unset, now: NOW }).findings
+        .find((f) => f.code === "escalation-outcome" && f.seat === "dev-worker@other")!;
+      expect(ambiguous.message).toContain("multiple declared destinations");
+      expect(ambiguous.action).not.toContain("rig edge add");
+      // The replacement leaves exactly one declared destination, which the resolver then routes to.
+      s.db.prepare("DELETE FROM edges WHERE source_id = ? AND target_ref = ?").run(worker, "orch-second@team");
+      expect(resolveEscalationOwnerOfNode(s.db, worker, "dev-worker@other")).toMatchObject({ outcome: "routed", owner: "orch-lead@team" });
+      const line = routingDependencies(s.db, { rigId: "rig-team", configuredReceiver: unset, now: NOW }).findings
+        .find((f) => f.code === "escalation-target")!;
+      expect(line.seat).toBe("orch-lead@team");
+      expect(line.action).toContain("remove or replace the existing escalates_to edge");
+      expect(line.action).toContain("exactly one escalates_to destination");
     });
 
     it("on the host, a running seat whose escalation has no single owner is reported, and top-level seats are one line", () => {
