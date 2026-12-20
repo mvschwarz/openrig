@@ -334,6 +334,32 @@ window.harness.run = async () => {
     c.abort(); main().replaceChildren();
     H.roster = H.roster.filter((x) => x.id !== "sleeper@team");
   }
+
+  // A machine with no shell, and an agent that has dropped to its shell: Core still says its session runs, but the host marks it
+  // shellBlocked (no typing there). The page treats it as stopped: the line and Restart in place, and the Restart really restarts it (its
+  // first look must not take the running session for the agent being back). Elsewhere (agentGone alone) nothing new is offered.
+  {
+    _forgetRestarts();
+    const now = new Date().toISOString();
+    H.roster = [...H.roster.filter((x) => x.id !== "husk@team" && x.id !== "desk@team"),
+      agent("husk", "team", { about: { activity: "idle", lastActivity: now, agentGone: true, shellBlocked: true } }),
+      agent("desk", "team", { about: { activity: "idle", lastActivity: now, agentGone: true } })];
+    let c = new AbortController();
+    await place.main(main(), { agent: "husk@team", tab: "work", restart: "" }, fresh(), c.signal); await wait(50);
+    check("no shell here: an agent dropped to its shell says it has stopped, with Restart right there", $("#main [data-stopped]")?.textContent.includes("husk has stopped.") && !!$("#main [data-stopped] [data-restart]"), $("#main [data-stopped]")?.textContent);
+    $("#main [data-stopped] [data-restart]")?.click(); await wait(50);
+    const sent = (H.writes ?? []).length;
+    H.restartAnswers = [{ ok: true }];
+    $("#main [data-stopped] [data-confirm-go]")?.click(); await wait(120);
+    check("no shell here: its Restart is sent, never taken for 'running again'", (H.writes ?? []).length === sent + 1 && /\/agents\/husk%40team\/restart$/.test(H.writes.at(-1)?.path ?? ""), JSON.stringify(H.writes?.at(-1)));
+    check("no shell here: what happened is said under it", $("#main [data-restart-said]")?.textContent === "husk started a new session.", $("#main [data-restart-said]")?.textContent);
+    c.abort(); _forgetRestarts(); main().replaceChildren();
+    c = new AbortController();
+    await place.main(main(), { agent: "desk@team", tab: "work", restart: "" }, fresh(), c.signal); await wait(50);
+    check("a Studio that offers a shell: an agent dropped to its shell gets no stopped line (unchanged)", !$("#main [data-stopped]"));
+    c.abort(); main().replaceChildren();
+    H.roster = H.roster.filter((x) => x.id !== "husk@team" && x.id !== "desk@team");
+  }
   return out;
 };
 window.harnessReady = true;

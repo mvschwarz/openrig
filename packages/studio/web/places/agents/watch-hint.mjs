@@ -12,6 +12,9 @@ export const WATCH_WORDS = Object.freeze({
   off: (/** @type {string} */ name) => `Nothing was sent. Typing into ${name} is off in this Studio. Use Ask to send it work.`,
   // That machine's list can't be read now: typing stays off until it can.
   unchecked: (/** @type {string} */ machine) => `Typing is off until ${machine} answers. Studio can't check this agent's settings right now.`,
+  // This machine offers no shell, and the agent has dropped to its shell: typing there would be typing into a shell, so it's off; Restart
+  // is above.
+  gone: (/** @type {string} */ name) => `Nothing was sent. ${name} has stopped. Restart it above to write to it again.`,
 });
 
 const TYPING_KEYS = new Set(["Enter", "Backspace", "Delete", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"]);

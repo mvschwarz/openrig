@@ -312,11 +312,12 @@ test("typing_off on the machine's entry: that agent's info says Watch only; anot
   assert.equal((await w.get(pairedTypingAt("harbor", "checker@team"))).body.typing, "on");
   const index = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
   const term = index.slice(index.indexOf("async function terminal("), index.indexOf("\n}\n", index.indexOf("async function terminal(")));
-  assert.match(term, /const typingOff = !!paired && r\.type === false && \(r\.typing === "off" \|\| r\.typing === "unknown"\);/);
+  assert.match(term, /const typingOff = r\.type === false && \(\(!!paired && \(r\.typing === "off" \|\| r\.typing === "unknown"\)\) \|\| r\.typing === "gone"\);/);
   assert.match(term, /\$\{typingOff \? nothing : html`<button type="button" data-wm="type"/, "no Type control");
-  assert.match(term, /typingOff \? html`<span>\$\{r\.typing === "unknown" \? WATCH_WORDS\.unchecked\(paired\?\.machine \|\| "that machine"\) : WATCH_WORDS\.off\(a\.name\)\}<\/span>`/, "the line, with no Type button");
+  assert.match(term, /typingOff \? html`<span>\$\{r\.typing === "gone" \? WATCH_WORDS\.gone\(a\.name\) : r\.typing === "unknown" \? WATCH_WORDS\.unchecked\(paired\?\.machine \|\| "that machine"\) : WATCH_WORDS\.off\(a\.name\)\}<\/span>`/, "the line, with no Type button");
   // Open in Type when the list changes: back to Watch (the socket already refuses its keys), asked again only while open and shown.
-  assert.match(term, /if \(t\?\.typing === "off" \|\| t\?\.typing === "unknown"\) \{ pairedTypeChosen\(""\); ctx\.go\(location\.pathname \+ location\.search, \{ replace: true \}\); return; \}/);
-  assert.match(term, /if \(paired\?\.typingAt && mode === "type"\) typeTimer = setTimeout\(recheckTyping, TYPING_RECHECK_MS\);/);
+  assert.match(term, /if \(t\?\.typing === "off" \|\| t\?\.typing === "unknown" \|\| t\?\.typing === "gone"\) \{ if \(paired\) pairedTypeChosen\(""\); ctx\.go\(location\.pathname \+ location\.search, \{ replace: true \}\); return; \}/);
+  assert.match(term, /const typingAt = paired\?\.typingAt \?\? \(typeof r\.typingAt === "string" \? r\.typingAt : ""\), typingEvery = paired \? TYPING_RECHECK_MS : LOCAL_TYPING_RECHECK_MS;/);
+  assert.match(term, /if \(typingAt && mode === "type"\) typeTimer = setTimeout\(recheckTyping, typingEvery\);/);
   assert.match(term, /clearTimeout\(typeTimer\)/, "stops when the tab goes");
 });

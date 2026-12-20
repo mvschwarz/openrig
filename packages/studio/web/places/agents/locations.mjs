@@ -123,9 +123,12 @@ export function agoShort(/** @type {string | null | undefined} */ iso, now = Dat
  * "Running" (All only, never Idle or Working; with room for it, "Running · activity isn't reported"); a connected network agent with no call yet
  * is "Connected"; an agent on a machine Studio can't reach is "Last seen <time>", greyed, never Offline or green.
  * Pi agents get the same words.
- * @param {{ kind: string, last?: string | null, checkedIn?: string | null, askAt?: string | null, seen?: boolean, seenAt?: string | null, net?: boolean, connection?: string | null, app?: string | null }} s
+ * A local agent whose session runs but whose agent doesn't (Core saw a shell in front: `gone`) is "Not running", never Idle.
+ * @param {{ kind: string, last?: string | null, checkedIn?: string | null, askAt?: string | null, seen?: boolean, seenAt?: string | null, net?: boolean, connection?: string | null, app?: string | null, gone?: boolean }} s
  * @returns {{ kind: "working" | "prompt" | "asked" | "idle" | "offline" | "disconnected" | "unknown" | "stale" | "active", cls: string, line: string, words: string, detail?: string }}
  */
+// A local agent with a shell in front of it: its terminal is open, the agent isn't in it.
+export const GONE_WORDS = Object.freeze({ words: "Not running", detail: "Not running: its terminal is open, but the agent isn't running in it" });
 export function stateOf(s, now = Date.now()) {
   const at = (/** @type {string} */ w, /** @type {any} */ iso) => { const a = agoShort(iso, now); return a ? `${w} · ${a}` : w; };
   const seen = (/** @type {any} */ iso) => { const t = sinceWords(iso, new Date(now)); return t ? `Last seen ${t}` : "Last seen"; };
@@ -151,6 +154,8 @@ export function stateOf(s, now = Date.now()) {
     if (s.app === "openrig") return { kind: "disconnected", cls: "offline", line: "", words: `Last seen ${agoWords(t, now)}` };
     return { kind: "idle", cls: "idle", line: "", words: idleWords(new Date(t).toISOString(), new Date(now)) };
   }
+  // Its session runs but the agent doesn't (Core saw a shell in front, rowOf's gone): nothing will pick up a message.
+  if (s.kind === "offline" && s.gone) return { kind: "offline", cls: "offline", line: "", words: GONE_WORDS.words, detail: GONE_WORDS.detail };
   if (s.kind === "offline") return { kind: "offline", cls: "offline", line: "", words: "Offline" };
   if (s.kind === "prompt") return { kind: "prompt", cls: "waiting", line: "", words: at("Waiting at a prompt", s.last) };
   if (s.kind === "asked") return { kind: "asked", cls: "waiting", line: "", words: at("Needs you", s.askAt) };
@@ -163,7 +168,7 @@ export function stateOf(s, now = Date.now()) {
 
 /**
  * @typedef {{ id: string, name: string, app: string, rig: string, pod: string, loc: string, cls: string, kind: string, words: string, detail?: string,
- *   whatFor?: string, needsMe: boolean, stuck: boolean, line: string, says: string, log: { at: string, text: string }[], ask: string, askText: string, terminal: boolean, conversation: boolean,
+ *   whatFor?: string, needsMe: boolean, stuck: boolean, gone?: boolean, line: string, says: string, log: { at: string, text: string }[], ask: string, askText: string, terminal: boolean, conversation: boolean,
  *   net: boolean, whose: string, whoseId?: string, last: string | null, goneSince?: string | null, viewOnly?: boolean, machine?: string, seat?: string,
  *   studio?: { page?: string, reachId?: string, hostId?: string, name: string } | null,
  *   notes?: { continuable: boolean, here: boolean, why?: string } }} Row  viewOnly: an agent the network lists on a machine this Studio
@@ -317,7 +322,7 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
   /** @returns {Row} */
   const local = (/** @type {any} */ a, /** @type {string} */ loc, /** @type {any} */ where, /** @type {string} */ id) => {
     const r = rowOf(a, { ...where, asks: askAt });
-    const said = says.get(id), st = stateOf({ kind: r.kind, last: r.last, askAt: r.ask, seen: !!r.seen, seenAt: r.seen });
+    const said = says.get(id), st = stateOf({ kind: r.kind, last: r.last, askAt: r.ask, seen: !!r.seen, seenAt: r.seen, gone: r.gone });
     const signin = a.signinNeeded ?? a.about?.signinNeeded, setup = a.contextPending ?? a.about?.contextPending ?? null;
     // An agent that needs sign-in or waits at a terminal prompt keeps the sign-in hint and the terminal's Answer; its open
     // ask replaces them only when it is that same question. Nothing ties a prompt to a Needs you item, so an ask counts as the same only when
@@ -329,7 +334,7 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
     const held = signin === "claude" || signin === "codex" || st.kind === "prompt";
     const ask = held && !(open && r.last && Date.parse(String(open.at ?? "")) >= Date.parse(r.last)) ? undefined : open;
     return { id, name: String(a.name ?? a.seat ?? id), app: String(a.app ?? ""), rig: String(a.rig ?? ""), pod: String(a.pod ?? ""), loc, kind: st.kind,
-      cls: st.cls, words: st.words, ...(st.detail ? { detail: st.detail } : {}), line: st.line, needsMe: r.needsMe, stuck: false,
+      cls: st.cls, words: st.words, ...(st.detail ? { detail: st.detail } : {}), line: st.line, needsMe: r.needsMe, stuck: false, ...(r.gone ? { gone: true } : {}),
       // Core's current sign-in requirement takes precedence over an older conversation line, for home and paired agents alike.
       says: signin === "claude" || signin === "codex" ? ((a.signinChecking ?? a.about?.signinChecking) === true ? checkingLine(signin, where.machine) : signinLine(signin, (a.signinLost ?? a.about?.signinLost) === true))
         // Out of usage on its plan: why it stopped and when it resumes, over its last words (the kernel's background members too).
@@ -490,11 +495,12 @@ export const inFilter = (r, f) => (f === "offline" ? r.kind === "offline" || r.k
   : f === "other" ? !["working", "needs", "stuck", "idle", "offline"].some((x) => inFilter(r, x)) : rowFilter(r, /** @type {any} */ (f)));
 /** A network agent's lost connection counts as news for a day; after that it's simply offline. */
 export const LOST_RECENT_MS = 24 * 60 * 60 * 1000;
-/** Needs a look: waiting at a prompt, asked you, stuck (however old), or a network agent disconnected in the last day; shown first whatever
- *  the location. A row with no readable last time isn't recent. Plain offline seats and older disconnections go to the quiet Offline group
+/** Needs a look: waiting at a prompt, asked you, stuck (however old), a local agent whose session runs but whose agent doesn't (a shell in
+ *  front: everything sent to it goes unanswered, however long; it leaves once Core sees the agent again or the agent is stopped), or a
+ *  network agent disconnected in the last day; shown first whatever the location. A row with no readable last time isn't recent. Plain offline seats and older disconnections go to the quiet Offline group
  *  instead (on a busy Studio they buried the one agent that needed attention). @param {Row} r @param {number} [now] */
 export const needsLook = (r, now = Date.now()) => {
-  if (r.needsMe || r.stuck) return true;
+  if (r.needsMe || r.stuck || r.gone) return true;
   if (r.kind !== "disconnected") return false;
   const t = Date.parse(r.last ?? "");
   return Number.isFinite(t) && now - t <= LOST_RECENT_MS;

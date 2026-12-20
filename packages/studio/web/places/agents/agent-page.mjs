@@ -89,7 +89,8 @@ export function waitForConversation(a, ctx, signal, ready, { pollMs = 2000, maxW
   schedule(Math.min(pollMs, maxWaitMs));
 }
 const OFFLINE = new Set(["exited", "stopped", "detached"]);
-const runsNow = (/** @type {any} */ a) => ["running", "working", "waiting", "idle"].includes(a?.state);
+// A session Core says runs but whose agent doesn't (a shell in front: about.agentGone) isn't running for a Restart's checks.
+const runsNow = (/** @type {any} */ a) => ["running", "working", "waiting", "idle"].includes(a?.state) && a?.about?.agentGone !== true;
 
 /** Fn runs when a sign-in is announced from any tab (Accounts' announceSignIn), the window gets focus, or the
  *  page becomes visible again, until the page is left. The page's "isn't signed in" lines read once at render; without this they stayed
@@ -119,7 +120,8 @@ export function trueState(a) {
 }
 /** Waiting for an answer in its terminal: whenever Core says it needs input, whatever reason it names (one
  *  real Claude permission dialog reads 'permission_prompt' or 'dialog owns input'). @param {any} a */
-export const atPermission = (a) => trueState(a) === "waiting";
+// A shell's prompt (Core: the agent isn't running in its pane, about.agentGone) is no agent waiting on an answer.
+export const atPermission = (a) => a?.about?.agentGone !== true && trueState(a) === "waiting";
 
 /** Its rig and pod, as Core names them (the pod from its logical id, pod.member). @param {any} a */
 export const rigOf = (a) => String(a?.about?.rigName || a?.rig || "");
@@ -152,11 +154,11 @@ export function promptRef(d, a) {
   return open.length === 1 ? String(open[0].reference?.ref ?? "") : "";
 }
 /** The agent's state in THE one set of words (locations.mjs stateOf, the cards' own): Working · t, Waiting at a prompt · t, Needs you · t,
- *  Idle for / Idle since, On, Offline. @param {any} a @param {Map<string, { at: string | null }> | null} [asks] */
+ *  Idle for / Idle since, On, Offline, Not running (a shell in front of the agent). @param {any} a @param {Map<string, { at: string | null }> | null} [asks] */
 export function headState(a, asks = null, now = Date.now()) {
   const at = new Map([...(asks ?? new Map())].map(([k, v]) => [k, v?.at ?? ""]));
   const r = rowOf(a, { machine: "", machineId: null, asks: at });
-  return stateOf({ kind: r.kind, last: r.last, askAt: r.ask }, now);
+  return stateOf({ kind: r.kind, last: r.last, askAt: r.ask, gone: r.gone }, now);
 }
 /** Is the agent waiting for its coding agent to be signed in (Core's signinNeeded)? Then it can't work, whatever else it reports. @param {any} a */
 export const needsSignIn = (a) => { const r = recoveryOf(a); return r?.reason === "signin" && !r.checking; };
@@ -263,7 +265,9 @@ export function followConversation(el, /** @type {any} */ a, /** @type {any} */ 
  *  a reload. @param {any} a @param {any} ctx @param {AbortSignal} signal @param {() => void} onBack */
 export const RETURN_MS = 10_000;
 export function followReturn(a, ctx, signal, onBack, /** @type {{ everyMs?: number, win?: any, busy?: () => boolean }} */ { everyMs = RETURN_MS, win = globalThis, busy = () => false } = {}) {
-  if (!OFFLINE.has(a?.state) || signal.aborted) return;
+  // Stopped, or (no shell on this machine) dropped to its shell with Restart offered in place (about.shellBlocked): the page redraws once
+  // it runs.
+  if (!(OFFLINE.has(a?.state) || a?.about?.shellBlocked === true) || signal.aborted) return;
   let timer = /** @type {any} */ (null), missing = 0, back = false;
   const read = async () => {
     timer = null;
