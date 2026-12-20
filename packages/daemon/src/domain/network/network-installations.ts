@@ -264,6 +264,17 @@ export const ACCOUNT_DEADLINE_MS = 30_000;
 
 /** One change at a time to an installation's participant list, across the stores each request makes. */
 const listTurns = new Map<string, Promise<void>>();
+
+/** A seat's runtime as the account takes it: a plain lowercase word, as the nodes table keeps it ("claude-code", "codex"). */
+const RUNTIME = /^[a-z][a-z0-9-]{0,31}$/;
+/** How long a runtimes refresh whose send failed waits before the same runtimes go again; and one the account refused (an
+ *  account that takes runtimes only with a participant list). */
+const RUNTIMES_RETRY_MS = 300_000;
+const RUNTIMES_REFUSED_RETRY_MS = 3_600_000;
+/** Per enrollment here, the runtimes the account last accepted from this process, for the account installation they went
+ *  to; or, with `retryAt`, ones whose send failed (`refused`: the account answered it with a refusal). Kept in memory,
+ *  across the stores each request makes: after a restart, the start's own list (resync) sends them again. */
+const runtimesSent = new Map<string, { account: string; runtimes: string; retryAt?: number; refused?: boolean }>();
 async function inListTurn<T>(installationId: string, run: () => Promise<T>): Promise<T> {
   const before = listTurns.get(installationId) ?? Promise.resolve();
   let release!: () => void;
@@ -893,9 +904,80 @@ export class NetworkInstallationStore {
     return Date.now() + (this.opts.timeoutMs ?? ACCOUNT_DEADLINE_MS);
   }
 
+  /** Each listed seat's runtime, from its node, keyed by the name it's listed by (`local`), in name order. A held seat has no
+   *  name on the network, so it has none here; a runtime that isn't a plain word, or isn't known, is left out, never guessed. */
+  private runtimesFor(listed: Listed[]): Record<string, string> {
+    const read = this.db.prepare("SELECT runtime FROM nodes WHERE id = ?");
+    const found: Array<[string, string]> = [];
+    for (const participant of listed) {
+      if (!participant.local) continue;
+      const runtime = (read.get(participant.nodeId) as { runtime: string | null } | undefined)?.runtime;
+      if (typeof runtime === "string" && RUNTIME.test(runtime) && runtime !== "unknown") found.push([participant.local, runtime]);
+    }
+    return Object.fromEntries(found.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+  }
+
+  /** Sends an enrollment's seat runtimes, and nothing else, when they differ from what the account last accepted from this
+   *  process: a listed seat's runtime changed (rig seat set-runtime, a provider switch) with no list sent since. Each list
+   *  this store sends carries them already, the start's own list (resync) included. The call carries no participant list,
+   *  so the account changes no membership and no key for it; nothing here changes either. An enrollment whose list is
+   *  changing now is left for the next call: that change carries the runtimes itself. A send that fails waits a while before
+   *  the same runtimes go again, and throws as the other calls do; an account that refuses a call without a participant
+   *  list is asked again only after an hour, is never answered by sending a list, and its repeat refusal isn't thrown again. */
+  async refreshRuntimes(bindings: NetworkBindingStore, installation: NetworkInstallation): Promise<"sent" | "unchanged" | "busy" | "none" | "refused"> {
+    const due = (current: NetworkInstallation): Record<string, string> | null => {
+      const runtimes = this.runtimesFor(this.listParticipants(bindings, current));
+      const text = JSON.stringify(runtimes);
+      // No seat listed, or none whose runtime is known: nothing for the account to learn.
+      if (text === "{}") return null;
+      const last = runtimesSent.get(current.id);
+      if (last && last.account === current.installationId && last.runtimes === text && (last.retryAt === undefined || last.retryAt > Date.now())) return null;
+      return runtimes;
+    };
+    if (!due(installation)) return runtimesSent.has(installation.id) ? "unchanged" : "none";
+    if (listTurns.has(installation.id)) return "busy";
+    // It's optional, as learning a network is: it holds the list's turn for a third of the account deadline at most, so a
+    // connect or disconnect that waits behind it keeps most of its own time.
+    const until = Math.min(this.deadline(), Date.now() + Math.floor((this.opts.timeoutMs ?? ACCOUNT_DEADLINE_MS) / 3));
+    return inListTurn(installation.id, async () => {
+      // Read again in the turn: an enrollment ended, replaced or already sent meanwhile decides for itself.
+      const current = this.get(installation.id);
+      if (current.endedAt) return "none";
+      const runtimes = due(current);
+      if (!runtimes) return "unchanged";
+      const text = JSON.stringify(runtimes);
+      const before = runtimesSent.get(current.id);
+      const failed = (refused: boolean) => runtimesSent.set(current.id, { account: current.installationId, runtimes: text,
+        retryAt: Date.now() + (refused ? RUNTIMES_REFUSED_RETRY_MS : RUNTIMES_RETRY_MS), ...(refused ? { refused } : {}) });
+      const key = readPrivateToken(networkInstallationKeyFile(this.home, current.id),
+        (file) => `The installation key for ${current.id} isn't at ${file}.`);
+      let answer;
+      try {
+        answer = await this.call(current.site, "PUT", "/api/connector/identities", key, { instance: this.instance(), runtimes }, until);
+      } catch (error) {
+        failed(false);
+        throw error;
+      }
+      if (answer.status === 200) {
+        runtimesSent.set(current.id, { account: current.installationId, runtimes: text });
+        return "sent";
+      }
+      if (answer.status >= 400 && answer.status < 500) {
+        // Refused, as an account that needs a participant list refuses this call: never answered by sending one.
+        const again = before?.refused === true && before.account === current.installationId;
+        failed(true);
+        if (again) return "refused";
+        throw new NetworkBindingError(errorCode(answer.body) ?? "runtimes_refused", `The account refused the seat runtimes (${answer.status}); it's asked again in an hour.`, 502);
+      }
+      failed(false);
+      throw new NetworkBindingError("account_unavailable", `The account couldn't answer (${answer.status}). Try again.`, 503);
+    });
+  }
+
   /** Send this installation's whole participant list (`listParticipants`, and the seat being connected, which has no
-   *  connection yet), as `{instance, host, hostLabel, participants: [{local, connection?}], leads}`: `host` is this
-   *  machine's id, the address's location, and `hostLabel` its name for display only. The answer is what this account
+   *  connection yet), as `{instance, host, hostLabel, participants: [{local, connection?}], leads, runtimes?}`: `host` is
+   *  this machine's id, the address's location, `hostLabel` its name for display only, and `runtimes` each listed seat's
+   *  runtime by its name, when any is known (runtimesFor). The answer is what this account
    *  installation now lists. Each listed seat's binding is brought up to date from it (`applyAnswer`), and a binding that
    *  ended while listed under it, missing from it, is confirmed dropped. A name listed under an earlier installation is
    *  never confirmed here. */
@@ -907,6 +989,7 @@ export class NetworkInstallationStore {
     // Display only: the account keys the installation on `instance`, and the address on `host`.
     const hostLabel = (() => { try { return this.opts.machineName?.() ?? null; } catch { return null; } })();
     let sent: Listed[] = [];
+    let runtimesText = "{}";
     const put = () => {
       sent = [...this.listParticipants(bindings, installation),
         ...(connecting ? [{ ...connecting, held: null, connection: null, previous: null, bindingId: null }] : [])];
@@ -915,9 +998,14 @@ export class NetworkInstallationStore {
         const node = this.db.prepare("SELECT rig_id FROM nodes WHERE id = ?").get(participant.nodeId) as { rig_id: string } | undefined;
         return node && resolveRigRepresentativeNodeId(this.db, node.rig_id) === participant.nodeId;
       }).map((participant) => participant.local!))];
+      // Each listed seat's runtime, by its name, so the network says what agent it is whatever this machine's inventory
+      // sharing says. An account that doesn't read it ignores it, as it ignores leads.
+      const runtimes = this.runtimesFor(sent);
+      runtimesText = JSON.stringify(runtimes);
       const idOf = (p: Listed) => (p.connection ? { connection: p.connection } : p.previous ? { previous: p.previous } : {});
       return this.call(installation.site, "PUT", "/api/connector/identities", key, { instance, host: instance, ...(hostLabel ? { hostLabel } : {}),
-        participants: sent.map((p) => (p.local ? { local: p.local, ...idOf(p) } : { held: "name_rule", ...idOf(p) })), leads }, until);
+        participants: sent.map((p) => (p.local ? { local: p.local, ...idOf(p) } : { held: "name_rule", ...idOf(p) })), leads,
+        ...(runtimesText !== "{}" ? { runtimes } : {}) }, until);
     };
     let answer = await put();
     // The account couldn't apply a drop while something else changed this installation: the list is read and sent once more.
@@ -948,6 +1036,8 @@ export class NetworkInstallationStore {
     }
     this.recordNetwork(installation.id, body.network);
     this.applyAnswer(bindings, sent, body, instance);
+    // The account has this list's runtimes now: a refresh sends them again only once they change.
+    runtimesSent.set(installation.id, { account: installation.installationId, runtimes: runtimesText });
     return body;
   }
 

@@ -15,7 +15,8 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { OPENRIG_SENDER } from "../src/lib/pane-envelope.js";
 import { readNetworkCredential, readPrivateToken } from "../src/domain/network/network-bindings.js";
-import { networkInstallationKeyFile, type AccountFetch } from "../src/domain/network/network-installations.js";
+import { NetworkBindingStore } from "../src/domain/network/network-bindings.js";
+import { NetworkInstallationStore, networkInstallationKeyFile, type AccountFetch } from "../src/domain/network/network-installations.js";
 import { networkRoutes } from "../src/routes/network.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
@@ -64,6 +65,12 @@ class FakeAccount {
   readonly taken = new Set<string>();
   readonly puts: Sent[][] = [];
   readonly leadLists: Array<string[] | undefined> = [];
+  /** Each list's runtimes, as it was sent (undefined when it carried none). */
+  readonly runtimeLists: Array<Record<string, string> | undefined> = [];
+  /** Each identities call that carried no participant list, as it was sent. */
+  readonly runtimeOnly: Array<Record<string, unknown>> = [];
+  /** An account that takes runtimes only with a participant list: a call without one is refused. */
+  needsParticipants = false;
   calls = 0;
   readonly inits: Array<{ redirect: string; signal: AbortSignal }> = [];
   /** Makes the next call fail the way fetch does on a redirect it won't follow. */
@@ -97,7 +104,8 @@ class FakeAccount {
     if (this.redirectNext) { this.redirectNext = false; throw Object.assign(new TypeError("fetch failed"), { cause: new Error("unexpected redirect") }); }
     if (this.stallNext) { this.stallNext = false; await new Promise((_resolve, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true })); }
     const path = new URL(url).pathname;
-    const body = JSON.parse(init.body!) as { code?: string; instance?: string; host?: string; name?: string; display_name?: string; participants?: Sent[]; leads?: string[] };
+    const body = JSON.parse(init.body!) as { code?: string; instance?: string; host?: string; name?: string; display_name?: string; participants?: Sent[]; leads?: string[];
+      runtimes?: Record<string, string> };
     const reply = (status: number, json: unknown) => ({ status, json: async () => json });
     if (path === "/api/connector/enroll" && init.method === "POST") {
       if (this.used.has(body.code!)) return reply(409, { error: "code_not_current" });
@@ -114,6 +122,12 @@ class FakeAccount {
     if (path === "/api/connector/identities" && init.method === "PUT") {
       if (init.headers.Authorization !== `Bearer ${this.key}` || body.instance !== this.instance) return reply(401, { error: "not_enrolled" });
       if (this.delayMs) await sleep(this.delayMs);
+      if (!("participants" in body)) {
+        // Runtimes on their own: an account that needs a participant list refuses it; one that takes them changes no membership.
+        this.runtimeOnly.push(body);
+        if (this.needsParticipants) return reply(400, { error: "bad_names" });
+        return reply(200, { runtimes: Object.keys(body.runtimes ?? {}).length });
+      }
       const list = body.participants!;
       // OpenRig 0.8.2 sends each seat by its own name, and its address's location as `host`: never a plain name.
       expect(list.every((entry) => typeof entry === "object" && typeof entry.local === "string")).toBe(true);
@@ -121,6 +135,7 @@ class FakeAccount {
       if (this.dropFails > 0) { this.dropFails--; return reply(409, { error: "drop_failed" }); }
       this.puts.push(list);
       this.leadLists.push(body.leads);
+      this.runtimeLists.push(body.runtimes);
       const kept = new Set<string>();
       const participants = list.map((entry) => {
         const local = entry.local!;
@@ -769,4 +784,160 @@ it("a binding the account's answer ends here tells its open requests, through th
   // Red before: nothing told the request its binding ended, so it waited with no word.
   expect(queue.listTransitions("req-open").at(-1)!.transitionNote).toBe(words);
   expect(db.prepare("SELECT last_error FROM network_requests WHERE local_qitem_id = 'req-open'").get()).toEqual({ last_error: words });
+});
+
+describe("each listed seat's runtime", () => {
+  const setRuntime = (nodeId: string, runtime: string | null) => db.prepare("UPDATE nodes SET runtime = ? WHERE id = ?").run(runtime, nodeId);
+  /** The installation store as a newly started daemon has it: nothing sent yet from this process. */
+  const freshProcess = async () => {
+    vi.resetModules();
+    const fresh = await import("../src/domain/network/network-installations.js");
+    return new fresh.NetworkInstallationStore(db, home, { fetch: account.fetch, selfHostId: () => hostId, timeoutMs: 1000 });
+  };
+  /** The store the daemon's routes use, in the process that connected the seats. */
+  const sameProcess = () => new NetworkInstallationStore(db, home, { fetch: account.fetch, selfHostId: () => hostId, timeoutMs: 1000 });
+  const enrolled = (store: { list(): Array<{ id: string }> }) => store.list()[0]! as Parameters<NetworkInstallationStore["refreshRuntimes"]>[1];
+
+  it("goes with the participant list, keyed by each seat's own name; a seat whose runtime isn't known, or isn't a plain word, is left out", async () => {
+    seat("dev", "a");
+    const b = seat("dev", "b"), c = seat("dev", "c"), d = seat("dev", "d");
+    setRuntime(b, "codex"); setRuntime(c, null); setRuntime(d, "Not A Runtime");
+    await enroll();
+    await connect("dev-c@lab");
+    // Red before: no list carried runtimes at all.
+    expect(account.runtimeLists.at(-1)).toBeUndefined();
+    await connect("dev-a@lab");
+    expect(account.runtimeLists.at(-1)).toEqual({ "dev-a@lab": "claude-code" });
+    await connect("dev-b@lab");
+    await connect("dev-d@lab");
+    expect(account.puts.at(-1)!.map((entry) => entry.local)).toEqual(["dev-c@lab", "dev-a@lab", "dev-b@lab", "dev-d@lab"]);
+    expect(account.runtimeLists.at(-1)).toEqual({ "dev-a@lab": "claude-code", "dev-b@lab": "codex" });
+  });
+
+  it("after a restart, the start's own list carries the runtimes, so a refresh then sends nothing more", async () => {
+    seat("dev", "a");
+    const b = seat("dev", "b");
+    setRuntime(b, "codex");
+    await enroll();
+    await connect("dev-a@lab");
+    await connect("dev-b@lab");
+    const bindings = new NetworkBindingStore(db, home);
+    const puts = account.puts.length;
+    const store = await freshProcess();
+    expect(await store.resync(bindings)).toMatchObject({ problems: [] });
+    expect(account.puts.length).toBe(puts + 1);
+    expect(account.runtimeLists.at(-1)).toEqual({ "dev-a@lab": "claude-code", "dev-b@lab": "codex" });
+    expect(await store.refreshRuntimes(bindings, enrolled(store))).toBe("unchanged");
+    expect(account.runtimeOnly).toHaveLength(0);
+    expect(account.puts.length).toBe(puts + 1);
+  });
+
+  it("a connected seat's runtime that changes goes on its own, once: no participant list, so no membership, key or binding changes", async () => {
+    const a = seat("dev", "a"), b = seat("dev", "b");
+    setRuntime(b, "codex");
+    await enroll();
+    const alpha = await connect("dev-a@lab"), beta = await connect("dev-b@lab");
+    const bindings = new NetworkBindingStore(db, home);
+    const before = { puts: account.puts.length, connections: JSON.stringify([...account.connections]),
+      credentials: [alpha, beta].map((x) => readNetworkCredential(home, x.data.id)), bindings: JSON.stringify(bindings.list()) };
+    const unchanged = () => {
+      expect(account.puts.length).toBe(before.puts);
+      expect(JSON.stringify([...account.connections])).toBe(before.connections);
+      expect([alpha, beta].map((x) => readNetworkCredential(home, x.data.id))).toEqual(before.credentials);
+      expect(JSON.stringify(new NetworkBindingStore(db, home).list())).toBe(before.bindings);
+    };
+    // In the process that listed them, the account already has them.
+    const store = sameProcess();
+    expect(await store.refreshRuntimes(bindings, enrolled(store))).toBe("unchanged");
+    expect(account.runtimeOnly).toHaveLength(0);
+    // A seat's runtime changes (a provider switch, say): that goes, once, by the seat's own name.
+    setRuntime(a, "codex");
+    expect(await store.refreshRuntimes(bindings, enrolled(store))).toBe("sent");
+    expect(account.runtimeOnly).toEqual([{ instance: "host-a", runtimes: { "dev-a@lab": "codex", "dev-b@lab": "codex" } }]);
+    unchanged();
+    expect(await store.refreshRuntimes(bindings, enrolled(store))).toBe("unchanged");
+    expect(account.runtimeOnly).toHaveLength(1);
+  });
+
+  it("an account that refuses runtimes without a participant list: said once, asked again in an hour, never sent a list", async () => {
+    const a = seat("dev", "a");
+    await enroll();
+    await connect("dev-a@lab");
+    const bindings = new NetworkBindingStore(db, home);
+    const puts = account.puts.length;
+    account.needsParticipants = true;
+    const store = sameProcess();
+    setRuntime(a, "codex");
+    await expect(store.refreshRuntimes(bindings, enrolled(store))).rejects.toMatchObject({ code: "bad_names" });
+    expect(await store.refreshRuntimes(bindings, enrolled(store))).toBe("unchanged");
+    expect(account.runtimeOnly).toHaveLength(1);
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 3_600_001 });
+    try {
+      expect(await store.refreshRuntimes(bindings, enrolled(store))).toBe("refused");
+    } finally { vi.useRealTimers(); }
+    expect(account.runtimeOnly).toHaveLength(2);
+    expect(account.puts.length).toBe(puts);
+  });
+
+  it("a refresh that fails isn't sent again at once; one whose list is changing now waits for that change, which carries it", async () => {
+    const a = seat("dev", "a");
+    seat("dev", "b");
+    await enroll();
+    await connect("dev-a@lab");
+    const bindings = new NetworkBindingStore(db, home);
+    const store = sameProcess();
+    setRuntime(a, "codex");
+    account.down = true;
+    await expect(store.refreshRuntimes(bindings, enrolled(store))).rejects.toMatchObject({ code: "account_unavailable" });
+    const calls = account.calls;
+    expect(await store.refreshRuntimes(bindings, enrolled(store))).toBe("unchanged");
+    expect(account.calls).toBe(calls);
+    account.down = false;
+
+    // A connect holds the list's turn: the refresh leaves it, and the connect's own list carries the new runtime.
+    setRuntime(a, "pi");
+    account.delayMs = 50;
+    const connecting = connect("dev-b@lab");
+    await sleep(10);
+    expect(await store.refreshRuntimes(bindings, enrolled(store))).toBe("busy");
+    expect((await connecting).status).toBe(201);
+    expect(account.runtimeLists.at(-1)).toEqual({ "dev-a@lab": "pi", "dev-b@lab": "claude-code" });
+    expect(await store.refreshRuntimes(bindings, enrolled(store))).toBe("unchanged");
+    expect(account.runtimeOnly).toHaveLength(0);
+  });
+
+  it("a refresh holds the list's turn for a third of the account deadline at most, so a connect waiting behind it keeps its time", async () => {
+    const a = seat("dev", "a");
+    seat("dev", "b");
+    await enroll();
+    await connect("dev-a@lab");
+    const bindings = new NetworkBindingStore(db, home);
+    const store = sameProcess();
+    setRuntime(a, "codex");
+    // The account never answers the refresh; a connect comes in right behind it.
+    account.stallNext = true;
+    const started = Date.now();
+    const refresh = store.refreshRuntimes(bindings, enrolled(store)).then(() => "answered", (error: { code?: string }) => error.code);
+    await sleep(5);
+    const connecting = connect("dev-b@lab");
+    // Red before: it held the turn for the whole deadline (1 s here), so the connect behind it ran out of time.
+    expect(await refresh).toBe("account_unavailable");
+    expect(Date.now() - started).toBeLessThan(700);
+    expect((await connecting).status).toBe(201);
+  });
+
+  it("an enrollment with no connected seat, or none whose runtime is known, sends nothing", async () => {
+    const a = seat("dev", "a");
+    await enroll();
+    const bindings = new NetworkBindingStore(db, home);
+    const store = await freshProcess();
+    expect(await store.refreshRuntimes(bindings, enrolled(store))).toBe("none");
+    setRuntime(a, null);
+    await connect("dev-a@lab");
+    expect(account.runtimeLists.at(-1)).toBeUndefined();
+    const calls = account.calls;
+    const restarted = await freshProcess();
+    expect(await restarted.refreshRuntimes(bindings, enrolled(restarted))).toBe("none");
+    expect(account.calls).toBe(calls);
+  });
 });

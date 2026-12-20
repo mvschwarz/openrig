@@ -68,6 +68,11 @@ rig network connect <seat>
   its address (`pod-seat@rig@location`), its connection and its network. Each answer is checked: an address that isn't
   the seat's own name at this machine's id is refused and never stored. `--as` isn't taken on this path. An address
   another machine on the network already holds is refused in the account's words.
+- Each list also says what each listed seat runs (`claude-code`, `codex`), by its name, from the seat's own records, so
+  the network shows its real agent whether or not this machine's fleet inventory is shared. A runtime that isn't known
+  is left out. When a connected seat's runtime changes later (`rig seat set-runtime`, a provider switch), the new one
+  goes on its own on the inventory export's next round, with no participant list, so nothing is connected, dropped or
+  re-keyed by it. An account that refuses that call is asked again an hour later and is never sent a list instead.
 - If the answer to a connect is lost, the next connect drops the name and lists it again, which gets a fresh bearer and
   ends the old one.
 - If the account listed the name but the binding can't be made here, OpenRig asks the account to drop the name again.
