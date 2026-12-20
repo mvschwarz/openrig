@@ -25,7 +25,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { PRESS_TIMES, studioPost, studioGet, loadPress, pressFolderOf, slugOf, renderPost, postGaps, fileNext, filePage, draftJournal, draftFrontPage, figuresOf, readNeeds, waitingLines, postsInWindow, brief, QUIET_WORDS, band, unpostedSince, recordDaily, dailyPosts, dailyRecordsOf } from "./press-pieces.mjs";
+import { PRESS_TIMES, studioPost, studioGet, loadPress, pressFolderOf, slugOf, renderPost, postGaps, fileNext, filePage, draftJournal, draftFrontPage, frontWaitMs, figuresOf, readNeeds, waitingLines, postsInWindow, brief, QUIET_WORDS, band, frontPageDay, unpostedSince, recordDaily, dailyPosts, dailyRecordsOf } from "./press-pieces.mjs";
 
 const RIG = process.env.RIG_BIN || "rig";
 export const SCHEMA = "openrig.studio-briefing.v1";
@@ -86,12 +86,23 @@ export function findStudio({ flags = {}, env = process.env, uid = process.getuid
     const d = path.resolve(base, m[2] || "."), c = path.resolve(base, m[3]);
     if (!found.some((f) => f.dir === d && f.config === c)) found.push({ dir: d, config: c });
   }
-  if (found.length > 1 && !(dir || config)) return { dir: null, config: null, why: `This user runs ${found.length} Studios (${found.map((f) => f.dir).join(", ")}); choose one with --studio and --config.` };
+  // Several Studios and none named: the one OpenRig itself runs (its config is in OpenRig's own Studio folder, the one Core names to its
+  // seats) is this machine's Studio; another (a test copy, an older UI) is chosen only by name.
+  if (found.length > 1 && !(dir || config)) {
+    const mine = found.filter((f) => f.config === coreStudioConfig(env));
+    if (mine.length === 1) return mine[0];
+    return { dir: null, config: null, why: `This user runs ${found.length} Studios (${found.map((f) => f.dir).join(", ")}); choose one with --studio and --config.` };
+  }
   const pick = found.find((f) => (!dir || f.dir === dir) && (!config || f.config === config)) ?? (found.length === 1 ? found[0] : null);
   // No Studio running and none named: it's most often restarting after an update. That's said as "try again
   // shortly", never as a setup gap to ask the person about.
   return { dir: dir ?? pick?.dir ?? null, config: config ?? pick?.config ?? null, ...(!dir && !config && !seen && out ? { notRunning: true } : {}) };
 }
+
+/** The config of the Studio OpenRig itself runs: <OpenRig's Studio folder>/.runtime/core/studio-ui.json, as Core gives its seats
+ *  (OPENRIG_STUDIO_DIR, else <OPENRIG_HOME, else ~/.openrig>/studio). */
+export const coreStudioConfig = (env = process.env, home = os.homedir()) =>
+  path.resolve(env.OPENRIG_STUDIO_DIR || path.join(env.OPENRIG_HOME || env.RIGGED_HOME || path.join(home, ".openrig"), "studio"), ".runtime", "core", "studio-ui.json");
 
 /** What a seat reads when no Studio is running here and none was named: a wait, not a question for the person. */
 export const STUDIO_NOT_RUNNING = "Studio isn't running on this machine right now: it's most likely restarting after an update. Wait two minutes, then run this same command again, up to three times. Only if it still isn't running, say so in one line to whoever sent your reminder. Don't ask the person, and don't write a page by hand instead.";
@@ -103,6 +114,8 @@ export async function loadStudio(dir) {
   return import(pathToFileURL(file).href);
 }
 
+/** Now, in ms. OPENRIG_DIGESTS_NOW (an ISO time) stands in for the clock in tests and replays; anything else is the real clock. */
+export const nowOf = (env = process.env) => { const t = Date.parse(env.OPENRIG_DIGESTS_NOW ?? ""); return Number.isFinite(t) ? t : Date.now(); };
 const validZone = (z) => { try { new Intl.DateTimeFormat("en-US", { timeZone: z }); return true; } catch { return false; } };
 /** The owner's time zone, in this order: --tz, Studio's owner.timeZone, OPENRIG_OWNER_TZ, the machine's. */
 export function zoneOf(flags, cfg, env = process.env) {
@@ -119,7 +132,7 @@ export function configOf(configFile, home = os.homedir()) {
   const abs = (p) => path.resolve(String(p).startsWith("~") ? path.join(home, String(p).slice(1)) : String(p));
   // owner.timeZone (an IANA name): the owner's day, which Studio's Today and day folders follow too; none set: machine time.
   const tz = typeof c.owner?.timeZone === "string" && validZone(c.owner.timeZone) ? c.owner.timeZone : null;
-  // localSocket: the Studio's own local socket when its config names one; else the default (~/.studio-ui/local.sock), then the port.
+  // localSocket: the Studio's own local socket when its config names one; else its port (press-pieces.mjs reach).
   return { home: c.home, port: Number(c.port) || null, timeZone: tz, roots: Object.fromEntries(Object.entries(c.roots ?? {}).map(([k, p]) => [k, abs(p)])),
     ...(typeof c.localSocket === "string" && c.localSocket ? { localSocket: abs(c.localSocket) } : {}) };
 }
@@ -650,6 +663,26 @@ export async function unpostedWork(run, { pressDir, press, from, until, timeZone
     if (d.unread?.length) couldnt.push(`part of the work of ${pod} (${d.unread.join(", ")})`);
     if (d.lines.length) sinceLastPost.push({ team: pod, label: await label(p.rigId ?? null, pod), since: new Date(from).toISOString(), noPost: true, lines: d.lines, ...(d.notes ? { notes: d.notes } : {}) });
   }
+  // Every other rig on this machine whose seats finished or moved work in the band (the one read above shows which): a rig with no daily
+  // post (another rig beside the kernel) did work the band's figures count, so its teams are told too, each under its pod and rig. A
+  // rig some team already posts for, whole or by pod, keeps its posts; only its other pods are read. Without that read, none is guessed.
+  const rows = local();
+  const otherRigs = [...new Set((rows ?? []).filter((r) => typeof r?.destinationSession === "string" && !systemRow(r) && inWindow(r.tsUpdated, from, until))
+    .map((r) => rigOfSession(r.destinationSession)).filter((r) => r && NAMED.test(r) && r !== myRig && r !== "external"))].sort();
+  for (const rig of otherRigs) {
+    const posted = teams.filter((t) => !t.host && rigOf(t) === rig);
+    if (posted.some((t) => t.pod === WHOLE_RIG)) continue;
+    const pods = podsFor({ rig });
+    if (!pods) { couldnt.push(`the work in ${rig}`); continue; }
+    for (const [pod, p] of pods) {
+      if (posted.some((t) => t.pod === pod) || !p.seats.length) continue;
+      const name = teamWords({ pod, rig });
+      let d; try { d = draftTeam(run, { pod, since: from, until, seats: p.seats, registry, places, prefetched: rows }); } catch { couldnt.push(`the work of ${name}`); continue; }
+      if (d.unread?.length === p.seats.length) { couldnt.push(`the work of ${name}`); continue; }
+      if (d.unread?.length) couldnt.push(`part of the work of ${name} (${d.unread.join(", ")})`);
+      if (d.lines.length) sinceLastPost.push({ team: teamIdOf({ pod, rig }), label: (await label(p.rigId ?? null, pod)) ?? name, since: new Date(from).toISOString(), noPost: true, lines: d.lines, ...(d.notes ? { notes: d.notes } : {}) });
+    }
+  }
   const posting = new Set(teams.map((t) => teamIdOf(t)));
   const stopped = new Set(dailyPosts(pressDir, { since: until - 7 * DAY * 1000, until, records }).map((r) => r.team).filter((x) => !posting.has(x)));
   for (const [pod, p] of podsFor({}) ?? []) if (p.seats.length && stopped.has(slugOf(pod))) couldnt.push(`${pod}'s next daily post (its reminder isn't running)`);
@@ -901,7 +934,7 @@ async function main(argv) {
   const where = findStudio({ flags });
   const studio = await loadStudio(where.dir), rule = await loadRule(where.dir);
   const folders = foldersOf(studio, where.config, flags);
-  const date = flags.date || dayIn(zoneOf(flags, configOf(where.config)));
+  const date = flags.date || dayIn(zoneOf(flags, configOf(where.config)), new Date(nowOf()));
   // --out <file>: a draft goes to that file and one line says where, so the writer runs ONE plain command, absolute paths, no `cd` and no
   // shell redirect. Claude Code stops for "cd with output redirection" every time, so a team without auto mode would stall its nightly
   // post there.
@@ -952,7 +985,7 @@ async function main(argv) {
       const other = !!rig && (!!host || rig !== p.myRig || p.pod === WHOLE_RIG);
       // The post's window: the work since the end of this team's previous daily post (else the last 24 hours), so the 05:00 post
       // leaves nothing between two posts; another post written in the day doesn't cut it short. An explicit --date keeps that owner day.
-      const tz = zoneOf(flags, cfg), nowMs = Date.now(), teamId = teamIdOf(other ? { pod: p.pod, rig, host } : { pod: p.pod });
+      const tz = zoneOf(flags, cfg), nowMs = nowOf(), teamId = teamIdOf(other ? { pod: p.pod, rig, host } : { pod: p.pod });
       let since = null, others = null;
       if (!flags.date && press && pf.dir) {
         since = unpostedSince(pf.dir, { team: teamId, now: nowMs, timeZone: tz, records, date }, press).since;
@@ -987,7 +1020,7 @@ async function main(argv) {
         // the waiting decisions may belong to another pod than the lead's, and a "nothing waits" that only counted this pod skipped the post).
         ...(empty && !wl.length ? { quiet: waiting.why ? `Nothing your team finished or moved today. Whether anything waits on a person isn't known (see notes): write the quiet-day post and say "Needs you wasn't checked for this post: open Needs you to see what's waiting on you." in place of the waiting line. ${QUIET_WORDS.howTo}`
           : `Nothing your team finished or moved today. Write the quiet-day post: ${QUIET_WORDS.howTo}`,
-          waitingOnYou: (waiting.needs ?? []).map((n) => ({ ref: n.ref, title: n.title ?? n.ref, link: `/needs?ref=${n.ref}` })) } : {}),
+          waitingOnYou: (waiting.needs ?? []).map((n) => ({ ...(n.ref ? { ref: n.ref } : {}), title: n.title ?? n.ref ?? n.kind ?? "A question", link: n.link })) } : {}),
         ...(press ? {} : { notes: [...(draft.notes ?? []), "This Studio is from before the Press: write post will file it as today's team digest."] }) });
     }
     if (verb === "write" && !arg) { console.error(`write ${what} <file>`); process.exit(2); }
@@ -1015,6 +1048,8 @@ async function main(argv) {
       if (got.file && draft.daily) { try { recordDaily(records, got.rel, { team: id, ...draft.daily }); } catch { /* the next window starts at the edge recorded before */ } }
       return say1(got);
     }
+    // No Studio chosen (several run and none was named) isn't an old Studio: that's said above, and nothing is claimed about the Press.
+    if (!press && where.why) { console.error("digests: nothing was read or written."); process.exit(1); }
     if (!press) { console.error("digests: this Studio is from before the Press, so it has no journals or front page. Nothing was written."); process.exit(1); }
     if (!pf.dir) { console.error(`digests: ${pf.why}`); process.exit(1); }
     if (verb === "write") return say1(filePage(pf.dir, fs.readFileSync(arg, "utf8"), what, press));
@@ -1026,23 +1061,37 @@ async function main(argv) {
       return say(draftJournal(pf.dir, { workstream: arg, date, author, timeZone: tz, streams: registryOf(folders.data, rule).streams }, press));
     }
     const tz = zoneOf(flags, cfg);
-    const waiting = await openNeeds();
     const author = me();
+    // Which page this run writes (frontPageDay): always one whose 24 hours have ended. Before this morning's front-page time (a reminder
+    // that came late, after a restart) that's the previous page, never this morning's for a window with hours still to run. From the time
+    // on, today's, up to now (a late run, or one written by hand later in the day, misses nothing); an earlier day's (a backfill, --date)
+    // ends at that day's front-page time. --through-now is a hand run's "up to now".
+    // The daily reminder can fire a moment before 07:00: it waits for the time (at most FRONT_WAIT_MS) and writes the morning's whole page.
+    // A pinned clock (OPENRIG_DIGESTS_NOW, for tests and walks) moves on by the wait instead of sleeping through it; with it,
+    // OPENRIG_DIGESTS_WAIT_REAL_MS (at most 5000) is how long it really sleeps in the wait's place, so a test can change things meanwhile.
+    let nowMs = nowOf();
+    const choice = { date: flags.date ?? null, throughNow: !!flags["through-now"] };
+    const wait = frontWaitMs(tz, nowMs, choice);
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    if (wait > 0) {
+      if (process.env.OPENRIG_DIGESTS_NOW) { const real = Math.min(5000, Math.max(0, Number(process.env.OPENRIG_DIGESTS_WAIT_REAL_MS) || 0)); if (real) await sleep(real); nowMs += wait; }
+      else { await sleep(wait); nowMs = nowOf(); }
+    }
+    // What's waiting on people, read once the wait is over: a question asked or answered during it is on the page as it stands at 07:00.
+    const waiting = await openNeeds();
+    const day = frontPageDay(tz, nowMs, choice);
+    const b = band(day.date, tz, day.until);
     // The work teams finished after their last daily post, to this page's cutoff: no piece tells it yet.
-    // The page's window ends at its own run: today's covers up to now (a late run, or one written by hand later in the day, misses
-    // nothing); an earlier day's (a backfill) ends at that day's front-page time. --through-now is the same, kept for hand runs.
-    const until = flags["through-now"] || date === dayIn(tz) ? Date.now() : null;
-    const b = band(date, tz, until);
-    const unposted = await unpostedWork(rigRun, { pressDir: pf.dir, press, from: Date.parse(b.from), until: Math.min(Date.now(), Date.parse(b.to)), timeZone: tz, records,
+    const unposted = await unpostedWork(rigRun, { pressDir: pf.dir, press, from: Date.parse(b.from), until: Math.min(nowMs, Date.parse(b.to)), timeZone: tz, records,
       registry: registryOf(folders.data, rule), places: { roots: cfg.roots }, label: (rigId, pod) => podLabel(daemonGet, rigId, pod) });
     // The band's figures: this machine's finished work in the 24 hours, from its own records, read once (figuresOf). A read that fails
     // gives no figures, never made-up ones.
     const figures = (() => { try {
-      const from = Date.parse(b.from), to = Math.min(Date.now(), Date.parse(b.to));
+      const from = Date.parse(b.from), to = Math.min(nowMs, Date.parse(b.to));
       const rows = list(rigRun(["queue", "list", "-a", "-A", "--updated-since", new Date(from).toISOString(), "--limit", String(BATCH_LIMIT), "--json"]), "items", "rows");
-      return figuresOf(rows, { from, until: to, place: registryOf(folders.data, rule).place, partial: rows.length >= BATCH_LIMIT });
+      return figuresOf(rows, { from, until: to, place: registryOf(folders.data, rule).place, partial: rows.length >= BATCH_LIMIT, skip: systemRow });
     } catch { return null; } })();
-    const fp = draftFrontPage(pf.dir, { date, author, timeZone: tz, open: waiting.needs, needsUnread: waiting.why ?? null, sinceLastPost: unposted.sinceLastPost, teamsUnread: unposted.couldnt, until, figures }, press);
+    const fp = draftFrontPage(pf.dir, { date: day.date, author, timeZone: tz, open: waiting.needs, needsUnread: waiting.why ?? null, sinceLastPost: unposted.sinceLastPost, teamsUnread: unposted.couldnt, until: day.until, figures, now: nowMs, early: day.early }, press);
     // After a firing, keep the next local front-page time (07:00), including clock changes. Never a stop.
     try { if (author) settleFrontPage({ run: rigRun, update: (id, interval) => rigRun(["watchdog", "update", String(id), "--interval-seconds", String(interval), "--json"]), lead: author, tz }); } catch { /* next time */ }
     return say(waiting.why ? { ...fp, notes: [waiting.why] } : fp);

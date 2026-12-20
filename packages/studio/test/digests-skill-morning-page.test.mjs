@@ -10,7 +10,7 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
-import { loadPress, fileNext, renderPost, draftFrontPage, recordDaily, unpostedSince, FRONT_WORDS } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/press-pieces.mjs";
+import { loadPress, fileNext, renderPost, draftFrontPage, figuresOf, recordDaily, unpostedSince, FRONT_WORDS } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/press-pieces.mjs";
 import { draftTeam, postingPods, postingTeams, unpostedWork, teamOfSpec, sameTeam, teamIdOf, teamFlags, reminder, podReminders, teamWords, WHOLE_RIG, WHOLE_RIG_LINES } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs";
 
 const STUDIO_DIR = process.env.OPENRIG_STUDIO_UI_DIR || fileURLToPath(new URL("..", import.meta.url));
@@ -582,6 +582,42 @@ test("the front page tells the work of a team with no daily post: the kernel's O
   // A whole-rig post for the writer's own rig covers every pod: none is gathered again.
   const whole = await unpostedWork(fakeRun({ ...fx, jobs: [postJob("kernel", { targetSession: "advisor-lead@kernel", specYaml: 'message: "node /s/digests.mjs draft post --pod @rig --rig kernel, write"' })] }), { pressDir: tmp(t), press, from: until - 24 * H, until, timeZone: "UTC", label: async () => null });
   assert.deepEqual(whole.sinceLastPost.map((x) => [x.team, !!x.noPost]), [["rig-kernel", false]]);
+});
+
+test("the front page tells every rig on this machine that finished work in the band: another rig with no daily post is told under its pod and rig", async (t) => {
+  // The kernel (the Advisor posts) beside a second rig on the same machine with no post reminder at all: its finished work is in the
+  // band's figures (one read across every rig), so it's told on the page too, never a "quiet day" beside "2 things finished".
+  const until = Date.parse("2026-12-19T15:00:00Z");
+  const fx = { whoami: { identity: { rigName: "kernel", sessionName: "advisor-lead@kernel" } }, batch: true,
+    nodes: [{ logicalId: "advisor.lead", canonicalSessionName: "advisor-lead@kernel" }, { logicalId: "crew.planner", canonicalSessionName: "planner@orchard" },
+      { logicalId: "crew.picker", canonicalSessionName: "picker@orchard" }, { logicalId: "keep.sweeper", canonicalSessionName: "sweeper@orchard" },
+      { logicalId: "mill.lead", canonicalSessionName: "mill-lead@mill" }],
+    jobs: [postJob("advisor", { targetSession: "advisor-lead@kernel" }), postJob("mill", { targetSession: "advisor-lead@kernel", specYaml: 'message: "node /s/digests.mjs draft post --pod @rig --rig mill, write"' })],
+    rows: { "planner@orchard": [row("row-plan", until - 5 * H, { destinationSession: "planner@orchard" })],
+      "picker@orchard": [row("row-old", until - 30 * H, { destinationSession: "picker@orchard" })],
+      "mill-lead@mill": [row("row-mill", until - 2 * H, { destinationSession: "mill-lead@mill" })],
+      // OpenRig's own notice to a seat in yet another rig: not work, so that rig isn't read at all.
+      "keeper@quiet": [row("row-note", until - H, { destinationSession: "keeper@quiet", sourceSession: "daemon@quiet" })] } };
+  const calls = [];
+  const got = await unpostedWork(fakeRun(fx, calls), { pressDir: tmp(t), press, from: until - 24 * H, until, timeZone: "UTC", label: async () => null });
+  assert.deepEqual(got.sinceLastPost.map((x) => [x.team, x.label, !!x.noPost, x.lines.map((l) => l.facts.item)]),
+    [["rig-mill", "mill", false, ["row-mill"]], ["orchard-crew", "crew (orchard)", true, ["row-plan"]]],
+    "the orchard crew's work in the band (its older work and its idle pod aren't), and the mill rig once, from its whole-rig post");
+  assert.deepEqual(got.couldnt, []);
+  assert.ok(!calls.some((c) => c.startsWith("ps") && c.includes("quiet")), "a rig with only OpenRig's own notices isn't read");
+  // A rig whose seats can't be read is said, never quiet.
+  const down = await unpostedWork((args) => { if (args[0] === "ps" && args.includes("orchard")) throw new Error("timed out"); return fakeRun(fx)(args); }, { pressDir: tmp(t), press, from: until - 24 * H, until, timeZone: "UTC", label: async () => null });
+  assert.deepEqual(down.couldnt, ["the work in orchard"]);
+});
+
+test("the page is never quiet while the band counts finished work, and OpenRig's own notices aren't counted as finished work", { skip }, (t) => {
+  const D = "2030-01-14", base = { date: D, author: "top-lead@demo", timeZone: "UTC" };
+  const figures = (n) => ({ finished: n, agents: n ? 1 : 0, rigs: n ? 1 : 0, workstreams: null, pullRequests: [], releases: [] });
+  assert.equal(draftFrontPage(tmp(t), { ...base, figures: figures(2) }, press).quiet, undefined, "2 things finished is never 'nothing new'");
+  assert.match(draftFrontPage(tmp(t), { ...base, figures: figures(0) }, press).quiet, /^Nothing happened since yesterday morning/);
+  const from = Date.parse(`${D}T00:00:00Z`), rows = [row("work", from + H), row("note", from + 2 * H, { sourceSession: "daemon@demo" })];
+  assert.equal(figuresOf(rows, { from, until: from + 24 * H }).finished, 2);
+  assert.equal(figuresOf(rows, { from, until: from + 24 * H, skip: (r) => String(r.sourceSession ?? "").startsWith("daemon@") }).finished, 1);
 });
 
 test("the front page reads this machine's window once for every team, and a rig whose seats miss one read is read again", async (t) => {

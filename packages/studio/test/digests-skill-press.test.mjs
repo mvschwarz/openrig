@@ -218,11 +218,13 @@ test("the band follows the owner's time zone across a daylight change", () => {
   assert.equal(band("2030-01-15", "America/Los_Angeles").from, band("2030-01-14", "America/Los_Angeles").to);
 });
 
-test("a front page written by hand later in its day (--through-now) covers from the same start up to then; never less than the 24 hours", () => {
+test("a front page written by hand at another time (--through-now) covers from the same start up to then, and its band says where it ends", () => {
   const at = Date.parse("2030-01-15T21:10:42Z");   // 13:10 in Los Angeles
   const b = band("2030-01-15", "America/Los_Angeles", at);
   assert.deepEqual([b.from, b.to, b.words], ["2030-01-14T15:00:00.000Z", "2030-01-15T21:10:00.000Z", "SINCE YESTERDAY MORNING · 30 hours · Mon 07:00 to Tue 13:10"]);
-  assert.deepEqual(band("2030-01-15", "America/Los_Angeles", Date.parse("2030-01-15T10:00:00Z")), band("2030-01-15", "America/Los_Angeles"), "before the cutoff: the usual band");
+  // Before the cutoff (02:00 in Los Angeles) the page told 19 hours: its band says so, never a cutoff its reads didn't reach.
+  const night = band("2030-01-15", "America/Los_Angeles", Date.parse("2030-01-15T10:00:00Z"));
+  assert.deepEqual([night.from, night.to, night.words], ["2030-01-14T15:00:00.000Z", "2030-01-15T10:00:00.000Z", "SINCE YESTERDAY MORNING · 19 hours · Mon 07:00 to Tue 02:00"]);
   assert.deepEqual(band("2030-01-15", "America/Los_Angeles", null), band("2030-01-15", "America/Los_Angeles"));
 });
 
@@ -296,19 +298,21 @@ const ITEMS = { items: [
   { id: "d", title: "Later", layer: "later", open: true, reference: { ref: "GEN-0002" }, from: { kind: "agent", address: "builder@demo" } },
   { id: "e", title: "No ref yet", layer: "current", open: true, reference: null, from: { kind: "agent", address: "builder@demo" } }] };
 
-test("open Needs you items become refs to link; a team's own asks become its post's waiting lines; the front page lists them all", { skip }, () => {
+test("open Needs you items become links to their cards; a team's own asks become its post's waiting lines; the front page lists them all", { skip }, () => {
   const needs = needsOf(ITEMS, press);
-  assert.deepEqual(needs.map((n) => n.ref), ["PAY-0007", "GEN-0003"], "only open, current items with a ref");
-  assert.deepEqual(needs[0], { ref: "PAY-0007", title: "Can gift cards be refunded?", workstream: "payments", asked: null, from: "builder@demo", link: "/needs?ref=PAY-0007" });
+  // Every open, current card: by its ref, and one Studio hasn't numbered yet by its own key (it's still waiting on the person).
+  assert.deepEqual(needs.map((n) => [n.ref, n.link]), [["PAY-0007", "/needs?ref=PAY-0007"], ["GEN-0003", "/needs?ref=GEN-0003"], [null, "/needs?open=e"]]);
+  assert.deepEqual(needs[0], { ref: "PAY-0007", key: "a", title: "Can gift cards be refunded?", workstream: "payments", asked: null, from: "builder@demo", link: "/needs?ref=PAY-0007" });
   const w = waitingLines(needs, ["builder@demo", "checker@demo"], new Date(`${DAY}T06:00:00Z`));
-  assert.equal(w.length, 1); assert.deepEqual(w[0].links, [{ kind: "need", target: "PAY-0007", text: "Can gift cards be refunded?" }]);
+  assert.equal(w.length, 2); assert.deepEqual(w[0].links, [{ kind: "need", target: "PAY-0007", text: "Can gift cards be refunded?" }]);
+  assert.deepEqual(w[1].links, [{ kind: "need", target: "/needs?open=e", text: "No ref yet" }], "an unnumbered card links by its key");
   // Written into a post, the line's marked words link to that card.
   const text = renderPost(draft({ lines: [{ ...w[0], what: "Payments needs [one call from Dana](mention:1): whether gift cards can be refunded." }] }), { press });
   const got = press.parsePiece(`${DAY}/posts/app-team.md`, text, null);
   assert.equal(got.ok, true, JSON.stringify(got.reasons)); assert.deepEqual(got.piece.needs, ["PAY-0007"]);
   assert.match(got.piece.body, /\[one call from Dana\]\(\/needs\?ref=PAY-0007\)/);
   const fp = draftFrontPage(tmp(), { date: DAY, author: "top@demo", timeZone: "UTC", open: needs }, press);
-  assert.deepEqual(fp.needs.map((n) => [n.ref, n.title]), [["PAY-0007", "Can gift cards be refunded?"], ["GEN-0003", "Which supplier?"]]);
+  assert.deepEqual(fp.needs.map((n) => [n.ref, n.title, n.link]), [["PAY-0007", "Can gift cards be refunded?", "/needs?ref=PAY-0007"], ["GEN-0003", "Which supplier?", "/needs?ref=GEN-0003"], [undefined, "No ref yet", "/needs?open=e"]]);
 });
 
 test("Studio is read over 127.0.0.1 with its own port as Host when there's no local socket", async () => {
@@ -322,17 +326,40 @@ test("Studio is read over 127.0.0.1 with its own port as Host when there's no lo
   } finally { srv.close(); }
 });
 
+test("Studio is read on its own port, never first through the default socket another Studio on this machine may hold", async (t) => {
+  // Two Studios for one user: this one (its config names a port and no socket) and another listening on the default socket path. Reading
+  // the default socket first answered with the other Studio's Needs you: empty while this person's questions waited.
+  const home = fs.mkdtempSync(path.join("/tmp", "pr-")), old = process.env.HOME;
+  t.after(() => { process.env.HOME = old; fs.rmSync(home, { recursive: true, force: true }); });
+  process.env.HOME = home; fs.mkdirSync(path.join(home, ".studio-ui"));
+  const other = http.createServer((req, res) => res.end(JSON.stringify({ items: [] })));
+  await new Promise((r) => other.listen(path.join(home, ".studio-ui", "local.sock"), r));
+  const mine = http.createServer((req, res) => res.end(JSON.stringify(ITEMS)));
+  await new Promise((r) => mine.listen(0, "127.0.0.1", r));
+  t.after(() => { other.close(); mine.close(); });
+  const port = mine.address().port;
+  assert.equal((await studioGet("/api/places/needs/items?layer=current", { port })).items.length, 5, "its own port");
+  assert.equal((await readNeeds(press ?? { NEED_REF: /^[A-Z]{2,4}-\d{1,6}$/ }, { port })).needs.length, 3);
+  // The default socket is the way in only when the port can't be reached at all.
+  const closed = http.createServer(); await new Promise((r) => closed.listen(0, "127.0.0.1", r)); const gone = closed.address().port; await new Promise((r) => closed.close(r));
+  assert.deepEqual(await studioGet("/x", { port: gone }), { items: [] });
+  // A socket the config names is this Studio's own, and is used first.
+  const named = path.join(home, "mine.sock"), own = http.createServer((req, res) => res.end(JSON.stringify({ own: true })));
+  await new Promise((r) => own.listen(named, r)); t.after(() => own.close());
+  assert.deepEqual(await studioGet("/x", { port, socket: named }), { own: true });
+});
+
 test("Studio's 'not known' answer is never read as 'nothing waits on a person'", { skip }, () => {
   const r = needsResult({ known: false, why: "Several people use this Studio; choose who you are.", chooseWho: true }, press);
   assert.deepEqual(r.needs, []); assert.match(r.why, /couldn't say what's waiting on people: Several people/);
-  assert.deepEqual(needsResult(ITEMS, press).needs.map((n) => n.ref), ["PAY-0007", "GEN-0003"]); assert.equal(needsResult(ITEMS, press).why, undefined);
+  assert.deepEqual(needsResult(ITEMS, press).needs.map((n) => n.ref), ["PAY-0007", "GEN-0003", null]); assert.equal(needsResult(ITEMS, press).why, undefined);
 });
 
 // Needs you is one team-wide read: one GET, every open item, whoever it's routed to.
 test("one read of the team's whole Needs you, never a per-person loop; a 'not known' answer is said, never read as nothing waiting", { skip }, async () => {
   const seen = [];
   const r = await readNeeds(press, { port: 1, get: async (p, o) => { seen.push([p, o?.cookie ?? null]); return ITEMS; } });
-  assert.deepEqual(r.needs.map((n) => n.ref), ["PAY-0007", "GEN-0003"]); assert.equal(r.why, undefined);
+  assert.deepEqual(r.needs.map((n) => n.ref), ["PAY-0007", "GEN-0003", null]); assert.equal(r.why, undefined);
   assert.deepEqual(seen, [["/api/places/needs/items?layer=current", null]], "one read, no person picked, no people list");
   const older = await readNeeds(press, { port: 1, get: async () => ({ known: false, why: "Choose who you're viewing as.", chooseWho: true }) });
   assert.deepEqual(older.needs, []); assert.match(older.why, /couldn't say what's waiting on people/, "an older Studio that still asks who's viewing: said, not nothing");
