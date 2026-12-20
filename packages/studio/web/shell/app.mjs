@@ -501,7 +501,13 @@ addEventListener("pagehide", saveScroll);
 S.info = await api("/api/studio/info").then((r) => (r.ok === false ? S.info : r)).catch(() => S.info); drawExposed();
 upd.start(S.info);   // the version this page's code came with
 // A Studio that knows no owner's zone yet (its config names none) takes this browser's, once: its Press then follows the person's day.
-reportOwnerZone(S.info, { post: api }).catch(() => {});
+let ownerZoneReady = false;
+await reportOwnerZone(S.info, { post: api, onZone: (timeZone) => {
+  S.info.teamZone = timeZone; delete S.info.ownerZoneKnown;
+  cache.reset();   // no Press answer from before the write stands in for the owner's new day
+  if (ownerZoneReady && parse().place.id === "home" && !S.touched && !S.live && !busyTyping(app.querySelector(".vmain"), document.activeElement)) render({ soft: true }).catch(() => {});
+} }).catch(() => {});
+ownerZoneReady = true;
 // Studio opens on Home. /?s=<app> is the SDK project-app server's return from its sign-in round trip: Apps,
 // with that app open.
 if (location.pathname === "/") {

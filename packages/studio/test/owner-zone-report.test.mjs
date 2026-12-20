@@ -32,5 +32,6 @@ test("a failed post or no session storage never throws", async () => {
 test("the shell reports it after its first info read", () => {
   const src = fs.readFileSync(new URL("../web/shell/app.mjs", import.meta.url), "utf8");
   assert.match(src, /import \{ reportOwnerZone \} from "\.\/owner-zone\.mjs";/);
-  assert.match(src, /S\.info = await api\("\/api\/studio\/info"\)[^\n]*\n[^\n]*\n(?:\/\/[^\n]*\n)?reportOwnerZone\(S\.info, \{ post: api \}\)/);
+  const info = src.indexOf('S.info = await api("/api/studio/info")'), report = src.indexOf('await reportOwnerZone(S.info, { post: api,');
+  assert.ok(info >= 0 && report > info, "the first report uses the host's info");
 });
