@@ -189,7 +189,68 @@ describe("rig down's routing report never changes the stop", () => {
       expect(failed.stderr).toEqual([baseline.stderr[0], added[0], ...baseline.stderr.slice(1)]);
       expect(stderrWrites).not.toHaveBeenCalled();
     } finally {
+      stderrWrites.mockRestore();
       rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("over --host: only the report GET asks for quiet retries, and --delete is carried to the report", async () => {
+    const { serve } = await import("@hono/node-server");
+    const { Hono } = await import("hono");
+    const app = new Hono();
+    app.get("/api/ps", c => c.json([{ rigId: "remote-rig-id", name: "remote-rig" }]));
+    app.get("/api/routing-dependencies", c => c.json({ ...REPORT, rigId: "remote-rig-id" }));
+    app.post("/api/down", c => c.json({ rigId: "remote-rig-id", sessionsKilled: 1, snapshotId: null, deleted: false, deleteBlocked: false, alreadyStopped: false, errors: [] }));
+    const remote = serve({ fetch: app.fetch, hostname: "127.0.0.1", port: 0 });
+    if (!remote.listening) await new Promise<void>(resolve => remote.once("listening", resolve));
+    const url = `http://127.0.0.1:${(remote.address() as { port: number }).port}`;
+    const calls: Array<{ method: string; path: string; quiet: boolean }> = [];
+    const clientFactory = (u: string) => {
+      const client = new DaemonClient(u);
+      const get = client.get.bind(client);
+      const post = client.post.bind(client);
+      client.get = ((path: string, options?: Parameters<typeof client.get>[1]) => {
+        calls.push({ method: "GET", path, quiet: options?.suppressRetryLog === true });
+        return get(path, options);
+      }) as typeof client.get;
+      client.post = ((path: string, body: unknown, options?: Parameters<typeof client.post>[2]) => {
+        calls.push({ method: "POST", path, quiet: options?.suppressRetryLog === true });
+        return post(path, body, options);
+      }) as typeof client.post;
+      return client;
+    };
+    const runRemote = async (args: string[]) => {
+      calls.length = 0;
+      const log = vi.spyOn(console, "log").mockImplementation(() => {});
+      const err = vi.spyOn(console, "error").mockImplementation(() => {});
+      const origExit = process.exitCode;
+      try {
+        const program = new Command();
+        program.exitOverride();
+        program.addCommand(downCommand({
+          lifecycleDeps: { readFile: () => null } as never, clientFactory,
+          hostRegistryLoader: () => ({ ok: true, registry: { hosts: [{ id: "h1", transport: "http", url }] } }),
+        } as never));
+        await program.parseAsync(["down", "remote-rig", "--host", "h1", ...args], { from: "user" });
+        return [...calls];
+      } finally {
+        process.exitCode = origExit;
+        log.mockRestore();
+        err.mockRestore();
+      }
+    };
+    try {
+      const ordinary = await runRemote([]);
+      const report = ordinary.filter((call) => call.path.startsWith("/api/routing-dependencies"));
+      expect(report).toEqual([{ method: "GET", path: "/api/routing-dependencies?rigId=remote-rig-id", quiet: true }]);
+      expect(ordinary.filter((call) => call.quiet)).toEqual(report);
+      expect(ordinary.some((call) => call.method === "POST" && call.path === "/api/down" && !call.quiet)).toBe(true);
+      const deleting = await runRemote(["--delete"]);
+      expect(deleting.filter((call) => call.path.startsWith("/api/routing-dependencies")))
+        .toEqual([{ method: "GET", path: "/api/routing-dependencies?rigId=remote-rig-id&delete=1", quiet: true }]);
+    } finally {
+      (remote as unknown as http.Server).closeAllConnections();
+      await new Promise<void>(resolve => remote.close(() => resolve()));
     }
   });
 
