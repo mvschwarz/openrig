@@ -1484,6 +1484,54 @@ export async function handle(req, res, args) {
     await stepsFor(at, [it], [one.body], c).catch(() => {});
     const tr = await at(`/api/queue/${encodeURIComponent(arg)}/transitions`);
     const hist = tr.status === 200 ? (Array.isArray(tr.body) ? tr.body : Array.isArray(tr.body?.transitions) ? tr.body.transitions : null) : null;
+    // Timeline: the item's chain (chainOfRecord, handedOffFrom) as one record — every transition in time order,
+    // each naming its row. replyTo only says where an update posts (a Slack thread), so it's shown as related, never
+    // as a chain step. Rows whose history can't be read are said, not silently dropped; steps missing a time are said too.
+    // A row with no steps to show (on another host, or unread) is said where it sits in the chain, between the steps around it.
+    // Capped so a week of rows can't fan out unbounded.
+    let timeline = null, timelineBounded = false, timelineRowsTrimmed = false, timelineOrderFuzzy = false;
+    let chainIds = [...new Set([
+      ...(Array.isArray(one.body.chainOfRecord) ? one.body.chainOfRecord : []),
+      ...(typeof one.body.handedOffFrom === "string" ? [one.body.handedOffFrom] : []),
+      arg])].filter((x) => ID.test(x));
+    if (chainIds.length > 30) { timelineRowsTrimmed = true; chainIds = chainIds.slice(-30); } // the most recent rows, the item last
+    if (chainIds.length > 1) {
+      // pushed:<host>:<id> names the host; pulled:<entry>:<id> names the pull entry it came through, which is not a host.
+      const remoteOf = (id) => { const m = /^(pulled|pushed):([^:]+):(.+)$/.exec(id); return m ? { via: m[1], [m[1] === "pushed" ? "on" : "entry"]: m[2], id: m[3], raw: id } : null; };
+      const locals = chainIds.filter((id) => !remoteOf(id));
+      const reads = await Promise.all(locals.map(async (id) => {
+        if (id === arg) return { id, summary: one.body.summary, trans: hist ?? [], gap: hist ? null : "unread" }; // just read from this host: only its history failed
+        const [r, t] = await Promise.all([at(`/api/queue/${encodeURIComponent(id)}`).catch(() => null), at(`/api/queue/${encodeURIComponent(id)}/transitions`).catch(() => null)]);
+        const rowOk = r?.status === 200, transOk = t?.status === 200;
+        return { id, summary: rowOk && typeof r.body?.summary === "string" ? r.body.summary : null,
+          trans: transOk ? (Array.isArray(t.body) ? t.body : Array.isArray(t.body?.transitions) ? t.body.transitions : []) : [],
+          gap: rowOk ? (transOk ? null : "unread") : r?.status === 404 ? "not-on-host" : "unread" }; // only a 404 says the row isn't here
+      }));
+      const byId = new Map(reads.map((x) => [x.id, x]));
+      const labels = new Map(reads.map((x) => [x.id, typeof x.summary === "string" && x.summary.trim() ? x.summary.trim().slice(0, 80) : null]));
+      const all = reads.flatMap((x) => (x.trans ?? []).map((t) => ({ ...t, ord: chainIds.indexOf(x.id) })));
+      timelineBounded = all.length > 300;
+      const disp = (t) => String(t.ts ?? t.at ?? ""); // sort on the value the page shows
+      const kept = all.sort((a, b) => disp(a).localeCompare(disp(b)) || a.ord - b.ord).slice(-300);
+      timelineOrderFuzzy = kept.some((t, i) => disp(t) === "" || (i > 0 && disp(t) === disp(kept[i - 1]))); // another host's rows are never read, so their clocks never enter the order
+      const stepOf = (t) => ({ kind: "step", row: chainIds[t.ord], rowLabel: labels.get(chainIds[t.ord]) ?? null, at: t.ts ?? t.at ?? null,
+        state: t.state ?? null, by: t.actorSession ?? null, actor: classify(t.actorSession, c.who), provenance: t.identityProvenance ?? null,
+        note: typeof t.transitionNote === "string" ? t.transitionNote.slice(0, 300) : null });
+      // another host's row names its origin, never fetched, never linked; an unread row says why
+      const markers = chainIds.flatMap((id, ord) => { const rem = remoteOf(id), x = byId.get(id);
+        return rem ? [{ ord, m: { kind: "remote", ...rem } }] : x?.gap ? [{ ord, m: { kind: "gap", id, gap: x.gap } }] : []; });
+      timeline = [];
+      let mi = 0;
+      for (const t of kept) { while (mi < markers.length && markers[mi].ord < t.ord) timeline.push(markers[mi++].m); timeline.push(stepOf(t)); }
+      while (mi < markers.length) timeline.push(markers[mi++].m);
+    }
+    // replyTo: which earlier item's Slack thread this item's updates post into. Related, never a chain step.
+    let related = [];
+    const replyTo = typeof one.body.replyTo === "string" && ID.test(one.body.replyTo) && !chainIds.includes(one.body.replyTo) ? one.body.replyTo : null;
+    if (replyTo) {
+      const rel = await at(`/api/queue/${encodeURIComponent(replyTo)}`).catch(() => null);
+      related = [{ id: replyTo, label: rel?.status === 200 && typeof rel.body?.summary === "string" ? rel.body.summary.trim().slice(0, 80) : null }];
+    }
     let waitingOn = null;
     const blocker = blockerOf(it.blockedOn);
     if (blocker?.kind === "item") {
@@ -1507,6 +1555,7 @@ export async function handle(req, res, args) {
         actor: classify(t.actorSession, c.who), provenance: t.identityProvenance ?? null, ...(slackStep && t === slackStep ? { via: "slack" } : {}),
         note: typeof t.transitionNote === "string" ? t.transitionNote.slice(0, 300) : null })) : null,
       historyBounded: !!hist && hist.length > 50,
+      ...(timeline || related.length ? { timeline, timelineBounded, timelineOrderFuzzy, related, timelineRowsTrimmed } : {}),
       // An item read from a paired machine whose Core doesn't relay its history (today's read-through): said, never a bare "can't be read".
       ...(!hist && from ? { historyWhy: `This item's history is on ${from} and can't be shown here yet.` } : {}),
     });
