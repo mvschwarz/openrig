@@ -87,8 +87,10 @@ const NETWORK_LOCATION = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const RESERVED_LOCATIONS = new Set(["kernel", "host", "local", "external", "localhost"]);
 
 const POD_MEMBER_RULE = "A seat's name on a network is pod-seat@rig with exactly one dash: its pod and its member are each lowercase letters and digits only (a-z, 0-9), and its rig is letters, digits, dashes and underscores, at most 128 characters in all.";
-// Renaming in the rig spec and launching again makes a new node, so a new seat: it never brings this one back.
-const renameInSpec = (part: string) => `A rename of its ${part} in its rig spec makes a new seat to connect; this one keeps its binding and work here.`;
+// Renaming in the rig spec and launching again makes a new node, so a new seat: it never brings this one back. The person
+// carries this one's binding to it (network-connector.ts carryHeldBinding). With the rest of the held words, this stays
+// under the 500 characters a binding's stored error keeps for a seat name of about 40 characters with a 20-character member.
+const renameInSpec = (part: string) => `A rename of its ${part} in its rig spec makes a new seat; rig network connect <new seat> --binding <binding id> moves this binding and work there.`;
 
 /** The seat's current session name: the node's latest session, as the connector reads it. */
 function currentSessionOf(db: Database.Database, nodeId: string): string | null {

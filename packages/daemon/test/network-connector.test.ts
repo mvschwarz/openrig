@@ -14,7 +14,8 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository, QueueRepositoryError } from "../src/domain/queue-repository.js";
 import { eraseQueue } from "../src/domain/queue-erasure.js";
 import { HELD_QUOTA_COUNT, OutboxHandler } from "../src/domain/outbox-handler.js";
-import { NetworkBindingStore, networkCredentialFile } from "../src/domain/network/network-bindings.js";
+import { NetworkBindingStore, networkCredentialFile, readNetworkCredential } from "../src/domain/network/network-bindings.js";
+import { NetworkInstallationStore, type AccountFetch } from "../src/domain/network/network-installations.js";
 import { Hono } from "hono";
 import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { connectMcpHub, HubError, hubFailure, parseHubToolResult, readHubPolicy, type HubConnect, type HubItem, type HubSession } from "../src/domain/network/hub-client.js";
@@ -4372,7 +4373,7 @@ describe("network connector", () => {
       expect(await pass(b.id)).toMatchObject({ taken: 0, error: "held" });
       expect(hub.tokens).toEqual([]);
       expect(bindings.get(b.id)).toMatchObject({ state: "active", connectionId: CONNECTION,
-        lastError: `${session} can't join the network: its member 'research-helper' has a dash. A seat's name on a network is pod-seat@rig with exactly one dash: its pod and its member are each lowercase letters and digits only (a-z, 0-9), and its rig is letters, digits, dashes and underscores, at most 128 characters in all. A rename of its member in its rig spec makes a new seat to connect; this one keeps its binding and work here.` });
+        lastError: `${session} can't join the network: its member 'research-helper' has a dash. A seat's name on a network is pod-seat@rig with exactly one dash: its pod and its member are each lowercase letters and digits only (a-z, 0-9), and its rig is letters, digits, dashes and underscores, at most 128 characters in all. A rename of its member in its rig spec makes a new seat; rig network connect <new seat> --binding <binding id> moves this binding and work there.` });
       await new NetworkConnectorService(deps, { intervalMs: 1000 }).round();
       expect(hub.tokens).toEqual([]);
       expect(bindings.get(b.id)!.state).toBe("active");
@@ -5024,6 +5025,274 @@ describe("network connector", () => {
       expect(hub.creates).toBe(0);
       expect((await send(b.id, "req-lookup")).state).toBe("sent");
       expect(hub.createDestinations).toEqual([PEER_CONNECTION]);
+    });
+
+    // A seat whose name breaks the network's rule is held there, and the network revokes its key. A rename in its rig spec,
+    // then rig down and rig up, makes a new seat on a new node, with no binding. rig network connect <new seat> --binding
+    // <held binding> carries the held binding there: the same binding and connection, its open work handed to the new seat,
+    // and the seat listed by its new name with that connection, which the network answers with a new key. Through the daemon's
+    // real route, a real enrollment, and an account that answers a held connection as the network does.
+    describe("a held seat's binding carried to the seat its rename made", () => {
+      const HOST = "host-1a2b3c4d";
+      const MCP = "https://account.example/n/acme/mcp";
+      const HELD = "con_held";
+      const OTHER = "con_other";
+      const OLD = "dev-research-helper@lab";
+      const NEW = "dev-researcher@lab";
+      const NEW_ADDRESS = `${NEW}@${HOST}`;
+      const WORK = "hub-held-work";
+      type Carried = Record<string, unknown> & { error?: string; message?: string;
+        carried: { from: string | null; moved: Array<{ from: string; to: string }>; listed: boolean; problem: string | null } };
+
+      /** Each listed connection's live key. A seat sent as held is held there, which revokes its key; a held connection sent
+       *  by a name that keeps the rule moves to that name and gets a new key. Any other is listed as it is, with no key. */
+      class Account {
+        readonly lists: Array<Array<Record<string, string>>> = [];
+        readonly keys = new Map<string, string>();
+        readonly held = new Set<string>();
+        readonly revoked = new Set<string>();
+        down = false;
+        private minted = 0;
+        readonly fetch: AccountFetch = async (url, init) => {
+          if (this.down) throw new Error("connect ECONNREFUSED");
+          const body = JSON.parse(init.body ?? "{}") as { host?: string; participants?: Array<Record<string, string>> };
+          const reply = (status: number, json: unknown) => ({ status, json: async () => json });
+          const network = { id: NETWORK, handle: "acme", label: "Acme" };
+          const path = new URL(url).pathname;
+          if (path === "/api/connector/enroll") return reply(200, { installation: { id: "inst-1", name: "lab" }, key: "oik1_key_inst-1", network });
+          if (path !== "/api/connector/identities" || !body.participants) return reply(404, { error: "not_found" });
+          this.lists.push(body.participants);
+          const participants = body.participants.map((entry) => {
+            if (entry.held) {
+              this.held.add(entry.connection);
+              const key = this.keys.get(entry.connection);
+              if (key) this.revoked.add(key);
+              return { held: "name_rule", connection: entry.connection };
+            }
+            const listed = { local: entry.local, hubSeat: `${entry.local}@${body.host}`, connection: entry.connection, state: "connected" };
+            if (!this.held.delete(entry.connection)) return listed;
+            const bearer = `tok-renamed-${++this.minted}`;
+            this.keys.set(entry.connection, bearer);
+            return { ...listed, bearer };
+          });
+          return reply(200, { participants, mcp: MCP, network });
+        };
+      }
+      let account: Account;
+      let store: NetworkInstallationStore;
+      /** The hub refuses a key the network revoked; every key that reaches it is in hub.tokens. */
+      const connect: HubConnect = async (url, token, signal) => {
+        if (!account.revoked.has(token)) return hub.connect(url, token, signal);
+        hub.tokens.push(token);
+        throw new HubError("revoked", "The hub refused this participant's credential.");
+      };
+      beforeEach(() => {
+        repo.attachOutbox(new OutboxHandler(db));
+        account = new Account();
+        store = new NetworkInstallationStore(db, home, { fetch: account.fetch, selfHostId: () => HOST, timeoutMs: 2000 });
+        deps = { ...deps, connect, installations: store };
+        hub.you = { address: NEW_ADDRESS, connection: HELD, network: NETWORK };
+        occupants.set(NEW, "gen-2");
+      });
+
+      const carry = async (session: string, binding: string): Promise<{ status: number; body: Carried }> => {
+        const app = new Hono();
+        app.use("*", async (c, next) => { c.set("rigRepo" as never, new RigRepository(db) as never); c.set("queueRepo" as never, repo as never); await next(); });
+        app.route("/api/network", networkRoutes({ home, accountFetch: account.fetch, selfHostId: () => HOST, accountTimeoutMs: 2000, hubConnect: connect }));
+        const res = await app.request("/api/network/bindings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ session, binding }) });
+        return { status: res.status, body: await res.json() as Carried };
+      };
+      /** A seat in pod dev of a rig, as a rig spec makes one, with its session. */
+      const seatIn = (rigId: string, member: string, rigName = "lab") => {
+        const pod = (db.prepare("SELECT id FROM pods WHERE rig_id = ? AND namespace = 'dev'").get(rigId) as { id: string } | undefined)?.id
+          ?? new PodRepository(db).createPod(rigId, "dev", "dev").id;
+        const node = new RigRepository(db).addNode(rigId, `dev.${member}`, { runtime: "claude-code", podId: pod });
+        const session = `dev-${member}@${rigName}`;
+        db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES (?, ?, ?, 'running')").run(`s-${rigId}-${member}`, node.id, session);
+        return { nodeId: node.id, session };
+      };
+      /** A held seat as the upgrade to 0.8.2 leaves it: connected through the account, its member dashed, the hub item it took
+       *  before (claimed there by its connection) open in its queue here, and its enrollment's list sent at the daemon's start,
+       *  which holds it on the network and revokes its key. Beside it, another seat on the same enrollment, in another rig. */
+      const heldSeat = async () => {
+        const enrolled = await store.enroll(bindings, { code: "code-1", site: "https://account.example" });
+        const lab = new RigRepository(db).listRigs().find((r) => r.name === "lab")!;
+        const old = seatIn(lab.id, "research-helper");
+        const other = seatIn(new RigRepository(db).createRig("crew").id, "alex", "crew");
+        const connected = (session: string, connection: string, token: string) => bindings.create({ session, hubUrl: MCP, hubSeat: `${session}@${HOST}`, token,
+          connection, network: NETWORK, installation: { id: enrolled.id, name: session, account: enrolled.installationId } });
+        const held = connected(OLD, HELD, "tok-held");
+        connected(other.session, OTHER, "tok-other");
+        account.keys.set(HELD, "tok-held");
+        account.keys.set(OTHER, "tok-other");
+        hub.add(WORK, "Summarize the release notes", `${OLD}@${HOST}`, HELD);
+        Object.assign(hub.items.get(WORK)!, { state: "in-progress", claimedByConnection: HELD });
+        const local = networkLocalItemId(held, WORK);
+        await repo.create({ qitemId: local, sourceSession: "daemon@kernel", destinationSession: OLD, nudge: false,
+          body: `From assistant@team through the network hub ${MCP}, as ${OLD}@${HOST} (hub item ${WORK}).\n\nSummarize the release notes`,
+          tags: [`network-binding:${held.id}`, `network-hub-item:${WORK}`] });
+        const at = new Date().toISOString();
+        db.prepare("INSERT INTO network_receipts (local_qitem_id, binding_id, hub_qitem_id, created_at, queued_sent_at) VALUES (?, ?, ?, ?, ?)").run(local, held.id, WORK, at, at);
+        expect((await store.resync(bindings)).problems).toEqual([]);
+        expect(account.revoked.has("tok-held")).toBe(true);
+        expect(await pass(held.id)).toMatchObject({ taken: 0, error: "held" });
+        return { held: bindings.get(held.id)!, oldNode: old.nodeId, lab, local };
+      };
+      /** The owner renames the member in the rig spec, then rig down and rig up: the rig is archived with its nodes, and a new
+       *  rig of the same name has a new node for the renamed member, with its own session. */
+      const relaunchRenamed = (lab: { id: string }, oldNode: string) => {
+        const rigs = new RigRepository(db);
+        rigs.archiveRig(lab.id);
+        db.prepare("UPDATE sessions SET status = 'exited' WHERE node_id = ?").run(oldNode);
+        return seatIn(rigs.createRig("lab").id, "researcher");
+      };
+      const activeBindings = () => bindings.list().filter((b) => b.state === "active").map((b) => b.id);
+
+      // Red before: the route took the seat and binding as a new connect of the renamed seat, a second participant, and the held
+      // seat's work stayed pending at a seat that no longer runs.
+      it("carries the held binding to the renamed seat: the same binding and connection, listed with the others by its new name, a new key, and its work's result back on the hub item", async () => {
+        const { held, oldNode, lab, local } = await heldSeat();
+        const renamed = relaunchRenamed(lab, oldNode);
+        const lists = account.lists.length;
+        const carried = await carry(NEW, held.id);
+        expect(carried.status).toBe(200);
+        // The same binding and connection, on the new seat's node, with the address the account answered and the key it gave.
+        expect(carried.body).toMatchObject({ id: held.id, nodeId: renamed.nodeId, localSession: NEW, connectionId: HELD, networkId: NETWORK, hubSeat: NEW_ADDRESS,
+          participantName: NEW, state: "active", lastError: null, credentialRevision: held.credentialRevision + 1 });
+        expect(readNetworkCredential(home, held.id, held.credentialRevision + 1)).toBe("tok-renamed-1");
+        expect(activeBindings().sort()).toEqual([held.id, bindings.list().find((b) => b.localSession === "dev-alex@crew")!.id].sort());
+        // One whole list: the enrollment's other seat as it was, and the carried seat by its new name with the held connection.
+        expect(account.lists.slice(lists)).toHaveLength(1);
+        expect(account.lists.at(-1)).toHaveLength(2);
+        expect(account.lists.at(-1)).toEqual(expect.arrayContaining([{ local: NEW, connection: HELD }, { local: "dev-alex@crew", connection: OTHER }]));
+        // The held work is handed to the new seat, with a note naming the carry, and the new seat is woken for it.
+        const successor = carried.body.carried.moved[0]!.to;
+        expect(carried.body.carried).toEqual({ from: OLD, moved: [{ from: local, to: successor }], listed: true, problem: null });
+        expect(repo.getById(local)).toMatchObject({ state: "handed-off", handedOffTo: NEW });
+        expect(repo.listTransitions(local).at(-1)?.transitionNote).toBe(`Carried to ${NEW} with its network binding ${held.id} (rig network connect ${NEW} --binding ${held.id}).`);
+        const handed = repo.getById(successor)!;
+        expect(handed).toMatchObject({ destinationSession: NEW, state: "pending", handedOffFrom: local });
+        expect(handed.body!.split("\n")[0]).toBe(`Carried here from ${OLD} with its network binding ${held.id}. Answer by closing this item, not ${local}: OpenRig returns your result to hub item ${WORK}.`);
+        expect((db.prepare("SELECT destination_session FROM outbox_entries WHERE audit_pointer = ?").all(successor) as Array<{ destination_session: string }>)
+          .map((row) => row.destination_session)).toContain(NEW);
+        // The next pass reaches the hub with the new key and finds the hub item it already holds: nothing is taken again.
+        const tokens = hub.tokens.length;
+        expect(await pass(held.id)).toMatchObject({ taken: 0, resultsSent: 0 });
+        expect(hub.tokens.slice(tokens)).toEqual(["tok-renamed-1"]);
+        // The new seat answers, and its result reaches the hub item the requester sent, still claimed by the same connection.
+        repo.claim({ qitemId: successor, destinationSession: NEW });
+        await repo.update({ qitemId: successor, actorSession: NEW, state: "done", closureReason: "no-follow-on", resolution: "Three changes; none breaking." });
+        expect(await pass(held.id)).toMatchObject({ taken: 0, resultsSent: 1 });
+        expect(hub.items.get(WORK)).toMatchObject({ state: "done", resolution: "Three changes; none breaking.", claimedByConnection: HELD });
+        expect(db.prepare("SELECT local_qitem_id, binding_id, outcome FROM network_receipts WHERE hub_qitem_id = ?").all(WORK))
+          .toEqual([{ local_qitem_id: local, binding_id: held.id, outcome: "done" }]);
+        await pass(held.id);
+        expect(hub.closes).toBe(1);
+        // The local item for the hub item and its one handoff: nothing else carries it.
+        expect(runs(WORK).map((item) => item.qitemId).sort()).toEqual([local, successor].sort());
+      });
+
+      // Red before: the wait stayed parked for a seat that no longer runs, so the answer released it there and woke no one.
+      it("a request the held seat sent keeps waiting on the renamed seat, moved in place, and its answer releases it there", async () => {
+        const { held, oldNode, lab } = await heldSeat();
+        const hubId = "qitem-netout-before-hold";
+        const waitId = `qitem-netwait-${createHash("sha256").update(hubId).digest("hex").slice(0, 20)}`;
+        // Recorded and sent before the hold, as a request is: OpenRig's item for it, parked on the hub item, and the seat's
+        // wait for its answer, parked on that item.
+        await repo.create({ qitemId: "req-before-hold", sourceSession: OLD, destinationSession: OPENRIG_SENDER, body: "Review the release notes", nudge: false });
+        await repo.update({ qitemId: "req-before-hold", actorSession: OLD, state: "blocked", blockedOn: networkRequestBlocker(hubId) });
+        await repo.create({ qitemId: waitId, sourceSession: OPENRIG_SENDER, destinationSession: OLD, body: "Resume the purpose of your request.", nudge: false,
+          tags: ["network-request:req-before-hold", `network-request-hub:${hubId}`] });
+        await repo.update({ qitemId: waitId, actorSession: OPENRIG_SENDER, state: "blocked", blockedOn: "req-before-hold" });
+        const at = new Date().toISOString();
+        db.prepare(`INSERT INTO network_requests (local_qitem_id, binding_id, node_id, hub_url, hub_seat, connection_id, peer, peer_connection, hub_qitem_id, body_sha256, created_at, hub_created_at)
+          VALUES ('req-before-hold', ?, ?, ?, ?, ?, ?, ?, ?, 'sha', ?, ?)`).run(held.id, oldNode, MCP, `${OLD}@${HOST}`, HELD, PEER, PEER_CONNECTION, hubId, at, at);
+        hub.items.set(hubId, { qitemId: hubId, sourceSession: `${OLD}@${HOST}`, sourceConnection: HELD, destinationSession: PEER, destinationConnection: PEER_CONNECTION,
+          claimedByConnection: PEER_CONNECTION, state: "done", body: "Review the release notes", summary: null, resolution: "Looks good.", closureReason: "no-follow-on", notes: [] });
+        const renamed = relaunchRenamed(lab, oldNode);
+        const carried = await carry(NEW, held.id);
+        expect(carried.body.carried.moved).toContainEqual({ from: waitId, to: waitId });
+        expect(repo.getById(waitId)).toMatchObject({ state: "blocked", blockedOn: "req-before-hold", destinationSession: NEW });
+        expect(db.prepare("SELECT node_id FROM network_requests WHERE local_qitem_id = 'req-before-hold'").get()).toEqual({ node_id: renamed.nodeId });
+        await pass(held.id);
+        expect(repo.getById("req-before-hold")).toMatchObject({ state: "done", resolution: "Looks good." });
+        expect(repo.getById(waitId)).toMatchObject({ state: "pending", destinationSession: NEW });
+      });
+
+      it("refuses, changing nothing, a binding that isn't held, a seat whose name breaks the rule, the held seat itself, and a seat already connected", async () => {
+        const { held, oldNode, lab, local } = await heldSeat();
+        relaunchRenamed(lab, oldNode);
+        const dashed = seatIn(new RigRepository(db).listRigs().find((r) => r.name === "lab")!.id, "code-reviewer");
+        const other = bindings.list().find((b) => b.localSession === "dev-alex@crew")!;
+        const direct = bindings.create({ session: NEW, hubUrl: "https://hub.example/mcp", hubSeat: NEW_ADDRESS, token: "tok-direct" });
+        const lists = account.lists.length;
+        const refusals = [
+          [other.id, NEW, 409, "binding_not_held", `${other.id} isn't held: its seat dev-alex@crew keeps the network's name rule and is current here, so its work stays with it. Only a binding the network holds by its seat's name, or one whose seat is gone or archived, is carried.`],
+          [held.id, dashed.session, 400, "seat_name_not_allowed", expect.stringMatching(/^dev-code-reviewer@lab can't join the network: its member 'code-reviewer' has a dash\. /)],
+          [held.id, OLD, 409, "same_seat", `${held.id} is on ${OLD} already. Name the new seat the rename in its rig spec made.`],
+          [held.id, NEW, 409, "seat_already_connected", `${NEW} is already connected (${direct.id}). Disconnect it first.`],
+        ] as const;
+        for (const [binding, seat, status, error, message] of refusals) {
+          expect(await carry(seat, binding)).toEqual({ status, body: { error, message } });
+        }
+        expect(bindings.get(held.id)).toMatchObject({ nodeId: oldNode, localSession: OLD, connectionId: HELD, credentialRevision: held.credentialRevision });
+        expect(bindings.get(other.id)!.localSession).toBe("dev-alex@crew");
+        expect(repo.getById(local)).toMatchObject({ state: "pending", destinationSession: OLD });
+        expect(account.lists.length).toBe(lists);
+        // The remedy the last one names: once the new seat's own binding ends, the held one is carried to it.
+        bindings.disconnect(direct.id);
+        expect(await carry(NEW, held.id)).toMatchObject({ status: 200, body: { id: held.id, localSession: NEW, carried: { listed: true } } });
+      });
+
+      it("a carry whose list the account can't take leaves the binding on the new seat, and the next pass lists it; the same carry again moves nothing", async () => {
+        const { held, oldNode, lab, local } = await heldSeat();
+        const renamed = relaunchRenamed(lab, oldNode);
+        account.down = true;
+        const first = await carry(NEW, held.id);
+        expect(first.status).toBe(200);
+        expect(first.body).toMatchObject({ id: held.id, nodeId: renamed.nodeId, localSession: NEW, connectionId: HELD, participantName: OLD,
+          credentialRevision: held.credentialRevision, state: "active" });
+        expect(first.body.carried).toMatchObject({ from: OLD, listed: false, problem: expect.stringContaining("couldn't be reached") });
+        expect(first.body.carried.moved.map((m) => m.from)).toEqual([local]);
+        // The account answers again: the next pass lists the seat by its new name first, on the same connection, and takes
+        // the new key; the held key never reaches the hub.
+        account.down = false;
+        const tokens = hub.tokens.length;
+        expect(await pass(held.id)).toMatchObject({ error: "credential_changed" });
+        expect(hub.tokens.length).toBe(tokens);
+        expect(bindings.get(held.id)).toMatchObject({ nodeId: renamed.nodeId, participantName: NEW, hubSeat: NEW_ADDRESS, connectionId: HELD,
+          credentialRevision: held.credentialRevision + 1, state: "active" });
+        expect(await pass(held.id)).toMatchObject({ taken: 0 });
+        expect(hub.tokens.slice(tokens)).toEqual(["tok-renamed-1"]);
+        // The same carry again: nothing left to move, no second binding, key or handoff.
+        const again = await carry(NEW, held.id);
+        expect(again.status).toBe(200);
+        expect(again.body).toMatchObject({ id: held.id, nodeId: renamed.nodeId, credentialRevision: held.credentialRevision + 1 });
+        expect(again.body.carried).toEqual({ from: null, moved: [], listed: true, problem: null });
+        expect(activeBindings()).toHaveLength(2);
+        expect(runs(WORK)).toHaveLength(2);
+      });
+
+      // Red before: its words named the held seat (rig network connect dev-research-helper@lab), which connect refuses.
+      it("a list that fails again at the next pass: the network refuses the held key, the binding waits on the new seat, and the same carry brings it back", async () => {
+        const { held, oldNode, lab } = await heldSeat();
+        relaunchRenamed(lab, oldNode);
+        account.down = true;
+        expect((await carry(NEW, held.id)).body.carried.listed).toBe(false);
+        const tokens = hub.tokens.length;
+        expect(await pass(held.id)).toMatchObject({ error: "revoked" });
+        expect(hub.tokens.slice(tokens)).toEqual(["tok-held"]);
+        const waiting = bindings.get(held.id)!;
+        expect(waiting).toMatchObject({ state: "disconnected", localSession: NEW, connectionId: HELD });
+        expect(waiting.awaitingReconnectAt).not.toBeNull();
+        expect(waiting.stateReason).toContain(`run rig network connect ${NEW} (or restart this daemon)`);
+        account.down = false;
+        const back = await carry(NEW, held.id);
+        expect(back.body).toMatchObject({ id: held.id, state: "active", participantName: NEW, connectionId: HELD, carried: { from: null, moved: [], listed: true } });
+        const after = hub.tokens.length;
+        expect(await pass(held.id)).toMatchObject({ taken: 0 });
+        expect(hub.tokens.slice(after)).toEqual(["tok-renamed-1"]);
+      });
     });
   });
 

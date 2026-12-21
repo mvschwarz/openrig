@@ -13,6 +13,8 @@ import { STATE_FILE, type LifecycleDeps } from "../src/daemon-lifecycle.js";
 import { ALL_MIGRATIONS } from "../../daemon/src/db/all-migrations.js";
 import { migrate } from "../../daemon/src/db/migrate.js";
 import { RigRepository } from "../../daemon/src/domain/rig-repository.js";
+import { QueueRepository } from "../../daemon/src/domain/queue-repository.js";
+import { EventBus } from "../../daemon/src/domain/event-bus.js";
 import { networkRoutes } from "../../daemon/src/routes/network.js";
 
 let db: Database.Database;
@@ -951,4 +953,43 @@ it.each([false, true])("a retryable local request failure is visible and exits n
   expect(process.exitCode).toBe(2);
   expect(out).not.toHaveBeenCalled();
   expect(err.mock.calls.at(-1)?.[0]).toBe(json ? JSON.stringify({ error: "local_request_failed", message }) : message + " (local_request_failed)");
+});
+
+// A held seat's binding (its member dashed) carried to the seat a rename in the rig spec made. Red before: --binding was an
+// unknown option.
+it("connect --binding carries a held seat's binding to the named seat through the daemon, and is refused beside a hub URL", async () => {
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  await cli().parseAsync(["node", "rig", "network", "enroll", CODE, ...SITE]);
+  const enrolled = db.prepare("SELECT id, installation_id FROM network_installations").get() as { id: string; installation_id: string };
+  devSeat("research-helper", "s-held");
+  const renamed = devSeat("researcher", "s-renamed");
+  const held = new NetworkBindingStore(db, home).create({ session: "dev-research-helper@lab", hubUrl: "https://account.example/mcp", hubSeat: "dev-research-helper@lab@host-a",
+    token: "tok-held", connection: "con_held", network: LAB_NETWORK.id, installation: { id: enrolled.id, name: "dev-research-helper@lab", account: enrolled.installation_id } });
+  // The carry moves the binding's open work too, so the route needs the daemon's queue.
+  const queueRepo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+  app = new Hono();
+  app.use("*", async (c, n) => { c.set("rigRepo" as never, rigs as never); c.set("queueRepo" as never, queueRepo as never); await n(); });
+  app.route("/api/network", networkRoutes({ home, accountFetch: accountFetch as never, selfHostId: () => HOST }));
+
+  await cli().parseAsync(["node", "rig", "network", "connect", "dev-researcher@lab", "--hub", "https://hub.example/mcp", "--binding", held.id]);
+  expect(process.exitCode).toBe(1);
+  expect(String(err.mock.calls.at(-1)?.[0])).toBe("A carried binding stays on its own network and connection: give only the seat and --binding.");
+  process.exitCode = undefined;
+  posts.length = 0;
+
+  await cli().parseAsync(["node", "rig", "network", "connect", "dev-researcher@lab", "--binding", held.id]);
+  expect(process.exitCode).toBeUndefined();
+  expect(posts.map((p) => p.url)).toEqual(["/api/network/bindings"]);
+  expect(posts[0]!.timeoutMs).toBeGreaterThanOrEqual(45_000);
+  // The same binding, on the named seat, listed there by its new name with its connection.
+  expect(new NetworkBindingStore(db, home).get(held.id)).toMatchObject({ nodeId: renamed.id, localSession: "dev-researcher@lab", connectionId: "con_held",
+    participantName: "dev-researcher@lab" });
+  expect(identityPuts.at(-1)!.participants).toEqual([{ local: "dev-researcher@lab", connection: "con_held" }]);
+  const said = String(out.mock.calls.at(-1)?.[0]).split("\n");
+  expect(said[0]).toBe(`Carried ${held.id}  dev-researcher@lab -> dev-researcher@lab@host-a at https://account.example/mcp  in Lab (labnet)  no contact yet`);
+  expect(said.slice(1)).toEqual([
+    "It had no open work at dev-research-helper@lab to move.",
+    "The network lists it as dev-researcher@lab@host-a, on the same connection: its work goes on from dev-researcher@lab.",
+  ]);
 });

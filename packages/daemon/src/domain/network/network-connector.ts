@@ -18,7 +18,8 @@ import { createHash } from "node:crypto";
 import { QueueRepositoryError, type QueueItem, type QueueRepository } from "../queue-repository.js";
 import { isNetworkAddress, NetworkBindingError, readNetworkCredential, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
 import { connectMcpHub, HubError, teamYou, type HubConnect, type HubItem, type HubSession } from "./hub-client.js";
-import { noteEndedBindingRequests, reconcileNetworkRequests } from "./network-requests.js";
+import { networkRequestContinuation, noteEndedBindingRequests, reconcileNetworkRequests } from "./network-requests.js";
+import { resolveSessionNodeId } from "../queue-owner.js";
 import { awaitingReconnectWords, networkLocalOf, type NetworkInstallationStore } from "./network-installations.js";
 import { giveNetworkInstructions } from "./network-instructions.js";
 
@@ -178,6 +179,8 @@ interface Receipt {
 
 /** The states a local item ends in. A handed-off local item ends at its successor, which is followed. */
 const FINAL = new Set(["done", "canceled", "denied", "failed"]);
+/** The states a local item is open in: someone here still owes it. */
+const OPEN = new Set(["pending", "in-progress", "blocked"]);
 /** The states in which the hub item is closed to this connector. A hub item handed on by someone there is closed here:
  *  its successor isn't followed, and it's never written to again. */
 const HUB_CLOSED = new Set([...FINAL, "handed-off"]);
@@ -417,7 +420,10 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
       // Through an account, the network refuses a disconnected connection's key: its owner disconnected it there, the agent
       // was removed, or its key was replaced. The key isn't used again, and the binding stays listed with its account,
       // since leaving it out would drop the connection there, with its work and history, before its owner can reconnect it.
-      const local = binding.participantName ?? binding.localSession;
+      // The seat's name now, which rig network connect takes, when it keeps the network's rule: a seat renamed or carried
+      // here since the account last listed it still has its earlier name recorded.
+      const named = networkLocalOf(deps.db, binding.nodeId);
+      const local = named.ok ? named.local : binding.participantName ?? binding.localSession;
       try {
         if (binding.installationId) deps.bindings.awaitReconnect(binding.id, awaitingReconnectWords(local, `The network refused this connection's key (${error.message}).`));
         else deps.bindings.markRevoked(binding.id, error.message);
@@ -741,6 +747,115 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
       deps.db.prepare("UPDATE network_receipts SET last_error = ? WHERE local_qitem_id = ?").run(error.message.slice(0, 500), receipt.local_qitem_id);
     }
   }
+}
+
+/** What carrying a binding did (carryHeldBinding): the binding as it stands now; the seat it was carried from, or null when
+ *  it was on the chosen seat already; each open item moved from that seat, by its id there and its id now (the same id for
+ *  a wait moved in place); and whether the account lists it as the chosen seat now, with why not when that isn't confirmed. */
+export interface NetworkCarry { binding: NetworkBinding; from: string | null; moved: Array<{ from: string; to: string }>; listed: boolean; problem: string | null }
+
+/** Whether a seat's node is gone, or in an archived rig (a rig launched again after `rig down` makes a new rig and archives
+ *  the stopped one, with its nodes). */
+function seatRetired(db: Database.Database, nodeId: string): boolean {
+  const row = db.prepare("SELECT r.archived_at AS archivedAt FROM nodes n JOIN rigs r ON r.id = n.rig_id WHERE n.id = ?").get(nodeId) as { archivedAt: string | null } | undefined;
+  return !row || row.archivedAt !== null;
+}
+
+/** `rig network connect <seat> --binding <id>`: the person carries a binding the network holds (its seat's name breaks the
+ *  network's rule), or one whose seat is gone or archived, to the seat a rename in the rig spec made. The person names both;
+ *  no successor is guessed. The binding keeps its id, connection, receipts, requests and history.
+ *
+ *  First its open network work at the old seat moves to the chosen seat, by ordinary queue writes whose notes name this
+ *  carry: work the network sent it is handed off, so the new seat's close is the result reportBack returns to the same hub
+ *  item (it follows handoffs), and a wait for the answer to a request the seat sent is moved in place, still waiting, so the
+ *  answer wakes the new seat. Then the binding moves to the seat's node, and its enrollment's whole list goes to the account,
+ *  the carried seat by its own name with its connection: the network moves the connection to that name and gives it a new
+ *  key, which applyAnswer stores. Each step can run again: a list that fails leaves the binding on the chosen seat, and the
+ *  connector's next pass lists it again (the seat's name differs from the one the binding records); the same carry again
+ *  finds nothing left to move and lists it again. */
+export async function carryHeldBinding(deps: NetworkConnectorDeps & { installations: Pick<NetworkInstallationStore, "resync"> },
+  input: { session: unknown; binding: unknown }): Promise<NetworkCarry> {
+  const { db, bindings } = deps;
+  const ref = typeof input.binding === "string" ? input.binding.trim() : "";
+  if (!ref) throw new NetworkBindingError("invalid_binding", "Name the held binding to carry by its id; rig network status shows it.");
+  const binding = bindings.get(ref);
+  if (!binding) throw new NetworkBindingError("binding_not_found", `No network binding here is ${ref}; rig network status lists them.`, 404);
+  const session = typeof input.session === "string" ? input.session.trim() : "";
+  if (!session) throw new NetworkBindingError("invalid_seat", "Name the local seat to carry the binding to.");
+  const to = resolveSessionNodeId(db, session);
+  if (!to) throw new NetworkBindingError("seat_not_found", `No local seat is named '${session}'.`, 404);
+  if (!binding.installationId) {
+    throw new NetworkBindingError("binding_not_held", `${binding.id} was connected with --hub, not through an account, so the network doesn't hold it and it isn't carried. Connect ${session} with rig network connect.`, 409);
+  }
+  if (binding.state !== "active" && !binding.awaitingReconnectAt) {
+    throw new NetworkBindingError("binding_not_active", `${binding.id} is ${binding.state}, so there's nothing to carry. Connect ${session} with rig network connect ${session}.`, 409);
+  }
+  const named = networkLocalOf(db, to);
+  // Already on the chosen seat: the same carry again, or one stopped after the move. Nothing is left to move; it's listed again.
+  if (binding.nodeId === to && named.ok && !seatRetired(db, to)) return { ...(await listCarried(deps, binding.id, named.local)), from: null, moved: [] };
+  if (binding.nodeId === to) {
+    throw new NetworkBindingError("same_seat", `${binding.id} is on ${session} already. Name the new seat the rename in its rig spec made.`, 409);
+  }
+  const was = networkLocalOf(db, binding.nodeId);
+  if (was.ok && !seatRetired(db, binding.nodeId)) {
+    throw new NetworkBindingError("binding_not_held", `${binding.id} isn't held: its seat ${was.local} keeps the network's name rule and is current here, so its work stays with it. Only a binding the network holds by its seat's name, or one whose seat is gone or archived, is carried.`, 409);
+  }
+  if (!named.ok) throw new NetworkBindingError("seat_name_not_allowed", named.message, 400);
+  if (seatRetired(db, to)) throw new NetworkBindingError("seat_not_current", `${session} is in an archived rig. Name the seat the rename made, in the rig that's current now.`, 409);
+  bindings.freeSeat(session);
+  if (!binding.connectionId) {
+    throw new NetworkBindingError("binding_waiting", `${binding.id} has no connection from the network yet, so there's nothing to carry it on. The account gives it at this daemon's next start; run this again then.`, 409);
+  }
+
+  const from = currentSession(db, binding.nodeId) ?? binding.localSession;
+  // The names the old seat's work was addressed to: each session its node had, and the one it was bound as.
+  const oldNames = new Set([...(db.prepare("SELECT DISTINCT session_name AS name FROM sessions WHERE node_id = ?").all(binding.nodeId) as Array<{ name: string }>)
+    .map((row) => row.name), binding.localSession]);
+  oldNames.delete(session);
+  const atOldSeat = (item: QueueItem | null | undefined): item is QueueItem => !!item && OPEN.has(item.state) && oldNames.has(item.destinationSession);
+  const note = `Carried to ${session} with its network binding ${binding.id} (rig network connect ${session} --binding ${binding.id}).`;
+  const moved: NetworkCarry["moved"] = [];
+  const move = async (item: QueueItem, lead: string | null) => {
+    try {
+      if (lead === null) {
+        deps.queueRepo.routeToFallback(item.qitemId, session, note, { expectState: item.state });
+        moved.push({ from: item.qitemId, to: item.qitemId });
+        return;
+      }
+      const { created } = await deps.queueRepo.handoff({ qitemId: item.qitemId, fromSession: LOCAL_SOURCE, toSession: session, transitionNote: note,
+        summary: item.summary ?? null, body: `${lead}\n\n${item.body ?? ""}` });
+      moved.push({ from: item.qitemId, to: created.qitemId });
+    } catch (error) {
+      if (!(error instanceof QueueRepositoryError)) throw error;
+      throw new NetworkBindingError("carry_stopped", `${item.qitemId} couldn't be moved to ${session} (${error.message}), so ${binding.id} stays on ${from} for now${moved.length ? `; ${moved.map((m) => m.from).join(", ")} moved already` : ""}. Run the same command again.`, 409);
+    }
+  };
+  // The work the network sent this binding whose result it still owes, at the open end of its local chain.
+  for (const receipt of db.prepare(`SELECT local_qitem_id AS local, hub_qitem_id AS hub FROM network_receipts WHERE binding_id = ? AND settled_at IS NULL
+    ORDER BY created_at, local_qitem_id`).all(binding.id) as Array<{ local: string; hub: string }>) {
+    const local = deps.queueRepo.getById(receipt.local);
+    const end = local?.state === "handed-off" ? finalItem(deps.queueRepo, local) : local;
+    if (atOldSeat(end)) await move(end, `Carried here from ${from} with its network binding ${binding.id}. Answer by closing this item, not ${end.qitemId}: OpenRig returns your result to hub item ${receipt.hub}.`);
+  }
+  // The waits for the answers to requests the seat sent through it that it still reads. One already released is handed off.
+  for (const request of db.prepare(`SELECT local_qitem_id AS localQitemId, hub_qitem_id AS hubQitemId FROM network_requests WHERE binding_id = ? AND settled_at IS NULL
+    ORDER BY created_at, local_qitem_id`).all(binding.id) as Array<{ localQitemId: string; hubQitemId: string }>) {
+    const wait = networkRequestContinuation(deps, request);
+    if (atOldSeat(wait)) await move(wait, wait.state === "blocked" ? null : `Carried here from ${from} with its network binding ${binding.id}. Resume from this item, not ${wait.qitemId}.`);
+  }
+  bindings.carry(binding.id, binding.nodeId, session);
+  return { ...(await listCarried(deps, binding.id, named.local)), from, moved };
+}
+
+/** The carried binding's enrollment lists its seats with the account again (the carried one by its new name, with its
+ *  connection), and the binding as it then stands: listed when the account answered it under that name. */
+async function listCarried(deps: Pick<NetworkConnectorDeps, "bindings"> & { installations: Pick<NetworkInstallationStore, "resync"> }, id: string, local: string)
+  : Promise<{ binding: NetworkBinding; listed: boolean; problem: string | null }> {
+  const sent = await deps.installations.resync(deps.bindings, deps.bindings.get(id)!.installationId!);
+  const now = deps.bindings.get(id)!;
+  const listed = now.state === "active" && now.participantName === local;
+  return { binding: now, listed, problem: listed ? null
+    : sent.problems.join("; ") || (now.state === "active" ? now.lastError : now.stateReason) || "The account's answer didn't list it under that name." };
 }
 
 export interface NetworkConnectorSnapshot {

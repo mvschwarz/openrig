@@ -24,7 +24,7 @@ const NETWORK = { id: "net7f3a9c", handle: "acme", label: "Acme" };
 const MCP = "https://account.example/n/acme/mcp";
 // Red before: the rule's words said pod-member@rig.
 const RULE = "A seat's name on a network is pod-seat@rig with exactly one dash: its pod and its member are each lowercase letters and digits only (a-z, 0-9), and its rig is letters, digits, dashes and underscores, at most 128 characters in all.";
-const renamed = (part: string) => `A rename of its ${part} in its rig spec makes a new seat to connect; this one keeps its binding and work here.`;
+const renamed = (part: string) => `A rename of its ${part} in its rig spec makes a new seat; rig network connect <new seat> --binding <binding id> moves this binding and work there.`;
 /** Said first in a refusal that keeps a binding active: its seat connects again only once that binding is disconnected. */
 const disconnectFirst = (id: string, seat = "<seat>") => `Its binding here (${id}) is still active, so run rig network disconnect ${id} first, then rig network connect ${seat}.`;
 /** The kernel's seats, as `specs/rigs/launch/kernel/rig.yaml` declares them: pod and member. */

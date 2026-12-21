@@ -115,10 +115,13 @@ function continuationId(hubQitemId: string): string {
   return `qitem-netwait-${sha256(hubQitemId).slice(0, 20)}`;
 }
 
-function continuation(deps: NetworkRequestDeps, receipt: Pick<RequestRow, "hub_qitem_id" | "local_qitem_id">): QueueItem | null {
+function continuation(deps: Pick<NetworkRequestDeps, "queueRepo">, receipt: Pick<RequestRow, "hub_qitem_id" | "local_qitem_id">): QueueItem | null {
   const item = deps.queueRepo.getById(continuationId(receipt.hub_qitem_id));
   return item?.sourceSession === OPENRIG_SENDER && item.tags?.includes(`network-request:${receipt.local_qitem_id}`) ? item : null;
 }
+/** A request's continuation, for a binding carried to another seat (network-connector.ts carryHeldBinding), which moves it. */
+export const networkRequestContinuation = (deps: Pick<NetworkRequestDeps, "queueRepo">, request: { localQitemId: string; hubQitemId: string }): QueueItem | null =>
+  continuation(deps, { local_qitem_id: request.localQitemId, hub_qitem_id: request.hubQitemId });
 
 /** Normally closure auto-unparks the waiter. Repair only this recorded, still-blocked continuation if a dead/missing
  * blocker was observed (including an old lost propagation or a custom id the queue reads as a typed gate).
@@ -749,8 +752,8 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
   if (held) {
     return reply(receipt, "unknown", !isLegacy(receipt)
       ? `${requestId} is recorded here, and whether the hub has hub item ${hubId} is unknown. It isn't sent or read `
-        + `while this seat is held: ${held.message} A new seat made by a rename doesn't send it either: close ${requestId} `
-        + `here, and send it again from that seat if it's still needed.`
+        + `while this seat is held: ${held.message} Once this binding is carried to the new seat, the connector's next pass `
+        + `checks hub item ${hubId} and creates it under the same id if it's missing. Retry only with the same --id.`
       : isLegacyHeld(receipt)
         ? `${legacyHeld(receipt)} A new request from this seat is refused while it's held: ${held.message}`
         : `${requestId} isn't read while this seat is held: ${held.message} ${LEGACY_UNKNOWN}`);

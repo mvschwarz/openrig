@@ -29,14 +29,24 @@ sends that participant runs on your seat, under your accounts, and the result go
   them. With `--hub`, the connector learns them from the hub's first team read.
 - **Held seats:** a seat connected before 0.8.2 whose name breaks the rule is held. Its binding, connection, work and
   history are kept, it takes no network work, and `rig network status` shows why. Renaming it in its rig spec, then
-  `rig down` and `rig up`, makes a new seat on a new node: it doesn't bring the held seat back or carry its work.
-  - Connect the new seat with `rig network connect <its address>`. It joins as a new participant and takes only work
-    sent to it.
-  - The held seat's open network work stays with it. Close each such item here with
-    `rig queue update <id> --state failed --resolution "<why>"`, and tell its requester from the new seat with
-    `rig network request <requester's address>`. The held seat sends nothing to the hub, so the hub item itself gets no
-    result from this machine.
-  - Then `rig network disconnect <its binding>` ends the held binding. Its records stay.
+  `rig down` and `rig up`, makes a new seat on a new node, with no binding. Carry the held binding to it:
+
+  ```bash
+  rig network connect <new seat> --binding <held binding id>
+  ```
+
+  - You name both: the new seat and the held binding (`rig network status` shows its id). OpenRig never guesses which
+    seat a held one became. The new seat's name must keep the rule, and it mustn't be connected already.
+  - The binding keeps its id, its connection, its history and its record of each piece of network work. Its open network
+    work at the held seat is handed to the new seat, with a note naming the carry. The new seat closes it as usual, and
+    the result goes back to the original request on the network. A wait for the answer to a request the held seat sent
+    moves to the new seat and keeps waiting, so the answer reaches the new seat.
+  - The account then lists the new seat on the same connection, and the network gives it a new key; the held seat's key
+    isn't used again. If the account can't be reached, the binding stays with the new seat and the connector lists it
+    again on its next pass. If the account still can't be reached then, the network refuses the held key and the
+    binding waits; the same command brings it back once the account answers. Running it again is always safe.
+  - Only a held binding, or one whose seat is gone or archived, can be carried. Other work addressed to the held seat
+    isn't moved by the carry.
 
 ## Enroll in an account, then connect a seat
 
