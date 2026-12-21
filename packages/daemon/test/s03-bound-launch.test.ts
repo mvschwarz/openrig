@@ -116,6 +116,8 @@ describe("S03 production managed capability selection", () => {
       resolvedActivityHookUrl: "http://127.0.0.1:1", resolvedActivityHookToken: "synthetic-only",
       terminalBearerToken: bearers.terminal ?? null, opts: bearers.auth === undefined ? undefined : { bearerToken: bearers.auth },
       providerAuthEnv: {}, daemonHome: f.env.HOME, codexHome: path.join(f.root, "codex"), seatDbPath: path.join(f.root, "instance.sqlite"),
+      // Studio off: no Studio UI paths (studioSeatEnvironment's own tests cover them).
+      studioSeatEnv: {},
     });
     for (const key of Object.keys(f.env)) delete f.env[key];
     Object.assign(f.env, sessionEnv);

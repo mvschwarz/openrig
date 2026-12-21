@@ -12,7 +12,7 @@ import { runNetworkProviderRemovalPass } from "../../daemon/src/domain/network/n
 import type { NetworkConnectorDeps } from "../../daemon/src/domain/network/network-connector.js";
 import { startMcpHttpServer, type BindingLeaveRequest, type McpHttpOptions } from "../src/mcp-http.js";
 
-const context = { bindingId: "netb-aaaaaaaaaaaaaaaaaaaa", hubSeat: "alex@team", provider: { id: "example", installation: "local", participant: "alex", remoteInstallation: "original" }, removalRevision: "epoch-one" };
+const context = { bindingId: "netb-aaaaaaaaaaaaaaaaaaaa", hubSeat: "alex@team@host-1a2b3c4d", provider: { id: "example", installation: "local", participant: "alex", remoteInstallation: "original" }, removalRevision: "epoch-one" };
 describe("the provider-owned binding leave endpoint", () => {
   let home: string;
   let daemon: http.Server;
@@ -59,7 +59,7 @@ describe("the provider-owned binding leave endpoint", () => {
         seen.add(req.removalRevision); throw new Error("provider applied removal but result was lost");
       } });
       let bindings = new NetworkBindingStore(db, home);
-      const binding = bindings.create({ session: "a@local", hubUrl: srv.url, hubSeat: "alex@team", token: "work-only", allowHttp: true,
+      const binding = bindings.create({ session: "a@local", hubUrl: srv.url, hubSeat: "alex@team@host-1a2b3c4d", token: "work-only", allowHttp: true,
         provider: context.provider, removal: { revision: "epoch-one", token: "remove-only" } });
       bindings.disconnect(binding.id);
       await runNetworkProviderRemovalPass({ bindings, home } as NetworkConnectorDeps, bindings.pendingProviderRemovals()[0]!);

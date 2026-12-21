@@ -98,22 +98,27 @@ export class CoreAppJob {
       ...(unknown ? { occupantAuthority: "unknown", occupantAuthorityDetail: "The asking agent's seat can't be confirmed current right now. The question and answer stay open; no native effect is implied." } : {}),
       links: this.links(requestId, actor) };
   }
-  needsMe(credential: CoreAppCredential, actor: string) {
+  /** The actor's own Feed perspective is the routing default: what needs them. `view=all` is every person's asks, which any
+   *  teammate may help with and answer as themselves. */
+  needsMe(credential: CoreAppCredential, actor: string, view?: string) {
+    if (view !== undefined && view !== "all") throw new CoreAppError("unsupported_view", 400, { supportedViews: ["all"] });
+    const shown = view === "all" ? "all" : "actor";
     return this.snapshot(() => {
       try {
       const { current, partial } = humanAskAttention(this.queue);
-      const view = feedPerspective(this.queue, actor);
+      const perspective = feedPerspective(this.queue, view === "all" ? "all" : actor);
       const requests = current.flatMap(item => {
-        if (!view.inView(item.destinationSession)) return [];
+        if (!perspective.inView(item.destinationSession)) return [];
         const { reason, unknown } = this.assess(item); // one authority probe per item, projected in the same boundary
         return reason ? [] : [this.project(credential, item, null, actor, unknown)];
       });
-      return { version: 1, sources: [{ source: "queue", state: partial ? "partial" : "available" }], requests };
-      } catch { return { version: 1, sources: [{ source: "queue", state: "unavailable", detail: "Queue source unavailable; absence does not establish resolution." }], requests: [] }; }
+      return { version: 1, view: shown, sources: [{ source: "queue", state: partial ? "partial" : "available" }], requests };
+      } catch { return { version: 1, view: shown, sources: [{ source: "queue", state: "unavailable", detail: "Queue source unavailable; absence does not establish resolution." }], requests: [] }; }
     });
   }
-  private submissions(appId: string, requestId: string): CoreAppSubmission[] {
-    return this.access.db.prepare("SELECT * FROM core_app_submissions WHERE app_id = ? AND request_id = ? ORDER BY rowid").all(appId, requestId) as CoreAppSubmission[];
+  /** Every app's submissions for a request. The app's namespace is its retry identity, never a read permission. */
+  private submissions(requestId: string): CoreAppSubmission[] {
+    return this.access.db.prepare("SELECT * FROM core_app_submissions WHERE request_id = ? ORDER BY rowid").all(requestId) as CoreAppSubmission[];
   }
   private workLink(qitemId: string, requestId: string, actor: string): string {
     return `/api/apps/v1/work/${encodeURIComponent(qitemId)}?requestId=${encodeURIComponent(requestId)}&actor=${encodeURIComponent(actor)}`;
@@ -127,9 +132,9 @@ export class CoreAppJob {
         sourceQitemId: item.qitemId, closureReason: item.closureReason, evidenceRef: item.evidenceRef },
       links: { self: this.workLink(item.qitemId, requestId, actor), request: this.links(requestId, actor).self, result: this.links(requestId, actor).result } };
   }
-  private graph(appId: string, requestId: string) {
+  private graph(requestId: string) {
     return recordedQueueGraph(this.queue, requestId, {
-      capturedWorkIds: this.submissions(appId, requestId).flatMap(row => parse<Checkpoint>(row.checkpoint_json)?.workIds ?? []),
+      capturedWorkIds: this.submissions(requestId).flatMap(row => parse<Checkpoint>(row.checkpoint_json)?.workIds ?? []),
     });
   }
 
@@ -167,7 +172,7 @@ export class CoreAppJob {
       const request = this.queue.getById(requestId);
       if (!request || request.contentErasedAt) throw new CoreAppError("source_unavailable", 404);
       if (appAskUnsupported(this.queue, request) === "unsupported_request_kind") throw new CoreAppError("unsupported_request_kind", 422);
-      const graph = this.graph(credential.appId, requestId), permission = this.permission(request, graph.nodes);
+      const graph = this.graph(requestId), permission = this.permission(request, graph.nodes);
       const answers = new Set(this.queue.answersForAsk(requestId).map(answer => answer.qitemId));
       const reply = [...graph.nodes.values()].find(item => item.replyTo === requestId && answers.has(item.qitemId));
       const isPermission = !!runnerPermissionOrigin(request);
@@ -176,8 +181,15 @@ export class CoreAppJob {
         : isPermission && Object.keys(request.humanAnswers ?? {}).length ? { status: permission.status === "decided" ? "returned" : "kept-for-agent", replyQitemId: null, sourceQitemId: requestId }
         : { status: graph.partial ? "unknown" : "not-returned", replyQitemId: null };
       const records = [...graph.nodes.values()].filter(item => item.qitemId !== requestId).map(item => this.workRecord(item, requestId, actor));
-      return { request: this.request(credential, requestId, actor), submissions: this.submissions(credential.appId, requestId)
-        .filter(row => !row.erased_at && parse<Binding>(row.binding_json)?.actor === actor).map(row => this.readAnswer(credential, row.answer_id, actor)),
+      // Every app's and every person's submissions, each attributed to its app and actor. Links are for this app's own: another
+      // app's submission is read through that app.
+      const submissions = this.submissions(requestId).filter(row => !row.erased_at).map(row => {
+        const status = this.status(row);
+        if (row.app_id === credential.appId) return this.forReader(status, row, actor);
+        const { links: _links, ...attributed } = status as Record<string, unknown>;
+        return attributed;
+      });
+      return { request: this.request(credential, requestId, actor), submissions,
         answerReturn, permissionDecision: permission, work: { status: graph.partial ? "partial" : "available", records, edges: graph.edges,
           completion: { status: "unknown", sourceQitemId: null, reason: "Inspect each recorded work closure; no product outcome is inferred." } },
         links: this.links(requestId, actor), sources: [{ source: "queue", state: graph.partial ? "partial" : "available" }] };
@@ -188,7 +200,7 @@ export class CoreAppJob {
       if (!requestId) throw new CoreAppError("request_id_required", 400);
       const request = this.queue.getById(requestId);
       if (!request || appAskUnsupported(this.queue, request) === "unsupported_request_kind") throw new CoreAppError("work_not_found", 404);
-      const item = this.graph(credential.appId, requestId).nodes.get(qitemId);
+      const item = this.graph(requestId).nodes.get(qitemId);
       if (!item || item.qitemId === requestId) throw new CoreAppError("work_not_found", 404);
       return this.workRecord(item, requestId, actor);
     });
@@ -258,22 +270,32 @@ export class CoreAppJob {
     if (item.state === "pending" && withoutOwnReply === expected) return { revision: current, retry: true };
     return { code: ownReply || checkpoint?.revision !== binding.expectedRevision ? "recovery_conflict" : "decision_revision_changed", revision: current, retry: false };
   }
+  /** This app's submission by its id, whichever of the instance's people made it. The route checks `actor`, which says who's
+   *  reading, not whose submission it may be. */
   readAnswer(credential: CoreAppCredential, answerId: string, actor: string) {
-    return this.snapshot(() => this.answerStatus(credential, answerId, actor));
+    return this.snapshot(() => {
+      const row = this.row(credential.appId, answerId);
+      if (!row) throw new CoreAppError("answer_not_found", 404);
+      return this.forReader(this.status(row), row, actor);
+    });
   }
-  private answerStatus(credential: CoreAppCredential, answerId: string, actor: string) {
-    const row = this.row(credential.appId, answerId);
-    if (!row) throw new CoreAppError("answer_not_found", 404);
-    if (row.erased_at) return { answerId, submission: { state: "source_unavailable" }, retrySameSubmission: false };
+  /** A submission as `reader` sees it: its links name the reader, so the reader's own credential can follow them, while
+   *  the record itself (the person who answered, the app, the answer and its saved receipt) stays as it was made. */
+  private forReader<T extends object>(status: T, row: CoreAppSubmission, reader: string): T {
+    if (row.erased_at || !("links" in status)) return status;
+    return { ...status, links: this.answerLinks(row.answer_id, { ...parse<Binding>(row.binding_json)!, actor: reader }) };
+  }
+  /** A submission's receipt or recovery status, attributed to the app and person that made it. */
+  private status(row: CoreAppSubmission) {
+    if (row.erased_at) return { answerId: row.answer_id, submission: { state: "source_unavailable" }, retrySameSubmission: false };
     const binding = parse<Binding>(row.binding_json)!;
-    if (binding.actor !== actor) throw new CoreAppError("answer_not_found", 404);
     const saved = parse<Record<string, unknown>>(row.receipt_json);
     if (saved) return { ...saved, replayed: true };
     const recovery = this.recovery(row, binding);
     if (recovery.receipt) return { ...recovery.receipt, replayed: true };
-    return { answerId, appId: credential.appId, requestId: binding.requestId, actor: { address: actor, assurance: "app-attributed" },
+    return { answerId: row.answer_id, appId: row.app_id, requestId: binding.requestId, actor: { address: binding.actor, assurance: "app-attributed" },
       submission: { state: recovery.retry ? "incomplete" : "conflict", ...(recovery.code ? { conflictCode: recovery.code } : {}) },
-      retrySameSubmission: recovery.retry, currentRevision: recovery.revision, links: this.answerLinks(answerId, binding) };
+      retrySameSubmission: recovery.retry, currentRevision: recovery.revision, links: this.answerLinks(row.answer_id, binding) };
   }
   /** 503 for a submission whose persistence this call could not settle: `unsaved` only on confirmed absence, else `unknown`. */
   private persistenceUnavailable(answerId: string, state: "unsaved" | "unknown") {

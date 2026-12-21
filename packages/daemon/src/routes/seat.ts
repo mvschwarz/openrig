@@ -231,7 +231,13 @@ seatRoutes.get("/status/:seatRef", async (c) => {
   if (result.ok) {
     const guard = (c.get("tmuxAdapter" as never) as TmuxAdapter | undefined)?.deliveryGuard;
     const target = guard?.maybeTarget(c.req.param("seatRef")!);
-    const node = rigRepo.getRig(result.status.rig_id)?.nodes.find((candidate) => candidate.logicalId === result.status.logical_id);
+    const node = rigRepo.db.prepare(`
+      SELECT n.id, b.tmux_pane
+      FROM nodes n JOIN rigs r ON r.id = n.rig_id
+      LEFT JOIN bindings b ON b.node_id = n.id
+      WHERE n.rig_id = ? AND n.logical_id = ?
+      ORDER BY n.created_at LIMIT 1
+    `).get(result.status.rig_id, result.status.logical_id) as { id: string; tmux_pane: string | null } | undefined;
     const nodeId = node?.id;
     const runtimeSwitch = nodeId ? runtimeSwitchSummary(rigRepo.db, { nodeId }) : null;
     // #3253: a seat with process limits says where they stand, read back from its process, never from the spec alone. A
@@ -244,7 +250,7 @@ seatRoutes.get("/status/:seatRef", async (c) => {
     catch (error) { limitsError = (error as Error).message; }
     const tmux = c.get("tmuxAdapter" as never) as TmuxAdapter | undefined;
     const running = result.status.session_status === "running";
-    const pane = node?.binding?.tmuxPane ?? null;
+    const pane = node?.tmux_pane ?? null;
     const readTarget = pane ?? result.status.current_occupant;
     const readFrom = pane ? "the seat's pane" : "the session's active pane (no pane is recorded for the seat)";
     const processLimits: import("../adapters/tmux.js").SeatProcessLimitsReport | null = limitsError
@@ -315,7 +321,7 @@ function handoverDeps(c: Context): ConstructorParameters<typeof SeatHandoverServ
     claudeProcessStartedAt: (sessionName: string) => observeClaudePaneStartedAt({ target: sessionName, tmux: c.get("tmuxAdapter" as never) as TmuxAdapter }),
     // Wire the predecessor-recap resolver so the successor boot packet fires
     // with a bounded from-record recap. Reuses the full ContextUsageStore from context (readAndNormalize
-    // = claude transcript_path; readCodexAndNormalize = codex rollout_path) + a resume-token lookup for
+    // = claude transcript_path; the observed Codex record path) + a resume-token lookup for
     // the codex thread id; parseJsonlExchanges is the resolver's default. Absent store → resolver omitted
     // (recap sections omitted honestly). Firing proven live in the money-proof e2e.
     predecessorRecapResolver: (() => {
@@ -329,10 +335,10 @@ function handoverDeps(c: Context): ConstructorParameters<typeof SeatHandoverServ
           const usage = store.readAndNormalize(sessionName);
           return { transcriptPath: usage.transcriptPath, sessionId: usage.sessionId ?? null };
         },
-        readCodexTranscriptPath: (args) => store.readCodexAndNormalize(args).transcriptPath,
+        readCodexTranscriptPath: ({ threadId, sessionName }) => store.readObservedCodexTranscriptPathForSession(threadId, sessionName),
         lookupResumeToken: (nodeId, sessionName) => {
           const row = db
-            .prepare("SELECT resume_token FROM sessions WHERE node_id = ? AND session_name = ? ORDER BY id DESC LIMIT 1")
+            .prepare("SELECT resume_token FROM sessions WHERE node_id = ? AND session_name = ? ORDER BY rowid DESC LIMIT 1")
             .get(nodeId, sessionName) as { resume_token: string | null } | undefined;
           return row?.resume_token ?? null;
         },
@@ -594,7 +600,11 @@ export function seatLifecycleService(c: { get(key: never): unknown }): SeatLifec
     runtimeAdapters: (c.get("runtimeAdapters" as never) as Record<string, import("../domain/runtime-adapter.js").RuntimeAdapter> | undefined) ?? undefined,
     occupantInvalidator: (c.get("occupantInvalidator" as never) as import("../domain/occupant-invalidator.js").OccupantInvalidator | undefined) ?? undefined,
     activityOracle: (c.get("seatActivityService" as never) as import("../domain/seat-activity-service.js").SeatActivityService | undefined) ?? undefined,
-    transcripts: (c.get("contextUsageStore" as never) as ContextUsageStore | undefined) ?? undefined,
+    transcripts: (() => {
+      const store = c.get("contextUsageStore" as never) as ContextUsageStore | undefined;
+      return store ? { readSidecar: store.readSidecar.bind(store),
+        readCodexTranscriptPathForSession: store.readObservedCodexTranscriptPathForSession.bind(store) } : undefined;
+    })(),
     piRecords: (c.get("currentModelReader" as never) as import("../domain/model-divergence/current-model-reader.js").CurrentModelReader | undefined) ?? undefined,
     humanRegistry: queueRepo ? () => queueRepo.humanRegistry() : undefined,
     hookBridge: (c.get("hookBridge" as never) as import("../domain/hook-bridge.js").HookBridge | undefined) ?? undefined,

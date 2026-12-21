@@ -39,7 +39,7 @@ import type { OccupantInvalidator } from "./occupant-invalidator.js";
 import { rebindAndVerifyPaneIdentity } from "./seat-attention-reconciler.js";
 import { observeSolePane } from "./pane-binding-observation.js";
 import { createHash, randomUUID } from "node:crypto";
-import { isNewTeamAutoDefault, NativePermissionStore } from "./native-permission-store.js";
+import { CLAUDE_DEFAULT_MODE, isNewTeamAutoDefault, NativePermissionStore } from "./native-permission-store.js";
 import { preferenceHoldsLifecycle } from "./seat-delivery-guard.js";
 import { validateNativePermissionSelection, unresolvedClaudePermissionModes } from "./native-permission-selection.js";
 import fs from "node:fs";
@@ -165,7 +165,7 @@ export interface SeatLifecycleDeps {
   hookBridge?: { retireArm(nodeId: string): void } | null;
   inPlaceRestartDaemonStartedAt?: Date;
   /** Where a session's native transcript is (the context-usage store); without it native effort is NOT VERIFIED. */
-  transcripts?: { readSidecar(sessionName: string): { ok: true; data: { transcript_path?: string | null; session_id?: string | null } } | { ok: false }; readCodexTranscriptPath(threadId: string): string | null };
+  transcripts?: { readSidecar(sessionName: string): { ok: true; data: { transcript_path?: string | null; session_id?: string | null } } | { ok: false }; readCodexTranscriptPathForSession(threadId: string, sessionName: string): string | null | Promise<string | null> };
   /** The identity-verified current Pi runner and its own session file; without it a Pi seat's launch and native effort are unknown. */
   piRecords?: Pick<CurrentModelReader, "currentPiRecord">;
   /** The registered people, read when a seat's permission answer owner is chosen; without it no owner can be chosen. */
@@ -1150,6 +1150,10 @@ export class SeatLifecycleService {
     } else if (runtime === "pi") {
       ({ emitted, observed } = await this.piEffort(seat.nodeId, session.session_name, saved));
     } else {
+      const originalBinding = JSON.stringify(binding);
+      const originalToken = this.sessionResumeToken(session.id);
+      const originalGeneration = this.sessionRegistry.currentOccupantTenure(seat.nodeId)?.generationUuid;
+      const originalNameGeneration = this.sessionRegistry.currentOccupantGenerationForSession(session.session_name);
       const launch = await readLaunchedEffort({ runtime, target, tmux: this.tmuxAdapter, listProcesses: this.listProcesses });
       if (!launch) {
         emitted = { state: "unknown", detail: `No single ${runtime === "claude-code" ? "Claude" : "Codex"} process could be read in the seat's pane.` };
@@ -1167,6 +1171,19 @@ export class SeatLifecycleService {
           const native = "detail" in joined ? { state: "not_verified" as const, detail: joined.detail }
             : readNativeEffort(runtime, joined.path, process.startedAt ?? null);
           observed = native.state === "observed" ? { ...native, matchesEmitted: native.value === value } : native;
+          // The async transcript lookup selects by name. A replacement can have the same thread
+          // in another home, so recheck the original launch and registration before joining them.
+          const after = await readLaunchedEffort({ runtime, target, tmux: this.tmuxAdapter, listProcesses: this.listProcesses });
+          const current = this.latestSession(seat.nodeId);
+          if (after?.fingerprint !== launch.fingerprint || current?.id !== session.id
+            || current.session_name !== session.session_name || TERMINAL_SESSION_STATUSES.has(current.status)
+            || this.sessionResumeToken(session.id) !== originalToken
+            || JSON.stringify(this.sessionRegistry.getBindingForNode(seat.nodeId)) !== originalBinding
+            || this.sessionRegistry.currentOccupantTenure(seat.nodeId)?.generationUuid !== originalGeneration
+            || this.sessionRegistry.currentOccupantGenerationForSession(session.session_name) !== originalNameGeneration) {
+            emitted = { state: "unknown", detail: "The seat or its native process changed while effort was read." };
+            observed = { state: "not_verified", detail: "The launch and native turn could not be tied to the same current occupant." };
+          }
         }
       }
     }
@@ -1252,7 +1269,7 @@ export class SeatLifecycleService {
           own = home ? await io.readThreadId(process.pid, process.startedAt, home) : undefined;
         }
         if (own !== recorded) return { detail: mismatch };
-        return { path: this.transcripts.readCodexTranscriptPath(recorded) };
+        return { path: await this.transcripts.readCodexTranscriptPathForSession(recorded, session.session_name) };
       }
       const sidecar = this.transcripts.readSidecar(session.session_name);
       if (!sidecar.ok) return { detail: "Claude's status sidecar for this session isn't available, so its transcript isn't known." };
@@ -2825,8 +2842,8 @@ export class SeatLifecycleService {
       saved: { model: node.model ?? null, effort: savedEffort.effective ?? null,
         posture: (() => {
           try {
-            const flag = claudePostureFlag(process.env, applied.launchPosture, applied.permissionMode);
-            return flag === "--dangerously-skip-permissions" ? "bypassPermissions" : flag.replace(/^--permission-mode /, "");
+            const flag = claudePostureFlag(process.env, applied.launchPosture, applied.permissionMode, applied.claudeNativeDefault);
+            return flag === "--dangerously-skip-permissions" ? "bypassPermissions" : flag === "" ? CLAUDE_DEFAULT_MODE : flag.replace(/^--permission-mode /, "");
           } catch { return applied.permissionMode ?? null; }
         })() },
       binding: applied,

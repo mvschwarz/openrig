@@ -79,7 +79,8 @@ describe("UI Enhancement Pack v0 — /api/files routes", () => {
       const res = await app.request("/api/files/roots");
       expect(res.status).toBe(200);
       const body = (await res.json()) as { roots: Array<{ name: string; path: string }> };
-      expect(body.roots).toEqual([{ name: "workspace", path: realpathSync(join(tempDir, "workspace")) }]);
+      // No Studio Files service configured: the root takes Core's own saves and has no versions.
+      expect(body.roots).toEqual([{ name: "workspace", path: realpathSync(join(tempDir, "workspace")), writes: true, studioFiles: false, versioned: false }]);
     });
   });
 

@@ -16,7 +16,9 @@ export interface NetworkDeps {
 }
 
 interface Binding {
-  id: string; localSession: string; hubUrl: string; hubSeat: string; state: string; stateReason: string | null;
+  id: string; localSession: string; hubUrl: string;
+  /** The seat's address on the network (pod-seat@rig@location), its connection (con_…) and its network, as the hub answered. */
+  hubSeat: string; connectionId?: string | null; networkId?: string | null; state: string; stateReason: string | null;
   lastContactAt: string | null; lastError: string | null; unencrypted?: boolean;
   /** Hub items someone else closed before this binding's result reached them. */
   closedElsewhere?: Array<{ hubItem: string; localItem: string }>;
@@ -33,6 +35,25 @@ interface Binding {
   accountRemoval?: "confirmed" | "unconfirmed" | "old-installation" | null;
   /** For a binding made through an enrollment: which one, its network when known, and whether it was unenrolled. */
   network?: { enrollment: string; network: Network | null; ended?: boolean } | null;
+  /** The seat's standing instructions for its network, which OpenRig gives it: not given yet, given (in its queue, not read
+   *  yet), read (the seat claimed or closed them), or closed some other way. Null before the binding has its ids. */
+  instructions?: { item: string | null; state: "not_given" | "given" | "read" | "closed"; at: string | null; closedAs?: string | null; withoutGuidance?: boolean } | null;
+  /** A seat on an account's network whose name breaks the network's rule: why, in the rule's words. */
+  held?: string | null;
+}
+
+/** Where an active binding's standing instructions stand, on their own line: given isn't read. */
+function instructionsNote(b: Binding): string {
+  const i = b.instructions;
+  // A held seat takes no network work until it's renamed, and its last error says why.
+  if (!i || b.state !== "active" || b.held) return "";
+  const at = i.at ? ` ${i.at}` : "";
+  if (i.state === "not_given") return "\n  standing instructions: not given yet; OpenRig gives them on the connector's next pass";
+  // Given without the network's sharing guidance, because the hub's answer couldn't be read: OpenRig reads it again.
+  const without = i.withoutGuidance ? "; without the network's sharing guidance, which OpenRig reads again" : "";
+  if (i.state === "given") return `\n  standing instructions: given${at}, not read yet (rig queue show ${i.item})${without}`;
+  if (i.state === "read") return `\n  standing instructions: read by the seat${at} (${i.item})`;
+  return `\n  standing instructions: ${i.closedAs ?? "closed"} without being read (${i.item})`;
 }
 
 interface Network { id: string; handle: string | null; label: string | null }
@@ -150,16 +171,19 @@ function line(b: Binding): string {
   const state = b.state === "active" ? contact : `${b.state}${b.stateReason ? ` (${b.stateReason})` : ""}`;
   const plain = b.unencrypted ? "  UNENCRYPTED (http, allowed for this binding)" : "";
   const conflicts = (b.closedElsewhere ?? []).map((c) => `\n  hub item ${c.hubItem} was closed elsewhere before its result arrived; the result stays on ${c.localItem}`).join("");
-  const through = b.network?.network ? `  in ${networkName(b.network.network)}` : "";
-  return `${b.id}  ${b.localSession} -> ${b.hubSeat} at ${shownHubUrl(b.hubUrl)}${through}${plain}  ${state}${b.lastError && b.state === "active" ? `  last error: ${b.lastError}` : ""}${conflicts}${accountNote(b)}${cleanup}`;
+  const through = b.network?.network ? `  in ${networkName(b.network.network)}` : b.networkId ? `  in ${b.networkId}` : "";
+  // A binding the hub hasn't given its ids yet takes no work: said where the person reads the binding.
+  const ids = b.state === "active" && (b.connectionId === null || b.networkId === null) ? "  waiting for the hub's ids" : "";
+  return `${b.id}  ${b.localSession} -> ${b.hubSeat} at ${shownHubUrl(b.hubUrl)}${through}${plain}${ids}  ${state}${b.lastError && b.state === "active" ? `  last error: ${b.lastError}` : ""}${instructionsNote(b)}${conflicts}${accountNote(b)}${cleanup}`;
 }
 
-/** An exact local connection identity, never a display name or a claim about the hub's thread. Older daemons can
- *  omit these fields; keep those rows separate. A replaced enrollment can keep its local id but change its account id. */
+/** An exact local connection identity, never a display name or a claim about the hub's thread: the participant is its
+ *  connection, not its address, which a rename moves. A binding without its connection yet, or a row missing these
+ *  fields, stays separate. A replaced enrollment can keep its local id but change its account id. */
 function connectionIdentity(b: Binding): string | null {
-  if (!b.nodeId || b.installationId === undefined || b.accountInstallationId === undefined || b.provider === undefined
+  if (!b.nodeId || !b.connectionId || b.installationId === undefined || b.accountInstallationId === undefined || b.provider === undefined
     || (b.installationId && !b.accountInstallationId)) return null;
-  return JSON.stringify([b.nodeId, b.hubUrl, b.hubSeat, b.installationId, b.accountInstallationId,
+  return JSON.stringify([b.nodeId, b.connectionId, b.installationId, b.accountInstallationId,
     b.provider ? [b.provider.id, b.provider.installation, b.provider.participant, b.provider.remoteInstallation ?? null] : null]);
 }
 
@@ -192,12 +216,17 @@ function statusLines(bindings: Binding[]): string[] {
 /** `rig network`: connect a selected local seat to a participant of a remote hub (an account's network rig, or
  *  another OpenRig hub), see where each connection stands, and disconnect one. */
 /** The hub's roster for a seat, without that seat: its `rig_team` lists the asking participant too, and a seat can't send
- *  a request to itself. Only an exact match on the binding's hub seat is left out. */
+ *  a request to itself. The member with the binding's connection is left out, or, for a member the hub gives no
+ *  connection, an exact match on the binding's address. */
 function withoutOwnSeat(data: Record<string, unknown>): Record<string, unknown> {
   const own = data.hubSeat;
+  const connection = (data.team as { you?: { connection?: unknown } } | null | undefined)?.you?.connection;
   const team = data.team as Record<string, unknown> | null | undefined;
   if (typeof own !== "string" || !team || typeof team !== "object") return data;
-  const others = (list: unknown[]) => list.filter((p) => (p as { session?: unknown } | null)?.session !== own);
+  const others = (list: unknown[]) => list.filter((p) => {
+    const member = (p ?? {}) as { session?: unknown; connection?: unknown };
+    return typeof member.connection === "string" && typeof connection === "string" ? member.connection !== connection : member.session !== own;
+  });
   return { ...data, team: { ...team,
     ...(Array.isArray(team.seats) ? { seats: others(team.seats) } : {}),
     ...(Array.isArray(team.hostedMembers) ? { hostedMembers: others(team.hostedMembers) } : {}) } };
@@ -287,27 +316,37 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
           lines.push(replaced?.oldAccount === "confirmed"
             ? `Ended ${ended.length} binding${ended.length === 1 ? "" : "s"} made through the old installation:`
             : `Ended ${ended.length} binding${ended.length === 1 ? "" : "s"} made through the old installation; their names may still be listed under it, so remove them on the account page:`);
-          for (const b of ended) lines.push(`  ${b.id}  ${b.localSession} as ${b.participantName}`);
+          for (const b of ended) lines.push(`  ${b.id}  ${b.localSession}${b.participantName && b.participantName !== b.localSession ? ` as ${b.participantName}` : ""}`);
         }
         for (const problem of replaced?.problems ?? []) lines.push(`Replaced, with cleanup left over: ${problem}`);
         lines.push(sharingLine(i as unknown as Installation));
-        lines.push("Connect a seat with rig network connect <seat> --as <name>.");
+        lines.push("Connect a seat with rig network connect <seat>: it joins as its own name at this machine's id.");
         return lines.join("\n");
       });
     });
 
   cmd.command("connect")
-    .description("Connect a local seat to a hub participant: by name through the enrolled account, or with a hub URL and token file")
-    .argument("<seat>", "The local seat to connect (its address, member@rig)")
-    .requiredOption("--as <participant>", "Through the account: the name to connect as. With --hub: the participant's address in the hub (member@rig)")
-    .option("--hub <url>", "The hub's MCP URL, to connect without the account (with --token-file)")
+    .description("Connect a local seat to its network: through the enrolled account, as its own name, or with a hub URL and token file")
+    .argument("<seat>", "The local seat to connect (its name, pod-seat@rig). Its address on the network is that name at this machine's id, pod-seat@rig@location")
+    .option("--as <address>", "With --hub only: the seat's address the hub assigned, pod-seat@rig@location, where the location is this machine's id")
+    .option("--hub <url>", "The hub's MCP URL, to connect without the account (with --token-file and --as)")
     .option("--token-file <path>", "A file holding the participant's token (with --hub)")
     .option("--allow-http", "Accept a plain-http hub for this binding: its token and work cross the network unencrypted")
     .option("--network <network>", "Through the account, when this daemon is enrolled in several networks: the one to connect through (its handle, id or label)")
     .option("--json", "Print JSON")
-    .action(async (seat: string, opts: { hub?: string; as: string; tokenFile?: string; allowHttp?: boolean; network?: string; json?: boolean }) => {
+    .action(async (seat: string, opts: { hub?: string; as?: string; tokenFile?: string; allowHttp?: boolean; network?: string; json?: boolean }) => {
       if (!opts.hub !== !opts.tokenFile) {
         console.error("Give both --hub and --token-file, or neither to connect through the enrolled account.");
+        process.exitCode = 1;
+        return;
+      }
+      if (!opts.hub && opts.as !== undefined) {
+        console.error(`Through the account, a seat joins the network as its own name, so there's no name to give: run rig network connect ${seat} without --as. Its address is its name at this machine's id.`);
+        process.exitCode = 1;
+        return;
+      }
+      if (opts.hub && !opts.as) {
+        console.error("With --hub, give --as <address>: the seat's address the hub assigned, pod-seat@rig@location, where the location is this machine's id.");
         process.exitCode = 1;
         return;
       }
@@ -316,7 +355,7 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
         process.exitCode = 1;
         return;
       }
-      let body: Record<string, unknown> = { session: seat, participantName: opts.as, ...(opts.network !== undefined ? { network: opts.network } : {}) };
+      let body: Record<string, unknown> = { session: seat, ...(opts.network !== undefined ? { network: opts.network } : {}) };
       if (opts.hub && opts.tokenFile) {
         let token: string;
         try { token = (getDeps().readTokenFile ?? defaultReadTokenFile)(opts.tokenFile); } catch (error) {
@@ -329,7 +368,15 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
       const daemon = await client();
       if (!daemon) return;
       const res = await daemon.post<Record<string, unknown>>("/api/network/bindings", body, { headers: operatorAuthHeaders(), timeoutMs: ACCOUNT_WRITE_TIMEOUT_MS });
-      finish(res.status, res.data, opts.json, (b) => `Connected ${line(b as unknown as Binding)}\nWork for ${(b as unknown as Binding).hubSeat} reaches ${seat} once the connector runs; rig network status shows its last contact.`);
+      finish(res.status, res.data, opts.json, (b) => {
+        const bound = b as unknown as Binding;
+        const waiting = !bound.connectionId || !bound.networkId
+          ? `\nIt takes no work until the hub gives its ids (its connection and network), which the connector asks for on its first pass; rig network status shows where it stands.`
+          : `\nWork for ${bound.hubSeat} reaches ${seat} once the connector runs; rig network status shows its last contact.`;
+        // Nobody else has to send the seat its instructions: OpenRig does, before its first network work.
+        const instructions = `\nOpenRig gives ${seat} this network's standing instructions itself, before its first network work; rig network status shows whether it has read them.`;
+        return `Connected ${line(bound)}${waiting}${instructions}`;
+      });
     });
 
   cmd.command("status")
@@ -364,7 +411,7 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
         const lines = [`Unenrolled${u.network ? ` ${networkName(u.network)}` : ""} at ${u.site} (${u.id}).`];
         if (ended.length) {
           lines.push(`Disconnected ${ended.length} seat${ended.length === 1 ? "" : "s"}:`);
-          for (const b of ended) lines.push(`  ${b.id}  ${b.localSession} as ${b.participantName}`);
+          for (const b of ended) lines.push(`  ${b.id}  ${b.localSession}${b.participantName && b.participantName !== b.localSession ? ` as ${b.participantName}` : ""}`);
         }
         lines.push(u.account === "confirmed"
           ? "The account ended the installation, so its names are dropped there."
@@ -463,7 +510,7 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
     // and one argument given is the peer.
     .usage("[options] [binding-or-seat] [peer]")
     .argument("[binding-or-seat]", "The binding id, or the connected seat's address. Left out, your own seat")
-    .argument("[peer]", "The peer's short name or full address in your network; rig network peers lists them")
+    .argument("[peer]", "The peer's address on your network (pod-seat@rig@location), or a short form of it; rig network peers lists them")
     .requiredOption("--id <request-id>", "Your own id for this request, unique to it: the local item's id. Retry only with the same id")
     .requiredOption("--body-file <path>", "A file holding the request: what to do and what to return")
     .option("--summary <text>", "One-line summary")
@@ -473,9 +520,12 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
 From a connected seat:
   rig network peers
   rig network request <peer> --id <request-id> --body-file <file>
-The hub resolves a short peer name inside your network. Use the full address when
-names match more than one peer. The binding defaults to your own seat; name
-[binding-or-seat] before the peer to select it explicitly, or when outside a seat.
+A peer is its address on your network, pod-seat@rig@location, or a short form of
+it. OpenRig looks it up in the network's team before anything is recorded and
+sends the request to that agent's connection, so a name taken by someone else
+later never receives it. Use the full address when a short form matches more
+than one peer. The binding defaults to your own seat; name [binding-or-seat]
+before the peer to select it explicitly, or when outside a seat.
 
 Before sending a new request, OpenRig creates one waiting task for the local seat
 selected by the binding. Its id is continuationQitemId in JSON. That seat can end
