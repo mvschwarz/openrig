@@ -92,6 +92,7 @@ describe("live seat runtime switch", () => {
     unsetSessionEnv: vi.fn(async (name: string, key: string) => { const { [key]: _gone, ...rest } = sessionEnvs.get(name) ?? {}; sessionEnvs.set(name, rest); }),
     getDefaultShell: vi.fn(async () => "/bin/zsh"),
     getPaneCommand: vi.fn(async () => "zsh"),
+    getPanePid: vi.fn(async (): Promise<number | null> => null),
     sendText: vi.fn(async (target: string, text: string) => { typed.push({ target, text }); return { ok: true }; }),
     sendKeys: vi.fn(async () => ({ ok: true })),
     swapRuntimeSwitchPanes: vi.fn(async (input: { stagingSession: string; canonicalSession: string; canonicalPane: string; stagedPane: string }) => {
@@ -963,6 +964,53 @@ ${summary !== undefined ? `summary: ${JSON.stringify(summary)}\n` : ""}profiles:
       const row = db.prepare("SELECT claude_token_ref FROM nodes WHERE id = ?").get(nodeId) as { claude_token_ref: string | null };
       expect(row.claude_token_ref ? JSON.parse(row.claude_token_ref) : null).toEqual(to.token ? token : null);
     });
+
+  it.each(["populated", "empty", "unavailable", "permission-hidden", "hidden-child", "nested", "ambiguous"] as const)("previews %s retiring child processes without switching", async (scenario) => {
+    fakeTmux.getPanePid.mockResolvedValue(10);
+    const startedAt = "Sat Jan  1 12:00:00 2000";
+    const rows = [
+      { pid: 10, ppid: 1, pgid: 10, tpgid: 11, executableName: "zsh", command: "-zsh", startedAt },
+      { pid: 11, ppid: 10, pgid: 11, tpgid: 11, executableName: "codex", command: "/fixture/codex",
+        argv: ["/fixture/codex"], startedAt },
+    ];
+    if (scenario === "populated") {
+      rows.push(
+        { pid: 12, ppid: 11, pgid: 12, tpgid: 11, executableName: "build", command: "build private-argument", startedAt },
+        { pid: 13, ppid: 10, pgid: 13, tpgid: 11, executableName: "unrelated", command: "unrelated", startedAt },
+      );
+    }
+    if (scenario === "nested") rows.push(
+      { pid: 12, ppid: 11, pgid: 11, tpgid: 11, executableName: "sh", command: "/bin/sh", startedAt },
+      { pid: 13, ppid: 12, pgid: 11, tpgid: 11, executableName: "codex", command: "/fixture/codex",
+        argv: ["/fixture/codex"], startedAt },
+      { pid: 14, ppid: 11, pgid: 14, tpgid: 11, executableName: "build", command: "build private-argument", startedAt },
+    );
+    if (scenario === "ambiguous") {
+      rows[1] = { ...rows[1]!, ppid: 12 };
+      rows.push({ pid: 12, ppid: 10, pgid: 11, tpgid: 11, executableName: "sh", command: "/bin/sh", startedAt });
+    }
+    const listProcesses = vi.fn(async () => {
+      if (scenario === "unavailable") throw new Error("process table unavailable");
+      return rows;
+    });
+    const observations = {
+      readProcessCensus: async () => ({ rows: await listProcesses(), permissionHiddenPids: scenario === "permission-hidden" ? [99] : [] }),
+      readProcessChildren: async (pid: number) => scenario === "hidden-child" && pid === 11
+        ? [99] : rows.filter(row => row.ppid === pid).map(row => row.pid),
+    };
+    const result = await service(observations).setRuntime({
+      seatRef: SEAT, runtime: "claude-code", reason: "Switch runtime", dryRun: true,
+    });
+    expect(result).toMatchObject({
+      ok: true, dryRun: true, retiringChildProcesses: scenario === "populated" ? [{ pid: 12, name: "build" }]
+        : scenario === "nested" ? [{ pid: 12, name: "sh" }, { pid: 14, name: "build" }, { pid: 13, name: "codex" }]
+        : scenario === "empty" ? [] : null,
+    });
+    expect(JSON.stringify(result)).not.toContain("private-argument");
+    expect(openSwitch()).toBeUndefined();
+    expect(fakeTmux.createSession).not.toHaveBeenCalled();
+    expect(fakeTmux.signalPaneProcess).not.toHaveBeenCalled();
+  });
 
   it("the preview shows the target's settings and where each comes from, what is cleared, and the costs; nothing changes", async () => {
     new NativePermissionStore(db).write(nodeId, { runtime: "codex", mode: "full_bypass" }, "operator@test", "earlier choice");

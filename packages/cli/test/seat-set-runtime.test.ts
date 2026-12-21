@@ -140,6 +140,21 @@ describe("rig seat set-runtime", () => {
   });
 
   it.each([
+    { children: [{ pid: 42, name: "build" }], text: "  - build (PID 42)" },
+    { children: [], text: "No child processes were observed under the verified occupant." },
+    { children: null, text: "Child processes could not be verified. Retiring the old occupant can stop running work." },
+  ])("shows the retiring occupant's child process observation", async ({ children, text }) => {
+    const args = ["dev.impl@my-rig", "--runtime", "claude-code", "--reason", "Switch runtime", "--dry-run"];
+    const answer = { status: 200, data: { ...plan, retiringChildProcesses: children } };
+    const { logs, exitCode } = await run(answer, args);
+    expect(logs).toContain(text);
+    if (children?.length) expect(logs).toContain("Retiring the old occupant can stop these child processes:");
+    expect(exitCode).toBeFalsy();
+    const json = await run(answer, [...args, "--json"]);
+    expect(JSON.parse(json.logs.join("\n")).retiringChildProcesses).toEqual(children);
+  });
+
+  it.each([
     { status: "offered", line: "The installed Claude offers permission mode 'default'." },
     { status: "not_offered", blocker: { code: "claude_permission_mode_not_offered",
       message: "Claude permission mode 'default' is not supported by the installed harness." } },
