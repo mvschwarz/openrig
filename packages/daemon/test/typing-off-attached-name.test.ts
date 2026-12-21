@@ -92,4 +92,35 @@ describe("typing_off and a seat's attached tmux name (real seat status and bindi
     expect(await send("nobody@elsewhere")).toMatchObject({ status: 200 });
     expect(sent).toEqual([{ session: "worker@nowhere" }, { session: "nobody@elsewhere" }]);
   });
+
+  // That machine's transport delivers member@rig@<its id>, and member@rig@<its id>@<network> for a network it's on, to member@rig
+  // (require-sender-identity.ts localSeatAddress). Its seat status reads them the same way, so this relay's choice follows the
+  // seat in those forms. Its id here differs from this relay's label for it ("box"), as an entry that never learned it has.
+  describe("an address at that machine's own location", () => {
+    beforeEach(() => {
+      setSelfHostId("box-self");
+      const node = (db.prepare("SELECT id FROM nodes WHERE logical_id = 'lead.desk'").get() as { id: string }).id;
+      const at = new Date().toISOString();
+      db.prepare(`INSERT INTO network_bindings (id, node_id, local_session, hub_url, hub_seat, state, created_at, updated_at, network_id)
+        VALUES ('netb-box', ?, 'lead-desk@team', 'https://hub.example/mcp', 'lead-desk@team@box-self', 'active', ?, ?, 'net-1')`).run(node, at, at);
+      typingOff = ["lead-desk@team"];
+    });
+
+    it("a listed seat gets no relayed send at that location, with or without a network that machine is on, as by its address", async () => {
+      // Red before: both located forms were forwarded and delivered (200), since seat status found no seat under them.
+      for (const session of ["lead-desk@team", "lead-desk@team@box-self", "lead-desk@team@box-self@net-1"]) {
+        expect(await send(session)).toMatchObject({ status: 403, data: { error: "protected_target", session, sent: false } });
+      }
+      expect(sent).toEqual([]);
+      // The terminal relay's lookup, through the same route.
+      expect(await seatNamesFor("box", "lead-desk@team@box-self@net-1", { loadRegistry: registry, fetchImpl })).toContain("lead-desk@team");
+    });
+
+    it("another location, a network that machine isn't on, and an unlisted seat at its location are forwarded as typed, as before", async () => {
+      const asTyped = ["lead-desk@team@box-other", "lead-desk@team@box-self@net-other", "lead-desk@team@box-other@net-1", "worker-a@team@box-self"];
+      for (const session of asTyped) expect(await send(session)).toMatchObject({ status: 200 });
+      expect(sent).toEqual(asTyped.map((session) => ({ session })));
+      expect(await seatNamesFor("box", "lead-desk@team@box-self@net-other", { loadRegistry: registry, fetchImpl })).toEqual([]);
+    });
+  });
 });

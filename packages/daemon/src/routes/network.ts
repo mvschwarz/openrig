@@ -68,7 +68,7 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
     // kept and active, and `held` says why in the rule's words, for any reader that shows the binding.
     const held = (b: { installationId: string | null; state: string; nodeId: string }): string | null => {
       if (!b.installationId || b.state !== "active") return null;
-      const named = networkLocalOf(db(c), b.nodeId);
+      const named = networkLocalOf(db(c), b.nodeId, true);
       return named.ok ? null : named.message;
     };
     // Where each binding's standing instructions stand (network-instructions.ts): given isn't read.

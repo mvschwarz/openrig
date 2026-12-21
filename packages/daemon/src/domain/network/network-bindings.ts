@@ -383,8 +383,9 @@ export class NetworkBindingStore {
 
   /** The person carries this binding from the seat on node `from` to another local seat (`rig network connect <seat>
    *  --binding <id>`, network-connector.ts carryHeldBinding). It's the same row on the seat's node, so its id, connection,
-   *  key, receipts and requests stay with it, and its open requests are that seat's from now on. The error it showed was
-   *  about the seat it left, so it's cleared. `heldKey`, for a binding whose seat the network held (which revoked its key
+   *  key, receipts and requests stay with it, and its requests, settled ones too, are that seat's from now on, so a same-id
+   *  retry from it reads the request it recorded. The error it showed was about the seat it left, so it's cleared.
+   *  `heldKey`, for a binding whose seat the network held (which revoked its key
    *  there), says why it waits: in the same write it ends here as waiting for a new key for its connection, as
    *  awaitReconnect leaves one, still listed with its account, and its key is removed, so it's never sent again. Refused,
    *  changing nothing, when the seat has an active binding, or the binding left `from` or ended meanwhile. */
@@ -399,7 +400,7 @@ export class NetworkBindingStore {
         this.db.prepare(`UPDATE network_bindings SET state = 'disconnected', state_reason = ?, awaiting_reconnect_at = COALESCE(awaiting_reconnect_at, ?),
           credential_cleanup_pending = 1 WHERE id = ?`).run(heldKey, at, id);
       }
-      this.db.prepare("UPDATE network_requests SET node_id = ? WHERE binding_id = ? AND settled_at IS NULL").run(nodeId, id);
+      this.db.prepare("UPDATE network_requests SET node_id = ? WHERE binding_id = ?").run(nodeId, id);
     })();
     // The write stands; a key file that can't be removed now goes at the credential sweep.
     if (heldKey) try { this.sweepSecretFiles(id); } catch { /* the credential sweep retries */ }

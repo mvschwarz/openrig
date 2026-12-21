@@ -507,7 +507,7 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
   let held: NetworkBindingError | undefined;
   let renamedTo: string | null = null;
   if (binding.installationId) {
-    const named = networkLocalOf(deps.db, binding.nodeId);
+    const named = networkLocalOf(deps.db, binding.nodeId, true);
     if (!named.ok) held = new NetworkBindingError("held", named.message, 409);
     else if (named.local !== binding.participantName) renamedTo = named.local;
   }

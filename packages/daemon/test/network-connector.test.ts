@@ -5453,6 +5453,34 @@ describe("network connector", () => {
         expect(repo.getById(back.qitemId)!.state).toBe("pending");
       });
 
+      // Red before: only the binding's open requests moved to the new seat, so a same-id retry of a settled one was refused as
+      // another request, with words to use a new id, which would send the peer the request a second time.
+      it("a request settled before the hold, retried under its own id from the renamed seat, gets its recorded answer; a changed body or recipient is still another request", async () => {
+        const { held, oldNode, lab } = await heldSeat();
+        const hubId = "qitem-netout-settled";
+        const text = "Review the release notes";
+        await repo.create({ qitemId: "req-settled", sourceSession: OLD, destinationSession: OPENRIG_SENDER, body: text, nudge: false });
+        await repo.update({ qitemId: "req-settled", actorSession: OPENRIG_SENDER, state: "done", closureReason: "no-follow-on", resolution: "Looks good." });
+        const at = new Date().toISOString();
+        db.prepare(`INSERT INTO network_requests (local_qitem_id, binding_id, node_id, hub_url, hub_seat, connection_id, peer, peer_connection, hub_qitem_id, body_sha256,
+          created_at, hub_created_at, settled_at, outcome) VALUES ('req-settled', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'done')`)
+          .run(held.id, oldNode, MCP, `${OLD}@${HOST}`, HELD, PEER, PEER_CONNECTION, hubId, createHash("sha256").update(text).digest("hex"), at, at, at);
+        const renamed = relaunchRenamed(lab, oldNode);
+        expect((await carry(NEW, held.id)).body.carried.listed).toBe(true);
+        expect(db.prepare("SELECT node_id, settled_at, outcome FROM network_requests WHERE local_qitem_id = 'req-settled'").get())
+          .toEqual({ node_id: renamed.nodeId, settled_at: at, outcome: "done" });
+        const creates = hub.creates;
+        const retried = await send(held.id, "req-settled", PEER, text);
+        expect(retried.state).toBe("sent");
+        expect(retried.message.startsWith(`req-settled was already sent to ${PEER} as hub item ${hubId}. It has closed; read its actual disposition with rig queue show req-settled.`)).toBe(true);
+        expect(retried.message).not.toContain("new id");
+        expect(hub.creates).toBe(creates);
+        await expect(send(held.id, "req-settled", PEER, "Review the release notes again")).rejects.toMatchObject({ code: "request_id_reused" });
+        await expect(send(held.id, "req-settled", "lee@crew@host-1a2b3c4d", text)).rejects.toMatchObject({ code: "request_id_reused" });
+        expect(hub.creates).toBe(creates);
+        expect(repo.getById("req-settled")).toMatchObject({ state: "done", resolution: "Looks good." });
+      });
+
       // Red before: only requests still waiting were read, so this one's open wait stayed at the seat that no longer runs.
       it("a request answered before the hold whose wait the seat hadn't taken up: the wait is handed to the new seat, the request stays answered", async () => {
         const { held, oldNode, lab } = await heldSeat();

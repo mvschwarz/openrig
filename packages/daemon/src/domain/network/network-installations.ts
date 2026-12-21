@@ -87,10 +87,13 @@ const NETWORK_LOCATION = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const RESERVED_LOCATIONS = new Set(["kernel", "host", "local", "external", "localhost"]);
 
 const POD_MEMBER_RULE = "A seat's name on a network is pod-seat@rig with exactly one dash: its pod and its member are each lowercase letters and digits only (a-z, 0-9), and its rig is letters, digits, dashes and underscores, at most 128 characters in all.";
-// Renaming in the rig spec and launching again makes a new node, so a new seat: it never brings this one back. The person
-// carries this one's binding to it (network-connector.ts carryHeldBinding). With the rest of the held words, this stays
-// under the 500 characters a binding's stored error keeps for a seat name of about 40 characters with a 20-character member.
-const renameInSpec = (part: string) => `A rename of its ${part} in its rig spec makes a new seat; rig network connect <new seat> --binding <binding id> moves this binding and work there.`;
+// Renaming in the rig spec and launching again makes a new node, so a new seat: it never brings this one back. A seat with
+// a binding here carries it to the new seat (network-connector.ts carryHeldBinding); with the rest of the held words, that
+// stays under the 500 characters a binding's stored error keeps for a seat name of about 40 characters with a 20-character
+// member. A seat with none connects the new seat.
+const renameInSpec = (part: string, bound: boolean) => bound
+  ? `A rename of its ${part} in its rig spec makes a new seat; rig network connect <new seat> --binding <binding id> moves this binding and work there.`
+  : `A rename of its ${part} in its rig spec, then launching the rig again, makes a new seat to connect with rig network connect <new seat>.`;
 
 /** The seat's current session name: the node's latest session, as the connector reads it. */
 function currentSessionOf(db: Database.Database, nodeId: string): string | null {
@@ -102,14 +105,15 @@ function currentSessionOf(db: Database.Database, nodeId: string): string | null 
 /** The name a seat joins a network as, read from Core's own records of its node: the pod's namespace and the member id
  *  (the node's logical id is `<pod>.<member>`), never split from the session string, where a dashed member can't be told
  *  from a dashed pod. It must be the seat's canonical session name. Otherwise why not, in words that name the seat, the
- *  part that breaks the rule and the rule itself. */
-export function networkLocalOf(db: Database.Database, nodeId: string): { ok: true; local: string } | { ok: false; message: string } {
+ *  part that breaks the rule and the rule itself. `bound`: the words are for a seat's binding here, so a rename's remedy
+ *  carries that binding; otherwise it connects the renamed seat. */
+export function networkLocalOf(db: Database.Database, nodeId: string, bound = false): { ok: true; local: string } | { ok: false; message: string } {
   const row = db.prepare(`SELECT n.logical_id AS logicalId, p.namespace AS pod, r.name AS rig FROM nodes n JOIN rigs r ON r.id = n.rig_id
     LEFT JOIN pods p ON p.id = n.pod_id WHERE n.id = ?`).get(nodeId) as { logicalId: string; pod: string | null; rig: string } | undefined;
   const session = currentSessionOf(db, nodeId);
   const seat = session ?? row?.logicalId ?? nodeId;
   const refuse = (why: string, rename: string | null) => ({ ok: false as const,
-    message: `${seat} can't join the network: ${why} ${POD_MEMBER_RULE}${rename ? ` ${renameInSpec(rename)}` : ""}` });
+    message: `${seat} can't join the network: ${why} ${POD_MEMBER_RULE}${rename ? ` ${renameInSpec(rename, bound)}` : ""}` });
   if (!row) return refuse("its seat isn't on this machine any more.", null);
   const pod = row.pod ?? "";
   if (!pod) return refuse("it isn't in a pod, so it has no pod-seat name.", "pod");
@@ -993,7 +997,7 @@ export class NetworkInstallationStore {
    *  binding is kept, with its work, and shown refused in the rule's words; it's never left out. */
   private listParticipants(bindings: NetworkBindingStore, installation: NetworkInstallation): Listed[] {
     return bindings.listed().filter((b) => b.installationId === installation.id && b.participantName).map((binding) => {
-      const named = networkLocalOf(this.db, binding.nodeId);
+      const named = networkLocalOf(this.db, binding.nodeId, true);
       const key = { connection: binding.connectionId, previous: binding.connectionId ? null : binding.participantName, bindingId: binding.id, nodeId: binding.nodeId };
       return named.ok ? { ...key, local: named.local, held: null } : { ...key, local: null, held: named.message };
     });

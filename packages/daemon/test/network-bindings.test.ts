@@ -437,10 +437,11 @@ describe("network bindings", () => {
       ] as const) {
         expect(await refusal(given)).toEqual({ status: 400, body: { error: "address_not_this_seat", message: words } });
       }
-      // A seat whose name breaks the network's rule has no address there to give.
+      // A seat whose name breaks the network's rule has no address there to give. It has no binding, so the words say how to
+      // connect the renamed seat. Red before: they told it to carry a binding with --binding.
       podSeat("dev", "research-helper");
       expect(await refusal("dev-research-helper@lab@host-1a2b3c4d", "dev-research-helper@lab")).toEqual({ status: 400, body: { error: "address_not_this_seat",
-        message: `dev-research-helper@lab can't join the network: its member 'research-helper' has a dash. ${RULE} A rename of its member in its rig spec makes a new seat; rig network connect <new seat> --binding <binding id> moves this binding and work there.` } });
+        message: `dev-research-helper@lab can't join the network: its member 'research-helper' has a dash. ${RULE} A rename of its member in its rig spec, then launching the rig again, makes a new seat to connect with rig network connect <new seat>.` } });
       // A daemon that hasn't resolved its own id, or whose id can't be a location, can't check it.
       expect((await refusal(HUB_SEAT, "dev-impl@lab", app(null, null))).body).toEqual({ error: "address_not_this_seat",
         message: "This daemon hasn't resolved its host id yet. Try again once it's fully up." });

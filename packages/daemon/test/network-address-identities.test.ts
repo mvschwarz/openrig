@@ -24,7 +24,10 @@ const NETWORK = { id: "net7f3a9c", handle: "acme", label: "Acme" };
 const MCP = "https://account.example/n/acme/mcp";
 // Red before: the rule's words said pod-member@rig.
 const RULE = "A seat's name on a network is pod-seat@rig with exactly one dash: its pod and its member are each lowercase letters and digits only (a-z, 0-9), and its rig is letters, digits, dashes and underscores, at most 128 characters in all.";
+/** The rename's remedy for a seat with a binding here: carry it. */
 const renamed = (part: string) => `A rename of its ${part} in its rig spec makes a new seat; rig network connect <new seat> --binding <binding id> moves this binding and work there.`;
+/** The rename's remedy for a seat with no binding: connect the renamed seat. */
+const renamedFirst = (part: string) => `A rename of its ${part} in its rig spec, then launching the rig again, makes a new seat to connect with rig network connect <new seat>.`;
 /** Said first in a refusal that keeps a binding active: its seat connects again only once that binding is disconnected. */
 const disconnectFirst = (id: string, seat = "<seat>") => `Its binding here (${id}) is still active, so run rig network disconnect ${id} first, then rig network connect ${seat}.`;
 /** The kernel's seats, as `specs/rigs/launch/kernel/rig.yaml` declares them: pod and member. */
@@ -228,14 +231,14 @@ it("connect lists the seat by its own name with this machine's id as its host, a
 });
 
 it.each([
-  ["a dashed member", "dev", "research-helper", "lab", "dev-research-helper@lab", `dev-research-helper@lab can't join the network: its member 'research-helper' has a dash. ${RULE} ${renamed("member")}`],
-  ["a dashed pod", "my-pod", "lead", "lab", "my-pod-lead@lab", `my-pod-lead@lab can't join the network: its pod 'my-pod' has a dash. ${RULE} ${renamed("pod")}`],
-  ["an uppercase member", "dev", "Lead", "lab", "dev-Lead@lab", `dev-Lead@lab can't join the network: its member 'Lead' has an uppercase letter. ${RULE} ${renamed("member")}`],
-  ["an underscore in a member", "dev", "qa_lead", "lab", "dev-qa_lead@lab", `dev-qa_lead@lab can't join the network: its member 'qa_lead' has an underscore. ${RULE} ${renamed("member")}`],
+  ["a dashed member", "dev", "research-helper", "lab", "dev-research-helper@lab", `dev-research-helper@lab can't join the network: its member 'research-helper' has a dash. ${RULE} ${renamedFirst("member")}`],
+  ["a dashed pod", "my-pod", "lead", "lab", "my-pod-lead@lab", `my-pod-lead@lab can't join the network: its pod 'my-pod' has a dash. ${RULE} ${renamedFirst("pod")}`],
+  ["an uppercase member", "dev", "Lead", "lab", "dev-Lead@lab", `dev-Lead@lab can't join the network: its member 'Lead' has an uppercase letter. ${RULE} ${renamedFirst("member")}`],
+  ["an underscore in a member", "dev", "qa_lead", "lab", "dev-qa_lead@lab", `dev-qa_lead@lab can't join the network: its member 'qa_lead' has an underscore. ${RULE} ${renamedFirst("member")}`],
   // Red before: "so it has no pod-member name".
-  ["a seat in no pod", null, "impl", "lab", "impl@lab", `impl@lab can't join the network: it isn't in a pod, so it has no pod-seat name. ${RULE} ${renamed("pod")}`],
-  ["a rig with an @", "dev", "lead", "la@b", "dev-lead@la@b", `dev-lead@la@b can't join the network: its rig 'la@b' has an @. ${RULE} ${renamed("rig")}`],
-  ["a name over 128 characters", "dev", "lead", "r".repeat(130), `dev-lead@${"r".repeat(130)}`, `dev-lead@${"r".repeat(130)} can't join the network: its name is 139 characters. ${RULE} ${renamed("pod, member or rig")}`],
+  ["a seat in no pod", null, "impl", "lab", "impl@lab", `impl@lab can't join the network: it isn't in a pod, so it has no pod-seat name. ${RULE} ${renamedFirst("pod")}`],
+  ["a rig with an @", "dev", "lead", "la@b", "dev-lead@la@b", `dev-lead@la@b can't join the network: its rig 'la@b' has an @. ${RULE} ${renamedFirst("rig")}`],
+  ["a name over 128 characters", "dev", "lead", "r".repeat(130), `dev-lead@${"r".repeat(130)}`, `dev-lead@${"r".repeat(130)} can't join the network: its name is 139 characters. ${RULE} ${renamedFirst("pod, member or rig")}`],
 ] as const)("%s is refused before anything is sent, in words naming the seat, the part and the rule", async (_case, pod, member, rigName, session, words) => {
   const c = computer("host-a");
   seat(c, pod, member, rigName);
@@ -243,7 +246,9 @@ it.each([
   const calls = account.calls;
   const refused = await refusal(c.store.connect(c.bindings, { session }));
   expect(refused).toMatchObject({ code: "seat_name_not_allowed", status: 400 });
+  // The seat has no binding to carry, so the remedy is to connect the renamed seat. Red before: it named --binding.
   expect(refused.message).toBe(words);
+  expect(refused.message).not.toContain("--binding");
   expect(account.calls).toBe(calls);
   expect(account.bodies).toEqual([]);
   expect(c.bindings.list()).toEqual([]);

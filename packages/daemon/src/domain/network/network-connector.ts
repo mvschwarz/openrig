@@ -249,7 +249,7 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
   // until its seat is renamed. A seat renamed since its enrollment last listed it is listed again first, so its address
   // moves (and a held one resumes) on the same connection.
   if (binding.installationId) {
-    const named = networkLocalOf(deps.db, binding.nodeId);
+    const named = networkLocalOf(deps.db, binding.nodeId, true);
     if (!named.ok) {
       deps.bindings.recordError(binding.id, named.message);
       return { ...result, error: "held" };
