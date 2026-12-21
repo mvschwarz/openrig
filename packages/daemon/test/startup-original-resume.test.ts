@@ -278,6 +278,69 @@ describe("opt-in original conversation resume", () => {
     const repeat = await request(f.path, args); expect(await repeat.json()).toMatchObject({ ok: false, partial: true, code: "operation_unconfirmed" });
     expect(launch).toHaveBeenCalledOnce();
   });
+  // The seat's recorded homes: A's for the banked original, then B's for another conversation, which its slot still holds.
+  const recordHomes = (f: ReturnType<typeof fixture>) => {
+    const record = db.prepare(`INSERT INTO seat_runtime_home_records
+      (operation_id,node_id,runtime,revision,home,slot,previous_home,previous_source,original,
+       occupant_generation,request_hash,reason,operator,created_at)
+      VALUES (?,?,'claude-code',?,?,'account_home',NULL,'native_default',?,NULL,'fixture','fixture',NULL,?)`);
+    record.run("composition-home-a", f.node.id, 1, "/fixture-original-account", token, new Date().toISOString());
+    record.run("composition-home-b", f.node.id, 2, "/fixture-current-account", "other-retained-original", new Date().toISOString());
+  };
+  it("a retry after an interrupted resume names the home it wrote back and didn't put back", async () => {
+    const f = fixture(); recordHomes(f); const b = await review(f);
+    // The launch ends without a result after the home was written back, so nothing puts it back, as when the daemon stops there.
+    const launch = vi.spyOn(setup.restoreOrchestrator, "launchSingleNode").mockRejectedValue(new Error("fixture interrupted"));
+    const args = apply(f, b.revision);
+    expect(await (await request(f.path, args)).json()).toMatchObject({ ok: false, partial: true, code: "operation_unconfirmed",
+      runtimeHome: { attempted: { home: "/fixture-original-account", revision: 3, appliedBeforeLaunch: true }, putBack: null, notPutBack: "outcome_unknown" } });
+    const retry = await (await request(f.path, args)).json() as Record<string, any>;
+    expect(retry).toMatchObject({ ok: false, partial: true, code: "operation_unconfirmed",
+      runtimeHome: { written: { home: "/fixture-original-account", revision: 3 }, putBack: null, notPutBack: "outcome_unknown" } });
+    expect(retry.message).toBe("The original-only operation is recorded but its current native outcome is unconfirmed. Inspect this seat; "
+      + "no second launch was attempted. An earlier attempt with this review wrote the selected original's recorded home to the seat "
+      + "before launching, and it wasn't put back.");
+    expect(launch).toHaveBeenCalledOnce();
+    expect(JSON.stringify(retry)).not.toContain(token);
+  });
+  it("a retry still gets the known answer, with the written home unknown, when the seat's home record can't be read", async () => {
+    const f = fixture(); recordHomes(f); const b = await review(f);
+    const launch = vi.spyOn(setup.restoreOrchestrator, "launchSingleNode").mockRejectedValue(new Error("fixture interrupted"));
+    const args = apply(f, b.revision);
+    expect(await (await request(f.path, args)).json()).toMatchObject({ code: "operation_unconfirmed",
+      runtimeHome: { attempted: { home: "/fixture-original-account", revision: 3, appliedBeforeLaunch: true }, putBack: null } });
+    // The retry's read of the seat's latest home record fails, once.
+    let failed = 0;
+    const prepare = db.prepare.bind(db);
+    const failing = vi.spyOn(db, "prepare").mockImplementation((sql: string) => {
+      if (!sql.startsWith("SELECT * FROM seat_runtime_home_records WHERE node_id = ? ORDER BY revision DESC LIMIT 1")) return prepare(sql);
+      failed++; failing.mockRestore(); throw new Error("fixture read failure");
+    });
+    const r = await request(f.path, args);
+    expect(r.status).toBe(409);
+    const retry = await r.json() as Record<string, any>;
+    expect(retry).toMatchObject({ ok: false, partial: true, code: "operation_unconfirmed", operationId: args.operationId,
+      message: "The original-only operation is recorded but its current native outcome is unconfirmed. Inspect this seat; no second launch "
+        + "was attempted. The seat's recorded home couldn't be read, so whether an earlier attempt left a home written to the seat couldn't be checked." });
+    expect(retry.runtimeHome).toEqual({ written: "unknown" });
+    expect(failed).toBe(1);
+    expect(launch).toHaveBeenCalledOnce();
+    expect(JSON.stringify(retry)).not.toContain(token);
+  });
+  it("a retry whose review wrote no home keeps today's answer, even beside another recorded home", async () => {
+    const f = fixture(); recordHomes(f);
+    // The seat's slot no longer holds the latest record's home, so this resume writes nothing back.
+    db.prepare("UPDATE nodes SET account_home='/fixture-new-account' WHERE id=?").run(f.node.id);
+    const b = await review(f);
+    vi.spyOn(setup.restoreOrchestrator, "launchSingleNode").mockRejectedValue(new Error("fixture interrupted"));
+    const args = apply(f, b.revision);
+    expect(await (await request(f.path, args)).json()).toMatchObject({ ok: false, partial: true, code: "operation_unconfirmed" });
+    const retry = await (await request(f.path, args)).json() as Record<string, any>;
+    expect(retry).toMatchObject({ ok: false, partial: true, code: "operation_unconfirmed",
+      message: "The original-only operation is recorded but its current native outcome is unconfirmed. Inspect this seat; no second launch was attempted." });
+    expect(retry.runtimeHome).toBeUndefined();
+    expect(db.prepare("SELECT COUNT(*) AS n FROM seat_runtime_home_records WHERE node_id=?").get(f.node.id)).toEqual({ n: 2 });
+  });
   it("a restoring-only outcome remains partial and cannot become a useful-running claim", async () => {
     const f = fixture(); const b = await review(f);
     vi.spyOn(setup.restoreOrchestrator, "launchSingleNode").mockResolvedValue({ ok: true, launched: [{ nodeId: f.node.id, logicalId: f.node.logicalId, status: "restoring" }], alreadyRunning: [], failedTargets: [] } as never);

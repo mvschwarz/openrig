@@ -882,6 +882,9 @@ the check does not borrow another home's copy or change the running process's ac
 
 Retain the operation ID after a timeout. Repeating that same request first reconciles current native identity;
 it reports a matching running original or `operation_unconfirmed`, and never dispatches that operation again.
+If an earlier attempt with that review wrote the selected original's recorded home to the seat, and that write is still
+the seat's latest home record, `operation_unconfirmed` names it in `runtimeHome.written` (`home`, `revision`) with
+`notPutBack: "outcome_unknown"`. If the seat's home record can't be read, `runtimeHome.written` is `"unknown"`.
 The correlation survives daemon restart. An operation ID reused with different input returns
 `operation_conflict`. Inspect the recorded operation and seat before selecting any new attempt.
 A request that gets as far as reserving its operation ID keeps that ID, even if a later check refuses it. Different

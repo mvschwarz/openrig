@@ -498,9 +498,9 @@ async function applySelectedHistory(c: Context, original = false) {
   if (original) refs.retained = true;
   return exclusive(c, nodeId, async () => {
     let identityIssue: { code: string; detail: string } | null = null;
-    const partial = (code: string, message: string) => c.json({ ok: false, partial: true, code, message,
+    const partial = (code: string, message: string, extra: Record<string, unknown> = {}) => c.json({ ok: false, partial: true, code, message,
       ...(identityIssue ? { identityEvidence: identityIssue } : {}),
-      operationId: body.operationId, rigId, nodeId, snapshotId: refs.snapshotId, historySessionId: refs.historySessionId }, 409);
+      operationId: body.operationId, rigId, nodeId, snapshotId: refs.snapshotId, historySessionId: refs.historySessionId, ...extra }, 409);
     const matchesRunning = async () => {
       if (!expected || expected.nodeId !== nodeId) return false;
       try {
@@ -550,8 +550,22 @@ async function applySelectedHistory(c: Context, original = false) {
         return c.json({ ok: true, code: "already_running_original", operationId: body.operationId, rigId, nodeId, nativeEffect: false,
           ...(review ? { review } : {}), ...(message ? { message } : {}) });
       }
-      // A persisted operation is never dispatched twice, including after restart or an uncertain effect.
-      if (originalOperation?.state === "replay") return partial("operation_unconfirmed", "The original-only operation is recorded but its current native outcome is unconfirmed. Inspect this seat; no second launch was attempted.");
+      // A persisted operation is never dispatched twice, including after restart or an uncertain effect. A home written back
+      // before an earlier launch of this review (its record's operation id) that is still the seat's latest home record wasn't
+      // put back, so the answer names it. A home record that can't be read is reported as unknown, never as no write.
+      if (originalOperation?.state === "replay") {
+        const unconfirmed = "The original-only operation is recorded but its current native outcome is unconfirmed. Inspect this seat; no second launch was attempted.";
+        let latest: RuntimeHomeRecordRef | null;
+        try { latest = latestRuntimeHomeRecord(repo(c).db, nodeId); }
+        catch {
+          return partial("operation_unconfirmed", unconfirmed + " The seat's recorded home couldn't be read, so whether an earlier attempt left a home "
+            + "written to the seat couldn't be checked.", { runtimeHome: { written: "unknown" } });
+        }
+        const written = refs.revision && latest?.operationId === `resume-${refs.revision.slice(0, 40)}` ? latest : null;
+        return partial("operation_unconfirmed", unconfirmed
+          + (written ? " An earlier attempt with this review wrote the selected original's recorded home to the seat before launching, and it wasn't put back." : ""),
+          written ? { runtimeHome: { written: { home: written.home, revision: written.revision }, putBack: null, notPutBack: "outcome_unknown" } } : {});
+      }
     }
     const state = facts && selectedState(c, rigId, nodeId, refs, facts.snapshot);
     if (state && "permissionUnavailable" in state) return original
