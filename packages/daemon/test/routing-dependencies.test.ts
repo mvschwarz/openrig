@@ -758,8 +758,24 @@ describe("routing dependencies: read outcomes per source (#5129 combined)", () =
     const report = routingDependencies(s.db, { configuredReceiver: () => ({ session: null, problem: raw }), now: NOW });
     expect(report.unavailable).toContain("receiver setting (agents.operator_session couldn't be used)");
     expect(JSON.stringify(report)).not.toContain("RAW-SECRET-ISH-VALUE");
-    // The real fallback is still shown as the fallback.
-    expect(report.findings.find((f) => f.code === "receiver")?.message).toContain("couldn't be used");
+    // The real fallback is still shown as the fallback, with a fixed reason in place of the raw text.
+    expect(report.findings.find((f) => f.code === "receiver")?.message).toContain("couldn't be used: not an agent's session");
+  });
+
+  it("the setting's reason is one of a fixed set of phrases; error text never passes through", () => {
+    const reason = (problem: string) => {
+      const s = store();
+      withKernel(s, "exited", true);
+      const report = routingDependencies(s.db, { configuredReceiver: () => ({ session: null, problem }), now: NOW });
+      return { message: report.findings.find((f) => f.code === "receiver")?.message ?? "", json: JSON.stringify(report) };
+    };
+    const unreadable = reason("agents.operator_session couldn't be read (EACCES: permission denied, open '/private/path/settings.json')");
+    expect(unreadable.message).toContain("couldn't be used: the setting couldn't be read");
+    expect(unreadable.json).not.toContain("/private/path");
+    expect(unreadable.json).not.toContain("EACCES");
+    const odd = reason("something new went wrong with token-like-text-123");
+    expect(odd.message).toContain("couldn't be used: the setting isn't usable");
+    expect(odd.json).not.toContain("token-like-text-123");
   });
 
   it("one seat's failed escalation read is unavailable for that seat; the seats before and after keep their results", () => {

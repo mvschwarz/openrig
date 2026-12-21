@@ -90,6 +90,14 @@ class Capped extends Error {
 const BUDGET_SPENT = Symbol("routing budget spent");
 
 export const ROUTING_ROW_SAMPLE = 5;
+
+/** Why agents.operator_session couldn't be used, as a fixed phrase. The setting's problem text carries the raw value and
+ *  any error message, so it is classified, never repeated; text of an unknown shape gets the generic phrase. */
+function settingReason(problem: string): string {
+  if (/\bnot an agent's session\b|\bisn't an agent's session\b/.test(problem)) return "not an agent's session";
+  if (/\bcouldn't be read\b/.test(problem)) return "the setting couldn't be read";
+  return "the setting isn't usable";
+}
 const LIVE = new Set(["running", "idle", "unknown"]);
 const NO_OWNER = new Set<EscalationOwner["outcome"]>(["ambiguous", "unavailable", "self", "cycle", "unknown"]);
 
@@ -289,7 +297,7 @@ export function routingDependencies(db: Database.Database, options: RoutingRepor
   if (receiver && receiverSeat) {
     // A setting that couldn't be used (not an agent's session, unreadable) is named as such, never as unset.
     const how = receiver.source === "setting" ? "chosen in agents.operator_session"
-      : receiver.note ? "the kernel operator, since agents.operator_session couldn't be used"
+      : receiver.note ? `the kernel operator, since agents.operator_session couldn't be used: ${settingReason(receiver.note)}`
       : "the kernel operator, since agents.operator_session is unset";
     add(receiverSeat, {
       code: "receiver",
