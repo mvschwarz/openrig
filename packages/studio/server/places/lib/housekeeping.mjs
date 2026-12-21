@@ -27,6 +27,9 @@ export function isOpenRigHousekeeping(row) {
 //                 exactly one tag, openrig-notice:guidance-changed or openrig-notice:studio-moved (exact keys, never a prefix). Rows written
 //                 before it are untagged: those are known by destination OPERATOR "operator-agent@kernel" AND the exact summary
 //                 (GUIDANCE_CHANGED_LINE "OpenRig: your guidance has just changed." / STUDIO_MOVED_SUMMARY "OpenRig: Studio has moved.").
+//   network-instructions  network-instructions.js (daemon/dist/domain/network): OpenRig giving a connected seat its standing
+//                 instructions for its network, from daemon@kernel, id qitem-network-instructions-<16 hex>-<8 hex>, tag
+//                 openrig-notice:network-instructions (exact key). It's the seat's to read, not work a person asked for.
 //   relay        Core's network binding: the OUTBOUND record of a message a seat sent through the network hub to a PERSON ("To person:owner
 //                 via network hub: …"), to daemon@kernel, tagged network-direction:outbound, network-peer:person:<who> and
 //                 network-hub-item:qitem-netout-<id>. The message itself reaches that person in their Needs you, so this row only records that
@@ -41,8 +44,9 @@ const ANSWER_ID = /^qitem-(?:human-answer|slack-answers)-[0-9a-f]{20}$/;
 const NOTICE_TAGS = Object.freeze(["openrig-notice:guidance-changed", "openrig-notice:studio-moved"]);
 const NOTICE_LINES = Object.freeze(["OpenRig: your guidance has just changed.", "OpenRig: Studio has moved."]);
 const HUB_ITEM = /^network-hub-item:qitem-netout-[0-9a-z]{8,64}$/;
+const NETWORK_INSTRUCTIONS = /^qitem-network-instructions-[0-9a-f]{16}-[0-9a-f]{8}$/;
 /** The kind of Core bookkeeping a row is, for Work's fold, or null for work. @param {any} row @param {Parameters<typeof classify>[1]} [who]
- *  @returns {"team-notice" | "stream" | "permission" | "answer" | "operator-notice" | "relay" | "correction" | null} */
+ *  @returns {"team-notice" | "stream" | "permission" | "answer" | "operator-notice" | "network-instructions" | "relay" | "correction" | null} */
 export function workBookkeeping(row, who = {}) {
   if (!row || typeof row !== "object" || typeof row.qitemId !== "string") return null;
   const id = row.qitemId, tags = Array.isArray(row.tags) ? row.tags.filter((t) => typeof t === "string") : [], kernel = row.sourceSession === "daemon@kernel";
@@ -53,6 +57,7 @@ export function workBookkeeping(row, who = {}) {
   if (tags.includes("human-answer") && (ANSWER_ID.test(id) || ["you", "person"].includes(classify(row.sourceSession, who).kind))) return "answer";
   if (kernel && (tags.some((t) => NOTICE_TAGS.includes(t))
     || (row.destinationSession === "operator-agent@kernel" && NOTICE_LINES.includes(String(row.summary ?? ""))))) return "operator-notice";
+  if (kernel && NETWORK_INSTRUCTIONS.test(id) && tags.includes("openrig-notice:network-instructions")) return "network-instructions";
   if (row.destinationSession === "daemon@kernel" && tags.includes("network-direction:outbound") && tags.some((t) => HUB_ITEM.test(t))
     && tags.some((t) => t.startsWith("network-peer:person:"))) return "relay";
   if (tags.includes("studio-correction") && String(row.summary ?? "").startsWith("Not right: ")) return "correction";

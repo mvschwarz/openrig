@@ -27,7 +27,9 @@ MCP directly, server-side. This module is separable: base Studio works without i
 The hub lists each member by its address, `pod-seat@rig@location`, and the module lists only members in that form (one rule with
 the Core-backed module and the host's send check). Each member also carries its `connection`, the join-issued id that stays the
 same when the address changes. The module treats it as an opaque token (the hub mints `con` followed by 26 base32 characters):
-- the member's `id` comes from its connection, so a renamed agent keeps its id;
+- the member's `id` comes from its connection, so a renamed agent keeps its id (and its page's state); its `address` is what a page shows,
+  byte-exact, and what the page's links carry (the page finds the agent at that address in this listing, and says it isn't available when
+  none has it now);
 - a conversation and Sent match the other side by connection, so rows before and after a rename stay together, and a later holder
   of an old address never gets them; a known connection that has left the list keeps its last-known name, marked as not listed;
 - a send goes to the connection, so it reaches exactly that agent, never a later holder of its old address.
@@ -39,6 +41,7 @@ A row with no connection (recorded before connections were kept) is matched by i
 |---|---|---|
 | network.name | `rig_team` → `rig.displayName` | null |
 | id | HMAC-SHA256(key, the member's connection), 22 chars base64url | its address instead. Never a seat, `cus_` id or handle |
+| address | the member's address (`session`), byte-exact; never the flat `<slug>@n-<id>` | left out (not a member) |
 | name | the seat's roster `label` | the seat's own name (the slug) |
 | app | the roster entry's `participant.app`, as the service that gave it access recorded it (Core 0.7.19), passed through | null |
 | owner | **not given as data** (the label is prose; it isn't parsed) | always null |
@@ -107,6 +110,6 @@ The hub list is compact and omits message bodies. Every paired exchange with the
 Only bounded body/summary text is cached: at most100 item versions for30seconds, invalidated by a changed item update time or participant key. The page receives text/textLength/textTruncated or textUnavailable; each message is capped at65,536 UTF-16 characters and the list at262,144, independently of the existing answer caps. Shortening is explicit and does not split a surrogate pair. The outgoing4,000-character limit is unchanged. A failed body read displays a retry button, and missing recorded state says Not known.
 
 
-`matchSeats(addresses)` is a synchronous, server-only relationship join. After a successful `agents()` read, it maps already-recorded Core seat addresses to the current published opaque agent IDs, omitting Studios and this workspace’s own seats. It reads no hub route, exposes no raw session or key, and reports unknown when the snapshot is older than 60 seconds or the key changed. Studio adds only those opaque IDs to Needs and Follow responses; the browser keeps using opaque network routes.
+`matchSeats(addresses)` is a synchronous, server-only relationship join. After a successful `agents()` read, it maps already-recorded Core seat addresses to the current published opaque agent IDs, omitting Studios and this workspace’s own seats. It reads no hub route, exposes no raw session or key, and reports unknown when the snapshot is older than 60 seconds or the key changed. Studio adds only those opaque IDs to Needs and Follow responses; the browser keeps using opaque network routes. `addressFor(connection)` gives the address of the agent holding a connection a Core row records, where it is now, for a page to show beside its name.
 
 The Core-binding module (`core.mjs`) differs in one case: past 60 seconds it answers from its last good roster marked `stale` with `asOf`, instead of unknown. Its `agents()` likewise serves that last good roster (`stale`, `asOf`, with the why) when the hub can't be read for the same network, and nothing old for any other why. Only machine placement (`POST /api/studio/network/machines`) uses a stale match, to grey those agents under their machines; Needs and Follow treat a stale match as unknown, as before. The IDs are a keyed hash of the seat, so a stale match can't mis-map one; at worst it keeps a since-removed seat, which the page shows as of then.

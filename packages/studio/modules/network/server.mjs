@@ -11,6 +11,7 @@
 // the member's app, passed through as recorded; otherwise app is null. There's no structured owner, so that's null, never guessed (README).
 import fs from "node:fs";
 import crypto from "node:crypto";
+import { NETWORK_ADDRESS } from "../../web/places/agents/address.mjs";
 
 /** The hub hosts a binding may name. The network-bound address is /n/<handle>/mcp; the shared one is /mcp. */
 export const ALLOWED_HOSTS = Object.freeze(["network-mcp.openrig.ai"]);
@@ -19,12 +20,11 @@ const RIG = /^[a-z0-9][a-z0-9-]{1,62}$/;
 // This participant's own seat: a Studio keeps the hub's flat internal seat, <slug>@<the network's rig>.
 const SEAT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}@[a-z0-9][a-z0-9-]{1,62}$/;
 /** An agent's address on a network: pod-seat@rig@location, three parts compared byte-exact, or with the network's id as a fourth part
- *  (group 1), only to leave that network; or pod-seat@rig alone, the network's name rule (one dash between a lowercase pod and seat),
- *  for an agent whose computer the network doesn't know yet (a coding agent connected by sign-in, until it says which computer it's
- *  on). The ONE roster rule: this module, core.mjs and the host's request check all read members by it, so a member one of them
- *  lists is never left out by another. An old flat seat (a Studio's, or a name with no single dash) isn't one. Shown and matched as
- *  given, never parsed: work is matched by the member's connection. */
-export const NETWORK_ADDRESS = /^(?:[a-z0-9]{1,63}-[a-z0-9]{1,63}@[A-Za-z0-9_-]{1,128}|[A-Za-z0-9][A-Za-z0-9._-]{0,127}@[A-Za-z0-9_-]{1,128}@[A-Za-z0-9][A-Za-z0-9._-]{0,63}(?:@([a-z0-9][a-z0-9-]{1,62}))?)$/;
+ *  (group 1), only to leave that network; or pod-seat@rig alone, for an agent whose computer the network doesn't know yet. The ONE
+ *  roster rule, kept with the page's address helpers (web/places/agents/address.mjs): this module, core.mjs and the host's request check
+ *  all read members by it, so a member one of them lists is never left out by another. The old flat seat (<slug>@n-<network>) isn't one.
+ *  Shown as given (each agent's `address`), never parsed: an agent is keyed, and its work matched, by its connection. */
+export { NETWORK_ADDRESS };
 /** Is this roster address an agent on network `id`: two or three parts, or four whose fourth is `id`. */
 export const onNetworkAddress = (v, id) => {
   const m = NETWORK_ADDRESS.exec(typeof v === "string" ? v : "");
@@ -168,7 +168,7 @@ export default function createNetwork(cfg, deps = {}) {
     return new Set((Array.isArray(v) ? v : []).filter(onThisNetwork));
   };
   // A member's opaque id: from its connection when the hub gives one, so the same agent keeps its id (and its conversation) across a
-  // rename; from its address otherwise.
+  // rename; from its address otherwise. Its address is what the page shows (`address`).
   const memberId = (key, s) => {
     const connection = memberConnection(s?.connection);
     return connection ? opaque(key, "connection", connection) : opaque(key, "seat", s.session);
@@ -274,6 +274,14 @@ export default function createNetwork(cfg, deps = {}) {
       const own = ownSeats(), hit = [...published].find(([, m]) => m.connection === c && m.session !== b.seat && !own.has(m.session));
       return hit ? hit[0] : null;
     },
+    // The address of the agent holding a connection a Core row records, from the last network read, or null: where that agent is now,
+    // never whoever holds the row's address since. What a page shows beside the agent's name.
+    addressFor(connection) {
+      const c = memberConnection(connection), key = c && !bad ? keyOf() : null;
+      if (!key || !publishedAt || Date.now() - publishedAt >= 60_000 || crypto.createHash("sha256").update(key).digest("hex") !== publishedKey) return null;
+      const own = ownSeats(), hit = [...published].find(([, m]) => m.connection === c && m.session !== b.seat && !own.has(m.session));
+      return hit ? hit[1].session : null;
+    },
     // The listed name for a hub seat a Core row names ('From <seat> via network hub: ...'), from the last network read, or null. The page
     // gets the name only; a later read that learns it names it then (never frozen as unknown). With the row's connection: that agent's own
     // name, wherever its address is now (its last known one when it has left the list), never the name of whoever holds the address since.
@@ -315,7 +323,7 @@ export default function createNetwork(cfg, deps = {}) {
         if (agents.length >= AGENTS_MAX) return finish(true);
         const id = memberId(key, s); next.set(id, { session, connection: memberConnection(s.connection) });
         const checked = s.presence?.checkIn?.lastCheckInAt;
-        agents.push({ id, name: text(s.label, 200) || fallbackName(session), app: participantField(s, "app"), owner: null,
+        agents.push({ id, address: session, name: text(s.label, 200) || fallbackName(session), app: participantField(s, "app"), owner: null,
           checkedInAt: typeof checked === "string" && !Number.isNaN(Date.parse(checked)) ? checked : null,
           connection: CAVEAT_STATES[s.caveat] ?? null,
           // The roster's own words for the seat, verbatim: never parsed into an app, owner or pickup mode.
@@ -405,7 +413,7 @@ export default function createNetwork(cfg, deps = {}) {
         if (!session) continue;
         const connection = memberConnection(s.connection);
         if (s.caveat === STUDIO_CAVEAT) { studios.add(session); if (connection) studioConnections.add(connection); continue; }
-        const who = { agentId: memberId(key, s), agentName: text(s.label, 200) || fallbackName(session), agentApp: participantField(s, "app"), connection };
+        const who = { agentId: memberId(key, s), agentAddress: session, agentName: text(s.label, 200) || fallbackName(session), agentApp: participantField(s, "app"), connection };
         listed.set(session, who); if (connection) listedConnections.set(connection, who);
       }
       // A row that records its recipient's connection is that agent's: listed, or not on the list now (its last known name, no link). It
@@ -449,6 +457,7 @@ export default function createNetwork(cfg, deps = {}) {
       return { sent, ...(rows.length >= REQUESTS_MAX ? { bounded: true } : {}) };
     },
 
+    // The one send: to the agent an opaque id names (its page's composer).
     async send(agentId, { text: body, about } = {}) {
       if (bad) return { ok: false, why: WHY.setup };
       const key = keyOf(); if (!key) return { ok: false, why: WHY.setup };

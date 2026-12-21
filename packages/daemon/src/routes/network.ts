@@ -5,6 +5,7 @@ import { NetworkBindingError, NetworkBindingStore } from "../domain/network/netw
 import { networkClosedElsewhere } from "../domain/network/network-connector.js";
 import { directAddressProblem, networkLocalOf, NetworkInstallationStore, RenewedElsewhere, type AccountFetch } from "../domain/network/network-installations.js";
 import { listNetworkPeers, noteEndedBindingRequests, originateNetworkRequest } from "../domain/network/network-requests.js";
+import { closeEndedNetworkInstructions, networkInstructionsState } from "../domain/network/network-instructions.js";
 import type { HubConnect } from "../domain/network/hub-client.js";
 import type { QueueRepository } from "../domain/queue-repository.js";
 import { getSelfHostId } from "../domain/hosts/fanout-contract.js";
@@ -37,7 +38,7 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
   const installations = (c: Context) => new NetworkInstallationStore(db(c), home, { fetch: opts?.accountFetch, selfHostId: opts?.selfHostId ?? getSelfHostId, timeoutMs: opts?.accountTimeoutMs,
     onBindingEnded: (ended) => {
       const queueRepo = c.get("queueRepo" as never) as QueueRepository | undefined;
-      if (queueRepo) noteEndedBindingRequests({ db: db(c), queueRepo }, ended);
+      if (queueRepo) noteEndedBindingRequests({ db: db(c), queueRepo }, ended, (line) => console.warn(`[network] ${line}`));
     },
     machineName: () => thisMachineName({
       setting: () => (c.get("settingsStore" as never) as SettingsStore | undefined)?.resolveOne("host.name"),
@@ -70,8 +71,9 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
       const named = networkLocalOf(db(c), b.nodeId);
       return named.ok ? null : named.message;
     };
+    // Where each binding's standing instructions stand (network-instructions.ts): given isn't read.
     const bindings = store(c).list().map((b) => ({ ...b, closedElsewhere: networkClosedElsewhere(db(c), b.id), accountRemoval: enrolled.removalOf(b),
-      network: enrolled.networkOf(b), held: held(b) }));
+      network: enrolled.networkOf(b), held: held(b), instructions: networkInstructionsState(db(c), b) }));
     return c.json({ bindings, installations: enrolled.list(), connector: connector?.snapshot() ?? null, inventory: inventory?.status() ?? null });
   });
 
@@ -156,6 +158,16 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
     if (!target) return refused(c, new NetworkBindingError("binding_not_found", `No network binding or connected seat is named '${c.req.param("id")}'.`, 404));
     let cleanup: unknown = null;
     try { bindings.disconnect(target.id, typeof body.reason === "string" ? body.reason : undefined); } catch (error) { cleanup = error; }
+    // The seat's open standing instructions were for this connection: they close with it. One that can't is said on the binding,
+    // or in the log when even that write fails; either way the account removal below still runs.
+    const queueRepo = c.get("queueRepo" as never) as QueueRepository | undefined;
+    const left = bindings.get(target.id);
+    const unclosed = queueRepo && left ? closeEndedNetworkInstructions({ db: db(c), queueRepo }, left) : null;
+    if (unclosed) {
+      try { bindings.recordError(target.id, unclosed); } catch (error) {
+        console.warn(`[network] ${target.id}: ${unclosed} It couldn't be recorded on the binding: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
     try {
       const enrolled = installations(c);
       const ended = await enrolled.removeAtAccount(bindings, bindings.get(target.id)!);

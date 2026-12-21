@@ -11,7 +11,7 @@ import { logoParts } from "../../kit/logos.mjs";
 import { blockerOf, blockerLabel, isOwnerHold, waitWords } from "./blocker.mjs";
 import { stepWords } from "./step.mjs";
 import { stuckWords } from "./services.mjs";
-import { whoCell, titleHtml, tourChip, netFromWords, whoWords, rowKeys, gi, WHERE_WORDS } from "./view.mjs";
+import { whoCell, titleHtml, tourChip, netFromHtml, whoWords, rowKeys, gi, WHERE_WORDS } from "./view.mjs";
 import { WWORDS } from "../agents/agent-work.mjs";
 import { updatedWords, dayClock, byNewest } from "../../shell/times.mjs";
 import { recoveryOf, PROVIDER } from "../agents/recovery.mjs";   // team recovery: the one reason an agent can't work
@@ -249,7 +249,7 @@ export function tableTpl(m, ctx, { me = "" } = {}) {
     const q = r.i, p = r.progress, u = updatedWords(q.updatedAt);
     const who = q.assignee?.kind === "agent" && q.open && !q.nextItem ? html`<span class="v2-who">${markTpl(r.a?.app ?? "")}${whoCell(q, byId)}</span>` : whoCell(q, byId, youTpl);
     return html`<tr data-item=${q.id} class=${r.stuck ? "wk-stuck" : ""}><td data-label=${WKWORDS.cols.item}><a class="or-row-link wk-title" href=${ctx.href({ item: q.id })}>${q.title ? titleHtml(q.title) : WKWORDS.noSummary}</a>${q.tour ? html` ${tourChip(q)}` : nothing}<span class="wk-meta">${
-      q.reference?.ref ? html`<span class="wk-ref">${q.reference.ref}</span>` : nothing}${sep([q.stream?.name, where(q), q.from?.kind === "person" ? `from ${whoWords(q.from)}` : "", q.network ? netFromWords(q.network) : ""])}</span></td>${
+      q.reference?.ref ? html`<span class="wk-ref">${q.reference.ref}</span>` : nothing}${sep([q.stream?.name, where(q), q.from?.kind === "person" ? `from ${whoWords(q.from)}` : "", q.network ? netFromHtml(q.network) : ""])}</span></td>${
       html`<td data-label=${WKWORDS.cols.progress} class=${`wk-prog ${p.tone}`}>${p.bar ? barTpl(p.bar, p.tone) : nothing}<span class="wk-progw">${p.words}</span>${rowActTpl(r, ctx)}</td>`}${
       html`<td data-label=${WKWORDS.cols.who} class="wk-who">${who}</td><td data-label=${WKWORDS.cols.updated} class="muted nowrap wk-upd">${u ? html`<span title=${dayClock(q.updatedAt)}>${u}</span>` : html`<span data-untimed>${WKWORDS.notRecorded}</span>`}</td></tr>`}`;
   };

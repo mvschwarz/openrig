@@ -3,13 +3,16 @@
 // this machine already has is refused as already enrolled (and the code isn't spent); the participant list, each seat by
 // its own name (`local`), answers each seat's address and connection, the network, and its MCP front
 // (`<site>/n/<handle>/mcp`); and unenroll ends an installation and its seats.
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import { Hono } from "hono";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { RigRepository } from "../src/domain/rig-repository.js";
+import { EventBus } from "../src/domain/event-bus.js";
+import { QueueRepository } from "../src/domain/queue-repository.js";
+import { NETWORK_INSTRUCTIONS_TAG, networkInstructionsKey } from "../src/domain/network/network-instructions.js";
 import { NetworkBindingStore, networkCredentialFile } from "../src/domain/network/network-bindings.js";
 import { answeredNetwork, networkInstallationKeyFile, type AccountFetch } from "../src/domain/network/network-installations.js";
 import { networkRoutes } from "../src/routes/network.js";
@@ -760,4 +763,51 @@ it("two unenrolls of the same network: the second answers with the first's confi
   expect(await second).toMatchObject({ status: 200, data: { account: "confirmed", endedBindings: [] } });
   expect(db.prepare("SELECT account_unenroll FROM network_installations WHERE id = ?").get(alpha.data.id)).toEqual({ account_unenroll: "confirmed" });
   expect(account.calls.filter((call) => call === "POST /api/connector/unenroll")).toHaveLength(1);
+});
+
+it("a disconnect whose notice close and the write that records it both fail still ends the binding and has the account drop the seat", async () => {
+  await enroll("a.1");
+  seat("impl");
+  const queueRepo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+  const withQueue = new Hono();
+  withQueue.use("*", async (c, next) => { c.set("rigRepo" as never, rigs as never); c.set("queueRepo" as never, queueRepo as never); await next(); });
+  withQueue.route("/api/network", networkRoutes({ home, accountFetch: account.fetch, selfHostId: () => "host-a", accountTimeoutMs: 1000, osDisplayName: async () => null }));
+  const made = await connect("dev-impl@lab");
+  expect(made.status).toBe(201);
+  const disconnect = () => withQueue.request(`/api/network/bindings/${made.data.id}/disconnect`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+  // The seat's standing instructions for this connection, still open.
+  const key = networkInstructionsKey(new NetworkBindingStore(db, home).get(made.data.id)!);
+  expect(key).toMatch(/^qitem-network-instructions-[0-9a-f]{16}$/);
+  const notice = `${key}-0000abcd`;
+  await queueRepo.create({ qitemId: notice, sourceSession: "daemon@kernel", destinationSession: "dev-impl@lab", body: "Standing instructions", tags: [NETWORK_INSTRUCTIONS_TAG], nudge: false });
+  // Closing it fails, and so does recording that on the binding.
+  const update = queueRepo.update.bind(queueRepo);
+  vi.spyOn(queueRepo, "update").mockImplementation((input) => {
+    if (input.qitemId === notice) throw new Error("database is locked");
+    return update(input);
+  });
+  const record = NetworkBindingStore.prototype.recordError;
+  const recorded: string[] = [];
+  vi.spyOn(NetworkBindingStore.prototype, "recordError").mockImplementation(function (this: NetworkBindingStore, id: string, message: string) {
+    if (message.startsWith("The seat's standing instructions")) { recorded.push(message); throw new Error("database is locked"); }
+    return record.call(this, id, message);
+  });
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    account.calls.length = 0;
+    const res = await disconnect();
+    // Red before: the failed write threw out of the route (500) before the account was asked to drop the seat.
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ state: "disconnected", accountRemoval: "confirmed" });
+    expect(account.calls).toContain("PUT /api/connector/identities");
+    expect([...account.installs.values()][0]!.names.get("dev-impl@lab")).toBe("revoked");
+    expect(recorded).toHaveLength(1);
+    expect(warn.mock.calls.flat().join(" ")).toContain("It couldn't be recorded on the binding: database is locked");
+    expect(queueRepo.getById(notice)!.state).toBe("pending");
+  } finally {
+    vi.restoreAllMocks();
+  }
+  // Disconnecting it again closes the notice.
+  expect((await disconnect()).status).toBe(200);
+  expect(queueRepo.getById(notice)).toMatchObject({ state: "done", closureReason: "canceled" });
 });

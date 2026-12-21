@@ -18,12 +18,13 @@ const get = async (p) => (p === "/api/network/bindings" ? { status: 200, body: {
 const network = () => createCoreNetwork({}, { get, post: async () => ({ status: 500, body: null }), lead: "lead-agent@my-rig", ownSeats: () => [HUB],
   secret: Buffer.alloc(32, 9), log: () => {} });
 
-test("each agent's id answers its own connection from the team read, kept exactly as the hub gave it", async () => {
+test("each agent's id answers its own connection from the team read, kept exactly as the hub gave it, with that read's network", async () => {
   const n = network();
   const agents = (await n.agents()).agents;
   for (const [name, connection] of [["Reader", "con_reader"], ["Builder", "con_builder"]]) {
     const a = agents.find((x) => x.name === name); assert.ok(a, name);
-    assert.deepEqual(await n.connectionOf(a.id), { connection }, name);
+    const r = await n.connectionOf(a.id);
+    assert.deepEqual([r.connection, r.network?.id], [connection, NET], name);
   }
 });
 

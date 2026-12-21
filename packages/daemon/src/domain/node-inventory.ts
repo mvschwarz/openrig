@@ -37,6 +37,7 @@ import {
   buildCodexResumeDisplay,
   buildNativeResumeCommand,
   buildNativeResumeDisplay,
+  codexResumeDisplayNotes,
   type CodexResumeDisplayInput,
 } from "./native-resume-probe.js";
 import { AppliedLaunchObservationStore, type StoredAppliedLaunchObservation } from "./applied-launch-observation-store.js";
@@ -399,6 +400,7 @@ function computeRecoveryGuidance(input: {
     if (effectiveDaemonChoice === undefined) {
       notes.push(CODEX_DAEMON_CHOICE_NOT_RECORDED);
     }
+    notes.push(...codexResumeDisplayNotes(displayInput));
 
     return {
       summary: resumeToken
