@@ -565,6 +565,8 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         // Vendored at startup, before this; Studio's host registers the Press duties with this copy's digests skill.
         corePluginDir: vendoredCorePluginDir(),
         // Studio's header names the machine: the configured host.name, else the host's short name.
+        // Read at every Studio start; studio-ui.json is generated, so this is where the Press is turned off for good.
+        pressEnabled: new SettingsStore().resolveOne("press.enabled").value !== false,
         workspaceName: (getSelfHostIdSource() === "named" && getSelfHostId()) || os.hostname().split(".")[0] || os.hostname(),
         ownerName: os.userInfo().username, ...identity,
         // The person's day for Studio and the Press: a configured ui.timezone, as owner.timeZone (the identity refresh keeps it current).

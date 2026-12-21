@@ -93,6 +93,8 @@ export interface RiggedConfig {
   };
   // Preview Terminal v0 (PL-018) — UI-side preferences for the live
   // terminal preview pane.
+  /** Studio's daily Press reminders; the daemon reads it at every Studio start. */
+  press: { enabled: boolean };
   ui: {
     /** Serve the web UI and its terminal WebSocket. Off by default; the daemon reads it at start. */
     enabled: boolean;
@@ -331,6 +333,7 @@ const DEFAULTS = {
   files: { allowlist: "", studioSocket: "" },
   progress: { scanRoots: "" },
   studio: { environmentFile: "" },
+  press: { enabled: true },
   ui: {
     enabled: true,
     topologyRemoteSeats: false,
@@ -557,6 +560,8 @@ export const VALID_KEYS = [
   "ui.preview.default_lines",
   "ui.timezone",
   "ui.enabled",
+  // Studio's daily Press reminders; false stops the ones Studio registered. Read at every Studio start.
+  "press.enabled",
   // A sign-in door's settings file for the managed Studio. This release has no sign-in door, so a set value keeps Studio off (with the
   // reason) rather than run without the sign-in it asks for; read at every Studio start. Default unset: the local owner's Studio.
   "studio.environment_file",
@@ -731,6 +736,7 @@ export const ENV_MAP: Record<ValidKey, { primary: string; legacy?: string }> = {
   "ui.preview.max_pins": { primary: "OPENRIG_UI_PREVIEW_MAX_PINS" },
   "ui.timezone": { primary: "OPENRIG_UI_TIMEZONE" },
   "ui.enabled": { primary: "OPENRIG_UI_ENABLED" },
+  "press.enabled": { primary: "OPENRIG_PRESS_ENABLED" },
   "studio.environment_file": { primary: "OPENRIG_STUDIO_ENVIRONMENT_FILE" },
   "ui.topology_remote_seats": { primary: "OPENRIG_UI_TOPOLOGY_REMOTE_SEATS" },
   "ui.terminal.max_live_terminals": { primary: "OPENRIG_UI_TERMINAL_MAX_LIVE_TERMINALS" },
@@ -871,6 +877,7 @@ const KEY_TO_PATH: Record<ValidKey, string[]> = {
   "ui.preview.max_pins": ["ui", "preview", "maxPins"],
   "ui.timezone": ["ui", "timezone"],
   "ui.enabled": ["ui", "enabled"],
+  "press.enabled": ["press", "enabled"],
   "studio.environment_file": ["studio", "environmentFile"],
   "ui.topology_remote_seats": ["ui", "topologyRemoteSeats"],
   "ui.terminal.max_live_terminals": ["ui", "terminal", "maxLiveTerminals"],
@@ -1673,6 +1680,7 @@ export class ConfigStore {
       progress: {
         scanRoots: v("progress.scan_roots") as string,
       },
+      press: { enabled: v("press.enabled") as boolean },
       ui: {
         enabled: v("ui.enabled") as boolean,
         topologyRemoteSeats: v("ui.topology_remote_seats") as boolean,

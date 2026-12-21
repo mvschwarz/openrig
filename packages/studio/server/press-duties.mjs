@@ -14,7 +14,9 @@
 // old lead-registered shape, which a handover stops) moves to openrig-studio: an identical spec and target,
 // registered for the time left to its next due, read back, and only then the old one stopped; on any failure the original stays.
 //
-// `pressDuties: false` in the Studio config turns this off: a location whose duties are set up another way keeps them as they are.
+// `pressDuties: false` in the Studio config turns this off (OpenRig writes it there from its `press.enabled false` setting): nothing is
+// registered, and the reminders openrig-studio registered are stopped with a reason, so Core keeps their history and a later start with the
+// Press on sets them up again. Anyone else's reminder, and another Studio's (one naming another --config), is left as it is.
 //
 // A team's post goes to the seat the skill itself treats as the pod's lead (podsOf): its <pod>-lead seat, else the pod's first seat in
 // Core's order. An older skill settles only that seat's post to a day after it fires; any other seat's would keep firing every few hours.
@@ -454,7 +456,25 @@ export function pressDuties({ readRoster, rig = rigCli(), skill = skillCli(), cf
   // Off when the config says so, and when Home shows a paired machine's Press (press.mjs pressDir from): that Press is written on its own
   // machine, by its own duties there; here it's a read-only copy, and nothing here writes into it.
   const dutiesOff = () => cfg.pressDuties === false || !!pressDir(cfg).from;
+  // Only this host's own: every Studio on a machine registers as openrig-studio, so a duty another Studio set up (its own registry, its
+  // own config) is never this one's to stop or move. Studio's setup writes its --config into each reminder it registers.
+  const mineHere = (/** @type {any} */ x) => !configFile || String(x.specYaml ?? "").includes(`--config ${configFile}`) || String(x.specYaml ?? "").includes(`--config '${configFile}'`);
+  /** The Press is off: stop openrig-studio's active reminders (one naming no --config is taken as this host's). The checks end once all
+   *  are stopped; an unread watchdog or a refused stop is tried again at the next one. */
+  async function retire() {
+    const jobs = await duties();
+    if (!jobs) { note("watchdog", "unread", "the watchdog list couldn't be read, so no reminder was stopped; trying again at the next check"); return; }
+    const left = [];
+    for (const j of jobs.filter((x) => ours(x) && (mineHere(x) || !x.specYaml.includes("--config ")))) {
+      const r = await rig(["watchdog", "stop", String(j.jobId), "--reason", "the Press was turned off (press.enabled false)"], { env: envAs(REGISTRAR, env) });
+      if (r.code !== 0) left.push(j.jobId); else log(`studio-ui: Press duties: the Press is off, so reminder ${j.jobId} was stopped`);
+    }
+    seen = null;
+    if (left.length) note("off", "kept", `the Press is off, but reminder ${left.join(", ")} couldn't be stopped; trying again at the next check`);
+    else stop();
+  }
   async function round() {
+    if (cfg.pressDuties === false) return retire();
     if (dutiesOff()) return;
     stoppedCache = undefined;
     const nodes = await readRoster().catch(() => null);
@@ -575,9 +595,6 @@ export function pressDuties({ readRoster, rig = rigCli(), skill = skillCli(), cf
     async function ensureJournals() {
       const journalRe = (/** @type {string} */ id) => new RegExp(`digests\\.mjs draft journal ${esc(id)}(?![\\w.-])`);
       const idOf = (/** @type {any} */ spec) => /digests\.mjs draft journal ([a-z0-9]+(?:-[a-z0-9]+)*)(?![\w.-])/.exec(String(spec ?? ""))?.[1] ?? null;
-      // Only this host's own: every Studio on a machine registers as openrig-studio, so a journal duty another Studio set up (its own
-      // registry, its own config) is never this one's to stop or move. Studio's setup writes its --config into each reminder it registers.
-      const mineHere = (/** @type {any} */ x) => !configFile || String(x.specYaml ?? "").includes(`--config ${configFile}`) || String(x.specYaml ?? "").includes(`--config '${configFile}'`);
       if (ledIds && jobs) {
         let left = 0;
         for (const j of jobs.filter((x) => ours(x) && mineHere(x) && idOf(x.specYaml) && !ledIds.has(/** @type {string} */ (idOf(x.specYaml))))) {
@@ -628,7 +645,7 @@ export function pressDuties({ readRoster, rig = rigCli(), skill = skillCli(), cf
   const check = () => (flight ??= round().catch(() => {}).finally(() => { flight = null; }));
   /** @type {ReturnType<typeof setInterval> | null} */
   let timer = null;
-  const start = () => { if (timer || dutiesOff()) return; check(); timer = setInterval(check, everyMs); timer.unref?.(); };
+  const start = () => { if (timer || (cfg.pressDuties !== false && pressDir(cfg).from)) return; check(); timer = setInterval(check, everyMs); timer.unref?.(); };
   const stop = () => { if (timer) clearInterval(timer); timer = null; };
   /** An operator that starts a team with `rig up` itself (not through Studio's install) left the team
    *  without its Press duties until the next 10-minute check, while the operator had already told the person "the Press is on". The host

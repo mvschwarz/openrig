@@ -21,6 +21,12 @@ describe("local Studio composition", () => {
     expect(config.profileKeep).toEqual(["files", "content", "terminal"]);
   });
 
+  it("carries press.enabled false into the UI config as pressDuties, and leaves it out when on", () => {
+    expect(localStudioComposition(options()).uiConfig).not.toHaveProperty("pressDuties");
+    expect(localStudioComposition({ ...options(), pressEnabled: true }).uiConfig).not.toHaveProperty("pressDuties");
+    expect(localStudioComposition({ ...options(), pressEnabled: false }).uiConfig).toMatchObject({ pressDuties: false });
+  });
+
   it("names versioned roots for the UI only when Core gives some", () => {
     expect(localStudioComposition(options()).uiConfig).not.toHaveProperty("versioned");
     expect(localStudioComposition({ ...options(), versioned: [] }).uiConfig).not.toHaveProperty("versioned");

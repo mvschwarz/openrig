@@ -128,6 +128,8 @@ Keys:
   progress.scan_roots    name:/abs/path,name:/abs/path
   ui.timezone            IANA timezone for the TUI's times, the Feed's included (default America/Los_Angeles; reopen TUI after changing)
   ui.enabled             serve the web UI: the Studio when this install ships it (default on; restart the daemon)
+  press.enabled          Studio's daily Press reminders (default on; restart the daemon). Off stops the ones Studio
+                         registered and keeps their history; anyone else's are left alone
   ui.topology_remote_seats  TUI topology: read a remote rig's seats through this daemon inside a reachable
                          http-transport host, instead of the rig ps pointer (default off; reopen the TUI after changing)
   ui.preview.*           refresh_interval_seconds, max_pins, default_lines

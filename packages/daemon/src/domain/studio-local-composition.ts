@@ -23,6 +23,8 @@ export interface LocalStudioCompositionOptions {
   ownerTimeZone?: string;
   lead?: string;
   customer?: string;
+  /** The press.enabled setting, read at every Studio start. false: the UI config says pressDuties: false. */
+  pressEnabled?: boolean;
   roots: Record<string, string>;
   /** Root ids whose saves Studio keeps as Git versions (studio-host --versioned): only the writing folder Core made and put in
    *  Git (studioVersionedRoots). Absent or empty: no versioned roots. */
@@ -189,6 +191,7 @@ export function localStudioComposition(options: LocalStudioCompositionOptions) {
     terminalWs: true, workspace: options.workspaceName, owner: studioOwner(options.ownerName, options.ownerTimeZone),
     ...(options.lead ? { lead: options.lead } : {}), ...(options.customer ? { customer: options.customer } : {}),
     agentRigs: "all", writes: true, appsRoot: options.appsRoot,
+    ...(options.pressEnabled === false ? { pressDuties: false } : {}),
     roots: studioFilesRoots(options.roots, options.teamRoots),
     ...(options.versioned?.length ? { versioned: options.versioned } : {}),
     studioDir: options.studioDir, sdkRuntime: sdkUrl,

@@ -332,7 +332,8 @@ test("no skill, or one without --registered-by: nothing registered, and a later 
 test("pressDuties: false in the config turns it off", async () => {
   const w = world(), { d } = make(w, { cfg: { pressDuties: false } });
   await d.check(); d.start(); d.stop();
-  assert.equal(w.calls.length, 0);
+  assert.ok(w.calls.every((c) => c.args[1] === "list"), "nothing registered or stopped: there was nothing of Studio's");
+  assert.equal(w.skillCalls.length, 0);
 });
 
 test("the front page's lead: the config's lead when it leads a team here, else the oldest rig's first pod lead", () => {
@@ -567,4 +568,59 @@ test("a location with only its kernel still gets the journal duty of a workstrea
   await d.check();
   assert.deepEqual(journals(w).map((j) => j.targetSession), ["advisor-lead@kernel"]);
   assert.equal(w.active().filter((j) => /draft (post|front-page)/.test(j.specYaml ?? "")).length, 0, "no team: no post or front page");
+});
+
+// press.enabled false reaches this host as pressDuties: false. A new pressDuties() over the same watchdog is a daemon restart.
+const reminder = (jobId, registeredBySession, extra = {}) => ({ jobId, targetSession: "booking-lead@shop",
+  specYaml: `message: "node ${SKILL} draft post --pod booking"`, registeredBySession, registeredAt: new Date(T0 - 1000).toISOString(), ...extra });
+const OFF = { pressDuties: false };
+
+test("off after a restart stops only Studio's own active reminders, with a reason, and keeps their history", async () => {
+  const w = world(), on = make(w);
+  await on.d.check();
+  w.jobs.push({ policy: "periodic-reminder", state: "active", registeredByGeneration: null, intervalSeconds: 3600, ...reminder("wd-person", "human@external") },
+    { policy: "periodic-reminder", state: "active", registeredByGeneration: "g1", intervalSeconds: 3600, ...reminder("wd-seat", "booking-lead@shop") },
+    { policy: "periodic-reminder", state: "active", registeredByGeneration: null, intervalSeconds: 3600, ...reminder("wd-other-studio", REGISTRAR,
+      { specYaml: `message: "node ${SKILL} draft post --pod booking --config /elsewhere/studio-ui.json"` }) });
+  const before = w.jobs.length;
+  await make(w, { cfg: OFF }).d.check();
+  assert.deepEqual(w.active().map((j) => j.jobId).sort(), ["wd-other-studio", "wd-person", "wd-seat"]);
+  const stoppedNow = w.jobs.filter((j) => j.state === "stopped");
+  assert.equal(stoppedNow.length, 2);
+  assert.ok(stoppedNow.every((j) => /press\.enabled/.test(j.terminalReason)));
+  assert.equal(w.jobs.length, before, "nothing removed, nothing registered");
+  assert.equal(w.skillCalls.length, 2);
+});
+
+test("on again after a restart sets the duties up once, without duplicates", async () => {
+  const w = world();
+  await make(w).d.check();
+  await make(w, { cfg: OFF }).d.check();
+  assert.equal(w.active().length, 0);
+  await make(w).d.check();
+  await make(w).d.check();
+  assert.equal(w.active().length, 2);
+  assert.equal(w.skillCalls.length, 4);
+});
+
+test("a reminder a person stopped stays off through off, on and restarts", async () => {
+  const w = world();
+  await make(w).d.check();
+  const post = w.active().find((j) => /draft post/.test(j.specYaml));
+  await w.rig(["watchdog", "stop", post.jobId]);
+  await make(w, { cfg: OFF }).d.check();
+  await make(w).d.check();
+  assert.deepEqual(w.active().map((j) => /draft front-page/.test(j.specYaml)), [true]);
+});
+
+test("off: a stop the watchdog refuses is tried again at the next check", async () => {
+  const w = world({ jobs: [reminder("wd-1", REGISTRAR)] });
+  w.stopFails.add("wd-1");
+  const { d, logs } = make(w, { cfg: OFF });
+  await d.check();
+  assert.equal(w.active().length, 1);
+  assert.match(logs.join("\n"), /couldn't be stopped/);
+  w.stopFails.clear();
+  await d.check();
+  assert.equal(w.active().length, 0);
 });
