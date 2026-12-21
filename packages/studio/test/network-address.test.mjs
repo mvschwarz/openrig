@@ -103,19 +103,35 @@ test("renamed while its page is open: the head's line, the page's key, its tabs 
 
 test("the sidebar keeps the open agent's row marked for the visit once found, through a rename; unfound, it asks again", async () => {
   const ID = "s1d3barId0123456789abc", NEW = "advisor-lead@kernel@node2";
-  const listOf = (address) => ({ api: async () => ({ network: { id: "net0b1c2d" }, agents: [{ id: ID, address, name: "Advisor" }] }) });
+  // One reader per visit (a page render's ctx.api); every read of it answers the agent where it is then.
+  let at = NEW;
+  const visit = { api: async () => ({ network: { id: "net0b1c2d" }, agents: [{ id: ID, address: at, name: "Advisor" }] }) };
   // Unfound at first (no list read yet names it): the link's key as it is, and asked again on the next draw.
-  await networkList(listOf(NEW));
-  const rowKey = netRowKeeper(`net:${A}`);
+  await networkList(visit);
+  const rowKey = netRowKeeper(`net:${A}`, visit.api);
   assert.equal(rowKey(), `net:${A}`);
-  await networkList(listOf(A));
-  assert.equal(rowKey(), `net:${ID}`, "found once a list names the address");
+  at = A; await networkList(visit, { maxAgeMs: 0 });
+  assert.equal(rowKey(), `net:${ID}`, "found once this visit's list names the address");
   // Red before: renamed while the page is open, the old address mapped to no row, and the sidebar marked none.
-  await networkList(listOf(NEW));
+  at = NEW; await networkList(visit, { maxAgeMs: 0 });
   assert.equal(netRowKey(`net:${A}`), `net:${A}`, "the old address names no row now");
   assert.equal(rowKey(), `net:${ID}`, "the row found stays marked");
   const views = fs.readFileSync(new URL("../web/places/agents/views.mjs", import.meta.url), "utf8");
-  assert.match(views, /const rowKey = netRowKeeper\(sel\.agent\);\n\s*const draw = \(\) => \{[^\n]*\{ \.\.\.sel, agent: rowKey\(\) \}/);
+  assert.match(views, /const rowKey = netRowKeeper\(sel\.agent, ctx\.api\);\n\s*const draw = \(\) => \{[^\n]*\{ \.\.\.sel, agent: rowKey\(\) \}/);
+});
+
+test("the sidebar pins a row only from this visit's own list: an earlier visit's may give the address to another agent now", async () => {
+  const OLD_HOLDER = "0ldH0lderId0123456789a", NOW_HOLDER = "n0wH0lderId0123456789a";
+  // An earlier visit's list: the address was another agent's then.
+  await networkList({ api: async () => ({ network: { id: "net0b1c2d" }, agents: [{ id: OLD_HOLDER, address: A, name: "Before" }] }) });
+  const visit = { api: async () => ({ network: { id: "net0b1c2d" }, agents: [{ id: NOW_HOLDER, address: A, name: "Now" }] }) };
+  const rowKey = netRowKeeper(`net:${A}`, visit.api);
+  assert.equal(rowKey(), `net:${OLD_HOLDER}`, "the first draw marks what's known, before this visit's list answers");
+  await networkList(visit);
+  // Red before: the first draw pinned the earlier holder for the whole visit.
+  assert.equal(rowKey(), `net:${NOW_HOLDER}`, "this visit's list decides, and its row is kept");
+  await networkList({ api: async () => ({ network: { id: "net0b1c2d" }, agents: [{ id: OLD_HOLDER, address: A, name: "Before" }] }) });
+  assert.equal(rowKey(), `net:${NOW_HOLDER}`, "kept for the visit once this visit's list found it");
 });
 
 test("the agent page's head: the title, then the address alone on a muted monospace line", () => {

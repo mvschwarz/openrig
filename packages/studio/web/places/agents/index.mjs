@@ -1454,9 +1454,11 @@ export const netAgentOf = (list, address) => (list && list.ok !== false && Array
 // Each listed agent's address by its id, from the latest network list this page read: the page's links carry the address (netHref), and
 // the sidebar marks the agent whose page is open (netRowKey). Replaced whole on every read, so an address no agent has now is never in it.
 const netAddressById = new Map();
-const rememberAddresses = (/** @type {any} */ v) => {
+// The reader (a page render's ctx.api) whose read the map is from: a map from an earlier visit may give an address to another agent now.
+let netAddressesFrom = /** @type {unknown} */ (null);
+const rememberAddresses = (/** @type {any} */ v, /** @type {unknown} */ from) => {
   if (!v || v.ok === false || !Array.isArray(v.agents)) return;
-  netAddressById.clear();
+  netAddressById.clear(); netAddressesFrom = from;
   for (const a of v.agents) if (typeof a?.id === "string" && shownAddress(a.address)) netAddressById.set(a.id, a.address);
 };
 /** A link's agent for the page's address: a network agent's id (net:<id>) as its address (net:<address>) when the list knows it, so the
@@ -1468,12 +1470,13 @@ export function netRowKey(agent) {
   for (const [id, address] of netAddressById) if (address === agent.slice(4)) return `net:${id}`;
   return agent;
 }
-/** netRowKey for one sidebar visit: once the page's net:<address> resolves to its row (net:<id>), that row stays marked for the visit, even
- *  after the agent is renamed while its page is open (its new address isn't the page's link). Until then each draw asks again.
- *  @param {string} agent the page's agent, as its link carries it */
-export function netRowKeeper(agent) {
+/** netRowKey for one sidebar visit: once the page's net:<address> resolves to its row (net:<id>) by this visit's own list read (its reader,
+ *  ctx.api), that row stays marked for the visit, even after the agent is renamed while its page is open (its new address isn't the page's
+ *  link). Until then each draw asks again: a list from an earlier visit may give the address to another agent now.
+ *  @param {string} agent the page's agent, as its link carries it @param {unknown} reader this visit's ctx.api */
+export function netRowKeeper(agent, reader) {
   let kept = "";
-  return () => { if (kept) return kept; const k = netRowKey(agent); if (k !== agent) kept = k; return k; };
+  return () => { if (kept) return kept; const k = netRowKey(agent); if (k !== agent && netAddressesFrom === reader) kept = k; return k; };
 }
 export function networkList(ctx, { maxAgeMs = 15_000, now = Date.now } = {}) {
   let netShared1 = netShared.get(ctx.api); if (!netShared1) netShared.set(ctx.api, (netShared1 = { at: 0, value: null, flight: null }));
@@ -1482,7 +1485,7 @@ export function networkList(ctx, { maxAgeMs = 15_000, now = Date.now } = {}) {
 function sharedRead(netShared, ctx, maxAgeMs, now) {
   if (netShared.value && now() - netShared.at < maxAgeMs) return Promise.resolve(netShared.value);
   return (netShared.flight ??= Promise.resolve(ctx.api("/api/studio/network", { fresh: true }))
-    .then((v) => { rememberAddresses(v); if (v && v.ok !== false && !v.why) { netShared.value = v; netShared.at = now(); } return v; })
+    .then((v) => { rememberAddresses(v, ctx.api); if (v && v.ok !== false && !v.why) { netShared.value = v; netShared.at = now(); } return v; })
     .finally(() => { netShared.flight = null; }));
 }
 // The first of: the read's own answer ({ value } or { error }), or { timedOut: true } after ms. The read itself goes on.

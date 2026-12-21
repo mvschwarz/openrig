@@ -371,8 +371,8 @@ export async function agentsSidebar(/** @type {HTMLElement} */ el, /** @type {an
   const sel = { scope: route.in ?? "", agent: route.agent ?? "" };
   const root = tree ? rootOf(tree) : null;
   // A network agent's page is opened by its address (net:<address>); its row is keyed by its id, which the latest list maps it to, kept
-  // for this visit once found (a rename while the page is open keeps its row marked).
-  const rowKey = netRowKeeper(sel.agent);
+  // for this visit once this visit's list read finds it (a rename while the page is open keeps its row marked).
+  const rowKey = netRowKeeper(sel.agent, ctx.api);
   const draw = () => { if (signal.aborted || !root) return; render(treeTpl(modelOf(ctx, d), { ...sel, agent: rowKey() }, ctx, { open: keepOpen(ctx), pins: pinsOf(ctx), query: sideQuery }), root); };
   sideDraw = draw;
   listeners.add(draw); signal.addEventListener("abort", () => listeners.delete(draw), { once: true });
