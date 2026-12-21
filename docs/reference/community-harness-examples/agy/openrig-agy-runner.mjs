@@ -284,6 +284,9 @@ async function main() {
       next.initialSeen = true;
     }
     for (const field of ["title", "kind", "rawInput"]) if (patch[field] !== undefined && patch[field] !== null) next[field] = patch[field];
+    // A pending grant stays invalid after any content change, even when a later patch restores its snapshot.
+    next.contentRevision = (old?.contentRevision ?? 0)
+      + (next.kind !== old?.kind || !isDeepStrictEqual(next.rawInput, old?.rawInput) ? 1 : 0);
     toolCalls.set(patch.toolCallId, next);
     return next;
   };
@@ -393,6 +396,7 @@ async function main() {
   // request OpenRig says isn't the current occupant's, or that a person said no to with no reject option, is cancelled.
   const askOwner = async (requestId, toolCall, options) => {
     const turn = state.turn;
+    const { contentRevision, ...permissionCall } = toolCall; // local history is not part of the daemon request
     const live = () => state.running && state.turn === turn && !state.cancelRequestedAt && !agentExited;
     const policyRefusal = (why) => {
       refuse(why);
@@ -404,7 +408,7 @@ async function main() {
       return policyRefusal("the permission request is missing or has ambiguous structured details");
     const submitted = await callOpenRig("POST", "/api/activity/permission-requests", {
       sessionName: env.OPENRIG_SESSION_NAME, nodeId: env.OPENRIG_NODE_ID, generation: env.OPENRIG_OCCUPANT_GENERATION,
-      nativeRef: state.sessionId, turnId: String(turn), requestId: String(requestId), toolCall,
+      nativeRef: state.sessionId, turnId: String(turn), requestId: String(requestId), toolCall: permissionCall,
       ...(policyActive ? { policyDigest } : {}),
       options: options.map((option) => ({ optionId: option.optionId, name: option.name ?? option.optionId, kind: option.kind })),
       occurredAt: new Date().toISOString(),
@@ -431,7 +435,8 @@ async function main() {
       }
       if (NOT_LIVE.includes(submitted.body?.code)) return CANCELLED;
       const current = toolCalls.get(toolCall.toolCallId);
-      if (!current || current.ambiguous || current.kind !== toolCall.kind || !isDeepStrictEqual(current.rawInput, toolCall.rawInput))
+      if (!current || current.ambiguous || current.contentRevision !== contentRevision
+        || current.kind !== toolCall.kind || !isDeepStrictEqual(current.rawInput, toolCall.rawInput))
         return policyRefusal("the tool input changed while its permission decision was pending");
       const offered = options.filter((option) => option.optionId === submitted.body?.optionId);
       if (submitted.status === 200 && submitted.body?.ok === true && submitted.body.state === "permitted"

@@ -469,7 +469,8 @@ record with the policy digest; raw tool input is not recorded there.
 The runner retains `kind` and `rawInput` from ACP v1 `tool_call` and `tool_call_update` notifications and the permission
 request's own patch, keyed by `toolCallId` in the current turn. A provided field replaces its old value; omitted/null
 input retains it. It never borrows another call's or an earlier turn's input. Duplicate initial call identities are
-ambiguous and refused. Input changed while the daemon was deciding cannot receive that earlier grant.
+ambiguous and refused. Input changed while the daemon was deciding cannot receive that earlier grant, even if a later
+patch restores the original kind and input. Unchanged content, metadata-only changes and null patches retain the grant.
 
 A matching allow uses only one unambiguous offered `allow_once`; `allow_always` is never an automatic substitute.
 A policy refusal uses an unambiguous offered `reject_once`, or ACP `cancelled` when none is available, and holds the

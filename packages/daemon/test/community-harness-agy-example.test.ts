@@ -62,11 +62,12 @@ createInterface({ input: process.stdin }).on("line", (line) => {
         const permission = { id: "perm-policy", method: "session/request_permission", params: { sessionId: session,
           toolCall: { toolCallId: call.toolCallId, ...JSON.parse(process.env.FAKE_PERMISSION ?? "{}") }, options: offered } };
         if (process.env.FAKE_AFTER_PERMISSION) {
-          const following = { method: "session/update", params: { sessionId: session,
-            update: { sessionUpdate: "tool_call_update", toolCallId: call.toolCallId, ...JSON.parse(process.env.FAKE_AFTER_PERMISSION) } } };
+          const patches = JSON.parse(process.env.FAKE_AFTER_PERMISSION);
+          const following = (Array.isArray(patches) ? patches : [patches]).map((patch) => ({ method: "session/update", params: { sessionId: session,
+            update: { sessionUpdate: "tool_call_update", toolCallId: call.toolCallId, ...patch } } }));
           if (process.env.FAKE_AFTER_PERMISSION_DELAY) {
-            send(permission); setTimeout(() => send(following), 10);
-          } else process.stdout.write([permission, following].map((entry) => JSON.stringify({ jsonrpc: "2.0", ...entry }) + "\\n").join(""));
+            send(permission); setTimeout(() => following.forEach(send), 10);
+          } else process.stdout.write([permission, ...following].map((entry) => JSON.stringify({ jsonrpc: "2.0", ...entry }) + "\\n").join(""));
         } else send(permission);
         if (process.env.FAKE_LATE_UPDATE) setTimeout(() => update({ sessionUpdate: "tool_call_update", toolCallId: call.toolCallId,
           rawInput: { command: "printf changed", cwd: "/fixture" } }), 10);
@@ -317,6 +318,43 @@ describe("the documented agy example runner", () => {
         rawInput: { command: unchanged ? "printf policy-ok" : "printf refused", cwd: "/fixture" } }) } });
     await waitFor(seat.launch, "launch"); seat.type("POLICY");
     expect((await policyAnswer(seat)).result).toEqual({ outcome: { outcome: "selected", optionId: unchanged ? "allow" : "reject" } });
+  });
+
+  it.each([
+    ["input changes in the first initial notification then reverts", [
+      { sessionUpdate: "tool_call", kind: "execute", rawInput: { command: "printf changed", cwd: "/fixture" } },
+      { rawInput: { command: "printf policy-ok", cwd: "/fixture" } },
+    ], "reject"],
+    ["kind changes in the first initial notification then reverts", [
+      { sessionUpdate: "tool_call", kind: "read" }, { kind: "execute" },
+    ], "reject"],
+    ["input changes in an update then reverts", [
+      { rawInput: { command: "printf changed", cwd: "/fixture" } },
+      { rawInput: { command: "printf policy-ok", cwd: "/fixture" } },
+    ], "reject"],
+    ["unchanged content with reordered keys", [
+      { sessionUpdate: "tool_call", kind: "execute", rawInput: { cwd: "/fixture", command: "printf policy-ok" } },
+      { rawInput: { command: "printf policy-ok", cwd: "/fixture" } },
+    ], "allow"],
+    ["metadata changes only", [
+      { sessionUpdate: "tool_call", title: "A new title" }, { title: "Another title" },
+    ], "allow"],
+    ["null content patches", [
+      { sessionUpdate: "tool_call", kind: null, rawInput: null }, { rawInput: null },
+    ], "allow"],
+  ])("keeps a pending grant invalidated by content changes: %s", async (_case, patches, optionId) => {
+    const openrig = await fakeOpenRig("slow-policy");
+    const seat = start(openrig, { env: { RUNNER_PERMISSION_POLICY: selected, FAKE_INITIAL: "false", FAKE_AFTER_PERMISSION_DELAY: "true",
+      FAKE_PERMISSION: JSON.stringify({ kind: "execute", rawInput: { command: "printf policy-ok", cwd: "/fixture" } }),
+      FAKE_AFTER_PERMISSION: JSON.stringify(patches) } });
+    await waitFor(seat.launch, "launch"); seat.type("POLICY");
+    expect((await policyAnswer(seat)).result).toEqual({ outcome: { outcome: "selected", optionId } });
+    expect(openrig.submits).toHaveLength(1);
+    expect(openrig.submits[0]).toMatchObject({ toolCall: { kind: "execute", rawInput: { command: "printf policy-ok", cwd: "/fixture" } } });
+    if (optionId === "reject") {
+      await waitFor(() => events(openrig.hooks).includes("Notification/permission_prompt"), "held refusal");
+      expect(seat.out()).not.toContain("permitted by selected policy");
+    }
   });
 
   it("keeps v1 null input patches from erasing known operands", async () => {
