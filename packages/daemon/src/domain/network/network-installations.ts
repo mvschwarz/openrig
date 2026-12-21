@@ -1155,11 +1155,11 @@ export class NetworkInstallationStore {
           throw new NetworkBindingError("bad_names", connecting
             ? `The account refused ${connecting.local}${quoted} ${connecting.local} keeps OpenRig's network name rule, as does every name sent `
               + `with it, so the account's network hub may not be updated for this version of OpenRig yet. ${connecting.local} isn't connected, and this `
-              + `machine's enrollment (${installation.id}) is kept: connect again after the hub is updated.`
+              + `machine's enrollment (${installation.id}) is kept. If that's the cause, connect again once the hub is updated.`
             : `The account refused this machine's participant list${quoted} Every name in it keeps OpenRig's network name rule, so the `
               + `account's network hub may not be updated for this version of OpenRig yet. This machine's enrollment (${installation.id}) and its `
-              + `seats' bindings are kept as they were, and one still waiting for its hub ids keeps waiting: the list is sent again when this `
-              + `daemon starts, and once the hub is updated it can be taken.`, 400);
+              + `seats' bindings are kept as they were, and one still waiting for its hub ids keeps waiting. If that's the cause, the ids come `
+              + `with the list this daemon sends at its next start after the hub is updated.`, 400);
         }
         throw new NetworkBindingError(error ?? "bad_names", said ?? "The account refused the participant list.", 400);
       }

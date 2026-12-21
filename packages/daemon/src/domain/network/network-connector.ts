@@ -300,11 +300,11 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
     if ((!binding.connectionId || !binding.networkId) && !discovery) {
       if (binding.installationId) {
         // Whether the account is refusing this version's participant list can't be told here; the daemon's log has its answer.
-        // A reconnect sends the same list, so it isn't offered as the remedy for that.
-        waiting = `${WAITING_FOR_IDS} The account answers them for each listed seat when this daemon starts and when its list is sent again; `
-          + "the daemon's log (rig daemon logs) has its answer. If the account refused the list, its network hub may not be updated for this "
-          + "version of OpenRig yet, and connecting the seat again sends the same list, so the ids come with the list this daemon sends at its next start after the hub is updated. For any other "
-          + "answer, disconnecting the seat and connecting it again lists it afresh.";
+        // A reconnect sends the same list, so it's offered only for other answers. recordError keeps 500 characters, and this
+        // whole message fits in them.
+        waiting = `${WAITING_FOR_IDS} The account answers them when this daemon starts, and its answer is in the daemon's log (rig daemon logs). `
+          + "If it refused the list, its hub may not take this version of OpenRig yet; if so, the ids come at this daemon's next start after the "
+          + "hub is updated. For any other answer, disconnect the seat and connect it again.";
       } else {
         const learned = await learnHubIds(deps, binding, hub, currentRevision);
         if (learned === CREDENTIAL_CHANGED) return { ...result, error: "credential_changed" };

@@ -4124,11 +4124,16 @@ describe("network connector", () => {
       expect(hub.items.get("hub-waiting")).toMatchObject({ state: "pending", notes: [] });
       // A reconnect sends the same list, so it's offered only for an answer other than a refused list, which may be a hub not
       // updated for this version yet. Red before: "if this stays, disconnect the seat and connect it again", whatever the answer.
-      expect(bindings.get(b.id)).toMatchObject({ state: "active", connectionId: null, networkId: null,
-        lastError: `${WAITING} The account answers them for each listed seat when this daemon starts and when its list is sent again; the daemon's log `
-          + "(rig daemon logs) has its answer. If the account refused the list, its network hub may not be updated for this version of OpenRig yet, and "
-          + "connecting the seat again sends the same list, so the ids come with the list this daemon sends at its next start after the hub is updated. For any other answer, disconnecting the seat and "
-          + "connecting it again lists it afresh." });
+      const advice = `${WAITING} The account answers them when this daemon starts, and its answer is in the daemon's log (rig daemon logs). `
+        + "If it refused the list, its hub may not take this version of OpenRig yet; if so, the ids come at this daemon's next start after the "
+        + "hub is updated. For any other answer, disconnect the seat and connect it again.";
+      expect(bindings.get(b.id)).toMatchObject({ state: "active", connectionId: null, networkId: null, lastError: advice });
+      // The stored error keeps 500 characters, and the whole advice is in them, through its last full stop. Red before: 585
+      // characters, cut before the advice for other answers.
+      const stored = (db.prepare("SELECT last_error FROM network_bindings WHERE id = ?").get(b.id) as { last_error: string }).last_error;
+      expect(stored).toBe(advice);
+      expect(stored.length).toBeLessThanOrEqual(500);
+      expect(stored.endsWith("disconnect the seat and connect it again.")).toBe(true);
       // The account path never asks the hub's team read for them.
       expect(hub.teamCalls).toEqual([]);
     });

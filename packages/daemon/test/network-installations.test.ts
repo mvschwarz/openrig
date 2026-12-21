@@ -357,8 +357,8 @@ it("a names refusal of a seat that keeps the rule says the hub may not be update
   expect(refused).toMatchObject({ status: 400, data: { error: "bad_names" } });
   expect(refused.data.message).toBe(`The account refused web-probe@lab: "Names are lowercase letters, digits and inner dashes." `
     + "web-probe@lab keeps OpenRig's network name rule, as does every name sent with it, so the account's network hub may not be updated "
-    + `for this version of OpenRig yet. web-probe@lab isn't connected, and this machine's enrollment (${enrolled.data.id}) is kept: connect `
-    + "again after the hub is updated.");
+    + `for this version of OpenRig yet. web-probe@lab isn't connected, and this machine's enrollment (${enrolled.data.id}) is kept. If `
+    + "that's the cause, connect again once the hub is updated.");
   const after = await status();
   expect(after.bindings).toEqual([]);
   expect(after.installations).toMatchObject([{ installationId: "inst-1" }]);
