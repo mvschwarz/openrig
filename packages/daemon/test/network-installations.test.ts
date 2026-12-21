@@ -74,6 +74,8 @@ class FakeAccount {
   needsParticipants = false;
   /** Another answer to a call without a participant list (a refusal of those runtimes, say), as it comes. */
   runtimesAnswer: { status: number; body: unknown } | null = null;
+  /** Another answer to a participant list, as it comes: an account on an earlier hub refusing this version's names, say. */
+  participantsAnswer: { status: number; body: unknown } | null = null;
   calls = 0;
   readonly inits: Array<{ redirect: string; signal: AbortSignal }> = [];
   /** Makes the next call fail the way fetch does on a redirect it won't follow. */
@@ -132,6 +134,7 @@ class FakeAccount {
         if (this.needsParticipants) return reply(400, { error: "bad_names" });
         return reply(200, { runtimes: Object.keys(body.runtimes ?? {}).length });
       }
+      if (this.participantsAnswer) return reply(this.participantsAnswer.status, this.participantsAnswer.body);
       const list = body.participants!;
       // OpenRig 0.8.2 sends each seat by its own name, and its address's location as `host`: never a plain name.
       expect(list.every((entry) => typeof entry === "object" && typeof entry.local === "string")).toBe(true);
@@ -340,6 +343,43 @@ it("a lost answer to the participant list is recovered on the next connect: the 
   expect(account.puts.slice(-2)).toEqual([[], [{ local: "dev-a@lab" }]]);
   expect(readNetworkCredential(home, again.data.id)).toBe("bear-dev-a-2");
   expect(again.data.connectionId).toBe("con_2");
+});
+
+// An account whose hub doesn't take this version's names refuses the participant list as names (bad_names), though every
+// name in it keeps the network's rule. The words keep the account's own, say the hub may not be updated yet (never that it
+// isn't), and say what's kept: the enrollment stays and the seat isn't connected. Red before: only the account's words,
+// which blamed a valid name. Once the hub takes the list, the same connect works as it always has.
+it("a names refusal of a seat that keeps the rule says the hub may not be updated yet, keeps the enrollment and connects nothing", async () => {
+  seat("web", "probe");
+  const enrolled = await enroll();
+  account.participantsAnswer = { status: 400, body: { error: "bad_names", message: "Names are lowercase letters, digits and inner dashes." } };
+  const refused = await connect("web-probe@lab");
+  expect(refused).toMatchObject({ status: 400, data: { error: "bad_names" } });
+  expect(refused.data.message).toBe(`The account refused web-probe@lab: "Names are lowercase letters, digits and inner dashes." `
+    + "web-probe@lab keeps OpenRig's network name rule, as does every name sent with it, so the account's network hub may not be updated "
+    + `for this version of OpenRig yet. web-probe@lab isn't connected, and this machine's enrollment (${enrolled.data.id}) is kept: connect `
+    + "again after the hub is updated.");
+  const after = await status();
+  expect(after.bindings).toEqual([]);
+  expect(after.installations).toMatchObject([{ installationId: "inst-1" }]);
+  account.participantsAnswer = null;
+  expect(await connect("web-probe@lab")).toMatchObject({ status: 201,
+    data: { participantName: "web-probe@lab", hubSeat: "web-probe@lab@host-a", installationId: enrolled.data.id, state: "active" } });
+});
+
+// A name that breaks the network's rule is still refused here first, in the rule's words, and the account isn't asked; any
+// other refusal of the list keeps the account's own words, with no guess about the hub.
+it("a seat that breaks the rule is refused here before the account is asked; another 400 from the account keeps its own words", async () => {
+  seat("dev", "research-helper");
+  seat("dev", "a");
+  await enroll();
+  const calls = account.calls;
+  const broken = await connect("dev-research-helper@lab");
+  expect(broken).toMatchObject({ status: 400, data: { error: "seat_name_not_allowed" } });
+  expect(broken.data.message).toContain("dev-research-helper@lab can't join the network: its member 'research-helper' has a dash.");
+  expect(account.calls).toBe(calls);
+  account.participantsAnswer = { status: 400, body: { error: "bad_request", message: "The participant list is malformed." } };
+  expect(await connect("dev-a@lab")).toMatchObject({ status: 400, data: { error: "bad_request", message: "The participant list is malformed." } });
 });
 
 it("one deadline covers all of a command's account calls: a connect that needs three lists runs out of time instead of waiting for each", async () => {

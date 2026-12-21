@@ -4122,10 +4122,31 @@ describe("network connector", () => {
       expect(await pass(b.id)).toMatchObject({ taken: 0, error: "hub_ids", receives: false });
       expect(runs("hub-waiting")).toHaveLength(0);
       expect(hub.items.get("hub-waiting")).toMatchObject({ state: "pending", notes: [] });
+      // A reconnect sends the same list, so it's offered only for an answer other than a refused list, which may be a hub not
+      // updated for this version yet. Red before: "if this stays, disconnect the seat and connect it again", whatever the answer.
       expect(bindings.get(b.id)).toMatchObject({ state: "active", connectionId: null, networkId: null,
-        lastError: `${WAITING} The account answers them for each listed seat when this daemon starts; if this stays, disconnect the seat and connect it again.` });
+        lastError: `${WAITING} The account answers them for each listed seat when this daemon starts and when its list is sent again; the daemon's log `
+          + "(rig daemon logs) has its answer. If the account refused the list, its network hub may not be updated for this version of OpenRig yet, and "
+          + "connecting the seat again sends the same list, so the ids come once the hub is updated. For any other answer, disconnecting the seat and "
+          + "connecting it again lists it afresh." });
       // The account path never asks the hub's team read for them.
       expect(hub.teamCalls).toEqual([]);
+    });
+
+    // A binding whose recorded name differs from its seat's name here (a rename, or a binding recorded in an earlier name form)
+    // sends its enrollment's list again first. When that's refused, the log says the names differ and gives the refusal, never
+    // that the seat was renamed. Red before: "its seat was renamed", for a seat nobody renamed.
+    it("a binding whose recorded name differs from its seat's name logs its list's refusal without calling it a rename", async () => {
+      const session = podSeat("ops", "lead");
+      const b = enrolled(session);
+      db.prepare("UPDATE network_bindings SET participant_name = 'lead' WHERE id = ?").run(b.id);
+      const refusal = "neti-0123456789abcdef0123 (lab): The account refused this machine's participant list: \"Names are lowercase letters, digits and inner dashes.\"";
+      const refusing = { resync: vi.fn(async () => ({ resynced: [] as string[], problems: [refusal] })) };
+      const lines: string[] = [];
+      await runNetworkBindingPass({ ...deps, installations: refusing, log: (line: string) => lines.push(line) }, bindings.get(b.id)!);
+      expect(refusing.resync).toHaveBeenCalledTimes(1);
+      expect(lines).toContain(`network ${b.id}: this binding records lead and its seat is ${session} here, so its enrollment's list was sent again, and couldn't be: ${refusal}`);
+      expect(lines.join("\n")).not.toContain("renamed");
     });
 
     it("a binding made with a hub URL learns its connection and network from the hub's team read on its first pass, then takes its work", async () => {

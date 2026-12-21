@@ -1142,7 +1142,26 @@ export class NetworkInstallationStore {
       }
       if (answer.status === 401) throw new NetworkBindingError(error ?? "not_enrolled", `The account doesn't recognize this installation any more. ${repair}`, 401);
       if (answer.status === 400) {
-        throw new NetworkBindingError(error ?? "bad_names", refusalMessage(answer.body) ?? "The account refused the participant list.", 400);
+        const said = refusalMessage(answer.body);
+        // Every name in the list keeps the network's name rule: connect checks the seat first, and a listed seat that breaks
+        // it goes as held, with no name. So a names refusal may come from an account whose hub doesn't take this version's
+        // names yet. That's said as possible, beside the account's own words, with what's kept and what didn't happen.
+        const names = sent.flatMap((participant) => (participant.local ? [participant.local] : []));
+        if (error === "bad_names" && names.length > 0) {
+          // The account's own sentence, quoted, without its closing stop: one goes inside the quotes. The code is shown beside
+          // the whole message by whoever prints it, so it isn't repeated here.
+          const trimmed = said?.replace(/[.!\s]+$/, "") || null;
+          const quoted = trimmed ? `: "${trimmed}."` : ".";
+          throw new NetworkBindingError("bad_names", connecting
+            ? `The account refused ${connecting.local}${quoted} ${connecting.local} keeps OpenRig's network name rule, as does every name sent `
+              + `with it, so the account's network hub may not be updated for this version of OpenRig yet. ${connecting.local} isn't connected, and this `
+              + `machine's enrollment (${installation.id}) is kept: connect again after the hub is updated.`
+            : `The account refused this machine's participant list${quoted} Every name in it keeps OpenRig's network name rule, so the `
+              + `account's network hub may not be updated for this version of OpenRig yet. This machine's enrollment (${installation.id}) and its `
+              + `seats' bindings are kept as they were, and one still waiting for its hub ids keeps waiting: the list is sent again when this `
+              + `daemon starts, and once the hub is updated it can be taken.`, 400);
+        }
+        throw new NetworkBindingError(error ?? "bad_names", said ?? "The account refused the participant list.", 400);
       }
       throw new NetworkBindingError("account_unavailable", `The account couldn't answer (${answer.status}). Try again.`, 503);
     }

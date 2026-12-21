@@ -332,9 +332,9 @@ it.each([
 });
 
 // A refused list shows the account's own words (a network may say what this version needs); a lost enrollment gets Core's
-// remedy, whatever the account says.
+// remedy, whatever the account says. A names refusal is the next test's.
 it.each([
-  [400, "bad_names", "Reconnect instead."],
+  [400, "bad_request", "Reconnect instead."],
   [401, "not_enrolled", "The account doesn't recognize this installation any more. Get a new code from the account page and run rig network enroll <code> --site https://account.example/ --replace."],
   [409, "other_conflict", "Reconnect instead."],
 ] as const)("an account %s %s refusal shows the account's words, or Core's remedy for a lost enrollment", async (status, error, message) => {
@@ -346,6 +346,28 @@ it.each([
   await cli().parseAsync(["node", "rig", "network", "enroll", CODE, ...SITE]);
   await cli().parseAsync(["node", "rig", "network", "connect", SEAT, "--json"]);
   expect(JSON.parse(String(err.mock.calls.at(-1)?.[0]))).toEqual({ error, message });
+  expect(process.exitCode).toBe(1);
+});
+
+// A names refusal of a seat that keeps the network's rule (an account whose hub doesn't take this version's names, say) keeps
+// the account's words, says the hub may not be updated yet, and says the seat isn't connected while the enrollment stays.
+it("an account's names refusal of a seat that keeps the rule keeps its words and says the hub may not be updated yet", async () => {
+  app = routesWith(null, async (url, init) => new URL(url).pathname === "/api/connector/identities"
+    ? { status: 400, json: async () => ({ error: "bad_names", message: "Names are lowercase letters, digits and inner dashes." }) }
+    : accountFetch(url, init));
+  vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  await cli().parseAsync(["node", "rig", "network", "enroll", CODE, ...SITE]);
+  await cli().parseAsync(["node", "rig", "network", "connect", SEAT, "--json"]);
+  const shown = JSON.parse(String(err.mock.calls.at(-1)?.[0])) as { error: string; message: string };
+  expect(shown.error).toBe("bad_names");
+  expect(shown.message).toContain(`The account refused ${SEAT}: "Names are lowercase letters, digits and inner dashes." ${SEAT} keeps`);
+  expect(shown.message).toContain("so the account's network hub may not be updated for this version of OpenRig yet.");
+  expect(shown.message).toMatch(new RegExp(`${SEAT} isn't connected, and this machine's enrollment \\(neti-[0-9a-f]{20}\\) is kept`));
+  // Printed for a person, the code shows once, after the words.
+  await cli().parseAsync(["node", "rig", "network", "connect", SEAT]);
+  const printed = String(err.mock.calls.at(-1)?.[0]);
+  expect(printed).toBe(`${shown.message} (bad_names)`);
   expect(process.exitCode).toBe(1);
 });
 

@@ -47,6 +47,8 @@ class Account {
   reverse = false;
   /** Change an answer before it's sent, as a hub of another shape, or one with a fault, would answer. */
   rewrite: ((answer: { participants: Array<Record<string, unknown>>; mcp: string; network?: unknown }) => unknown) | null = null;
+  /** Refuse the whole participant list with this answer, as an account whose hub doesn't take this version's list would. */
+  refuseList: { status: number; body: unknown } | null = null;
   private readonly keys = new Map<string, { id: string; instance: string }>();
   private installs = 0;
   private connections = 0;
@@ -75,6 +77,7 @@ class Account {
       if (!install || install.instance !== body.instance) return reply(401, { error: "not_enrolled" });
       const sent = body as unknown as Body;
       this.bodies.push(sent);
+      if (this.refuseList) return reply(this.refuseList.status, this.refuseList.body);
       const mine = this.participants.filter((p) => p.installation === install.id && p.state !== "revoked");
       const kept = new Set<Participant>();
       const answer = sent.participants.map((entry): Record<string, unknown> => {
@@ -578,6 +581,23 @@ describe("an entry sent by the name it had before 0.8.2", () => {
     // Red before: the step came after the account's 400 characters, so the 500 kept cut it off inside the binding id.
     expect(stored.lastError).toContain(disconnectFirst(id, "dev-alpha@lab"));
     expect(stored.lastError).toContain("OpenRig has no agent from before for dev-alpha@lab on this computer, so it wasn't connected.");
+  });
+
+  // The start-time re-send of a binding from before 0.8.2, to an account whose hub doesn't take this version's list: refused as
+  // names (bad_names), though the name sent keeps the rule. The words keep the account's own, say the hub may not be updated
+  // yet, and say what's kept: the enrollment, and the binding as it was, still waiting for its ids. Red before: only the
+  // account's words, which blamed a name that keeps the rule. The binding and its credential are untouched either way.
+  it("refused as names by an account whose hub may not take this version yet: kept as it is and waiting, in words that don't blame the name", async () => {
+    const { c, id } = await before082("con_alex");
+    account.refuseList = { status: 400, body: { error: "bad_names", message: "Names are lowercase letters, digits and inner dashes." } };
+    const { problems } = await c.store.resync(c.bindings);
+    expect(problems).toHaveLength(1);
+    expect(problems[0]).toContain("The account refused this machine's participant list: \"Names are lowercase letters, digits and inner dashes.\" "
+      + "Every name in it keeps OpenRig's network name rule, so the account's network hub may not be updated for this version of OpenRig yet.");
+    expect(problems[0]).toMatch(/This machine's enrollment \(neti-[0-9a-f]{20}\) and its seats' bindings are kept as they were, and one still waiting for its hub ids keeps waiting/);
+    expect(problems[0]).not.toMatch(/Nothing was changed|renamed|disconnect/);
+    expect(c.bindings.get(id)).toMatchObject(asItWas);
+    expect(readNetworkCredential(c.home, id)).toBe("tok-before");
   });
 
   it("refused because its address is taken: kept as it is, with the network's words", async () => {
