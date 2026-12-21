@@ -265,7 +265,9 @@ describe("Up API route", () => {
     expect(restored.status).toBe(200);
     expect(await restored.json()).toMatchObject({ status: "restored", snapshotKind: "auto-pre-down" });
     expect(restoreSpy).toHaveBeenCalledWith(snapshotId, expect.any(Object));
-    expect(tmuxAdapter.sendText).toHaveBeenCalledWith("r00-fresh-down-up-worker", expect.stringContaining("--resume 'fresh-native-session'"));
+    // The seat comes back under the name its fresh occupant ran as (rig down keeps that session's row), not the derived
+    // r00-fresh-down-up-worker this asserted before restore kept a seat's newest launched session name.
+    expect(tmuxAdapter.sendText).toHaveBeenCalledWith("worker@fresh-down-up", expect.stringContaining("--resume 'fresh-native-session'"));
   });
 
   // A workspace restored onto another home (the lost-host exercise): `rig up <rig> --existing --cwd <dir>` launches the

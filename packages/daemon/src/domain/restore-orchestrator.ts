@@ -23,7 +23,7 @@ import { isLaunchWrapperRuntime, readSeatLaunchWrapper } from "./launch-wrapper.
 import type { RigRepository } from "./rig-repository.js";
 import { storedPoolAdvisories } from "./seat-pool-spec.js";
 import { resolvePersistedRestorePosture } from "./permission-policy/persisted-restore-posture.js";
-import { claudeResumeRotation, type SessionRegistry } from "./session-registry.js";
+import { claudeResumeRotation, SessionAddressConflict, type SessionRegistry } from "./session-registry.js";
 import type { EventBus } from "./event-bus.js";
 import { carriesDownSeatResumeSources, type SnapshotRepository } from "./snapshot-repository.js";
 import type { SnapshotCapture } from "./snapshot-capture.js";
@@ -1327,6 +1327,17 @@ export class RestoreOrchestrator {
     return this.noticeBareShells(rigId, `${label} ${completed.seq}`, result.nodes, result.warnings);
   }
 
+  /** Whether this seat may take `sessionName`, by the launcher's own address check: false when another seat holds it. */
+  private addressIsOwn(nodeId: string, sessionName: string): boolean {
+    try {
+      this.sessionRegistry.assertAddressAvailable(nodeId, sessionName);
+      return true;
+    } catch (error) {
+      if (error instanceof SessionAddressConflict) return false;
+      throw error;
+    }
+  }
+
   /** Why a keep_alive relaunch of this seat must not happen now (#2940), read under its lifecycle lease: the latest session
    *  records a stop request (a seat stop or a rig down, pending or confirmed), or the seat no longer declares keep_alive.
    *  Null when the relaunch may go on. */
@@ -1969,7 +1980,18 @@ export class RestoreOrchestrator {
     // derived name back to the binding, defeating the pin. Selection-only — no
     // identity re-key, no schema/derive-helper change. Fallback to the existing
     // derive (below) is observable, never a silent divergence.
-    const pinnedTarget = priorState.binding?.tmuxSession ?? kernelSeat?.seat.sessionName ?? null;
+    //
+    // The seat's newest session row, on the live node the launch registers on. `rig seat stop`, `rig seat clean` and
+    // `rig down` delete the binding row but keep the session rows, and every launch registers its session under the name
+    // it binds. So with no binding row the newest session names the address the seat last ran under, a name the person
+    // chose included (an adopted name an earlier restore kept, a handover successor's), and a name the seat was given
+    // after an older snapshot wins over the snapshot's. Only a session OpenRig launched counts: an adopted one released
+    // with `rig unclaim` keeps running under its name as its owner's. A seat with no such row (none, or an adopted
+    // newest) derives below; a binding row without a tmux session keeps deriving as before. The startup review reads the
+    // same row (routes/startup.ts).
+    const latest = this.sessionRegistry.newestSession(seatNodeId);
+    const lastLaunchedName = !priorState.binding && latest?.origin === "launched" ? latest.sessionName : null;
+    const pinnedTarget = priorState.binding?.tmuxSession ?? kernelSeat?.seat.sessionName ?? lastLaunchedName;
     let pinnedTargetUsed = false;
     let unusablePin: { name: string; problem: string } | null = null;
     if (pinnedTarget) {
@@ -1988,12 +2010,11 @@ export class RestoreOrchestrator {
         unusablePin = { name: pinnedTarget, problem };
       }
     } else {
-      // A supported stop deliberately removes the binding after recording an intentional exit.
-      // Keep the warning for unclean/legacy state and incomplete binding rows.
-      const latest = this.db.prepare(
-        "SELECT status, intentionally_stopped FROM sessions WHERE node_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
-      ).get(nodeId) as { status: string; intentionally_stopped: number } | undefined;
-      if (priorState.binding || latest?.status !== "exited" || latest.intentionally_stopped !== 1) {
+      // Reached with no launched session to keep (none, or an adopted newest one) or a binding row with no tmux session.
+      // A launched seat stopped with a supported stop now keeps its name above, so this quiet case is left to a seat whose
+      // newest row OpenRig didn't launch and whose exit was recorded as intentional: it derives without a warning. Keep the
+      // warning for unclean/legacy state and incomplete binding rows.
+      if (priorState.binding || latest?.status !== "exited" || !latest.intentionallyStopped) {
         warnings?.push(`FR-5: no durably-bound session name for ${node.logicalId}; falling back to a derived session name.`);
       }
     }
@@ -2026,7 +2047,9 @@ export class RestoreOrchestrator {
     // Write transcript boundary marker BEFORE launch (before pipe-pane attaches)
     // so the marker appears before any post-restore terminal output.
     // Uses "restore attempt" language — honest even if launch subsequently fails.
-    if (this.transcriptStore?.enabled && rig && expectedSessionName) {
+    // Only under an address this seat may take: a kept name another seat now runs under is that seat's transcript, and the
+    // launch below refuses it (address_conflict) anyway.
+    if (this.transcriptStore?.enabled && rig && expectedSessionName && this.addressIsOwn(seatNodeId, expectedSessionName)) {
       const markerOk = this.transcriptStore.writeBoundaryMarker(
         rig.rig.name,
         expectedSessionName,
