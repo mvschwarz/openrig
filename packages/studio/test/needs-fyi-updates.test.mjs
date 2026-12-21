@@ -105,5 +105,21 @@ test('History counts from one list read, without reading each row; closed update
   const f=fake(),cfg=cfgOf();
   const r=await call(f.d,cfg,'items?layer=decided&count=1');
   assert.equal(r.body.known,true);assert.deepEqual(r.body.items,[]);
-  assert.equal(r.body.count,1,'the decision only: the closed updates are FYI\'s');
+  assert.equal(r.body.count,1,'the closed ask only: the closed updates are FYI\'s');
+  assert.equal(r.body.countScope,'closed-items','the quick count names what its one read can actually count');
+  assert.equal(f.lists.filter(x=>x.state==='done').length,1,'the quick count makes one bounded list read');
+  const history=await call(f.d,cfg,'items?layer=decided');
+  assert.equal(history.body.items.length,0,'closing an ask without an answer does not create a History card');
+  assert.equal(history.body.count,0,'the opened History count matches the cards it lists');
+});
+
+test('one answered item and one merely closed item have distinct quick and opened History counts',async()=>{
+  const f=fake(),cfg=cfgOf(),closed='qitem-20261117000002-ffffffff';
+  f.rows.set(DEC,{...f.rows.get(DEC),answers:[{text:'Yes',by:'maya@external',at:iso(day)}]});
+  f.rows.set(closed,{...upd(closed,'Closed without an answer',iso(day)),humanIntent:'decision'});
+  const quick=(await call(f.d,cfg,'items?layer=decided&count=1')).body;
+  assert.equal(quick.count,2);assert.equal(quick.countScope,'closed-items');
+  const opened=(await call(f.d,cfg,'items?layer=decided')).body;
+  assert.deepEqual(opened.items.map((i)=>i.id),[DEC]);
+  assert.equal(opened.count,1);
 });

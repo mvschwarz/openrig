@@ -115,10 +115,11 @@ export { withPaths };
 // Keyboard triage keeps your place in the pile: after L or A the next card is focused, even when
 // the decision re-enters the view. viewKey -> the index of the card header to focus on the next draw.
 const triageFocus = new Map();
-// History's count (a counter that visibly goes up): History's own read,
-// plus the answers made here since that read, so it goes up the moment a card is answered. A read that held its most is a floor ("200+").
-const historyCount = { n: /** @type {number | null} */ (null), bounded: false, since: 0 };
-const historyCountWords = () => (historyCount.n === null ? null : `${historyCount.n + historyCount.since}${historyCount.bounded ? "+" : ""}`);
+// The quick one-read count covers closed local items; only an opened History read counts its actual cards.
+// Keep the scope beside the number so a closed item without an answer is never labelled as a History card.
+const historyCount = { n: /** @type {number | null} */ (null), bounded: false, since: 0, scope: "history" };
+export const formatHistoryCount = (n, bounded, scope) => (n === null ? null : `${n}${bounded ? "+" : ""}${scope === "closed-items" ? " closed items" : ""}`);
+const historyCountWords = () => formatHistoryCount(historyCount.n === null ? null : historyCount.n + historyCount.since, historyCount.bounded, historyCount.scope);
 /** Takes History's count from a read of that view; true when it changed. @param {any} x */
 const noteHistory = (x) => {
   if (!x?.known) return false;
@@ -126,6 +127,7 @@ const noteHistory = (x) => {
   if (n === null) return false;
   const was = historyCountWords();
   historyCount.n = n; historyCount.bounded = x.bounded === true; historyCount.since = 0;
+  historyCount.scope = x.countScope === "closed-items" ? "closed-items" : "history";
   if (Array.isArray(x.items) && x.items.length) historyRead = x;   // a count-only read has no cards to search
   return historyCountWords() !== was;
 };
@@ -143,7 +145,7 @@ const primeReplies = (ctx) => (primingReplies ??= Promise.resolve(ctx.api("/api/
 // After an answer, Later or Decline on the open card, the next card opens and its first choice takes focus, never
 // the page: the key of that card until its choice is drawn.
 let focusChoiceFor = "";
-/** History's count without opening it: one read per page load (the sidebar asks when it has none yet). @param {any} ctx */
+/** Closed local items without opening History: one read per page load (the sidebar asks when it has none yet). @param {any} ctx */
 const primeHistory = (ctx) => (primingHistory ??= Promise.resolve(ctx.api(`/api/places/needs/items${qs({ layer: "decided", count: "1" })}`)).catch(() => null).then((x) => noteHistory(x)));
 const views = new Map();     // Transient selections/outcomes belong to one queue perspective, including in-flight callbacks.
 const viewState = (key) => {
@@ -871,7 +873,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       html`<div class="or-tree-row" data-level="0" data-key=${key}><a class="or-tree-item" href=${ctx.href({ needs: target })} aria-current=${cur ? "page" : nothing}><span class="or-tree-label">${label}${
         sub ? html` <span class="or-tree-sub">${sub}</span>` : nothing}</span>${count === "?" ? html`<span class="or-tree-count" title=${NWORDS.countUnknownWhy}><span aria-hidden="true">–</span><span class="vh">${NWORDS.countUnknownWhy}</span></span>`
           : count !== null && count !== undefined && count !== "" ? html`<span class="or-tree-count">${count}</span>` : nothing}</a></div>`;
-    // History's count comes from its own read: asked once when there's none yet, and drawn when it lands.
+    // Before History opens, the one quick read labels its closed-local-item count; the opened list replaces it.
     if (r.layer === "decided") noteHistory(d);
     else if (historyCount.n === null && !d.everyone && d.known) primeHistory(ctx).then((changed) => { if (changed && !signal.aborted) draw(); });
     if (repliesCount === null && !d.everyone && d.known) primeReplies(ctx).then((changed) => { if (changed && !signal.aborted) draw(); });

@@ -3,7 +3,43 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { incompleteOf } from "../web/places/needs/index.mjs";
+import needs, { incompleteOf, formatHistoryCount } from "../web/places/needs/index.mjs";
+import { fakeEl } from "./browser/tpl-string.mjs";
+
+test("History's quick closed-item count names its scope until the full list is read", () => {
+  assert.equal(formatHistoryCount(8, false, "closed-items"), "8 closed items");
+  assert.equal(formatHistoryCount(200, true, "closed-items"), "200+ closed items");
+  assert.equal(formatHistoryCount(3, false, "history"), "3");
+  assert.equal(formatHistoryCount(null, false, "history"), null);
+});
+
+test("the sidebar replaces its scoped quick count with the opened History list count", async () => {
+  const previous = { document: globalThis.document, location: globalThis.location, CSS: globalThis.CSS };
+  globalThis.document = { querySelector: () => ({}) };
+  globalThis.location = { pathname: "/needs", search: "" };
+  globalThis.CSS = { escape: (s) => s };
+  try {
+    const calls = [];
+    const ctx = { api: async (url) => {
+      calls.push(url);
+      if (url.includes("count=1")) return { known: true, count: 2, countScope: "closed-items", items: [] };
+      if (url.includes("layer=decided")) return { known: true, count: 1, items: [{ id: "answered" }] };
+      if (url.includes("/sent")) return { known: true, items: [] };
+      return { known: true, viewKey: "maya", items: [], counts: { current: 0 }, layersKnown: false };
+    }, href: () => "/needs", store: { get: () => null }, badge() {} };
+    const element = () => fakeEl({ innerHTML: "", addEventListener() {}, querySelector: () => null, querySelectorAll: () => [] });
+    const current = element();
+    await needs.sidebar(current, { layer: "current", stream: "all" }, ctx, new AbortController().signal);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.match(current.innerHTML, /History<\/span><span class="or-tree-count">2 closed items</);
+    const history = element();
+    await needs.sidebar(history, { layer: "decided", stream: "all" }, ctx, new AbortController().signal);
+    assert.match(history.innerHTML, /History<\/span><span class="or-tree-count">1</);
+    assert.equal(calls.filter((url) => url.includes("count=1")).length, 1);
+  } finally {
+    for (const [key, value] of Object.entries(previous)) if (value === undefined) delete globalThis[key]; else globalThis[key] = value;
+  }
+});
 
 test("a partial read (a machine down) makes Needs you's count incomplete, as a failed refresh does", () => {
   assert.equal(incompleteOf({ partial: "machine-b couldn't be checked just now" }), true);
