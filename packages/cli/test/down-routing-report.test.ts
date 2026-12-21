@@ -1,5 +1,6 @@
 // #5017: rig down shows what depends on the rig's seats before it stops them, report-only. Whatever happens to that
-// report (a throw, a timeout, an unreadable answer), the stop, its stdout and its exit code are what they'd be without it.
+// report (a throw, a timeout, an unreadable, partial or mismatched answer), rig down's stdout, stderr and exit code are
+// byte for byte what they are with the report turned off (#5129 combined round: literal silence on failure).
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import http from "node:http";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -7,10 +8,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Command } from "commander";
 import { downCommand } from "../src/commands/down.js";
+import { ROUTING_REPORT_TIMEOUT_MS, parseRoutingReport } from "../src/routing-report.js";
 import { DaemonClient } from "../src/client.js";
 import { STATE_FILE, type DaemonState, type LifecycleDeps } from "../src/daemon-lifecycle.js";
 
-type Mode = "absent" | "report" | "error-500" | "malformed" | "not-json" | "reset" | "hang" | "client-throws" | "client-throws-sync" | "retry";
+type Mode = "absent" | "report" | "error-500" | "error-503" | "malformed" | "not-json" | "reset" | "hang" | "client-throws"
+  | "client-throws-sync" | "retry" | "partial" | "wrong-rig" | "host-scope";
 
 const REPORT = {
   scope: "rig", rigId: "rig-1", unavailable: [],
@@ -46,6 +49,10 @@ describe("rig down's routing report never changes the stop", () => {
         if (mode === "absent") return json(404, { error: "not found" });
         if (mode === "report") return json(200, REPORT);
         if (mode === "error-500") return json(500, { error: "boom" });
+        if (mode === "error-503") return json(503, { error: "routing_report_unavailable", why: "timeout" });
+        if (mode === "partial") return json(200, { ...REPORT, unavailable: ["open rows"] });
+        if (mode === "wrong-rig") return json(200, { ...REPORT, rigId: "some-other-rig" });
+        if (mode === "host-scope") return json(200, { scope: "host", findings: REPORT.findings, unavailable: [] });
         if (mode === "malformed") return json(200, { scope: "rig", findings: "not a list", unavailable: [] });
         if (mode === "not-json") { res.writeHead(200, { "Content-Type": "text/plain" }); res.end("<html>"); return; }
         if (mode === "reset") { req.socket.destroy(); return; }
@@ -81,7 +88,7 @@ describe("rig down's routing report never changes the stop", () => {
   }
 
   /** One `rig down rig-1` run: stdout and stderr apart, the exit code, and the order of daemon requests. */
-  async function run(args: string[] = []) {
+  async function run(args: string[] = [], options: { disabled?: boolean } = {}) {
     const stdout: string[] = [];
     const stderr: string[] = [];
     const origLog = console.log;
@@ -109,7 +116,8 @@ describe("rig down's routing report never changes the stop", () => {
     try {
       const program = new Command();
       program.exitOverride();
-      program.addCommand(downCommand({ lifecycleDeps: lifecycle(), clientFactory, routingReportTimeoutMs: 300 }));
+      program.addCommand(downCommand({ lifecycleDeps: lifecycle(), clientFactory, routingReportTimeoutMs: 300,
+        ...(options.disabled ? { routingReport: false } : {}) }));
       await program.parseAsync(["down", "rig-1", ...args], { from: "user" });
     } finally {
       console.log = origLog;
@@ -124,7 +132,13 @@ describe("rig down's routing report never changes the stop", () => {
     describe(o.label, () => {
       it("shows the report on stderr before the stop, with stdout and exit code unchanged", async () => {
         outcome = o.body;
-        const baseline = await run();
+        const baseline = await run([], { disabled: true });
+        expect(baseline.events).toEqual(["down"]);
+        // A daemon without the route says nothing either: byte for byte the disabled run.
+        const absent = await run();
+        expect(absent.stdout).toEqual(baseline.stdout);
+        expect(absent.stderr).toEqual(baseline.stderr);
+        expect(absent.exitCode).toBe(baseline.exitCode);
         mode = "report";
         const shown = await run();
         expect(shown.stdout).toEqual(baseline.stdout);
@@ -146,29 +160,28 @@ describe("rig down's routing report never changes the stop", () => {
         ]);
       });
 
-      it.each(["error-500", "malformed", "not-json", "reset", "hang", "client-throws", "client-throws-sync"] as const)(
-        "a failed report (%s) adds one stderr note; the stop, stdout and exit code are unchanged", async (failure) => {
+      it.each(["error-500", "error-503", "malformed", "not-json", "reset", "hang", "client-throws", "client-throws-sync",
+        "retry", "partial", "wrong-rig", "host-scope"] as const)(
+        "a failed, partial or mismatched report (%s) prints nothing extra: stdout, stderr and exit equal the disabled run", async (failure) => {
           outcome = o.body;
-          const baseline = await run();
+          const baseline = await run([], { disabled: true });
           mode = failure;
           const started = Date.now();
           const failed = await run();
           expect(Date.now() - started).toBeLessThan(2_000);
           expect(failed.events.filter((e) => e === "down")).toEqual(["down"]);
           expect(failed.stdout).toEqual(baseline.stdout);
+          expect(failed.stderr).toEqual(baseline.stderr);
           expect(failed.exitCode).toBe(baseline.exitCode);
           expect(failed.exitCode).toBe(o.exit);
-          const added = failed.stderr.filter((line) => !baseline.stderr.includes(line));
-          expect(added).toHaveLength(1);
-          expect(added[0]).toMatch(/^Routing check unavailable \(.+\); rig down goes ahead as usual\.$/);
-          expect(failed.stderr).toEqual([baseline.stderr[0], added[0], ...baseline.stderr.slice(1)]);
-          if (failure === "hang") expect(added[0]).toContain("no answer within 0.3 s");
-          if (failure === "malformed") expect(added[0]).toContain("wasn't a routing report");
+          // Nothing arrives late either: no delayed worker, retry or timer output after the command returned.
+          await new Promise((resolve) => setTimeout(resolve, 400));
+          expect(failed.stderr).toEqual(baseline.stderr);
         });
     });
   }
 
-  it("a retried report failure writes no client retry lines: one report note and the teardown output are unchanged", async () => {
+  it("a retried report failure writes no client retry lines, and no note: the output is the disabled run's", async () => {
     const home = mkdtempSync(join(tmpdir(), "openrig-down-routing-"));
     writeFileSync(join(home, "config.json"), JSON.stringify({ transport: { retryBaseMs: 2, retryAttempts: 3 } }));
     vi.stubEnv("OPENRIG_HOME", home);
@@ -177,16 +190,13 @@ describe("rig down's routing report never changes the stop", () => {
     vi.stubEnv("OPENRIG_TRANSPORT_LOCAL_USER_GUARD", "false");
     const stderrWrites = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
     try {
-      const baseline = await run();
+      const baseline = await run([], { disabled: true });
       mode = "retry";
       const failed = await run();
       expect(failed.stdout).toEqual(baseline.stdout);
       expect(failed.exitCode).toBe(baseline.exitCode);
       expect(failed.events.filter((event) => event === "down")).toEqual(["down"]);
-      const added = failed.stderr.filter((line) => !baseline.stderr.includes(line));
-      expect(added).toHaveLength(1);
-      expect(added[0]).toMatch(/^Routing check unavailable \(.+\); rig down goes ahead as usual\.$/);
-      expect(failed.stderr).toEqual([baseline.stderr[0], added[0], ...baseline.stderr.slice(1)]);
+      expect(failed.stderr).toEqual(baseline.stderr);
       expect(stderrWrites).not.toHaveBeenCalled();
     } finally {
       stderrWrites.mockRestore();
@@ -291,6 +301,7 @@ describe("rig down's routing report never changes the stop", () => {
     try {
       remoteMode = "unmounted";
       const baseline = await runRemote();
+      // The remote daemon without the route is the same as no report at all.
       expect(baseline.stderr.some((line) => /routing|depends/i.test(line))).toBe(false);
       remoteMode = "report";
       const shown = await runRemote();
@@ -301,7 +312,7 @@ describe("rig down's routing report never changes the stop", () => {
       const failed = await runRemote();
       expect(failed.stdout).toEqual(baseline.stdout);
       expect(failed.exitCode).toBe(baseline.exitCode);
-      expect(failed.stderr.filter((line) => !baseline.stderr.includes(line))).toEqual(["Routing check unavailable (HTTP 500); rig down goes ahead as usual."]);
+      expect(failed.stderr).toEqual(baseline.stderr);
     } finally {
       (remote as unknown as http.Server).closeAllConnections();
       await new Promise<void>(resolve => remote.close(() => resolve()));
@@ -316,5 +327,24 @@ describe("rig down's routing report never changes the stop", () => {
     expect(withReport.stdout).toEqual(baseline.stdout);
     expect(withReport.stderr).toEqual(baseline.stderr);
     expect(withReport.exitCode).toBe(baseline.exitCode);
+  });
+});
+
+describe("the routing report's budget and binding (#5129 combined round)", () => {
+  it("waits at most one second for the report, body included", () => {
+    expect(ROUTING_REPORT_TIMEOUT_MS).toBe(1_000);
+  });
+
+  it("accepts a report only for the scope and rig asked for", () => {
+    const rig = { scope: "rig", rigId: "rig-1", findings: [], unavailable: [] };
+    expect(parseRoutingReport(rig, { scope: "rig", rigId: "rig-1" })).toEqual(rig);
+    expect(parseRoutingReport(rig, { scope: "rig", rigId: "rig-2" })).toBeNull();
+    expect(parseRoutingReport(rig, { scope: "host" })).toBeNull();
+    expect(parseRoutingReport({ scope: "host", findings: [], unavailable: [] }, { scope: "rig", rigId: "rig-1" })).toBeNull();
+  });
+
+  it("refuses an answer over its size cap", () => {
+    const big = { scope: "host", findings: [], unavailable: Array.from({ length: 20_000 }, (_, i) => `part ${i} ${"x".repeat(80)}`) };
+    expect(parseRoutingReport(big, { scope: "host" })).toBeNull();
   });
 });

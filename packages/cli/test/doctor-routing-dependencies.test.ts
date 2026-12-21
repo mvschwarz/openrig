@@ -76,6 +76,8 @@ describe("routing_dependencies", () => {
     ["no daemon", async () => { throw new Error("connect ECONNREFUSED 127.0.0.1:7433"); }, "ECONNREFUSED"],
     ["a 500", answer({ error: "boom" }, 500), "HTTP 500"],
     ["a malformed body", answer({ scope: "host", findings: "nope", unavailable: [] }), "wasn't a routing report"],
+    ["a worker that timed out (503)", answer({ error: "routing_report_unavailable", why: "timeout" }, 503), "HTTP 503"],
+    ["one rig's report for a host request", answer({ scope: "rig", rigId: "r", findings: [], unavailable: [] }), "wasn't a routing report"],
     ["a body that never arrives", async () => ({ ok: true, status: 200, json: () => new Promise<unknown>(() => {}) }), "couldn't be read"],
   ] as const)("skips, never fails, on %s", async (_label, routing, words) => {
     const started = Date.now();

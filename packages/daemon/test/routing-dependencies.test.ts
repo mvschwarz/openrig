@@ -6,7 +6,9 @@ import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { KERNEL_OPERATOR_SESSION } from "../src/domain/default-receiver.js";
 import { routingDependencies, type RoutingFinding } from "../src/domain/routing-dependencies.js";
 import { resolveEscalationOwnerOfNode } from "../src/domain/escalation-owner.js";
-import { routingDependenciesRoutes } from "../src/routes/routing-dependencies.js";
+import { createRoutingDependenciesRoutes } from "../src/routes/routing-dependencies.js";
+import { readRoutingRequest, ROUTING_LIMITS } from "../src/domain/routing-dependencies.js";
+import { getSelfHostId, setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
 
 const NOW = Date.parse("2026-12-18T08:00:00.000Z");
 const minutesAgo = (m: number) => new Date(NOW - m * 60_000).toISOString();
@@ -625,7 +627,10 @@ describe("GET /api/routing-dependencies", () => {
   function app(db: unknown) {
     const a = new Hono();
     a.use("*", async (c, next) => { c.set("queueRepo" as never, db ? { db } as never : undefined as never); await next(); });
-    a.route("/api/routing-dependencies", routingDependenciesRoutes);
+    // The report runs in an isolated worker in the daemon; here it runs in-process on the test's store.
+    a.route("/api/routing-dependencies", createRoutingDependenciesRoutes({
+      run: async (store, request) => readRoutingRequest(store, { ...request, now: NOW, configuredReceiver: unset }),
+    }));
     return a;
   }
 
@@ -658,5 +663,306 @@ describe("GET /api/routing-dependencies", () => {
 
   it("is 503 without a queue store", async () => {
     expect((await app(null).request("/api/routing-dependencies")).status).toBe(503);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// #5129 combined round: every read has three outcomes (data, unavailable, ambiguous), and only a complete read supports
+// a negative statement. Failures are injected one source at a time; a second, independent source must still stand.
+
+/** Make one prepared statement fail, for the rows its arguments name (all of them when `when` is absent). */
+function failStatement(db: ReturnType<typeof store>["db"], sqlIncludes: string, when?: (args: unknown[]) => boolean) {
+  const prepare = db.prepare.bind(db);
+  vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
+    const statement = prepare(sql);
+    if (!sql.includes(sqlIncludes)) return statement;
+    const fail = (method: "get" | "all" | "iterate") => (...args: unknown[]) => {
+      if (!when || when(args)) throw new Error("SQLITE_IOERR: injected");
+      return (statement[method] as (...a: unknown[]) => unknown)(...args);
+    };
+    return new Proxy(statement, { get: (target, key) => key === "get" || key === "all" || key === "iterate"
+      ? fail(key) : Reflect.get(target, key, target) });
+  }) as typeof db.prepare);
+}
+
+/** A team rig with a stopped lead, and one row handed on by each holder, routed to the lead. */
+function handedOnStore(holders: Array<[string, string]>) {
+  const s = store();
+  s.rig("rig-team", "team");
+  s.seat("rig-team", "orch.lead", "exited");
+  for (const [holder, updated] of holders) {
+    s.seat("rig-team", holder.split("@")[0]!.replace("-", "."), "running");
+    s.row(`qitem-${holder}`, holder, "handed-off", "orch-lead@team", updated);
+  }
+  return s;
+}
+
+/** Every seat a stopped or stopped-on-purpose line names. */
+const stoppedSeats = (findings: RoutingFinding[]) =>
+  findings.filter((f) => f.code === "stopped" || f.code === "stopped-on-purpose").flatMap((f) => f.seats ?? [f.seat]);
+
+describe("routing dependencies: read outcomes per source (#5129 combined)", () => {
+  it("a failed per-holder busy check is unavailable for that holder only; the other holder's route stands", () => {
+    const s = handedOnStore([["dev-a@team", minutesAgo(3)], ["dev-b@team", minutesAgo(4)]]);
+    failStatement(s.db, "OR (state IN ('pending','blocked') AND return_route IS NOT NULL)) LIMIT 1", (args) => args[0] === "dev-a@team");
+    const report = routingDependencies(s.db, { rigId: "rig-team", configuredReceiver: unset, now: NOW });
+    expect(report.unavailable).toContain("handed-on rows from dev-a@team");
+    const handed = report.findings.find((f) => f.code === "handed-on");
+    expect(handed?.rows).toEqual(["qitem-dev-b@team"]);
+  });
+
+  it("a failed per-holder latest-row read is unavailable for that holder only, never absence", () => {
+    const s = handedOnStore([["dev-a@team", minutesAgo(3)], ["dev-b@team", minutesAgo(4)]]);
+    failStatement(s.db, "ORDER BY ts_updated DESC, rowid DESC LIMIT 1", (args) => args[0] === "dev-b@team");
+    const report = routingDependencies(s.db, { rigId: "rig-team", configuredReceiver: unset, now: NOW });
+    expect(report.unavailable).toContain("handed-on rows from dev-b@team");
+    expect(report.findings.find((f) => f.code === "handed-on")?.rows).toEqual(["qitem-dev-a@team"]);
+  });
+
+  it("a failed holder enumeration makes the handed-on section unavailable while open rows still count", () => {
+    const s = handedOnStore([["dev-a@team", minutesAgo(3)]]);
+    s.row("qitem-open", "dev-a@team", "pending", "orch-lead@team");
+    failStatement(s.db, "SELECT DISTINCT destination_session");
+    const report = routingDependencies(s.db, { rigId: "rig-team", configuredReceiver: unset, now: NOW });
+    expect(report.unavailable).toContain("handed-on rows");
+    expect(report.findings.some((f) => f.code === "handed-on")).toBe(false);
+    expect(report.findings.find((f) => f.code === "return-routes")?.rows).toEqual(["qitem-open"]);
+  });
+
+  it("samples handed-on rows newest first across holders, ties by rowid, and counts them all", () => {
+    // Insertion order deliberately differs from time order; dev-c and dev-d tie on time.
+    const s = handedOnStore([
+      ["dev-a@team", minutesAgo(30)], ["dev-b@team", minutesAgo(2)], ["dev-c@team", minutesAgo(10)],
+      ["dev-d@team", minutesAgo(10)], ["dev-e@team", minutesAgo(50)], ["dev-f@team", minutesAgo(1)], ["dev-g@team", minutesAgo(20)],
+    ]);
+    const report = routingDependencies(s.db, { rigId: "rig-team", configuredReceiver: unset, now: NOW });
+    const handed = report.findings.find((f) => f.code === "handed-on")!;
+    expect(handed.count).toBe(7);
+    expect(handed.rows).toEqual(["qitem-dev-f@team", "qitem-dev-b@team", "qitem-dev-d@team", "qitem-dev-c@team", "qitem-dev-g@team"]);
+    expect(report.unavailable).toEqual([]);
+  });
+
+  it("an unreadable receiver status is named as unavailable, never as a complete report with nothing on the receiver", () => {
+    const s = store();
+    s.rig("rig-team", "team");
+    s.seat("rig-team", "orch.lead", "exited");
+    failStatement(s.db, "SELECT status FROM sessions WHERE session_name = ?");
+    const report = routingDependencies(s.db, { configuredReceiver: unset, now: NOW });
+    expect(report.unavailable).toContain("receiver status");
+  });
+
+  it("a receiver setting that can't be used is named, and its raw value never reaches the report", () => {
+    const s = store();
+    withKernel(s, "exited", true);
+    const raw = `agents.operator_session is "RAW-SECRET-ISH-VALUE", which isn't an agent's session, so it's ignored`;
+    const report = routingDependencies(s.db, { configuredReceiver: () => ({ session: null, problem: raw }), now: NOW });
+    expect(report.unavailable).toContain("receiver setting (agents.operator_session couldn't be used)");
+    expect(JSON.stringify(report)).not.toContain("RAW-SECRET-ISH-VALUE");
+    // The real fallback is still shown as the fallback.
+    expect(report.findings.find((f) => f.code === "receiver")?.message).toContain("couldn't be used");
+  });
+
+  it("one seat's failed escalation read is unavailable for that seat; the seats before and after keep their results", () => {
+    const s = store();
+    s.rig("rig-team", "team");
+    const a = s.seat("rig-team", "dev.a", "exited");
+    const b = s.seat("rig-team", "dev.b", "exited");
+    const c = s.seat("rig-team", "dev.c", "exited");
+    const report = routingDependencies(s.db, {
+      rigId: "rig-team", configuredReceiver: unset, now: NOW,
+      resolveEscalation: (db, nodeId, session) => {
+        if (nodeId === b) throw new Error("SQLITE_IOERR: injected");
+        return resolveEscalationOwnerOfNode(db, nodeId, session);
+      },
+    });
+    expect(report.unavailable).toEqual(["escalation for dev-b@team"]);
+    const topLevel = report.findings.filter((f) => f.code === "top-level").map((f) => f.seat);
+    expect(topLevel).toEqual(["dev-a@team", "dev-c@team"]);
+    expect([a, c]).toHaveLength(2);
+  });
+
+  it("with any part unavailable, quiet stopped seats are not said to have nothing depending on them", () => {
+    const s = store();
+    s.rig("rig-team", "team");
+    s.seat("rig-team", "dev.quiet", "exited", true);
+    failStatement(s.db, "state IN ('pending', 'in-progress', 'blocked') ORDER BY");
+    const report = routingDependencies(s.db, { configuredReceiver: unset, now: NOW });
+    expect(report.unavailable).toContain("open rows");
+    const grouped = report.findings.find((f) => f.code === "stopped-on-purpose")!;
+    expect(grouped.message).not.toContain("nothing here depends on them");
+    expect(grouped.message).toContain("in the parts that could be read");
+  });
+
+  it("a complete read keeps the plain wording and names nothing unavailable", () => {
+    const s = store();
+    s.rig("rig-team", "team");
+    s.seat("rig-team", "dev.quiet", "exited", true);
+    const report = routingDependencies(s.db, { configuredReceiver: unset, now: NOW });
+    expect(report.unavailable).toEqual([]);
+    expect(report.findings.find((f) => f.code === "stopped-on-purpose")!.message).toContain("nothing here depends on them");
+  });
+
+  describe("stops before the first start", () => {
+    const hold = (s: ReturnType<typeof store>, nodeId: string) =>
+      s.db.prepare("INSERT INTO seat_stops_before_start (node_id, reason) VALUES (?, 'person stop')").run(nodeId);
+
+    it("a held seat that never started is stopped on purpose, at host and rig scope", () => {
+      const s = store();
+      s.rig("rig-team", "team");
+      hold(s, s.seat("rig-team", "dev.held", null));
+      s.seat("rig-team", "dev.never", null);
+      const host = routingDependencies(s.db, { configuredReceiver: unset, now: NOW });
+      expect(host.findings.find((f) => f.code === "stopped-on-purpose")?.seats).toEqual(["dev-held@team"]);
+      expect(stoppedSeats(host.findings)).toEqual(["dev-held@team"]);
+      const rig = routingDependencies(s.db, { rigId: "rig-team", configuredReceiver: unset, now: NOW });
+      const line = rig.findings.find((f) => f.code === "stopped-on-purpose" && f.seat === "dev-held@team");
+      expect(line?.message).toContain("before its first start");
+      expect(rig.findings.some((f) => f.code === "stopped-on-purpose" && f.seat === "dev-never@team")).toBe(false);
+    });
+
+    it("a failed first launch keeps the hold: it reads as on purpose, not as an accidental stop", () => {
+      const s = store();
+      s.rig("rig-team", "team");
+      const node = s.seat("rig-team", "dev.held", "superseded");
+      hold(s, node);
+      const report = routingDependencies(s.db, { rigId: "rig-team", configuredReceiver: unset, now: NOW });
+      expect(report.findings.some((f) => f.code === "stopped-on-purpose" && f.seat === "dev-held@team")).toBe(true);
+      expect(report.findings.some((f) => f.code === "stopped" && f.seat === "dev-held@team")).toBe(false);
+    });
+
+    it("a ready start removes the hold (migration 206), and the seat is then read from its session", () => {
+      const s = store();
+      s.rig("rig-team", "team");
+      const node = s.seat("rig-team", "dev.held", null);
+      hold(s, node);
+      s.db.prepare(`INSERT INTO sessions (id, node_id, session_name, status, startup_status) VALUES ('session-ready', ?, 'dev-held@team', 'running', 'ready')`).run(node);
+      expect(s.db.prepare("SELECT COUNT(*) AS n FROM seat_stops_before_start").get()).toEqual({ n: 0 });
+      const report = routingDependencies(s.db, { configuredReceiver: unset, now: NOW });
+      expect(stoppedSeats(report.findings)).toEqual([]);
+    });
+
+    it("an unreadable stop record is unavailable, not 'not held', and the seats still stand", () => {
+      const s = store();
+      s.rig("rig-team", "team");
+      hold(s, s.seat("rig-team", "dev.held", null));
+      s.seat("rig-team", "dev.stopped", "exited", true);
+      failStatement(s.db, "FROM seat_stops_before_start");
+      const report = routingDependencies(s.db, { configuredReceiver: unset, now: NOW });
+      expect(report.unavailable).toContain("stops before first start");
+      expect(report.findings.find((f) => f.code === "stopped-on-purpose")?.seats).toEqual(["dev-stopped@team"]);
+    });
+
+    it("a store without the table (an older schema) has no holds and names nothing unavailable", () => {
+      const s = store();
+      s.rig("rig-team", "team");
+      s.seat("rig-team", "dev.stopped", "exited", true);
+      s.db.exec("DROP TABLE seat_stops_before_start");
+      expect(routingDependencies(s.db, { configuredReceiver: unset, now: NOW }).unavailable).toEqual([]);
+    });
+  });
+
+  describe("locality of host-qualified routes", () => {
+    let saved: string | null = null;
+    afterEach(() => setSelfHostId(saved));
+
+    it("with this daemon's host id unknown, a host-qualified route is unproven locality; unqualified routes still count", () => {
+      saved = getSelfHostId();
+      setSelfHostId(null);
+      const s = store();
+      s.rig("rig-team", "team");
+      s.seat("rig-team", "orch.lead", "exited");
+      s.seat("rig-team", "dev.a", "running");
+      s.row("qitem-plain", "dev-a@team", "pending", "orch-lead@team");
+      s.row("qitem-qualified", "dev-a@team", "blocked", "orch-lead@team@host-unknown");
+      const report = routingDependencies(s.db, { rigId: "rig-team", configuredReceiver: unset, now: NOW });
+      expect(report.unavailable).toContain("locality of host-qualified routes (this daemon's host id isn't known)");
+      expect(report.findings.find((f) => f.code === "return-routes")?.rows).toEqual(["qitem-plain"]);
+    });
+
+    it("with the host id known, a route qualified with another host is foreign and named nowhere", () => {
+      saved = getSelfHostId();
+      setSelfHostId("host-here");
+      const s = store();
+      s.rig("rig-team", "team");
+      s.seat("rig-team", "orch.lead", "exited");
+      s.seat("rig-team", "dev.a", "running");
+      s.row("qitem-foreign", "dev-a@team", "blocked", "orch-lead@team@host-elsewhere");
+      s.row("qitem-local", "dev-a@team", "blocked", "orch-lead@team@host-here");
+      const report = routingDependencies(s.db, { rigId: "rig-team", configuredReceiver: unset, now: NOW });
+      expect(report.unavailable).toEqual([]);
+      expect(report.findings.find((f) => f.code === "return-routes")?.rows).toEqual(["qitem-local"]);
+    });
+  });
+
+  describe("work caps and the time budget", () => {
+    it("over the open-row cap the section is unavailable, never a truncated count", () => {
+      const s = store();
+      s.rig("rig-team", "team");
+      s.seat("rig-team", "orch.lead", "exited");
+      s.seat("rig-team", "dev.a", "running");
+      for (let i = 0; i < 4; i += 1) s.row(`qitem-${i}`, "dev-a@team", "pending", "orch-lead@team");
+      const report = routingDependencies(s.db, { rigId: "rig-team", configuredReceiver: unset, now: NOW,
+        limits: { ...ROUTING_LIMITS, openRows: 3 } });
+      expect(report.unavailable).toContain("open rows (more than 3; not counted)");
+      expect(report.findings.some((f) => f.code === "return-routes")).toBe(false);
+    });
+
+    it("over the seat cap the report has no seats to stand on", () => {
+      const s = store();
+      s.rig("rig-team", "team");
+      for (const id of ["dev.a", "dev.b", "dev.c"]) s.seat("rig-team", id, "exited");
+      const report = routingDependencies(s.db, { configuredReceiver: unset, now: NOW, limits: { ...ROUTING_LIMITS, seats: 2 } });
+      expect(report).toEqual({ scope: "host", findings: [], unavailable: ["seats (more than 2; not read)"] });
+    });
+
+    it("over the holder cap the handed-on section is unavailable", () => {
+      const s = handedOnStore([["dev-a@team", minutesAgo(3)], ["dev-b@team", minutesAgo(4)], ["dev-c@team", minutesAgo(5)]]);
+      const report = routingDependencies(s.db, { rigId: "rig-team", configuredReceiver: unset, now: NOW,
+        limits: { ...ROUTING_LIMITS, holders: 2 } });
+      expect(report.unavailable).toContain("handed-on rows (more than 2 holders; not counted)");
+      expect(report.findings.some((f) => f.code === "handed-on")).toBe(false);
+    });
+
+    it("when the work budget runs out, every part not yet read is unavailable and what was read stands", () => {
+      const s = store();
+      withKernel(s, "exited", true);
+      s.rig("rig-team", "team");
+      s.seat("rig-team", "orch.lead", "running");
+      s.row("qitem-a", "orch-lead@team", "blocked", KERNEL_OPERATOR_SESSION);
+      let checks = 0;
+      const report = routingDependencies(s.db, { configuredReceiver: unset, now: NOW,
+        // Seats and the receiver are read; the budget is spent before the open rows.
+        budget: () => { checks += 1; if (checks > 2) throw new Error("budget"); } });
+      expect(report.findings.some((f) => f.code === "receiver")).toBe(true);
+      expect(report.unavailable).toEqual(expect.arrayContaining(["open rows", "handed-on rows", "escalation", "time budget (200 ms) ran out"]));
+    });
+  });
+
+  it("unavailable labels are deduplicated and sorted, so the same failure reads the same every time", () => {
+    const s = handedOnStore([["dev-b@team", minutesAgo(3)], ["dev-a@team", minutesAgo(4)]]);
+    failStatement(s.db, "ORDER BY ts_updated DESC, rowid DESC LIMIT 1");
+    const report = routingDependencies(s.db, { rigId: "rig-team", configuredReceiver: unset, now: NOW });
+    expect(report.unavailable).toEqual(["handed-on rows from dev-a@team", "handed-on rows from dev-b@team"]);
+  });
+});
+
+describe("readRoutingRequest: the worker's whole read, rig lookup included", () => {
+  it("is not-found for an unknown rig, a report for a known one, and archived is named", () => {
+    const s = store();
+    s.rig("rig-team", "team");
+    s.seat("rig-team", "orch.lead", "exited");
+    expect(readRoutingRequest(s.db, { rigId: "nope", configuredReceiver: unset, now: NOW })).toEqual({ kind: "not-found" });
+    expect(readRoutingRequest(s.db, { rigId: "rig-team", configuredReceiver: unset, now: NOW }))
+      .toMatchObject({ kind: "report", report: { scope: "rig", rigId: "rig-team" } });
+    s.db.prepare("UPDATE rigs SET archived_at = datetime('now') WHERE id = 'rig-team'").run();
+    const archived = readRoutingRequest(s.db, { rigId: "rig-team", configuredReceiver: unset, now: NOW });
+    expect(archived).toMatchObject({ kind: "report", report: { findings: [] } });
+  });
+
+  it("an unreadable rig lookup is unavailable, not not-found", () => {
+    const s = store();
+    failStatement(s.db, "SELECT archived_at FROM rigs");
+    expect(readRoutingRequest(s.db, { rigId: "rig-team", configuredReceiver: unset, now: NOW }))
+      .toEqual({ kind: "unavailable", why: "rigs-unreadable" });
   });
 });
