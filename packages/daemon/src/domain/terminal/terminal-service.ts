@@ -1155,7 +1155,7 @@ export class TerminalService {
 
   /** Every OpenRig-managed seat window with an OpenRig pin on the daemon's tmux server, with
    *  its drift state — strictly read-only: one `list-windows -a` and one `list-clients` per
-   *  status call (SPEC A1), so every seat's tiles come from the same client sample. Null when
+   *  status call, so every seat's tiles come from the same client sample. Null when
    *  that server cannot be read. Hand-fixed windows are counted, never reported as drift. */
   private async readSeatPins(): Promise<{ pins: SeatPinStatus[]; handFixed: number } | null> {
     const identities = await this.rigIdentities();

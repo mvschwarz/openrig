@@ -10,11 +10,8 @@ import { type TmuxClientSize } from "../../adapters/tmux.js";
 /** The tile shell's record of which client currently holds the fit (`tile-attach.ts`). */
 const PIN_FOCUS_OPTION = "@openrig-pin-focused-client";
 
-/** Runs one tmux command against the seat's server, returning its stdout. */
-export type TmuxRun = (args: string[]) => Promise<string>;
-
-/** One `list-windows -a -F` line: every field a pinned seat's drift state needs, in one
- *  read (SPEC A1: one enumeration per status call). Empty options read as empty fields. */
+/** One `list-windows -a -F` line: every field a pinned seat's drift state needs. Empty options
+ *  read as empty fields. */
 export const WINDOW_PIN_FORMAT = [
   "#{session_name}",
   "#{window_id}",

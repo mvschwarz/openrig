@@ -1,7 +1,5 @@
 // A seat's recorded size pin can drift from the tiles attached to it (a layout change, a
-// hand-resized tile). These cells run the real pinned tile script on isolated tmux servers and
-// read the pin back through the daemon's strictly read-only path (SPEC A1: one list-windows -a
-// and one list-clients per status call, so every seat reads the same client sample).
+// hand-resized tile); reading it back must change nothing on the seat.
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
@@ -59,7 +57,6 @@ function ignoreSizeClientOn(seat: ReturnType<typeof seatOn>, size = ["100", "30"
   return { socket, close: () => tmux(socket, ["kill-server"]) };
 }
 
-/** The seat's attached clients as `session|readonly|flags` lines. */
 const clientLines = (seat: ReturnType<typeof seatOn>) =>
   tmux(seat.socket, ["list-clients", "-F", "#{client_session}|#{client_readonly}|#{client_flags}"]).trim();
 
@@ -68,7 +65,6 @@ const clientLines = (seat: ReturnType<typeof seatOn>) =>
 const awaitClients = (seat: ReturnType<typeof seatOn>, count = 1) =>
   eventually(() => tmux(seat.socket, ["list-clients", "-F", "#{client_session}"]).trim().split("\n").filter((line) => line.trim() === seat.session).length, count);
 
-/** A full snapshot of a seat's window options, hooks and size, for the read-only proof. */
 function windowSnapshot(seat: ReturnType<typeof seatOn>) {
   const options = tmux(seat.socket, ["show-options", "-w", "-t", `=${seat.session}:`]);
   const hooks = tmux(seat.socket, ["show-hooks", "-t", seat.session]);
@@ -76,7 +72,6 @@ function windowSnapshot(seat: ReturnType<typeof seatOn>) {
   return `${options}\n--\n${hooks}\n--\n${size}`;
 }
 
-/** The same one-list-windows + one-list-clients read the service does, for direct assertions. */
 function readSeat(seat: ReturnType<typeof seatOn>) {
   const window = parseWindowPinLine(tmux(seat.socket, ["list-windows", "-a", "-F", WINDOW_PIN_FORMAT])
     .split(/\r?\n/).map((line) => line.trim()).find((line) => line.startsWith(`${seat.session}|`))!)!;
@@ -115,8 +110,6 @@ describe("reading a seat's pin back, strictly read-only", () => {
     expect([seat.option(SEAT_PIN_WIDTH_OPTION), seat.option(SEAT_PIN_HEIGHT_OPTION), seat.option("window-size")]).toEqual(["100", "29", "manual"]);
     const before = windowSnapshot(seat);
     const read = readSeat(seat);
-    // The shell pinned the seat at the tile's size under the status line; the TypeScript rule
-    // computes the same comparable size from the same fixture.
     const sizes = comparableSizes(read);
     expect(sizes).toEqual([{ width: 100, height: 29 }]);
     expect(read.pin).toEqual(sizes[0]!);
@@ -149,7 +142,6 @@ describe("reading a seat's pin back, strictly read-only", () => {
     const tile = tileOn(seat);
     expect(await awaitClients(seat)).toBe(1);
     expect(await eventually(() => seat.option(SEAT_PIN_WIDTH_OPTION), "100")).toBe("100");
-    // The person's layout changes: the tile pane is resized to a different size.
     tmux(tile.socket, ["resize-window", "-t", "tile:", "-x", "120", "-y", "40"]);
     await pause(300);
     const read = readSeat(seat);
@@ -255,7 +247,7 @@ describe("reading a seat's pin back, strictly read-only", () => {
 
   it("status reads every managed seat from ONE client snapshot, grouped per session", async () => {
     const first = seatOn("multi", "seat-a@rig", []);
-    // The second managed seat on the SAME server: one status read must cover both.
+    // Both managed seats on one server: one status read must cover both.
     tmux(first.socket, ["new-session", "-d", "-s", "seat-b@rig", "-e", "OPENRIG_NODE_ID=n1", "sleep 120"]);
     const second = {
       socket: first.socket, session: "seat-b@rig",
@@ -271,7 +263,6 @@ describe("reading a seat's pin back, strictly read-only", () => {
     const status = await statusOf([first, second], { countCalls: calls });
     expect(status.pins).toHaveLength(2);
     const bySession = new Map(status.pins!.map((pin) => [pin.session, pin]));
-    // Each seat's tiles are its own: no cross-session leakage in the grouping.
     expect(bySession.get("seat-a@rig")).toMatchObject({ state: "in-sync", pin: { width: 100, height: 29 }, tile: { width: 100, height: 29 }, tiles: { writable: 1, readOnly: 0 } });
     expect(bySession.get("seat-b@rig")).toMatchObject({ state: "in-sync", pin: { width: 120, height: 39 }, tile: { width: 120, height: 39 }, tiles: { writable: 1, readOnly: 0 } });
     expect(calls.get("list-windows")).toBe(1);
@@ -282,7 +273,7 @@ describe("reading a seat's pin back, strictly read-only", () => {
 
   it("status carries the pins array for a pinned seat and nothing for an unmanaged one", async () => {
     const seat = seatOn("report", "seat@rig", []);
-    // An unmanaged pinned seat on the SAME server: a pinned window the inventory doesn't own.
+    // An unmanaged pinned seat on the same server.
     tmux(seat.socket, ["new-session", "-d", "-s", "stranger@rig", "-x", "90", "-y", "30"]);
     tmux(seat.socket, ["set-option", "-w", "-t", "=stranger@rig:", "window-size", "manual"]);
     tmux(seat.socket, ["set-option", "-w", "-t", "=stranger@rig:", SEAT_PIN_WIDTH_OPTION, "90"]);
@@ -291,12 +282,12 @@ describe("reading a seat's pin back, strictly read-only", () => {
     expect(await awaitClients(seat)).toBe(1);
     expect(await eventually(() => seat.option(SEAT_PIN_WIDTH_OPTION), "100")).toBe("100");
     const before = windowSnapshot(seat);
-    const status = await statusOf([seat]); // only `seat` is in the managed inventory
+    const status = await statusOf([seat]);
     expect(status.pins).toEqual([{
       session: seat.session, window: "@1", state: "in-sync", pin: { width: 100, height: 29 },
       tile: { width: 100, height: 29 }, tiles: { writable: 1, readOnly: 0 }, focusFitted: false,
     }]);
-    expect(status.handFixed).toBe(0); // the stranger's window is not counted either
+    expect(status.handFixed).toBe(0);
     expect(windowSnapshot(seat)).toBe(before); // the whole status read leaves the window untouched
     tile.close();
   });
