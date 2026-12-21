@@ -37,7 +37,7 @@ import { CUSTODY_VERIFIED_PREFIX } from "../domain/queue-stuck-sweep.js";
 import { LOCAL_CREATE_ORIGIN_DIGEST, RECEIPT_MATCH_UNCHECKED_NOTE, ackStagedPulls, acceptPulledItem, attributeToEntry, decidePush, erasedFromSender, getStagedPull, itemOrigin, knownMovedItem, possibleMatchesUnderId, pushReceiptKind, seatItemProven, originUncheckedMessage, holdsReceiptUnder, listStagedPulls, newLocalQitemId, pullPayloadDigest, byIdWriteTarget, recordItemOrigin, linkRepliesToPushedItem, recordPushReceipt, rowCameFromAnotherHost, samePushDecision, senderLocalItem, type PushDecision, type PushSender, QUEUE_PULL_PROTOCOL, resolvePulledReference, stagePull, type PullAck, type StagedPullItem, type StagedPullPayload, type StagedPullState } from "../domain/queue-pull.js";
 import { eligibleQueueBindings, loadLearnedHostBindings } from "../domain/hosts/learned-host-bindings.js";
 import { NetworkBindingError, NetworkBindingStore, type NetworkBinding } from "../domain/network/network-bindings.js";
-import { originateNetworkRequest } from "../domain/network/network-requests.js";
+import { networkRequestRecordedAs, originateNetworkRequest } from "../domain/network/network-requests.js";
 import type { HubConnect } from "../domain/network/hub-client.js";
 import { OPENRIG_HOME } from "../openrig-compat.js";
 import { getSelfHostId, resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
@@ -1620,16 +1620,54 @@ export function queueRoutes(opts: {
       if (local.length > 0) {
         return c.json({ error: "network_create_options", message: `Work sent through the network carries its body, summary and id only, so ${local.join(", ")} can't go with it. Nothing was sent; leave them out.` }, 400);
       }
+      // #3269: a retry keeps its identity across a change of delivery mode, so an id already staged here for a pull receiver
+      // isn't also sent through the network, as it isn't also pushed or made a queue row. It's checked again where the
+      // request is recorded: a retry can be staged while the peer lookup waits on the hub. The request records its id without
+      // surrounding spaces, so a stage under that id counts as well as one under the id as given.
+      const stagedForPull = (): QueueRepositoryError | null => {
+        // Only a string id is trimmed: any other value meets the request's own id check, as before.
+        const ids = typeof createId === "string" ? [createId, createId.trim()] : createId ? [createId] : [];
+        const staged = ids.find((id) => id && getStagedPull(getRepo(c).db, id));
+        return staged ? new QueueRepositoryError("qitem_id_reuse",
+          `qitem ${staged} is staged on this host for a pull receiver, so it isn't also sent through the network. Nothing was sent.`, { qitemId: staged })
+          : null;
+      };
+      { const staged = stagedForPull(); if (staged) return errorResponse(c, staged); }
+      // The runtime-switch custody check above, made again where the request is recorded: a switch that commits while the hub's
+      // peer lookup waits holds this create as it would have at the start, and nothing is recorded.
+      let custodyHeld: Response | null = null;
       try {
         const deps = { db: getRepo(c).db, queueRepo: getRepo(c), bindings: new NetworkBindingStore(getRepo(c).db, networkHome(c)), home: networkHome(c), connect: networkConnect(c) };
         const result = await originateNetworkRequest(deps, networkRow.binding, {
           peer: networkRow.address, requestId: createId ?? newQitemId(), body: body.body, summary: body.summary,
           caller: { sourceSession, ...recorded },
+          beforeRecord: () => {
+            const staged = stagedForPull();
+            if (staged) throw staged;
+            custodyHeld = switchCustody(c, sourceSession);
+            if (custodyHeld) throw new Error("held by a runtime switch");
+          },
         });
-        const routeWords = body.returnRoute !== undefined ? { returnRouteNotCarried: "This work went to the network as a request, which carries no return route; the requester reads its answer on the request item." } : {};
-        return c.json({ ...result, network: { bindingId: networkRow.binding.id, networkId: networkRow.network, address: networkRow.address }, ...routeWords }, 201);
+        const routeWords = body.returnRoute !== undefined ? { returnRouteNotCarried: "A network request carries no return route; the requester reads its answer on the request item." } : {};
+        // A priority, tier, tags or lineage given with it aren't carried either. Nothing is refused for them: the answer
+        // names them in words that hold for any result, and the result's own message says whether the request was sent.
+        // The CLI's default priority (routine) is no choice, and a conversation's key tag goes with its return route,
+        // which the words above name, so neither is listed.
+        const tags = Array.isArray(body.tags) ? body.tags.filter((tag) => typeof tag === "string" && !isConversationKeyTag(tag)) : [];
+        const notCarried = [
+          ...(body.priority !== undefined && body.priority !== null && body.priority !== "routine" ? [`priority ${String(body.priority)}`] : []),
+          ...(body.tier !== undefined && body.tier !== null ? [`tier ${String(body.tier)}`] : []),
+          ...(tags.length > 0 ? [`tags ${tags.join(", ")}`] : []),
+          ...(Array.isArray(body.chainOfRecord) && body.chainOfRecord.length > 0 ? [`chainOfRecord ${body.chainOfRecord.map(String).join(", ")}`] : []),
+        ];
+        const optionWords = notCarried.length > 0
+          ? { optionsNotCarried: `Network requests carry only their body, summary and id, so these options aren't carried: ${notCarried.join("; ")}.` } : {};
+        return c.json({ ...result, network: { bindingId: networkRow.binding.id, networkId: networkRow.network, address: networkRow.address }, ...routeWords, ...optionWords }, 201);
       } catch (error) {
+        if (custodyHeld) return custodyHeld;
         if (error instanceof NetworkBindingError) return c.json({ error: error.code, message: error.message }, error.status);
+        // The check above, made again where the request was recorded, refused it: the same answer, and nothing was recorded.
+        if (error instanceof QueueRepositoryError && error.code === "qitem_id_reuse") return errorResponse(c, error);
         throw error;
       }
     }
@@ -1664,8 +1702,22 @@ export function queueRoutes(opts: {
       // (or qitem_id_reuse for another host), even if the entry no longer receives by pull, so it's never also pushed.
       // The push path needs no queue repository of its own: without one, nothing can have been staged here.
       const stagingRepo = c.get("queueRepo" as never) as QueueRepository | undefined;
+      // The same identity the other way round: an id already sent through the network as a request from here (recorded
+      // without surrounding spaces) isn't also pushed or staged once its location is a host here. The hub holds that
+      // request under an id of its own, so the receiving daemon couldn't tell the two apart. An unreadable record decides
+      // nothing, as before. A named limit: a push that came first records nothing here, so a retry that moves onto the network
+      // after a lost or timed-out push, or after a routing change, isn't caught. Its remedy is the original destination and id.
+      let networked: string | null = null;
+      try { networked = typeof createId === "string" && stagingRepo ? networkRequestRecordedAs(stagingRepo.db, createId) : null; } catch { networked = null; }
+      if (networked) {
+        return errorResponse(c, new QueueRepositoryError("qitem_id_reuse",
+          `qitem ${networked} is already recorded here as a network request, so it isn't also sent to host '${body.hostId}'. Nothing was sent.`, { qitemId: networked }));
+      }
+      // The receiver and the forward read the registry the network routing above read, so the host chosen there is the
+      // one written to, even if hosts.yaml is replaced meanwhile.
+      const routed = withOneRegistryRead(c);
       const alreadyStaged = createId && stagingRepo ? getStagedPull(stagingRepo.db, createId) : null;
-      const pullReceiver = pullReceiverFor(c, body.hostId) ?? (alreadyStaged ? stagedRetryReceiver(c, body.hostId) ?? `unknown:${body.hostId}` : null);
+      const pullReceiver = pullReceiverFor(routed, body.hostId) ?? (alreadyStaged ? stagedRetryReceiver(routed, body.hostId) ?? `unknown:${body.hostId}` : null);
       if (pullReceiver) {
         // A park (blockedOn, wakeAfterSeconds) isn't carried by pull yet: refused before anything is staged, never dropped.
         if (parkRequested) {
@@ -1696,7 +1748,7 @@ export function queueRoutes(opts: {
       }
       // #3018: relay this daemon's resolved sender (relayedSenderHeaders), so the host that keeps the
       // record writes a relayed actor instead of falling back to a bare body claim.
-      const fwd = await forwardQueueWrite(c, body.hostId, "/api/queue/create", forwardBody, true);
+      const fwd = await forwardQueueWrite(routed, body.hostId, "/api/queue/create", forwardBody, true);
       if (!fwd.ok) return fwd.response;
       const skippedScope = skippedCreateScopeAdvisory(body.tags);
       const payload = fwd.payload;

@@ -253,6 +253,57 @@ describe("openrig-core plugin — skills (HG-2.1 skill content per agentskills.i
     }
   });
 
+  it("ends a shipped Markdown address at a heading indented up to three spaces, like the core reader", () => {
+    const root = fs.mkdtempSync(nodePath.join(fs.realpathSync("/tmp"), "openrig-loader-indent-"));
+    const script = nodePath.join(PLUGIN_ROOT, "skills", "loading-addressable-markdown", "scripts", "resolve-markdown.mjs");
+    const text = "## Ship\nKeep.\n  ## Archive\nOld.\n    ## Code\nStill archive.\n";
+    try {
+      fs.writeFileSync(nodePath.join(root, "guide.md"), text);
+      for (const slug of ["ship", "archive"]) {
+        const result = spawnSync(process.execPath, [script, "--root", root, `guide.md#${slug}`], { encoding: "utf8" });
+        expect(result.status, result.stderr).toBe(0);
+        expect(result.stdout).toBe(resolveAddress(text, [slug]).text);
+      }
+      const code = spawnSync(process.execPath, [script, "--root", root, "guide.md#code"], { encoding: "utf8" });
+      expect(code.status).toBe(1);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps an indented heading inside an HTML comment out of a shipped Markdown address, like the core reader", () => {
+    const root = fs.mkdtempSync(nodePath.join(fs.realpathSync("/tmp"), "openrig-loader-comment-"));
+    const script = nodePath.join(PLUGIN_ROOT, "skills", "loading-addressable-markdown", "scripts", "resolve-markdown.mjs");
+    const text = "## Ship\n<!--\n  ## Archive\n-->\nKeep.\n";
+    try {
+      fs.writeFileSync(nodePath.join(root, "guide.md"), text);
+      const ship = spawnSync(process.execPath, [script, "--root", root, "guide.md#ship"], { encoding: "utf8" });
+      expect(ship.status, ship.stderr).toBe(0);
+      expect(ship.stdout).toBe(text);
+      expect(ship.stdout).toBe(resolveAddress(text, ["ship"]).text);
+      const archive = spawnSync(process.execPath, [script, "--root", root, "guide.md#archive"], { encoding: "utf8" });
+      expect(archive.status).toBe(1);
+      expect(archive.stderr).toContain("matches no header");
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("reads a shipped Markdown heading line with a long whitespace run in linear time", () => {
+    const root = fs.mkdtempSync(nodePath.join(fs.realpathSync("/tmp"), "openrig-loader-spaces-"));
+    const script = nodePath.join(PLUGIN_ROOT, "skills", "loading-addressable-markdown", "scripts", "resolve-markdown.mjs");
+    const text = `## Ship\nKeep.\n  ## ${" ".repeat(200_000)}\n`;
+    try {
+      fs.writeFileSync(nodePath.join(root, "guide.md"), text);
+      const result = spawnSync(process.execPath, [script, "--root", root, "guide.md#ship"], { encoding: "utf8", timeout: 10_000 });
+      expect(result.error).toBeUndefined();
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toBe(text);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("keeps the addressable-Markdown resolver importable with a non-path argv[1]", () => {
     const scriptUrl = pathToFileURL(nodePath.join(
       PLUGIN_ROOT,

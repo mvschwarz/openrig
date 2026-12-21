@@ -14,7 +14,7 @@ import { RigRepository } from "../src/domain/rig-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { NetworkBindingStore } from "../src/domain/network/network-bindings.js";
-import { HubError, type HubConnect, type HubItem } from "../src/domain/network/hub-client.js";
+import { HubError, type HubConnect, type HubItem, type HubSession } from "../src/domain/network/hub-client.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
 import type { HostRegistry } from "../src/domain/hosts/hosts-registry-reader.js";
@@ -81,6 +81,10 @@ describe("the queue write route and the network address", () => {
   let registryFailure: { ok: false; error: string; missing?: true } | null;
   let learned: Record<string, { hostId: string; observedUrl?: string; conflict?: { hostId: string } }>;
   let forwarded: string[];
+  /** A hosts.yaml that replaces `registry` once the next read has been answered, as another process rewriting it would. */
+  let replacedAfterRead: HostRegistry | null;
+  /** The route reads the database too, for the runtime-switch custody check. */
+  let routeReadsDb: boolean;
 
   beforeEach(() => {
     setSelfHostId(SELF);
@@ -100,6 +104,8 @@ describe("the queue write route and the network address", () => {
     learned = { laptop: { hostId: LAPTOP_ID, observedUrl: LAPTOP_URL } };
     registryFailure = null;
     forwarded = [];
+    replacedAfterRead = null;
+    routeReadsDb = false;
   });
   afterEach(() => {
     setSelfHostId(null);
@@ -115,7 +121,12 @@ describe("the queue write route and the network address", () => {
       set("eventBus", bus);
       set("networkHome", home);
       set("networkHubConnect", hub.connect);
-      set("hostRegistryLoader", () => registryFailure ?? { ok: true, registry });
+      if (routeReadsDb) set("db", db);
+      set("hostRegistryLoader", () => {
+        const read = registryFailure ?? { ok: true as const, registry };
+        if (replacedAfterRead) { registry = replacedAfterRead; replacedAfterRead = null; }
+        return read;
+      });
       set("hostBindingsLoader", () => ({ version: 1, bindings: learned }));
       // A registered host's daemon: it stores the forwarded create and answers with its row.
       set("remoteFetchImpl", (async (url: string | URL | Request) => {
@@ -137,6 +148,11 @@ describe("the queue write route and the network address", () => {
   const create = (fields: Record<string, unknown>, sender = SENDER) =>
     post("/create", { destinationSession: "sam@team", body: "Review the release notes", nudge: false, ...("hostId" in fields ? { hostExplicit: false } : {}), ...fields }, sender);
   const items = () => (db.prepare("SELECT count(*) AS n FROM queue_items").get() as { n: number }).n;
+  /** The hub with some of its answers changed for one test; the rest are fakeHub's. */
+  const hubAnswers = (change: (session: HubSession) => Partial<HubSession>) => {
+    const original = hub.connect;
+    hub.connect = async (...args) => { const session = await original(...args); return { ...session, ...change(session) }; };
+  };
   /** Work in hand for the sender: in progress, as a handoff would find it. */
   const work = async () => {
     const item = await repo.create({ sourceSession: OTHER_SEAT, destinationSession: SENDER, body: "Work in hand", nudge: false });
@@ -370,10 +386,217 @@ describe("the queue write route and the network address", () => {
     // Red before: refused 400 network_create_options for returnRoute (which MCP adds on its own), and nothing was sent.
     expect(res.status).toBe(201);
     expect(await res.json()).toMatchObject({ localQitemId: "req-route", state: "sent", network: { bindingId: own.id, address: PEER },
-      returnRouteNotCarried: "This work went to the network as a request, which carries no return route; the requester reads its answer on the request item." });
+      returnRouteNotCarried: "A network request carries no return route; the requester reads its answer on the request item." });
     expect(hub.creates).toHaveLength(1);
     // Not stored on the local item either: the row has no return route at all.
     expect(repo.getById("req-route")?.returnRoute ?? null).toBeNull();
+  });
+
+  // A create staged here for a host that receives by pull keeps its id after that host's registration is removed, when the
+  // same address goes to the network instead: a retry with the id is never also sent there.
+  it("a retry of a create staged for a pull receiver whose registration is gone isn't also sent through the network", async () => {
+    connect(SENDER);
+    registry = { hosts: [], pullReceivers: [{ id: "box", hostId: ELSEWHERE, queue_delivery: "pull" }] };
+    const staged = await create({ hostId: ELSEWHERE, qitemId: "req-staged" });
+    expect(staged.status).toBe(202);
+    registry = { hosts: [], pullReceivers: [] };
+    const retried = await create({ hostId: ELSEWHERE, qitemId: "req-staged" });
+    // Red before: 201, a network request under the staged id, so one id had two deliveries waiting.
+    expect(retried.status).toBe(409);
+    expect(await retried.json()).toMatchObject({ error: "qitem_id_reuse", qitemId: "req-staged" });
+    expect(db.prepare("SELECT count(*) AS n FROM network_requests").get()).toEqual({ n: 0 });
+    expect(hub.creates).toEqual([]);
+  });
+
+  // The same identity the other way round: a create first sent through the network keeps its id once its location becomes
+  // a host here. The hub holds the request under an id of its own, so the host's daemon couldn't tell a push from it.
+  const BOX_URL = "http://box.example:7433";
+  const ID_CASES = [
+    ["the same id", "req-net-first", "req-net-first"],
+    ["an id with surrounding spaces, sent as given both times", "  req-net-padded  ", "  req-net-padded  "],
+  ] as const;
+
+  it.each(ID_CASES)("a retry of a create sent through the network isn't also pushed once its location is a registered host: %s", async (_case, firstId, retryId) => {
+    connect(SENDER);
+    expect((await create({ hostId: ELSEWHERE, qitemId: firstId })).status).toBe(201);
+    registry = { hosts: [...registry.hosts, { id: "box", transport: "http", url: BOX_URL, hostId: ELSEWHERE }] };
+    const retried = await create({ hostId: ELSEWHERE, qitemId: retryId });
+    // Red before: 201, forwarded to the box's daemon, so the hub and the box each held the work.
+    expect(retried.status).toBe(409);
+    expect(await retried.json()).toMatchObject({ error: "qitem_id_reuse", qitemId: firstId.trim() });
+    expect(forwarded).toEqual([]);
+    expect(hub.creates).toHaveLength(1);
+  });
+
+  it.each(ID_CASES)("a retry of a create sent through the network isn't also staged once its location receives by pull: %s", async (_case, firstId, retryId) => {
+    connect(SENDER);
+    expect((await create({ hostId: ELSEWHERE, qitemId: firstId })).status).toBe(201);
+    registry = { hosts: [], pullReceivers: [{ id: "box", hostId: ELSEWHERE, queue_delivery: "pull" }] };
+    const retried = await create({ hostId: ELSEWHERE, qitemId: retryId });
+    // Red before: 202, staged for the box under the id the hub already holds (the padded one under its spaces).
+    expect(retried.status).toBe(409);
+    expect(await retried.json()).toMatchObject({ error: "qitem_id_reuse", qitemId: firstId.trim() });
+    expect(db.prepare("SELECT count(*) AS n FROM queue_pull_staged").get()).toEqual({ n: 0 });
+    expect(hub.creates).toHaveLength(1);
+  });
+
+  it("a create first pushed to a host keeps that path: nothing is recorded for the network", async () => {
+    connect(SENDER);
+    registry = { hosts: [...registry.hosts, { id: "box", transport: "http", url: BOX_URL, hostId: ELSEWHERE }] };
+    expect((await create({ hostId: ELSEWHERE, qitemId: "req-push-first" })).status).toBe(201);
+    expect((await create({ hostId: ELSEWHERE, qitemId: "req-push-first" })).status).toBe(201);
+    expect(forwarded).toEqual([`${BOX_URL}/api/queue/create`, `${BOX_URL}/api/queue/create`]);
+    expect(db.prepare("SELECT count(*) AS n FROM network_requests").get()).toEqual({ n: 0 });
+  });
+
+  // The host the routing chose is the one written to: hosts.yaml replaced after that read can't move the write.
+  it("a create goes to the host the routing chose even if hosts.yaml gains a conflicting entry before the forward", async () => {
+    connect(SENDER);
+    registry = { hosts: [...registry.hosts, { id: "box", transport: "http", url: BOX_URL, hostId: ELSEWHERE }] };
+    replacedAfterRead = { hosts: [...registry.hosts, { id: ELSEWHERE, transport: "http", url: "http://other.example:7433" }] };
+    const res = await create({ hostId: ELSEWHERE });
+    // Red before: the forward read hosts.yaml again and resolved the location to the new entry, other.example.
+    expect(res.status).toBe(201);
+    expect(forwarded).toEqual([`${BOX_URL}/api/queue/create`]);
+    expect(hub.creates).toEqual([]);
+  });
+
+  // A runtime switch that commits while the hub's peer lookup waits holds the network create as it would have at the start:
+  // the custody check is made again where the request is recorded, and nothing is recorded or sent.
+  it("a seat's runtime switch that commits during the peer lookup holds the network create where it's recorded", async () => {
+    connect(SENDER);
+    routeReadsDb = true;
+    const node = (db.prepare("SELECT node_id FROM sessions WHERE session_name = ?").get(SENDER) as { node_id: string }).node_id;
+    hubAnswers((session) => ({ team: async () => {
+      db.prepare(`INSERT INTO seat_runtime_switches (id, node_id, canonical_session, staging_session, predecessor_pane, successor_pane,
+        predecessor_generation, successor_generation, from_runtime, to_runtime, phase, reason, plan_json, deadline_at, committed_at)
+        VALUES ('sw1', ?, ?, 'openrig-switch-sw1', '%0', '%5', 'gen-before', 'gen-after', 'codex', 'claude-code', 'finished', 'limit', '{}',
+        '2026-10-24T03:00:00Z', '2026-10-24T02:01:00.000Z')`).run(node, SENDER);
+      return session.team();
+    } }));
+    const res = await app().request("/api/queue/create", { method: "POST",
+      headers: { "Content-Type": "application/json", "X-OpenRig-Session": SENDER, "X-OpenRig-Occupant-Generation": "gen-before" },
+      body: JSON.stringify({ destinationSession: "sam@team", hostId: ELSEWHERE, hostExplicit: false, qitemId: "req-custody", body: "Review the release notes", nudge: false }) });
+    // Red before this change: 201, the request recorded as the retired occupant's and sent.
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ code: "occupant_retired_by_switch" });
+    expect(db.prepare("SELECT count(*) AS n FROM network_requests").get()).toEqual({ n: 0 });
+    expect(hub.creates).toEqual([]);
+  });
+
+  // The same retry staged for a pull receiver while a network create still waits on the hub's peer lookup: the create is
+  // checked again where its request is recorded, so the id keeps the one delivery that was staged.
+  it("a same-id create staged for a pull receiver while a network create waits on the peer lookup: the stage stays, and nothing goes to the network", async () => {
+    connect(SENDER);
+    let atLookup!: () => void, resume!: () => void;
+    const reached = new Promise<void>((resolve) => { atLookup = resolve; });
+    const held = new Promise<void>((resolve) => { resume = resolve; });
+    hubAnswers((session) => ({ team: async () => { atLookup(); await held; return session.team(); } }));
+    const first = create({ hostId: ELSEWHERE, qitemId: "req-overlap" });
+    await reached;
+    registry = { hosts: [], pullReceivers: [{ id: "box", hostId: ELSEWHERE, queue_delivery: "pull" }] };
+    const staged = await create({ hostId: ELSEWHERE, qitemId: "req-overlap" });
+    expect(staged.status).toBe(202);
+    resume();
+    const res = await first;
+    // Red before: 201, a network request recorded and created on the hub under the id just staged for the pull receiver.
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ error: "qitem_id_reuse", qitemId: "req-overlap" });
+    expect(db.prepare("SELECT count(*) AS n FROM queue_pull_staged WHERE qitem_id = 'req-overlap'").get()).toEqual({ n: 1 });
+    expect(db.prepare("SELECT count(*) AS n FROM network_requests").get()).toEqual({ n: 0 });
+    expect(items()).toBe(0);
+    expect(hub.creates).toEqual([]);
+  });
+
+  // The network request records its id without surrounding spaces, so a retry that adds them is the same id as the stage.
+  it.each([
+    ["an id with surrounding spaces, staged without them", "req-padded", "  req-padded  "],
+    ["the same padded id, staged as given", "  req-padded-as-given  ", "  req-padded-as-given  "],
+  ])("a retry of a staged create isn't also sent through the network: %s", async (_case, stagedId, retryId) => {
+    connect(SENDER);
+    registry = { hosts: [], pullReceivers: [{ id: "box", hostId: ELSEWHERE, queue_delivery: "pull" }] };
+    expect((await create({ hostId: ELSEWHERE, qitemId: stagedId })).status).toBe(202);
+    registry = { hosts: [], pullReceivers: [] };
+    const retried = await create({ hostId: ELSEWHERE, qitemId: retryId });
+    // Red before, for the first: 201, a network request recorded as req-padded beside the stage under that id.
+    expect(retried.status).toBe(409);
+    expect(await retried.json()).toMatchObject({ error: "qitem_id_reuse" });
+    expect(db.prepare("SELECT count(*) AS n FROM queue_pull_staged WHERE qitem_id = ?").get(stagedId)).toEqual({ n: 1 });
+    expect(db.prepare("SELECT count(*) AS n FROM network_requests").get()).toEqual({ n: 0 });
+    expect(items()).toBe(0);
+    expect(hub.creates).toEqual([]);
+  });
+
+  it("a stage made during the peer lookup holds against a network create whose id has surrounding spaces", async () => {
+    connect(SENDER);
+    let atLookup!: () => void, resume!: () => void;
+    const reached = new Promise<void>((resolve) => { atLookup = resolve; });
+    const held = new Promise<void>((resolve) => { resume = resolve; });
+    hubAnswers((session) => ({ team: async () => { atLookup(); await held; return session.team(); } }));
+    const first = create({ hostId: ELSEWHERE, qitemId: "  req-overlap-padded  " });
+    await reached;
+    registry = { hosts: [], pullReceivers: [{ id: "box", hostId: ELSEWHERE, queue_delivery: "pull" }] };
+    expect((await create({ hostId: ELSEWHERE, qitemId: "req-overlap-padded" })).status).toBe(202);
+    resume();
+    const res = await first;
+    // Red before: 201, a network request recorded and created on the hub as req-overlap-padded, the id just staged.
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ error: "qitem_id_reuse", qitemId: "req-overlap-padded" });
+    expect(db.prepare("SELECT count(*) AS n FROM queue_pull_staged WHERE qitem_id = 'req-overlap-padded'").get()).toEqual({ n: 1 });
+    expect(db.prepare("SELECT count(*) AS n FROM network_requests").get()).toEqual({ n: 0 });
+    expect(items()).toBe(0);
+    expect(hub.creates).toEqual([]);
+  });
+
+  it("a numeric id on a network create gets the request's own id answer, as before", async () => {
+    connect(SENDER);
+    const res = await create({ hostId: ELSEWHERE, qitemId: 42 });
+    // Red before: the staged check trimmed it and threw, a 500.
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error: "invalid_request_id" });
+    expect(db.prepare("SELECT count(*) AS n FROM network_requests").get()).toEqual({ n: 0 });
+    expect(hub.creates).toEqual([]);
+  });
+
+  it("a new request whose id has surrounding spaces is still sent, recorded under the id without them", async () => {
+    const own = connect(SENDER);
+    const res = await create({ hostId: ELSEWHERE, qitemId: "  req-new-padded  " });
+    expect(res.status).toBe(201);
+    expect(await res.json()).toMatchObject({ localQitemId: "req-new-padded", state: "sent", network: { bindingId: own.id, address: PEER } });
+    expect(hub.creates).toHaveLength(1);
+  });
+
+  // A priority, tier, tags or lineage given with work for the network aren't sent: a network request carries its body,
+  // summary and id. The work is delivered, and the answer names what wasn't carried; nothing is refused for them.
+  it("a create with a priority, tier and tags still goes to the network, and its answer names what wasn't carried", async () => {
+    connect(SENDER);
+    const res = await create({ hostId: ELSEWHERE, qitemId: "req-opts", priority: "critical", tier: "deep", tags: ["mission:m1"] });
+    expect(res.status).toBe(201);
+    // Red before: no optionsNotCarried; the three were dropped without a word.
+    expect(await res.json()).toMatchObject({ localQitemId: "req-opts", state: "sent",
+      optionsNotCarried: "Network requests carry only their body, summary and id, so these options aren't carried: priority critical; tier deep; tags mission:m1." });
+    expect(hub.creates).toHaveLength(1);
+    // The CLI's default priority (routine) is no choice, so nothing is said for it.
+    const plain = await create({ hostId: ELSEWHERE, qitemId: "req-default", priority: "routine" });
+    expect(plain.status).toBe(201);
+    expect(await plain.json()).not.toHaveProperty("optionsNotCarried");
+    expect(hub.creates).toHaveLength(2);
+  });
+
+  // Those words hold for any result: one the hub refused, or one whose outcome isn't known, isn't said to have gone anywhere.
+  it.each([
+    ["refused", new HubError("refused", "No agent holds that connection on this network, so nothing was written.", "destination_not_found")],
+    ["unknown", new HubError("unavailable", "The hub couldn't be reached: connection reset")],
+  ])("a create with a priority whose result is %s: the words about it don't say it went to the network", async (state, failure) => {
+    connect(SENDER);
+    hubAnswers(() => ({ create: async () => { throw failure; } }));
+    const res = await create({ hostId: ELSEWHERE, qitemId: `req-opts-${state}`, priority: "critical" });
+    expect(res.status).toBe(201);
+    const answer = await res.json() as { state: string; optionsNotCarried?: string };
+    expect(answer.state).toBe(state);
+    // Red before: "This work went to the network as a request, ...", beside a result that says it was refused or unknown.
+    expect(answer.optionsNotCarried).toBe("Network requests carry only their body, summary and id, so these options aren't carried: priority critical.");
+    expect(answer.optionsNotCarried).not.toContain("went to the network");
   });
 
   describe("a location that matches a registered host only by its alias", () => {

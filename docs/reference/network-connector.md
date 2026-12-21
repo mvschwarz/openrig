@@ -317,6 +317,14 @@ agent that takes the address later never receives it:
   that id only if the hub answers that it has none. If the hub can't answer, the outcome stays unknown and a later try
   asks again. The same id with a different request is refused
   (`request_id_reused`), and so is an id that already names another local item.
+- **A limit in 0.8.2: a create pushed to one of your hosts first.** A push records nothing here for the network. So when
+  a push's answer was lost or timed out, or the destination's routing changed so that a retry with the same id goes
+  through the network instead (for example, after the host's entry was removed), the network request can be a second
+  delivery of the same work. When a push's outcome is unknown, check the original destination for that request before
+  sending again, keeping the original id. If that host can match the recorded sender and id, the same create can return
+  the item it already holds. Without that match, a resend may create another item under a new id, reported as a possible
+  duplicate. A retry can also be refused, including when the earlier work was erased or the create must keep its id.
+  Don't switch the route or use a new id to resolve the uncertainty.
 - **The request is recorded here first,** as a local queue item from the seat to OpenRig, parked on the hub item
   (`external:network-request/<hub item>`). It's addressed to OpenRig rather than the seat, so the seat owes nothing on it
   and isn't reminded about it while it waits. Find it with `rig queue list --mine`.
@@ -351,8 +359,19 @@ A request recorded before 0.8.2 has no pinned recipient. OpenRig reads its hub i
 never creates it again from its old peer name:
 - **Found:** the connection the hub item names is pinned, and the request carries on.
 - **Can't be read:** its outcome is unknown, and it's checked again by the same id.
-- **Not found, and never confirmed:** it's held, with words saying how to send it again to a named address
-  (`rig network request <binding> <pod-seat@rig@location> --id <request-id> --body-file <file>`).
+- **Not found, and never confirmed:** no confirmation was recorded and the hub has no item under the saved id. That
+  doesn't prove nobody received it, but its recipient can't be confirmed, so it's held and never sent again from here.
+  Its words say what works:
+  - **Send the work as a new, separate request,** with a new id, to a current full address:
+    `rig network request <binding> <pod-seat@rig@location> --id <new-request-id> --body-file <file>`. Retries of that
+    request keep its new id. The held request's own id doesn't send it: with another address it's refused
+    (`request_id_reused`), and with the old name it's read again and stays held.
+  - **That doesn't release a wait on the held request.** To retire it here, record it as replaced:
+    `rig queue update <request-id> --state canceled --closure-reason superseded --closure-target <new-request-id>`. It
+    keeps its history, names the replacement, and isn't marked answered. A wait blocked on its item is woken, as for any
+    local cancellation, and nothing on the network is canceled. A manual wait on an id read as a gate or a person (one
+    starting `fold:`, `auth:` or `external:`, or a person address; see the manual wait below) isn't woken by it: check
+    such a wait with `rig queue show` and release it yourself.
 - **Not found, but confirmed earlier:** its confirmation and saved id are kept, and it's checked again. It's never
   called unsent.
 

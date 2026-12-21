@@ -169,7 +169,8 @@ function canonicalEntryId(
   const entries = [...registry.hosts, ...(registry.reverseHosts ?? [])];
   return entries.find((h) => h.id === location && (h.hostId ?? learned[h.id]?.hostId) === location)?.id
     ?? entries.find((h) => h.hostId === location)?.id
-    ?? entries.find((h) => learned[h.id]?.hostId === location)?.id;
+    // A learned id counts only for an entry that declares none: a declared hostId is the machine's id, as in the first step.
+    ?? entries.find((h) => h.hostId === undefined && learned[h.id]?.hostId === location)?.id;
 }
 
 export async function resolveCrossHostTarget(

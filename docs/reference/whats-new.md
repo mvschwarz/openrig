@@ -1,3 +1,75 @@
+# What changed in OpenRig 0.8.1
+
+OpenRig 0.8.1 is a patch that finishes what 0.8.0 started. Herdr in the browser stays available on macOS, Studio opens Codex sessions, Home becomes ready on the page you already have open, and you can answer more permission requests in your own words from Needs you.
+
+## Before you upgrade
+
+Upgrading from 0.7.x? Read [0.8.0's Before you upgrade](https://github.com/mvschwarz/openrig/releases/tag/v0.8.0) first: it covers Studio starting with the daemon, the classic UI's new address, and becoming the person OpenRig asks. 0.8.1 adds no database migrations.
+
+A Studio workspace on 0.8.0 upgrades in place and keeps its settings, data, apps, team and conversation.
+
+## What gets better
+
+**Herdr in the browser stays available on macOS.** On macOS, a process group whose members have exited but haven't been cleaned up yet answers "permission denied" when it's signalled. Studio read that as a stop it couldn't confirm, so Herdr in the browser could stay off until you restarted OpenRig. Studio now waits for such a group to finish, up to its usual 5 seconds, both when it signals the group and while it checks that it's gone. This fixes 0.8.0's known issue "Herdr in the browser on macOS". The same repair applies when Studio shuts down or restarts its web page. ([#5133](https://github.com/mvschwarz/openrig/pull/5133))
+
+**Codex sessions in Studio.** The session viewer opens Codex sessions as well as Claude ones.
+- It shows the person's messages and Codex's replies, and names Codex as the speaker.
+- It keeps your words beside any context Codex added.
+- It reads the session's folder from the session's own records.
+
+([#5134](https://github.com/mvschwarz/openrig/pull/5134))
+
+**Home's Ask goes to your Advisor.** Home's Ask box, its Conversation link and its example asks go to the kernel's Advisor when it's listed and isn't offline, and otherwise to your team's lead. The Welcome page still talks to the lead.
+
+**Home becomes ready on the page you have open.**
+- While your agents are still starting, Home says "Starting your team, about a minute per agent." When the lead is ready, the Ask box appears on the same page, with anything you'd typed kept. You don't need to reload.
+- Home calls the team ready only when Core says it is: on the kernel, when every kernel agent is ready; for another lead, when its seat reports ready.
+- If Home can't read the team's state for a while, it keeps what it showed, says "Checking on your team…", and keeps checking, instead of saying there's no team lead. If the team couldn't start, Home says so.
+- If an agent is down or needs attention, Home shows the Ask box without calling the team ready. The Agents page shows that agent's state.
+- Work shows "Your Operator is starting" only on an empty first look.
+- The Agents page no longer asks you to sign in while you're signed in and the lead is still starting.
+
+**An agent out of usage says so.**
+- When a provider's usage limit stops an agent, its card and its own page say why it stopped and when it resumes, in your local time. When no time is known, they say "when its usage resets", and once the reset has passed, that its usage has reset. The note clears when the agent resumes, including on another machine's agent page.
+- A permission prompt waiting on that agent keeps its card beside the limit.
+
+**More permission answers in Needs you.** When a Claude Code agent's permission request is sent to a conversation you have with an agent, you can now answer it in your own words, beyond its options or a plain yes or no. Before, that route refused those words.
+- Your words go to the agent in that conversation, which judges the request. That may be a different agent from the one asking for permission.
+- Your own words don't allow or deny the request by themselves. One of its options, or a plain yes or no, still answers it directly.
+- Requests that already went to the Operator to judge keep that route, and the card now names who received your words.
+- If the card says "Answer in its terminal", answer in the terminal. Codex permission requests still need the terminal.
+- If the request is answered in its terminal first, your card says so, and a later decision isn't recorded as applied.
+
+**Your words show on an agent's question.** When you answer an agent's ordinary question from Needs you in your own words, its card shows your words and names the agent they went to.
+
+**Missions keep their ID.** `rig scope mission create` also writes the mission's ID into `mission.yaml` as `metadata.id`, beside its name, and its advice names both files where the ID is edited.
+
+## Behaviour that changed
+- **Words on a permission request sent to a conversation:** on a Claude Code agent's permission request sent to a conversation, words beyond its options or a plain yes or no are no longer refused. They go to the agent in that conversation to judge (see above). Option picks and a plain yes or no are unchanged.
+- **Home's Ask** goes to the kernel's Advisor when it's listed and not offline, where 0.8.0 sent it to the lead.
+
+## Known issues
+- **Codex agents can fail to resume (added December 20, 2026).** With Codex 0.178.0 or 0.179.0, OpenRig can fail to resume a saved Codex conversation, including after a restart or restore, with `Cannot confirm --add-dir in the current workspace before resuming.` This compatibility issue also affects earlier OpenRig releases; upgrading to 0.8.1 does not fix it. Follow [#5016](https://github.com/mvschwarz/openrig/issues/5016) for updates on a fix.
+- **An agent can stay marked "at a prompt" after you refuse the prompt in its terminal.** If you refuse a permission prompt in the agent's terminal while that prompt's card is open in Needs you, OpenRig can go on showing the agent as waiting at a prompt for several minutes. During that time Needs you shows a card for a prompt that has already ended, and `rig send` to that agent is refused. An answer given on that card then is withdrawn and not sent. 0.8.0 behaves the same way. We're working on a fix for a later patch.
+- **Requests through a proxy can fail under load on Node 22.24.0.** When OpenRig's command-line client reaches the daemon over HTTPS through a proxy, such as one an agent's sandbox supplies, a request can occasionally fail with "socket hang up" before it's sent. Node 22.24.0 added a check that stops a request when its connection already has data waiting. OpenRig's proxy connection hands the request over before the secure handshake has finished, so on a busy machine the daemon's handshake reply can arrive first and trip that check. Node's own report of the same check ([nodejs/node#68144](https://github.com/nodejs/node/issues/68144)) also lists 24.24.0 and 26.15.0. 0.8.0 has the same behaviour, and a fix is planned for a later patch.
+- **Answering a Codex seat's permission prompt from Needs you isn't supported.** The prompt shows in Needs you, but you answer it in the agent's terminal.
+- **A Codex seat whose config names a permission profile:** when OpenRig launches a Codex seat with `-s workspace-write` and the seat's `config.toml` sets `default_permissions`, Codex applies `-s workspace-write` instead of that named profile. OpenRig keeps the profile's choice to turn network access off, but the rest of the profile doesn't apply to the seat. This is an existing limit, unchanged in 0.8.1. ([#4748](https://github.com/mvschwarz/openrig/issues/4748))
+- **Smaller issues we'll fix in a later patch:**
+  - If an answer in your own words is retried while Core can't return the prompt's card, the receipt can name the agent that asked instead of the conversation's agent.
+  - On another machine's agent page that stays open, the status label and its "as of" line can lag until you reload, and a change from a usage limit to a needed sign-in shows no sign-in line until you reload.
+  - If one of Home's first reads is slow, the lead's line can stay blank until that read finishes, up to about 30 seconds, before "Checking on your team…" appears.
+  - If you answer while the "Your replies" count is still loading for the first time, the count can stay one behind until you reload.
+  - Once a project becomes a mission, its "See the session" link isn't shown.
+  - Once your team has posts in the Press, Home's general Ask box isn't shown; each post has its own "Ask … about this" link.
+- **Release testing:** these were checked in code and automated tests, not on a real machine: Home staying on the same page across a restart of the team's kernel, the usage-limit note (no test account actually ran out of usage), the receipts for a retried answer, and how a Codex reply looks in the session viewer. On macOS, the Herdr helper's stop and restart paths that testing reached showed no regression. The exact situation the fix handles didn't occur, so the fix itself is checked in code, and the browser view wasn't checked. The setup prompt pasted into Claude Code was walked on an earlier 0.8.1 build that was already installed, skipping the prompt's install step. On the final package, the Mac setup commands were run by hand rather than pasted. The prompt is unchanged, but the package it installs changed. macOS testing used macOS 26.7.2.
+- **Carried from 0.8.0:** every 0.8.0 known issue except "Herdr in the browser on macOS", which this release fixes. See the [0.8.0 notes](https://github.com/mvschwarz/openrig/releases/tag/v0.8.0).
+
+## For the agent doing the upgrade
+
+Use the same steps as for [0.8.0](https://github.com/mvschwarz/openrig/releases/tag/v0.8.0) (stop, back up the database and its `-wal` file, install, start, or the systemd and launchd steps), with `@openrig/cli@0.8.1` and the backup named `before-0.8.1`. The bundled `openrig` plugin is 0.8.1, and `openrig-core` stays 0.1.64.
+
+---
+
 # What changed in OpenRig 0.8.0
 
 OpenRig 0.8.0 comes with Studio, a web page on your own computer, and turns it on. Start OpenRig and `rig daemon start` prints Studio's address. There you see your agents and open any one of them, answer what they need from you in Needs you, follow their work in Work, and read the Press, the posts your team writes about its day. Give the Operator, OpenRig's own agent, a goal once and OpenRig's agents record it as a mission, which Work shows as your intent, the plan and what was delivered. New Claude Code teams start in Auto mode, a seat stopped at a permission prompt now waits on you instead of counting as stalled work, and a busy daemon does less work on a large database. Many of the other changes come from people using OpenRig, among them a long run of native Windows work. Before you upgrade, note that the web UI is now on by default, that the older web UI moves to its own address on this computer, and the nine database migrations.
