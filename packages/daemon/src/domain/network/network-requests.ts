@@ -16,6 +16,7 @@ import { NetworkBindingError, readNetworkCredential, type NetworkBinding, type N
 import { connectMcpHub, HubError, teamMembers, type HubConnect, type HubItem, type HubSession, type HubTeam } from "./hub-client.js";
 import type { NetworkWait } from "../queue-waiting.js";
 import { networkContinuationBlocker } from "./network-continuation-blocker.js";
+import { closeEndedNetworkInstructions } from "./network-instructions.js";
 
 export interface NetworkRequestDeps {
   db: Database.Database;
@@ -1017,9 +1018,12 @@ export async function reconcileNetworkRequests(deps: NetworkRequestDeps, binding
 }
 
 /** A binding that ended, or waits for its owner's Reconnect: each open request sent through it says once, on its local item,
- *  that its answer can't be read here, and what picks it up (bindingEnded). The requests stay open. It never throws:
- *  it runs while the connector records the revoke. A note that can't be written is skipped and the others go on. */
+ *  that its answer can't be read here, and what picks it up (bindingEnded). The requests stay open. One that ended also
+ *  closes its seat's open standing instructions for the connection (network-instructions.ts). It never throws: it runs
+ *  while the connector records the revoke. A note or close that can't be written is logged and the others go on. */
 export function noteEndedBindingRequests(deps: Pick<NetworkRequestDeps, "db" | "queueRepo">, binding: NetworkBinding, log?: (line: string) => void): void {
+  const unclosed = closeEndedNetworkInstructions(deps, binding);
+  if (unclosed) log?.(`network ${binding.id}: ${unclosed}`);
   let open: RequestRow[];
   try {
     open = deps.db.prepare("SELECT * FROM network_requests WHERE binding_id = ? AND settled_at IS NULL").all(binding.id) as RequestRow[];

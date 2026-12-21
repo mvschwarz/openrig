@@ -3,7 +3,10 @@ import { shellQuote } from "../adapters/shell-quote.js";
 import { claudePostureFlag, codexPostureArg } from "../adapters/yolo-mode.js";
 import { operationalLaunchArg } from "../adapters/kernel-authority.js";
 import { claudeMcpArgs, type ClaudeMcp } from "./claude-mcp.js";
-import { codexMemberLaunch, type CodexMemberPermissions } from "./codex-member-permissions.js";
+import { codexMemberEnvelope, codexMemberLaunch, type CodexMemberPermissions } from "./codex-member-permissions.js";
+import { codexResumeEnvelopeArgs } from "./codex-rebuild-permissions.js";
+import { CODEX_NETWORK_DEFAULT_OVERRIDE, codexNetworkDefaultApplies } from "./codex-network-default.js";
+import { codexResumeKeepsSavedRoots } from "./codex-version.js";
 import {
   observeCodexSandbox,
   type AppliedLaunchObservation,
@@ -156,7 +159,22 @@ export function buildCodexResumeDisplay(
   const choice = permissions ? codexMemberLaunch(permissions) : undefined;
   // Derive displayed flags from the same three inputs adapters/codex-resume.ts uses (the member's permission choice,
   // envelope or filesystem; resolved posture with an empty env so ambient OPENRIG_YOLO never leaks; and operationalLaunchArg).
-  const posture = choice ? profileArg + choice.args : codexPostureArg(profileArg, {}, effectivePosture);
+  // A workspace-write envelope prints the resume form of the Codex version the seat's last managed launch recorded, as the
+  // managed resume picks its form from its own version (#5016). On Codex 0.178.0 and later an envelope with no writable
+  // roots of its own leaves writable_roots out, as the managed resume does, so running the printed command keeps the
+  // conversation's saved folders instead of replacing them; an older Codex gets writable_roots=[], so it doesn't take that
+  // key from its configuration. With no recorded version the 0.178.0-and-later form is printed, and the recovery notes say
+  // so (codexResumeDisplayNotes).
+  const recordedVersion = input.recordedLaunch?.codexVersion;
+  const keepsSavedRoots = recordedVersion === undefined || codexResumeKeepsSavedRoots(recordedVersion);
+  const envelopeArgs = permissions && !("filesystem" in permissions) && permissions.sandbox === "workspace-write" && keepsSavedRoots
+    ? codexResumeEnvelopeArgs(codexMemberEnvelope(permissions)) : choice?.args;
+  const posture = choice ? profileArg + envelopeArgs : codexPostureArg(profileArg, {}, effectivePosture);
+  // The plain floor's network choice is made at launch from Codex's own configuration (codexNetworkDefaultArg), so the
+  // printed command repeats the choice the seat's last managed launch recorded, including a decision against it. With
+  // none recorded it adds nothing, and the recovery notes say so.
+  const networkArg = !choice && input.recordedLaunch?.networkOverride === true && codexNetworkDefaultApplies(observeCodexSandbox(posture))
+    ? ` -c ${shellQuote(CODEX_NETWORK_DEFAULT_OVERRIDE)}` : "";
   const postureArg = posture + operationalLaunchArg(
     "codex",
     choice
@@ -167,7 +185,7 @@ export function buildCodexResumeDisplay(
           nonInterruptive: input.nonInterruptive,
           launchPosture: effectivePosture,
         },
-  );
+  ) + networkArg;
   const daemonOptOut = (input.codexDaemonOptOut ?? input.recordedLaunch?.daemonOptOut) === true;
   const command = buildCodexResumeCore(
     resumeToken,
@@ -284,6 +302,32 @@ export function buildCodexResumeDisplay(
     status: isSameSandboxUnrecordedApproval ? "recorded_uncertain" : "recorded_difference",
     label: composeCodexResumeLabel(`launched with ${recordedFlags}; a resume now uses ${currentFlags}`, hasLaunchWrapper),
   };
+}
+
+export const CODEX_NETWORK_CHOICE_NOT_RECORDED = "Not recorded whether this seat's last managed launch added "
+  + "-c sandbox_workspace_write.network_access=true, so this command leaves network access to Codex's configuration, which "
+  + "may keep it off; without it, rig in the seat can't reach the OpenRig daemon. The managed launch adds it only when "
+  + "Codex's configuration sets no network choice and no managed requirement could restrict it; then add it right after "
+  + "-s workspace-write, as the managed launch does.";
+
+export const CODEX_RESUME_VERSION_NOT_RECORDED = "Not recorded which Codex version this seat last launched with, so this "
+  + "command has the form Codex 0.178.0 and later take: it leaves writable_roots out, so Codex restores the folders the "
+  + "conversation saved. With an older Codex, add -c 'sandbox_workspace_write.writable_roots=[]', as the managed resume "
+  + "does there; without it, that Codex takes writable_roots from its configuration.";
+
+/** What the printed Codex resume command can't repeat because the seat's last managed launch didn't record it (#5016),
+ *  for the notes beside the command: the plain floor's network choice, and the Codex version that decides the
+ *  writable_roots form of a workspace-write envelope with no writable roots of its own. A recorded fact gives no note. */
+export function codexResumeDisplayNotes(input: CodexResumeDisplayInput = {}): string[] {
+  const permissions = input.codexPermissions;
+  if (!permissions) {
+    const profileArg = input.codexConfigProfile ? ` -p ${shellQuote(input.codexConfigProfile)}` : "";
+    const plainFloor = codexNetworkDefaultApplies(observeCodexSandbox(codexPostureArg(profileArg, {}, input.resolvedPosture ?? "floor")));
+    return plainFloor && input.recordedLaunch?.networkOverride === undefined ? [CODEX_NETWORK_CHOICE_NOT_RECORDED] : [];
+  }
+  const rootsFormDiffers = !("filesystem" in permissions) && permissions.sandbox === "workspace-write"
+    && !permissions.writable_roots?.length;
+  return rootsFormDiffers && input.recordedLaunch?.codexVersion === undefined ? [CODEX_RESUME_VERSION_NOT_RECORDED] : [];
 }
 
 export function buildNativeResumeDisplay(

@@ -200,7 +200,8 @@ function searchHitWords(i, words) {
   if (i.asker && (check(i.asker.name) || check(i.asker.address))) return true;
   if (i.from && (check(i.from.name) || check(i.from.address))) return true;
   if (i.assignee && (check(i.assignee.name) || check(i.assignee.address))) return true;
-  if (check(i.network?.from) || check(i.machineName) || check(i.ask?.detail) || check(i.body)) return true;
+  if (check(i.network?.from) || check(i.network?.fromAddress)) return true;
+  if (check(i.machineName) || check(i.ask?.detail) || check(i.body)) return true;
   const qs = i.ask?.questions;
   if (qs) {
     for (const x of qs) {

@@ -62,7 +62,7 @@ test("facets matches cross-filter semantics with duplicate alsoIn, duplicate str
       title: "Network ping",
       workstream: "unreg",
       createdAt: new Date(NOW - 5 * 3600_000).toISOString(),
-      network: { from: "Slack" },
+      network: { from: "Slack", fromAddress: "advisor-lead@kernel@cloud1" },
       ask: { intent: "decision", questions: [] },
     },
   ];
@@ -83,6 +83,9 @@ test("facets matches cross-filter semantics with duplicate alsoIn, duplicate str
   for (const f of cases) {
     assert.deepEqual(facets(items, f, { streams }, NOW), referenceFacets(items, f, { streams }, NOW), JSON.stringify(f));
   }
+
+  const addressMatches = facets(items, { q: "ping advisor-lead@kernel@cloud1" }, { streams }, NOW);
+  assert.deepEqual(addressMatches.all, { kind: 1, stream: 1, from: 1 });
 });
 
 test("searchHit matches single-word and multi-word queries across separate fields and short-circuits cleanly", () => {
@@ -92,7 +95,7 @@ test("searchHit matches single-word and multi-word queries across separate field
     asker: { name: "Nora", address: "nora@reef" },
     from: { name: "Lead", address: "lead@harbor" },
     assignee: { name: "Maya", address: "maya@external" },
-    network: { from: "Signal" },
+    network: { from: "Signal", fromAddress: "advisor-lead@kernel@cloud1" },
     machineName: "mini-west",
     ask: {
       detail: "Rollout window tonight",
@@ -111,6 +114,7 @@ test("searchHit matches single-word and multi-word queries across separate field
     "nora",
     "maya@external",
     "signal",
+    "ADVISOR-LEAD@KERNEL@CLOUD1",
     "mini-west",
     "switchover",
     "ops-0042 nora signal switchover nominal",

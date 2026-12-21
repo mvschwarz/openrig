@@ -123,7 +123,7 @@ export function personCard(p, ctx) {
       p.you ? PWORDS.youMark(p.name) : p.name}</b>${sub ? html`<span class="or-person-sub">${sub}</span>` : nothing}</div>${p.role ? html`<span class="or-chip or-person-role">${p.role}</span>` : nothing}</div>${
     p.locations.length ? html`<div class="or-person-row"><span class="or-person-lab">${PWORDS.locations}</span><div class="or-person-chips">${p.locations.map((l) => html`<a class="or-chip" href=${agentsLink({ scope: scopeKey.loc(l.key) })}>${
       trusted(`<span class="or-person-ic" aria-hidden="true">${icon(locIcon(l), { size: 13 })}</span>`)}${[l.name, l.sub, l.count !== null ? String(l.count) : ""].filter(Boolean).join(" · ")}</a>`)}</div></div>` : nothing}${
-    shown.length ? html`<div class="or-person-row"><span class="or-person-lab">${PWORDS.agents}</span><div class="or-person-chips">${shown.map((a) => html`<a class="or-chip" href=${ctx.href({ agent: a.id })}>${mark(a.app)}${a.name}</a>`)}${
+    shown.length ? html`<div class="or-person-row"><span class="or-person-lab">${PWORDS.agents}</span><div class="or-person-chips">${shown.map((a) => html`<a class="or-chip" href=${ctx.href({ agent: a.id })} title=${a.address || nothing} data-agent-address=${a.address || nothing}>${mark(a.app)}${a.name}</a>`)}${
       more > 0 ? html`<span class="or-person-more">${PWORDS.more(more)}</span>` : nothing}</div></div>` : nothing}</article>`;
 }
 

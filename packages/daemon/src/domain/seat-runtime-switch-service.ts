@@ -546,7 +546,7 @@ export class SeatRuntimeSwitchService {
     const plainScreen = await tmux.capturePaneScreen(ctx.predecessorPane).catch(() => null);
     const screen = plainScreen === null ? null : screenWithoutPromptSuggestion(plainScreen,
       await tmux.capturePaneScreen(ctx.predecessorPane, { escapeSequences: true }).catch(() => null));
-    const recap = this.deps.predecessorRecapResolver?.({ nodeId: node.id, runtime: node.runtime, sessionName });
+    const recap = await this.deps.predecessorRecapResolver?.({ nodeId: node.id, runtime: node.runtime, sessionName });
     // Recap directories follow the bound canonical session member, which may differ from the logical ID.
     const authored = this.deps.authoredRecapResolver?.(sessionName);
     const id = ulid();

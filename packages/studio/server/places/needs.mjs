@@ -690,7 +690,7 @@ const projectBases = new Map();   // project id -> { at, answer }
 export async function handle(req, res, args) {
   const { path, viewer, daemon, json, readBody, cfg } = normalize(args);
   const tReq = Date.now();   // what building the request context costs (a cold agentsOf reads /api/rigs), shown as ctx;dur
-  const c = await requestContext({ viewer, daemon, cfg, netName: args?.netName });
+  const c = await requestContext({ viewer, daemon, cfg, netName: args?.netName, netAddress: args?.netAddress });
   const ctxMs = Date.now() - tReq;
   const sub = path.replace(/^\/+/, "");
 

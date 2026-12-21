@@ -4,6 +4,7 @@
 // stays missing (null) and the page says so in words.
 
 import { proposalOf } from "./decision-record.mjs";
+import { shownAddress } from "../../../web/places/agents/address.mjs";
 
 export const STATE_WORDS = Object.freeze({
   pending: "Waiting to start", "in-progress": "In progress", blocked: "Blocked", done: "Done", "handed-off": "Delegated",
@@ -200,8 +201,17 @@ export function networkTitle(title, who = {}, connection = null) {
   let fromId = null; try { fromId = typeof who.netId === "function" ? who.netId(m[1], c) : null; } catch { fromId = null; }
   // With no task text Core writes "From <hub seat> via network hub" (no colon): it reads as a network request, never the address.
   // A person's address in the task text reads as this viewer's words too.
+  const fromAddress = addressOf(m[1], c, who);
   return { title: namePeople(redactHub(m[2]?.trim() || ""), who) || "A network request", from,
-    ...(typeof fromId === "string" && /^[A-Za-z0-9_-]{1,80}$/.test(fromId) ? { fromId } : {}) };
+    ...(typeof fromId === "string" && /^[A-Za-z0-9_-]{1,80}$/.test(fromId) ? { fromId } : {}), ...(fromAddress ? { fromAddress } : {}) };
+}
+// A network agent's address beside its name (a page shows it muted, or in the name's tooltip): with the row's connection, where that
+// agent is now (who.netAddress, the host's lookup), or none when the network doesn't list it now (the address the row recorded may be
+// another agent's since); a row with no connection, the address it recorded. Never the flat <slug>@n-<id>.
+function addressOf(recorded, connection, who) {
+  if (!connection) return shownAddress(recorded);
+  let now = null; try { now = typeof who.netAddress === "function" ? who.netAddress(recorded, connection) : null; } catch { now = null; }
+  return shownAddress(now);
 }
 // An agent's network address (<pod-seat>@<rig>@<location>, or with the network's id as a fourth part to leave it) reaches no page whole,
 // in any title or body, on any row: a successor handed on without a new body copies Core's header too. Core's connector header line
@@ -261,8 +271,9 @@ export function networkToTitle(title, who = {}, connection = null) {
   const listed = typeof name === "string" && name.trim() && !/@|\bcus-/.test(name) && !/^unnamed agent$/i.test(name.trim()) ? name.trim() : null;
   // The agent's id in the network module (who.netId), so the page can name the machine it runs on when its name is shared.
   let toId = null; try { toId = typeof who.netId === "function" ? who.netId(m[1], c) : null; } catch { toId = null; }
+  const toAddress = addressOf(m[1], c, who);
   return { title: namePeople(redactHub(m[2]?.trim() || ""), who) || "A network request", to: listed ?? addressName(m[1]),
-    ...(typeof toId === "string" && /^[A-Za-z0-9_-]{1,80}$/.test(toId) ? { toId } : {}) };
+    ...(typeof toId === "string" && /^[A-Za-z0-9_-]{1,80}$/.test(toId) ? { toId } : {}), ...(toAddress ? { toAddress } : {}) };
 }
 export const scrubOutboundBody = (s) => (typeof s === "string" ? redactHub(s.replace(OUT_HEAD, "").replace(OUT_FOOT, "")).trim() : s);
 /** A row's summary as any page may show it: a connector row's task (or "A network request"), else the summary with hub addresses redacted. */
@@ -393,7 +404,8 @@ export function toItem(row, { who = {}, refs = () => null, layer = () => "curren
     id: row.qitemId,
     title: title ? cutWords(title, 160) : null,
     ...(permission ? { permission } : {}),
-    ...(net ? { network: { from: net.from, ...(net.fromId ? { fromId: net.fromId } : {}) } } : out ? { network: { from: null, to: out.to, ...(out.toId ? { toId: out.toId } : {}) } } : {}),
+    ...(net ? { network: { from: net.from, ...(net.fromId ? { fromId: net.fromId } : {}), ...(net.fromAddress ? { fromAddress: net.fromAddress } : {}) } }
+      : out ? { network: { from: null, to: out.to, ...(out.toId ? { toId: out.toId } : {}), ...(out.toAddress ? { toAddress: out.toAddress } : {}) } } : {}),
     body: typeof row.body === "string" ? permissionLines(out ? scrubOutboundBody(row.body) : scrubHubBody(fromHub ? dropConnectorFooter(row.body, row.qitemId) : row.body)) : null,
     // The item's evidence (Core's evidenceRef: a file path or a link), shown as a link into Files when it resolves.
     evidence: typeof row.evidenceRef === "string" && row.evidenceRef.trim() ? row.evidenceRef.trim().slice(0, 500) : null,

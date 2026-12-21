@@ -7,6 +7,7 @@ import { html, nothing, repeat } from "../../shell/tpl.mjs";
 import { blockerOf, blockerLabel, keyWords } from "./blocker.mjs";
 import { lastUpdated, byNewest } from "../../shell/times.mjs";
 import { stepHtml } from "./step.mjs";
+import { nameWithAddress } from "../agents/address-view.mjs";   // a network agent: its name, its address in the tooltip
 
 export const glyph = { mission: "⚑", slice: "◔", item: "▢" };
 export const gi = (k) => html`<span class="gi" aria-hidden="true">${glyph[k] ?? ""}</span>`;
@@ -88,6 +89,9 @@ const openrigActor = (actor, provenance) => provenance == null && (typeof actor 
 // A network request's title is its task; under it, who sent it, by the network agent's name when the network read knows it.
 // A request this Studio sent through Core's binding (network.to): who it went to, never the relay.
 export const netFromWords = (n) => (n && "to" in n ? `Sent to ${n.to || "a network agent"} through the network` : n?.from ? `From ${n.from} via the network` : "From the network");
+/** The same words drawn on a page: From -> To keep the agent's name, with its address in the name's tooltip. @param {any} n */
+export const netFromHtml = (n) => (n && "to" in n ? html`Sent to ${nameWithAddress(n.to || "a network agent", n.toAddress)} through the network`
+  : n?.from ? html`From ${nameWithAddress(n.from, n.fromAddress)} via the network` : netFromWords(n));
 export function actorWords(actor, provenance, via = null) {
   if (openrigActor(actor, provenance)) return "OpenRig";
   // An answer the server proved came through Core's Slack gateway (recordedViaSlack: the answer's own Slack
@@ -237,7 +241,7 @@ export function table(rows, ctx, { selected = "", empty = "Nothing here." } = {}
     const next = q.nextItem ? byId.get(q.nextItem) : null;   // nextItem is set only on a handed-on item (either of Core's shapes)
     return next?.slice ? html`<span class="sub" style="display:inline">${WHERE_WORDS.continued} </span>${sliceHtml(next.slice)}` : html`<span class="sub" style="display:inline">${WHERE_WORDS.none}</span>`; };
   const who = (q) => whoCell(q, byId);
-  const tr = (q) => html`<tr data-item="${q.id}" class="${selected === q.id ? "sel" : ""}"><td><a class="row" style="gap:8px;flex-wrap:nowrap;align-items:flex-start" href="${ctx.href({ item: q.id })}">${gi("item")}<span><b style="font-weight:500">${q.title ? titleHtml(q.title) : "(no summary)"}</b>${q.tour ? html` ${tourChip(q)}` : ""}${q.reference ? html` ${refc(q.reference)}` : ""}${q.from?.kind === "person" ? html`<span class="sub">from ${whoWords(q.from)}</span>` : ""}${q.network ? html`<span class="sub">${netFromWords(q.network)}</span>` : ""}${lu(q, "show-p")}</span></a></td>${[
+  const tr = (q) => html`<tr data-item="${q.id}" class="${selected === q.id ? "sel" : ""}"><td><a class="row" style="gap:8px;flex-wrap:nowrap;align-items:flex-start" href="${ctx.href({ item: q.id })}">${gi("item")}<span><b style="font-weight:500">${q.title ? titleHtml(q.title) : "(no summary)"}</b>${q.tour ? html` ${tourChip(q)}` : ""}${q.reference ? html` ${refc(q.reference)}` : ""}${q.from?.kind === "person" ? html`<span class="sub">from ${whoWords(q.from)}</span>` : ""}${q.network ? html`<span class="sub">${netFromHtml(q.network)}</span>` : ""}${lu(q, "show-p")}</span></a></td>${[
     html`<td>${stateChip(q)}${stepHtml(q)}${q.blockedOn ? ((b) => html`<span class="sub">on ${b?.kind === "item" ? "another item" : b?.words ? keyWords(String(b.words).trim()) : blockerLabel(b?.kind)}</span>`)(blockerOf(q.blockedOn)) : ""}</td>`,
     // A handed-on row reads as history: its plain (Done-like) 'Handed on' chip, and Who is where it went.
     html`<td class="hide-p">${who(q)}</td>`,

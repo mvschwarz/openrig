@@ -29,6 +29,10 @@ import { NetworkBindingStore, readNetworkCredential, type NetworkBinding } from 
 import { networkLocalItemId, runNetworkBindingPass, type NetworkConnectorDeps, type NetworkPassResult } from "../../daemon/src/domain/network/network-connector.js";
 import { hubFailure, type HubConnect } from "../../daemon/src/domain/network/hub-client.js";
 import { networkHubRequestId, networkRequestBlocker, originateNetworkRequest } from "../../daemon/src/domain/network/network-requests.js";
+import { NETWORK_INSTRUCTIONS_TAG } from "../../daemon/src/domain/network/network-instructions.js";
+
+/** The seat's local work: every item but the standing instructions OpenRig gives a connected seat (network-instructions.ts). */
+const workOf = (repo: Pick<QueueRepository, "list">, limit: number) => repo.list({ limit }).filter((i) => !(i.tags ?? []).includes(NETWORK_INSTRUCTIONS_TAG));
 
 const FIXTURES = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "network-hub");
 /** The participant's bearer, given to the binding; the fixtures name it <TOKEN>. */
@@ -239,11 +243,17 @@ describe("the network connector against a recorded hub", () => {
     const result = await pass(1);
     expect(result.error).toBeUndefined();
     expect(result).toMatchObject({ taken: 0, pickupsSent: 0, resultsSent: 0, unknown: 0 });
-    expect(localRepo.list({ limit: 50 })).toHaveLength(0);
+    expect(workOf(localRepo, 50)).toHaveLength(0);
     expect(bindings.get(binding.id)).toMatchObject({ state: "active", lastError: null });
     expect(bindings.get(binding.id)!.lastContactAt).not.toBeNull();
     // Made with a hub URL, it learned its participant's ids from rig_team, on the same binding.
     expect(bindings.get(binding.id)).toMatchObject({ id: binding.id, hubSeat: PARTICIPANT, connectionId: CONNECTION, networkId: NETWORK });
+    // With its ids, the seat has its standing instructions from OpenRig. This hub's tool list offers no rig_policy, so
+    // nothing more was asked of it (every request matched a recorded one), and the notice says the guidance isn't there.
+    const notices = localRepo.list({ limit: 50 }).filter((i) => (i.tags ?? []).includes(NETWORK_INSTRUCTIONS_TAG));
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toMatchObject({ sourceSession: "daemon@kernel", destinationSession: "dev-impl@lab", state: "pending" });
+    expect(notices[0]!.body).toContain("This network's hub doesn't give its owner's guidance for sharing outside it, so it isn't here.");
   });
 
   it("inbound-loop: the participant's item is taken locally, its pickup and result go back, and the hub item closes", async () => {
@@ -251,7 +261,7 @@ describe("the network connector against a recorded hub", () => {
     const first = await pass(1);
     expect(first.error).toBeUndefined();
     expect(first).toMatchObject({ taken: 1, pickupsSent: 0, resultsSent: 0 });
-    const [local] = localRepo.list({ limit: 50 });
+    const [local] = workOf(localRepo, 50);
     expect(local).toMatchObject({ sourceSession: "daemon@kernel", destinationSession: "dev-impl@lab", summary: `From ${LEAD} via network hub: Summarize the notes`, state: "pending" });
     expect(local!.body!.split("\n")[0]).toBe(`From ${LEAD} through the network hub ${served.url}, as ${PARTICIPANT} (hub item qitem-hub-1).`);
     // Matched by its connection, under the id that connection derives.
@@ -273,7 +283,7 @@ describe("the network connector against a recorded hub", () => {
     expect(bindings.get(binding.id)!.lastError).toBeNull();
 
     expect(await pass(3)).toMatchObject({ taken: 0, pickupsSent: 0, resultsSent: 0 });
-    expect(localRepo.list({ limit: 50 })).toHaveLength(1);
+    expect(workOf(localRepo, 50)).toHaveLength(1);
     expect(bindings.get(binding.id)).toMatchObject({ state: "active", lastError: null });
   });
 
@@ -348,7 +358,7 @@ describe("the network connector against a recorded hub", () => {
     const accepted = await pass(2);
     expect(accepted.error).toBeUndefined();
     expect(bindings.get(binding.id)).toMatchObject({ state: "active", lastError: null, connectionId: CONNECTION, networkId: NETWORK });
-    expect(localRepo.list({ limit: 50 })).toHaveLength(0);
+    expect(workOf(localRepo, 50)).toHaveLength(0);
   });
 
   it("revoked: a 401 with the hub's challenge ends the binding revoked and removes its credential", async () => {
@@ -368,7 +378,7 @@ describe("the network connector against a recorded hub", () => {
     // A full page is taken whole (each item claimed and shown for its body), then the next page is read: empty here.
     expect(result).toMatchObject({ taken: 25, pickupsSent: 0, resultsSent: 0, unknown: 0 });
     expect(bindings.get(binding.id)).toMatchObject({ state: "active", lastError: null });
-    const taken = localRepo.list({ limit: 100 });
+    const taken = workOf(localRepo, 100);
     expect(taken).toHaveLength(25);
     for (let n = 1; n <= 25; n++) {
       const item = taken.find((i) => (i.tags ?? []).includes(`network-hub-item:qitem-20261125000000-${n}`));

@@ -19,12 +19,13 @@ import { HOSTED_RIG } from "./agent-page.mjs";
 import { EWORDS } from "./everything.mjs";
 import { announceSignIn } from "./signin-banner.mjs";
 import { dayMonth, KERNEL_RIG, LWORDS, FILTERS, FILTER_WORDS, buildModel, rigsOf, podsOf, inFilter, needsLook, quietOffline, worstOf, stateCounts, rowsIn, parseScope, scopeKey, search, saysOf, agentsLink, hereSubOf, hereLocationOf, asksFrom, topologyOf } from "./locations.mjs";
+import { cardAddress } from "./address-view.mjs";   // a network agent's card: its address under the name
 import { notesAction } from "./setup-notes.mjs";   // an agent that started without its setup notes: its card's one action
 import { walkTopology, TWORDS, studioPath } from "../../kit/topology.mjs";
 import { otherMachinesAgents, hereName, addMachineView, hhmm, forgetMachines } from "./machines.mjs";
 import { incomingLinks, forgetSlot } from "./link.mjs";   // a Studio asking to link this machine: its confirm; Forget a linked one
 import { SIGNIN_CHANNEL, SIGNIN_KEY } from "./signin-banner.mjs";   // a sign-in anywhere reads the roster again
-import { networkList, noNetwork, pinsOf, kept, distinctNames, HERDR_LABEL, HERDR_TIP, HERDR_DESKTOP_TIP, HERDR_OPENED, HERDR_OPENED_SOME, HERDR_DOWN, herdrFailed } from "./index.mjs";
+import { networkList, netRowKeeper, noNetwork, pinsOf, kept, distinctNames, HERDR_LABEL, HERDR_TIP, HERDR_DESKTOP_TIP, HERDR_OPENED, HERDR_OPENED_SOME, HERDR_DOWN, herdrFailed } from "./index.mjs";
 import { reachState, shouldCheckQuietly, NOT_REACHABLE, notReachablePanel, ADDRESSES_LINE, BLOCKED, BLOCKED_PANEL, NOT_ALLOWED_PANEL, TRY_AGAIN, OPEN_TO_CHECK, OLDER_CORE } from "../../shell/reach.mjs";
 
 // ---- words ("Location", never Machines, workspace or server) --------------------------------------
@@ -276,7 +277,8 @@ export function treeTpl(model, sel, ctx, { open = {}, pins = [], query = "", lab
   };
   const seatRow = (/** @type {number} */ level, /** @type {import("./locations.mjs").Row} */ r, meta = "", spacer = true) => row(level, { key: `a:${r.id}`, toggle: spacer ? null : undefined,
     ic: treeMark(r.app), label: r.name, text: r.name, meta: r.viewOnly ? r.words : meta, dot: r.cls, href: r.viewOnly ? "" : agentHref(ctx, r.id), current: sel.agent === r.id,
-    ...(r.viewOnly ? { title: LWORDS.seenThrough } : {}) });
+    // A network agent's tooltip is its name and its address.
+    ...(r.viewOnly ? { title: LWORDS.seenThrough } : r.address ? { title: `${r.name} · ${r.address}` } : {}) });
   const found = search(model, query);
   if (found) return html`<nav class="or-tree" aria-label=${label}>${found.length ? found.map((f) => f.type === "seat" ? seatRow(0, f.row, f.loc.name, false)
     : f.type === "rig" ? row(0, { key: `s:${f.loc.key}|${f.rig}`, ic: treeIcon("rig"), label: rigName(f.rig, f.loc), text: rigName(f.rig, f.loc), meta: f.loc.name, count: f.rows.length, href: agentsLink({ scope: scopeKey.rig(f.loc.key, f.rig) }) })
@@ -368,7 +370,10 @@ export async function agentsSidebar(/** @type {HTMLElement} */ el, /** @type {an
   }
   const sel = { scope: route.in ?? "", agent: route.agent ?? "" };
   const root = tree ? rootOf(tree) : null;
-  const draw = () => { if (signal.aborted || !root) return; render(treeTpl(modelOf(ctx, d), sel, ctx, { open: keepOpen(ctx), pins: pinsOf(ctx), query: sideQuery }), root); };
+  // A network agent's page is opened by its address (net:<address>); its row is keyed by its id, which the latest list maps it to, kept
+  // for this visit once this visit's list read finds it (a rename while the page is open keeps its row marked).
+  const rowKey = netRowKeeper(sel.agent, ctx.api);
+  const draw = () => { if (signal.aborted || !root) return; render(treeTpl(modelOf(ctx, d), { ...sel, agent: rowKey() }, ctx, { open: keepOpen(ctx), pins: pinsOf(ctx), query: sideQuery }), root); };
   sideDraw = draw;
   listeners.add(draw); signal.addEventListener("abort", () => listeners.delete(draw), { once: true });
   draw();
@@ -503,7 +508,9 @@ export function cardTpl(r, /** @type {any} */ ctx, /** @type {string} */ locName
     local && r.terminal ? html`<a href=${agentHref(ctx, r.id, "term")} target="_blank" rel="noopener">${VWORDS.terminal}</a>` : nothing}${
     size === "larger" || !(local && r.terminal) && !(r.conversation || r.net) ? html`<a class="end" href=${agentHref(ctx, r.id)}>${VWORDS.open}</a>` : nothing}</div>`;
   const log = size === "larger" && r.log.length ? html`<div class="or-agent-card-log"><div class="or-agent-card-kicker">${VWORDS.lastActivity}</div>${r.log.map((x) => html`<div><time>${hhmm(x.at)}</time><span>${x.text}</span></div>`)}</div>` : nothing;
-  return html`<article class="or-agent-card ${cls}" data-agent=${r.id}><div class="or-agent-card-head">${cardMark(r.app)}<div class="or-agent-card-who"><a class="or-agent-card-name" href=${agentHref(ctx, r.id)}><span class="or-cover-text">${r.name}</span></a><div class="or-agent-card-meta">${cardMeta(r, locName)}</div>${
+  // A network agent's card is keyed by its id (data-agent net:<id>) and shows its address under the name, muted, with no label; its link
+  // carries the address (the place's href).
+  return html`<article class="or-agent-card ${cls}" data-agent=${r.id}><div class="or-agent-card-head">${cardMark(r.app)}<div class="or-agent-card-who"><a class="or-agent-card-name" href=${agentHref(ctx, r.id)}><span class="or-cover-text">${r.name}</span></a>${cardAddress(r.address)}<div class="or-agent-card-meta">${cardMeta(r, locName)}</div>${
     r.whatFor ? html`<div class="or-agent-card-for" data-what-for>${r.whatFor}</div>` : nothing}</div></div>${
     html`<div class="or-agent-card-state ${r.line || r.cls}"><span class="or-dot ${r.cls}"></span>${r.detail || r.words}</div>`}${
     // Its open ask to you, else only what the agent really said last (the latest read); with neither, no line at all (never filler words).
