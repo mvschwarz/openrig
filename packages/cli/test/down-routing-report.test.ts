@@ -264,7 +264,7 @@ describe("rig down's routing report never changes the stop", () => {
     }
   });
 
-  it("over --host: the remote daemon's report is shown, an older daemon's plain 404 says nothing, a 500 adds one note", async () => {
+  it("over --host: the remote daemon's report is shown; an older daemon's plain 404 and a 500 print nothing extra", async () => {
     const { serve } = await import("@hono/node-server");
     const { Hono } = await import("hono");
     let remoteMode: "report" | "unmounted" | "error" = "report";
@@ -276,7 +276,7 @@ describe("rig down's routing report never changes the stop", () => {
     const remote = serve({ fetch: app.fetch, hostname: "127.0.0.1", port: 0 });
     if (!remote.listening) await new Promise<void>(resolve => remote.once("listening", resolve));
     const url = `http://127.0.0.1:${(remote.address() as { port: number }).port}`;
-    const runRemote = async () => {
+    const runRemote = async (disabled = false) => {
       const stdout: string[] = [];
       const stderr: string[] = [];
       const log = vi.spyOn(console, "log").mockImplementation((...a) => { stdout.push(a.join(" ")); });
@@ -289,6 +289,7 @@ describe("rig down's routing report never changes the stop", () => {
         program.addCommand(downCommand({
           lifecycleDeps: { readFile: () => null } as never, clientFactory: (u: string) => new DaemonClient(u),
           hostRegistryLoader: () => ({ ok: true, registry: { hosts: [{ id: "h1", transport: "http", url }] } }),
+          ...(disabled ? { routingReport: false } : {}),
         } as never));
         await program.parseAsync(["down", "remote-rig", "--host", "h1"], { from: "user" });
         return { stdout, stderr, exitCode: process.exitCode };
@@ -299,10 +300,14 @@ describe("rig down's routing report never changes the stop", () => {
       }
     };
     try {
-      remoteMode = "unmounted";
-      const baseline = await runRemote();
-      // The remote daemon without the route is the same as no report at all.
+      const baseline = await runRemote(true);
       expect(baseline.stderr.some((line) => /routing|depends/i.test(line))).toBe(false);
+      // The remote daemon without the route is the same as no report at all.
+      remoteMode = "unmounted";
+      const unmounted = await runRemote();
+      expect(unmounted.stdout).toEqual(baseline.stdout);
+      expect(unmounted.stderr).toEqual(baseline.stderr);
+      expect(unmounted.exitCode).toBe(baseline.exitCode);
       remoteMode = "report";
       const shown = await runRemote();
       expect(shown.stdout).toEqual(baseline.stdout);

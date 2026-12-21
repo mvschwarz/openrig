@@ -857,7 +857,7 @@ export async function buildRoutingDependenciesCheck(deps: DoctorDeps): Promise<D
     if (answer.status === 404) throw new RoutingReportNotOffered();
     if (!answer.ok) throw new Error(answer.status ? `HTTP ${answer.status}` : "the daemon didn't answer");
     return body;
-  }, timeoutMs + 500);
+  }, timeoutMs + 500, { scope: "host" });
   if (!result.ok) {
     return { name, status: "skipped", message: result.notOffered
       ? "The daemon doesn't offer the routing report (it's older than this check)."

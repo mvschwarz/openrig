@@ -7,7 +7,7 @@ import type { StatusDeps } from "./status.js";
 import { resolveRigHandle } from "../rig-handle.js";
 import { shellQuote } from "../cross-host-executor.js";
 import { resolveIdentitySource } from "./whoami.js";
-import { RoutingReportNotOffered, showRoutingBeforeDown } from "../routing-report.js";
+import { ROUTING_REPORT_TIMEOUT_MS, RoutingReportNotOffered, showRoutingBeforeDown } from "../routing-report.js";
 
 interface DownOptions {
   delete?: boolean;
@@ -22,6 +22,8 @@ interface DownDeps extends StatusDeps {
   promptYesNo?: (question: string) => Promise<boolean>;
   /** How long the routing report may take before the stop goes on without it (tests). */
   routingReportTimeoutMs?: number;
+  /** false: don't ask for the routing report at all (tests: the baseline a failed report must match byte for byte). */
+  routingReport?: false;
 }
 
 interface OwnRigWarning {
@@ -205,9 +207,10 @@ the command warns and exits without stopping; re-run with --yes to confirm expli
             const inventory = await runRemoteHttpOp(opts.host!, "GET", `/api/rigs/${encodeURIComponent(rigIdResult.rigId)}/nodes`, undefined, deps, { timeoutMs: 2_000 });
             return inventory.ok ? inventory.data : undefined;
           });
-          await showRoutingBeforeDown(rigIdResult.rigId, async () => {
+          if (deps.routingReport !== false) await showRoutingBeforeDown(rigIdResult.rigId, async () => {
             const query = new URLSearchParams({ rigId: rigIdResult.rigId, ...(opts.delete ? { delete: "1" } : {}) });
-            const report = await runRemoteHttpOp(opts.host!, "GET", `/api/routing-dependencies?${query}`, undefined, deps, { timeoutMs: 2_000, suppressRetryLog: true });
+            const report = await runRemoteHttpOp(opts.host!, "GET", `/api/routing-dependencies?${query}`, undefined, deps,
+              { timeoutMs: deps.routingReportTimeoutMs ?? ROUTING_REPORT_TIMEOUT_MS, suppressRetryLog: true });
             // A JSON 404 reads "HTTP 404"; an older daemon's plain-text 404 reads "... unreadable response (HTTP 404).".
             if (!report.ok) {
               const why = report.error ?? "the remote host gave no reason";
@@ -288,9 +291,10 @@ the command warns and exits without stopping; re-run with --yes to confirm expli
           const inventory = await client.get<unknown>(`/api/rigs/${encodeURIComponent(rigId)}/nodes`, { timeoutMs: 2_000 });
           return inventory.status === 200 ? inventory.data : undefined;
         });
-        await showRoutingBeforeDown(rigId, async () => {
+        if (deps.routingReport !== false) await showRoutingBeforeDown(rigId, async () => {
           const query = new URLSearchParams({ rigId, ...(opts.delete ? { delete: "1" } : {}) });
-          const report = await client.get<unknown>(`/api/routing-dependencies?${query}`, { timeoutMs: 2_000, suppressRetryLog: true })
+          const report = await client.get<unknown>(`/api/routing-dependencies?${query}`,
+            { timeoutMs: deps.routingReportTimeoutMs ?? ROUTING_REPORT_TIMEOUT_MS, suppressRetryLog: true })
             .catch((error: unknown) => { throw error instanceof DaemonResponseError && error.status === 404 ? new RoutingReportNotOffered() : error; });
           if (report.status !== 200) throw report.status === 404 ? new RoutingReportNotOffered() : new Error(`HTTP ${report.status}`);
           return report.data;
