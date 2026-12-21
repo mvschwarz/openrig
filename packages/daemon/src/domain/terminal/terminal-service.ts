@@ -1,5 +1,6 @@
 import type { ScopeViewError } from "./scope-task-terminal-view.js";
 import { pinnedTileAttachArgv, tileAttachArgv } from "./tile-attach.js";
+import { pinDriftState, readSeatPin } from "./seat-pin-read.js";
 import { shellQuote } from "../../adapters/shell-quote.js";
 import { parseTmuxViewerProof, TMUX_VIEWER_PROOF_OPTION, tmuxViewerCloseArgs, TMUX_VIEWER_OPTION_SNAPSHOT, TMUX_VIEWER_KEPT } from "./tmux-viewer-guard.js";
 import type { ViewerKey, ViewerResult } from "./herdr-viewer.js";
@@ -149,8 +150,27 @@ export interface TerminalStatusResult {
   providers: ProviderStatusReport[];
   tmux?: TmuxServerSelection;
   session?: string;
+  /** Every seat window with an OpenRig pin on the daemon's tmux server, with its recorded pin's
+   *  drift state against the comparable tiles. Present only when that server could be read. */
+  pins?: SeatPinStatus[];
+  /** Windows sized by hand (manual with no pin record) on the same server: counted, never reported as drift. */
+  handFixed?: number;
   error?: string;
   code?: string;
+}
+
+/** One seat window's recorded pin and its drift against the comparable tiles attached to it
+ *  (`rig terminal status --json`). `tile` is the comparable size when there is exactly one, and
+ *  null when the state is ambiguous or unknown; `focusFitted` says a tile's focus hook currently
+ *  fits the window (its size is that tile's, legitimately). */
+export interface SeatPinStatus {
+  session: string;
+  window: string;
+  pin: { width: number; height: number };
+  tile: { width: number; height: number } | null;
+  tiles: { writable: number; readOnly: number };
+  focusFitted: boolean;
+  state: "in-sync" | "drift" | "ambiguous" | "unknown";
 }
 
 export interface OpenAllRequest {
@@ -1130,6 +1150,52 @@ export class TerminalService {
     return result;
   }
 
+  /** Every seat window with an OpenRig pin on the daemon's tmux server, with its drift state —
+   *  strictly read-only: list-sessions, one display-message and one list-clients per session.
+   *  Null when that server cannot be read. Hand-fixed windows are counted, never reported as
+   *  drift. */
+  private async readSeatPins(): Promise<{ pins: SeatPinStatus[]; handFixed: number } | null> {
+    let sessions: string[];
+    try {
+      sessions = (await this.runDaemonTmux(["list-sessions", "-F", "#{session_name}"]))
+        .split(/\r?\n/).map((name) => name.trim()).filter((name) => name !== "");
+    } catch {
+      return null;
+    }
+    let handFixed = 0;
+    const reads = await Promise.all(sessions.map(async (session) => {
+      try {
+        return await readSeatPin((args) => this.runDaemonTmux(args), session);
+      } catch {
+        return null;
+      }
+    }));
+    const pins: SeatPinStatus[] = [];
+    for (const read of reads) {
+      if (!read) continue;
+      if (read.handFixed) { handFixed += 1; continue; }
+      if (!read.pin) continue;
+      const comparable = read.tiles.filter((tile) => tile.comparable && tile.size !== null);
+      const sizes = comparable.map((tile) => tile.size!);
+      const state = pinDriftState(read.pin, sizes);
+      const one = new Set(sizes.map(({ width, height }) => `${width}x${height}`));
+      const tile = one.size === 1 ? sizes[0]! : null;
+      pins.push({
+        session: read.session,
+        window: read.window,
+        pin: read.pin,
+        tile,
+        tiles: {
+          writable: read.tiles.filter((entry) => !entry.readOnly).length,
+          readOnly: read.tiles.filter((entry) => entry.readOnly).length,
+        },
+        focusFitted: read.focusedClient !== null,
+        state,
+      });
+    }
+    return { pins, handFixed };
+  }
+
   /** Provider availability + liveness (doctor). Unknown named provider → empty report for it. */
   async status(providerName?: string, session?: string, herdrApp?: HerdrAppTarget): Promise<TerminalStatusResult> {
     const tmux = daemonTmuxServerInfo();
@@ -1158,7 +1224,8 @@ export class TerminalService {
       }
       return { name, status: await p.status(), liveness: await p.liveness() };
     }));
-    return { providers, following: this.following?.list() ?? [], ...(tmux ? { tmux } : {}) };
+    const seatPins = await this.readSeatPins();
+    return { providers, following: this.following?.list() ?? [], ...(tmux ? { tmux } : {}), ...(seatPins ? { pins: seatPins.pins, handFixed: seatPins.handFixed } : {}) };
   }
 
   /** Resolve a view argument into composer-ready members (precedence in the file header). */
