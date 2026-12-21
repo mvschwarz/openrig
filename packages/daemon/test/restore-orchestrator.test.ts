@@ -158,6 +158,7 @@ describe("RestoreOrchestrator", () => {
     freshLaunchAvailable?: RestoreOrchestratorDeps["freshLaunchAvailable"];
     harnessNotStartedNotice?: RestoreOrchestratorDeps["harnessNotStartedNotice"];
     armContinuity?: RestoreOrchestratorDeps["armContinuity"];
+    transcriptStore?: RestoreOrchestratorDeps["transcriptStore"];
   }) {
     const tmux = opts?.tmux ?? mockTmux();
     const nodeLauncher = new NodeLauncher({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: tmux });
@@ -175,6 +176,7 @@ describe("RestoreOrchestrator", () => {
       resolveClaudeFragments: opts?.resolveClaudeFragments,
       harnessNotStartedNotice: opts?.harnessNotStartedNotice,
       armContinuity: opts?.armContinuity,
+      transcriptStore: opts?.transcriptStore,
     });
   }
 
@@ -8772,10 +8774,10 @@ describe("RestoreOrchestrator", () => {
       };
     }
 
-    async function launchFromSnapshot(rigId: string, snapId: string) {
+    async function launchFromSnapshot(rigId: string, snapId: string, extra: { transcriptStore?: RestoreOrchestratorDeps["transcriptStore"] } = {}) {
       const tmux = mockTmux();
       const adapter = podResumeAdapter();
-      const result = await createOrchestrator({ tmux, listProcesses: nativeLineage("claude-code", "tok-legal") })
+      const result = await createOrchestrator({ tmux, listProcesses: nativeLineage("claude-code", "tok-legal"), ...extra })
         .launchSingleNode(rigId, "legal.sme", { snapshotId: snapId, adapters: { "claude-code": adapter as unknown as RuntimeAdapter } });
       const created = vi.mocked(tmux.createSession).mock.calls as unknown as Array<[string, string | undefined, Record<string, string> | undefined]>;
       return { result, adapter, created };
@@ -8863,11 +8865,22 @@ describe("RestoreOrchestrator", () => {
       db.prepare("INSERT INTO sessions (id, node_id, session_name, status, origin) VALUES ('other-session', ?, 'legal-reader@r99', 'running', 'launched')").run(other.id);
       db.prepare("INSERT INTO bindings (id, node_id, tmux_session, tmux_pane) VALUES ('other-binding', ?, 'legal-reader@r99', '%9')").run(other.id);
 
-      const { result, created } = await launchFromSnapshot(rigId, snapId);
-      expect(JSON.stringify(result)).toContain("conflicts with another member");
-      expect(created).toEqual([]);
-      expect(sessionRegistry.getBindingForNode(nodeId)).toBeNull();
-      expect(db.prepare("SELECT 1 FROM sessions WHERE session_name = 'legal-sme@r99'").get()).toBeUndefined();
+      // With transcripts on, the attempt writes no boundary line into the other seat's transcript, which that name now keys.
+      // Red before: "restore attempt from snapshot …" was appended to legal-reader@r99's transcript before the launch refused.
+      const { TranscriptStore } = await import("../src/domain/transcript-store.js");
+      const transcripts = fs.mkdtempSync(path.join(os.tmpdir(), "restore-kept-name-held-"));
+      try {
+        const { result, created } = await launchFromSnapshot(rigId, snapId, { transcriptStore: new TranscriptStore({ transcriptsRoot: transcripts, enabled: true }) });
+        expect(JSON.stringify(result)).toContain("conflicts with another member");
+        expect(created).toEqual([]);
+        expect(sessionRegistry.getBindingForNode(nodeId)).toBeNull();
+        expect(db.prepare("SELECT 1 FROM sessions WHERE session_name = 'legal-sme@r99'").get()).toBeUndefined();
+        const written = fs.existsSync(path.join(transcripts, "r99"))
+          ? fs.readdirSync(path.join(transcripts, "r99")).map((file) => fs.readFileSync(path.join(transcripts, "r99", file), "utf-8")).join("\n") : "";
+        expect(written).not.toContain(`restore attempt from snapshot ${snapId}`);
+      } finally {
+        fs.rmSync(transcripts, { recursive: true, force: true });
+      }
     });
 
     it.each([false, true])("binding row with empty tmux_session still warns after intentional stop %s", async stopped => {

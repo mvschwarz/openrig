@@ -225,8 +225,16 @@ async function observeSeat(c: Context, rig: RigWithRelations, node: Node) {
     // A kept name another seat now runs under is that seat's terminal, not evidence this seat is running, and a launch there
     // would conflict with it. Say so without reading the other seat's pane.
     const holder = !binding && kept ? sessions(c).resolveAddress(kept) : null;
-    if (holder && holder.nodeId !== node.id) return { state: "address_conflict", sessionName: name,
-      detail: `${holder.senderAddress} now runs under ${kept}, the name this seat last ran under, so that terminal isn't this seat's. Nothing was started; stop that seat or free the name, then retry.` };
+    if (holder && holder.nodeId !== node.id) {
+      // A fresh start doesn't use the kept name: the lifecycle launches it under the seat's own derived address, so it stays
+      // open while no terminal is there.
+      const fresh = dot > 0 && dot < node.logicalId.length - 1
+        ? deriveCanonicalSessionName(node.logicalId.slice(0, dot), node.logicalId.slice(dot + 1), rig.rig.name)
+        : deriveSessionName(rig.rig.name, node.logicalId);
+      const freshFree = (await tmux(c).probeSession(fresh)).state === "absent";
+      return { state: "address_conflict", sessionName: name, freshFree,
+        detail: `${holder.senderAddress} now runs under ${kept}, the name this seat last ran under, so that terminal isn't this seat's. Nothing was started; stop that seat or free the name, then retry${freshFree ? `, or start this seat fresh under its own address ${fresh}` : ""}.` };
+    }
     const presence = await tmux(c).probeSession(name);
     if (presence.state === "absent") return { state: "stopped", detail: "No live terminal", sessionName: name };
     if (presence.state === "transport_unavailable") return { state: "transport_unavailable",
@@ -326,7 +334,7 @@ startupRoutes.get("/:rigId", async (c) => {
     seats.push({ ...forecast, hasHistory, nodeId: node.id, runtime: node.runtime, model: node.model,
       revision: startupRevision(repo(c).db, node), observed,
       contextPending: history.some((session) => session.nodeId === node.id && dep<import("../domain/startup-orchestrator.js").StartupOrchestrator>(c, "startupOrchestrator")?.canContinueStartup(node.id, session.id)),
-      freshAllowed: available && observed.state === "stopped",
+      freshAllowed: available && (observed.state === "stopped" || ("freshFree" in observed && observed.freshFree)),
       ...(!available ? { prerequisite: `${node.runtime} is unavailable or unauthenticated. Repair it and retry; fresh history cannot repair this prerequisite.` } : {}) });
   }
   return c.json({ rigId: rig.rig.id, rigName: rig.rig.name, seats, ...(plan.warnings ? { warnings: plan.warnings } : {}) });
@@ -743,12 +751,16 @@ startupRoutes.post("/:rigId/:logicalId", async (c) => {
     if (body.revision !== startupRevision(repo(c).db, node)) return c.json({ ok: false, code: "selection_changed", message: "The seat changed since this choice was displayed. Refresh and make a new decision." }, 409);
     const observed = await observeSeat(c, rig, node);
     if (body.action === "continue") {
+      // A kept name another seat runs under is said as it is, as the other actions below say it.
+      if (observed.state === "address_conflict") return c.json({ ok: false, code: observed.state, message: observed.detail, sessionName: observed.sessionName }, 409);
       const result = await seatLifecycleService(c).continueStartup(seatRef(rig, node));
       await refreshNativeMetadata(c, rig.rig.id);
       return c.json(result, result.ok ? 200 : 409);
     }
-    // A present or unprobeable pane is never overwritten, even on explicit fresh.
-    if (observed.state !== "stopped" && !(observed.state === "transport_unavailable" && body.action !== "fresh")) return c.json({ ok: observed.state === "running", code: observed.state,
+    // A present or unprobeable pane is never overwritten, even on explicit fresh. A fresh start of a seat whose kept name another
+    // seat runs under goes on only while its own address has no terminal.
+    const freshPastConflict = body.action === "fresh" && "freshFree" in observed && observed.freshFree;
+    if (observed.state !== "stopped" && !(observed.state === "transport_unavailable" && body.action !== "fresh") && !freshPastConflict) return c.json({ ok: observed.state === "running", code: observed.state,
       message: observed.detail, sessionName: observed.sessionName }, observed.state === "running" ? 200 : 409);
     if (node.runtime === "codex" || node.runtime === "claude-code") {
       const auth = await defaultProbeRuntimes();

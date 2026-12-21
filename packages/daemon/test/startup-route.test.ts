@@ -202,9 +202,11 @@ describe("startup consent and effect boundary", () => {
       expect(resolved).toBe(node.id);
     });
   });
-  // Another seat may take a stopped seat's kept name. Its terminal is then that seat's: the review says so, and nothing is
-  // resumed, started fresh or probed there for this seat.
-  it("reports a kept name another seat now runs under as a conflict, and starts nothing there", async () => {
+  // Another seat may take a stopped seat's kept name. Its terminal is then that seat's: the review says so, the other seat's
+  // terminal is never probed for this one, and resume and continue start nothing there. A fresh start doesn't use the kept
+  // name: the lifecycle launches it under the seat's own address, so it goes on while that address has no terminal, and is
+  // refused while one is there. Red before: continue answered a generic "continuation unavailable", and fresh was refused.
+  it("reports a kept name another seat now runs under as a conflict; resume and continue start nothing, and fresh goes on at its own address", async () => {
     const { rig, node, session } = seat();
     setup.sessionRegistry.updateStatus(session.id, "exited");
     setup.sessionRegistry.clearBinding(node.id);
@@ -215,19 +217,34 @@ describe("startup consent and effect boundary", () => {
     setup.sessionRegistry.updateStatus(taken.id, "running");
     setup.sessionRegistry.updateBinding(taker.id, { tmuxSession: "reader@selected", tmuxPane: "%2" });
     const seats = (await (await setup.app.request(`/api/startup/${rig.id}`)).json()).seats;
-    expect(seats.find((entry: { nodeId: string }) => entry.nodeId === node.id)).toMatchObject({ freshAllowed: false,
-      observed: { state: "address_conflict", sessionName: "reader@selected", detail: expect.stringContaining("other-agent@selected") } });
+    expect(seats.find((entry: { nodeId: string }) => entry.nodeId === node.id)).toMatchObject({ freshAllowed: true,
+      observed: { state: "address_conflict", sessionName: "reader@selected", freshFree: true,
+        detail: expect.stringMatching(/other-agent@selected now runs under reader@selected.*start this seat fresh under its own address operator-agent@selected/) } });
+    // The review observes the other seat too, at its own name; from here only this seat's actions probe.
     vi.mocked(setup.tmuxAdapter.probeSession).mockClear();
-    const launch = vi.spyOn(SeatLifecycleService.prototype, "launchFresh");
+    const launch = vi.spyOn(SeatLifecycleService.prototype, "launchFresh")
+      .mockResolvedValue({ ok: false, code: "launch_unavailable", message: "Stopped here by the test." } as never);
+    const resumeContinuation = vi.spyOn(SeatLifecycleService.prototype, "continueStartup");
     const restore = vi.spyOn(RestoreOrchestrator.prototype, "launchSingleNode");
-    for (const action of ["resume", "fresh"]) {
+    for (const action of ["resume", "continue"]) {
       const response = await post(rig.id, startupRevision(db, node), action);
       expect(response.status).toBe(409);
-      expect(await response.json()).toMatchObject({ ok: false, code: "address_conflict" });
+      expect(await response.json()).toMatchObject({ ok: false, code: "address_conflict", message: expect.stringContaining("other-agent@selected") });
     }
-    expect(launch).not.toHaveBeenCalled();
+    expect(resumeContinuation).not.toHaveBeenCalled();
     expect(restore).not.toHaveBeenCalled();
-    expect(setup.tmuxAdapter.probeSession).not.toHaveBeenCalled();
+    await post(rig.id, startupRevision(db, node), "fresh");
+    expect(launch).toHaveBeenCalledWith(expect.objectContaining({ seatRef: "operator-agent@selected", fresh: true }));
+    expect(setup.tmuxAdapter.probeSession).not.toHaveBeenCalledWith("reader@selected");
+    // A terminal at its own address: fresh is refused, as for any present pane, and isn't offered.
+    vi.mocked(setup.tmuxAdapter.probeSession).mockImplementation(async (name: string) => ({ state: name === "operator-agent@selected" ? "present" : "absent" }) as never);
+    launch.mockClear();
+    const refused = await post(rig.id, startupRevision(db, node), "fresh");
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toMatchObject({ code: "address_conflict" });
+    expect(launch).not.toHaveBeenCalled();
+    const again = (await (await setup.app.request(`/api/startup/${rig.id}`)).json()).seats;
+    expect(again.find((entry: { nodeId: string }) => entry.nodeId === node.id)).toMatchObject({ freshAllowed: false, observed: { freshFree: false } });
   });
   describe("a seat whose pane command reads as a shell", () => {
     function shellPane(runtime: "claude-code" | "codex", proven: boolean) {

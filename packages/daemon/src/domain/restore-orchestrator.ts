@@ -23,7 +23,7 @@ import { isLaunchWrapperRuntime, readSeatLaunchWrapper } from "./launch-wrapper.
 import type { RigRepository } from "./rig-repository.js";
 import { storedPoolAdvisories } from "./seat-pool-spec.js";
 import { resolvePersistedRestorePosture } from "./permission-policy/persisted-restore-posture.js";
-import { claudeResumeRotation, type SessionRegistry } from "./session-registry.js";
+import { claudeResumeRotation, SessionAddressConflict, type SessionRegistry } from "./session-registry.js";
 import type { EventBus } from "./event-bus.js";
 import { carriesDownSeatResumeSources, type SnapshotRepository } from "./snapshot-repository.js";
 import type { SnapshotCapture } from "./snapshot-capture.js";
@@ -1327,6 +1327,17 @@ export class RestoreOrchestrator {
     return this.noticeBareShells(rigId, `${label} ${completed.seq}`, result.nodes, result.warnings);
   }
 
+  /** Whether this seat may take `sessionName`, by the launcher's own address check: false when another seat holds it. */
+  private addressIsOwn(nodeId: string, sessionName: string): boolean {
+    try {
+      this.sessionRegistry.assertAddressAvailable(nodeId, sessionName);
+      return true;
+    } catch (error) {
+      if (error instanceof SessionAddressConflict) return false;
+      throw error;
+    }
+  }
+
   /** Why a keep_alive relaunch of this seat must not happen now (#2940), read under its lifecycle lease: the latest session
    *  records a stop request (a seat stop or a rig down, pending or confirmed), or the seat no longer declares keep_alive.
    *  Null when the relaunch may go on. */
@@ -2036,7 +2047,9 @@ export class RestoreOrchestrator {
     // Write transcript boundary marker BEFORE launch (before pipe-pane attaches)
     // so the marker appears before any post-restore terminal output.
     // Uses "restore attempt" language — honest even if launch subsequently fails.
-    if (this.transcriptStore?.enabled && rig && expectedSessionName) {
+    // Only under an address this seat may take: a kept name another seat now runs under is that seat's transcript, and the
+    // launch below refuses it (address_conflict) anyway.
+    if (this.transcriptStore?.enabled && rig && expectedSessionName && this.addressIsOwn(seatNodeId, expectedSessionName)) {
       const markerOk = this.transcriptStore.writeBoundaryMarker(
         rig.rig.name,
         expectedSessionName,
