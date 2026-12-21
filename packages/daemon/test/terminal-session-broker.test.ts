@@ -1030,6 +1030,87 @@ describe("TerminalSessionBroker - per-subscriber scroll-back (OPR.0.4.0.39)", ()
     }, { timeout: 1000 });
   });
 
+  it("a slow scroll-back capture that finishes after a return to live paints nothing", async () => {
+    let releaseHistory!: () => void;
+    const historyGate = new Promise<void>((resolve) => { releaseHistory = resolve; });
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      capturePaneContent: async () => { await historyGate; return "OLD-1\nOLD-2\nOLD-3\nOLD-4"; },
+      capturePaneScreen: async () => "LIVE-SCREEN",
+    }), { pollMs: 10, rows: 3 }));
+    const a = makeSub();
+    await broker.attach(a);
+    a.received.length = 0;
+
+    const back = broker.scroll(a, 2); // its capture waits
+    await broker.scroll(a, 0); // the newer return to live
+    releaseHistory();
+    await back;
+    fs.appendFileSync(broker.pipeOutputPath!, "LIVE-BYTES");
+    await vi.waitFor(() => {
+      expect(a.received.join("")).toContain("LIVE-BYTES");
+    }, { timeout: 1000 });
+
+    const painted = a.received.join("");
+    expect(painted).toContain("LIVE-SCREEN");
+    expect(painted).not.toContain("OLD-");
+  });
+
+  it("a return to live that finishes after a newer scroll-back keeps the newer offset and paints nothing", async () => {
+    let releaseScreen!: () => void;
+    let screenStarted!: () => void;
+    const screenGate = new Promise<void>((resolve) => { releaseScreen = resolve; });
+    const screenStartedGate = new Promise<void>((resolve) => { screenStarted = resolve; });
+    let blockScreen = false;
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      capturePaneContent: async () => "OLD-1\nOLD-2\nOLD-3\nOLD-4",
+      capturePaneScreen: async () => {
+        if (blockScreen) { screenStarted(); await screenGate; }
+        return "LIVE-SCREEN";
+      },
+    }), { pollMs: 10, rows: 3 }));
+    const a = makeSub();
+    const live = makeSub();
+    await broker.attach(a);
+    await broker.attach(live);
+    await broker.scroll(a, 2);
+
+    blockScreen = true;
+    const toLive = broker.scroll(a, 0);
+    await screenStartedGate;
+    await broker.scroll(a, 1); // newer: back into history
+    a.received.length = 0;
+    releaseScreen();
+    await toLive;
+
+    // The stale return to live neither repaints the live screen over history nor rejoins the fanout.
+    expect(a.received.join("")).not.toContain("LIVE-SCREEN");
+    fs.appendFileSync(broker.pipeOutputPath!, "LIVE-BYTES");
+    await vi.waitFor(() => {
+      expect(live.received.join("")).toContain("LIVE-BYTES");
+    }, { timeout: 1000 });
+    expect(a.received.join("")).not.toContain("LIVE-BYTES");
+  });
+
+  it("clamps a very large or exponent-form offset before it reaches the capture", async () => {
+    const capturePaneContent = vi.fn(async () => "h1\nh2\nh3");
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({ capturePaneContent }), { pollMs: 10, rows: 3 }));
+    const a = makeSub();
+    await broker.attach(a);
+
+    await broker.scroll(a, 1e21);
+    await broker.scroll(a, Number.MAX_SAFE_INTEGER);
+    await broker.scroll(a, Infinity);
+    for (const [, lines] of capturePaneContent.mock.calls as unknown as [string, number][]) {
+      expect(Number.isSafeInteger(lines)).toBe(true);
+      expect(lines).toBeLessThanOrEqual(1_000_000 + 3);
+    }
+    expect(capturePaneContent).toHaveBeenCalledTimes(3);
+
+    capturePaneContent.mockClear();
+    await broker.scroll(a, Number.NaN); // not a number: treated as live, no history capture
+    expect(capturePaneContent).not.toHaveBeenCalled();
+  });
+
   it("scroll on an UNKNOWN subscriber is a no-op (never throws, sends nothing)", async () => {
     const broker = track(new TerminalSessionBroker("dev@rig", makeTmux(), { pollMs: 10, rows: 3 }));
     await broker.attach(makeSub());

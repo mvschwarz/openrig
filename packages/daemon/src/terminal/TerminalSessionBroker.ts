@@ -22,6 +22,8 @@ import { newPinHolder, readPinSizing, recordPin, releasePin, WINDOW_SIZE_PRIOR_O
 const PIPE_PANE_POLL_MS = 50;
 const MAX_OUTPUT_BUFFER = 64 * 1024;
 const DEFAULT_LIVENESS_MS = 2000;
+/** Upper bound on a viewer's scroll-back offset in lines; tmux returns no more than its history anyway. */
+const MAX_SCROLL_OFFSET = 1_000_000;
 
 /**
  * Bounded size of the broker-owned recent-output history ring (AC-5 / FR-4).
@@ -187,6 +189,9 @@ export class TerminalSessionBroker {
   // the pane (capture-pane), so every viewer scrolls independently and nobody else's
   // live view is disturbed (multi-subscriber-safe scrollback - vs pane-global copy-mode).
   private readonly scrollOffsets = new Map<TerminalSubscriber, number>();
+  // The latest scroll each subscriber asked for. A scroll whose capture finishes after a newer one started neither paints
+  // nor changes the offset, so a late capture can't paint over the newer state.
+  private readonly scrollSeq = new Map<TerminalSubscriber, number>();
   // The pane size each opted-in subscriber was last told ("<cols>x<rows>"), so a size is sent only when it changes.
   private readonly sentGeometry = new Map<TerminalSubscriber, string>();
   private geometryReadInFlight = false;
@@ -374,15 +379,20 @@ export class TerminalSessionBroker {
    */
   async scroll(sub: TerminalSubscriber, offset: number): Promise<void> {
     if (this.torndown || !this.subscribers.has(sub)) return;
-    const clamped = Math.max(0, Math.floor(offset));
+    // A client sends any number: bound it (NaN reads as live) so the capture always gets a plain line count.
+    const requested = Math.floor(offset);
+    const clamped = requested > 0 ? Math.min(requested, MAX_SCROLL_OFFSET) : 0;
+    const seq = (this.scrollSeq.get(sub) ?? 0) + 1;
+    this.scrollSeq.set(sub, seq);
+    const current = () => this.scrollSeq.get(sub) === seq;
     if (clamped === 0) {
       // Keep the subscriber out of live fanout until the screen repaint is complete.
       // Otherwise new pipe bytes can arrive before the snapshot and be overwritten.
       this.scrollOffsets.set(sub, 1);
       try {
-        await this.repaintScreen(sub);
+        await this.repaintScreen(sub, current);
       } finally {
-        this.scrollOffsets.delete(sub);
+        if (current()) this.scrollOffsets.delete(sub);
       }
       return;
     }
@@ -399,7 +409,7 @@ export class TerminalSessionBroker {
     } catch {
       content = null;
     }
-    if (content === null) return;
+    if (content === null || !current()) return;
     const lines = content.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
     // Drop a single trailing empty line (capture-pane's trailing newline) so the last
     // element is the true live-bottom row and the offset stays honest.
@@ -413,7 +423,7 @@ export class TerminalSessionBroker {
   }
 
   /** Repaint the current visible screen to ONE subscriber (scroll-back to live). */
-  private async repaintScreen(sub: TerminalSubscriber): Promise<void> {
+  private async repaintScreen(sub: TerminalSubscriber, current: () => boolean): Promise<void> {
     let snapshot: string | null = null;
     let cursor: TmuxCursorPosition | null = null;
     try { snapshot = await this.tmux.capturePaneScreen(this.sessionName, { escapeSequences: true }); } catch { snapshot = null; }
@@ -421,7 +431,8 @@ export class TerminalSessionBroker {
     // A viewer that left during these reads gets nothing: telling it the size would record it again after detach.
     if (!this.subscribers.has(sub)) return;
     this.sendGeometry(sub, cursor);
-    if (snapshot !== null) {
+    // A newer scroll started during these reads: it owns the paint.
+    if (snapshot !== null && current()) {
       try { sub.send(screenSnapshotEscape(snapshot, cursor)); } catch { /* dead */ }
     }
   }
@@ -434,6 +445,7 @@ export class TerminalSessionBroker {
   detach(sub: TerminalSubscriber): void {
     if (!this.subscribers.delete(sub)) return;
     this.scrollOffsets.delete(sub);
+    this.scrollSeq.delete(sub);
     this.sentGeometry.delete(sub);
     if (this.subscribers.size === 0 && this.attaching === 0) {
       void this.teardown();
@@ -447,6 +459,7 @@ export class TerminalSessionBroker {
     this.torndown = true;
     this.subscribers.clear();
     this.scrollOffsets.clear();
+    this.scrollSeq.clear();
     this.teardownResources();
     this.teardownPromise = (async () => {
       if (this.pipeActive) {

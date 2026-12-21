@@ -593,6 +593,61 @@ describe("terminal WebSocket send-at-open buffering (initialText race)", () => {
     expect(evt.code).toBe(1009);
     expect(sentTexts).toEqual([]);
   }, 10000);
+
+  it("a frame that arrives while early frames drain waits behind them", async () => {
+    const order: string[] = [];
+    let releaseFirst!: () => void;
+    const firstHeld = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    const app = new Hono();
+    app.use("*", async (c, next) => {
+      c.set("tmuxAdapter" as never, {
+        hasSession: async () => true,
+        setWindowOption: async () => ({ ok: true }),
+        resizeWindow: async () => ({ ok: true }),
+        startPipePane: async () => {
+          await new Promise((r) => setTimeout(r, 120));
+          return { ok: true };
+        },
+        stopPipePane: async () => ({ ok: true }),
+        sendKeys: async () => ({ ok: true }),
+        sendText: async (_name: string, text: string) => {
+          order.push(text);
+          if (text === "E1") await firstHeld;
+          return { ok: true };
+        },
+        capturePaneScreen: async () => null,
+        getPaneCursorPosition: async () => null,
+      });
+      await next();
+    });
+    const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
+    registerTerminalWs(app, upgradeWebSocket as never, { bearerToken: EARLY_TOKEN });
+    const localServer = serve({ fetch: app.fetch, port: 0, hostname: "127.0.0.1" });
+    injectWebSocket(localServer);
+    await new Promise<void>((resolve) => {
+      if (localServer.listening) resolve();
+      else localServer.once("listening", resolve);
+    });
+    const port = (localServer.address() as { port: number }).port;
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/api/terminal/early-drain?token=${EARLY_TOKEN}`);
+    try {
+      ws.onopen = () => {
+        ws.send(JSON.stringify({ type: "text", text: "E1" }));
+        ws.send(JSON.stringify({ type: "text", text: "E2" }));
+      };
+      // E1 is being written: the drain is in progress. A new frame now must not pass E2.
+      await vi.waitFor(() => { expect(order).toEqual(["E1"]); }, { timeout: 2000 });
+      ws.send(JSON.stringify({ type: "text", text: "N1" }));
+      await new Promise((r) => setTimeout(r, 50));
+      releaseFirst();
+      await vi.waitFor(() => { expect(order).toHaveLength(3); }, { timeout: 2000 });
+      expect(order).toEqual(["E1", "E2", "N1"]);
+    } finally {
+      releaseFirst();
+      ws.close();
+      localServer.close();
+    }
+  }, 10000);
 });
 
 // Exercise the real WebSocket callback: node-ws does not await async onOpen.

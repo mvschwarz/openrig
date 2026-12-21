@@ -217,21 +217,20 @@ export function registerTerminalWs(
       const earlyFrames: string[] = [];
       let earlyFrameBytes = 0;
 
-      const handleFrame = async (data: string): Promise<void> => {
-        if (!broker) return;
+      const handleFrame = async (target: TerminalSessionBroker, data: string): Promise<void> => {
         let msg: Record<string, unknown>;
         try { msg = JSON.parse(data) as Record<string, unknown>; }
         catch { return; } // Malformed frames are not input attempts.
         try {
           if (msg.type === "keys" && Array.isArray(msg.keys)) {
-            await broker.input({ type: "keys", keys: msg.keys as string[] });
+            await target.input({ type: "keys", keys: msg.keys as string[] });
           } else if (msg.type === "text" && typeof msg.text === "string") {
-            await broker.input({ type: "text", text: msg.text });
+            await target.input({ type: "text", text: msg.text });
           } else if (msg.type === "scroll" && typeof msg.offset === "number") {
             // OPR.0.4.0.39: per-subscriber scroll-back (tmux capture-pane window).
             // offset = lines above the live bottom; 0 = live. Per-connection so each
             // viewer scrolls independently (read-only on the shared pane).
-            if (subscriber) await broker.scroll(subscriber, msg.offset);
+            if (subscriber) await target.scroll(subscriber, msg.offset);
           }
           // FR-7: there is intentionally NO resize branch. The broker owns the
           // fixed canonical geometry; a client-driven resize is ignored so
@@ -274,16 +273,18 @@ export function registerTerminalWs(
             sub.close(1011, "terminal attach failed");
             return;
           }
-          broker = b;
           // If the socket closed while attach was in flight, detach now so the
           // broker does not retain a dead subscriber (detach is idempotent).
-          if (closed) { b.detach(sub); return; }
-          // Drain any frames that arrived while attach was in flight, in order.
+          if (closed) { broker = b; b.detach(sub); return; }
+          // Drain any frames that arrived while attach was in flight, in order. The broker stays unset until the queue is
+          // empty, so a frame that arrives during the drain is queued behind the earlier ones instead of passing them.
           while (earlyFrames.length > 0 && !closed) {
             const next = earlyFrames.shift()!;
             earlyFrameBytes -= Buffer.byteLength(next, "utf8");
-            await handleFrame(next);
+            await handleFrame(b, next);
           }
+          broker = b;
+          if (closed) b.detach(sub);
         },
 
         async onMessage(evt: { data: unknown }, ws: { close(code: number, reason: string): void }) {
@@ -304,7 +305,7 @@ export function registerTerminalWs(
             earlyFrameBytes += bytes;
             return;
           }
-          await handleFrame(data);
+          await handleFrame(broker, data);
         },
 
         async onClose() {
