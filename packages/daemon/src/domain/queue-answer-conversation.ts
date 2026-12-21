@@ -17,6 +17,13 @@ function refused(message: string): never {
   throw new QueueRepositoryError("answer_conversation_refused", message);
 }
 
+function conversationId(value: unknown): string {
+  if (typeof value !== "string" || !value.trim() || value.trim() === "." || value.trim() === "..") {
+    return refused("An answer conversation needs a non-blank, addressable id (not '.' or '..').");
+  }
+  return value.trim();
+}
+
 /** Validate at the HTTP/domain boundary, before the queue create can have an effect. */
 export function parseAnswerConversation(value: unknown): AnswerConversation | undefined {
   if (value === undefined) return undefined;
@@ -24,7 +31,7 @@ export function parseAnswerConversation(value: unknown): AnswerConversation | un
     || !("position" in value) || typeof value.position !== "number" || !Number.isSafeInteger(value.position) || value.position < 0) {
     return refused("answerConversation needs a non-blank id and a non-negative integer position.");
   }
-  return { id: value.id, position: value.position };
+  return { id: conversationId(value.id), position: value.position };
 }
 
 /** Runs inside the queue create transaction: a question and its membership cannot separate. */
@@ -64,7 +71,8 @@ export function answerQuestionMembership(db: Database.Database, questionId: stri
 export class QueueAnswerConversation {
   private readonly key: string;
   constructor(private readonly repo: QueueRepository, private readonly owner: AnswerConversationCaller) {
-    this.key = keyOf(owner);
+    this.owner = { ...owner, id: conversationId(owner.id) };
+    this.key = keyOf(this.owner);
   }
 
   private get db() { return this.repo.db; }
@@ -108,7 +116,7 @@ export class QueueAnswerConversation {
   }
 
   acceptsEvent(event: PersistedEvent): boolean {
-    if (event.type === "queue.answer_conversation_stopped") return event.conversationKey === this.key;
+    if (event.type === "queue.answer_conversation_stopped" || event.type === "queue.answer_conversation_changed") return event.conversationKey === this.key;
     return "qitemId" in event && typeof event.qitemId === "string"
       && !!this.db.prepare("SELECT 1 FROM queue_answer_questions WHERE conversation_key = ? AND question_id = ?").get(this.key, event.qitemId);
   }

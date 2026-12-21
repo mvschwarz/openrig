@@ -2299,7 +2299,7 @@ export function queueRoutes(opts: {
     try {
       const ledger = settings?.resolveOne("retention.erasure_ledger").value;
       const report = await eraseQueue(c.get("db" as never) as Database.Database, {
-        scope, apply: body.apply === true, nowIso: new Date().toISOString(), classifyHost,
+        scope, apply: body.apply === true, nowIso: new Date().toISOString(), classifyHost, eventBus: getEventBus(c),
         ...(typeof ledger === "string" && ledger.length > 0 ? { ledgerPath: ledger } : {}),
       });
       console.log(`[queue-erase] ${identity.session} ${scope.kind} ${report.applied ? "applied" : "dry run"}: `
@@ -2465,11 +2465,11 @@ export function queueRoutes(opts: {
     const { identityPrincipal } = resolveRecordedIdentity(c, identity);
     if (!identityPrincipal) return c.json({ error: "answer_conversation_refused", message: "An authenticated local caller must own the conversation." }, 403);
     const body: unknown = await c.req.json().catch(() => null);
-    if (!body || typeof body !== "object") return c.json({ error: "invalid_json" }, 400);
-    const conversation = new QueueAnswerConversation(getRepo(c), {
-      id: c.req.param("conversationId"), principal: identityPrincipal, caller: identity.session,
-    });
+    if (!isObjectRecord(body)) return c.json({ error: "invalid_json" }, 400);
     try {
+      const conversation = new QueueAnswerConversation(getRepo(c), {
+        id: c.req.param("conversationId"), principal: identityPrincipal, caller: identity.session,
+      });
       const action = c.req.param("action");
       if (action !== "read" && action !== "stop") return c.json({ error: "not_found" }, 404);
       const confirmed = "confirmedAnswerIds" in body ? body.confirmedAnswerIds : [];

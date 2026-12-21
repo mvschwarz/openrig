@@ -4550,12 +4550,11 @@ export class QueueRepository {
       && this.originalLateAnswerClose(item.qitemId, late.answer_transition_id) ? item.resolution : null;
   }
 
-  /** Read only words supplied by this verified close, not the row's accumulated outcomes. No answer text is copied. */
+  /** Read only words supplied by this close, checking lead provenance for late answers. No answer text is copied. */
   conversationAnswerResolution(item: QueueItem, closing: QueueTransition): string | null {
     const late = this.lateAnswerRecord("question_id", item.qitemId);
-    if (!late) return item.resolution;
-    if (item.destinationSession !== late.lead || closing.actorSession !== late.lead
-      || (closing.identityProvenance !== "transport:v1" && closing.identityProvenance !== "principal:v1")) return null;
+    if (late && (item.destinationSession !== late.lead || closing.actorSession !== late.lead
+      || (closing.identityProvenance !== "transport:v1" && closing.identityProvenance !== "principal:v1"))) return null;
     const answer = this.db.prepare<[string, number], { answer_resolution_start: number; answer_resolution_end: number }>(`SELECT answer_resolution_start, answer_resolution_end
       FROM queue_answer_questions WHERE question_id = ? AND answer_transition_id = ?`).get(item.qitemId, closing.transitionId);
     return answer && item.resolution !== null ? item.resolution.slice(answer.answer_resolution_start, answer.answer_resolution_end) : null;
@@ -6595,15 +6594,16 @@ export class QueueRepository {
       ownerNotificationKind: notification?.kind,
       ownerNotificationLevel: notification?.level,
     });
+    if (this.hasAnswerConversations && input.state === "done" && input.closureReason === "no-follow-on"
+      && isBlockerLive(qitem.state) && input.resolution?.trim() && nextResolution !== null) {
+      this.db.prepare(`UPDATE queue_answer_questions SET answer_transition_id = ?, answer_resolution_start = ?, answer_resolution_end = ? WHERE question_id = ?`)
+        .run(transition.transitionId, nextResolution.length - input.resolution.length, nextResolution.length, qitem.qitemId);
+    }
     if (this.hasLateAnswers && input.state === "done"
       && input.closureReason === "no-follow-on" && input.actorSession === qitem.destinationSession
       && (input.identityProvenance === "transport:v1" || input.identityProvenance === "principal:v1")) {
       const late = this.lateAnswerRecord("question_id", qitem.qitemId);
       if (late?.lead === input.actorSession) {
-        if (this.hasAnswerConversations && isBlockerLive(qitem.state) && input.resolution?.trim() && nextResolution !== null) {
-          this.db.prepare(`UPDATE queue_answer_questions SET answer_transition_id = ?, answer_resolution_start = ?, answer_resolution_end = ? WHERE question_id = ?`)
-            .run(transition.transitionId, nextResolution.length - input.resolution.length, nextResolution.length, qitem.qitemId);
-        }
         if (nextResolution !== null && qitem.resolution === null && late.answer_transition_id === null
           && this.originalLateAnswerClose(qitem.qitemId, transition.transitionId)) {
           this.db.prepare("UPDATE queue_late_answers SET answer_transition_id = ? WHERE question_id = ?").run(transition.transitionId, qitem.qitemId);

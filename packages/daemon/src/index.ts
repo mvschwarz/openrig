@@ -149,6 +149,7 @@ export function startPeriodicSnapshotScheduler(deps: {
  *  shutdown), or null when disabled. */
 export function startQueueRetentionScheduler(deps: {
   rigRepo: { db: import("better-sqlite3").Database };
+  eventBus?: import("./domain/event-bus.js").EventBus;
   settingsStore?: { resolveOne(key: string): { value: unknown } };
 }): ReturnType<typeof setInterval> | null {
   const store = deps.settingsStore;
@@ -165,6 +166,7 @@ export function startQueueRetentionScheduler(deps: {
   };
   const runOnce = (): void => {
     void runQueueRetentionSweep(db, {
+      eventBus: deps.eventBus,
       nowIso: new Date().toISOString(),
       transitionsRetentionDays: num("retention.transitions_days", RETENTION_DEFAULTS.transitionsRetentionDays),
       watchdogRetentionDays: num("retention.watchdog_days", RETENTION_DEFAULTS.watchdogRetentionDays),

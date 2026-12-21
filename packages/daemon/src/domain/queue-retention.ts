@@ -129,6 +129,7 @@ export const PRUNABLE_EVENT_TYPES = [
 ] as const;
 
 export interface RetentionOptions {
+  eventBus?: import("./event-bus.js").EventBus;
   /** injected clock (ISO-8601); deterministic for VM seeding */
   nowIso: string;
   terminalStates?: readonly string[];
@@ -624,7 +625,7 @@ export async function runQueueRetentionSweep(
     try {
       const closed = await eraseQueue(db, {
         scope: { kind: "routine", contentDays: closedContentDays, metadataDays: closedMetadataDays },
-        apply: true, nowIso: opts.nowIso, batchSize: opts.batchSize ?? RETENTION_DEFAULTS.batchSize, maxBatches,
+        apply: true, nowIso: opts.nowIso, batchSize: opts.batchSize ?? RETENTION_DEFAULTS.batchSize, maxBatches, eventBus: opts.eventBus,
         ...(opts.erasureLedgerPath ? { ledgerPath: opts.erasureLedgerPath } : {}),
       });
       summary.closedScrubbed = closed.qitems.filter((row) => row.action === "scrub").length;

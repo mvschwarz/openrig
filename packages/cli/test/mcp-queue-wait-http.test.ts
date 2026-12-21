@@ -181,6 +181,69 @@ describe("bounded rig_queue_show over HTTP", () => {
       body: JSON.stringify(body),
     });
 
+    it.each([".", ".."])("refuses an unaddressable conversation before creating its question: %s", async conversationId => {
+      const result = await client.callTool({ name: "rig_queue_create", arguments: {
+        qitemId: "qitem-unaddressable", destination: LEAD, body: "Question",
+        answerConversation: { id: conversationId, position: 0 },
+      } });
+      expect(result.isError).toBe(true);
+      expect(repo.getById("qitem-unaddressable")).toBeNull();
+    });
+
+    it.each([".call", "call..two", "会話 🧭 / % ? #"])("keeps addressable conversation names usable: %s", async conversationId => {
+      await question("qitem-addressable", 0, conversationId, false);
+      await lateAnswer("qitem-addressable");
+      const answer = await next(conversationId);
+      expect(answer.structuredContent).toMatchObject({ outcome: "answer", item: { qitemId: "qitem-addressable" } });
+      const stopped = await client.callTool({ name: "rig_queue_show", arguments: {
+        conversationId, stop: true, confirmedAnswerIds: [answerId(answer)],
+      } });
+      expect(stopped.structuredContent).toMatchObject({ outcome: "stopped" });
+    });
+
+    it.each(["read", "stop"] as const)("rejects an array body before changing the conversation on %s", async action => {
+      await question("qitem-array-body", 0);
+      expect((await conversationRequest(action, [])).status).toBe(400);
+      expect((await next()).structuredContent).toMatchObject({ outcome: "waiting" });
+      expect(await lateStatus("qitem-array-body")).toMatchObject({ state: "waiting" });
+    });
+
+    it("wakes a parked reader when erasure removes the pending question ahead of an answer", async () => {
+      await question("qitem-erasure-wake-a", 0, "call-one", false);
+      await question("qitem-erasure-wake-b", 1, "call-one", false);
+      await lateAnswer("qitem-erasure-wake-b");
+      const subscriptions = bus.subscriberCount;
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        let received = false;
+        const waiting = next("call-one", [], 50).then(result => { received = true; return result; });
+        // A failed wake assertion must still let fixture shutdown reject the request without an unhandled rejection.
+        void waiting.catch(() => undefined);
+        await vi.waitFor(() => expect(bus.subscriberCount).toBe(subscriptions + 1));
+        const erase = (apply: boolean) => fetch(`${daemonUrl}/api/queue/erase`, {
+          method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": LEAD },
+          body: JSON.stringify({ ids: ["qitem-erasure-wake-a"], apply }),
+        });
+        expect((await erase(false)).status).toBe(200);
+        expect(received).toBe(false);
+        expect((await next()).structuredContent).toMatchObject({ outcome: "waiting" });
+        db.exec(`CREATE TRIGGER fail_waited_erasure BEFORE DELETE ON queue_items
+          WHEN OLD.qitem_id = 'qitem-erasure-wake-a' BEGIN SELECT RAISE(ABORT, 'fixture erasure failure'); END`);
+        expect((await erase(true)).status).toBe(500);
+        expect(received).toBe(false);
+        expect((await next()).structuredContent).toMatchObject({ outcome: "waiting" });
+        db.exec("DROP TRIGGER fail_waited_erasure");
+        const erased = await erase(true);
+        expect(erased.status, await erased.text()).toBe(200);
+        await vi.waitFor(() => expect(received).toBe(true), { timeout: 5_000 });
+        const result = await waiting;
+        expect(result.structuredContent).toMatchObject({ outcome: "answer", item: { qitemId: "qitem-erasure-wake-b" } });
+        expect(repo.getById("qitem-erasure-wake-a")).toBeNull();
+        expect(answerId(await next())).toBe(answerId(result));
+        expect(db.prepare("SELECT 1 FROM events WHERE type = 'queue.answer_conversation_changed'").get()).toBeUndefined();
+      } finally { vi.useRealTimers(); }
+    });
+
     it.each(["timeout", "cancel", "disconnect"] as const)("review r2: accepted attention remains idempotent after reopening while B waits: %s", async mode => {
       await question("qitem-r2-att-a", 0, "call-one", false);
       await question("qitem-r2-att-b", 1);
@@ -460,9 +523,12 @@ describe("bounded rig_queue_show over HTTP", () => {
       expect(await lateStatus("qitem-corrected-b")).toMatchObject({ state: "waiting-for-answer" });
     });
 
-    it.each(["original", "corrected"] as const)("keeps corrected answer text stable after manual fallback and confirms the %s offer", async confirmed => {
+    it.each([
+      { confirmed: "original", lateAnswer: true }, { confirmed: "corrected", lateAnswer: true },
+      { confirmed: "original", lateAnswer: false }, { confirmed: "corrected", lateAnswer: false },
+    ])("keeps corrected answer text stable after manual fallback: %j", async ({ confirmed, lateAnswer: optedIn }) => {
       const id = "qitem-correction-fallback";
-      await question(id, 0);
+      await question(id, 0, "call-one", optedIn);
       expect((await lateAnswer(id)).status).toBe(200);
       const original = answerId(await next());
       repo.update({ qitemId: id, actorSession: LEAD, state: "pending", reopen: true, transitionNote: "correct answer" });
@@ -590,19 +656,26 @@ describe("bounded rig_queue_show over HTTP", () => {
       await question("qitem-call-a", 0);
       await question("qitem-call-b", 1);
       const subscriptions = bus.subscriberCount;
-      const waiting = next("call-one", [], 5);
-      await expect.poll(() => bus.subscriberCount).toBe(subscriptions + 1);
-      if (order === "B-before-A") await lateAnswer("qitem-call-b");
-      await lateAnswer("qitem-call-a");
-      const a = await waiting;
-      expect(a.structuredContent).toMatchObject({ outcome: "answer", item: { qitemId: "qitem-call-a" } });
-      // A must return even while B is pending. A retry returns the same identity until confirmed.
-      expect(answerId(await next())).toBe(answerId(a));
-      if (order === "A-before-B") await lateAnswer("qitem-call-b");
-      const b = await next("call-one", [answerId(a)]);
-      expect(b.structuredContent).toMatchObject({ outcome: "answer", item: { qitemId: "qitem-call-b" } });
-      expect((await next("call-one", [answerId(b)])).structuredContent).toMatchObject({ outcome: "empty" });
-      expect(await gatewayNotices()).toEqual([]);
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        let received = false;
+        const waiting = next("call-one", [], 50).then(result => { received = true; return result; });
+        void waiting.catch(() => undefined);
+        await vi.waitFor(() => expect(bus.subscriberCount).toBe(subscriptions + 1));
+        if (order === "B-before-A") await lateAnswer("qitem-call-b");
+        await lateAnswer("qitem-call-a");
+        // Only advance five seconds of the fifty-second deadline: its final recheck cannot make this pass.
+        await vi.waitFor(() => expect(received).toBe(true), { timeout: 5_000 });
+        const a = await waiting;
+        expect(a.structuredContent).toMatchObject({ outcome: "answer", item: { qitemId: "qitem-call-a" } });
+        // A must return even while B is pending. A retry returns the same identity until confirmed.
+        expect(answerId(await next())).toBe(answerId(a));
+        if (order === "A-before-B") await lateAnswer("qitem-call-b");
+        const b = await next("call-one", [answerId(a)]);
+        expect(b.structuredContent).toMatchObject({ outcome: "answer", item: { qitemId: "qitem-call-b" } });
+        expect((await next("call-one", [answerId(b)])).structuredContent).toMatchObject({ outcome: "empty" });
+        expect(await gatewayNotices()).toEqual([]);
+      } finally { vi.useRealTimers(); }
     });
 
     it("adds a question through a concurrent HTTP create while the wait is open, and retries that create once", async () => {

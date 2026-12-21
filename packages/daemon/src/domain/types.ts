@@ -439,6 +439,7 @@ export type RigEvent =
   // until the set is complete and returned.
   | { type: "queue.answer_recorded"; qitemId: string; actorSession: string; questionId: string; answered: number; questions: number; complete: boolean; summary: string | null }
   | { type: "queue.answer_conversation_stopped"; conversationKey: string; summary: null }
+  | { type: "queue.answer_conversation_changed"; conversationKey: string; summary: null }
   // Coordination primitive (PL-004 Phase B) — project (classifier) / view.
   // project.classified: emitted when a stream item is successfully projected.
   // classifier.lease_*: lifecycle of the daemon-enforced single-writer lease.
