@@ -7,7 +7,7 @@ import { operationalLaunchArgs, teamRosterEditRules, replacedTeamRosterEditRules
 import { readSettingsFile, transportClaudeSettings } from "./claude-settings-transport.js";
 import type { ClaudeLaunchTelemetry, ClaudeLocalSettingsCleanup } from "./claude-launch-telemetry.js";
 import { claudeMcpArgs, claudeMcpLaunchEnv } from "../domain/claude-mcp.js";
-import { ROLE_MCP_RESOURCE, reconcileClaudeRoleMcp, type RoleMcpReader, type RoleMcpLaunch } from "../domain/role-mcp.js";
+import { ROLE_MCP_RESOURCE, claudeRoleMcpLaunchError, reconcileClaudeRoleMcp, type RoleMcpReader, type RoleMcpLaunch } from "../domain/role-mcp.js";
 import { claudeSeatTokenFallbackNotice } from "../domain/claude-seat-token.js";
 import nodePath from "node:path";
 import fs from "node:fs";
@@ -495,6 +495,9 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     opts: { name: string; resumeToken?: string; forkSource?: import("../domain/runtime-adapter.js").ForkSource; inPlace?: boolean; beforeNativeDispatch?: () => boolean; observeClaudeReopen?: boolean },
   ): Promise<HarnessLaunchResult> {
     binding = { ...binding };
+    const roleMcp = this.roleMcp?.(binding.nodeId, "claude-code", binding.roleMcpEntries) ?? { args: [], warnings: [] };
+    const mcpError = !binding.claudeMcp && claudeRoleMcpLaunchError(roleMcp.args);
+    if (mcpError) return { ok: false, error: mcpError };
     // #4488: a launch that names no executable starts through the seat's own recorded start path, so a move back, a
     // permission-mode change or a fresh relaunch runs the same Claude, through the same wrapper, as the seat's last launch.
     // With no usable record a seat keeps its route's lookup: a managed launch on OpenRig's PATH, a classic one in the pane's
@@ -683,7 +686,6 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const effortArg = effort ? ` --effort ${shellQuote(effort)}` : "";
     const advisor = binding.advisor?.trim();
     const advisorArg = advisor ? ` --advisor ${shellQuote(advisor)}` : "";
-    const roleMcp = this.roleMcp?.(binding.nodeId, "claude-code", binding.roleMcpEntries) ?? { args: [], warnings: [] };
     if (!binding.claudeMcp) tokenWarnings.push(...roleMcp.warnings);
     if (binding.claudeMcp && roleMcp.args.length) tokenWarnings.push("Role MCP servers were not loaded because this seat explicitly selects claude_mcp: none.");
     const mcpArgs = [...claudeMcpArgs(binding.claudeMcp), ...(binding.claudeMcp ? [] : roleMcp.args)];

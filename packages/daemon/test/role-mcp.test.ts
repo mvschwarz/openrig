@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { parse } from "smol-toml";
-import { compileRoleMcp, roleMcpReader } from "../src/domain/role-mcp.js";
+import { claudeRoleMcpLaunchError, compileRoleMcp, roleMcpReader } from "../src/domain/role-mcp.js";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true }); });
@@ -14,6 +14,13 @@ const document = JSON.stringify({ mcpServers: {
 } });
 
 describe("role MCP native configuration", () => {
+  it("reserves a smaller launch budget on Windows", () => {
+    const role = compileRoleMcp({ text: JSON.stringify({ mcpServers: { docs: { type: "stdio", command: "x".repeat(9000) } } }),
+      resourceId: "role", runtime: "claude-code" });
+    expect(claudeRoleMcpLaunchError(role.args, "linux")).toBeUndefined();
+    expect(claudeRoleMcpLaunchError(role.args, "win32")).toContain("8192-byte launch budget");
+  });
+
   it("round-trips TOML control characters in argument values and header keys", () => {
     const controls = Array.from({ length: 32 }, (_, code) => String.fromCharCode(code)).join("") + "\u007f";
     const header = "X-Fixture\u007f";

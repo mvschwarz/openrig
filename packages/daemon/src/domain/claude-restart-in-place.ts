@@ -26,7 +26,7 @@ import { claudeVersion } from "./hook-bridge.js";
 import { readNativeProcessLaunch } from "./native-process-arguments.js";
 import { isCustomLauncherScript, isVersionFile, launcherTarget, resolveClaudeLauncher, samePath, versionOfRunningFile, type ClaudeLaunchRecord } from "./claude-launch-record.js";
 import { composeClaudeRestartArguments, isHookBridgeHook, type OwnedSettingOutcome, type OwnedSettingSelection } from "./claude-restart-compose.js";
-import { claudeMcpConfiguration, reconcileClaudeRoleMcp, type RoleMcpLaunch } from "./role-mcp.js";
+import { claudeMcpConfiguration, claudeRoleMcpLaunchError, reconcileClaudeRoleMcp, type RoleMcpLaunch } from "./role-mcp.js";
 import { claudeMcpLaunchEnv } from "./claude-mcp.js";
 import {
   defaultInPlaceRestartIo, descendants, executableBase, isStagedLaunchScript, latestRestartStartedSeq, type LastRestart, observeAfterStop, RESTART_FINISHED, RESTART_STARTED, restartHistory, whileRestartInFlight,
@@ -710,6 +710,8 @@ export class ClaudeInPlaceRestart {
     const selection = await this.deps.claude.restartSelections(seat.nodeId, launcher.target, { preview: seenStartedSeq === null });
     const composed = composeClaudeRestartArguments(captured.args, selection, { session: sessionName });
     const roleMcp = this.deps.claude.restartRoleMcp(binding);
+    const mcpError = !binding.claudeMcp && claudeRoleMcpLaunchError(roleMcp.args);
+    if (mcpError) return { ok: false, code: "relaunch_unavailable", message: `${mcpError} Nothing was stopped.` };
     warnings.push(...roleMcp.warnings);
     const relaunchArgs = reconcileClaudeRoleMcp(composed.args, roleMcp.args, binding.claudeMcp, captured.openrigMcpOptOut);
     const mcpEnv = claudeMcpLaunchEnv(binding.claudeMcp, captured.openrigMcpOptOut);

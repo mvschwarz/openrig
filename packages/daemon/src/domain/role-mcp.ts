@@ -5,12 +5,22 @@ import { z } from "zod";
 import type { ProjectionEntry } from "./projection-planner.js";
 import { claudeMcpArgs, EMPTY_CLAUDE_MCP_CONFIG, type ClaudeMcp } from "./claude-mcp.js";
 import { claudeExactOptionEnd } from "./native-process-lineage.js";
+import { shellQuote } from "../adapters/shell-quote.js";
 
 /** A profile selects this resource once, with runtime: "*". Native-only resources remain independent. */
 export const ROLE_MCP_RESOURCE = "mcp_servers";
 export type RoleMcpRuntime = "claude-code" | "codex";
 export interface RoleMcpLaunch { args: string[]; warnings: string[] }
 export type RoleMcpReader = (nodeId: string | undefined, runtime: RoleMcpRuntime, entries?: readonly ProjectionEntry[]) => RoleMcpLaunch;
+
+/** A conservative transport budget, including quoting and all selected maps together, not a native server limit.
+ * Leave headroom for the rest of the launch and its environment. Never dispatch a partial role configuration. */
+export function claudeRoleMcpLaunchError(args: readonly string[], platform: NodeJS.Platform = process.platform): string | undefined {
+  const budget = platform === "win32" ? 8 * 1024 : 64 * 1024;
+  const bytes = args.reduce((total, arg) => total + Buffer.byteLength(shellQuote(arg), "utf8") + 1, 0);
+  if (bytes > budget) return `Role MCP configuration exceeds the ${budget}-byte launch budget (${bytes} encoded bytes). Reduce the selected declarations before launching or restarting Claude. No role configuration was dispatched.`;
+  return undefined;
+}
 
 const envName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/);
 const serverSchema = z.discriminatedUnion("type", [

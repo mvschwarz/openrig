@@ -62,6 +62,45 @@ function fixture(managed: boolean, roleMcp?: RoleMcpReader) {
 }
 
 describe("Claude MCP launch and identity", () => {
+  it.skipIf(process.platform === "win32").each(["aggregate", "unicode", "quoting"])("counts %s expansion in the role launch budget", async kind => {
+    const command = kind === "unicode" ? "🙂".repeat(20000) : kind === "quoting" ? "'".repeat(14000) : "x".repeat(35000);
+    const f = fixture(false, (_node, runtime) => {
+      const first = compileRoleMcp({ text: JSON.stringify({ mcpServers: { docs: { type: "stdio", command } } }), resourceId: "first", runtime });
+      if (kind !== "aggregate") return first;
+      const second = compileRoleMcp({ text: JSON.stringify({ mcpServers: { docs: { type: "stdio", command } } }), resourceId: "second", runtime });
+      return { args: [...first.args, ...second.args.slice(1)], warnings: [...first.warnings, ...second.warnings] };
+    });
+    expect(await f.adapter.launchHarness(f.binding, { name: "seat" }))
+      .toMatchObject({ ok: false, error: expect.stringContaining("launch budget") });
+    expect(f.tmux.sendShellCommand).not.toHaveBeenCalled();
+    expect(f.tmux.sendText).not.toHaveBeenCalled();
+  });
+
+  for (const managed of [false, true]) {
+    it.skipIf(process.platform === "win32").each(["fresh", "resume", "legacy", "fork"])(`refuses an oversized role declaration before dispatch on %s (managed=${managed})`, async mode => {
+      const f = fixture(managed, (_node, runtime) => compileRoleMcp({ text: JSON.stringify({ mcpServers: {
+        docs: { type: "stdio", command: "synthetic-private-value".repeat(8192) },
+      } }), resourceId: "role:builder", runtime }));
+      const result = mode === "legacy"
+        ? await f.resume.resume("seat", "claude_id", "history-id", f.binding.cwd, undefined, undefined, f.binding.permissionMode, "node")
+        : await f.adapter.launchHarness(f.binding, { name: "seat", ...(mode === "resume" ? { resumeToken: "history-id" } : {}),
+          ...(mode === "fork" ? { forkSource: { kind: "native_id" as const, value: "parent-id" } } : {}) });
+      expect(result).toMatchObject({ ok: false, [mode === "legacy" ? "message" : "error"]: expect.stringContaining("launch budget") });
+      expect(JSON.stringify(result)).not.toContain("synthetic-private-value");
+      expect(f.tmux.sendShellCommand).not.toHaveBeenCalled();
+      expect(f.tmux.sendText).not.toHaveBeenCalled();
+    });
+
+    it.skipIf(process.platform === "win32")(`an explicit MCP opt-out ignores an oversized unselected role map (managed=${managed})`, async () => {
+      const f = fixture(managed, (_node, runtime) => compileRoleMcp({ text: JSON.stringify({ mcpServers: {
+        docs: { type: "stdio", command: "x".repeat(131072) },
+      } }), resourceId: "role:builder", runtime }));
+      expect(await f.adapter.launchHarness({ ...f.binding, claudeMcp: "none" }, { name: "seat" })).toMatchObject({ ok: true });
+      expect(f.args()).toContain("--strict-mcp-config");
+      expect(f.args()).toContain(EMPTY);
+    });
+  }
+
   for (const managed of [false, true]) {
     it.skipIf(process.platform === "win32").each(["fresh", "resume", "legacy", "fork", "restart"])(`marks only OpenRig's opt-out in the %s process (managed=${managed})`, async mode => {
       const f = fixture(managed), executable = path.join(path.dirname(f.binding.cwd), "bin", "claude");

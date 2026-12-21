@@ -518,6 +518,12 @@ seat does not install it for another seat sharing that directory or account.
 Native server names use the reserved `openrig_<resource-id-hash>_<server>`
 namespace; keep your own native server names outside that namespace.
 Declaration server names accept letters, digits, underscores and hyphens.
+Claude's selected role MCP arguments together must fit a conservative launch
+budget: 64 KiB on POSIX, 8 KiB on Windows, measured as UTF-8 bytes including
+shell quoting. Larger selections refuse launch or restart before dispatch or
+stopping the working Claude; they are never truncated or silently omitted.
+This is a role-delivery budget, not a guarantee that unrelated launch arguments
+or an unusually large environment fit the host's process limits.
 
 Fresh, fork, managed resume and legacy managed restore read the seat's saved
 resource selection and the file's current bytes. Changing the file affects the

@@ -655,6 +655,29 @@ describe("rig seat restart --keep-conversation, Claude: MCP plan", () => {
   const declaration = (command: string) => compileRoleMcp({ text: JSON.stringify({ mcpServers: { docs: { type: "stdio", command } } }),
     resourceId: "role:builder", runtime: "claude-code" });
 
+  it.each(["shell_backed", "direct_native"] as const)("refuses an oversized role declaration before stopping %s Claude", async shape => {
+    const current = declaration("synthetic-private-value".repeat(8192));
+    const w = world({ shape, roleMcp: () => current });
+    const result = await w.service.restartInPlace({ seatRef: SEAT, plan: true });
+    expect(result).toMatchObject({ ok: false, code: "relaunch_unavailable", message: expect.stringContaining("launch budget") });
+    expect(JSON.stringify(result)).not.toContain("synthetic-private-value");
+    expect(effects(w.calls)).toEqual([]);
+    expect(w.builds).toEqual([]);
+  });
+
+  it("rejects a declaration that grows beyond the budget after approval, including restart-anyway", async () => {
+    let current = declaration("preview-server");
+    const w = world({ managedCwd: "/work", roleMcp: () => current });
+    const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true });
+    expect(plan.ok).toBe(true);
+    if (!plan.ok || !("fingerprint" in plan)) return;
+    current = declaration("x".repeat(131072));
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "apply MCP", fingerprint: plan.fingerprint, restartAnyway: true }))
+      .toMatchObject({ ok: false, code: "relaunch_unavailable" });
+    expect(effects(w.calls)).toEqual([]);
+    expect(w.builds).toEqual([]);
+  });
+
   it.each(["added", "changed", "removed"])("restarts for an MCP-only %s selection with equal versions and hooks", async change => {
     const old = declaration("old-server"), current = declaration("current-server");
     const w = world({ launchRecord: {}, runningOptions: ["--model", "opus", ...(change === "added" ? [] : old.args)],
