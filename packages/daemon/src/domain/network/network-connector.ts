@@ -793,8 +793,13 @@ export async function carryHeldBinding(deps: NetworkConnectorDeps & { installati
     throw new NetworkBindingError("binding_not_active", `${binding.id} is ${binding.state}, so there's nothing to carry. Connect ${session} with rig network connect ${session}.`, 409);
   }
   const named = networkLocalOf(db, to);
-  // Already on the chosen seat: the same carry again, or one stopped after the move. Nothing is left to move; it's listed again.
-  if (binding.nodeId === to && named.ok && !seatRetired(db, to)) return { ...(await listCarried(deps, binding.id, named.local)), from: null, moved: [] };
+  const note = `Carried to ${session} with its network binding ${binding.id} (rig network connect ${session} --binding ${binding.id}).`;
+  // Already on the chosen seat: the same carry again, or one stopped after the move. Nothing is left to move; what its
+  // handoffs still owe is finished, and it's listed again.
+  if (binding.nodeId === to && named.ok && !seatRetired(db, to)) {
+    finishCarriedWork(deps, binding.id, session, note, null);
+    return { ...(await listCarried(deps, binding.id, named.local)), from: null, moved: [] };
+  }
   if (binding.nodeId === to) {
     throw new NetworkBindingError("same_seat", `${binding.id} is on ${session} already. Name the new seat the rename in its rig spec made.`, 409);
   }
@@ -815,11 +820,10 @@ export async function carryHeldBinding(deps: NetworkConnectorDeps & { installati
     .map((row) => row.name), binding.localSession]);
   oldNames.delete(session);
   const atOldSeat = (item: QueueItem | null | undefined): item is QueueItem => !!item && OPEN.has(item.state) && oldNames.has(item.destinationSession);
-  const note = `Carried to ${session} with its network binding ${binding.id} (rig network connect ${session} --binding ${binding.id}).`;
   const moved: NetworkCarry["moved"] = [];
-  /** Moves one item: in place when `lead` is null, else handed off with `lead` first in its body. `then` runs on the item it
-   *  became, inside the same refusal words; `parks` says it parks that item again, so the handoff doesn't wake the seat. */
-  const move = async (item: QueueItem, lead: string | null, then?: (to: string) => void, parks = false) => {
+  /** Moves one item: in place when `lead` is null, else handed off with `lead` first in its body. `parks`: the item it becomes
+   *  is parked again (finishCarriedWork), so the handoff doesn't wake the seat. */
+  const move = async (item: QueueItem, lead: string | null, parks = false) => {
     try {
       if (lead === null) {
         deps.queueRepo.routeToFallback(item.qitemId, session, note, { expectState: item.state });
@@ -830,7 +834,6 @@ export async function carryHeldBinding(deps: NetworkConnectorDeps & { installati
       const { created } = await deps.queueRepo.handoff({ qitemId: item.qitemId, fromSession: LOCAL_SOURCE, toSession: session, transitionNote: note,
         summary: item.summary ?? null, body: `${lead}\n\n${item.body ?? ""}`, ...(parks ? { nudge: false } : {}) });
       moved.push({ from: item.qitemId, to: created.qitemId });
-      then?.(created.qitemId);
     } catch (error) {
       if (!(error instanceof QueueRepositoryError)) throw error;
       throw new NetworkBindingError("carry_stopped", `${item.qitemId} couldn't be moved to ${session} (${error.message}), so ${binding.id} stays on ${from} for now${moved.length ? `; ${moved.map((m) => m.from).join(", ")} moved already` : ""}. Run the same command again.`, 409);
@@ -843,22 +846,12 @@ export async function carryHeldBinding(deps: NetworkConnectorDeps & { installati
     const end = local?.state === "handed-off" ? finalItem(deps.queueRepo, local) : local;
     if (!atOldSeat(end)) continue;
     // A wait on a question to its requester about this work goes on, on the new item.
-    const question = end.state === "blocked" && end.blockedOn && db.prepare("SELECT 1 FROM network_requests WHERE local_qitem_id = ? AND requester_local_qitem_id = ?")
-      .get(end.blockedOn, receipt.local) ? end.blockedOn : null;
-    await move(end, `Carried here from ${from} with its network binding ${binding.id}. Use this item's id, not ${end.qitemId}, to answer (close it with your result) or to ask its requester (--requester-of): OpenRig returns your result to hub item ${receipt.hub}.`,
-      (to) => {
-        // The new item holds the work now: the receipt and the questions asked about the work name it, so it gives the hub
-        // item its one result, and its own id asks the requester.
-        db.transaction(() => {
-          db.prepare("UPDATE network_receipts SET local_qitem_id = ? WHERE local_qitem_id = ?").run(to, receipt.local);
-          db.prepare("UPDATE network_requests SET requester_local_qitem_id = ? WHERE requester_local_qitem_id = ?").run(to, receipt.local);
-        })();
-        if (question) {
-          deps.queueRepo.update({ qitemId: to, actorSession: LOCAL_SOURCE, state: "blocked", blockedOn: question,
-            transitionNote: `Still waiting on its requester's answer to ${question}, as ${end.qitemId} was before it was carried to ${session}.` });
-        }
-      }, question !== null);
+    const parks = end.state === "blocked" && !!end.blockedOn && OPEN.has(deps.queueRepo.getById(end.blockedOn)?.state ?? "")
+      && !!db.prepare("SELECT 1 FROM network_requests WHERE local_qitem_id = ? AND requester_local_qitem_id = ? AND settled_at IS NULL").get(end.blockedOn, receipt.local);
+    await move(end, `Carried here from ${from} with its network binding ${binding.id}. Use this item's id, not ${end.qitemId}, to answer (close it with your result) or to ask its requester (--requester-of): OpenRig returns your result to hub item ${receipt.hub}.`, parks);
   }
+  // Each handoff commits on its own, so what it owes after it is finished here, and again by the same carry repeated.
+  finishCarriedWork(deps, binding.id, session, note, from);
   // The waits for the answers to requests the seat sent through it, answered or not: one still waiting on its request moves in
   // place; one already released, or whose request has settled, is handed off. Its request isn't sent or opened again.
   for (const request of db.prepare(`SELECT local_qitem_id AS localQitemId, hub_qitem_id AS hubQitemId, settled_at AS settledAt FROM network_requests
@@ -870,6 +863,43 @@ export async function carryHeldBinding(deps: NetworkConnectorDeps & { installati
   bindings.carry(binding.id, binding.nodeId, session, was.ok ? undefined
     : `Carried to ${session}. Its held key isn't used again, so it takes no network work until the account gives it a new key for ${named.local}: run rig network connect ${session} --binding ${binding.id} again, or restart this daemon.`);
   return { ...(await listCarried(deps, binding.id, named.local)), from, moved };
+}
+
+/** What a carry's handoff of imported work owes after it, finished for every such handoff of this binding to `session`, and
+ *  only for those: the receipt and the requester questions asked about the work name the new item, so it gives the hub item
+ *  its one result and its own id asks the requester; and a new item whose work waited on such a question, still unanswered,
+ *  waits on it again, unless it was ever parked or taken up since. It runs after the carry's handoffs and when the same carry
+ *  runs again, so a stop between a handoff and these steps is finished then; a carry already finished changes nothing. A
+ *  stop here is said as the carry's, with `from` the seat the binding stays on, when it hasn't moved yet. */
+function finishCarriedWork(deps: Pick<NetworkConnectorDeps, "db" | "queueRepo">, bindingId: string, session: string, note: string, from: string | null): void {
+  const { db, queueRepo } = deps;
+  for (const receipt of db.prepare(`SELECT local_qitem_id AS local FROM network_receipts WHERE binding_id = ? AND settled_at IS NULL
+    ORDER BY created_at, local_qitem_id`).all(bindingId) as Array<{ local: string }>) {
+    const named = queueRepo.getById(receipt.local);
+    const end = named?.state === "handed-off" ? finalItem(queueRepo, named) : named;
+    // This carry's handoff: the chain ends at an open item on the chosen seat, which OpenRig handed there with this carry's note.
+    const before = end && OPEN.has(end.state) && end.destinationSession === session && end.handedOffFrom ? queueRepo.getById(end.handedOffFrom) : null;
+    const hop = end && before ? queueRepo.closingTransition(before.qitemId, "handed-off") : null;
+    if (!end || !before || hop?.actorSession !== LOCAL_SOURCE || hop.transitionNote !== note) continue;
+    try {
+      if (receipt.local !== end.qitemId) {
+        db.transaction(() => {
+          db.prepare("UPDATE network_receipts SET local_qitem_id = ? WHERE local_qitem_id = ?").run(end.qitemId, receipt.local);
+          db.prepare("UPDATE network_requests SET requester_local_qitem_id = ? WHERE requester_local_qitem_id = ?").run(end.qitemId, receipt.local);
+        })();
+      }
+      const question = before.blockedOn;
+      if (question && end.state === "pending" && !end.claimedAt && !queueRepo.listTransitions(end.qitemId).some((t) => t.state === "blocked")
+        && OPEN.has(queueRepo.getById(question)?.state ?? "")
+        && db.prepare("SELECT 1 FROM network_requests WHERE local_qitem_id = ? AND requester_local_qitem_id = ? AND settled_at IS NULL").get(question, end.qitemId)) {
+        queueRepo.update({ qitemId: end.qitemId, actorSession: LOCAL_SOURCE, state: "blocked", blockedOn: question,
+          transitionNote: `Still waiting on its requester's answer to ${question}, as ${before.qitemId} was before it was carried to ${session}.` });
+      }
+    } catch (error) {
+      throw new NetworkBindingError("carry_stopped", `${before.qitemId} couldn't be moved to ${session} (${error instanceof Error ? error.message : String(error)})${from ? `, so ${bindingId} stays on ${from} for now` : ""}. Run the same command again.`,
+        error instanceof QueueRepositoryError ? 409 : 500);
+    }
+  }
 }
 
 /** The carried binding's enrollment lists its seats with the account again (the carried one by its new name, with its
