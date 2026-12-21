@@ -33,7 +33,7 @@ const draw = src.slice(src.indexOf("const draw = async ({ local = false } = {}) 
 
 test("the thread paints without waiting on any message's Markdown, and redraws as each is ready", () => {
   assert.doesNotMatch(draw, /await markdown\(/, "draw never waits on a render");
-  assert.match(draw, /fillMarkdown\(messages\);/, "the renders start behind the paint");
+  assert.match(draw, /fillMarkdown\(view\);/, "the renders start behind the paint (the whole thread drawn: pages read above the newest window, then it)");
   assert.match(draw, /, asks\?\.version \?\? 0, ready, workingSign\(/, "a newly rendered message (and the working sign) changes what's drawn, so the local redraw paints it");
   assert.match(src, /md\.get\(`\$\{m\.from\}\|\$\{m\.text\}`\) == null \? html`<span style="white-space:pre-wrap">\$\{m\.text\}<\/span>`/, "not rendered yet: the words as plain text");
   assert.match(src, /repaint \?\?= setTimeout\(\(\) => \{ repaint = null; if \(!signal\.aborted\) draw\(\{ local: true \}\); \}, 40\);/, "one redraw per burst of finished renders");

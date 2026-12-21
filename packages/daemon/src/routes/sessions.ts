@@ -909,12 +909,76 @@ sessionAdminRoutes.post("/:sessionRef/unclaim", terminalAuthGuard(), async (c) =
 // Cap the served suffix — the caller polls; a runaway record must not become a runaway response.
 const MAX_SUFFIX_BYTES = 8 * 1024 * 1024;
 
+/** A record line type a caller may ask to leave out (`omit`): a top-level "type" value. */
+const OMIT_TYPE = /^[a-z][a-z0-9_.-]{0,63}$/, OMIT_MAX = 8;
+/** The marker's own type, so no real record line is taken for one. */
+const OMITTED_MARKER = "openrig.omitted";
+
+/** The byte window both record routes take: `sinceBytes`, an optional exclusive end `untilBytes` that needs it, and an
+ *  optional `omit` (comma-separated line types, which also needs it). Answers a 400 Response for a malformed value. */
+function recordByteWindow(c: Context): { since: number; sinceRaw: string | undefined; until: number | undefined; omit: string[] | undefined } | Response {
+  const sinceRaw = c.req.query("sinceBytes");
+  const since = sinceRaw === undefined ? 0 : Number(sinceRaw);
+  if (!Number.isSafeInteger(since) || since < 0 || sinceRaw === "") {
+    return c.json({ error: "invalid_since_bytes", message: "sinceBytes must be a non-negative safe integer." }, 400);
+  }
+  const omitRaw = c.req.query("omit");
+  let omit: string[] | undefined;
+  if (omitRaw !== undefined) {
+    const types = omitRaw.split(",");
+    if (sinceRaw === undefined || types.length > OMIT_MAX || types.some((t) => !OMIT_TYPE.test(t))) {
+      return c.json({ error: "invalid_omit", message: `omit must be 1-${OMIT_MAX} comma-separated record line types (lowercase letters, digits, '.', '_' or '-'), and needs sinceBytes.` }, 400);
+    }
+    omit = [...new Set(types)];
+  }
+  const untilRaw = c.req.query("untilBytes");
+  if (untilRaw === undefined) return { since, sinceRaw, until: undefined, omit };
+  const until = Number(untilRaw);
+  if (sinceRaw === undefined || untilRaw === "" || !Number.isSafeInteger(until) || until <= since) {
+    return c.json({ error: "invalid_until_bytes", message: "untilBytes must be a safe integer greater than sinceBytes, and needs sinceBytes." }, 400);
+  }
+  return { since, sinceRaw, until, omit };
+}
+
+/** Leave out the whole lines of `buf` whose top-level type is in `omit`, each replaced by a same-offset marker: one JSON
+ *  line {"type":"openrig.omitted","omittedType":t,"bytes":n}, where n is the left-out line's length in bytes without its
+ *  newline, which is kept. A caller restores record offsets by counting a marker line as n bytes (or by padding it back to
+ *  n). Only lines that start and end inside the served bytes are candidates: the first segment (it may begin mid-line,
+ *  unless the read started at the record's start) and a last segment with no newline are served as they are, and so is
+ *  any line that doesn't parse or whose marker wouldn't be shorter. */
+function omitLines(buf: Buffer, fromRecordStart: boolean, omit: Set<string>): Buffer {
+  const parts: Buffer[] = [];
+  let kept = 0, at = 0;
+  if (!fromRecordStart) { const nl = buf.indexOf(0x0a); if (nl < 0) return buf; at = nl + 1; }
+  const needles = [...omit].map((t) => Buffer.from(`"${t}"`));
+  for (let nl = buf.indexOf(0x0a, at); nl >= 0; at = nl + 1, nl = buf.indexOf(0x0a, at)) {
+    const line = buf.subarray(at, nl);
+    if (!needles.some((n) => line.includes(n))) continue;
+    let type: unknown;
+    try { type = (JSON.parse(line.toString("utf8")) as { type?: unknown })?.type; } catch { continue; }
+    if (typeof type !== "string" || !omit.has(type)) continue;
+    const marker = Buffer.from(JSON.stringify({ type: OMITTED_MARKER, omittedType: type, bytes: line.length }));
+    if (marker.length >= line.length) continue;
+    parts.push(buf.subarray(kept, at), marker); kept = nl;
+  }
+  if (!parts.length) return buf;
+  parts.push(buf.subarray(kept));
+  return Buffer.concat(parts);
+}
+
 /** Serve a native record's identity and, with sinceBytes, its raw suffix: the one reader the current and earlier record
  *  routes share. Identity and bytes come from the same open file; appends preserve the identity, and replacing a record at
- *  the same path changes it, even if its native id is unchanged. Throws when the file can't be opened or read. */
+ *  the same path changes it, even if its native id is unchanged. Throws when the file can't be opened or read.
+ *  With `until` (the optional untilBytes), the suffix is [since, min(until, totalBytes)), still capped at MAX_SUFFIX_BYTES;
+ *  the answer then carries `untilBytes`, the exclusive end offset of the bytes served, and `truncated` says the cap left
+ *  out bytes before that bound. A Core without untilBytes ignores the parameter and omits the field, so its presence
+ *  alone tells a caller the bound was honoured. Without `until` the answer is unchanged.
+ *  With `omit`, the same bytes are read (the window and the cap are counted in record bytes), and each whole line of an
+ *  omitted type is served as a same-offset marker (omitLines); the answer then carries `omit`, the types left out, and a
+ *  Core without the option ignores it and omits the field. */
 function serveNativeRecord(c: Context, o: {
   fs: typeof import("node:fs"); path: string; generation: string | null; sessionId: string; runtime: string; since: number; sinceRaw: string | undefined;
-  checkIdentity: boolean; mismatchCode: string; receipt: Record<string, unknown>; assertCurrent?: () => void;
+  until?: number; omit?: string[]; checkIdentity: boolean; mismatchCode: string; receipt: Record<string, unknown>; assertCurrent?: () => void;
 }): Response {
   const { fs } = o;
   const fd = fs.openSync(o.path, "r");
@@ -950,16 +1014,20 @@ function serveNativeRecord(c: Context, o: {
     o.assertCurrent?.();
     if (o.sinceRaw === undefined) return c.json({ generationId, sessionId: o.sessionId, runtime: o.runtime, totalBytes, ...o.receipt });
     if (o.since > totalBytes) return c.json({ error: "record_truncated", message: "Generation record shrank below the requested byte boundary." }, 409);
-    const length = Math.min(totalBytes - o.since, MAX_SUFFIX_BYTES);
+    const end = o.until === undefined ? totalBytes : Math.min(o.until, totalBytes);
+    const length = Math.min(end - o.since, MAX_SUFFIX_BYTES);
     const buf = Buffer.alloc(length);
     const read = fs.readSync(fd, buf, 0, length, o.since);
-    return c.json({ generationId, sessionId: o.sessionId, runtime: o.runtime, totalBytes, ...o.receipt, suffix: buf.subarray(0, read).toString("utf8"), truncated: totalBytes - o.since > read });
+    const served = o.omit ? omitLines(buf.subarray(0, read), o.since === 0, new Set(o.omit)) : buf.subarray(0, read);
+    return c.json({ generationId, sessionId: o.sessionId, runtime: o.runtime, totalBytes, ...o.receipt, suffix: served.toString("utf8"),
+      truncated: end - o.since > read, ...(o.until === undefined ? {} : { untilBytes: o.since + read }), ...(o.omit ? { omit: o.omit } : {}) });
   } finally {
     fs.closeSync(fd);
   }
 }
 
-// GET /api/sessions/:sessionName/generation-record?sinceBytes=N
+// GET /api/sessions/:sessionName/generation-record?sinceBytes=N[&untilBytes=M]
+// (and generation-record-expected): untilBytes ends the suffix early and comes back as the served end (serveNativeRecord).
 // Mechanics-gate fix (desk ruling d9b3989a): the CONSUMPTION-BY-EFFECT source for `rig walk`.
 // Serves the seat's current-generation append-only conversation record identity plus the suffix
 // from sinceBytes. Claude uses its context sidecar; Codex joins the current bound pane/process
@@ -1009,17 +1077,15 @@ const generationRecord = async (c: Context) => {
   if (!transcriptPath || !sessionId) {
     return c.json({ error: "unsupported_runtime", message: `No current-generation record resolves for '${sessionName}' (${runtime}) — consumption cannot be verified for this seat.` }, 409);
   }
-  const sinceRaw = c.req.query("sinceBytes");
-  const since = sinceRaw === undefined ? 0 : Number(sinceRaw);
-  if (!Number.isSafeInteger(since) || since < 0 || sinceRaw === "") {
-    return c.json({ error: "invalid_since_bytes", message: "sinceBytes must be a non-negative safe integer." }, 400);
-  }
+  const byteWindow = recordByteWindow(c);
+  if (byteWindow instanceof Response) return byteWindow;
+  const { since, sinceRaw, until, omit } = byteWindow;
   try {
     if (expected) { original = await resolveExpectedConversation(expected, registry, tmuxAdapter, store); transcriptPath = original.path; }
     original?.assertCurrent();
     return serveNativeRecord(c, {
       fs, path: original?.path ?? transcriptPath, generation: original?.generation ?? occupant?.generationUuid ?? null, sessionId, runtime,
-      since, sinceRaw, checkIdentity: runtime === "codex" || !!expected, mismatchCode: expected ? "expected_identity_mismatch" : "record_identity_mismatch",
+      since, sinceRaw, until, omit, checkIdentity: runtime === "codex" || !!expected, mismatchCode: expected ? "expected_identity_mismatch" : "record_identity_mismatch",
       receipt: expected ? { checkedIdentity: expected, identityContract: 1 as const } : {}, assertCurrent: () => original?.assertCurrent(),
     });
   } catch (err) {
@@ -1027,7 +1093,7 @@ const generationRecord = async (c: Context) => {
       : err instanceof DeliveryGuardError ? "record_identity_unverified" : "record_unreadable", message: `Generation record for '${sessionName}' is unreadable: ${(err as Error).message}` }, 409);
   }
 };
-// GET /api/sessions/:sessionName/generation-record-session?nodeId=<node>&session=<entry id>&sinceBytes=N
+// GET /api/sessions/:sessionName/generation-record-session?nodeId=<node>&session=<entry id>&sinceBytes=N[&untilBytes=M]
 // An EARLIER native session's record, chosen by the id its native-sessions entry carries for this seat's node: the native id
 // and runtime Core recorded for that session pick the file, never a native id from the caller. The same terminal class,
 // raw bytes and response as generation-record (not a redacted transcript).
@@ -1045,14 +1111,12 @@ const earlierSessionRecord = async (c: Context) => {
   }
   if (ref.record === "absent") return c.json({ error: "record_gone", message: `That session's native record is no longer in the seat's ${ref.runtime} home.` }, 404);
   if (ref.record === "unknown" || ref.record === null) return c.json({ error: "record_unreadable", message: `That session's native record couldn't be looked for in the seat's ${ref.runtime} home.` }, 409);
-  const sinceRaw = c.req.query("sinceBytes");
-  const since = sinceRaw === undefined ? 0 : Number(sinceRaw);
-  if (!Number.isSafeInteger(since) || since < 0 || sinceRaw === "") {
-    return c.json({ error: "invalid_since_bytes", message: "sinceBytes must be a non-negative safe integer." }, 400);
-  }
+  const byteWindow = recordByteWindow(c);
+  if (byteWindow instanceof Response) return byteWindow;
+  const { since, sinceRaw, until, omit } = byteWindow;
   try {
     return serveNativeRecord(c, { fs, path: ref.record, generation: `session:${entryId}`, sessionId: ref.nativeId, runtime: ref.runtime,
-      since, sinceRaw, checkIdentity: true, mismatchCode: "record_identity_mismatch", receipt: { session: entryId } });
+      since, sinceRaw, until, omit, checkIdentity: true, mismatchCode: "record_identity_mismatch", receipt: { session: entryId } });
   } catch (err) {
     return c.json({ error: "record_unreadable", message: `That session's record for '${sessionName}' is unreadable: ${(err as Error).message}` }, 409);
   }

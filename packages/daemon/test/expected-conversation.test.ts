@@ -1772,6 +1772,22 @@ it("conditional Claude polling stops reading at the first native identity in a l
   expect(reads.bytes).toBeLessThanOrEqual(128 * 1024);
 });
 
+it("conditional read honours untilBytes after its identity check, and names the served end", async () => {
+  const f = fixture();
+  const first = JSON.stringify({ type: "user", sessionId: A, message: { content: "original" } }) + "\n";
+  const second = JSON.stringify({ type: "assistant", sessionId: A, message: { content: "answer" } }) + "\n";
+  writeFileSync(f.records.get(A)!, first + second + "{}\n");
+  const bounded = await f.app.request(`${f.readUrl()}&untilBytes=${Buffer.byteLength(first + second)}`);
+  expect(bounded.status).toBe(200);
+  expect(await bounded.json()).toMatchObject({ identityContract: 1, checkedIdentity: f.expected, suffix: first + second, truncated: false,
+    untilBytes: Buffer.byteLength(first + second) });
+  const plain = await (await f.app.request(f.readUrl())).json() as Record<string, unknown>;
+  expect(plain).toMatchObject({ suffix: first + second + "{}\n", truncated: false });
+  expect(plain).not.toHaveProperty("untilBytes");
+  const refused = await f.app.request(`${f.readUrl()}&untilBytes=0`);
+  expect(refused.status).toBe(400); expect(await refused.json()).toMatchObject({ error: "invalid_until_bytes" });
+});
+
 it("conditional read maps a filesystem errno to documented unavailable", async () => {
   const f = fixture(), reads = recordReads(f.records.get(A)!, true);
   const response = await f.app.request(f.readUrl());

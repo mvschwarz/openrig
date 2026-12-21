@@ -51,9 +51,9 @@ test("the parked line with no header (typed alone): an event too", () => {
 
 test("Talk draws an event as one muted line with no sender label; what Core sent stays one click away", () => {
   const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
-  assert.ok(src.includes('const row = (m) => m.event ? html`<div class="msg other event" data-event>${m.original ? html`<details class="orig"><summary class="sub">${eventLine(m)}</summary><pre>${m.original}</pre></details>` : html`<span class="sub">${eventLine(m)}</span>`}</div>`'));
+  assert.ok(src.includes('m.event ? html`<div class="msg other event" data-event>${m.original ? html`<details class="orig"><summary class="sub">${eventLine(m)}</summary><pre>${m.original}</pre></details>` : html`<span class="sub">${eventLine(m)}</span>`}</div>`'));
   const host = fs.readFileSync(new URL("../server/host.mjs", import.meta.url), "utf8");
-  assert.ok(host.includes('if (x.notice?.event) return { from: "other", sender: x.notice.sender, handoff: false, text: x.notice.summary, event: true, original: x.text, at: x.at ?? "" };'), "an event notice keeps its original");
+  assert.ok(host.includes('if (x.notice?.event) return { ...id, from: "other", sender: x.notice.sender, handoff: false, text: x.notice.summary, event: true, original: x.text, at: x.at ?? "" };'), "an event notice keeps its original and native id");
   assert.ok(host.includes('b.event ? { from: "other", sender: b.sender, handoff: false, text: b.summary, event: true, original: b.original, at: m.at }'), "an event block keeps its original");
 });
 

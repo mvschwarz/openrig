@@ -534,8 +534,11 @@ Claude or Codex session (`claude -p --resume` / `codex exec resume`,
 `rig walk` checks a delivered piece against the current conversation through
 `GET /api/sessions/:sessionName/generation-record` (`routes/sessions.ts`).
 Without `sinceBytes`, the route returns record identity and size; with it, the
-route also reads a bounded suffix from the same open file. This terminal-class
-endpoint uses the terminal bearer gate.
+route also reads a bounded suffix from the same open file (at most 8 MiB, and
+ending at `untilBytes` when given, which the answer then echoes as the served end).
+With `omit`, whole lines of the named types are served as same-offset markers
+that name each left-out line's length, so offsets stay exact while fewer bytes cross.
+This terminal-class endpoint uses the terminal bearer gate.
 
 For Codex, the current occupant must have a verified identity for its bound
 pane. The route compares tmux's current root PID with the identity's

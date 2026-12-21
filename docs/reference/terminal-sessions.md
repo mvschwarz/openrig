@@ -782,7 +782,8 @@ into an expected-identity check. The identity is the exact tuple `nodeId`, canon
 resume token by itself is not a current-process identity observation.
 
 Read `GET /api/sessions/:sessionName/generation-record-expected` with query fields
-`expectedNodeId`, `expectedRuntime`, `expectedNativeId` and optional `sinceBytes`.
+`expectedNodeId`, `expectedRuntime`, `expectedNativeId` and optional `sinceBytes`
+(with an optional `untilBytes` end and `omit` line types, as on `generation-record`).
 It resolves the verified current occupant and native process, opens that native
 record, checks its identity, and returns identity and bounded suffix bytes from
 the same opened file. Its existing byte cursor and `generationId` semantics match
