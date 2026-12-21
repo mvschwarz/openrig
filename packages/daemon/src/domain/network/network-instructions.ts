@@ -49,23 +49,31 @@ export function networkInstructionsKey(binding: Pick<NetworkBinding, "nodeId" | 
   return `qitem-network-instructions-${hex([binding.nodeId, binding.connectionId, binding.networkId], 16)}`;
 }
 
-/** The seat's latest notice under a key, whatever its state, or null. */
-export function currentNetworkInstructions(db: Database.Database, binding: Pick<NetworkBinding, "nodeId" | "connectionId" | "networkId">):
+/** The tag on a notice that names the binding it was given to. */
+const bindingTag = (bindingId: string) => `network-binding:${bindingId}`;
+
+/** The seat's latest notice under a key, whatever its state, or null. With `owner`, the latest one given to that binding: a
+ *  later binding on the same connection doesn't take an earlier binding's notice as its own. */
+export function currentNetworkInstructions(db: Database.Database, binding: Pick<NetworkBinding, "nodeId" | "connectionId" | "networkId">, owner?: string):
   { id: string; state: string; destination: string; claimedAt: string | null; createdAt: string; updatedAt: string; wake: string | null; unread: boolean;
     words: string | null; closureReason: string | null } | null {
   const key = networkInstructionsKey(binding);
   if (!key) return null;
   // The ids under a key sort between `<key>-` and `<key>.`, so the queue's own id index finds them, however long the queue.
-  const row = db.prepare(`SELECT qitem_id AS id, state, destination_session AS destination, claimed_at AS claimedAt, ts_created AS createdAt, ts_updated AS updatedAt,
-    last_nudge_result AS wake, closure_reason AS closureReason, tags FROM queue_items WHERE qitem_id > ? AND qitem_id < ? ORDER BY ts_created DESC, rowid DESC LIMIT 1`)
-    .get(`${key}-`, `${key}.`) as { id: string; state: string; destination: string; claimedAt: string | null; createdAt: string; updatedAt: string; wake: string | null;
-      closureReason: string | null; tags: string | null } | undefined;
-  if (!row) return null;
-  const { tags, ...rest } = row;
-  let list: unknown[] = [];
-  try { list = JSON.parse(tags ?? "[]") as unknown[]; } catch { /* no tags to read */ }
-  const words = list.find((t): t is string => typeof t === "string" && t.startsWith(WORDS_TAG));
-  return { ...rest, unread: list.includes(UNREAD_TAG), words: words ? words.slice(WORDS_TAG.length) : null };
+  // A key has a few notices: one per version of the guidance and per binding.
+  const rows = db.prepare(`SELECT qitem_id AS id, state, destination_session AS destination, claimed_at AS claimedAt, ts_created AS createdAt, ts_updated AS updatedAt,
+    last_nudge_result AS wake, closure_reason AS closureReason, tags FROM queue_items WHERE qitem_id > ? AND qitem_id < ? ORDER BY ts_created DESC, rowid DESC`)
+    .iterate(`${key}-`, `${key}.`) as Iterable<{ id: string; state: string; destination: string; claimedAt: string | null; createdAt: string; updatedAt: string;
+      wake: string | null; closureReason: string | null; tags: string | null }>;
+  for (const row of rows) {
+    const { tags, ...rest } = row;
+    let list: unknown[] = [];
+    try { list = JSON.parse(tags ?? "[]") as unknown[]; } catch { /* no tags to read */ }
+    if (owner !== undefined && !list.includes(bindingTag(owner))) continue;
+    const words = list.find((t): t is string => typeof t === "string" && t.startsWith(WORDS_TAG));
+    return { ...rest, unread: list.includes(UNREAD_TAG), words: words ? words.slice(WORDS_TAG.length) : null };
+  }
+  return null;
 }
 
 /** How many ids under a key the queue has erased. Each erasure adds one and the queue never removes one, so an id made with
@@ -242,10 +250,12 @@ export async function giveNetworkInstructions(deps: { db: Database.Database; que
   const now = opts.now ?? Date.now;
   const key = networkInstructionsKey(binding);
   if (!key) return { id: null, problem: "the binding doesn't have its connection and network yet" };
+  // The seat's notice is the latest given to this binding, unless it closed because its connection ended: a later binding,
+  // on the same connection too, gives its own, as a first notice. Its id still follows the latest under the key, any
+  // binding's, so it's new.
   const latest = currentNetworkInstructions(deps.db, binding);
-  // A notice closed because its connection ended isn't the seat's any more: a later binding on that same connection gives its
-  // own, as a first notice, whose id still follows that one's.
-  const current = latest && !closedAsEnded(deps.db, latest) ? latest : null;
+  const mine = currentNetworkInstructions(deps.db, binding, binding.id);
+  const current = mine && !closedAsEnded(deps.db, mine) ? mine : null;
   // An earlier notice whose close as replaced didn't land is closed now.
   const leftOpen = current ? closeReplaced(deps, key, current.id) : null;
   const kept = (): { id: string; problem?: string } => ({ id: current!.id, ...(leftOpen ? { problem: leftOpen } : {}) });
@@ -262,7 +272,7 @@ export async function giveNetworkInstructions(deps: { db: Database.Database; que
   const words = guidanceWords(guidance);
   const wordsHash = hex([words], 8);
   if (current?.words === wordsHash) { lastRead.set(key, now()); return kept(); }
-  const tags = [NETWORK_INSTRUCTIONS_TAG, `network-binding:${binding.id}`, `${WORDS_TAG}${wordsHash}`, ...(guidance.kind === "unreadable" ? [UNREAD_TAG] : [])];
+  const tags = [NETWORK_INSTRUCTIONS_TAG, bindingTag(binding.id), `${WORDS_TAG}${wordsHash}`, ...(guidance.kind === "unreadable" ? [UNREAD_TAG] : [])];
   // One id per version after the latest, so guidance that changes back to earlier words still gives a new notice. An id the
   // queue erased can't be used again: the one tried next is made with how many of the key's ids the queue has erased, so it
   // is new after every erasure, however many there have been.
@@ -291,10 +301,11 @@ export async function giveNetworkInstructions(deps: { db: Database.Database; que
  *  last result, not read yet); read (the seat claimed it, or closed it itself); or closed some other way (by someone else,
  *  unclaimed). Null for a binding that doesn't have its ids yet. Delivery and reading are kept apart: a given notice isn't
  *  a read one, and a notice someone else closed isn't one the seat read. */
-export function networkInstructionsState(db: Database.Database, binding: Pick<NetworkBinding, "nodeId" | "connectionId" | "networkId">):
+export function networkInstructionsState(db: Database.Database, binding: Pick<NetworkBinding, "id" | "nodeId" | "connectionId" | "networkId">):
   { item: string | null; state: "not_given" | "given" | "read" | "closed"; at: string | null; wake: string | null; closedAs: string | null; withoutGuidance: boolean } | null {
   if (!networkInstructionsKey(binding)) return null;
-  const row = currentNetworkInstructions(db, binding);
+  // This binding's own notice: an earlier binding's on the same connection isn't this one's.
+  const row = currentNetworkInstructions(db, binding, binding.id);
   if (!row) return { item: null, state: "not_given", at: null, wake: null, closedAs: null, withoutGuidance: false };
   const base = { item: row.id, wake: row.wake, withoutGuidance: row.unread };
   if (row.state === "pending" && !row.claimedAt) return { ...base, state: "given", at: row.createdAt, closedAs: null };

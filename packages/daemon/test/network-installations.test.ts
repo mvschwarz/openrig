@@ -930,6 +930,27 @@ describe("each listed seat's runtime", () => {
     expect(account.puts.length).toBe(puts);
   });
 
+  it("a participant list the account takes keeps a bad_names hour: changed runtimes still wait it", async () => {
+    const a = seat("dev", "a");
+    seat("dev", "b");
+    await enroll();
+    await connect("dev-a@lab");
+    const bindings = new NetworkBindingStore(db, home);
+    account.needsParticipants = true;
+    const store = sameProcess();
+    setRuntime(a, "codex");
+    await expect(store.refreshRuntimes(bindings, enrolled(store))).rejects.toMatchObject({ code: "bad_names" });
+    expect(account.runtimeOnly).toHaveLength(1);
+    // Another seat connects: its participant list, which carries the runtimes, is taken.
+    expect((await connect("dev-b@lab")).status).toBe(201);
+    expect(account.runtimeLists.at(-1)).toEqual({ "dev-a@lab": "codex", "dev-b@lab": "claude-code" });
+    // A runtime changes within the hour. Red before: the taken list cleared the hold, so the runtimes went on their own
+    // again and were refused again.
+    setRuntime(a, "pi");
+    await expect(store.refreshRuntimes(bindings, enrolled(store))).resolves.toBe("unchanged");
+    expect(account.runtimeOnly).toHaveLength(1);
+  });
+
   it.each([
     ["a refusal of those runtimes (400 bad_runtimes)", 400, { error: "bad_runtimes" }, "bad_runtimes"],
     ["a refusal with no code (400)", 400, {}, "runtimes_refused"],

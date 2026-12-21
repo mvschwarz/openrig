@@ -68,13 +68,13 @@ rig network connect <seat>
   its address (`pod-seat@rig@location`), its connection and its network. Each answer is checked: an address that isn't
   the seat's own name at this machine's id is refused and never stored. `--as` isn't taken on this path. An address
   another machine on the network already holds is refused in the account's words.
-- Each list also says what each listed seat runs (`claude-code`, `codex`), by its name, from the seat's own records, so
-  the network shows its real agent whether or not this machine's fleet inventory is shared. A runtime that isn't known
-  is left out. When a connected seat's runtime changes later (`rig seat set-runtime`, a provider switch), the new one
-  goes on its own on the inventory export's next round, with no participant list, so nothing is connected, dropped or
-  re-keyed by it. An account that doesn't take runtimes on their own is asked again an hour later, even if they change.
-  After any other refusal, changed runtimes go on the next round and unchanged ones an hour later. No refusal is
-  answered by sending a list.
+- Each list also says what each listed seat runs (for example `claude-code` or `codex`), by its name, from the seat's
+  own records, so the network shows its real agent whether or not this machine's fleet inventory is shared. A runtime
+  that isn't known is left out. When a connected seat's runtime changes later (`rig seat set-runtime`, a provider
+  switch), the new one goes on its own on the inventory export's next round, with no participant list, so nothing is
+  connected, dropped or re-keyed by it. An account that doesn't take runtimes on their own is asked again an hour
+  later, even if they change. After any other refusal, changed runtimes go on the next round and unchanged ones an
+  hour later. No refusal is answered by sending a list.
 - If the answer to a connect is lost, the next connect drops the name and lists it again, which gets a fresh bearer and
   ends the old one.
 - If the account listed the name but the binding can't be made here, OpenRig asks the account to drop the name again.
@@ -216,16 +216,17 @@ how to ask the network for help, and the network owner's guidance for sharing ou
 hub offers it. A hub that doesn't offer that guidance is said in the notice. Each request the connector brings the seat
 then names the notice, and `rig whoami` names it too, so the seat can read it again.
 
-- **A retry, a restart, a rename or reconnecting on the same connection gives nothing again;** a new connection or
+- **A retry, a restart, a rename or the owner's Reconnect gives nothing again;** a later binding, another connection or
   another network gets its own notice.
 - **When a binding ends, its open notice is closed** as canceled, with a note that its connection ended: on
   `rig network disconnect`, when the hub refuses a hub-URL binding's key, or when the account can't keep the seat. A
   later binding for the seat gets its own notice, on the same connection too. A binding waiting for its owner's
   Reconnect on the account keeps its notice, since it takes the same connection back. An unenroll or a replace doesn't
   close it yet.
-- **The guidance is read again at most once every 10 minutes, on a later connector pass,** which a backoff can make
-  later still. Guidance that reads the same gives nothing. Guidance its owner changed, even back to earlier words, gives
-  new instructions, which replace the earlier ones: one the seat hasn't closed yet is closed as replaced.
+- **While the daemon runs, the guidance is read again at most once every 10 minutes, on a later connector pass,**
+  which a backoff can make later still. A daemon restart reads it again on its first pass. Guidance that reads the
+  same gives nothing. Guidance its owner changed, even back to earlier words, gives new instructions, which replace the
+  earlier ones: one the seat hasn't closed yet is closed as replaced.
 - **A read of the guidance that fails, or takes longer than 10 seconds in all (finding it in the hub's tool list
   included), doesn't hold anything back.** A first notice goes without it and says so, the next passes read it again,
   and the first read that works gives the instructions again with it. Later, a failed read, or a hub that stops

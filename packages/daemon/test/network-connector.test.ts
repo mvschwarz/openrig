@@ -5167,6 +5167,33 @@ describe("a connected seat's standing instructions for its network, from OpenRig
     expect(current(b).id).toBe(kept);
   });
 
+  it("a later binding on the same connection gets its own notice, even when the seat read the earlier binding's; status names each binding's own", async () => {
+    hub.guidance = MAYA;
+    const a = bind();
+    await pass(a.id);
+    const first = current(a).id;
+    // The seat reads it (claims it and closes it), and then that binding ends.
+    repo.claim({ qitemId: first, destinationSession: "dev-impl@lab" });
+    await repo.update({ qitemId: first, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "Read." });
+    bindings.disconnect(a.id);
+    const b = bind();
+    // Red before: the later binding took the earlier one's notice as its own, so status named it and none came.
+    expect(networkInstructionsState(db, bindings.get(b.id)!)).toMatchObject({ item: null, state: "not_given" });
+    await pass(b.id);
+    const mine = current(b).id;
+    expect(mine).not.toBe(first);
+    expect(repo.getById(mine)).toMatchObject({ state: "pending", destinationSession: "dev-impl@lab" });
+    expect(repo.getById(mine)!.tags).toContain(`network-binding:${b.id}`);
+    expect(repo.getById(mine)!.body).not.toContain("They replace your earlier ones");
+    expect(networkInstructionsState(db, bindings.get(b.id)!)).toMatchObject({ item: mine, state: "given" });
+    // The earlier binding's status still names its own notice, read.
+    expect(networkInstructionsState(db, bindings.get(a.id)!)).toMatchObject({ item: first, state: "read" });
+    // Later passes give nothing more.
+    clock += GUIDANCE_RECHECK_MS;
+    await pass(b.id);
+    expect(notices().map((n) => n.qitemId)).toEqual([first, mine]);
+  });
+
   it("status keeps a notice the seat closed itself, unclaimed, as read after another seat's note, and after retention archives its history", async () => {
     const b = bind();
     await pass(b.id);

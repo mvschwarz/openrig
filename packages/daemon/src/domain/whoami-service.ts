@@ -181,10 +181,10 @@ export class WhoamiService {
     const row = this.db.prepare("SELECT id, hub_seat AS hubSeat, connection_id AS connection, network_id AS network, hub_url AS hubUrl FROM network_bindings WHERE node_id = ? AND state = 'active'")
       .get(nodeId) as { id: string; hubSeat: string; connection: string | null; network: string | null; hubUrl: string } | undefined;
     if (!row) return undefined;
-    // An earlier binding's notice on the same connection, closed when that binding ended, isn't this one's: none is named
+    // The latest notice given to this binding: an earlier binding's on the same connection isn't this one's, so none is named
     // until this binding's first pass gives its own.
-    const latest = currentNetworkInstructions(this.db, { nodeId, connectionId: row.connection, networkId: row.network });
-    const instructions = latest && !closedAsEnded(this.db, latest) ? latest.id : undefined;
+    const mine = currentNetworkInstructions(this.db, { nodeId, connectionId: row.connection, networkId: row.network }, row.id);
+    const instructions = mine && !closedAsEnded(this.db, mine) ? mine.id : undefined;
     return { id: row.id, hubSeat: row.hubSeat, connection: row.connection, network: row.network, hubUrl: shownHubUrl(row.hubUrl),
       requestExample: "rig network request <peer> --id <request-id> --body-file <file>", ...(instructions ? { instructions } : {}) };
   }

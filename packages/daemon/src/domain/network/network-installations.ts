@@ -1043,8 +1043,12 @@ export class NetworkInstallationStore {
     }
     this.recordNetwork(installation.id, body.network);
     this.applyAnswer(bindings, sent, body, instance);
-    // The account has this list's runtimes now: a refresh sends them again only once they change.
-    runtimesSent.set(installation.id, { account: installation.installationId, runtimes: runtimesText });
+    // The account has this list's runtimes now: a refresh sends them again only once they change. A list it took doesn't
+    // say it takes runtimes on their own, so a bad_names hour for this account installation still holds.
+    const held = runtimesSent.get(installation.id);
+    const hold = held?.unsupported === true && held.account === installation.installationId
+      ? { retryAt: held.retryAt, refused: held.refused, unsupported: true } : {};
+    runtimesSent.set(installation.id, { account: installation.installationId, runtimes: runtimesText, ...hold });
     return body;
   }
 
