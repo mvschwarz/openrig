@@ -87,7 +87,8 @@ const NETWORK_LOCATION = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const RESERVED_LOCATIONS = new Set(["kernel", "host", "local", "external", "localhost"]);
 
 const POD_MEMBER_RULE = "A seat's name on a network is pod-seat@rig with exactly one dash: its pod and its member are each lowercase letters and digits only (a-z, 0-9), and its rig is letters, digits, dashes and underscores, at most 128 characters in all.";
-const renameInSpec = (part: string) => `It can join once its ${part} is renamed in its rig spec. That's the person's choice; OpenRig doesn't rename it.`;
+// Renaming in the rig spec and launching again makes a new node, so a new seat: it never brings this one back.
+const renameInSpec = (part: string) => `A rename of its ${part} in its rig spec makes a new seat to connect; this one keeps its binding and work here.`;
 
 /** The seat's current session name: the node's latest session, as the connector reads it. */
 function currentSessionOf(db: Database.Database, nodeId: string): string | null {

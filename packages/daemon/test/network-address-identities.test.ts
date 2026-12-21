@@ -24,7 +24,7 @@ const NETWORK = { id: "net7f3a9c", handle: "acme", label: "Acme" };
 const MCP = "https://account.example/n/acme/mcp";
 // Red before: the rule's words said pod-member@rig.
 const RULE = "A seat's name on a network is pod-seat@rig with exactly one dash: its pod and its member are each lowercase letters and digits only (a-z, 0-9), and its rig is letters, digits, dashes and underscores, at most 128 characters in all.";
-const renamed = (part: string) => `It can join once its ${part} is renamed in its rig spec. That's the person's choice; OpenRig doesn't rename it.`;
+const renamed = (part: string) => `A rename of its ${part} in its rig spec makes a new seat to connect; this one keeps its binding and work here.`;
 /** Said first in a refusal that keeps a binding active: its seat connects again only once that binding is disconnected. */
 const disconnectFirst = (id: string, seat = "<seat>") => `Its binding here (${id}) is still active, so run rig network disconnect ${id} first, then rig network connect ${seat}.`;
 /** The kernel's seats, as `specs/rigs/launch/kernel/rig.yaml` declares them: pod and member. */
@@ -168,8 +168,8 @@ function seat(c: Computer, pod: string | null, member: string, rigName = "lab", 
   return node.id;
 }
 
-/** The seat's pod and member renamed in its rig spec and relaunched: its node keeps its id, with a new logical id and a
- *  new current session. */
+/** The seat's pod and member renamed with its node kept: the same id, with a new logical id and a new current session.
+ *  No command does this today (a rename in the rig spec, then down and up, makes a new node); the state is made here. */
 function rename(c: Computer, nodeId: string, pod: string, member: string, rigName = "lab"): void {
   c.db.prepare("UPDATE nodes SET logical_id = ? WHERE id = ?").run(`${pod}.${member}`, nodeId);
   c.db.prepare("INSERT INTO sessions (id, node_id, session_name, status, created_at) VALUES (?, ?, ?, 'running', '2999-01-01 00:00:00')")

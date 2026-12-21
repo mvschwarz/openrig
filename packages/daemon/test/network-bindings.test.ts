@@ -440,7 +440,7 @@ describe("network bindings", () => {
       // A seat whose name breaks the network's rule has no address there to give.
       podSeat("dev", "research-helper");
       expect(await refusal("dev-research-helper@lab@host-1a2b3c4d", "dev-research-helper@lab")).toEqual({ status: 400, body: { error: "address_not_this_seat",
-        message: `dev-research-helper@lab can't join the network: its member 'research-helper' has a dash. ${RULE} It can join once its member is renamed in its rig spec. That's the person's choice; OpenRig doesn't rename it.` } });
+        message: `dev-research-helper@lab can't join the network: its member 'research-helper' has a dash. ${RULE} A rename of its member in its rig spec makes a new seat to connect; this one keeps its binding and work here.` } });
       // A daemon that hasn't resolved its own id, or whose id can't be a location, can't check it.
       expect((await refusal(HUB_SEAT, "dev-impl@lab", app(null, null))).body).toEqual({ error: "address_not_this_seat",
         message: "This daemon hasn't resolved its host id yet. Try again once it's fully up." });
@@ -486,7 +486,7 @@ describe("network bindings", () => {
       const heldOf = (id: string) => listed.bindings.find((b) => b.id === id)?.held;
       // Red before (08516bc75): these binds were refused there (a hub seat was member@rig); no binding carried `held`, so a
       // reader such as Studio saw an active binding with an old-shape address and nothing saying why.
-      expect(heldOf(held.id)).toBe("dev-research-helper@lab can't join the network: its member 'research-helper' has a dash. A seat's name on a network is pod-seat@rig with exactly one dash: its pod and its member are each lowercase letters and digits only (a-z, 0-9), and its rig is letters, digits, dashes and underscores, at most 128 characters in all. It can join once its member is renamed in its rig spec. That's the person's choice; OpenRig doesn't rename it.");
+      expect(heldOf(held.id)).toBe("dev-research-helper@lab can't join the network: its member 'research-helper' has a dash. A seat's name on a network is pod-seat@rig with exactly one dash: its pod and its member are each lowercase letters and digits only (a-z, 0-9), and its rig is letters, digits, dashes and underscores, at most 128 characters in all. A rename of its member in its rig spec makes a new seat to connect; this one keeps its binding and work here.");
       expect(listed.bindings.find((b) => b.id === held.id)?.nodeId).toBe(helper.id);
       expect(heldOf(fine.id)).toBeNull();
       expect(heldOf(direct.id)).toBeNull();

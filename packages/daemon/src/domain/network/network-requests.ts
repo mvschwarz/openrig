@@ -749,10 +749,10 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
   if (held) {
     return reply(receipt, "unknown", !isLegacy(receipt)
       ? `${requestId} is recorded here, and whether the hub has hub item ${hubId} is unknown. It isn't sent or read `
-        + `while this seat is held: ${held.message} Once it's renamed, the connector's next pass checks hub item ${hubId} and creates it under `
-        + `the same id if it's missing. Retry only with the same --id.`
+        + `while this seat is held: ${held.message} A new seat made by a rename doesn't send it either: close ${requestId} `
+        + `here, and send it again from that seat if it's still needed.`
       : isLegacyHeld(receipt)
-        ? `${legacyHeld(receipt)} A new request from this seat is refused until it's renamed: ${held.message}`
+        ? `${legacyHeld(receipt)} A new request from this seat is refused while it's held: ${held.message}`
         : `${requestId} isn't read while this seat is held: ${held.message} ${LEGACY_UNKNOWN}`);
   }
   /** A refused credential when the hub may hold the request anyway: it stays open and unknown, said once, for a new

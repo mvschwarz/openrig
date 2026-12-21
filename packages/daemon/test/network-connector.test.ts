@@ -4372,7 +4372,7 @@ describe("network connector", () => {
       expect(await pass(b.id)).toMatchObject({ taken: 0, error: "held" });
       expect(hub.tokens).toEqual([]);
       expect(bindings.get(b.id)).toMatchObject({ state: "active", connectionId: CONNECTION,
-        lastError: `${session} can't join the network: its member 'research-helper' has a dash. A seat's name on a network is pod-seat@rig with exactly one dash: its pod and its member are each lowercase letters and digits only (a-z, 0-9), and its rig is letters, digits, dashes and underscores, at most 128 characters in all. It can join once its member is renamed in its rig spec. That's the person's choice; OpenRig doesn't rename it.` });
+        lastError: `${session} can't join the network: its member 'research-helper' has a dash. A seat's name on a network is pod-seat@rig with exactly one dash: its pod and its member are each lowercase letters and digits only (a-z, 0-9), and its rig is letters, digits, dashes and underscores, at most 128 characters in all. A rename of its member in its rig spec makes a new seat to connect; this one keeps its binding and work here.` });
       await new NetworkConnectorService(deps, { intervalMs: 1000 }).round();
       expect(hub.tokens).toEqual([]);
       expect(bindings.get(b.id)!.state).toBe("active");
@@ -4747,7 +4747,7 @@ describe("network connector", () => {
       const kept = await send(b.id, "req-old-held", LEGACY_PEER);
       expect(kept.state).toBe("unknown");
       expect(kept.message.startsWith(heldWords(b.id, "req-old-held"))).toBe(true);
-      expect(kept.message).toContain(`A new request from this seat is refused until it's renamed: ${hold}`);
+      expect(kept.message).toContain(`A new request from this seat is refused while it's held: ${hold}`);
       for (const retried of [unconfirmed, kept]) expect(retried.message).not.toMatch(/creates it|next pass/);
       expect(hub.tokens.length).toBe(tokens);
       expect(hub.creates).toBe(0);
