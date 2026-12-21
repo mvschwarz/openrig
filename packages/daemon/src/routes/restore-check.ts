@@ -225,7 +225,7 @@ export function createRestoreCheckService(
             if (roster) notRestoredNodeIds = rig.nodes.map((node) => node.id).filter((nodeId) => !roster.includes(nodeId));
           } catch { notRestoredNodeIds = undefined; }
           return {
-            currentStateRehydrate: assessCurrentStateRehydrateEligibility(snapshotRepo.db, rig),
+            currentStateRehydrate: assessCurrentStateRehydrateEligibility(snapshotRepo.db, rig, written),
             poolState,
             stoppedBeforeStart,
             reason: selected.ok ? "Selected snapshot names an older occupant" : selected.message,
