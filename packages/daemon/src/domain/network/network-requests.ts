@@ -502,25 +502,32 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
   // the hub; only what would reach the hub waits for the rename.
   let relisted = "";
   let held: NetworkBindingError | undefined;
+  let renamedTo: string | null = null;
   if (binding.installationId) {
     const named = networkLocalOf(deps.db, binding.nodeId);
     if (!named.ok) held = new NetworkBindingError("held", named.message, 409);
-    // A seat renamed since its enrollment last listed it is listed again first, through the resync the connector's pass runs,
-    // so its address moves on the same connection before this request goes out under it. When that can't be confirmed, the
-    // request goes on as it would have, and its words add the rename, that the new listing wasn't confirmed, and the address
-    // the binding still records. They say nothing of a send: whether this call sent anything is the result's own words.
-    else if (named.local !== binding.participantName) {
-      const listed = deps.installations
-        ? await deps.installations.resync(deps.bindings, binding.installationId)
-          .catch((error: unknown) => ({ resynced: [] as string[], problems: [error instanceof Error ? error.message : String(error)] }))
-        : { resynced: [] as string[], problems: ["this daemon can't send its enrollment's list from here"] };
-      binding = deps.bindings.get(binding.id) ?? binding;
-      token = usableToken(deps, binding);
-      if (binding.participantName !== named.local) {
-        relisted = ` Its seat was renamed to ${named.local}, and listing it again under that name couldn't be confirmed (${listed.problems.join("; ") || "no answer for it"}); this binding still records ${binding.hubSeat}.`;
-      }
-    }
+    else if (named.local !== binding.participantName) renamedTo = named.local;
   }
+  // A seat renamed since its enrollment last listed it is listed again first, through the resync the connector's pass runs,
+  // so its address moves on the same connection before this request goes out under it. That's done only where the request is
+  // about to reach the hub: a retry answered from what was saved here needs no listing, and one the account's answer could end
+  // would otherwise fail before that saved answer. When the listing can't be confirmed, the request goes on as it would have,
+  // and its words add the rename, that the new listing wasn't confirmed, and the address the binding still records. They say
+  // nothing of a send: whether this call sent anything is the result's own words.
+  const relist = async (): Promise<void> => {
+    const to = renamedTo;
+    renamedTo = null;
+    if (!to || !binding.installationId) return;
+    const listed = deps.installations
+      ? await deps.installations.resync(deps.bindings, binding.installationId)
+        .catch((error: unknown) => ({ resynced: [] as string[], problems: [error instanceof Error ? error.message : String(error)] }))
+      : { resynced: [] as string[], problems: ["this daemon can't send its enrollment's list from here"] };
+    binding = deps.bindings.get(binding.id) ?? binding;
+    token = usableToken(deps, binding);
+    if (binding.participantName !== to) {
+      relisted = ` Its seat was renamed to ${to}, and listing it again under that name couldn't be confirmed (${listed.problems.join("; ") || "no answer for it"}); this binding still records ${binding.hubSeat}.`;
+    }
+  };
   peer = onThisNetwork(peer, binding, !!requesterLocal);
   const session = currentSession(deps.db, binding.nodeId);
   if (!session) throw new NetworkBindingError("no_session", `${binding.localSession} has no session here, so there's no seat to record the request for.`, 409);
@@ -558,6 +565,7 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
   catch (error) { throw localFailure(error); }
   if (!existing) {
     if (held) throw held;
+    await relist();
     if (requesterLocal) {
       // Discovery precedes even the local receipt: old hubs may silently ignore unknown arguments.
       try {
@@ -723,28 +731,29 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
     if (existing.settled_at) {
       return reply(existing, "unknown", `${requestId} was settled (${existing.outcome}) before the hub confirmed hub item ${hubId}, so nothing more is read for it. ${existing.last_error ?? ""}`.trim());
     }
-    // Recorded, and not confirmed on the hub: whether the hub has it is unknown, and it waits while the seat is held. One recorded
-    // before requests were pinned is only ever read by its saved id, never created (legacyRead), and one already held that way
-    // stays held whatever the seat's name, so each gets its own words, not the create.
-    if (held) {
-      return reply(existing, "unknown", !isLegacy(existing)
-        ? `${requestId} is recorded here, and whether the hub has hub item ${hubId} is unknown. It isn't sent or read `
-          + `while this seat is held: ${held.message} Once it's renamed, the connector's next pass checks hub item ${hubId} and creates it under `
-          + `the same id if it's missing. Retry only with the same --id.`
-        : isLegacyHeld(existing)
-          ? `${legacyHeld(existing)} A new request from this seat is refused until it's renamed: ${held.message}`
-          : `${requestId} isn't read while this seat is held: ${held.message} ${LEGACY_UNKNOWN}`);
-    }
   }
   const receipt = deps.db.prepare("SELECT * FROM network_requests WHERE local_qitem_id = ?").get(requestId) as RequestRow;
 
-  // The payload comes from the local item, so a retry sends what the first attempt recorded, summary included.
+  // The payload comes from the local item, so a retry sends what the first attempt recorded, summary included. One closed or
+  // erased here is settled so, held seat or not: that's local, and it's never sent.
   const local = deps.queueRepo.getById(requestId);
   const payload = local && !LOCAL_CLOSED.has(local.state) ? requestPayload(local, receipt) : null;
   if (!payload) {
     const closedHere = !!local && LOCAL_CLOSED.has(local.state);
     settle(deps, receipt, closedHere ? "local_closed" : "unknown", now, closedHere ? null : "The request's text is gone here, so it can't be sent.");
     return reply(receipt, "unknown", `${requestId} was ${closedHere ? "closed" : "erased"} here before the hub confirmed hub item ${hubId}, so it isn't sent.`);
+  }
+  // Recorded, still open here, and not confirmed on the hub: whether the hub has it is unknown, and it waits while the seat is
+  // held (a new request was refused above). One recorded before requests were pinned is only ever read by its saved id, never
+  // created (legacyRead), and one already held that way stays held whatever the seat's name, so each gets its own words.
+  if (held) {
+    return reply(receipt, "unknown", !isLegacy(receipt)
+      ? `${requestId} is recorded here, and whether the hub has hub item ${hubId} is unknown. It isn't sent or read `
+        + `while this seat is held: ${held.message} Once it's renamed, the connector's next pass checks hub item ${hubId} and creates it under `
+        + `the same id if it's missing. Retry only with the same --id.`
+      : isLegacyHeld(receipt)
+        ? `${legacyHeld(receipt)} A new request from this seat is refused until it's renamed: ${held.message}`
+        : `${requestId} isn't read while this seat is held: ${held.message} ${LEGACY_UNKNOWN}`);
   }
   /** A refused credential when the hub may hold the request anyway: it stays open and unknown, said once, for a new
    *  binding for the same seat and connection to read. */
@@ -753,7 +762,9 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
     if (receipt.last_error !== note && writeLocal(deps, receipt, now, () => deps.queueRepo.update({ qitemId: requestId, actorSession: OPENRIG_SENDER, transitionNote: note }))) noteError(deps, receipt, note);
     return reply(receipt, "unknown", `${note} (${error.message})`);
   };
-  // A request recorded before whose create wasn't confirmed: its hub item is shown first, as the connector's pass does.
+  // A request recorded before whose create wasn't confirmed: its hub item is shown first, as the connector's pass does. A new
+  // request listed its renamed seat above; a retry that reaches the hub lists it here (relist runs once).
+  await relist();
   let outcome: Reached;
   try {
     outcome = await withHub(deps, binding, token, (hub) => reachOnHub(deps, hub, binding.id, receipt, !!existing));

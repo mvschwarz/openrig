@@ -4374,16 +4374,60 @@ describe("network connector", () => {
       expect(sent.state).toBe("sent");
       expect(sent.message).toContain(`Its seat was renamed to dev-carol@lab, and listing it again under that name couldn't be confirmed (this daemon can't send its enrollment's list from here); this binding still records ${b.hubSeat}.`);
       expect(db.prepare("SELECT hub_seat FROM network_requests WHERE local_qitem_id = 'req-unlisted'").get()).toEqual({ hub_seat: b.hubSeat });
-      // A retry of the same request sends nothing, and the note says nothing of a send: that's the result's own words. Here
-      // the account's list fails outright. Red before: the note said "this went out as …" on a retry that sent nothing.
+      // A retry of the same request is answered from what was saved, without listing the seat again: nothing reaches the hub,
+      // so there's no listing to report, and the words say nothing of a send. (Before the saved answers came first, the seat was
+      // listed again here and the listing's note rode on the answer.)
       const creates = hub.creates;
       const failing = { resync: vi.fn(async (): Promise<{ resynced: string[]; problems: string[] }> => { throw new Error("the account didn't answer"); }) };
       const retried = await originateNetworkRequest({ ...deps, installations: failing }, bindings.get(b.id)!, { peer: PEER, requestId: "req-unlisted", body: "Review the release notes" });
-      expect(failing.resync).toHaveBeenCalledTimes(1);
+      expect(failing.resync).not.toHaveBeenCalled();
       expect(hub.creates).toBe(creates);
       expect(retried.message).toContain(`was already sent to ${PEER}`);
-      expect(retried.message).toContain("listing it again under that name couldn't be confirmed (the account didn't answer)");
-      expect(retried.message).not.toMatch(/went out as|next pass/);
+      expect(retried.message).not.toMatch(/listing it again|went out as|next pass/);
+    });
+
+    // A same-id retry of a request already sent, from a seat renamed (into the rule) since its enrollment last listed it, is
+    // answered from what was saved, before any listing: the account's answer to a listing can end the binding, and the saved
+    // answer mustn't fail on that. Red before: the listing ran first, the account's refusal ended the binding, and the retry
+    // failed (binding_not_active) instead of saying it was sent.
+    it("a renamed seat's retry of a sent request is answered from what was saved, before the account is asked to list it", async () => {
+      const session = podSeat("dev", "dana");
+      const b = enrolled(session, IDS);
+      expect((await send(b.id, "req-saved")).state).toBe("sent");
+      db.prepare("UPDATE nodes SET logical_id = 'dev.erin' WHERE id = ?").run(b.nodeId);
+      db.prepare("UPDATE sessions SET session_name = 'dev-erin@lab' WHERE node_id = ?").run(b.nodeId);
+      const refusing = { resync: vi.fn(async (store: NetworkBindingStore) => {
+        store.disconnect(b.id, "The account refused this participant.");
+        return { resynced: [] as string[], problems: ["The account refused this participant."] };
+      }) };
+      const retried = await originateNetworkRequest({ ...deps, installations: refusing }, bindings.get(b.id)!, { peer: PEER, requestId: "req-saved", body: "Review the release notes" });
+      expect(retried).toMatchObject({ state: "sent", message: expect.stringContaining(`req-saved was already sent to ${PEER}`) });
+      expect(refusing.resync).not.toHaveBeenCalled();
+      expect(bindings.get(b.id)!.state).toBe("active");
+    });
+
+    // A held seat's same-id retry of a request recorded but never confirmed, whose local item was closed or erased here, gets
+    // that local answer ("isn't sent"), with its local settle, never the promise of a create after the rename. An open one keeps
+    // the rename-and-check words (the held control above). Red before: both were promised a create.
+    it("a held seat's retry of a request closed or erased here says it isn't sent, never that it'll be created", async () => {
+      const session = podSeat("dev", "fern");
+      const b = enrolled(session, IDS);
+      await recordedOnly(b.id, "req-closed");
+      await recordedOnly(b.id, "req-erased");
+      repo.update({ qitemId: "req-closed", actorSession: OPENRIG_SENDER, state: "done", closureReason: "no-follow-on", resolution: "Not needed any more." });
+      db.prepare("UPDATE queue_items SET body = 'gone' WHERE qitem_id = 'req-erased'").run();
+      // The owner renames the seat out of the network's rule: it's held.
+      db.prepare("UPDATE nodes SET logical_id = 'dev.research-helper' WHERE id = ?").run(b.nodeId);
+      db.prepare("UPDATE sessions SET session_name = 'dev-research-helper@lab' WHERE node_id = ?").run(b.nodeId);
+      const tokens = hub.tokens.length;
+      const closed = await send(b.id, "req-closed");
+      const erased = await send(b.id, "req-erased");
+      expect(closed).toMatchObject({ state: "unknown", message: expect.stringMatching(/^req-closed was closed here before the hub confirmed hub item \S+, so it isn't sent\./) });
+      expect(erased).toMatchObject({ state: "unknown", message: expect.stringMatching(/^req-erased was erased here before the hub confirmed hub item \S+, so it isn't sent\./) });
+      for (const retried of [closed, erased]) expect(retried.message).not.toMatch(/creates it|next pass|renamed/);
+      expect(request("req-closed")).toMatchObject({ outcome: "local_closed" });
+      expect(request("req-erased")).toMatchObject({ outcome: "unknown" });
+      expect(hub.tokens.length).toBe(tokens);
     });
 
     // A pass's answers belong to the credential it read its token under. A reconnect while the pass learns its binding's ids
@@ -4606,12 +4650,19 @@ describe("network connector", () => {
     it("a held seat's same-id retry of a request recorded before 0.8.2 gets that request's own words, never a create promise", async () => {
       const session = podSeat("dev", "bob");
       const b = enrolled(session, IDS);
-      const record = (requestId: string, lastError: string | null) => db.prepare(`INSERT INTO network_requests (local_qitem_id, binding_id,
-        node_id, connection_id, hub_url, hub_seat, peer, hub_qitem_id, body_sha256, created_at, last_error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-        .run(requestId, b.id, b.nodeId, b.connectionId, b.hubUrl, b.hubSeat, LEGACY_PEER, `qitem-netout-${requestId}`,
-          createHash("sha256").update("Review the release notes").digest("hex"), new Date().toISOString(), lastError);
-      record("req-old", null);
-      record("req-old-held", heldNoted(b.id, "req-old-held"));
+      // Each with its local item, as a request recorded then has: open here, so the retry is answered by the request's words.
+      const record = async (requestId: string, lastError: string | null) => {
+        const hubId = `qitem-netout-${requestId}`;
+        await repo.create({ qitemId: requestId, sourceSession: session, destinationSession: OPENRIG_SENDER, summary: `To ${LEGACY_PEER} via network hub`, nudge: false,
+          body: `To ${LEGACY_PEER} through the network hub ${b.hubUrl}, as ${b.hubSeat} (hub item ${hubId}).\n\nReview the release notes\n\n---\nWhen the hub item `
+            + `closes, OpenRig closes this item with its answer and says who gave it. Read it with rig queue show ${requestId}.` });
+        db.prepare(`INSERT INTO network_requests (local_qitem_id, binding_id, node_id, connection_id, hub_url, hub_seat, peer, hub_qitem_id, body_sha256,
+          created_at, last_error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+          .run(requestId, b.id, b.nodeId, b.connectionId, b.hubUrl, b.hubSeat, LEGACY_PEER, hubId,
+            createHash("sha256").update("Review the release notes").digest("hex"), new Date().toISOString(), lastError);
+      };
+      await record("req-old", null);
+      await record("req-old-held", heldNoted(b.id, "req-old-held"));
       // The owner renames the seat out of the network's rule: it's held.
       db.prepare("UPDATE nodes SET logical_id = 'dev.research-helper' WHERE id = ?").run(b.nodeId);
       db.prepare("UPDATE sessions SET session_name = 'dev-research-helper@lab' WHERE node_id = ?").run(b.nodeId);
