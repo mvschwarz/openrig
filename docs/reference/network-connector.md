@@ -221,9 +221,9 @@ then names the notice, and `rig whoami` names it too, so the seat can read it ag
   later binding for the seat gets its own notice, on the same connection too. A binding waiting for its owner's
   Reconnect on the account keeps its notice, since it takes the same connection back. An unenroll or a replace doesn't
   close it yet.
-- **The guidance is read again now and then (every 10 minutes at most).** Guidance that reads the same gives nothing.
-  Guidance its owner changed, even back to earlier words, gives new instructions, which replace the earlier ones: one
-  the seat hasn't closed yet is closed as replaced.
+- **The guidance is read again at most once every 10 minutes, on a later connector pass,** which a backoff can make
+  later still. Guidance that reads the same gives nothing. Guidance its owner changed, even back to earlier words, gives
+  new instructions, which replace the earlier ones: one the seat hasn't closed yet is closed as replaced.
 - **A read of the guidance that fails, or takes longer than 10 seconds in all (finding it in the hub's tool list
   included), doesn't hold anything back.** A first notice goes without it and says so, the next passes read it again,
   and the first read that works gives the instructions again with it. Later, a failed read, or a hub that stops
@@ -540,9 +540,11 @@ rig network status [--json]
 ```
 
 Each binding shows its seat, its address on the network, its hub and network, its state, and its last contact or last
-error, and an active one shows where its standing instructions stand: not given yet, given and not read yet (and whether
-without the network's sharing guidance), or read by the seat (it claimed them, or closed them itself). `--json` carries
-the same as `instructions`. A binding without its connection and network yet shows "waiting for the hub's ids", and a held seat shows why
+error, and an active one shows where its standing instructions stand: not given yet, given and not read yet, or read by
+the seat (it claimed them, or closed them itself). Given ones that went without the network's sharing guidance because
+OpenRig couldn't read it say so, and that OpenRig reads it again. A hub that doesn't offer the guidance is said in the
+notice itself, not in status. `--json` carries the same as `instructions`.
+A binding without its connection and network yet shows "waiting for the hub's ids", and a held seat shows why
 in its last error. An ended binding made through
 the account also says when the account hasn't confirmed it dropped the name, or when the name may still be listed under
 a replaced installation. `--json` adds the connector's view: each binding's next pass, backoff and last pass.

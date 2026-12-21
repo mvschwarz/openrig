@@ -2176,8 +2176,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       // Roster receipts are skipped below, so read past a seat's pile of them (one per team start) to its real work.
       const r = await daemon(`/api/queue/list?${new URLSearchParams({ destinationSession: a.id, state, limit: "25" })}`, 5000).catch(() => null);
       if (!(r?.status === 200 && Array.isArray(r.body))) throw new Error("queue unreadable");   // unknown, never "nothing open"
-      // A roster receipt records the team, not work left for a stopped agent. Use Work's exact Core markers.
-      const row = r.body.find((x) => typeof x?.qitemId === "string" && workBookkeeping(x) !== "team-notice");
+      // A roster receipt records the team, and a network's standing instructions are the seat's to read: neither is work left
+      // for a stopped agent. Use Work's exact Core markers.
+      const row = r.body.find((x) => typeof x?.qitemId === "string" && !["team-notice", "network-instructions"].includes(workBookkeeping(x) ?? ""));
       if (row) return { id: row.qitemId, title: displaySummary(row) || "an item in Work" };
     }
     return null;

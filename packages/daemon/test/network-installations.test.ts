@@ -18,6 +18,7 @@ import { readNetworkCredential, readPrivateToken } from "../src/domain/network/n
 import { NetworkBindingStore } from "../src/domain/network/network-bindings.js";
 import { NetworkInstallationStore, networkInstallationKeyFile, type AccountFetch } from "../src/domain/network/network-installations.js";
 import { networkRoutes } from "../src/routes/network.js";
+import { NETWORK_INSTRUCTIONS_TAG, networkInstructionsKey } from "../src/domain/network/network-instructions.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 /** Makes removing an existing path with this ending fail, the way a busy file does; and moving one, the way a read-only
@@ -786,6 +787,47 @@ it("a binding the account's answer ends here tells its open requests, through th
   expect(db.prepare("SELECT last_error FROM network_requests WHERE local_qitem_id = 'req-open'").get()).toEqual({ last_error: words });
 });
 
+it("a seat the account's answer ends here, through the routes' own store, closes its standing instructions, and a close that fails is logged", async () => {
+  const queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+  const routed = new Hono();
+  routed.use("*", async (c, next) => { c.set("rigRepo" as never, rigs as never); c.set("queueRepo" as never, queue as never); await next(); });
+  routed.route("/api/network", networkRoutes({ home, accountFetch: account.fetch, selfHostId: () => hostId, accountTimeoutMs: 1000, hostname: () => "lab-box-1",
+    osDisplayName: async () => null }));
+  const send = async (path: string, body: unknown) => {
+    const res = await routed.request(`/api/network${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    return { status: res.status, data: await res.json() as Record<string, any> };
+  };
+  seat("dev", "a");
+  seat("dev", "b");
+  expect((await send("/installations", { code: "ec1.good", site: "https://account.example" })).status).toBe(201);
+  const alpha = await send("/bindings", { session: "dev-a@lab" });
+  expect(alpha.status).toBe(201);
+  // dev-a@lab's standing instructions for this connection, still open; closing them fails.
+  const key = networkInstructionsKey(new NetworkBindingStore(db, home).get(alpha.data.id)!);
+  expect(key).toMatch(/^qitem-network-instructions-[0-9a-f]{16}$/);
+  const notice = `${key}-0000abcd`;
+  await queue.create({ qitemId: notice, sourceSession: OPENRIG_SENDER, destinationSession: "dev-a@lab", body: "Standing instructions", tags: [NETWORK_INSTRUCTIONS_TAG], nudge: false });
+  const update = queue.update.bind(queue);
+  const failing = vi.spyOn(queue, "update").mockImplementation((input) => {
+    if (input.qitemId === notice) throw new Error("database is locked");
+    return update(input);
+  });
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    // Another machine on the network now holds dev-a@lab's address: the next list's answer refuses it, and it ends here.
+    account.taken.add("dev-a@lab@host-a");
+    expect((await send("/bindings", { session: "dev-b@lab" })).status).toBe(201);
+    expect((await status()).bindings.find((b) => b.id === alpha.data.id)).toMatchObject({ state: "disconnected" });
+    expect(queue.getById(notice)!.state).toBe("pending");
+    // Red before: the routes' store gave the binding-end hook no log, so the failed close was dropped. The line reads as the
+    // daemon's own network log does: its "[network]" prefix, then the hook's "network <binding>:".
+    expect(warn.mock.calls.flat().join(" ")).toContain(`[network] network ${alpha.data.id}: The seat's standing instructions for this connection couldn't be closed (database is locked)`);
+  } finally {
+    warn.mockRestore();
+    failing.mockRestore();
+  }
+});
+
 describe("each listed seat's runtime", () => {
   const setRuntime = (nodeId: string, runtime: string | null) => db.prepare("UPDATE nodes SET runtime = ? WHERE id = ?").run(runtime, nodeId);
   /** The installation store as a newly started daemon has it: nothing sent yet from this process. */
@@ -859,7 +901,7 @@ describe("each listed seat's runtime", () => {
     expect(account.runtimeOnly).toHaveLength(1);
   });
 
-  it("an account that refuses runtimes without a participant list: said once, asked again in an hour, never sent a list", async () => {
+  it("an account that refuses runtimes without a participant list: said once, asked again in an hour even when they change, never sent a list", async () => {
     const a = seat("dev", "a");
     await enroll();
     await connect("dev-a@lab");
@@ -871,11 +913,17 @@ describe("each listed seat's runtime", () => {
     await expect(store.refreshRuntimes(bindings, enrolled(store))).rejects.toMatchObject({ code: "bad_names" });
     expect(await store.refreshRuntimes(bindings, enrolled(store))).toBe("unchanged");
     expect(account.runtimeOnly).toHaveLength(1);
+    // A runtime that changes within the hour waits for it too: the account refused the call, not those runtimes. Red
+    // before: the changed runtimes went at once.
+    setRuntime(a, "pi");
+    expect(await store.refreshRuntimes(bindings, enrolled(store))).toBe("unchanged");
+    expect(account.runtimeOnly).toHaveLength(1);
     vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 3_600_001 });
     try {
       expect(await store.refreshRuntimes(bindings, enrolled(store))).toBe("refused");
     } finally { vi.useRealTimers(); }
     expect(account.runtimeOnly).toHaveLength(2);
+    expect(account.runtimeOnly.at(-1)).toMatchObject({ runtimes: { "dev-a@lab": "pi" } });
     expect(account.puts.length).toBe(puts);
   });
 

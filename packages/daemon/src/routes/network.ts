@@ -38,7 +38,7 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
   const installations = (c: Context) => new NetworkInstallationStore(db(c), home, { fetch: opts?.accountFetch, selfHostId: opts?.selfHostId ?? getSelfHostId, timeoutMs: opts?.accountTimeoutMs,
     onBindingEnded: (ended) => {
       const queueRepo = c.get("queueRepo" as never) as QueueRepository | undefined;
-      if (queueRepo) noteEndedBindingRequests({ db: db(c), queueRepo }, ended);
+      if (queueRepo) noteEndedBindingRequests({ db: db(c), queueRepo }, ended, (line) => console.warn(`[network] ${line}`));
     },
     machineName: () => thisMachineName({
       setting: () => (c.get("settingsStore" as never) as SettingsStore | undefined)?.resolveOne("host.name"),

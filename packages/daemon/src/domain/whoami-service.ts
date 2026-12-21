@@ -6,7 +6,7 @@ import type { TranscriptStore } from "./transcript-store.js";
 import { resolveWorkspaceContext, type WhoamiWorkspaceBlock } from "./workspace/workspace-resolver.js";
 import { rigStillBeingBuilt } from "./rigs-being-built.js";
 import { shownHubUrl } from "./network/network-requests.js";
-import { currentNetworkInstructions } from "./network/network-instructions.js";
+import { closedAsEnded, currentNetworkInstructions } from "./network/network-instructions.js";
 
 export interface WhoamiResult {
   resolvedBy: "node_id" | "session_name";
@@ -181,7 +181,10 @@ export class WhoamiService {
     const row = this.db.prepare("SELECT id, hub_seat AS hubSeat, connection_id AS connection, network_id AS network, hub_url AS hubUrl FROM network_bindings WHERE node_id = ? AND state = 'active'")
       .get(nodeId) as { id: string; hubSeat: string; connection: string | null; network: string | null; hubUrl: string } | undefined;
     if (!row) return undefined;
-    const instructions = currentNetworkInstructions(this.db, { nodeId, connectionId: row.connection, networkId: row.network })?.id;
+    // An earlier binding's notice on the same connection, closed when that binding ended, isn't this one's: none is named
+    // until this binding's first pass gives its own.
+    const latest = currentNetworkInstructions(this.db, { nodeId, connectionId: row.connection, networkId: row.network });
+    const instructions = latest && !closedAsEnded(this.db, latest) ? latest.id : undefined;
     return { id: row.id, hubSeat: row.hubSeat, connection: row.connection, network: row.network, hubUrl: shownHubUrl(row.hubUrl),
       requestExample: "rig network request <peer> --id <request-id> --body-file <file>", ...(instructions ? { instructions } : {}) };
   }

@@ -20,7 +20,9 @@ import { TranscriptStore } from "../src/domain/transcript-store.js";
 import { WhoamiService, ROSTER_BUILDING_NOTE } from "../src/domain/whoami-service.js";
 import { markRigBuilding, unmarkRigBuilding } from "../src/domain/rigs-being-built.js";
 import { createFullTestDb } from "./helpers/test-app.js";
-import { NETWORK_INSTRUCTIONS_TAG, networkInstructionsKey } from "../src/domain/network/network-instructions.js";
+import { closeEndedNetworkInstructions, NETWORK_INSTRUCTIONS_TAG, networkInstructionsKey } from "../src/domain/network/network-instructions.js";
+import { EventBus } from "../src/domain/event-bus.js";
+import { QueueRepository } from "../src/domain/queue-repository.js";
 
 function setupDb(): Database.Database {
   return createFullTestDb();
@@ -357,6 +359,28 @@ describe("WhoamiService", () => {
     notice(`${key}-00000002`, "2026-01-03T00:00:00.000Z");
     // The latest one; red before: whoami named none.
     expect(svc.resolve({ nodeId: nodeA.id })!.identity.networkBinding).toMatchObject({ id: "netb-00000000000000000003", instructions: `${key}-00000002` });
+  });
+
+  it("names no standing instructions while the only notice for the connection closed when an earlier binding ended; one the seat closed itself stays named", async () => {
+    const { nodeA } = seedRig();
+    const ids = { connection: "con_04", network: "net7f3a9c" };
+    const queueRepo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+    const key = networkInstructionsKey({ nodeId: nodeA.id, connectionId: ids.connection, networkId: ids.network })!;
+    const give = (id: string) => queueRepo.create({ qitemId: id, sourceSession: "daemon@kernel", destinationSession: "dev-impl@my-rig", body: "Standing instructions",
+      tags: [NETWORK_INSTRUCTIONS_TAG], nudge: false });
+    // An earlier binding on the same seat, connection and network had a notice, which closed when that binding ended.
+    bind(nodeA.id, "netb-00000000000000000004", "disconnected", undefined, ids);
+    await give(`${key}-00000001`);
+    expect(closeEndedNetworkInstructions({ db, queueRepo }, { id: "netb-00000000000000000004", nodeId: nodeA.id, connectionId: ids.connection,
+      networkId: ids.network, state: "disconnected", awaitingReconnectAt: null } as never)).toBeNull();
+    expect(queueRepo.getById(`${key}-00000001`)).toMatchObject({ state: "done", closureReason: "canceled" });
+    // The later binding, before its first pass gives its own: none named. Red before: whoami named the closed one.
+    bind(nodeA.id, "netb-00000000000000000005", "active", undefined, ids);
+    expect(svc.resolve({ nodeId: nodeA.id })!.identity.networkBinding).not.toHaveProperty("instructions");
+    // Its own notice, which the seat read and closed itself, stays named.
+    await give(`${key}-00000002`);
+    queueRepo.update({ qitemId: `${key}-00000002`, actorSession: "dev-impl@my-rig", state: "done", closureReason: "no-follow-on", resolution: "Read." });
+    expect(svc.resolve({ nodeId: nodeA.id })!.identity.networkBinding).toMatchObject({ id: "netb-00000000000000000005", instructions: `${key}-00000002` });
   });
 
   it("a binding still waiting for the hub's ids says so with a null connection and network", () => {

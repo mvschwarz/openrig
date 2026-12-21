@@ -19,6 +19,7 @@ import { createHash } from "node:crypto";
 import { stripVTControlCharacters } from "node:util";
 import { OPENRIG_SENDER } from "../../lib/pane-envelope.js";
 import { QueueRepositoryError, type QueueRepository } from "../queue-repository.js";
+import { QueueTransitionLog } from "../queue-transition-log.js";
 import { sliceWhole } from "../text-cut.js";
 import { HubError, type HubPolicy, type HubSession } from "./hub-client.js";
 import type { NetworkBinding } from "./network-bindings.js";
@@ -121,10 +122,24 @@ export function closeEndedNetworkInstructions(deps: { db: Database.Database; que
   }
 }
 
-/** Whether a notice was closed because its connection ended (closeEndedNetworkInstructions), not by the seat or anyone else. */
-function closedAsEnded(queueRepo: QueueRepository, notice: { id: string; state: string; closureReason: string | null }): boolean {
+/** The transition that closed a row now in `state`: the first of its newest run of transitions in that state (a note keeps
+ *  the state), as the queue reads a close (QueueRepository.closingTransition), from its history live and archived, so a later
+ *  note by anyone, or retention moving the history to the archive, doesn't change it. Null when the newest isn't in `state`. */
+function closingTransition(db: Database.Database, qitemId: string, state: string): { actorSession: string; transitionNote: string | null } | null {
+  let close: { actorSession: string; transitionNote: string | null } | null = null;
+  let last: string | null = null;
+  for (const row of new QueueTransitionLog(db).noteHistory(qitemId)) {
+    if (row.state !== last) close = row;
+    last = row.state;
+  }
+  return last === state ? close : null;
+}
+
+/** Whether a notice was closed because its connection ended (closeEndedNetworkInstructions), not by the seat or anyone else:
+ *  it isn't the seat's notice any more, for a later binding on that same connection or for whoami. */
+export function closedAsEnded(db: Database.Database, notice: { id: string; state: string; closureReason: string | null }): boolean {
   if (notice.state !== "done" || notice.closureReason !== "canceled") return false;
-  const close = queueRepo.closingTransition(notice.id, notice.state);
+  const close = closingTransition(db, notice.id, notice.state);
   return close?.actorSession === OPENRIG_SENDER && !!close.transitionNote?.startsWith(ENDED_NOTE);
 }
 
@@ -230,7 +245,7 @@ export async function giveNetworkInstructions(deps: { db: Database.Database; que
   const latest = currentNetworkInstructions(deps.db, binding);
   // A notice closed because its connection ended isn't the seat's any more: a later binding on that same connection gives its
   // own, as a first notice, whose id still follows that one's.
-  const current = latest && !closedAsEnded(deps.queueRepo, latest) ? latest : null;
+  const current = latest && !closedAsEnded(deps.db, latest) ? latest : null;
   // An earlier notice whose close as replaced didn't land is closed now.
   const leftOpen = current ? closeReplaced(deps, key, current.id) : null;
   const kept = (): { id: string; problem?: string } => ({ id: current!.id, ...(leftOpen ? { problem: leftOpen } : {}) });
@@ -284,9 +299,8 @@ export function networkInstructionsState(db: Database.Database, binding: Pick<Ne
   const base = { item: row.id, wake: row.wake, withoutGuidance: row.unread };
   if (row.state === "pending" && !row.claimedAt) return { ...base, state: "given", at: row.createdAt, closedAs: null };
   if (row.claimedAt) return { ...base, state: "read", at: row.claimedAt, closedAs: null };
-  // Closed unclaimed: read only when the seat closed it itself.
-  const closer = (db.prepare("SELECT actor_session AS actor FROM queue_transitions WHERE qitem_id = ? ORDER BY transition_id DESC LIMIT 1").get(row.id) as
-    { actor: string | null } | undefined)?.actor;
+  // Closed unclaimed: read only when the seat closed it itself, as its close says, whatever notes came after.
+  const closer = closingTransition(db, row.id, row.state)?.actorSession;
   if (closer === row.destination) return { ...base, state: "read", at: row.updatedAt, closedAs: null };
   return { ...base, state: "closed", at: row.updatedAt, closedAs: row.state };
 }

@@ -22,7 +22,8 @@ import { queueRoutes } from "../src/routes/queue.js";
 import { networkRoutes } from "../src/routes/network.js";
 import { checkNetworkInbound, NetworkConnectorService, networkBindingsReadyAfter, networkClosedElsewhere, networkLocalItemId, runNetworkBindingPass, type NetworkConnectorDeps } from "../src/domain/network/network-connector.js";
 import { listNetworkPeers, networkHubRequestId, networkRequestBlocker, noteEndedBindingRequests, originateNetworkRequest } from "../src/domain/network/network-requests.js";
-import { currentNetworkInstructions, GUIDANCE_RECHECK_MS, NETWORK_INSTRUCTIONS_TAG } from "../src/domain/network/network-instructions.js";
+import { currentNetworkInstructions, GUIDANCE_RECHECK_MS, NETWORK_INSTRUCTIONS_TAG, networkInstructionsState } from "../src/domain/network/network-instructions.js";
+import { runQueueRetentionSweep } from "../src/domain/queue-retention.js";
 import type { HumanFragment } from "../src/domain/gateway/human-registry.js";
 import { OPENRIG_SENDER } from "../src/lib/pane-envelope.js";
 import { deriveWorkCandidates } from "../src/domain/current-work.js";
@@ -5164,6 +5165,24 @@ describe("a connected seat's standing instructions for its network, from OpenRig
     expect(await disconnect(a.id)).toBe(200);
     expect(repo.getById(kept)).toMatchObject({ state: "pending", closureReason: null });
     expect(current(b).id).toBe(kept);
+  });
+
+  it("status keeps a notice the seat closed itself, unclaimed, as read after another seat's note, and after retention archives its history", async () => {
+    const b = bind();
+    await pass(b.id);
+    const id = current(b).id;
+    const state = () => networkInstructionsState(db, bindings.get(b.id)!);
+    await repo.update({ qitemId: id, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "Read." });
+    expect(state()).toMatchObject({ item: id, state: "read" });
+    // Another seat adds a note to the closed notice. Red before: status took the newest transition's actor, so it said closed.
+    await repo.update({ qitemId: id, actorSession: "dev-other@lab", transitionNote: "Seen." });
+    expect(state()).toMatchObject({ item: id, state: "read" });
+    // Retention moves the closed notice's history to the archive: its close is read from there.
+    const swept = await runQueueRetentionSweep(db, { nowIso: new Date(Date.now() + 40 * 86_400_000).toISOString() });
+    expect(swept.archivedQitems).toBeGreaterThanOrEqual(1);
+    expect(db.prepare("SELECT COUNT(*) AS n FROM queue_transitions WHERE qitem_id = ?").get(id)).toEqual({ n: 0 });
+    expect((db.prepare("SELECT COUNT(*) AS n FROM queue_transitions_archive WHERE qitem_id = ?").get(id) as { n: number }).n).toBeGreaterThan(0);
+    expect(state()).toMatchObject({ item: id, state: "read" });
   });
 
   it("the network's guidance is named as it is: none written, not offered, never guessed; terminal formatting in its words is dropped", async () => {

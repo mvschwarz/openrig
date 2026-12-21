@@ -931,7 +931,10 @@ export class NetworkInstallationStore {
       // No seat listed, or none whose runtime is known: nothing for the account to learn.
       if (text === "{}") return null;
       const last = runtimesSent.get(current.id);
-      if (last && last.account === current.installationId && last.runtimes === text && (last.retryAt === undefined || last.retryAt > Date.now())) return null;
+      // A refusal is of the call itself (it carries no participant list), not of the runtimes in it, so its hour holds
+      // whatever they are now; a send that failed waits only for the same runtimes.
+      if (last && last.account === current.installationId && (last.runtimes === text || last.refused === true)
+        && (last.retryAt === undefined || last.retryAt > Date.now())) return null;
       return runtimes;
     };
     if (!due(installation)) return runtimesSent.has(installation.id) ? "unchanged" : "none";
