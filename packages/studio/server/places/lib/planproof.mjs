@@ -49,8 +49,24 @@ export function frontmatter(md) {
 /** `## Heading` sections, in order: [{ heading, lines }]. The H1 is returned separately. */
 function sections(body) {
   const out = []; let h1 = null, cur = null;
+  // Strip real comments before parsing sections, but leave fenced examples literal.
+  // Keep whole comment spans so a multiline inline comment still joins its surrounding text.
+  const source = String(body), parts = [], tokens = /^ {0,3}(`{3,}|~{3,})(.*)$|<!--/gm;
+  let code = null, from = 0, token;
+  while ((token = tokens.exec(source))) {
+    if (token[1]) {
+      if (!code) code = token[1];
+      else if (token[1][0] === code[0] && token[1].length >= code.length && !token[2].trim()) code = null;
+    } else if (!code) {
+      parts.push(source.slice(from, token.index));
+      const end = source.indexOf("-->", token.index + 4);
+      from = end < 0 ? source.length : end + 3;
+      tokens.lastIndex = from;
+    }
+  }
+  parts.push(source.slice(from));
   let fence = null;
-  for (const line of String(body).replace(/<!--[\s\S]*?(?:-->|$)/g, "").split(/\r?\n/)) {
+  for (const line of parts.join("").split(/\r?\n/)) {
     const f = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
     if (fence) { if (f && f[1][0] === fence[0] && f[1].length >= fence.length && !f[2].trim()) fence = null; continue; }
     if (f) { fence = f[1]; continue; }
