@@ -18,7 +18,7 @@ import { needsPollMs } from "../needs/filters.mjs";   // its asks re-read on Nee
 import { headTpl, followCrumbs, NOW_READ, stateChip, needsSignIn, followConversation, followReturn, headActions, aboutCards, aboutWrites, aboutSignin, aboutFolder, inlineAsks, headState, atPermission, promptRef, PWORDS, onSigninAnywhere, restartNote } from "./agent-page.mjs";
 import { installCopy } from "../../kit/copy.mjs";
 import { AWORDS, TABS as VIEW_TABS, headerLine, KINDS } from "../../kit/agent-view.mjs";   // one agent view with the network
-import { networkAgentLink } from "../../shell/crossing.mjs";   // the way back to this agent's page on openrig.ai
+import { networkAgentLink, networkAgentLinkHref } from "../../shell/crossing.mjs";   // the link back to this agent's page on the network
 import { asksFrom, hereSubOf, networkLocationOf, stateOf, agentsLink, scopeKey, NET_LOC, LWORDS, dayMonth, isUpkeepLine } from "./locations.mjs";
 import { dayWords, dayClock, agoWords } from "../../shell/times.mjs";
 import { workTab } from "./agent-work.mjs";
@@ -1468,6 +1468,13 @@ export function netRowKey(agent) {
   for (const [id, address] of netAddressById) if (address === agent.slice(4)) return `net:${id}`;
   return agent;
 }
+/** netRowKey for one sidebar visit: once the page's net:<address> resolves to its row (net:<id>), that row stays marked for the visit, even
+ *  after the agent is renamed while its page is open (its new address isn't the page's link). Until then each draw asks again.
+ *  @param {string} agent the page's agent, as its link carries it */
+export function netRowKeeper(agent) {
+  let kept = "";
+  return () => { if (kept) return kept; const k = netRowKey(agent); if (k !== agent) kept = k; return k; };
+}
 export function networkList(ctx, { maxAgeMs = 15_000, now = Date.now } = {}) {
   let netShared1 = netShared.get(ctx.api); if (!netShared1) netShared.set(ctx.api, (netShared1 = { at: 0, value: null, flight: null }));
   return sharedRead(netShared1, ctx, maxAgeMs, now);
@@ -1586,6 +1593,23 @@ export function sentAsLine(agent, sentAs, lead, network = "") {
   const here = typeof lead === "string" ? lead.split("@")[0] : "";
   return here && here !== sentAs ? NWORDS.sentAsRenamed(agent, here, sentAs, network) : NWORDS.sentAs(agent, sentAs);
 }
+/**
+ * A network agent renamed while its page is open: the head's address line, the page's key, its tabs and its way back to the network's page
+ * follow its address now. Its thread, drafts and sends stay keyed by its id. Nothing changes for what isn't an address.
+ * @param {any} el the page @param {unknown} address its address now
+ * @param {{ tabHref: (tab: string) => string, backHref: () => string }} links each tab's link, and the way back's ("" for none), by that address
+ */
+export function followAddress(el, address, { tabHref, backHref }) {
+  if (typeof address !== "string" || !shownAddress(address)) return;
+  const line = el.querySelector("[data-agent-address]"), page = el.querySelector("[data-agent-page]");
+  if (line && line.textContent !== address) line.textContent = address;
+  if (!page || page.getAttribute("data-agent-page") === address) return;
+  page.setAttribute("data-agent-page", address);
+  for (const t of el.querySelectorAll(".v2a-tabs [data-tab]")) t.setAttribute("href", tabHref(t.getAttribute("data-tab") ?? ""));
+  // An address the network page can't be opened by has no way back, never the old one (which may be another agent's now).
+  const back = el.querySelector("[data-network-agent-link]"), href = back ? backHref() : "";
+  if (back) { if (href) back.setAttribute("href", href); else back.remove(); }
+}
 export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   const tab = NET_TABS.some(([t]) => t === route.tab) ? route.tab : "conv";
   // The page's address names the agent by its address (net:<address>, what a person sees and copies): it's resolved to the agent's id
@@ -1636,7 +1660,8 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   const netTabs = NET_TABS.map(([t, lab]) => html`<a href=${ctx.href({ agent: "net:" + id, tab: t })} data-tab=${t} aria-current=${tab === t ? "page" : nothing}>${lab}</a>`);
   // The same agent's page on openrig.ai, on the same tab: only with openrig.ai's own https address (the account link or an enrollment).
   // By its address (?view=agents&agent=<address>), the key both apps know it by: never a slug.
-  const back = networkAgentLink({ network: ctx.cloud?.site ? { url: `${ctx.cloud.site}/account${ctx.cloud.net ? `?n=${encodeURIComponent(ctx.cloud.net)}` : ""}` } : null, seat: a.address ?? "", label: NWORDS.onOpenrig, section: tab });
+  const netPage = ctx.cloud?.site ? { url: `${ctx.cloud.site}/account${ctx.cloud.net ? `?n=${encodeURIComponent(ctx.cloud.net)}` : ""}` } : null;
+  const back = networkAgentLink({ network: netPage, seat: a.address ?? "", label: NWORDS.onOpenrig, section: tab });
   // The page names the agent by its address (data-agent-page; its state stays keyed by its id), and its head shows the address under the
   // title, muted monospace.
   render(html`<div class="agentview v2a" data-agent-page=${a.address ?? id}><header class="v2a-head"><div class="v2a-headtext">${crumbs}${title}${addressLine(a.address)}<p class="v2a-sub" data-subline>${sub.charAt(0).toUpperCase() + sub.slice(1)}</p>${html`<p class="v2a-note" role="status" data-stale ?hidden=${!stale}>${stale ? NWORDS.asOf(String(list.why), list.asOf ? hhmm(list.asOf) : "") : ""}</p>`}</div>${back ? html`<div class="v2a-actions">${trusted(back)}</div>` : nothing}</header><nav class="or-tabs v2a-tabs" aria-label=${PWORDS.tabs}>${netTabs}</nav><div id="nb" class="v2a-body"></div></div>`, mount(el));
@@ -1838,10 +1863,9 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
     if (notice) { notice.textContent = staleNow ? NWORDS.asOf(String(l.why), l.asOf ? hhmm(l.asOf) : "") : ""; notice.hidden = !staleNow; }
     updateReadNotice();
     const now = l.agents.find((/** @type {any} */ x) => x.id === id); if (!now) return;
-    // Renamed while the page is open: the same agent (its id, so its thread, drafts and sends stay), shown at its new address.
-    const line = el.querySelector("[data-agent-address]"), page = el.querySelector("[data-agent-page]");
-    if (shownAddress(now.address) && line && line.textContent !== now.address) line.textContent = now.address;
-    if (shownAddress(now.address) && page) page.setAttribute("data-agent-page", now.address);
+    // Renamed while the page is open: the same agent (its id, so its thread, drafts and sends stay), shown and linked at its new address.
+    followAddress(el, now.address, { tabHref: (t) => ctx.href({ agent: `net:${now.address}`, tab: t }),
+      backHref: () => networkAgentLinkHref({ network: netPage, seat: now.address, section: tab }) });
     const ns = staleNow ? stateOf({ kind: "", seen: true, seenAt: l.asOf }) : stateOf({ kind: "", last: now.lastCallAt || null, checkedIn: now.checkedInAt || null, net: true, connection: now.connection ?? null, app: now.app ?? null });
     const conn = el.querySelector("#nconn"); if (conn) conn.textContent = offlineLine(now, name);
     if (ns.kind === shownState) return;

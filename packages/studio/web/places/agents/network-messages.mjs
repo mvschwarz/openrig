@@ -34,8 +34,9 @@ export const UNREAD_DMS = Object.freeze({ available: false, messages: [], why: "
 export const READING_DMS = Object.freeze({ reading: true, messages: [] });
 
 /** Has a messages read answered with none? Only then may the Conversation say "No messages between you yet.": never while the first read is
- *  in flight (READING_DMS), nor for one that couldn't be read. @param {any} dms */
-export const dmsAnsweredNone = (dms) => dms?.available === true && Array.isArray(dms.messages) && !dms.messages.length;
+ *  in flight (READING_DMS), nor for one that couldn't be read, nor for an empty page with older messages (more) or with whether there are
+ *  any unknown (moreUnknown). @param {any} dms */
+export const dmsAnsweredNone = (dms) => dms?.available === true && Array.isArray(dms.messages) && !dms.messages.length && !dms.more && !dms.moreUnknown;
 
 /** The Conversation's messages as its call answered them: a read Studio's route made ({ available, messages }), else an unread set: never
  *  none for a failed call, which the page's api answers as { ok: false, … } rather than throwing, nor for an empty or odd answer. @param {any} d */

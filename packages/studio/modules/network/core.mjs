@@ -398,13 +398,14 @@ export default function createCoreNetwork(cfg, deps = {}) {
       const c = memberConnection(connection), id = c && roster ? roster.byConnection?.get(c) : null, session = id ? roster.seats.get(id) : null;
       return session && session !== roster.hubSeat && !ownSeats().has(session) ? session : null;
     },
-    // The connection of the agent an opaque id names, from the hub's current team read: { connection } or { why }. An agent this
-    // machine never exchanged with has one too. Never this Studio's own seats, never a guess from a name.
+    // The connection of the agent an opaque id names, from the hub's current team read: { connection, network } or { why }. An agent this
+    // machine never exchanged with has one too. Never this Studio's own seats, never a guess from a name. Its network comes from the same
+    // read, so the two never come from different rosters (a binding that changed between two reads).
     async connectionOf(id) {
       const r = await resolve(id);
       if (r.why) return { why: r.why };
       const connection = r.team.connections?.get(id);
-      return connection ? { connection } : { why: WHY.answer };
+      return connection ? { connection, network: r.team.network } : { why: WHY.answer };
     },
     async agents() {
       const t = await team();

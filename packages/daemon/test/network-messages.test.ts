@@ -30,6 +30,8 @@ class FakeAccount {
   mode: "ok" | "older" | "no_such_agent" | "not_enrolled" | "ended" | "down" | "stall" | "garbled" = "ok";
   /** The `next` a good page answers with, when set (the account's cursor format is its own). */
   next: unknown = undefined;
+  /** The messages a good page answers with, when set. */
+  page: unknown[] | undefined = undefined;
   readonly fetch: AccountFetch = async (url, init) => {
     const u = new URL(url);
     const reply = (status: number, json: unknown) => ({ status, json: async () => json });
@@ -46,6 +48,7 @@ class FakeAccount {
       if (this.mode === "ended") return reply(403, { error: "ended", message: "This rig isn't connected to the account any more." });
       if (this.mode === "garbled") return reply(200, { messages: [{ id: "x" }, { at: "2026-12-19T08:00:00Z" }, { id: "y", at: "not a time" }, MESSAGES[0]], next: "drop table" });
       const limit = Number(u.searchParams.get("limit"));
+      if (this.page !== undefined) return reply(200, { messages: this.page, next: this.next ?? null });
       if (this.next !== undefined) return reply(200, { messages: MESSAGES.slice(0, limit), next: this.next });
       return reply(200, { messages: MESSAGES.slice(0, limit), next: limit < MESSAGES.length ? "m1766131380000.7" : null });
     }
@@ -125,11 +128,33 @@ describe("an agent's direct messages, through the enrolled account", () => {
     expect(first.data.next).toBe("m1766131380000.7");
     await read({ connection: AGENT, limit: "1", before: first.data.next });
     expect(account.reads[1].url.searchParams.get("before")).toBe("m1766131380000.7");
+    // A page with messages Core can't read (no id, no time) is unexpected: never shown with them missing.
     account.mode = "garbled";
     const garbled = await read({ connection: AGENT });
-    expect(garbled.data.messages.map((m: any) => m.id)).toEqual(["msg-2"]);
-    // A next that isn't a cursor Core can pass on: not "no older page", but can't tell.
-    expect([garbled.data.next, garbled.data.nextUnreadable]).toEqual([null, true]);
+    expect(garbled.data).toMatchObject({ available: false, reason: "unexpected", messages: [], next: null });
+  });
+
+  it("reads a page whole or not at all: one message without an id or time is unexpected, never a shorter or empty history", async () => {
+    await enroll();
+    // Red before: these read as available, with the bad message left out and next null, so the page passed for the whole history
+    // (all of it bad: "no messages").
+    for (const bad of [{ at: "2026-12-19T08:00:00Z" }, { id: "x" }, { id: "y", at: "not a time" }, null]) {
+      for (const page of [[bad], [MESSAGES[0], bad]]) {
+        account.page = page;
+        const r = await read({ connection: AGENT });
+        expect(r.data, JSON.stringify(page)).toMatchObject({ available: false, reason: "unexpected", messages: [], next: null });
+        expect(r.data.nextUnreadable).toBeUndefined();
+      }
+    }
+    // An empty page with no older one is read, and empty: the agent has no messages.
+    account.page = [];
+    const empty = await read({ connection: AGENT });
+    expect(empty.data).toMatchObject({ available: true, reason: null, messages: [], next: null });
+    expect(empty.data.nextUnreadable).toBeUndefined();
+    // A good page keeps every message, and its next.
+    account.page = MESSAGES; account.next = "m1766131380000.7";
+    const whole = await read({ connection: AGENT });
+    expect([whole.data.available, whole.data.messages.map((m: any) => m.id), whole.data.next]).toEqual([true, ["msg-2", "msg-1"], "m1766131380000.7"]);
   });
 
   it("treats the cursor as opaque: any printable one round-trips unchanged; an unreadable next is can't-tell, never complete", async () => {

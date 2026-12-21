@@ -19,8 +19,8 @@ const CORE_MESSAGES = [
   { id: "msg-1", at: "2026-12-19T08:03:00.000Z", from: side("helper-one", { label: "Helper One" }), to: side("helper-two", { display: "Helper Two" }), text: { text: "Pasta or soup?", truncated: true } },
 ];
 const coreAnswer = (over = {}) => ({ status: 200, body: { enrollment: "neti-1", network: { id: "team-net" }, available: true, reason: null, messages: CORE_MESSAGES, next: null, ...over } });
-// The network module answers { connection } or { why }.
-const netWith = (over = {}) => ({ connectionOf: async (id) => (id === "agent-1" ? { connection: AGENT_CON } : { why: "unknown" }), network: async () => ({ network: { id: "team-net" } }), ...over });
+// The network module answers { connection, network } (both from one roster read) or { why }.
+const netWith = (over = {}) => ({ connectionOf: async (id) => (id === "agent-1" ? { connection: AGENT_CON, network: { id: "team-net" } } : { why: "unknown" }), ...over });
 
 test("the read: by the agent's connection, through the network this Studio shows; names and text only", async () => {
   const calls = [];
@@ -43,10 +43,22 @@ test("the read: by the agent's connection, through the network this Studio shows
 test("the read always names its network; without one Core is never asked, and the messages are unread", async () => {
   let asked = 0;
   const get = async () => { asked++; return coreAnswer(); };
-  for (const network of [async () => ({ why: "unknown" }), async () => { throw new Error("hub"); }, async () => ({ network: { id: "" } }), async () => ({ network: { id: "bad id!" } })]) {
-    assert.deepEqual(await readNetworkMessages({ net: netWith({ network }), get }, "agent-1"), { available: false, messages: [], why: "unavailable" });
+  for (const network of [undefined, null, {}, { id: "" }, { id: "bad id!" }, { id: 7 }]) {
+    const connectionOf = async () => ({ connection: AGENT_CON, network });
+    assert.deepEqual(await readNetworkMessages({ net: netWith({ connectionOf }), get }, "agent-1"), { available: false, messages: [], why: "unavailable" }, JSON.stringify(network));
   }
   assert.equal(asked, 0, "never an unnamed read");
+});
+
+// The connection and the network come from one roster read: a binding that changed between two reads never sends one network's
+// connection to another network (whose "no such agent" would read as none).
+test("the read's network is the one its connection was read from, never a second read's", async () => {
+  const calls = [];
+  // Red before: the network came from its own read (net.network()), here another network's.
+  const net = netWith({ network: async () => ({ network: { id: "other-net" } }) });
+  await readNetworkMessages({ net, get: async (p) => { calls.push(p); return coreAnswer(); } }, "agent-1");
+  assert.equal(calls.length, 1);
+  assert.equal(new URL(calls[0], "http://core.invalid").searchParams.get("network"), "team-net");
 });
 
 // The account's cursor is opaque to Studio as it is to Core: any printable one up to 64 characters means there are older messages, and
@@ -94,7 +106,7 @@ test("without the agent's current connection: unknown, never a connection picked
   const unknown = { available: false, messages: [], why: "connection_unknown" };
   // The module says it can't name the agent's connection (listed without one, unknown, or this Studio's own), or it throws.
   for (const connectionOf of [async () => ({ why: "unknown" }), async () => { throw new Error("roster"); }, undefined]) {
-    const net = { ...(connectionOf ? { connectionOf } : {}), requests: async () => ({ requests }), network: async () => ({ network: { id: "team-net" } }) };
+    const net = { ...(connectionOf ? { connectionOf } : {}), requests: async () => ({ requests }) };
     assert.deepEqual(await readNetworkMessages({ net, get }, "agent-1"), unknown);
   }
   assert.equal(calls.length, 0, "Core is never asked by older requests");
@@ -243,6 +255,9 @@ test("the line above the thread: messages that couldn't be read say so; an empty
   assert.equal(dmsAnsweredNone(null), false);
   assert.equal(dmsAnsweredNone({ available: true, messages: [] }), true, "a good read with none");
   assert.equal(dmsAnsweredNone({ available: true, messages: [{ id: "m" }] }), false);
+  // Red before: an empty page with older messages, or with whether there are any unknown, read as none.
+  assert.equal(dmsAnsweredNone({ available: true, messages: [], more: true }), false, "an empty page with older messages hasn't answered none");
+  assert.equal(dmsAnsweredNone({ available: true, messages: [], moreUnknown: true }), false, "nor one whose older messages couldn't be checked");
   const page = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
   assert.match(page, /readDms = \(\) => [^\n]*\.then\(dmsOf, \(\) => UNREAD_DMS\)/, "the Conversation's read goes through dmsOf, and a throw is unread");
   // The page's api answers a failed call as { ok: false, status, why } (never a throw): that's unread too, as are an empty or odd answer.

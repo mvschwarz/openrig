@@ -10,7 +10,7 @@ import { NETWORK_ADDRESS, shownAddress, ADDRESS_WORDS, COPIED_MS } from "../web/
 import { addressLine, cardAddress, addressAfter, nameWithAddress, addressField, copyAddress } from "../web/places/agents/address-view.mjs";
 import { personCard, peopleOf } from "../web/places/people/index.mjs";
 import { netFromHtml, netFromWords } from "../web/places/work/view.mjs";
-import agentsPlace, { networkAboutRows, networkList, netHref, netRowKey, netAgentOf, netAddressKey } from "../web/places/agents/index.mjs";
+import agentsPlace, { networkAboutRows, networkList, netHref, netRowKey, netRowKeeper, netAgentOf, netAddressKey, followAddress } from "../web/places/agents/index.mjs";
 import { buildModel } from "../web/places/agents/locations.mjs";
 import { cardTpl } from "../web/places/agents/views.mjs";
 import { projectNetworkAgents } from "../server/host.mjs";
@@ -54,9 +54,60 @@ test("the agent is keyed by its connection's opaque id; the address is what's sh
   assert.ok(netAddressKey(A) && !netAddressKey(ID), "an address in the page's link, or Studio's own id");
   // The link back to the network's page names the agent by its address (?view=agents&agent=<address>), never a slug or Studio's id.
   const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
-  assert.match(src, /networkAgentLink\(\{ network: ctx\.cloud\?\.site [^\n]*seat: a\.address \?\? "",/);
+  assert.match(src, /networkAgentLink\(\{ network: netPage, seat: a\.address \?\? "",/);
   assert.match(src, /<div class="agentview v2a" data-agent-page=\$\{a\.address \?\? id\}>/);
   assert.match(src, /<form class="box" id="nreq">/, "the composer carries no typed address: a send goes by the agent's id");
+});
+
+// A rename while the page is open (same connection, so the same id): everything that names the agent by its address follows the new one.
+// The tabs and the way back are drawn once, so they're relinked in place.
+test("renamed while its page is open: the head's line, the page's key, its tabs and its way back carry the new address", () => {
+  const node = (attrs = {}, text = "") => ({ attrs: { ...attrs }, textContent: text, removed: false,
+    getAttribute(k) { return this.attrs[k] ?? null; }, setAttribute(k, v) { this.attrs[k] = v; }, remove() { this.removed = true; } });
+  const pageOf = (withBack = true) => {
+    const nodes = { line: node({}, A), page: node({ "data-agent-page": A }), tabs: ["conv", "work", "about"].map((t) => node({ "data-tab": t, href: `/agents/net:${A}?tab=${t}` })),
+      back: withBack ? node({ href: `https://site.example/account?view=agents&agent=${A}` }) : null };
+    const el = { querySelector: (q) => ({ "[data-agent-address]": nodes.line, "[data-agent-page]": nodes.page, "[data-network-agent-link]": nodes.back })[q] ?? null,
+      querySelectorAll: (q) => (q === ".v2a-tabs [data-tab]" ? nodes.tabs : []) };
+    return { el, nodes };
+  };
+  const NEW = "advisor-lead@kernel@node2";
+  const links = { tabHref: (t) => `/agents/net:${NEW}?tab=${t}`, backHref: () => `https://site.example/account?view=agents&agent=${NEW}` };
+  const { el, nodes } = pageOf();
+  followAddress(el, NEW, links);
+  assert.equal(nodes.line.textContent, NEW);
+  assert.equal(nodes.page.getAttribute("data-agent-page"), NEW);
+  // Red before: the tabs and the way back kept the old address, which names no agent now (or another one).
+  assert.deepEqual(nodes.tabs.map((t) => t.getAttribute("href")), ["conv", "work", "about"].map((t) => `/agents/net:${NEW}?tab=${t}`));
+  assert.equal(nodes.back.getAttribute("href"), `https://site.example/account?view=agents&agent=${NEW}`);
+  // An address the network page can't be opened by: no way back, never the old one.
+  const none = pageOf();
+  followAddress(none.el, NEW, { ...links, backHref: () => "" });
+  assert.equal(none.nodes.back.removed, true);
+  // What isn't an address changes nothing.
+  const same = pageOf();
+  for (const bad of ["name-claude1@n-net7f3a9c", "", undefined]) followAddress(same.el, bad, links);
+  assert.deepEqual([same.nodes.line.textContent, same.nodes.page.getAttribute("data-agent-page"), same.nodes.tabs[1].getAttribute("href")], [A, A, `/agents/net:${A}?tab=work`]);
+  // The page follows the roster by its id and relinks by the address the roster gives now.
+  const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
+  assert.match(src, /followAddress\(el, now\.address, \{ tabHref: \(t\) => ctx\.href\(\{ agent: `net:\$\{now\.address\}`, tab: t \}\),\s*backHref: \(\) => networkAgentLinkHref\(\{ network: netPage, seat: now\.address, section: tab \}\) \}\);/);
+});
+
+test("the sidebar keeps the open agent's row marked for the visit once found, through a rename; unfound, it asks again", async () => {
+  const ID = "s1d3barId0123456789abc", NEW = "advisor-lead@kernel@node2";
+  const listOf = (address) => ({ api: async () => ({ network: { id: "net0b1c2d" }, agents: [{ id: ID, address, name: "Advisor" }] }) });
+  // Unfound at first (no list read yet names it): the link's key as it is, and asked again on the next draw.
+  await networkList(listOf(NEW));
+  const rowKey = netRowKeeper(`net:${A}`);
+  assert.equal(rowKey(), `net:${A}`);
+  await networkList(listOf(A));
+  assert.equal(rowKey(), `net:${ID}`, "found once a list names the address");
+  // Red before: renamed while the page is open, the old address mapped to no row, and the sidebar marked none.
+  await networkList(listOf(NEW));
+  assert.equal(netRowKey(`net:${A}`), `net:${A}`, "the old address names no row now");
+  assert.equal(rowKey(), `net:${ID}`, "the row found stays marked");
+  const views = fs.readFileSync(new URL("../web/places/agents/views.mjs", import.meta.url), "utf8");
+  assert.match(views, /const rowKey = netRowKeeper\(sel\.agent\);\n\s*const draw = \(\) => \{[^\n]*\{ \.\.\.sel, agent: rowKey\(\) \}/);
 });
 
 test("the agent page's head: the title, then the address alone on a muted monospace line", () => {

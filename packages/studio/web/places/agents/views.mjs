@@ -25,7 +25,7 @@ import { walkTopology, TWORDS, studioPath } from "../../kit/topology.mjs";
 import { otherMachinesAgents, hereName, addMachineView, hhmm, forgetMachines } from "./machines.mjs";
 import { incomingLinks, forgetSlot } from "./link.mjs";   // a Studio asking to link this machine: its confirm; Forget a linked one
 import { SIGNIN_CHANNEL, SIGNIN_KEY } from "./signin-banner.mjs";   // a sign-in anywhere reads the roster again
-import { networkList, netRowKey, noNetwork, pinsOf, kept, distinctNames, HERDR_LABEL, HERDR_TIP, HERDR_DESKTOP_TIP, HERDR_OPENED, HERDR_OPENED_SOME, HERDR_DOWN, herdrFailed } from "./index.mjs";
+import { networkList, netRowKeeper, noNetwork, pinsOf, kept, distinctNames, HERDR_LABEL, HERDR_TIP, HERDR_DESKTOP_TIP, HERDR_OPENED, HERDR_OPENED_SOME, HERDR_DOWN, herdrFailed } from "./index.mjs";
 import { reachState, shouldCheckQuietly, NOT_REACHABLE, notReachablePanel, ADDRESSES_LINE, BLOCKED, BLOCKED_PANEL, NOT_ALLOWED_PANEL, TRY_AGAIN, OPEN_TO_CHECK, OLDER_CORE } from "../../shell/reach.mjs";
 
 // ---- words ("Location", never Machines, workspace or server) --------------------------------------
@@ -370,8 +370,10 @@ export async function agentsSidebar(/** @type {HTMLElement} */ el, /** @type {an
   }
   const sel = { scope: route.in ?? "", agent: route.agent ?? "" };
   const root = tree ? rootOf(tree) : null;
-  // A network agent's page is opened by its address (net:<address>); its row is keyed by its id, which the latest list maps it to.
-  const draw = () => { if (signal.aborted || !root) return; render(treeTpl(modelOf(ctx, d), { ...sel, agent: netRowKey(sel.agent) }, ctx, { open: keepOpen(ctx), pins: pinsOf(ctx), query: sideQuery }), root); };
+  // A network agent's page is opened by its address (net:<address>); its row is keyed by its id, which the latest list maps it to, kept
+  // for this visit once found (a rename while the page is open keeps its row marked).
+  const rowKey = netRowKeeper(sel.agent);
+  const draw = () => { if (signal.aborted || !root) return; render(treeTpl(modelOf(ctx, d), { ...sel, agent: rowKey() }, ctx, { open: keepOpen(ctx), pins: pinsOf(ctx), query: sideQuery }), root); };
   sideDraw = draw;
   listeners.add(draw); signal.addEventListener("abort", () => listeners.delete(draw), { once: true });
   draw();

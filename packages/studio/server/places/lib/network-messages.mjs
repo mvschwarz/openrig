@@ -5,9 +5,10 @@
 // address). The page gets each side's name and, where it has one, its agent address (shown as Work shows From -> To: the name, its
 // address in the tooltip), and the text; never a connection id.
 //
-// Which connection is the agent's: net.connectionOf(agentId) -> { connection } | { why }, the network module's, from the team read's
-// per-member connection for the opaque id it gave that member. That's the only source: an agent whose current connection can't be
-// read has messages that are unknown, never ones found through older requests (their peer can be a former holder of the place).
+// Which connection is the agent's: net.connectionOf(agentId) -> { connection, network } | { why }, the network module's, from the team read's
+// per-member connection for the opaque id it gave that member, and that read's network. That's the only source: an agent whose current
+// connection can't be read has messages that are unknown, never ones found through older requests (their peer can be a former holder of
+// the place).
 // Anything that isn't a good read is unavailable with its reason, and the Conversation says so above its requests.
 
 import { shownAddress } from "../../../web/places/agents/address.mjs";
@@ -42,7 +43,7 @@ function project(m) {
 }
 
 /**
- * One network agent's direct messages, newest first. deps: net (the network module; connectionOf and network are read), get (Core's
+ * One network agent's direct messages, newest first. deps: net (the network module; connectionOf is read), get (Core's
  * GET, the host's daemon()). -> { available, messages: [{ id, at, from, to, fromAddress?, toAddress?, text, truncated? }], more?, moreUnknown? }. Anything that isn't a good read
  * (no connection for the agent yet, no enrollment, an older account, Core or the account out of reach) is { available: false, messages: [], why },
  * why being Core's reason (READ_REASONS) or ours: the page says the messages couldn't be shown, never that there are none.
@@ -52,20 +53,19 @@ function project(m) {
 export async function readNetworkMessages({ net, get }, agentId, { before = "", limit = 20 } = {}) {
   const none = (/** @type {string} */ why) => ({ available: false, messages: [], why: READ_REASONS.has(why) ? why : "unavailable" });
   if (!net || typeof get !== "function") return none("unavailable");
-  // The agent's current connection, from the network module (above): the only way it's named.
-  let connection = null;
-  // The network module answers { connection } (the hub's own, kept as sent) or { why } (none listed, unknown, or this Studio's own seat).
-  if (typeof net.connectionOf === "function") {
-    try { const r = await net.connectionOf(agentId); connection = typeof r?.connection === "string" && CONNECTION.test(r.connection) ? r.connection : null; } catch { connection = null; }
-  }
-  if (connection !== null && (typeof connection !== "string" || !CONNECTION.test(connection))) connection = null;
+  // The agent's current connection, from the network module (above): the only way it's named. The module answers { connection, network }
+  // (the hub's own connection, kept as sent, and the network of the same roster read) or { why } (none listed, unknown, or this Studio's
+  // own seat).
+  let found = null;
+  if (typeof net.connectionOf === "function") { try { found = await net.connectionOf(agentId); } catch { found = null; } }
+  const connection = typeof found?.connection === "string" && CONNECTION.test(found.connection) ? found.connection : "";
   // Only the agent's current connection names it. Without it, its messages are unknown: never a connection picked from older requests,
   // whose peer can be a former holder of the agent's place (requests can come from a kept roster).
   if (!connection) return none("connection_unknown");
-  // The network this Studio shows (the binding's), so Core reads through that enrollment and never another. Always named: only a named
-  // network's "no such agent" is none (Core reads an unnamed one as can't-tell), and without the network the messages are unread, never none.
-  let network = "";
-  try { const t = await net.network(); network = typeof t?.network?.id === "string" && NETWORK.test(t.network.id) ? t.network.id : ""; } catch { network = ""; }
+  // The network this Studio shows (the binding's), from the roster read that gave the connection, so Core reads through that enrollment
+  // and never another, and never a connection from one network's roster on another network. Always named: only a named network's
+  // "no such agent" is none (Core reads an unnamed one as can't-tell), and without the network the messages are unread, never none.
+  const network = typeof found?.network?.id === "string" && NETWORK.test(found.network.id) ? found.network.id : "";
   if (!network) return none("unavailable");
   const q = new URLSearchParams([["connection", connection], ["network", network]]);
   for (const [k, v] of Object.entries({ limit: String(Math.max(1, Math.min(50, Number.isInteger(limit) ? limit : 20))),
