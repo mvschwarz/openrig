@@ -1143,6 +1143,12 @@ export class ClaudeCompactionEnforcer {
   /** #5053: an unconfirmed attempt found at restart while the seat's occupant couldn't be read. Kept, not
    *  dropped, until a poll reads the occupant: the same one recovers it with the record's own time bounds, another drops it. */
   private readonly deferredUnconfirmed = new Map<string, { file: string; record: CompactionRecord }>();
+  /** The record of the seat's unconfirmed attempt (`unconfirmed`), kept after its late-report watch ends, so a cancel of that
+   *  attempt can still stop it. Used only while the seat's receipt names the same attempt. */
+  private readonly unconfirmedHolder = new Map<string, { file: string; record: CompactionRecord; dirty?: boolean }>();
+  /** Cancels written to an attempt that isn't the seat's current record and couldn't be saved, by record file: polls retry
+   *  them as they retry the current record. */
+  private readonly unsavedCancels = new Map<string, { session: string; holder: { file: string; record: CompactionRecord; dirty?: boolean } }>();
   private readonly lastInputBox = new Map<string, string>();
   /** #4839: when a new automatic preparation first became due for the seat's occupant, while the live-conversation delay
    *  is on, and what the delay last decided. Set once per episode (a message never moves it) and kept in
@@ -2765,6 +2771,7 @@ export class ClaudeCompactionEnforcer {
       endedAt: now, evidence: evidence.state, evidenceDetail: evidence.state === "unknown" ? evidence.detail : undefined,
       lateWatchUntil: now < until ? until : undefined, retryAfter: now + this.postCompactRestoreCooldownMs,
       mapPath: holder ? restoreMapOf(holder.record) : undefined }));
+    if (holder) this.unconfirmedHolder.set(session, holder); else this.unconfirmedHolder.delete(session);
   }
 
   /** #5053: the seat's last /compact with no confirmed compaction, or null. */
@@ -2783,11 +2790,14 @@ export class ClaudeCompactionEnforcer {
     if (typeof record.compactSignalFellBackAt !== "number" || !Number.isFinite(record.compactSignalFellBackAt)) return;
     const until = record.compactSignalFellBackAt + this.postCompactRestoreCooldownMs;
     if (this.now() < until) this.postCompactRestoreCooldownUntil.set(session, until);
-    if (record.compactWriteAt !== undefined) this.unconfirmed.set(session, unconfirmedCompaction({ session, attemptId: record.attemptId, mode: record.mode,
-      writeAt: record.compactWriteAt, endedAt: record.compactSignalFellBackAt, evidence: record.compactEvidence ?? "unknown",
-      evidenceDetail: record.compactEvidence === undefined ? "not recorded" : record.compactEvidenceDetail,
-      lateWatchUntil: record.lateSignalWatchUntil !== undefined && this.now() < record.lateSignalWatchUntil ? record.lateSignalWatchUntil : undefined,
-      retryAfter: until, mapPath: restoreMapOf(record) }));
+    if (record.compactWriteAt !== undefined) {
+      this.unconfirmed.set(session, unconfirmedCompaction({ session, attemptId: record.attemptId, mode: record.mode,
+        writeAt: record.compactWriteAt, endedAt: record.compactSignalFellBackAt, evidence: record.compactEvidence ?? "unknown",
+        evidenceDetail: record.compactEvidence === undefined ? "not recorded" : record.compactEvidenceDetail,
+        lateWatchUntil: record.lateSignalWatchUntil !== undefined && this.now() < record.lateSignalWatchUntil ? record.lateSignalWatchUntil : undefined,
+        retryAfter: until, mapPath: restoreMapOf(record) }));
+      this.unconfirmedHolder.set(session, this.lateCompactSignal.get(session)?.record ?? holder);
+    }
   }
 
   /** #5053: a deferred recovery waits while the occupant can't be read; the same occupant recovers it, another drops it. */
@@ -2896,11 +2906,18 @@ export class ClaudeCompactionEnforcer {
   private endLateCompactSignalWatch(session: string): { file: string; record: CompactionRecord } | undefined {
     const watch = this.lateCompactSignal.get(session);
     const deferred = this.deferredUnconfirmed.get(session);
+    // The seat's unconfirmed attempt whose watch already ended (its deadline passed): still that attempt while the receipt
+    // names it and no other occupant holds the seat. Its deadline isn't renewed; the cancel only stops it.
+    const receipt = this.unconfirmed.get(session), kept = this.unconfirmedHolder.get(session);
+    const live = kept ? this.liveGeneration(session) : null;
+    const expired = kept && receipt?.attemptId === kept.record.attemptId && kept.record.occupantGeneration !== null
+      && (live === null || live === kept.record.occupantGeneration) ? kept : undefined;
     this.awaitingCompactSignal.delete(session);
     this.lateCompactSignal.delete(session);
     this.deferredUnconfirmed.delete(session);
     this.unconfirmed.delete(session);
-    const holder = watch?.record ?? deferred;
+    this.unconfirmedHolder.delete(session);
+    const holder: { file: string; record: CompactionRecord; dirty?: boolean } | undefined = watch?.record ?? deferred ?? expired;
     if (!holder) return undefined;
     const held = this.records.get(session);
     this.records.set(session, holder);
@@ -2908,6 +2925,8 @@ export class ClaudeCompactionEnforcer {
     this.persistStageFields(session, { phase: "ended", reason: "compaction_cancelled", lastDelivery: undefined, lateSignalWatchUntil: undefined,
       cancelledOrder: holder.record.cancelledOrder ?? this.nextEventOrder() });
     if (held) this.records.set(session, held); else this.records.delete(session);
+    // A write that failed stays owned for the polls' retry even though this attempt isn't the seat's current record.
+    if (holder.dirty && this.records.get(session) !== holder) this.unsavedCancels.set(holder.file, { session, holder });
     return holder;
   }
 
@@ -3015,6 +3034,14 @@ export class ClaudeCompactionEnforcer {
     for (const [session, current] of this.records) {
       if (current.dirty) this.persist(session, current.record.attemptId, {});
     }
+    // A cancel written to an attempt that isn't the seat's current one keeps its failed write here, retried the same way.
+    for (const [file, held] of this.unsavedCancels) {
+      if (held.holder.dirty) {
+        held.holder.record = { ...held.holder.record, daemon: this.daemonInstance, updatedAt: this.now() };
+        this.writeRecord(held.holder);
+      }
+      if (!held.holder.dirty) this.unsavedCancels.delete(file);
+    }
     if (this.pendingPreCompactPrep.size === 0) return;
     const enabled = this.settingsStore.resolveClaudeCompactionPolicy().enabled;
     for (const [session, attempt] of this.pendingPreCompactPrep) {
@@ -3090,12 +3117,25 @@ export class ClaudeCompactionEnforcer {
     if (!current || current.record.attemptId !== attemptId) return;
     current.record = { ...current.record, ...patch, daemon: this.daemonInstance, updatedAt: this.now() };
     current.dirty = true;
-    const temporary = `${current.file}.${process.pid}.tmp`;
+    this.writeRecord(current);
+  }
+
+  /** One journal write of a record holder; it stays dirty when the write fails. */
+  private writeRecord(holder: { file: string; record: CompactionRecord; dirty?: boolean }): void {
+    const temporary = `${holder.file}.${process.pid}.tmp`;
     try {
-      fs.writeFileSync(temporary, `${JSON.stringify(current.record)}\n`, { mode: 0o600 });
-      fs.renameSync(temporary, current.file);
-      current.dirty = false;
+      fs.writeFileSync(temporary, `${JSON.stringify(holder.record)}\n`, { mode: 0o600 });
+      fs.renameSync(temporary, holder.file);
+      holder.dirty = false;
     } catch { try { fs.rmSync(temporary, { force: true }); } catch { /* nothing to clean */ } }
+  }
+
+  /** Whether the seat has a journal write still unsaved: its current record, or a cancel written to an attempt that isn't
+   *  current. Until it's saved, a restart reads the record as it was before. */
+  hasUnsavedRecord(session: string): boolean {
+    if (this.records.get(session)?.dirty === true) return true;
+    for (const held of this.unsavedCancels.values()) if (held.session === session && held.holder.dirty === true) return true;
+    return false;
   }
 
   private persistStage(sessionName: string, phase: CompactionRecord["phase"], reason?: string, lastDelivery?: RestoreDeliveryAttempt): void {
@@ -3436,10 +3476,15 @@ export class ClaudeCompactionEnforcer {
     // #3688: the attempt whose remaining steps or uptake check this cancel ends; a cancel that ends none settles nothing.
     const ended = attempt?.attemptId
       ?? (this.pendingPostCompactRestore.has(session) ? this.records.get(session)?.record.attemptId : undefined) ?? uptakeEnded;
+    // An attempt that had already stopped, for its own reason, before this cancel: stopPreparation leaves it as it is, so the
+    // cancel is written to its record here, with its place in the order, or a restart reads it as a request the operator didn't
+    // cancel (one that replaced an earlier cancel's stop).
+    const stoppedBefore = attempt?.status === "stopped" && !attempt.cancelled;
     if (attempt) attempt.cancelled = true;
     const record = this.records.get(session)?.record;
+    const cancelOwn = record?.phase === "ended" && (!attempt || (stoppedBefore && record.attemptId === attempt.attemptId));
     if (record) this.persist(session, record.attemptId, { preparationFailures: undefined,
-      ...(!attempt && record.phase === "ended" ? { reason: "preparation_cancelled" } : {}) });
+      ...(cancelOwn ? { reason: "preparation_cancelled", ...(stoppedBefore ? { cancelledOrder: record.cancelledOrder ?? this.nextEventOrder() } : {}) } : {}) });
     const endedWatch = this.endLateCompactSignalWatch(session);
     if (attempt?.status === "compact-sent" || this.pendingPostCompactRestore.has(session)) {
       // Abandon management, not the provider command: keep its unconfirmed receipt and map.

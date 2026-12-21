@@ -235,9 +235,13 @@ export function compactionRoutes(opts?: { bearerToken?: string | null; home?: st
     // watch that record keeps instead of leaving it for the next poll to bring back.
     if (seat) enforcer.recoverSeat({ sessionName: session, cwd: seat.node.cwd, runtime: seat.node.runtime });
     const preparation = enforcer.cancelPreparation(session);
-    return c.json({ ok: true, session: body.session, preparation,
+    // The cancel stops managed work in this daemon at once; whether a restart keeps it stopped depends on its record being saved.
+    const cancellationSaved = !enforcer.hasUnsavedRecord(session);
+    return c.json({ ok: true, session: body.session, preparation, cancellationSaved,
       ...(preparation ? { compact: compactResultText(preparation.compact) } : {}),
-      guidance: "Managed preparation and pending restore/audit are disarmed. Cancellation sent no input. It cannot undo a submitted /compact or confirm whether it ran. No restore request follows cancellation: check the pane before retrying. If it compacted or you cannot tell, send a normal restore request naming preparation.mapPath from --state (or the unconfirmedCompaction.mapPath kept from --state before cancelling), asking it to skip reading if it did not compact; a retry would compact it again. An explicit retry still requires the live pane to be idle.",
+      guidance: `Managed preparation and pending restore/audit are disarmed. Cancellation sent no input. It cannot undo a submitted /compact or confirm whether it ran. ${cancellationSaved
+        ? "No restore request follows cancellation: check the pane before retrying."
+        : "No restore request follows cancellation in this daemon, but its record isn't saved yet (cancellationSaved is false). OpenRig retries the write on later polls; until it's saved, a daemon restart can bring back the late-report watch or restore it ended. Check the pane before retrying."} If it compacted or you cannot tell, send a normal restore request naming preparation.mapPath from --state (or the unconfirmedCompaction.mapPath kept from --state before cancelling), asking it to skip reading if it did not compact; a retry would compact it again. An explicit retry still requires the live pane to be idle.`,
     });
   });
 

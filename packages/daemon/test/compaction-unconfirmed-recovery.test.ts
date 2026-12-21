@@ -6,7 +6,7 @@ import {chmodSync, mkdirSync, writeFileSync, rmSync, mkdtempSync, readFileSync} 
 import {tmpdir} from 'node:os';
 import {join, dirname} from 'node:path';
 import {randomUUID} from 'node:crypto';
-import {ClaudeCompactionEnforcer, COMPACT_SIGNAL_WAIT_MS_DEFAULT, POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT, RESTART_RECOVERY_WINDOW_MS_DEFAULT, buildPostCompactTurnBoundaryPrompt, type CompactSignal} from '../src/domain/claude-compaction-enforcer.js';
+import {ClaudeCompactionEnforcer, COMPACT_SIGNAL_WAIT_MS_DEFAULT, LATE_COMPACT_SIGNAL_WATCH_MS_DEFAULT, POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT, RESTART_RECOVERY_WINDOW_MS_DEFAULT, buildPostCompactTurnBoundaryPrompt, type CompactSignal} from '../src/domain/claude-compaction-enforcer.js';
 import {SessionTransport} from '../src/domain/session-transport.js';
 import {SeatDeliveryGuard} from '../src/domain/seat-delivery-guard.js';
 
@@ -602,6 +602,97 @@ it.each([
   // Red before this change: the older attempt began later by the clock, so it was read as the newest and its watch came back.
   expect(restarted.getPreparationState(seat)).toMatchObject({attemptId: newest.attemptId, mode: 'automatic'});
   expect(restarted.getUnconfirmedCompaction(seat)?.attemptId ?? null).toBe(laterConfirmed ? null : later.attemptId);
+});
+
+const explicitRequestThatStops = (e: ClaudeCompactionEnforcer) => {
+  const r = e.startManualCompact(conv, {operatorInitiated: true});
+  expect(r).toHaveProperty('attemptId');
+  if ('completion' in r) void Promise.resolve(r.completion).catch(() => {});
+  stopBeforeSending(e);
+  return e.getPreparationState(seat)!;
+};
+
+// A cancel whose record can't be written stays owned for the polls' retry even when its attempt isn't the seat's current
+// record (none is, or a newer request is). The seat reports it unsaved until the retry lands; after that, a restart keeps
+// the attempt cancelled.
+it.each([
+  ['no current attempt', false], ['a newer request current', true],
+] as const)('a failed cancel write of an ended attempt is retried and saved, with %s', async (_case, newer) => {
+  const f = fixture(); const e = await ended(f);
+  const file = recordFiles.get(e)!, folder = dirname(file);
+  if (newer) { f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT * 3); explicitRequestThatStops(e); }
+  chmodSync(folder, 0o500);
+  let unsavedWhileFailing: unknown;
+  try {
+    e.cancelPreparation(seat);
+    e.reconcilePreparations();
+    unsavedWhileFailing = (e as unknown as {hasUnsavedRecord?: (s: string) => boolean}).hasUnsavedRecord?.(seat);
+  } finally { chmodSync(folder, 0o700); }
+  expect(JSON.parse(readFileSync(file, 'utf8')).reason).toBe('no_compact_boundary');
+  e.reconcilePreparations();
+  // Red before this change: the failed write left with its temporary holder, so no poll retried it and the record kept its
+  // open late-report watch.
+  expect(JSON.parse(readFileSync(file, 'utf8'))).toMatchObject({phase: 'ended', reason: 'compaction_cancelled'});
+  expect(unsavedWhileFailing).toBe(true);
+  expect(e.hasUnsavedRecord(seat)).toBe(false);
+  f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT * 3);
+  const restarted = f.daemon(); const sent = f.writes.length;
+  report(f);
+  for (let i = 0; i < 3; i++) await tick(restarted);
+  await restarted.maybeAutoCompact(conv);
+  expect(f.writes.length).toBe(sent);
+});
+
+// An explicit request that had already stopped, then cancelled: its record says so, so after a restart it doesn't read as
+// having replaced the earlier cancel's stop. A new explicit request still goes.
+it('a cancel of an explicit request that had already stopped is saved, and the earlier stop holds after a restart', async () => {
+  const f = fixture(); const e = await compact(f);
+  e.cancelPreparation(seat);
+  expect(recordOf(e)).toMatchObject({phase: 'ended', reason: 'compaction_cancelled'});
+  f.advance(60_000);
+  const b = explicitRequestThatStops(e);
+  expect(b).toMatchObject({mode: 'manual', status: 'stopped', reason: 'session_missing'});
+  f.advance(1_000);
+  e.cancelPreparation(seat);
+  const bFile = join(dirname(b.mapPath), 'COMPACTION-STATE.json');
+  f.advance(RESTART_RECOVERY_WINDOW_MS_DEFAULT + 60_000);
+  const restarted = f.daemon(); const sent = f.writes.length;
+  // Red before this change: the request's record kept its own stop reason, so it read as replacing the cancel's stop.
+  await restarted.maybeAutoCompact(conv);
+  expect(f.writes.length).toBe(sent);
+  const bRecord = JSON.parse(readFileSync(bFile, 'utf8'));
+  expect(bRecord).toMatchObject({reason: 'preparation_cancelled'});
+  expect(typeof bRecord.cancelledOrder).toBe('number');
+  expect(restarted.getPreparationState(seat)).toMatchObject({status: 'stopped', reason: 'compaction_cancelled'});
+  const retry = restarted.startManualCompact(conv, {operatorInitiated: true});
+  expect(retry).toHaveProperty('attemptId');
+  if ('completion' in retry) await retry.completion;
+  expect(f.writes.length).toBeGreaterThan(sent);
+});
+
+// A cancel after the attempt's late-report watch has ended still stops that attempt: no automatic preparation follows, and the
+// late report isn't accepted after its deadline. A new explicit request still goes.
+it('a cancel after the late-report watch has ended still stops automatic preparation', async () => {
+  const f = fixture(); const e = await ended(f);
+  const file = recordFiles.get(e)!, attemptId = recordOf(e).attemptId;
+  f.advance(LATE_COMPACT_SIGNAL_WATCH_MS_DEFAULT + 60_000);
+  await tick(e);
+  expect(e.getUnconfirmedCompaction(seat)).toMatchObject({attemptId});
+  e.cancelPreparation(seat);
+  const sent = f.writes.length;
+  // Red before this change: the cancel found no watch or attempt to stop, so a high-usage poll began another preparation.
+  await e.maybeAutoCompact(conv);
+  expect(f.writes.length).toBe(sent);
+  expect(e.getPreparationState(seat)).toMatchObject({status: 'stopped', reason: 'compaction_cancelled'});
+  expect(JSON.parse(readFileSync(file, 'utf8'))).toMatchObject({phase: 'ended', reason: 'compaction_cancelled'});
+  expect(JSON.parse(readFileSync(file, 'utf8')).lateSignalWatchUntil).toBeUndefined();
+  report(f);
+  for (let i = 0; i < 3; i++) await tick(e);
+  expect(sequences(f)).toEqual({boundaries: 0, restores: 0, audits: 0});
+  const retry = e.startManualCompact(conv, {operatorInitiated: true});
+  expect(retry).toHaveProperty('attemptId');
+  if ('completion' in retry) await retry.completion;
+  expect(f.writes.length).toBeGreaterThan(sent);
 });
 
 // Two attempts that started in the same millisecond: the one written last, the replacement, is the newer. Here the newer one is
