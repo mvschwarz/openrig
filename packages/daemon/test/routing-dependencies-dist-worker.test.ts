@@ -6,6 +6,7 @@
 // The repository's `npm test` builds the daemon before the workspace tests, so dist exists there. A process module built
 // without its worker always fails here; no build at all fails in CI and is skipped elsewhere, saying so.
 import { afterEach, describe, expect, it } from "vitest";
+import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -60,6 +61,59 @@ async function slotsFree(module: ProcessModule, timeoutMs = 5_000) {
   }
 }
 
+const UNCHECKED_WORKER = fileURLToPath(new URL("./fixtures/routing-worker-unchecked.mjs", import.meta.url));
+
+/** Runs a worker script directly (no parent validation) for one rig request and returns every message it emitted on IPC,
+ *  each message's UTF-8 size, and its exit code. */
+async function emitted(script: string, filename: string, maxBytes: number) {
+  const child = spawn(process.execPath, [script], { stdio: ["ignore", "ignore", "ignore", "ipc"], serialization: "json" });
+  const messages: unknown[] = [];
+  child.on("message", (message) => messages.push(message));
+  const guard = setTimeout(() => child.kill("SIGKILL"), 10_000);
+  child.send({ filename, rigId: "rig-team", selfHostId: null, maxBytes });
+  const code = await new Promise<number | null>((resolve) => child.once("close", resolve));
+  clearTimeout(guard);
+  return { messages, bytes: messages.map((m) => Buffer.byteLength(JSON.stringify(m), "utf8")), code };
+}
+
+/** The small fixed too-large envelope, and nothing else, is what was put on the channel. */
+function isTooLargeEnvelope(result: { messages: unknown[]; bytes: number[] }): boolean {
+  return result.messages.length === 1 && JSON.stringify(result.messages[0]) === JSON.stringify({ kind: "unavailable", why: "too-large" })
+    && (result.bytes[0] ?? Infinity) < 100;
+}
+
+/** A WAL store whose `rigs` is a view over a recursive query that runs far longer than any deadline: the rig lookup can
+ *  only be ended by the parent killing the child. The owner connection stays open, as the daemon's does. */
+function neverEndingStore() {
+  const file = tempFile();
+  const owner = new Database(file);
+  owner.pragma("journal_mode = WAL");
+  owner.exec(`CREATE TABLE writes (n INTEGER);
+    CREATE VIEW rigs AS WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 10000000000)
+      SELECT 'rig-team' AS id, NULL AS archived_at, 'team' AS name FROM c WHERE x = 10000000000;`);
+  owner.prepare("INSERT INTO writes (n) VALUES (0)").run(); // frames in the WAL, which the reader's snapshot pins
+  return { file, owner };
+}
+
+/** Polls `ready` every 5 ms; its time when it first holds, or null once `stop` holds first or after `timeoutMs`. */
+async function until(ready: () => boolean, stop: () => boolean, timeoutMs = 2_000): Promise<number | null> {
+  const started = performance.now();
+  while (performance.now() - started < timeoutMs) {
+    if (ready()) return performance.now();
+    if (stop()) return null;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  return null;
+}
+
+/** The parent's event-loop lag, sampled every 10 ms. */
+function lagMeter() {
+  let max = 0;
+  let last = performance.now();
+  const timer = setInterval(() => { const now = performance.now(); max = Math.max(max, now - last - 10); last = now; }, 10);
+  return { stop: () => clearInterval(timer), max: () => max };
+}
+
 describe("the compiled routing worker (dist), at the default deadline", () => {
   it("is built beside the compiled process module", () => {
     if (!processBuilt && !inCi) {
@@ -92,7 +146,7 @@ describe("the compiled routing worker (dist), at the default deadline", () => {
     expect(await module.runRoutingWorker(file, { rigId: "nope" }, never())).toEqual({ kind: "not-found" });
   });
 
-  it.skipIf(!processBuilt)("caps its answer in the child, in UTF-8 bytes, before anything is sent", async () => {
+  it.skipIf(!processBuilt)("caps its answer in the child: what the compiled worker EMITS is the small too-large envelope", async () => {
     const module = await compiled();
     const file = daemonStore();
     // A seat name whose report is small in UTF-16 units but larger in UTF-8 bytes than the cap given.
@@ -100,71 +154,114 @@ describe("the compiled routing worker (dist), at the default deadline", () => {
     db.prepare("UPDATE nodes SET logical_id = ? WHERE id = 'node-1'").run(`orch.${"日".repeat(300)}`);
     db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES ('s1', 'node-1', 'x@team', 'exited')").run();
     db.close();
-    const complete = await module.runRoutingWorker(file, { rigId: "rig-team" }, never());
-    expect(complete.kind).toBe("report");
-    const json = JSON.stringify(complete);
-    const bytes = Buffer.byteLength(json, "utf8");
+
+    // The worker run directly, with no parent validation in between: these are the messages it put on the IPC channel.
+    const uncapped = await emitted(DIST_WORKER, file, 1_000_000_000);
+    expect(uncapped.code).toBe(0);
+    expect(uncapped.messages).toHaveLength(1);
+    expect(uncapped.messages[0]).toMatchObject({ kind: "report" });
+    const json = JSON.stringify(uncapped.messages[0]);
+    const reportBytes = Buffer.byteLength(json, "utf8");
     // A cap between the report's UTF-16 length and its UTF-8 size: only a byte count refuses it.
-    const cap = json.length + Math.floor((bytes - json.length) / 2);
+    const cap = json.length + Math.floor((reportBytes - json.length) / 2);
     expect(cap).toBeGreaterThan(json.length);
-    expect(await module.runRoutingWorker(file, { rigId: "rig-team" }, never(), { maxMessageBytes: cap }))
+    expect(cap).toBeLessThan(reportBytes);
+
+    const capped = await emitted(DIST_WORKER, file, cap);
+    expect(capped.code).toBe(0);
+    expect(isTooLargeEnvelope(capped), JSON.stringify(capped.bytes)).toBe(true);
+
+    // Negative control: the same read with the child-side check removed (fixtures/routing-worker-unchecked.mjs). What it
+    // emits is the whole report, over the cap, and the assertion above fails on it. Through the parent it still ends as
+    // too-large, which is why only the emitted message, not the final outcome, can prove the child's check.
+    const unchecked = await emitted(UNCHECKED_WORKER, file, cap);
+    expect(unchecked.messages[0]).toMatchObject({ kind: "report" });
+    expect(unchecked.bytes[0]).toBeGreaterThan(cap);
+    expect(isTooLargeEnvelope(unchecked)).toBe(false);
+    expect(await module.runRoutingWorker(file, { rigId: "rig-team" }, never(),
+      { entry: { script: UNCHECKED_WORKER, args: [], execArgv: [] }, maxMessageBytes: cap }))
       .toEqual({ kind: "unavailable", why: "too-large" });
   });
 
   it.skipIf(!processBuilt || process.platform !== "linux")(
-    "a single query that never ends is killed at the deadline; its read lock goes with it, and the daemon side stays responsive",
+    "a single query that never ends is killed at the default deadline; writes go through while its reader holds the lock, and the lock goes with it",
     async () => {
       const module = await compiled();
-      // The rig lookup reads `rigs`, here a view whose recursive query takes far longer than any deadline: only the
-      // parent's kill can end it. WAL, as the daemon's store is.
-      const file = tempFile();
-      const owner = new Database(file);
-      owner.pragma("journal_mode = WAL");
-      owner.exec(`CREATE TABLE writes (n INTEGER);
-        CREATE VIEW rigs AS WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 10000000000)
-          SELECT 'rig-team' AS id, NULL AS archived_at, 'team' AS name FROM c WHERE x = 10000000000;`);
-      owner.prepare("INSERT INTO writes (n) VALUES (0)").run(); // frames in the WAL, which the reader's snapshot pins
-      const otherStore = daemonStore();
-
+      const { file, owner } = neverEndingStore();
       let pid = 0;
-      let sawLock = false;
-      let maxLag = 0;
-      let writesDuring = 0;
-      let hostDuring: Awaited<ReturnType<ProcessModule["runRoutingWorker"]>> | undefined;
-      let last = performance.now();
-      const lag = setInterval(() => {
-        const now = performance.now();
-        maxLag = Math.max(maxLag, now - last - 10);
-        last = now;
-        if (pid && holdsLock(pid)) sawLock = true;
-      }, 10);
+      const lag = lagMeter();
       const started = performance.now();
+      let rigSettledAt = Number.POSITIVE_INFINITY;
       const rig = module.runRoutingWorker(file, { rigId: "rig-team" }, never(), { onSpawn: (p) => { pid = p; } });
-      // While the rig worker is stuck: an independent host report completes in its own slot, and writes on the store
-      // (as a teardown makes) go through at once.
-      await new Promise((resolve) => setTimeout(resolve, 200));
-      hostDuring = await module.runRoutingWorker(otherStore, {}, never());
+      void rig.then(() => { rigSettledAt = performance.now(); });
+
+      // Synchronize on the reader itself: its lock must be observed while the worker is still unsettled.
+      const lockSeenAt = await until(() => pid !== 0 && holdsLock(pid), () => rigSettledAt !== Number.POSITIVE_INFINITY);
+      expect(lockSeenAt, "the reader's lock was never observed before the worker settled").not.toBeNull();
+
+      // During: writes to the same store, as a teardown makes, with zero busy wait.
       const writer = new Database(file, { timeout: 0 });
-      for (let i = 1; i <= 5; i += 1) { writer.prepare("INSERT INTO writes (n) VALUES (?)").run(i); writesDuring += 1; }
+      for (let i = 1; i <= 5; i += 1) writer.prepare("INSERT INTO writes (n) VALUES (?)").run(i);
+      const writesDoneAt = performance.now();
+      const lockAfterWrites = holdsLock(pid);
+      const slotAfterWrites = module.routingWorkerSlotsInUse().rig;
+
       const outcome = await rig;
-      const elapsed = performance.now() - started;
-      clearInterval(lag);
-      console.log(`never-ending query: ${outcome.kind}/${"why" in outcome ? outcome.why : ""} after ${elapsed.toFixed(1)} ms; `
-        + `max event-loop lag ${maxLag.toFixed(1)} ms; reader lock seen ${sawLock}`);
+      lag.stop();
+      const settledMs = rigSettledAt - started;
+      console.log(`never-ending query: ${JSON.stringify(outcome)}; lock seen at ${(lockSeenAt! - started).toFixed(1)} ms, `
+        + `writes done at ${(writesDoneAt - started).toFixed(1)} ms, settled at ${settledMs.toFixed(1)} ms; max event-loop lag ${lag.max().toFixed(1)} ms`);
 
       expect(outcome).toEqual({ kind: "unavailable", why: "timeout" });
-      expect(elapsed).toBeGreaterThanOrEqual(840);
-      expect(elapsed).toBeLessThan(2_000);
-      expect(hostDuring).toMatchObject({ kind: "report", report: { scope: "host" } });
-      expect(writesDuring).toBe(5);
-      expect(maxLag).toBeLessThan(250);
-      expect(sawLock).toBe(true); // the child really held its read lock before the kill
+      expect(writesDoneAt).toBeLessThan(rigSettledAt);
+      expect(lockAfterWrites).toBe(true); // the reader still held its lock when the writes completed
+      expect(slotAfterWrites).toBe(true);
+      expect(settledMs).toBeGreaterThanOrEqual(840);
+      expect(settledMs).toBeLessThan(2_000);
+      expect(lag.max()).toBeLessThan(250);
       await slotsFree(module);
       expect(gone(pid)).toBe(true);
       // No reader is left: a full checkpoint that must wait for every reader completes at once, with zero busy wait.
       const [checkpoint] = writer.pragma("wal_checkpoint(TRUNCATE)") as Array<{ busy: number }>;
       expect(checkpoint?.busy).toBe(0);
       expect(statSync(`${file}-wal`).size).toBe(0);
+      writer.close();
+      owner.close();
+    });
+
+  it.skipIf(!processBuilt || process.platform !== "linux")(
+    "while that reader holds its lock, an independent host report completes in its own slot",
+    async () => {
+      const module = await compiled();
+      const { file, owner } = neverEndingStore();
+      const otherStore = daemonStore();
+      let pid = 0;
+      let rigSettledAt = Number.POSITIVE_INFINITY;
+      const controller = new AbortController();
+      // This test proves overlap, not the deadline (the test above does): the reader is ended by an abort once the
+      // overlap has been observed, so the host worker's start-up never has to win a race against 850 ms.
+      const rig = module.runRoutingWorker(file, { rigId: "rig-team" }, controller.signal, { deadlineMs: 30_000, onSpawn: (p) => { pid = p; } });
+      void rig.then(() => { rigSettledAt = performance.now(); });
+      const lockSeenAt = await until(() => pid !== 0 && holdsLock(pid), () => rigSettledAt !== Number.POSITIVE_INFINITY, 10_000);
+      expect(lockSeenAt, "the reader's lock was never observed").not.toBeNull();
+
+      const host = await module.runRoutingWorker(otherStore, {}, never());
+      const hostDoneAt = performance.now();
+      const lockAfterHost = holdsLock(pid);
+      const slotAfterHost = module.routingWorkerSlotsInUse().rig;
+      controller.abort();
+      const outcome = await rig;
+
+      expect(host).toMatchObject({ kind: "report", report: { scope: "host" } });
+      expect(hostDoneAt).toBeLessThan(rigSettledAt);
+      expect(lockAfterHost).toBe(true);
+      expect(slotAfterHost).toBe(true);
+      expect(outcome).toEqual({ kind: "unavailable", why: "aborted" });
+      await slotsFree(module);
+      expect(gone(pid)).toBe(true);
+      const writer = new Database(file, { timeout: 0 });
+      const [checkpoint] = writer.pragma("wal_checkpoint(TRUNCATE)") as Array<{ busy: number }>;
+      expect(checkpoint?.busy).toBe(0);
       writer.close();
       owner.close();
     });
