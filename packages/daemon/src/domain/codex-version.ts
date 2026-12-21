@@ -289,6 +289,11 @@ export async function probeCodexVersion(query: CodexVersionQuery): Promise<Codex
       });
       child.once("close", (code, signal) => {
         closed = true;
+        // The probe's own process group ends with it, a normal finish included: a wrapper can print the version and exit
+        // while a background helper it started (its output sent elsewhere) stays in the group. This runs as the group's
+        // streams close, while a live helper still holds the group's id, so the signal reaches only this probe's group. A
+        // helper that left the group on purpose (its own session) isn't touched.
+        killPosixGroup();
         if (timedOut) return;
         if (code === 0 && signal === null) {
           finishResolve(stdoutText);

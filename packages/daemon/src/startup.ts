@@ -1084,12 +1084,12 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     launchTelemetry: claudeLaunchTelemetry });
   // #275: one reader for both Codex launch adapters, with the PATH, HOME and CODEX_HOME a seat session gets.
   const readCodexNetworkDefault = codexNetworkDefaultReader({ launchPath: process.env.PATH, home: daemonHome, codexHome });
-  const prepareTeamWorkspace = (sessionName: string, createDirs = true) => prepareCodexTeamWorkspace(sessionName,
+  const prepareTeamWorkspace = (sessionName: string, createDirs = true, reportUnavailable = false) => prepareCodexTeamWorkspace(sessionName,
     new ContextPackSettingsStore().resolveConfig().workspaceRoot,
-    process.env.OPENRIG_SHARED_DOCS_ROOT?.trim() || nodePath.join(daemonHome, ".openrig", "shared-docs"), daemonHome, createDirs);
+    process.env.OPENRIG_SHARED_DOCS_ROOT?.trim() || nodePath.join(daemonHome, ".openrig", "shared-docs"), daemonHome, createDirs, reportUnavailable);
   // A Codex seat's own topology folder (its LEARNED.md and recap) as a writable root; topology.root is read per launch.
-  const prepareSeatFolder = (sessionName: string) => prepareCodexSeatFolder(sessionName,
-    String(new ContextPackSettingsStore().resolveOne("topology.root").value));
+  const prepareSeatFolder = (sessionName: string, reportUnavailable = false) => prepareCodexSeatFolder(sessionName,
+    String(new ContextPackSettingsStore().resolveOne("topology.root").value), reportUnavailable);
   // launch.codex_login_shell, read at each Codex launch (absent or unreadable = off).
   const readCodexLoginShell = () => { try { return new ContextPackSettingsStore().resolveOne("launch.codex_login_shell").value === true; } catch { return false; } };
   // #3385: a restore's resume completes an openrig-core upgrade waiting in its home. The seat is its newest session of that

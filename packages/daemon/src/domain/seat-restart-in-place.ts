@@ -639,6 +639,13 @@ export class CodexInPlaceRestart {
     };
     const dropLegacyDefaultWritableRoots = Boolean(relaunch.envelopeRootsEmpty ?? relaunch.omittedDefaultWritableRoots)
       && defaultRootsForm(effective.config) && defaultRootsForm(relaunched.config);
+    // The two forms can give different folders: left out, Codex uses the conversation's saved writable roots; [] on older
+    // Codex replaces them. So when the form changes, the plan says which way, and that the folders weren't compared.
+    const sendsEmptyRoots = (config: readonly string[]) => config.includes("sandbox_workspace_write.writable_roots=[]");
+    const rootsFormChange = !dropLegacyDefaultWritableRoots || sendsEmptyRoots(effective.config) === sendsEmptyRoots(relaunched.config) ? ""
+      : sendsEmptyRoots(effective.config)
+        ? " Writable roots are the exception: the running Codex sends writable_roots=[], and the relaunch leaves it out, so Codex uses the conversation's saved writable roots. Those can differ from the running ones; OpenRig didn't compare them."
+        : " Writable roots are the exception: the running Codex leaves writable_roots out, so it uses the conversation's saved writable roots, and the relaunch sends writable_roots=[] in their place. The folders it can write can differ from the running ones; OpenRig didn't compare them.";
     const guidanceChanges = changedSettings.includes(DEVELOPER_INSTRUCTIONS_DRIFT);
     const drift = [
       ...changedSettings.filter((key) => (key !== "effort" || !applyChoice)
@@ -671,6 +678,7 @@ export class CodexInPlaceRestart {
         note: (applyChoice
           ? `The restart keeps the settings the running Codex uses (effective), except effort: it sends the seat's saved effort choice ${effort.relaunch} in place of ${effort.running ?? "no flag"}. Other saved choices are shown, not applied.`
           : "The restart keeps the settings the running Codex uses (effective), effort included. Saved choices for the next managed launch are shown, not applied.")
+          + rootsFormChange
           + (guidanceChanges ? " The observed developer_instructions command-line override changes on restart; it is not preserved. This in-place restart does not rebuild startup guidance. Use rig down, then rig up --existing for the normal restore path." : "") },
       codexHome,
       codexNoDaemonFlag: running.daemonOptOut

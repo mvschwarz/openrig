@@ -310,7 +310,10 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
   private resolveHooksEnabled?: () => Promise<boolean>;
   private detectCodexVersion?: CodexVersionDetector;
   /** Expected `--add-dir` roots retained per seat across flagless Codex >= 0.178.0 restarts (#5016). */
-  private retainedExpectedAddDirs = new Map<string, string[]>();
+  /** The roots a seat's last relaunch kept, by where they came from (#5016): when one part's discovery can't be read, that part
+   *  keeps its own last-known roots and the others use their current ones. Roots taken from a running Codex's own --add-dir
+   *  flags carry no source (`observed`). */
+  private retainedExpectedAddDirs = new Map<string, { queue: string[]; git: string[]; seat: string[]; observed: string[] }>();
   private pendingRetainedAddDirs = new Map<string, () => void>();
   // OPR.0.4.1.10 FR-B — absolute path to the daemon's own staged activity-relay.cjs,
   // resolved by startup under OPENRIG_HOME. Used by ensureCodexActivityHooks
@@ -2010,22 +2013,34 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
         expectedAddDirs = running.addDirs;
         if (!opts.preview) {
           commitRetainedAddDirs = omitResumeAddDirs
-            ? () => { this.retainedExpectedAddDirs.set(seatKey, expectedAddDirs); }
+            ? () => { this.retainedExpectedAddDirs.set(seatKey, { queue: [], git: [], seat: [], observed: expectedAddDirs }); }
             : () => { this.retainedExpectedAddDirs.delete(seatKey); };
         }
       } else if (omitResumeAddDirs || this.retainedExpectedAddDirs.has(seatKey)) {
         const policyDirs = await this.resolvePolicyAddDirs(
           binding, name, home, profile, profileArg, posture, appliedLaunch, memberChoice, envelope, !opts.preview, true,
         );
-        if (policyDirs.discoveryFailed && this.retainedExpectedAddDirs.has(seatKey)) {
-          expectedAddDirs = this.retainedExpectedAddDirs.get(seatKey)!;
-        } else {
-          expectedAddDirs = policyDirs.expectedAddDirs;
-          if (!opts.preview) {
-            commitRetainedAddDirs = omitResumeAddDirs && expectedAddDirs.length > 0
-              ? () => { this.retainedExpectedAddDirs.set(seatKey, expectedAddDirs); }
-              : () => { this.retainedExpectedAddDirs.delete(seatKey); };
-          }
+        const kept = this.retainedExpectedAddDirs.get(seatKey);
+        const current = { queue: policyDirs.queueStateRoots, git: policyDirs.gitDirs,
+          seat: policyDirs.seatFolder ? [policyDirs.seatFolder] : [], observed: [] as string[] };
+        // A part whose discovery couldn't be read keeps its own last-known roots; a part that answered uses its current ones,
+        // so a deliberate change there still takes effect. Kept roots with no recorded part (from a running Codex's own
+        // flags) stay only where no answering part names them.
+        const parts = policyDirs.discoveryFailed && kept ? {
+          queue: policyDirs.unavailable.queue ? kept.queue : current.queue,
+          git: policyDirs.unavailable.git ? kept.git : current.git,
+          seat: policyDirs.unavailable.seat ? kept.seat : current.seat,
+          observed: [] as string[],
+        } : current;
+        if (parts !== current && kept) {
+          const named = new Set([...parts.queue, ...parts.git, ...parts.seat]);
+          parts.observed = kept.observed.filter((root) => !named.has(root));
+        }
+        expectedAddDirs = [...new Set([...parts.queue, ...parts.git, ...parts.seat, ...parts.observed])];
+        if (!opts.preview) {
+          commitRetainedAddDirs = omitResumeAddDirs && expectedAddDirs.length > 0
+            ? () => { this.retainedExpectedAddDirs.set(seatKey, parts); }
+            : () => { this.retainedExpectedAddDirs.delete(seatKey); };
         }
       } else {
         expectedAddDirs = [];
@@ -2066,7 +2081,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     );
     if (!opts.preview) {
       commitRetainedAddDirs = omitResumeAddDirs && (opts.mode === "resume" || opts.mode === "fork") && expectedAddDirs.length > 0
-        ? () => { this.retainedExpectedAddDirs.set(seatKey, expectedAddDirs); }
+        ? () => { this.retainedExpectedAddDirs.set(seatKey, { queue: queueStateRoots, git: gitDirs, seat: seatFolder ? [seatFolder] : [], observed: [] }); }
         : () => { this.retainedExpectedAddDirs.delete(seatKey); };
     }
     const gitDirArg = gitDirs.map((dir) => ` --add-dir ${shellQuote(dir)}`).join("");
@@ -2214,7 +2229,8 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     envelope: CodexPermissionEnvelope | undefined,
     createDirs: boolean,
     catchDiscoveryErrors = false,
-  ): Promise<{ gitDirs: string[]; seatFolder?: string; queueStateRoots: string[]; expectedAddDirs: string[]; discoveryFailed: boolean }> {
+  ): Promise<{ gitDirs: string[]; seatFolder?: string; queueStateRoots: string[]; expectedAddDirs: string[]; discoveryFailed: boolean;
+    unavailable: { queue: boolean; git: boolean; seat: boolean } }> {
     // Codex rejects writable --add-dir roots under a read-only sandbox. Only
     // suppress OpenRig's generated roots when later project layers cannot make it writable.
     // A seat envelope states its sandbox: read-only gets no generated roots; workspace-write keeps them.
@@ -2223,33 +2239,37 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     // Issue #121: fresh, resume and fork get the same git metadata dirs, so a restored or forked seat can still commit.
     // A rebuild keeps the writable roots its observed envelope names instead.
     if (binding.codexRebuildPermissions || suppressAutoAddDirs) {
-      return { gitDirs: [], seatFolder: undefined, queueStateRoots: [], expectedAddDirs: [], discoveryFailed: false };
+      return { gitDirs: [], seatFolder: undefined, queueStateRoots: [], expectedAddDirs: [], discoveryFailed: false,
+        unavailable: { queue: false, git: false, seat: false } };
     }
-    let discoveryFailed = false;
+    // A caller that keeps last-known roots (a relaunch of a running Codex) asks each part to say when it couldn't read its
+    // roots, an empty or partial answer included, instead of answering with what it found (#5016). Others get the plain answer.
+    const unavailable = { queue: false, git: false, seat: false };
     let gitDirs: string[] = [];
     try {
-      gitDirs = await this.resolveGitAddDirs(binding.cwd);
+      gitDirs = catchDiscoveryErrors ? await this.resolveGitAddDirs(binding.cwd, { reportUnavailable: true }) : await this.resolveGitAddDirs(binding.cwd);
     } catch (error) {
       if (!catchDiscoveryErrors) throw error;
-      discoveryFailed = true;
+      unavailable.git = true;
     }
     let seatFolder: string | undefined;
     try {
-      seatFolder = this.prepareSeatFolder?.(name);
+      seatFolder = catchDiscoveryErrors ? this.prepareSeatFolder?.(name, true) : this.prepareSeatFolder?.(name);
     } catch (error) {
       if (!catchDiscoveryErrors) throw error;
-      discoveryFailed = true;
+      unavailable.seat = true;
     }
     const useTeamWorkspace = !memberChoice && !envelope && binding.teamPermissionDefault && !profile
       && appliedLaunch.state === "observed" && appliedLaunch.value === "workspace-write";
-    const teamWorkspace = useTeamWorkspace ? codexTeamWorkspaceRoots(this.prepareTeamWorkspace, name, createDirs) : { roots: [], failed: false };
-    if (teamWorkspace.failed) discoveryFailed = true;
+    const teamWorkspace = useTeamWorkspace ? codexTeamWorkspaceRoots(this.prepareTeamWorkspace, name, createDirs, catchDiscoveryErrors) : { roots: [], failed: false };
+    if (teamWorkspace.failed) unavailable.queue = true;
     const queueState = teamWorkspace.roots.length > 0
       ? { roots: teamWorkspace.roots, failed: false }
       : this.prepareQueueStateRoots(name, createDirs);
-    if (queueState.failed) discoveryFailed = true;
+    if (queueState.failed) unavailable.queue = true;
     const expectedAddDirs = [...queueState.roots, ...gitDirs, ...(seatFolder ? [seatFolder] : [])];
-    return { gitDirs, seatFolder, queueStateRoots: queueState.roots, expectedAddDirs, discoveryFailed };
+    return { gitDirs, seatFolder, queueStateRoots: queueState.roots, expectedAddDirs,
+      discoveryFailed: unavailable.queue || unavailable.git || unavailable.seat, unavailable };
   }
 
   private resumeCore(prepared: PreparedCodexLaunch, resumeToken: string, binding: NodeBinding): string {

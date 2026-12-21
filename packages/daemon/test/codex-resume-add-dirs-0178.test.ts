@@ -8,6 +8,8 @@ import { CodexResumeAdapter } from "../src/adapters/codex-resume.js";
 import { CodexRuntimeAdapter, type CodexAdapterFsOps } from "../src/adapters/codex-runtime-adapter.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import { buildProbeEnv, createCodexVersionDetector, probeCodexVersion } from "../src/domain/codex-version.js";
+import { resolveCodexGitAddDirs } from "../src/domain/codex-git-add-dirs.js";
+import { prepareCodexTeamWorkspace } from "../src/domain/codex-team-workspace.js";
 import { codexForkProfileRefusal, codexOmittedRootsWarning, codexRequestedPolicy, inspectCodexThreadSavedRoots } from "../src/domain/codex-thread-roots.js";
 import { configuredWorkspaceWrite } from "../src/domain/codex-network-default.js";
 import { shellWords as shellWordsOf } from "../src/adapters/shell-quote.js";
@@ -1596,6 +1598,97 @@ describe("mvschwarz/openrig#5052: review remediation regression tests", () => {
     }
   });
 
+  it.each([
+    ["finishes normally", false],
+    ["times out", true],
+  ] as const)("a POSIX version probe ends a background helper it started with its output sent elsewhere when it %s", async (_case, hangs) => {
+    if (process.platform === "win32") return;
+    const binDir = nodePath.join(tmpDir, `probe-helper-bin-${hangs ? "hang" : "exit"}`);
+    fs.mkdirSync(binDir, { recursive: true });
+    writeFakeCodexBin(binDir, "0.178.0");
+    const pidFile = nodePath.join(binDir, "helper.pid");
+    fs.writeFileSync(nodePath.join(binDir, "helper-wrapper"), [
+      "#!/bin/sh",
+      "sleep 30 </dev/null >/dev/null 2>&1 &",
+      `echo "$!" > ${JSON.stringify(pidFile)}`,
+      hangs ? "sleep 30 </dev/null >/dev/null 2>&1" : "exec \"$@\"",
+    ].join("\n"), { mode: 0o755 });
+    const searchPath = `${binDir}:${nodePath.dirname(process.execPath)}:/usr/bin:/bin`;
+    const probe = await probeCodexVersion({ cwd: tmpDir, launchPath: searchPath, launchWrapper: ["helper-wrapper"], timeoutMs: hangs ? 600 : 10_000 });
+    if (hangs) expect(probe.error).toContain("timed out");
+    else expect(probe).toEqual({ value: "0.178.0" });
+    const helperPid = Number(fs.readFileSync(pidFile, "utf8").trim());
+    expect(Number.isInteger(helperPid) && helperPid > 0).toBe(true);
+    // Gone, or a zombie waiting to be reaped. Red before this change, for a normal finish: the helper was still running.
+    const deadline = Date.now() + 2000;
+    let running = true;
+    while (running && Date.now() < deadline) {
+      try { process.kill(helperPid, 0); } catch { running = false; break; }
+      try {
+        const stat = execFileSync("ps", ["-o", "stat=", "-p", String(helperPid)], { encoding: "utf8" }).trim();
+        if (!stat || stat.startsWith("Z")) running = false;
+      } catch { running = false; }
+      if (running) await new Promise((r) => setTimeout(r, 50));
+    }
+    try { process.kill(helperPid, "SIGKILL"); } catch { /* already gone */ }
+    expect(running).toBe(false);
+  });
+
+  // A relaunch of a running Codex keeps the last-known roots only of a part whose discovery couldn't be read, an empty or partial
+  // answer included, and uses a part's current roots when it answered, so a deliberate change still takes effect. The
+  // production discovery functions, wired as the daemon wires them; the rollback to 0.177.4 writes every root as --add-dir.
+  it.each([
+    ["git metadata can't be read (an empty answer)", "git"],
+    ["the team workspace is only partly prepared (a partial answer)", "team"],
+    ["the workspace root was deliberately changed", "moved"],
+  ] as const)("a flagless restart rolling back to 0.177.4 after %s keeps the roots it should", async (_case, change) => {
+    if (process.platform === "win32") return;
+    const base = nodePath.join(tmpDir, `parts-${change}`);
+    const cwd = nodePath.join(base, "repo"), home = nodePath.join(base, "home"), codexHome = nodePath.join(base, "codex-home");
+    const lockable = nodePath.join(base, "lockable"), sharedDocs = nodePath.join(base, "shared-docs");
+    const gitDir = nodePath.join(cwd, ".git");
+    for (const dir of [gitDir, home, lockable]) fs.mkdirSync(dir, { recursive: true });
+    const firstWorkspace = nodePath.join(lockable, "work");
+    let workspaceRoot = firstWorkspace;
+    writeRollout(codexHome, "thread-parts", { cwd, runtime_workspace_roots: [cwd] });
+    let currentVersion = "0.178.0";
+    const proof = provenCodexResume("thread-parts");
+    const { tmux } = makeTmux(proof.getPanePid);
+    const adapter = new CodexRuntimeAdapter({ tmux, fsOps: makeFsOps(), sleep: async () => {}, codexHome,
+      listProcesses: proof.listProcesses, readResumeEvidence: proof.readResumeEvidence,
+      detectCodexVersion: async () => ({ value: currentVersion }),
+      resolveGitAddDirs: resolveCodexGitAddDirs,
+      prepareSeatFolder: () => SEAT_FOLDER_ROOT,
+      prepareTeamWorkspace: (session, createDirs, reportUnavailable) =>
+        prepareCodexTeamWorkspace(session, workspaceRoot, sharedDocs, home, createDirs, reportUnavailable),
+    });
+    const binding = { ...makeBinding(), cwd };
+    const resumed = await adapter.launchHarness(binding, { name: "dev-impl@demo", resumeToken: "thread-parts" });
+    expect(resumed.ok).toBe(true);
+    if (change === "git") { fs.rmSync(gitDir, { recursive: true }); fs.writeFileSync(gitDir, `gitdir: ${nodePath.join(base, "missing")}\n`); }
+    if (change === "team") { fs.rmSync(firstWorkspace, { recursive: true, force: true }); fs.chmodSync(lockable, 0o500); }
+    if (change === "moved") workspaceRoot = nodePath.join(base, "new-work");
+    currentVersion = "0.177.4";
+    try {
+      const rollback = await adapter.buildResumeCommand(binding, { name: "dev-impl@demo", resumeToken: "thread-parts",
+        running: { networkOverride: false, daemonOptOut: true, nonLoginShell: true, addDirs: [] } });
+      expect(rollback.ok, JSON.stringify(rollback)).toBe(true);
+      if (!rollback.ok) return;
+      const words = shellWordsOf(rollback.core);
+      const addDirs = words.flatMap((word, index) => (word === "--add-dir" ? [words[index + 1]!] : []));
+      // Red before this change, for the empty and the partial answer: that part's last-known root was dropped.
+      expect(addDirs).toContain(gitDir);
+      if (change === "moved") {
+        expect(addDirs).not.toContain(firstWorkspace);
+        expect(addDirs).toContain(workspaceRoot);
+      } else {
+        expect(addDirs).toContain(firstWorkspace);
+      }
+    } finally {
+      fs.chmodSync(lockable, 0o700);
+    }
+  });
+
   it("refuses before stopping the predecessor only a fork Codex itself would refuse, and lets an unverifiable one through", async () => {
     // Red before this change: any workspace-write envelope fork with a launch_wrapper was refused here, though Codex would
     // have run it once the refused overrides were left out; and a profile Codex refuses to fork with wasn't caught.
@@ -1729,7 +1822,7 @@ describe("mvschwarz/openrig#5052: review remediation regression tests", () => {
     }
   });
 
-  it("allows first 0.178.0 in-place restart of legacy workspace-write seat without settings_drift while rejecting real root drift", async () => {
+  it("allows first 0.178.0 in-place restart of legacy workspace-write seat without settings_drift, says which way the empty writable-roots form changes, and rejects real root drift", async () => {
     const codexHome = nodePath.join(tmpDir, "restart-legacy-ww-home");
     const cwd = nodePath.join(tmpDir, "restart-legacy-ww-cwd");
     fs.mkdirSync(cwd, { recursive: true });
@@ -1820,6 +1913,11 @@ describe("mvschwarz/openrig#5052: review remediation regression tests", () => {
       ];
       const plan = await makeRestart(legacyArgv).plan(target);
       expect(plan, JSON.stringify(plan)).toMatchObject({ ok: true });
+      const noteOf = (p: unknown) => (p as { settings: { note: string } }).settings.note;
+      // The note says which way the empty-roots form changes, and that the folders weren't compared. Red before: it said the
+      // restart keeps the running Codex's settings, with no word about writable roots.
+      expect(noteOf(plan)).toContain("the running Codex sends writable_roots=[], and the relaunch leaves it out");
+      expect(noteOf(plan)).toContain("OpenRig didn't compare them");
 
       // A row main stored (writable_roots: [] written out) restarts the same way. Red before this change: its relaunch
       // kept writable_roots=[], replacing the conversation's saved folders on 0.178.0.
@@ -1846,6 +1944,12 @@ describe("mvschwarz/openrig#5052: review remediation regression tests", () => {
         arg !== "sandbox_workspace_write.writable_roots=[]" && all[index + 1] !== "sandbox_workspace_write.writable_roots=[]");
       const rollbackPlan = await makeRestart(resumedArgv, olderAdapter).plan(mainRowTarget);
       expect(rollbackPlan, JSON.stringify(rollbackPlan)).toMatchObject({ ok: true });
+      expect(noteOf(rollbackPlan)).toContain("the running Codex leaves writable_roots out");
+      expect(noteOf(rollbackPlan)).toContain("the relaunch sends writable_roots=[] in their place");
+      // The same form on both sides changes nothing, so the note has no roots sentence.
+      const sameFormPlan = await makeRestart(legacyArgv, olderAdapter).plan(mainRowTarget);
+      expect(sameFormPlan, JSON.stringify(sameFormPlan)).toMatchObject({ ok: true });
+      expect(noteOf(sameFormPlan)).not.toContain("Writable roots are the exception");
       const rollbackRelaunch = await olderAdapter.buildResumeCommand(mainRowTarget.binding, {
         name: "dev-impl@demo", resumeToken: "tok-legacy-ww", preview: true,
         running: { networkOverride: false, daemonOptOut: false, nonLoginShell: false, addDirs: [] },
