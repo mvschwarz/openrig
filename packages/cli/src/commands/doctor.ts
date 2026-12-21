@@ -24,7 +24,8 @@ import { shellQuote, shellWord } from "../cross-host-executor.js";
 import { classifyNodeVersion } from "../node-support.js";
 import { checkProviderReadiness } from "../provider-auth.js";
 import { getOpenRigHome, readOpenRigUrl } from "../openrig-compat.js";
-import { readRoutingReport, routingReportLines, RoutingReportNotOffered, type RoutingFinding } from "../routing-report.js";
+import { ROUTING_REPORT_MAX_BYTES, readRoutingReport, routingReportLines, RoutingReportNotOffered, type RoutingFinding } from "../routing-report.js";
+import { readBoundedJson } from "../bounded-body.js";
 
 interface DoctorCheck {
   name: string;
@@ -850,7 +851,8 @@ export async function buildRoutingDependenciesCheck(deps: DoctorDeps): Promise<D
       timeoutMessage: "the routing report didn't arrive in time",
       consumeResponse: async res => {
         answer = res;
-        if (res.ok && res.json) body = await res.json();
+        // Capped while it arrives, before parsing: a report is never read whole past ROUTING_REPORT_MAX_BYTES.
+        if (res.ok) body = await readBoundedJson(res, ROUTING_REPORT_MAX_BYTES);
         else await res.body?.cancel();
       },
     });

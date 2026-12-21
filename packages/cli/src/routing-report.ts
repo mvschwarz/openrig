@@ -54,8 +54,10 @@ function isFinding(value: unknown): value is RoutingFinding {
  *  or, given `expected`, when it is a report about another scope or rig. */
 export function parseRoutingReport(value: unknown, expected?: RoutingReportExpected): RoutingReport | null {
   if (!value || typeof value !== "object") return null;
+  // UTF-8 bytes, as the daemon counts them, not UTF-16 string length. The HTTP read is already capped before parsing
+  // (bounded-body.ts); this is the second line, for a report from any other source.
   let size: number;
-  try { size = JSON.stringify(value).length; } catch { return null; }
+  try { size = Buffer.byteLength(JSON.stringify(value), "utf8"); } catch { return null; }
   if (size > ROUTING_REPORT_MAX_BYTES) return null;
   const r = value as Record<string, unknown>;
   const findings: unknown = r["findings"];

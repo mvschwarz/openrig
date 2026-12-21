@@ -7,7 +7,7 @@ import type { StatusDeps } from "./status.js";
 import { resolveRigHandle } from "../rig-handle.js";
 import { shellQuote } from "../cross-host-executor.js";
 import { resolveIdentitySource } from "./whoami.js";
-import { ROUTING_REPORT_TIMEOUT_MS, RoutingReportNotOffered, showRoutingBeforeDown } from "../routing-report.js";
+import { ROUTING_REPORT_MAX_BYTES, ROUTING_REPORT_TIMEOUT_MS, RoutingReportNotOffered, showRoutingBeforeDown } from "../routing-report.js";
 
 interface DownOptions {
   delete?: boolean;
@@ -171,9 +171,9 @@ that don't match what OpenRig wrote or that another seat shares by a link. Any o
 goes even if someone edited it. rig up <rig> --existing puts the guidance back.
 Before stopping, rig down also shows (on stderr, never in --json) what still depends on the rig's seats: open rows
 routed or addressed to them, the receiving agent, rows handed on in the last hour, and escalations that go to them
-or have no single owner, each with a possible action. It only reports: the stop, its standard output and its exit
-code are the same whether or not that report can be read (one stderr line says when it couldn't be). rig doctor
-shows the same for every stopped seat.
+or have no single owner, each with a possible action. It only reports, and only a complete report is shown: when the
+report fails, times out or is partial, nothing extra is printed, and the stop, its output and its exit code are the
+same as without it. rig doctor shows the same for every stopped seat, partial reports included.
 When your resolved seat belongs to this rig, confirm before stopping it. Without a terminal,
 the command warns and exits without stopping; re-run with --yes to confirm explicitly.`);
   const getDepsF = (): DownDeps => depsOverride ?? { lifecycleDeps: realDeps(), clientFactory: (url: string) => new DaemonClient(url) };
@@ -210,7 +210,7 @@ the command warns and exits without stopping; re-run with --yes to confirm expli
           if (deps.routingReport !== false) await showRoutingBeforeDown(rigIdResult.rigId, async () => {
             const query = new URLSearchParams({ rigId: rigIdResult.rigId, ...(opts.delete ? { delete: "1" } : {}) });
             const report = await runRemoteHttpOp(opts.host!, "GET", `/api/routing-dependencies?${query}`, undefined, deps,
-              { timeoutMs: deps.routingReportTimeoutMs ?? ROUTING_REPORT_TIMEOUT_MS, suppressRetryLog: true });
+              { timeoutMs: deps.routingReportTimeoutMs ?? ROUTING_REPORT_TIMEOUT_MS, suppressRetryLog: true, maxResponseBytes: ROUTING_REPORT_MAX_BYTES });
             // A JSON 404 reads "HTTP 404"; an older daemon's plain-text 404 reads "... unreadable response (HTTP 404).".
             if (!report.ok) {
               const why = report.error ?? "the remote host gave no reason";
@@ -294,7 +294,7 @@ the command warns and exits without stopping; re-run with --yes to confirm expli
         if (deps.routingReport !== false) await showRoutingBeforeDown(rigId, async () => {
           const query = new URLSearchParams({ rigId, ...(opts.delete ? { delete: "1" } : {}) });
           const report = await client.get<unknown>(`/api/routing-dependencies?${query}`,
-            { timeoutMs: deps.routingReportTimeoutMs ?? ROUTING_REPORT_TIMEOUT_MS, suppressRetryLog: true })
+            { timeoutMs: deps.routingReportTimeoutMs ?? ROUTING_REPORT_TIMEOUT_MS, suppressRetryLog: true, maxResponseBytes: ROUTING_REPORT_MAX_BYTES })
             .catch((error: unknown) => { throw error instanceof DaemonResponseError && error.status === 404 ? new RoutingReportNotOffered() : error; });
           if (report.status !== 200) throw report.status === 404 ? new RoutingReportNotOffered() : new Error(`HTTP ${report.status}`);
           return report.data;

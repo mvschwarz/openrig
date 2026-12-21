@@ -20,6 +20,9 @@ export interface RoutingWorkerRequest {
   rigId?: string;
   delete?: boolean;
   selfHostId: string | null;
+  /** The child measures its serialized answer in UTF-8 bytes and sends "too-large" instead of anything over this, so an
+   *  oversized report is never put on the IPC channel. The parent checks again on receipt. */
+  maxBytes: number;
 }
 
 export type RoutingUnavailableWhy =
@@ -38,6 +41,8 @@ export interface RoutingWorkerOptions {
   maxMessageBytes?: number;
   /** Called with the child's pid once it is spawned (tests). */
   onSpawn?: (pid: number) => void;
+  /** Called after each message from the child is recorded (tests: an abort exactly between message and close). */
+  onMessage?: () => void;
 }
 
 const unavailable = (why: RoutingUnavailableWhy): RoutingWorkerOutcome => ({ kind: "unavailable", why });
@@ -62,7 +67,10 @@ function validate(value: unknown, request: { rigId?: string }, maxBytes: number)
   if (!value || typeof value !== "object") return unavailable("malformed");
   const message = value as Record<string, unknown>;
   if (message["kind"] === "not-found") return request.rigId !== undefined ? { kind: "not-found" } : unavailable("mismatch");
-  if (message["kind"] === "unavailable") return message["why"] === "rigs-unreadable" ? unavailable("rigs-unreadable") : unavailable("malformed");
+  if (message["kind"] === "unavailable") {
+    return message["why"] === "rigs-unreadable" ? unavailable("rigs-unreadable")
+      : message["why"] === "too-large" ? unavailable("too-large") : unavailable("malformed");
+  }
   if (message["kind"] !== "report") return unavailable("malformed");
   const report = message["report"] as Record<string, unknown> | undefined;
   if (!report || typeof report !== "object" || (report["scope"] !== "rig" && report["scope"] !== "host")
@@ -143,7 +151,8 @@ export function runRoutingWorker(filename: string, request: { rigId?: string; de
   let released = false;
   const release = () => { if (!released) { released = true; running[slot] = false; } };
   if (child.pid !== undefined) options.onSpawn?.(child.pid);
-  const settle = new WorkerSettlement(request, options.maxMessageBytes ?? ROUTING_REPORT_MAX_BYTES);
+  const maxBytes = options.maxMessageBytes ?? ROUTING_REPORT_MAX_BYTES;
+  const settle = new WorkerSettlement(request, maxBytes);
 
   return new Promise((resolve) => {
     let resolved = false;
@@ -154,7 +163,7 @@ export function runRoutingWorker(filename: string, request: { rigId?: string; de
     const timer = setTimeout(() => { settle.deadline("timeout"); kill(); finish(); }, options.deadlineMs ?? ROUTING_WORKER_DEADLINE_MS);
     const onAbort = () => { settle.deadline("aborted"); kill(); finish(); };
     signal.addEventListener("abort", onAbort, { once: true });
-    child.on("message", (message) => settle.message(message));
+    child.on("message", (message) => { settle.message(message); options.onMessage?.(); });
     child.once("error", () => {
       // A spawn that failed outright never closes: release here. Otherwise the close below releases the slot.
       settle.close(null);
@@ -169,7 +178,7 @@ export function runRoutingWorker(filename: string, request: { rigId?: string; de
       settle.close(code);
       finish();
     });
-    child.send({ filename, ...request, selfHostId: getSelfHostId() } satisfies RoutingWorkerRequest, (error) => {
+    child.send({ filename, ...request, selfHostId: getSelfHostId(), maxBytes } satisfies RoutingWorkerRequest, (error) => {
       if (error) kill();
     });
   });

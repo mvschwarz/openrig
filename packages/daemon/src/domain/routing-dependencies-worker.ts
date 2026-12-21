@@ -34,8 +34,14 @@ process.once("message", (message: unknown) => {
     process.exit(1);
     return;
   }
+  // Bound the answer here, before IPC: Node's JSON channel would otherwise make the daemon receive and decode all of it
+  // before its own check could refuse it. Counted in UTF-8 bytes, as the parent counts.
+  let size: number;
+  try { size = Buffer.byteLength(JSON.stringify(outcome), "utf8"); } catch { size = Infinity; }
+  const maxBytes = typeof request.maxBytes === "number" && request.maxBytes > 0 ? request.maxBytes : 0;
+  const answer: RoutingReadOutcome | { kind: "unavailable"; why: "too-large" } = size > maxBytes ? { kind: "unavailable", why: "too-large" } : outcome;
   // Node may still be draining queued IPC messages during this handler: disconnect only once the send has completed.
-  process.send!(outcome, (error: Error | null) => {
+  process.send!(answer, (error: Error | null) => {
     if (error) process.exit(1);
     else process.disconnect();
   });

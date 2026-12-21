@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { readBoundedText } from "./bounded-body.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { addAbortListener } from "node:events";
 import { assessLocalDaemonOwner, ForeignLocalDaemonError, type LocalDaemonOwner } from "./local-daemon-owner.js";
@@ -221,6 +222,9 @@ interface DaemonRequestOptions {
   headers?: Record<string, string>;
   /** Absent: fetch's default (follow). "manual": a 3xx comes back as its status, not followed. */
   redirect?: "follow" | "manual" | "error";
+  /** A JSON body over this many bytes is cancelled while it arrives, before it is decoded or parsed, and the request
+   *  fails (DaemonResponseError). Absent: no cap, as before. */
+  maxResponseBytes?: number;
 }
 
 interface DaemonClientOptions {
@@ -776,7 +780,9 @@ export class DaemonClient {
 
   private async requestJson<T>(path: string, init: RequestInit, options?: DaemonRequestOptions): Promise<DaemonResponse<T>> {
     let text = "";
-    const res = await this.fetch(path, init, options, async (response) => { text = await response.text(); });
+    const res = await this.fetch(path, init, options, async (response) => {
+      text = options?.maxResponseBytes !== undefined ? await readBoundedText(response, options.maxResponseBytes) : await response.text();
+    });
     this.redirected(res.status, res.headers, text);
     // Read the raw body once, THEN parse — so a truncated / unparseable response
     // (a real symptom under daemon saturation) surfaces as a typed

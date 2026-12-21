@@ -5,7 +5,8 @@ import { buildRoutingDependenciesCheck, doctorCommand, type DoctorDeps } from ".
 import { parseRoutingReport, readRoutingReport, routingReportLines, RoutingReportNotOffered } from "../src/routing-report.js";
 
 const config = { daemon: { port: 7433, host: "127.0.0.1" }, db: { path: "/tmp/openrig/openrig.sqlite" }, transcripts: { enabled: true, path: "/tmp/openrig/transcripts" } };
-type Answer = { ok: boolean; status?: number; json?: () => Promise<unknown> };
+// Real Response objects: doctor reads the body stream itself, capped while it arrives.
+type Answer = Response;
 
 function deps(routing: (url: string) => Promise<Answer>, overrides: Partial<DoctorDeps> = {}): DoctorDeps {
   return {
@@ -20,7 +21,16 @@ function deps(routing: (url: string) => Promise<Answer>, overrides: Partial<Doct
   };
 }
 
-const answer = (body: unknown, status = 200): (() => Promise<Answer>) => async () => ({ ok: status < 300, status, json: async () => body });
+const answer = (body: unknown, status = 200): (() => Promise<Answer>) => async () =>
+  new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+/** A 200 whose body never ends: chunks of `chunk` bytes for as long as they're pulled. `pulled` counts what was read. */
+function endless(chunk = 64 * 1024) {
+  const counter = { pulled: 0 };
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller) { counter.pulled += chunk; controller.enqueue(new Uint8Array(chunk).fill(0x20)); },
+  });
+  return { counter, routing: async () => new Response(stream, { status: 200 }) };
+}
 const dependency = { kind: "dependency", code: "receiver", seat: "operator-agent@kernel",
   message: "The receiving agent is operator-agent@kernel, which is stopped (the kernel operator, since agents.operator_session is unset): ...",
   action: "Keep it running, or choose another receiving agent with `rig config set agents.operator_session <seat>`." };
@@ -78,13 +88,34 @@ describe("routing_dependencies", () => {
     ["a malformed body", answer({ scope: "host", findings: "nope", unavailable: [] }), "wasn't a routing report"],
     ["a worker that timed out (503)", answer({ error: "routing_report_unavailable", why: "timeout" }, 503), "HTTP 503"],
     ["one rig's report for a host request", answer({ scope: "rig", rigId: "r", findings: [], unavailable: [] }), "wasn't a routing report"],
-    ["a body that never arrives", async () => ({ ok: true, status: 200, json: () => new Promise<unknown>(() => {}) }), "couldn't be read"],
+    ["a body that never arrives", async () => new Response(new ReadableStream({ start() {} }), { status: 200 }), "couldn't be read"],
   ] as const)("skips, never fails, on %s", async (_label, routing, words) => {
     const started = Date.now();
     const check = await buildRoutingDependenciesCheck(deps(routing as (url: string) => Promise<Answer>));
     expect(Date.now() - started).toBeLessThan(1_500);
     expect(check.status).toBe("skipped");
     expect(check.message).toContain(words);
+  });
+
+  it("an answer that never ends is cut at the size cap while it arrives, not read whole", async () => {
+    const { counter, routing } = endless();
+    const started = Date.now();
+    const check = await buildRoutingDependenciesCheck(deps(routing));
+    expect(Date.now() - started).toBeLessThan(1_500);
+    expect(check.status).toBe("skipped");
+    expect(check.message).toContain("larger than 1048576 bytes");
+    // The cap (1 MiB) plus at most a chunk or two of stream read-ahead, never the unbounded body.
+    expect(counter.pulled).toBeLessThanOrEqual(1_048_576 + 3 * 64 * 1024);
+  });
+
+  it("a declared Content-Length over the cap is refused without reading the body", async () => {
+    let pulled = 0;
+    const stream = new ReadableStream<Uint8Array>({ pull(controller) { pulled += 1; controller.enqueue(new Uint8Array(16)); } });
+    const check = await buildRoutingDependenciesCheck(deps(async () =>
+      new Response(stream, { status: 200, headers: { "content-length": String(5 * 1_048_576) } })));
+    expect(check.status).toBe("skipped");
+    expect(check.message).toContain("larger than");
+    expect(pulled).toBeLessThanOrEqual(1);
   });
 
   it("rig doctor prints the lines under the check and its health and exit code don't depend on them", async () => {
