@@ -47,7 +47,9 @@ case "$1 $2" in
 esac
 printf '{}'
 `);
-  writeFileSync(join(root, "bin/python"), "#!/bin/sh\nprintf 'TRACE OK'\n");
+  // The real trace reads held-work/candidate JSON from stdin. Drain it before exiting:
+  // an early close races the hook's input write and makes spawnSync report EPIPE.
+  writeFileSync(join(root, "bin/python"), "#!/bin/sh\ncat >/dev/null\nprintf 'TRACE OK'\n");
   chmodSync(join(root, "bin/rig"), 0o755);
   chmodSync(join(root, "bin/python"), 0o755);
 });
@@ -132,7 +134,7 @@ ${evidenceRef ? `      acceptance:\n        candidate: guide-draft-1\n        ve
 `;
 
 /** The daemon's whoami answer with workflow=1 for SEAT, after starting `instances` workflows. */
-async function daemonWhoami(instances: number, opts: { guidance?: "selected" | "unselected"; teachingLines?: number; evidenceRef?: string } = {}) {
+async function daemonWhoami(instances: number, opts: { guidance?: "selected" | "unselected"; teachingLines?: number; evidenceRef?: string; heldSummary?: string } = {}) {
   const db = createAllMigrationsTestDb();
   try {
     migrate(db, ALL_MIGRATIONS);
@@ -140,6 +142,8 @@ async function daemonWhoami(instances: number, opts: { guidance?: "selected" | "
     db.prepare("INSERT INTO rigs (id, name) VALUES ('r-1', 'lab')").run();
     const queueRepo = new QueueRepository(db, bus, { validateRig: () => true });
     queueRepo.attachOutbox(new OutboxHandler(db));
+    if (opts.heldSummary) await queueRepo.create({ sourceSession: "lead@lab", destinationSession: SEAT,
+      body: "Continue the waiting work.", summary: opts.heldSummary });
     const runtime = new WorkflowRuntime({ exceptionDial: { hostDefault: () => null, humanFallbackSeat: "human@host" }, db, eventBus: bus, queueRepo });
     const method = join(root, "method");
     const teaching = Array.from({ length: opts.teachingLines ?? 1 }, (_, index) => `Write from the outline, step ${index}. Keep the reader's question in view.`).join("\n");
@@ -290,8 +294,22 @@ describe("post-compaction work context", () => {
     expect(summary).not.toContain("no current workflow packet");
     expect(text).toContain("TRACE OK");
     const state = JSON.parse(readFileSync(join(root, "home/refocus", `${SEAT}__occupant.json`), "utf8"));
-    expect(state.pendingOn).toBeUndefined();
+    expect(state.pendingOn, state.pendingFailure).toBeUndefined();
     expect(state.pendingFailure).toBeUndefined();
+  });
+
+  it("the trace fixture consumes held-work stdin before exiting, even when the evidence exceeds a pipe buffer", async () => {
+    await workInstall(workspace(["alpha"], { rigClaims: "lab" }));
+    await daemonWhoami(0, { heldSummary: "Waiting work ".repeat(32_768) });
+    const answer = JSON.parse(readFileSync(join(root, "whoami.json"), "utf8"));
+    expect(Buffer.byteLength(JSON.stringify(answer.heldAndPendingWork))).toBeGreaterThan(256 * 1024);
+    const text = afterCompaction();
+    expect(text).toContain("TRACE OK");
+    expect(text).not.toContain("TRACE GAP");
+    const state = JSON.parse(readFileSync(join(root, "home/refocus", `${SEAT}__occupant.json`), "utf8"));
+    expect(state.pendingOn, state.pendingFailure).toBeUndefined();
+    expect(state.pendingFailure).toBeUndefined();
+    expect(hook("claude", "UserPromptSubmit")).toBe("");
   });
 
   it("keeps each part within its byte bound and says where the rest is", async () => {
