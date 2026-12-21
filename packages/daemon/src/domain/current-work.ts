@@ -159,6 +159,9 @@ export interface MissionsRootResolution {
    *  project in it, can't be read. Unset when the configured
    *  root is the only root a row's mission can live in (no catalogue configured), whatever the reason says. */
   ambiguous?: boolean;
+  /** Why the row's place isn't looked up on this host at all (a row from another host whose project isn't catalogued
+   *  here, say). The row reads as unresolved with this reason, and no root is searched for its mission by name. */
+  unresolved?: string;
 }
 
 export type MissionsRootResolver = string | null | ((row: CurrentWorkRow) => string | null | MissionsRootResolution);
@@ -665,7 +668,7 @@ export function deriveCurrentWork(
   const failures: string[] = [];
   for (const { row, mission, slice, qitemId } of typed) {
     const root = resolveMissionsRoot(missionsRoot, row);
-    const resolved = resolveRow(root.root, mission, slice);
+    const resolved = root.unresolved ? { ok: false as const, reason: root.unresolved } : resolveRow(root.root, mission, slice);
     if (resolved.ok) {
       if (root.reason) resolved.value.basis += `; ${root.reason}`;
       if (!byPath.has(resolved.value.workNodePath)) {
@@ -838,8 +841,9 @@ function readIntent(nodePath: string): string | null {
   }
 }
 
-function resolveTagged(missionsRoot: string | null, mission: string, slice: string | null):
+function resolveTagged({ root: missionsRoot, unresolved }: MissionsRootResolution, mission: string, slice: string | null):
   Pick<WorkCandidate, "workNodePath" | "intent" | "unresolved"> {
+  if (unresolved) return { workNodePath: null, intent: null, unresolved };
   if (!missionsRoot) return { workNodePath: null, intent: null, unresolved: "no missions root configured" };
   const missions = resolveWorkNodeDirs(missionsRoot, mission);
   if (missions.length !== 1) {
@@ -896,10 +900,10 @@ function scopeOf(row: CandidateRow, missionsRoot: MissionsRootResolver, resolved
   if (missions.length === 0) return scope;
   if (missions.length > 1) return { ...scope, unresolved: `${missions.length} mission tags; none is resolved on its own` };
   const root = resolveMissionsRoot(missionsRoot, row);
-  const key = JSON.stringify([root.root, root.reason, root.ambiguous === true, missions[0], slice]);
+  const key = JSON.stringify([root.root, root.reason, root.ambiguous === true, root.unresolved, missions[0], slice]);
   const known = resolvedScopes.get(key);
   if (known) return known;
-  const resolved = resolveTagged(root.root, missions[0]!, slice);
+  const resolved = resolveTagged(root, missions[0]!, slice);
   // resolveTagged names the deepest node it resolved, and a slice's directory is <mission>/slices/<slice>.
   const slicePath = slice && !resolved.unresolved ? resolved.workNodePath : null;
   const result: RowScope = { ...scope,
@@ -924,7 +928,7 @@ export function deriveWorkCandidates(
   const resolvedScopes = new Map<string, RowScope>();
   const seen = new Set<string>();
   const add = (candidate: WorkCandidate) => {
-    const key = `${candidate.kind}|${candidate.projects.join(",")}|${candidate.mission}|${candidate.slice ?? ""}|${candidate.workNodePath ?? ""}`;
+    const key = `${candidate.kind}|${candidate.projects.join(",")}|${candidate.mission}|${candidate.slice ?? ""}|${candidate.workNodePath ?? ""}|${candidate.unresolved ?? ""}`;
     if (seen.has(key)) return;
     seen.add(key);
     candidates.push(candidate);
@@ -958,7 +962,7 @@ export function deriveWorkCandidates(
       const projects = tagValues(tags, PROJECT_TAG).sort();
       for (const mission of [...missions].sort()) {
         const root = resolveMissionsRoot(missionsRoot, row);
-        const resolved = resolveTagged(root.root, mission, slice);
+        const resolved = resolveTagged(root, mission, slice);
         add({ kind: "tag", qitemId, projects, mission, slice,
           ...resolved,
           source: `tag mission:${mission}${slice ? ` + slice:${slice}` : ""} on ${rowLabel(qitemId)}${root.reason ? `; ${root.reason}` : ""}` });
@@ -1001,7 +1005,7 @@ export function deriveWorkCandidates(
       const ancestorProjects = tagValues(ancestor.tags ?? [], PROJECT_TAG).sort();
       for (const mission of [...ancestorMissions].sort()) {
         const root = resolveMissionsRoot(missionsRoot, ancestor);
-        const resolved = resolveTagged(root.root, mission, null);
+        const resolved = resolveTagged(root, mission, null);
         add({ kind: "ancestry", qitemId, projects: ancestorProjects, mission, slice: null,
           ...resolved,
           source: `handoff ancestor ${ancestorId} carries mission:${mission}; ${rowLabel(qitemId)} itself is untagged${root.reason ? `; ${root.reason}` : ""}` });
