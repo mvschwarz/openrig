@@ -7,7 +7,7 @@ import { operationalLaunchArgs, teamRosterEditRules, replacedTeamRosterEditRules
 import { readSettingsFile, transportClaudeSettings } from "./claude-settings-transport.js";
 import type { ClaudeLaunchTelemetry, ClaudeLocalSettingsCleanup } from "./claude-launch-telemetry.js";
 import { claudeMcpArgs } from "../domain/claude-mcp.js";
-import { ROLE_MCP_RESOURCE, type RoleMcpReader } from "../domain/role-mcp.js";
+import { ROLE_MCP_RESOURCE, reconcileClaudeRoleMcp, type RoleMcpReader } from "../domain/role-mcp.js";
 import { claudeSeatTokenFallbackNotice } from "../domain/claude-seat-token.js";
 import nodePath from "node:path";
 import fs from "node:fs";
@@ -683,7 +683,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const effortArg = effort ? ` --effort ${shellQuote(effort)}` : "";
     const advisor = binding.advisor?.trim();
     const advisorArg = advisor ? ` --advisor ${shellQuote(advisor)}` : "";
-    const roleMcp = this.roleMcp?.(binding.nodeId, "claude-code") ?? { args: [], warnings: [] };
+    const roleMcp = this.roleMcp?.(binding.nodeId, "claude-code", binding.roleMcpEntries) ?? { args: [], warnings: [] };
     if (!binding.claudeMcp) tokenWarnings.push(...roleMcp.warnings);
     if (binding.claudeMcp && roleMcp.args.length) tokenWarnings.push("Role MCP servers were not loaded because this seat explicitly selects claude_mcp: none.");
     const mcpArgs = [...claudeMcpArgs(binding.claudeMcp), ...(binding.claudeMcp ? [] : roleMcp.args)];
@@ -752,6 +752,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       ...(opts.resumeToken ? ["--resume", opts.resumeToken] : ["--session-id", generatedSessionId!]), "--name", opts.name], opts.resumeToken ?? generatedSessionId!, effort, posture, autoMode.block ?? null, settingsSeat, seatPolicy,
       continuation?.args ? [...managedRestoreReadRules(restoreContext(opts.resumeToken!)), ...rosterRules] : [],
       replacedRosterRules);
+    if (continuation?.args) nativeArgs = reconcileClaudeRoleMcp(nativeArgs, roleMcp.args, binding.claudeMcp);
     const sentNative = !!managed || !!(opts.resumeToken && binding.claudeLaunch?.args && binding.claudeExecutable);
     if (seatPolicy && continuation?.args && sentNative && !sendsSeatPermissionPolicy(nativeArgs, seatPolicy, settingsSeat)) tokenWarnings.push(CONTINUATION_RULES_NOT_APPLIED);
     tokenWarnings.push(...continuationChoiceNotes(binding.claudeLaunch, posture, model,

@@ -124,6 +124,16 @@ describe("what a managed launch does about the conversation plugin", () => {
 });
 
 describe("a managed Codex launch leaves the conversation plugin out", () => {
+  it("the first staged Codex launch uses the target role selection", async () => {
+    const entries = [{ category: "runtime_resource" as const, effectiveId: "role:target", sourceSpec: "role", sourcePath: "/fixture",
+      resourcePath: "tools.json", absolutePath: "/fixture/tools.json", resourceType: "mcp_servers", classification: "safe_projection" as const }];
+    const f = adapter({ "/codex-home/config.toml": CORE_ONLY }, { roleMcp: (_node, runtime, selected) => selected === entries
+      ? compileRoleMcp({ text: JSON.stringify({ mcpServers: { docs: { type: "stdio", command: "target-fixture" } } }), resourceId: "role:target", runtime })
+      : { args: [], warnings: [] } });
+    expect(await f.codex.launchHarness(binding({ roleMcpEntries: entries }), { name: "r01-qa" })).toMatchObject({ ok: true });
+    expect(f.sent().join(" ")).toContain("target-fixture");
+  });
+
   it.each(["fresh", "resume", "fork", "legacy", "inplace"])("role MCP overrides reach %s without changing native configuration", async mode => {
     const proof = provenCodexResume("history-id");
     const roleMcp: RoleMcpReader = (node, runtime) => {

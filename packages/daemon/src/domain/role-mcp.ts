@@ -2,12 +2,14 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type Database from "better-sqlite3";
 import { z } from "zod";
+import type { ProjectionEntry } from "./projection-planner.js";
+import { claudeMcpArgs, type ClaudeMcp } from "./claude-mcp.js";
 
 /** A profile selects this resource once, with runtime: "*". Native-only resources remain independent. */
 export const ROLE_MCP_RESOURCE = "mcp_servers";
 export type RoleMcpRuntime = "claude-code" | "codex";
 export interface RoleMcpLaunch { args: string[]; warnings: string[] }
-export type RoleMcpReader = (nodeId: string | undefined, runtime: RoleMcpRuntime) => RoleMcpLaunch;
+export type RoleMcpReader = (nodeId: string | undefined, runtime: RoleMcpRuntime, entries?: readonly ProjectionEntry[]) => RoleMcpLaunch;
 
 const envName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/);
 const serverSchema = z.discriminatedUnion("type", [
@@ -38,10 +40,13 @@ function nativeServer(server: Server, runtime: RoleMcpRuntime): Record<string, u
   return { type: "http", url: server.url, ...(Object.keys(headers).length && { headers }) };
 }
 
+// TOML basic strings use JSON escapes but also require DEL to be escaped, in keys as well as values.
+const tomlString = (value: string): string => JSON.stringify(value).replace(/\x7f/g, "\\u007f");
 function tomlValue(value: unknown): string {
-  if (typeof value === "string" || typeof value === "boolean") return JSON.stringify(value);
+  if (typeof value === "string") return tomlString(value);
+  if (typeof value === "boolean") return JSON.stringify(value);
   if (Array.isArray(value)) return `[${value.map(tomlValue).join(",")}]`;
-  if (typeof value === "object" && value !== null) return `{${Object.entries(value).map(([key, item]) => `${JSON.stringify(key)}=${tomlValue(item)}`).join(",")}}`;
+  if (typeof value === "object" && value !== null) return `{${Object.entries(value).map(([key, item]) => `${tomlString(key)}=${tomlValue(item)}`).join(",")}}`;
   throw new Error("Unsupported native MCP configuration value");
 }
 
@@ -85,16 +90,43 @@ export function compileRoleMcp(input: { text: string; resourceId: string; runtim
   return { args, warnings };
 }
 
-/** The existing saved startup selection is the authority on every fresh, fork and resume launch. */
+/** Refresh only reserved role maps in captured Claude arguments. Native files and unrelated inline servers stay intact. */
+export function reconcileClaudeRoleMcp(args: string[], current: string[], optOut?: ClaudeMcp): string[] {
+  const kept: string[] = [], configs: string[] = [];
+  for (let at = 0; at < args.length; at++) {
+    const arg = args[at]!;
+    if (optOut && (arg === "--strict-mcp-config" || arg.startsWith("--strict-mcp-config="))) continue;
+    if (arg !== "--mcp-config" && !arg.startsWith("--mcp-config=")) { kept.push(arg); continue; }
+    const values = arg === "--mcp-config" ? [] : [arg.slice("--mcp-config=".length)];
+    while (at + 1 < args.length && !args[at + 1]!.startsWith("-")) values.push(args[++at]!);
+    if (optOut) continue;
+    for (const value of values) {
+      let parsed: unknown;
+      try { parsed = JSON.parse(value); } catch { configs.push(value); continue; }
+      const map = z.object({ mcpServers: z.record(z.string(), z.unknown()) }).passthrough().safeParse(parsed);
+      if (!map.success) { configs.push(value); continue; }
+      const servers = Object.fromEntries(Object.entries(map.data.mcpServers).filter(([name]) => !/^openrig_[a-f0-9]{12}_/.test(name)));
+      if (Object.keys(servers).length === Object.keys(map.data.mcpServers).length) configs.push(value);
+      else if (Object.keys(servers).length || Object.keys(map.data).length > 1) configs.push(JSON.stringify({ ...map.data, mcpServers: servers }));
+    }
+  }
+  if (optOut) return [...kept, ...claudeMcpArgs(optOut)];
+  configs.push(...current.slice(1));
+  return [...kept, ...(configs.length ? ["--mcp-config", ...configs] : [])];
+}
+
+/** Ordinary launches read the saved selection; a staged switch supplies its target selection without persisting it. */
 export function roleMcpReader(db: Database.Database): RoleMcpReader {
-  return (nodeId, runtime) => {
-    if (!nodeId) return { args: [], warnings: [] };
-    const row: unknown = db.prepare("SELECT projection_entries_json FROM node_startup_context WHERE node_id = ?").get(nodeId);
-    const saved = z.object({ projection_entries_json: z.string() }).safeParse(row);
-    if (row === undefined) return { args: [], warnings: [] };
-    let entries: unknown;
-    try { entries = saved.success ? JSON.parse(saved.data.projection_entries_json) : null; }
-    catch { entries = null; }
+  return (nodeId, runtime, targetEntries) => {
+    let entries: unknown = targetEntries;
+    if (targetEntries === undefined) {
+      if (!nodeId) return { args: [], warnings: [] };
+      const row: unknown = db.prepare("SELECT projection_entries_json FROM node_startup_context WHERE node_id = ?").get(nodeId);
+      const saved = z.object({ projection_entries_json: z.string() }).safeParse(row);
+      if (row === undefined) return { args: [], warnings: [] };
+      try { entries = saved.success ? JSON.parse(saved.data.projection_entries_json) : null; }
+      catch { entries = null; }
+    }
     const selection = z.array(z.unknown()).safeParse(entries);
     if (!selection.success) return { args: [], warnings: ["Role MCP selection could not be read; no role servers configured."] };
     const args: string[] = [], warnings: string[] = [];

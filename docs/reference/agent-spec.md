@@ -522,8 +522,12 @@ Declaration server names accept letters, digits, underscores and hyphens.
 Fresh, fork, managed resume and legacy managed restore read the seat's saved
 resource selection and the file's current bytes. Changing the file affects the
 next managed launch; changing which resources a role selects requires an authored
-fresh launch. Removing a selected declaration from that launch removes its
-launch arguments. `claude_mcp: none` still suppresses all Claude MCP servers.
+fresh launch. A staged runtime switch uses its target resource selection before
+cutover, while the predecessor's saved selection stays unchanged. Captured Claude
+continuations refresh the reserved role maps and keep unrelated native MCP
+arguments. Removing a selected declaration from that launch removes its launch
+arguments. Unsupported runtimes report omitted role declarations in launch and
+runtime-switch warnings. `claude_mcp: none` still suppresses all Claude MCP servers.
 Manually running a runtime, including a printed native recovery command, does
 not apply this OpenRig resource selection; use the managed seat lifecycle to
 retain it. Existing runtime-specific MCP fragments remain supported and are not

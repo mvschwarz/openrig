@@ -51,7 +51,7 @@ export interface RuntimeSwitchMaterials {
   warnings: string[];
   /** Writes the target's seat storage, projects its materials and delivers its pre-launch files. Returns notes. */
   prepare(binding: NodeBinding, adapter: RuntimeAdapter): Promise<string[]>;
-  bindingAdditions(): Pick<NodeBinding, "seatSkillsRoot" | "claudeManagedBlockFile" | "claudeActivitySelected">;
+  bindingAdditions(): Pick<NodeBinding, "seatSkillsRoot" | "claudeManagedBlockFile" | "claudeActivitySelected" | "roleMcpEntries">;
 }
 
 export interface RuntimeSwitchMaterialsInput {
@@ -131,7 +131,7 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
       lastHashLookup: (file) => manifests.lastHash(file) });
     if (!projected.ok) throw new Error(`The seat's materials can't be planned for ${runtime}: ${projected.errors.join("; ")}`);
     plan = projected.plan;
-    warnings.push(...projectionConflictWarnings(plan));
+    warnings.push(...projectionConflictWarnings(plan), ...plan.diagnostics);
     // As at launch: an operator-edited skill target is protected, not overwritten.
     if (runtime === "codex") plan.entries = plan.entries.filter((entry) => entry.category !== "skill" || entry.classification !== "operator_conflict");
   } else if (input.saved?.plan.entries.length) {
@@ -202,6 +202,7 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
     },
     bindingAdditions: () => ({
       seatSkillsRoot: seatSkills.skillsRoot,
+      roleMcpEntries: plan.entries,
       ...(runtime === "claude-code" ? { claudeActivitySelected: plan.entries.some(entry => entry.category === "runtime_resource"
         && entry.resourceType === CLAUDE_ACTIVITY_HOOKS_RESOURCE_TYPE) } : {}),
       ...(runtime === "claude-code" && input.claudeManagedBlockFile ? { claudeManagedBlockFile: input.claudeManagedBlockFile } : {}),

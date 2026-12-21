@@ -1577,7 +1577,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     const prepared = await this.prepareLaunch(binding, opts.name, undefined, { corePlugin: opts.resumeToken ? "upgrade" : "install" });
     if (!prepared.ok) return prepared;
     const { modelArg, effortArg, appliedLaunch, postureArg, queueStateDirArg, gitDirArg, seatFolderArg, daemonArg, networkArg, loginShellArg } = prepared;
-    const roleMcp = this.roleMcp?.(binding.nodeId, "codex") ?? { args: [], warnings: [] };
+    const roleMcp = this.roleMcp?.(binding.nodeId, "codex", binding.roleMcpEntries) ?? { args: [], warnings: [] };
     const roleArg = roleMcp.args.map(arg => ` ${shellQuote(arg)}`).join("");
     const notices = [...(appliedLaunch.reason?.startsWith("policy not verified:") ? [appliedLaunch.reason] : []), ...prepared.warnings, ...roleMcp.warnings];
     const policyNotice = notices.length > 0 ? { warnings: notices } : {};
@@ -1699,7 +1699,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     // upgrade once its old Codex has stopped (upgradeCorePluginForResume). A preview leaves the Codex config alone.
     const prepared = await this.prepareLaunch(binding, opts.name, opts.running, { corePlugin: "none", preview: opts.preview === true });
     if (!prepared.ok) return prepared;
-    const roleMcp = this.roleMcp?.(binding.nodeId, "codex") ?? { args: [], warnings: [] };
+    const roleMcp = this.roleMcp?.(binding.nodeId, "codex", binding.roleMcpEntries) ?? { args: [], warnings: [] };
     const core = this.resumeCore(prepared, opts.resumeToken, binding) + roleMcp.args.map(arg => ` ${shellQuote(arg)}`).join("");
     let command: string;
     try {

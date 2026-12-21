@@ -14,6 +14,20 @@ const document = JSON.stringify({ mcpServers: {
 } });
 
 describe("role MCP native configuration", () => {
+  it("round-trips TOML control characters in argument values and header keys", () => {
+    const controls = Array.from({ length: 32 }, (_, code) => String.fromCharCode(code)).join("") + "\u007f";
+    const header = "X-Fixture\u007f";
+    const result = compileRoleMcp({ text: JSON.stringify({ mcpServers: {
+      docs: { type: "stdio", command: "fixture", args: [controls, 'quotes " and backslash \\'] },
+      logs: { type: "http", url: "https://example.invalid", headers_env: { [header]: "TOKEN" } },
+    } }), resourceId: "role", runtime: "codex" });
+    const servers = result.args.filter((_, index) => index % 2).flatMap(text => Object.values(parse(text).mcp_servers ?? {}));
+    expect(servers).toEqual([
+      { command: "fixture", args: [controls, 'quotes " and backslash \\'], enabled: true },
+      { url: "https://example.invalid", env_http_headers: { [header]: "TOKEN" }, enabled: true },
+    ]);
+  });
+
   it("one declaration reaches both native formats without resolving a credential", () => {
     const claude = compileRoleMcp({ text: document, resourceId: "roles:lead", runtime: "claude-code" });
     expect(claude.args[0]).toBe("--mcp-config");

@@ -60,6 +60,62 @@ function fixture(managed: boolean, roleMcp?: RoleMcpReader) {
 }
 
 describe("Claude MCP launch and identity", () => {
+  it.skipIf(process.platform === "win32")("the first staged Claude launch uses the target role selection", async () => {
+    const entries = [{ category: "runtime_resource" as const, effectiveId: "role:target", sourceSpec: "role", sourcePath: "/fixture",
+      resourcePath: "tools.json", absolutePath: "/fixture/tools.json", resourceType: "mcp_servers", classification: "safe_projection" as const }];
+    const f = fixture(true, (_node, runtime, selected) => selected === entries
+      ? compileRoleMcp({ text: JSON.stringify({ mcpServers: { docs: { type: "stdio", command: "target-fixture" } } }), resourceId: "role:target", runtime })
+      : { args: [], warnings: [] });
+    expect(await f.adapter.launchHarness({ ...f.binding, roleMcpEntries: entries }, { name: "seat" })).toMatchObject({ ok: true });
+    expect(f.args().join(" ")).toContain("target-fixture");
+  });
+
+  for (const managed of [false, true]) for (const inline of [false, true]) {
+    it.skipIf(process.platform === "win32").each(["resume", "legacy"])(`refreshes captured role maps on %s and keeps native MCP values (managed=${managed}, inline=${inline})`, async mode => {
+      let selected = true;
+      const roleMcp: RoleMcpReader = (_node, runtime) => selected ? compileRoleMcp({
+        text: JSON.stringify({ mcpServers: { docs: { type: "stdio", command: "current-fixture" } } }), resourceId: "role:lead", runtime,
+      }) : { args: [], warnings: [] };
+      const old = compileRoleMcp({ text: JSON.stringify({ mcpServers: { docs: { type: "stdio", command: "old-fixture" } } }),
+        resourceId: "role:lead", runtime: "claude-code" });
+      const mixed = JSON.stringify({ mcpServers: { ...JSON.parse(old.args[1]!).mcpServers, native: { command: "native-fixture" } } });
+      const f = fixture(managed, roleMcp);
+      const continuation = { args: [...(inline ? ["--mcp-config=" + mixed] : ["--mcp-config", mixed]), "native-config.json", "--model", "kept-model"], warnings: [] };
+      for (selected of [true, false]) {
+        const result = mode === "legacy"
+          ? await f.resume.resume("seat", "claude_id", "history-id", f.binding.cwd, undefined, undefined, f.binding.permissionMode, "node",
+            undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+            path.join(path.dirname(f.binding.cwd), "bin", "claude"), undefined, undefined, continuation)
+          : await f.adapter.launchHarness({ ...f.binding, claudeLaunch: continuation,
+            claudeExecutable: path.join(path.dirname(f.binding.cwd), "bin", "claude") }, { name: "seat", resumeToken: "history-id" });
+        expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
+        const args = f.args();
+        expect(args.join(" ")).not.toContain("old-fixture");
+        expect(args.join(" ").includes("current-fixture")).toBe(selected);
+        expect(args.join(" ")).toContain("native-fixture");
+        expect(args).toContain("native-config.json");
+        expect(args).toContain("kept-model");
+      }
+    });
+  }
+
+  it.skipIf(process.platform === "win32").each(["resume", "legacy"])("explicit MCP opt-out replaces captured MCP maps on %s", async mode => {
+    const roleMcp: RoleMcpReader = (_node, runtime) => compileRoleMcp({
+      text: JSON.stringify({ mcpServers: { docs: { type: "stdio", command: "fixture-docs" } } }), resourceId: "role:lead", runtime,
+    });
+    const f = fixture(true, roleMcp), continuation = { args: ["--mcp-config", '{"mcpServers":{"native":{"command":"native-fixture"}}}', "native-config.json"], warnings: [] };
+    const result = mode === "legacy"
+      ? await f.resume.resume("seat", "claude_id", "history-id", f.binding.cwd, undefined, undefined, f.binding.permissionMode, "node",
+        undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, "none", undefined, continuation)
+      : await f.adapter.launchHarness({ ...f.binding, claudeMcp: "none", claudeLaunch: continuation }, { name: "seat", resumeToken: "history-id" });
+    expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
+    expect(f.args().filter(arg => arg === "--strict-mcp-config")).toHaveLength(1);
+    expect(f.args()[f.args().indexOf("--mcp-config") + 1]).toBe(EMPTY);
+    expect(f.args().join(" ")).not.toContain("fixture-docs");
+    expect(f.args().join(" ")).not.toContain("native-fixture");
+    expect(f.args()).not.toContain("native-config.json");
+  });
+
   it.skipIf(process.platform === "win32").each(["fresh", "legacy"])("explicit MCP opt-out suppresses selected role servers on %s without claiming delivery", async mode => {
     const roleMcp: RoleMcpReader = (_node, runtime) => compileRoleMcp({
       text: JSON.stringify({ mcpServers: { docs: { type: "stdio", command: "fixture-docs" } } }), resourceId: "role:lead", runtime,
