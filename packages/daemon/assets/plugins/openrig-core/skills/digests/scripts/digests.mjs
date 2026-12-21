@@ -504,8 +504,9 @@ export function teamOfSpec(spec) {
 }
 /** The same team: pod, rig and machine alike (a team of the writer's own rig names neither). */
 export const sameTeam = (a, b) => !!a && !!b && a.pod === b.pod && (a.rig ?? null) === (b.rig ?? null) && (a.host ?? null) === (b.host ?? null);
-/** A team's post id, which keys its posts and its daily window: its pod, else <host>-<rig>-<pod> for another rig's team, and
- * <host>-rig-<rig> for a whole rig ("rig-" keeps it apart from a pod named like the rig). */
+/** A team's post id, which keys its posts, its daily window and its reminder's spec file: <rig>-<pod>, with <host>- in front for a
+ * team on another machine, and <host>-rig-<rig> for a whole rig ("rig-" keeps it apart from a pod named like the rig). The bare pod only
+ * when the rig isn't known: two rigs' same-named pods would share it. */
 export const teamIdOf = (t) => slugOf(t.pod === WHOLE_RIG ? [t.host, "rig", t.rig].filter(Boolean).join("-") : t.rig ? [t.host, t.rig, t.pod].filter(Boolean).join("-") : t.pod) ?? "team";
 /** A team's name on a page when its rig's graph isn't on this machine: its pod and rig. */
 export const teamWords = (t) => (t.pod === WHOLE_RIG ? String(t.rig ?? "this rig") : t.rig ? `${t.pod} (${t.rig})` : t.pod);
@@ -539,7 +540,8 @@ export function reminder({ kind, name, lead, me, folder, specDir, interval = 864
     : kind === "front-page" ? `Write today's front page in the Press (digests skill). Run ${cmd}, then write the page in your own words from the draft: the 24 hours since yesterday morning, ${hhmm(FRONT_AT)} to ${hhmm(FRONT_AT)} ${zoneWords(name)}, up to when you run it. If the draft says nothing happened, write the short quiet-day page (the skill says how): a morning with no page reads as broken. Then ${S} write front-page <your page>${g}.`
     : `Write today's ${name} edition from its teams' digests (digests skill): ${cmd}, write the stories, then ${S} write edition <your draft>${g}.`;
   // One file in specDir whatever the name holds: a time zone is Area/City, and its "/" made a folder that --register couldn't write.
-  const spec = path.join(specDir, `${kind}-${String(t ? teamIdOf(t) : name || "location").replace(/[^\w.-]+/g, "-")}.yaml`);
+  const id = kind === "post" ? teamIdOf(t ?? { pod: name, rig: rigOfSession(lead) }) : name || "location";
+  const spec = path.join(specDir, `${kind}-${String(id).replace(/[^\w.-]+/g, "-")}.yaml`);
   const yaml = `policy: periodic-reminder\ntarget:\n  session: ${lead}\nmessage: ${JSON.stringify(message)}\n`;
   const args = ["watchdog", "register", "--spec", spec, "--policy", "periodic-reminder", "--target-session", lead, "--interval-seconds", String(interval), "--registered-by", me || lead, "--json"];
   return { spec, yaml, args, command: `rig ${args.join(" ")}` };
@@ -629,7 +631,7 @@ export async function unpostedWork(run, { pressDir, press, from, until, timeZone
     if (!all) { couldnt.push(`the work of ${nameOf(t)} since its last post`); continue; }
     const seats = t.pod === WHOLE_RIG ? [...all.values()].flatMap((x) => x.seats) : all.get(t.pod)?.seats ?? [];
     if (!seats.length) { couldnt.push(`the work of ${nameOf(t)} (no seats found)`); continue; }
-    const id = teamIdOf(t);
+    const id = teamIdOf({ ...t, rig: rigOf(t) });
     const since = Math.max(unpostedSince(pressDir, { team: id, now: until, timeZone, records }, press).since, from);
     if (since >= until) continue;
     let d; try { d = draftTeam(runOn(run, t.host), { pod: t.pod === WHOLE_RIG ? String(t.rig) : t.pod, ...(t.pod === WHOLE_RIG ? { brief: WHOLE_RIG_LINES } : {}), since, until, seats, registry, ...(t.host ? {} : { places, prefetched: local() }) }); }
@@ -650,9 +652,9 @@ export async function unpostedWork(run, { pressDir, press, from, until, timeZone
     if (d.unread?.length) couldnt.push(`part of the work of ${pod} (${d.unread.join(", ")})`);
     if (d.lines.length) sinceLastPost.push({ team: pod, label: await label(p.rigId ?? null, pod), since: new Date(from).toISOString(), noPost: true, lines: d.lines, ...(d.notes ? { notes: d.notes } : {}) });
   }
-  const posting = new Set(teams.map((t) => teamIdOf(t)));
+  const posting = new Set(teams.map((t) => teamIdOf({ ...t, rig: rigOf(t) })));
   const stopped = new Set(dailyPosts(pressDir, { since: until - 7 * DAY * 1000, until, records }).map((r) => r.team).filter((x) => !posting.has(x)));
-  for (const [pod, p] of podsFor({}) ?? []) if (p.seats.length && stopped.has(slugOf(pod))) couldnt.push(`${pod}'s next daily post (its reminder isn't running)`);
+  for (const [pod, p] of podsFor({}) ?? []) if (p.seats.length && stopped.has(teamIdOf({ pod, rig: myRig }))) couldnt.push(`${pod}'s next daily post (its reminder isn't running)`);
   return { sinceLastPost, couldnt };
 }
 // A team on another machine is in this Studio's workstreams by the same rule (a workstream is the reader's theme, across machines): its
@@ -952,7 +954,7 @@ async function main(argv) {
       const other = !!rig && (!!host || rig !== p.myRig || p.pod === WHOLE_RIG);
       // The post's window: the work since the end of this team's previous daily post (else the last 24 hours), so the 05:00 post
       // leaves nothing between two posts; another post written in the day doesn't cut it short. An explicit --date keeps that owner day.
-      const tz = zoneOf(flags, cfg), nowMs = Date.now(), teamId = teamIdOf(other ? { pod: p.pod, rig, host } : { pod: p.pod });
+      const tz = zoneOf(flags, cfg), nowMs = Date.now(), teamId = teamIdOf(other ? { pod: p.pod, rig, host } : { pod: p.pod, rig: p.myRig ?? null });
       let since = null, others = null;
       if (!flags.date && press && pf.dir) {
         since = unpostedSince(pf.dir, { team: teamId, now: nowMs, timeZone: tz, records, date }, press).since;
