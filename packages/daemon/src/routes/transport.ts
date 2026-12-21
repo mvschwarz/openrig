@@ -2,7 +2,7 @@ import { expectedActivity, expectedConversation, EXPECTED_ACTIVITY_SUPERSEDED, t
 import { Hono, type Context } from "hono";
 import { CAPTURE_INPUT_BOX_DEADLINE_MS, CAPTURE_READABLE_BUDGET_MS, type SessionTransport, type TargetSpec } from "../domain/session-transport.js";
 import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
-import { requireSenderIdentity, resolveRecordedIdentity, transportSenderSession } from "./require-sender-identity.js";
+import { canonicalSenderSession, requireSenderIdentity, resolveRecordedIdentity, transportSenderSession } from "./require-sender-identity.js";
 import { OCCUPANT_GENERATION_HEADER, runtimeSwitchCustodyRefusal } from "./runtime-switch-custody.js";
 import { runtimeSwitchCommittedSince, runtimeSwitchSummary } from "../domain/seat-runtime-switch-service.js";
 import type Database from "better-sqlite3";
@@ -203,6 +203,9 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       return c.json(reply.body, reply.status);
     }
 
+    // A seat at this machine's own location is this machine's (address contract §12.2). A sender that hasn't learned this
+    // machine's id sends the address whole; one that has drops the location itself, and this matches it.
+    if (body.session) body.session = canonicalSenderSession(body.session);
     const resolved = await transport.resolveSessions({ session: body.session });
     if (!resolved.ok) {
       // Status is best-effort teaching only after transport finds no receiver.
@@ -430,6 +433,8 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       const reply = await captureRemoteSeat(host, forward as Record<string, unknown>, talkDeps(c));
       return c.json(reply.body, reply.status);
     }
+    // As for a send: a seat at this machine's own location is this machine's.
+    if (body.session) body.session = canonicalSenderSession(body.session);
     // Read an agent seat's input box only when the request asks: `rig capture` and the MCP tool do; send --verify and
     // walk read only the pane text. The same readers learn when a pane is too small to show a prompt.
     const inputBox = body.inputBox === true;

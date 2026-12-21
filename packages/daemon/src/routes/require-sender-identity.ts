@@ -49,8 +49,8 @@ export const ORIGIN_UNKNOWN_HEADER = "x-openrig-origin-unknown";
  *
  * Scope: this canonicalizes the SENDER only. The CLI cannot fix it at the source, because a slow or
  * failed locality probe is precisely the case where the CLI knows least; the daemon knows its own id.
- * Destinations are deliberately untouched: a self-suffixed destination still refuses with the C4
- * teaching (destinationRigTeaching in queue-repository.ts) and is never auto-stripped here.
+ * Send, capture and transcript also apply it to the seat they reach, as address contract §12.2 requires: a sender that
+ * hasn't learned this machine's id sends `x@rig@<this id>` whole. A different location is kept as typed.
  */
 export function canonicalSenderSession(session: string, selfId: string | null = getSelfHostId()): string {
   if (!selfId) return session;

@@ -257,6 +257,42 @@ describe("transport routes", () => {
     } finally { setSelfHostId(prior); }
   });
 
+  // Address contract §12.2: a seat at this machine's own location is this machine's. A sender that hasn't learned this
+  // machine's id sends the address whole (rig send --host). Red before: "No local rig my-rig@host-self-19", recorded, not
+  // delivered. Another location keeps today's outcome.
+  it("#19 — a send to a seat at THIS daemon's own location is delivered here; one at another location isn't", async () => {
+    seedRig();
+    const prior = getSelfHostId();
+    setSelfHostId("host-self-19");
+    try {
+      const app = sendApp();
+      const send = (session: string) => app.request("/api/transport/send", { method: "POST",
+        headers: { "Content-Type": "application/json", "X-OpenRig-Session": "orch@my-rig" },
+        body: JSON.stringify({ session, text: "from a machine that hasn't learned this one's id" }) });
+      expect((await send("dev-impl@my-rig@host-self-19")).status).toBe(200);
+      expect(outboxRows()).toEqual([expect.objectContaining({ destination_session: "dev-impl@my-rig", delivery_state: "delivered" })]);
+      const elsewhere = await (await send("dev-impl@my-rig@host-other")).json() as { sent?: boolean };
+      expect(elsewhere.sent).not.toBe(true);
+      expect(outboxRows().filter((r) => r["delivery_state"] === "delivered")).toHaveLength(1);
+    } finally { setSelfHostId(prior); }
+  });
+
+  it("#19 — a capture of a seat at THIS daemon's own location reads it here; one at another location isn't found", async () => {
+    seedRig();
+    const prior = getSelfHostId();
+    setSelfHostId("host-self-19");
+    try {
+      const transport = new SessionTransport({ db, rigRepo, sessionRegistry,
+        tmuxAdapter: mockTmux({ hasSession: async (name: string) => name === "dev-impl@my-rig" }) });
+      const app = createApp({ sessionTransport: transport });
+      const capture = (session: string) => app.request("/api/transport/capture", { method: "POST",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify({ session }) });
+      // Red before: 404, "Session 'dev-impl@my-rig@host-self-19' not found".
+      expect((await capture("dev-impl@my-rig@host-self-19")).status).toBe(200);
+      expect((await capture("dev-impl@my-rig@host-other")).status).toBe(404);
+    } finally { setSelfHostId(prior); }
+  });
+
   // Was: "a REFUSED send writes NO outbox row". The refusal class is RULED DELETED
   // (PM (A), 2026-08-11) — a disagreeing body claim is superseded, not refused — so
   // the send now DELIVERS and the row records the wire identity. What this pin is

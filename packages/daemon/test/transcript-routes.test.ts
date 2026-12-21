@@ -18,6 +18,7 @@ import { externalCliAttachmentSchema } from "../src/db/migrations/019_external_c
 import { sessionStopIntentSchema } from "../src/db/migrations/103_session_stop_intent.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
+import { setSelfHostId, getSelfHostId } from "../src/domain/hosts/fanout-contract.js";
 import { TranscriptStore } from "../src/domain/transcript-store.js";
 import { transcriptRoutes } from "../src/routes/transcripts.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
@@ -80,6 +81,26 @@ describe("transcript routes", () => {
 
     return { rig, node, session, store };
   }
+
+  // Address contract §12.2: a seat at this machine's own location is this machine's. A sender that hasn't learned this
+  // machine's id asks for the address whole (rig transcript --host). Red before: 404 for tail, grep and full alike. Another
+  // location still isn't found.
+  it("#19 — tail, grep and full of a seat at THIS daemon's own location read it here; one at another location isn't found", async () => {
+    const { store } = seedRigWithTranscript("line1\nthe decision\nline3\n");
+    const app = createApp({ db, rigRepo, sessionRegistry, transcriptStore: store });
+    const prior = getSelfHostId();
+    setSelfHostId("host-self-19");
+    try {
+      const here = encodeURIComponent("dev-impl@my-rig@host-self-19");
+      const tail = await app.request(`/api/transcripts/${here}/tail?lines=10`);
+      expect(tail.status).toBe(200);
+      expect((await tail.json()).session).toBe("dev-impl@my-rig");
+      expect((await app.request(`/api/transcripts/${here}/grep?pattern=decision`)).status).toBe(200);
+      expect((await app.request(`/api/transcripts/${here}/full`)).status).toBe(200);
+      const other = encodeURIComponent("dev-impl@my-rig@host-other");
+      expect((await app.request(`/api/transcripts/${other}/tail?lines=10`)).status).toBe(404);
+    } finally { setSelfHostId(prior); }
+  });
 
   it("GET /tail returns 200 with stripped content for existing transcript", async () => {
     const { store } = seedRigWithTranscript("line1\n\x1b[1mline2\x1b[0m\nline3\n");
