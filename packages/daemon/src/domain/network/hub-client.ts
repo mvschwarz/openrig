@@ -5,11 +5,18 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 
 export interface HubItem {
   qitemId: string;
+  /** The parties' addresses, for display and the text OpenRig writes. */
   sourceSession: string;
   destinationSession: string;
+  /** The parties' connections (`con_…`), which never change: what a connector matches its own work by. Null when the hub
+   *  didn't send them. */
+  sourceConnection?: string | null;
+  destinationConnection?: string | null;
+  claimedByConnection?: string | null;
   state: string;
   body?: string | null;
   summary?: string | null;
@@ -22,8 +29,26 @@ export interface HubItem {
   successor?: string | null;
 }
 
-/** The hub's own answer to rig_team, passed through: the seats and members this participant may address. */
+/** The hub's own answer to rig_team, passed through: the seats and members this participant may address, and `you`, the
+ *  asking participant's own address, connection and network. */
 export type HubTeam = Record<string, unknown>;
+
+/** The asking participant as a hub's rig_team answers it (`you`): its address, connection and network. Null when the
+ *  answer doesn't carry all three as text. */
+export function teamYou(team: HubTeam): { address: string; connection: string; network: string } | null {
+  const you = (team.you ?? null) as { address?: unknown; connection?: unknown; network?: unknown } | null;
+  const text = (value: unknown) => (typeof value === "string" && value !== "" ? value : null);
+  const address = text(you?.address), connection = text(you?.connection), network = text(you?.network);
+  return address && connection && network ? { address, connection, network } : null;
+}
+
+/** The members a hub's rig_team answer lists (its seats and hosted members), each by its address and the connection the
+ *  hub gives it (null when the answer doesn't). */
+export function teamMembers(team: HubTeam): Array<{ address: string; connection: string | null }> {
+  const list = (value: unknown) => (Array.isArray(value) ? value : []) as Array<{ session?: unknown; connection?: unknown } | null>;
+  return [...list(team.seats), ...list(team.hostedMembers)].flatMap((member) => typeof member?.session === "string" && member.session
+    ? [{ address: member.session, connection: typeof member.connection === "string" && member.connection ? member.connection : null }] : []);
+}
 
 /** `revoked`: the hub refused the credential (401), so the binding ends. `unavailable`: the hub or its grant authority
  *  couldn't answer, or the connection failed, so try later. `refused`: the hub answered this one call with an error. */
@@ -50,7 +75,8 @@ export interface HubSession {
   /** Close the way the queue closes an item: done with a closure reason (no-follow-on, canceled or denied), or failed.
    *  `note` is the close's own transition note, when it has one. */
   close(qitemId: string, input: { state: "done" | "failed"; closureReason: string | null; resolution: string; note?: string }): Promise<void>;
-  /** The team this participant may address. A member grant names its rig; an external grant may omit it. */
+  /** The team this participant may address, and the participant itself (`you`, see teamYou). Asked without a rig, the
+   *  hub answers its sole granted one. */
   team(rigId?: string): Promise<HubTeam>;
   /** Create an item for a peer under an id the caller chose. The hub answers a retry of one that landed with the stored
    *  item, and `createWarning` when the retry's body wasn't saved. */
@@ -78,6 +104,12 @@ export function hubFailure(error: unknown): HubError {
     return new HubError("unavailable", `The hub redirected the connection somewhere else, and the participant's token isn't sent there (${error.message.slice(0, 300)}). Connect the binding to the hub's own URL.`);
   }
   const message = error instanceof Error ? error.message : String(error);
+  // The hub was reached and answered with an MCP error (a hub that refuses this connector's version at initialize, say):
+  // its words are the explanation, so they aren't put as a hub that couldn't be reached. It's still tried again later,
+  // as before. A closed connection or a timed-out request, which the SDK reports the same way, wasn't answered.
+  if (error instanceof McpError && error.code !== ErrorCode.ConnectionClosed && error.code !== ErrorCode.RequestTimeout) {
+    return new HubError("unavailable", `The hub answered with an error: ${message.slice(0, 500)}`);
+  }
   const grantUnavailable = error instanceof StreamableHTTPError && error.code === 503 && GRANT_UNAVAILABLE_BODY.test(error.message);
   return new HubError("unavailable", `The hub couldn't be reached: ${message.slice(0, 300)}`, grantUnavailable ? "grant_authority_unavailable" : undefined);
 }
@@ -126,6 +158,9 @@ const item = (value: unknown): HubItem => {
     qitemId: row.qitemId,
     sourceSession: String(row.sourceSession ?? ""),
     destinationSession: String(row.destinationSession ?? ""),
+    sourceConnection: typeof row.sourceConnection === "string" && row.sourceConnection ? row.sourceConnection : null,
+    destinationConnection: typeof row.destinationConnection === "string" && row.destinationConnection ? row.destinationConnection : null,
+    claimedByConnection: typeof row.claimedByConnection === "string" && row.claimedByConnection ? row.claimedByConnection : null,
     state: String(row.state ?? ""),
     body: typeof row.body === "string" ? row.body : null,
     summary: typeof row.summary === "string" ? row.summary : null,
@@ -153,7 +188,9 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
   });
   // Reuse one advertised catalog in this session; MCP's list-changed notification invalidates it.
   let catalog: Array<Promise<{ tools: Tool[]; nextCursor?: string }>> | null = null;
-  const client = new Client({ name: "openrig-network-connector", version: "1" }, {
+  // Version 2 is the connector that matches its work by connection and sends agent addresses; a hub that has moved to
+  // those refuses version 1 in words.
+  const client = new Client({ name: "openrig-network-connector", version: "2" }, {
     listChanged: { tools: { autoRefresh: false, debounceMs: 0, onChanged: () => { catalog = null; } } },
   });
   const close = () => { void client.close().catch(() => {}); };

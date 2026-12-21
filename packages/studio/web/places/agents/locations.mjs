@@ -385,8 +385,6 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
     const tell = (nameCount.get(base) ?? 0) < 2 ? "" : a.connection === "disconnected" ? ` · ${disconnectedWhen(a.disconnectedAt ?? last)}`
       : typeof a.tellApart === "string" && a.tellApart ? ` · ${a.tellApart}` : "";
     const r = { id: `net:${a.id}`, name: base + tell, app, rig: "", pod: "", loc: where, kind: st.kind,
-      // A Hosted machine's lead (its hub seat is ws-<id>-lead, which the network module reads as machineKey): Agents' first action names it.
-      ...(typeof a.machineKey === "string" && a.machineKey ? { hostedLead: true } : {}),
       cls: st.cls, words: st.words, line: st.line, needsMe: false, stuck: false, says: "", log: [], ask: "", askText: "", terminal: false, conversation: true, net: true, whose, last,
       // While it's disconnected, since when (the kit folds it into Not connected a week later).
       ...(a.connection === "disconnected" || a.connection === "removed" ? { goneSince: typeof (a.disconnectedAt ?? last) === "string" ? (a.disconnectedAt ?? last) : null } : {}),

@@ -310,17 +310,20 @@ it("an account that can't be reached never throws out of the round: it's recorde
   expect(account.puts).toHaveLength(1);
 });
 
-it("works with no participant at all, and a seat connected through an enrollment carries its network and name; a --hub binding or another account rig carries none", async () => {
-  const binding = (nodeId: string, hubSeat: string, installationId: string | null) =>
-    ({ nodeId, hubSeat, installationId, accountInstallationId: installationId ? "inst-1" : null, participantName: hubSeat.split("@")[0], state: "active" }) as unknown as NetworkBinding;
+it("works with no participant at all, and a seat connected through an enrollment carries its network and name; a --hub binding, or one whose network the hub hasn't said, carries none", async () => {
+  // Each seat's binding: its address on the network (pod-seat@rig@location), the name it's listed as (its own session
+  // name), and the network the hub said it's on, when it has.
+  const binding = (nodeId: string, local: string, installationId: string | null, networkId: string | null) =>
+    ({ nodeId, hubSeat: `${local}@${SELF}`, networkId, installationId, accountInstallationId: installationId ? "inst-1" : null, participantName: local, state: "active" }) as unknown as NetworkBinding;
   const built = await buildFleetInventory(readDeps({
     readLocal: routes([{ id: "rig-a", name: "lab", nodes: [nodeRow("rig-a", 1), nodeRow("rig-a", 2), nodeRow("rig-a", 3)] }]),
-    activeBindings: () => [binding("rig-a-node-1", "impl@n-net42", "neti-0123456789abcdef0123"), binding("rig-a-node-2", "impl2@hub-rig", null),
-      binding("rig-a-node-3", "impl3@lab", "neti-0123456789abcdef0123")],
+    activeBindings: () => [binding("rig-a-node-1", "dev-impl1@rig-a", "neti-0123456789abcdef0123", "net7f3a9c"), binding("rig-a-node-2", "dev-impl2@rig-a", null, "net7f3a9c"),
+      binding("rig-a-node-3", "dev-impl3@rig-a", "neti-0123456789abcdef0123", null)],
   }));
   if (!built.ok) throw new Error("not built");
   const seats = built.snapshot.origins[0]!.rigs![0]!.seats;
-  expect(seats[0]!.participant).toEqual({ network: "net42", name: "impl" });
+  // The network is the binding's own network id, never read from the address.
+  expect(seats[0]!.participant).toEqual({ network: "net7f3a9c", name: "dev-impl1@rig-a" });
   expect(seats[1]).not.toHaveProperty("participant");
   expect(seats[2]).not.toHaveProperty("participant");
 
@@ -640,17 +643,17 @@ it("each enrollment's copy carries participants only for seats bound through it,
   // Both networks have the same id string, and both enrollments the same account installation id: only the binding's
   // own enrollment decides. node-3's binding is from an account installation that enrollment no longer has.
   const binding = (nodeId: string, name: string, installationId: string, accountInstallationId: string) =>
-    ({ nodeId, hubSeat: `${name}@n-net42`, installationId, accountInstallationId, participantName: name, state: "active" }) as unknown as NetworkBinding;
+    ({ nodeId, hubSeat: `${name}@${SELF}`, networkId: "net42", installationId, accountInstallationId, participantName: name, state: "active" }) as unknown as NetworkBinding;
   const exp = new FleetInventoryExporter({ ...readDeps({ readLocal: routes(seatsRigs), activeBindings: () => [
-    binding("rig-a-node-1", "alpha", a.id, a.installationId), binding("rig-a-node-2", "beta", b.id, b.installationId),
-    binding("rig-a-node-3", "gamma", a.id, "inst-old")] }), installations: store });
+    binding("rig-a-node-1", "dev-alpha@lab", a.id, a.installationId), binding("rig-a-node-2", "dev-beta@lab", b.id, b.installationId),
+    binding("rig-a-node-3", "dev-gamma@lab", a.id, "inst-old")] }), installations: store });
   await exp.round();
 
   expect(account.puts.map((p) => p.site).sort()).toEqual(["https://account.example", "https://second.example"]);
   const copy = (site: string) => account.puts.find((p) => p.site === site)!.body;
   const participants = (body: InventorySnapshot) => body.origins[0]!.rigs![0]!.seats.map((s) => s.participant ?? null);
-  expect(participants(copy("https://account.example"))).toEqual([{ network: "net42", name: "alpha" }, null, null]);
-  expect(participants(copy("https://second.example"))).toEqual([null, { network: "net42", name: "beta" }, null]);
+  expect(participants(copy("https://account.example"))).toEqual([{ network: "net42", name: "dev-alpha@lab" }, null, null]);
+  expect(participants(copy("https://second.example"))).toEqual([null, { network: "net42", name: "dev-beta@lab" }, null]);
   // Apart from participants the copies are identical: every seat, state, origin and count.
   const strip = (body: InventorySnapshot) => JSON.stringify(body, (k, v) => (k === "participant" ? undefined : v));
   expect(strip(copy("https://account.example"))).toBe(strip(copy("https://second.example")));
@@ -688,18 +691,18 @@ it("two enrollments at one account site each get their own copy, with their own 
 
   const seatsRigs = [{ id: "rig-a", name: "lab", nodes: [nodeRow("rig-a", 1), nodeRow("rig-a", 2)] }];
   const binding = (nodeId: string, name: string, network: string, installationId: string, accountInstallationId: string) =>
-    ({ nodeId, hubSeat: `${name}@n-${network}`, installationId, accountInstallationId, participantName: name, state: "active" }) as unknown as NetworkBinding;
+    ({ nodeId, hubSeat: `${name}@${SELF}`, networkId: network, installationId, accountInstallationId, participantName: name, state: "active" }) as unknown as NetworkBinding;
   const exp = new FleetInventoryExporter({ ...readDeps({ readLocal: routes(seatsRigs), activeBindings: () => [
-    binding("rig-a-node-1", "alpha", "netalpha", alpha.id, alpha.installationId),
-    binding("rig-a-node-2", "beta", "netbeta", beta.id, beta.installationId)] }), installations: store });
+    binding("rig-a-node-1", "dev-alpha@lab", "netalpha", alpha.id, alpha.installationId),
+    binding("rig-a-node-2", "dev-beta@lab", "netbeta", beta.id, beta.installationId)] }), installations: store });
 
   await exp.round();
   // One copy per enrollment, each sent with that enrollment's own key, at the same site.
   expect(puts.map((p) => p.auth).sort()).toEqual([`Bearer ${codes["ec1.alpha"]!.key}`, `Bearer ${codes["ec1.beta"]!.key}`]);
   const copy = (key: string) => puts.find((p) => p.auth === `Bearer ${key}`)!.body;
   const participants = (body: InventorySnapshot) => body.origins[0]!.rigs![0]!.seats.map((s) => s.participant ?? null);
-  expect(participants(copy(codes["ec1.alpha"]!.key))).toEqual([{ network: "netalpha", name: "alpha" }, null]);
-  expect(participants(copy(codes["ec1.beta"]!.key))).toEqual([null, { network: "netbeta", name: "beta" }]);
+  expect(participants(copy(codes["ec1.alpha"]!.key))).toEqual([{ network: "netalpha", name: "dev-alpha@lab" }, null]);
+  expect(participants(copy(codes["ec1.beta"]!.key))).toEqual([null, { network: "netbeta", name: "dev-beta@lab" }]);
 
   // Ending one enrollment leaves the other one sending on its own cadence.
   await store.unenroll(bindings, alpha.id);
@@ -708,7 +711,7 @@ it("two enrollments at one account site each get their own copy, with their own 
   clock += (ACK.refreshSeconds + 1) * 1000;
   await exp.round();
   expect(puts.map((p) => p.auth)).toEqual([`Bearer ${codes["ec1.beta"]!.key}`]);
-  expect(participants(puts[0]!.body)).toEqual([null, { network: "netbeta", name: "beta" }]);
+  expect(participants(puts[0]!.body)).toEqual([null, { network: "netbeta", name: "dev-beta@lab" }]);
 });
 
 it("a registration whose address answers as another machine isn't read as that registration, and an alias of this daemon is listed once", async () => {

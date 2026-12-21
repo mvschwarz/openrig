@@ -51,7 +51,7 @@ test('an answer to an older request reaches the newest six observed lines, and n
 
 test('actual network publisher joins recorded seats to opaque IDs without a hub call or raw sessions in the roster',async t=>{
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'wall-join-'));t.after(()=>fs.rmSync(root,{recursive:true,force:true}));const keyFile=path.join(root,'fixture.key');fs.writeFileSync(keyFile,'conn01.cus_AAAAAAAA01.invented-fixture-key-not-an-account-0123456789\n',{mode:0o600});
- const rig='n-cus-aaaaaaaa01',me='studio@'+rig,a='research@'+rig,b='other@'+rig;let calls=0,own=[];
+ const rig='n-cus-aaaaaaaa01',me='studio@'+rig,a='research@'+rig+'@host-1a2b3c4d',b='other@'+rig+'@host-1a2b3c4d';let calls=0,own=[];
  const fetchImpl=async(_u,init)=>{calls++;const q=JSON.parse(init.body);if(!('id'in q))return new Response(null,{status:202});const value=q.method==='initialize'?{protocolVersion:'2025-06-18',capabilities:{tools:{}},serverInfo:{name:'fixture'}}:{content:[],structuredContent:{rig:{name:rig},seats:[{session:me},{session:a,label:'Same name'},{session:b,label:'Same name'},{session:'own@'+rig,label:'Own'},{session:'otherstudio@'+rig,caveat:STUDIO_CAVEAT}]}};return new Response(JSON.stringify({jsonrpc:'2.0',id:q.id,result:value}),{headers:{'content-type':'application/json'}});};
  const net=createNetwork({}, {binding:{endpoint:'https://network-mcp.openrig.ai/n/example01/mcp',keyFile,expectNetwork:rig,seat:me},fetchImpl,ownSeats:()=>own,log:()=>{}});
  assert.equal(net.matchSeats([a]).known,false);const roster=await net.agents();assert(!JSON.stringify(roster.agents).includes('@'));const id=roster.agents[0].id,n=calls;assert.deepEqual(net.matchSeats([a]),{known:true,ids:[id]});assert.equal(calls,n);

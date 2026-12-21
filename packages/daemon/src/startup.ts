@@ -3258,13 +3258,22 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     {
       const { NetworkConnectorService } = await import("./domain/network/network-connector.js");
       const { NetworkBindingStore } = await import("./domain/network/network-bindings.js");
+      const { NetworkInstallationStore } = await import("./domain/network/network-installations.js");
+      const { noteEndedBindingRequests } = await import("./domain/network/network-requests.js");
+      const { getSelfHostId: selfHostId } = await import("./domain/hosts/fanout-contract.js");
+      const { thisMachineName } = await import("./domain/hosts/machine-name.js");
       const pollSeconds = Number(process.env.OPENRIG_NETWORK_POLL_SECONDS);
+      const log = (line: string) => console.log(`[network] ${line}`);
       deps.networkConnector = new NetworkConnectorService({
         db: queueRepoInstance.db,
         queueRepo: queueRepoInstance,
         bindings: new NetworkBindingStore(queueRepoInstance.db, OPENRIG_HOME),
         home: OPENRIG_HOME,
-        log: (line) => console.log(`[network] ${line}`),
+        // Each enrollment's identities go to the account again at start, with this machine's name as their label.
+        installations: new NetworkInstallationStore(queueRepoInstance.db, OPENRIG_HOME, { selfHostId, log,
+          onBindingEnded: (ended) => noteEndedBindingRequests({ db: queueRepoInstance.db, queueRepo: queueRepoInstance }, ended, log),
+          machineName: () => thisMachineName({ setting: () => new ContextPackSettingsStore().resolveOne("host.name"), rigNames: () => rigRepo.listUnarchivedRigNames() }) }),
+        log,
       }, Number.isFinite(pollSeconds) && pollSeconds >= 5 ? { intervalMs: pollSeconds * 1000 } : {});
     }
 

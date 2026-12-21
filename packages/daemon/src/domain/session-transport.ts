@@ -440,10 +440,10 @@ export interface ClassifyPaneOptions {
 }
 
 // Claude's background task panel, drawn below its mode footer while workflows or agents run (#2700): one or more
-// "◯" task rows at column 2, optionally under one "●" title row. Matched on the row as drawn, not trimmed, so the
-// indent is part of the shape.
+// "◯" task rows at column 2, optionally under one "●" title row (drawn "⏺" by Claude builds and terminals that use that
+// record glyph, as its replies are). Matched on the row as drawn, not trimmed, so the indent is part of the shape.
 const CLAUDE_TASK_PANEL_ROW = /^ {2}◯ \S/;
-const CLAUDE_TASK_PANEL_TITLE = /^ {2}● \S/;
+const CLAUDE_TASK_PANEL_TITLE = /^ {2}[●⏺] \S/;
 
 /** The index above `from` once blank rows and known noninteractive rows are skipped. */
 function skipClaudeStatusRows(lines: string[], from: number): number {

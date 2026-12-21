@@ -21,12 +21,24 @@ MCP directly, server-side. This module is separable: base Studio works without i
   user, mode 0600 and one line. Otherwise nothing is called. The key is read per call, never logged, returned or put in an error.
 - **expectNetwork:** the rig the grant must answer as; any other network is refused.
 - **seat** (required): this participant's own seat on that network, left out of the list. It's never guessed from the hub's answer.
+  A Studio keeps the hub's flat seat, `<slug>@<expectNetwork>`, when the network's agents move to their addresses.
+
+## The members' addresses
+The hub lists each member by its address, `pod-seat@rig@location`, and the module lists only members in that form (one rule with
+the Core-backed module and the host's send check). Each member also carries its `connection`, the join-issued id that stays the
+same when the address changes. The module treats it as an opaque token (the hub mints `con` followed by 26 base32 characters):
+- the member's `id` comes from its connection, so a renamed agent keeps its id;
+- a conversation and Sent match the other side by connection, so rows before and after a rename stay together, and a later holder
+  of an old address never gets them; a known connection that has left the list keeps its last-known name, marked as not listed;
+- a send goes to the connection, so it reaches exactly that agent, never a later holder of its old address.
+
+A row with no connection (recorded before connections were kept) is matched by its address, and says so.
 
 ## Where each field comes from (hub Core, cli/mcp-server.ts:1881-1980)
 | Field | Source | When absent |
 |---|---|---|
 | network.name | `rig_team` → `rig.displayName` | null |
-| id | HMAC-SHA256(key, seat session), 22 chars base64url | n/a: never a seat, `cus_` id or handle |
+| id | HMAC-SHA256(key, the member's connection), 22 chars base64url | its address instead. Never a seat, `cus_` id or handle |
 | name | the seat's roster `label` | the seat's own name (the slug) |
 | app | the roster entry's `participant.app`, as the service that gave it access recorded it (Core 0.7.19), passed through | null |
 | owner | **not given as data** (the label is prose; it isn't parsed) | always null |

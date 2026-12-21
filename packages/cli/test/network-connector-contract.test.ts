@@ -4,6 +4,10 @@
 // whose normalized request matches, so a connector change that sends a request such a hub never answered, or reads an
 // answer differently, fails here. What the passes do on the local side is asserted as network-connector-hub.test.ts
 // asserts it against Core's own hub.
+//
+// The fixtures speak OpenRig 0.8.2's hub shape, hand-updated from the earlier recordings (each says so in recordedFrom):
+// agent addresses (pod-seat@rig@location), connection ids on every item, rig_team's `you` and its members' connections, and
+// the connector's clientInfo, which every fixture matches, at version 2.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import fs from "node:fs";
 import http from "node:http";
@@ -19,13 +23,22 @@ import { EventBus } from "../../daemon/src/domain/event-bus.js";
 import { QueueRepository } from "../../daemon/src/domain/queue-repository.js";
 import { OutboxHandler } from "../../daemon/src/domain/outbox-handler.js";
 import { RigRepository } from "../../daemon/src/domain/rig-repository.js";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { NetworkBindingStore, readNetworkCredential, type NetworkBinding } from "../../daemon/src/domain/network/network-bindings.js";
-import { runNetworkBindingPass, type NetworkConnectorDeps, type NetworkPassResult } from "../../daemon/src/domain/network/network-connector.js";
+import { networkLocalItemId, runNetworkBindingPass, type NetworkConnectorDeps, type NetworkPassResult } from "../../daemon/src/domain/network/network-connector.js";
+import { hubFailure, type HubConnect } from "../../daemon/src/domain/network/hub-client.js";
 import { networkHubRequestId, networkRequestBlocker, originateNetworkRequest } from "../../daemon/src/domain/network/network-requests.js";
 
 const FIXTURES = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "network-hub");
 /** The participant's bearer, given to the binding; the fixtures name it <TOKEN>. */
 const TOKEN = "contract-test-token";
+/** The fixtures' agents: this seat's participant (its own name at this machine's id) and a lead on another machine, with
+ *  the connections and network a 0.8.2 hub gives them. */
+const PARTICIPANT = "dev-impl@lab@host-1a2b3c4d";
+const LEAD = "orch-lead@acme@host-5e6f7a8b";
+const CONNECTION = "con_alex";
+const NETWORK = "net7f3a9c";
 
 interface Exchange {
   pass: number;
@@ -36,7 +49,9 @@ interface Exchange {
 }
 interface Fixture {
   scenario: string;
-  participant: { hubSeat: string; token: string };
+  /** A binding made with a hub URL learns its connection and network from rig_team on its first contact; a fixture whose
+   *  participant names them starts from a binding that has them already (learned earlier, or answered by an account). */
+  participant: { hubSeat: string; token: string; connection?: string; network?: string };
   normalize: {
     match: Array<keyof NormalizedRequest>;
     argumentsFor: string[];
@@ -46,7 +61,9 @@ interface Fixture {
   passes: Array<{ pass: number; does: string }>;
   exchanges: Exchange[];
 }
-interface NormalizedRequest { method: string; path: string; authorization: string | null; rpcMethod: string | null; tool: string | null; arguments: unknown }
+interface NormalizedRequest { method: string; path: string; authorization: string | null; rpcMethod: string | null; tool: string | null; arguments: unknown;
+  /** An initialize's clientInfo: who the session says it is (the connector and its version). */
+  clientInfo: unknown }
 
 /** A JSON text with every object's keys sorted, so a match doesn't depend on the order a request's keys were written in. */
 const canonical = (value: unknown): string => JSON.stringify(value, (_key, v: unknown) => v && typeof v === "object" && !Array.isArray(v)
@@ -96,12 +113,13 @@ class FixtureHub {
     const deep = (value: unknown): unknown => typeof value === "string" ? str(value)
       : Array.isArray(value) ? value.map(deep)
       : value && typeof value === "object" ? Object.fromEntries(Object.entries(value).map(([k, v]) => [k, deep(v)])) : value;
-    const rpc = (body && typeof body === "object" ? body : {}) as { method?: string; params?: { name?: string; arguments?: unknown } };
+    const rpc = (body && typeof body === "object" ? body : {}) as { method?: string; params?: { name?: string; arguments?: unknown; clientInfo?: unknown } };
     const rpcMethod = rpc.method ?? null;
     const full: NormalizedRequest = {
       method, path: urlPath, authorization: authorization === undefined ? null : str(authorization), rpcMethod,
       tool: rpcMethod === "tools/call" ? rpc.params?.name ?? null : null,
       arguments: rpcMethod !== null && argumentsFor.includes(rpcMethod) ? deep(rpc.params?.arguments ?? null) : null,
+      clientInfo: rpcMethod === "initialize" ? deep(rpc.params?.clientInfo ?? null) : null,
     };
     return Object.fromEntries(match.map((field) => [field, full[field]])) as unknown as NormalizedRequest;
   }
@@ -183,7 +201,8 @@ async function connect(scenario: string): Promise<{ hub: FixtureHub; binding: Ne
   hub = new FixtureHub(fixture);
   await hub.start();
   // The fixture hub listens on loopback http, so the binding records the person's --allow-http choice.
-  const binding = bindings.create({ session: "dev-impl@lab", hubUrl: hub.url, hubSeat: fixture.participant.hubSeat, token: TOKEN, allowHttp: true });
+  const { hubSeat, connection, network } = fixture.participant;
+  const binding = bindings.create({ session: "dev-impl@lab", hubUrl: hub.url, hubSeat, token: TOKEN, allowHttp: true, ...(connection ? { connection, network } : {}) });
   const served = hub;
   const pass = async (n: number) => {
     served.pass = n;
@@ -204,6 +223,14 @@ describe("the network connector against a recorded hub", () => {
       expect(fixture.passes.map((p) => p.pass)).toEqual(fixture.passes.map((_, i) => i + 1));
       expect(new Set(fixture.exchanges.map((x) => x.pass))).toEqual(new Set(fixture.passes.map((p) => p.pass)));
       for (const exchange of fixture.exchanges) expect(exchange.request.headers.authorization).toBe(`Bearer ${fixture.participant.token}`);
+      // Every fixture tells sessions apart by who they say they are, and serves only this version's connector.
+      expect(fixture.normalize.match).toContain("clientInfo");
+      for (const exchange of fixture.exchanges.filter((x) => (x.request.body as { method?: string } | null)?.method === "initialize")) {
+        const { clientInfo } = (exchange.request.body as { params: { clientInfo: { name: string; version: string } } }).params;
+        const served = !!(exchange.response.body as { result?: unknown } | null)?.result;
+        expect(clientInfo.name).toBe("openrig-network-connector");
+        if (served) expect(clientInfo.version, `${fixture.scenario}: a served initialize`).toBe("2");
+      }
     }
   });
 
@@ -215,6 +242,8 @@ describe("the network connector against a recorded hub", () => {
     expect(localRepo.list({ limit: 50 })).toHaveLength(0);
     expect(bindings.get(binding.id)).toMatchObject({ state: "active", lastError: null });
     expect(bindings.get(binding.id)!.lastContactAt).not.toBeNull();
+    // Made with a hub URL, it learned its participant's ids from rig_team, on the same binding.
+    expect(bindings.get(binding.id)).toMatchObject({ id: binding.id, hubSeat: PARTICIPANT, connectionId: CONNECTION, networkId: NETWORK });
   });
 
   it("inbound-loop: the participant's item is taken locally, its pickup and result go back, and the hub item closes", async () => {
@@ -223,8 +252,10 @@ describe("the network connector against a recorded hub", () => {
     expect(first.error).toBeUndefined();
     expect(first).toMatchObject({ taken: 1, pickupsSent: 0, resultsSent: 0 });
     const [local] = localRepo.list({ limit: 50 });
-    expect(local).toMatchObject({ sourceSession: "daemon@kernel", destinationSession: "dev-impl@lab", summary: "From lead@team via network hub: Summarize the notes", state: "pending" });
-    expect(local!.body!.split("\n")[0]).toBe(`From lead@team through the network hub ${served.url}, as alex@team (hub item qitem-hub-1).`);
+    expect(local).toMatchObject({ sourceSession: "daemon@kernel", destinationSession: "dev-impl@lab", summary: `From ${LEAD} via network hub: Summarize the notes`, state: "pending" });
+    expect(local!.body!.split("\n")[0]).toBe(`From ${LEAD} through the network hub ${served.url}, as ${PARTICIPANT} (hub item qitem-hub-1).`);
+    // Matched by its connection, under the id that connection derives.
+    expect(local!.qitemId).toBe(networkLocalItemId({ nodeId: binding.nodeId, connectionId: CONNECTION }, "qitem-hub-1"));
     // The body came from the show: the pending list leaves it out.
     expect(local!.body).toContain("Summarize the release notes. Reply with the word ok.");
     expect(local!.tags).toEqual(expect.arrayContaining([`network-binding:${binding.id}`, "network-hub-item:qitem-hub-1"]));
@@ -246,20 +277,31 @@ describe("the network connector against a recorded hub", () => {
     expect(bindings.get(binding.id)).toMatchObject({ state: "active", lastError: null });
   });
 
-  it("the derived hub id of an outbound request stays the same across releases", () => {
+  it("the derived ids of an outbound request and an inbound item stay the same across releases, and follow the connection", () => {
     // The hub item id is how a retry after an upgrade finds the request already sent. If its derivation changed, an in-flight
-    // request would be created a second time on the hub. The fixtures normalize the derived id, so this pins it.
-    expect(networkHubRequestId({ nodeId: "node-fixed", hubUrl: "https://hub.example.test/mcp", hubSeat: "alex@team" }, "req-1"))
-      .toBe("qitem-netout-489188d096177d97409e");
+    // request would be created a second time on the hub. The fixtures normalize the derived id, so this pins it. OpenRig
+    // 0.8.2 changed it once, on purpose: the seat's node, the participant's connection and the id, where it was the node, the
+    // hub URL, the participant's address and the id. A rename, a location fix or a new front URL then names the same item.
+    expect(networkHubRequestId({ nodeId: "node-fixed", connectionId: CONNECTION }, "req-1")).toBe("qitem-netout-d0c1b2724f246f5c5114");
+    expect(networkLocalItemId({ nodeId: "node-fixed", connectionId: CONNECTION }, "qitem-hub-1")).toBe("qitem-net-5326d7d6572f2d3a2f84");
+    const moved = { nodeId: "node-fixed", connectionId: CONNECTION, hubUrl: "https://moved.example.test/mcp", hubSeat: "ops-impl@lab@host-9c8d7e6f" };
+    expect(networkHubRequestId(moved, "req-1")).toBe("qitem-netout-d0c1b2724f246f5c5114");
+    expect(networkLocalItemId(moved, "qitem-hub-1")).toBe("qitem-net-5326d7d6572f2d3a2f84");
+    // A binding without its connection derives nothing: it takes and sends no work.
+    expect(() => networkHubRequestId({ nodeId: "node-fixed", connectionId: null }, "req-1")).toThrow(/no connection/);
+    expect(() => networkLocalItemId({ nodeId: "node-fixed", connectionId: null }, "qitem-hub-1")).toThrow(/no connection/);
   });
 
-  it("outbound-request: a request is created on the hub under its derived id, and the hub's answer closes the local item", async () => {
+  it("outbound-request: the peer is pinned to its connection, the request created on the hub under its derived id addressed to that connection, and the hub's answer closes the local item", async () => {
     const { hub: served, binding, pass } = await connect("outbound-request");
     served.pass = 1;
-    const sent = await originateNetworkRequest(deps, bindings.get(binding.id)!, { peer: "lead@team", requestId: "req-1", body: "Review the release notes and answer pong.", summary: "Release notes review" });
+    const sent = await originateNetworkRequest(deps, bindings.get(binding.id)!, { peer: LEAD, requestId: "req-1", body: "Review the release notes and answer pong.", summary: "Release notes review" });
     served.verify(1);
     const hubId = networkHubRequestId(binding, "req-1");
-    expect(sent).toMatchObject({ localQitemId: "req-1", hubQitemId: hubId, peer: "lead@team", state: "sent" });
+    expect(sent).toMatchObject({ localQitemId: "req-1", hubQitemId: hubId, peer: LEAD, state: "sent" });
+    // Pinned from rig_team before anything was recorded: every create for it goes to that connection.
+    expect(localDb.prepare("SELECT peer, peer_connection AS peerConnection, connection_id AS connection FROM network_requests WHERE local_qitem_id = 'req-1'").get())
+      .toEqual({ peer: LEAD, peerConnection: "con_lead", connection: CONNECTION });
     expect(served.bound.get("<REQUEST_ITEM>")).toBe(hubId);
     expect(localRepo.getById("req-1")).toMatchObject({ sourceSession: "dev-impl@lab", state: "blocked", blockedOn: networkRequestBlocker(hubId) });
 
@@ -274,6 +316,39 @@ describe("the network connector against a recorded hub", () => {
 
     expect((await pass(4)).error).toBeUndefined();
     expect(bindings.get(binding.id)).toMatchObject({ state: "active", lastError: null });
+  });
+
+  it("version-cutover: a 0.8.2 hub refuses the version-1 connector's session in words, which the binding shows; this version's connector (version 2) is served", async () => {
+    const { hub: served, binding, pass } = await connect("version-cutover");
+    // The handshake OpenRig before 0.8.2 sends, through this pass and the connector's own failure sorting: the same
+    // client name at version 1, nothing else changed.
+    const versionOne: HubConnect = async (url, token) => {
+      const client = new Client({ name: "openrig-network-connector", version: "1" });
+      try {
+        await client.connect(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
+      } catch (error) {
+        await client.close().catch(() => {});
+        throw hubFailure(error);
+      }
+      await client.close();
+      throw new Error("the hub served a version-1 session");
+    };
+    served.pass = 1;
+    const refused = await runNetworkBindingPass({ ...deps, connect: versionOne }, bindings.get(binding.id)!);
+    served.verify(1);
+    expect(refused).toMatchObject({ error: "unavailable", taken: 0 });
+    // Shown on the binding in the hub's words; never read as a revoke, so its credential stays for the upgraded connector.
+    expect(bindings.get(binding.id)).toMatchObject({ state: "active", connectionId: null, lastContactAt: null });
+    // The hub answered: its error isn't put as a hub that couldn't be reached.
+    expect(bindings.get(binding.id)!.lastError).toMatch(/^The hub answered with an error: /);
+    expect(bindings.get(binding.id)!.lastError).toContain("this network needs OpenRig 0.8.2 or later: npm install -g @openrig/cli");
+    expect(readNetworkCredential(localHome, binding.id, bindings.get(binding.id)!.credentialRevision)).toBe(TOKEN);
+
+    // This version's connector names version 2: the refusal above is matched only by version 1, so this pass is served.
+    const accepted = await pass(2);
+    expect(accepted.error).toBeUndefined();
+    expect(bindings.get(binding.id)).toMatchObject({ state: "active", lastError: null, connectionId: CONNECTION, networkId: NETWORK });
+    expect(localRepo.list({ limit: 50 })).toHaveLength(0);
   });
 
   it("revoked: a 401 with the hub's challenge ends the binding revoked and removes its credential", async () => {
@@ -297,7 +372,7 @@ describe("the network connector against a recorded hub", () => {
     expect(taken).toHaveLength(25);
     for (let n = 1; n <= 25; n++) {
       const item = taken.find((i) => (i.tags ?? []).includes(`network-hub-item:qitem-20261125000000-${n}`));
-      expect(item, `hub item ${n}`).toMatchObject({ summary: `From lead@team via network hub: Item ${n}`, state: "pending" });
+      expect(item, `hub item ${n}`).toMatchObject({ summary: `From ${LEAD} via network hub: Item ${n}`, state: "pending" });
       expect(item!.body).toContain(`Item ${n}.`);
       expect(receipt(`qitem-20261125000000-${n}`)!.queued_sent_at).not.toBeNull();
     }
@@ -322,7 +397,8 @@ describe("the network connector against a recorded hub", () => {
 
     const ready = await pass(2);
     expect(ready.error).toBeUndefined();
-    expect(bindings.get(binding.id)).toMatchObject({ state: "active", lastError: null });
+    // Its first contact: the participant's ids come from rig_team.
+    expect(bindings.get(binding.id)).toMatchObject({ state: "active", lastError: null, connectionId: CONNECTION, networkId: NETWORK });
 
     // After contact the same answer is an outage to back off from, never a revoke.
     const again = await pass(3);
