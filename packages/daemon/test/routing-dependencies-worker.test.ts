@@ -35,8 +35,9 @@ function dbFile() {
   return { file, db };
 }
 
+// The production deadline unless a test shortens it: the fixture is plain JS and starts with no loader.
 const fixture = (mode: string, extra: Partial<RoutingWorkerOptions> = {}): RoutingWorkerOptions =>
-  ({ entry: { script: FIXTURE, args: [mode], execArgv: [] }, deadlineMs: 2_000, ...extra });
+  ({ entry: { script: FIXTURE, args: [mode], execArgv: [] }, ...extra });
 const never = () => new AbortController().signal;
 
 /** Waits until both slots are free: a slot is held until its child has actually exited. */
@@ -191,6 +192,35 @@ describe("runRoutingWorker with a real child", () => {
     let pid = 0;
     const pending = runRoutingWorker("/tmp/x.sqlite", {}, during.signal, fixture("hang", { onSpawn: (p) => { pid = p; setTimeout(() => during.abort(), 50); } }));
     expect(await pending).toEqual({ kind: "unavailable", why: "aborted" });
+    await slotsFree();
+    expect(gone(pid)).toBe(true);
+  });
+
+  it("broken IPC: a child that drops its channel and exits is no report; one that keeps running is killed at the default deadline", async () => {
+    expect(await runRoutingWorker("/tmp/x.sqlite", { rigId: "rig-team" }, never(), fixture("disconnect-exit")))
+      .toEqual({ kind: "unavailable", why: "no-report" });
+    let pid = 0;
+    const started = Date.now();
+    expect(await runRoutingWorker("/tmp/x.sqlite", { rigId: "rig-team" }, never(), fixture("disconnect-hang", { onSpawn: (p) => { pid = p; } })))
+      .toEqual({ kind: "unavailable", why: "timeout" });
+    const elapsed = Date.now() - started;
+    expect(elapsed).toBeGreaterThanOrEqual(800);
+    expect(elapsed).toBeLessThan(2_000);
+    await slotsFree();
+    expect(gone(pid)).toBe(true);
+  });
+
+  it("an abort after the message and before the close is unavailable, and the child is killed and reaped", async () => {
+    const controller = new AbortController();
+    let pid = 0;
+    let messages = 0;
+    const outcome = await runRoutingWorker("/tmp/x.sqlite", { rigId: "rig-team" }, controller.signal, fixture("report-then-hang", {
+      onSpawn: (p) => { pid = p; },
+      // Exactly between M and C: the valid report has been recorded, and the child hasn't closed.
+      onMessage: () => { messages += 1; controller.abort(); },
+    }));
+    expect(messages).toBe(1);
+    expect(outcome).toEqual({ kind: "unavailable", why: "aborted" });
     await slotsFree();
     expect(gone(pid)).toBe(true);
   });

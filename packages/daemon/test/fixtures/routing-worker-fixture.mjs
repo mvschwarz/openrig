@@ -15,6 +15,9 @@ process.once("message", (request) => {
     case "wrong-rig": return send({ kind: "report", report: { ...report, scope: "rig", rigId: "some-other-rig" } }, () => process.disconnect());
     case "twice": send({ kind: "report", report }); return send({ kind: "report", report }, () => process.disconnect());
     case "hang": return setInterval(() => {}, 1_000);
+    // Broken IPC: the channel is dropped with no answer, then the child exits cleanly, or keeps running.
+    case "disconnect-exit": process.disconnect(); return setTimeout(() => process.exit(0), 20);
+    case "disconnect-hang": process.disconnect(); return setInterval(() => {}, 1_000);
     default: return process.exit(9);
   }
 });
