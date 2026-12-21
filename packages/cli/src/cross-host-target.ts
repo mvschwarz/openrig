@@ -37,11 +37,14 @@ import { loadHostBindings, describeBindingConflict, type HostBindingsFile } from
  * A 4-part target `X@Y@L@N` names the network `N`: when `N` is the network
  * of an active binding here it is stripped and the steps above apply to
  * `X@Y@L`; otherwise it is refused (crossing networks isn't supported yet).
+ * With an explicit `--host`, `N` is checked only when `L` names a machine here
+ * (steps 1-3); a location nothing here knows goes to that host as the whole
+ * address, `@N` included, and that host resolves it.
  * A target with more parts than that isn't an address and is refused.
  *
  * The network view is read lazily, only when a target needs it (an alias
- * whose machine id isn't known, a location nothing here knows, or any 4-part
- * target), through the injected loader. When the daemon can't say which
+ * whose machine id isn't known, a location nothing here knows, or a 4-part
+ * target as above), through the injected loader. When the daemon can't say which
  * bindings exist, nothing is refused on that: these verbs never reach the
  * network, so the target goes as it would off a network, and a `notice`
  * says the network connections couldn't be read.
@@ -202,27 +205,38 @@ export async function resolveCrossHostTarget(
   };
 
   let target = rawTarget;
+  /** For `X@Y@L@N`: whether N is this machine's network, as a refusal, or undefined to go on (with `unread` set when unknown). */
+  let networkPartRefusal: (() => Promise<CrossHostTargetConflict | undefined>) | undefined;
   if (parts.length === 4) {
     if (parts.some((p) => p.length === 0)) return { ok: false, error: notAnAddress };
     const networkId = parts[3]!;
     target = parts.slice(0, 3).join("@");
-    const known = await network();
-    if (!known.ok) {
-      // Whether it's this machine's network can't be told, so the address goes on without it.
-      unread = networkUnreadNotice(known.error, `that '${networkId}' is your network`);
-    } else {
-      const active = known.bindings.filter((b) => b.state === "active");
-      if (!active.some((b) => b.networkId === networkId)) {
-        const named = `'${rawTarget}' names the network '${networkId}'`;
-        const ids = [...new Set(active.map((b) => b.networkId).filter((id): id is string => id !== null))];
-        const unlearned = active.some((b) => b.networkId === null);
-        const where = active.length === 0
-          ? "but this machine isn't connected to any network"
-          : unlearned
-            ? `and this machine has a network connection whose network id OpenRig hasn't learned yet, so it can't tell whether that's '${networkId}'`
-            : `but this machine is connected only to ${ids.map((id) => `'${id}'`).join(", ")}`;
-        return { ok: false, error: `${named}, ${where}. Crossing networks isn't supported yet. For a seat on your own network, use ${target}.` };
+    const stripped = target;
+    networkPartRefusal = async () => {
+      const known = await network();
+      if (!known.ok) {
+        // Whether it's this machine's network can't be told, so the address goes on without it.
+        unread = networkUnreadNotice(known.error, `that '${networkId}' is your network`);
+        return undefined;
       }
+      const active = known.bindings.filter((b) => b.state === "active");
+      if (active.some((b) => b.networkId === networkId)) return undefined;
+      const named = `'${rawTarget}' names the network '${networkId}'`;
+      const ids = [...new Set(active.map((b) => b.networkId).filter((id): id is string => id !== null))];
+      const unlearned = active.some((b) => b.networkId === null);
+      const where = active.length === 0
+        ? "but this machine isn't connected to any network"
+        : unlearned
+          ? `and this machine has a network connection whose network id OpenRig hasn't learned yet, so it can't tell whether that's '${networkId}'`
+          : `but this machine is connected only to ${ids.map((id) => `'${id}'`).join(", ")}`;
+      return { ok: false, error: `${named}, ${where}. Crossing networks isn't supported yet. For a seat on your own network, use ${stripped}.` };
+    };
+    // Without --host the network is checked first, as before. With --host it's checked only once L names a machine here
+    // (below): a location nothing here knows goes to that host as the whole address, which that host resolves.
+    if (explicitHost === undefined) {
+      const refusal = await networkPartRefusal();
+      if (refusal) return refusal;
+      networkPartRefusal = undefined;
     }
   }
 
@@ -252,6 +266,8 @@ export async function resolveCrossHostTarget(
   // and goes on to the registry steps below. C1 fail-open: when selfHostId is
   // absent (daemon down / pre-reconcile / unknown), this branch is skipped.
   if (typeof selfHostId === "string" && selfHostId.length > 0 && suffix === selfHostId) {
+    const refusal = await networkPartRefusal?.();
+    if (refusal) return refusal;
     if (explicitHost !== undefined && explicitHost !== suffix) {
       return {
         ok: false,
@@ -274,6 +290,8 @@ export async function resolveCrossHostTarget(
       : undefined;
     const entryId = canonicalId ?? aliasEntry?.id;
     if (entryId !== undefined) {
+      const refusal = await networkPartRefusal?.();
+      if (refusal) return refusal;
       // TWO SPELLINGS OF ONE HOST ARE NOT A CONFLICT. `--host remote-host` beside a target suffix of
       // `@host-84c37990` names the SAME machine once the suffix can match a join key — rejecting it
       // would punish an operator for pasting back the reply hint we printed them. Compare the
@@ -318,9 +336,9 @@ export async function resolveCrossHostTarget(
   }
 
   // The location matches nothing this machine knows. --host is the explicit transport selector: the address goes to that
-  // host unchanged, as it did before 0.8.2, and that host resolves its location. Without one, whether this machine is on a
-  // network decides.
-  if (explicitHost !== undefined) return { ok: true, target, sugarHost: undefined, hint: unregisteredHint, ...noticed() };
+  // host unchanged (with its @<network id>, if it has one), as it did before 0.8.2, and that host resolves its location.
+  // Without one, whether this machine is on a network decides.
+  if (explicitHost !== undefined) return { ok: true, target: rawTarget, sugarHost: undefined, hint: unregisteredHint, ...noticed() };
   const known = await network();
   if (!known.ok) {
     // These verbs never reach the network, so a view that can't be read refuses nothing: today's pass-through and hint, said.
