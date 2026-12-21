@@ -356,9 +356,13 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
           else lines.push(moved.length
             ? `Its open work moved from ${carried.from}: ${moved.map((m) => (m.from === m.to ? `${m.from} (still waiting)` : `${m.from} is ${m.to} now`)).join(", ")}.`
             : `It had no open work at ${carried.from} to move.`);
+          // A binding still active kept a key that works; one carried from a held seat waits, with no key, for its new one,
+          // and only a list brings that: this command again, or the daemon's start.
           lines.push(carried.listed
             ? `The network lists it as ${b.hubSeat}, on the same connection: its work goes on from ${seat}.`
-            : `The account didn't confirm it under ${seat}'s name yet (${carried.problem ?? "no answer"}). The connector lists it again on its next pass; running this command again is safe too.`);
+            : b.state === "active"
+              ? `The account didn't confirm it under ${seat}'s name yet (${carried.problem ?? "no answer"}). It keeps working with its key; run this command again to list it.`
+              : `The account didn't give it a new key yet (${carried.problem ?? "no answer"}), so it takes no network work, and its held key isn't used. Run this command again once the account answers, or restart the daemon: either lists it again.`);
           return lines.join("\n");
         });
         return;

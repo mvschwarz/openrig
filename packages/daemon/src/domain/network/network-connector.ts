@@ -766,13 +766,15 @@ function seatRetired(db: Database.Database, nodeId: string): boolean {
  *  no successor is guessed. The binding keeps its id, connection, receipts, requests and history.
  *
  *  First its open network work at the old seat moves to the chosen seat, by ordinary queue writes whose notes name this
- *  carry: work the network sent it is handed off, so the new seat's close is the result reportBack returns to the same hub
- *  item (it follows handoffs), and a wait for the answer to a request the seat sent is moved in place, still waiting, so the
- *  answer wakes the new seat. Then the binding moves to the seat's node, and its enrollment's whole list goes to the account,
- *  the carried seat by its own name with its connection: the network moves the connection to that name and gives it a new
- *  key, which applyAnswer stores. Each step can run again: a list that fails leaves the binding on the chosen seat, and the
- *  connector's next pass lists it again (the seat's name differs from the one the binding records); the same carry again
- *  finds nothing left to move and lists it again. */
+ *  carry. Work the network sent it is handed off, and its receipt and the requester questions asked about it move to the
+ *  new item, so the new seat's close is the one result reportBack returns to the same hub item, and the new seat asks the
+ *  requester with that item's id; one waiting on such a question still waits on it. A wait for the answer to a request the
+ *  seat sent, still waiting, is moved in place, so the answer wakes the new seat; one already released is handed off.
+ *  Then the binding moves to the seat's node, and its enrollment's whole list goes to the account, the carried seat by its
+ *  own name with its connection: the network moves the connection to that name and gives it a new key, which applyAnswer
+ *  stores. A binding whose seat was held never uses its held key again: it waits, listed with its account and with no key,
+ *  until a list brings the new one (this one, the same carry again, or the daemon's start list). The same carry again finds
+ *  nothing left to move and only lists it again. */
 export async function carryHeldBinding(deps: NetworkConnectorDeps & { installations: Pick<NetworkInstallationStore, "resync"> },
   input: { session: unknown; binding: unknown }): Promise<NetworkCarry> {
   const { db, bindings } = deps;
@@ -815,16 +817,20 @@ export async function carryHeldBinding(deps: NetworkConnectorDeps & { installati
   const atOldSeat = (item: QueueItem | null | undefined): item is QueueItem => !!item && OPEN.has(item.state) && oldNames.has(item.destinationSession);
   const note = `Carried to ${session} with its network binding ${binding.id} (rig network connect ${session} --binding ${binding.id}).`;
   const moved: NetworkCarry["moved"] = [];
-  const move = async (item: QueueItem, lead: string | null) => {
+  /** Moves one item: in place when `lead` is null, else handed off with `lead` first in its body. `then` runs on the item it
+   *  became, inside the same refusal words; `parks` says it parks that item again, so the handoff doesn't wake the seat. */
+  const move = async (item: QueueItem, lead: string | null, then?: (to: string) => void, parks = false) => {
     try {
       if (lead === null) {
         deps.queueRepo.routeToFallback(item.qitemId, session, note, { expectState: item.state });
         moved.push({ from: item.qitemId, to: item.qitemId });
         return;
       }
+      // A handoff wakes the new seat, unless the item goes on waiting there: its answer wakes the seat then.
       const { created } = await deps.queueRepo.handoff({ qitemId: item.qitemId, fromSession: LOCAL_SOURCE, toSession: session, transitionNote: note,
-        summary: item.summary ?? null, body: `${lead}\n\n${item.body ?? ""}` });
+        summary: item.summary ?? null, body: `${lead}\n\n${item.body ?? ""}`, ...(parks ? { nudge: false } : {}) });
       moved.push({ from: item.qitemId, to: created.qitemId });
+      then?.(created.qitemId);
     } catch (error) {
       if (!(error instanceof QueueRepositoryError)) throw error;
       throw new NetworkBindingError("carry_stopped", `${item.qitemId} couldn't be moved to ${session} (${error.message}), so ${binding.id} stays on ${from} for now${moved.length ? `; ${moved.map((m) => m.from).join(", ")} moved already` : ""}. Run the same command again.`, 409);
@@ -835,15 +841,34 @@ export async function carryHeldBinding(deps: NetworkConnectorDeps & { installati
     ORDER BY created_at, local_qitem_id`).all(binding.id) as Array<{ local: string; hub: string }>) {
     const local = deps.queueRepo.getById(receipt.local);
     const end = local?.state === "handed-off" ? finalItem(deps.queueRepo, local) : local;
-    if (atOldSeat(end)) await move(end, `Carried here from ${from} with its network binding ${binding.id}. Answer by closing this item, not ${end.qitemId}: OpenRig returns your result to hub item ${receipt.hub}.`);
+    if (!atOldSeat(end)) continue;
+    // A wait on a question to its requester about this work goes on, on the new item.
+    const question = end.state === "blocked" && end.blockedOn && db.prepare("SELECT 1 FROM network_requests WHERE local_qitem_id = ? AND requester_local_qitem_id = ?")
+      .get(end.blockedOn, receipt.local) ? end.blockedOn : null;
+    await move(end, `Carried here from ${from} with its network binding ${binding.id}. Use this item's id, not ${end.qitemId}, to answer (close it with your result) or to ask its requester (--requester-of): OpenRig returns your result to hub item ${receipt.hub}.`,
+      (to) => {
+        // The new item holds the work now: the receipt and the questions asked about the work name it, so it gives the hub
+        // item its one result, and its own id asks the requester.
+        db.transaction(() => {
+          db.prepare("UPDATE network_receipts SET local_qitem_id = ? WHERE local_qitem_id = ?").run(to, receipt.local);
+          db.prepare("UPDATE network_requests SET requester_local_qitem_id = ? WHERE requester_local_qitem_id = ?").run(to, receipt.local);
+        })();
+        if (question) {
+          deps.queueRepo.update({ qitemId: to, actorSession: LOCAL_SOURCE, state: "blocked", blockedOn: question,
+            transitionNote: `Still waiting on its requester's answer to ${question}, as ${end.qitemId} was before it was carried to ${session}.` });
+        }
+      }, question !== null);
   }
-  // The waits for the answers to requests the seat sent through it that it still reads. One already released is handed off.
-  for (const request of db.prepare(`SELECT local_qitem_id AS localQitemId, hub_qitem_id AS hubQitemId FROM network_requests WHERE binding_id = ? AND settled_at IS NULL
-    ORDER BY created_at, local_qitem_id`).all(binding.id) as Array<{ localQitemId: string; hubQitemId: string }>) {
+  // The waits for the answers to requests the seat sent through it, answered or not: one still waiting on its request moves in
+  // place; one already released, or whose request has settled, is handed off. Its request isn't sent or opened again.
+  for (const request of db.prepare(`SELECT local_qitem_id AS localQitemId, hub_qitem_id AS hubQitemId, settled_at AS settledAt FROM network_requests
+    WHERE binding_id = ? ORDER BY created_at, local_qitem_id`).all(binding.id) as Array<{ localQitemId: string; hubQitemId: string; settledAt: string | null }>) {
     const wait = networkRequestContinuation(deps, request);
-    if (atOldSeat(wait)) await move(wait, wait.state === "blocked" ? null : `Carried here from ${from} with its network binding ${binding.id}. Resume from this item, not ${wait.qitemId}.`);
+    if (atOldSeat(wait)) await move(wait, wait.state === "blocked" && request.settledAt === null ? null : `Carried here from ${from} with its network binding ${binding.id}. Resume from this item, not ${wait.qitemId}.`);
   }
-  bindings.carry(binding.id, binding.nodeId, session);
+  // A seat the network held had its key revoked there: after the move the binding waits for its new key, never using that one.
+  bindings.carry(binding.id, binding.nodeId, session, was.ok ? undefined
+    : `Carried to ${session}. Its held key isn't used again, so it takes no network work until the account gives it a new key for ${named.local}: run rig network connect ${session} --binding ${binding.id} again, or restart this daemon.`);
   return { ...(await listCarried(deps, binding.id, named.local)), from, moved };
 }
 
@@ -851,11 +876,13 @@ export async function carryHeldBinding(deps: NetworkConnectorDeps & { installati
  *  connection), and the binding as it then stands: listed when the account answered it under that name. */
 async function listCarried(deps: Pick<NetworkConnectorDeps, "bindings"> & { installations: Pick<NetworkInstallationStore, "resync"> }, id: string, local: string)
   : Promise<{ binding: NetworkBinding; listed: boolean; problem: string | null }> {
-  const sent = await deps.installations.resync(deps.bindings, deps.bindings.get(id)!.installationId!);
+  const installation = deps.bindings.get(id)!.installationId!;
+  const sent = await deps.installations.resync(deps.bindings, installation);
   const now = deps.bindings.get(id)!;
-  const listed = now.state === "active" && now.participantName === local;
+  // Only an answer from the account counts: a name the binding already recorded isn't a listing.
+  const listed = sent.resynced.includes(installation) && now.state === "active" && now.participantName === local;
   return { binding: now, listed, problem: listed ? null
-    : sent.problems.join("; ") || (now.state === "active" ? now.lastError : now.stateReason) || "The account's answer didn't list it under that name." };
+    : sent.problems.join("; ") || now.lastError || (now.state === "active" ? null : now.stateReason) || "The account's answer didn't list it under that name." };
 }
 
 export interface NetworkConnectorSnapshot {

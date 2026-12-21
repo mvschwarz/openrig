@@ -39,12 +39,13 @@ sends that participant runs on your seat, under your accounts, and the result go
     seat a held one became. The new seat's name must keep the rule, and it mustn't be connected already.
   - The binding keeps its id, its connection, its history and its record of each piece of network work. Its open network
     work at the held seat is handed to the new seat, with a note naming the carry. The new seat closes it as usual, and
-    the result goes back to the original request on the network. A wait for the answer to a request the held seat sent
-    moves to the new seat and keeps waiting, so the answer reaches the new seat.
-  - The account then lists the new seat on the same connection, and the network gives it a new key; the held seat's key
-    isn't used again. If the account can't be reached, the binding stays with the new seat and the connector lists it
-    again on its next pass. If the account still can't be reached then, the network refuses the held key and the
-    binding waits; the same command brings it back once the account answers. Running it again is always safe.
+    the result goes back to the original request on the network. To ask that request's requester, the new seat uses the
+    new item's id (`rig network request --requester-of <id>`); work waiting on such a question keeps waiting for its answer.
+    A wait for the answer to a request the held seat sent moves to the new seat too, answered or not.
+  - The account then lists the new seat on the same connection, and the network gives it a new key. The held seat's key
+    is never used again. If the account can't be reached, the binding waits on the new seat with no key and takes no
+    network work: run the same command again once the account answers, or restart the daemon, and it takes its new key
+    then. Running the command again is always safe.
   - Only a held binding, or one whose seat is gone or archived, can be carried. Other work addressed to the held seat
     isn't moved by the carry.
 
