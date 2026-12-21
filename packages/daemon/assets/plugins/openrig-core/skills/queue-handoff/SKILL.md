@@ -71,8 +71,14 @@ human. The qitem state machine enforces this:
 - `superseded` — replaced by another qitem (target = successor qitem id)
 
 Two of those (`handed_off_to`, `escalation`) additionally
-require `closure_target`. The daemon enforces this at the domain layer;
-every surface (CLI, MCP, future UI) inherits the same guarantee.
+require `closure_target` on `state=done`. `superseded` requires it too when
+recorded as `--state canceled --closure-reason superseded`; with `state=done`
+it is not required, but name the successor anyway. A successor id with no
+`@host` is looked up on this host: if it isn't found, the row still closes and
+carries an advisory saying so (check for a typo). A `qitem-…@host` successor on
+another host isn't checked here. The daemon enforces the required targets at
+the domain layer; every surface (CLI, MCP, future UI) inherits the same
+guarantee.
 
 `done` is terminal. `closure_reason: blocked_on` is valid only on an active
 `state=blocked` park record, as used by workflow writers; combining it with

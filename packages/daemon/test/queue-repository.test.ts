@@ -424,6 +424,20 @@ describe("QueueRepository", () => {
     expect(closed.handoffAdvisory?.message).toContain("supersession");
   });
 
+  it("a superseded close tells a target absent on this host from a target on another host", async () => {
+    const make = () => repo.create({ sourceSession: "alice@rig", destinationSession: "bob@rig", body: "old", nudge: false });
+    const absent = await make();
+    const absentClosed = repo.update({ qitemId: absent.qitemId, actorSession: "bob@rig", state: "canceled",
+      closureReason: "superseded", closureTarget: "qitem-typo" });
+    expect(absentClosed.handoffAdvisory?.message).toContain("this host has no row with this ID");
+    expect(absentClosed.handoffAdvisory?.message).toContain("typo");
+    const foreign = await make();
+    const foreignClosed = repo.update({ qitemId: foreign.qitemId, actorSession: "bob@rig", state: "canceled",
+      closureReason: "superseded", closureTarget: "qitem-replacement@far-host" });
+    expect(foreignClosed.handoffAdvisory?.message).toContain("another host and was not checked here");
+    expect(foreignClosed.handoffAdvisory?.message).not.toContain("typo");
+  });
+
   it("a superseded close accepts an unlinked replacement by its local ID without an advisory", async () => {
     const source = await repo.create({ sourceSession: "alice@rig", destinationSession: "bob@rig", body: "old", nudge: false });
     const replacement = await repo.create({ sourceSession: "other@rig", destinationSession: "next@rig", body: "replacement", nudge: false });
@@ -434,7 +448,7 @@ describe("QueueRepository", () => {
     expect(repo.getById(source.qitemId)?.handoffAdvisory).toBeUndefined();
   });
 
-  it("an unavailable supersession advisory lookup does not fail a committed close", async () => {
+  it("an unavailable supersession advisory lookup does not fail a committed close, and says the check did not finish", async () => {
     const item = await repo.create({ sourceSession: "alice@rig", destinationSession: "bob@rig", body: "old", nudge: false });
     const prepare = db.prepare.bind(db);
     const lookup = vi.spyOn(db, "prepare").mockImplementation((sql) => {
@@ -443,8 +457,10 @@ describe("QueueRepository", () => {
     });
     try {
       expect(repo.update({ qitemId: item.qitemId, actorSession: "bob@rig", state: "canceled",
-        closureReason: "superseded", closureTarget: "qitem-replacement@far-host" })).toMatchObject({ state: "canceled" });
-      expect(repo.getById(item.qitemId)?.handoffAdvisory).toBeUndefined();
+        closureReason: "superseded", closureTarget: "qitem-replacement" })).toMatchObject({ state: "canceled" });
+      const message = repo.getById(item.qitemId)?.handoffAdvisory?.message;
+      expect(message).toContain("could not be completed");
+      expect(message).not.toContain("typo");
     } finally { lookup.mockRestore(); }
     expect(repo.getById(item.qitemId)?.state).toBe("canceled");
   });
