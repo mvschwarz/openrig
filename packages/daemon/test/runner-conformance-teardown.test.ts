@@ -200,6 +200,23 @@ describe.skipIf(!hasTmux || process.platform === "win32")("runner conformance ch
       expect(readdirSync(bin).some((name) => name.startsWith("runner-check-7c-"))).toBe(true); // the launch files stay
     }), 90_000);
 
+  // A stop can land while 7c is still waiting on an agent whose identity can't be read; that agent isn't confirmed ended either.
+  it("a check stopped during 7c's wait on an unreadable agent keeps that launch's files and signals nothing", () => withShimmedPs(
+    (real, counter) => `#!/bin/sh\ncase "$*" in *lstart=*) n=$(cat '${counter}' 2>/dev/null || echo 0); echo $((n+1)) > '${counter}'; if [ "$n" -ge 1 ]; then exit 2; fi;; esac\nexec '${real}' "$@"\n`,
+    async (env, bin) => {
+      const runner = `${JSON.stringify(process.execPath)} ${JSON.stringify(join(__dirname, "fixtures/runner-conformance/minimal-acp-runner.mjs"))} --agent {agent} --break leave-agent`;
+      const child = spawn(process.execPath, [CHECK, "--runner", runner, "--name", "minimal", "--cases", "7c"], { stdio: "ignore", env });
+      try {
+        expect(await until(() => stubbornAgents(bin).length > 0, 30_000)).toBe(true);
+        await sleep(1500); // the agent is identified and the wait on it has begun
+        const exited = new Promise((resolve) => child.once("exit", resolve));
+        child.kill("SIGTERM");
+        await exited;
+        expect(stubbornAgents(bin).length).toBeGreaterThan(0); // nothing was signalled
+        expect(readdirSync(bin).some((name) => name.startsWith("runner-check-7c-"))).toBe(true); // the launch files stay
+      } finally { child.kill("SIGKILL"); spawnSync("tmux", ["-L", `openrig-runner-check-${child.pid}`, "kill-server"]); }
+    }), 90_000);
+
   it("7c still counts an agent known to be gone as ended", async () => {
     const { report } = await check(["--cases", "7c"]);
     const result = report.results.find((r) => r.id === "7c")! as typeof report.results[number] & { unresolved?: string };
