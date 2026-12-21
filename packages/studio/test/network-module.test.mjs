@@ -9,8 +9,10 @@ import createNetwork, { checkBinding, readKey, CAVEAT_STATES, WHY, STUDIO_CAVEAT
 
 const RIG = "n-cus-aaaaaaaa01";
 const KEY = "conn01.cus_AAAAAAAA01.s3cr3t-value-never-shown-0123456789";
-const ME = `cus-aaaaaaaa01-studio-maya@${RIG}`;
-const LEAD = `cus-aaaaaaaa01-lead@${RIG}`, TOMAS = `cus-aaaaaaaa01-invited-tomas-claude@${RIG}`, GONE = `cus-aaaaaaaa01-gone@${RIG}`;
+const ME = `cus-aaaaaaaa01-studio-maya@${RIG}`;   // a Studio keeps its flat seat
+// The network's agents by their addresses (pod-seat@rig@location): the one roster rule this module shares with core.mjs and the host.
+const AT = "host-1a2b3c4d";
+const LEAD = `cus-aaaaaaaa01-lead@${RIG}@${AT}`, TOMAS = `cus-aaaaaaaa01-invited-tomas-claude@${RIG}@${AT}`, GONE = `cus-aaaaaaaa01-gone@${RIG}@${AT}`;
 const ENDPOINT = "https://network-mcp.openrig.ai/n/example01/mcp";
 
 function keyFile(mode = 0o600, body = `${KEY}\n`) {
@@ -28,7 +30,7 @@ const TEAM = { rig: { name: RIG, displayName: "Northwind team" }, seats: [
     presence: { checkIn: { status: "no-check-in-yet", lastCheckInAt: null } } },
   { session: GONE, logicalId: "workshop.caller-3", runtime: "terminal", kind: "agent", sessionStatus: "detached", activity: {},
     caveat: "Its person is no longer on the team: it won't answer new requests." },
-  { session: "someone@another-rig", logicalId: "x", sessionStatus: "running", activity: {} },
+  { session: "someone@n-cus-bbbbbbbb02", logicalId: "x", sessionStatus: "running", activity: {} },
 ] };
 
 /** A fake hub MCP: answers initialize, the initialized notification and tools/call, as JSON or SSE; records every call. */
@@ -103,18 +105,18 @@ test("ownSeats (v3.7): this workspace's own lead binding is folded out of the li
   const leadId = (await all.agents()).agents.find((a) => a.name === "lead").id;
   assert.equal((await net.requests(leadId)).why, WHY.unknownAgent, "its id doesn't resolve through the network module");
   own = []; assert.ok((await net.agents()).agents.some((a) => a.name === "lead"), "read per call: a dropped binding shows it again");
-  own = ["someone@another-rig", 42, null]; assert.ok((await net.agents()).agents.some((a) => a.name === "lead"), "only this network's seats count");
+  own = ["someone@n-cus-bbbbbbbb02", 42, null]; assert.ok((await net.agents()).agents.some((a) => a.name === "lead"), "only this network's seats count");
   const throwing = createNetwork({}, { binding: binding(), fetchImpl: fakeHub({ tools: { rig_team: ok(TEAM) } }).fetchImpl, log: () => {}, ownSeats: () => { throw new Error("daemon down"); } });
   assert.equal((await throwing.agents()).agents.length, 3, "an unreadable ownSeats folds nothing (the list stays honest)");
   assert.deepEqual((await throwing.agents()).ownNames, {});
 });
 
 test("ownNames: each folded own seat's listed name, names only, from the whole roster", async () => {
-  const UNLABELLED = `cus-aaaaaaaa01-second-lead@${RIG}`, MISSING = `cus-aaaaaaaa01-not-listed@${RIG}`;
-  const many = Array.from({ length: 205 }, (_, i) => ({ session: `cus-aaaaaaaa01-filler-${i}@${RIG}`, label: `filler ${i}` }));
+  const UNLABELLED = `cus-aaaaaaaa01-second-lead@${RIG}@${AT}`, MISSING = `cus-aaaaaaaa01-not-listed@${RIG}@${AT}`;
+  const many = Array.from({ length: 205 }, (_, i) => ({ session: `cus-aaaaaaaa01-filler-${i}@${RIG}@${AT}`, label: `filler ${i}` }));
   const team = { ...TEAM, seats: [...TEAM.seats, ...many, { session: UNLABELLED, kind: "agent" }] };
   const net = createNetwork({}, { binding: binding(), fetchImpl: fakeHub({ tools: { rig_team: ok(team) } }).fetchImpl, log: () => {},
-    ownSeats: () => [LEAD, UNLABELLED, MISSING, "someone@another-rig"] });
+    ownSeats: () => [LEAD, UNLABELLED, MISSING, "someone@n-cus-bbbbbbbb02"] });
   const r = await net.agents();
   assert.equal(r.bounded, true, "the agents list is cut at its limit");
   assert.deepEqual(r.ownNames, { [LEAD]: "lead", [UNLABELLED]: "second-lead" },
@@ -436,7 +438,7 @@ test('bounded means the hub list was cut: 99 rows are the whole history, 100 may
 });
 
 test("sent() (Work's 'Sent to network agents'): newest sent first, names and ids from the roster, no bodies or reads", async () => {
-  const FORMER = `cus-aaaaaaaa01-former@${RIG}`, STUDIO = `cus-aaaaaaaa01-studio-ana@${RIG}`, OWN = `cus-aaaaaaaa01-own-lead@${RIG}`;
+  const FORMER = `cus-aaaaaaaa01-former@${RIG}@${AT}`, STUDIO = `cus-aaaaaaaa01-studio-ana@${RIG}`, OWN = `cus-aaaaaaaa01-own-lead@${RIG}@${AT}`;
   const team = { ...TEAM, seats: [...TEAM.seats, { session: STUDIO, caveat: STUDIO_CAVEAT }, { session: OWN, label: "own lead" }] };
   const row = (id, dest, created, extra = {}) => ({ qitemId: 'qitem-sent-' + id, sourceSession: ME, destinationSession: dest, state: 'pending',
     tsCreated: created, tsUpdated: created, fieldsElided: ['body', 'summary'], ...extra });
@@ -446,7 +448,7 @@ test("sent() (Work's 'Sent to network agents'): newest sent first, names and ids
     row('former', FORMER, '2026-11-16T01:30:00Z'),
     { ...row('received', ME, '2026-11-16T02:30:00Z'), sourceSession: LEAD },
     row('own', OWN, '2026-11-16T02:10:00Z'), row('studio', STUDIO, '2026-11-16T02:20:00Z'),
-    row('other-net', 'someone@another-rig', '2026-11-16T02:40:00Z'), row('self', ME, '2026-11-16T02:50:00Z'),
+    row('other-net', 'someone@n-cus-bbbbbbbb02', '2026-11-16T02:40:00Z'), row('self', ME, '2026-11-16T02:50:00Z'),
   ];
   // The newest rows without a list summary are read; the lead's answers, the former recipient's read is refused.
   const show = async ({ qitemId }) => qitemId === 'qitem-sent-former' ? { content: [{ type: 'text', text: '{}' }], isError: true, structuredContent: { ok: false, code: 'out_of_scope', message: 'no' } }
@@ -550,15 +552,15 @@ test('message text: read caps are explicit, paragraph-safe and separate from the
 });
 
 test("hosted members: a lead bound from another host is listed and reachable like a seat, with its recorded app", async () => {
-  const BOUND = `cus-aaaaaaaa01-bound-lead@${RIG}`, OWNH = `cus-aaaaaaaa01-own-hosted@${RIG}`, STUDIOH = `cus-aaaaaaaa01-studio-ben@${RIG}`;
+  const BOUND = `cus-aaaaaaaa01-bound-lead@${RIG}@${AT}`, OWNH = `cus-aaaaaaaa01-own-hosted@${RIG}@${AT}`, STUDIOH = `cus-aaaaaaaa01-studio-ben@${RIG}@${AT}`;
   const hosted = (session, extra = {}) => ({ session, roster: "network", capabilities: [], useWhen: null, caveat: null, pane: null, activity: "unknown", ...extra });
   const team = { ...TEAM, hostedMembers: [
     hosted(BOUND, { label: "Ana's lead", participant: { app: "claude-code", kind: "persistent" }, presence: { lastCallAt: "2026-11-20T06:00:00.000Z", checkIn: { lastCheckInAt: "2026-11-20T06:01:00.000Z" } } }),
     hosted(LEAD, { label: "a second entry for the lead", participant: { app: "codex" } }),   // also a seat: listed once, as the seat
     hosted(OWNH, { label: "my own lead", participant: { app: "codex" } }),                   // this workspace's own: folded out
     hosted(STUDIOH, { caveat: STUDIO_CAVEAT, participant: { app: "studio" } }),              // a person's Studio: not an agent
-    hosted("someone@another-rig", { label: "elsewhere" }),
-    hosted(`cus-aaaaaaaa01-odd@${RIG}`, { label: "odd app", participant: { app: "Not A Token!" } }),
+    hosted("someone@n-cus-bbbbbbbb02", { label: "elsewhere" }),
+    hosted(`cus-aaaaaaaa01-odd@${RIG}@${AT}`, { label: "odd app", participant: { app: "Not A Token!" } }),
   ] };
   const creates = [];
   const rows = [{ qitemId: "qitem-to-bound", sourceSession: ME, destinationSession: BOUND, state: "pending", tsCreated: "2026-11-20T06:05:00Z", tsUpdated: "2026-11-20T06:05:00Z", summary: "Ask Ana's lead", body: "Hello" }];
@@ -589,11 +591,11 @@ test("hosted members: a lead bound from another host is listed and reachable lik
 });
 
 test("an unlabelled member is named without its session or account id, and an unread roster says the list may be incomplete", async () => {
-  const BOUND = `cus-aaaaaaaa01-bound-lead@${RIG}`, ODD = `cus-aaaaaaaa01-cus-zzz@${RIG}`, BARE = `cus-aaaaaaaa01-@${RIG}`;
+  const BOUND = `cus-aaaaaaaa01-bound-lead@${RIG}@${AT}`, ODD = `cus-aaaaaaaa01-cus-zzz@${RIG}@${AT}`, BARE = `cus-aaaaaaaa01-@${RIG}@${AT}`;
   const hosted = (session, extra = {}) => ({ session, roster: "network", capabilities: [], useWhen: null, caveat: null, pane: null, activity: "unknown", ...extra });
   const team = { ...TEAM, hostedMembers: [hosted(BOUND), hosted(ODD, { label_problem: "label isn't plain text" }), hosted(BARE)], hostedMembersNote: "Some rosters couldn't be read, so hosted members may be missing." };
   const rows = [{ qitemId: "qitem-x-1", sourceSession: ME, destinationSession: BOUND, state: "pending", tsCreated: "2026-11-20T06:05:00Z", tsUpdated: "2026-11-20T06:05:00Z", summary: "s" },
-    { qitemId: "qitem-x-2", sourceSession: ME, destinationSession: `cus-aaaaaaaa01-departed@${RIG}`, state: "pending", tsCreated: "2026-11-20T06:04:00Z", tsUpdated: "2026-11-20T06:04:00Z", summary: "t" }];
+    { qitemId: "qitem-x-2", sourceSession: ME, destinationSession: `cus-aaaaaaaa01-departed@${RIG}@${AT}`, state: "pending", tsCreated: "2026-11-20T06:04:00Z", tsUpdated: "2026-11-20T06:04:00Z", summary: "t" }];
   const net = createNetwork({}, { binding: binding(), fetchImpl: fakeHub({ tools: { rig_team: ok(team), rig_queue_list: () => ok(rows) } }).fetchImpl, log: () => {} });
   const r = await net.agents();
   assert.deepEqual(r.agents.slice(-3).map((a) => a.name), ["bound-lead", "Unnamed agent", "Unnamed agent"], "the account prefix comes off; anything still carrying an id is neutral");
@@ -612,8 +614,8 @@ test("nameFor: a hub seat's listed name for Work's titles, after a read; nothing
   await net.agents();
   assert.equal(net.nameFor(TOMAS), "tomas-claude (Tomas's assistant, invited)");
   assert.equal(net.nameFor(GONE), "gone", "no label: the seat minus its account prefix, as the list shows it");
-  assert.equal(net.nameFor("cus-aaaaaaaa01-never-listed@" + RIG), null);
-  assert.equal(net.nameFor("someone@another-rig"), null, "another network's seat isn't named");
+  assert.equal(net.nameFor(`cus-aaaaaaaa01-never-listed@${RIG}@${AT}`), null);
+  assert.equal(net.nameFor("someone@n-cus-bbbbbbbb02"), null, "another network's seat isn't named");
   assert.equal(net.nameFor("not an address"), null);
 });
 
@@ -674,4 +676,171 @@ test("parity: the reader's own agent is named as the network's tree names it ('C
   assert.equal(yoursName({ label: "The owner's Claude Code", whose: { role: "member", label: "Rowan" } }), "The owner's Claude Code", "another's keeps its possessive");
   assert.equal(yoursName({ label: "Rowan's Claude", whose: { role: "yours" } }), "Rowan's Claude", "only the hub's own prefixes go");
   assert.equal(yoursName({ label: "The owner's Claude Code" }), "The owner's Claude Code", "no whose (an older hub): as before");
+});
+
+// 0.8.2: a network's agents move to their addresses (pod-seat@rig@location), each with its join-issued connection, while a Studio
+// keeps its flat seat. Before this change the module took only flat <slug>@<network> seats, so it listed none of these agents.
+const A_LEAD = "team-lead@acme@host-1a2b3c4d", A_LEAD_RENAMED = "team-lead@acme-labs@host-1a2b3c4d";
+const A_TWIN = "team-lead@acme@box-c", A_CODER = "dev-coder@claudecode", A_CHAT = "chat-maya@chatgpt@cloud1";
+const TEAM_082 = { rig: { name: RIG, displayName: "Northwind team" }, seats: [
+  { session: ME, connection: "con_me0001", logicalId: "workshop.caller-me" },
+  { session: A_LEAD, connection: "con_lead01", label: "lead" },
+  { session: A_TWIN, connection: "con_twin01", label: "lead on the second computer" },
+  { session: `cus-aaaaaaaa01-studio-ana@${RIG}`, connection: "con_studio1", caveat: STUDIO_CAVEAT },
+  { session: "someone@n-cus-bbbbbbbb02", connection: "con_other1" },
+], hostedMembers: [{ session: A_CODER, connection: "con_coder1", label: "coder" }, { session: A_CHAT, connection: "con_chat01", label: "Maya's chat" }] };
+
+// A coding agent connected by sign-in whose computer the network doesn't know yet is listed with two parts, pod-seat@rig, until it
+// says which computer it's on; its work is matched by its connection like any other.
+test("0.8.2 addresses: one roster rule with core.mjs: three-part addresses and a two-part pod-seat@rig are listed, one agent per connection; a Studio, another network and this seat aren't", async () => {
+  const net = createNetwork({}, { binding: binding(), fetchImpl: fakeHub({ tools: { rig_team: ok(TEAM_082) } }).fetchImpl, log: () => {} });
+  const r = await net.agents();
+  // Red before: the two-part "coder" was left out of both modules' lists, so it couldn't be seen or asked.
+  assert.deepEqual(r.agents.map((a) => a.name).sort(), ["Maya's chat", "coder", "lead", "lead on the second computer"],
+    "before this change none of these was listed: only flat seats on the network were");
+  assert.equal(new Set(r.agents.map((a) => a.id)).size, 4, "the same seat name on two computers is two agents");
+  assert.ok(!JSON.stringify(r).includes("con_") && !JSON.stringify(r).includes(A_LEAD), "no connection or address reaches the page");
+  assert.equal(net.nameFor(A_LEAD), "lead"); assert.equal(net.nameFor("someone@n-cus-bbbbbbbb02"), null); assert.equal(net.nameFor(A_CODER), "coder");
+  assert.equal(net.matchSeats([A_LEAD, A_CODER, `cus-aaaaaaaa01-studio-ana@${RIG}`]).ids.length, 2, "a Studio isn't matched; the two-part agent is");
+  // The same roster through Core's binding lists the same agents, and both read members by the one exported rule.
+  const { default: createCoreNetwork, ADDRESS } = await import("../modules/network/core.mjs");
+  const { NETWORK_ADDRESS } = await import("../modules/network/server.mjs");
+  assert.equal(ADDRESS, NETWORK_ADDRESS, "one rule, not a copy");
+  const core = createCoreNetwork({}, { get: async (p) => (p === "/api/network/bindings"
+    ? { status: 200, body: [{ id: "netb-1", state: "active", localSession: "lead@team", hubSeat: "lead@team@host-0000aaaa", connectionId: "con_x", networkId: "netaaaa" }] }
+    : /\/peers$/.test(p) ? { status: 200, body: { team: { ...TEAM_082, rig: { name: "netaaaa", displayName: "Northwind team" } } } } : { status: 404, body: null }),
+  post: async () => ({ status: 500, body: null }), ownSeats: () => [], secret: Buffer.alloc(32, 7), log: () => {} });
+  assert.deepEqual((await core.agents()).agents.map((a) => a.name).sort(), r.agents.map((a) => a.name).sort(), "both modules list the same members");
+});
+
+test("0.8.2 addresses: a renamed agent keeps its id and its conversation, and a send goes to its connection", async () => {
+  let team = TEAM_082;
+  const rows = [
+    { qitemId: "qitem-before", sourceSession: ME, sourceConnection: "con_me0001", destinationSession: A_LEAD, destinationConnection: "con_lead01",
+      state: "done", tsCreated: "2026-12-20T00:00:00.000Z", body: "before the rename" },
+    { qitemId: "qitem-after", sourceSession: A_LEAD_RENAMED, sourceConnection: "con_lead01", destinationSession: ME, destinationConnection: "con_me0001",
+      state: "pending", tsCreated: "2026-12-20T00:05:00.000Z", body: "after the rename" },
+    { qitemId: "qitem-reused", sourceSession: ME, sourceConnection: "con_me0001", destinationSession: A_LEAD, destinationConnection: "con_new999",
+      state: "pending", tsCreated: "2026-12-20T00:06:00.000Z", body: "to whoever holds the old address now" },
+  ];
+  const calls = [];
+  const hub = fakeHub({ calls, tools: { rig_team: () => ok(team), rig_queue_list: () => ok(rows), rig_queue_create: async (args) => ok({ qitemId: args.qitemId }) } });
+  const net = createNetwork({}, { binding: binding(), fetchImpl: hub.fetchImpl, log: () => {} });
+  const before = (await net.agents()).agents.find((a) => a.name === "lead").id;
+  team = { ...TEAM_082, seats: TEAM_082.seats.map((s) => s.session === A_LEAD ? { ...s, session: A_LEAD_RENAMED } : s) };
+  const after = (await net.agents()).agents.find((a) => a.name === "lead").id;
+  assert.equal(after, before, "the same connection keeps its id across the rename (before: the id came from the address, so it changed)");
+  const q = await net.requests(after);
+  assert.deepEqual(q.requests.map((x) => [x.direction, x.text]).sort(), [["received", "after the rename"], ["sent", "before the rename"]],
+    "both sides of the rename stay in one conversation; a row to another connection at the old address isn't this agent's");
+  assert.equal((await net.send(after, { text: "Please review." })).ok, true);
+  assert.equal(calls.find((c) => c.name === "rig_queue_create").args.destination, "con_lead01", "pinned to the connection, never the address");
+});
+
+test("0.8.2 addresses: this workspace's own agent, by its three-part hub seat, is folded out and named in ownNames", async () => {
+  const net = createNetwork({}, { binding: binding(), fetchImpl: fakeHub({ tools: { rig_team: ok(TEAM_082) } }).fetchImpl, log: () => {}, ownSeats: () => [A_LEAD] });
+  const r = await net.agents();
+  assert.ok(!r.agents.some((a) => a.name === "lead"), "before: a three-part own seat was ignored, so the local lead showed as a network agent");
+  assert.deepEqual(r.ownNames, { [A_LEAD]: "lead" });
+});
+
+test("0.8.2 addresses: sent() names a renamed recipient by its connection", async () => {
+  const team = { ...TEAM_082, seats: TEAM_082.seats.map((s) => s.session === A_LEAD ? { ...s, session: A_LEAD_RENAMED } : s) };
+  const rows = [{ qitemId: "qitem-sent-old-name", sourceSession: ME, destinationSession: A_LEAD, destinationConnection: "con_lead01", state: "pending",
+    tsCreated: "2026-12-20T00:00:00.000Z", summary: "Ask the lead" }];
+  const net = createNetwork({}, { binding: binding(), fetchImpl: fakeHub({ tools: { rig_team: ok(team), rig_queue_list: () => ok(rows) } }).fetchImpl, log: () => {} });
+  const id = (await net.agents()).agents.find((a) => a.name === "lead").id;
+  const r = await net.sent();
+  assert.deepEqual(r.sent.map((x) => [x.agentName, x.agentId]), [["lead", id]], "before: the old address matched no one, so the row lost its name and link");
+});
+
+// The hub mints a connection as "con" and 26 base32 characters, with no underscore (its newId("con")). These are that shape.
+const CON_A = "connv7hmoqdhnvetwcx5c3pq4gl3c", CON_B = "conzrksefaaj5ep7xfotjryv4cent", CON_ME = "conby5wf6qqw7cexh6paoepyv3s2d";
+const A_NEW = "new-lead@acme@host-1a2b3c4d";   // an agent that later joins at A's freed address is B, at A_LEAD
+const realTeam = (seats) => ({ rig: { name: RIG, displayName: "Northwind team" }, seats: [{ session: ME, connection: CON_ME }, ...seats] });
+
+test("the hub's own connection format (con + 26 base32, no underscore) is kept: the id, the conversation and the send follow it", async () => {
+  let team = realTeam([{ session: A_LEAD, connection: CON_A, label: "lead" }]);
+  const rows = [
+    { qitemId: "qitem-real-before", sourceSession: ME, sourceConnection: CON_ME, destinationSession: A_LEAD, destinationConnection: CON_A,
+      state: "done", tsCreated: "2026-12-20T00:00:00.000Z", body: "before the rename" },
+    { qitemId: "qitem-real-after", sourceSession: A_LEAD_RENAMED, sourceConnection: CON_A, destinationSession: ME, destinationConnection: CON_ME,
+      state: "pending", tsCreated: "2026-12-20T00:05:00.000Z", body: "after the rename" },
+    { qitemId: "qitem-real-reused", sourceSession: ME, sourceConnection: CON_ME, destinationSession: A_LEAD, destinationConnection: CON_B,
+      state: "pending", tsCreated: "2026-12-20T00:06:00.000Z", body: "to the agent that holds the old address now" },
+  ];
+  const calls = [];
+  const hub = fakeHub({ calls, tools: { rig_team: () => ok(team), rig_queue_list: () => ok(rows), rig_queue_create: async (args) => ok({ qitemId: args.qitemId }) } });
+  const net = createNetwork({}, { binding: binding(), fetchImpl: hub.fetchImpl, log: () => {} });
+  const a = (await net.agents()).agents.find((x) => x.name === "lead").id;
+  // A renames (X -> Y) and B, a different connection, takes X.
+  team = realTeam([{ session: A_LEAD_RENAMED, connection: CON_A, label: "lead" }, { session: A_LEAD, connection: CON_B, label: "new lead" }]);
+  const listed = (await net.agents()).agents;
+  // Red before: /^con_/ refused this id, so it was null: A's id came from its address (it changed on the rename, and B took A's old id),
+  // its conversation was matched by address, and the send went to the address.
+  assert.equal(listed.find((x) => x.name === "lead").id, a, "A keeps its id across the rename");
+  const b = listed.find((x) => x.name === "new lead").id;
+  assert.notEqual(b, a, "B, at A's old address, gets an id of its own");
+  assert.deepEqual((await net.requests(a)).requests.map((x) => [x.direction, x.text]).sort(), [["received", "after the rename"], ["sent", "before the rename"]]);
+  assert.deepEqual((await net.requests(b)).requests.map((x) => [x.direction, x.text]), [["sent", "to the agent that holds the old address now"]], "B never gets A's history");
+  assert.equal((await net.send(a, { text: "Please review." })).ok, true);
+  assert.equal(calls.find((c) => c.name === "rig_queue_create").args.destination, CON_A, "the send names A's connection, never the address");
+  assert.ok(![CON_A, CON_B, CON_ME].some((c) => JSON.stringify(listed).includes(c)), "no connection reaches the page");
+  const s = await net.sent();
+  assert.deepEqual(s.sent.map((x) => [x.agentName, x.agentId]), [["new lead", b], ["lead", a]], "Sent attributes each row by its connection");
+});
+
+test("a sent row whose recipient left keeps that recipient's identity, never the agent that holds its old address now", async () => {
+  let team = realTeam([{ session: A_LEAD, connection: CON_A, label: "lead" }]);
+  const rows = [
+    { qitemId: "qitem-to-a", sourceSession: ME, destinationSession: A_LEAD, destinationConnection: CON_A, state: "done", tsCreated: "2026-12-20T00:02:00.000Z", summary: "For A" },
+    // Recorded before rows carried a connection: matched by its address alone, and its name says so.
+    { qitemId: "qitem-legacy", sourceSession: ME, destinationSession: A_LEAD, state: "done", tsCreated: "2026-12-20T00:01:00.000Z", summary: "Older" },
+  ];
+  const hub = fakeHub({ tools: { rig_team: () => ok(team), rig_queue_list: () => ok(rows) } });
+  const net = createNetwork({}, { binding: binding(), fetchImpl: hub.fetchImpl, log: () => {} });
+  await net.agents();
+  // A is removed; B joins at A's old address.
+  team = realTeam([{ session: A_LEAD, connection: CON_B, label: "new lead" }]);
+  const b = (await net.agents()).agents.find((x) => x.name === "new lead").id;
+  const s = await net.sent();
+  // Red before: listedConnections.get(A) missed, then listed.get(A's old address) answered B: the row read "new lead" and linked to B.
+  assert.deepEqual(s.sent.map((x) => [x.summary, x.agentName, x.agentId]), [
+    ["For A", "lead (not on the network's list now)", null],
+    ["Older", "new lead (matched by address only)", b]]);
+  assert.equal(s.sent[1].addressOnly, true); assert.equal(s.sent[0].addressOnly, undefined);
+  // A Studio that never listed A says only that its recipient isn't on the list now.
+  const fresh = createNetwork({}, { binding: binding(), fetchImpl: fakeHub({ tools: { rig_team: () => ok(team), rig_queue_list: () => ok(rows) } }).fetchImpl, log: () => {} });
+  assert.deepEqual((await fresh.sent()).sent.map((x) => [x.agentName, x.agentId]), [["An agent not on the network's list now", null], ["new lead (matched by address only)", b]]);
+  // And a title naming A's old address by A's connection keeps A's name and gives no id (nameFor/idFor).
+  assert.equal(net.nameFor(A_LEAD, CON_A), "lead"); assert.equal(net.idFor(CON_A), null);
+  assert.equal(net.nameFor(A_LEAD), "new lead", "by address alone (a row with no connection): the current holder, as before");
+  assert.equal(net.idFor(CON_B), b);
+});
+
+// A row sent before the address change keeps its recipient's old flat seat (<slug>@<the network's rig>), which isn't an address now.
+// Such a row can still record the recipient's connection, so it's that agent's; one with no connection can't be placed.
+test("a sent row from before the address change, at an old flat seat, is in Sent under the agent its connection names", async () => {
+  const team = realTeam([{ session: A_LEAD, connection: CON_A, label: "lead" }]);
+  const flat = `cus-aaaaaaaa01-lead@${RIG}`;
+  const rows = [
+    { qitemId: "qitem-flat-keyed", sourceSession: ME, destinationSession: flat, destinationConnection: CON_A, state: "done", tsCreated: "2026-12-19T00:02:00.000Z", summary: "Before the change" },
+    { qitemId: "qitem-flat-bare", sourceSession: ME, destinationSession: flat, state: "done", tsCreated: "2026-12-19T00:01:00.000Z", summary: "No connection" },
+  ];
+  const net = createNetwork({}, { binding: binding(), fetchImpl: fakeHub({ tools: { rig_team: () => ok(team), rig_queue_list: () => ok(rows) } }).fetchImpl, log: () => {} });
+  const a = (await net.agents()).agents.find((x) => x.name === "lead").id;
+  // Red before: both were left out, since the flat seat isn't an address, though the first records A's connection.
+  assert.deepEqual((await net.sent()).sent.map((x) => [x.summary, x.agentName, x.agentId]), [["Before the change", "lead", a]]);
+});
+
+test("a received row with no connection is matched to the agent by address only, and says so; one with A's connection never reaches B", async () => {
+  const team = realTeam([{ session: A_LEAD, connection: CON_B, label: "new lead" }]);
+  const rows = [
+    { qitemId: "qitem-from-a", sourceSession: A_LEAD, sourceConnection: CON_A, destinationSession: ME, destinationConnection: CON_ME, state: "pending", tsCreated: "2026-12-20T00:02:00.000Z", body: "from A" },
+    { qitemId: "qitem-from-old", sourceSession: A_LEAD, destinationSession: ME, state: "pending", tsCreated: "2026-12-20T00:01:00.000Z", body: "from an older row" },
+  ];
+  const net = createNetwork({}, { binding: binding(), fetchImpl: fakeHub({ tools: { rig_team: () => ok(team), rig_queue_list: () => ok(rows) } }).fetchImpl, log: () => {} });
+  const b = (await net.agents()).agents[0].id;
+  // Red before: /^con_/ refused both real ids, so both rows were matched by address and both were B's, with nothing saying so.
+  assert.deepEqual((await net.requests(b)).requests.map((x) => [x.text, x.addressOnly ?? false]), [["from an older row", true]]);
 });

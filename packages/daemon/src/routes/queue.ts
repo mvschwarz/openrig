@@ -36,6 +36,10 @@ import { pullReceiverId, resolveQueueWriteHost } from "../domain/hosts/queue-rou
 import { CUSTODY_VERIFIED_PREFIX } from "../domain/queue-stuck-sweep.js";
 import { LOCAL_CREATE_ORIGIN_DIGEST, RECEIPT_MATCH_UNCHECKED_NOTE, ackStagedPulls, acceptPulledItem, attributeToEntry, decidePush, erasedFromSender, getStagedPull, itemOrigin, knownMovedItem, possibleMatchesUnderId, pushReceiptKind, seatItemProven, originUncheckedMessage, holdsReceiptUnder, listStagedPulls, newLocalQitemId, pullPayloadDigest, byIdWriteTarget, recordItemOrigin, linkRepliesToPushedItem, recordPushReceipt, rowCameFromAnotherHost, samePushDecision, senderLocalItem, type PushDecision, type PushSender, QUEUE_PULL_PROTOCOL, resolvePulledReference, stagePull, type PullAck, type StagedPullItem, type StagedPullPayload, type StagedPullState } from "../domain/queue-pull.js";
 import { eligibleQueueBindings, loadLearnedHostBindings } from "../domain/hosts/learned-host-bindings.js";
+import { NetworkBindingError, NetworkBindingStore, type NetworkBinding } from "../domain/network/network-bindings.js";
+import { networkRequestRecordedAs, originateNetworkRequest } from "../domain/network/network-requests.js";
+import type { HubConnect } from "../domain/network/hub-client.js";
+import { OPENRIG_HOME } from "../openrig-compat.js";
 import { getSelfHostId, resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
 import { remoteJsonRequest } from "../domain/hosts/remote-daemon-http.js";
 import type { SettingsStore } from "../domain/user-settings/settings-store.js";
@@ -826,6 +830,133 @@ export function queueRoutes(opts: {
     };
   }
 
+  /** A destination given whole as an agent address (an MCP tool, or any caller that doesn't split it): split once here, by
+   *  the CLI's rule, so the same address means the same thing from every client. `pod-seat@rig@location` is `pod-seat@rig`
+   *  at host L, and a fourth part names the network. A human seat and a two-part destination are left as they are. A host
+   *  given beside the address must be its location, which is then taken once. The location came from an address, so it's a
+   *  location, not a --host choice (`hostExplicit` false), unless the caller said --host itself. Five or more parts, or an
+   *  empty part, isn't an address, and nothing is written. Mutates the body's destination field and its envelope; a refusal
+   *  is returned. */
+  function splitWholeAddress(body: { hostId?: unknown; networkId?: unknown; hostExplicit?: unknown }, field: "destinationSession" | "toSession"): { error: string; message: string } | null {
+    const destination = (body as Record<string, unknown>)[field];
+    if (typeof destination !== "string" || isHumanSeatSessionRef(destination)) return null;
+    const parts = destination.split("@");
+    if (parts.length < 3) return null;
+    if (parts.length > 4 || parts.some((part) => part === "")) {
+      return { error: "invalid_host_qualified_destination", message: `destination '${destination}' isn't an agent's address: an address is pod-seat@rig@location, with @<network id> added only to leave a network. Nothing was written.` };
+    }
+    if (body.hostId !== undefined && body.hostId !== parts[2]) {
+      return { error: "host_qualifier_conflict", message: `host '${String(body.hostId)}' conflicts with the destination '${destination}', whose location is '${parts[2]}': name one. Nothing was written.` };
+    }
+    (body as Record<string, unknown>)[field] = `${parts[0]}@${parts[1]}`;
+    body.hostId = parts[2];
+    body.hostExplicit = body.hostExplicit === true;
+    if (parts.length === 4) body.networkId = parts[3];
+    return null;
+  }
+
+  /** Where a queue destination `x@rig@L` (or `x@rig@L@<network>`) goes when it's a network matter, decided here from
+   *  the parts the CLI sends out of band (`hostId` L, `networkId`), never from a string parsed again. In order: L is
+   *  this machine; L is a registry entry's known machine id (its hostId or a learned binding); L is only a registry
+   *  entry's alias id; anything else. A network location is reached only through the sender seat's own node's active
+   *  binding, from the authenticated sender, never a claimed source or another seat's binding: an alias-only L is then
+   *  refused, since it might name another machine on the network, and an unknown L goes to the network. A sender with no
+   *  network binding keeps today's paths (an alias route, or the unknown-host words). `@<network>` must be that
+   *  binding's network. `pass` is today's path, unchanged. `explicit` is the envelope's `hostExplicit`: true for --host,
+   *  false for a location taken from an address. */
+  function queueNetworkRow(c: Context, input: { destination: string; hostId: string; networkId: unknown; explicit: unknown; sender: string; verified: boolean }):
+    { kind: "pass"; notice?: string; hostId?: string } | { kind: "network"; binding: NetworkBinding; network: string; address: string } | { kind: "refused"; response: Response } {
+    const refuse = (error: string, message: string, status: 400 | 409 = 409) => ({ kind: "refused" as const, response: c.json({ error, message }, status) });
+    const networkId = typeof input.networkId === "string" && input.networkId.trim() ? input.networkId.trim() : null;
+    // --host is the explicit transport selector: it routes to that registry host, and nothing here refuses or reroutes
+    // it, so nothing here is read for it either (a forwarding daemon can have no queue of its own). An older CLI sends
+    // its --host with no hostExplicit at all, so a host with no flag is read as --host too, and keeps reaching the host
+    // it names. Only an address carries a network id, so a host beside one is a location unless it says --host.
+    const explicit = input.explicit === true || (input.explicit !== false && networkId === null);
+    if (explicit && networkId === null) return { kind: "pass" };
+    // The bindings are read only where a row needs them, and a daemon with no queue (or a database from before the
+    // network) has none.
+    const repo = c.get("queueRepo" as never) as QueueRepository | undefined;
+    const bindings = repo ? new NetworkBindingStore(repo.db, networkHome(c)) : null;
+    let own: NetworkBinding | null = null;
+    // The sender's own node's binding, never one an address names (find's last step).
+    try { own = input.verified && bindings ? bindings.ofSeat(input.sender) : null; } catch { own = null; }
+    if (own && own.state !== "active") own = null;
+    const anyBound = (): boolean => { try { return !!bindings && bindings.active().length > 0; } catch { return false; } };
+    const address = `${input.destination}@${input.hostId}`;
+    if (networkId !== null) {
+      if (!own) return refuse("not_connected", `${input.sender} isn't connected to a network, so it can't send to ${address}@${networkId}: rig network connect ${input.sender}.`);
+      if (own.networkId !== networkId) {
+        return refuse("crossing_networks", `${address}@${networkId} names the network ${networkId}, but ${input.sender} is on ${own.networkId ?? "a network the hub hasn't named yet"}: crossing networks isn't supported yet. Nothing was sent.`);
+      }
+    }
+    if (resolvesToLocalHost(input.hostId, getSelfHostId())) return { kind: "pass" };
+    // --host is the explicit transport selector: it routes to that registry host, and nothing here refuses or reroutes it.
+    if (explicit) return { kind: "pass" };
+    // The request's one registry read, shared with the forward that follows (withOneRegistryRead), so the route chosen here and
+    // the host it's sent to are the same entry.
+    const once = withOneRegistryRead(c);
+    const registry = (once.get("hostRegistryLoader") as () => ReturnType<typeof loadHostRegistry>)();
+    // An unreadable registry decides nothing here: today's path says so. No hosts.yaml at all is a machine with no hosts,
+    // which is known: its locations are the network's.
+    if (!registry.ok && !registry.missing) return { kind: "pass" };
+    const learned = (once.get("hostBindingsLoader") as () => ReturnType<typeof loadLearnedHostBindings>)();
+    const known = registry.ok ? registry.registry : { hosts: [], pullReceivers: [] };
+    const entries = allRegistryEntries(known);
+    // An entry's machine id: its declared hostId, else a learned one the forward itself would route by (eligibleQueueBindings:
+    // still matching its entry, with no recorded conflict). A stale or conflicted learning is no evidence either way here.
+    const eligible = eligibleQueueBindings(known, learned);
+    const knownId = (entry: { id: string; hostId?: string }) => entry.hostId ?? eligible[entry.id]?.hostId ?? null;
+    const alias = entries.find((entry) => entry.id === input.hostId);
+    // Among the entries whose machine id the location is (one machine can be listed twice, say an ssh and an http entry),
+    // resolveHost's own order: the entry whose own id is also the location, then a declared hostId, then a learned one.
+    const machine = entries.filter((entry) => knownId(entry) === input.hostId);
+    const canonical = machine.find((entry) => entry === alias) ?? machine.find((entry) => entry.hostId === input.hostId) ?? machine[0];
+    if (canonical) {
+      // The location is that entry's machine. The forward resolves its token alias-first, so only where another entry's
+      // alias spells the same word does the token become the chosen entry's own id: the work goes to the machine the
+      // location names. An entry whose alias is the location and which is that machine is the one the person named.
+      return alias && alias !== canonical ? { kind: "pass", hostId: canonical.id } : { kind: "pass" };
+    }
+    if (alias) {
+      const id = knownId(alias);
+      // Its machine id isn't known: it's delivered through that registered host (uncertainty delivers), and said so where
+      // it could be mistaken for a machine on a network: on a machine that's on one. Elsewhere there's nothing to say.
+      if (!id) {
+        if (!anyBound()) return { kind: "pass" };
+        return { kind: "pass", notice: `Sent through your registered host '${input.hostId}'. Its machine id isn't known yet, so OpenRig can't confirm it's the machine '${input.hostId}' on your network. To choose it explicitly, use --host ${input.hostId}. To learn its id, run rig host doctor ${input.hostId}.` };
+      }
+      // Known to be another machine: from a seat on a network, the location might be a machine there, so it's refused.
+      // Without a binding it takes the alias route, and the answer says which machine that is.
+      if (!own) {
+        return { kind: "pass", notice: `Sent through your registered host '${input.hostId}', which is the machine '${id}', not a machine named '${input.hostId}'. To reach a different machine, use its address ${input.destination}@<machine id>.` };
+      }
+      return refuse("alias_not_a_location", `'${input.hostId}' is your alias for the machine '${id}', not the machine '${input.hostId}'. Send there with --host ${input.hostId}, or use its address ${input.destination}@${id}.`);
+    }
+    if (own) {
+      const parts = input.destination.split("@");
+      if (parts.length !== 2 || parts.some((part) => !part)) return refuse("invalid_destination", `'${address}' isn't an agent's address: pod-seat@rig@location.`, 400);
+      return { kind: "network", binding: own, network: own.networkId ?? "", address };
+    }
+    // No seat of the sender's is on a network. When another seat here is, the sender is the one that isn't connected.
+    return anyBound() ? refuse("not_connected", `${input.sender} isn't connected to a network: rig network connect ${input.sender}. '${input.hostId}' isn't a host this machine knows, so ${address} could only be reached through the network.`) : { kind: "pass" };
+  }
+  /** The OpenRig home holding the network's private files, and the hub connection, for a network create. */
+  const networkHome = (c: Context): string => (c.get("networkHome" as never) as string | undefined) ?? OPENRIG_HOME;
+  const networkConnect = (c: Context): HubConnect | undefined => c.get("networkHubConnect" as never) as HubConnect | undefined;
+  /** A handoff to a network address: the hub has no handoff, so it's refused in words, and nothing is created or closed. */
+  const NETWORK_HANDOFF = (address: string) => `A handoff across the network isn't supported yet. Nothing was created or closed, and this work stays with its current owner. To ask that seat for something, create a request there with rig queue create --destination ${address}. That doesn't move this work.`;
+  /** A forwarded write's answer with a notice beside it, for a route the person should know was chosen. */
+  const withNotice = async (res: Response, notice: string | undefined): Promise<Response> => {
+    if (!notice) return res;
+    let data: unknown;
+    try { data = await res.clone().json(); } catch { return res; }
+    if (!data || typeof data !== "object" || Array.isArray(data)) return res;
+    const headers = new Headers(res.headers);
+    headers.delete("content-length");
+    return new Response(JSON.stringify({ ...(data as Record<string, unknown>), notice }), { status: res.status, headers });
+  };
+
   async function forwardQueueWrite(
     c: {
       get: (key: string) => unknown;
@@ -1356,8 +1487,15 @@ export function queueRoutes(opts: {
       hostId: text(sent.hostId) });
   }
 
+  /** A route the create chose that the person should know about (queueNetworkRow's notice) rides beside its answer. */
+  async function noticeCreateOutcome(c: Context, next: () => Promise<void>): Promise<void> {
+    await next();
+    const notice = c.get("queueRouteNotice" as never) as string | undefined;
+    if (notice && c.res.status < 400) c.res = await withNotice(c.res, notice);
+  }
+
   // POST /create
-  app.post("/create", traceCreateOutcome, async (c) => {
+  app.post("/create", traceCreateOutcome, noticeCreateOutcome, async (c) => {
     const body = await c.req.json<{
       qitemId?: string;
       sourceSession?: string;
@@ -1395,6 +1533,7 @@ export function queueRoutes(opts: {
     const receivedBody = JSON.stringify(body);
 
     body.tags = keptConversationKeys(c, body.tags);
+    { const split = splitWholeAddress(body, "destinationSession"); if (split) return c.json(split, 400); }
     // The return route, when the caller asks for one: `auto` issues a conversation address (the one the conversation this
     // create names by its key was already issued, else one from this create's id, so an exact retry issues the same one),
     // `self` takes the caller's own identity, and anything else is an address the caller named. Absent, the create is
@@ -1464,6 +1603,74 @@ export function queueRoutes(opts: {
     // at-least-once + idempotent: the FORWARDING daemon MINTS the qitemId
     // before the first forward (Q-a) so every retry carries the same id. No
     // local row is ever written on the cross-host path.
+    // A destination at a location this machine has no host for goes to the network, through the sender's own binding,
+    // as a network request (create only): its local item is the request's, and the answer comes back to it.
+    const networkRow = typeof body.hostId === "string" && typeof body.destinationSession === "string"
+      ? queueNetworkRow(c, { destination: body.destinationSession, hostId: body.hostId, networkId: (body as { networkId?: unknown }).networkId,
+        explicit: (body as { hostExplicit?: unknown }).hostExplicit, sender: sourceSession, verified: derived.ok && derived.provenance !== "claimed:v1" })
+      : { kind: "pass" as const, notice: undefined };
+    if (networkRow.kind === "refused") return networkRow.response;
+    if (networkRow.kind === "pass" && networkRow.notice) c.set("queueRouteNotice" as never, networkRow.notice as never);
+    if (networkRow.kind === "pass" && networkRow.hostId) body.hostId = networkRow.hostId;
+    if (networkRow.kind === "network") {
+      // What only a local item can carry isn't sent: the network request has its body, summary and id.
+      // A return route isn't one of them: it's not carried, and the answer says so, as a cross-host forward does.
+      const local = (["blockedOn", "wakeAfterSeconds", "humanIntent", "humanAlert", "humanDetail", "humanQuestions", "replyTo",
+        "evidenceRef", "targetRepo", "expiresAt", "classificationBinding"] as const).filter((key) => body[key] !== undefined && body[key] !== null);
+      if (local.length > 0) {
+        return c.json({ error: "network_create_options", message: `Work sent through the network carries its body, summary and id only, so ${local.join(", ")} can't go with it. Nothing was sent; leave them out.` }, 400);
+      }
+      // #3269: a retry keeps its identity across a change of delivery mode, so an id already staged here for a pull receiver
+      // isn't also sent through the network, as it isn't also pushed or made a queue row. It's checked again where the
+      // request is recorded: a retry can be staged while the peer lookup waits on the hub. The request records its id without
+      // surrounding spaces, so a stage under that id counts as well as one under the id as given.
+      const stagedForPull = (): QueueRepositoryError | null => {
+        // Only a string id is trimmed: any other value meets the request's own id check, as before.
+        const ids = typeof createId === "string" ? [createId, createId.trim()] : createId ? [createId] : [];
+        const staged = ids.find((id) => id && getStagedPull(getRepo(c).db, id));
+        return staged ? new QueueRepositoryError("qitem_id_reuse",
+          `qitem ${staged} is staged on this host for a pull receiver, so it isn't also sent through the network. Nothing was sent.`, { qitemId: staged })
+          : null;
+      };
+      { const staged = stagedForPull(); if (staged) return errorResponse(c, staged); }
+      // The runtime-switch custody check above, made again where the request is recorded: a switch that commits while the hub's
+      // peer lookup waits holds this create as it would have at the start, and nothing is recorded.
+      let custodyHeld: Response | null = null;
+      try {
+        const deps = { db: getRepo(c).db, queueRepo: getRepo(c), bindings: new NetworkBindingStore(getRepo(c).db, networkHome(c)), home: networkHome(c), connect: networkConnect(c) };
+        const result = await originateNetworkRequest(deps, networkRow.binding, {
+          peer: networkRow.address, requestId: createId ?? newQitemId(), body: body.body, summary: body.summary,
+          caller: { sourceSession, ...recorded },
+          beforeRecord: () => {
+            const staged = stagedForPull();
+            if (staged) throw staged;
+            custodyHeld = switchCustody(c, sourceSession);
+            if (custodyHeld) throw new Error("held by a runtime switch");
+          },
+        });
+        const routeWords = body.returnRoute !== undefined ? { returnRouteNotCarried: "A network request carries no return route; the requester reads its answer on the request item." } : {};
+        // A priority, tier, tags or lineage given with it aren't carried either. Nothing is refused for them: the answer
+        // names them in words that hold for any result, and the result's own message says whether the request was sent.
+        // The CLI's default priority (routine) is no choice, and a conversation's key tag goes with its return route,
+        // which the words above name, so neither is listed.
+        const tags = Array.isArray(body.tags) ? body.tags.filter((tag) => typeof tag === "string" && !isConversationKeyTag(tag)) : [];
+        const notCarried = [
+          ...(body.priority !== undefined && body.priority !== null && body.priority !== "routine" ? [`priority ${String(body.priority)}`] : []),
+          ...(body.tier !== undefined && body.tier !== null ? [`tier ${String(body.tier)}`] : []),
+          ...(tags.length > 0 ? [`tags ${tags.join(", ")}`] : []),
+          ...(Array.isArray(body.chainOfRecord) && body.chainOfRecord.length > 0 ? [`chainOfRecord ${body.chainOfRecord.map(String).join(", ")}`] : []),
+        ];
+        const optionWords = notCarried.length > 0
+          ? { optionsNotCarried: `Network requests carry only their body, summary and id, so these options aren't carried: ${notCarried.join("; ")}.` } : {};
+        return c.json({ ...result, network: { bindingId: networkRow.binding.id, networkId: networkRow.network, address: networkRow.address }, ...routeWords, ...optionWords }, 201);
+      } catch (error) {
+        if (custodyHeld) return custodyHeld;
+        if (error instanceof NetworkBindingError) return c.json({ error: error.code, message: error.message }, error.status);
+        // The check above, made again where the request was recorded, refused it: the same answer, and nothing was recorded.
+        if (error instanceof QueueRepositoryError && error.code === "qitem_id_reuse") return errorResponse(c, error);
+        throw error;
+      }
+    }
     if (typeof body.hostId === "string" && !resolvesToLocalHost(body.hostId, getSelfHostId())) {
       if (body.classificationBinding !== undefined)
         return c.json({ error: "invalid_classification_binding", message: "Classifier-bound effects belong to this daemon's local queue." }, 400);
@@ -1473,7 +1680,9 @@ export function queueRoutes(opts: {
       // the work goes without the route, and the response and the row say so.
       const carried = route ? hostQualifiedRoute(route.address) : null;
       const routeNotCarried = routeNotKept ?? (route && !carried ? routeNotCarriedMessage(route.address) : null);
-      const { hostId: _dropped, returnRoute: _route, returnRouteBasis: _basis, ...rest } = body;
+      // The routing envelope (the host, its explicit choice and a network id) is this daemon's, never the receiver's.
+      const { hostId: _dropped, returnRoute: _route, returnRouteBasis: _basis, hostExplicit: _explicit, networkId: _network, ...rest }
+        = body as typeof body & { hostExplicit?: unknown; networkId?: unknown };
       const forwardBody: Record<string, unknown> = {
         ...rest,
         // An older receiving daemon may ignore park fields. Suppress its ordinary
@@ -1493,8 +1702,22 @@ export function queueRoutes(opts: {
       // (or qitem_id_reuse for another host), even if the entry no longer receives by pull, so it's never also pushed.
       // The push path needs no queue repository of its own: without one, nothing can have been staged here.
       const stagingRepo = c.get("queueRepo" as never) as QueueRepository | undefined;
+      // The same identity the other way round: an id already sent through the network as a request from here (recorded
+      // without surrounding spaces) isn't also pushed or staged once its location is a host here. The hub holds that
+      // request under an id of its own, so the receiving daemon couldn't tell the two apart. An unreadable record decides
+      // nothing, as before. A named limit: a push that came first records nothing here, so a retry that moves onto the network
+      // after a lost or timed-out push, or after a routing change, isn't caught. Its remedy is the original destination and id.
+      let networked: string | null = null;
+      try { networked = typeof createId === "string" && stagingRepo ? networkRequestRecordedAs(stagingRepo.db, createId) : null; } catch { networked = null; }
+      if (networked) {
+        return errorResponse(c, new QueueRepositoryError("qitem_id_reuse",
+          `qitem ${networked} is already recorded here as a network request, so it isn't also sent to host '${body.hostId}'. Nothing was sent.`, { qitemId: networked }));
+      }
+      // The receiver and the forward read the registry the network routing above read, so the host chosen there is the
+      // one written to, even if hosts.yaml is replaced meanwhile.
+      const routed = withOneRegistryRead(c);
       const alreadyStaged = createId && stagingRepo ? getStagedPull(stagingRepo.db, createId) : null;
-      const pullReceiver = pullReceiverFor(c, body.hostId) ?? (alreadyStaged ? stagedRetryReceiver(c, body.hostId) ?? `unknown:${body.hostId}` : null);
+      const pullReceiver = pullReceiverFor(routed, body.hostId) ?? (alreadyStaged ? stagedRetryReceiver(routed, body.hostId) ?? `unknown:${body.hostId}` : null);
       if (pullReceiver) {
         // A park (blockedOn, wakeAfterSeconds) isn't carried by pull yet: refused before anything is staged, never dropped.
         if (parkRequested) {
@@ -1525,7 +1748,7 @@ export function queueRoutes(opts: {
       }
       // #3018: relay this daemon's resolved sender (relayedSenderHeaders), so the host that keeps the
       // record writes a relayed actor instead of falling back to a bare body claim.
-      const fwd = await forwardQueueWrite(c, body.hostId, "/api/queue/create", forwardBody, true);
+      const fwd = await forwardQueueWrite(routed, body.hostId, "/api/queue/create", forwardBody, true);
       if (!fwd.ok) return fwd.response;
       const skippedScope = skippedCreateScopeAdvisory(body.tags);
       const payload = fwd.payload;
@@ -2543,6 +2766,7 @@ export function queueRoutes(opts: {
     }>().catch(() => ({} as never));
     // The new item keeps the work's issued address, so a conversation's key is kept only as for a create.
     body.tags = keptConversationKeys(c, body.tags);
+    { const split = splitWholeAddress(body, "toSession"); if (split) return c.json(split, 400); }
     // P21 I3: the handoff actor is the transport header, never body.fromSession.
     const identity = requireSenderIdentity(c, { verb: "queue handoff", bodyClaim: body.fromSession });
     if (!identity.ok) return identity.response;
@@ -2578,8 +2802,17 @@ export function queueRoutes(opts: {
       identityProvenance,
       writerRuntime,
     };
+    let notice: string | undefined;
+    if (typeof body.hostId === "string") {
+      const row = queueNetworkRow(c, { destination: body.toSession, hostId: body.hostId, networkId: (body as { networkId?: unknown }).networkId,
+        explicit: (body as { hostExplicit?: unknown }).hostExplicit, sender: fromSession, verified: identity.provenance !== "claimed:v1" });
+      if (row.kind === "refused") return row.response;
+      if (row.kind === "network") return c.json({ error: "network_handoff_unsupported", message: NETWORK_HANDOFF(row.address) }, 400);
+      notice = row.notice;
+      if (row.hostId) body.hostId = row.hostId;
+    }
     if (typeof body.hostId === "string" && !resolvesToLocalHost(body.hostId, getSelfHostId())) {
-      return crossHostHandoff(c, qitemId, body.hostId, "handed-off", crossHostBody);
+      return withNotice(await crossHostHandoff(c, qitemId, body.hostId, "handed-off", crossHostBody), notice);
     }
     // Exact self id: finish a handoff that an earlier self-forward already started.
     if (typeof body.hostId === "string" && body.hostId === getSelfHostId()
@@ -2648,6 +2881,7 @@ export function queueRoutes(opts: {
       hostId?: string;
     }>().catch(() => ({} as never));
     body.tags = keptConversationKeys(c, body.tags);
+    { const split = splitWholeAddress(body, "toSession"); if (split) return c.json(split, 400); }
     // P21 I3: the handoff-and-complete actor is the transport header, never body.fromSession.
     const identity = requireSenderIdentity(c, { verb: "queue handoff-and-complete", bodyClaim: body.fromSession });
     if (!identity.ok) return identity.response;
@@ -2683,8 +2917,17 @@ export function queueRoutes(opts: {
       identityProvenance,
       writerRuntime,
     };
+    let notice: string | undefined;
+    if (typeof body.hostId === "string") {
+      const row = queueNetworkRow(c, { destination: body.toSession, hostId: body.hostId, networkId: (body as { networkId?: unknown }).networkId,
+        explicit: (body as { hostExplicit?: unknown }).hostExplicit, sender: fromSession, verified: identity.provenance !== "claimed:v1" });
+      if (row.kind === "refused") return row.response;
+      if (row.kind === "network") return c.json({ error: "network_handoff_unsupported", message: NETWORK_HANDOFF(row.address) }, 400);
+      notice = row.notice;
+      if (row.hostId) body.hostId = row.hostId;
+    }
     if (typeof body.hostId === "string" && !resolvesToLocalHost(body.hostId, getSelfHostId())) {
-      return crossHostHandoff(c, qitemId, body.hostId, "done", crossHostBody);
+      return withNotice(await crossHostHandoff(c, qitemId, body.hostId, "done", crossHostBody), notice);
     }
     // Exact self id: finish a handoff that an earlier self-forward already started.
     if (typeof body.hostId === "string" && body.hostId === getSelfHostId()

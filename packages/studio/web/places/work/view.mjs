@@ -102,14 +102,15 @@ export function actorWords(actor, provenance, via = null) {
 }
 // A seat Core PROVED (its transport,
 // a relay or a principal; never a claim in the request body) that isn't on this Studio's roster reads by its seat name, the full address
-// on hover. A hub address (cus-…, n-…) never becomes a name: it reaches no page.
+// on hover. An account id (cus-…) never becomes a name: it reaches no page. (A network address has three parts, so it isn't this
+// two-part shape; the old flat hub seat, <slug>@n-<network>, is gone, and a rig whose name starts n- is an ordinary rig.)
 const SEAT_ADDRESS = /^([a-z0-9][a-z0-9_-]{0,63})@([a-z0-9][a-z0-9._-]{0,127})$/i;
 export function provenSeat(actor, provenance) {
   if (!["transport:v1", "relay:v1", "principal:v1"].includes(provenance) || actor?.kind !== "unknown") return null;
   const m = SEAT_ADDRESS.exec(actor.address ?? "");
   // Core's human terminal seats (human@kernel, human-sam@host) aren't agent names, and daemon@kernel is OpenRig's.
   if (!m || /^human(?:-[\w.-]+)?$/i.test(m[1]) && /^(?:kernel|host)$/i.test(m[2]) || /^daemon$/i.test(m[1]) && /^kernel$/i.test(m[2])) return null;
-  return !/^cus-/i.test(m[1]) && !/^n-/i.test(m[2]) && m[2] !== "external" ? m[1] : null;
+  return !/^cus-/i.test(m[1]) && m[2] !== "external" ? m[1] : null;
 }
 const delegatedBy = (d) => `${d.by?.name || d.by?.address?.split("@")[0] || "an agent"}, deciding for you`;
 // A Slack answer's history step says what happened ('Answered by you in Slack'), never 'Done by'.

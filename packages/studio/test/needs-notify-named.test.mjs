@@ -89,7 +89,7 @@ test("othersOf: Core's people other than this machine's, each { id, name }", asy
 
 test("the network module: a named person's notice goes as person:<name>; the hub's destination code comes back as code", async () => {
   const posts = []; let answer = { status: 201, body: { state: "sent" } };
-  const deps = { get: async (p) => (p === "/api/network/bindings" ? { status: 200, body: { bindings: [{ id: "netb-0001", state: "active", localSession: "lead@team", hubSeat: "lead@n-netaaaa", network: { network: { id: "netaaaa", label: "Bench" } } }] } } : { status: 404, body: null }),
+  const deps = { get: async (p) => (p === "/api/network/bindings" ? { status: 200, body: { bindings: [{ id: "netb-0001", state: "active", localSession: "lead@team", hubSeat: "lead@team@host-1a2b3c4d", connectionId: "con_lead", networkId: "netaaaa", network: { network: { id: "netaaaa", label: "Bench" } } }] } } : { status: 404, body: null }),
     post: async (p, b) => { posts.push(b); return answer; }, lead: "lead@team", ownSeats: () => [], secret: Buffer.alloc(32, 7), log: () => {} };
   const n = createCoreNetwork({}, deps);
   const req = "qitem-20261214100009-dddddddddddddddd";

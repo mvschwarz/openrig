@@ -442,15 +442,15 @@ export function drillTop(/** @type {any} */ model, /** @type {string[]} */ pins,
 const headTpl = (/** @type {{ crumbs?: any, kicker?: string, ic?: any, title: any, first?: any, sub?: any, right?: any }} */ h) => html`<header class="v2-head"><div class="v2-headtext">${h.crumbs ?? nothing}${
   h.kicker ? html`<p class="v2-kicker">${h.kicker}</p>` : nothing}<h1 class="v2-title">${h.ic ?? nothing}${h.title}</h1>${h.first ? html`<p class="v2-first" data-first-action>${h.first}</p>` : nothing}${h.sub ? html`<p class="v2-sub">${h.sub}</p>` : nothing}</div>${h.right ? html`<div class="v2-switches">${h.right}</div>` : nothing}</header>`;
 
-/** All agents' one first action: talk to the lead of the team with the most recent activity (this machine's
- *  lead, or a Hosted machine's), or, with no lead anywhere, add a team. -> { kind: "talk", id, name, team, rig } | { kind: "add" }.
- *  rig: this machine's lead, whose "team" is its rig (said as a rig, the sidebar's word); a Hosted lead's is its team.
+/** All agents' one first action: talk to this machine's lead, or, with no lead, add a team. -> { kind: "talk", id, name, team, rig } |
+ *  { kind: "add" }. rig: whether the lead's "team" is its rig (said as a rig, the sidebar's word). A network agent is never named here:
+ *  its address (pod-seat@rig@location) doesn't say whether it's a team's lead. A Hosted machine's lead was known by its old network seat
+ *  (ws-<id>-lead), which the network no longer has.
  *  @param {any} model @param {string | null | undefined} lead this machine's lead's id (ctx.lead) */
 export function firstAction(model, lead) {
   /** @type {{ r: any, team: string, rig: boolean }[]} */ const leads = [];
   for (const l of model?.locations ?? []) for (const r of l.rows ?? []) {
-    if (r.hostedLead === true) leads.push({ r, team: String(l.team || l.name || ""), rig: false });
-    else if (lead && r.id === lead && !r.net) leads.push({ r, team: String(r.rig || l.team || l.name || ""), rig: !!r.rig });
+    if (lead && r.id === lead && !r.net) leads.push({ r, team: String(r.rig || l.team || l.name || ""), rig: !!r.rig });
   }
   if (!leads.length) return { kind: "add" };
   const t = (/** @type {any} */ x) => { const v = Date.parse(x ?? ""); return Number.isFinite(v) ? v : -Infinity; };

@@ -1,6 +1,7 @@
 // A selected local seat joined to one participant of a remote hub: the account's network rig, which this daemon reaches
 // as an MCP client with that participant's own credential (an external grant). The binding names the local seat by its
-// durable node id, so a renamed or relaunched seat keeps it; the hub address represents the seat and never renames it.
+// durable node id, so a renamed or relaunched seat keeps it. The participant is known by the connection the hub issued
+// it, which never changes; its address (`pod-seat@rig@location`) is what the hub answers and can move with a rename.
 // The credential is a private file under the OpenRig home; this table only says where the binding stands.
 import type Database from "better-sqlite3";
 import { randomBytes } from "node:crypto";
@@ -37,19 +38,30 @@ export interface NetworkBinding {
   /** The seat's address when it was bound, for display; the node id is what the binding follows. */
   localSession: string;
   hubUrl: string;
-  /** The participant's address in the hub (`member@rig`). */
+  /** The participant's address on the network (`pod-seat@rig@location`), as the hub answered it. Display and the text
+   *  OpenRig writes; never what work is matched by. */
   hubSeat: string;
+  /** The connection the hub issued this participant (`con_…`): what its work is matched by, and what its derived item
+   *  ids hash. Null until the hub has said it; a binding without one takes no work. */
+  connectionId: string | null;
+  /** The network the hub said this participant is on (`net…`). Null until the hub has said it. */
+  networkId: string | null;
   /** The person chose, for this binding, to send the participant's token to a plain-http hub. */
   allowHttp: boolean;
   /** The hub URL is plain http, so the token and the work cross the network unencrypted. */
   unencrypted: boolean;
   state: NetworkBindingState;
   stateReason: string | null;
+  /** Set when a binding made through an account ended because the network refused its key (its owner disconnected it
+   *  there, say): it takes no work and its key is gone, but it stays in its enrollment's list, so the account keeps the
+   *  connection, its work and its history for the owner's Reconnect. Null otherwise. */
+  awaitingReconnectAt: string | null;
   createdAt: string;
   updatedAt: string;
   lastContactAt: string | null;
   lastError: string | null;
-  /** Set when the binding was made through an enrolled account: its installation (`neti-…`) and participant name. */
+  /** Set when the binding was made through an enrolled account: its installation (`neti-…`) and the local name the
+   *  account last listed it as (the seat's own session name, `pod-seat@rig`). */
   installationId: string | null;
   participantName: string | null;
   /** The account's own id for the installation the name was listed under. A replaced enrollment keeps the local id and
@@ -73,7 +85,8 @@ export class NetworkBindingError extends Error {
 }
 
 interface Row {
-  id: string; node_id: string; local_session: string; hub_url: string; hub_seat: string; allow_http: number; state: NetworkBindingState;
+  id: string; node_id: string; local_session: string; hub_url: string; hub_seat: string; connection_id: string | null; network_id: string | null;
+  allow_http: number; state: NetworkBindingState; awaiting_reconnect_at?: string | null;
   state_reason: string | null; created_at: string; updated_at: string; last_contact_at: string | null; last_error: string | null;
   installation_id: string | null; participant_name: string | null; account_removed_at: string | null; account_installation_id: string | null;
   provider_json: string | null; credential_revision: number; removal_revision: string | null; credential_cleanup_pending: number;
@@ -81,7 +94,9 @@ interface Row {
 
 const project = (row: Row): NetworkBinding => ({
   id: row.id, nodeId: row.node_id, localSession: row.local_session, hubUrl: row.hub_url, hubSeat: row.hub_seat,
-  allowHttp: row.allow_http === 1, unencrypted: row.hub_url.startsWith("http:"), state: row.state, stateReason: row.state_reason, createdAt: row.created_at, updatedAt: row.updated_at,
+  connectionId: row.connection_id ?? null, networkId: row.network_id ?? null,
+  allowHttp: row.allow_http === 1, unencrypted: row.hub_url.startsWith("http:"), state: row.state, stateReason: row.state_reason,
+  awaitingReconnectAt: row.state === "active" ? null : row.awaiting_reconnect_at ?? null, createdAt: row.created_at, updatedAt: row.updated_at,
   lastContactAt: row.last_contact_at, lastError: row.last_error,
   installationId: row.installation_id, participantName: row.participant_name, accountRemovedAt: row.account_removed_at,
   accountInstallationId: row.account_installation_id,
@@ -89,7 +104,7 @@ const project = (row: Row): NetworkBinding => ({
     ? { id: "account", installation: row.installation_id, participant: row.participant_name, ...(row.account_installation_id ? { remoteInstallation: row.account_installation_id } : {}) } : null,
   credentialRevision: row.credential_revision,
   credentialCleanup: row.credential_cleanup_pending === 1 ? "pending" : "complete",
-  providerRemoval: row.account_removed_at ? "confirmed" : row.installation_id && row.state !== "active" ? "unconfirmed" : null,
+  providerRemoval: row.account_removed_at ? "confirmed" : row.installation_id && row.state !== "active" && !row.awaiting_reconnect_at ? "unconfirmed" : null,
   providerRemovalRevision: row.removal_revision,
   providerRemovalReason: null,
   providerRemovalReceipt: null,
@@ -173,11 +188,25 @@ export function validHubUrl(raw: unknown, allowHttp: boolean): string {
   return url.toString();
 }
 
-function validHubSeat(raw: unknown): string {
-  if (typeof raw !== "string" || !/^[^@\s]+@[^@\s]+$/.test(raw.trim())) {
-    throw new NetworkBindingError("invalid_hub_seat", "The hub participant is its address in the hub, member@rig.");
+/** An agent's address on the network: exactly three non-empty parts, `pod-seat@rig@location`. The address is compared
+ *  byte for byte, never folded. */
+export function isNetworkAddress(raw: unknown): raw is string {
+  return typeof raw === "string" && /^[^@\s]+@[^@\s]+@[^@\s]+$/.test(raw);
+}
+
+export function validHubSeat(raw: unknown): string {
+  const seat = typeof raw === "string" ? raw.trim() : raw;
+  if (!isNetworkAddress(seat)) {
+    throw new NetworkBindingError("invalid_hub_seat", `${typeof raw === "string" && raw.trim() ? `'${raw.trim()}' isn't` : "The hub participant is"} an agent's address on the network: pod-seat@rig@location, three parts, as the hub assigned it.`);
   }
-  return raw.trim();
+  return seat;
+}
+
+/** An id the hub issued (a connection `con_…` or a network `net…`): opaque, one word. */
+function validHubId(raw: unknown, what: "connection" | "network"): string {
+  const id = typeof raw === "string" ? raw.trim() : "";
+  if (!id || /\s/.test(id) || id.length > 200) throw new NetworkBindingError(`invalid_${what}`, `The hub's ${what} id must be one non-empty word.`);
+  return id;
 }
 
 function validToken(raw: unknown): string {
@@ -232,18 +261,37 @@ export class NetworkBindingStore {
     return (this.db.prepare("SELECT * FROM network_bindings WHERE state = 'active' ORDER BY created_at, id").all() as Row[]).map((row) => this.project(row));
   }
 
+  /** The bindings an enrollment lists with its account: the active ones, and those waiting for their owner's Reconnect. */
+  listed(): NetworkBinding[] {
+    return (this.db.prepare("SELECT * FROM network_bindings WHERE state = 'active' OR awaiting_reconnect_at IS NOT NULL ORDER BY created_at, id").all() as Row[])
+      .map((row) => this.project(row));
+  }
+
   get(id: string): NetworkBinding | null {
     const row = this.db.prepare("SELECT * FROM network_bindings WHERE id = ?").get(id) as Row | undefined;
     return row ? this.project(row) : null;
   }
 
-  /** A binding by its id, or the active binding of a local seat named by its address. */
+  /** The active binding of the local seat a session names, by its node: the seat's own, never one found by an address. */
+  ofSeat(session: string): NetworkBinding | null {
+    const nodeId = resolveSessionNodeId(this.db, session);
+    const row = nodeId ? this.db.prepare("SELECT * FROM network_bindings WHERE node_id = ? AND state = 'active'").get(nodeId) as Row | undefined : undefined;
+    return row ? this.project(row) : null;
+  }
+
+  /** A binding by its id, else the active binding of a local seat named by its session, else the active binding whose
+   *  address on the network is exactly `ref` (the seat's `pod-seat@rig@location`, as whoami and status show it). */
   find(ref: string): NetworkBinding | null {
     const byId = this.get(ref);
     if (byId) return byId;
-    const nodeId = resolveSessionNodeId(this.db, ref);
-    const row = nodeId ? this.db.prepare("SELECT * FROM network_bindings WHERE node_id = ? AND state = 'active'").get(nodeId) as Row | undefined : undefined;
-    return row ? this.project(row) : null;
+    const own = this.ofSeat(ref);
+    if (own) return own;
+    // An address can briefly be two active bindings' (one renamed away from it beside one made as it): that names neither.
+    const rows = this.db.prepare("SELECT * FROM network_bindings WHERE hub_seat = ? AND state = 'active' ORDER BY created_at, id LIMIT 2").all(ref) as Row[];
+    if (rows.length > 1) {
+      throw new NetworkBindingError("binding_ambiguous", `${ref} is the address of more than one active binding here (${rows.map((r) => r.id).join(", ")}), so it names neither. Use the binding's id.`, 409);
+    }
+    return rows[0] ? this.project(rows[0]) : null;
   }
 
   /** Bind a local seat to a hub participant with that participant's token. The credential is written first, exclusively
@@ -260,18 +308,22 @@ export class NetworkBindingStore {
     return { session, nodeId };
   }
 
-  create(input: { session: unknown; hubUrl: unknown; hubSeat: unknown; token: unknown; allowHttp?: unknown;
+  /** `connection` and `network` are the hub's ids for the participant: the account answers them with the bearer. A binding
+   *  made with a hub URL and token learns them from the hub's first `rig_team` answer (its `you`, read by the connector),
+   *  and takes no work until then. One active binding per hub and connection. */
+  create(input: { session: unknown; hubUrl: unknown; hubSeat: unknown; token: unknown; allowHttp?: unknown; connection?: unknown; network?: unknown;
     installation?: { id: string; name: string; account: string }; provider?: unknown; removal?: unknown }): NetworkBinding {
     const { session, nodeId } = this.freeSeat(input.session);
     const allowHttp = input.allowHttp === true;
     const hubUrl = validHubUrl(input.hubUrl, allowHttp);
     const hubSeat = validHubSeat(input.hubSeat);
+    const connection = input.connection === undefined || input.connection === null ? null : validHubId(input.connection, "connection");
+    const network = input.network === undefined || input.network === null ? null : validHubId(input.network, "network");
     const token = validToken(input.token);
     const provider = validProvider(input.provider);
     const removal = validRemoval(input.removal);
     if (removal && !provider) throw new NetworkBindingError("invalid_removal", "A removal capability needs its provider metadata.");
-    const taken = this.db.prepare("SELECT id FROM network_bindings WHERE hub_url = ? AND hub_seat = ? AND state = 'active'").get(hubUrl, hubSeat) as { id: string } | undefined;
-    if (taken) throw new NetworkBindingError("participant_already_connected", `${hubSeat} at ${hubUrl} is already connected (${taken.id}).`, 409);
+    if (connection) this.refuseTakenConnection(hubUrl, connection, hubSeat);
 
     const id = this.newId();
     // The credential first, then the row; a failed row takes the credential with it. A file that was already at the path
@@ -281,14 +333,51 @@ export class NetworkBindingStore {
     try {
       if (removal) cleanupRemoval = writePrivateToken(removalFile(this.home, id, 0), removal.token);
       const at = this.now().toISOString();
-      this.db.prepare(`INSERT INTO network_bindings (id, node_id, local_session, hub_url, hub_seat, allow_http, state, created_at, updated_at,
-        installation_id, participant_name, account_installation_id, provider_json, removal_revision) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)`)
-        .run(id, nodeId, session, hubUrl, hubSeat, allowHttp ? 1 : 0, at, at, input.installation?.id ?? null, input.installation?.name ?? null,
+      this.db.prepare(`INSERT INTO network_bindings (id, node_id, local_session, hub_url, hub_seat, connection_id, network_id, allow_http, state, created_at, updated_at,
+        installation_id, participant_name, account_installation_id, provider_json, removal_revision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)`)
+        .run(id, nodeId, session, hubUrl, hubSeat, connection, network, allowHttp ? 1 : 0, at, at, input.installation?.id ?? null, input.installation?.name ?? null,
           input.installation?.account ?? null, provider ? JSON.stringify(provider) : null, removal?.revision ?? null);
     } catch (error) {
       cleanupRemoval?.(); cleanup();
       throw error;
     }
+    return this.get(id)!;
+  }
+
+  private refuseTakenConnection(hubUrl: string, connection: string, hubSeat: string, except?: string): void {
+    const taken = this.db.prepare("SELECT id, hub_seat FROM network_bindings WHERE connection_id = ? AND state = 'active' AND id != ?")
+      .get(connection, except ?? "") as { id: string; hub_seat: string } | undefined;
+    if (taken) {
+      throw new NetworkBindingError("participant_already_connected",
+        `${hubSeat} at ${hubUrl} is already connected here as ${taken.hub_seat} (${taken.id}), the same participant: the hub gave both the connection ${connection}. Disconnect ${taken.id} first.`, 409);
+    }
+  }
+
+  /** What the hub answered for an active binding's participant, written in place: its address, connection and network,
+   *  and for a binding made through an account, the local name it was listed as. It's the same row, so its id, its
+   *  receipts and its requests stay with it. A rename or a location fix moves the address and keeps the connection, so
+   *  the binding's work and derived ids stay as they were. Refused, changing nothing, when another active binding here
+   *  holds that connection, or the address isn't one. */
+  updateFromHub(id: string, answer: { hubSeat?: string; connection: string; network: string; participantName?: string }): NetworkBinding {
+    const binding = this.get(id);
+    if (!binding || binding.state !== "active") throw new NetworkBindingError("binding_not_active", `${id} isn't an active binding.`, 409);
+    // A participant the hub holds (its seat's name breaks the network's rule) is answered with its connection only: its
+    // address stays as it was until the seat is renamed and listed again.
+    const hubSeat = answer.hubSeat === undefined ? binding.hubSeat : validHubSeat(answer.hubSeat);
+    const connection = validHubId(answer.connection, "connection");
+    const network = validHubId(answer.network, "network");
+    this.refuseTakenConnection(binding.hubUrl, connection, hubSeat, id);
+    if (binding.hubSeat === hubSeat && binding.connectionId === connection && binding.networkId === network
+      && (answer.participantName === undefined || binding.participantName === answer.participantName)) return binding;
+    this.db.transaction(() => {
+      this.db.prepare(`UPDATE network_bindings SET hub_seat = ?, connection_id = ?, network_id = ?, participant_name = COALESCE(?, participant_name), updated_at = ?
+        WHERE id = ? AND state = 'active'`).run(hubSeat, connection, network, answer.participantName ?? null, this.now().toISOString(), id);
+      // The binding's requests recorded before it had a connection are its participant's: they take it now, settled ones
+      // too, so a same-id retry of any of them is read as the same request and a later binding for the connection reads them.
+      if (!binding.connectionId) {
+        this.db.prepare("UPDATE network_requests SET connection_id = ? WHERE binding_id = ? AND connection_id IS NULL").run(connection, id);
+      }
+    })();
     return this.get(id)!;
   }
 
@@ -303,12 +392,56 @@ export class NetworkBindingStore {
     return this.end(id, "revoked", reason);
   }
 
+  /** The network refused the key of a binding made through an account: it ends here as disconnected, with its key removed
+   *  so it's never used again, and it stays listed with the account (`listed`) until a new key comes for its connection
+   *  (`reconnected`) or the person ends it. */
+  awaitReconnect(id: string, reason: string): NetworkBinding {
+    return this.end(id, "disconnected", reason, true);
+  }
+
+  /** The account answered this binding's own connection with a new key (its owner reconnected it there, or the network
+   *  replaced the key): the same binding takes the key, with what the account answered, and is active again, its id,
+   *  receipts and requests kept. The key is written first, as a new revision; the old one is swept. Refused, changing
+   *  nothing, when the binding is neither active nor waiting, or another active binding here holds the connection. */
+  reconnected(id: string, answer: { token: unknown; hubSeat: string; connection: string; network: string; participantName?: string }): NetworkBinding {
+    const binding = this.get(id);
+    if (!binding || (binding.state !== "active" && !binding.awaitingReconnectAt)) {
+      throw new NetworkBindingError("binding_not_active", `${id} isn't active or waiting for its owner's Reconnect.`, 409);
+    }
+    const token = validToken(answer.token);
+    const hubSeat = validHubSeat(answer.hubSeat);
+    const connection = validHubId(answer.connection, "connection");
+    const network = validHubId(answer.network, "network");
+    this.refuseTakenConnection(binding.hubUrl, connection, hubSeat, id);
+    this.sweepSecretFiles(id);
+    const revision = binding.credentialRevision + 1;
+    const cleanup = writePrivateToken(networkCredentialFile(this.home, id, revision), token);
+    try {
+      this.db.transaction(() => {
+        const changed = this.db.prepare(`UPDATE network_bindings SET state = 'active', state_reason = NULL, awaiting_reconnect_at = NULL, last_error = NULL,
+          hub_seat = ?, connection_id = ?, network_id = ?, participant_name = COALESCE(?, participant_name), credential_revision = ?, credential_cleanup_pending = 1, updated_at = ?
+          WHERE id = ? AND credential_revision = ? AND (state = 'active' OR awaiting_reconnect_at IS NOT NULL)`)
+          .run(hubSeat, connection, network, answer.participantName ?? null, revision, this.now().toISOString(), id, binding.credentialRevision);
+        if (changed.changes !== 1) throw new NetworkBindingError("binding_revision_changed", "The binding changed while its new key was stored; read it again.", 409);
+        // As in updateFromHub: the binding's requests recorded before it had a connection are its participant's, so they take
+        // it now, settled ones too, and a same-id retry or a later binding for the connection reads them.
+        if (!binding.connectionId) {
+          this.db.prepare("UPDATE network_requests SET connection_id = ? WHERE binding_id = ? AND connection_id IS NULL").run(connection, id);
+        }
+      })();
+    } catch (error) { cleanup(); throw error; }
+    try { this.sweepSecretFiles(id); } catch { /* the credential sweep retries */ }
+    return this.get(id)!;
+  }
+
   /** Ends these active bindings' state only, so a caller can do it in one transaction with its own change. Their
    *  credentials stay until the caller ends each one again with `disconnect`, which removes them. */
   markDisconnected(ids: string[], reason: string): void {
     this.db.transaction(() => {
       for (const id of ids) {
         const binding = this.get(id);
+        // One waiting for its owner's Reconnect ends its wait: it's no longer listed.
+        if (binding?.awaitingReconnectAt) this.db.prepare("UPDATE network_bindings SET awaiting_reconnect_at = NULL, updated_at = ? WHERE id = ?").run(this.now().toISOString(), id);
         if (!binding || binding.state !== "active") continue;
         this.recordRemovalIntent(binding);
         this.db.prepare("UPDATE network_bindings SET state = 'disconnected', state_reason = ?, credential_cleanup_pending = 1, updated_at = ? WHERE id = ? AND state = 'active'")
@@ -320,7 +453,7 @@ export class NetworkBindingStore {
   /** The account stopped listing this ended binding's participant. */
   markAccountRemoved(id: string): void {
     this.db.transaction(() => {
-      this.db.prepare("UPDATE network_bindings SET account_removed_at = ?, updated_at = ? WHERE id = ?").run(this.now().toISOString(), this.now().toISOString(), id);
+      this.db.prepare("UPDATE network_bindings SET account_removed_at = ?, awaiting_reconnect_at = NULL, updated_at = ? WHERE id = ?").run(this.now().toISOString(), this.now().toISOString(), id);
       this.db.prepare("UPDATE network_binding_removals SET status = 'confirmed', reason = NULL, updated_at = ? WHERE binding_id = ? AND status = 'pending'").run(this.now().toISOString(), id);
     })();
     // The removal is recorded. A file that can't be removed now mustn't stop the unenroll or replace after it; the
@@ -434,16 +567,19 @@ export class NetworkBindingStore {
   }
 
   /** The binding ends first, so no new work comes in even if the credential can't be removed; removal is tried on every
-   *  call, including again on an already ended binding, until its credential is gone. */
-  private end(ref: string, state: "disconnected" | "revoked", reason: string): NetworkBinding {
+   *  call, including again on an already ended binding, until its credential is gone. `awaiting` keeps it listed with its
+   *  account for its owner's Reconnect, so nothing is to be removed there; any other end ends that wait. */
+  private end(ref: string, state: "disconnected" | "revoked", reason: string, awaiting = false): NetworkBinding {
     const binding = this.find(ref);
     if (!binding) throw new NetworkBindingError("binding_not_found", `No network binding or connected seat is named '${ref}'.`, 404);
     if (binding.state === "active") {
       this.db.transaction(() => {
-        this.recordRemovalIntent(binding);
-        this.db.prepare("UPDATE network_bindings SET state = ?, state_reason = ?, credential_cleanup_pending = 1, updated_at = ? WHERE id = ? AND state = 'active'")
-          .run(state, reason, this.now().toISOString(), binding.id);
+        if (!awaiting) this.recordRemovalIntent(binding);
+        this.db.prepare("UPDATE network_bindings SET state = ?, state_reason = ?, awaiting_reconnect_at = ?, credential_cleanup_pending = 1, updated_at = ? WHERE id = ? AND state = 'active'")
+          .run(state, reason, awaiting ? this.now().toISOString() : null, this.now().toISOString(), binding.id);
       })();
+    } else if (binding.awaitingReconnectAt && !awaiting) {
+      this.db.prepare("UPDATE network_bindings SET awaiting_reconnect_at = NULL, state_reason = ?, updated_at = ? WHERE id = ?").run(reason, this.now().toISOString(), binding.id);
     }
     try {
       this.removeCredential(binding.id);
