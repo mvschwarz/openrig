@@ -593,7 +593,9 @@ Detail reads remain separate; clients need not fetch every body just to label co
   `{"ok":true,"session":"<session>","stage":"preparing","attemptId":"<id>"}` once the daemon admits
   your attempt. The receipt confirms admission to preparation only. Use the returned session in
   `GET /api/compaction/state?session=<session>` and match `preparation.attemptId` to follow that attempt
-  and see whether `/compact` was submitted. A concurrent request refused as `409 already_in_progress`
+  and see whether `/compact` was submitted. If the attempt ends with no confirmed compaction (no report from the
+  seat and no compaction boundary in its transcript), `preparation` no longer holds it: the same ID is in
+  `unconfirmedCompaction.attemptId`, with `reason` `no_compact_boundary`, so match the ID there too. A concurrent request refused as `409 already_in_progress`
   receives no attempt ID. If the 202 response is lost, the request may still be running. Inspect state
   and the seat before taking further action. Do not retry automatically or assume a new ID in seat state
   belongs to the lost request. Omitting `earlyAck` or sending `false` uses the blocking response.
