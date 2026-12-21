@@ -75,7 +75,7 @@ remains confirmable, including on final stop;
 confirming it advances that question. Read the question directly to inspect a later
 correction after confirmation. Reading alone does not consume an answer.
 
-`waiting`, `attention`, `empty`, `timeout` and `stopped` are not answers. A final
+`waiting`, `attention`, `empty`, `timeout`, `interrupted` and `stopped` are not answers. A final
 non-answer (including erased answer content) returns an `attentionId`. Explicitly
 acknowledge it with `confirmedAttentionIds` to advance to B. This does not acknowledge
 an answer or follow a successor; a handed-off item can be followed separately with
@@ -88,6 +88,9 @@ At an orderly call end, use `conversationId`, `stop: true`, and any final
 cancellation, disconnect, or rejection after a wait ceiling is lowered also stops
 that conversation permanently. `attention` and `empty` do not stop it;
 `waitSeconds: 0` reads immediately and is not a timeout.
+Graceful daemon shutdown returns `interrupted` when a positive wait has no answer
+yet. It does not stop the conversation or arm recovery; retry the same id after
+the daemon returns. An available answer still takes precedence over interruption.
 Every unconfirmed question opted into `lateAnswer: true` is then
 armed through the existing native late-answer path, including an already answered
 B waiting behind A. A create arriving after the stop is armed too. Late answers
@@ -97,6 +100,8 @@ Each read accepts its answer and attention confirmations together. Explicit stop
 accepts its final confirmations and records recovery in one transaction: a refused
 or failed stop leaves those confirmations unapplied. Do not re-send confirmations
 already accepted by an earlier read after their question metadata has been erased.
+Committed receipts wake overlapping conversation reads. Receipt and stop wakeups
+are internal transient notifications, excluded from the global event feed and replay.
 Automatic timeout/disconnect recovery can stop without stale receipts; durable
 confirmations still decide which retained questions need follow-up.
 

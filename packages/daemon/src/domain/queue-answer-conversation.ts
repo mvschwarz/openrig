@@ -86,16 +86,19 @@ export class QueueAnswerConversation {
   }
 
   confirm(answerIds: readonly string[], attentionIds: readonly string[] = []): void {
-    this.db.transaction(() => {
-      this.record();
-      for (const answerId of answerIds) {
-        const result = this.db.prepare(`UPDATE queue_answer_questions SET confirmed_answer_id = ?
-          WHERE conversation_key = ? AND question_id IN (SELECT question_id FROM queue_answer_offers WHERE answer_id = ?)`)
-          .run(answerId, this.key, answerId);
-        if (!result.changes) refused("Confirm only an answerId previously returned by this conversation.");
-      }
-      this.confirmAttention(attentionIds);
-    })();
+    this.db.transaction(() => this.confirmWithinTransaction(answerIds, attentionIds))();
+    if (answerIds.length || attentionIds.length) this.repo.notifyAnswerConversationChanged(this.key);
+  }
+
+  private confirmWithinTransaction(answerIds: readonly string[], attentionIds: readonly string[]): void {
+    this.record();
+    for (const answerId of answerIds) {
+      const result = this.db.prepare(`UPDATE queue_answer_questions SET confirmed_answer_id = ?
+        WHERE conversation_key = ? AND question_id IN (SELECT question_id FROM queue_answer_offers WHERE answer_id = ?)`)
+        .run(answerId, this.key, answerId);
+      if (!result.changes) refused("Confirm only an answerId previously returned by this conversation.");
+    }
+    this.confirmAttention(attentionIds);
   }
 
   private confirmAttention(attentionIds: readonly string[]): void {
@@ -145,6 +148,6 @@ export class QueueAnswerConversation {
 
   stop(input: { recipient?: string; confirmedAnswerIds: readonly string[]; confirmedAttentionIds: readonly string[] }) {
     return this.repo.stopAnswerConversation(this.key, this.owner, input.recipient,
-      () => this.confirm(input.confirmedAnswerIds, input.confirmedAttentionIds));
+      () => this.confirmWithinTransaction(input.confirmedAnswerIds, input.confirmedAttentionIds));
   }
 }

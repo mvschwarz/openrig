@@ -208,6 +208,32 @@ describe("bounded rig_queue_show over HTTP", () => {
       expect(await lateStatus("qitem-array-body")).toMatchObject({ state: "waiting" });
     });
 
+    it("wakes an overlapping read after receipts advance a reopened question, only after commit", async () => {
+      await question("qitem-receipt-a", 0, "call-one", false);
+      await question("qitem-receipt-b", 1, "call-one", false);
+      await lateAnswer("qitem-receipt-a");
+      const offered = answerId(await next());
+      repo.update({ qitemId: "qitem-receipt-a", actorSession: LEAD, state: "pending", reopen: true, transitionNote: "Recheck answer" });
+      await lateAnswer("qitem-receipt-b");
+      const subscriptions = bus.subscriberCount;
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        let received = false;
+        const waiting = next("call-one", [], 50).then(result => { received = true; return result; });
+        void waiting.catch(() => undefined);
+        await vi.waitFor(() => expect(bus.subscriberCount).toBe(subscriptions + 1));
+        // An invalid companion receipt must roll back the valid receipt without waking the other reader.
+        expect((await conversationRequest("read", { confirmedAnswerIds: [offered, "never-offered"] })).status).toBe(400);
+        expect(received).toBe(false);
+        expect((await next()).structuredContent).toMatchObject({ outcome: "waiting" });
+        const confirming = await next("call-one", [offered]);
+        expect(confirming.structuredContent).toMatchObject({ outcome: "answer", item: { qitemId: "qitem-receipt-b" } });
+        await vi.waitFor(() => expect(received).toBe(true), { timeout: 5_000 });
+        expect(answerId(await waiting)).toBe(answerId(confirming));
+        expect(bus.subscriberCount).toBe(subscriptions);
+      } finally { vi.useRealTimers(); }
+    });
+
     it("wakes a parked reader when erasure removes the pending question ahead of an answer", async () => {
       await question("qitem-erasure-wake-a", 0, "call-one", false);
       await question("qitem-erasure-wake-b", 1, "call-one", false);
@@ -362,6 +388,7 @@ describe("bounded rig_queue_show over HTTP", () => {
       expect((await conversationRequest("stop")).status).toBe(200);
       expect((await waiting).structuredContent).toMatchObject({ outcome: "stopped" });
       expect(bus.subscriberCount).toBe(subscriptions);
+      expect(db.prepare("SELECT 1 FROM events WHERE type IN ('queue.answer_conversation_stopped', 'queue.answer_conversation_changed')").get()).toBeUndefined();
     });
 
     it("review repair: native stop uses the stored recipient when omitted and refuses a mismatch before stopping", async () => {

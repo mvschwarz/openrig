@@ -4612,6 +4612,11 @@ export class QueueRepository {
     return this.lateAnswerStatus(item);
   }
 
+  /** Internal wakeup only; callers publish after committing the change readers will observe. */
+  notifyAnswerConversationChanged(key: string): void {
+    this.eventBus.publishTransient({ type: "queue.answer_conversation_changed", conversationKey: key, summary: null });
+  }
+
   /** One durable stop contains every eligible member's recovery intent before any subscriber or transport sees it. */
   stopAnswerConversation(key: string, owner: AnswerConversationCaller, recipient: string | undefined,
     confirmWithinTransaction: () => void): AnswerConversationFollowUp[] {
@@ -4646,11 +4651,11 @@ export class QueueRepository {
           followUps.push({ qitemId: late.question_id, followUp: "unconfirmed" });
         }
       }
-      events.push(this.eventBus.persistWithinTransaction({ type: "queue.answer_conversation_stopped", conversationKey: key, summary: null }));
       return { followUps, events, staged };
     })();
     this.notifyCommitted(result.events);
     for (const update of result.staged) this.notifyLateAnswer(update);
+    this.notifyAnswerConversationChanged(key);
     return result.followUps;
   }
 

@@ -65,28 +65,28 @@ export function waitForQueueItem(repo: QueueRepository, bus: EventBus, qitemId: 
 export function waitForAnswerConversation(conversation: import("./queue-answer-conversation.js").QueueAnswerConversation,
   bus: EventBus, seconds: number, signal: AbortSignal) {
   const read = () => conversation.next();
-  type Result = ReturnType<typeof read> | { conversationId: string; outcome: "timeout" };
+  type Result = ReturnType<typeof read> | { conversationId: string; outcome: "timeout" | "interrupted" };
   return new Promise<Result>((resolve, reject) => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let unsubscribe = () => {};
     let untrack = () => {};
     const cleanup = () => { clearTimeout(timer); unsubscribe(); untrack(); signal.removeEventListener("abort", abort); };
     const abort = () => { cleanup(); reject(signal.reason ?? new Error("Conversation wait canceled")); };
-    const check = (end = false) => {
+    const check = (end?: "timeout" | "interrupted") => {
       try {
         const result = read();
-        if (result.outcome === "waiting" && !end) return;
+        if (result.outcome === "waiting" && seconds > 0 && !end) return;
         cleanup();
-        resolve(result.outcome === "waiting" && seconds > 0 ? { conversationId: result.conversationId, outcome: "timeout" } : result);
+        resolve(result.outcome === "waiting" && end ? { conversationId: result.conversationId, outcome: end } : result);
       } catch (error) { cleanup(); reject(error); }
     };
     unsubscribe = bus.subscribe(event => {
       try { if (conversation.acceptsEvent(event)) check(); }
       catch (error) { cleanup(); reject(error); }
     });
-    untrack = trackQueueWait(() => check(true));
-    timer = setTimeout(() => check(true), seconds * 1000);
+    untrack = trackQueueWait(() => check("interrupted"));
+    timer = setTimeout(() => check("timeout"), seconds * 1000);
     signal.addEventListener("abort", abort, { once: true });
-    if (signal.aborted) abort(); else check(seconds === 0 || queueWaitsEnded());
+    if (signal.aborted) abort(); else check(seconds > 0 && queueWaitsEnded() ? "interrupted" : undefined);
   });
 }
