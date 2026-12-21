@@ -441,17 +441,20 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
   }
 }
 
+/** The receipt for a local item, if it was taken already, perhaps through an earlier binding for this seat, hub and
+ *  participant (heldLocalId): this binding reports it from now on, with what was already sent and its outcome, unknown
+ *  included, kept. */
+function takeReceipt(db: Database.Database, binding: NetworkBinding, localId: string): Receipt | undefined {
+  const taken = db.prepare("SELECT * FROM network_receipts WHERE local_qitem_id = ?").get(localId) as Receipt | undefined;
+  if (taken && taken.binding_id !== binding.id) db.prepare("UPDATE network_receipts SET binding_id = ? WHERE local_qitem_id = ?").run(binding.id, localId);
+  return taken;
+}
+
 /** The local item for a hub item this participant holds: created once, or found again. Returns true when it was new. */
 async function ensureLocal(deps: NetworkConnectorDeps, binding: NetworkBinding, hub: HubSession, item: HubItem, destination: string,
   now: () => Date, live: () => boolean, instructions: string | null): Promise<boolean> {
   const localId = heldLocalId(deps.db, binding, item.qitemId);
-  const taken = deps.db.prepare("SELECT binding_id FROM network_receipts WHERE local_qitem_id = ?").get(localId) as { binding_id: string } | undefined;
-  if (taken) {
-    // Taken already, perhaps through an earlier binding for this seat, hub and participant: this binding reports it now,
-    // with what was already sent and its outcome, unknown included, kept.
-    if (taken.binding_id !== binding.id) deps.db.prepare("UPDATE network_receipts SET binding_id = ? WHERE local_qitem_id = ?").run(binding.id, localId);
-    return false;
-  }
+  if (takeReceipt(deps.db, binding, localId)) return false;
   const full = item.body == null ? await hub.show(item.qitemId) : item;
   if (!live()) return false;
   let outcome: string | null = null;
@@ -517,7 +520,9 @@ async function answerFinding(deps: NetworkConnectorDeps, binding: NetworkBinding
   const full = item.body == null ? await hub.show(item.qitemId) : item;
   const about = full.body?.match(SWEEP_FINDING)?.[1];
   if (!about || !live()) return false;
-  const receipt = deps.db.prepare("SELECT * FROM network_receipts WHERE local_qitem_id = ?").get(heldLocalId(deps.db, binding, about)) as Receipt | undefined;
+  // A receipt an earlier binding holds moves to this one first, as intake would move it, so the result the answer below
+  // promises is this binding's to report, whether or not this pass lists the item itself.
+  const receipt = takeReceipt(deps.db, binding, heldLocalId(deps.db, binding, about));
   if (!receipt) return false;
   const local = deps.queueRepo.getById(receipt.local_qitem_id);
   const end = local?.state === "handed-off" ? finalItem(deps.queueRepo, local) : local;

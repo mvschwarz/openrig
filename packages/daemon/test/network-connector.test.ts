@@ -4319,6 +4319,52 @@ describe("network connector", () => {
       expect(db.prepare("SELECT binding_id FROM network_receipts WHERE local_qitem_id = ?").get(theirs)).toEqual({ binding_id: other.id });
     });
 
+    // A hub alert (a stuck-sweep finding) about an item an earlier binding took is answered from that binding's receipt, and the
+    // answer promises the result. So the receipt moves to this binding first, as intake would move it, and the result is this
+    // binding's to report even when this pass doesn't list the item itself (past the list's limit, say). Red before: the alert
+    // was closed with that promise while the receipt stayed with the ended binding, whose results no pass reports.
+    it("an alert about an item an ended binding took, which this pass doesn't list, moves its receipt here, so the promised result comes back", async () => {
+      const at = new Date().toISOString();
+      const first = bindings.create({ session: "dev-impl@lab", hubUrl: "https://hub.example/mcp", hubSeat: PARTICIPANT, token: "tok-1" });
+      expect(first.connectionId).toBeNull();
+      const took = async (hubId: string) => {
+        hub.add(hubId);
+        hub.items.get(hubId)!.state = "in-progress"; // claimed by the connector before the switch
+        const local = `qitem-net-${createHash("sha256").update([first.nodeId, first.hubUrl, "alex@team", hubId].join("\n")).digest("hex").slice(0, 20)}`;
+        await repo.create({ qitemId: local, sourceSession: "daemon@kernel", destinationSession: "dev-impl@lab", body: "Taken before the switch",
+          tags: [`network-binding:${first.id}`, `network-hub-item:${hubId}`], nudge: false });
+        db.prepare("INSERT INTO network_receipts (local_qitem_id, binding_id, hub_qitem_id, created_at, queued_sent_at) VALUES (?, ?, ?, ?, ?)")
+          .run(local, first.id, hubId, at, at);
+        return local;
+      };
+      const done = await took("hub-legacy-done");
+      const open = await took("hub-legacy-open");
+      repo.claim({ qitemId: done, destinationSession: "dev-impl@lab" });
+      await repo.update({ qitemId: done, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "The release notes are checked." });
+      bindings.disconnect(first.id);
+      const second = bind();
+      finding("qitem-recovery-done", "hub-legacy-done");
+      finding("qitem-recovery-open", "hub-legacy-open");
+      // This pass lists the alerts, but not the items they're about.
+      const unlisted: HubConnect = async (...args) => {
+        const session = await hub.connect(...args);
+        return { ...session, listOwned: async (state, limit) => (await session.listOwned(state, limit)).filter((i) => !i.qitemId.startsWith("hub-legacy-")) };
+      };
+      expect(await runNetworkBindingPass({ ...deps, connect: unlisted }, bindings.get(second.id)!)).toMatchObject({ findingsAnswered: 2, taken: 0, resultsSent: 1 });
+      expect(hub.items.get("qitem-recovery-done")!.resolution).toContain("its result comes back to hub-legacy-done next");
+      expect(db.prepare("SELECT local_qitem_id, binding_id FROM network_receipts WHERE hub_qitem_id LIKE 'hub-legacy-%' ORDER BY hub_qitem_id").all())
+        .toEqual([{ local_qitem_id: done, binding_id: second.id }, { local_qitem_id: open, binding_id: second.id }]);
+      expect(hub.items.get("hub-legacy-done")).toMatchObject({ state: "done", resolution: "The release notes are checked." });
+      // The open one's result follows when it closes, once, and neither item is taken again.
+      repo.claim({ qitemId: open, destinationSession: "dev-impl@lab" });
+      await repo.update({ qitemId: open, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "The summary is checked." });
+      expect(await pass(second.id)).toMatchObject({ taken: 0, resultsSent: 1 });
+      expect(hub.items.get("hub-legacy-open")).toMatchObject({ state: "done", resolution: "The summary is checked." });
+      expect(await pass(second.id)).toMatchObject({ taken: 0, resultsSent: 0 });
+      expect(runs("hub-legacy-done")).toEqual([expect.objectContaining({ qitemId: done })]);
+      expect(runs("hub-legacy-open")).toEqual([expect.objectContaining({ qitemId: open })]);
+    });
+
     it("an account binding whose seat breaks the network's name rule is held: the rule's words, its binding kept, and the hub never contacted", async () => {
       const session = podSeat("dev", "research-helper");
       const b = enrolled(session, IDS);
