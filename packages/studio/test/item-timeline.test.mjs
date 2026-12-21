@@ -16,10 +16,10 @@ const step = (ts, state, actor = "workshop-lead@nwx") => ({ ts, state, actorSess
 let fetched = [];
 // One entry per line of the Timeline: a step names its row and state; a marker names a row with no steps to show.
 const seen = (b) => b.timeline.map((e) => e.kind === "step" ? [e.row, e.state] : [e.kind, e.id, e.gap ?? e.via]);
-async function item(r, others = {}, trans = {}) {
+async function item(r, others = {}, trans = {}, query = "") {
   fetched = [];
   let body;
-  await handle({ method: "GET", url: `http://x/api/places/work/item/${r.qitemId}` }, {}, { path: `/item/${r.qitemId}`, viewer: { owner: true, entityId: "maya" },
+  await handle({ method: "GET", url: `http://x/api/places/work/item/${r.qitemId}${query}` }, {}, { path: `/item/${r.qitemId}`, viewer: { owner: true, entityId: "maya" },
     cfg: { daemon: "http://invented", daemonId: "invented-w39", roots: {} }, json: (_r, _s, b) => { body = b; return true; },
     daemon: async (p) => { const u = new URL(p, "http://fake"); fetched.push(u.pathname);
       if (u.pathname.endsWith("/transitions")) { const id = decodeURIComponent(u.pathname.slice("/api/queue/".length, -"/transitions".length));
@@ -120,4 +120,23 @@ test("the page draws the Timeline section: rows linked, origins named, gaps said
   assert.ok(src.includes("Clock times may not give an exact order."), "fuzzy order is said");
   assert.ok(src.includes("Related:"), "replyTo is drawn as related");
   assert.ok(src.includes('e.state[0].toUpperCase() + e.state.slice(1).replaceAll("-", " ")'), "a state reads once, capitalised: Done, not Ddone");
+});
+
+test("a poll asks without the Timeline: no chain reads, and no Timeline in the answer", async () => {
+  const b = await item(row(C, { chainOfRecord: [A, B], replyTo: "qitem-20261125000900-0123456789abcde3" }), { [A]: row(A), [B]: row(B) },
+    { [A]: [step("2026-11-25T00:00:00Z", "pending")], [C]: [step("2026-11-25T01:00:00Z", "done")] }, "?timeline=0");
+  assert.equal(b.ok, true, b.why);
+  assert.equal(b.timeline, undefined, "no Timeline");
+  assert.ok(!fetched.some((p) => p.includes(A) || p.includes(B) || p.includes("qitem-20261125000900")), "no read of another row");
+  assert.ok(b.history?.length, "the item's own History is still there");
+});
+
+test("the item page's poll asks for the item without its Timeline", async () => {
+  const { followItem } = await import("../web/places/work/index.mjs");
+  const asked = [], ac = new AbortController();
+  await new Promise((done) => followItem(C, { open: true, state: "in-progress", updatedAt: "t1" },
+    { api: async (p) => { asked.push(p); done(); return { item: { open: true, state: "in-progress", updatedAt: "t1" } }; } },
+    ac.signal, () => {}, { win: { document: { visibilityState: "visible" } }, everyMs: 1, maxMs: 1 }));
+  ac.abort();
+  assert.equal(asked[0], `/api/places/work/item/${encodeURIComponent(C)}?timeline=0`);
 });

@@ -171,8 +171,9 @@ export function followItem(id, i, ctx, signal, onChange, /** @type {{ win?: any,
     if (moved) { if (!busy()) { onChange(); return; } }
     else if (win.document?.visibilityState !== "hidden") {
       reading = true;
+      // ?timeline=0: the poll only compares state, so it never pays for the Timeline's chain reads.
       const [d, agents] = await Promise.all([
-        ctx.api(`/api/places/work/item/${encodeURIComponent(id)}`, { signal, fresh: true }).catch(() => null),
+        ctx.api(`/api/places/work/item/${encodeURIComponent(id)}?timeline=0`, { signal, fresh: true }).catch(() => null),
         assignee ? ctx.api("/api/studio/agents", { signal, fresh: true }).catch(() => null) : null,
       ]).finally(() => { reading = false; });
       if (signal.aborted) return;

@@ -1495,7 +1495,9 @@ export async function handle(req, res, args) {
       ...(typeof one.body.handedOffFrom === "string" ? [one.body.handedOffFrom] : []),
       arg])].filter((x) => ID.test(x));
     if (chainIds.length > 30) { timelineRowsTrimmed = true; chainIds = chainIds.slice(-30); } // the most recent rows, the item last
-    if (chainIds.length > 1) {
+    // The page's poll (followItem) only compares the item's state, so it asks with ?timeline=0: no chain reads every 15 to 60s.
+    const wantTimeline = url.searchParams.get("timeline") !== "0";
+    if (wantTimeline && chainIds.length > 1) {
       // pushed:<host>:<id> names the host; pulled:<entry>:<id> names the pull entry it came through, which is not a host.
       const remoteOf = (id) => { const m = /^(pulled|pushed):([^:]+):(.+)$/.exec(id); return m ? { via: m[1], [m[1] === "pushed" ? "on" : "entry"]: m[2], id: m[3], raw: id } : null; };
       const locals = chainIds.filter((id) => !remoteOf(id));
@@ -1528,7 +1530,7 @@ export async function handle(req, res, args) {
     // replyTo: which earlier item's Slack thread this item's updates post into. Related, never a chain step.
     let related = [];
     const replyTo = typeof one.body.replyTo === "string" && ID.test(one.body.replyTo) && !chainIds.includes(one.body.replyTo) ? one.body.replyTo : null;
-    if (replyTo) {
+    if (wantTimeline && replyTo) {
       const rel = await at(`/api/queue/${encodeURIComponent(replyTo)}`).catch(() => null);
       related = [{ id: replyTo, label: rel?.status === 200 && typeof rel.body?.summary === "string" ? rel.body.summary.trim().slice(0, 80) : null }];
     }
