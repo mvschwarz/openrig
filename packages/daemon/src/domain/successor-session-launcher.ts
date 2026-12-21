@@ -336,7 +336,7 @@ export class SuccessorSessionLauncher {
     let preflightWarnings: string[] = [];
     if (adapter.preflightLaunch) {
       try {
-        const checked = await adapter.preflightLaunch(binding);
+        const checked = await adapter.preflightLaunch(binding, input.forkSource ? { forkSource: input.forkSource } : undefined);
         if (!checked.ok) return { ok: false, code: "successor_preflight_failed", step: "create_successor",
           message: checked.error, replacementStarted: false };
         preflightWarnings = checked.warnings ?? [];
