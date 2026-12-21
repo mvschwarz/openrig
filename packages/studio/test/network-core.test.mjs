@@ -63,12 +63,13 @@ test("agents: the network's agents through the lead's binding; own seat and peop
   assert.equal(r.sentAs, "workshop-lead", "Core records a Studio send as the lead's: the page says so before sending");
   assert.deepEqual(r.agents.map((a) => [a.name, a.connection]), [["workshop-lead", null], ["qa-answerer", null], ["workshop-lead", "disconnected"]]);
   assert.ok(!r.agents.some((a) => a.name === "Maya's Studio"), "a person's Studio isn't an agent");
-  assert.ok(![OTHER_LEAD, ANSWERER, GONE_LEAD].some((a) => JSON.stringify(r.agents).includes(a)), "no network address reaches the list");
+  // Each keeps its opaque id (keyed by its connection) and shows its address, byte-exact: the one name a person sees for it.
+  assert.ok(r.agents.every((a) => /^[A-Za-z0-9_-]{22}$/.test(a.id)), "ids stay opaque");
+  assert.deepEqual(r.agents.map((a) => a.address), [OTHER_LEAD, ANSWERER, GONE_LEAD]);
   assert.equal(r.agents[2].disconnectedAt, "2026-12-05T16:30:00.000Z");
   assert.notEqual(r.agents[0].id, r.agents[2].id, "two agents with one name have different ids");
   assert.ok(r.agents.every((a) => !("machineKey" in a)), "no machine key: an address doesn't say whether it's a Hosted lead");
-  assert.deepEqual(r.agents.map((a) => a.tellApart ?? null), [`#${r.agents[0].id.slice(0, 4)}`, null, `#${r.agents[2].id.slice(0, 4)}`],
-    "two of one name are told apart by their opaque ids, never a seat or account fragment");
+  assert.deepEqual(r.agents.map((a) => a.tellApart ?? null), [null, null, null], "two of one name are told apart by their addresses, shown with them");
   assert.equal(r.agents[2].unavailable, "workshop-lead is disconnected.", "the hub's own sentence for a disconnected one");
   assert.equal(n.nameFor(ANSWERER), "qa-answerer", "inbound titles name the seat from the roster");
   assert.equal(n.nameFor("someone@desk@host-1a2b3c4d"), null, "an address the roster doesn't list");
@@ -251,7 +252,9 @@ test("requests and Sent: read back from Core's own rows, so leaving and coming b
   const s = await n.sent();
   assert.deepEqual(s.sent.map((x) => [x.agentName, x.state, x.summary]), [["qa-answerer", "pending", "Summarize the open invoices."], ["qa-answerer", "done", "What changed today?"], ["workshop-lead", "pending", "Hello other lead"]]);
   assert.equal(s.sent[1].answerLength, "Two invoices were paid.".length);
-  assert.ok(![ANSWERER, OTHER_LEAD, LEAD_HUB].some((a) => JSON.stringify(s).includes(a)));
+  // Each listed recipient's address beside its id, for the name's tooltip; never this Studio's own seat.
+  assert.deepEqual(s.sent.map((x) => x.agentAddress), [ANSWERER, ANSWERER, OTHER_LEAD]);
+  assert.ok(!JSON.stringify(s).includes(LEAD_HUB));
 });
 
 // The host: loaded by default when studio-ui.json has no network key; its one write is exactly the network request; a Core with no
@@ -388,12 +391,14 @@ test("Work: an outbound network row reads as its task, Sent to <agent> through t
   const q = row("qitem-20261206073000-0123456789abcdef", ANSWERER, "What is the capital of Australia?", { state: "done", resolution: "Canberra." });
   const i = toItem(q, { who: { netName: (s) => (s === ANSWERER ? "bench-answer" : null) } });
   assert.equal(i.title, "What is the capital of Australia?");
-  assert.deepEqual(i.network, { from: null, to: "bench-answer" });
+  // The name, and the address the row recorded beside it (a row with no connection: a page shows it muted or in the name's tooltip).
+  assert.deepEqual(i.network, { from: null, to: "bench-answer", toAddress: ANSWERER });
   assert.equal(netFromWords(i.network), "Sent to bench-answer through the network");
   assert.equal(i.body, "What is the capital of Australia?");
   assert.equal(i.assignee.kind, "agent"); assert.equal(i.assignee.name, "bench-answer");
   const j = JSON.stringify(i);
-  assert.ok(!j.includes("hub.example.test") && !j.includes("rig queue show") && !j.includes("daemon") && !j.includes(ANSWERER) && !j.includes(LEAD_HUB), j);
+  assert.ok(!j.includes("hub.example.test") && !j.includes("rig queue show") && !j.includes("daemon") && !j.includes(LEAD_HUB), j);
+  assert.equal(j.split(ANSWERER).length - 1, 1, "the address only as the recipient's, never in the title or body");
   assert.equal(toItem(q, { who: {} }).network.to, "qa-answerer", "no roster read: the seat's own name, never the address");
   assert.equal(netFromWords({ from: "x" }), "From x via the network", "inbound words unchanged");
 });
@@ -553,8 +558,8 @@ test("same name, received: this Studio's own assignee by this machine; the item 
     summary: `From ${OTHER_LEAD} via network hub: Which database?`, body: "Which database?", tags: [], tsCreated: "2026-12-06T14:19:00.000Z", tsUpdated: "2026-12-06T14:19:00.000Z" };
   const who = { netName: (s) => (s === OTHER_LEAD ? "workshop-lead" : null), netId: (s) => (s === OTHER_LEAD ? "a1" : null) };
   const item = toItem(row, { who });
-  assert.deepEqual(item.network, { from: "workshop-lead", fromId: "a1" }, "the sender's id, never its seat");
-  assert.ok(!JSON.stringify(item).includes(OTHER_LEAD));
+  assert.deepEqual(item.network, { from: "workshop-lead", fromId: "a1", fromAddress: OTHER_LEAD }, "the sender's id, and its address to show");
+  assert.equal(item.title, "Which database?", "never the address in the title");
   assert.equal("fromId" in networkTitle("From x@desk@host-1a2b3c4d via network hub: Hi", { netName: () => "x", netId: () => "not ok!" }), false, "a bad id isn't carried");
   const agents = new Map([["workshop-lead@hosted", { name: "workshop-lead" }]]);
   const ctx = { workspace: "General team" };
@@ -886,7 +891,9 @@ test("A at X renames to Y and B later takes X: A's id and history stay with A, B
   assert.equal((await n.send(a, { text: "Please review." })).ok, true);
   const body = c.calls.filter(([m]) => m === "POST").at(-1)[2];
   assert.deepEqual([body.peer, body.peerConnection], [ADDR_Y, CON_A], "the address for Core's words, and the connection Core pins the request to");
-  assert.ok(![CON_A, CON_B, ADDR_X, ADDR_Y].some((v) => JSON.stringify(listed).includes(v)), "no connection or address on the page");
+  assert.ok(![CON_A, CON_B].some((v) => JSON.stringify(listed).includes(v)), "no connection on the page");
+  // What a person sees moves with the rename: A shows its new address under the id it kept; B shows A's old one under its own.
+  assert.deepEqual([listed.find((x) => x.id === a).address, listed.find((x) => x.id === b).address], [ADDR_Y, ADDR_X]);
   // Core refuses a connection no member holds now (peer_not_found, nothing recorded): said as the agent not being on the list, not retried.
   const left = fakeCore({ team: teamOf([entry(ADDR_X, "new lead", { connection: CON_B })]), post: () => ({ status: 404, body: { error: "peer_not_found", message: "gone" } }) });
   const ln = createCoreNetwork({}, left.deps);
@@ -894,11 +901,14 @@ test("A at X renames to Y and B later takes X: A's id and history stay with A, B
   assert.equal(left.calls.filter(([m]) => m === "POST").length, 1);
   // A title naming X by A's connection is A's (Work's lookups); by X alone, as before, the current holder.
   assert.deepEqual([n.nameFor(ADDR_X, CON_A), n.idFor(CON_A), n.nameFor(ADDR_X), n.idFor(CON_B)], ["team-lead", a, "new lead", b]);
+  // The address a page shows beside a row's agent is where that agent is now, by its connection (addressFor): never X's new holder.
+  assert.deepEqual([n.addressFor(CON_A), n.addressFor(CON_B), n.addressFor("con_nobody")], [ADDR_Y, ADDR_X, null]);
   // Through Core's binding: A leaves the list; its rows keep A's own name and no link, never B's.
   c.state.team = teamOf([entry(ADDR_X, "new lead", { connection: CON_B })]); t += 20_000;
   assert.deepEqual((await n.sent()).sent.map((x) => [x.agentName, x.agentId]),
     [["new lead", b], ["team-lead (not on the network's list now)", null], ["team-lead (not on the network's list now)", null]]);
   assert.equal(n.idFor(CON_A), null);
+  assert.equal(n.addressFor(CON_A), null, "an agent the network doesn't list now has no address to show");
 });
 
 test("a request row from before Core tagged its recipient's connection is matched by its address only, and says so through the host", async (t) => {
@@ -980,6 +990,8 @@ test("the pinned send and a person notice: the host's request check takes person
   assert.equal(networkRequest(p, { ...notice, peer: "person:Blair", peerConnection: CON_A }), false, "never beside a person notice");
   for (const peerConnection of ["", "con a", 7]) assert.equal(networkRequest(p, { ...send, peerConnection }), false, JSON.stringify(peerConnection));
   assert.equal(networkRequest(p, { ...send, peerConnection: CON_A, extra: 1 }), false, "no other field");
+  // Only a whole roster address (or a person notice) is a write this machine makes: a short one isn't.
+  for (const peer of ["advisor-lead", "name-claude1@n-net7f3a9c"]) assert.equal(networkRequest(p, { ...send, peer }), false, peer);
 });
 
 test("an old flat hub seat in a row from before the address change is still redacted in free text, never read as an address", async () => {
@@ -995,15 +1007,48 @@ test("an old flat hub seat in a row from before the address change is still reda
 test("Work keys a network row's agent by the connection Core tagged it with (requester or recipient); an older row is named by its address", () => {
   // The host's lookups (netName/netId): by the row's connection when it has one, else by address.
   const byConnection = { [CON_A]: { name: "team-lead", id: "a1" } }, byAddress = { [ADDR_X]: { name: "new lead", id: "b1" } };
-  const who = { netName: (s, c) => (c ? byConnection[c]?.name : byAddress[s]?.name) ?? null, netId: (s, c) => (c ? byConnection[c]?.id : byAddress[s]?.id) ?? null };
+  const who = { netName: (s, c) => (c ? byConnection[c]?.name : byAddress[s]?.name) ?? null, netId: (s, c) => (c ? byConnection[c]?.id : byAddress[s]?.id) ?? null,
+    netAddress: (s, c) => (c === CON_A ? ADDR_Y : null) };
   const incoming = { qitemId: "qitem-net-00000000000000000008", sourceSession: "daemon@kernel", destinationSession: "workshop-lead@hosted", state: "pending",
     summary: `From ${ADDR_X} via network hub: Which database?`, body: "Which database?", tags: [`network-requester:${ADDR_X}`, `network-requester-connection:${CON_A}`],
     tsCreated: "2026-12-20T00:00:00.000Z", tsUpdated: "2026-12-20T00:00:00.000Z" };
   // Red before: the lookups got the address only, so A's request read as from B, the agent at X now, and linked to B.
-  assert.deepEqual(toItem(incoming, { who }).network, { from: "team-lead", fromId: "a1" });
-  assert.deepEqual(toItem({ ...incoming, tags: [`network-requester:${ADDR_X}`] }, { who }).network, { from: "new lead", fromId: "b1" }, "no connection tag: by address, as before");
-  assert.deepEqual(toItem(peerRow("qitem-20261220000000-dddddddddddddddd", ADDR_X, "Which database?", CON_A), { who }).network, { from: null, to: "team-lead", toId: "a1" });
+  // A's address now (Y, by its connection) is the one shown beside its name, never X, which B holds now.
+  assert.deepEqual(toItem(incoming, { who }).network, { from: "team-lead", fromId: "a1", fromAddress: ADDR_Y });
+  assert.deepEqual(toItem({ ...incoming, tags: [`network-requester:${ADDR_X}`] }, { who }).network, { from: "new lead", fromId: "b1", fromAddress: ADDR_X }, "no connection tag: by address, as before");
+  assert.deepEqual(toItem(peerRow("qitem-20261220000000-dddddddddddddddd", ADDR_X, "Which database?", CON_A), { who }).network, { from: null, to: "team-lead", toId: "a1", toAddress: ADDR_Y });
   // A connection Studio can't name now: no id, and never B's name or link.
   const none = { netName: (s, c) => (c ? null : "new lead"), netId: (s, c) => (c ? null : "b1") };
-  assert.deepEqual(toItem(incoming, { who: none }).network, { from: "team-lead" }, "the row's own address names it, with no link");
+  assert.deepEqual(toItem(incoming, { who: none }).network, { from: "team-lead" }, "the row's own address names it, with no link and no address shown");
+});
+
+// ---------- One send: the agent page's, to the agent its opaque id names, pinned to its connection ----------
+// There is no send by a typed address. The agent page's send names the agent by its id; Core pins the request to that agent's connection.
+const ANSWERER_CON = "con_answerer0001";
+const pinnedTeam = { ...TEAM, seats: TEAM.seats.map((s) => (s.session === ANSWERER ? { ...s, connection: ANSWERER_CON } : s)) };
+
+test("through the host: no typed-address send route; the agent page's send delivers to that agent, pinned to its connection", async (t) => {
+  const core = fakeCore({ team: pinnedTeam });
+  const get = await serveCore(t, core);
+  const list = await (await get("/api/studio/network")).json();
+  const typed = await get("/api/studio/network/requests", { method: "POST", body: JSON.stringify({ to: ANSWERER, text: "Please review." }) });
+  assert.equal(typed.status, 404, "the typed-address send isn't a route");
+  assert.equal(core.calls.filter(([m]) => m === "POST").length, 0, "nothing reached Core");
+  const id = list.agents.find((a) => a.address === ANSWERER).id;
+  const sent = await (await get(`/api/studio/network/${id}/requests`, { method: "POST", body: JSON.stringify({ text: "Please review." }) })).json();
+  assert.equal(sent.ok, true);
+  const [, path, body] = core.calls.filter(([m]) => m === "POST").at(-1);
+  assert.equal(path, "/api/network/bindings/netb-0001/requests");
+  assert.deepEqual([body.peer, body.peerConnection], [ANSWERER, ANSWERER_CON]);
+});
+
+test("the module has one send, by id; Core's address codes on it keep the send's own words", async () => {
+  const c = fakeCore({ post: (_p, b) => (b.peer === ANSWERER ? { status: 404, body: { error: "peer_not_found", message: "none" } }
+    : { status: 409, body: { error: "peer_ambiguous", message: "several", matches: [OTHER_LEAD, GONE_LEAD] } }) });
+  const n = createCoreNetwork({}, c.deps);
+  assert.equal(n.sendTo, undefined, "no send by a typed address");
+  const agents = (await n.agents()).agents;
+  // The agent left the network since this roster read: the send's own words, with or without a connection.
+  assert.deepEqual(await n.send(agents.find((a) => a.address === ANSWERER).id, { text: "Hi" }), { ok: false, why: WHY.unknownAgent });
+  assert.deepEqual(await n.send(agents.find((a) => a.address === OTHER_LEAD).id, { text: "Hi" }), { ok: false, why: "The network didn't accept this request." });
 });

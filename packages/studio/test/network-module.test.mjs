@@ -468,7 +468,8 @@ test("sent() (Work's 'Sent to network agents'): newest sent first, names and ids
   assert.equal(tomas.state, 'done'); assert.equal(tomas.at, '2026-11-16T02:00:00Z'); assert.equal(tomas.claimedAt, '2026-11-16T02:01:00Z');
   assert.equal(tomas.answer, 'Here is the answer.'); assert.equal(tomas.answerTruncated, false); assert.equal(lead.answer, undefined);
   assert.ok(r.sent.every((q) => q.text === undefined && q.body === undefined), 'no bodies');
-  assert.ok(!JSON.stringify(r).includes(LEAD) && !JSON.stringify(r).includes('qitem-sent-'), 'no sessions or item ids reach the page');
+  assert.equal(lead.agentAddress, LEAD, "a listed recipient's address, for the name's tooltip"); assert.equal(former.agentAddress, undefined);
+  assert.ok(!JSON.stringify(r).includes('qitem-sent-'), 'no item ids reach the page');
   assert.ok(!JSON.stringify(r).includes('the rest stays on the hub'), 'only a summary line, never the body');
   assert.deepEqual(hub.calls.filter((c) => c.name === 'rig_queue_show').map((c) => c.args.qitemId).sort(), ['qitem-sent-former', 'qitem-sent-lead-old'],
     'only my sent rows lacking a summary are read: not received, own, Studio or other-network items');
@@ -573,7 +574,7 @@ test("hosted members: a lead bound from another host is listed and reachable lik
     ["Ana's lead", "claude-code"], ["odd app", null],
   ], "seats first, then hosted members; a seat isn't repeated; own, Studio and other-network members are left out; an app that isn't a token is null");
   const bound = r.agents.find((a) => a.name === "Ana's lead");
-  assert.match(bound.id, /^[A-Za-z0-9_-]{22}$/); assert.ok(!JSON.stringify(r.agents).includes(BOUND), "no session reaches the page");
+  assert.match(bound.id, /^[A-Za-z0-9_-]{22}$/); assert.equal(bound.address, BOUND, "its address, to show");
   assert.equal(bound.checkedInAt, "2026-11-20T06:01:00.000Z"); assert.equal(bound.lastCallAt, "2026-11-20T06:00:00.000Z");
   assert.equal(bound.kind, undefined, "kind isn't a module field");
   assert.deepEqual(r.ownNames, { [OWNH]: "my own lead" }, "an own hosted member's listed name, for About");
@@ -699,7 +700,8 @@ test("0.8.2 addresses: one roster rule with core.mjs: three-part addresses and a
   assert.deepEqual(r.agents.map((a) => a.name).sort(), ["Maya's chat", "coder", "lead", "lead on the second computer"],
     "before this change none of these was listed: only flat seats on the network were");
   assert.equal(new Set(r.agents.map((a) => a.id)).size, 4, "the same seat name on two computers is two agents");
-  assert.ok(!JSON.stringify(r).includes("con_") && !JSON.stringify(r).includes(A_LEAD), "no connection or address reaches the page");
+  assert.ok(!JSON.stringify(r).includes("con_"), "no connection reaches the page");
+  assert.equal(r.agents.find((a) => a.name === "lead").address, A_LEAD, "each shows its address");
   assert.equal(net.nameFor(A_LEAD), "lead"); assert.equal(net.nameFor("someone@n-cus-bbbbbbbb02"), null); assert.equal(net.nameFor(A_CODER), "coder");
   assert.equal(net.matchSeats([A_LEAD, A_CODER, `cus-aaaaaaaa01-studio-ana@${RIG}`]).ids.length, 2, "a Studio isn't matched; the two-part agent is");
   // The same roster through Core's binding lists the same agents, and both read members by the one exported rule.
@@ -730,6 +732,7 @@ test("0.8.2 addresses: a renamed agent keeps its id and its conversation, and a 
   team = { ...TEAM_082, seats: TEAM_082.seats.map((s) => s.session === A_LEAD ? { ...s, session: A_LEAD_RENAMED } : s) };
   const after = (await net.agents()).agents.find((a) => a.name === "lead").id;
   assert.equal(after, before, "the same connection keeps its id across the rename (before: the id came from the address, so it changed)");
+  assert.equal((await net.agents()).agents.find((a) => a.id === after).address, A_LEAD_RENAMED, "what a person sees is its new address");
   const q = await net.requests(after);
   assert.deepEqual(q.requests.map((x) => [x.direction, x.text]).sort(), [["received", "after the rename"], ["sent", "before the rename"]],
     "both sides of the rename stay in one conversation; a row to another connection at the old address isn't this agent's");
@@ -843,4 +846,15 @@ test("a received row with no connection is matched to the agent by address only,
   const b = (await net.agents()).agents[0].id;
   // Red before: /^con_/ refused both real ids, so both rows were matched by address and both were B's, with nothing saying so.
   assert.deepEqual((await net.requests(b)).requests.map((x) => [x.text, x.addressOnly ?? false]), [["from an older row", true]]);
+});
+
+// A Studio that talks to the hub itself has one send, by id, to the agent's connection: no send by a typed address.
+test("one send, by id: no send by a typed address; an id the list doesn't hold is never sent", async () => {
+  const creates = [];
+  const hub = fakeHub({ tools: { rig_team: ok(TEAM), rig_queue_create: (a) => { creates.push(a.destination); return ok({ qitemId: a.qitemId }); } } });
+  const net = createNetwork({}, { binding: binding(), fetchImpl: hub.fetchImpl, log: () => {} });
+  assert.equal(net.sendTo, undefined);
+  await net.agents();
+  assert.equal((await net.send("not-a-listed-id", { text: "x" })).why, WHY.unknownAgent);
+  assert.equal(creates.length, 0);
 });

@@ -174,7 +174,7 @@ export function searchHit(i, q) {
   const words = String(q ?? "").toLowerCase().split(/\s+/).filter(Boolean);
   if (!words.length) return true;
   const who = [i.asker, i.from, i.assignee].filter(Boolean).flatMap((w) => [w.name, w.address]);
-  const hay = [i.reference?.ref, i.title, ...who, i.network?.from, i.machineName, i.ask?.detail, i.body, ...(i.ask?.questions ?? []).flatMap((x) => [x.question, ...(x.options ?? []).map((o) => o.label)])]
+  const hay = [i.reference?.ref, i.title, ...who, i.network?.from, i.network?.fromAddress, i.machineName, i.ask?.detail, i.body, ...(i.ask?.questions ?? []).flatMap((x) => [x.question, ...(x.options ?? []).map((o) => o.label)])]
     .filter((x) => typeof x === "string").join("\n").toLowerCase();
   return words.every((w) => hay.includes(w));
 }
