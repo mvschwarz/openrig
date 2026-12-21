@@ -267,14 +267,14 @@ const listTurns = new Map<string, Promise<void>>();
 
 /** A seat's runtime as the account takes it: a plain lowercase word, as the nodes table keeps it ("claude-code", "codex"). */
 const RUNTIME = /^[a-z][a-z0-9-]{0,31}$/;
-/** How long a runtimes refresh whose send failed waits before the same runtimes go again; and one the account refused (an
- *  account that takes runtimes only with a participant list). */
+/** How long a runtimes refresh whose send failed waits before the same runtimes go again; and one the account refused. */
 const RUNTIMES_RETRY_MS = 300_000;
 const RUNTIMES_REFUSED_RETRY_MS = 3_600_000;
 /** Per enrollment here, the runtimes the account last accepted from this process, for the account installation they went
- *  to; or, with `retryAt`, ones whose send failed (`refused`: the account answered it with a refusal). Kept in memory,
- *  across the stores each request makes: after a restart, the start's own list (resync) sends them again. */
-const runtimesSent = new Map<string, { account: string; runtimes: string; retryAt?: number; refused?: boolean }>();
+ *  to; or, with `retryAt`, ones whose send failed (`refused`: the account answered it with a refusal; `unsupported`: the
+ *  refusal was bad_names, an account that doesn't take runtimes on their own). Kept in memory, across the stores each
+ *  request makes: after a restart, the start's own list (resync) sends them again. */
+const runtimesSent = new Map<string, { account: string; runtimes: string; retryAt?: number; refused?: boolean; unsupported?: boolean }>();
 async function inListTurn<T>(installationId: string, run: () => Promise<T>): Promise<T> {
   const before = listTurns.get(installationId) ?? Promise.resolve();
   let release!: () => void;
@@ -921,9 +921,11 @@ export class NetworkInstallationStore {
    *  process: a listed seat's runtime changed (rig seat set-runtime, a provider switch) with no list sent since. Each list
    *  this store sends carries them already, the start's own list (resync) included. The call carries no participant list,
    *  so the account changes no membership and no key for it; nothing here changes either. An enrollment whose list is
-   *  changing now is left for the next call: that change carries the runtimes itself. A send that fails waits a while before
-   *  the same runtimes go again, and throws as the other calls do; an account that refuses a call without a participant
-   *  list is asked again only after an hour, is never answered by sending a list, and its repeat refusal isn't thrown again. */
+   *  changing now is left for the next call: that change carries the runtimes itself. A send that fails waits five minutes
+   *  before the same runtimes go again, and throws as the other calls do. A refusal waits an hour before the same runtimes
+   *  go again, and a repeat refusal isn't thrown again; changed runtimes go sooner, except after bad_names, the answer of an
+   *  account that doesn't take runtimes on their own, which waits the hour whatever they are. An account is never answered
+   *  by sending a list. */
   async refreshRuntimes(bindings: NetworkBindingStore, installation: NetworkInstallation): Promise<"sent" | "unchanged" | "busy" | "none" | "refused"> {
     const due = (current: NetworkInstallation): Record<string, string> | null => {
       const runtimes = this.runtimesFor(this.listParticipants(bindings, current));
@@ -931,9 +933,9 @@ export class NetworkInstallationStore {
       // No seat listed, or none whose runtime is known: nothing for the account to learn.
       if (text === "{}") return null;
       const last = runtimesSent.get(current.id);
-      // A refusal is of the call itself (it carries no participant list), not of the runtimes in it, so its hour holds
-      // whatever they are now; a send that failed waits only for the same runtimes.
-      if (last && last.account === current.installationId && (last.runtimes === text || last.refused === true)
+      // An account that doesn't take runtimes on their own (it answered bad_names) waits its hour whatever they are now;
+      // any other refusal, or a send that failed, waits only for the same runtimes.
+      if (last && last.account === current.installationId && (last.runtimes === text || last.unsupported === true)
         && (last.retryAt === undefined || last.retryAt > Date.now())) return null;
       return runtimes;
     };
@@ -950,8 +952,8 @@ export class NetworkInstallationStore {
       if (!runtimes) return "unchanged";
       const text = JSON.stringify(runtimes);
       const before = runtimesSent.get(current.id);
-      const failed = (refused: boolean) => runtimesSent.set(current.id, { account: current.installationId, runtimes: text,
-        retryAt: Date.now() + (refused ? RUNTIMES_REFUSED_RETRY_MS : RUNTIMES_RETRY_MS), ...(refused ? { refused } : {}) });
+      const failed = (refused: boolean, unsupported = false) => runtimesSent.set(current.id, { account: current.installationId, runtimes: text,
+        retryAt: Date.now() + (refused ? RUNTIMES_REFUSED_RETRY_MS : RUNTIMES_RETRY_MS), ...(refused ? { refused } : {}), ...(unsupported ? { unsupported } : {}) });
       const key = readPrivateToken(networkInstallationKeyFile(this.home, current.id),
         (file) => `The installation key for ${current.id} isn't at ${file}.`);
       let answer;
@@ -966,11 +968,13 @@ export class NetworkInstallationStore {
         return "sent";
       }
       if (answer.status >= 400 && answer.status < 500) {
-        // Refused, as an account that needs a participant list refuses this call: never answered by sending one.
+        // Refused: never answered by sending a list. bad_names is the answer of an account that takes runtimes only with a
+        // participant list, so this call isn't supported there; any other refusal can be of these runtimes, or passing.
+        const code = errorCode(answer.body);
         const again = before?.refused === true && before.account === current.installationId;
-        failed(true);
+        failed(true, code === "bad_names");
         if (again) return "refused";
-        throw new NetworkBindingError(errorCode(answer.body) ?? "runtimes_refused", `The account refused the seat runtimes (${answer.status}); it's asked again in an hour.`, 502);
+        throw new NetworkBindingError(code ?? "runtimes_refused", `The account refused the seat runtimes (${answer.status}); it's asked again in an hour.`, 502);
       }
       failed(false);
       throw new NetworkBindingError("account_unavailable", `The account couldn't answer (${answer.status}). Try again.`, 503);

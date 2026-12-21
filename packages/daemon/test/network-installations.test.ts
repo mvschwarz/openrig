@@ -72,6 +72,8 @@ class FakeAccount {
   readonly runtimeOnly: Array<Record<string, unknown>> = [];
   /** An account that takes runtimes only with a participant list: a call without one is refused. */
   needsParticipants = false;
+  /** Another answer to a call without a participant list (a refusal of those runtimes, say), as it comes. */
+  runtimesAnswer: { status: number; body: unknown } | null = null;
   calls = 0;
   readonly inits: Array<{ redirect: string; signal: AbortSignal }> = [];
   /** Makes the next call fail the way fetch does on a redirect it won't follow. */
@@ -126,6 +128,7 @@ class FakeAccount {
       if (!("participants" in body)) {
         // Runtimes on their own: an account that needs a participant list refuses it; one that takes them changes no membership.
         this.runtimeOnly.push(body);
+        if (this.runtimesAnswer) return reply(this.runtimesAnswer.status, this.runtimesAnswer.body);
         if (this.needsParticipants) return reply(400, { error: "bad_names" });
         return reply(200, { runtimes: Object.keys(body.runtimes ?? {}).length });
       }
@@ -922,6 +925,32 @@ describe("each listed seat's runtime", () => {
     try {
       expect(await store.refreshRuntimes(bindings, enrolled(store))).toBe("refused");
     } finally { vi.useRealTimers(); }
+    expect(account.runtimeOnly).toHaveLength(2);
+    expect(account.runtimeOnly.at(-1)).toMatchObject({ runtimes: { "dev-a@lab": "pi" } });
+    expect(account.puts.length).toBe(puts);
+  });
+
+  it.each([
+    ["a refusal of those runtimes (400 bad_runtimes)", 400, { error: "bad_runtimes" }, "bad_runtimes"],
+    ["a refusal with no code (400)", 400, {}, "runtimes_refused"],
+    ["a rate limit (429)", 429, { error: "rate_limited" }, "rate_limited"],
+  ])("after %s, the same runtimes wait the hour, and changed ones go on the next round", async (_case, status, body, code) => {
+    const a = seat("dev", "a");
+    await enroll();
+    await connect("dev-a@lab");
+    const bindings = new NetworkBindingStore(db, home);
+    const puts = account.puts.length;
+    account.runtimesAnswer = { status, body };
+    const store = sameProcess();
+    setRuntime(a, "codex");
+    await expect(store.refreshRuntimes(bindings, enrolled(store))).rejects.toMatchObject({ code });
+    expect(await store.refreshRuntimes(bindings, enrolled(store))).toBe("unchanged");
+    expect(account.runtimeOnly).toHaveLength(1);
+    // Only bad_names says the account doesn't take runtimes on their own. Red before: every refusal held changed
+    // runtimes for the hour too.
+    account.runtimesAnswer = null;
+    setRuntime(a, "pi");
+    expect(await store.refreshRuntimes(bindings, enrolled(store))).toBe("sent");
     expect(account.runtimeOnly).toHaveLength(2);
     expect(account.runtimeOnly.at(-1)).toMatchObject({ runtimes: { "dev-a@lab": "pi" } });
     expect(account.puts.length).toBe(puts);
