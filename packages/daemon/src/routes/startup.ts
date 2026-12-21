@@ -200,13 +200,15 @@ function selectedRuntimeHome(c: Context, node: Node, snapshot: Snapshot, history
     uses };
 }
 
-/** The seat's canonical address in its current rig, the reference the seat lifecycle resolves to this seat alone. A name the
- *  seat last ran under can't stand in for it: that can be any name the seat was given, another rig's spelling included. */
+/** The seat's reference in its current rig, which the seat lifecycle resolves to this seat alone: its canonical address, or for
+ *  a seat with no pod, its logical id at its rig. A name the seat last ran under can't stand in for it: that can be any name
+ *  the seat was given, another rig's spelling included. Nor can a flat seat's derived terminal name, which the lifecycle
+ *  matches only against seats' latest session names. Which name a launch starts under is the launcher's, not this. */
 function seatRef(rig: RigWithRelations, node: Node) {
   const dot = node.logicalId.indexOf(".");
   return dot > 0 && dot < node.logicalId.length - 1
     ? deriveCanonicalSessionName(node.logicalId.slice(0, dot), node.logicalId.slice(dot + 1), rig.rig.name)
-    : deriveSessionName(rig.rig.name, node.logicalId);
+    : `${node.logicalId}@${rig.rig.name}`;
 }
 
 async function observeSeat(c: Context, rig: RigWithRelations, node: Node) {

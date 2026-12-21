@@ -167,6 +167,41 @@ describe("startup consent and effect boundary", () => {
     expect(resolved).toBe(node.id);
     expect(resolved).not.toBe(other.id);
   });
+  // A seat with no pod is found by its logical id at its rig (agent@selected). Its derived terminal name (r00-selected-agent)
+  // isn't a reference the lifecycle resolves to it: a reference with no rig matches only seats' latest session names.
+  describe("a seat with no pod is found by its logical id at its rig", () => {
+    function flatSeat(variant: "kept" | "taken") {
+      const rig = setup.rigRepo.createRig("selected");
+      const node = setup.rigRepo.addNode(rig.id, "agent", { runtime: "codex" });
+      if (variant === "kept") {
+        const kept = setup.sessionRegistry.registerSession(node.id, "r41-kept");
+        setup.sessionRegistry.updateStatus(kept.id, "exited");
+      } else {
+        const other = setup.rigRepo.addNode(setup.rigRepo.createRig("elsewhere").id, "worker", { runtime: "codex" });
+        setup.sessionRegistry.registerSession(other.id, "r00-selected-agent");
+      }
+      setup.tmuxAdapter.probeSession = vi.fn(async () => ({ state: "absent" as const }));
+      return { rig, node };
+    }
+    it.each([
+      ["fresh", "kept", "when it last ran under another name"],
+      ["fresh", "taken", "when another seat last ran under its derived terminal name"],
+      ["continue", "kept", "when it last ran under another name"],
+      ["continue", "taken", "when another seat last ran under its derived terminal name"],
+    ] as const)("%s, %s: %s", async (action, variant) => {
+      const { rig, node } = flatSeat(variant);
+      let resolved: string | null | undefined = null;
+      vi.spyOn(SeatLifecycleService.prototype, action === "fresh" ? "launchFresh" : "continueStartup").mockImplementation(async function (this: unknown, input: unknown) {
+        const ref = typeof input === "string" ? input : (input as { seatRef: string }).seatRef;
+        resolved = (this as { resolveSeat(ref: string): { nodeId?: string } }).resolveSeat(ref).nodeId;
+        return { ok: false, code: "launch_unavailable", message: "Stopped here by the test." } as never;
+      });
+      const response = await setup.app.request(`/api/startup/${rig.id}/agent`, { method: "POST",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action, revision: startupRevision(db, node) }) });
+      expect(response.status).toBe(409);
+      expect(resolved).toBe(node.id);
+    });
+  });
   // Another seat may take a stopped seat's kept name. Its terminal is then that seat's: the review says so, and nothing is
   // resumed, started fresh or probed there for this seat.
   it("reports a kept name another seat now runs under as a conflict, and starts nothing there", async () => {
