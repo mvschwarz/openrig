@@ -217,6 +217,27 @@ describe.skipIf(!hasTmux || process.platform === "win32")("runner conformance ch
       } finally { child.kill("SIGKILL"); spawnSync("tmux", ["-L", `openrig-runner-check-${child.pid}`, "kill-server"]); }
     }), 90_000);
 
+  // A read that fails now and succeeds next must not split the decisions: the agent is either signalled and its files
+  // removed, or left alone and its files kept, never left running with its records deleted.
+  it("a check stopped while an agent's identity reads inconsistently never leaves it running without its launch files", () => withShimmedPs(
+    // After the identifying read, every other start read fails.
+    (real, counter) => `#!/bin/sh\ncase "$*" in *lstart=*) n=$(cat '${counter}' 2>/dev/null || echo 0); echo $((n+1)) > '${counter}'; if [ "$n" -ge 1 ] && [ $((n%2)) -eq 1 ]; then exit 2; fi;; esac\nexec '${real}' "$@"\n`,
+    async (env, bin) => {
+      const runner = `${JSON.stringify(process.execPath)} ${JSON.stringify(join(__dirname, "fixtures/runner-conformance/minimal-acp-runner.mjs"))} --agent {agent} --break leave-agent`;
+      const child = spawn(process.execPath, [CHECK, "--runner", runner, "--name", "minimal", "--cases", "7c"], { stdio: "ignore", env });
+      try {
+        expect(await until(() => stubbornAgents(bin).length > 0, 30_000)).toBe(true);
+        await sleep(1500);
+        const exited = new Promise((resolve) => child.once("exit", resolve));
+        child.kill("SIGTERM");
+        await exited;
+        await sleep(500);
+        const running = stubbornAgents(bin).length > 0;
+        const kept = readdirSync(bin).some((name) => name.startsWith("runner-check-7c-"));
+        expect(running).toBe(kept);
+      } finally { child.kill("SIGKILL"); spawnSync("tmux", ["-L", `openrig-runner-check-${child.pid}`, "kill-server"]); }
+    }), 90_000);
+
   it("7c still counts an agent known to be gone as ended", async () => {
     const { report } = await check(["--cases", "7c"]);
     const result = report.results.find((r) => r.id === "7c")! as typeof report.results[number] & { unresolved?: string };

@@ -280,9 +280,11 @@ for (const signal of stopSignals) process.on(signal, () => {
     // A group is signalled only while its leader, the pane's process, still reads as leading it.
     const groups = panes.split("\n").map((line) => line.split(" ")).filter(([name]) => stubborn.some((h) => h.target === name)).map(([, pid]) => Number(pid))
       .filter((pid) => psRun(["-o", "pgid=", "-p", String(pid)]).stdout?.trim() === String(pid)).map((pid) => -pid);
-    const pids = stubborn.filter(agentRuns).map((h) => h.agentProcess.pid);
-    // An agent whose identity can't be read isn't confirmed ended, so its launch files are kept, as a finished 7c would keep them.
-    for (const h of stubborn) if (agentState(h) === "unknown") h.unresolved = true;
+    // Each agent is read once, and that one reading decides both whether it's signalled and whether its files are kept: one
+    // that can't be read isn't confirmed ended, so its launch files stay, as a finished 7c would keep them.
+    const states = stubborn.map((h) => [h, agentState(h)]);
+    const pids = states.filter(([, state]) => state === "running").map(([h]) => h.agentProcess.pid);
+    for (const [h, state] of states) if (state === "unknown") h.unresolved = true;
     for (const pid of [...groups, ...pids]) try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
   } catch { /* nothing learned here may keep the server from being ended */ }
   spawnSync("tmux", ["-L", socket, "kill-server"], { timeout: TMUX_STOP_MS });
