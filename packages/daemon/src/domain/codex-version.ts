@@ -169,6 +169,12 @@ function resolveSeatCodexArgv(query: CodexVersionQuery): {
   return { file: fullArgv[0]!, args: fullArgv.slice(1), cwd, env };
 }
 
+/** On POSIX the probe's command runs under this shell, which stays in the probe's process group after the command ends: it
+ *  reports the command's exit status on descriptor 3, then waits on its input until the probe ends the group. So the probe's
+ *  own child still holds the group's id whenever the probe signals it, and a background helper the command left in the group
+ *  ends with it (#5016). */
+const PROBE_GROUP_HOLDER = '"$@" </dev/null 3>&-; status=$?; printf \'%s\\n\' "$status" >&3; read -r held || :; exit "$status"';
+
 /**
  * Probe the Codex binary's version using the same binary, wrapper, PATH, CODEX_HOME, and cwd
  * resolution as the seat's launch (#5016).
@@ -195,8 +201,12 @@ export async function probeCodexVersion(query: CodexVersionQuery): Promise<Codex
   let posixPid: number | undefined;
   let timedOut = false;
   let closed = false;
+  // Whether the group's id may no longer be this probe's: set once the probe's own child is reaped (its `exit`), and by the
+  // probe's one signal, which ends that child. No signal goes after it.
+  let groupReleased = false;
   const killPosixGroup = () => {
-    if (platform === "win32" || posixPid === undefined) return;
+    if (platform === "win32" || posixPid === undefined || groupReleased) return;
+    groupReleased = true;
     try { process.kill(-posixPid, "SIGKILL"); } catch { /* already exited */ }
   };
   try {
@@ -255,14 +265,27 @@ export async function probeCodexVersion(query: CodexVersionQuery): Promise<Codex
         return;
       }
 
-      const child = spawn(file, args, {
+      const child = spawn("/bin/sh", ["-c", PROBE_GROUP_HOLDER, "sh", file, ...args], {
         env,
         cwd,
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: ["pipe", "pipe", "pipe", "pipe"],
         detached: true,
         windowsHide: true,
       });
       posixPid = child.pid;
+      child.once("exit", () => { groupReleased = true; });
+      // The command has ended when the holder reports its status: end the group now, while the holder still holds its id.
+      let exitStatus: number | undefined;
+      let statusText = "";
+      const statusPipe = child.stdio[3] as import("node:stream").Readable | null;
+      statusPipe?.setEncoding("utf8");
+      statusPipe?.on("data", (chunk: string) => {
+        statusText += chunk;
+        if (exitStatus !== undefined || !statusText.includes("\n")) return;
+        const parsed = Number.parseInt(statusText, 10);
+        exitStatus = Number.isInteger(parsed) ? parsed : -1;
+        killPosixGroup();
+      });
       let stdoutText = "";
       let stderrText = "";
       let outputBytes = 0;
@@ -289,19 +312,17 @@ export async function probeCodexVersion(query: CodexVersionQuery): Promise<Codex
       });
       child.once("close", (code, signal) => {
         closed = true;
-        // The probe's own process group ends with it, a normal finish included: a wrapper can print the version and exit
-        // while a background helper it started (its output sent elsewhere) stays in the group. This runs as the group's
-        // streams close, while a live helper still holds the group's id, so the signal reaches only this probe's group. A
-        // helper that left the group on purpose (its own session) isn't touched.
-        killPosixGroup();
+        groupReleased = true;
         if (timedOut) return;
-        if (code === 0 && signal === null) {
+        // The command's own exit status, as the holder reported it; the holder itself ends by the probe's signal.
+        const status = exitStatus ?? (signal === null ? code : null);
+        if (status === 0) {
           finishResolve(stdoutText);
           return;
         }
         const detail = [stderrText.trim(), stdoutText.trim()].filter(Boolean).join("\n");
         finishReject(new Error(
-          `codex --version failed (${signal ? `signal ${signal}` : `exit ${code}`})${detail ? `: ${detail}` : ""}`,
+          `codex --version failed (${status !== null ? `exit ${status}` : `signal ${signal}`})${detail ? `: ${detail}` : ""}`,
         ));
       });
     });

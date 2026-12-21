@@ -1634,6 +1634,39 @@ describe("mvschwarz/openrig#5052: review remediation regression tests", () => {
     expect(running).toBe(false);
   });
 
+  // Every signal the probe sends its process group goes while its own child still holds the group's id: with no helper left,
+  // or after the last one ended, nothing is sent to a group whose id could have been reused.
+  it.each([
+    ["no helper", 'exec "$@"'],
+    ["a helper that already ended", 'true </dev/null >/dev/null 2>&1 &\nwait\nexec "$@"'],
+  ] as const)("a POSIX version probe signals its group only while its own child still holds it, with %s", async (_case, body) => {
+    if (process.platform === "win32") return;
+    const binDir = nodePath.join(tmpDir, `probe-owned-${body.length}`);
+    fs.mkdirSync(binDir, { recursive: true });
+    writeFakeCodexBin(binDir, "0.178.0");
+    fs.writeFileSync(nodePath.join(binDir, "plain-wrapper"), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+    const searchPath = `${binDir}:${nodePath.dirname(process.execPath)}:/usr/bin:/bin`;
+    const realKill = process.kill.bind(process);
+    const held: boolean[] = [];
+    const spy = vi.spyOn(process, "kill").mockImplementation(((pid: number, signal?: string | number) => {
+      if (pid < 0) {
+        let alive = true;
+        try { realKill(-pid, 0); } catch { alive = false; }
+        held.push(alive);
+      }
+      return realKill(pid, signal);
+    }) as typeof process.kill);
+    try {
+      expect(await probeCodexVersion({ cwd: tmpDir, launchPath: searchPath, launchWrapper: ["plain-wrapper"], timeoutMs: 10_000 }))
+        .toEqual({ value: "0.178.0" });
+    } finally {
+      spy.mockRestore();
+    }
+    // Red before this change: the group was signalled after the probe's own child had exited and been reaped.
+    expect(held.length).toBeGreaterThan(0);
+    expect(held.every(Boolean)).toBe(true);
+  });
+
   // A relaunch of a running Codex keeps the last-known roots only of a part whose discovery couldn't be read, an empty or partial
   // answer included, and uses a part's current roots when it answered, so a deliberate change still takes effect. The
   // production discovery functions, wired as the daemon wires them; the rollback to 0.177.4 writes every root as --add-dir.
