@@ -497,16 +497,18 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
   let token = usableToken(deps, binding);
   // A seat on an account's network whose name breaks the network's rule is held there, as the connector's pass holds it: its
   // binding, connection and work are kept, and no new request goes out through it under its old address until its seat is
-  // renamed. The words are the pass's.
+  // renamed. The words are the pass's. A retry of a request it recorded before is answered from what was saved (below), without
+  // the hub; only what would reach the hub waits for the rename.
   let relisted = "";
+  let held: NetworkBindingError | undefined;
   if (binding.installationId) {
     const named = networkLocalOf(deps.db, binding.nodeId);
-    if (!named.ok) throw new NetworkBindingError("held", named.message, 409);
+    if (!named.ok) held = new NetworkBindingError("held", named.message, 409);
     // A seat renamed since its enrollment last listed it is listed again first, through the resync the connector's pass runs,
     // so its address moves on the same connection before this request goes out under it. When that can't be confirmed, the
     // request goes on as it would have, and its words add the rename, that the new listing wasn't confirmed, and the address
     // the binding still records. They say nothing of a send: whether this call sent anything is the result's own words.
-    if (named.local !== binding.participantName) {
+    else if (named.local !== binding.participantName) {
       const listed = deps.installations
         ? await deps.installations.resync(deps.bindings, binding.installationId)
           .catch((error: unknown) => ({ resynced: [] as string[], problems: [error instanceof Error ? error.message : String(error)] }))
@@ -554,6 +556,7 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
   try { existing = deps.db.prepare("SELECT * FROM network_requests WHERE local_qitem_id = ?").get(requestId) as RequestRow | undefined; }
   catch (error) { throw localFailure(error); }
   if (!existing) {
+    if (held) throw held;
     if (requesterLocal) {
       // Discovery precedes even the local receipt: old hubs may silently ignore unknown arguments.
       try {
@@ -718,6 +721,12 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
     }
     if (existing.settled_at) {
       return reply(existing, "unknown", `${requestId} was settled (${existing.outcome}) before the hub confirmed hub item ${hubId}, so nothing more is read for it. ${existing.last_error ?? ""}`.trim());
+    }
+    // Recorded, and not confirmed on the hub: whether the hub has it is unknown, and it waits while the seat is held.
+    if (held) {
+      return reply(existing, "unknown", `${requestId} is recorded here, and whether the hub has hub item ${hubId} is unknown. It isn't sent or read `
+        + `while this seat is held: ${held.message} Once it's renamed, the connector's next pass checks hub item ${hubId} and creates it under `
+        + `the same id if it's missing. Retry only with the same --id.`);
     }
   }
   const receipt = deps.db.prepare("SELECT * FROM network_requests WHERE local_qitem_id = ?").get(requestId) as RequestRow;

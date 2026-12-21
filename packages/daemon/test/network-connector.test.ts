@@ -4300,6 +4300,32 @@ describe("network connector", () => {
       expect(bindings.get(b.id)).toMatchObject({ state: "active", connectionId: CONNECTION, hubSeat: renamed });
     });
 
+    // A held seat's retry of a request it recorded before the hold is answered from what was saved, without the hub: a sent one
+    // says so, and one whose hub item wasn't confirmed says it waits for the rename, under the same id. Only a new request is
+    // refused in the held words. Red before: every retry got the held refusal, as if nothing had been sent.
+    it("a held seat's retry of an earlier request is answered from what was saved, not refused; a new request is still held", async () => {
+      const session = podSeat("dev", "bob");
+      const b = enrolled(session, IDS);
+      expect((await send(b.id, "req-sent")).state).toBe("sent");
+      await recordedOnly(b.id, "req-recorded");
+      // The owner renames the seat out of the network's rule: it's held.
+      db.prepare("UPDATE nodes SET logical_id = 'dev.research-helper' WHERE id = ?").run(b.nodeId);
+      db.prepare("UPDATE sessions SET session_name = 'dev-research-helper@lab' WHERE node_id = ?").run(b.nodeId);
+      const tokens = hub.tokens.length;
+      const creates = hub.creates;
+      expect(await send(b.id, "req-sent")).toMatchObject({ state: "sent", message: expect.stringContaining(`req-sent was already sent to ${PEER}`) });
+      const waiting = await send(b.id, "req-recorded");
+      expect(waiting.state).toBe("unknown");
+      expect(waiting.message).toContain("req-recorded is recorded here, and whether the hub has hub item");
+      expect(waiting.message).toContain("dev-research-helper@lab can't join the network: its member 'research-helper' has a dash.");
+      expect(waiting.message).toContain("Retry only with the same --id.");
+      expect(hub.tokens.length).toBe(tokens);
+      expect(hub.creates).toBe(creates);
+      expect(request("req-recorded")).toMatchObject({ hub_created_at: null, outcome: null });
+      await expect(send(b.id, "req-new")).rejects.toMatchObject({ code: "held", status: 409 });
+      expect(request("req-new")).toBeUndefined();
+    });
+
     // Where the enrollment's list can't be sent from here, a renamed seat's request still goes, under the address the account
     // still lists, and its words say so; the connector's next pass lists it again.
     it("a renamed seat whose list can't be sent again here still sends, under the address its binding records, and says so", async () => {
