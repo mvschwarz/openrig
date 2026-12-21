@@ -288,6 +288,10 @@ export interface NetworkMessages {
   messages: AgentMessage[]; next: string | null;
   /** The account answered a next this daemon can't pass on: whether older messages exist is unknown, never "there are none". */
   nextUnreadable?: true;
+  /** Some of this page's messages aren't in `messages`, and the history isn't whole even when `next` is null: one the account sent without
+   *  an id or time (unreadable), or more messages than were asked for (over_limit; the ones past the limit are left out). Distinct from an
+   *  older page: these were on this one. The readable ones are kept, as given. */
+  partial?: "unreadable" | "over_limit";
 }
 
 const MESSAGE_TEXT_MAX = 16_000;
@@ -305,8 +309,8 @@ export const messageSide = (raw: unknown): MessageSide => {
   return { name: short(s.name, 120), ...(display ? { display } : {}), ...(label ? { label } : {}), ...(seat ? { seat } : {}), ...(address ? { address } : {}), app: short(s.app, 40), kind: short(s.kind, 40),
     ...(person ? { person } : {}), ...(installation ? { installation } : {}), ...(s.former === true ? { former: true as const } : {}), ...(s.left === true ? { left: true as const } : {}) };
 };
-/** One message from the account's answer, only the fields this contract has, bounded; null for one without an id or time (its page is
- *  then unexpected, never read with that message missing). */
+/** One message from the account's answer, only the fields this contract has, bounded; null for one without an id or time (left out, and
+ *  its page marked partial: never given an id or time of its own). */
 function agentMessage(raw: unknown): AgentMessage | null {
   const m = (raw ?? {}) as Record<string, unknown>;
   const id = short(m.id, 120), at = short(m.at, 40);
@@ -843,8 +847,8 @@ export class NetworkInstallationStore {
    *  enrollment as unenroll's does; with one enrollment it may be left out. The account's no_such_agent reads as "none" only for a
    *  network that was named: on an unnamed read it's can't-tell (`available: false`, no_such_agent_unnamed), since the agent may be on
    *  another network than the one enrollment's. An account that doesn't offer the read (an older one answers 404), can't be reached in time, or
-   *  refuses the key answers `available: false` with why, never an error: there are just no messages to show. So does a page
-   *  it can't read whole (unexpected). */
+   *  refuses the key answers `available: false` with why, never an error: there are just no messages to show. A page with
+   *  messages it can't read keeps the readable ones and says it's partial. */
   async readMessages(ref: unknown, query: { connection?: unknown; before?: unknown; limit?: unknown }): Promise<NetworkMessages> {
     const connection = typeof query.connection === "string" ? query.connection : "";
     if (!CONNECTION_ID.test(connection)) throw new NetworkBindingError("invalid_connection", "Name the agent by its connection id (it starts with con).");
@@ -871,16 +875,16 @@ export class NetworkInstallationStore {
     if (answer.status === 200) {
       const body = (answer.body ?? {}) as { messages?: unknown; next?: unknown };
       if (!Array.isArray(body.messages)) return none("unexpected");
-      // A page is read whole or not at all: one message without an id or time leaves the page unexpected, never shown as the history with
-      // that message missing (an empty or last page would read as complete).
-      const messages = body.messages.slice(0, limit).map(agentMessage);
-      if (messages.some((m) => m === null)) return none("unexpected");
+      // The readable messages are kept; a page missing any (one without an id or time, or the ones past the limit asked for) is partial,
+      // never read as the whole history, even with no next (an empty or last page would read as complete).
+      const read = body.messages.slice(0, limit).map(agentMessage);
+      const messages = read.filter((m): m is AgentMessage => m !== null);
+      const partial = messages.length < read.length ? "unreadable" as const : body.messages.length > limit ? "over_limit" as const : null;
       // No next (null or absent): no older page. A next outside the bound: can't tell, never read as no older page.
       const next = typeof body.next === "string" && MESSAGES_CURSOR.test(body.next) ? body.next : null;
       const unreadable = next === null && body.next !== null && body.next !== undefined;
       return { enrollment: installation.id, network: installation.network, available: true, reason: null,
-        messages: messages as AgentMessage[],
-        next, ...(unreadable ? { nextUnreadable: true as const } : {}) };
+        messages, next, ...(unreadable ? { nextUnreadable: true as const } : {}), ...(partial ? { partial } : {}) };
     }
     // The account knows no such agent on the network named: read, and there are none. Unnamed, the agent may be on another network than
     // this enrollment's, so whether it has messages can't be told: never read as none.

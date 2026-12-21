@@ -2,7 +2,7 @@
 // never lowercased), the page keyed by it, the composer sending to it, the link back to the network's page by it, About's first row with Copy
 // reading "Copied" for 2 s, a card's line under the name, and Work's name with the address in its tooltip. A long address wraps or clips
 // inside its box; it never widens the page. Invented fixtures only.
-import { networkAgent } from "/web/places/agents/index.mjs";
+import agentsPlace, { networkAgent } from "/web/places/agents/index.mjs";
 import { cardTpl } from "/web/places/agents/views.mjs";
 import { table } from "/web/places/work/view.mjs";
 import { render } from "/web/shell/tpl.mjs";
@@ -12,23 +12,23 @@ const ADDR = "advisor-lead@kernel@Cloud1";
 const LONG = "research-and-planning-lead@a-rather-long-rig-name-for-testing@host-with-a-long-location-name-1234";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function ctxFor(agent, posts) {
+function ctxFor(agent, posts, { href, requests = [] } = {}) {
   const store = new Map();
   return { workspace: "Fixture", lead: "team-lead@team", cloud: { site: "https://openrig.example", net: "net0a1b2c" },
-    href: (r) => `/agents/${encodeURIComponent(r.agent ?? "")}${r.tab ? `?tab=${r.tab}` : ""}`,
+    href: href ?? ((r) => `/agents/${encodeURIComponent(r.agent ?? "")}${r.tab ? `?tab=${r.tab}` : ""}`),
     store: { get: (k, d) => (store.has(k) ? store.get(k) : d), set: (k, v) => store.set(k, v) },
     api: async (p, o = {}) => {
-      if (p.endsWith("/requests")) { if (o.method === "POST") { posts.push(p); return { ok: true, id: "qitem-20261220000000-0123456789abcdef" }; } return { requests: [] }; }
+      if (p.endsWith("/requests")) { if (o.method === "POST") { posts.push(p); return { ok: true, id: "qitem-20261220000000-0123456789abcdef" }; } return { requests }; }
       if (p.endsWith("/messages")) return { available: true, messages: [] };
       return { agents: [agent], network: { id: "net0a1b2c", name: "Fixture" } };
     } };
 }
 
 // The page opened by the agent's address (the link's net:<address>), as a person's link or address bar carries it.
-async function page(agent, tab, width = 900, key = agent.address) {
+async function page(agent, tab, width = 900, key = agent.address, o = {}) {
   const root = document.createElement("div"); root.style.width = `${width}px`; document.body.append(root);
   const ac = new AbortController(), posts = [];
-  await networkAgent(root, key, { tab }, ctxFor(agent, posts), ac.signal);
+  await networkAgent(root, key, { tab }, ctxFor(agent, posts, o), ac.signal);
   await sleep(30);
   return { root, posts, done: () => { ac.abort(); root.remove(); } };
 }
@@ -101,6 +101,35 @@ async function notFoundChecks() {
   ];
 }
 
+// Renamed while its Work or About tab is open (the same id): the page's roster follower runs on every tab, so the head's line, its tabs, Work's
+// links to its items and the way back all carry the new address. The page's list is re-read at most every 15 s, so the clock is moved on.
+async function renameChecks() {
+  const NEW = "advisor-lead@kernel@Node2", out = [];
+  const realNow = Date.now;
+  for (const tab of ["work", "about"]) {
+    const agent = { id: ID, address: ADDR, name: "Advisor", app: "openrig" };
+    const requests = [{ id: "qitem-20261220000000-0123456789abcdef", direction: "sent", state: "pending", at: "2026-12-20T00:00:00Z", summary: "Please review the plan." }];
+    const { root, done } = await page(agent, tab, 900, ADDR, { href: (r) => `/agents${agentsPlace.href(r)}`, requests });
+    try {
+      const named = (href, address) => !!href && decodeURIComponent(href).includes(`net:${address}`);
+      const before = [...root.querySelectorAll(".v2a-tabs [data-tab]")].every((t) => named(t.getAttribute("href"), ADDR));
+      agent.address = NEW;
+      let skew = 20_000; Date.now = () => realNow() + skew;
+      await sleep(2300);
+      skew = 0;
+      const tabs = [...root.querySelectorAll(".v2a-tabs [data-tab]")], back = root.querySelector("[data-network-agent-link]"), ref = root.querySelector("[data-net-ref]");
+      out.push(
+        { name: `${tab}: the tabs carried the address before the rename`, ok: before },
+        { name: `${tab}: renamed while open, the head's line shows the new address`, ok: root.querySelector("[data-agent-address]")?.textContent === NEW },
+        { name: `${tab}: renamed while open, every tab links by the new address`, ok: tabs.length === 3 && tabs.every((t) => named(t.getAttribute("href"), NEW)), detail: tabs.map((t) => t.getAttribute("href")).join(" ") },
+        { name: `${tab}: renamed while open, the way back names the new address`, ok: !!back && new URL(back.href).searchParams.get("agent") === NEW, detail: back?.href },
+        ...(tab === "work" ? [{ name: "work: renamed while open, its items link by the new address", ok: !!ref && named(ref.getAttribute("href"), NEW), detail: ref?.getAttribute("href") }] : []),
+      );
+    } finally { Date.now = realNow; done(); }
+  }
+  return out;
+}
+
 function cardChecks() {
   const box = document.createElement("div"); box.className = "or-agent-cards"; box.style.width = "260px"; document.body.append(box);
   const row = (id, address, name) => ({ id: `net:${id}`, address, name, app: "openrig", rig: "", pod: "", loc: "chat", kind: "idle", cls: "idle", words: "Idle", line: "",
@@ -131,5 +160,5 @@ function workChecks() {
   } finally { box.remove(); }
 }
 
-window.harness = { run: async () => [...(await headChecks()), ...(await aboutChecks()), ...(await longChecks()), ...(await notFoundChecks()), ...cardChecks(), ...workChecks()] };
+window.harness = { run: async () => [...(await headChecks()), ...(await aboutChecks()), ...(await longChecks()), ...(await notFoundChecks()), ...(await renameChecks()), ...cardChecks(), ...workChecks()] };
 window.harnessReady = true;

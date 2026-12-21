@@ -12,8 +12,9 @@ import { OPENRIG_HOME } from "../openrig-compat.js";
  *  enrollment as the other network routes do (its id here, its network's id or handle); with one enrollment it may be left
  *  out (the account's no_such_agent then reads as can't-tell, `available: false` with no_such_agent_unnamed, since only a named network's
  *  "no such agent" means none). Read-only, and never a delivery. Gated like the network writes, since it carries what agents said to each other.
- *  200 { enrollment, network, available, reason, messages: [{ id, at, from, to, text: { text, truncated }, thread? }], next, nextUnreadable? }
- *  (`next` and `before` are the account's opaque cursor; nextUnreadable: whether there are older messages can't be told):
+ *  200 { enrollment, network, available, reason, messages: [{ id, at, from, to, text: { text, truncated }, thread? }], next, nextUnreadable?, partial? }
+ *  (`next` and `before` are the account's opaque cursor; nextUnreadable: whether there are older messages can't be told; partial: some of
+ *  this page's messages couldn't be read and aren't listed, "unreadable" or "over_limit"):
  *  an account that doesn't offer the read, or can't answer, is `available: false` with why, never an error. */
 export function networkMessagesRoutes(opts?: { bearerToken?: string | null; home?: string; accountFetch?: AccountFetch; selfHostId?: () => string | null;
   accountTimeoutMs?: number }): Hono {

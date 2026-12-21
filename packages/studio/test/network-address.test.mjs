@@ -72,7 +72,7 @@ test("renamed while its page is open: the head's line, the page's key, its tabs 
     return { el, nodes };
   };
   const NEW = "advisor-lead@kernel@node2";
-  const links = { tabHref: (t) => `/agents/net:${NEW}?tab=${t}`, backHref: () => `https://site.example/account?view=agents&agent=${NEW}` };
+  const links = { tabHref: (t) => `/agents/net:${NEW}?tab=${t}`, refHref: (ref) => `/agents/net:${NEW}?ref=${ref}`, backHref: () => `https://site.example/account?view=agents&agent=${NEW}` };
   const { el, nodes } = pageOf();
   followAddress(el, NEW, links);
   assert.equal(nodes.line.textContent, NEW);
@@ -88,9 +88,14 @@ test("renamed while its page is open: the head's line, the page's key, its tabs 
   const same = pageOf();
   for (const bad of ["name-claude1@n-net7f3a9c", "", undefined]) followAddress(same.el, bad, links);
   assert.deepEqual([same.nodes.line.textContent, same.nodes.page.getAttribute("data-agent-page"), same.nodes.tabs[1].getAttribute("href")], [A, A, `/agents/net:${A}?tab=work`]);
-  // The page follows the roster by its id and relinks by the address the roster gives now.
+  // The page follows the roster by its id and relinks by the address the roster gives now, on every tab: the follower starts before
+  // About and Work return (in a real browser: test/browser/network-address.mjs renames the agent while each is open).
   const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
-  assert.match(src, /followAddress\(el, now\.address, \{ tabHref: \(t\) => ctx\.href\(\{ agent: `net:\$\{now\.address\}`, tab: t \}\),\s*backHref: \(\) => networkAgentLinkHref\(\{ network: netPage, seat: now\.address, section: tab \}\) \}\);/);
+  assert.match(src, /followAddress\(el, now\.address, \{ tabHref: \(t\) => ctx\.href\(\{ agent: `net:\$\{now\.address\}`, tab: t \}\),\s*refHref: \(ref\) => ctx\.href\(\{ agent: `net:\$\{now\.address\}`, tab: "conv", ref \}\),\s*backHref: \(\) => networkAgentLinkHref\(\{ network: netPage, seat: now\.address, section: tab \}\) \}\);/);
+  const view = src.slice(src.indexOf("export async function networkAgent("));
+  const starts = view.indexOf("headTimer = setTimeout(followHead, 2000)");
+  assert.ok(starts > 0 && starts < view.indexOf('if (tab === "about")') && starts < view.indexOf('if (tab === "work")'), "the roster follower starts before About and Work return");
+  assert.match(view, /<a href=\$\{ctx\.href\(\{ agent: "net:" \+ id, tab: "conv", ref: q\.id \}\)\} data-net-ref=\$\{q\.id\}>/, "Work's item links are relinked too");
 });
 
 test("the sidebar keeps the open agent's row marked for the visit once found, through a rename; unfound, it asks again", async () => {

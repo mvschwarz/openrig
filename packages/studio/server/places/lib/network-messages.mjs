@@ -44,7 +44,8 @@ function project(m) {
 
 /**
  * One network agent's direct messages, newest first. deps: net (the network module; connectionOf is read), get (Core's
- * GET, the host's daemon()). -> { available, messages: [{ id, at, from, to, fromAddress?, toAddress?, text, truncated? }], more?, moreUnknown? }. Anything that isn't a good read
+ * GET, the host's daemon()). -> { available, messages: [{ id, at, from, to, fromAddress?, toAddress?, text, truncated? }], more?, moreUnknown?, partial? }
+ * (partial: some of this page's messages couldn't be read, by Core or here, and aren't listed). Anything that isn't a good read
  * (no connection for the agent yet, no enrollment, an older account, Core or the account out of reach) is { available: false, messages: [], why },
  * why being Core's reason (READ_REASONS) or ours: the page says the messages couldn't be shown, never that there are none.
  * @param {{ net: any, get: (path: string) => Promise<{ status: number, body: any }> }} deps @param {string} agentId
@@ -74,9 +75,12 @@ export async function readNetworkMessages({ net, get }, agentId, { before = "", 
   try { r = await get(`/api/network/messages?${q}`); } catch { return none("unavailable"); }
   if (r?.status !== 200 || r.body?.available !== true || !Array.isArray(r.body?.messages)) return none(r?.status === 200 ? String(r.body?.reason ?? "") : "unavailable");
   const messages = r.body.messages.map(project).filter(Boolean);
+  // Some of the page's messages weren't read: Core says so (partial: one it couldn't read, or past the limit), or one Core sent can't be
+  // shown here. The readable ones are kept, and the page never reads as the whole history.
+  const partial = !!r.body.partial || messages.length < r.body.messages.length;
   // Older messages: a cursor (more), none (null or absent: the history is complete), or one that can't be read (Core's nextUnreadable, or
   // a next outside the bound): moreUnknown, never complete.
   const next = r.body.next, more = typeof next === "string" && CURSOR.test(next);
   const moreUnknown = !more && (r.body.nextUnreadable === true || (next !== null && next !== undefined));
-  return { available: true, messages, ...(more ? { more: true } : {}), ...(moreUnknown ? { moreUnknown: true } : {}) };
+  return { available: true, messages, ...(more ? { more: true } : {}), ...(moreUnknown ? { moreUnknown: true } : {}), ...(partial ? { partial: true } : {}) };
 }

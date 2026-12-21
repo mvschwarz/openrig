@@ -80,6 +80,60 @@ test("the cursor is opaque: an older page in any printable format is more; an un
   assert.match(toHtml(dmsLine({ available: true, messages: [{ id: "m" }], moreUnknown: true })), /data-dms-more-unknown>Showing the most recent messages between agents; older ones couldn(?:&#39;|')t be checked\.<\/p>/);
 });
 
+// A page read that left some messages out (Core couldn't read one, or got more than it asked for, or one can't be shown here) keeps the
+// readable ones and says some couldn't be read: never the whole history, and with none readable never "No messages between you yet.".
+// Each control reads what the page shows: the line above the thread, the thread's messages, and whether it may say there are none.
+const PARTIAL = /<p class="sub" data-dms-partial>Some messages between agents couldn(?:&#39;|')t be read, so they aren(?:&#39;|')t shown\.<\/p>/;
+const CANT_SHOW = /^<p class="sub" data-dms-unread>Messages between this agent and other agents can(?:&#39;|')t be shown right now\.<\/p>$/;
+const shown = async (over) => {
+  const dms = dmsOf(await readNetworkMessages({ net: netWith(), get: async () => coreAnswer(over) }, "agent-1"));
+  return { dms, line: toHtml(dmsLine(dms)), none: dmsAnsweredNone(dms), thread: threadEntries([], dms.messages).map((e) => e.q.dm.id) };
+};
+
+test("partial: mixed readable and unreadable messages show the readable ones and say some couldn't be read", async () => {
+  const mixed = await shown({ messages: [CORE_MESSAGES[0]], partial: "unreadable" });
+  assert.match(mixed.line, PARTIAL); assert.equal(mixed.none, false); assert.deepEqual(mixed.thread, ["msg-2"]);
+});
+
+test("partial: none readable says they can't be shown, never 'No messages between you yet.'", async () => {
+  const all = await shown({ messages: [], partial: "unreadable" });
+  assert.match(all.line, CANT_SHOW); assert.equal(all.none, false); assert.deepEqual(all.thread, []);
+});
+
+test("partial: a last page (no next) never reads as the whole history", async () => {
+  const last = await shown({ messages: [CORE_MESSAGES[0]], partial: "unreadable", next: null });
+  assert.match(last.line, PARTIAL); assert.doesNotMatch(last.line, /data-dms-more/); assert.equal(last.dms.more, undefined);
+});
+
+test("partial: with a valid next both lines show, the partial one first; with an unreadable next, the can't-tell line", async () => {
+  const more = await shown({ messages: [CORE_MESSAGES[0]], partial: "unreadable", next: "m1766131380000.7" });
+  assert.match(more.line, new RegExp(`${PARTIAL.source}<p class="sub" data-dms-more>`)); assert.equal(more.dms.more, true);
+  const unknown = await shown({ messages: [CORE_MESSAGES[0]], partial: "unreadable", next: null, nextUnreadable: true });
+  assert.match(unknown.line, new RegExp(`${PARTIAL.source}<p class="sub" data-dms-more-unknown>`));
+});
+
+test("partial: more messages than the limit (the ones past it left out) say some couldn't be read", async () => {
+  const over = await shown({ messages: CORE_MESSAGES, partial: "over_limit" });
+  assert.match(over.line, PARTIAL); assert.deepEqual(over.thread, ["msg-1", "msg-2"]);
+});
+
+test("partial: a message Studio can't show (no id, no time) is left out and the page is partial, never dropped silently", async () => {
+  const lost = await shown({ messages: [CORE_MESSAGES[0], { ...CORE_MESSAGES[1], id: "\u0001" }, { ...CORE_MESSAGES[1], at: "later" }] });
+  assert.equal(lost.dms.partial, true); assert.match(lost.line, PARTIAL); assert.deepEqual(lost.thread, ["msg-2"]);
+  const lostAll = await shown({ messages: [{ ...CORE_MESSAGES[1], at: "" }] });
+  assert.match(lostAll.line, CANT_SHOW); assert.equal(lostAll.none, false);
+});
+
+test("unchanged: a whole page has no line, and a valid empty page is the only 'No messages between you yet.'", async () => {
+  const whole = await shown({});
+  assert.equal(whole.dms.partial, undefined); assert.equal(whole.line, ""); assert.deepEqual(whole.thread, ["msg-1", "msg-2"]);
+  const empty = await shown({ messages: [] });
+  assert.equal(empty.line, ""); assert.equal(empty.none, true);
+  // The page's empty claim goes through dmsAnsweredNone.
+  const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
+  assert.match(src, /!dmsAnsweredNone\(r\.dms\) \? nothing : html`<p class="muted small">No messages between you yet\.<\/p>`/);
+});
+
 // Core passes a side's seat and address through with no grammar of its own; address.mjs decides. A flat seat (or a flat "address") shows
 // none; a valid address shows, whether the account sent it as the seat or as the address, the address first.
 test("a side's address: Studio's one rule over Core's seat and address; a flat seat shows none", async () => {

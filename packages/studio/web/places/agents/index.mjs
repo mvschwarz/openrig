@@ -1594,18 +1594,21 @@ export function sentAsLine(agent, sentAs, lead, network = "") {
   return here && here !== sentAs ? NWORDS.sentAsRenamed(agent, here, sentAs, network) : NWORDS.sentAs(agent, sentAs);
 }
 /**
- * A network agent renamed while its page is open: the head's address line, the page's key, its tabs and its way back to the network's page
- * follow its address now. Its thread, drafts and sends stay keyed by its id. Nothing changes for what isn't an address.
+ * A network agent renamed while its page is open: the head's address line, the page's key, its tabs, Work's links to its items and its way
+ * back to the network's page follow its address now. Its thread, drafts and sends stay keyed by its id. Nothing changes for what isn't an
+ * address.
  * @param {any} el the page @param {unknown} address its address now
- * @param {{ tabHref: (tab: string) => string, backHref: () => string }} links each tab's link, and the way back's ("" for none), by that address
+ * @param {{ tabHref: (tab: string) => string, refHref: (ref: string) => string, backHref: () => string }} links each tab's link, an item's
+ *   link, and the way back's ("" for none), by that address
  */
-export function followAddress(el, address, { tabHref, backHref }) {
+export function followAddress(el, address, { tabHref, refHref, backHref }) {
   if (typeof address !== "string" || !shownAddress(address)) return;
   const line = el.querySelector("[data-agent-address]"), page = el.querySelector("[data-agent-page]");
   if (line && line.textContent !== address) line.textContent = address;
   if (!page || page.getAttribute("data-agent-page") === address) return;
   page.setAttribute("data-agent-page", address);
   for (const t of el.querySelectorAll(".v2a-tabs [data-tab]")) t.setAttribute("href", tabHref(t.getAttribute("data-tab") ?? ""));
+  for (const r of el.querySelectorAll("[data-net-ref]")) r.setAttribute("href", refHref(r.getAttribute("data-net-ref") ?? ""));
   // An address the network page can't be opened by has no way back, never the old one (which may be another agent's now).
   const back = el.querySelector("[data-network-agent-link]"), href = back ? backHref() : "";
   if (back) { if (href) back.setAttribute("href", href); else back.remove(); }
@@ -1665,12 +1668,41 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   // The page names the agent by its address (data-agent-page; its state stays keyed by its id), and its head shows the address under the
   // title, muted monospace.
   render(html`<div class="agentview v2a" data-agent-page=${a.address ?? id}><header class="v2a-head"><div class="v2a-headtext">${crumbs}${title}${addressLine(a.address)}<p class="v2a-sub" data-subline>${sub.charAt(0).toUpperCase() + sub.slice(1)}</p>${html`<p class="v2a-note" role="status" data-stale ?hidden=${!stale}>${stale ? NWORDS.asOf(String(list.why), list.asOf ? hhmm(list.asOf) : "") : ""}</p>`}</div>${back ? html`<div class="v2a-actions">${trusted(back)}</div>` : nothing}</header><nav class="or-tabs v2a-tabs" aria-label=${PWORDS.tabs}>${netTabs}</nav><div id="nb" class="v2a-body"></div></div>`, mount(el));
+  // The page follows the roster while it's open, on every tab: the head's stale note and state chip ("Disconnected" stayed 80 s after the
+  // agent reconnected and answered) and, renamed, everything that names it by its address (followAddress). networkList is the page's
+  // shared read, re-read at most every 15 s, so this adds no extra load. Conversation also updates its own lines from the same read
+  // (onRoster).
+  let shownState = st.kind, onRoster = (/** @type {any} */ _now) => {};
+  const followRoster = async () => {
+    const l = await networkList(ctx); if (signal.aborted || l?.ok === false || (l?.why && l.stale !== true) || !Array.isArray(l?.agents)) return;
+    const staleNow = l.stale === true && !!l.why;
+    const notice = el.querySelector("[data-stale]");
+    if (notice) { notice.textContent = staleNow ? NWORDS.asOf(String(l.why), l.asOf ? hhmm(l.asOf) : "") : ""; notice.hidden = !staleNow; }
+    const now = l.agents.find((/** @type {any} */ x) => x.id === id);
+    onRoster(now); if (!now) return;
+    // Renamed while the page is open: the same agent (its id, so its thread, drafts and sends stay), shown and linked at its new address.
+    followAddress(el, now.address, { tabHref: (t) => ctx.href({ agent: `net:${now.address}`, tab: t }),
+      refHref: (ref) => ctx.href({ agent: `net:${now.address}`, tab: "conv", ref }),
+      backHref: () => networkAgentLinkHref({ network: netPage, seat: now.address, section: tab }) });
+    const ns = staleNow ? stateOf({ kind: "", seen: true, seenAt: l.asOf }) : stateOf({ kind: "", last: now.lastCallAt || null, checkedIn: now.checkedInAt || null, net: true, connection: now.connection ?? null, app: now.app ?? null });
+    if (ns.kind === shownState) return;
+    shownState = ns.kind;
+    const chip = el.querySelector("[data-net-state]");
+    // The header is drawn once (never re-rendered by lit afterwards), so its chip is updated in place.
+    if (chip) {
+      const dot = globalThis.document.createElement("span"); dot.className = `or-dot ${ns.cls}`; dot.setAttribute("aria-hidden", "true");
+      chip.replaceChildren(dot, globalThis.document.createTextNode(ns.words));
+      chip.setAttribute("data-net-state", ns.kind); chip.classList.toggle("ok", ns.cls === "working");
+    }
+  };
+  let headTimer; const followHead = async () => { if (signal.aborted) return; await followRoster().catch(() => {}); if (!signal.aborted) headTimer = setTimeout(followHead, 2000); };
+  headTimer = setTimeout(followHead, 2000); signal.addEventListener("abort", () => clearTimeout(headTimer), { once: true });
   const body = el.querySelector("#nb");
   if (tab === "about") { render(aboutTable(networkAboutRows(a, { network: networkName }), name), body); return; }
   if (tab === "work") {
     const rows = netReadOf(reqs).rows ? (reqs.requests ?? []).filter((q) => q.direction === "sent") : [];
     render(html`<div class="pad"><div class="card tblw"><table class="tbl qtbl"><thead><tr><th>Item</th><th>State</th><th class="hide-p">Sent</th></tr></thead><tbody>${
-      rows.length ? rows.map((q) => html`<tr><td><a href=${ctx.href({ agent: "net:" + id, tab: "conv", ref: q.id })}>${netWorkTitle(q)}</a>${q.addressOnly === true ? html` <span class="muted">· matched by address only</span>` : nothing}</td><td><span class="chip">${workState(q, a.app)}</span></td><td class="hide-p muted">${q.at ? when(q.at) : ""}</td></tr>`)
+      rows.length ? rows.map((q) => html`<tr><td><a href=${ctx.href({ agent: "net:" + id, tab: "conv", ref: q.id })} data-net-ref=${q.id}>${netWorkTitle(q)}</a>${q.addressOnly === true ? html` <span class="muted">· matched by address only</span>` : nothing}</td><td><span class="chip">${workState(q, a.app)}</span></td><td class="hide-p muted">${q.at ? when(q.at) : ""}</td></tr>`)
         : html`<tr><td colspan="3" class="muted">${reqs.ok === false || reqs.why ? reqs.why : `You haven't sent ${name} anything yet.`}</td></tr>`}</tbody></table></div><p class="sub" style="margin-top:8px">What you've sent ${name}</p>${reqs.bounded ? html`<p class="sub">Showing the most recent messages; there are more.</p>` : nothing}</div>`, body);
     return;
   }
@@ -1853,32 +1885,9 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   };
   lastReqs = reqs; redrawDms = (d) => draw({ ...lastReqs, dms: d }, { settles: false });
   await draw({ ...reqs, dms: dmsNow }); if (signal.aborted) return;
-  // The header's state and the not-connected line follow the roster while the page is open ("Disconnected" stayed 80 s after
-  // the agent reconnected and answered). networkList is the page's shared read, re-read at most every 15 s, so this adds no extra load.
-  let shownState = st.kind;
-  const followRoster = async () => {
-    const l = await networkList(ctx); if (signal.aborted || l?.ok === false || (l?.why && l.stale !== true) || !Array.isArray(l?.agents)) return;
-    const staleNow = l.stale === true && !!l.why;
-    const notice = el.querySelector("[data-stale]");
-    if (notice) { notice.textContent = staleNow ? NWORDS.asOf(String(l.why), l.asOf ? hhmm(l.asOf) : "") : ""; notice.hidden = !staleNow; }
-    updateReadNotice();
-    const now = l.agents.find((/** @type {any} */ x) => x.id === id); if (!now) return;
-    // Renamed while the page is open: the same agent (its id, so its thread, drafts and sends stay), shown and linked at its new address.
-    followAddress(el, now.address, { tabHref: (t) => ctx.href({ agent: `net:${now.address}`, tab: t }),
-      backHref: () => networkAgentLinkHref({ network: netPage, seat: now.address, section: tab }) });
-    const ns = staleNow ? stateOf({ kind: "", seen: true, seenAt: l.asOf }) : stateOf({ kind: "", last: now.lastCallAt || null, checkedIn: now.checkedInAt || null, net: true, connection: now.connection ?? null, app: now.app ?? null });
-    const conn = el.querySelector("#nconn"); if (conn) conn.textContent = offlineLine(now, name);
-    if (ns.kind === shownState) return;
-    shownState = ns.kind;
-    const chip = el.querySelector("[data-net-state]");
-    // The header is drawn once (never re-rendered by lit afterwards), so its chip is updated in place.
-    if (chip) {
-      const dot = globalThis.document.createElement("span"); dot.className = `or-dot ${ns.cls}`; dot.setAttribute("aria-hidden", "true");
-      chip.replaceChildren(dot, globalThis.document.createTextNode(ns.words));
-      chip.setAttribute("data-net-state", ns.kind); chip.classList.toggle("ok", ns.cls === "working");
-    }
-  };
+  // Its own lines follow the page's roster read (followRoster, above): the read notice, and the not-connected line.
+  onRoster = (now) => { updateReadNotice(); const conn = el.querySelector("#nconn"); if (now && conn) conn.textContent = offlineLine(now, name); };
   // The requests every 2 s; the messages, from the same poll, only when NET_DMS_MS has passed and none is in flight (never awaited here).
-  let timer; const poll = async () => { if (signal.aborted) return; await refresh(); if (!signal.aborted) void dms.tick(); await followRoster().catch(() => {}); if (!signal.aborted) timer = setTimeout(poll, 2000); };
+  let timer; const poll = async () => { if (signal.aborted) return; await refresh(); if (!signal.aborted) void dms.tick(); if (!signal.aborted) timer = setTimeout(poll, 2000); };
   timer = setTimeout(poll, 2000); signal.addEventListener("abort", () => clearTimeout(timer), {once: true});
 }

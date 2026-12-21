@@ -30,8 +30,8 @@ class FakeAccount {
   mode: "ok" | "older" | "no_such_agent" | "not_enrolled" | "ended" | "down" | "stall" | "garbled" = "ok";
   /** The `next` a good page answers with, when set (the account's cursor format is its own). */
   next: unknown = undefined;
-  /** The messages a good page answers with, when set. */
-  page: unknown[] | undefined = undefined;
+  /** The messages a good page answers with, when set (anything, as the account might send it). */
+  page: unknown = undefined;
   readonly fetch: AccountFetch = async (url, init) => {
     const u = new URL(url);
     const reply = (status: number, json: unknown) => ({ status, json: async () => json });
@@ -128,33 +128,59 @@ describe("an agent's direct messages, through the enrolled account", () => {
     expect(first.data.next).toBe("m1766131380000.7");
     await read({ connection: AGENT, limit: "1", before: first.data.next });
     expect(account.reads[1].url.searchParams.get("before")).toBe("m1766131380000.7");
-    // A page with messages Core can't read (no id, no time) is unexpected: never shown with them missing.
+    // A page with messages Core can't read (no id, no time): the readable one is kept, and the page says it's partial.
     account.mode = "garbled";
     const garbled = await read({ connection: AGENT });
-    expect(garbled.data).toMatchObject({ available: false, reason: "unexpected", messages: [], next: null });
+    expect(garbled.data).toMatchObject({ available: true, reason: null, next: null, nextUnreadable: true, partial: "unreadable" });
+    expect(garbled.data.messages.map((m: any) => m.id)).toEqual(["msg-2"]);
   });
 
-  it("reads a page whole or not at all: one message without an id or time is unexpected, never a shorter or empty history", async () => {
+  // A page with messages Core can't read keeps the readable ones and is marked partial: never the whole history, nor an empty one.
+  const page = async (messages: unknown, next: unknown = null, limit = "20") => {
+    account.page = messages; account.next = next;
+    return (await read({ connection: AGENT, limit })).data;
+  };
+
+  it("partial: mixed readable and unreadable messages keep the readable ones, never given an id or time", async () => {
     await enroll();
-    // Red before: these read as available, with the bad message left out and next null, so the page passed for the whole history
-    // (all of it bad: "no messages").
     for (const bad of [{ at: "2026-12-19T08:00:00Z" }, { id: "x" }, { id: "y", at: "not a time" }, null]) {
-      for (const page of [[bad], [MESSAGES[0], bad]]) {
-        account.page = page;
-        const r = await read({ connection: AGENT });
-        expect(r.data, JSON.stringify(page)).toMatchObject({ available: false, reason: "unexpected", messages: [], next: null });
-        expect(r.data.nextUnreadable).toBeUndefined();
-      }
+      const mixed = await page([MESSAGES[0], bad, MESSAGES[1]]);
+      expect(mixed, JSON.stringify(bad)).toMatchObject({ available: true, reason: null, partial: "unreadable" });
+      expect(mixed.messages.map((m: any) => m.id)).toEqual(["msg-2", "msg-1"]);
     }
-    // An empty page with no older one is read, and empty: the agent has no messages.
-    account.page = [];
-    const empty = await read({ connection: AGENT });
-    expect(empty.data).toMatchObject({ available: true, reason: null, messages: [], next: null });
-    expect(empty.data.nextUnreadable).toBeUndefined();
-    // A good page keeps every message, and its next.
-    account.page = MESSAGES; account.next = "m1766131380000.7";
-    const whole = await read({ connection: AGENT });
-    expect([whole.data.available, whole.data.messages.map((m: any) => m.id), whole.data.next]).toEqual([true, ["msg-2", "msg-1"], "m1766131380000.7"]);
+  });
+
+  it("partial: none readable is read and partial, never 'no messages' or unexpected", async () => {
+    await enroll();
+    expect(await page([{ id: "x" }, { at: "2026-12-19T08:00:00Z" }])).toMatchObject({ available: true, reason: null, messages: [], next: null, partial: "unreadable" });
+  });
+
+  it("partial: a last page (next null) stays partial, never complete", async () => {
+    await enroll();
+    const last = await page([MESSAGES[0], { id: "x" }], null);
+    expect([last.next, last.nextUnreadable, last.partial]).toEqual([null, undefined, "unreadable"]);
+  });
+
+  it("partial: a valid next stays the account's own; an unreadable one is can't-tell", async () => {
+    await enroll();
+    expect(await page([MESSAGES[0], { id: "x" }], "m1766131380000.7")).toMatchObject({ next: "m1766131380000.7", partial: "unreadable" });
+    const lost = await page([MESSAGES[0], { id: "x" }], "has space");
+    expect([lost.next, lost.nextUnreadable, lost.partial]).toEqual([null, true, "unreadable"]);
+  });
+
+  it("partial: more messages than the limit keep the first ones and mark the page over_limit; exactly the limit is whole", async () => {
+    await enroll();
+    const over = await page([...MESSAGES, { ...MESSAGES[1], id: "msg-0" }], null, "2");
+    expect([over.messages.map((m: any) => m.id), over.next, over.partial]).toEqual([["msg-2", "msg-1"], null, "over_limit"]);
+    expect((await page(MESSAGES, null, "2")).partial).toBeUndefined();
+  });
+
+  it("unchanged: a valid empty page is read and empty; an answer that isn't a page is unexpected", async () => {
+    await enroll();
+    const empty = await page([]);
+    expect(empty).toMatchObject({ available: true, reason: null, messages: [], next: null });
+    expect([empty.partial, empty.nextUnreadable]).toEqual([undefined, undefined]);
+    expect(await page({ not: "a list" })).toMatchObject({ available: false, reason: "unexpected", messages: [] });
   });
 
   it("treats the cursor as opaque: any printable one round-trips unchanged; an unreadable next is can't-tell, never complete", async () => {
