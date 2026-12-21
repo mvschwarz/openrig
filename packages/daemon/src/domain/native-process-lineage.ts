@@ -453,7 +453,8 @@ const CLAUDE_EXACT_SWITCH_FLAGS: ReadonlySet<string> = new Set([
   "--restricted", "--safe-mode", "--strict-mcp-config", "--tmux",
 ]);
 
-function claudeExactOptionEnd(args: string[], index: number): number | null | undefined {
+/** Shared exact-argv option boundaries; required values remain opaque even when they look like options. */
+export function claudeExactOptionEnd(args: string[], index: number): number | null | undefined {
   const arg = args[index]!, flag = arg.split("=", 1)[0]!;
   if (CLAUDE_EXACT_SWITCH_FLAGS.has(arg)) return index;
   const arity = CLAUDE_EXACT_VALUE_FLAGS.get(flag);

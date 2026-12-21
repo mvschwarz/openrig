@@ -45,6 +45,7 @@ const RECOVERY = `env CLAUDE_CONFIG_DIR='/home/u/.claude-seat' '${CLAUDE}' --res
 type Shape = "shell_backed" | "direct_native";
 
 interface WorldOptions {
+  openrigMcpOptOut?: true;
   statusLineDecision?: StatusLineDecision | null;
   appliedLaunch?: ReturnType<typeof observeClaudePermission>;
   shape?: Shape;
@@ -237,7 +238,8 @@ function world(options: WorldOptions = {}) {
   let paneChecked = false;
   let remainOnExit: string | null = options.remainOnExit ?? null;
   const calls: string[] = [];
-  const builds: Array<{ args: readonly string[]; liveArgs?: readonly string[]; resumeToken: string; executable: string; configDir: string | null | undefined; cwd?: string }> = [];
+  const builds: Array<{ args: readonly string[]; liveArgs?: readonly string[]; resumeToken: string; executable: string; configDir: string | null | undefined; cwd?: string;
+    openrigMcpOptOut?: true; claudeMcp?: "none" }> = [];
   /** The occupant generation each launch step was given (the replacement's OPENRIG_OCCUPANT_GENERATION). */
   const launchGenerations: Array<[string, string | undefined]> = [];
 
@@ -369,7 +371,7 @@ function world(options: WorldOptions = {}) {
         rows = rows.map((row) => row.pid === verifiedPid ? { ...row, startedAt: LATER } : row);
       }
       if (options.changesBeforeStop === "terminal") terminal = { ...terminal, sessionId: "$7" };
-      builds.push({ ...opts, ...(binding.cwd !== "/work" ? { cwd: binding.cwd } : {}) });
+      builds.push({ ...opts, ...(binding.cwd !== "/work" ? { cwd: binding.cwd } : {}), ...(binding.claudeMcp ? { claudeMcp: binding.claudeMcp } : {}) });
       launchGenerations.push(["build", binding.launchGeneration]);
       return { ok: true as const, command: `exec ${opts.executable} ${opts.args.join(" ")} --resume ${opts.resumeToken}`, core: "core", posix: true, warnings: [],
         ...(options.statusLineDecision === undefined ? {} : { statusLineDecision: options.statusLineDecision }),
@@ -398,7 +400,8 @@ function world(options: WorldOptions = {}) {
   const io: Partial<ClaudeRestartIo> = {
     readProcess: async (pid) => ({ cwd: pid === 100 && shape === "shell_backed" ? options.cwd?.shell ?? "/work" : options.cwd?.claude ?? "/work", exe: options.runningFile ?? CLAUDE, env: {} }),
     readConfigDir: async (pid) => (siblingReads.push(`configDir ${pid}`), pid === 600 ? "/home/u/.claude-seat" : undefined),
-    captureLaunch: async () => ({ args: [...runningOptions], configDir: options.noConfigDir ? null : "/home/u/.claude-seat", warnings: [], dropped: [] }),
+    captureLaunch: async () => ({ args: [...runningOptions], configDir: options.noConfigDir ? null : "/home/u/.claude-seat", warnings: [], dropped: [],
+      ...(options.openrigMcpOptOut ? { openrigMcpOptOut: true as const } : {}) }),
     resolveLauncher: async (input) => {
       launcherInputs.push(input);
       if (options.realLauncher) {
@@ -522,6 +525,13 @@ describe("rig seat restart --keep-conversation, Claude: the plan", () => {
     expect(w.builds).toEqual([]);
     expect(w.events()).toEqual([]);
     expect(w.db.prepare("SELECT * FROM sessions").all()).toEqual(before);
+  });
+
+  it("carries the current seat MCP choice and captured OpenRig ownership into the restart launch", async () => {
+    const w = world({ openrigMcpOptOut: true });
+    new RigRepository(w.db).setNodeClaudeMcp(w.node.id, "none");
+    expect(await planThenRun(w)).toMatchObject({ outcome: "restarted" });
+    expect(w.builds[0]).toMatchObject({ openrigMcpOptOut: true, claudeMcp: "none" });
   });
 
   it("names a saved model that differs from the running one, and doesn't apply it", async () => {

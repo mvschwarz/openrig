@@ -3,7 +3,8 @@ import { readFileSync } from "node:fs";
 import type Database from "better-sqlite3";
 import { z } from "zod";
 import type { ProjectionEntry } from "./projection-planner.js";
-import { claudeMcpArgs, type ClaudeMcp } from "./claude-mcp.js";
+import { claudeMcpArgs, EMPTY_CLAUDE_MCP_CONFIG, type ClaudeMcp } from "./claude-mcp.js";
+import { claudeExactOptionEnd } from "./native-process-lineage.js";
 
 /** A profile selects this resource once, with runtime: "*". Native-only resources remain independent. */
 export const ROLE_MCP_RESOURCE = "mcp_servers";
@@ -91,16 +92,25 @@ export function compileRoleMcp(input: { text: string; resourceId: string; runtim
 }
 
 /** Refresh only reserved role maps in captured Claude arguments. Native files and unrelated inline servers stay intact. */
-export function reconcileClaudeRoleMcp(args: string[], current: string[], optOut?: ClaudeMcp): string[] {
+export function reconcileClaudeRoleMcp(args: string[], current: string[], optOut?: ClaudeMcp, previousOpenrigOptOut?: true): string[] {
   const kept: string[] = [], configs: string[] = [];
+  let positional: string[] = [];
   for (let at = 0; at < args.length; at++) {
     const arg = args[at]!;
-    if (optOut && (arg === "--strict-mcp-config" || arg.startsWith("--strict-mcp-config="))) continue;
-    if (arg !== "--mcp-config" && !arg.startsWith("--mcp-config=")) { kept.push(arg); continue; }
+    if (arg === "--") { positional = args.slice(at); break; }
+    if ((optOut || previousOpenrigOptOut) && (arg === "--strict-mcp-config" || arg.startsWith("--strict-mcp-config="))) continue;
+    if (arg !== "--mcp-config" && !arg.startsWith("--mcp-config=")) {
+      const end = claudeExactOptionEnd(args, at);
+      if (end === null) { kept.push(...args.slice(at)); break; }
+      if (end === undefined) kept.push(arg);
+      else { kept.push(...args.slice(at, end + 1)); at = end; }
+      continue;
+    }
     const values = arg === "--mcp-config" ? [] : [arg.slice("--mcp-config=".length)];
     while (at + 1 < args.length && !args[at + 1]!.startsWith("-")) values.push(args[++at]!);
     if (optOut) continue;
     for (const value of values) {
+      if (previousOpenrigOptOut && value === EMPTY_CLAUDE_MCP_CONFIG) continue;
       let parsed: unknown;
       try { parsed = JSON.parse(value); } catch { configs.push(value); continue; }
       const map = z.object({ mcpServers: z.record(z.string(), z.unknown()) }).passthrough().safeParse(parsed);
@@ -110,9 +120,9 @@ export function reconcileClaudeRoleMcp(args: string[], current: string[], optOut
       else if (Object.keys(servers).length || Object.keys(map.data).length > 1) configs.push(JSON.stringify({ ...map.data, mcpServers: servers }));
     }
   }
-  if (optOut) return [...kept, ...claudeMcpArgs(optOut)];
+  if (optOut) return [...kept, ...claudeMcpArgs(optOut), ...positional];
   configs.push(...current.slice(1));
-  return [...kept, ...(configs.length ? ["--mcp-config", ...configs] : [])];
+  return [...kept, ...(configs.length ? ["--mcp-config", ...configs] : []), ...positional];
 }
 
 /** Ordinary launches read the saved selection; a staged switch supplies its target selection without persisting it. */

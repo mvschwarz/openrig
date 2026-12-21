@@ -2814,6 +2814,7 @@ export class SeatLifecycleService {
     let applied: NodeBinding;
     try {
       applied = new NativePermissionStore(this.db).apply({ ...binding, cwd: node.cwd ?? ".",
+        claudeMcp: node.claudeMcp ?? undefined,
         ...(node.launchWrapper?.length ? { launchWrapper: node.launchWrapper } : {}) }, "claude-code");
     } catch (error) {
       return { ok: false, code: "permission_selection_refused", message: `Permission selection: ${(error as Error).message}` };

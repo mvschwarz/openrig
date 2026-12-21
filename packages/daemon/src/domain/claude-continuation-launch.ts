@@ -6,9 +6,12 @@ import { readNativeProcessLaunch } from "./native-process-arguments.js";
 import type { ClaudeAutoMode } from "./claude-auto-mode.js";
 import { lastClaudeSettingsEntry, ownClaudeSettings, type ClaudeSettingsSeat } from "../adapters/claude-settings-transport.js";
 import { shellWords } from "../adapters/shell-quote.js";
+import { CLAUDE_MCP_OPTOUT_ENV } from "./claude-mcp.js";
 
 /** Transient argv/config selector only; no general environment values or positional startup input. */
 export interface ClaudeContinuationLaunch { args?: string[]; configDir?: string | null; warnings: string[];
+  /** The captured process was launched with OpenRig's own MCP opt-out marker. Absent means unknown ownership. */
+  openrigMcpOptOut?: true;
   /** What the running launch had that isn't carried: each unmapped option by name (never its value), and "positional
    *  startup input" for a prompt. */
   dropped?: string[] }
@@ -58,7 +61,8 @@ export async function captureClaudeContinuation(pid: number, executable: string,
     if (!stdout.includes("--settings") || !stdout.includes("--resume")) throw new Error("unmapped help");
     const mapped = continuationArguments(launch.argv, stdout);
     if (mapped.args.some(a => a === "--settings" || a.startsWith("--settings="))) warnings.push("Custom --settings is retained; its credential precedence is not verified by this switch. Check Claude /status for the active billing source.");
-    return { ...mapped, configDir, warnings: [...warnings, "Kept mapped running Claude options (including settings/model); the startup prompt is not replayed.", ...mapped.warnings] };
+    return { ...mapped, configDir, ...(launch.env[CLAUDE_MCP_OPTOUT_ENV] === "1" ? { openrigMcpOptOut: true as const } : {}),
+      warnings: [...warnings, "Kept mapped running Claude options (including settings/model); the startup prompt is not replayed.", ...mapped.warnings] };
   } catch { return { configDir, warnings: [...warnings, "The running Claude options could not be mapped from its help; using the seat's ordinary arguments."] }; }
 }
 
