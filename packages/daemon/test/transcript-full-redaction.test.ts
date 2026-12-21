@@ -252,6 +252,27 @@ describe("transcript redaction masks more credential shapes", () => {
     }
   });
 
+  it("masks a URL password when the username holds an unencoded '@'", () => {
+    // The username may itself contain an unencoded '@' (non-conformant, but seen in the wild). The
+    // user part now runs to the ':', so the whole credential, username and password, is masked.
+    const masked: Array<[string, string]> = [
+      ["postgres://alice@example.com:hunter2@db:5432/main", "postgres://[REDACTED]@db:5432/main"],
+      ["https://alice@corp.com:s3cret@host/db", "https://[REDACTED]@host/db"],
+      ["redis://user@h:p@w0rd@cache.internal:6379/0", "redis://[REDACTED]@cache.internal:6379/0"],
+      ["mongodb+srv://u@tenant:pw@cluster0.example.net/db", "mongodb+srv://[REDACTED]@cluster0.example.net/db"],
+      ["postgres://a@b:c@d@host/main", "postgres://[REDACTED]@host/main"], // '@' in both the username and the password
+    ];
+    for (const [text, out] of masked) {
+      expect(redactTranscriptContent(text), text).toBe(out);
+      expect(hasTranscriptSecret(text), text).toBe(true);
+    }
+    // Controls: a URL with no password is not masked, even when the username holds an '@' or an '@' sits in the path.
+    for (const id of ["https://u:p/x@host/path", "https://alice@example.com/path", "postgres://user@db:5432/main"]) {
+      expect(redactTranscriptContent(id), id).toBe(id);
+      expect(hasTranscriptSecret(id), id).toBe(false);
+    }
+  });
+
   it("stays linear on a long scheme-shaped run with no credential, and on a long authority with many '@'", () => {
     const noCred = "a".repeat(200_000) + "://" + "b".repeat(200_000);
     let started = performance.now();
@@ -263,6 +284,13 @@ describe("transcript redaction masks more credential shapes", () => {
     const out = redactTranscriptContent(manyAt);
     expect(out).toBe("postgres://[REDACTED]@host/x");
     expect(performance.now() - started).toBeLessThan(200);
+    // Worst case for the user class now that it accepts '@': a long '@'-filled authority with no ':'
+    // forces the user class to consume the whole run and then fail; it must stay linear. The bound is
+    // generous so a slow or loaded CI runner does not flag a non-fault.
+    const longUser = "http://" + "a@".repeat(100_000) + "/x";
+    started = performance.now();
+    expect(redactTranscriptContent(longUser)).toBe(longUser);
+    expect(performance.now() - started).toBeLessThan(1_000);
   });
 });
 
