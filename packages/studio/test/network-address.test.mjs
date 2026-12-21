@@ -1,0 +1,153 @@
+// A network agent's address, pod-seat@rig@location (advisor-lead@kernel@cloud1, name-claude1@chats@claude), everywhere Studio shows a
+// network agent, matching the network web app: the page's link, the head's line, About's first row with Copy, a card's line, Work's
+// tooltip and drawer, Needs you's From line, People's chip tooltip. Byte-exact, never lowercased; the flat <slug>@n-<id> never shown.
+// Underneath, Studio keys the agent by its join-issued connection (an opaque id), so a rename keeps its page state.
+// This machine's own seats keep their names. Invented fixtures only.
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { NETWORK_ADDRESS, shownAddress, ADDRESS_WORDS, COPIED_MS } from "../web/places/agents/address.mjs";
+import { addressLine, cardAddress, addressAfter, nameWithAddress, addressField, copyAddress } from "../web/places/agents/address-view.mjs";
+import { personCard, peopleOf } from "../web/places/people/index.mjs";
+import { netFromHtml, netFromWords } from "../web/places/work/view.mjs";
+import agentsPlace, { networkAboutRows, networkList, netHref, netRowKey, netAgentOf, netAddressKey } from "../web/places/agents/index.mjs";
+import { buildModel } from "../web/places/agents/locations.mjs";
+import { cardTpl } from "../web/places/agents/views.mjs";
+import { projectNetworkAgents } from "../server/host.mjs";
+import { toHtml } from "./browser/tpl-string.mjs";
+
+const A = "advisor-lead@kernel@cloud1", CHAT = "name-claude1@chats@claude", CAPS = "tester-lead@workshop@HostSeven";
+
+test("the address rule: three parts, four with a network id, or the two-part pod-seat@rig; never the flat <slug>@n-<id>", () => {
+  for (const a of [A, CHAT, CAPS, "dev-coder@claudecode", `${A}@net0b1c2d`]) assert.equal(shownAddress(a), a, a);
+  // Red before: name-claude1@n-net7f3a9c passed the roster rule as a two-part pod-seat@rig.
+  for (const a of ["name-claude1@n-net7f3a9c", "lead@n-cus-aaaaaaaa01", "advisor-lead", "person:owner", "", null, 7]) assert.equal(shownAddress(a), "", String(a));
+  assert.ok(!NETWORK_ADDRESS.test("name-claude1@n-net7f3a9c"), "the old flat seat is never an address");
+  assert.equal(shownAddress(CAPS), CAPS, "byte-exact: a location's capitals are kept, never lowercased");
+});
+
+test("the address words are final: Address, Copy, Copied (for 2 s)", () => {
+  assert.deepEqual({ ...ADDRESS_WORDS }, { address: "Address", copy: "Copy", copied: "Copied" });
+  assert.equal(COPIED_MS, 2000);
+});
+
+test("the agent is keyed by its connection's opaque id; the address is what's shown, and the page's link names it", async () => {
+  // The host passes each agent through by its opaque id, with its address beside it to show (never the flat form).
+  const listed = projectNetworkAgents([{ id: "opaqueid0123456789abcd", address: A, name: "Advisor" }, { id: "otherid0123456789abcde", address: "name-claude1@n-net7f3a9c", name: "Old" },
+    { id: A, address: A, name: "By address" }]);
+  assert.deepEqual(listed.map((a) => [a.id, a.address]), [["opaqueid0123456789abcd", A], ["otherid0123456789abcde", undefined]], "an address is never an id");
+  // The page's links carry the address once a list names it (net:<id> -> net:<address>), and the sidebar maps it back to the row's id.
+  const ID = "kQ2m9Zp1Xr7Lb4Hc8Nd0Ts";
+  await networkList({ api: async () => ({ network: { id: "net0b1c2d" }, agents: [{ id: ID, address: A, name: "Advisor" }] }) });
+  assert.equal(netHref(`net:${ID}`), `net:${A}`);
+  assert.equal(agentsPlace.href({ agent: `net:${ID}`, tab: "about" }), `/${encodeURIComponent(`net:${A}`)}?tab=about`);
+  assert.equal(netRowKey(`net:${A}`), `net:${ID}`);
+  assert.equal(netHref("builder@team"), "builder@team", "this machine's own agents link as before");
+  // Renamed (same connection, so the same id): the links carry the new address, and the old one names no agent (the page's not-found state;
+  // no redirect, no alias).
+  const renamed = { network: { id: "net0b1c2d" }, agents: [{ id: ID, address: "advisor-lead@kernel@cloud2", name: "Advisor" }] };
+  await networkList({ api: async () => renamed });
+  assert.equal(netHref(`net:${ID}`), "net:advisor-lead@kernel@cloud2");
+  assert.equal(netRowKey(`net:${A}`), `net:${A}`, "the old address maps to no row");
+  assert.equal(netAgentOf(renamed, A), null);
+  assert.equal(netAgentOf(renamed, "advisor-lead@kernel@cloud2")?.id, ID);
+  assert.ok(netAddressKey(A) && !netAddressKey(ID), "an address in the page's link, or Studio's own id");
+  // The link back to the network's page names the agent by its address (?view=agents&agent=<address>), never a slug or Studio's id.
+  const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
+  assert.match(src, /networkAgentLink\(\{ network: ctx\.cloud\?\.site [^\n]*seat: a\.address \?\? "",/);
+  assert.match(src, /<div class="agentview v2a" data-agent-page=\$\{a\.address \?\? id\}>/);
+  assert.match(src, /<form class="box" id="nreq">/, "the composer carries no typed address: a send goes by the agent's id");
+});
+
+test("the agent page's head: the title, then the address alone on a muted monospace line", () => {
+  assert.equal(toHtml(addressLine(A)), `<p class="v2a-address or-address" data-agent-address>${A}</p>`);
+  assert.equal(toHtml(addressLine("name-claude1@n-net7f3a9c")), "", "never the flat form");
+  assert.equal(toHtml(addressLine(undefined)), "", "no address (this machine's own seat): no line");
+  const css = fs.readFileSync(new URL("../web/shell/studio.css", import.meta.url), "utf8");
+  assert.match(css, /\.or-address\{color:var\(--or-muted\);font:[^}]*var\(--or-mono\)/, "muted monospace");
+  const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
+  assert.match(src, /\$\{crumbs\}\$\{title\}\$\{addressLine\(a\.address\)\}<p class="v2a-sub" data-subline>/, "under the title, before the sub line");
+});
+
+test("About's first row is Address: the kit's or-field-copy, the address as code and Copy, which reads Copied for 2 s", async (t) => {
+  const rows = networkAboutRows({ id: A, address: A, name: "Advisor", app: "openrig" }, { network: "Bench" });
+  assert.equal(rows[0][0], "Address");
+  const field = toHtml(rows[0][1]);
+  assert.match(field, new RegExp(`^<div class="or-field-copy" data-address-field><code>${A}</code><button class="or-btn small" type="button" data-copy-address="${A}" aria-live="polite">Copy</button></div>$`));
+  assert.equal(rows[1][0], "App", "the kit's rows follow");
+  assert.notEqual(networkAboutRows({ id: "x", name: "No address" })[0][0], "Address", "no address: no row");
+  assert.equal(toHtml(addressField("lead@n-net7f3a9c")), "");
+  // The click: copied, "Copied", then "Copy" again after 2 s.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let copied = "";
+  const button = { textContent: "Copy", getAttribute: (k) => (k === "data-copy-address" ? A : null) };
+  assert.equal(await copyAddress({ currentTarget: button }, { clipboard: { writeText: async (v) => { copied = v; } } }), true);
+  assert.deepEqual([copied, button.textContent], [A, "Copied"]);
+  t.mock.timers.tick(1999); assert.equal(button.textContent, "Copied");
+  t.mock.timers.tick(1); assert.equal(button.textContent, "Copy");
+  // A refused clipboard leaves the words as they were.
+  const quiet = { textContent: "Copy", getAttribute: () => A };
+  assert.equal(await copyAddress({ currentTarget: quiet }, { clipboard: { writeText: async () => { throw new Error("denied"); } } }), false);
+  assert.equal(quiet.textContent, "Copy");
+});
+
+test("a card shows the address under the name, muted, with no label, keyed by the agent's id; this machine's own card has none", () => {
+  const ID = "c4rdId0123456789abcdEF";
+  // The page's model keys a network row by its id (net:<id>) and carries its address for the card; this machine's own rows have none.
+  const model = buildModel({ hereName: "box", net: { network: { id: "net0b1c2d", name: "Bench" }, agents: [{ id: ID, address: CHAT, name: "Ada", app: "claude" }] }, owner: false });
+  const net = model.locations.flatMap((l) => l.rows).find((r) => r.net);
+  assert.deepEqual([net.id, net.address], [`net:${ID}`, CHAT]);
+  const ctx = { href: (r) => `/agents/${encodeURIComponent(r.agent ?? "")}` };
+  const row = (over) => ({ ...net, kind: "idle", cls: "idle", words: "Idle", line: "", ...over });
+  const h = toHtml(cardTpl(row({}), ctx, "Chat agents", "default"));
+  assert.match(h, new RegExp(`data-agent="net:${ID}"`), "keyed by its id");
+  assert.match(h, new RegExp(`<span class="or-cover-text">Ada</span></a><div class="or-agent-card-address or-address" data-card-address>${CHAT}</div><div class="or-agent-card-meta">`));
+  assert.doesNotMatch(h, /Address/, "no label");
+  assert.doesNotMatch(toHtml(cardTpl(row({ id: "builder@team", address: undefined, net: false, loc: "here" }), ctx, "This computer", "default")), /data-card-address/);
+  assert.equal(toHtml(cardAddress("name-claude1@n-net7f3a9c")), "");
+});
+
+test("Work: From and To keep names with the address in the tooltip; the item page shows it muted after the name", () => {
+  assert.equal(toHtml(netFromHtml({ from: "Advisor", fromAddress: A })), `From <span title="${A}" data-agent-address="${A}">Advisor</span> via the network`);
+  assert.equal(toHtml(netFromHtml({ from: null, to: "Ada", toAddress: CHAT })), `Sent to <span title="${CHAT}" data-agent-address="${CHAT}">Ada</span> through the network`);
+  assert.equal(toHtml(netFromHtml({ from: "Advisor" })), "From <span>Advisor</span> via the network", "no address known: the name alone");
+  assert.equal(toHtml(netFromHtml({ from: null })), netFromWords({ from: null }));
+  assert.equal(toHtml(nameWithAddress("Old", "old@n-net7f3a9c")), "<span>Old</span>", "never the flat form, even in a tooltip");
+  assert.equal(toHtml(addressAfter(A)), ` <span class="or-address" data-agent-address>${A}</span>`);
+  const src = fs.readFileSync(new URL("../web/places/work/index.mjs", import.meta.url), "utf8");
+  assert.match(src, /netFromWords\(same \? \{ \.\.\.i\.network, \[same\.dir\]: same\.net \} : i\.network\)\}\$\{\s*addressAfter\("to" in i\.network \? i\.network\.toAddress : i\.network\.fromAddress\)\}<\/p>/);
+  assert.match(src, /nameWithAddress\(name, q\.agentAddress\)/, "Sent: the agent's name, its address in the tooltip");
+  // Work's links to the agent stay keyed by its id (net:<id>); the place's href turns them into its address.
+  assert.match(src, /ctx\.href\(\{ agent: "net:" \+ q\.agentId, tab: "conv", ref: q\.id \}\)/);
+});
+
+test("People: a network agent's chip has its address as its tooltip; this machine's agents keep their names", () => {
+  const ID = "p30pl3Id0123456789abcd";
+  const model = buildModel({ hereName: "box", net: { network: { id: "net0b1c2d", name: "Bench" }, agents: [{ id: ID, address: CHAT, name: "Ada", app: "claude", owner: { label: "Rosa", role: "member" } }] }, owner: false });
+  const rosa = peopleOf({ model }).find((p) => p.name === "Rosa");
+  const h = toHtml(personCard(rosa, { href: (r) => `/agents/${encodeURIComponent(r.agent ?? "")}` }));
+  assert.match(h, new RegExp(`<a class="or-chip" href="/agents/${encodeURIComponent(`net:${ID}`)}" title="${CHAT}" data-agent-address="${CHAT}">`));
+  const local = toHtml(personCard({ key: "you", name: "Sam", you: true, role: "", email: "", count: 1, locations: [], agents: [{ id: "builder@team", name: "builder", app: "" }] }, { href: () => "/x" }));
+  assert.doesNotMatch(local, /title=|data-agent-address/);
+});
+
+test("the flat <slug>@n-<id> is never shown: not by the page's pieces or the host's list", () => {
+  const flat = "name-claude1@n-net7f3a9c";
+  for (const tpl of [addressLine, cardAddress, addressAfter, addressField]) assert.equal(toHtml(tpl(flat)), "", tpl.name);
+  assert.deepEqual(projectNetworkAgents([{ id: "opaqueid0123456789abcd", address: flat, name: "x" }])[0].address, undefined);
+});
+
+test("an item's network agent shows its address where it is now: the host's lookup by the row's connection reaches every place", async () => {
+  const src = fs.readFileSync(new URL("../server/host.mjs", import.meta.url), "utf8");
+  assert.match(src, /const netAddress = \(_session, connection\) => \{ try \{ return connection \? shownAddress\(net\?\.addressFor\?\.\(connection\)\) \|\| null : null; \}/);
+  assert.match(src, /handle\(req, res, \{ path: pm\[2\] \?\? "\/", viewer: v, netName, netId, netAddress,/);
+  for (const place of ["needs", "work", "home", "trust"]) {
+    const p = fs.readFileSync(new URL(`../server/places/${place}.mjs`, import.meta.url), "utf8");
+    assert.match(p, /requestContext\(\{ viewer, daemon, cfg, netName: args\?\.netName,[^)]*netAddress: args\?\.netAddress \}\)/, place);
+  }
+  const { toItem } = await import("../server/places/lib/items.mjs");
+  const row = { qitemId: "qitem-net-00000000000000000009", sourceSession: "daemon@kernel", destinationSession: "builder@team", state: "pending",
+    summary: `From ${A} via network hub: Which database?`, body: "Which database?", tags: [`network-requester-connection:con_advisor01`] };
+  assert.equal(toItem(row, { who: { netAddress: (_s, c) => (c === "con_advisor01" ? "advisor-lead@kernel@cloud2" : null) } }).network.fromAddress, "advisor-lead@kernel@cloud2", "renamed: its address now");
+  assert.equal(toItem(row, { who: {} }).network.fromAddress, undefined, "not listed now: no address, never the one the row recorded");
+});

@@ -262,6 +262,61 @@ export type AccountFetch = (url: string, init: { method: string; headers: Record
 /** How long one enroll, connect or disconnect may spend with the account in all, waiting for its turn included. */
 export const ACCOUNT_DEADLINE_MS = 30_000;
 
+/** How long a read of an agent's direct messages may wait for the account: a page is waiting on it. */
+export const MESSAGES_DEADLINE_MS = 8_000;
+/** The account's id for an agent's connection: opaque, con-prefixed; stored and compared as is, never parsed. */
+// A connection id is opaque (the contract fixes no format): any con-prefixed id of safe characters, compared as is, never parsed.
+const CONNECTION_ID = /^con[_A-Za-z0-9-]{1,79}$/;
+/** The account's cursor for an older page of messages: opaque (its format is the account's own), passed through unchanged and never
+ *  parsed; only bounded, at most 64 printable ASCII characters. */
+const MESSAGES_CURSOR = /^[\x21-\x7e]{1,64}$/;
+
+/** One side of a direct message, by the names the account gives it, and its seat and address as the account gives them (bounded strings,
+ *  never parsed here: the reader's own address rule decides which one shows as an address): never a connection id. */
+export interface MessageSide {
+  name: string | null; display?: string; label?: string; seat?: string; address?: string; app: string | null; kind: string | null;
+  person?: string; installation?: string; former?: true; left?: true;
+}
+/** One direct message between two of the network's agents, as the account answers it. */
+export interface AgentMessage { id: string; at: string; from: MessageSide; to: MessageSide; text: { text: string; truncated: boolean }; thread?: string }
+/** A read of one agent's direct messages: the enrollment it went through, and the messages, or why there are none to show. */
+export interface NetworkMessages {
+  enrollment: string; network: EnrolledNetwork | null;
+  /** Whether the account read them; false when it doesn't offer the read, can't be reached, or refused the key. */
+  available: boolean; reason: string | null;
+  /** The cursor for the next older page, as the account gave it; null when there is none, or when it can't be told (nextUnreadable). */
+  messages: AgentMessage[]; next: string | null;
+  /** The account answered a next this daemon can't pass on: whether older messages exist is unknown, never "there are none". */
+  nextUnreadable?: true;
+}
+
+const MESSAGE_TEXT_MAX = 16_000;
+const short = (value: unknown, max: number): string | null => (typeof value === "string" && value.trim() ? value.trim().slice(0, max) : null);
+/** A side's seat or address as the account gives it, trimmed: at most 200 characters, else none (never cut short into another name). */
+const bounded = (value: unknown): string | null => {
+  const v = typeof value === "string" ? value.trim() : "";
+  return v && v.length <= 200 ? v : null;
+};
+export const messageSide = (raw: unknown): MessageSide => {
+  const s = (raw ?? {}) as Record<string, unknown>;
+  const display = short(s.display, 200), label = short(s.label, 200), person = short(s.person, 200), installation = short(s.installation, 200);
+  // The seat and address go on as given, with no address grammar here: the reader shows an address only where its one rule takes it.
+  const seat = bounded(s.seat), address = bounded(s.address);
+  return { name: short(s.name, 120), ...(display ? { display } : {}), ...(label ? { label } : {}), ...(seat ? { seat } : {}), ...(address ? { address } : {}), app: short(s.app, 40), kind: short(s.kind, 40),
+    ...(person ? { person } : {}), ...(installation ? { installation } : {}), ...(s.former === true ? { former: true as const } : {}), ...(s.left === true ? { left: true as const } : {}) };
+};
+/** One message from the account's answer, only the fields this contract has, bounded; one without an id or time is left out. */
+function agentMessage(raw: unknown): AgentMessage | null {
+  const m = (raw ?? {}) as Record<string, unknown>;
+  const id = short(m.id, 120), at = short(m.at, 40);
+  if (!id || !at || !Number.isFinite(Date.parse(at))) return null;
+  const t = (m.text ?? {}) as { text?: unknown; truncated?: unknown };
+  const whole = typeof m.text === "string" ? m.text : typeof t.text === "string" ? t.text : "";
+  const thread = short(m.thread, 120);
+  return { id, at, from: messageSide(m.from), to: messageSide(m.to),
+    text: { text: whole.slice(0, MESSAGE_TEXT_MAX), truncated: t.truncated === true || whole.length > MESSAGE_TEXT_MAX }, ...(thread ? { thread } : {}) };
+}
+
 /** One change at a time to an installation's participant list, across the stores each request makes. */
 const listTurns = new Map<string, Promise<void>>();
 async function inListTurn<T>(installationId: string, run: () => Promise<T>): Promise<T> {
@@ -778,6 +833,56 @@ export class NetworkInstallationStore {
     if (answer.status !== 200) return { ownAccount: null, reason: errorCode(answer.body) ?? `http_${answer.status}` };
     const own = (answer.body as { ownAccount?: unknown } | null)?.ownAccount;
     return typeof own === "boolean" ? { ownAccount: own, reason: null } : { ownAccount: null, reason: "not_said" };
+  }
+
+  /** One network agent's direct messages with other agents, both ways, newest first (GET /api/connector/messages), with
+   *  this installation's key: read for Studio's view of that agent, never a delivery, so the agent still gets each one.
+   *  The agent is named by its current connection id only, never by its address, and never by a peer an older exchange
+   *  recorded (that can be a former holder of a reused address). `ref` names the
+   *  enrollment as unenroll's does; with one enrollment it may be left out. The account's no_such_agent reads as "none" only for a
+   *  network that was named: on an unnamed read it's can't-tell (`available: false`, no_such_agent_unnamed), since the agent may be on
+   *  another network than the one enrollment's. An account that doesn't offer the read (an older one answers 404), can't be reached in time, or
+   *  refuses the key answers `available: false` with why, never an error: there are just no messages to show. */
+  async readMessages(ref: unknown, query: { connection?: unknown; before?: unknown; limit?: unknown }): Promise<NetworkMessages> {
+    const connection = typeof query.connection === "string" ? query.connection : "";
+    if (!CONNECTION_ID.test(connection)) throw new NetworkBindingError("invalid_connection", "Name the agent by its connection id (it starts with con).");
+    const before = typeof query.before === "string" ? query.before : "";
+    if (before && !MESSAGES_CURSOR.test(before)) throw new NetworkBindingError("invalid_cursor", "That isn't a cursor an earlier page of messages gave.");
+    const limit = query.limit === undefined || query.limit === null || query.limit === "" ? 20 : Number(query.limit);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 50) throw new NetworkBindingError("invalid_limit", "Ask for 1 to 50 messages.");
+    const all = this.list();
+    if (all.length === 0) throw new NetworkBindingError("not_enrolled", "This daemon isn't enrolled in an account, so it has no network messages to read.", 404);
+    const how = "?network=<network>";
+    const named = typeof ref === "string" && !!ref.trim();
+    const installation = named ? this.select(ref, all, how)
+      : all.length === 1 ? all[0]! : this.selectionNeeded(all, how, `This OpenRig is enrolled in ${all.length} networks.`);
+    const none = (reason: string): NetworkMessages => ({ enrollment: installation.id, network: installation.network, available: false, reason, messages: [], next: null });
+    const key = readPrivateToken(networkInstallationKeyFile(this.home, installation.id),
+      (file) => `The installation key for ${installation.id} isn't at ${file}.`);
+    const params = new URLSearchParams({ instance: this.instance(), connection, limit: String(limit), ...(before ? { before } : {}) });
+    // A page waits on this read: its own short bound, never the 30 s a connect may spend.
+    const until = Date.now() + Math.min(this.opts.timeoutMs ?? MESSAGES_DEADLINE_MS, MESSAGES_DEADLINE_MS);
+    let answer;
+    try { answer = await this.call(installation.site, "GET", `/api/connector/messages?${params}`, key, undefined, until); }
+    catch (error) { if (error instanceof NetworkBindingError) return none("unavailable"); throw error; }
+    const code = errorCode(answer.body);
+    if (answer.status === 200) {
+      const body = (answer.body ?? {}) as { messages?: unknown; next?: unknown };
+      if (!Array.isArray(body.messages)) return none("unexpected");
+      // No next (null or absent): no older page. A next outside the bound: can't tell, never read as no older page.
+      const next = typeof body.next === "string" && MESSAGES_CURSOR.test(body.next) ? body.next : null;
+      const unreadable = next === null && body.next !== null && body.next !== undefined;
+      return { enrollment: installation.id, network: installation.network, available: true, reason: null,
+        messages: body.messages.slice(0, limit).map(agentMessage).filter((m): m is AgentMessage => m !== null),
+        next, ...(unreadable ? { nextUnreadable: true as const } : {}) };
+    }
+    // The account knows no such agent on the network named: read, and there are none. Unnamed, the agent may be on another network than
+    // this enrollment's, so whether it has messages can't be told: never read as none.
+    if (answer.status === 404 && code === "no_such_agent") return named ? { ...none("no_such_agent"), available: true } : none("no_such_agent_unnamed");
+    if (answer.status === 404) return none("not_offered");
+    if (answer.status === 401) return none("not_enrolled");
+    if (answer.status === 403) return none(code === "ended" ? "ended" : "refused");
+    return none("unavailable");
   }
 
   /** The person's choice about sharing this machine's fleet inventory with one network: "on", "off", or "auto" for no

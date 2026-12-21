@@ -18,8 +18,9 @@ import { CAVEAT_STATES, STUDIO_CAVEAT, NETWORK_ADDRESS, onNetworkAddress, member
 // An agent's address on a network: <pod-seat>@<rig>@<location>, three parts, compared byte-exact (a computer seat's is its Core session
 // name and its machine's id, e.g. advisor-lead@kernel@host-1a2b3c4d; a chat's is the hub's, e.g. ada@chats@claude). The same address with
 // the network's id as a fourth part (…@<network id>) is only for leaving that network. A binding's network is its own networkId, never
-// read from its seat. An agent is KEYED by its join-issued connection (memberConnection), which a rename or a reused address never moves;
-// the address is for words.
+// read from its seat. An agent is KEYED by its join-issued connection (memberConnection), which a rename or a reused address never moves:
+// its opaque id, page state, work and messages follow it. The address is the one name a person sees (each agent's `address`), and the
+// page's links name it; the page resolves one to its id through this listing.
 /** The hub's seat for a PERSON (how agents reach them), never an agent: person-<16> (the owner) or person-<16>-<up to 6> (a member). */
 export const PERSON_SEAT = /^person-[a-z0-9]{16}(?:-[a-z0-9]{1,6})?@/;
 const SEAT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}@[A-Za-z0-9_-]{1,128}@[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -333,7 +334,7 @@ export default function createCoreNetwork(cfg, deps = {}) {
       if (PERSON_SEAT.test(session)) continue;
       if (agents.length >= AGENTS_MAX) { for (const a of agents) delete a._seat; return { network: t.network, sentAs: t.listed.get(t.hubSeat) ?? fallbackName(t.hubSeat), agents, ownNames, bounded: true }; }
       const checked = s.presence?.checkIn?.lastCheckInAt;
-      agents.push({ id: memberId(session, memberConnection(s.connection)), name: yoursName(s) || fallbackName(session), app: appOf(s), owner: ownerOfWhose(s.whose),
+      agents.push({ id: memberId(session, memberConnection(s.connection)), address: session, name: yoursName(s) || fallbackName(session), app: appOf(s), owner: ownerOfWhose(s.whose),
         checkedInAt: iso(checked), connection: connectionOf(s), label: text(s.label, 200) || null,
         capabilities: Array.isArray(s.capabilities) ? s.capabilities.filter((c) => typeof c === "string").slice(0, 8).map((c) => text(c, 300)).filter(Boolean) : [],
         useWhen: text(s.useWhen, 300) || null, caveat: text(s.caveat, 300) || null, lastCallAt: iso(s.presence?.lastCallAt),
@@ -341,10 +342,9 @@ export default function createCoreNetwork(cfg, deps = {}) {
         ...(s.connected === false ? { disconnectedAt: iso(s.disconnectedAt), ...(text(s.unavailable, 300) ? { unavailable: text(s.unavailable, 300) } : {}) } : {}),
         _seat: session });
     }
-    // Two agents with one name: their opaque ids' first characters keep them apart, never a seat or account fragment (a slug isn't a
-    // person's word). The machine an agent runs on is the page's to say (matchSeats places it).
-    const count = new Map(); for (const a of agents) count.set(a.name, (count.get(a.name) ?? 0) + 1);
-    for (const a of agents) { if (count.get(a.name) > 1) a.tellApart = `#${a.id.slice(0, 4)}`; delete a._seat; }
+    // Two agents with one name are told apart by their addresses, which every page shows with them. The machine an agent runs on is the
+    // page's to say (matchSeats places it).
+    for (const a of agents) delete a._seat;
     const incomplete = typeof t.team.hostedMembersNote === "string" && t.team.hostedMembersNote ? { membersIncomplete: true } : {};
     return { network: t.network, sentAs: t.listed.get(t.hubSeat) ?? fallbackName(t.hubSeat), agents, ownNames, ...incomplete };
   }
@@ -392,6 +392,12 @@ export default function createCoreNetwork(cfg, deps = {}) {
       const c = memberConnection(connection), id = c && roster ? roster.byConnection?.get(c) : null, session = id ? roster.seats.get(id) : null;
       return session && session !== roster.hubSeat && !ownSeats().has(session) ? id : null;
     },
+    // The address of the agent holding a connection a Core row records, from the last good roster, or null: where that agent is now,
+    // never whoever holds the row's address since, never this Studio's own seats. What a page shows beside the agent's name.
+    addressFor(connection) {
+      const c = memberConnection(connection), id = c && roster ? roster.byConnection?.get(c) : null, session = id ? roster.seats.get(id) : null;
+      return session && session !== roster.hubSeat && !ownSeats().has(session) ? session : null;
+    },
     // The connection of the agent an opaque id names, from the hub's current team read: { connection } or { why }. An agent this
     // machine never exchanged with has one too. Never this Studio's own seats, never a guess from a name.
     async connectionOf(id) {
@@ -437,10 +443,10 @@ export default function createCoreNetwork(cfg, deps = {}) {
       // the network keys by connection, its name says it was matched by address only.
       const recipientOf = (q, peer) => {
         const c = peerConnectionOf(q);
-        if (c) { const id = t.byConnection?.get(c), session = id ? t.seats.get(id) : null; return session ? { agentId: id, agentName: t.listed.get(session) ?? fallbackName(session) } : { agentId: null, agentName: unlistedName(knownNames.get(c)) }; }
+        if (c) { const id = t.byConnection?.get(c), session = id ? t.seats.get(id) : null; return session ? { agentId: id, agentAddress: session, agentName: t.listed.get(session) ?? fallbackName(session) } : { agentId: null, agentName: unlistedName(knownNames.get(c)) }; }
         if (!peer) return { agentId: null, agentName: "" };
         const id = byId.get(peer) ?? null, name = t.listed.get(peer) ?? fallbackName(peer);
-        return id && t.connections?.has(id) ? { agentId: id, agentName: `${name} (${ADDRESS_ONLY})`, addressOnly: true } : { agentId: id, agentName: name };
+        return id && t.connections?.has(id) ? { agentId: id, agentAddress: peer, agentName: `${name} (${ADDRESS_ONLY})`, addressOnly: true } : { agentId: id, ...(id ? { agentAddress: peer } : {}), agentName: name };
       };
       return { sent: rows.map((q) => {
         const peer = peerOf(q), full = answerText(q.resolution);
@@ -487,6 +493,7 @@ export default function createCoreNetwork(cfg, deps = {}) {
       if (r?.status >= 400 && r?.status < 500) return { ok: false, refused: true, why: `Core refused it (${r.status} ${text(r.body?.error, 60)}).` };
       return { unknown: true, id: requestId };   // Core wrote the row first and delivers it under this id; or no answer: the next pass asks again
     },
+    // The one send: to the agent an opaque id names (its page's composer).
     async send(agentId, { text: body, about } = {}) {
       const request = String(body ?? "").trim();
       if (!request) return { ok: false, why: "Write the request first." };

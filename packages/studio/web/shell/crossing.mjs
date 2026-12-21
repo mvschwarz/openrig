@@ -8,8 +8,8 @@ import { networkAgentHref } from "../kit/crossing.mjs";
 /**
  * The link's HTML, or "" when there's nowhere to go.
  * @param {{ network: { url?: string } | null | undefined, seat: string, label: string, section?: string }} o
- *   network: the agent's network, with its https page (url); seat: the agent's name on that network (the part of its hub address before
- *   "@"); label: the link's words; section: conv | work | about (the network page's section to open).
+ *   network: the agent's network, with its https page (url); seat: the agent's address on that network (pod-seat@rig@location, as the
+ *   network page keys it: ?view=agents&agent=<address>); label: the link's words; section: conv | work | about (the network page's section).
  */
 export function networkAgentLink({ network, seat, label, section = "" }) {
   const url = String(network?.url ?? "");
