@@ -1490,32 +1490,55 @@ export async function handle(req, res, args) {
     // A row with no steps to show (on another host, or unread) is said where it sits in the chain, between the steps around it.
     // Capped so a week of rows can't fan out unbounded.
     let timeline = null, timelineBounded = false, timelineRowsTrimmed = false, timelineOrderFuzzy = false;
-    let chainIds = [...new Set([
-      ...(Array.isArray(one.body.chainOfRecord) ? one.body.chainOfRecord : []),
-      ...(typeof one.body.handedOffFrom === "string" ? [one.body.handedOffFrom] : []),
-      arg])].filter((x) => ID.test(x));
-    if (chainIds.length > 30) { timelineRowsTrimmed = true; chainIds = chainIds.slice(-30); } // the most recent rows, the item last
     // The page's poll (followItem) only compares the item's state, so it asks with ?timeline=0: no chain reads every 15 to 60s.
     const wantTimeline = url.searchParams.get("timeline") !== "0";
-    if (wantTimeline && chainIds.length > 1) {
-      // pushed:<host>:<id> names the host; pulled:<entry>:<id> names the pull entry it came through, which is not a host.
-      const remoteOf = (id) => { const m = /^(pulled|pushed):([^:]+):(.+)$/.exec(id); return m ? { via: m[1], [m[1] === "pushed" ? "on" : "entry"]: m[2], id: m[3], raw: id } : null; };
-      const locals = chainIds.filter((id) => !remoteOf(id));
-      const reads = await Promise.all(locals.map(async (id) => {
-        if (id === arg) return { id, summary: one.body.summary, trans: hist ?? [], gap: hist ? null : "unread" }; // just read from this host: only its history failed
-        const [r, t] = await Promise.all([at(`/api/queue/${encodeURIComponent(id)}`).catch(() => null), at(`/api/queue/${encodeURIComponent(id)}/transitions`).catch(() => null)]);
-        const rowOk = r?.status === 200, transOk = t?.status === 200;
-        return { id, summary: rowOk && typeof r.body?.summary === "string" ? r.body.summary : null,
-          trans: transOk ? (Array.isArray(t.body) ? t.body : Array.isArray(t.body?.transitions) ? t.body.transitions : []) : [],
-          gap: rowOk ? (transOk ? null : "unread") : r?.status === 404 ? "not-on-host" : "unread" }; // only a 404 says the row isn't here
-      }));
+    // pushed:<host>:<id> names the host; pulled:<entry>:<id> names the pull entry it came through, which is not a host.
+    const remoteOf = (id) => { const m = /^(pulled|pushed):([^:]+):(.+)$/.exec(id); return m ? { via: m[1], [m[1] === "pushed" ? "on" : "entry"]: m[2], id: m[3], raw: id } : null; };
+    const refsOf = (b) => [...(Array.isArray(b?.chainOfRecord) ? b.chainOfRecord : []), ...(typeof b?.handedOffFrom === "string" ? [b.handedOffFrom] : [])]
+      .filter((x) => typeof x === "string" && ID.test(x));
+    let chainIds = [arg];
+    const ownRefs = refsOf(one.body);
+    if (wantTimeline && ownRefs.length) {
+      // Walked back from the item, one hop at a time: each row read names its own references, since a workflow packet records only
+      // the packet before it. Each row is read once (a loop ends), a row on another host ends its branch unread, and at most 30 rows
+      // in all are kept, the nearest ones.
+      const reads = [{ id: arg, summary: one.body.summary, trans: hist ?? [], gap: hist ? null : "unread", refs: ownRefs }]; // just read from this host: only its history failed
+      const seenIds = new Set([arg]);
+      let next = ownRefs;
+      while (next.length) {
+        const fresh = [...new Set(next)].filter((id) => !seenIds.has(id)), room = 30 - seenIds.size;
+        if (fresh.length > room) timelineRowsTrimmed = true;
+        const take = room > 0 ? fresh.slice(-room) : []; // the most recent references of this hop
+        for (const id of take) seenIds.add(id);
+        const got = await Promise.all(take.map(async (id) => {
+          if (remoteOf(id)) return { id, remote: true, refs: [] };
+          const [r, t] = await Promise.all([at(`/api/queue/${encodeURIComponent(id)}`).catch(() => null), at(`/api/queue/${encodeURIComponent(id)}/transitions`).catch(() => null)]);
+          const rowOk = r?.status === 200 && r.body?.qitemId === id, transOk = t?.status === 200;
+          return { id, summary: rowOk && typeof r.body?.summary === "string" ? r.body.summary : null,
+            trans: transOk ? (Array.isArray(t.body) ? t.body : Array.isArray(t.body?.transitions) ? t.body.transitions : []) : [],
+            gap: rowOk ? (transOk ? null : "unread") : r?.status === 404 ? "not-on-host" : "unread", // only a 404 says the row isn't here
+            refs: rowOk ? refsOf(r.body) : [] };
+        }));
+        reads.push(...got);
+        next = got.flatMap((x) => x.refs);
+      }
+      // Chain order: each row after the rows it names, the item last.
+      const refsBy = new Map(reads.map((x) => [x.id, x.refs])), placed = new Set();
+      chainIds = [];
+      const place = (id) => { if (placed.has(id) || !refsBy.has(id)) return; placed.add(id); for (const p of refsBy.get(id)) place(p); chainIds.push(id); };
+      place(arg);
+      for (const x of reads) place(x.id); // a row reached only through a loop still gets a place
+      chainIds = [...chainIds.filter((id) => id !== arg), arg];
       const byId = new Map(reads.map((x) => [x.id, x]));
       const labels = new Map(reads.map((x) => [x.id, typeof x.summary === "string" && x.summary.trim() ? x.summary.trim().slice(0, 80) : null]));
       const all = reads.flatMap((x) => (x.trans ?? []).map((t) => ({ ...t, ord: chainIds.indexOf(x.id) })));
       timelineBounded = all.length > 300;
       const disp = (t) => String(t.ts ?? t.at ?? ""); // sort on the value the page shows
       const kept = all.sort((a, b) => disp(a).localeCompare(disp(b)) || a.ord - b.ord).slice(-300);
-      timelineOrderFuzzy = kept.some((t, i) => disp(t) === "" || (i > 0 && disp(t) === disp(kept[i - 1]))); // another host's rows are never read, so their clocks never enter the order
+      // Another host's rows are never read, so their clocks never enter the order; history a local row imported from another host
+      // (importedFrom.hostId) does, so steps timed by more than one host's clock are said too.
+      timelineOrderFuzzy = kept.some((t, i) => disp(t) === "" || (i > 0 && disp(t) === disp(kept[i - 1])))
+        || new Set(kept.map((t) => (typeof t.importedFrom?.hostId === "string" ? t.importedFrom.hostId : ""))).size > 1;
       const stepOf = (t) => ({ kind: "step", row: chainIds[t.ord], rowLabel: labels.get(chainIds[t.ord]) ?? null, at: t.ts ?? t.at ?? null,
         state: t.state ?? null, by: t.actorSession ?? null, actor: classify(t.actorSession, c.who), provenance: t.identityProvenance ?? null,
         note: typeof t.transitionNote === "string" ? t.transitionNote.slice(0, 300) : null });
@@ -1557,7 +1580,8 @@ export async function handle(req, res, args) {
         actor: classify(t.actorSession, c.who), provenance: t.identityProvenance ?? null, ...(slackStep && t === slackStep ? { via: "slack" } : {}),
         note: typeof t.transitionNote === "string" ? t.transitionNote.slice(0, 300) : null })) : null,
       historyBounded: !!hist && hist.length > 50,
-      ...(timeline || related.length ? { timeline, timelineBounded, timelineOrderFuzzy, related, timelineRowsTrimmed } : {}),
+      // Read from a paired machine (from): its rows are that machine's, and an item link opens this machine's first, so the page doesn't link them.
+      ...(timeline || related.length ? { timeline, timelineBounded, timelineOrderFuzzy, related, timelineRowsTrimmed, ...(from ? { timelineOn: from } : {}) } : {}),
       // An item read from a paired machine whose Core doesn't relay its history (today's read-through): said, never a bare "can't be read".
       ...(!hist && from ? { historyWhy: `This item's history is on ${from} and can't be shown here yet.` } : {}),
     });

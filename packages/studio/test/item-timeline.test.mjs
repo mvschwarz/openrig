@@ -21,7 +21,7 @@ async function item(r, others = {}, trans = {}, query = "") {
   let body;
   await handle({ method: "GET", url: `http://x/api/places/work/item/${r.qitemId}${query}` }, {}, { path: `/item/${r.qitemId}`, viewer: { owner: true, entityId: "maya" },
     cfg: { daemon: "http://invented", daemonId: "invented-w39", roots: {} }, json: (_r, _s, b) => { body = b; return true; },
-    daemon: async (p) => { const u = new URL(p, "http://fake"); fetched.push(u.pathname);
+    daemon: async (p) => { const u = new URL(p, "http://fake"); fetched.push(decodeURIComponent(u.pathname));   // decoded: ids go out encoded (pulled%3A...)
       if (u.pathname.endsWith("/transitions")) { const id = decodeURIComponent(u.pathname.slice("/api/queue/".length, -"/transitions".length));
         return trans[id] === null ? { status: 500, body: null } : { status: 200, body: { transitions: trans[id] ?? [] } }; }
       const id = decodeURIComponent(u.pathname.replace("/api/queue/", ""));
@@ -98,6 +98,11 @@ test("clock times that may not order exactly are said: untimed steps, paired row
   assert.equal(same.timelineOrderFuzzy, true, "two steps sharing one stamp");
   const exact = await item(row(C, { chainOfRecord: [A] }), { [A]: row(A) }, { [A]: [step("2026-11-25T00:00:00Z", "pending")], [C]: [step("2026-11-25T01:00:00Z", "done")] });
   assert.equal(exact.timelineOrderFuzzy, false, "distinct times, no note");
+  const imp = (ts, hostId) => ({ ...step(ts, "pending"), importedFrom: { hostId } });
+  const mixed = await item(row(C, { chainOfRecord: [A] }), { [A]: row(A) }, { [A]: [imp("2026-11-25T00:00:00Z", "workshop-2")], [C]: [step("2026-11-25T01:00:00Z", "done")] });
+  assert.equal(mixed.timelineOrderFuzzy, true, "history imported from another host's clock, beside this host's");
+  const oneClock = await item(row(C, { chainOfRecord: [A] }), { [A]: row(A) }, { [A]: [imp("2026-11-25T00:00:00Z", "workshop-2")], [C]: [imp("2026-11-25T01:00:00Z", "workshop-2")] });
+  assert.equal(oneClock.timelineOrderFuzzy, false, "every step from one host's clock keeps its exact order");
   const remote = await item(row(C, { chainOfRecord: [`pulled:entry-e1:${B}`, A] }), { [A]: row(A) }, { [A]: [step("2026-11-25T00:00:00Z", "pending")], [C]: [step("2026-11-25T01:00:00Z", "done")] });
   assert.equal(remote.timelineOrderFuzzy, false, "a row on another host adds no steps, so no clock of its own to doubt");
 });
@@ -112,7 +117,7 @@ test("a chain longer than 30 rows is trimmed, and the trim is said", async () =>
 test("the page draws the Timeline section: rows linked, origins named, gaps said", () => {
   const src = fs.readFileSync(new URL("../web/places/work/index.mjs", import.meta.url), "utf8");
   assert.ok(src.includes("<h2>Timeline</h2>"), "the section is named");
-  assert.ok(src.includes("ctx.href({ item: e.row })"), "each readable row links to it");
+  assert.ok(src.includes("tlLink(e.row, e.rowLabel ?? e.row)"), "each readable row links to it");
   assert.ok(src.includes("html`on ${e.on}`"), "a pushed row names its host, with no link");
   assert.ok(src.includes("html`pulled from another host through entry ${e.entry}`"), "a pulled row names its entry, not as a host");
   assert.ok(src.includes("not on this host: missing, archived or erased"), "a missing row says why");
@@ -139,4 +144,53 @@ test("the item page's poll asks for the item without its Timeline", async () => 
     ac.signal, () => {}, { win: { document: { visibilityState: "visible" } }, everyMs: 1, maxMs: 1 }));
   ac.abort();
   assert.equal(asked[0], `/api/places/work/item/${encodeURIComponent(C)}?timeline=0`);
+});
+
+test("the Timeline names who acted as History does: only on proven provenance, Core's daemon as OpenRig", async () => {
+  const { timelineBy } = await import("../web/places/work/index.mjs");
+  const you = { kind: "you", address: "maya@external" };
+  assert.equal(timelineBy({ actor: you, provenance: null }), "someone", "an unproven 'you' is never named");
+  assert.equal(timelineBy({ actor: you, provenance: "transport:v1" }), "you");
+  assert.equal(timelineBy({ actor: { kind: "agent", name: "impl", address: "workshop-impl@nwx" }, provenance: "transport:v1" }), "impl");
+  assert.equal(timelineBy({ actor: { kind: "seat", address: "daemon@kernel" }, provenance: "transport:v1" }), "OpenRig", "Core's own daemon");
+  const src = fs.readFileSync(new URL("../web/places/work/index.mjs", import.meta.url), "utf8");
+  assert.ok(src.includes("` by ${timelineBy(e)}`"), "the Timeline draws its 'by' through it");
+});
+
+test("an item read from a paired machine says so: its Timeline rows are that machine's, never linked as this one's", async () => {
+  let body; const remote = { [C]: row(C, { chainOfRecord: [A], replyTo: B }), [A]: row(A), [B]: row(B) };
+  await handle({ method: "GET", url: `http://x/api/places/work/item/${C}` }, {}, { path: `/item/${C}`, viewer: { owner: true, entityId: "maya" },
+    cfg: { daemon: "http://invented", daemonId: "invented-w39", roots: {} }, json: (_r, _s, b) => { body = b; return true; },
+    daemon: async (p) => { const u = new URL(p, "http://fake");
+      if (u.pathname === "/api/hosts") return { status: 200, body: { hosts: [{ id: "workshop-2", name: "Workshop 2", transport: "http", url: "http://w2.invented", status: "reachable" }] } };
+      if (u.searchParams.get("host") !== "workshop-2") return { status: 404, body: null };   // home's Core holds none of it
+      if (u.pathname.endsWith("/transitions")) return { status: 200, body: { transitions: [step("2026-11-25T00:00:00Z", "done")] } };
+      const id = decodeURIComponent(u.pathname.replace("/api/queue/", "")); return remote[id] ? { status: 200, body: remote[id] } : { status: 404, body: null }; } });
+  assert.equal(body.ok, true, body.why);
+  assert.deepEqual(body.timeline.map((e) => e.row), [A, C], "the chain read from that machine");
+  assert.equal(body.timelineOn, "Workshop 2", "the rows' machine is named");
+  const src = fs.readFileSync(new URL("../web/places/work/index.mjs", import.meta.url), "utf8");
+  assert.ok(src.includes("d.timelineOn ? html`${label}`"), "rows and Related are not linked when they're another machine's");
+  assert.ok(src.includes("These items are on ${d.timelineOn}"), "and that is said");
+});
+
+test("the walk follows each row's own references: a workflow chain naming only its last packet still reaches the first", async () => {
+  // Workflow packets record only the packet before them (workflow-projector: chainOfRecord: [currentPacketId]).
+  const b = await item(row(C, { chainOfRecord: [B] }), { [A]: row(A), [B]: row(B, { chainOfRecord: [A] }) },
+    { [A]: [step("2026-11-25T00:00:00Z", "pending")], [B]: [step("2026-11-25T01:00:00Z", "in-progress")], [C]: [step("2026-11-25T02:00:00Z", "done")] });
+  assert.deepEqual(seen(b), [[A, "pending"], [B, "in-progress"], [C, "done"]]);
+});
+
+test("the walk is bounded and safe: a loop ends, a remote reference ends its branch, 30 rows in all, the nearest kept", async () => {
+  const loop = await item(row(C, { chainOfRecord: [B] }), { [A]: row(A, { handedOffFrom: B }), [B]: row(B, { chainOfRecord: [A, `pushed:workshop-2:${A}`] }) },
+    { [A]: [step("2026-11-25T00:00:00Z", "pending")], [B]: [step("2026-11-25T01:00:00Z", "in-progress")], [C]: [step("2026-11-25T02:00:00Z", "done")] });
+  assert.deepEqual(seen(loop).map((e) => e[0]), [A, "remote", B, C], "each row once, the remote reference said, never read");
+  const id = (i) => `qitem-202611250${String(10000 + i)}-0123456789abcdef`;
+  const rows = {}; for (let i = 0; i < 40; i++) rows[id(i)] = row(id(i), i ? { chainOfRecord: [id(i - 1)] } : {});
+  const long = await item(row(C, { chainOfRecord: [id(39)] }), rows, {});
+  assert.equal(long.timelineRowsTrimmed, true, "the trim is said");
+  const rowReads = fetched.filter((p) => /^\/api\/queue\/qitem-202611250\d{5}-0123456789abcdef$/.test(p));
+  assert.equal(new Set(rowReads).size, 29, "29 rows read besides the item: 30 in all");
+  assert.equal(rowReads.length, 29, "each read once");
+  assert.ok(fetched.some((p) => p.endsWith(id(39))) && !fetched.some((p) => p.endsWith(id(10))), "the nearest rows are the ones kept");
 });

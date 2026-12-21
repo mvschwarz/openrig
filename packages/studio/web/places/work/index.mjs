@@ -7,7 +7,7 @@
 import { lastUpdated } from "../../shell/times.mjs";
 import { html, nothing, render, trusted, mount, appIcon, live } from "../../shell/tpl.mjs";
 import { waiting, WAIT_WORDS } from "../../kit/waiting.mjs";   // one way to say a view is waiting on a read
-import { gi, table, stateChip, whoWords, when, age, textHtml, refc, recordedAnswerHtml, historyRuns, styles, titleHtml, tourLine, tourChip, netFromWords, keyed, ORDER } from "./view.mjs";
+import { gi, table, stateChip, whoWords, actorWords, when, age, textHtml, refc, recordedAnswerHtml, historyRuns, styles, titleHtml, tourLine, tourChip, netFromWords, keyed, ORDER } from "./view.mjs";
 import { busyTyping } from "../../shell/cache.mjs";   // an item's re-read waits while the person types
 import { WKWORDS, unreadWhy, agentsOf, listModel, summaryWords, orderTpl, chipsTpl, noticeTpl, heldTpl, tableTpl, bookkeepingTpl, markTpl, progressOf, rowOf } from "./list.mjs";
 import { icon } from "../../kit/icons.mjs";
@@ -160,6 +160,9 @@ const itemChip = (i) => html`<span class=${`or-chip ${stateTone(i)}`} data-state
  *  state, update time or open-ness moves, onChange redraws it, waiting while the person is typing (busy). It stops when the page is left.
  *  @param {string} id @param {any} i @param {any} ctx @param {AbortSignal} signal @param {() => void} onChange */
 export const ITEM_AGAIN_MS = 15_000, ITEM_AGAIN_MAX_MS = 60_000;
+/** Who took a Timeline step, worded as History words it: named only on proven provenance, Core's own daemon as OpenRig. */
+export const timelineBy = (e) => actorWords(e.actor, e.provenance);
+
 export function followItem(id, i, ctx, signal, onChange, /** @type {{ win?: any, everyMs?: number, maxMs?: number, busy?: () => boolean, roster?: any }} */ { win = globalThis, everyMs = ITEM_AGAIN_MS, maxMs = ITEM_AGAIN_MAX_MS, busy = () => false, roster = null } = {}) {
   if (!i?.open || signal?.aborted || typeof signal?.addEventListener !== "function") return;   // no page signal: nothing that could stop it
   const sig = (/** @type {any} */ x) => JSON.stringify([x?.state ?? null, x?.updatedAt ?? null, x?.open ?? null]);
@@ -207,6 +210,8 @@ export async function sameNameOf(i, agents, ctx) {
 export const historyWho = (r, same) => (same && r.who === same.name ? (r.net ? same.net : same.here) : r.who);
 async function itemPage(el, id, ctx, signal) {
   const d = await ctx.api(`/api/places/work/item/${encodeURIComponent(id)}`); if (signal.aborted) return;
+  // A Timeline read from a paired machine (timelineOn) names its rows without links: an item link looks on this machine first.
+  const tlLink = (row, label) => d.timelineOn ? html`${label}` : html`<a class="lnk" href="${ctx.href({ item: row })}">${label}</a>`;
   if (d.ok === false) { draw(el, html`<div class="wl"><p class="muted">${d.why ?? "This item isn't available here."} <code class="qid">${id}</code></p></div>`); return; }
   const i = d.item;
   // One home: the person's open item opens in Needs you (replace, so Back doesn't bounce).
@@ -265,7 +270,7 @@ async function itemPage(el, id, ctx, signal) {
     i.ask?.recorded || i.ask?.answers || i.delegatedDecision ? recordedAnswerHtml(i) : "",
     html`<section class="wk-isec hist"><h2>History</h2><div class="wk-hist">${d.history ? html`${historyRuns(d.history, i, d.ending).map(step)}${d.historyBounded ? html`<span class="sub">The 50 most recent.</span>` : ""}` : html`<span class="sub">${d.historyWhy ?? "The history can't be read right now."}</span>`}</div></section>`,
     // Timeline: the item's whole chain as one record — every transition in time order, each linking to its row.
-    d.timeline || d.related?.length ? html`<section class="wk-isec hist"><h2>Timeline</h2><div class="wk-hist">${d.timeline ? d.timeline.map((e) => e.kind === "remote" ? html`<span class="ev3">${e.id} · ${e.via === "pushed" ? html`on ${e.on}` : html`pulled from another host through entry ${e.entry}`}</span>` : e.kind === "gap" ? html`<span class="ev3">${e.id} · ${e.gap === "unread" ? "couldn't be read just now" : "not on this host: missing, archived or erased"}</span>` : html`<span class="ev3"><a class="lnk" href="${ctx.href({ item: e.row })}">${e.rowLabel ?? e.row}</a> · ${e.state ? e.state[0].toUpperCase() + e.state.slice(1).replaceAll("-", " ") : "Updated"}${e.by ? ` by ${whoWords(e.actor)}` : ""} · ${at(e.at)}</span>`) : ""}${d.timelineOrderFuzzy ? html`<span class="sub">Clock times may not give an exact order.</span>` : ""}${d.related?.length ? html`<span class="sub">Related: ${d.related.map((x) => html`<a class="lnk" href="${ctx.href({ item: x.id })}">${x.label ?? x.id}</a>`)} — this item's updates post into its thread.</span>` : ""}${d.timelineBounded ? html`<span class="sub">The 300 most recent.</span>` : ""}${d.timelineRowsTrimmed ? html`<span class="sub">Only the 30 most recent chain rows are shown.</span>` : ""}</div></section>` : "",
+    d.timeline || d.related?.length ? html`<section class="wk-isec hist"><h2>Timeline</h2><div class="wk-hist">${d.timeline ? d.timeline.map((e) => e.kind === "remote" ? html`<span class="ev3">${e.id} · ${e.via === "pushed" ? html`on ${e.on}` : html`pulled from another host through entry ${e.entry}`}</span>` : e.kind === "gap" ? html`<span class="ev3">${e.id} · ${e.gap === "unread" ? "couldn't be read just now" : "not on this host: missing, archived or erased"}</span>` : html`<span class="ev3">${tlLink(e.row, e.rowLabel ?? e.row)} · ${e.state ? e.state[0].toUpperCase() + e.state.slice(1).replaceAll("-", " ") : "Updated"}${e.by ? ` by ${timelineBy(e)}` : ""} · ${at(e.at)}</span>`) : ""}${d.timelineOrderFuzzy ? html`<span class="sub">Clock times may not give an exact order.</span>` : ""}${d.related?.length ? html`<span class="sub">Related: ${d.related.map((x) => tlLink(x.id, x.label ?? x.id))} — this item's updates post into its thread.</span>` : ""}${d.timelineOn ? html`<span class="sub">These items are on ${d.timelineOn}, so they aren't linked: a link here would open this machine's item of that id.</span>` : ""}${d.timelineBounded ? html`<span class="sub">The 300 most recent.</span>` : ""}${d.timelineRowsTrimmed ? html`<span class="sub">Only the 30 most recent chain rows are shown.</span>` : ""}</div></section>` : "",
   ]}</div>`);
   paint();
   followItem(id, i, ctx, signal, () => ctx.go(location.pathname + location.search, { replace: true }), { busy: () => busyTyping(el, globalThis.document?.activeElement), roster });
