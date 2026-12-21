@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Command } from "commander";
 import { downCommand } from "../src/commands/down.js";
-import { ROUTING_REPORT_TIMEOUT_MS, parseRoutingReport } from "../src/routing-report.js";
+import { ROUTING_REPORT_TIMEOUT_MS, parseRoutingReport, readRoutingReport } from "../src/routing-report.js";
 import { DaemonClient } from "../src/client.js";
 import { STATE_FILE, type DaemonState, type LifecycleDeps } from "../src/daemon-lifecycle.js";
 
@@ -336,8 +336,17 @@ describe("rig down's routing report never changes the stop", () => {
 });
 
 describe("the routing report's budget and binding (#5129 combined round)", () => {
-  it("waits at most one second for the report, body included", () => {
+  it("waits at most one second for the report, body included, at the default budget", async () => {
     expect(ROUTING_REPORT_TIMEOUT_MS).toBe(1_000);
+    // A read whose headers have arrived but whose body never ends looks, to the budget, like a read that never resolves:
+    // the budget covers the whole read function, body included. End to end, the body-stall case in
+    // down-routing-differential.test.ts runs it through a real HTTP body in a real process.
+    const started = Date.now();
+    const result = await readRoutingReport(() => new Promise<unknown>(() => {}));
+    const elapsed = Date.now() - started;
+    expect(result).toEqual({ ok: false, why: "no answer within 1 s" });
+    expect(elapsed).toBeGreaterThanOrEqual(950);
+    expect(elapsed).toBeLessThan(1_500);
   });
 
   it("accepts a report only for the scope and rig asked for", () => {
