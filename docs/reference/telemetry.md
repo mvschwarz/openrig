@@ -47,8 +47,11 @@ Optional inclusive time bounds and node filtering apply inside that scan.
 Time bounds require ISO timestamps with an explicit timezone. The result keeps
 the newest matching events in that scan (default 50, maximum 128). JSON reports
 scan and result truncation separately, counts omitted undated events, and
-identifies the source stream and daemon boot. Historical completeness remains
-unknown. Event payloads, command content and current seat names are excluded.
+identifies the source stream and daemon boot. The scan counts timeline events
+without usable node identities before node and time filtering, including
+rig-wide events. These events can appear with a null node ID when no node
+filter is set. Historical completeness remains unknown. Event payloads, command
+content and current seat names are excluded.
 
 ## HTTP and envelope
 

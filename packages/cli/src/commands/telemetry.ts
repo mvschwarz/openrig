@@ -72,7 +72,7 @@ export function telemetryCommand(depsOverride?: StatusDeps): Command {
             if (coverage.undated)
                 console.log(`Omitted events with unavailable timestamps: ${coverage.undated}`);
             if (coverage.nodeIdentityUnavailable)
-                console.log(`Events with invalid node identities in the scan: ${coverage.nodeIdentityUnavailable}`);
+                console.log(`Events without usable node identities in the scan: ${coverage.nodeIdentityUnavailable}`);
         }
         else {
             const { rows, page, coverage } = response.data;

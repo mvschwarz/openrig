@@ -144,9 +144,10 @@ export function readTelemetryTimeline(db: Database.Database, source: TelemetrySo
     const matches = scanned.flatMap((event) => {
         if (!event.type || !TIMELINE_TYPES.has(event.type))
             return [];
-        if (event._gap_nodeId)
+        const eventNodeId = event.nodeId || null;
+        if (eventNodeId === null)
             nodeIdentityUnavailable++;
-        if (nodeId !== null && event.nodeId !== nodeId)
+        if (nodeId !== null && eventNodeId !== nodeId)
             return [];
         const createdAt = utc(event.originalTimestamp ?? null);
         if (createdAt === null) {
@@ -156,7 +157,7 @@ export function readTelemetryTimeline(db: Database.Database, source: TelemetrySo
         const time = Date.parse(createdAt);
         if (time < lower || time > upper)
             return [];
-        return [{ seq: event._id, nodeId: event.nodeId, type: event.type, createdAt }];
+        return [{ seq: event._id, nodeId: eventNodeId, type: event.type, createdAt }];
     });
     // The initial sequence-descending order supplies a stable tie-break for equal timestamps.
     matches.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));

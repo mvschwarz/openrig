@@ -108,6 +108,9 @@ describe("rig telemetry", () => {
             for (let i = 0; i < 2048; i++)
                 insert.run("rig-a", "seat-a", "unrelated.event", "2026-10-04 09:00:00");
             insert.run("rig-b", "seat-a", "node.startup_failed", "2026-10-04 10:00:01");
+            insert.run("rig-a", null, "restore.started", "2026-10-04 09:59:57");
+            insert.run("rig-a", "", "restore.completed", "2026-10-04 09:59:58");
+            insert.run("rig-a", "x".repeat(257), "node.launched", "2026-10-04 09:59:59");
             insert.run("rig-a", "seat-b", "seat.keep_alive.recovered", "2026-10-04 10:00:02");
             insert.run("rig-a", "seat-a", "node.startup_failed", "2026-10-04 10:00:01");
             insert.run("rig-a", "seat-b", "seat.keep_alive.attempted", "2026-10-04 10:00:00");
@@ -127,12 +130,13 @@ describe("rig telemetry", () => {
                 { nodeId: "seat-a", type: "node.startup_failed", createdAt: "2026-10-04T10:00:01.000Z" },
                 { nodeId: "seat-b", type: "seat.keep_alive.recovered", createdAt: "2026-10-04T10:00:02.000Z" },
             ],
-            coverage: { scanned: 2048, scanTruncated: true, resultTruncated: true, undated: 1 },
+            coverage: { scanned: 2048, scanTruncated: true, resultTruncated: true, undated: 1, nodeIdentityUnavailable: 3 },
         });
         const seat = await run(["timeline", "rig-a", "--node", "seat-b", "--until", "2026-10-04T10:00:00Z"], respond);
         expect(seat.logs.join("\n")).toContain('"seat-b"  seat.keep_alive.attempted');
         expect(seat.logs.join("\n")).not.toContain("seat.keep_alive.recovered");
         expect(seat.logs.join("\n")).toContain("Source scan truncated");
+        expect(seat.logs.join("\n")).toContain("Events without usable node identities in the scan: 3");
         const invalid = await run(["timeline", "rig-a", "--since", "2026-10-04T10:00:00", "--json"], respond);
         expect(invalid.exit).toBe(1);
         expect(JSON.parse(invalid.logs.join("\n"))).toMatchObject({ code: "telemetry_invalid_request" });
@@ -140,6 +144,12 @@ describe("rig telemetry", () => {
         expect(impossible.exit).toBe(1);
         const wide = await run(["timeline", "rig-a", "--since", "2024-02-29T00:00:00Z",
             "--until", "9999-12-31T23:59:59-01:00", "--json"], respond);
-        expect(JSON.parse(wide.logs.join("\n")).rows).toHaveLength(3);
+        const rows = JSON.parse(wide.logs.join("\n")).rows;
+        expect(rows).toHaveLength(6);
+        expect(rows.slice(0, 3)).toMatchObject([
+            { nodeId: null, type: "restore.started" },
+            { nodeId: null, type: "restore.completed" },
+            { nodeId: null, type: "node.launched" },
+        ]);
     });
 });
