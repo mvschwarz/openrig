@@ -123,3 +123,17 @@ test('one answered item and one merely closed item have distinct quick and opene
   assert.deepEqual(opened.items.map((i)=>i.id),[DEC]);
   assert.equal(opened.count,1);
 });
+
+test('History count stays a floor when answers for others exceed the follow-read budget',async()=>{
+  const f=fake(),cfg=cfgOf();
+  for(let i=0;i<21;i++){
+    const id=`qitem-20261220000000-${String(i).padStart(8,'0')}`;
+    f.rows.set(id,{...upd(id,'Answer for another person',iso(i*1000)),humanIntent:'decision',
+      sourceSession:'maya@external',destinationSession:'builder@team',tags:['human-answer'],
+      replyTo:`qitem-20261220000000-${String(i+100).padStart(8,'0')}`});
+  }
+  const history=(await call(f.d,cfg,'items?layer=decided')).body;
+  assert.equal(history.answeredForBounded,true);
+  assert.equal(history.count,history.items.length);
+  assert.equal(history.bounded,true,'unread answers keep the visible count a lower bound');
+});

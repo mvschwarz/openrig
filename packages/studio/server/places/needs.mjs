@@ -847,7 +847,7 @@ export async function handle(req, res, args) {
       // cannot distinguish an answered question from one merely closed. Keep its one-read cost and label its scope.
       // A full list is a floor ("200+"). Closed updates belong to FYI, so they aren't counted here.
       const counted = rows.filter((r) => r?.humanIntent !== "update").length;
-      if (url.searchParams.get("count") === "1") return json(res, 200, { known: true, viewKey: c.person?.entityId ?? null, layer, count: counted, countScope: "closed-items", bounded: rows.length >= HISTORY_MAX, items: [] });
+      if (url.searchParams.get("count") === "1") return json(res, 200, { known: true, viewKey: c.person?.entityId ?? null, layer, window: extra.window, count: counted, countScope: "closed-items", bounded: rows.length >= HISTORY_MAX, items: [] });
       // Core's list omits answers[]: hydrate at most HISTORY_MAX exact rows, eight at a time, through the existing single-item GET.
       // Without this join a free-text answer (humanAnswers=null) disappears from Decided, although Work can read it.
       const selected = rows.slice(0, HISTORY_MAX), detailed = new Array(selected.length);
@@ -923,7 +923,9 @@ export async function handle(req, res, args) {
           if (await recordedViaSlack(daemon, i, hist)) i.ask = { ...i.ask, recorded: { ...i.ask.recorded, via: "slack" } };
         }
       }));
-      extra = { ...extra, bounded: rows.length >= HISTORY_MAX, recordedUnread };
+      // Each included source can leave unseen cards behind; the visible-card count is then a floor.
+      extra = { ...extra, bounded: rows.length >= HISTORY_MAX || extra.answeredForBounded === true || extra.conversationBounded === true
+        || extra.answeredForUnread === true || extra.conversationUnread === true || recordedUnread > 0, recordedUnread };
       if (extra.window && rows.length >= HISTORY_MAX) extra.window.bounded = { limit: HISTORY_MAX };
     }
     items.sort((a, b) => yoursFirst(a, b) || sortWaiting(a, b));

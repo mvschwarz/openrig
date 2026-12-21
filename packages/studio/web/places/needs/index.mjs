@@ -117,17 +117,21 @@ export { withPaths };
 const triageFocus = new Map();
 // The quick one-read count covers closed local items; only an opened History read counts its actual cards.
 // Keep the scope beside the number so a closed item without an answer is never labelled as a History card.
-const historyCount = { n: /** @type {number | null} */ (null), bounded: false, since: 0, scope: "history" };
+const historyCount = { n: /** @type {number | null} */ (null), bounded: false, since: 0, scope: "history", key: "" };
+const historyKey = (viewKey, days = 14) => `${viewKey ?? ""}\n${days}`;
 export const formatHistoryCount = (n, bounded, scope) => (n === null ? null : `${n}${bounded ? "+" : ""}${scope === "closed-items" ? " closed items" : ""}`);
 const historyCountWords = () => formatHistoryCount(historyCount.n === null ? null : historyCount.n + historyCount.since, historyCount.bounded, historyCount.scope);
-/** Takes History's count from a read of that view; true when it changed. @param {any} x */
-const noteHistory = (x) => {
+/** Takes History's count from a read of that view; a late quick read cannot replace a full read. @param {any} x @param {string | null} [quickKey] */
+const noteHistory = (x, quickKey = null) => {
   if (!x?.known) return false;
+  const key = x.viewKey == null ? historyCount.key : historyKey(x.viewKey, x.window?.days ?? 14);
+  if (quickKey !== null && (historyCount.key !== quickKey || key !== quickKey || (historyCount.scope === "history" && historyCount.n !== null))) return false;
   const n = typeof x.count === "number" ? x.count : Array.isArray(x.items) ? x.items.length : null;
   if (n === null) return false;
   const was = historyCountWords();
   historyCount.n = n; historyCount.bounded = x.bounded === true; historyCount.since = 0;
   historyCount.scope = x.countScope === "closed-items" ? "closed-items" : "history";
+  historyCount.key = key;
   if (Array.isArray(x.items) && x.items.length) historyRead = x;   // a count-only read has no cards to search
   return historyCountWords() !== was;
 };
@@ -146,7 +150,10 @@ const primeReplies = (ctx) => (primingReplies ??= Promise.resolve(ctx.api("/api/
 // the page: the key of that card until its choice is drawn.
 let focusChoiceFor = "";
 /** Closed local items without opening History: one read per page load (the sidebar asks when it has none yet). @param {any} ctx */
-const primeHistory = (ctx) => (primingHistory ??= Promise.resolve(ctx.api(`/api/places/needs/items${qs({ layer: "decided", count: "1" })}`)).catch(() => null).then((x) => noteHistory(x)));
+const primeHistory = (ctx) => {
+  const key = historyCount.key;
+  return primingHistory ??= Promise.resolve(ctx.api(`/api/places/needs/items${qs({ layer: "decided", count: "1" })}`)).catch(() => null).then((x) => noteHistory(x, key));
+};
 const views = new Map();     // Transient selections/outcomes belong to one queue perspective, including in-flight callbacks.
 const viewState = (key) => {
   key = typeof key === "string" ? key : "";
@@ -867,6 +874,14 @@ export default /** @satisfies {import("../../types").Place} */ ({
   async sidebar(el, r, ctx, signal) {
     styles("/places/home/home.css"); styles("/places/needs/needs.css");
     const d = await load(ctx, r.layer, r.window ?? ""); if (signal.aborted) return;
+    if (d?.known && !d.everyone) {
+      const key = historyKey(d.viewKey ?? historyCount.key.split("\n")[0], r.layer === "decided" ? r.window ?? 14 : 14);
+      if (historyCount.key !== key) {
+        historyCount.n = null; historyCount.bounded = false; historyCount.since = 0;
+        historyCount.scope = "history"; historyCount.key = key;
+        primingHistory = null; historyRead = null;
+      }
+    }
     const root = rootIn(el);
     const filters = filterOf(/** @type {any} */ (r));
     const row = (/** @type {string} */ key, /** @type {unknown} */ label, /** @type {unknown} */ count, /** @type {boolean} */ cur, /** @type {any} */ target, sub = "") =>
@@ -1546,7 +1561,9 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (closed) { chosen.delete(keyOf(i)); notes.delete(`own:${keyOf(i)}`); clearDraft(i); sessionDecided(ctx, keyOf(i)); }
       // It's in History now: the count goes up at once, and the next card takes its place (opened, when this one was).
       if (closed && r.layer !== "decided") {
-        historyCount.since++; ctx.refreshSidebar?.()?.catch?.(() => {});
+        // A remote answer enters full History but does not add a closed row to this machine's quick count.
+        if (historyCount.key === historyKey(d.viewKey, 14) && (historyCount.scope !== "closed-items" || !i.machine)) historyCount.since++;
+        ctx.refreshSidebar?.()?.catch?.(() => {});
         if (r.open === keyOf(i)) { nextOpen = after0 ? keyOf(after0) : ""; focusChoiceFor = nextOpen; }
         else if (at0 >= 0 && !triageFocus.has(d.viewKey)) triageFocus.set(d.viewKey, at0);
       }   // only a confirmed answer retires the draft
