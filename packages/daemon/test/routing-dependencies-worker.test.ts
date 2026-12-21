@@ -222,6 +222,8 @@ describe("the real worker on a real database file", () => {
   });
 
   it("a locked database fails at once (zero busy wait) instead of waiting, and the lock holder is unaffected", async () => {
+    // The rig lookup is the first read, so a locked store is named as that read failing (one of the fixed reasons); a host
+    // request has no lookup, so its first part, the seats, is named instead. Neither waits on the lock.
     const { file, db } = dbFile();
     db.close();
     const holder = new Database(file);
@@ -231,8 +233,12 @@ describe("the real worker on a real database file", () => {
     const started = Date.now();
     const outcome = await runRoutingWorker(file, { rigId: "rig-team" }, never(), generous);
     // better-sqlite3's default busy timeout is 5 s; a worker that waited on the lock would take at least that long.
-    expect(outcome).toEqual({ kind: "unavailable", why: "failed" });
+    expect(outcome).toEqual({ kind: "unavailable", why: "rigs-unreadable" });
     expect(Date.now() - started).toBeLessThan(4_500);
+    const hostStarted = Date.now();
+    const host = await runRoutingWorker(file, {}, never(), generous);
+    expect(host).toEqual({ kind: "report", report: { scope: "host", findings: [], unavailable: ["seats"] } });
+    expect(Date.now() - hostStarted).toBeLessThan(4_500);
     holder.prepare("COMMIT").run();
     holder.close();
     const after = new Database(file, { readonly: true });
