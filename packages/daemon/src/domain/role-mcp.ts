@@ -91,6 +91,26 @@ export function compileRoleMcp(input: { text: string; resourceId: string; runtim
   return { args, warnings };
 }
 
+/** MCP option values only, following the exact-argv grammar so another option's value stays opaque. */
+export function claudeMcpConfiguration(args: string[]): string {
+  const configs: string[] = [], strict: string[] = [];
+  for (let at = 0; at < args.length; at++) {
+    const arg = args[at]!;
+    if (arg === "--") break;
+    if (arg === "--strict-mcp-config" || arg.startsWith("--strict-mcp-config=")) { strict.push(arg); continue; }
+    if (arg === "--mcp-config" || arg.startsWith("--mcp-config=")) {
+      if (arg !== "--mcp-config") configs.push(arg.slice("--mcp-config=".length));
+      while (at + 1 < args.length && !args[at + 1]!.startsWith("-")) configs.push(args[++at]!);
+      continue;
+    }
+    const end = claudeExactOptionEnd(args, at);
+    if (end === null) break;
+    if (end !== undefined) at = end;
+  }
+  // Compare only MCP options: moving the same options past --model is not a configuration change.
+  return JSON.stringify({ configs, strict });
+}
+
 /** Refresh only reserved role maps in captured Claude arguments. Native files and unrelated inline servers stay intact. */
 export function reconcileClaudeRoleMcp(args: string[], current: string[], optOut?: ClaudeMcp, previousOpenrigOptOut?: true): string[] {
   const kept: string[] = [], configs: string[] = [];

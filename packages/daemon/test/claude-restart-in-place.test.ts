@@ -29,6 +29,7 @@ import type { ClaudeLauncherEvidence, ClaudeRestartIo } from "../src/domain/clau
 import { isCustomLauncherScript, launcherTarget, resolveClaudeLauncher, type ClaudeLaunchRecord } from "../src/domain/claude-launch-record.js";
 import { reconstructedLauncher } from "../src/domain/claude-restart-in-place.js";
 import type { OwnedSettingSelection } from "../src/domain/claude-restart-compose.js";
+import { compileRoleMcp, type RoleMcpReader } from "../src/domain/role-mcp.js";
 
 const LSTART = "Mon Oct 12 21:00:00 2026";
 const LATER = "Mon Oct 12 21:05:00 2026";
@@ -45,6 +46,7 @@ const RECOVERY = `env CLAUDE_CONFIG_DIR='/home/u/.claude-seat' '${CLAUDE}' --res
 type Shape = "shell_backed" | "direct_native";
 
 interface WorldOptions {
+  roleMcp?: RoleMcpReader;
   openrigMcpOptOut?: true;
   statusLineDecision?: StatusLineDecision | null;
   appliedLaunch?: ReturnType<typeof observeClaudePermission>;
@@ -239,7 +241,7 @@ function world(options: WorldOptions = {}) {
   let remainOnExit: string | null = options.remainOnExit ?? null;
   const calls: string[] = [];
   const builds: Array<{ args: readonly string[]; liveArgs?: readonly string[]; resumeToken: string; executable: string; configDir: string | null | undefined; cwd?: string;
-    openrigMcpOptOut?: true; claudeMcp?: "none" }> = [];
+    mcpEnv?: Readonly<Record<string, string>>; claudeMcp?: "none" }> = [];
   /** The occupant generation each launch step was given (the replacement's OPENRIG_OCCUPANT_GENERATION). */
   const launchGenerations: Array<[string, string | undefined]> = [];
 
@@ -250,7 +252,13 @@ function world(options: WorldOptions = {}) {
     relaunches++;
     const replacement = { ...asRunningFile(shape === "shell_backed" ? claudeRow(pid, 100, ["--resume", TOKEN, ...runningOptions], startedAt)
       : claudeRow(pid, 1, ["--resume", TOKEN, ...runningOptions], startedAt)), ...(options.replacementExecutable ? { executablePath: options.replacementExecutable } : {}) };
-    rows = [...(shape === "shell_backed" ? [shellRow(100, pid)] : []), replacement, ...siblingRows];
+    if (options.roleMcp) {
+      const args = [CLAUDE, ...builds[builds.length - 1]!.args, "--resume", TOKEN];
+      replacement.command = args.join(" ");
+      rows = [...(shape === "shell_backed" ? [shellRow(100, pid)] : []), { ...replacement, argv: args }, ...siblingRows];
+    } else {
+      rows = [...(shape === "shell_backed" ? [shellRow(100, pid)] : []), replacement, ...siblingRows];
+    }
     relaunched = true;
     paneCommand = "claude";
     dead = false;
@@ -360,6 +368,7 @@ function world(options: WorldOptions = {}) {
 
   const claude = {
     runtime: "claude-code",
+    restartRoleMcp: (binding: NodeBinding) => options.roleMcp?.(binding.nodeId, "claude-code", binding.roleMcpEntries) ?? { args: [], warnings: [] },
     async restartSelections(): Promise<OwnedSettingSelection> {
       calls.push("restartSelections");
       return options.selection ?? { hookBridge: { on: false } };
@@ -531,7 +540,7 @@ describe("rig seat restart --keep-conversation, Claude: the plan", () => {
     const w = world({ openrigMcpOptOut: true });
     new RigRepository(w.db).setNodeClaudeMcp(w.node.id, "none");
     expect(await planThenRun(w)).toMatchObject({ outcome: "restarted" });
-    expect(w.builds[0]).toMatchObject({ openrigMcpOptOut: true, claudeMcp: "none" });
+    expect(w.builds[0]).toMatchObject({ mcpEnv: { OPENRIG_CLAUDE_MCP_OPTOUT: "1" }, claudeMcp: "none" });
   });
 
   it("names a saved model that differs from the running one, and doesn't apply it", async () => {
@@ -638,6 +647,74 @@ describe("rig seat restart --keep-conversation, Claude: plan and fingerprint", (
     const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
     w.setRows([shellRow(100, 250), claudeRow(250, 100, ["--resume", TOKEN, "--model", "opus", "--permission-mode", "auto"], LATER)]);
     expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "x", fingerprint: plan.fingerprint })).toMatchObject({ ok: false, code: "plan_changed" });
+    expect(effects(w.calls)).toEqual([]);
+  });
+});
+
+describe("rig seat restart --keep-conversation, Claude: MCP plan", () => {
+  const declaration = (command: string) => compileRoleMcp({ text: JSON.stringify({ mcpServers: { docs: { type: "stdio", command } } }),
+    resourceId: "role:builder", runtime: "claude-code" });
+
+  it.each(["added", "changed", "removed"])("restarts for an MCP-only %s selection with equal versions and hooks", async change => {
+    const old = declaration("old-server"), current = declaration("current-server");
+    const w = world({ launchRecord: {}, runningOptions: ["--model", "opus", ...(change === "added" ? [] : old.args)],
+      roleMcp: () => change === "removed" ? { args: [], warnings: [] } : current });
+    // Exact argv is required for nonempty maps; flattened text remains deliberately unproved.
+    w.setRows(w.rows.map(row => row.executableName === "claude" ? { ...row, argv: [CLAUDE, "--resume", TOKEN,
+      "--model", "opus", ...(change === "added" ? [] : old.args)] } : row));
+    const result = await planThenRun(w);
+    expect(result).toMatchObject({ ok: true, outcome: "restarted", change: { applies: true, reasons: expect.arrayContaining([expect.stringContaining("MCP")]) } });
+    expect(w.builds[0]?.args.join(" ")).not.toContain("old-server");
+    expect(w.builds[0]?.args.join(" ").includes("current-server")).toBe(change !== "removed");
+  });
+
+  it("rejects a declaration edit between preview and execution before any stop", async () => {
+    let current = declaration("preview-server");
+    const w = world({ roleMcp: () => current });
+    const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true });
+    expect(plan.ok).toBe(true);
+    if (!plan.ok || !("fingerprint" in plan)) return;
+    current = declaration("edited-server");
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "apply MCP", fingerprint: plan.fingerprint }))
+      .toMatchObject({ ok: false, code: "plan_changed" });
+    expect(effects(w.calls)).toEqual([]);
+    expect(w.builds).toEqual([]);
+  });
+
+  it("does not restart for unchanged MCP maps even when other options follow them", async () => {
+    const current = declaration("same-server"), args = [...current.args, "--model", "opus"];
+    const w = world({ launchRecord: {}, roleMcp: () => current, runningOptions: args });
+    w.setRows(w.rows.map(row => row.executableName === "claude" ? { ...row, argv: [CLAUDE, "--resume", TOKEN, ...args] } : row));
+    expect(await planThenRun(w)).toMatchObject({ outcome: "nothing_to_change", change: { applies: false } });
+    expect(effects(w.calls)).toEqual([]);
+  });
+
+  it.each([true, false])("restarts for an opt-out-only change (selected=%s)", async selected => {
+    const w = world({ launchRecord: {}, ...(selected ? {} : { openrigMcpOptOut: true }),
+      runningOptions: selected ? [] : ["--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}'] });
+    if (selected) new RigRepository(w.db).setNodeClaudeMcp(w.node.id, "none");
+    const result = await planThenRun(w);
+    expect(result).toMatchObject({ outcome: "restarted", change: { applies: true } });
+    expect(w.builds[0]?.args.includes("--strict-mcp-config")).toBe(selected);
+    expect(w.builds[0]).toMatchObject({ mcpEnv: { OPENRIG_CLAUDE_MCP_OPTOUT: selected ? "1" : "0" } });
+  });
+
+  it("rejects an opt-out edit after preview even if restart-anyway is selected", async () => {
+    const w = world({ launchRecord: {} });
+    const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true });
+    expect(plan.ok).toBe(true);
+    if (!plan.ok || !("fingerprint" in plan)) return;
+    new RigRepository(w.db).setNodeClaudeMcp(w.node.id, "none");
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "apply MCP", fingerprint: plan.fingerprint, restartAnyway: true }))
+      .toMatchObject({ ok: false, code: "plan_changed" });
+    expect(effects(w.calls)).toEqual([]);
+  });
+
+  it("keeps an MCP-shaped value owned by another option out of change detection", async () => {
+    const w = world({ launchRecord: {}, runningOptions: ["--system-prompt", "--mcp-config=rules.json"] });
+    w.setRows(w.rows.map(row => row.executableName === "claude" ? { ...row,
+      argv: [CLAUDE, "--resume", TOKEN, "--system-prompt", "--mcp-config=rules.json"] } : row));
+    expect(await planThenRun(w)).toMatchObject({ outcome: "nothing_to_change", change: { applies: false } });
     expect(effects(w.calls)).toEqual([]);
   });
 });

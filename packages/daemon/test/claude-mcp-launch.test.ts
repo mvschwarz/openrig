@@ -7,7 +7,8 @@ import path from "node:path";
 import { ClaudeManagedLaunch } from "../src/domain/claude-managed-launch.js";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
-import { compileRoleMcp, type RoleMcpReader } from "../src/domain/role-mcp.js";
+import { compileRoleMcp, reconcileClaudeRoleMcp, roleMcpReader, type RoleMcpReader } from "../src/domain/role-mcp.js";
+import { claudeMcpLaunchEnv } from "../src/domain/claude-mcp.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import type { NodeBinding } from "../src/domain/runtime-adapter.js";
 import { claudeCommandSessionToken, verifyClaudePaneProcess, observeClaudeDelivery, type NativeProcessRow } from "../src/domain/native-process-lineage.js";
@@ -72,7 +73,7 @@ describe("Claude MCP launch and identity", () => {
             undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, executable, choice, undefined, continuation)
           : mode === "restart"
             ? await f.adapter.buildRestartCommand({ ...f.binding, claudeMcp: choice }, { resumeToken: "history-id", executable,
-              args: continuation.args, openrigMcpOptOut: true, configDir: null })
+              args: reconcileClaudeRoleMcp(continuation.args, [], choice, true), mcpEnv: claudeMcpLaunchEnv(choice, true), configDir: null })
             : await f.adapter.launchHarness({ ...f.binding, claudeMcp: choice, ...(prior ? { claudeLaunch: continuation, claudeExecutable: executable } : {}) },
               { name: "seat", ...(mode === "resume" ? { resumeToken: "history-id" } : {}),
                 ...(mode === "fork" ? { forkSource: { kind: "native_id" as const, value: "parent-id" } } : {}) });
@@ -102,15 +103,39 @@ describe("Claude MCP launch and identity", () => {
       const old = compileRoleMcp({ text: declaration("old-fixture"), resourceId: "role:lead", runtime: "claude-code" });
       const f = fixture(managed, (_node, runtime) => change === "removed" ? { args: [], warnings: [] }
         : compileRoleMcp({ text: declaration("current-fixture"), resourceId: "role:lead", runtime }));
+      const selected = f.adapter.restartRoleMcp(f.binding);
       const built = await f.adapter.buildRestartCommand(f.binding, { resumeToken: "history-id",
         executable: path.join(path.dirname(f.binding.cwd), "bin", "claude"),
-        args: [...(change === "added" ? [] : old.args), "--model", "kept-model"], configDir: null });
+        args: reconcileClaudeRoleMcp([...(change === "added" ? [] : old.args), "--model", "kept-model"], selected.args), configDir: null });
       expect(built, JSON.stringify(built)).toMatchObject({ ok: true });
       if (!built.ok) return;
       await f.tmux.sendShellCommand("seat", built.command);
       expect(f.args().join(" ")).not.toContain("old-fixture");
       expect(f.args().join(" ").includes("current-fixture")).toBe(change !== "removed");
       expect(f.args()).toContain("kept-model");
+    });
+
+    it.skipIf(process.platform === "win32")(`builds the observed declaration even if its file changes before building (managed=${managed})`, async () => {
+      let reader: RoleMcpReader = () => ({ args: [], warnings: [] });
+      const f = fixture(managed, (...args) => reader(...args));
+      reader = roleMcpReader(f.db);
+      const declaration = path.join(path.dirname(f.binding.cwd), "role.json");
+      const write = (command: string) => writeFileSync(declaration, JSON.stringify({ mcpServers: { docs: { type: "stdio", command } } }));
+      const binding = { ...f.binding, roleMcpEntries: [{ category: "runtime_resource" as const, resourceType: "mcp_servers",
+        effectiveId: "role:builder", absolutePath: declaration, sourceSpec: "role", sourcePath: declaration,
+        resourcePath: "role.json", classification: "safe_projection" as const }] };
+      // Use the real file reader: observe the declaration, then edit that very file before building.
+      const adapter = f.adapter;
+      write("approved-server");
+      const observed = adapter.restartRoleMcp(binding);
+      write("unapproved-server");
+      const built = await adapter.buildRestartCommand(binding, { resumeToken: "history-id", executable: path.join(path.dirname(f.binding.cwd), "bin", "claude"),
+        args: reconcileClaudeRoleMcp(["--model", "kept-model"], observed.args), configDir: null });
+      expect(built).toMatchObject({ ok: true });
+      if (!built.ok) return;
+      await f.tmux.sendShellCommand("seat", built.command);
+      expect(f.args().join(" ")).toContain("approved-server");
+      expect(f.args().join(" ")).not.toContain("unapproved-server");
     });
   }
 

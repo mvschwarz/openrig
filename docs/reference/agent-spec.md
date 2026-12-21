@@ -528,7 +528,11 @@ continuations refresh the reserved role maps and keep unrelated native MCP
 arguments. Removing a selected declaration from that launch removes its launch
 arguments. Unsupported runtimes report omitted role declarations in launch and
 runtime-switch warnings. `claude_mcp: none` still suppresses all Claude MCP servers.
-An in-place Claude restart also refreshes the selected role maps. OpenRig marks
+An in-place Claude restart also refreshes the selected role maps. Its preview
+compares the effective MCP arguments and opt-out with the running launch, so an
+MCP-only change can trigger a restart. Execution re-observes those choices and
+rejects a stale preview before stopping Claude; the command uses the validated
+arguments without reading the declaration again. OpenRig marks
 its opt-out in the launched process so a later continuation or restart can remove
 that suppression when the seat choice is cleared. Unmarked captured strict MCP
 configuration is kept as native configuration: older launches carry no evidence

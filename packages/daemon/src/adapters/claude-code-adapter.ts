@@ -7,7 +7,7 @@ import { operationalLaunchArgs, teamRosterEditRules, replacedTeamRosterEditRules
 import { readSettingsFile, transportClaudeSettings } from "./claude-settings-transport.js";
 import type { ClaudeLaunchTelemetry, ClaudeLocalSettingsCleanup } from "./claude-launch-telemetry.js";
 import { claudeMcpArgs, claudeMcpLaunchEnv } from "../domain/claude-mcp.js";
-import { ROLE_MCP_RESOURCE, reconcileClaudeRoleMcp, type RoleMcpReader } from "../domain/role-mcp.js";
+import { ROLE_MCP_RESOURCE, reconcileClaudeRoleMcp, type RoleMcpReader, type RoleMcpLaunch } from "../domain/role-mcp.js";
 import { claudeSeatTokenFallbackNotice } from "../domain/claude-seat-token.js";
 import nodePath from "node:path";
 import fs from "node:fs";
@@ -827,12 +827,19 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     };
   }
 
+  /** Read once per restart observation, before change detection and plan validation. */
+  restartRoleMcp(binding: NodeBinding): RoleMcpLaunch {
+    const roleMcp = this.roleMcp?.(binding.nodeId, "claude-code", binding.roleMcpEntries) ?? { args: [], warnings: [] };
+    return { args: roleMcp.args, warnings: !binding.claudeMcp ? roleMcp.warnings
+      : roleMcp.args.length ? ["Role MCP servers were not loaded because this seat explicitly selects claude_mcp: none."] : [] };
+  }
+
   /** #3766: the in-place restart's command, built and not sent. It runs `executable` with `args` exactly (composed from
    *  the running launch, claude-restart-compose.ts) and `--resume`, through the seat's own launch shape: the managed
    *  launch's environment for a seat with a permission mode, else the seat launch environment and its token step, as any
-   *  launch of this seat. Native choices stay captured; OpenRig's role MCP selection is refreshed. */
+   *  launch of this seat. MCP arguments and provenance come from the validated observation, with no declaration re-read. */
   async buildRestartCommand(binding: NodeBinding, opts: { resumeToken: string; executable: string; args: readonly string[];
-    openrigMcpOptOut?: true;
+    mcpEnv?: Readonly<Record<string, string>>;
     /** The running Claude's own arguments: the settings files they name aren't pruned while it may still run. */
     liveArgs?: readonly string[]; configDir: string | null | undefined; launchShell?: string }): Promise<{ ok: true; command: string; core: string; posix: boolean; warnings: string[]; statusLineDecision?: import("../domain/types.js").StatusLineDecision | null; appliedLaunch?: import("../domain/permission-drift.js").AppliedLaunchObservation } | { ok: false; error: string }> {
     if (!binding.tmuxSession) return { ok: false, error: "No tmux session bound; nothing was built." };
@@ -868,12 +875,9 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         opts = { ...opts, args: args.slice(0, -2) };
       }
     }
-    const roleMcp = this.roleMcp?.(binding.nodeId, "claude-code", binding.roleMcpEntries) ?? { args: [], warnings: [] };
-    if (!binding.claudeMcp) warnings.push(...roleMcp.warnings);
-    else if (roleMcp.args.length) warnings.push("Role MCP servers were not loaded because this seat explicitly selects claude_mcp: none.");
-    let composed = reconcileClaudeRoleMcp([...opts.args, "--resume", opts.resumeToken], roleMcp.args, binding.claudeMcp, opts.openrigMcpOptOut);
+    let composed = [...opts.args, "--resume", opts.resumeToken];
     const packetEnv = { ...compactionPacketLaunchEnv(composed, { openrigHome: this.stateDir, nativeSessionId: opts.resumeToken }),
-      ...claudeMcpLaunchEnv(binding.claudeMcp, opts.openrigMcpOptOut) };
+      ...opts.mcpEnv };
     // The survey default (CLAUDE_FEEDBACK_SURVEY_ENV) for the classic command below; a managed command decides it itself.
     const surveyEnv = managed ? {} : await this.claudeManagedLaunch?.feedbackSurveyDefault?.(binding.nodeId, session) ?? {};
     // The step every launch runs on its settings: OpenRig's status line (the collector, throttled as the seat selects now)
