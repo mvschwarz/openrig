@@ -32,7 +32,7 @@ const KERNEL = [["advisor", "lead"], ["operator", "agent"], ["queue", "worker"]]
 
 /** One entry of the participant list as OpenRig 0.8.2 sends it. */
 type Sent = { local?: string; connection?: string; previous?: string; held?: string };
-interface Body { instance: string; host: string; hostLabel?: string; participants: Sent[]; leads: string[] }
+interface Body { instance: string; host: string; hostLabel?: string; participants: Sent[]; leads: string[]; runtimes?: Record<string, string> }
 /** `disconnected`: its owner disconnected it on the account and holds it there. `revive`: its owner reconnected it there, so
  *  the next list that names it gets a new key for the same connection. */
 interface Participant { installation: string; connection: string; previous: string | null; address: string | null; state: "connected" | "held" | "revoked" | "disconnected"; revive?: boolean }
@@ -207,8 +207,9 @@ it("connect lists the seat by its own name with this machine's id as its host, a
   const enrolled = await enroll(c);
   const made = await c.store.connect(c.bindings, { session: "dev-alpha@lab" });
   // The first list: the seat by its own name, this machine's id as instance and host, its name for display only, and
-  // the lead (dev-alpha@lab delegates to dev-beta@lab) by its own name too.
-  expect(account.bodies[0]).toEqual({ instance: "host-a", host: "host-a", hostLabel: "lab-box-1", participants: [{ local: "dev-alpha@lab" }], leads: ["dev-alpha@lab"] });
+  // the lead (dev-alpha@lab delegates to dev-beta@lab) by its own name too, and what the seat runs, by that name.
+  expect(account.bodies[0]).toEqual({ instance: "host-a", host: "host-a", hostLabel: "lab-box-1", participants: [{ local: "dev-alpha@lab" }], leads: ["dev-alpha@lab"],
+    runtimes: { "dev-alpha@lab": "claude-code" } });
   // Connect is synchronous: the binding is stored, active, with the ids the account answered, before it returns.
   expect(c.bindings.get(made.id)).toMatchObject({ state: "active", nodeId: alpha, localSession: "dev-alpha@lab", hubUrl: MCP, hubSeat: "dev-alpha@lab@host-a",
     connectionId: "con_1", networkId: "net7f3a9c", installationId: enrolled.id, participantName: "dev-alpha@lab", accountInstallationId: "inst-1" });
@@ -217,7 +218,8 @@ it("connect lists the seat by its own name with this machine's id as its host, a
   const second = await c.store.connect(c.bindings, { session: "dev-beta@lab" });
   // A seat already listed is sent with its connection; the new one by name alone.
   expect(account.bodies[1]).toEqual({ instance: "host-a", host: "host-a", hostLabel: "lab-box-1",
-    participants: [{ local: "dev-alpha@lab", connection: "con_1" }, { local: "dev-beta@lab" }], leads: ["dev-alpha@lab"] });
+    participants: [{ local: "dev-alpha@lab", connection: "con_1" }, { local: "dev-beta@lab" }], leads: ["dev-alpha@lab"],
+    runtimes: { "dev-alpha@lab": "claude-code", "dev-beta@lab": "claude-code" } });
   expect(second).toMatchObject({ hubSeat: "dev-beta@lab@host-a", connectionId: "con_2", networkId: "net7f3a9c", participantName: "dev-beta@lab" });
   expect(c.bindings.get(made.id)).toMatchObject({ id: made.id, hubSeat: "dev-alpha@lab@host-a", connectionId: "con_1" });
 });
@@ -354,7 +356,8 @@ it("at the start-time list, a binding from before 0.8.2 is sent once by the name
   request.run("q-settled", id, alpha, MCP, "hub-settled", "2026-12-02T00:00:00.000Z");
 
   expect(await c.store.resync(c.bindings)).toEqual({ resynced: [enrolled.id], problems: [] });
-  expect(account.bodies.at(-1)).toEqual({ instance: "host-a", host: "host-a", hostLabel: "lab-box-1", participants: [{ local: "dev-alpha@lab", previous: "alpha" }], leads: [] });
+  expect(account.bodies.at(-1)).toEqual({ instance: "host-a", host: "host-a", hostLabel: "lab-box-1", participants: [{ local: "dev-alpha@lab", previous: "alpha" }], leads: [],
+    runtimes: { "dev-alpha@lab": "claude-code" } });
   expect(c.bindings.get(id)).toMatchObject({ id, state: "active", hubSeat: "dev-alpha@lab@host-a", connectionId: "con_alex", networkId: "net7f3a9c", participantName: "dev-alpha@lab" });
   // Settled ones too, so a same-id retry of one is read as that request. Red before: q-settled kept no connection.
   expect(c.db.prepare("SELECT local_qitem_id AS id, connection_id AS connection FROM network_requests ORDER BY local_qitem_id").all())
@@ -378,6 +381,8 @@ it("a binding whose seat breaks the name rule is sent held, never left out: it k
   await c.store.resync(c.bindings);
   // No name is sent for it: it's held, by the name it was listed as before 0.8.2.
   expect(account.bodies.at(-1)!.participants).toEqual([{ held: "name_rule", previous: "helper" }]);
+  // A held seat has no name on the network, so no runtime goes for it.
+  expect(account.bodies.at(-1)!.runtimes).toBeUndefined();
   expect(c.bindings.get(id)).toMatchObject({ id, state: "active", connectionId: "con_helper", networkId: "net7f3a9c", lastError: words,
     hubSeat: "helper@n-net7f3a9c", participantName: "helper" });
   expect(account.byConnection("con_helper")!.state).toBe("held");
@@ -391,6 +396,7 @@ it("a binding whose seat breaks the name rule is sent held, never left out: it k
   rename(c, helper, "dev", "helper");
   await c.store.resync(c.bindings);
   expect(account.bodies.at(-1)!.participants).toEqual([{ local: "dev-helper@lab", connection: "con_helper" }]);
+  expect(account.bodies.at(-1)!.runtimes).toEqual({ "dev-helper@lab": "claude-code" });
   expect(c.bindings.get(id)).toMatchObject({ id, state: "active", connectionId: "con_helper", networkId: "net7f3a9c", hubSeat: "dev-helper@lab@host-a",
     participantName: "dev-helper@lab" });
   expect(account.byConnection("con_helper")).toMatchObject({ state: "connected", address: "dev-helper@lab@host-a" });

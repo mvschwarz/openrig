@@ -161,7 +161,7 @@ it("connects a seat with its token file as the address the hub assigned, shows i
   const out = vi.spyOn(console, "log").mockImplementation(() => {});
   await cli({ "/tok": "tok-abc" }).parseAsync(["node", "rig", "network", "connect", SEAT, "--hub", "https://hub.example/mcp", "--as", OWN, "--token-file", "/tok"]);
   // The hub gives its connection and network on the connector's first pass; until then it takes no work, and says so.
-  expect(String(out.mock.calls.at(-1)?.[0])).toMatch(/^Connected netb-[0-9a-f]{20}  dev-impl@lab -> dev-impl@lab@host-a at https:\/\/hub\.example\/mcp  waiting for the hub's ids  no contact yet\nIt takes no work until the hub gives its ids \(its connection and network\), which the connector asks for on its first pass; rig network status shows where it stands\.$/);
+  expect(String(out.mock.calls.at(-1)?.[0])).toMatch(/^Connected netb-[0-9a-f]{20}  dev-impl@lab -> dev-impl@lab@host-a at https:\/\/hub\.example\/mcp  waiting for the hub's ids  no contact yet\nIt takes no work until the hub gives its ids \(its connection and network\), which the connector asks for on its first pass; rig network status shows where it stands\.\nOpenRig gives dev-impl@lab this network's standing instructions itself, before its first network work; rig network status shows whether it has read them\.$/);
 
   await cli().parseAsync(["node", "rig", "network", "status"]);
   expect(String(out.mock.calls.at(-1)?.[0])).toMatch(/^netb-[0-9a-f]{20}  dev-impl@lab -> dev-impl@lab@host-a at https:\/\/hub\.example\/mcp  waiting for the hub's ids  no contact yet$/);
@@ -274,6 +274,9 @@ it("enrolls with the account page's code, connects a seat by name through it, an
   // Under the enrollment, its sharing choice as it is now (CodeRabbit on #4394), then the connection.
   expect(status[1]).toMatch(/^  Fleet inventory: not shared unless you choose to/);
   expect(status[2]).toMatch(/^netb-[0-9a-f]{20}  dev-impl@lab -> dev-impl@lab@host-a at https:\/\/account\.example\/mcp  in Lab \(labnet\)  no contact yet$/);
+  // Its standing instructions come from OpenRig, on the connector's first pass; before it, status says they aren't given yet.
+  expect(status[3]).toBe("  standing instructions: not given yet; OpenRig gives them on the connector's next pass");
+  expect(connected).toContain("\nOpenRig gives dev-impl@lab this network's standing instructions itself, before its first network work; rig network status shows whether it has read them.");
   await cli().parseAsync(["node", "rig", "network", "status", "--json"]);
   const json = String(out.mock.calls.at(-1)?.[0]);
   expect(JSON.parse(json).bindings).toEqual([expect.objectContaining({ hubSeat: OWN, connectionId: connectionOf(SEAT), networkId: LAB_NETWORK.id, participantName: SEAT })]);

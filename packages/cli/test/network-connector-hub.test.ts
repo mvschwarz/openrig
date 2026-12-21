@@ -25,6 +25,10 @@ import { networkClosedElsewhere, networkLocalItemId, runNetworkBindingPass, type
 import { connectMcpHub, type HubConnect, type HubItem } from "../../daemon/src/domain/network/hub-client.js";
 import { runStuckSweep } from "../../daemon/src/domain/queue-stuck-sweep.js";
 import { addGrant, revokeGrant, startMcpHttpServer } from "../src/mcp-http.js";
+import { NETWORK_INSTRUCTIONS_TAG } from "../../daemon/src/domain/network/network-instructions.js";
+
+/** The seat's local work: every item but the standing instructions OpenRig gives a connected seat (network-instructions.ts). */
+const workOf = (repo: Pick<QueueRepository, "list">, limit: number) => repo.list({ limit }).filter((i) => !(i.tags ?? []).includes(NETWORK_INSTRUCTIONS_TAG));
 
 let hubDb: Database.Database;
 let localDb: Database.Database;
@@ -116,7 +120,7 @@ it("takes a cut pending page from Core's hub without parsing its page note as JS
   const result = await runNetworkBindingPass({ db: localDb, queueRepo: localRepo, bindings, home: localHome, connect: networkHub }, binding);
   expect(result.error).toBeUndefined();
   expect(result.taken).toBe(26);
-  expect(localRepo.list({ limit: 50 })).toHaveLength(26);
+  expect(workOf(localRepo, 50)).toHaveLength(26);
   for (const task of tasks) expect(hubRepo.getById(task.qitemId)!.state).toBe("in-progress");
   expect(bindings.get(binding.id)!.lastError).toBeNull();
 });
@@ -140,7 +144,7 @@ it("takes the participant's item over the wire, carries pickup and the result ba
   expect(first.error).toBeUndefined();
   expect(first).toMatchObject({ taken: 1 });
   expect(bindings.get(binding.id)).toMatchObject({ hubSeat: ADDRESS, connectionId: CONNECTION, networkId: NETWORK, lastError: null });
-  const [local] = localRepo.list({ limit: 50 });
+  const [local] = workOf(localRepo, 50);
   expect(local).toMatchObject({ sourceSession: "daemon@kernel", destinationSession: "dev-impl@lab", summary: "From lead@team via network hub: Summarize the notes", state: "pending" });
   expect(local!.body!.split("\n")[0]).toBe(`From lead@team through the network hub ${hubUrl}, as ${ADDRESS} (hub item ${task.qitemId}).`);
   expect(local!.body).toContain(body);
@@ -149,7 +153,7 @@ it("takes the participant's item over the wire, carries pickup and the result ba
   expect(hubRepo.listTransitions(task.qitemId).find((t) => t.state === "in-progress")?.actorSession).toMatch(/^alex@team/);
 
   expect(await pass()).toMatchObject({ taken: 0, pickupsSent: 0 });
-  expect(localRepo.list({ limit: 50 })).toHaveLength(1);
+  expect(workOf(localRepo, 50)).toHaveLength(1);
 
   localRepo.claim({ qitemId: local!.qitemId, destinationSession: "dev-impl@lab" });
   expect(await pass()).toMatchObject({ pickupsSent: 1 });
@@ -165,7 +169,7 @@ it("takes the participant's item over the wire, carries pickup and the result ba
   const failing = await hubRepo.create({ sourceSession: "lead@team", destinationSession: "alex@team", summary: "Build it", body: "Build the release.", nudge: false } as never);
   const dropped = await hubRepo.create({ sourceSession: "lead@team", destinationSession: "alex@team", summary: "Skip it", body: "Maybe not.", nudge: false } as never);
   expect(await pass()).toMatchObject({ taken: 2 });
-  const byHub = (id: string) => localRepo.list({ limit: 50 }).find((i) => (i.tags ?? []).includes(`network-hub-item:${id}`))!;
+  const byHub = (id: string) => workOf(localRepo, 50).find((i) => (i.tags ?? []).includes(`network-hub-item:${id}`))!;
   await localRepo.update({ qitemId: byHub(failing.qitemId).qitemId, actorSession: "dev-impl@lab", state: "failed", transitionNote: "The build broke." });
   await localRepo.update({ qitemId: byHub(dropped.qitemId).qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "canceled", resolution: "Not needed." });
   expect(await pass()).toMatchObject({ resultsSent: 2 });
@@ -217,7 +221,7 @@ it("a lead's aggregate over its own local child work comes back once on the orig
   const hubItem = () => hubRepo.getById(task.qitemId)!;
 
   expect(await pass()).toMatchObject({ taken: 1 });
-  const [parent] = localRepo.list({ limit: 50 });
+  const [parent] = workOf(localRepo, 50);
   localRepo.claim({ qitemId: parent!.qitemId, destinationSession: "dev-impl@lab" });
 
   // The lead delegates through ordinary local rows and waits on each in turn.
@@ -269,7 +273,7 @@ it("an item the seat holds past the hub's stall threshold: the hub's stuck sweep
     expect(hubRepo.getById(found!.findingQitemId)).toMatchObject({ destinationSession: "alex@team", state: "pending" });
     expect(await pass()).toMatchObject({ taken: 0, findingsAnswered: 1 });
     // The seat holds only the work it was sent; the finding is answered on the hub.
-    expect(localRepo.list({ limit: 50 })).toHaveLength(1);
+    expect(workOf(localRepo, 50)).toHaveLength(1);
     expect(hubRepo.getById(found!.findingQitemId)).toMatchObject({ state: "done", closureReason: "no-follow-on",
       resolution: `${ADDRESS} holds ${task.qitemId} through a connected OpenRig: it's queued for the seat there and not picked up yet. That OpenRig follows it and brings its result back to ${task.qitemId}.` });
     expect(hubRepo.getById(task.qitemId)!.state).toBe("in-progress");
@@ -290,7 +294,7 @@ it("a participant the network renames keeps its connection: the item it holds st
   const binding = bindings.create({ session: "dev-impl@lab", hubUrl, hubSeat: ADDRESS, token, allowHttp: true });
   const pass = () => runNetworkBindingPass({ db: localDb, queueRepo: localRepo, bindings, home: localHome, connect: networkHub }, bindings.get(binding.id)!);
   expect(await pass()).toMatchObject({ taken: 1 });
-  const [held] = localRepo.list({ limit: 50 });
+  const [held] = workOf(localRepo, 50);
   // The local id is derived from the seat's node, the connection and the hub item: never the address.
   expect(held!.qitemId).toBe(networkLocalItemId({ nodeId: binding.nodeId, connectionId: CONNECTION }, task.qitemId));
 
@@ -300,7 +304,7 @@ it("a participant the network renames keeps its connection: the item it holds st
   localRepo.claim({ qitemId: held!.qitemId, destinationSession: "dev-impl@lab" });
   const after = await hubRepo.create({ sourceSession: "lead@team", destinationSession: "alex@team", summary: "After", body: "After the rename.", nudge: false } as never);
   expect(await pass()).toMatchObject({ taken: 1, pickupsSent: 1 });
-  const local = localRepo.list({ limit: 50 });
+  const local = workOf(localRepo, 50);
   expect(local).toHaveLength(2);
   expect(local.filter((i) => (i.tags ?? []).includes(`network-hub-item:${task.qitemId}`)).map((i) => i.qitemId)).toEqual([held!.qitemId]);
   expect(local.find((i) => (i.tags ?? []).includes(`network-hub-item:${after.qitemId}`))!.body!.split("\n")[0])
@@ -327,6 +331,6 @@ it("Core's own hub, which sends none of 0.8.2's ids: a binding made with its URL
   const listed = bindings.create({ session: "dev-impl@lab", hubUrl, hubSeat: ADDRESS, token, allowHttp: true, connection: CONNECTION, network: NETWORK });
   expect(await runNetworkBindingPass(deps, listed)).toMatchObject({ error: "hub_ids", taken: 0 });
   expect(bindings.get(listed.id)!.lastError).toBe("The hub sent work without connection ids (1 item), so it wasn't taken: this version of OpenRig takes only work the hub addresses to this participant's connection. A hub for this version of OpenRig sends them.");
-  expect(localRepo.list({ limit: 50 })).toHaveLength(0);
+  expect(workOf(localRepo, 50)).toHaveLength(0);
   expect(hubRepo.getById(task.qitemId)!.state).toBe("pending");
 });

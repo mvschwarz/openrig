@@ -20,6 +20,7 @@ import { isNetworkAddress, NetworkBindingError, readNetworkCredential, type Netw
 import { connectMcpHub, HubError, teamYou, type HubConnect, type HubItem, type HubSession } from "./hub-client.js";
 import { noteEndedBindingRequests, reconcileNetworkRequests } from "./network-requests.js";
 import { awaitingReconnectWords, networkLocalOf, type NetworkInstallationStore } from "./network-installations.js";
+import { giveNetworkInstructions } from "./network-instructions.js";
 
 /** OpenRig's own sender: the connector creates the local item for the hub's requester, who is named first in it. */
 const LOCAL_SOURCE = "daemon@kernel";
@@ -88,6 +89,8 @@ export interface NetworkConnectorDeps {
   log?: (line: string) => void;
   passTimeoutMs?: number;
   reportLimit?: number;
+  /** How long one read of the network's sharing guidance may take (network-instructions.ts GUIDANCE_READ_TIMEOUT_MS). */
+  guidanceTimeoutMs?: number;
   /** The account enrollments, whose identities go to the account again when the connector starts, and for a seat renamed
    *  since its enrollment's last list (resync). */
   installations?: Pick<NetworkInstallationStore, "resync">;
@@ -294,6 +297,22 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
       return item.destinationConnection === connection;
     };
     result.receives = !!destination && inbound && !!connection;
+    // Before any work, the seat has this network's standing instructions from OpenRig itself, whatever connected it, and
+    // again only when the network's guidance reads differently (network-instructions.ts). One that can't be given now is
+    // said and tried again next pass; the work still comes in, and its items then say less about the instructions.
+    let instructions: string | null = null;
+    let instructionsProblem: string | null = null;
+    if (destination && connection && binding.networkId && !discovery && live()) {
+      const given = await giveNetworkInstructions(deps, binding, hub, destination, { now: () => now().getTime(), live,
+        ...(deps.guidanceTimeoutMs !== undefined ? { readTimeoutMs: deps.guidanceTimeoutMs } : {}) });
+      instructions = given.id;
+      if (given.problem !== undefined) {
+        instructionsProblem = given.id === null
+          ? `OpenRig couldn't give ${destination} this network's standing instructions yet (${given.problem}); it tries again on the next pass.`
+          : `OpenRig couldn't bring ${destination}'s standing instructions for this network up to date (${given.problem}); it has ${given.id}.`;
+        deps.log?.(`network ${binding.id}: ${instructionsProblem}`);
+      }
+    }
     if (destination && inbound && connection) {
       // What this participant already holds (claimed before a restart, or through an earlier binding) comes first.
       const heldStates = requesterQuestions ? ["in-progress", "blocked"] as const : ["in-progress"] as const;
@@ -303,7 +322,7 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
           if (!taking()) break;
           if (!own(held)) continue;
           if (await answerFinding(deps, binding, hub, held, live)) result.findingsAnswered++;
-          else if (await ensureLocal(deps, binding, hub, held, destination, now, live)) result.taken++;
+          else if (await ensureLocal(deps, binding, hub, held, destination, now, live, instructions)) result.taken++;
         }
       }
       // New work, a page at a time: a claim moves an item out of pending, so each page is new items.
@@ -320,7 +339,7 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
             throw error;
           }
           if (await answerFinding(deps, binding, hub, item, live)) result.findingsAnswered++;
-          else if (await ensureLocal(deps, binding, hub, item, destination, now, live)) result.taken++;
+          else if (await ensureLocal(deps, binding, hub, item, destination, now, live, instructions)) result.taken++;
         }
         if (pending.length < PAGE) break;
       }
@@ -332,6 +351,7 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
     const unread = live() ? await reconcileNetworkRequests(deps, binding, hub, now, live) : null;
     if (!currentRevision()) return { ...result, error: "credential_changed" };
     deps.bindings.recordContact(binding.id, now());
+    if (instructionsProblem) deps.bindings.recordError(binding.id, instructionsProblem);
     // The hub stopped answering while requests were read: the work done stands, and the pass reads unavailable, so the
     // next one backs off.
     if (unread) {
@@ -400,7 +420,7 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
 
 /** The local item for a hub item this participant holds: created once, or found again. Returns true when it was new. */
 async function ensureLocal(deps: NetworkConnectorDeps, binding: NetworkBinding, hub: HubSession, item: HubItem, destination: string,
-  now: () => Date, live: () => boolean): Promise<boolean> {
+  now: () => Date, live: () => boolean, instructions: string | null): Promise<boolean> {
   const localId = heldLocalId(deps.db, binding, item.qitemId);
   const taken = deps.db.prepare("SELECT binding_id FROM network_receipts WHERE local_qitem_id = ?").get(localId) as { binding_id: string } | undefined;
   if (taken) {
@@ -429,9 +449,11 @@ async function ensureLocal(deps: NetworkConnectorDeps, binding: NetworkBinding, 
         "---",
         // What leaves this install is what reportBack sends: the queued and pickup notes, then the result (closingWords).
         "The requester gets back only this item's progress (queued, picked up, closed, an explicit wait on a requester question, or an outcome that isn't known) and your answer: the resolution you close it with, or without one, your own note on the close. The connector does not copy other notes, unrelated items or files to the hub.",
-        "Put in your answer only what this seat's sharing instructions allow.",
+        // The seat's standing instructions for this network, which OpenRig gave it (network-instructions.ts), by their id.
+        instructions ? `Put in your answer only what this network's standing instructions allow: rig queue show ${instructions} reads them.`
+          : "Put in your answer only what this seat's sharing instructions allow.",
         `Answer by closing this item with your result: rig queue update ${localId} --state done --closure-reason no-follow-on --resolution "<your answer>".`,
-        "This request comes from inside your network: your own team asked for it. Do it as you would a request from your own person, within this seat's sharing instructions.",
+        `This request comes from inside your network: your own team asked for it. Do it as you would a request from your own person, within ${instructions ? "those standing instructions" : "this seat's sharing instructions"}.`,
         `If you need a decision or an OK before you act (a commit, a change outside what was asked, anything you'd ask your person about), ask the requester: rig network request --requester-of ${localId} --id <question-id> --body-file <question-file>. Its person answers there; on a supporting hub this keeps this same work blocked on the question receipt. Never ask only in your own pane or a private note: nobody on the network sees those. An unsupported hub writes no question or wait; keep the work open and report that limit. Never substitute your own answer for the person's decision.`,
         "OpenRig returns the resolution to the hub item.",
       ].join("\n"),
