@@ -1,11 +1,11 @@
 // The seat's recorded size pin and the sizes of the tiles attached to it, read
-// strictly read-only (display-message and list-clients only), so drift can be
-// REPORTED without anything being resized. The recorded pin is compared with
-// the tiles' comparable sizes, never with the window's current size, which is
-// legitimately the focused tile's size while a tile has focus.
+// strictly read-only (one list-windows, one list-clients per status), so drift
+// can be REPORTED without anything being resized. The recorded pin is compared
+// with the tiles' comparable sizes, never with the window's current size,
+// which is legitimately the focused tile's size while a tile has focus.
 import { SEAT_PIN_HEIGHT_OPTION, SEAT_PIN_WIDTH_OPTION } from "./tile-attach.js";
 import { WINDOW_SIZE_PRIOR_OPTION } from "../../terminal/window-pin.js";
-import { CLIENT_SIZE_FORMAT, parseClientSizeLine, parseLines, type TmuxClientSize } from "../../adapters/tmux.js";
+import { type TmuxClientSize } from "../../adapters/tmux.js";
 
 /** The tile shell's record of which client currently holds the fit (`tile-attach.ts`). */
 const PIN_FOCUS_OPTION = "@openrig-pin-focused-client";
@@ -13,11 +13,64 @@ const PIN_FOCUS_OPTION = "@openrig-pin-focused-client";
 /** Runs one tmux command against the seat's server, returning its stdout. */
 export type TmuxRun = (args: string[]) => Promise<string>;
 
+/** One `list-windows -a -F` line: every field a pinned seat's drift state needs, in one
+ *  read (SPEC A1: one enumeration per status call). Empty options read as empty fields. */
+export const WINDOW_PIN_FORMAT = [
+  "#{session_name}",
+  "#{window_id}",
+  "#{window_width}",
+  "#{window_height}",
+  "#{window-size}",
+  "#{status}",
+  `#{${SEAT_PIN_WIDTH_OPTION}}`,
+  `#{${SEAT_PIN_HEIGHT_OPTION}}`,
+  `#{${WINDOW_SIZE_PRIOR_OPTION}}`,
+  `#{${PIN_FOCUS_OPTION}}`,
+].join("|");
+
+export interface SeatWindowPin {
+  session: string;
+  window: string;
+  windowSize: { width: number; height: number } | null;
+  windowSizeMode: string;
+  /** The recorded pin (both options set and window-size manual), or null when there is none. */
+  pin: { width: number; height: number } | null;
+  /** manual with no pin record: someone fixed this window's size by hand, and it is left alone. */
+  handFixed: boolean;
+  /** A temporary window pin (a readable capture's, `window-pin.ts`) holds the window. */
+  holderActive: boolean;
+  /** The client the focus hook fitted the window to, or null. */
+  focusedClient: string | null;
+  statusLines: number | null;
+}
+
+export function parseWindowPinLine(line: string): SeatWindowPin | null {
+  const parts = line.split("|");
+  if (parts.length !== 10) return null;
+  const [session, window, ww, wh, ws, st, pw, ph, prior, focused] = parts as [string, string, string, string, string, string, string, string, string, string];
+  if (session === "" || window === "") return null;
+  const number = (value: string): number | null => (/^\d+$/.test(value) ? Number(value) : null);
+  const windowWidth = number(ww);
+  const windowHeight = number(wh);
+  const pinWidth = number(pw);
+  const pinHeight = number(ph);
+  const hasPin = ws === "manual" && pinWidth !== null && pinHeight !== null;
+  return {
+    session,
+    window,
+    windowSize: windowWidth !== null && windowHeight !== null ? { width: windowWidth, height: windowHeight } : null,
+    windowSizeMode: ws,
+    pin: hasPin ? { width: pinWidth!, height: pinHeight! } : null,
+    handFixed: ws === "manual" && pinWidth === null,
+    holderActive: prior !== "",
+    focusedClient: focused !== "" ? focused : null,
+    statusLines: statusLineCount(st),
+  };
+}
+
 export interface SeatPinTile {
-  /** The client tmux names it by (a terminal device for a local tile). */
   name: string;
   pid: number | null;
-  /** The client terminal's cells, or null when tmux reports no readable size. */
   width: number | null;
   height: number | null;
   readOnly: boolean;
@@ -27,24 +80,6 @@ export interface SeatPinTile {
   comparable: boolean;
   /** The comparable size (the client's cells less the seat's status lines), or null when not comparable. */
   size: { width: number; height: number } | null;
-}
-
-export interface SeatPinRead {
-  session: string;
-  window: string;
-  /** The recorded pin (both options set and window-size manual), or null when there is none. */
-  pin: { width: number; height: number } | null;
-  /** The window's current size, which is the focused tile's while one has focus. */
-  windowSize: { width: number; height: number } | null;
-  windowSizeMode: string;
-  /** manual with no pin record: someone fixed this window's size by hand, and it is left alone. */
-  handFixed: boolean;
-  /** A temporary window pin (a readable capture's, `window-pin.ts`) holds the window. */
-  holderActive: boolean;
-  /** The client the focus hook fitted the window to, or null. */
-  focusedClient: string | null;
-  statusLines: number | null;
-  tiles: SeatPinTile[];
 }
 
 /** A seat's status-line count by the tile shell's own rule (tile-attach `pin()`): `off` is 0,
@@ -71,37 +106,10 @@ export function pinDriftState(
   return distinct.has(`${pin.width}x${pin.height}`) ? "in-sync" : "drift";
 }
 
-/** Read one seat's pin record, window facts and attached tiles. Null when the session or its
- *  server cannot be read. Read-only: one display-message and one list-clients. */
-export async function readSeatPin(runTmux: TmuxRun, session: string): Promise<SeatPinRead | null> {
-  // Values that can be empty carry a letter before them, so an empty one cannot shift the fields.
-  let out: string;
-  try {
-    out = await runTmux(["display-message", "-p", "-t", `=${session}:`,
-      `#{window_id} #{window_width} #{window_height} #{window-size} #{status} p#{${SEAT_PIN_WIDTH_OPTION}} q#{${SEAT_PIN_HEIGHT_OPTION}} r#{${WINDOW_SIZE_PRIOR_OPTION}} c#{${PIN_FOCUS_OPTION}}`]);
-  } catch {
-    return null;
-  }
-  const fields = out.trim().split(" ");
-  if (fields.length !== 9) return null;
-  const [window, ww, wh, ws, st, pw, ph, prior, focused] = fields as [string, string, string, string, string, string, string, string, string];
-  const number = (value: string): number | null => (/^\d+$/.test(value) ? Number(value) : null);
-  const windowWidth = number(ww);
-  const windowHeight = number(wh);
-  const pinWidth = pw.startsWith("p") ? number(pw.slice(1)) : null;
-  const pinHeight = ph.startsWith("q") ? number(ph.slice(1)) : null;
-  const priorValue = prior.startsWith("r") ? prior.slice(1) : "";
-  const focusedValue = focused.startsWith("c") ? focused.slice(1) : "";
-  const statusLines = statusLineCount(st);
-  const hasPin = ws === "manual" && pinWidth !== null && pinHeight !== null;
-  let clients: TmuxClientSize[] = [];
-  try {
-    clients = parseLines(await runTmux(["list-clients", "-F", CLIENT_SIZE_FORMAT]), parseClientSizeLine)
-      .filter((client) => client.session === session);
-  } catch {
-    clients = [];
-  }
-  const tiles: SeatPinTile[] = clients.map((client) => {
+/** One seat's tiles from the single client snapshot: the comparable sizes stay consistent across
+ *  every seat because they all read the same sample. */
+export function seatTiles(clients: readonly TmuxClientSize[], statusLines: number | null): SeatPinTile[] {
+  return clients.map((client) => {
     const comparable = !client.readOnly && !client.flags.split(",").includes("ignore-size")
       && client.width !== null && client.height !== null && statusLines !== null
       && client.height > statusLines;
@@ -118,16 +126,4 @@ export async function readSeatPin(runTmux: TmuxRun, session: string): Promise<Se
         : null,
     };
   });
-  return {
-    session,
-    window,
-    pin: hasPin ? { width: pinWidth!, height: pinHeight! } : null,
-    windowSize: windowWidth !== null && windowHeight !== null ? { width: windowWidth, height: windowHeight } : null,
-    windowSizeMode: ws,
-    handFixed: ws === "manual" && pinWidth === null,
-    holderActive: priorValue !== "",
-    focusedClient: focusedValue !== "" ? focusedValue : null,
-    statusLines,
-    tiles,
-  };
 }
