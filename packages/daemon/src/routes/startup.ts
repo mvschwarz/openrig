@@ -200,16 +200,31 @@ function selectedRuntimeHome(c: Context, node: Node, snapshot: Snapshot, history
     uses };
 }
 
+/** The seat's canonical address in its current rig, the reference the seat lifecycle resolves to this seat alone. A name the
+ *  seat last ran under can't stand in for it: that can be any name the seat was given, another rig's spelling included. */
+function seatRef(rig: RigWithRelations, node: Node) {
+  const dot = node.logicalId.indexOf(".");
+  return dot > 0 && dot < node.logicalId.length - 1
+    ? deriveCanonicalSessionName(node.logicalId.slice(0, dot), node.logicalId.slice(dot + 1), rig.rig.name)
+    : deriveSessionName(rig.rig.name, node.logicalId);
+}
+
 async function observeSeat(c: Context, rig: RigWithRelations, node: Node) {
   const dot = node.logicalId.indexOf(".");
   // Where restore would launch the seat: its binding's name, else the name its newest OpenRig-launched session ran under
   // (restore-orchestrator.ts keeps it the same way), else the derived name.
   const binding = sessions(c).getBindingForNode(node.id);
   const newest = binding ? null : sessions(c).newestSession(node.id);
-  const name = binding?.tmuxSession ?? (newest?.origin === "launched" ? newest.sessionName : null) ?? (node.podId && dot > 0
+  const kept = newest?.origin === "launched" ? newest.sessionName : null;
+  const name = binding?.tmuxSession ?? kept ?? (node.podId && dot > 0
     ? deriveCanonicalSessionName(node.logicalId.slice(0, dot), node.logicalId.slice(dot + 1), rig.rig.name)
     : deriveSessionName(rig.rig.name, node.logicalId));
   try {
+    // A kept name another seat now runs under is that seat's terminal, not evidence this seat is running, and a launch there
+    // would conflict with it. Say so without reading the other seat's pane.
+    const holder = !binding && kept ? sessions(c).resolveAddress(kept) : null;
+    if (holder && holder.nodeId !== node.id) return { state: "address_conflict", sessionName: name,
+      detail: `${holder.senderAddress} now runs under ${kept}, the name this seat last ran under, so that terminal isn't this seat's. Nothing was started; stop that seat or free the name, then retry.` };
     const presence = await tmux(c).probeSession(name);
     if (presence.state === "absent") return { state: "stopped", detail: "No live terminal", sessionName: name };
     if (presence.state === "transport_unavailable") return { state: "transport_unavailable",
@@ -379,8 +394,9 @@ async function currentConversation(c: Context, rigName: string, node: Node, refs
   const banked = snapshot.data.sessions.find(row => row.nodeId === node.id && row.id === refs.historySessionId)?.resumeToken ?? null;
   const recorded = currentOriginal(repo(c).db, node.id);
   if (recorded.original && recorded.original !== banked) return { state: "changed", message: recordChanged(rigName) };
-  // No agent is present in a stopped seat or a proved-idle shell: the record decides there.
-  if (observed.state === "stopped" || observed.idleShell) return recorded.original && recorded.original === banked
+  // No agent of this seat is present in a stopped seat, a proved-idle shell, or a kept name another seat runs under: the
+  // record decides there.
+  if (observed.state === "stopped" || observed.state === "address_conflict" || observed.idleShell) return recorded.original && recorded.original === banked
     ? { state: "same", basis: "record" }
     : { state: "unknown", reason: recorded.candidates
       ? "This seat's record names more than one current session, so which conversation it holds isn't established."
@@ -582,7 +598,8 @@ async function applySelectedHistory(c: Context, original = false) {
     const homePlan = homeRuntime ? selectedHomePlan(repo(c).db, nodeId, homeRuntime, selectedToken) : null;
     const bound = { review: state.review, native: state.native };
     const observed = await observeSeat(c, facts.rig, facts.node);
-    if (observed.state !== "stopped") return original ? partial(observed.state, "The current occupant is not established as the expected original. It was left untouched.") : c.json({ ok: false, code: observed.state, message: "The selected seat is running or its terminal state is uncertain. No resume was started." }, 409);
+    const conflict = observed.state === "address_conflict" ? observed.detail : null;
+    if (observed.state !== "stopped") return original ? partial(observed.state, conflict ?? "The current occupant is not established as the expected original. It was left untouched.") : c.json({ ok: false, code: observed.state, message: conflict ?? "The selected seat is running or its terminal state is uncertain. No resume was started." }, 409);
     // The ordinary path keeps its daemon-account prerequisite. Original-only resume uses
     // the selected seat home at the existing native adapter; no daemon login is represented as its account proof.
     if (!original) {
@@ -724,7 +741,7 @@ startupRoutes.post("/:rigId/:logicalId", async (c) => {
     if (body.revision !== startupRevision(repo(c).db, node)) return c.json({ ok: false, code: "selection_changed", message: "The seat changed since this choice was displayed. Refresh and make a new decision." }, 409);
     const observed = await observeSeat(c, rig, node);
     if (body.action === "continue") {
-      const result = await seatLifecycleService(c).continueStartup(observed.sessionName);
+      const result = await seatLifecycleService(c).continueStartup(seatRef(rig, node));
       await refreshNativeMetadata(c, rig.rig.id);
       return c.json(result, result.ok ? 200 : 409);
     }
@@ -741,7 +758,7 @@ startupRoutes.post("/:rigId/:logicalId", async (c) => {
     const history = sessions(c).getSessionsForRig(rig.rig.id).filter((session) => session.nodeId === node.id);
     if (body.action === "start" && history.length > 0) return c.json({ ok: false, code: "history_present", message: "This seat has prior history. Choose resume, or explicitly confirm a fresh conversation." }, 409);
     if (body.action === "fresh") {
-      const result = await seatLifecycleService(c).launchFresh({ seatRef: observed.sessionName, fresh: true,
+      const result = await seatLifecycleService(c).launchFresh({ seatRef: seatRef(rig, node), fresh: true,
         reason: `TUI explicit fresh consent for ${node.logicalId}, observed revision ${body.revision}`, stop: false });
       await refreshNativeMetadata(c, rig.rig.id);
       if (result.ok) dep<SnapshotCapture>(c, "snapshotCapture").captureSnapshot(rig.rig.id, "auto-rehydrate");
