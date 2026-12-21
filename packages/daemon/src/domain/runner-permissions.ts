@@ -484,14 +484,15 @@ export class RunnerPermissions {
   async submit(seat: RunnerPermissionSeat, request: RunnerPermissionRequest): Promise<SubmitResult> {
     if (request.nativeHook) return this.submitNative(seat, request);
     if (this.turnFenced(seat.nodeId, request)) return { ok: false, code: "turn_withdrawn", message: "Native turn permissions are withdrawn." };
-    // Retire the predecessor's asks even when this occupant's policy never opens another human ask.
-    this.withdrawEarlierGenerations(seat);
     const selected = this.deps.ownerOf(seat.nodeId);
     if (selected === PERMISSIONS_DENY) {
       return { ok: false, code: "denied_by_seat",
         message: "This seat's operator chose to refuse its runner's permission requests (rig seat set-permissions-to --deny). Refuse the request and hold attention." };
     }
     const policy = decideRunnerPolicy(this.deps.policyOf?.(seat.nodeId), request.policyDigest, request.toolCall);
+    // Policy decisions never open a human ask; retire their predecessor here
+    // without changing default permits or putting a cleanup ahead of --deny.
+    if (policy.state !== "off") this.withdrawEarlierGenerations(seat);
     // Existing runners treat unknown errors as an outage and permit by default. Use their established refusal code
     // even when they have not relaunched with the policy (or do not implement policy-aware mode).
     if (policy.state === "refused") return { ok: false, code: "denied_by_seat", refusalSource: "policy", message: policy.reason };
@@ -536,6 +537,7 @@ export class RunnerPermissions {
       return permit("these options can't be shown to a person: an ask takes 2-4 options with distinct ids of letters, digits, \"-\" or \"_\"");
     }
 
+    this.withdrawEarlierGenerations(seat);
     const askId = RunnerPermissions.askIdFor(seat, request);
     const existing = this.deps.queueRepo.getById(askId);
     if (existing) {

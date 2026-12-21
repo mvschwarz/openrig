@@ -105,10 +105,11 @@ function fixture(options: { policy?: string; owner?: string | null; guest?: bool
   const json = async (response: Response) => ({ status: response.status, body: await response.json() as Record<string, unknown> });
   const auth = (token: string) => ({ authorization: `Bearer ${token}`, "Content-Type": "application/json" });
   /** The runner submits its agent's live request. */
-  const submit = async (overrides: Record<string, unknown> = {}, token = INSTALL) => json(await activityApp.request("/api/activity/permission-requests", {
+  const submitResponse = (overrides: Record<string, unknown> = {}, token = INSTALL) => activityApp.request("/api/activity/permission-requests", {
     method: "POST", headers: auth(token), body: JSON.stringify({ sessionName: SEAT, nodeId: runner.id, generation: generation(),
       nativeRef: "conversation-1", turnId: "1", requestId: "7", toolCall: { title: "Edit src/app.ts", kind: "edit" }, options: OPTIONS,
-      occurredAt: "2026-10-30T05:00:00.000Z", ...overrides }) }));
+      occurredAt: "2026-10-30T05:00:00.000Z", ...overrides }) });
+  const submit = async (overrides: Record<string, unknown> = {}, token = INSTALL) => json(await submitResponse(overrides, token));
   const read = async (askId: string, waitSeconds = 0, token = INSTALL) =>
     json(await activityApp.request(`/api/activity/permission-requests/${askId}?waitSeconds=${waitSeconds}`, { headers: auth(token) }));
   const withdraw = async (askId: string, reason: string, token = INSTALL) =>
@@ -131,11 +132,36 @@ function fixture(options: { policy?: string; owner?: string | null; guest?: bool
   const grants = new ActivityGrantStore(db);
   /** OpenRig's pull-only records of the permits it decided by default. */
   const permits = () => stream.list({ hintTag: "runner-permission-permit", limit: 100 });
-  return { db, bus, rigs, runner, other, sessions, queueRepo, contract, nudges, requesters, generation, submit, read, withdraw, answer, act, decide, waitsOnPerson, rowsToSeat, grants,
+  return { db, bus, rigs, runner, other, sessions, queueRepo, contract, nudges, requesters, generation, submit, submitResponse, read, withdraw, answer, act, decide, waitsOnPerson, rowsToSeat, grants,
     permits, relaunch: () => occupy(runner.id, SEAT, "handover") };
 }
 
 describe("a runner seat's answered permission path", () => {
+  it("an unselected default permit leaves its predecessor's pending ask unchanged", async () => {
+    const f = fixture();
+    const previous = String((await f.submit()).body.askId);
+    f.relaunch();
+    // Nobody can answer the successor's request, so the ordinary path permits.
+    f.db.prepare("UPDATE nodes SET permissions_to = ? WHERE id = ?").run("unregistered@external", f.runner.id);
+    expect(await f.submit({ requestId: "successor-default" }))
+      .toMatchObject({ status: 200, body: { state: "permitted", optionId: "allow" } });
+    expect(f.queueRepo.getById(previous)).toMatchObject({ state: "pending" });
+  });
+
+  it("blanket --deny still refuses when predecessor cleanup writes would fail", async () => {
+    const f = fixture();
+    const previous = String((await f.submit()).body.askId);
+    f.relaunch();
+    f.db.prepare("UPDATE nodes SET permissions_to = ? WHERE id = ?").run("deny", f.runner.id);
+    const cleanup = vi.spyOn(f.queueRepo, "update").mockImplementation(() => { throw new Error("cleanup write failed"); });
+    try {
+      const response = await f.submitResponse({ requestId: "successor-denied" });
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ code: "denied_by_seat" });
+      expect(f.queueRepo.getById(previous)).toMatchObject({ state: "pending" });
+    } finally { cleanup.mockRestore(); }
+  });
+
   it.each([true, false])("retires a predecessor's pending ask when its successor submits under policy (allowed: %s)", async (allowed) => {
     const f = fixture();
     const previous = String((await f.submit()).body.askId);

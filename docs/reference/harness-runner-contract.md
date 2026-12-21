@@ -458,6 +458,11 @@ an unconfirmed withdrawal. Removing the selection and relaunching returns to the
 selection with no matching saved server selection refuses too. Use this updated runner, not an older copy that
 ignores the mode.
 
+Blanket `--deny` is checked before policy evaluation or predecessor cleanup. A selected policy answers every
+request itself: no person is asked, even if `rig seat set-permissions-to` names one. Only policy decisions and
+the ordinary path that opens an ask retire pending asks from an earlier seat generation; an unselected default
+permit leaves those asks unchanged.
+
 When the daemon has a saved policy, absent or mismatched request digests are refused using the existing
 `denied_by_seat` response, which older unselected agy and dsh examples already treat as a refusal. Policy refusals also
 carry `refusalSource: "policy"`; the selected agy runner uses its offered once rejection and displays the daemon's
