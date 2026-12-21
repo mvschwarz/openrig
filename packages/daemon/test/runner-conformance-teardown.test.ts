@@ -188,8 +188,8 @@ describe.skipIf(!hasTmux || process.platform === "win32")("runner conformance ch
 
   // A `ps` that fails proves nothing: an agent whose identity can't be read isn't one that has ended.
   it("7c reports an agent it can't read after identifying it as unresolved, signals nothing and keeps the launch files", () => withShimmedPs(
-    // The first start read (the one that identifies the agent) is the real one; every later read fails.
-    (real, counter) => `#!/bin/sh\ncase "$*" in *lstart=*) n=$(cat '${counter}' 2>/dev/null || echo 0); echo $((n+1)) > '${counter}'; if [ "$n" -ge 1 ]; then exit 2; fi;; esac\nexec '${real}' "$@"\n`,
+    // The first start read (the one that identifies the agent) is the real one; every later read fails. The group listing is a different read and isn't counted.
+    (real, counter) => `#!/bin/sh\ncase "$*" in *-axo*) ;; *lstart=*) n=$(cat '${counter}' 2>/dev/null || echo 0); echo $((n+1)) > '${counter}'; if [ "$n" -ge 1 ]; then exit 2; fi;; esac\nexec '${real}' "$@"\n`,
     async (env, bin) => {
       const { report } = await check(["--cases", "7c"], " --break leave-agent", [], 90_000, env);
       const result = report.results.find((r) => r.id === "7c")! as typeof report.results[number] & { unresolved?: string };
@@ -202,7 +202,7 @@ describe.skipIf(!hasTmux || process.platform === "win32")("runner conformance ch
 
   // A stop can land while 7c is still waiting on an agent whose identity can't be read; that agent isn't confirmed ended either.
   it("a check stopped during 7c's wait on an unreadable agent keeps that launch's files and signals nothing", () => withShimmedPs(
-    (real, counter) => `#!/bin/sh\ncase "$*" in *lstart=*) n=$(cat '${counter}' 2>/dev/null || echo 0); echo $((n+1)) > '${counter}'; if [ "$n" -ge 1 ]; then exit 2; fi;; esac\nexec '${real}' "$@"\n`,
+    (real, counter) => `#!/bin/sh\ncase "$*" in *-axo*) ;; *lstart=*) n=$(cat '${counter}' 2>/dev/null || echo 0); echo $((n+1)) > '${counter}'; if [ "$n" -ge 1 ]; then exit 2; fi;; esac\nexec '${real}' "$@"\n`,
     async (env, bin) => {
       const runner = `${JSON.stringify(process.execPath)} ${JSON.stringify(join(__dirname, "fixtures/runner-conformance/minimal-acp-runner.mjs"))} --agent {agent} --break leave-agent`;
       const child = spawn(process.execPath, [CHECK, "--runner", runner, "--name", "minimal", "--cases", "7c"], { stdio: "ignore", env });
@@ -221,7 +221,7 @@ describe.skipIf(!hasTmux || process.platform === "win32")("runner conformance ch
   // removed, or left alone and its files kept, never left running with its records deleted.
   it("a check stopped while an agent's identity reads inconsistently never leaves it running without its launch files", () => withShimmedPs(
     // After the identifying read, every other start read fails.
-    (real, counter) => `#!/bin/sh\ncase "$*" in *lstart=*) n=$(cat '${counter}' 2>/dev/null || echo 0); echo $((n+1)) > '${counter}'; if [ "$n" -ge 1 ] && [ $((n%2)) -eq 1 ]; then exit 2; fi;; esac\nexec '${real}' "$@"\n`,
+    (real, counter) => `#!/bin/sh\ncase "$*" in *-axo*) ;; *lstart=*) n=$(cat '${counter}' 2>/dev/null || echo 0); echo $((n+1)) > '${counter}'; if [ "$n" -ge 1 ] && [ $((n%2)) -eq 1 ]; then exit 2; fi;; esac\nexec '${real}' "$@"\n`,
     async (env, bin) => {
       const runner = `${JSON.stringify(process.execPath)} ${JSON.stringify(join(__dirname, "fixtures/runner-conformance/minimal-acp-runner.mjs"))} --agent {agent} --break leave-agent`;
       const child = spawn(process.execPath, [CHECK, "--runner", runner, "--name", "minimal", "--cases", "7c"], { stdio: "ignore", env });
@@ -238,10 +238,49 @@ describe.skipIf(!hasTmux || process.platform === "win32")("runner conformance ch
       } finally { child.kill("SIGKILL"); spawnSync("tmux", ["-L", `openrig-runner-check-${child.pid}`, "kill-server"]); }
     }), 90_000);
 
+  // A stop signals a pane's group by the identity recorded at launch, not by whoever leads that number when the stop lands.
+  // The agent logs a pid outside its pane, so 7c is still waiting to identify it (2 s) when the stop arrives.
+  const stopDuring7c = (env: NodeJS.ProcessEnv, bin: string, bystander: number, extra: string[] = []) => {
+    const runner = `${unidentified(bystander)}${JSON.stringify(process.execPath)} ${JSON.stringify(join(__dirname, "fixtures/runner-conformance/minimal-acp-runner.mjs"))} --agent {agent} --break leave-agent`;
+    return { child: spawn(process.execPath, [CHECK, "--runner", runner, "--name", "minimal", "--cases", "7c", ...extra], { stdio: "ignore", env }), bin };
+  };
+  it("a check stopped while the pane's saved group reads as another group's signals nothing", () => withShimmedPs(
+    // The first group listing is the real one; every later one shows a different process in the group's place.
+    (real, counter) => `#!/bin/sh\ncase "$*" in *-axo*) n=$(cat '${counter}' 2>/dev/null || echo 0); echo $((n+1)) > '${counter}'; if [ "$n" -ge 1 ]; then echo '    1 99999 Thu Jan  1 00:00:00 1970'; exit 0; fi;; esac\nexec '${real}' "$@"\n`,
+    async (env, bin) => {
+      const bystander = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+      const { child } = stopDuring7c(env, bin, bystander.pid!, ["--keep"]); // --keep: the agent can only end by being signalled, not by its files going
+      try {
+        expect(await until(() => stubbornAgents(bin).length > 0, 30_000)).toBe(true);
+        const exited = new Promise((resolve) => child.once("exit", resolve));
+        child.kill("SIGTERM");
+        await exited;
+        await sleep(500);
+        expect(stubbornAgents(bin).length).toBeGreaterThan(0); // the group wasn't signalled
+      } finally { child.kill("SIGKILL"); bystander.kill("SIGKILL"); spawnSync("tmux", ["-L", `openrig-runner-check-${child.pid}`, "kill-server"]); }
+    }), 90_000);
+
+  it("a check stopped while the pane's saved group can't be read signals nothing and keeps the launch files", () => withShimmedPs(
+    (real, counter) => `#!/bin/sh\ncase "$*" in *-axo*) n=$(cat '${counter}' 2>/dev/null || echo 0); echo $((n+1)) > '${counter}'; if [ "$n" -ge 1 ]; then exit 2; fi;; esac\nexec '${real}' "$@"\n`,
+    async (env, bin) => {
+      const bystander = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+      const { child } = stopDuring7c(env, bin, bystander.pid!);
+      try {
+        expect(await until(() => stubbornAgents(bin).length > 0, 30_000)).toBe(true);
+        const exited = new Promise((resolve) => child.once("exit", resolve));
+        child.kill("SIGTERM");
+        await exited;
+        await sleep(500);
+        expect(stubbornAgents(bin).length).toBeGreaterThan(0);
+        expect(readdirSync(bin).some((name) => name.startsWith("runner-check-7c-"))).toBe(true);
+      } finally { child.kill("SIGKILL"); bystander.kill("SIGKILL"); spawnSync("tmux", ["-L", `openrig-runner-check-${child.pid}`, "kill-server"]); }
+    }), 90_000);
+
   it("7c still counts an agent known to be gone as ended", async () => {
     const { report } = await check(["--cases", "7c"]);
     const result = report.results.find((r) => r.id === "7c")! as typeof report.results[number] & { unresolved?: string };
     expect(result.status).toBe("advisory");
+    expect(result.met).toBe(true);
     expect(result.unresolved).toBeUndefined();
   }, 90_000);
 

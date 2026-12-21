@@ -276,15 +276,22 @@ for (const signal of stopSignals) process.on(signal, () => {
   for (const h of launches) try { writeFileSync(join(h.dir, "stopped"), ""); } catch { /* the folder is already gone */ }
   try {
     const stubborn = launches.filter((h) => h.stubborn);
-    const panes = spawnSync("tmux", ["-L", socket, "list-panes", "-a", "-F", "#{session_name} #{pane_pid}"], { encoding: "utf8", timeout: TMUX_STOP_MS }).stdout ?? "";
-    // A group is signalled only while its leader, the pane's process, still reads as leading it.
-    const groups = panes.split("\n").map((line) => line.split(" ")).filter(([name]) => stubborn.some((h) => h.target === name)).map(([, pid]) => Number(pid))
-      .filter((pid) => psRun(["-o", "pgid=", "-p", String(pid)]).stdout?.trim() === String(pid)).map((pid) => -pid);
     // Each agent is read once, and that one reading decides both whether it's signalled and whether its files are kept: one
-    // that can't be read isn't confirmed ended, so its launch files stay, as a finished 7c would keep them.
+    // that can't be read isn't confirmed ended, so nothing of its launch is signalled and its launch files stay, as a
+    // finished 7c would keep them.
     const states = stubborn.map((h) => [h, agentState(h)]);
-    const pids = states.filter(([, state]) => state === "running").map(([h]) => h.agentProcess.pid);
     for (const [h, state] of states) if (state === "unknown") h.unresolved = true;
+    const pids = states.filter(([, state]) => state === "running").map(([h]) => h.agentProcess.pid);
+    // A pane's group is signalled only while a process recorded in it at launch still runs there, as 7c does: its number can
+    // be another group's by now, and a pane's process reading as a group leader now says nothing about the launch's own.
+    // One that can't be read, or was never recorded, isn't confirmed ended either, so its launch files stay.
+    const groups = [];
+    for (const [h, state] of states) {
+      if (state === "unknown") continue;
+      const group = groupState(h.paneGroup);
+      if (group === "ours") groups.push(-h.paneGroup.group);
+      else if (group === "unknown") h.unresolved = true;
+    }
     for (const pid of [...groups, ...pids]) try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
   } catch { /* nothing learned here may keep the server from being ended */ }
   spawnSync("tmux", ["-L", socket, "kill-server"], { timeout: TMUX_STOP_MS });
@@ -916,11 +923,15 @@ const cases = {
     const r = result("7c", "Shutdown: closing the pane ends the agent (proposed in section 9; advisory)", { proposed: true });
     const h = await launch("7c", { scenario: { stubborn: true } });
     if (!r.check("the runner opens its conversation", await ready(h), "no launch record")) return r;
-    const known = await waitFor(() => h.agentProcess, scale(2000));
-    // The pane's process group, taken while the pane is there: what a stubborn agent left in it can be ended by it.
+    // The pane's process group, taken while the pane is there and recorded on the launch, so a stop at any point judges it by
+    // this record: what a stubborn agent left in it can be ended by it.
     const paneGroup = Number((spawnSync("tmux", ["-L", socket, "list-panes", "-a", "-F", "#{session_name} #{pane_pid}"], { encoding: "utf8", timeout: 2000 }).stdout ?? "")
       .split("\n").map((line) => line.split(" ")).find(([name]) => name === h.target)?.[1]);
-    const groupBefore = snapshotGroup(paneGroup);
+    // An agent already identified has recorded its group; for one that isn't yet, it's recorded before the wait to identify it.
+    if (!h.agentProcess) h.paneGroup ??= snapshotGroup(paneGroup);
+    const known = await waitFor(() => h.agentProcess, scale(2000));
+    h.paneGroup ??= snapshotGroup(paneGroup);
+    const groupBefore = h.paneGroup;
     await h.stop();
     // Judged by the process this launch identified, never by the logged pid's current holder. A read that fails isn't
     // evidence the agent is gone: it's retried within the wait, and if it never reads, the agent is unresolved.

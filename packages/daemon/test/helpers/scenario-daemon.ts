@@ -243,11 +243,28 @@ export function reapScenarioDaemonReport(
     else if (state === "unknown") left.push(`daemon PID ${daemon.pid}: its identity can't be read, so it wasn't signalled`);
   } else {
     // A launch whose daemon wasn't identified (the reservation poll missed it and no marker matched): daemon.json's pid
-    // may still be this run's daemon.
-    try {
-      const { pid } = JSON.parse(readFileSync(join(openrigHome, "daemon.json"), "utf8"));
-      if (Number.isSafeInteger(pid) && pid > 1) { process.kill(pid, 0); left.push(`daemon PID ${pid}: the start wasn't resolved to a process this run identified, so it wasn't signalled`); }
-    } catch { /* no daemon.json, unreadable, or no such process */ }
+    // may still be this run's daemon. Only a missing file, or a pid confirmed absent, means nothing is left; a file that
+    // can't be read or makes no sense, or a probe that fails any other way (EPERM means the process exists), can't tell.
+    const file = join(openrigHome, "daemon.json");
+    let raw: string | undefined;
+    try { raw = readFileSync(file, "utf8"); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") left.push(`daemon.json: it can't be read (${(error as NodeJS.ErrnoException).code ?? "unreadable"}), so a daemon this run started may remain`);
+    }
+    if (raw !== undefined) {
+      let pid: unknown;
+      try { pid = JSON.parse(raw)?.pid; } catch { pid = undefined; }
+      if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 1) {
+        left.push("daemon.json: it names no usable pid, so a daemon this run started may remain");
+      } else {
+        try {
+          process.kill(pid, 0);
+          left.push(`daemon PID ${pid}: the start wasn't resolved to a process this run identified, so it wasn't signalled`);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ESRCH") left.push(`daemon PID ${pid}: whether it runs can't be told (${(error as NodeJS.ErrnoException).code ?? "probe failed"}), so it wasn't signalled`);
+        }
+      }
+    }
   }
   const reserved = readReservation(openrigHome);
   if (reserved) {

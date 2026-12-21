@@ -2,7 +2,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { processStartToken } from "../../cli/src/daemon-start-lock.js";
 import type { HermeticScaffold } from "./helpers/hermetic-env.js";
 import { endStart, publishedDaemon, RUN_MARKER, startedWith, readReservation, reapScenarioDaemon, reapScenarioDaemonReport, spawnScenarioDaemon, watchReservation } from "./helpers/scenario-daemon.js";
@@ -397,6 +397,36 @@ describe.skipIf(!hasTmux || process.platform === "win32")("scenario daemon teard
         expect(left).toEqual([expect.stringContaining(`daemon PID ${daemon.pid}`)]);
         expect(alive(daemon.pid!)).toBe(true);
       } finally { daemon.kill("SIGKILL"); rmSync(root, { recursive: true, force: true }); }
+    });
+
+    // Only a missing daemon.json, or a pid confirmed absent, means nothing is left; anything that can't be told is named, so
+    // the temp home that holds the only record isn't removed.
+    describe("daemon.json for a launch whose daemon was never identified", () => {
+      const report = (setup: (root: string) => void) => {
+        const root = mkdtempSync(join(tmpdir(), "sd-"));
+        try { setup(root); return reapScenarioDaemonReport({ openrigHome: root, tmuxSocketPath: join(root, "s") }, {}); }
+        finally { rmSync(root, { recursive: true, force: true }); }
+      };
+      it("names nothing when there is no daemon.json", () => { expect(report(() => {})).toEqual([]); });
+      it("names nothing when its pid is confirmed absent", () => {
+        const gone = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], { encoding: "utf8" });
+        expect(report((root) => writeFileSync(join(root, "daemon.json"), JSON.stringify({ pid: Number(gone.stdout) })))).toEqual([]);
+      });
+      it("names a daemon.json that isn't valid JSON", () => {
+        expect(report((root) => writeFileSync(join(root, "daemon.json"), "{"))).toEqual([expect.stringContaining("daemon.json")]);
+      });
+      it("names a daemon.json that names no usable pid", () => {
+        expect(report((root) => writeFileSync(join(root, "daemon.json"), JSON.stringify({ port: 1 })))).toEqual([expect.stringContaining("no usable pid")]);
+      });
+      it("names a daemon.json that can't be read", () => {
+        expect(report((root) => mkdirSync(join(root, "daemon.json")))).toEqual([expect.stringContaining("can't be read")]);
+      });
+      it("names a pid whose existence probe fails with EPERM, which means it runs", () => {
+        const probe = vi.spyOn(process, "kill").mockImplementation(() => { throw Object.assign(new Error("not permitted"), { code: "EPERM" }); });
+        try {
+          expect(report((root) => writeFileSync(join(root, "daemon.json"), JSON.stringify({ pid: 4242 })))).toEqual([expect.stringContaining("daemon PID 4242")]);
+        } finally { probe.mockRestore(); }
+      });
     });
   });
 });
