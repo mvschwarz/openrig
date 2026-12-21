@@ -37,7 +37,7 @@ import { CUSTODY_VERIFIED_PREFIX } from "../domain/queue-stuck-sweep.js";
 import { LOCAL_CREATE_ORIGIN_DIGEST, RECEIPT_MATCH_UNCHECKED_NOTE, ackStagedPulls, acceptPulledItem, attributeToEntry, decidePush, erasedFromSender, getStagedPull, itemOrigin, knownMovedItem, possibleMatchesUnderId, pushReceiptKind, seatItemProven, originUncheckedMessage, holdsReceiptUnder, listStagedPulls, newLocalQitemId, pullPayloadDigest, byIdWriteTarget, recordItemOrigin, linkRepliesToPushedItem, recordPushReceipt, rowCameFromAnotherHost, samePushDecision, senderLocalItem, type PushDecision, type PushSender, QUEUE_PULL_PROTOCOL, resolvePulledReference, stagePull, type PullAck, type StagedPullItem, type StagedPullPayload, type StagedPullState } from "../domain/queue-pull.js";
 import { eligibleQueueBindings, loadLearnedHostBindings } from "../domain/hosts/learned-host-bindings.js";
 import { NetworkBindingError, NetworkBindingStore, type NetworkBinding } from "../domain/network/network-bindings.js";
-import { networkRequestRecordedAs, originateNetworkRequest } from "../domain/network/network-requests.js";
+import { networkRequestRecordedAs, originateNetworkRequest, type NetworkRequestDeps } from "../domain/network/network-requests.js";
 import type { HubConnect } from "../domain/network/hub-client.js";
 import { OPENRIG_HOME } from "../openrig-compat.js";
 import { getSelfHostId, resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
@@ -1637,7 +1637,10 @@ export function queueRoutes(opts: {
       // peer lookup waits holds this create as it would have at the start, and nothing is recorded.
       let custodyHeld: Response | null = null;
       try {
-        const deps = { db: getRepo(c).db, queueRepo: getRepo(c), bindings: new NetworkBindingStore(getRepo(c).db, networkHome(c)), home: networkHome(c), connect: networkConnect(c) };
+        // The connector's own enrollment lists, so a renamed seat is listed again before its request goes out, as a pass would.
+        const installations = (c.get("networkConnector" as never) as { installations?: NetworkRequestDeps["installations"] } | undefined)?.installations;
+        const deps = { db: getRepo(c).db, queueRepo: getRepo(c), bindings: new NetworkBindingStore(getRepo(c).db, networkHome(c)), home: networkHome(c), connect: networkConnect(c),
+          ...(installations ? { installations } : {}) };
         const result = await originateNetworkRequest(deps, networkRow.binding, {
           peer: networkRow.address, requestId: createId ?? newQitemId(), body: body.body, summary: body.summary,
           caller: { sourceSession, ...recorded },

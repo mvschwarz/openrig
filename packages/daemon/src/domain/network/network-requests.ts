@@ -16,7 +16,7 @@ import { NetworkBindingError, readNetworkCredential, type NetworkBinding, type N
 import { connectMcpHub, HubError, teamMembers, type HubConnect, type HubItem, type HubSession, type HubTeam } from "./hub-client.js";
 import type { NetworkWait } from "../queue-waiting.js";
 import { networkContinuationBlocker } from "./network-continuation-blocker.js";
-import { networkLocalOf } from "./network-installations.js";
+import { networkLocalOf, type NetworkInstallationStore } from "./network-installations.js";
 
 export interface NetworkRequestDeps {
   db: Database.Database;
@@ -27,6 +27,8 @@ export interface NetworkRequestDeps {
   now?: () => Date;
   /** How long a create or a team read may wait on the hub; a create past it reads unknown and the next pass checks it. */
   hubTimeoutMs?: number;
+  /** The enrollments' lists, sent again for a seat renamed since its enrollment last listed it, as the connector's pass does. */
+  installations?: Pick<NetworkInstallationStore, "resync">;
 }
 
 export type NetworkRequestState = "sent" | "unknown" | "refused";
@@ -492,13 +494,28 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
   if (requesterLocal && text(input.peer)) throw new NetworkBindingError("invalid_request_route", "Choose a peer or --requester-of, not both.");
   if (!requestId || /\s/.test(requestId)) throw new NetworkBindingError("invalid_request_id", "Give the request an id of your own with no spaces, unique to this request; retry only with the same id.");
   if (!body.trim()) throw new NetworkBindingError("invalid_body", "The request needs a body: what to do and what to return.");
-  const token = usableToken(deps, binding);
+  let token = usableToken(deps, binding);
   // A seat on an account's network whose name breaks the network's rule is held there, as the connector's pass holds it: its
   // binding, connection and work are kept, and no new request goes out through it under its old address until its seat is
   // renamed. The words are the pass's.
+  let relisted = "";
   if (binding.installationId) {
     const named = networkLocalOf(deps.db, binding.nodeId);
     if (!named.ok) throw new NetworkBindingError("held", named.message, 409);
+    // A seat renamed since its enrollment last listed it is listed again first, through the resync the connector's pass runs,
+    // so its address moves on the same connection before this request goes out under it. When that list can't be sent from
+    // here, the request still goes, under the address the account lists, and its words say so.
+    if (named.local !== binding.participantName) {
+      const listed = deps.installations
+        ? await deps.installations.resync(deps.bindings, binding.installationId)
+          .catch((error: unknown) => ({ resynced: [] as string[], problems: [error instanceof Error ? error.message : String(error)] }))
+        : { resynced: [] as string[], problems: ["this daemon can't send its enrollment's list from here"] };
+      binding = deps.bindings.get(binding.id) ?? binding;
+      token = usableToken(deps, binding);
+      if (binding.participantName !== named.local) {
+        relisted = ` Its seat was renamed to ${named.local}, but its enrollment's list couldn't be sent again first (${listed.problems.join("; ") || "no answer for it"}), so this went out as ${binding.hubSeat}; the connector's next pass lists it again.`;
+      }
+    }
   }
   peer = onThisNetwork(peer, binding, !!requesterLocal);
   const session = currentSession(deps.db, binding.nodeId);
@@ -526,7 +543,7 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
       : wait.state === "blocked" ? ` Continuation ${wait.qitemId} belongs to ${wait.destinationSession}. OpenRig attempts to wake that seat when the local request finishes; a full held-message quota can prevent the wake even though the result is saved. If no wake arrives, check rig queue show ${wait.qitemId} directly; operators can inspect rig queue undelivered. Read rig queue show ${receipt.local_qitem_id} for the recorded outcome before resuming.`
       : LOCAL_CLOSED.has(wait.state) ? ` Continuation ${wait.qitemId} is already closed and was not reopened.`
       : ` Continuation ${wait.qitemId} is ready for ${wait.destinationSession}; read the request's actual disposition.`;
-    return { ...result(receipt, state, message + notificationWarning + hint), ...(wait ? { continuationQitemId: wait.qitemId } : {}) };
+    return { ...result(receipt, state, message + relisted + notificationWarning + hint), ...(wait ? { continuationQitemId: wait.qitemId } : {}) };
   };
   // The recipient a caller chose by its connection (Studio does, from an earlier team read). A retry that names none is the
   // same request; one that names another connection than the request was pinned to isn't.

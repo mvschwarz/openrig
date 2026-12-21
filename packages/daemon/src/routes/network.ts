@@ -173,7 +173,7 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
   const requestDeps = (c: Context) => {
     const queueRepo = c.get("queueRepo" as never) as QueueRepository | undefined;
     if (!queueRepo) throw new NetworkBindingError("queue_unavailable", "This daemon's queue isn't available, so no request can be recorded.", 503);
-    return { db: db(c), queueRepo, bindings: store(c), home, connect: opts?.hubConnect };
+    return { db: db(c), queueRepo, bindings: store(c), home, connect: opts?.hubConnect, installations: installations(c) };
   };
   router.get("/bindings/:id/peers", async (c) => {
     try {

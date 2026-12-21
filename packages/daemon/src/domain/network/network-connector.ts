@@ -758,6 +758,9 @@ export class NetworkConnectorService {
   readonly intervalMs: number;
   private readonly maxBackoffMs: number;
 
+  /** The enrollments' lists this connector's passes send again for a renamed seat; a seat's own requests use the same ones. */
+  get installations(): NetworkConnectorDeps["installations"] { return this.deps.installations; }
+
   constructor(private readonly deps: NetworkConnectorDeps,
     opts: { intervalMs?: number; maxBackoffMs?: number; random?: () => number; inboundCheckMs?: number } = {}) {
     this.intervalMs = opts.intervalMs ?? 30_000;

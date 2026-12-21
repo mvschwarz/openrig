@@ -4284,9 +4284,33 @@ describe("network connector", () => {
       // The owner's rename in the rig spec: the seat's records and its session take the new name.
       db.prepare("UPDATE nodes SET logical_id = 'dev.researcher' WHERE id = ?").run(b.nodeId);
       db.prepare("UPDATE sessions SET session_name = 'dev-researcher@lab' WHERE node_id = ?").run(b.nodeId);
-      expect((await send(b.id, "req-renamed")).state).toBe("sent");
+      // Its enrollment's list goes again first, as the connector's pass sends it: the account answers the new address on the
+      // same connection. Red before: the request went out as the old address until the next pass.
+      const renamed = "dev-researcher@lab@host-1a2b3c4d";
+      const relist = { resync: vi.fn(async (store: NetworkBindingStore, only?: string) => {
+        store.updateFromHub(b.id, { hubSeat: renamed, ...IDS, participantName: "dev-researcher@lab" });
+        return { resynced: [only ?? ""], problems: [] };
+      }) };
+      const sent = await originateNetworkRequest({ ...deps, installations: relist }, bindings.get(b.id)!, { peer: PEER, requestId: "req-renamed", body: "Review the release notes" });
+      expect(sent.state).toBe("sent");
+      expect(relist.resync).toHaveBeenCalledTimes(1);
+      expect(db.prepare("SELECT hub_seat FROM network_requests WHERE local_qitem_id = 'req-renamed'").get()).toEqual({ hub_seat: renamed });
+      expect(repo.getById("req-renamed")!.body).toContain(`as ${renamed}`);
       expect(request("req-renamed")).toMatchObject({ connection_id: CONNECTION, hub_created_at: expect.any(String) });
-      expect(bindings.get(b.id)).toMatchObject({ state: "active", connectionId: CONNECTION });
+      expect(bindings.get(b.id)).toMatchObject({ state: "active", connectionId: CONNECTION, hubSeat: renamed });
+    });
+
+    // Where the enrollment's list can't be sent from here, a renamed seat's request still goes, under the address the account
+    // still lists, and its words say so; the connector's next pass lists it again.
+    it("a renamed seat whose list can't be sent again here still sends, under the address the account lists, and says so", async () => {
+      const session = podSeat("dev", "bob");
+      const b = enrolled(session, IDS);
+      db.prepare("UPDATE nodes SET logical_id = 'dev.carol' WHERE id = ?").run(b.nodeId);
+      db.prepare("UPDATE sessions SET session_name = 'dev-carol@lab' WHERE node_id = ?").run(b.nodeId);
+      const sent = await send(b.id, "req-unlisted");
+      expect(sent.state).toBe("sent");
+      expect(sent.message).toContain(`Its seat was renamed to dev-carol@lab, but its enrollment's list couldn't be sent again first`);
+      expect(db.prepare("SELECT hub_seat FROM network_requests WHERE local_qitem_id = 'req-unlisted'").get()).toEqual({ hub_seat: b.hubSeat });
     });
 
     // A pass's answers belong to the credential it read its token under. A reconnect while the pass learns its binding's ids
