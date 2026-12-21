@@ -21,7 +21,7 @@ import type { ClaudeTokenIdentity } from "./domain/provider/provider-types.js";
 import { TerminalPolicyStore } from "./domain/terminal-policy.js";
 import { daemonDatabaseWarnings } from "./daemon-db-path.js";
 import { physicalSessionName } from "./domain/session-registry.js";
-import { WakeGate, recordWatchdogWakes } from "./domain/wake-gate.js";
+import { WakeGate, recordWatchdogWakes, wakeSeatResolver } from "./domain/wake-gate.js";
 import { ProviderHoldsStore, WakeAttemptsStore, wakeDecisionReader } from "./domain/wake-records.js";
 import { ProviderHoldReconciler } from "./domain/provider-hold-reconciler.js";
 import { makeWatchdogDeliver, watchdogQueueWriters } from "./domain/watchdog-delivery.js";
@@ -148,7 +148,7 @@ import { ResumeMetadataRefresher } from "./domain/resume-metadata-refresher.js";
 import { observeClaudePaneStartedAt, listNativeProcessesOrThrow, listNativeProcesses } from "./domain/native-process-lineage.js";
 import { TranscriptStore } from "./domain/transcript-store.js";
 import { resumeRunningTranscriptCaptures, wireTranscriptCaptureStops } from "./domain/transcript-capture.js";
-import { probeSessionActivity, SessionTransport, inspectComposerInput, draftDeliveryAllows, readDraftDeliverySetting } from "./domain/session-transport.js";
+import { probeSessionActivity, SessionTransport, inspectComposerInput, draftDeliveryAllows, readDraftDeliverySetting, sendReceipt, type SendResult } from "./domain/session-transport.js";
 import { AgentActivityStore, seatSignedOut } from "./domain/agent-activity-store.js";
 import { nodeExecutorConfirmedStopped, readCurrentSeatActivity, readSeatActivityAsRigPs } from "./domain/node-inventory.js";
 import { HistoryQuery } from "./domain/history-query.js";
@@ -628,7 +628,11 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // Transport is wired after SessionTransport instantiation below via
   // attachTransport().
   // A queue wake's end at the hook bridge goes on its own row's nudge record (#3270).
+  // The wake gate is built below; a bridge's end only arrives once the daemon runs.
+  let bridgeWakeGate: WakeGate | null = null;
   hookBridge.onEnd = (end) => {
+    // Every deposit's end settles the wake attempt that deposited it, whatever path sent it.
+    bridgeWakeGate?.bridgeEnded(end);
     if (end.auditPointer && /^(wake-intent-|guard-nudge-)/.test(end.outboxId)) queueRepoInstance.recordBridgedWakeEnd(end.auditPointer, end);
   };
   const queueRepoInstance = new QueueRepository(db, eventBus, {
@@ -1232,6 +1236,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   const seatColdStarter = new SeatColdStarter({
     deliveryGuard,
     db,
+    currentGeneration: (nodeId) => sessionRegistry.currentOccupantTenure(nodeId)?.generationUuid ?? null,
     launchSingleNode: (rigId, logicalId, standby) => coldStartLaunch
       ? coldStartLaunch(rigId, logicalId, standby)
       : Promise.resolve({ ok: false, code: "launcher_not_ready", message: "cold-start launcher is not ready" }),
@@ -1248,7 +1253,6 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   const providerHoldsStore = new ProviderHoldsStore(db);
   eventBus.subscribe(new ProviderHoldReconciler({ holds: providerHoldsStore,
     currentGeneration: (nodeId) => sessionRegistry.currentOccupantTenure(nodeId)?.generationUuid ?? null }).onEvent);
-  const wakeSeatNode = db.prepare("SELECT node_id FROM sessions WHERE session_name = ? ORDER BY id DESC LIMIT 1");
   const wakeGate = new WakeGate({
     reader: wakeDecisionReader({
       drainHolds: (sessionName, jobId) => queueRepoInstance.deliveryDrains.holds(sessionName, jobId),
@@ -1256,15 +1260,15 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       attempts: wakeAttemptsStore,
     }),
     attempts: wakeAttemptsStore,
-    seatOf: (sessionName) => {
-      const physical = physicalSessionName(db, sessionName);
-      const row = wakeSeatNode.get(physical) as { node_id: string } | undefined;
-      if (!row) return null;
-      return { nodeId: row.node_id, generation: sessionRegistry.currentOccupantGenerationForSession(physical), sessionName: physical };
-    },
+    readSendResult: (result) => sendReceipt(result as SendResult),
+    // The seat the send itself reaches, and its current occupant as the hold reconciler reads it.
+    seatOf: wakeSeatResolver(db, (nodeId) => {
+      try { return sessionRegistry.currentOccupantTenure(nodeId)?.generationUuid ?? null; } catch { return null; }
+    }),
   });
   queueRepoInstance.attachWakeGate(wakeGate);
   seatColdStarter.attachWakeGate(wakeGate);
+  bridgeWakeGate = wakeGate;
 
   // Connect to cmux at startup — degrades gracefully if absent
   await cmuxAdapter.connect();

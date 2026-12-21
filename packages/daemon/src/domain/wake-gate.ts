@@ -9,6 +9,10 @@ import { isQueueOnlyDeliveryCode } from "./watchdog-history-log.js";
 import { decideWake, type WakeDecision, type WakeDecisionReader, type WakeRequest, type WakeSeat } from "./wake-decision.js";
 import type { AttemptRoute, WakeAttemptsStore, WakeReceipt } from "./wake-records.js";
 import type { DeliveryFn, DeliveryOutcome } from "./watchdog-policy-engine.js";
+import type { HookBridgeEnd } from "./hook-bridge.js";
+import type Database from "better-sqlite3";
+import { physicalSessionName } from "./session-registry.js";
+import { resolveExternalCliNode, resolveGuardTarget } from "./seat-delivery-guard.js";
 
 export interface WakeConsideration {
   decision: WakeDecision | null;
@@ -20,6 +24,9 @@ export interface WakeGateDeps {
   attempts: WakeAttemptsStore;
   /** The seat's stable identity for a session name, or null when no node is known for it. */
   seatOf: (sessionName: string) => WakeSeat | null;
+  /** The transport's own reading of a send result as a receipt (session-transport.ts `sendReceipt`): for a path that
+   *  holds the send's structured result, and a hook bridge's typed fallback. */
+  readSendResult?: (result: NonNullable<HookBridgeEnd["result"]>) => WakeReceipt;
   now?: () => Date;
 }
 
@@ -27,6 +34,21 @@ export type WakeAsk = Omit<WakeRequest, "seat" | "now"> & { sessionName: string;
   /** The seat, when the path already resolved its stable identity (a cold start of a seat that has never run has no
    *  session to look it up by). */
   seat?: WakeSeat };
+
+/** The seat a wake to `sessionName` reaches, for the gate's `seatOf`: the target the delivery guard resolves for that
+ *  address (the seat the send itself goes to), else an external-CLI seat by its session name; only a name neither
+ *  resolves falls back to the newest session recorded with it. Its generation is that seat's current occupant as
+ *  `generationOf` reads it. */
+export function wakeSeatResolver(db: Database.Database, generationOf: (nodeId: string) => string | null): (sessionName: string) => WakeSeat | null {
+  const newestByName = db.prepare("SELECT node_id FROM sessions WHERE session_name = ? ORDER BY id DESC LIMIT 1");
+  return (sessionName) => {
+    const physical = physicalSessionName(db, sessionName);
+    const nodeId = resolveGuardTarget(db, sessionName)?.nodeId ?? resolveExternalCliNode(db, sessionName)?.nodeId
+      ?? (newestByName.get(physical) as { node_id: string } | undefined)?.node_id;
+    if (!nodeId) return null;
+    return { nodeId, generation: generationOf(nodeId), sessionName: physical };
+  };
+}
 
 export class WakeGate {
   private readonly now: () => Date;
@@ -57,6 +79,30 @@ export class WakeGate {
       console.error("WakeGate: a wake receipt could not be recorded:", err);
     }
   }
+
+  /** What a transport send's own result establishes, in the transport's words; null where no reader is attached. */
+  readSend(result: NonNullable<HookBridgeEnd["result"]>): WakeReceipt | null {
+    try {
+      return this.deps.readSendResult?.(result) ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** How a message the seat's hook bridge held ended there: handed to the seat's hook (the route took it), handed back
+   *  and typed (the typed send's own reading), dropped with nothing delivered, or claimed and never acknowledged. It
+   *  settles the attempt whose receipt was that deposit. */
+  bridgeEnded(end: Pick<HookBridgeEnd, "outboxId" | "kind" | "result">): void {
+    const receipt: WakeReceipt = end.kind === "handed-to-hook" ? { fact: "accepted", reporter: "openrig-observed", route: "hook-bridge" }
+      : end.kind === "not-delivered" ? { fact: "not-delivered", reporter: "openrig-observed", route: "hook-bridge" }
+      : end.kind === "typed" && end.result && this.deps.readSendResult ? { ...this.deps.readSendResult(end.result), route: "terminal" }
+      : { fact: "unknown", reporter: "openrig-observed", route: end.kind === "typed" ? "terminal" : "hook-bridge" };
+    try {
+      this.deps.attempts.settleBridgeDeposit(end.outboxId, receipt, this.now());
+    } catch (err) {
+      console.error("WakeGate: a hook bridge's end could not be recorded:", err);
+    }
+  }
 }
 
 /** What a watchdog delivery's outcome says happened to the input, in the shared words. Its own read of a typed send
@@ -66,8 +112,11 @@ export class WakeGate {
  *  deferred it is `not-delivered`. Input that was attempted or written is `failed-effect-unknown`; anything else stays
  *  `unknown`. */
 export function watchdogReceipt(outcome: DeliveryOutcome): WakeReceipt {
+  // The send's own delivery evidence and outbox entry, when it had them, so its records join.
+  const joins = { ...(outcome.transportAttemptId ? { transportAttemptId: outcome.transportAttemptId } : {}),
+    ...(outcome.outboxIds?.[0] ? { outboxId: outcome.outboxIds[0] } : {}) };
   const at = (fact: WakeReceipt["fact"], route: AttemptRoute | null = null, renderVerified?: boolean): WakeReceipt =>
-    ({ fact, reporter: "openrig-observed", route, ...(renderVerified ? { renderVerified } : {}) });
+    ({ fact, reporter: "openrig-observed", route, ...(renderVerified ? { renderVerified } : {}), ...joins });
   if (outcome.status === "ok" && isQueueOnlyDeliveryCode(outcome.code)) return at("queued-not-started");
   if (outcome.fact) return at(outcome.fact.fact, "terminal", outcome.fact.renderVerified);
   const noInput = outcome.sent === false && (outcome.inputPhase === "not_reached" || outcome.inputPhase === undefined);

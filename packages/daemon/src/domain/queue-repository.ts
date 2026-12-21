@@ -3596,8 +3596,17 @@ export class QueueRepository {
         committedOutboxIds, trigger, recheckMembers, explicit);
     }
     let transportAttemptId: string | null = null;
+    let sent: Awaited<ReturnType<QueueNudgeTransport["send"]>> | null = null;
     return this.performWakeSendRoute(qitemId, destinationSession, sourceSession, bodyOverride, prebuiltText,
-      committedOutboxIds, trigger, recheckMembers, explicit, (id) => { transportAttemptId = id; }).then((outcome) => {
+      committedOutboxIds, trigger, recheckMembers, explicit, (id) => { transportAttemptId = id; }, (res) => { sent = res; }).then((outcome) => {
+      // A terminal send's own result is what the transport established (whether input was written, attempted or
+      // submitted), read in the transport's words before the queue folds it into its nudge text; a route with no such
+      // result (a hosted trigger, the gateway, a refusal before the send) reads from that text.
+      const transportRead = sent ? gate.readSend(sent as never) : null;
+      if (transportRead) {
+        gate.complete(attemptId, { ...transportRead, outboxId: committedOutboxIds?.[0] ?? null, transportAttemptId });
+        return outcome;
+      }
       const read = readWakeOutcome(outcome.nudgeResult);
       if (read) {
         gate.complete(attemptId, { fact: read.fact, reporter: read.reporter, renderVerified: read.renderVerified,
@@ -3620,6 +3629,8 @@ export class QueueRepository {
     /** An explicit notification, which passes a rig's delivery drain (here, and if a hook bridge queues it). */
     explicit = false,
     onDeliveryEvidence?: (attemptId: string) => void,
+    /** Told the terminal send's own result, before the queue classifies it. */
+    onSendResult?: (result: Awaited<ReturnType<QueueNudgeTransport["send"]>>) => void,
   ): Promise<WakeAttemptOutcome> {
     const owed = () => {
       const row = this.getById(qitemId);
@@ -3725,6 +3736,7 @@ export class QueueRepository {
         // sender's other held messages into it (#4419).
         ...(recheckMembers ? { recheckMembers } : { notificationCurrent: () => this.wakeStillApplicable({ outboxId: intentId ?? deliveryId, auditPointer: qitemId, destinationSession }) }),
         ...(explicit ? { drainExempt: true as const } : {}) });
+      try { onSendResult?.(res); } catch { /* recording never changes the wake */ }
       // OPR.0.3.2.21.FR-4(c) — wording rename: the prior literal
       // "sent-unverified" read as a failure even in the common case
       // (delivery confirmed but the synchronous ack window expired,

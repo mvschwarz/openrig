@@ -94,19 +94,25 @@ export class ProviderHoldReconciler {
     const resetMs = kind === "usage_limit" && activity.resetsAt ? Date.parse(activity.resetsAt) : NaN;
     let holdUntil: Date;
     let resetStated = false;
-    if (Number.isFinite(resetMs) && resetMs > now.getTime()) {
+    if (Number.isFinite(resetMs)) {
+      // A stated reset is the provider's own date: once it has passed (with the most jitter this would add), the limit
+      // is over and holds nothing. Backoff is only for a limit with no usable reset.
+      if (resetMs + RESET_JITTER_MS.max <= now.getTime()) return;
       const jitter = RESET_JITTER_MS.min + Math.floor(this.random() * (RESET_JITTER_MS.max - RESET_JITTER_MS.min));
       holdUntil = new Date(resetMs + jitter);
+      if (holdUntil.getTime() <= now.getTime()) holdUntil = new Date(resetMs + RESET_JITTER_MS.max);
       resetStated = true;
     } else {
       const schedule = kind === "usage_limit" ? UNSTATED_LIMIT : NEXT_CHECK[kind];
-      const checks = this.deps.holds.open(seat).find((h) => h.kind === kind)?.checks ?? -1;
+      // Only this occupant's checks of this kind: a predecessor's repeated errors aren't this occupant's.
+      const checks = this.deps.holds.open(seat).find((h) => h.kind === kind && h.generation === generation)?.checks ?? -1;
       const delay = Math.min(schedule.capMs, schedule.baseMs * 2 ** Math.max(0, checks + 1));
       holdUntil = new Date(observedAt.getTime() + delay);
       if (holdUntil.getTime() <= now.getTime()) return; // too old to hold anything now
     }
     this.deps.holds.hold({
       seat,
+      generationConfirmed: current !== null,
       kind,
       source: `${activity.runtime ?? "unknown"}:${activity.rawEvent ?? "hook"}`,
       evidenceRef: activity.rawSubtype ?? null,

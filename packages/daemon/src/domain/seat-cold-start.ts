@@ -82,7 +82,9 @@ export type ColdStartLaunchOutcome =
   | { kind: "resumed" }
   | { kind: "fresh_primed" }
   | { kind: "already_running" }
-  | { kind: "awaiting_decision"; error: string }
+  /** `started`: the seat did start, and parked on a runtime prompt (`attention_required`); without it the launch door
+   *  stopped for a person's decision before launching anything. */
+  | { kind: "awaiting_decision"; error: string; started?: true }
   | { kind: "failed"; error: string };
 
 /** Does a recorded stop belong to one of the revivable daemon stops? */
@@ -159,7 +161,7 @@ export function classifyColdStartLaunch(logicalId: string, result: ColdStartLaun
       return { kind: "awaiting_decision", error: launched.error ?? "the launch door stopped for an operator decision" };
     }
     if (launched.status === "attention_required") {
-      return { kind: "awaiting_decision", error: launched.error ?? "the seat started and parked on a runtime prompt" };
+      return { kind: "awaiting_decision", error: launched.error ?? "the seat started and parked on a runtime prompt", started: true };
     }
     if (launched.status === "left_attached") return { kind: "already_running" };
     return { kind: "failed", error: launched.error ?? `launch reported status '${launched.status}'` };
@@ -170,8 +172,21 @@ export function classifyColdStartLaunch(logicalId: string, result: ColdStartLaun
   return { kind: "failed", error: result.message ?? "the launch door returned no outcome for this seat" };
 }
 
+/** A launch's own outcome as a wake receipt: started (resumed or primed, or started and parked on a runtime prompt)
+ *  took it; a running seat, or a launch door that stopped for a person's decision before launching, launched nothing
+ *  (`held` only for that refusal before any effect); a failed launch may have left something behind. */
+export function coldStartLaunchReceipt(outcome: ColdStartLaunchOutcome): import("./wake-records.js").WakeReceipt {
+  const fact = outcome.kind === "resumed" || outcome.kind === "fresh_primed" ? "accepted"
+    : outcome.kind === "awaiting_decision" ? (outcome.started ? "accepted" : "held")
+    : outcome.kind === "already_running" ? "not-delivered" : "failed-effect-unknown";
+  return { reporter: "openrig-observed", fact };
+}
+
 export interface SeatColdStartDeps {
   db: Database.Database;
+  /** The seat's current occupant generation as the occupant ledger has it (null when it can't say, or the seat has never
+   *  run), for the wake attempt a launch records. */
+  currentGeneration?: (nodeId: string) => string | null;
   deliveryGuard: Pick<SeatDeliveryGuard, "lifecycle">;
   /** The existing single-seat launch door (`rig launch`): resumes or fresh-primes per restore policy. */
   launchSingleNode: (rigId: string, logicalId: string, standby?: StandbyStop) => Promise<ColdStartLaunchResult>;
@@ -371,11 +386,7 @@ export class SeatColdStarter {
       if (!standby || !(error instanceof Error)) throw error;
       outcome = { kind: "failed", error: error.message };
     }
-    // The launch's own outcome: started (resumed or primed) took it; a running seat or one awaiting a person's decision
-    // launched nothing; a failed launch may have left something behind.
-    this.wakeGate?.complete(asked, { reporter: "openrig-observed",
-      fact: outcome.kind === "resumed" || outcome.kind === "fresh_primed" ? "accepted"
-        : outcome.kind === "already_running" ? "not-delivered" : outcome.kind === "awaiting_decision" ? "held" : "failed-effect-unknown" });
+    this.wakeGate?.complete(asked, coldStartLaunchReceipt(outcome));
     const success = outcome.kind === "resumed" || (outcome.kind === "fresh_primed" && (!standby || expectsFresh))
       || (!standby && outcome.kind === "already_running");
     const label = "error" in outcome ? `${outcome.kind}:${outcome.error}` : outcome.kind;
@@ -394,9 +405,12 @@ export class SeatColdStarter {
         evidenceKey = `absent:${newest?.id ?? "none"}`;
       } catch { /* the plain absence is still the evidence */ }
     }
-    // The seat's identity is the one this path resolved (its node), so a seat that has never run is recorded too.
+    // The seat's identity is the one this path resolved (its node), so a seat that has never run is recorded too, with
+    // the occupant the ledger names for it now (null only when it can't say or there has never been one).
+    let generation: string | null = null;
+    try { generation = this.deps.currentGeneration?.(seat.nodeId) ?? null; } catch { /* unknown, recorded as such */ }
     return this.wakeGate.consider({ sessionName, decider: standby ? "standby-wake" : "cold-start", kind: "relaunch",
-      subject: seat.nodeId, evidenceKey, seat: { nodeId: seat.nodeId, generation: null, sessionName } }).attemptId;
+      subject: seat.nodeId, evidenceKey, seat: { nodeId: seat.nodeId, generation, sessionName } }).attemptId;
   }
 
   /** Every maintainer-term gate; each refusal is a no-op (the queue keeps today's semantics). */

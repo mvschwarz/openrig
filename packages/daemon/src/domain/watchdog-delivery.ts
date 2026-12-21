@@ -221,21 +221,26 @@ export function makeWatchdogDeliver(deps: {
         checkTerminal();
         if (deps.hasPendingPostCompactStage?.(targetSession)) throw new DeliveryGuardError("managed_compaction_pending", PARKED_OWNER_COMPACTION_PENDING);
       } : undefined;
+      // The transport's own attempt id on this send's delivery evidence, so the wake attempt's record joins it.
+      let transportAttemptId: string | undefined;
       const result = await deps.sessionTransport.send(targetSession, payload,
         // Typed, never queued for a seat's hook bridge: the watchdog's receipts and accounting read only a typed outcome,
         // so a queued reminder would read delivered before anything took it (#3270).
         { actorSession: "watchdog@system", openrigNotice: true, auditPointer: source.jobId, noHookBridge: true, notificationCurrent,
+          onDeliveryEvidence: (id: string) => { transportAttemptId = id; },
           ...(beforeWrite ? { beforeWrite } : {}), ...(refreshTarget ? { onInputEffect: (effect: "pasted" | "submitted") => { if (effect === "pasted") inputPasted = true; } } : {}) });
+      const evidence = transportAttemptId ? { transportAttemptId } : {};
       if ((recipientChanged || recipientUnresolved) && result.sent === false && result.inputPhase !== "attempted" && result.inputPhase !== "written") {
         return recipientChanged ? recipientMoved() : unresolved();
       }
       const fact = readSendOutcome(result, writtenFact(result));
       // A held reminder keeps the transport's own reason (what held it), as a failure does, so its history can name it.
       if (result.outcome === "retained") return { status: "retained", sent: result.sent, inputPhase: result.inputPhase, outboxIds: result.outboxIds, continuityActionCompleted, fact, targetSession,
-        ...(result.reason ? { transportReason: result.reason } : {}) };
+        ...(result.reason ? { transportReason: result.reason } : {}), ...evidence };
+      const sentIds = result.outboxIds?.length ? { outboxIds: result.outboxIds } : {};
       return result.ok
-        ? { status: "ok", continuityActionCompleted, fact, targetSession, ...(sharedReminder === null ? {} : { sentMessage: message }) }
-        : { status: "failed", fact, targetSession, error: result.error, sent: result.sent, ...(result.reason ? { transportReason: result.reason } : {}),
+        ? { status: "ok", continuityActionCompleted, fact, targetSession, ...(sharedReminder === null ? {} : { sentMessage: message }), ...evidence, ...sentIds }
+        : { status: "failed", fact, targetSession, error: result.error, sent: result.sent, ...(result.reason ? { transportReason: result.reason } : {}), ...evidence, ...sentIds,
           ...(result.inputPhase ? { inputPhase: result.inputPhase } : {}),
           ...(result.sent === false && result.inputPhase === "not_reached" && result.noInputCode ? { code: result.noInputCode } : {}), continuityActionCompleted };
     } catch (err) {
