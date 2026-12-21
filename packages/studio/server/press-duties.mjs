@@ -458,7 +458,24 @@ export function pressDuties({ readRoster, rig = rigCli(), skill = skillCli(), cf
   const dutiesOff = () => cfg.pressDuties === false || !!pressDir(cfg).from;
   // Only this host's own: every Studio on a machine registers as openrig-studio, so a duty another Studio set up (its own registry, its
   // own config) is never this one's to stop or move. Studio's setup writes its --config into each reminder it registers.
-  const mineHere = (/** @type {any} */ x) => !configFile || String(x.specYaml ?? "").includes(`--config ${configFile}`) || String(x.specYaml ?? "").includes(`--config '${configFile}'`);
+  // The skill writes `--config <path as one shell word>` into the reminder's message (a JSON string in its spec), and the word is followed by
+  // a space, "," or "." in its sentences. The path is compared whole: /srv/studio.json is not /srv/studio.json.other, and a path with an
+  // apostrophe, a backslash or spaces is found the way the skill quoted it.
+  const messageOf = (/** @type {string} */ spec) => {
+    const m = /^message: (.*)$/m.exec(spec);
+    if (m) { try { const v = JSON.parse(m[1]); if (typeof v === "string") return v; } catch { /* not JSON: the spec as written */ } }
+    return spec;
+  };
+  const shellWord = (/** @type {string} */ p) => (/^[\w@%+=:,./-]+$/.test(p) ? p : `'${p.replace(/'/g, "'\\''")}'`);
+  const mineHere = (/** @type {any} */ x) => {
+    if (!configFile) return true;
+    const msg = messageOf(String(x.specYaml ?? "")), words = [shellWord(configFile), `'${configFile}'`];
+    for (let i = msg.indexOf("--config "); i >= 0; i = msg.indexOf("--config ", i + 1)) {
+      const rest = msg.slice(i + 9);
+      if (words.some((w) => rest.startsWith(w) && /^[.,]?(\s|$)/.test(rest.slice(w.length)))) return true;
+    }
+    return false;
+  };
   /** The Press is off: stop openrig-studio's active reminders (one naming no --config is taken as this host's). The checks end once all
    *  are stopped; an unread watchdog or a refused stop is tried again at the next one. */
   async function retire() {
@@ -471,7 +488,7 @@ export function pressDuties({ readRoster, rig = rigCli(), skill = skillCli(), cf
     }
     seen = null;
     if (left.length) note("off", "kept", `the Press is off, but reminder ${left.join(", ")} couldn't be stopped; trying again at the next check`);
-    else stop();
+    else { last.delete("off"); said.delete("off"); stop(); }
   }
   async function round() {
     if (cfg.pressDuties === false) return retire();

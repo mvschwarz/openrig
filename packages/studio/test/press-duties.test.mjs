@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { shellWord } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs";
 import { pressDuties, teamsOf, frontLeadOf, findSkill, coreRoster, envAs, REGISTRAR } from "../server/press-duties.mjs";
 
 const SKILL = "/core/plugins/openrig-core/skills/digests/scripts/digests.mjs";
@@ -55,10 +56,10 @@ function world({ jobs = [], listFails = 0, fullLacks = false } = {}) {
   w.active = () => w.jobs.filter((j) => j.state === "active");
   return w;
 }
-const make = (w, { roster = [...KERNEL, ...SHOP], cfg = {}, src = SRC, skillAt = SKILL, env = { PATH: "/bin", OPENRIG_NODE_ID: "n1", RIGGED_NODE_ID: "n2" }, streams = null } = {}) => {
+const make = (w, { configFile = "/studio-ui.json", roster = [...KERNEL, ...SHOP], cfg = {}, src = SRC, skillAt = SKILL, env = { PATH: "/bin", OPENRIG_NODE_ID: "n1", RIGGED_NODE_ID: "n2" }, streams = null } = {}) => {
   const r = { nodes: roster, streams };
   const logs = [];
-  const d = pressDuties({ readRoster: async () => r.nodes, rig: w.rig, skill: w.skill, cfg, studioDir: "/studio-ui", configFile: "/studio-ui.json", env,
+  const d = pressDuties({ readRoster: async () => r.nodes, rig: w.rig, skill: w.skill, cfg, studioDir: "/studio-ui", configFile, env,
     log: (l) => logs.push(l), now: () => T0, readFile: () => src, findSkill: () => skillAt, tmpdir: () => os.tmpdir(),
     ...(streams ? { readStreams: () => (r.unread ? { ok: false } : { ok: true, data: { streams: r.streams } }) } : {}) });
   return { d, r, logs };
@@ -623,4 +624,41 @@ test("off: a stop the watchdog refuses is tried again at the next check", async 
   w.stopFails.clear();
   await d.check();
   assert.equal(w.active().length, 0);
+});
+
+// The reminder's stored message names the Studio it belongs to the way the digests skill writes it: --config <shellWord(path)>, then "," or ".".
+const forConfig = (jobId, path, registeredBySession = REGISTRAR) => ({ policy: "periodic-reminder", state: "active", registeredByGeneration: null, intervalSeconds: 3600,
+  jobId, targetSession: "booking-lead@shop", registeredBySession, registeredAt: new Date(T0 - 1000).toISOString(),
+  specYaml: `policy: periodic-reminder\nmessage: ${JSON.stringify(`Write today's post (digests skill): node ${SKILL} draft post --pod booking --config ${shellWord(path)}, then node ${SKILL} write post <draft> --config ${shellWord(path)}.`)}\n` });
+
+for (const [name, mine, other] of [
+  ["a path that is only a prefix of another Studio's", "/srv/studio.json", "/srv/studio.json.other"],
+  ["a path with an apostrophe", "/srv/o'brien/studio.json", "/srv/o'brien/studio.json2"],
+  ["a path with a backslash", "C:\\srv\\studio.json", "C:\\srv\\studio.json.bak"],
+  ["a path with spaces", "/srv/my studio/studio.json", "/srv/my studio/studio.json x"],
+  ["a plain path", "/srv/studio-ui.json", "/srv/other.json"],
+]) {
+  test(`off stops this Studio's reminder and not another's: ${name}`, async () => {
+    const w = world({ jobs: [forConfig("wd-mine", mine), forConfig("wd-other", other)] });
+    await make(w, { cfg: OFF, configFile: mine }).d.check();
+    assert.deepEqual(w.active().map((j) => j.jobId), ["wd-other"]);
+  });
+}
+
+test("off: a reminder naming no --config is this Studio's, one naming this Studio's own is stopped", async () => {
+  const w = world({ jobs: [reminder("wd-bare", REGISTRAR), forConfig("wd-mine", "/srv/my studio/s.json")] });
+  await make(w, { cfg: OFF, configFile: "/srv/my studio/s.json" }).d.check();
+  assert.equal(w.active().length, 0);
+});
+
+test("off: after a refused stop and a good retry, status() no longer says the reminder was kept", async () => {
+  const w = world({ jobs: [reminder("wd-1", REGISTRAR)] });
+  w.stopFails.add("wd-1");
+  const { d } = make(w, { cfg: OFF });
+  await d.check();
+  assert.equal(d.status().off?.state, "kept");
+  w.stopFails.clear();
+  await d.check();
+  assert.equal(w.active().length, 0);
+  assert.equal("off" in d.status(), false);
 });
