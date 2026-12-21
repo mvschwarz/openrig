@@ -21,7 +21,8 @@ function read(request: RoutingWorkerRequest): RoutingReadOutcome {
   }
 }
 
-process.once("message", (request: RoutingWorkerRequest) => {
+process.once("message", (message: unknown) => {
+  const request = message as RoutingWorkerRequest;
   let outcome: RoutingReadOutcome | null = null;
   try {
     setSelfHostId(request.selfHostId);

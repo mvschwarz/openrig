@@ -58,7 +58,10 @@ being stopped, using the same resolution:
 - top-level seats (no parent, no `escalates_to`);
 - escalations, open rows and the receiving agent that lead to a stopped seat.
 
-They report only: nothing is rerouted or repaired.
+They report only: nothing is rerouted or repaired. The daemon reads the report in a short-lived child process, over
+one read-only snapshot, without waiting on database locks, and stops it after 850 ms. A part that can't be read is
+named as not checked rather than read as empty. `rig doctor` shows a partial report with what wasn't checked; `rig down`
+shows the report only when it is complete, and otherwise prints nothing extra and stops the rig as usual.
 
 ### Fallback escalation across rigs
 
