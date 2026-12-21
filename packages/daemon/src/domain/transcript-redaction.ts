@@ -44,7 +44,7 @@ export const TRANSCRIPT_SECRET_PATTERNS: readonly RegExp[] = [
   // keeps the scan linear, and a base64 run can't match "-", so a match stops at the END line or another key.
   // A compact traditional key keeps its two named encryption headers; its IV scan is bounded.
   /-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----(?:Proc-Type:[ \t]*4,ENCRYPTED|DEK-Info:[ \t]*[A-Za-z0-9-]+,[A-Fa-f0-9]{1,32}|[A-Za-z0-9+/=]|\\\/)*(?:(?:\s|\\[rn])+(?:(?:Proc-Type|DEK-Info):[ \t]*[^\s\\]+|(?:[A-Za-z0-9+/=]|\\\/)+))*(?:(?:\s|\\[rn])*-----END [A-Z ]{0,40}PRIVATE KEY-----)?/g,
-  /(\b[a-z][a-z0-9+.-]{0,31}:\/\/)[^\s/?#@:]*:[^\s/?#@]+(?=@)/gi, // a password in a URL of any scheme (http, postgres, mongodb+srv, redis, ...), with or without a user; scheme length is bounded so a long dotted run stays linear
+  /(\b[a-z][a-z0-9+.-]{0,31}:\/\/)[^\s/?#@:]*:[^\s/?#]+(?=@[^\s/?#@]*(?:[/?#]|\s|$))/gi, // a password in a URL of any scheme (http, postgres, mongodb+srv, redis, ...), with or without a user; the password runs to the LAST "@" inside the authority (which ends at the first /, ?, # or whitespace), so a password that holds an unencoded "@" is masked whole; scheme length is bounded so a long dotted run stays linear
 ];
 
 /**

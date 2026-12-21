@@ -233,11 +233,36 @@ describe("transcript redaction masks more credential shapes", () => {
     }
   });
 
-  it("stays linear on a long scheme-shaped run with no credential", () => {
-    const text = "a".repeat(200_000) + "://" + "b".repeat(200_000);
-    const started = performance.now();
-    expect(redactTranscriptContent(text)).toBe(text);
+  it("masks a URL password that holds an unencoded '@', through the last '@' in the authority", () => {
+    // The password runs to the last '@' before the authority ends (first /, ?, # or whitespace).
+    const masked: Array<[string, string]> = [
+      ["postgres://app:p@ss@db/main", "postgres://[REDACTED]@db/main"],
+      ["postgres://app:p@ss@db.internal:5432/main", "postgres://[REDACTED]@db.internal:5432/main"],
+      ["redis://:p@w0rd@cache.internal:6379/0", "redis://[REDACTED]@cache.internal:6379/0"],
+      ["mongodb+srv://u:a@b@c@cluster0.example.net", "mongodb+srv://[REDACTED]@cluster0.example.net"],
+    ];
+    for (const [text, out] of masked) {
+      expect(redactTranscriptContent(text), text).toBe(out);
+      expect(hasTranscriptSecret(text), text).toBe(true);
+    }
+    // Controls: an '@' after the authority (in the path, query or fragment) is not a credential, so nothing is masked.
+    for (const id of ["https://example.com:8080/a@b", "https://example.com/path@v2", "https://example.com?x=a:b@other#f", "https://example.com:8080#a@b", "redis://cache.internal:6379/0"]) {
+      expect(redactTranscriptContent(id), id).toBe(id);
+      expect(hasTranscriptSecret(id), id).toBe(false);
+    }
+  });
+
+  it("stays linear on a long scheme-shaped run with no credential, and on a long authority with many '@'", () => {
+    const noCred = "a".repeat(200_000) + "://" + "b".repeat(200_000);
+    let started = performance.now();
+    expect(redactTranscriptContent(noCred)).toBe(noCred);
     expect(performance.now() - started).toBeLessThan(100);
+    // A long password full of '@' that never reaches a host-then-boundary still resolves quickly.
+    const manyAt = "postgres://u:" + "a@".repeat(100_000) + "host/x";
+    started = performance.now();
+    const out = redactTranscriptContent(manyAt);
+    expect(out).toBe("postgres://[REDACTED]@host/x");
+    expect(performance.now() - started).toBeLessThan(200);
   });
 });
 
