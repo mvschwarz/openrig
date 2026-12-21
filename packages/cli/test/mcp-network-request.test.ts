@@ -359,15 +359,35 @@ describe("MCP network request through the existing daemon route", () => {
 
   // rig_queue_create to an agent's address at a location no host here has goes to the network as a request. Red before:
   // nothing in the result said that localQitemId is this machine's own request item rather than a row addressed to the peer.
-  it("rig_queue_create to an agent on the network returns the network request, its local item parked on the hub item", async () => {
+  it("rig_queue_create to an agent on the network returns the network request, its local item the request's for the hub item", async () => {
     const { call } = await connect();
     const sent = await call("rig_queue_create", { qitemId: "qitem-mcp-queue", destination: PEER, body: "Review the release notes" });
     expect(sent.error, sent.text).toBe(false);
     expect(sent.data).toMatchObject({ localQitemId: "qitem-mcp-queue", state: "sent", network: { bindingId: binding.id, networkId: NETWORK, address: PEER } });
     expect(sent.data.followUp).toBe(`This went to the network as a request, so no row here is addressed to ${PEER}. localQitemId (qitem-mcp-queue) is this `
-      + `machine's own request item, parked on the hub's item ${sent.data.hubQitemId} until its answer closes it: read it with rig_queue_show and qitemId qitem-mcp-queue.`);
+      + `machine's own request item, for the hub's item ${sent.data.hubQitemId}: read its actual disposition, result and closing note with rig_queue_show and qitemId qitem-mcp-queue.`);
     expect(destinations).toEqual([PEER_CONNECTION]);
     expect(queue.getById("qitem-mcp-queue")).toMatchObject({ sourceSession: SEAT, destinationSession: "daemon@kernel", state: "blocked" });
+  });
+
+  // The same create again after the peer's answer closed its request item: the daemon says it has closed, and the result's
+  // follow-up says where to read it without calling it parked.
+  it("rig_queue_create retried after its network request closed: the follow-up doesn't say it's still parked", async () => {
+    const { call } = await connect();
+    const args = { qitemId: "qitem-mcp-queue-again", destination: PEER, body: "Review the release notes" };
+    const sent = await call("rig_queue_create", args);
+    expect(sent.error, sent.text).toBe(false);
+    Object.assign(items.get(sent.data.hubQitemId)!, { state: "done", resolution: "The release notes are accurate.", closureReason: "no-follow-on" });
+    await reconcileNetworkRequests({ db, queueRepo: queue, bindings, home }, binding, hub);
+    expect(queue.getById("qitem-mcp-queue-again")?.state).toBe("done");
+    const again = await call("rig_queue_create", args);
+    expect(again.error, again.text).toBe(false);
+    expect(again.data).toMatchObject({ localQitemId: "qitem-mcp-queue-again", state: "sent" });
+    expect(again.data.message).toContain("It has closed");
+    // Red before: "parked on the hub's item ... until its answer closes it", beside a message saying it has closed.
+    expect(again.data.followUp).not.toContain("until its answer closes it");
+    expect(again.data.followUp).toContain("read its actual disposition, result and closing note with rig_queue_show and qitemId qitem-mcp-queue-again.");
+    expect(creates).toBe(1);
   });
 
   // A seat-configured conversation's create carries returnRoute "auto" on its own; a network request carries no return

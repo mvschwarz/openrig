@@ -1460,7 +1460,7 @@ export function previewBody(
 // Mark the cut inside the body so readers that discard metadata or stderr can request the complete brief.
 // Counts use code points, like the preview.
 export function previewCutMarker(qitemId: string, shownCodePoints: number, totalCodePoints: number, host = ""): string {
-  return `…[cut at ${shownCodePoints} of ${totalCodePoints} chars; rig queue show ${shellQuote(qitemId)}${host} --full]`;
+  return `…[cut at ${shownCodePoints} of ${totalCodePoints} chars; rig queue show ${quoteQueueRecoveryValue(qitemId)}${host} --full]`;
 }
 
 function isRecordWithStringBody(v: unknown): v is Record<string, unknown> & { body: string } {
@@ -2039,12 +2039,22 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
         const remoteToken = hostResolved.hostId && hostResolved.hostId !== "local" ? hostResolved.hostId : undefined;
         const pullRegistry = remoteToken ? (deps.hostRegistryLoader ?? loadHostRegistry)() : undefined;
         const pullReceiver = remoteToken && pullRegistry?.ok ? resolvePullReceiver(pullRegistry.registry, remoteToken) : null;
+        // 0.8.2: a location from the address that no entry in this CLI's registry names (or no registry at all) may be a
+        // machine on the network. The daemon this command reached then sent the create there as a request, which it keeps
+        // under this id, so it's read there. --host is never sent to the network, and an unreadable registry can't tell: both
+        // keep the ordinary text.
+        const unlisted = !!remoteToken && !pullReceiver && hostResolved.hostExplicit !== true && (pullRegistry?.ok
+          ? !resolveHost(pullRegistry.registry, remoteToken, loadHostBindings().bindings).ok
+          : pullRegistry?.missing === true);
+        const networkRead = unlisted
+          ? `${shellQuote(remoteToken!)} isn't a host in this CLI's registry, so the daemon this command reached may have sent this create to the network as a request, which it keeps under this id: at the same endpoint and OPENRIG_HOME, run ${show}. `
+          : "";
         // The daemon this command reached decides by its own registry; this CLI's says only what it would do. Both read paths
         // are named, and a listing longer than one page is followed to its end.
         const reconcile = pullReceiver
           ? `This CLI's host registry says destination host ${shellQuote(remoteToken!)} receives by pull. If the daemon this command reached does too, this create is staged there, not sent: at the same endpoint and OPENRIG_HOME, run rig queue staged --state all --json, and while ${shellQuote(qitemId)} isn't listed and the answer names a nextAfter, run it again with --after <nextAfter>. If that daemon pushes to ${shellQuote(remoteToken!)} instead, replace <destination-daemon-url> with its registered daemon URL and run: ${queueRecoveryCommand(qitemId, "<destination-daemon-url>")}.`
           : remoteToken
-          ? `For destination host ${shellQuote(remoteToken)}, replace <destination-daemon-url> with its registered daemon URL and run: ${queueRecoveryCommand(qitemId, "<destination-daemon-url>")}.`
+          ? `${networkRead}For destination host ${shellQuote(remoteToken)}, replace <destination-daemon-url> with its registered daemon URL and run: ${queueRecoveryCommand(qitemId, "<destination-daemon-url>")}.`
           : `At the same endpoint and OPENRIG_HOME, run: ${show}.`;
         // #3269: a receiving daemon that can't identify this create's sender can't match a retry to it, and delivers each
         // one as its own item.
@@ -2307,6 +2317,8 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
             if (refused) console.error(message); else console.log(message);
             // A return route given with it was delivered without: the daemon says so, beside the result.
             if (typeof res.data.returnRouteNotCarried === "string" && res.data.returnRouteNotCarried.length > 0) console.error(`Note: ${res.data.returnRouteNotCarried}`);
+            // So is a priority, tier, tags or lineage given with it.
+            if (typeof res.data.optionsNotCarried === "string" && res.data.optionsNotCarried.length > 0) console.error(`Note: ${res.data.optionsNotCarried}`);
           }
           if (opts.verify && !refused) console.error("Note: --verify has no delivery to wait for here: this work went to the network.");
           if (refused) process.exitCode = 1;
@@ -3206,7 +3218,7 @@ Examples:
         const { preview, bodyBytes, bodyTruncated } = previewBody(item.body);
         // Append-only additions: keep `body` in place (now the preview) and add
         // the honest size + truncation flag. Object otherwise unchanged.
-        const fullCommand = `rig queue show ${shellQuote(qitemId)}${hostFlag(target)} --full --json`;
+        const fullCommand = `rig queue show ${quoteQueueRecoveryValue(qitemId)}${hostFlag(target)} --full --json`;
         // Everything held back from this preview is declared, so a reader that trusts readView runs --full.
         const omitted = [
           ...(bodyTruncated ? [omittedReadField("body (after preview)", item.body.slice(preview.length))] : []),
@@ -3288,7 +3300,7 @@ Examples:
         if (!opts.full && res.status < 400 && Array.isArray(res.data) && compactOutputEnabled()) {
           const { transitions, earlier } = compactTransitions(res.data as Record<string, unknown>[]);
           printResult(opts.json ?? false, transitions, res.status);
-          if (earlier > 0) console.error(transitionsNotice(earlier, res.data.length, `rig queue transitions ${shellQuote(qitemId)}${hostFlag(target)} --full${opts.json ? " --json" : ""}`));
+          if (earlier > 0) console.error(transitionsNotice(earlier, res.data.length, `rig queue transitions ${quoteQueueRecoveryValue(qitemId)}${hostFlag(target)} --full${opts.json ? " --json" : ""}`));
           return;
         }
         await printQueueItemResult(client, qitemId, opts.json ?? false, res.data, res.status, null, target.remote);

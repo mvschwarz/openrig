@@ -91,6 +91,15 @@ export function networkHubRequestId(binding: Pick<NetworkBinding, "nodeId" | "co
   return `qitem-netout-${createHash("sha256").update([binding.nodeId, binding.connectionId, requestId].join("\n")).digest("hex").slice(0, 20)}`;
 }
 
+/** The local id a network request is recorded under for an id as a caller gave it (a request keeps its id without
+ *  surrounding spaces), or null when no request is recorded under either spelling. */
+export function networkRequestRecordedAs(db: Database.Database, requestId: string): string | null {
+  for (const id of new Set([requestId, requestId.trim()])) {
+    if (id && db.prepare("SELECT 1 FROM network_requests WHERE local_qitem_id = ?").get(id)) return id;
+  }
+  return null;
+}
+
 /** What a request's local item waits on: the hub item, outside this daemon. */
 export function networkRequestBlocker(hubQitemId: string): string {
   return `external:network-request/${hubQitemId}`;
@@ -167,7 +176,8 @@ function usableToken(deps: Pick<NetworkRequestDeps, "home">, binding: NetworkBin
   if (binding.unencrypted && !binding.allowHttp) {
     throw new NetworkBindingError("http_not_allowed", `${binding.hubUrl} is plain http and this binding has no --allow-http choice, so its token isn't sent.`, 409);
   }
-  return readNetworkCredential(deps.home, binding.id);
+  // The current credential: a reconnect or a replacement writes a new revision and removes the earlier one.
+  return readNetworkCredential(deps.home, binding.id, binding.credentialRevision);
 }
 
 /** A hub failure as the routes report it. */
@@ -353,9 +363,18 @@ async function createOnHub(hub: HubSession, receipt: RequestRow, payload: { body
  *  request recorded before requests were pinned to their recipient's connection, which is held (`legacyHeld`). */
 type CreateStop = "binding" | "closed" | "erased" | "requester" | "held";
 
-/** A request recorded before the address change whose create the hub never confirmed: its recipient can't be told from
- *  whoever holds its old peer name now, so it's held, out of the network flow, and never created from that name. */
-const legacyHeld = (receipt: Pick<RequestRow, "binding_id">) => `This request was recorded before the address change and never reached the network, so its recipient can't be confirmed. To send it, use rig network request ${receipt.binding_id} <pod-seat@rig@location> --id <request-id> --body-file <file>.`;
+/** A request recorded before the address change whose create the hub never confirmed, and whose saved hub id the hub
+ *  answers it doesn't have: its recipient can't be told from whoever holds its old peer name now, so it's held, out of the
+ *  network flow, and never created from that name. The words offer only what works: a new, separate request under a new id,
+ *  and the queue's own cancel-and-replace to retire this one here. The receipt keeps the first 500 characters (legacyHeldNoted). */
+/** How the held words begin, in this wording and every earlier one: a request already held is told by this, so a change of
+ *  wording never sends a held request back to the hub. */
+const LEGACY_HELD_LEAD = "This request was recorded before the address change";
+const legacyHeld = (receipt: Pick<RequestRow, "binding_id" | "local_qitem_id">) => `${LEGACY_HELD_LEAD}. No confirmation was recorded and the network has no item under its saved id, so its recipient can't be confirmed (that doesn't prove no one got it), and it isn't sent again. To send the work now, make a new, separate request with a new id to a current full address (its retries keep that id): rig network request ${receipt.binding_id} <pod-seat@rig@location> --id <new-request-id> --body-file <file>. That doesn't release a wait on this request. To retire this one here, keeping its history: rig queue update ${receipt.local_qitem_id} --state canceled --closure-reason superseded --closure-target <new-request-id> (nothing on the network is canceled).`;
+/** The held words as the receipt keeps them (noteError keeps 500 characters), so they're noted once in this wording. */
+const legacyHeldNoted = (receipt: Pick<RequestRow, "binding_id" | "local_qitem_id">) => legacyHeld(receipt).slice(0, 500);
+/** A request recorded before the address change that is held already, in any wording of its held words. */
+const isLegacyHeld = (receipt: RequestRow) => isLegacy(receipt) && (receipt.last_error?.startsWith(LEGACY_HELD_LEAD) ?? false);
 /** A request recorded before the address change whose hub item couldn't be read: whether it got there is unknown, and
  *  it's read again by the same id. Never called unsent, and never sent again. */
 const LEGACY_UNKNOWN = "OpenRig couldn't tell whether this request reached the network. It will check again by the same request id.";
@@ -438,7 +457,7 @@ function stopBeforeCreate(deps: NetworkRequestDeps, receipt: RequestRow, stop: C
   else if (stop === "held") {
     // Said once on the request itself, and kept open for the person: it's never created from its old peer name.
     const words = legacyHeld(receipt);
-    if (receipt.last_error !== words && writeLocal(deps, receipt, now, () => deps.queueRepo.update({ qitemId: receipt.local_qitem_id, actorSession: OPENRIG_SENDER, transitionNote: words }))) noteError(deps, receipt, words);
+    if (receipt.last_error !== legacyHeldNoted(receipt) && writeLocal(deps, receipt, now, () => deps.queueRepo.update({ qitemId: receipt.local_qitem_id, actorSession: OPENRIG_SENDER, transitionNote: words }))) noteError(deps, receipt, words);
   }
   else noteError(deps, receipt, "The binding wasn't active at the create, so nothing was sent through it.");
 }
@@ -454,7 +473,11 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
      *  that agent, whatever its address is now. */
     peerConnection?: unknown;
     /** The route records the actual caller; direct/internal callers keep the binding seat as before. */
-    caller?: Pick<Parameters<QueueRepository["create"]>[0], "sourceSession" | "identityProvenance" | "identityPrincipal" | "writerRuntime" | "returnRoute" | "returnRouteBasis" | "tags"> }): Promise<NetworkRequestResult> {
+    caller?: Pick<Parameters<QueueRepository["create"]>[0], "sourceSession" | "identityProvenance" | "identityPrincipal" | "writerRuntime" | "returnRoute" | "returnRouteBasis" | "tags">;
+    /** The caller's own check of a new request, run again inside the local commit that records it, before anything is
+     *  written, since the hub's peer lookup is awaited first. What it throws reaches the caller as thrown, and nothing is
+     *  recorded. */
+    beforeRecord?: () => void }): Promise<NetworkRequestResult> {
   const now = deps.now ?? (() => new Date());
   if (input.requesterOf !== undefined && !text(input.requesterOf)) {
     throw new NetworkBindingError("invalid_request_route", "--requester-of needs a non-empty work id; it never falls back to a named peer.");
@@ -528,11 +551,14 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
     }
     // Creation, the blocker, the recovery receipt and any requester wait are one local commit. A failed write cannot
     // leave a new queue item with no receipt for the connector to read. No hub create or subscriber runs in this transaction.
+    let callerRefusal: unknown;
     const prepareLocal = deps.db.transaction(() => {
       // A caller may have completed preparation while requester discovery awaited the hub. Keep its original receipt.
       const raced = deps.db.prepare("SELECT * FROM network_requests WHERE local_qitem_id = ?").get(requestId) as RequestRow | undefined;
       const events: Parameters<QueueRepository["notifyCommitted"]>[0][number][] = [];
       if (raced) return { existing: raced, events };
+      // What may have changed for the caller while the hub was asked is checked where the request is recorded.
+      try { input.beforeRecord?.(); } catch (error) { callerRefusal = error; throw error; }
       let requesterHub: string | null = null;
       let firstWaitVersion: string | undefined;
       let firstWaitPrior: string | undefined;
@@ -631,6 +657,7 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
     for (let attempt = 1; ; attempt++) {
       try { committed = prepareLocal(); break; }
       catch (error) {
+        if (error === callerRefusal) throw error;
         if (error instanceof QueueRepositoryError && (error.code === "qitem_id_reuse" || error.code === "qitem_erased")) throw reused();
         const code = (error as { code?: unknown } | null)?.code;
         // Retrying an UPDATE within its stale WAL snapshot cannot succeed. The transaction must have rolled back;
@@ -921,7 +948,7 @@ export async function reconcileNetworkRequests(deps: NetworkRequestDeps, binding
     // settles the same way, which frees it from the line.
     if (LOCAL_CLOSED.has(local.state)) { settle(deps, receipt, "local_closed", now); continue; }
     // Held until the person acts: out of the network flow, never shown or created again.
-    if (isLegacy(receipt) && receipt.last_error === legacyHeld(receipt)) continue;
+    if (isLegacyHeld(receipt)) continue;
     // Only a confirmed not-found means a create never landed. Any other refusal of the show (out of scope after a lost
     // reply, say) is recorded, and the request is neither created again nor closed on it.
     const reached = await reachOnHub(deps, hub, binding.id, receipt, true, live);
@@ -1002,6 +1029,9 @@ export function noteEndedBindingRequests(deps: Pick<NetworkRequestDeps, "db" | "
   }
   for (const receipt of open) {
     if (Object.hasOwn(receipt, "remote_wait")) deps.db.prepare("UPDATE network_requests SET remote_wait = NULL WHERE local_qitem_id = ?").run(receipt.local_qitem_id);
+    // A held request from before the address change keeps its held words: they already say how to send it again, and a pass
+    // knows it as held by them.
+    if (isLegacyHeld(receipt)) continue;
     const words = bindingEnded(receipt, binding);
     if (receipt.last_error === words) continue;
     try {

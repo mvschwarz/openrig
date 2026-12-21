@@ -440,10 +440,10 @@ export interface ClassifyPaneOptions {
 }
 
 // Claude's background task panel, drawn below its mode footer while workflows or agents run (#2700): one or more
-// "◯" task rows at column 2, optionally under one "●" title row. Matched on the row as drawn, not trimmed, so the
-// indent is part of the shape.
+// "◯" task rows at column 2, optionally under one "●" title row (drawn "⏺" by Claude builds and terminals that use that
+// record glyph, as its replies are). Matched on the row as drawn, not trimmed, so the indent is part of the shape.
 const CLAUDE_TASK_PANEL_ROW = /^ {2}◯ \S/;
-const CLAUDE_TASK_PANEL_TITLE = /^ {2}● \S/;
+const CLAUDE_TASK_PANEL_TITLE = /^ {2}[●⏺] \S/;
 
 /** The index above `from` once blank rows and known noninteractive rows are skipped. */
 function skipClaudeStatusRows(lines: string[], from: number): number {
@@ -4091,6 +4091,9 @@ export class SessionTransport {
     // same occupant, counts (a collapsed label only with no writable client active since its paste); anything else is
     // left alone and the draft rules apply as before.
     // A caller that cancels before the leftover's Enter gets none: the leftover stays OpenRig's for a later send.
+    // Draft-aware preflight can also recognize a paste whose Enter was withheld. That record belongs to the guard,
+    // not ownLeftovers above; its recovery runs at the adapter's paste boundary, with fresh ownership checks (#4887).
+    const guardOwnLeftover = this.tmuxAdapter.deliveryGuard?.recognizedOwnLeftover(sessionName) === true;
     let ownLeftoverSubmitted = false;
     // Set once Enter went in on the leftover, confirmed or not, so a later cancellation doesn't say no input started.
     let ownLeftoverPressed = false;
@@ -4556,8 +4559,8 @@ export class SessionTransport {
       if (readiness.state === "needs_input") {
         const draft = readiness.reason === "prompt_draft" && readiness.evidenceSource === "pane_heuristic";
         // A send that must not touch the input box (preserveInput) refuses here before any key, as it did before #14.
-        if (!promptOverride && !opts?.preserveInput && draft && await submitOwnLeftover()) {
-          // That "draft" was OpenRig's own earlier message, now submitted (#14): this one goes after it.
+        if (!promptOverride && !opts?.preserveInput && draft && (guardOwnLeftover || await submitOwnLeftover())) {
+          // Our earlier message is either submitted (#14), or the guard will recheck and submit it before this paste (#4887).
         } else if (!promptOverride && this.deliversOverDraft(readiness, opts)) {
           sendAdvisory = [sendAdvisory, draftJoinedAdvisory(sessionName)].filter(Boolean).join(" ");
           draftAdvised = true;
@@ -4640,7 +4643,7 @@ export class SessionTransport {
     // input; under deliver, the result only says the message joined it. A transport without the setting's reader, a
     // send with its own input rule (managed compaction, a deliberate interaction) and an unreadable box are unchanged.
     const boxRuntime = runtime === "claude-code" || runtime === "codex" ? runtime : null;
-    const draftChoice = boxRuntime && !opts?.preserveInput && !promptOverride && !(draftAdvised) ? this.draftDeliveryChoice() : undefined;
+    const draftChoice = boxRuntime && !opts?.preserveInput && !promptOverride && !draftAdvised && !guardOwnLeftover ? this.draftDeliveryChoice() : undefined;
     if (boxRuntime && draftChoice) {
       let box = await this.captureInputBox(readTarget, boxRuntime, { remainingMs: INPUT_BOX_READ_DEADLINE_MS }, readTarget !== sessionName);
       // OpenRig's own earlier message in the box isn't a person's draft (#14): submitted first, then the box is read again.

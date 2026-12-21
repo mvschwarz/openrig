@@ -65,7 +65,13 @@ export function networkLocalItemId(binding: Pick<NetworkBinding, "nodeId" | "con
 /** The local item a binding already holds for a hub item, by its receipt, else the id a new one would take. */
 function heldLocalId(db: Database.Database, binding: Pick<NetworkBinding, "id" | "nodeId" | "connectionId">, hubQitemId: string): string {
   const held = db.prepare("SELECT local_qitem_id FROM network_receipts WHERE binding_id = ? AND hub_qitem_id = ?").get(binding.id, hubQitemId) as { local_qitem_id: string } | undefined;
-  return held?.local_qitem_id ?? networkLocalItemId(binding, hubQitemId);
+  if (held) return held.local_qitem_id;
+  // An item an earlier binding for this seat and participant took: a replacement after an upgrade finds it here, whose id came
+  // from the address before 0.8.2, so the same hub item isn't taken twice. The takeover in ensureLocal then moves its receipt.
+  const earlier = binding.connectionId ? db.prepare(`SELECT r.local_qitem_id FROM network_receipts r JOIN network_bindings b ON b.id = r.binding_id
+    WHERE r.hub_qitem_id = ? AND b.node_id = ? AND b.connection_id = ? AND b.id <> ? ORDER BY r.rowid DESC LIMIT 1`)
+    .get(hubQitemId, binding.nodeId, binding.connectionId, binding.id) as { local_qitem_id: string } | undefined : undefined;
+  return earlier?.local_qitem_id ?? networkLocalItemId(binding, hubQitemId);
 }
 
 /** Why a binding takes no work yet: the hub's ids for its participant (its connection and network) aren't known here. */

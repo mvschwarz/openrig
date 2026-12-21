@@ -17,9 +17,14 @@
 //   - local invocations post byte-identical bodies (no hostId key at all).
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { QueueDeps } from "../src/commands/queue.js";
 import { resolveQueueHostDestination } from "../src/commands/queue.js";
 import { createProgram } from "../src/index.js";
+import { DaemonConnectionError } from "../src/client.js";
+import { queueRecoveryCommand } from "../src/queue-recovery-command.js";
 
 vi.mock("../src/daemon-lifecycle.js", async () => {
   const actual = await vi.importActual<Record<string, unknown>>("../src/daemon-lifecycle.js");
@@ -359,6 +364,33 @@ describe("rig queue: the daemon's answers for network destinations (0.8.2)", () 
     expect(process.exitCode).toBeUndefined();
   });
 
+  // A create whose answer was lost, for a location no host in this CLI's registry names: the daemon it reached may have
+  // sent it to the network as a request, which that daemon keeps under the create's id, so that's where it's read.
+  it("a lost answer to a create for a location no host here names: the recovery reads the request on the daemon reached", async () => {
+    const home = mkdtempSync(join(tmpdir(), "openrig-no-hosts-"));
+    vi.stubEnv("OPENRIG_HOME", home);
+    try {
+      const { deps, calls } = makeDeps();
+      const client = deps.clientFactory("http://localhost:7433");
+      (client.post as unknown as ReturnType<typeof vi.fn>).mockImplementation(async (path: string, body: unknown) => {
+        calls.push({ method: "POST", path, body });
+        throw new DaemonConnectionError("Reply connection lost");
+      });
+      await create({ ...deps, clientFactory: () => client }, "--id", "qitem-net-lost").catch(() => undefined);
+      const said = stderr.join("\n");
+      // Red before: the only read named was OPENRIG_URL='<destination-daemon-url>', a daemon URL no entry gives box-c.
+      expect(said).toContain("'box-c' isn't a host in this CLI's registry, so the daemon this command reached may have sent this create to the network "
+        + `as a request, which it keeps under this id: at the same endpoint and OPENRIG_HOME, run ${queueRecoveryCommand("qitem-net-lost")}.`);
+      // The same-id retry and the registered-host read stay.
+      expect(said).toContain("--id 'qitem-net-lost'");
+      expect(said).toContain("For destination host 'box-c', replace <destination-daemon-url> with its registered daemon URL");
+      // Nothing was sent again.
+      expect(calls.filter((c) => c.path === "/api/queue/create")).toHaveLength(1);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it("--json prints the daemon's whole answer", async () => {
     const { deps } = answering(201, NETWORK_ANSWER);
     await create(deps, "--json");
@@ -368,9 +400,19 @@ describe("rig queue: the daemon's answers for network destinations (0.8.2)", () 
   // A return route given with work for the network is delivered without (a network request carries none), and the daemon
   // says so beside its answer. Red before: text output printed only the message, so the person never saw it.
   it("the daemon's words that a return route wasn't carried print on stderr beside the result", async () => {
-    const words = "This work went to the network as a request, which carries no return route; the requester reads its answer on the request item.";
+    const words = "A network request carries no return route; the requester reads its answer on the request item.";
     const { deps } = answering(201, { ...NETWORK_ANSWER, returnRouteNotCarried: words });
     await create(deps);
+    expect(stdout).toEqual(["Sent to orch-lead@acme@box-c over the network."]);
+    expect(stderr).toContain(`Note: ${words}`);
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  // So are its words that a priority, tier, tags or lineage weren't carried. Red before: text output never printed them.
+  it("the daemon's words that options weren't carried print on stderr beside the result", async () => {
+    const words = "Network requests carry only their body, summary and id, so these options aren't carried: priority critical.";
+    const { deps } = answering(201, { ...NETWORK_ANSWER, optionsNotCarried: words });
+    await create(deps, "--priority", "critical");
     expect(stdout).toEqual(["Sent to orch-lead@acme@box-c over the network."]);
     expect(stderr).toContain(`Note: ${words}`);
     expect(process.exitCode).toBeUndefined();

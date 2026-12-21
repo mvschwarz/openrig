@@ -141,6 +141,20 @@ describe("network bindings", () => {
       expect(store.list()).toHaveLength(1);
     });
 
+    it("a binding with no connection yet that the account revives with a new key: its requests, settled ones too, take that connection", () => {
+      const node = seat("a@lab");
+      const binding = connect("a@lab");
+      const record = requests(node.id);
+      record("q-open", binding.id);
+      record("q-settled", binding.id, "2026-12-02T00:00:00.000Z");
+      record("q-other", "netb-00000000000000000099");
+      const revived = store.reconnected(binding.id, { token: "tok-new", hubSeat: HUB_SEAT, connection: "con_alex", network: "net7f3a9c" });
+      expect(revived).toMatchObject({ id: binding.id, connectionId: "con_alex", state: "active" });
+      // Red before: q-open and q-settled kept no connection, so a later binding for con_alex never took the open one, and a
+      // same-id retry of either was refused as another request.
+      expect(requestConnections()).toEqual({ "q-open": "con_alex", "q-other": null, "q-settled": "con_alex" });
+    });
+
     it("refuses, changing nothing, a connection another active binding holds, an answer that isn't an address, and an ended binding", () => {
       seat("a@lab"); seat("b@lab");
       const alex = connect("a@lab", { connection: "con_alex", network: "net7f3a9c" });

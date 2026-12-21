@@ -2267,7 +2267,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
     {
       ...worded("rig_queue_create", `Hand a task to another seat as a durable queue item. ${offered("rig_queue_show")
         ? "Returns its qitemId: follow the request and its answer with rig_queue_show. Pass a qitemId you choose, so an uncertain create can be checked: if the call times out or errors after sending, check rig_queue_show with that qitemId first, and retry only with the same id, never a new one."
-        : "Returns its qitemId. Pass a qitemId you choose, and retry an uncertain create (a timeout, or an error after sending) only with that same id, never a new one: a retry of one that landed returns the stored item."} When the seat's roster entry says it takes no requests, the item is still written and requestsAdvisory says so, with the owner's note. To ask for a revision of earlier work, name it in revises: the new item opens with 'Revision of <id>' and records it in its chainOfRecord. host needs the daemon's owner (the stdio server, an HTTP owner token, or unauthenticated loopback), not an ordinary scoped grant.`, ADDITIVE),
+        : "Returns its qitemId. Pass a qitemId you choose, and retry an uncertain create (a timeout, or an error after sending) only with that same id, never a new one: check the original destination before retrying, because a retry the receiver cannot match may deliver the work again."} When the seat's roster entry says it takes no requests, the item is still written and requestsAdvisory says so, with the owner's note. To ask for a revision of earlier work, name it in revises: the new item opens with 'Revision of <id>' and records it in its chainOfRecord. host needs the daemon's owner (the stdio server, an HTTP owner token, or unauthenticated loopback), not an ordinary scoped grant.`, ADDITIVE),
       inputSchema: z.object({
         destination: access?.external
           ? z.string().optional().describe("Destination seat: member@rig, or its name alone as the team shows it (e.g. workshop-lead) within this connection's team; omit to use the connected team's configured receiver")
@@ -2446,8 +2446,9 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         }
         // The daemon sent this create to the network (its destination is at a location no host here has, from a seat on a
         // network): it answers with the network request, not a row addressed to the destination. Its localQitemId is this
-        // machine's own request item, parked on the hub item until the answer closes it, so the result says so. A request
-        // the hub refused is an error, as rig_network_request's is; the others (sent, unknown) are results.
+        // machine's own request item for the hub item, so the result says so, and where to read its disposition: a same-id
+        // retry can find it already closed, so it isn't called parked. A request the hub refused is an error, as
+        // rig_network_request's is; the others (sent, unknown) are results.
         const answered = res.status < 400 && res.data && typeof res.data === "object" && !Array.isArray(res.data) ? res.data as Record<string, unknown> : undefined;
         if (answered?.network && typeof answered.network === "object") {
           const local = typeof answered.localQitemId === "string" ? answered.localQitemId : id;
@@ -2455,7 +2456,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
           const to = typeof address === "string" ? address : destination;
           const followUp = `This went to the network as a request, so no row here is addressed to ${to}. localQitemId (${local}) is this machine's own request item, `
             + (answered.state === "refused" ? "which records the hub's refusal; nothing was created for that agent."
-              : `parked on the hub's item ${typeof answered.hubQitemId === "string" ? answered.hubQitemId : "for it"} until its answer closes it: read it with rig_queue_show and qitemId ${local}.`);
+              : `for ${typeof answered.hubQitemId === "string" ? `the hub's item ${answered.hubQitemId}` : "its item on the hub"}: read its actual disposition, result and closing note with rig_queue_show and qitemId ${local}.`);
           return mapResult({ ...res, data: { ...answered, followUp } }, (value) => value.state === "refused",
             { structured: true, structuralCode: "network_request_refused" });
         }
