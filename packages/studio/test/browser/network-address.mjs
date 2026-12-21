@@ -118,12 +118,21 @@ async function renameChecks() {
       await sleep(2300);
       skew = 0;
       const tabs = [...root.querySelectorAll(".v2a-tabs [data-tab]")], back = root.querySelector("[data-network-agent-link]"), ref = root.querySelector("[data-net-ref]");
+      // About's Address and its Copy: what shows, and what a click puts on the clipboard.
+      let copied = "";
+      if (tab === "about") Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (t) => { copied = t; } } });
+      const field = root.querySelector("[data-address-field]");
+      if (tab === "about") { field?.querySelector("button")?.click(); await sleep(50); }
       out.push(
         { name: `${tab}: the tabs carried the address before the rename`, ok: before },
         { name: `${tab}: renamed while open, the head's line shows the new address`, ok: root.querySelector("[data-agent-address]")?.textContent === NEW },
         { name: `${tab}: renamed while open, every tab links by the new address`, ok: tabs.length === 3 && tabs.every((t) => named(t.getAttribute("href"), NEW)), detail: tabs.map((t) => t.getAttribute("href")).join(" ") },
         { name: `${tab}: renamed while open, the way back names the new address`, ok: !!back && new URL(back.href).searchParams.get("agent") === NEW, detail: back?.href },
         ...(tab === "work" ? [{ name: "work: renamed while open, its items link by the new address", ok: !!ref && named(ref.getAttribute("href"), NEW), detail: ref?.getAttribute("href") }] : []),
+        ...(tab === "about" ? [
+          { name: "about: renamed while open, the Address field shows the new address", ok: field?.querySelector("code")?.textContent === NEW, detail: field?.querySelector("code")?.textContent },
+          { name: "about: renamed while open, Copy puts the new address on the clipboard", ok: copied === NEW, detail: copied },
+        ] : []),
       );
     } finally { Date.now = realNow; done(); }
   }

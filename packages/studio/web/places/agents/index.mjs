@@ -1594,8 +1594,8 @@ export function sentAsLine(agent, sentAs, lead, network = "") {
   return here && here !== sentAs ? NWORDS.sentAsRenamed(agent, here, sentAs, network) : NWORDS.sentAs(agent, sentAs);
 }
 /**
- * A network agent renamed while its page is open: the head's address line, the page's key, its tabs, Work's links to its items and its way
- * back to the network's page follow its address now. Its thread, drafts and sends stay keyed by its id. Nothing changes for what isn't an
+ * A network agent renamed while its page is open: the head's address line, the page's key, its tabs, Work's links to its items, About's
+ * Address and what its Copy copies, and its way back to the network's page follow its address now. Its thread, drafts and sends stay keyed by its id. Nothing changes for what isn't an
  * address.
  * @param {any} el the page @param {unknown} address its address now
  * @param {{ tabHref: (tab: string) => string, refHref: (ref: string) => string, backHref: () => string }} links each tab's link, an item's
@@ -1609,6 +1609,9 @@ export function followAddress(el, address, { tabHref, refHref, backHref }) {
   page.setAttribute("data-agent-page", address);
   for (const t of el.querySelectorAll(".v2a-tabs [data-tab]")) t.setAttribute("href", tabHref(t.getAttribute("data-tab") ?? ""));
   for (const r of el.querySelectorAll("[data-net-ref]")) r.setAttribute("href", refHref(r.getAttribute("data-net-ref") ?? ""));
+  const field = el.querySelector("[data-address-field]"), code = field?.querySelector("code"), copy = field?.querySelector("[data-copy-address]");
+  if (code) code.textContent = address;
+  if (copy) copy.setAttribute("data-copy-address", address);
   // An address the network page can't be opened by has no way back, never the old one (which may be another agent's now).
   const back = el.querySelector("[data-network-agent-link]"), href = back ? backHref() : "";
   if (back) { if (href) back.setAttribute("href", href); else back.remove(); }

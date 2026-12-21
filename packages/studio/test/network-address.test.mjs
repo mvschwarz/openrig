@@ -66,8 +66,9 @@ test("renamed while its page is open: the head's line, the page's key, its tabs 
     getAttribute(k) { return this.attrs[k] ?? null; }, setAttribute(k, v) { this.attrs[k] = v; }, remove() { this.removed = true; } });
   const pageOf = (withBack = true) => {
     const nodes = { line: node({}, A), page: node({ "data-agent-page": A }), tabs: ["conv", "work", "about"].map((t) => node({ "data-tab": t, href: `/agents/net:${A}?tab=${t}` })),
-      back: withBack ? node({ href: `https://site.example/account?view=agents&agent=${A}` }) : null };
-    const el = { querySelector: (q) => ({ "[data-agent-address]": nodes.line, "[data-agent-page]": nodes.page, "[data-network-agent-link]": nodes.back })[q] ?? null,
+      back: withBack ? node({ href: `https://site.example/account?view=agents&agent=${A}` }) : null, code: node({}, A), copy: node({ "data-copy-address": A }, "Copy") };
+    const field = { querySelector: (q) => ({ code: nodes.code, "[data-copy-address]": nodes.copy })[q] ?? null };
+    const el = { querySelector: (q) => ({ "[data-agent-address]": nodes.line, "[data-agent-page]": nodes.page, "[data-network-agent-link]": nodes.back, "[data-address-field]": field })[q] ?? null,
       querySelectorAll: (q) => (q === ".v2a-tabs [data-tab]" ? nodes.tabs : []) };
     return { el, nodes };
   };
@@ -80,6 +81,8 @@ test("renamed while its page is open: the head's line, the page's key, its tabs 
   // Red before: the tabs and the way back kept the old address, which names no agent now (or another one).
   assert.deepEqual(nodes.tabs.map((t) => t.getAttribute("href")), ["conv", "work", "about"].map((t) => `/agents/net:${NEW}?tab=${t}`));
   assert.equal(nodes.back.getAttribute("href"), `https://site.example/account?view=agents&agent=${NEW}`);
+  // About's Address shows the new address, and its Copy copies it (red before: both kept the old one).
+  assert.deepEqual([nodes.code.textContent, nodes.copy.getAttribute("data-copy-address"), nodes.copy.textContent], [NEW, NEW, "Copy"]);
   // An address the network page can't be opened by: no way back, never the old one.
   const none = pageOf();
   followAddress(none.el, NEW, { ...links, backHref: () => "" });
