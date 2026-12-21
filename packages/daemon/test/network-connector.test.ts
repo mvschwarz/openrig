@@ -4127,7 +4127,7 @@ describe("network connector", () => {
       expect(bindings.get(b.id)).toMatchObject({ state: "active", connectionId: null, networkId: null,
         lastError: `${WAITING} The account answers them for each listed seat when this daemon starts and when its list is sent again; the daemon's log `
           + "(rig daemon logs) has its answer. If the account refused the list, its network hub may not be updated for this version of OpenRig yet, and "
-          + "connecting the seat again sends the same list, so the ids come once the hub is updated. For any other answer, disconnecting the seat and "
+          + "connecting the seat again sends the same list, so the ids come with the list this daemon sends at its next start after the hub is updated. For any other answer, disconnecting the seat and "
           + "connecting it again lists it afresh." });
       // The account path never asks the hub's team read for them.
       expect(hub.teamCalls).toEqual([]);
@@ -4145,7 +4145,7 @@ describe("network connector", () => {
       const lines: string[] = [];
       await runNetworkBindingPass({ ...deps, installations: refusing, log: (line: string) => lines.push(line) }, bindings.get(b.id)!);
       expect(refusing.resync).toHaveBeenCalledTimes(1);
-      expect(lines).toContain(`network ${b.id}: this binding records lead and its seat is ${session} here, so its enrollment's list was sent again, and couldn't be: ${refusal}`);
+      expect(lines).toContain(`network ${b.id}: this binding records lead and its seat is ${session} here, so its enrollment's list was to be sent again, and couldn't be: ${refusal}`);
       expect(lines.join("\n")).not.toContain("renamed");
     });
 

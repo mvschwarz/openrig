@@ -255,7 +255,7 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
       const listed = await deps.installations.resync(deps.bindings, binding.installationId).catch(() => null);
       // The name this binding records differs from the seat's name here: a rename, or a binding recorded in an earlier name
       // form. Which can't be told from here, so the words say only that the names differ.
-      for (const problem of listed?.problems ?? []) deps.log?.(`network ${binding.id}: this binding records ${binding.participantName ?? "no name"} and its seat is ${named.local} here, so its enrollment's list was sent again, and couldn't be: ${problem}`);
+      for (const problem of listed?.problems ?? []) deps.log?.(`network ${binding.id}: this binding records ${binding.participantName ?? "no name"} and its seat is ${named.local} here, so its enrollment's list was to be sent again, and couldn't be: ${problem}`);
       const now = deps.bindings.get(binding.id);
       if (!now || now.state !== "active" || !currentRevision()) return { ...result, error: "credential_changed" };
       binding = now;
@@ -303,7 +303,7 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
         // A reconnect sends the same list, so it isn't offered as the remedy for that.
         waiting = `${WAITING_FOR_IDS} The account answers them for each listed seat when this daemon starts and when its list is sent again; `
           + "the daemon's log (rig daemon logs) has its answer. If the account refused the list, its network hub may not be updated for this "
-          + "version of OpenRig yet, and connecting the seat again sends the same list, so the ids come once the hub is updated. For any other "
+          + "version of OpenRig yet, and connecting the seat again sends the same list, so the ids come with the list this daemon sends at its next start after the hub is updated. For any other "
           + "answer, disconnecting the seat and connecting it again lists it afresh.";
       } else {
         const learned = await learnHubIds(deps, binding, hub, currentRevision);
