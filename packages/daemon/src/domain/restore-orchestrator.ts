@@ -139,6 +139,7 @@ import { seatLaunchAdditionsForLaunch, systemPromptPendingNoteForNode, type Seat
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
 import { readRestorePoolState } from "./seat-pool-slots.js";
 import { seatEverStarted, stopBeforeStart } from "./seat-stop-before-start.js";
+import { piWrittenConversation } from "./pi-written-conversation.js";
 export { resolveActiveSnapshotSession } from "./active-occupant.js";
 export type { ActiveSnapshotSessionResolution } from "./active-occupant.js";
 
@@ -1812,7 +1813,7 @@ export class RestoreOrchestrator {
           ...notStarted };
       }
     }
-    const resumeSession = currentSession ?? (occupantResolution.kind === "resolved" ? occupantResolution.session : carried ?? null);
+    let resumeSession = currentSession ?? (occupantResolution.kind === "resolved" ? occupantResolution.session : carried ?? null);
     if (occupantResolution.kind === "none" && preserveStoppedCurrent && !freshRequested && !carried) {
       return { nodeId, logicalId: node.logicalId, status: "awaiting-decision", error: stoppedSnapshotReason(node.logicalId, data.rig.name) };
     }
@@ -1884,7 +1885,16 @@ export class RestoreOrchestrator {
           error: communityLaunchOnlyRestoreReason(node.runtime, node.logicalId, this.rigRepo.getRig(rigId)?.rig.name ?? data.rig.name),
         };
       }
-      if (policy === "resume_if_possible" && snapSession && !snapSession.resumeToken && !freshRequested) {
+      // #5224: a built-in Pi occupant whose own launch named a session file Pi has written resumes it, though no token was
+      // stored for it (Pi wrote it while the daemon couldn't take the runner's identity). Positive evidence only.
+      const written = policy === "resume_if_possible" && snapSession && !snapSession.resumeToken && !freshRequested
+        ? piWrittenConversation(this.db, opts?.adapters?.["pi"], { ...snapSession, runtime: liveNode ? liveNode.runtime : node.runtime })
+        : null;
+      if (written && snapSession) {
+        resumeSession = { ...snapSession, resumeType: "pi_session_file", resumeToken: written };
+        warnings?.push(`${node.logicalId}: no resume token was recorded, but the session file Pi wrote for this occupant is on disk, so restore resumes it.`);
+      }
+      if (policy === "resume_if_possible" && snapSession && !snapSession.resumeToken && !freshRequested && !written) {
         const sourceNote = resumeSourceRecorded
           ? `resume source '${snapSession?.resumeType}' recorded but no token available`
           : `no resume token was captured for this seat`;

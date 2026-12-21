@@ -251,6 +251,9 @@ export interface RestoreCheckDeps {
       /** The members outside the rig's recorded roster, which a current-state rehydrate leaves as they are. */
       notRestoredNodeIds?: string[] }
     | { unavailable: string; poolState?: ReturnType<typeof readRestorePoolState>; stoppedBeforeStart?: ReadonlySet<string> };
+  /** #5224: whether a tokenless seat's latest occupant is a built-in Pi one whose own launch named a session file Pi has
+   *  written (pi-written-conversation.ts), which restore resumes. Absent, such a seat stops as restore's rule says. */
+  writtenPiConversation?: (node: NodeInventoryEntry) => boolean;
   /** Probe daemon health: returns { healthy: boolean; evidence: string } */
   probeDaemonHealth: () => { healthy: boolean; evidence: string };
   /** Filesystem probes */
@@ -970,7 +973,10 @@ export class RestoreCheckService {
     const leaves = this.restoreLeaves(node, roster);
     if (leaves) return { leaves };
     if (inputsUnknown) return { unknown: "restore's inputs couldn't be read, so what restore does with this seat is unknown" };
-    if (restoreStopsWithoutResumeToken(node)) return null;
+    if (restoreStopsWithoutResumeToken(node)) {
+      // #5224, as restore does: a built-in Pi occupant whose own launch named a session file Pi has written resumes it.
+      return this.deps.writtenPiConversation?.(node) ? { brings: "restore resumes the session file Pi wrote for it, though no resume token was recorded" } : null;
+    }
     if (node.nodeId && this.deps.getStartupContext(node.nodeId).status === "ok") return { brings: "restore brings it back from its saved startup context" };
     if (seatResumes(node)) return { brings: "restore tries its saved conversation" };
     return null;

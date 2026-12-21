@@ -165,6 +165,7 @@ function intendedActionFor(
   freshRequested: boolean,
   seat: RestoreSeatFacts,
   absentHistory: { logicalId: string; rigName: string; row: PreviewSessionRow | null; stoppedCurrent: boolean },
+  writtenConversation?: (occupant: PreviewSessionRow, runtime: string | null) => boolean,
 ): { intendedAction: RestorePlanPreviewNode["intendedAction"]; reason?: string } {
   // OPR.0.5.7.1 — a broken authoritative relation beats --fresh, exactly as
   // execution fails loudly before its fresh check: --fresh cannot override
@@ -202,6 +203,11 @@ function intendedActionFor(
   const sourceRecorded = !!occupant?.resumeType && occupant.resumeType !== "none";
   if (policy === "resume_if_possible" && sourceRecorded && occupant?.resumeToken) {
     return { intendedAction: "resume-original" };
+  }
+  // #5224, as apply: a built-in Pi occupant whose own launch named a session file Pi has written resumes it, though no
+  // token was stored for it (pi-written-conversation.ts).
+  if (policy === "resume_if_possible" && occupant && !occupant.resumeToken && writtenConversation?.(occupant, seat.currentRuntime ?? null)) {
+    return { intendedAction: "resume-original", reason: "No resume token was recorded, but the session file Pi wrote for this occupant is on disk, so restore resumes it." };
   }
   if (policy === "resume_if_possible" && occupant && (!sourceRecorded || !occupant.resumeToken)) {
     return {
@@ -335,6 +341,8 @@ export function buildRestorePlanPreview(
   poolState?: ReturnType<typeof readRestorePoolState>,
   /** Seats stopped before their first start (seatsStoppedBeforeStart): restore leaves them down unless named in --fresh. */
   stoppedBeforeStart?: ReadonlySet<string>,
+  /** #5224: whether a tokenless occupant's own launch named a session file Pi has written, which restore resumes. */
+  writtenConversation?: (occupant: PreviewSessionRow, runtime: string | null) => boolean,
 ): RestorePlanPreview {
   // OPR.0.5.7.1 — the relation the resolution consumes: the snapshot's own
   // when previewing a snapshot; for the live no-snapshot case, the SAME
@@ -384,7 +392,8 @@ export function buildRestorePlanPreview(
       ? { intendedAction: "awaiting-decision" as const, reason: runtimeError }
       : intendedActionFor(resolution.kind === "resolved" ? resolution.session : null,
         resolution.kind === "ambiguous" ? resolution : null, freshRequested, seat,
-        { logicalId: node.logicalId, rigName: rig.rig.name, row: snapshot?.data.periodicResumeSourcesByNode?.[savedNodeId] ?? absentSeatResumeHistory(sessionRows, savedNodeId, seat.declaredRestorePolicy), stoppedCurrent });
+        { logicalId: node.logicalId, rigName: rig.rig.name, row: snapshot?.data.periodicResumeSourcesByNode?.[savedNodeId] ?? absentSeatResumeHistory(sessionRows, savedNodeId, seat.declaredRestorePolicy), stoppedCurrent },
+        writtenConversation);
     // OPR.0.4.3.20 FR-6 — per-seat token state (read-only), derived from the
     // RESOLVED occupant only — never from a historical row.
     const occupant = resolution.kind === "resolved" ? resolution.session : null;
@@ -403,7 +412,8 @@ export function buildRestorePlanPreview(
       // silent); runtime mismatches and broken relations cannot be resolved
       // by a fresh request, so --fresh must not be suggested as their remedy.
       // A terminal has no token to find and relaunches fresh on its own.
-      freshRequired: keptDown || attached || stoppedCurrent || runtimeError || resolution.kind === "ambiguous" ? false : tokenState === "missing" && !isOrdinaryTerminalSeat(seat)
+      // A tokenless Pi occupant whose written session file restore resumes (#5224) needs no --fresh either.
+      freshRequired: keptDown || attached || stoppedCurrent || runtimeError || resolution.kind === "ambiguous" || intendedAction === "resume-original" ? false : tokenState === "missing" && !isOrdinaryTerminalSeat(seat)
         && effectiveRestorePolicy(seat, occupant?.restorePolicy) === "resume_if_possible",
       ...(runtimePrompt ? { runtimePrompt } : {}),
       ...(permissionOf && !attached && !keptDown ? { permission: permissionOf(restorePermissionSeat(rig.rig.name, node, snapshot, savedNodeId)) } : {}),

@@ -35,6 +35,9 @@ export function reapEligibility(db: Database.Database, seat: NodeInventoryEntry,
     && seat.restoreOutcome !== "awaiting-decision" && seat.startupStatus === "ready" && seat.lifecycleState === "running"
     && session?.origin === "launched" && session.status === "running" && !!generation && !!seat.canonicalSessionName
     && (seat.restorePolicy ?? session?.restore_policy ?? "resume_if_possible") === "resume_if_possible"
+    // A built-in Pi seat has no resume token until Pi writes its conversation (#5224): there is nothing for the reap's
+    // capture to match, and a stop would leave it waiting for a decision at its next start. Not a seat to reap yet.
+    && (seat.runtime !== "pi" || !!session?.resume_token)
     && !isPoolAgent(db, seat.nodeId);
   return { eligible, snapshot, session, generation: generation?.generation_uuid ?? null, activitySeq: activity?.seq ?? 0 };
 }
