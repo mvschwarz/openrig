@@ -18,7 +18,8 @@ import { resolveReadinessTimeoutMs } from "./readiness-timeout.js";
 import { describeUnrunLaunch, withUnrunLaunch } from "./unrun-launch.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
 import { terminatePaneInPlace, type PaneTerminationResult } from "./pane-cutover.js";
-import type { NativeProcessLister } from "./native-process-lineage.js";
+import { verifyPaneEmptyShell, type NativeProcessLister } from "./native-process-lineage.js";
+import type { readWindowsConsoleProcesses } from "./windows-process-facts.js";
 
 /**
  * OPR.0.4.3.04 — the explicit successor-creation seam for the seat-handover
@@ -178,6 +179,12 @@ export type SuccessorLaunchResult =
       warnings?: string[];
     };
 
+/** A Windows pane's loader gets up to 20 tries, 500 ms apart, to start its shell, and no try starts after ten seconds:
+ *  one try reads the process table up to twice, and each read can take seconds. */
+const WINDOWS_BLANK_SHELL_ATTEMPTS = 20;
+const WINDOWS_BLANK_SHELL_POLL_MS = 500;
+const WINDOWS_BLANK_SHELL_WAIT_MS = 10_000;
+
 export class SuccessorSessionLauncher {
   private tmuxAdapter: TmuxAdapter;
   private discoveryRepo: DiscoveryRepository;
@@ -192,6 +199,7 @@ export class SuccessorSessionLauncher {
   private exitPollMs: number;
   private exitTimeoutMs: number;
   private listProcesses: NativeProcessLister | undefined;
+  private consoleProcesses: typeof readWindowsConsoleProcesses | undefined;
 
   constructor(
     tmuxAdapter: TmuxAdapter,
@@ -221,6 +229,8 @@ export class SuccessorSessionLauncher {
       exitTimeoutMs?: number;
       /** The process table the retiree's own exit is read from (tests); the OS's by default. */
       listProcesses?: NativeProcessLister;
+      /** Which processes share a Windows pane's console (tests); the OS's by default. */
+      consoleProcesses?: typeof readWindowsConsoleProcesses;
     } = {},
   ) {
     this.tmuxAdapter = tmuxAdapter;
@@ -236,6 +246,7 @@ export class SuccessorSessionLauncher {
     this.exitPollMs = opts.exitPollMs ?? 100;
     this.exitTimeoutMs = opts.exitTimeoutMs ?? 3_000;
     this.listProcesses = opts.listProcesses;
+    this.consoleProcesses = opts.consoleProcesses;
   }
 
   /**
@@ -805,6 +816,23 @@ export class SuccessorSessionLauncher {
     await this.sleep(this.exitPollMs);
     observed = await this.tmuxAdapter.getPaneCommand(paneId);
     if (observed && isShellForeground(observed, expectedShell)) return { ok: true };
+    if (this.tmuxAdapter.isNativeWindows) return this.verifyWindowsPaneIsBlankShell(paneId, observed);
+    return { ok: false, observed };
+  }
+
+  /** psmux names a pane's command without ".exe" ("pwsh"), and a pane started with a private environment first shows
+   *  its PowerShell loader, so the name doesn't match a default-shell given as a path. When the name didn't pass, the
+   *  pane's processes are read instead, with the idle-shell check a stop uses, while the loader starts the shell. */
+  private async verifyWindowsPaneIsBlankShell(paneId: string, observed: string | null): Promise<{ ok: true } | { ok: false; observed: string | null }> {
+    const lineage = { target: paneId, tmux: this.tmuxAdapter, ...(this.listProcesses ? { listProcesses: this.listProcesses } : {}),
+      ...(this.consoleProcesses ? { consoleProcesses: this.consoleProcesses } : {}) };
+    const deadline = Date.now() + WINDOWS_BLANK_SHELL_WAIT_MS;
+    for (let attempt = 1; ; attempt++) {
+      if (await verifyPaneEmptyShell(lineage)) return { ok: true };
+      if (attempt >= WINDOWS_BLANK_SHELL_ATTEMPTS) break;
+      await this.sleep(WINDOWS_BLANK_SHELL_POLL_MS);
+      if (Date.now() >= deadline) break;
+    }
     return { ok: false, observed };
   }
 
