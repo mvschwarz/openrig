@@ -21,7 +21,7 @@ import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
  *  neither suppresses the other. */
 export type RoutingFindingKind = "state" | "dependency";
 export type RoutingFindingCode =
-  | "stopped-on-purpose" | "stopped" | "top-level"
+  | "stopped-on-purpose" | "stopped" | "stopped-unverified" | "top-level"
   | "receiver" | "return-routes" | "addressed-rows" | "handed-on" | "escalation-target" | "escalation-outcome";
 
 export interface RoutingFinding {
@@ -110,8 +110,9 @@ interface Seat {
   session: string | null;
   status: string | null;
   intentional: boolean;
-  /** A person's stop before the seat's first start is in force (seat_stops_before_start). */
-  held: boolean;
+  /** A person's stop before the seat's first start is in force (seat_stops_before_start); null when that record couldn't
+   *  be read, so whether the seat was held is unknown. */
+  held: boolean | null;
   attachmentType: string | null;
   /** `claimed`: a session OpenRig didn't launch, which `rig down` releases as `rig unclaim` does and leaves running. */
   origin: string | null;
@@ -219,11 +220,11 @@ export function routingDependencies(db: Database.Database, options: RoutingRepor
 
   const seats = part("seats", () => {
     const read = readSeats(db, limits.seats);
-    let holds = new Set<string>();
-    try { holds = readHolds(db); } catch { unavailable.push("stops before first start"); }
+    let holds: Set<string> | null;
+    try { holds = readHolds(db); } catch { holds = null; unavailable.push("stops before first start"); }
     return read.map((seat): Seat => {
-      const held = holds.has(seat.nodeId);
-      return { ...seat, held, intentional: seat.intentional || held };
+      const held = holds === null ? null : holds.has(seat.nodeId);
+      return { ...seat, held, intentional: seat.intentional || held === true };
     });
   });
   if (!seats) return report();
@@ -436,6 +437,7 @@ export function routingDependencies(db: Database.Database, options: RoutingRepor
   // grouped into one line each, so a host with many stopped rigs stays readable.
   const quietOnPurpose: string[] = [];
   const quietStopped: string[] = [];
+  const quietUnverified: string[] = [];
   for (const seat of inScope) {
     const deps = lines.get(seat.nodeId) ?? [];
     lines.delete(seat.nodeId);
@@ -446,6 +448,10 @@ export function routingDependencies(db: Database.Database, options: RoutingRepor
     } else if (!isLive(seat) && seat.intentional) {
       state.push({ kind: "state", code: "stopped-on-purpose", seat: seat.address,
         message: `${seat.address} ${scope === "rig" ? "was already stopped" : "is stopped"} on purpose.` });
+    } else if (!isLive(seat) && seat.status && seat.held === null) {
+      // Not deliberate by its session, but its stop record couldn't be read: it may have been held, so no negative claim.
+      state.push({ kind: "state", code: "stopped-unverified", seat: seat.address,
+        message: `${seat.address} ${scope === "rig" ? "was already" : "is"} recorded as ${seat.status}; whether it was stopped on purpose couldn't be checked (its stop record couldn't be read).` });
     } else if (!isLive(seat) && seat.status) {
       state.push({ kind: "state", code: "stopped", seat: seat.address,
         message: `${seat.address} ${scope === "rig" ? "was already" : "is"} recorded as ${seat.status}, not as a deliberate stop.` });
@@ -456,6 +462,7 @@ export function routingDependencies(db: Database.Database, options: RoutingRepor
     }
     if (scope === "host" && deps.length === 0) {
       if (seat.intentional) quietOnPurpose.push(seat.address);
+      else if (seat.status && seat.held === null) quietUnverified.push(seat.address);
       else if (seat.status) quietStopped.push(seat.address);
       continue;
     }
@@ -472,6 +479,7 @@ export function routingDependencies(db: Database.Database, options: RoutingRepor
       : "; no dependency on them was found in the parts that could be read";
     group("stopped-on-purpose", quietOnPurpose, `Stopped on purpose${none}`);
     group("stopped", quietStopped, `Stopped, not recorded as a deliberate stop${none}`);
+    group("stopped-unverified", quietUnverified, `Stopped; whether on purpose couldn't be checked, since stop records couldn't be read${none}`);
     group("top-level", seats.filter((seat) => topLevel.has(seat.nodeId)).map((seat) => seat.address),
       "Top-level seats (no delegation parent and no escalates_to edge; escalations about them take this host's usual route)");
   }

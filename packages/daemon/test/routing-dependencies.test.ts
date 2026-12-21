@@ -868,6 +868,21 @@ describe("routing dependencies: read outcomes per source (#5129 combined)", () =
       expect(report.findings.find((f) => f.code === "stopped-on-purpose")?.seats).toEqual(["dev-stopped@team"]);
     });
 
+    it("a held seat whose first launch failed, with the stop record unreadable, is never called not deliberate", () => {
+      for (const scope of ["rig", "host"] as const) {
+        const s = store();
+        s.rig("rig-team", "team");
+        hold(s, s.seat("rig-team", "dev.held", "superseded"));
+        failStatement(s.db, "FROM seat_stops_before_start");
+        const report = routingDependencies(s.db, { ...(scope === "rig" ? { rigId: "rig-team" } : {}), configuredReceiver: unset, now: NOW });
+        expect(report.unavailable, scope).toContain("stops before first start");
+        const about = report.findings.filter((f) => f.seat === "dev-held@team" || f.seats?.includes("dev-held@team"));
+        expect(about.some((f) => f.code === "stopped"), scope).toBe(false);
+        expect(about.some((f) => /not (recorded )?as a deliberate stop/.test(f.message)), scope).toBe(false);
+        expect(about.find((f) => f.code === "stopped-unverified")?.message, scope).toContain("couldn't be checked");
+      }
+    });
+
     it("a store without the table (an older schema) has no holds and names nothing unavailable", () => {
       const s = store();
       s.rig("rig-team", "team");
