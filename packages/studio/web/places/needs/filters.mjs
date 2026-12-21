@@ -145,8 +145,8 @@ export const KINDS = /** @type {const} */ ([["decide", "Decide"], ["todo", "To d
 const UNNAMED = "Unnamed machine";
 /** A card's kind (Core's intent and questions). The page's chip words. @param {any} i */
 export const kindOf = (i) => (i.ask?.intent === "update" ? "FYI" : i.ask?.intent === "decision" || i.ask?.questions?.length ? "Decide" : "To do");
-/** @param {any} i */
-export const kindKey = (i) => KINDS.find(([, w]) => w === kindOf(i))?.[0] ?? "todo";
+/** @param {any} i @returns {"decide" | "todo" | "fyi"} */
+export const kindKey = (i) => (i.ask?.intent === "update" ? "fyi" : i.ask?.intent === "decision" || i.ask?.questions?.length ? "decide" : "todo");
 
 /** Where a card came from, as a From chip: a rig on this machine (its asker's rig), another location (its machine), or a chat app on the
  *  network. null when Studio can't place it (a person, or an address it doesn't know): such a card shows under All only.
@@ -169,14 +169,53 @@ export const DAY_MS = 86_400_000;
 /** Asked in the last 24 hours (the New tile and the card's "new"). @param {any} i */
 export const isNew = (i, now = Date.now()) => { const t = Date.parse(i.createdAt ?? ""); return Number.isFinite(t) && now - t < DAY_MS && now - t >= -60_000; };
 
+/** @param {string | undefined} q */
+const searchWords = (q) => String(q ?? "").toLowerCase().split(/\s+/).filter(Boolean);
+
+/** Match pre-tokenized lowercase search words against a card's searchable fields without allocating a joined haystack.
+ *  @param {any} i @param {string[]} words */
+function searchHitWords(i, words) {
+  if (!words.length) return true;
+  let remaining = words;
+  /** @param {unknown} v */
+  const check = words.length === 1
+    ? (v) => typeof v === "string" && v.toLowerCase().includes(words[0])
+    : (v) => {
+      if (typeof v !== "string") return false;
+      const s = v.toLowerCase();
+      /** @type {string[] | null} */
+      let next = null;
+      for (let k = 0; k < remaining.length; k++) {
+        if (s.includes(remaining[k])) {
+          if (next === null) next = remaining.slice(0, k);
+        } else if (next !== null) {
+          next.push(remaining[k]);
+        }
+      }
+      if (next === null) return false;
+      remaining = next;
+      return remaining.length === 0;
+    };
+  if (check(i.reference?.ref) || check(i.title)) return true;
+  if (i.asker && (check(i.asker.name) || check(i.asker.address))) return true;
+  if (i.from && (check(i.from.name) || check(i.from.address))) return true;
+  if (i.assignee && (check(i.assignee.name) || check(i.assignee.address))) return true;
+  if (check(i.network?.from) || check(i.machineName) || check(i.ask?.detail) || check(i.body)) return true;
+  const qs = i.ask?.questions;
+  if (qs) {
+    for (const x of qs) {
+      if (check(x.question)) return true;
+      if (x.options) {
+        for (const o of x.options) if (check(o.label)) return true;
+      }
+    }
+  }
+  return false;
+}
+
 /** Every word must match, across the ref, the title, who asked and the text. @param {any} i @param {string} q */
 export function searchHit(i, q) {
-  const words = String(q ?? "").toLowerCase().split(/\s+/).filter(Boolean);
-  if (!words.length) return true;
-  const who = [i.asker, i.from, i.assignee].filter(Boolean).flatMap((w) => [w.name, w.address]);
-  const hay = [i.reference?.ref, i.title, ...who, i.network?.from, i.machineName, i.ask?.detail, i.body, ...(i.ask?.questions ?? []).flatMap((x) => [x.question, ...(x.options ?? []).map((o) => o.label)])]
-    .filter((x) => typeof x === "string").join("\n").toLowerCase();
-  return words.every((w) => hay.includes(w));
+  return searchHitWords(i, searchWords(q));
 }
 
 /** The filters in an address (all optional; empty is All). @typedef {{ kind?: string, stream?: string, from?: string, q?: string, sort?: string, fresh?: boolean }} Filters */
@@ -207,24 +246,92 @@ export function passes(i, f, skip = "", now = Date.now()) {
  *  Kind lists every kind Studio can tell; Workstream and From list the values present in the whole list (a chosen one always stays).
  *  @param {any[]} items @param {Filters} f @param {{ streams?: { id: string, name: string }[] }} [o] */
 export function facets(items, f, { streams = [] } = {}, now = Date.now()) {
-  const count = (row, test) => items.filter((i) => passes(i, f, row, now) && test(i)).length;
-  const kind = KINDS.map(([k, w]) => ({ key: k, label: w, count: count("kind", (i) => kindKey(i) === k) }));
-  const sids = [...new Set(items.flatMap((i) => [streamKey(i), ...(Array.isArray(i.alsoIn) ? i.alsoIn : [])]))];
-  if (f.stream && f.stream !== "all" && !sids.includes(f.stream)) sids.push(f.stream);
-  const order = (/** @type {string} */ s) => (s === "none" ? 1e6 : (() => { const n = streams.findIndex((x) => x.id === s); return n < 0 ? 1e5 : n; })());
-  const streamAll = sids.sort((a, b) => order(a) - order(b) || a.localeCompare(b))
-    .map((s) => ({ key: s, label: s === "none" ? NWORDS.notLinked : streams.find((x) => x.id === s)?.name ?? s, count: count("stream", (i) => inStreamKey(i, s)) }));
+  const wantKind = f.kind || "";
+  const wantStream = f.stream && f.stream !== "all" ? f.stream : "";
+  const wantFrom = f.from || "";
+  const wantFresh = Boolean(f.fresh);
+  const words = f.q ? searchWords(f.q) : [];
+
+  const kindCounts = { decide: 0, todo: 0, fyi: 0 };
+  /** @type {Map<string, number>} */
+  const streamCounts = new Map();
+  /** @type {Map<string, string>} */
+  const srcs = new Map();
+  /** @type {Map<string, number>} */
+  const fromCounts = new Map();
+  let allKind = 0, allStream = 0, allFrom = 0;
+
+  for (const i of items) {
+    const primary = streamKey(i);
+    if (!streamCounts.has(primary)) streamCounts.set(primary, 0);
+    const also = Array.isArray(i.alsoIn) && i.alsoIn.length ? i.alsoIn : null;
+    if (also) {
+      for (const s of also) if (!streamCounts.has(s)) streamCounts.set(s, 0);
+    }
+    const src = sourceOf(i);
+    if (src && !srcs.has(src.key)) srcs.set(src.key, src.label);
+
+    if (wantFresh && !isNew(i, now)) continue;
+    if (words.length && !searchHitWords(i, words)) continue;
+
+    const k = kindKey(i);
+    const okKind = !wantKind || k === wantKind;
+    const okStream = !wantStream || primary === wantStream || (also !== null && also.includes(wantStream));
+    const okFrom = !wantFrom || src?.key === wantFrom;
+
+    if (okStream && okFrom) {
+      allKind++;
+      kindCounts[k]++;
+    }
+    if (okKind && okFrom) {
+      allStream++;
+      streamCounts.set(primary, (streamCounts.get(primary) ?? 0) + 1);
+      if (also) {
+        if (also.length === 1) {
+          const s = also[0];
+          if (s !== primary) streamCounts.set(s, (streamCounts.get(s) ?? 0) + 1);
+        } else {
+          const seen = new Set([primary]);
+          for (const s of also) {
+            if (!seen.has(s)) {
+              seen.add(s);
+              streamCounts.set(s, (streamCounts.get(s) ?? 0) + 1);
+            }
+          }
+        }
+      }
+    }
+    if (okKind && okStream) {
+      allFrom++;
+      if (src) fromCounts.set(src.key, (fromCounts.get(src.key) ?? 0) + 1);
+    }
+  }
+
+  const kind = KINDS.map(([k, w]) => ({ key: k, label: w, count: kindCounts[k] }));
+  if (wantStream && !streamCounts.has(wantStream)) streamCounts.set(wantStream, 0);
+  /** @type {Map<string, { order: number, name: string }>} */
+  const streamMeta = new Map();
+  for (let idx = 0; idx < streams.length; idx++) {
+    const x = streams[idx];
+    if (!streamMeta.has(x.id)) streamMeta.set(x.id, { order: idx, name: x.name });
+  }
+  const order = (/** @type {string} */ s) => (s === "none" ? 1e6 : streamMeta.get(s)?.order ?? 1e5);
+  const streamAll = [...streamCounts.keys()]
+    .sort((a, b) => order(a) - order(b) || a.localeCompare(b))
+    .map((s) => ({ key: s, label: s === "none" ? NWORDS.notLinked : streamMeta.get(s)?.name ?? s, count: streamCounts.get(s) ?? 0 }));
   // A team with no workstreams yet (a fresh install): "Not linked" groups nothing, so it has no chip; it comes back with the first
   // named workstream, or while it's the chosen filter.
   const named = streamAll.some((s) => s.key !== "none");
   const stream = streamAll.filter((s) => s.key !== "none" || named || f.stream === "none");
-  const srcs = new Map();
-  for (const i of items) { const s = sourceOf(i); if (s && !srcs.has(s.key)) srcs.set(s.key, s.label); }
-  if (f.from && !srcs.has(f.from)) srcs.set(f.from, f.from.replace(/^(rig|loc):/, ""));
+
+  if (wantFrom && !srcs.has(wantFrom)) srcs.set(wantFrom, wantFrom.replace(/^(rig|loc):/, ""));
   // Rigs first (this machine), then other locations, then the network's chat apps: the board's order.
   const rank = (/** @type {string} */ k) => (k.startsWith("rig:") ? 0 : k.startsWith("loc:") ? 1 : 2);
-  const from = [...srcs].sort(([a, x], [b, y]) => rank(a) - rank(b) || x.localeCompare(y)).map(([key, label]) => ({ key, label, count: count("from", (i) => sourceOf(i)?.key === key) }));
-  return { kind, stream, from, all: { kind: count("kind", () => true), stream: count("stream", () => true), from: count("from", () => true) } };
+  const from = [...srcs]
+    .sort(([a, x], [b, y]) => rank(a) - rank(b) || x.localeCompare(y))
+    .map(([key, label]) => ({ key, label, count: fromCounts.get(key) ?? 0 }));
+
+  return { kind, stream, from, all: { kind: allKind, stream: allStream, from: allFrom } };
 }
 
 const PRIORITY = { critical: 2, urgent: 1 };
@@ -233,8 +340,16 @@ const askedAt = (i) => { const t = Date.parse(i.createdAt ?? i.updatedAt ?? "");
 /** Newest first (when asked), or Most important first: the asker's priority, then newest.
  *  @param {any[]} items @param {string} [sort] */
 export function sortItems(items, sort = "newest") {
-  const pr = (/** @type {any} */ i) => (sort === "important" ? PRIORITY[/** @type {"critical"|"urgent"} */ (i.urgency)] ?? 0 : 0);
-  return [...items].sort((a, b) => pr(b) - pr(a) || askedAt(b) - askedAt(a));
+  if (items.length <= 1) return [...items];
+  const byPriority = sort === "important";
+  return items
+    .map((item) => ({
+      item,
+      pr: byPriority ? PRIORITY[/** @type {"critical"|"urgent"} */ (item.urgency)] ?? 0 : 0,
+      at: askedAt(item),
+    }))
+    .sort((a, b) => b.pr - a.pr || b.at - a.at)
+    .map((entry) => entry.item);
 }
 
 /** A ref as a person types it: "pay-146", "PAY-0146", "#PAY-0146" or "0146" find PAY-0146. @param {any[]} items @param {string} text */
