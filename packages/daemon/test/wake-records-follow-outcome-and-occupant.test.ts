@@ -2,9 +2,7 @@
 // attribution when the ledger can't say who holds the seat, one durable recovery, a provider's stated reset that has
 // passed, backoff that counts only the current occupant's checks, and one order for attempts decided at the same time.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type Database from "better-sqlite3";
 import { Hono } from "hono";
-import { createHash } from "node:crypto";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 import { createFullTestDb } from "./helpers/test-app.js";
 import { decideWake, type WakeRequest } from "../src/domain/wake-decision.js";
@@ -14,7 +12,16 @@ import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
-import { sendReceipt, type SendOpts, type SendResult } from "../src/domain/session-transport.js";
+import { SessionTransport, sendReceipt, type SendOpts, type SendResult } from "../src/domain/session-transport.js";
+import type { TmuxAdapter } from "../src/adapters/tmux.js";
+import Database from "better-sqlite3";
+import { performance } from "node:perf_hooks";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { migrate } from "../src/db/migrate.js";
+import { wakeAttemptsSchema } from "../src/db/migrations/233_wake_attempts.js";
+import { seatProviderHoldsSchema } from "../src/db/migrations/234_seat_provider_holds.js";
 import { SeatColdStarter, classifyColdStartLaunch, coldStartLaunchReceipt } from "../src/domain/seat-cold-start.js";
 import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { makeWatchdogDeliver } from "../src/domain/watchdog-delivery.js";
@@ -25,7 +32,7 @@ import type { AgentActivity } from "../src/domain/types.js";
 const at = (s: number) => new Date(Date.parse("2026-05-16T10:00:00.000Z") + s * 1000);
 const eventTurn = () => new Promise<void>((resolve) => setImmediate(resolve));
 
-describe("wake review r3: the records stay true to what happened and to whom", () => {
+describe("wake records stay true to what happened and to whom", () => {
   let db: Database.Database;
   let holds: ProviderHoldsStore;
   beforeEach(() => { db = cloneAllMigrationsTestDb(); holds = new ProviderHoldsStore(db); });
@@ -68,6 +75,55 @@ describe("wake review r3: the records stay true to what happened and to whom", (
       // Settled once: a second end for the same deposit changes nothing.
       gate.bridgeEnded({ outboxId: "o-1", kind: "not-delivered" });
       expect(facts()).toEqual(["accepted"]);
+      const unacked = ask().attemptId;
+      gate.complete(unacked, { fact: "queued-not-started", reporter: "openrig-observed", route: "hook-bridge", outboxId: "o-2" });
+      gate.bridgeEnded({ outboxId: "o-2", kind: "claimed-unacked" });
+      expect(facts()).toEqual(["accepted", "unknown"]);
+    });
+
+    it.each([false, true])("every attempt that observed the same pending deposit is settled by its one end (deferred writes=%s)", async (deferWrites) => {
+      const { attempts, gate, reader, ask, request } = setup(deferWrites);
+      const first = ask().attemptId;
+      gate.complete(first, { fact: "queued-not-started", reporter: "openrig-observed", route: "hook-bridge", outboxId: "o-1" });
+      attempts.flush(); // the first observation is written; the second still waits in memory
+      const second = ask().attemptId;
+      gate.complete(second, { fact: "queued-not-started", reporter: "openrig-observed", route: "hook-bridge", outboxId: "o-1" });
+      gate.bridgeEnded({ outboxId: "o-1", kind: "not-delivered" });
+      expect(decideWake(request, reader).verdict).toMatchObject({ verdict: "deliver", reason: "retry-after-not-delivered" });
+      await eventTurn();
+      attempts.flush();
+      expect(decideWake(request, reader).verdict).toMatchObject({ verdict: "deliver", reason: "retry-after-not-delivered" });
+      expect(db.prepare("SELECT fact FROM wake_attempts ORDER BY rowid").all()).toEqual([{ fact: "not-delivered" }, { fact: "not-delivered" }]);
+    });
+
+    it("an end for a deposit already written doesn't wait for a held database writer, reads at once, and is written once the writer is free", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "wake-settle-"));
+      const file = new Database(join(dir, "db.sqlite"), { timeout: 1000 });
+      file.pragma("journal_mode = WAL");
+      migrate(file, [wakeAttemptsSchema, seatProviderHoldsSchema]);
+      const writer = new Database(join(dir, "db.sqlite"), { timeout: 0 });
+      const attempts = new WakeAttemptsStore(file, { deferWrites: true });
+      const reader = wakeDecisionReader({ attempts, holds: new ProviderHoldsStore(file), drainHolds: () => false });
+      const gate = new WakeGate({ attempts, reader, seatOf: () => seat("g1"), now: () => at(0) });
+      const request: WakeRequest = { seat: seat("g1"), decider: "queue", kind: "work-wake", subject: "q-1", evidenceKey: "intent:o-1", now: at(9) };
+      const log = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const deposit = gate.consider({ sessionName: "seat-a@stub", decider: "queue", kind: "work-wake", subject: "q-1", evidenceKey: "intent:o-1" }).attemptId;
+        gate.complete(deposit, { fact: "queued-not-started", reporter: "openrig-observed", route: "hook-bridge", outboxId: "o-1" });
+        attempts.flush();
+        writer.exec("BEGIN IMMEDIATE");
+        const started = performance.now();
+        gate.bridgeEnded({ outboxId: "o-1", kind: "not-delivered" });
+        expect(performance.now() - started).toBeLessThan(80);
+        expect(decideWake(request, reader).verdict).toMatchObject({ verdict: "deliver", reason: "retry-after-not-delivered" });
+        await eventTurn();
+        expect(file.prepare("SELECT fact FROM wake_attempts").get()).toEqual({ fact: "queued-not-started" });
+        writer.exec("ROLLBACK");
+        await vi.waitFor(() => expect(file.prepare("SELECT fact FROM wake_attempts").get()).toEqual({ fact: "not-delivered" }), { timeout: 3000 });
+      } finally {
+        if (writer.inTransaction) writer.exec("ROLLBACK");
+        log.mockRestore(); writer.close(); file.close(); rmSync(dir, { recursive: true, force: true });
+      }
     });
 
     it("an end for an outbox entry that wasn't a bridge deposit leaves the attempt's receipt as it was", async () => {
@@ -118,7 +174,12 @@ describe("wake review r3: the records stay true to what happened and to whom", (
       db.exec("DELETE FROM seat_provider_holds");
       holds.hold(evidence(null, 0, 300), at(1));
       expect(holds.active(seat("g1"), at(2))).toBeNull();
-      expect(holds.active(seat(null), at(2))).not.toBeNull();
+      // Two unknowns don't name the same occupant: an unattributed report stays evidence, and holds no seat whose
+      // occupant is also unknown, even reported again across an occupant change the ledger didn't see.
+      expect(holds.active(seat(null), at(2))).toBeNull();
+      holds.hold(evidence(null, 10, 600), at(11));
+      expect(holds.active(seat(null), at(12))).toBeNull();
+      expect(openHolds()).toEqual([{ generation: null, observedAt: at(10).toISOString(), clearedAt: null }]);
     });
 
     it("the reconciler doesn't let a report from another occupant replace a hold while the ledger can't say who is current", () => {
@@ -179,7 +240,7 @@ describe("wake review r3: the records stay true to what happened and to whom", (
   });
 });
 
-describe("wake review r3: each path's attempt names its seat, its evidence and what the route established", () => {
+describe("each wake path's attempt names its seat, its evidence and what the route established", () => {
   let db: Database.Database;
   afterEach(async () => { await eventTurn(); db?.close(); });
 
@@ -205,6 +266,27 @@ describe("wake review r3: each path's attempt names its seat, its evidence and w
     expect(db.prepare("SELECT fact, route FROM wake_attempts").get()).toEqual({ fact: "failed-effect-unknown", route: "terminal" });
     // The queue's own record keeps its words.
     expect(queue.getById(item.qitemId)!.lastNudgeResult).toBe("indeterminate:Enter unconfirmed");
+  });
+
+  it("a queue wake the seat's hook bridge took joins the bridge's end through the outbox entry the send returned", async () => {
+    db = createFullTestDb();
+    const rigRepo = new RigRepository(db);
+    const registry = new SessionRegistry(db);
+    const node = rigRepo.addNode(rigRepo.createRig("my-rig").id, "dev.impl", { role: "worker", runtime: "synth" });
+    const session = registry.registerSession(node.id, "dev-impl@my-rig");
+    registry.updateStatus(session.id, "running");
+    registry.updateBinding(node.id, { tmuxSession: "dev-impl@my-rig" });
+    const transport = { send: vi.fn(async () => ({ ok: true, sessionName: "dev-impl@my-rig", outcome: "bridged", sent: false,
+      inputPhase: "not_reached", outboxIds: ["outbox-b1"] })) };
+    const queue = new QueueRepository(db, new EventBus(db), { transport: transport as never, validateRig: () => true });
+    const gate = gateFor(() => ({ nodeId: node.id, generation: null, sessionName: "dev-impl@my-rig" }));
+    queue.attachWakeGate(gate);
+    const item = await queue.create({ sourceSession: "sender@my-rig", destinationSession: "dev-impl@my-rig", body: "task", nudge: false });
+    await queue.maybeNudge(item.qitemId, item.destinationSession, true, item.sourceSession);
+    expect(db.prepare("SELECT fact, route, outbox_id FROM wake_attempts").get())
+      .toEqual({ fact: "queued-not-started", route: "hook-bridge", outbox_id: "outbox-b1" });
+    gate.bridgeEnded({ outboxId: "outbox-b1", kind: "not-delivered" });
+    expect(db.prepare("SELECT fact FROM wake_attempts").get()).toEqual({ fact: "not-delivered" });
   });
 
   it("a cold start that started the seat at a runtime prompt took the launch; one stopped for a decision before launching was held", () => {
@@ -254,20 +336,43 @@ describe("wake review r3: each path's attempt names its seat, its evidence and w
       .toEqual({ fact: "accepted", transport_attempt_id: "transport-attempt-1", outbox_id: "outbox-1" });
   });
 
-  it("a fan-out rig send records each recipient's message, as a single send does; raw keystrokes stay unrecorded", async () => {
-    db = cloneAllMigrationsTestDb();
-    const calls: Array<{ wake?: unknown }> = [];
-    const transport = { broadcast: async (_target: unknown, _text: string, opts: { wake?: unknown }) => { calls.push(opts); return { total: 0, sent: 0, failed: 0, results: [] }; } };
+  it("a fan-out rig send records one attempt per recipient, as a single send does; raw keystrokes record none", async () => {
+    db = createFullTestDb();
+    const rigRepo = new RigRepository(db);
+    const registry = new SessionRegistry(db);
+    const rig = rigRepo.createRig("my-rig");
+    for (const name of ["a", "b"]) {
+      const node = rigRepo.addNode(rig.id, `dev.${name}`, { role: "worker", runtime: "synth" });
+      const session = registry.registerSession(node.id, `dev-${name}@my-rig`);
+      registry.updateStatus(session.id, "running");
+      registry.updateBinding(node.id, { tmuxSession: `dev-${name}@my-rig` });
+      registry.recordCommunityHarnessSelection(session.id, "synth");
+    }
+    const screens: Record<string, string> = {};
+    const tmux = {
+      hasSession: async () => true, probeSession: async () => ({ state: "present" as const }),
+      sendText: vi.fn(async (t: string, text: string) => { screens[t] = text; return { ok: true as const }; }),
+      sendKeys: vi.fn(async () => ({ ok: true as const })), capturePaneContent: async (t: string) => screens[t] ?? "",
+      listPanes: async () => [], getPaneCommand: async () => "node", isPaneInMode: async () => false,
+      cancelPaneMode: async () => ({ ok: true as const }), getPanePid: async () => null,
+    } as unknown as TmuxAdapter;
+    const transport = new SessionTransport({ db, rigRepo, sessionRegistry: registry, tmuxAdapter: tmux, sleep: async () => {}, eventBus: new EventBus(db) });
+    transport.attachWakeGate(gateFor(wakeSeatResolver(db, () => null)));
     const app = new Hono();
     app.use("*", async (c, next) => { c.set("sessionTransport" as never, transport); await next(); });
     app.route("/api/transport", transportRoutes());
     const post = (body: unknown) => app.request("/api/transport/broadcast", { method: "POST",
-      headers: { "content-type": "application/json", "x-openrig-session": "human@test" }, body: JSON.stringify(body) });
-    await post({ sessions: ["a@r", "b@r"], text: "hello both", envelopeSender: "human@test" });
-    await post({ sessions: ["a@r"], text: "raw keys", dangerouslyInteract: true, typeWithoutChecking: true, reason: "fixture" });
-    expect(calls[0]?.wake).toMatchObject({ decider: "rig-send", kind: "message", explicit: true,
-      evidenceKey: createHash("sha256").update("hello both").digest("hex").slice(0, 32) });
-    expect(calls[1]?.wake).toBeUndefined();
+      headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    expect((await post({ sessions: ["dev-a@my-rig", "dev-b@my-rig"], text: "hello both" })).status).toBe(200);
+    await eventTurn();
+    const rows = () => db.prepare("SELECT session_name, decider, kind FROM wake_attempts ORDER BY session_name").all();
+    expect(rows()).toEqual([
+      { session_name: "dev-a@my-rig", decider: "rig-send", kind: "message" },
+      { session_name: "dev-b@my-rig", decider: "rig-send", kind: "message" },
+    ]);
+    await post({ sessions: ["dev-a@my-rig"], text: "raw keys", dangerouslyInteract: true, typeWithoutChecking: true, reason: "fixture" });
+    await eventTurn();
+    expect(rows()).toHaveLength(2);
   });
 
   it("a wake's seat is the target the delivery guard resolves, not the newest historical row with that name", () => {

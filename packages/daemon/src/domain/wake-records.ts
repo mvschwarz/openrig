@@ -61,6 +61,8 @@ export class WakeAttemptsStore {
   private readonly deferWrites: boolean;
   private readonly unwritten = new Map<string, AttemptRow>();
   private readonly unwrittenReceipts = new Map<string, { receipt: WakeReceipt; at: string }>();
+  /** Bridge ends for deposits already written, by outbox entry: written by the next flush like any receipt. */
+  private readonly unwrittenSettlements = new Map<string, { receipt: WakeReceipt; at: string }>();
   private flushScheduled = false;
   private busyRetries = 0;
   constructor(private readonly db: Database.Database, opts: { deferWrites?: boolean } = {}) {
@@ -99,31 +101,39 @@ export class WakeAttemptsStore {
   }
 
   /** A hook-bridge deposit's receipt (`queued-not-started` on the bridge's route) says only that the bridge took the
-   *  message to hand over at the seat's next stop. When the bridge says how that ended, the attempt that deposited it
-   *  (found by the outbox entry its receipt names) is settled with that end instead: once, and only a deposit. */
+   *  message to hand over at the seat's next stop. When the bridge says how that ended, every attempt still recorded as
+   *  that deposit (found by the outbox entry its receipt names: a repeated send can observe the same pending entry) is
+   *  settled with that end instead: once, and only a deposit. Attempts still in memory are settled there; ones already
+   *  written are settled by the next flush, so a settlement never waits for the database writer either, and reads see it
+   *  at once. */
   settleBridgeDeposit(outboxId: string, receipt: WakeReceipt, at: Date): void {
     if (!this.available) return;
     const iso = at.toISOString();
     const deposit = (fact: DeliveryFact | null, route: string | null) => fact === "queued-not-started" && route === "hook-bridge";
-    const settle = (row: AttemptRow) => applyReceipt(row, { ...receipt, outboxId, route: receipt.route ?? "hook-bridge",
-      transportAttemptId: receipt.transportAttemptId ?? row.transport_attempt_id }, iso);
-    for (const row of [...this.unwritten.values()].reverse()) {
-      if (row.outbox_id === outboxId && deposit(row.fact, row.route)) { settle(row); return this.written(); }
+    for (const row of this.unwritten.values()) {
+      if (row.outbox_id === outboxId && deposit(row.fact, row.route)) {
+        applyReceipt(row, { ...receipt, outboxId, route: receipt.route ?? "hook-bridge",
+          transportAttemptId: receipt.transportAttemptId ?? row.transport_attempt_id }, iso);
+      }
     }
-    for (const [attemptId, late] of [...this.unwrittenReceipts].reverse()) {
+    for (const [attemptId, late] of this.unwrittenReceipts) {
       if (late.receipt.outboxId === outboxId && deposit(late.receipt.fact, late.receipt.route ?? null)) {
         this.unwrittenReceipts.set(attemptId, { receipt: { ...late.receipt, ...receipt, outboxId, route: receipt.route ?? "hook-bridge",
           transportAttemptId: receipt.transportAttemptId ?? late.receipt.transportAttemptId ?? null }, at: iso });
-        return this.written();
       }
     }
-    if (!this.db.open) return;
-    this.db.prepare(
-      `UPDATE wake_attempts SET fact = ?, reporter = ?, render_verified = ?, route = COALESCE(?, route), completed_at = ?
-        WHERE attempt_id = (SELECT attempt_id FROM wake_attempts WHERE outbox_id = ? AND fact = 'queued-not-started'
-                              AND route = 'hook-bridge' ORDER BY rowid DESC LIMIT 1)`,
-    ).run(receipt.fact, receipt.reporter, receipt.renderVerified === undefined ? null : receipt.renderVerified ? 1 : 0,
-      receipt.route ?? null, iso, outboxId);
+    // The first end settles the entry; a later one for the same entry changes nothing.
+    if (!this.unwrittenSettlements.has(outboxId)) this.unwrittenSettlements.set(outboxId, { receipt, at: iso });
+    this.written();
+  }
+
+  /** A written attempt's fact with the receipts and bridge settlements not yet written applied: what it will read as. */
+  private pendingFact(row: { attempt_id: string; fact: DeliveryFact | null; route: string | null; outbox_id: string | null; completed_at: string | null }): DeliveryFact | null {
+    const late = this.unwrittenReceipts.get(row.attempt_id);
+    if (late && row.fact === null) return late.receipt.fact;
+    const settled = row.fact === "queued-not-started" && row.route === "hook-bridge" && row.outbox_id !== null
+      ? this.unwrittenSettlements.get(row.outbox_id) : undefined;
+    return settled && row.completed_at !== null && row.completed_at <= settled.at ? settled.receipt.fact : row.fact;
   }
 
   /** Writes everything waiting, in one transaction. A failure is logged and the rows wait for the next try; past
@@ -132,12 +142,13 @@ export class WakeAttemptsStore {
    *  transaction only) and is tried again shortly, so recording can't stall the event loop a wake's delivery runs on. */
   flush(): void {
     this.flushScheduled = false;
-    if (this.unwritten.size === 0 && this.unwrittenReceipts.size === 0) return;
+    if (this.unwritten.size === 0 && this.unwrittenReceipts.size === 0 && this.unwrittenSettlements.size === 0) return;
     // A deferred flush can run after its connection closed (a shutdown, or a test's teardown between the record and
     // its turn). A closed handle can't write and never reopens, so what waits for it is dropped, not thrown.
     if (!this.db.open) {
       this.unwritten.clear();
       this.unwrittenReceipts.clear();
+      this.unwrittenSettlements.clear();
       return;
     }
     const busyTimeout = this.deferWrites ? Number(this.db.pragma("busy_timeout", { simple: true })) : null;
@@ -155,15 +166,26 @@ export class WakeAttemptsStore {
         `UPDATE wake_attempts SET fact = ?, reporter = ?, render_verified = ?, outbox_id = ?, route = COALESCE(?, route),
            transport_attempt_id = ?, completed_at = ? WHERE attempt_id = ? AND completed_at IS NULL`,
       );
+      // A bridge end settles the written deposits of its entry recorded before it ended (completed_at <= its time), not a
+      // later attempt at the same entry.
+      const settle = this.unwrittenSettlements.size === 0 ? null : this.db.prepare(
+        `UPDATE wake_attempts SET fact = ?, reporter = ?, render_verified = ?, route = COALESCE(?, route), completed_at = ?
+          WHERE outbox_id = ? AND fact = 'queued-not-started' AND route = 'hook-bridge' AND completed_at <= ?`,
+      );
       this.db.transaction(() => {
         for (const row of this.unwritten.values()) insert.run(row);
         for (const [attemptId, { receipt, at }] of this.unwrittenReceipts) {
           update.run(receipt.fact, receipt.reporter, receipt.renderVerified === undefined ? null : receipt.renderVerified ? 1 : 0,
             receipt.outboxId ?? null, receipt.route ?? null, receipt.transportAttemptId ?? null, at, attemptId);
         }
+        for (const [outboxId, { receipt, at }] of this.unwrittenSettlements) {
+          settle!.run(receipt.fact, receipt.reporter, receipt.renderVerified === undefined ? null : receipt.renderVerified ? 1 : 0,
+            receipt.route ?? null, at, outboxId, at);
+        }
       })();
       this.unwritten.clear();
       this.unwrittenReceipts.clear();
+      this.unwrittenSettlements.clear();
       this.busyRetries = 0;
     } catch (err) {
       const busy = (err as { code?: string }).code === "SQLITE_BUSY" || (err as { code?: string }).code === "SQLITE_BUSY_SNAPSHOT";
@@ -173,6 +195,9 @@ export class WakeAttemptsStore {
       for (const id of [...this.unwritten.keys()].slice(0, Math.max(0, this.unwritten.size - MAX_UNWRITTEN))) this.unwritten.delete(id);
       for (const id of [...this.unwrittenReceipts.keys()].slice(0, Math.max(0, this.unwrittenReceipts.size - MAX_UNWRITTEN))) {
         this.unwrittenReceipts.delete(id);
+      }
+      for (const id of [...this.unwrittenSettlements.keys()].slice(0, Math.max(0, this.unwrittenSettlements.size - MAX_UNWRITTEN))) {
+        this.unwrittenSettlements.delete(id);
       }
       if (this.deferWrites && !this.flushScheduled) {
         this.flushScheduled = true;
@@ -200,12 +225,12 @@ export class WakeAttemptsStore {
       const late = this.unwrittenReceipts.get(row.attempt_id);
       return { ...(late && row.completed_at === null ? { ...row, fact: late.receipt.fact } : row), rid: Number.MAX_SAFE_INTEGER - this.unwritten.size + i };
     });
-    type Stored = Pick<AttemptRow, "attempt_id" | "verdict" | "fact" | "enforced" | "decided_at"> & { rid: number };
+    type Stored = Pick<AttemptRow, "attempt_id" | "verdict" | "fact" | "enforced" | "decided_at" | "route" | "outbox_id" | "completed_at"> & { rid: number };
     // The stored attempts that may have reached the seat, newest first, read a page at a time until one still may have
     // after the receipts not yet written are applied (normally the first): so no number of newer buffered no-input
     // receipts can hide an older uncertain attempt, and the read stays a short index walk.
     const page = this.db.prepare(
-      `SELECT rowid AS rid, attempt_id, verdict, fact, enforced, decided_at FROM wake_attempts
+      `SELECT rowid AS rid, attempt_id, verdict, fact, enforced, decided_at, route, outbox_id, completed_at FROM wake_attempts
         WHERE attempt_key = ? AND ${ACTED_SQL} AND (fact IS NULL OR fact IN ${REACHED_SQL})
           AND (? IS NULL OR decided_at < ? OR (decided_at = ? AND rowid < ?))
         ORDER BY decided_at DESC, rowid DESC LIMIT 64`,
@@ -216,20 +241,17 @@ export class WakeAttemptsStore {
         after?.rid ?? null) as Stored[];
       mayHaveReached.push(...rows);
       const stillReached = rows.find((row) => {
-        const late = this.unwrittenReceipts.get(row.attempt_id);
-        return !(late && row.fact === null) || REACHED.has(late.receipt.fact);
+        const fact = this.pendingFact(row);
+        return fact === null || REACHED.has(fact);
       });
       if (stillReached || rows.length < 64) break;
       after = rows[rows.length - 1]!;
     }
     const newestActed = this.db.prepare(
-      `SELECT rowid AS rid, attempt_id, verdict, fact, enforced, decided_at FROM wake_attempts WHERE attempt_key = ? AND ${ACTED_SQL}
+      `SELECT rowid AS rid, attempt_id, verdict, fact, enforced, decided_at, route, outbox_id, completed_at FROM wake_attempts WHERE attempt_key = ? AND ${ACTED_SQL}
         ORDER BY decided_at DESC, rowid DESC LIMIT 1`,
     ).get(attemptKey) as Stored | undefined;
-    const withReceipt = (row: Stored) => {
-      const late = this.unwrittenReceipts.get(row.attempt_id);
-      return late && row.fact === null ? { ...row, fact: late.receipt.fact } : row;
-    };
+    const withReceipt = (row: Stored) => ({ ...row, fact: this.pendingFact(row) });
     const acted = (row: { enforced: 0 | 1; verdict: string; fact: DeliveryFact | null }) =>
       row.enforced === 0 || row.verdict === "deliver" || row.fact !== null;
     const reached = (row: { fact: DeliveryFact | null }) => row.fact === null || REACHED.has(row.fact);
@@ -242,9 +264,10 @@ export class WakeAttemptsStore {
   }
 
   /** Deletes up to `batchSize` attempts decided before `cutoffIso`, except one that holds a still-owed uncertain
-   *  delivery: an attempt that acted with no receipt, `unknown` or `failed-effect-unknown`, whatever its verdict, until a
-   *  newer attempt at the same wake was positively taken (accepted, queued, or a started turn). That is what stops the
-   *  wake being resent blindly, so retention never erases it. */
+   *  delivery: an attempt that acted with no receipt, `unknown` or `failed-effect-unknown`, whatever its verdict, is kept
+   *  until a newer attempt at the same wake was positively taken (accepted, queued, or a started turn). That newer attempt
+   *  then ages out with the window like any other, so the records remember a wake only as long as retention keeps it:
+   *  once both are gone, the wake has no evidence and reads as never attempted. */
   prune(cutoffIso: string, batchSize: number): number {
     if (!this.available) return 0;
     this.flush();
@@ -311,9 +334,10 @@ export class ProviderHoldsStore {
   }
 
   /** The hold in force for this seat now: open, not yet past its date, and for this occupant. When several kinds are
-   *  open, the one that lasts longest. A hold applies only to the occupant it names: a seat whose occupant the ledger
-   *  can't name isn't held by a known occupant's hold, nor a known occupant by one whose sender couldn't be told (unknown
-   *  never suppresses a wake, wake-decision.ts rule 4). */
+   *  open, the one that lasts longest. A hold applies only to the occupant it names, so it needs a known occupant on both
+   *  sides: a seat whose occupant the ledger can't name isn't held by any hold, and an unattributed hold (its sender
+   *  couldn't be told) holds no seat; two unknowns don't name the same occupant. It stays as evidence, and unknown never
+   *  suppresses a wake (wake-decision.ts rule 4). */
   active(seat: WakeSeat, now: Date): ActiveProviderHold | null {
     if (!this.available) return null;
     const rows = this.db.prepare(
@@ -321,7 +345,7 @@ export class ProviderHoldsStore {
     ).all(seat.nodeId) as Array<{ hold_id: string; generation: string | null; kind: ProviderHoldKind; hold_until: string }>;
     let best: ActiveProviderHold | null = null;
     for (const row of rows) {
-      if (row.generation !== seat.generation) continue;
+      if (seat.generation === null || row.generation !== seat.generation) continue;
       if (Date.parse(row.hold_until) <= now.getTime()) continue;
       if (!best || row.hold_until > best.holdUntil) best = { holdId: row.hold_id, kind: row.kind, holdUntil: row.hold_until };
     }

@@ -3596,21 +3596,24 @@ export class QueueRepository {
         committedOutboxIds, trigger, recheckMembers, explicit);
     }
     let transportAttemptId: string | null = null;
-    let sent: Awaited<ReturnType<QueueNudgeTransport["send"]>> | null = null;
+    const sent: { result: Awaited<ReturnType<QueueNudgeTransport["send"]>> | null } = { result: null };
     return this.performWakeSendRoute(qitemId, destinationSession, sourceSession, bodyOverride, prebuiltText,
-      committedOutboxIds, trigger, recheckMembers, explicit, (id) => { transportAttemptId = id; }, (res) => { sent = res; }).then((outcome) => {
+      committedOutboxIds, trigger, recheckMembers, explicit, (id) => { transportAttemptId = id; }, (res) => { sent.result = res; }).then((outcome) => {
+      // The entry the bridge holds, when the caller didn't name one (a plain nudge): the one the send itself returned, so
+      // the bridge's end joins this attempt. A grouped deposit is named by its first entry.
+      const outboxId = committedOutboxIds?.[0] ?? sent.result?.outboxIds?.[0] ?? null;
       // A terminal send's own result is what the transport established (whether input was written, attempted or
       // submitted), read in the transport's words before the queue folds it into its nudge text; a route with no such
       // result (a hosted trigger, the gateway, a refusal before the send) reads from that text.
-      const transportRead = sent ? gate.readSend(sent as never) : null;
+      const transportRead = sent.result ? gate.readSend(sent.result as never) : null;
       if (transportRead) {
-        gate.complete(attemptId, { ...transportRead, outboxId: committedOutboxIds?.[0] ?? null, transportAttemptId });
+        gate.complete(attemptId, { ...transportRead, outboxId, transportAttemptId });
         return outcome;
       }
       const read = readWakeOutcome(outcome.nudgeResult);
       if (read) {
         gate.complete(attemptId, { fact: read.fact, reporter: read.reporter, renderVerified: read.renderVerified,
-          outboxId: committedOutboxIds?.[0] ?? null, transportAttemptId,
+          outboxId, transportAttemptId,
           route: outcome.classified === "bridged" ? "hook-bridge" : read.route === "none" ? null : read.route });
       }
       return outcome;
