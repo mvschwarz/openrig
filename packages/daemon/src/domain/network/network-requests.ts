@@ -16,6 +16,7 @@ import { NetworkBindingError, readNetworkCredential, type NetworkBinding, type N
 import { connectMcpHub, HubError, teamMembers, type HubConnect, type HubItem, type HubSession, type HubTeam } from "./hub-client.js";
 import type { NetworkWait } from "../queue-waiting.js";
 import { networkContinuationBlocker } from "./network-continuation-blocker.js";
+import { networkLocalOf } from "./network-installations.js";
 
 export interface NetworkRequestDeps {
   db: Database.Database;
@@ -492,6 +493,13 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
   if (!requestId || /\s/.test(requestId)) throw new NetworkBindingError("invalid_request_id", "Give the request an id of your own with no spaces, unique to this request; retry only with the same id.");
   if (!body.trim()) throw new NetworkBindingError("invalid_body", "The request needs a body: what to do and what to return.");
   const token = usableToken(deps, binding);
+  // A seat on an account's network whose name breaks the network's rule is held there, as the connector's pass holds it: its
+  // binding, connection and work are kept, and no new request goes out through it under its old address until its seat is
+  // renamed. The words are the pass's.
+  if (binding.installationId) {
+    const named = networkLocalOf(deps.db, binding.nodeId);
+    if (!named.ok) throw new NetworkBindingError("held", named.message, 409);
+  }
   peer = onThisNetwork(peer, binding, !!requesterLocal);
   const session = currentSession(deps.db, binding.nodeId);
   if (!session) throw new NetworkBindingError("no_session", `${binding.localSession} has no session here, so there's no seat to record the request for.`, 409);

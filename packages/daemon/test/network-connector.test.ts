@@ -4223,6 +4223,39 @@ describe("network connector", () => {
         .toEqual([{ local_qitem_id: earlier, binding_id: second.id }]);
     });
 
+    // The same when the earlier binding ended before it learned any connection: it ended before the upgrade, or before its first
+    // answer after it, so it has none to match. Red before: the replacement found no receipt with its connection and took the
+    // hub item again, a second local item. An ended binding with another connection is another participant's: its item stays
+    // its own.
+    it("an item taken through a binding that ended before it learned a connection: one local item, its outcome kept, its receipt moved", async () => {
+      const at = new Date().toISOString();
+      const took = async (binding: { id: string; nodeId: string; hubUrl: string }, hubId: string) => {
+        hub.add(hubId);
+        hub.items.get(hubId)!.state = "in-progress"; // claimed by the connector before the switch
+        const local = `qitem-net-${createHash("sha256").update([binding.nodeId, binding.hubUrl, "alex@team", hubId].join("\n")).digest("hex").slice(0, 20)}`;
+        await repo.create({ qitemId: local, sourceSession: "daemon@kernel", destinationSession: "dev-impl@lab", body: "Taken before the switch",
+          tags: [`network-binding:${binding.id}`, `network-hub-item:${hubId}`], nudge: false });
+        db.prepare("INSERT INTO network_receipts (local_qitem_id, binding_id, hub_qitem_id, created_at, queued_sent_at, outcome) VALUES (?, ?, ?, ?, ?, 'unknown')")
+          .run(local, binding.id, hubId, at, at);
+        return local;
+      };
+      const other = bindings.create({ session: "dev-impl@lab", hubUrl: "https://hub.example/mcp", hubSeat: PARTICIPANT, token: "tok-0",
+        connection: "con_someone_else", network: NETWORK });
+      const theirs = await took(other, "hub-theirs");
+      bindings.disconnect(other.id);
+      const first = bindings.create({ session: "dev-impl@lab", hubUrl: "https://hub.example/mcp", hubSeat: PARTICIPANT, token: "tok-1" });
+      expect(first.connectionId).toBeNull();
+      const earlier = await took(first, "hub-unlearned");
+      bindings.disconnect(first.id);
+      const second = bind();
+      expect(second.connectionId).toBe(CONNECTION);
+      await pass(second.id);
+      expect(runs("hub-unlearned")).toEqual([expect.objectContaining({ qitemId: earlier })]);
+      expect(db.prepare("SELECT local_qitem_id, binding_id, outcome FROM network_receipts WHERE hub_qitem_id = 'hub-unlearned'").all())
+        .toEqual([{ local_qitem_id: earlier, binding_id: second.id, outcome: "unknown" }]);
+      expect(db.prepare("SELECT binding_id FROM network_receipts WHERE local_qitem_id = ?").get(theirs)).toEqual({ binding_id: other.id });
+    });
+
     it("an account binding whose seat breaks the network's name rule is held: the rule's words, its binding kept, and the hub never contacted", async () => {
       const session = podSeat("dev", "research-helper");
       const b = enrolled(session, IDS);
@@ -4235,6 +4268,49 @@ describe("network connector", () => {
       expect(hub.tokens).toEqual([]);
       expect(bindings.get(b.id)!.state).toBe("active");
       expect(hub.items.get("hub-for-held")!.state).toBe("pending");
+    });
+
+    // The held seat's own requests (a direct network request and a network queue create both run through
+    // originateNetworkRequest) don't go out under its old address either. Red before: the request was recorded and created on
+    // the hub. Once its owner renames it into the rule, it sends as before, on the same binding and connection.
+    it("a held seat's new request is refused in the held words, with nothing recorded or sent; renamed into the rule, it sends on the same connection", async () => {
+      const session = podSeat("dev", "research-helper");
+      const b = enrolled(session, IDS);
+      const held = await send(b.id, "req-held").then(() => null, (error: unknown) => error);
+      expect(held).toMatchObject({ code: "held", status: 409,
+        message: expect.stringContaining(`${session} can't join the network: its member 'research-helper' has a dash.`) });
+      expect(request("req-held")).toBeUndefined();
+      expect(hub.tokens).toEqual([]);
+      // The owner's rename in the rig spec: the seat's records and its session take the new name.
+      db.prepare("UPDATE nodes SET logical_id = 'dev.researcher' WHERE id = ?").run(b.nodeId);
+      db.prepare("UPDATE sessions SET session_name = 'dev-researcher@lab' WHERE node_id = ?").run(b.nodeId);
+      expect((await send(b.id, "req-renamed")).state).toBe("sent");
+      expect(request("req-renamed")).toMatchObject({ connection_id: CONNECTION, hub_created_at: expect.any(String) });
+      expect(bindings.get(b.id)).toMatchObject({ state: "active", connectionId: CONNECTION });
+    });
+
+    // A pass's answers belong to the credential it read its token under. A reconnect while the pass learns its binding's ids
+    // (rig_team) is a new credential: the late answer doesn't write those ids onto the replacement, and the earlier key's
+    // refusal that follows doesn't end it. Red before: the pass took the replacement's revision as its own, wrote the late
+    // answer's ids, and revoked the replacement. With no reconnect, the same pass learns its ids as before.
+    it("a reconnect while a pass learns its ids: the late answer doesn't change the replacement, and the earlier key's refusal doesn't end it", async () => {
+      const b = bindings.create({ session: "dev-impl@lab", hubUrl: "https://hub.example/mcp", hubSeat: PARTICIPANT, token: "tok-1" });
+      let replacement: unknown;
+      const connect: typeof hub.connect = async (...args) => {
+        const session = await hub.connect(...args);
+        return { ...session,
+          team: async (rigId?: string) => {
+            const answer = await session.team(rigId);
+            replacement = bindings.rotateCredential(b.id, { expectedRevision: bindings.get(b.id)!.credentialRevision ?? 0, token: "tok-2" });
+            return answer;
+          },
+          listOwned: async () => { throw new HubError("revoked", "The hub refused this participant's credential."); } };
+      };
+      expect(await runNetworkBindingPass({ ...deps, connect }, bindings.get(b.id)!)).toMatchObject({ error: "credential_changed" });
+      expect(bindings.get(b.id)).toEqual(replacement);
+      expect(bindings.get(b.id)).toMatchObject({ state: "active", hubSeat: PARTICIPANT, connectionId: null, networkId: null });
+      expect(await pass(b.id)).not.toHaveProperty("error", "credential_changed");
+      expect(bindings.get(b.id)).toMatchObject({ state: "active", connectionId: CONNECTION, networkId: NETWORK });
     });
 
     it("pins the peer to its connection through the team read, and every create for the request, first and retry, goes to that connection", async () => {

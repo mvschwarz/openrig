@@ -63,14 +63,19 @@ export function networkLocalItemId(binding: Pick<NetworkBinding, "nodeId" | "con
 }
 
 /** The local item a binding already holds for a hub item, by its receipt, else the id a new one would take. */
-function heldLocalId(db: Database.Database, binding: Pick<NetworkBinding, "id" | "nodeId" | "connectionId">, hubQitemId: string): string {
+function heldLocalId(db: Database.Database, binding: Pick<NetworkBinding, "id" | "nodeId" | "connectionId" | "hubUrl">, hubQitemId: string): string {
   const held = db.prepare("SELECT local_qitem_id FROM network_receipts WHERE binding_id = ? AND hub_qitem_id = ?").get(binding.id, hubQitemId) as { local_qitem_id: string } | undefined;
   if (held) return held.local_qitem_id;
   // An item an earlier binding for this seat and participant took: a replacement after an upgrade finds it here, whose id came
   // from the address before 0.8.2, so the same hub item isn't taken twice. The takeover in ensureLocal then moves its receipt.
+  // An earlier binding that ended before it learned any connection (it ended before the upgrade, or before its first answer
+  // after it) counts on the same hub: the hub gives this binding only items it addresses to this participant's connection,
+  // and this seat took this very hub item through it. One with another connection is another participant's, never matched.
   const earlier = binding.connectionId ? db.prepare(`SELECT r.local_qitem_id FROM network_receipts r JOIN network_bindings b ON b.id = r.binding_id
-    WHERE r.hub_qitem_id = ? AND b.node_id = ? AND b.connection_id = ? AND b.id <> ? ORDER BY r.rowid DESC LIMIT 1`)
-    .get(hubQitemId, binding.nodeId, binding.connectionId, binding.id) as { local_qitem_id: string } | undefined : undefined;
+    WHERE r.hub_qitem_id = ? AND b.node_id = ? AND b.id <> ?
+      AND (b.connection_id = ? OR (b.connection_id IS NULL AND b.hub_url = ? AND b.state <> 'active'))
+    ORDER BY r.rowid DESC LIMIT 1`)
+    .get(hubQitemId, binding.nodeId, binding.id, binding.connectionId, binding.hubUrl) as { local_qitem_id: string } | undefined : undefined;
   return earlier?.local_qitem_id ?? networkLocalItemId(binding, hubQitemId);
 }
 
@@ -177,7 +182,11 @@ const HUB_CLOSED = new Set([...FINAL, "handed-off"]);
 /** A binding made with a hub URL learns its participant's connection and network from the hub's rig_team (`you`), and
  *  checks the hub's address for it is the one it was made as. Returns the binding as it now stands, or why it still
  *  takes no work, in words. */
-async function learnHubIds(deps: NetworkConnectorDeps, binding: NetworkBinding, hub: HubSession): Promise<NetworkBinding | string> {
+/** The team read answered after the binding's credential was replaced: its ids are the earlier key's, so none are stored. */
+const CREDENTIAL_CHANGED = Symbol("credential changed");
+
+async function learnHubIds(deps: NetworkConnectorDeps, binding: NetworkBinding, hub: HubSession,
+  current: () => boolean): Promise<NetworkBinding | string | typeof CREDENTIAL_CHANGED> {
   let team;
   try { team = await hub.team(); } catch (error) {
     if (!(error instanceof HubError) || error.kind !== "refused") throw error;
@@ -194,6 +203,8 @@ async function learnHubIds(deps: NetworkConnectorDeps, binding: NetworkBinding, 
   if (!madeBefore && you.address !== binding.hubSeat) {
     return `The hub says this participant's token is for ${you.address}, but this binding was made as ${binding.hubSeat}, so no work is taken. Disconnect it and connect again with --as ${you.address}.`;
   }
+  // Checked with no wait before the write, so a reconnect during the team read never gets the earlier key's answer.
+  if (!current()) return CREDENTIAL_CHANGED;
   try {
     return deps.bindings.updateFromHub(binding.id, { hubSeat: you.address, connection: you.connection, network: you.network });
   } catch (error) {
@@ -209,7 +220,11 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
   const now = deps.now ?? (() => new Date());
   const started = performance.now();
   const result: NetworkPassResult = { bindingId: binding.id, taken: 0, pickupsSent: 0, resultsSent: 0, unknown: 0, findingsAnswered: 0 };
-  const currentRevision = () => (deps.bindings.get(binding.id)?.credentialRevision ?? 0) === (binding.credentialRevision ?? 0);
+  // The revision of the credential this pass reads its token under. `binding` is read again during the pass, and a reconnect
+  // writes a new revision; from then on this pass's answers are the earlier key's, and none of them ends or changes the
+  // replacement.
+  const passRevision = binding.credentialRevision ?? 0;
+  const currentRevision = () => (deps.bindings.get(binding.id)?.credentialRevision ?? 0) === passRevision;
   if (!currentRevision()) return { ...result, error: "credential_changed" };
   // The token goes to a plain-http hub only on the person's recorded choice for this binding.
   if (binding.unencrypted && !binding.allowHttp) {
@@ -281,7 +296,8 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
       if (binding.installationId) {
         waiting = `${WAITING_FOR_IDS} The account answers them for each listed seat when this daemon starts; if this stays, disconnect the seat and connect it again.`;
       } else {
-        const learned = await learnHubIds(deps, binding, hub);
+        const learned = await learnHubIds(deps, binding, hub, currentRevision);
+        if (learned === CREDENTIAL_CHANGED) return { ...result, error: "credential_changed" };
         if (typeof learned === "string") waiting = learned;
         else binding = learned;
       }

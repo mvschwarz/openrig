@@ -299,6 +299,18 @@ describe("cross-host target resolution — the 0.8.2 address steps", () => {
     expect(network).toHaveBeenCalledTimes(1);
   });
 
+  // --host is the explicit transport selector: the address goes to that host unchanged, as before 0.8.2, and the network isn't
+  // read. Red before: the active binding refused it. Without --host the row above still refuses, and an alias of another
+  // machine beside a different --host is still a conflict.
+  it("a location nothing here knows, with --host on a machine with an active network binding, goes to that host unchanged", async () => {
+    const network = activeOnNet();
+    expect(await resolve("orch-lead@acme@box-c", network, "studio")).toEqual({ ok: true, target: "orch-lead@acme@box-c",
+      sugarHost: undefined, hint: expect.stringContaining("no registered host 'box-c'") });
+    expect(network).not.toHaveBeenCalled();
+    expect(await resolve("orch-lead@acme@cloud1", activeOnNet(), "studio"))
+      .toEqual({ ok: false, error: "ambiguous host: --host studio conflicts with the target's host qualifier @cloud1 — name one host" });
+  });
+
   it("a location nothing here knows, with no active network binding: today's pass-through and hint, unchanged", async () => {
     for (const network of [noNetwork, onNetwork({ state: "revoked", networkId: NET }, { state: "disconnected", networkId: null })]) {
       const r = await resolve("orch-lead@acme@box-c", network);

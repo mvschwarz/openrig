@@ -317,7 +317,10 @@ export async function resolveCrossHostTarget(
     }
   }
 
-  // The location matches nothing this machine knows. Whether this machine is on a network decides.
+  // The location matches nothing this machine knows. --host is the explicit transport selector: the address goes to that
+  // host unchanged, as it did before 0.8.2, and that host resolves its location. Without one, whether this machine is on a
+  // network decides.
+  if (explicitHost !== undefined) return { ok: true, target, sugarHost: undefined, hint: unregisteredHint, ...noticed() };
   const known = await network();
   if (!known.ok) {
     // These verbs never reach the network, so a view that can't be read refuses nothing: today's pass-through and hint, said.
