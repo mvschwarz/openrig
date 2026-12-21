@@ -459,7 +459,8 @@ export function pressDuties({ readRoster, rig = rigCli(), skill = skillCli(), cf
   // Only this host's own: every Studio on a machine registers as openrig-studio, so a duty another Studio set up (its own registry, its
   // own config) is never this one's to stop or move. Studio's setup writes its --config into each reminder it registers.
   // The skill writes `--config <path as one shell word>` into the reminder's message (a JSON string in its spec), and the word is followed by
-  // a space, "," or "." in its sentences. The path is compared whole: /srv/studio.json is not /srv/studio.json.other, and a path with an
+  // what each template there writes after it: " gives" (journal), ", write" / ", then", or the sentence's last "." (digests.mjs reminder()), so
+  // a "." or "," that follows any other way is part of another Studio's path. The path is compared whole: /srv/studio.json is not /srv/studio.json.other, and a path with an
   // apostrophe, a backslash or spaces is found the way the skill quoted it.
   const messageOf = (/** @type {string} */ spec) => {
     const m = /^message: (.*)$/m.exec(spec);
@@ -472,7 +473,7 @@ export function pressDuties({ readRoster, rig = rigCli(), skill = skillCli(), cf
     const msg = messageOf(String(x.specYaml ?? "")), words = [shellWord(configFile), `'${configFile}'`];
     for (let i = msg.indexOf("--config "); i >= 0; i = msg.indexOf("--config ", i + 1)) {
       const rest = msg.slice(i + 9);
-      if (words.some((w) => rest.startsWith(w) && /^[.,]?(\s|$)/.test(rest.slice(w.length)))) return true;
+      if (words.some((w) => rest.startsWith(w) && /^(?:$|\.$|, (?:write|then) | gives )/.test(rest.slice(w.length)))) return true;
     }
     return false;
   };
@@ -481,6 +482,7 @@ export function pressDuties({ readRoster, rig = rigCli(), skill = skillCli(), cf
   async function retire() {
     const jobs = await duties();
     if (!jobs) { note("watchdog", "unread", "the watchdog list couldn't be read, so no reminder was stopped; trying again at the next check"); return; }
+    note("watchdog", "read", "");
     const left = [];
     for (const j of jobs.filter((x) => ours(x) && (mineHere(x) || !x.specYaml.includes("--config ")))) {
       const r = await rig(["watchdog", "stop", String(j.jobId), "--reason", "the Press was turned off (press.enabled false)"], { env: envAs(REGISTRAR, env) });

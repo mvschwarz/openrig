@@ -662,3 +662,28 @@ test("off: after a refused stop and a good retry, status() no longer says the re
   assert.equal(w.active().length, 0);
   assert.equal("off" in d.status(), false);
 });
+
+// The journal's sentence is "<cmd> --config <path> gives your notes; ..., then <S> write journal <page> --config <path>." (digests.mjs reminder()):
+// a "." or "," right after the path belongs to another Studio's path, never to the sentence, except the final "." and ", write" / ", then".
+const journalFor = (jobId, path) => ({ ...forConfig(jobId, path),
+  specYaml: `policy: periodic-reminder\nmessage: ${JSON.stringify(`Write today's ops journal in the Press (digests skill): node ${SKILL} draft journal ops --config ${shellWord(path)} gives your notes; write the page, then node ${SKILL} write journal <your page> --config ${shellWord(path)}.`)}\n` });
+for (const [name, other] of [["ending in a period", "/srv/studio.json."], ["ending in a comma", "/srv/studio.json,"]]) {
+  for (const [kind, make_] of [["journal", journalFor], ["post", forConfig]]) {
+    test(`off keeps another Studio's ${kind} reminder whose config path is ${name}`, async () => {
+      const w = world({ jobs: [make_("wd-mine", "/srv/studio.json"), make_("wd-other", other)] });
+      await make(w, { cfg: OFF, configFile: "/srv/studio.json" }).d.check();
+      assert.deepEqual(w.active().map((j) => j.jobId), ["wd-other"]);
+    });
+  }
+}
+
+test("off: after an unreadable watchdog list and a good retry, status() no longer says the watchdog is unread", async () => {
+  const w = world({ jobs: [reminder("wd-1", REGISTRAR)], listFails: 1 });
+  const { d } = make(w, { cfg: OFF });
+  await d.check();
+  assert.equal(d.status().watchdog?.state, "unread");
+  assert.equal(w.active().length, 1);
+  await d.check();
+  assert.equal(w.active().length, 0);
+  assert.notEqual(d.status().watchdog?.state, "unread");
+});
