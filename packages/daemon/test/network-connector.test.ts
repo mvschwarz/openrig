@@ -4302,15 +4302,25 @@ describe("network connector", () => {
 
     // Where the enrollment's list can't be sent from here, a renamed seat's request still goes, under the address the account
     // still lists, and its words say so; the connector's next pass lists it again.
-    it("a renamed seat whose list can't be sent again here still sends, under the address the account lists, and says so", async () => {
+    it("a renamed seat whose list can't be sent again here still sends, under the address its binding records, and says so", async () => {
       const session = podSeat("dev", "bob");
       const b = enrolled(session, IDS);
       db.prepare("UPDATE nodes SET logical_id = 'dev.carol' WHERE id = ?").run(b.nodeId);
       db.prepare("UPDATE sessions SET session_name = 'dev-carol@lab' WHERE node_id = ?").run(b.nodeId);
       const sent = await send(b.id, "req-unlisted");
       expect(sent.state).toBe("sent");
-      expect(sent.message).toContain(`Its seat was renamed to dev-carol@lab, but its enrollment's list couldn't be sent again first`);
+      expect(sent.message).toContain(`Its seat was renamed to dev-carol@lab, and listing it again under that name couldn't be confirmed (this daemon can't send its enrollment's list from here); this binding still records ${b.hubSeat}.`);
       expect(db.prepare("SELECT hub_seat FROM network_requests WHERE local_qitem_id = 'req-unlisted'").get()).toEqual({ hub_seat: b.hubSeat });
+      // A retry of the same request sends nothing, and the note says nothing of a send: that's the result's own words. Here
+      // the account's list fails outright. Red before: the note said "this went out as …" on a retry that sent nothing.
+      const creates = hub.creates;
+      const failing = { resync: vi.fn(async (): Promise<{ resynced: string[]; problems: string[] }> => { throw new Error("the account didn't answer"); }) };
+      const retried = await originateNetworkRequest({ ...deps, installations: failing }, bindings.get(b.id)!, { peer: PEER, requestId: "req-unlisted", body: "Review the release notes" });
+      expect(failing.resync).toHaveBeenCalledTimes(1);
+      expect(hub.creates).toBe(creates);
+      expect(retried.message).toContain(`was already sent to ${PEER}`);
+      expect(retried.message).toContain("listing it again under that name couldn't be confirmed (the account didn't answer)");
+      expect(retried.message).not.toMatch(/went out as|next pass/);
     });
 
     // A pass's answers belong to the credential it read its token under. A reconnect while the pass learns its binding's ids

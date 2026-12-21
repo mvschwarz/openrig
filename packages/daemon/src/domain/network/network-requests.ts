@@ -503,8 +503,9 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
     const named = networkLocalOf(deps.db, binding.nodeId);
     if (!named.ok) throw new NetworkBindingError("held", named.message, 409);
     // A seat renamed since its enrollment last listed it is listed again first, through the resync the connector's pass runs,
-    // so its address moves on the same connection before this request goes out under it. When that list can't be sent from
-    // here, the request still goes, under the address the account lists, and its words say so.
+    // so its address moves on the same connection before this request goes out under it. When that can't be confirmed, the
+    // request goes on as it would have, and its words add the rename, that the new listing wasn't confirmed, and the address
+    // the binding still records. They say nothing of a send: whether this call sent anything is the result's own words.
     if (named.local !== binding.participantName) {
       const listed = deps.installations
         ? await deps.installations.resync(deps.bindings, binding.installationId)
@@ -513,7 +514,7 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
       binding = deps.bindings.get(binding.id) ?? binding;
       token = usableToken(deps, binding);
       if (binding.participantName !== named.local) {
-        relisted = ` Its seat was renamed to ${named.local}, but its enrollment's list couldn't be sent again first (${listed.problems.join("; ") || "no answer for it"}), so this went out as ${binding.hubSeat}; the connector's next pass lists it again.`;
+        relisted = ` Its seat was renamed to ${named.local}, and listing it again under that name couldn't be confirmed (${listed.problems.join("; ") || "no answer for it"}); this binding still records ${binding.hubSeat}.`;
       }
     }
   }
