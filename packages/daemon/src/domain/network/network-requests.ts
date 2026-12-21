@@ -722,11 +722,17 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
     if (existing.settled_at) {
       return reply(existing, "unknown", `${requestId} was settled (${existing.outcome}) before the hub confirmed hub item ${hubId}, so nothing more is read for it. ${existing.last_error ?? ""}`.trim());
     }
-    // Recorded, and not confirmed on the hub: whether the hub has it is unknown, and it waits while the seat is held.
+    // Recorded, and not confirmed on the hub: whether the hub has it is unknown, and it waits while the seat is held. One recorded
+    // before requests were pinned is only ever read by its saved id, never created (legacyRead), and one already held that way
+    // stays held whatever the seat's name, so each gets its own words, not the create.
     if (held) {
-      return reply(existing, "unknown", `${requestId} is recorded here, and whether the hub has hub item ${hubId} is unknown. It isn't sent or read `
-        + `while this seat is held: ${held.message} Once it's renamed, the connector's next pass checks hub item ${hubId} and creates it under `
-        + `the same id if it's missing. Retry only with the same --id.`);
+      return reply(existing, "unknown", !isLegacy(existing)
+        ? `${requestId} is recorded here, and whether the hub has hub item ${hubId} is unknown. It isn't sent or read `
+          + `while this seat is held: ${held.message} Once it's renamed, the connector's next pass checks hub item ${hubId} and creates it under `
+          + `the same id if it's missing. Retry only with the same --id.`
+        : isLegacyHeld(existing)
+          ? `${legacyHeld(existing)} A new request from this seat is refused until it's renamed: ${held.message}`
+          : `${requestId} isn't read while this seat is held: ${held.message} ${LEGACY_UNKNOWN}`);
     }
   }
   const receipt = deps.db.prepare("SELECT * FROM network_requests WHERE local_qitem_id = ?").get(requestId) as RequestRow;

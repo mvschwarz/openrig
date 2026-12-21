@@ -4562,6 +4562,37 @@ describe("network connector", () => {
       expect(repo.listTransitions("req-legacy").filter((t) => t.transitionNote === heldWords(b.id, "req-legacy"))).toHaveLength(1);
     });
 
+    // A held seat's same-id retry of a request recorded before requests were pinned: such a request is only ever read by its
+    // saved id, never created, so the retry isn't promised a create after the rename. Unconfirmed, it says it isn't read while
+    // the seat is held and is checked again by the same id; already held as unsendable, it keeps those held words. Neither
+    // reaches the hub. Red before: both said the connector's next pass creates it.
+    it("a held seat's same-id retry of a request recorded before 0.8.2 gets that request's own words, never a create promise", async () => {
+      const session = podSeat("dev", "bob");
+      const b = enrolled(session, IDS);
+      const record = (requestId: string, lastError: string | null) => db.prepare(`INSERT INTO network_requests (local_qitem_id, binding_id,
+        node_id, connection_id, hub_url, hub_seat, peer, hub_qitem_id, body_sha256, created_at, last_error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(requestId, b.id, b.nodeId, b.connectionId, b.hubUrl, b.hubSeat, LEGACY_PEER, `qitem-netout-${requestId}`,
+          createHash("sha256").update("Review the release notes").digest("hex"), new Date().toISOString(), lastError);
+      record("req-old", null);
+      record("req-old-held", heldNoted(b.id, "req-old-held"));
+      // The owner renames the seat out of the network's rule: it's held.
+      db.prepare("UPDATE nodes SET logical_id = 'dev.research-helper' WHERE id = ?").run(b.nodeId);
+      db.prepare("UPDATE sessions SET session_name = 'dev-research-helper@lab' WHERE node_id = ?").run(b.nodeId);
+      const hold = "dev-research-helper@lab can't join the network: its member 'research-helper' has a dash.";
+      const tokens = hub.tokens.length;
+      const unconfirmed = await send(b.id, "req-old", LEGACY_PEER);
+      expect(unconfirmed.state).toBe("unknown");
+      expect(unconfirmed.message).toContain(`req-old isn't read while this seat is held: ${hold}`);
+      expect(unconfirmed.message).toContain(LEGACY_UNKNOWN);
+      const kept = await send(b.id, "req-old-held", LEGACY_PEER);
+      expect(kept.state).toBe("unknown");
+      expect(kept.message.startsWith(heldWords(b.id, "req-old-held"))).toBe(true);
+      expect(kept.message).toContain(`A new request from this seat is refused until it's renamed: ${hold}`);
+      for (const retried of [unconfirmed, kept]) expect(retried.message).not.toMatch(/creates it|next pass/);
+      expect(hub.tokens.length).toBe(tokens);
+      expect(hub.creates).toBe(0);
+    });
+
     // The held words' command under the request's own id, with a current recipient's address, is refused as another request
     // and the request stays held; only a new id sends, as a separate request. Whether the original id should resume is a
     // contract question, not changed here.
