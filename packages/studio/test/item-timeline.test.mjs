@@ -129,6 +129,11 @@ test("contentErasedAt marks the row erased and keeps its surviving steps", async
   assert.ok(b.timeline.some((e) => e.kind === "step" && e.row === C), "the surviving state and time records stay");
 });
 
+test("an erased item with no chain references still marks its gap", async () => {
+  const b = await item(row(C, { contentErasedAt: "2026-11-26T00:00:00Z" }), {}, {});
+  assert.deepEqual(b.timeline.map((e) => [e.kind, e.id, e.gap]), [["gap", C, "erased"]], "the section says the content is erased rather than hiding");
+});
+
 test("an ancestor whose content was erased is a gap at its place in the chain", async () => {
   const b = await item(row(C, { chainOfRecord: [A] }), { [A]: row(A, { contentErasedAt: "2026-11-26T00:00:00Z" }) }, { [C]: [step("2026-11-25T03:00:00Z", "done")] });
   assert.deepEqual(b.timeline.filter((e) => e.kind === "gap").map((e) => [e.id, e.gap]), [[A, "erased"]]);

@@ -1532,6 +1532,8 @@ export async function handle(req, res, args) {
       for (const x of reads) place(x.id); // a row reached only through a loop still gets a place
       chainIds = [...chainIds.filter((id) => id !== arg), arg];
       const byId = new Map(reads.map((x) => [x.id, x]));
+      // Which rows are network requests: their relayed steps never name Core's relay as the doer (historyRuns suppresses the same).
+      const netRows = new Set(reads.filter((x) => x.row && c.item(x.row)?.network).map((x) => x.id));
       // Row labels go through the shared formatter: external person IDs become display names, hub addresses are redacted.
       const labels = new Map(reads.map((x) => { const s = displaySummary(x.row ?? {}, c.who); return [x.id, typeof s === "string" && s.trim() ? s.trim().slice(0, 80) : null]; }));
       const all = reads.flatMap((x) => (x.trans ?? []).map((t) => ({ ...t, ord: chainIds.indexOf(x.id) })));
@@ -1543,7 +1545,7 @@ export async function handle(req, res, args) {
       timelineOrderFuzzy = kept.some((t, i) => disp(t) === "" || (i > 0 && disp(t) === disp(kept[i - 1])))
         || new Set(kept.map((t) => (typeof t.importedFrom?.hostId === "string" ? t.importedFrom.hostId : ""))).size > 1;
       const stepOf = (t) => ({ kind: "step", row: chainIds[t.ord], rowLabel: labels.get(chainIds[t.ord]) ?? null, at: t.ts ?? t.at ?? null,
-        state: t.state ?? null, by: t.actorSession ?? null, actor: classify(t.actorSession, c.who), provenance: t.identityProvenance ?? null,
+        state: t.state ?? null, by: t.actorSession ?? null, actor: classify(t.actorSession, c.who), provenance: t.identityProvenance ?? null, net: netRows.has(chainIds[t.ord]),
         note: typeof t.transitionNote === "string" ? t.transitionNote.slice(0, 300) : null });
       // another host's row names its origin, never fetched, never linked; an unread row says why
       const markers = chainIds.flatMap((id, ord) => { const rem = remoteOf(id), x = byId.get(id);
@@ -1553,6 +1555,8 @@ export async function handle(req, res, args) {
       for (const t of kept) { while (mi < markers.length && markers[mi].ord < t.ord) timeline.push(markers[mi++].m); timeline.push(stepOf(t)); }
       while (mi < markers.length) timeline.push(markers[mi++].m);
     }
+    // An erased item with no chain references still marks its gap, so the page says the content is erased instead of hiding the section.
+    if (wantTimeline && !timeline && one.body.contentErasedAt) timeline = [{ kind: "gap", id: arg, gap: "erased" }];
     // replyTo: which earlier item's Slack thread this item's updates post into. Related, never a chain step.
     let related = [];
     const replyTo = typeof one.body.replyTo === "string" && ID.test(one.body.replyTo) && !chainIds.includes(one.body.replyTo) ? one.body.replyTo : null;
