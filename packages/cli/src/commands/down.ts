@@ -1,4 +1,5 @@
 import { Command } from "commander";
+import { SEAT_SCOPE_STOP_TIMEOUT_MS } from "@openrig/daemon/seat-scope-stop";
 import { resolveEffectiveHost } from "../host-selection.js";
 import { DaemonClient } from "../client.js";
 import { getDaemonStatus, getDaemonUrl, type LifecycleDeps , daemonStatusGuard} from "../daemon-lifecycle.js";
@@ -148,6 +149,8 @@ async function showAgentsBeforeDown(rigId: string, readInventory: () => Promise<
 }
 
 const LONG_RUNNING_TIMEOUT_MS = 45_000;
+// Scope waits run concurrently, after the existing teardown window.
+const STOP_SCOPES_TIMEOUT_MS = LONG_RUNNING_TIMEOUT_MS + SEAT_SCOPE_STOP_TIMEOUT_MS;
 
 /**
  * `rig down <rig>` - tear down a rig by name or id.
@@ -215,7 +218,7 @@ the command warns and exits without stopping; re-run with --yes to confirm expli
           return identity.ok ? identity.data : undefined;
         });
         if (warning === false) return;
-        const result = await runRemoteHttpOp(opts.host, "POST", `/api/down`, { rigId: rigIdResult.rigId, delete: opts.delete, force: opts.force, snapshot: opts.snapshot, ...(opts.stopScopes ? { stopScopes: true } : {}) }, deps, { ...opts, ...(opts.stopScopes ? { timeoutMs: 150_000 } : {}) });
+        const result = await runRemoteHttpOp(opts.host, "POST", `/api/down`, { rigId: rigIdResult.rigId, delete: opts.delete, force: opts.force, snapshot: opts.snapshot, ...(opts.stopScopes ? { stopScopes: true } : {}) }, deps, { ...opts, ...(opts.stopScopes ? { timeoutMs: STOP_SCOPES_TIMEOUT_MS } : {}) });
         if (result.ok && opts.stopScopes) result.data = requireScopeStopReport((result.data ?? {}) as Partial<TeardownResult>);
         if (opts.json) {
           console.log(JSON.stringify(warning ? { ...result, warning } : result));
@@ -296,7 +299,7 @@ the command warns and exits without stopping; re-run with --yes to confirm expli
         force: opts.force ?? false,
         snapshot: opts.snapshot ?? false,
         ...(opts.stopScopes ? { stopScopes: true } : {}),
-      }, { timeoutMs: opts.stopScopes ? 150_000 : LONG_RUNNING_TIMEOUT_MS });
+      }, { timeoutMs: opts.stopScopes ? STOP_SCOPES_TIMEOUT_MS : LONG_RUNNING_TIMEOUT_MS });
       if (res.status < 400 && opts.stopScopes) res.data = requireScopeStopReport(res.data as TeardownResult);
 
       if (opts.json) {

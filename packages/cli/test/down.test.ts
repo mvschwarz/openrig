@@ -317,6 +317,14 @@ describe("Down CLI", () => {
     expect(exitCode).toBeUndefined();
     expect(logs.join("\n")).toContain("No running process");
   });
+  it("allows the existing teardown window plus concurrent scope cleanup", async () => {
+    responseOverride = { status: 200, body: { rigId: "rig-1", sessionsKilled: 0, errors: [], scopeStops: [] } };
+    const post = vi.spyOn(DaemonClient.prototype, "post");
+    try {
+      await captureLogs(() => makeCmd().parseAsync(["down", "rig-1", "--stop-scopes", "--json"], { from: "user" }).then(() => {}));
+      expect(post).toHaveBeenCalledWith("/api/down", expect.objectContaining({ stopScopes: true }), { timeoutMs: 165_000 });
+    } finally { post.mockRestore(); }
+  });
 
   it("down success prints summary and exits 0", async () => {
     responseOverride = null;
@@ -360,7 +368,7 @@ describe("Down CLI", () => {
         keptSkills: [file],
       },
     };
-    const { logs } = await captureLogs(() => makeCmd().parseAsync(["node", "rig", "down", "rig-1"]));
+    const { logs } = await captureLogs(() => makeCmd().parseAsync(["node", "rig", "down", "rig-1"]).then(() => {}));
     expect(logs).toContain("Kept 1 team skill file(s) in the seats' own storage (edited, not recorded as OpenRig's, or a saved copy whose source has changed or can't be read):");
     expect(logs).toContain(`  ${file}`);
   });

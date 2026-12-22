@@ -35,6 +35,7 @@ import { QueueRepository } from "../src/domain/queue-repository.js";
 import { setDaemonTmuxServer } from "../src/adapters/tmux-server.js";
 import { Pane, bash, claude, claudePane, codexPane, timing as exitTiming } from "./fixtures/runtime-exit-pane.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { verifyClaudePaneRuntime } from "../src/domain/native-process-lineage.js";
 
 
 function mockTmux(killResult?: { ok: boolean; code?: string; message?: string }): TmuxAdapter {
@@ -1931,7 +1932,7 @@ describe.skipIf(process.platform === "win32")("rig down leaves a terminal it can
       tmuxAdapter: adapter, snapshotCapture: mockSnapshotCapture(db), releaseClaimedSession }).teardown(rig.id, { snapshot: false, ...opts });
     const alive = (name: string) => tmux("has-session", "-t", `=${name}`).then(() => true, () => false);
     const close = async () => { await tmux("kill-server").catch(() => {}); db.close(); fs.rmSync(home, { recursive: true, force: true }); };
-    return { tmux, home, node, bind, claim, teardown, alive, close, sessionRegistry, db };
+    return { tmux, home, node, bind, claim, teardown, alive, close, sessionRegistry, db, adapter };
   }
 
   // What's left after a refusal: the session row still running and its binding intact, so nothing reads as stopped.
@@ -2144,11 +2145,21 @@ describe.skipIf(process.platform === "win32")("rig down leaves a terminal it can
     const signalled: string[] = [];
     let replaced = false;
     let agent = "";
+    async function waitForAgent(): Promise<void> {
+      const pane = await h.tmux("display-message", "-p", "-t", `=${NAME}:`, "#{pane_id}");
+      const deadline = Date.now() + 5_000;
+      while (!await verifyClaudePaneRuntime({ target: pane, tmux: h.adapter })) {
+        if (Date.now() >= deadline) throw new Error("Fixture agent was not recognised");
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+    }
     const h = await harness(async (argv, tmux) => {
       if (replaced || !argv.includes("show-environment")) return;
       replaced = true;
       await tmux("kill-server");
-      await tmux("new-session", "-d", "-s", NAME, `exec ${shellQuote(agent)} -e ${shellQuote("setTimeout(() => {}, 301000)")}`);
+      await tmux("new-session", "-d", "-s", NAME, `exec ${shellQuote(agent)} -e ${shellQuote("process.title='claude'; setTimeout(() => {}, 301000)")}`);
+      // Establish the runtime the exit path should recognise before it refuses the changed terminal.
+      await waitForAgent();
     }, async (command) => {
       signalled.push(command);
       return (await exec("/bin/sh", ["-c", command], { timeout: 5000 })).stdout;
@@ -2158,8 +2169,9 @@ describe.skipIf(process.platform === "win32")("rig down leaves a terminal it can
       agent = path.join(h.home, "claude");
       fs.copyFileSync(fs.realpathSync(process.execPath), agent);
       fs.chmodSync(agent, 0o755);
-      await h.tmux("new-session", "-d", "-s", NAME, "-e", `OPENRIG_NODE_ID=${h.node.id}`, `${shellQuote(agent)} -e ${shellQuote("setTimeout(() => {}, 300000)")}`);
+      await h.tmux("new-session", "-d", "-s", NAME, "-e", `OPENRIG_NODE_ID=${h.node.id}`, `${shellQuote(agent)} -e ${shellQuote("process.title='claude'; setTimeout(() => {}, 300000)")}`);
       await h.bind();
+      await waitForAgent();
       const result = await h.teardown();
       expect(replaced).toBe(true);
       expect(signalled).toEqual([]);

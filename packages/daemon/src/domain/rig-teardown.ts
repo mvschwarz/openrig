@@ -258,6 +258,7 @@ export class RigTeardownOrchestrator {
     let killFailures = 0;
     const external = new Set<string>();
     const toRelease: LatestNodeSession[] = [];
+    const scopeStops: Array<() => Promise<{ session: string; report: SeatScopeStopReport; sessionStopped: boolean }>> = [];
     for (const session of liveSessions) {
       const disposition = this.downDisposition(session, archived.archived_at !== null);
       // OpenRig neither launches nor stops a seat joined with `rig attach` as an external CLI, and it has no tmux session:
@@ -315,11 +316,14 @@ export class RigTeardownOrchestrator {
         : await this.deps.tmuxAdapter.killSession(session.sessionName);
 
       if (scope) {
-        if (scope.state === "captured" && !provenExit && !rechecked) scope = { state: "unverified", unit: scope.unit,
-          message: `Scope ${scope.unit} left alone: the session stop did not reach its final target check.` };
-        const report = scope.state === "captured" ? await this.deps.tmuxAdapter.stopSeatScope(scope) : scope;
-        (result.scopeStops ??= []).push({ session: session.sessionName, ...report });
-        if (report.state === "failed" || report.state === "unverified") result.errors.push(`Session ${session.sessionName}: ${killResult.ok || absent ? "stopped" : "stop failed"}; ${report.message}`);
+        if (scope.state === "captured" && ((!provenExit && !rechecked) || (!killResult.ok
+          && (killResult.code === "selection_changed" || killResult.code === "guard_target_changed" || killResult.code === "guard_target_unknown")))) {
+          scope = { state: "unverified", unit: scope.unit,
+            message: `Scope ${scope.unit} left alone: the session stop did not confirm its final target check.` };
+        }
+        const selectedScope = scope;
+        scopeStops.push(async () => ({ session: session.sessionName, sessionStopped: killResult.ok || absent,
+          report: selectedScope.state === "captured" ? await this.deps.tmuxAdapter.stopSeatScope(selectedScope) : selectedScope }));
       }
 
       const missingSession = (killResult as { code?: string; message?: string }).code === "session_not_found" &&
@@ -338,6 +342,14 @@ export class RigTeardownOrchestrator {
         // Real kill failure — don't update this node
         result.errors.push(`Kill failed for session '${session.sessionName}': ${(killResult as { message?: string }).message ?? "unknown"}`);
         killFailures++;
+      }
+    }
+    // Each scope follows its own guarded terminal stop. Independent systemd waits run together,
+    // so their per-scope deadlines do not add; Promise.all keeps reports in session order.
+    for (const { session, report, sessionStopped } of await Promise.all(scopeStops.map(stop => stop()))) {
+      (result.scopeStops ??= []).push({ session, ...report });
+      if (report.state === "failed" || report.state === "unverified") {
+        result.errors.push(`Session ${session}: ${sessionStopped ? "stopped" : "stop failed"}; ${report.message}`);
       }
     }
     // Stop live sessions before probing historical rows; bookkeeping must not fail down.

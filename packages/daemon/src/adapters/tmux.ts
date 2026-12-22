@@ -1,4 +1,5 @@
 import type { InputReadDiagnostic } from "../domain/input-read-diagnostic.js";
+import { SEAT_SCOPE_STOP_TIMEOUT_MS } from "../seat-scope-stop.js";
 import { isSessionAbsenceError, tmuxDiagnosticStart, tmuxReportedError } from "./tmux-diagnostics.js";
 import { DeliveryGuardError, type SeatDeliveryGuard } from "../domain/seat-delivery-guard.js";
 import { writeFile as fsWriteFile, unlink as fsUnlink, readFile as fsReadFile, mkdir as fsMkdir } from "node:fs/promises";
@@ -1363,7 +1364,7 @@ export class TmuxAdapter {
     try {
       // Scoped launches have random unit names: this captured unit cannot name a newer launch of the seat.
       await this.exec(posixJoinArgv([...seatScopeBusEnv(scope.runtimeDir), "LC_ALL=C", systemctl, "--user", "stop", "--", unit]),
-        { timeoutMs: 120_000 });
+        { timeoutMs: SEAT_SCOPE_STOP_TIMEOUT_MS });
       return { state: "stopped", unit, message: `Scope ${unit} stopped.` };
     } catch (error) {
       if (execStderrText(error).trim() === `Failed to stop ${unit}: Unit ${unit} not loaded.`) {

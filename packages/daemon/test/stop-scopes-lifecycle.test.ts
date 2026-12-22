@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TmuxAdapter, type TmuxResult } from "../src/adapters/tmux.js";
 import { SeatLifecycleService } from "../src/domain/seat-lifecycle-service.js";
 import { RigTeardownOrchestrator } from "../src/domain/rig-teardown.js";
@@ -14,7 +14,17 @@ import { Pane, claude, T, timing } from "./fixtures/runtime-exit-pane.js";
 
 const UNIT = "openrig-seat-a_scope-fixture-1234abcd.scope";
 const closes: Array<() => void> = [];
-afterEach(() => { closes.splice(0).forEach(close => close()); vi.restoreAllMocks(); });
+const nativePlatform = process.platform;
+beforeEach(() => {
+  Object.defineProperty(process, "platform", { value: "linux" });
+  vi.stubEnv("XDG_RUNTIME_DIR", "/fixture/runtime");
+});
+afterEach(() => {
+  closes.splice(0).forEach(close => close());
+  Object.defineProperty(process, "platform", { value: nativePlatform });
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+});
 
 function fixture(runtime = "stub", ready = true) {
   const db = createAllMigrationsTestDb();
@@ -108,6 +118,93 @@ describe("opt-in scope cleanup at stop boundaries", () => {
     expect(await f.seat.stopSeat({ seatRef: f.session.sessionName, reason: "test", stopScopes: true }))
       .toMatchObject({ ok: false, code: "scope_stop_failed", scopeStop: { state: "unverified", unit: UNIT } });
     expect(f.effects).toEqual(["session stopped"]);
+  });
+  for (const checked of [false, true]) it.each(["guard_target_changed", "guard_target_unknown", "selection_changed"] as const)(
+    `leaves the captured scope alone after the final %s refusal (checked=${checked})`, async code => {
+      const f = fixture();
+      const guard = new SeatDeliveryGuard(f.db, target => resolveGuardTarget(f.db, target));
+      guard.recoverActivation(); f.adapter.deliveryGuard = guard;
+      const precondition = f.seat.stopPrecondition(f.session.sessionName);
+      if (!("expected" in precondition)) throw new Error(JSON.stringify(precondition));
+      f.kill.mockImplementation(async (_name, before) => {
+        await before?.();
+        return { ok: false, code, message: "Final target check refused the effect.", stopPhase: "detach_attempted" };
+      });
+      expect(await f.seat.stopSeat({ seatRef: f.session.sessionName, reason: "test", stopScopes: true,
+        ...(checked ? { expected: precondition.expected } : {}) }))
+        .toMatchObject({ ok: false, scopeStop: { state: "unverified", unit: UNIT } });
+      expect(f.effects).toEqual([]);
+    });
+  it.each(["guard_target_changed", "guard_target_unknown", "selection_changed"] as const)(
+    "down leaves the scope alone after the final %s refusal", async code => {
+      const f = fixture();
+      f.kill.mockImplementation(async (_name, before) => {
+        await before?.();
+        return { ok: false, code, message: "Final target check refused the effect.", stopPhase: "detach_attempted" };
+      });
+      const result = await f.down.teardown(f.rig.id, { force: true, stopScopes: true });
+      expect(result).toMatchObject({ sessionsKilled: 0, scopeStops: [{ state: "unverified", unit: UNIT }] });
+      expect(result.errors.length).toBeGreaterThan(0);
+      expect(f.effects).toEqual([]);
+    });
+  it("starts independent scope stops together rather than adding their wait windows", async () => {
+    const f = fixture();
+    const captured = await f.adapter.captureSeatScope("%1", f.node.id);
+    if (captured.state !== "captured") throw new Error(JSON.stringify(captured));
+    const sibling = f.sessionRegistry.registerSession(f.sibling.id, "b@scope-fixture");
+    f.sessionRegistry.updateStatus(sibling.id, "running");
+    f.sessionRegistry.updateStartupStatus(sibling.id, "ready");
+    f.sessionRegistry.updateBinding(f.sibling.id, { attachmentType: "tmux", tmuxSession: sibling.sessionName, tmuxPane: "%2" });
+    vi.spyOn(f.adapter, "captureSeatScope").mockImplementation(async (pane, nodeId) => ({ ...captured, pane, nodeId,
+      unit: nodeId === f.node.id ? UNIT : "openrig-seat-b_scope-fixture-1234abcd.scope" }));
+    vi.spyOn(f.adapter, "checkSeatScope").mockResolvedValue(true);
+    vi.mocked(f.adapter.probeSession).mockResolvedValue({ state: "present" });
+    const started: string[] = [];
+    let release!: () => void;
+    let firstStarted!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const first = new Promise<void>(resolve => { firstStarted = resolve; });
+    vi.spyOn(f.adapter, "stopSeatScope").mockImplementation(async scope => {
+      started.push(scope.unit); firstStarted();
+      await gate;
+      return { state: "stopped", unit: scope.unit, message: "fixture scope stopped" };
+    });
+    const stopping = f.down.teardown(f.rig.id, { force: true, stopScopes: true });
+    try {
+      await first;
+      expect(started).toHaveLength(2);
+    } finally {
+      release();
+      const result = await stopping;
+      expect(result.scopeStops).toHaveLength(2);
+      expect(result.errors).toEqual([]);
+    }
+  });
+  it("down retains scope cleanup after an ordinary session-stop failure", async () => {
+    const f = fixture();
+    f.kill.mockImplementation(async (_name, before) => {
+      await before?.(); return { ok: false, code: "unknown", message: "ordinary session failure" };
+    });
+    const result = await f.down.teardown(f.rig.id, { force: true, stopScopes: true });
+    expect(result).toMatchObject({ sessionsKilled: 0, scopeStops: [{ state: "stopped", unit: UNIT }] });
+    expect(result.errors).toHaveLength(1);
+    expect(f.effects).toHaveLength(1);
+    expect(f.effects[0]).toContain(UNIT);
+  });
+  it("down leaves even a proven native-exit capture alone after a final target refusal", async () => {
+    const f = fixture("claude-code");
+    const pane = new Pane([{ ...claude(), ppid: 1 }], 200);
+    pane.session = f.session.sessionName;
+    Object.assign(f.adapter, pane.tmux());
+    vi.spyOn(f.adapter, "getSessionEnv").mockResolvedValue(f.node.id);
+    vi.spyOn(f.adapter, "killSession").mockImplementation(async (_name, before): Promise<TmuxResult> => {
+      await before?.(); return { ok: false, code: "guard_target_changed", message: "Final terminal changed", stopPhase: "detach_attempted" };
+    });
+    const result = await new RigTeardownOrchestrator({ ...f, tmuxAdapter: f.adapter, listProcesses: pane.list, runtimeExitTiming: timing })
+      .teardown(f.rig.id, { stopScopes: true });
+    expect(result.runtimeExits?.[0]).toMatchObject({ path: "graceful" });
+    expect(result.scopeStops?.[0]).toMatchObject({ state: "unverified", unit: UNIT });
+    expect(f.effects).toEqual([]);
   });
   it.each(["session", "scope"])("reports partial failure of the %s separately", async failure => {
     const f = fixture();

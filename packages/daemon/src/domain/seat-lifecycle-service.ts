@@ -2972,8 +2972,10 @@ export class SeatLifecycleService {
           scope = { state: "unverified", unit: scope.unit, message: `Scope ${scope.unit} left alone: the process or terminal changed before the session stop.` };
         }
       } : undefined);
-    if (scope.state === "captured" && !rechecked) scope = { state: "unverified", unit: scope.unit,
-      message: `Scope ${scope.unit} left alone: the session stop did not reach its final target check.` };
+    if (scope.state === "captured" && (!rechecked || (!result.ok && result.code === "selection_changed"))) {
+      scope = { state: "unverified", unit: scope.unit,
+        message: `Scope ${scope.unit} left alone: the session stop did not confirm its final target check.` };
+    }
     if (scope.state === "captured" && !result.ok && recordStopIntent) {
       // A no-effect session failure puts its request back. Scope cleanup is a new stop effect: record its intent first,
       // leaving it pending until the terminal's absence is confirmed rather than allowing keep-alive to undo the stop.
@@ -3048,12 +3050,13 @@ export class SeatLifecycleService {
     // not undone, so keep-alive leaves it down as the person asked.
     const goneBeforeKill = !kill.ok && kill.code === "session_not_found" && recordStopIntent && request !== null
       && this.holdsKeepAliveSeatDown(resolved.nodeId, session);
+    if (!kill.ok && (kill.code === "selection_changed" || kill.code === "guard_target_changed" || kill.code === "guard_target_unknown")) {
+      const partialEffect = kill.stopPhase !== undefined && kill.stopPhase !== "none";
+      const kept = !partialEffect && !undoRequest();
+      return { ok: false, code: "selection_changed", message: `${kill.message}${kept ? keptNote : ""}`, partialEffect, stopPhase: kill.stopPhase };
+    }
     if (checked && !kill.ok && !goneBeforeKill) {
       const partialEffect = kill.stopPhase !== undefined && kill.stopPhase !== "none";
-      if (kill.code === "selection_changed" || kill.code === "guard_target_changed" || kill.code === "guard_target_unknown") {
-        const kept = !partialEffect && !undoRequest();
-        return { ok: false, code: "selection_changed", message: `${kill.message}${kept ? keptNote : ""}`, partialEffect, stopPhase: kill.stopPhase };
-      }
       // A seat pool's own stop that found the session already gone before any effect had no effect either: its request
       // goes back too. The absence is reported as `tmux_probe_failed` on purpose, not as a confirmed absence: tmux's
       // "no server running" also reads as session_not_found here, and the pool's next evaluation confirms the absence

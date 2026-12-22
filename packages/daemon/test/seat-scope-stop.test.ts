@@ -1,13 +1,22 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 
 const UNIT = "openrig-seat-worker_demo-1234abcd.scope";
 const stat = (start: string) => `42 (a process) S ${Array(18).fill("0").join(" ")} ${start} 0`;
+const nativePlatform = process.platform;
+beforeEach(() => {
+  Object.defineProperty(process, "platform", { value: "linux" });
+  vi.stubEnv("XDG_RUNTIME_DIR", "/fixture/runtime");
+});
+afterEach(() => {
+  Object.defineProperty(process, "platform", { value: nativePlatform });
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+});
 function fixture() {
   const commands: string[] = [];
   const adapter = new TmuxAdapter(async command => { commands.push(command); return ""; });
   adapter.resolveExecutable = () => "/usr/bin/systemctl";
-  adapter.launchEnvironment = () => ({ inheritTmuxEnvironment: false, env: {}, runtimeDir: "/run/user/1000" });
   vi.spyOn(adapter, "paneTerminal").mockResolvedValue({ sessionName: "worker@demo", sessionId: "$1", server: { pid: "5", start: "6" } });
   vi.spyOn(adapter, "getSessionEnv").mockResolvedValue("node-a");
   vi.spyOn(adapter, "getPanePid").mockResolvedValue(42);

@@ -1811,6 +1811,9 @@ members:
   this flag succeeds when the session is already gone. Scope names are not saved with launches: after an earlier agent
   exit or failed scope cleanup, a later stop cannot rediscover the old unit. A failed captured-unit stop names that unit
   for manual cleanup. A scope stop waits up to two minutes; a timeout is unconfirmed and the unit may still be stopping.
+  A final session-target refusal leaves the captured scope alone, even if an earlier check passed. Whole-rig cleanup
+  starts independent scope stops together after the guarded session stops, so their wait windows do not add. Both
+  local and remote CLI requests allow that scope window in addition to the existing teardown window.
   A CLI talking to a daemon that does not report scope cleanup exits unsuccessfully, preserving its session result.
   Status reads only the running pane and does not show those old scopes.
 - **Values:** `tasks_max` takes any count from 1 (systemd's own minimum) to 4194304 (the kernel's `PID_MAX_LIMIT`). No

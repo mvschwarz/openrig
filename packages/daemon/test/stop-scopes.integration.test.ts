@@ -40,7 +40,7 @@ function live(pid: number): boolean {
   try { return !/^\d+ \(.*\) Z /.test(readFileSync(`/proc/${pid}/stat`, "utf8")); } catch { return false; }
 }
 
-describe.each(["seat", "graceful down", "unrecognised down", "respawned down"])("real stop-scopes effect (%s)", mode => {
+describe.each(["seat", "graceful down", "unrecognised down", "respawned down", "parallel down"])("real stop-scopes effect (%s)", mode => {
   it("ends a detached child, keeps the control scope alive and accepts not-loaded", async ctx => {
     const skip = (reason: string): never => { process.stderr.write(`${reason}\n`); return ctx.skip(reason); };
     if (process.platform !== "linux") skip("NOT RUN: Linux systemd scope test");
@@ -86,8 +86,8 @@ describe.each(["seat", "graceful down", "unrecognised down", "respawned down"])(
       const title = mode === "unrecognised down" ? "fixture-worker" : "claude";
       copyFileSync(realpathSync(process.execPath), agent);
       chmodSync(agent, 0o755);
-      const make = async (name: string) => {
-        const rig = rigRepo.createRig(`scope-${name}`);
+      const make = async (name: string, existingRig?: { id: string }) => {
+        const rig = existingRig ?? rigRepo.createRig(`scope-${name}`);
         const node = rigRepo.addNode(rig.id, name, { runtime: "claude-code", cwd: root });
         const sessionName = `${name}@scope-${name}`;
         const childFile = join(root, `${name}-child`);
@@ -144,6 +144,7 @@ describe.each(["seat", "graceful down", "unrecognised down", "respawned down"])(
         return { rig, node, sessionName, scope, child };
       };
       const target = await make("target"), control = await make("control");
+      const targets = [target, ...(mode === "parallel down" ? [await make("peer", target.rig)] : [])];
       const deps = { db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: adapter, snapshotCapture: snapshots };
       if (mode === "seat") {
         const service = new SeatLifecycleService(deps);
@@ -153,12 +154,14 @@ describe.each(["seat", "graceful down", "unrecognised down", "respawned down"])(
       } else {
         const down = new RigTeardownOrchestrator(deps);
         const result = await down.teardown(target.rig.id, { stopScopes: true });
-        expect(result).toMatchObject({ errors: [], scopeStops: [{ state: "stopped", unit: target.scope.unit }] });
+        expect(result).toMatchObject({ errors: [], scopeStops: expect.arrayContaining(
+          targets.map(seat => expect.objectContaining({ state: "stopped", unit: seat.scope.unit }))) });
+        expect(result.scopeStops).toHaveLength(targets.length);
         expect(result.runtimeExits?.[0]).toMatchObject({ path: mode === "unrecognised down" ? "unverified" : "graceful" });
         if (mode === "unrecognised down") expect(result.runtimeExits?.[0]?.detail).toContain("couldn't be identified");
         expect(await down.teardown(target.rig.id, { stopScopes: true })).toMatchObject({ alreadyStopped: true, errors: [] });
       }
-      await waitFor(async () => !live(target.child) && !live(target.scope.pid) ? true : undefined);
+      for (const seat of targets) await waitFor(async () => !live(seat.child) && !live(seat.scope.pid) ? true : undefined);
       expect(live(control.child)).toBe(true);
       expect(live(control.scope.pid)).toBe(true);
       expect(await adapter.hasSession(control.sessionName)).toBe(true);

@@ -8,6 +8,20 @@ import type { StatusDeps } from "../src/commands/status.js";
 import type { RemoteHostDeps } from "../src/remote-host-ops.js";
 import { downRoutes } from "../../daemon/src/routes/down.js";
 
+const unexpectedLocalLifecycle = (): never => { throw new Error("Remote down must not operate the local daemon"); };
+const remoteLifecycleDeps: StatusDeps["lifecycleDeps"] = {
+  readFile: () => null,
+  spawn: unexpectedLocalLifecycle,
+  fetch: async () => unexpectedLocalLifecycle(),
+  kill: unexpectedLocalLifecycle,
+  writeFile: unexpectedLocalLifecycle,
+  removeFile: unexpectedLocalLifecycle,
+  exists: unexpectedLocalLifecycle,
+  mkdirp: unexpectedLocalLifecycle,
+  openForAppend: unexpectedLocalLifecycle,
+  isProcessAlive: unexpectedLocalLifecycle,
+};
+
 describe("remote down operation outcomes", () => {
   let server: ReturnType<typeof serve>;
   let url: string;
@@ -46,12 +60,31 @@ describe("remote down operation outcomes", () => {
     await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
   });
 
+  it("allows the same combined teardown and scope window on a remote host", async () => {
+    outcome = { rigId: "owned-rig-id", sessionsKilled: 0, errors: [], scopeStops: [] };
+    const deps: StatusDeps & Pick<RemoteHostDeps, "hostRegistryLoader"> = {
+      lifecycleDeps: remoteLifecycleDeps,
+      clientFactory: baseUrl => new DaemonClient(baseUrl),
+      hostRegistryLoader: () => ({ ok: true, registry: { hosts: [{ id: "owned-host", transport: "http", url }] } }),
+    };
+    const post = vi.spyOn(DaemonClient.prototype, "post");
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const previousExitCode = process.exitCode;
+    try {
+      await downCommand(deps).parseAsync(["owned-rig", "--host", "owned-host", "--stop-scopes", "--json"], { from: "user" });
+      expect(post).toHaveBeenCalledWith("/api/down", expect.objectContaining({ stopScopes: true }), expect.objectContaining({ timeoutMs: 165_000 }));
+    } finally {
+      post.mockRestore(); log.mockRestore(); error.mockRestore(); process.exitCode = previousExitCode;
+    }
+  });
+
   it("asks before stopping a resolved caller's rig over --host and preserves the host in the proceed command", async () => {
     vi.stubEnv("OPENRIG_NODE_ID", "caller-node-id");
     vi.stubEnv("OPENRIG_SESSION_NAME", "lead@owned-rig");
     callerRig = "owned-rig-id";
     const deps: StatusDeps & Pick<RemoteHostDeps, "hostRegistryLoader"> = {
-      lifecycleDeps: { readFile: () => null } as StatusDeps["lifecycleDeps"],
+      lifecycleDeps: remoteLifecycleDeps,
       clientFactory: baseUrl => new DaemonClient(baseUrl),
       hostRegistryLoader: () => ({ ok: true, registry: { hosts: [{ id: "owned-host", transport: "http", url }] } }),
     };
@@ -85,7 +118,7 @@ describe("remote down operation outcomes", () => {
     outcome = { rigId: "owned-rig-id", sessionsKilled: 1, errors: [] };
     const ask = vi.fn(async () => false);
     const deps: StatusDeps & Pick<RemoteHostDeps, "hostRegistryLoader"> & { promptYesNo: typeof ask } = {
-      lifecycleDeps: { readFile: () => null } as StatusDeps["lifecycleDeps"],
+      lifecycleDeps: remoteLifecycleDeps,
       clientFactory: baseUrl => new DaemonClient(baseUrl),
       hostRegistryLoader: () => ({ ok: true, registry: { hosts: [{ id: "other-host", transport: "http", url }] } }),
       promptYesNo: ask,
@@ -122,7 +155,7 @@ describe("remote down operation outcomes", () => {
           alreadyStopped: testCase.alreadyStopped, deleted: testCase.deleted,
         };
         const deps: StatusDeps & Pick<RemoteHostDeps, "hostRegistryLoader"> = {
-          lifecycleDeps: { readFile: () => null } as StatusDeps["lifecycleDeps"],
+          lifecycleDeps: remoteLifecycleDeps,
           clientFactory: baseUrl => new DaemonClient(baseUrl),
           hostRegistryLoader: () => ({
             ok: true,
