@@ -637,6 +637,8 @@ for (const [name, mine, other] of [
   ["a path with a backslash", "C:\\srv\\studio.json", "C:\\srv\\studio.json.bak"],
   ["a path with spaces", "/srv/my studio/studio.json", "/srv/my studio/studio.json x"],
   ["a plain path", "/srv/studio-ui.json", "/srv/other.json"],
+  ["a path quoting this one's --config inside it", "/srv/s.json", "/x --config /srv/s.json gives "],
+  ["a path quoting it with an apostrophe", "/srv/s.json", "/o'x --config /srv/s.json, then "],
 ]) {
   test(`off stops this Studio's reminder and not another's: ${name}`, async () => {
     const w = world({ jobs: [forConfig("wd-mine", mine), forConfig("wd-other", other)] });
