@@ -549,6 +549,63 @@ describe("routing dependencies (#5017): report-only", () => {
       expect(report.findings.some((f) => f.code === "top-level" && (f.seats ?? []).includes("dev-worker@team"))).toBe(false);
     });
 
+    // #5129 CodeRabbit F1: the escalation resolver names a delegation parent's session by creation time, the report reads a
+    // seat's session by id. With the two orders inverted they name different sessions, and an owner no seat answers to was
+    // skipped silently, so a stopped parent could look like nothing depended on it.
+    describe("a named owner no seat answers to (the two session orders disagree)", () => {
+      function invertedParent() {
+        const s = store();
+        s.rig("rig-team", "team");
+        // The parent has two sessions: the newer by id was created earlier. The report reads orch-lead-old; the resolver names orch-lead-new.
+        const lead = s.seat("rig-team", "orch.lead", null);
+        const add = (id: string, name: string, createdAt: string) => s.db.prepare(
+          "INSERT INTO sessions (id, node_id, session_name, status, created_at) VALUES (?, ?, ?, 'exited', ?)").run(id, lead, name, createdAt);
+        add("session-9001", "orch-lead-new@team", "2026-12-18T07:00:00.000Z");
+        add("session-9002", "orch-lead-old@team", "2026-12-18T06:00:00.000Z");
+        const worker = s.seat("rig-team", "dev.worker", "running");
+        s.edge("rig-team", lead, worker, "delegates_to");
+        return { s, lead, worker };
+      }
+
+      it("is named unavailable, so the report is partial and no quiet line says nothing depends on the stopped parent", () => {
+        const { s, worker } = invertedParent();
+        expect(resolveEscalationOwnerOfNode(s.db, worker, "dev-worker@team")).toMatchObject({ outcome: "parent", owner: "orch-lead-new@team" });
+        const report = routingDependencies(s.db, { configuredReceiver: unset, now: NOW });
+        expect(report.unavailable).toEqual(["escalation owner of dev-worker@team (orch-lead-new@team) matches no seat's current session"]);
+        expect(report.findings.some((f) => f.code === "escalation-target")).toBe(false);
+        const stopped = report.findings.find((f) => f.code === "stopped")!;
+        expect(stopped.message).toContain("no dependency on them was found in the parts that could be read");
+        expect(stopped.message).not.toContain("nothing here depends on them");
+      });
+
+      it("the delivery resolver is unchanged: it still names the same owner", () => {
+        const { s, worker } = invertedParent();
+        const before = resolveEscalationOwnerOfNode(s.db, worker, "dev-worker@team");
+        routingDependencies(s.db, { configuredReceiver: unset, now: NOW });
+        expect(resolveEscalationOwnerOfNode(s.db, worker, "dev-worker@team")).toEqual(before);
+      });
+
+      it("a valid seat outside the scope names nothing unavailable", () => {
+        const { s, lead } = team();
+        const worker = s.seat("rig-team", "dev.worker", "running");
+        s.edge("rig-team", lead, worker, "delegates_to");
+        s.rig("rig-other", "other");
+        s.seat("rig-other", "dev.other", "running");
+        const report = routingDependencies(s.db, { rigId: "rig-other", configuredReceiver: unset, now: NOW });
+        expect(report.unavailable).toEqual([]);
+      });
+
+      it("the same owner in order is attributed as before, with nothing unavailable", () => {
+        const { s, lead } = team();
+        s.db.prepare("UPDATE sessions SET status = 'exited', intentionally_stopped = 1 WHERE node_id = ?").run(lead);
+        const worker = s.seat("rig-team", "dev.worker", "running");
+        s.edge("rig-team", lead, worker, "delegates_to");
+        const report = routingDependencies(s.db, { configuredReceiver: unset, now: NOW });
+        expect(report.unavailable).toEqual([]);
+        expect(report.findings.some((f) => f.code === "escalation-target" && f.seat === "orch-lead@team")).toBe(true);
+      });
+    });
+
     it("on the host, a running seat whose escalation has no single owner is reported, and top-level seats are one line", () => {
       const { s, lead } = team();
       const second = s.seat("rig-team", "orch.second", "running");

@@ -421,7 +421,15 @@ export function routingDependencies(db: Database.Database, options: RoutingRepor
       if (scopeIds.has(seat.nodeId)) continue;
       const owner = outcomes.get(seat.nodeId);
       if (!owner) continue;
-      const target = owner.outcome === "parent" || owner.outcome === "routed" ? inScopeSeat(owner.owner) : undefined;
+      const named = owner.outcome === "parent" || owner.outcome === "routed";
+      const resolved = named ? resolveSeat(owner.owner) : undefined;
+      // A named owner no seat answers to (the resolver picks a delegation parent's session by creation time, this report a
+      // seat's by id, so the two can name different sessions) is uncertainty, not "nothing depends on it": a seat in scope
+      // might be the one the escalation reaches. A seat outside the scope, or an ambiguous name, is handled as before.
+      if (named && owner.owner && resolved === undefined && routeOnThisHost(owner.owner) !== null) {
+        unavailable.push(`escalation owner of ${seat.address} (${owner.owner}) matches no seat's current session`);
+      }
+      const target = resolved && !isAmbiguous(resolved) && scopeIds.has(resolved.nodeId) ? resolved : undefined;
       if (!target || target === seat) continue;
       add(target, {
         code: "escalation-target",
