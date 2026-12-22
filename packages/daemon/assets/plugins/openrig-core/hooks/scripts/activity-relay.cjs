@@ -143,6 +143,28 @@ function toolCallFingerprintFields(runtime, hookEvent, providerPayload) {
   }
 }
 
+// #896: one Codex tool call's fingerprint, so the daemon can tell that a PostToolUse belongs to the call a pending
+// PermissionRequest asked about (Codex sends no tool-call id with the request). The request's tool_input adds Codex's
+// own approval reason as `description`; that is left out so both events hash the same. Only the hash leaves this process.
+function codexToolCallFields(runtime, hookEvent, providerPayload) {
+  if (runtime !== "codex" || (hookEvent !== "PermissionRequest" && hookEvent !== "PostToolUse")) return {};
+  try {
+    const sessionId = firstString(providerPayload.session_id);
+    const turnId = firstString(providerPayload.turn_id);
+    const toolName = firstString(providerPayload.tool_name);
+    if (!sessionId || !turnId || !toolName) return {};
+    let toolInput = providerPayload.tool_input;
+    if (toolInput && typeof toolInput === "object" && !Array.isArray(toolInput)) {
+      toolInput = { ...toolInput };
+      delete toolInput.description;
+    }
+    const key = `${sessionId}\0${turnId}\0${toolName}\0${canonicalJson(toolInput)}`;
+    return { toolCallFingerprint: crypto.createHash("sha256").update(key, "utf8").digest("hex").slice(0, 32) };
+  } catch {
+    return {};
+  }
+}
+
 // The route this run reports by, so the daemon can count one event once per route: "plugin" for the plugin's hook
 // (started with --from-plugin), "managed" for the settings or managed hook copy.
 function buildOpenRigPayload(providerPayload, env = process.env, now = () => new Date(), argv = process.argv) {
@@ -219,6 +241,7 @@ function buildOpenRigPayload(providerPayload, env = process.env, now = () => new
     turnId: firstString(providerPayload.turn_id, providerPayload.turnId),
     ...promptBoundaryFields(hookEvent, providerPayload),
     ...toolCallFingerprintFields(runtime, hookEvent, providerPayload),
+    ...codexToolCallFields(runtime, hookEvent, providerPayload),
     occurredAt: now().toISOString(),
     relayRoute: argv.includes("--from-plugin") ? "plugin" : "managed",
     ...limitResetField(runtime, hookEvent, subtype, providerPayload, now),

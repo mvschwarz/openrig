@@ -800,6 +800,9 @@ export interface AgentActivity {
   turnId?: string | null;
   /** Native Claude hook actor: null is the main session; absent means an older or unrecognized relay. */
   hookAgentId?: string | null;
+  /** A Codex PermissionRequest or the PostToolUse that answered it (#896): the relay's hash of the tool call (its
+   *  conversation, turn, tool and input), so the answer can be matched to the request. Absent from an older relay. */
+  toolCallFingerprint?: string;
   /** A Claude SessionStart(compact) only (#4219): the native session id the hook came from, and whether it was the seat's
    *  own session when recorded. "unknown" when either id was missing; never inferred later. Absent on older events. */
   hookSessionId?: string | null;

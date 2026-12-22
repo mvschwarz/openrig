@@ -176,8 +176,8 @@ describe("Codex starts with the person's existing plugin choices", () => {
     expect(after.marketplaces).toEqual(before.marketplaces);
     const states = (after.hooks as { state: Record<string, unknown> }).state;
     expect(states["user-hook"]).toEqual((before.hooks as { state?: Record<string, unknown> } | undefined)?.state?.["user-hook"]);
-    // Only the existing four inline hooks gain trust; plugin hooks remain under native review.
-    expect(Object.keys(states)).toHaveLength(config.includes("user-hook") ? 5 : 4);
+    // Only the existing five inline hooks gain trust; plugin hooks remain under native review.
+    expect(Object.keys(states)).toHaveLength(config.includes("user-hook") ? 6 : 5);
     expect(readFileSync(s.cacheFile, "utf8")).toBe("user installed bytes");
   });
 });

@@ -7,7 +7,7 @@ import { setTimeout as yieldToLoop } from "node:timers/promises";
 import { isOpenRigSender, OPENRIG_SENDER } from "../lib/pane-envelope.js";
 import { renderQueueHandoffNudge } from "./queue-nudge-text.js";
 import { quietHoldCustody } from "./quiet-hold-custody.js";
-import { latestHookState, latestHookMovedOn, latestHookPermissionPending, latestHookWaitsOnPerson, permissionPromptHook } from "./agent-activity-store.js";
+import { latestHookState, latestHookMovedOn, latestHookPermissionPending, latestHookWaitsOnPerson, permissionPromptEnded, permissionPromptHook } from "./agent-activity-store.js";
 import { PERMISSION_REQUEST_GRACE_MS } from "./seat-activity-service.js";
 import type { AgentActivity } from "./types.js";
 import type { OperatorDeliveryEngine } from "./gateway/operator-delivery-engine.js";
@@ -1328,7 +1328,7 @@ export function makePromptStateReader(deps: {
     if (verdict !== "unknown") return verdict;
     if (latestHookWaitsOnPerson(hook, runtime) || permissionPending) return "blocked";
     if (
-      (runtime === "codex" || runtime === "claude-code") && hook?.rawEvent === "PermissionPromptCleared" &&
+      (runtime === "codex" || runtime === "claude-code") && hook != null && permissionPromptEnded(hook, runtime) &&
       hook.evidenceSource === "runtime_hook" &&
       (hook.stale !== true || hook.reason === "stale_runtime_hook") &&
       Date.parse(hook.eventAt ?? "") > Date.parse(refusedAt)
@@ -1382,7 +1382,7 @@ export function makePermissionPromptReader(deps: {
         : checked ? checked
         : paneRead !== "unknown" ? paneRead
         : retainedState === "needs_input" && permission || permissionPending ? "blocked"
-        : hook?.rawEvent === "PermissionPromptCleared" || retainedState === "running" || retainedState === "idle" ? "clear" : "unknown";
+        : permissionPromptEnded(hook, runtime) || retainedState === "running" || retainedState === "idle" ? "clear" : "unknown";
       let prompt: string | null | undefined;
       if (state === "blocked" && hook?.generation) {
         try { prompt = deps.getPromptStart?.(destination, hook.generation); }

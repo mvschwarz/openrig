@@ -1,5 +1,5 @@
 // OPR.0.4.1.10 FR-A — config-layer Codex activity-hook projection.
-// ensureCodexActivityHooks() writes inline [hooks] for the four lifecycle events into
+// ensureCodexActivityHooks() writes inline [hooks] for OpenRig's activity events into
 // ~/.codex/config.toml so an OpenRig-launched Codex seat is hook-PRIMARY from clean
 // shipped config. Verified-firsthand on Codex 0.139 (VM de-risk 2026-06-30): this TOML
 // shape is discovered + trusted (via the "2 Trust all and continue" launch gate) and
@@ -11,7 +11,7 @@ import type { TmuxAdapter } from "../src/adapters/tmux.js";
 
 const RELAY = "/daemon/assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs";
 const CONFIG = nodePath.join("/home/test", ".codex", "config.toml");
-const EVENTS = ["SessionStart", "UserPromptSubmit", "Stop", "PermissionRequest"] as const;
+const EVENTS = ["SessionStart", "UserPromptSubmit", "Stop", "PermissionRequest", "PostToolUse"] as const;
 
 function mockCodexFs(files?: Record<string, string>): CodexAdapterFsOps & { _store: Record<string, string> } {
   const store: Record<string, string> = { ...files };
@@ -35,7 +35,7 @@ function makeAdapter(fs: CodexAdapterFsOps, relay: string | undefined = RELAY): 
 }
 
 describe("OPR.0.4.1.10 FR-A — Codex config-layer activity hooks", () => {
-  it("writes inline [hooks] for all four events with the absolute relay command + timeout", () => {
+  it("writes inline [hooks] for every activity event with the absolute relay command + timeout", () => {
     const fs = mockCodexFs({ [RELAY]: "// relay" });
     makeAdapter(fs).ensureCodexActivityHooks();
     const cfg = fs._store[CONFIG];

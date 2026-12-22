@@ -42,10 +42,15 @@ export interface HookActivityInput {
   sessionId?: string | null;
   /** Claude Code's own permission_mode on the hook ("default" is Manual); kept only for a Claude seat's known modes. */
   permissionMode?: string | null;
+  /** The relay's hash of a Codex tool call, on its PermissionRequest and PostToolUse (#896). */
+  toolCallFingerprint?: string | null;
 }
 
 export type RecordHookActivityResult =
   | { ok: true; activity: AgentActivity; event: PersistedEvent }
+  /** #896: a Codex PostToolUse that answers no pending permission request. It says nothing else OpenRig reads, so it
+   *  isn't recorded, and it can't end another request's wait. */
+  | { ok: true; ignored: "not_a_permission_answer" }
   | { ok: false; code: "missing_session_identity" | "session_not_found"; error: string };
 
 export type RunnerObservationReceipt = Pick<RunnerObservation, "runId" | "family" | "sequence" | "receivedAt"> & { eventSeq: number };
@@ -281,6 +286,19 @@ export class AgentActivityStore {
       generation,
     });
     activity.turnId = input.turnId ?? null;
+    // #896: a Codex request keeps its tool call's fingerprint. A PostToolUse is recorded only when it answers the seat's
+    // pending request: its tool ran, so nobody is being asked about it any more. Any other PostToolUse is left out.
+    if (session.runtime === "codex" && (input.hookEvent === "PermissionRequest" || input.hookEvent === "PostToolUse")) {
+      const fingerprint = typeof input.toolCallFingerprint === "string" && /^[0-9a-f]{32}$/.test(input.toolCallFingerprint)
+        ? input.toolCallFingerprint : null;
+      if (input.hookEvent === "PostToolUse") {
+        if (!fingerprint || !this.answersCodexPermission(session.node_id, { generation, turnId: activity.turnId, fingerprint, eventAt })) {
+          return { ok: true, ignored: "not_a_permission_answer" };
+        }
+        activity.reason = "permission_request_answered";
+      }
+      if (fingerprint) activity.toolCallFingerprint = fingerprint;
+    }
     // A Claude seat at a permission prompt names what it asks about with the constant descriptor its PermissionRequest left
     // (#2562: "Bash: npm [arguments hidden]", "Bash: details withheld", "Tool: Write"), never the command itself, so a
     // prompt card can say more than "a prompt". Only an open request from this occupant counts.
@@ -324,6 +342,28 @@ export class AgentActivityStore {
     }
 
     return { ok: true, activity, event };
+  }
+
+  /** #896: whether a Codex PostToolUse answers the seat's pending permission request. Passing over the prompt records the
+   *  pane check writes, the seat's newest hook must be this occupant's PermissionRequest for the same turn and tool call,
+   *  and must not come after the PostToolUse. A Stop, a new turn, an earlier answer or another tool's result answers
+   *  nothing, so a request still waiting on a person keeps waiting. */
+  private answersCodexPermission(nodeId: string,
+    post: { generation: string | null; turnId: string | null; fingerprint: string; eventAt: string }): boolean {
+    if (!post.turnId) return false;
+    const rows = this.db.prepare(
+      "SELECT payload FROM events WHERE node_id = ? AND type = 'agent.activity' ORDER BY seq DESC LIMIT 16"
+    ).all(nodeId) as EventPayloadRow[];
+    for (const row of rows) {
+      const hook = parseActivityPayload(row.payload)?.activity;
+      if (!hook) return false;
+      if (hook.rawEvent === "PermissionPromptConfirmed" || hook.rawEvent === "PermissionPromptCleared") continue;
+      return hook.rawEvent === "PermissionRequest" && hook.evidenceSource === "runtime_hook"
+        && (hook.generation ?? null) === post.generation && hook.turnId === post.turnId
+        && hook.toolCallFingerprint === post.fingerprint
+        && !hookPrecedes({ eventAt: post.eventAt }, { eventAt: hook.eventAt });
+    }
+    return false;
   }
 
   /** Observation-only ingress. The receipt and dedup decision share the existing event transaction;
@@ -1036,6 +1076,12 @@ export function permissionPromptHook(hook: { rawEvent?: string | null; rawSubtyp
   return null;
 }
 
+/** A hook that ends a permission prompt: OpenRig's own "prompt cleared" record, or a Codex PostToolUse, which is recorded
+ *  only when it answers the seat's pending request (#896). */
+export function permissionPromptEnded(hook: { rawEvent?: string | null } | null | undefined, runtime: string | null | undefined): boolean {
+  return hook?.rawEvent === "PermissionPromptCleared" || (runtime === "codex" && hook?.rawEvent === "PostToolUse");
+}
+
 /** The activity a runtime hook event means, before freshness or generation checks. The one mapping behind
  *  ingest, the send gate and the wake ladder. `seatRuntime` is the managed seat's runtime: runtime_error is
  *  an OMP runner signal, and a hook claiming OMP on another runtime's seat must not escalate it. OpenRig's hosted
@@ -1043,8 +1089,9 @@ export function permissionPromptHook(hook: { rawEvent?: string | null; rawSubtyp
  *  no session file; a preset's own runner (`runner: true`) only records it (harness-runner-contract). */
 export function hookEventState(rawEvent: string | null | undefined, rawSubtype: string | null | undefined, seatRuntime: string | null, communityRunner = false, piRpc = false): AgentActivity["state"] {
   if (rawEvent === "UserPromptSubmit" || rawEvent === "PreToolUse" || rawEvent === "active") return "running";
-  // A community preset's own hook script posts PostToolUse as a working beat (`activity_hooks`). No built-in hook
-  // config sends it, and a built-in runtime keeps reading it as noise.
+  // A community preset's own hook script posts PostToolUse as a working beat (`activity_hooks`). On a built-in runtime it
+  // isn't work: Codex's is recorded only as the answer to a pending permission request (#896), which says nothing about
+  // whether the turn goes on.
   if (rawEvent === "PostToolUse") return isCommunityHarnessRuntime(seatRuntime) ? "running" : "unknown";
   if (rawEvent === "PermissionRequest") return seatRuntime === "codex" ? "unknown" : "needs_input";
   if (rawEvent === "PermissionPromptConfirmed") return "needs_input";
