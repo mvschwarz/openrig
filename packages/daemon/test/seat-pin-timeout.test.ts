@@ -1,6 +1,6 @@
-// A2: the optional pin read gets its own 1500ms deadline, so a stalled tmux listing can
-// never cost the status call its 5s CLI budget (SPEC Amendment A2, fleet-fixes/66).
-// Deterministic: fake timers and a stubbed tmux exec, no real tmux anywhere.
+// The optional pin read gets its own 1500ms deadline, so a stalled tmux listing can never
+// cost the status call its 5s CLI budget. Deterministic: fake timers and a stubbed tmux
+// exec, no real tmux anywhere.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TerminalService, type TerminalServiceDeps } from "../src/domain/terminal/terminal-service.js";
 
@@ -45,7 +45,7 @@ const deps = (tmuxExec: TerminalServiceDeps["tmuxExec"]): TerminalServiceDeps =>
   tmuxExec,
 } as unknown as TerminalServiceDeps);
 
-describe("the pin read's own deadline (A2)", () => {
+describe("the optional pin read's own deadline", () => {
   beforeEach(() => { vi.useFakeTimers(); });
   afterEach(() => { vi.useRealTimers(); });
 
