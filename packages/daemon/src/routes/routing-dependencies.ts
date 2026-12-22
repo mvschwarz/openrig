@@ -1,9 +1,12 @@
 // #5017: GET /api/routing-dependencies[?rigId=<id>] — what still depends on stopped seats (or, with rigId, on the
-// seats `rig down` would stop). Read-only, and off the daemon's own connection and event loop: the read, rig lookup
-// included, runs in a disposable child over one read-only snapshot (routing-dependencies-process.ts). `rig down` and
-// `rig doctor` show it; neither waits on it to do its own work.
+// seats `rig down` would stop). Read-only, and off the daemon's own event loop: the read, rig lookup included, runs in a
+// disposable child over one read-only snapshot (routing-dependencies-process.ts), and no routing query touches the
+// daemon's own connection. The file the child reads is picked by cooperativeReadFile, which asks the daemon's connection
+// two PRAGMAs (database_list, journal_mode) and says no-file for a memory or temporary database, an open transaction or a
+// non-WAL file. `rig down` and `rig doctor` show the report; neither waits on it to do its own work.
 import type Database from "better-sqlite3";
 import { Hono } from "hono";
+import { cooperativeReadFile } from "../domain/execution-candidate-reader.js";
 import type { QueueRepository } from "../domain/queue-repository.js";
 import { runRoutingWorker, type RoutingWorkerOutcome } from "../domain/routing-dependencies-process.js";
 
@@ -30,5 +33,7 @@ export function createRoutingDependenciesRoutes(deps: RoutingDependenciesRouteDe
 }
 
 export const routingDependenciesRoutes = createRoutingDependenciesRoutes({
-  run: (db, request, signal) => runRoutingWorker(db.name, request, signal),
+  // A null from the helper (no file the child could read a consistent snapshot of) is the empty name, which
+  // runRoutingWorker already answers as "no-file" without a child or a slot.
+  run: (db, request, signal) => runRoutingWorker(cooperativeReadFile(db) ?? "", request, signal),
 });

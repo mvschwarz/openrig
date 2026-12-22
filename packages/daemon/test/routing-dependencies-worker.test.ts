@@ -277,6 +277,9 @@ describe("the real worker on a real database file", () => {
   });
 });
 
+// These inject `run`, so they check parameter passing and outcome mapping, not the production file selection (that is
+// routing-dependencies-route-wiring.test.ts, where the helper's two metadata PRAGMAs on this connection are expected).
+// The stub connection throws on any query: no routing data is read from it.
 describe("GET /api/routing-dependencies runs no query on the daemon's own connection", () => {
   function app(run: Parameters<typeof createRoutingDependenciesRoutes>[0]["run"], db: unknown = { name: "/tmp/x.sqlite", prepare: () => { throw new Error("the route queried the live connection"); } }) {
     const a = new Hono();
