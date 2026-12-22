@@ -574,11 +574,16 @@ export function journalReminders(run, { workstream, lead, config = null }) {
   let jobs; try { const d = run(["watchdog", "list", "--json", "--full"]); jobs = Array.isArray(d) ? d : (d?.jobs ?? d?.items ?? null); } catch { return null; }
   if (!Array.isArray(jobs)) return null;
   const re = journalSpec(workstream), out = [];
-  // The token is matched as the spec writes it: as a JSON string (reminder: a quoted path's "\" is "\\") or as plain YAML text (a block
-  // scalar an operator wrote: one "\").
-  const word = config ? shellWord(config) : "", esc = (/** @type {string} */ s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const mine = config ? new RegExp(`--config (?:${[...new Set([JSON.stringify(word).slice(1, -1), word])].map(esc).join("|")})(?![^\\s,."]|\\.[^\\s"])`) : null;
-  const ofThisStudio = (/** @type {string} */ spec) => !mine || !/--config\s/.test(spec) || mine.test(spec);
+  // The token is matched in the message as the seat reads it: a double-quoted message (reminder writes it as a JSON string, where a
+  // path's "\" is "\\") is decoded first; a block scalar or plain text an operator wrote holds the path as written.
+  const word = config ? shellWord(config) : "";
+  const mine = config ? new RegExp(`--config ${word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![^\\s,."]|\\.[^\\s"])`) : null;
+  const messageOf = (/** @type {string} */ spec) => {
+    const q = /^message:[ \t]*(".*")[ \t]*$/m.exec(spec);
+    if (q) { try { return String(JSON.parse(q[1])); } catch { /* not a JSON string: read the spec as it is */ } }
+    return spec;
+  };
+  const ofThisStudio = (/** @type {string} */ spec) => { const m = messageOf(spec); return !mine || !/--config\s/.test(m) || mine.test(m); };
   for (const j of jobs) {
     if (j?.policy !== "periodic-reminder" || j?.targetSession !== lead || j?.state !== "active") continue;
     let spec = typeof j.specYaml === "string" ? j.specYaml : null;

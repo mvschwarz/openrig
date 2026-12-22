@@ -112,6 +112,16 @@ test("setup --workstream keeps the journal reminder it registered when the --con
   assert.equal(block.jobs().length, 1);
 });
 
+test("setup --workstream reads a quoted journal reminder's --config decoded: a path with one backslash isn't one with two", t => {
+  const quoted = (p) => `'${p.replace(/'/g, "'\\''")}'`;
+  const f = fixture(t, (config) => [{ jobId: "one-backslash", policy: "periodic-reminder", state: "active", targetSession: lead,
+    specYaml: `message: ${JSON.stringify(`node /s/digests.mjs draft journal payments --config ${quoted(config.replace(/\\\\/, "\\"))}.`)}\n` }], "Studio\\\\files.json");
+  f.setup("--workstream", "payments", "--lead", lead);
+  assert.equal(f.jobs().length, 2, "another config's reminder (Studio\\files.json) isn't counted for Studio\\\\files.json");
+  assert.match(f.setup("--workstream", "payments", "--lead", lead), /already exists \(new-1\); nothing registered/, "a rerun keeps the reminder it registered");
+  assert.equal(f.jobs().length, 2);
+});
+
 test("stopped handover duties are replaced once; a live duty and its registrar survive reruns and a zone change", t => {
   const stopped = (jobId, command) => ({ jobId, policy: "periodic-reminder", state: "stopped",
     targetSession: lead, registeredBySession: lead, registeredByGeneration: "old-generation",
