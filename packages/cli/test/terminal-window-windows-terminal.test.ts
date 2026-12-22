@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { describe, expect, it, vi } from "vitest";
 import type { DaemonClient } from "../src/client.js";
 import { openAllTerminalWindows, openTerminalWindow, type WindowDeps } from "../src/terminal-window.js";
@@ -60,6 +61,7 @@ describe("Windows Terminal view", () => {
       ["split-pane", "-V", "--size", String(1 / 2), ...attach("four", "four", true)],
       ["move-focus", "up"],
       ["split-pane", "-V", "--size", String(1 / 2), ...attach("two", "two", true)],
+      ["move-focus", "first"],
     ]);
     expect(bindNativeSessionName("five|logical").physical).toMatch(/^openrig-native-v1-/);
     // Every pane runs the same attach that `rig attach` runs in the current terminal.
@@ -77,8 +79,18 @@ describe("Windows Terminal view", () => {
     const result = await openTerminalWindow(client, "saved:pages", "tmux", deps);
 
     expect(result).toMatchObject({ ok: true, opened: ["a", "b", "c"], remote: [], pages: 2, degraded: [{ seat: "remote", host: "box" }] });
-    const steps = commands(launch.mock.calls[0]![1]);
-    expect(steps.map(step => step.filter(word => ["new-tab", "split-pane", "focus-tab"].includes(word)))).toEqual([["new-tab"], ["split-pane"], ["new-tab"], ["focus-tab"]]);
+    // Round-trip the launcher argv through a real child without starting Windows Terminal.
+    const args = launch.mock.calls[0]![1];
+    const received: string[] = JSON.parse(execFileSync(process.execPath, [
+      "-e", "process.stdout.write(JSON.stringify(process.argv.slice(1)))", "--", ...args,
+    ], { encoding: "utf8", windowsHide: true }));
+    expect(received).toEqual(args);
+    const steps = commands(received);
+    expect(steps.map(step => step[0] === "--window" ? step[2] : step[0])).toEqual([
+      "new-tab", "split-pane", "move-focus", "new-tab", "focus-tab",
+    ]);
+    expect(steps[2]).toEqual(["move-focus", "first"]);
+    expect(steps[4]).toEqual(["focus-tab", "--target", "0"]);
     expect(steps.flat()).not.toContain("ssh");
   });
 
