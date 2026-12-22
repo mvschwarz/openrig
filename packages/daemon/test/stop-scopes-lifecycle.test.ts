@@ -119,8 +119,15 @@ describe("opt-in scope cleanup at stop boundaries", () => {
       .toMatchObject({ ok: false, code: "scope_stop_failed", scopeStop: { state: "unverified", unit: UNIT } });
     expect(f.effects).toEqual(["session stopped"]);
   });
-  for (const checked of [false, true]) it.each(["guard_target_changed", "guard_target_unknown", "selection_changed", "seat_target_unproven", "guard_unavailable", "future_target_refusal"] as const)(
-    `leaves the captured scope alone after the final %s refusal (checked=${checked})`, async code => {
+  for (const checked of [false, true]) it.each([
+    ["guard_target_changed", "selection_changed", "selection_changed"],
+    ["guard_target_unknown", "selection_changed", "selection_changed"],
+    ["selection_changed", "selection_changed", "selection_changed"],
+    ["seat_target_unproven", "tmux_probe_failed", "stop_uncertain"],
+    ["guard_unavailable", "tmux_probe_failed", "stop_uncertain"],
+    ["future_target_refusal", "tmux_probe_failed", "stop_uncertain"],
+  ] as const)(
+    `leaves the captured scope alone after the final %s refusal (checked=${checked})`, async (code, plainCode, checkedCode) => {
       const f = fixture();
       const guard = new SeatDeliveryGuard(f.db, target => resolveGuardTarget(f.db, target));
       guard.recoverActivation(); f.adapter.deliveryGuard = guard;
@@ -132,7 +139,7 @@ describe("opt-in scope cleanup at stop boundaries", () => {
       });
       expect(await f.seat.stopSeat({ seatRef: f.session.sessionName, reason: "test", stopScopes: true,
         ...(checked ? { expected: precondition.expected } : {}) }))
-        .toMatchObject({ ok: false, scopeStop: { state: "unverified", unit: UNIT } });
+        .toMatchObject({ ok: false, code: checked ? checkedCode : plainCode, scopeStop: { state: "unverified", unit: UNIT } });
       expect(f.effects).toEqual([]);
     });
   it.each(["guard_target_changed", "guard_target_unknown", "selection_changed", "seat_target_unproven", "guard_unavailable", "future_target_refusal"] as const)(

@@ -21,7 +21,7 @@ import { RUNTIME_HOME_VAR, seatAccountHome } from "./seat-runtime-home.js";
 import { storedPoolAdvisories } from "./seat-pool-spec.js";
 import type { SessionRegistry } from "./session-registry.js";
 import type { EventBus } from "./event-bus.js";
-import { probeShowsNoServer, problemText, sessionStopTargetUnconfirmed, type TmuxAdapter, type SessionProbe, type StopPhase, type SeatProcessLimitsNotice,
+import { probeShowsNoServer, problemText, sessionStopTargetUnconfirmed, type TmuxAdapter, type TmuxResult, type SessionProbe, type StopPhase, type SeatProcessLimitsNotice,
   type SeatProcessLimitsProblem, type SeatScopeStopReport } from "../adapters/tmux.js";
 import { shellQuote } from "../adapters/shell-quote.js";
 import { EFFORT_SHAPE, piThinkingValue } from "../adapters/pi-runner-protocol.js";
@@ -2966,6 +2966,7 @@ export class SeatLifecycleService {
     // A failed direct session kill may still be followed by a successful scope stop. Report both parts separately.
     let rechecked = false;
     let sessionStopped = false;
+    let targetUnconfirmed = false;
     let result: StopSeatResult;
     try {
       result = await this.stopManagedTmuxSeatSession(resolved, session, reason, operator, recordStopIntent, checked,
@@ -2974,13 +2975,16 @@ export class SeatLifecycleService {
           if (scope.state === "captured" && !await this.tmuxAdapter.checkSeatScope(scope)) {
             scope = { state: "unverified", unit: scope.unit, message: `Scope ${scope.unit} left alone: the process or terminal changed before the session stop.` };
           }
-        } : undefined, () => { sessionStopped = true; });
+        } : undefined, kill => {
+          sessionStopped = kill.ok;
+          targetUnconfirmed = sessionStopTargetUnconfirmed(kill);
+        });
     } catch (error) {
       try {
         if (sessionStopped && rechecked && scope.state === "captured") await this.tmuxAdapter.stopSeatScope(scope);
       } finally { throw error; }
     }
-    if (scope.state === "captured" && (!rechecked || (!result.ok && result.code === "selection_changed"))) {
+    if (scope.state === "captured" && (!rechecked || targetUnconfirmed || (!result.ok && result.code === "selection_changed"))) {
       scope = { state: "unverified", unit: scope.unit,
         message: `Scope ${scope.unit} left alone: the session stop did not confirm its final target check.` };
     }
@@ -3006,7 +3010,7 @@ export class SeatLifecycleService {
     checked?: { selection: () => SeatRefusal | null; guard: NonNullable<TmuxAdapter["deliveryGuard"]>;
       prove?: () => Promise<SeatRefusal | null>; retryable?: boolean },
     beforeScopeEffect?: () => Promise<void>,
-    onSessionStopped?: () => void,
+    onSessionStop?: (result: TmuxResult) => void,
   ): Promise<StopSeatResult> {
     const seat = this.describe(resolved);
     const refuse = (refusal: SeatRefusal): never => { throw Object.assign(new Error(refusal.message), { code: refusal.code }); };
@@ -3055,12 +3059,12 @@ export class SeatLifecycleService {
       : beforeEffect
       ? await this.tmuxAdapter.killSession(session.session_name, beforeEffect)
       : await this.tmuxAdapter.killSession(session.session_name);
-    if (kill.ok) onSessionStopped?.();
+    onSessionStop?.(kill);
     // #2940: a keep_alive seat whose session ended before the kill reached it is gone either way. Its stop is confirmed,
     // not undone, so keep-alive leaves it down as the person asked.
     const goneBeforeKill = !kill.ok && kill.code === "session_not_found" && recordStopIntent && request !== null
       && this.holdsKeepAliveSeatDown(resolved.nodeId, session);
-    if (sessionStopTargetUnconfirmed(kill) && !kill.ok) {
+    if (!kill.ok && (kill.code === "selection_changed" || kill.code === "guard_target_changed" || kill.code === "guard_target_unknown")) {
       const partialEffect = kill.stopPhase !== undefined && kill.stopPhase !== "none";
       const kept = !partialEffect && !undoRequest();
       return { ok: false, code: "selection_changed", message: `${kill.message}${kept ? keptNote : ""}`, partialEffect, stopPhase: kill.stopPhase };
