@@ -3026,7 +3026,10 @@ export class TmuxAdapter {
        *  doesn't make the respawn a seat launch: a bare respawn stays bare, and `keepLimitOf`/`groupSeatOf` keep their branch. */
       launchEnv?: Record<string, string>;
       /** Synchronize only OpenRig-owned names in a retained session before spawning its successor. */
-      seatEnvironment?: SeatEnvironmentReconciliation },
+      seatEnvironment?: SeatEnvironmentReconciliation;
+      /** #5222: `command` is the pane's default shell (getDefaultShell), started as a login shell (`<shell> -l`) as a
+       *  fresh pane's is, so it reads the same startup files. A native Windows host keeps the explicit shell. */
+      loginShell?: boolean },
   ): Promise<TmuxResult> {
     return this.guardedInput(paneTarget, async (pane, beforeWrite) => {
       const warnings: string[] = [];
@@ -3058,7 +3061,10 @@ export class TmuxAdapter {
         }
       }
       beforeWrite();
-      const result = await this.respawnPaneUnchecked(pane, command, opts);
+      // #5222: an empty command makes the scoped wrapper end in `<shell> -l`, as a fresh pane's does; without the wrapper,
+      // the shell starts with `-l` as a retry's does. tmux still gets an explicit argv either way (KI-14).
+      const loginShell = opts?.loginShell && process.platform !== "win32" ? command : undefined;
+      const result = await this.respawnPaneUnchecked(pane, loginShell ? "" : command, loginShell ? { ...opts, retryLoginShell: loginShell } : opts);
       const guard = this.deliveryGuard;
       const target = guard?.maybeTarget(paneTarget);
       if (result.ok && target && guard!.ownsLifecycle(target.nodeId)) guard!.noteFreshLifecyclePane(target.nodeId, pane);
@@ -3089,7 +3095,7 @@ export class TmuxAdapter {
         ? await this.keptScopeCommand(bareSeat, exact, command, warnings, notices, Boolean(opts?.keepLimitOf))
         : await this.scopedLaunchCommand(opts?.env ? paneEnv! : {}, command, warnings, opts?.processLimitsMode, notices, (file, recoveryEnv) => { bootstrap = file; Object.assign(launchEnv, recoveryEnv); });
     } catch (error) { if (error instanceof SeatProcessLimitsNotApplied) return processLimitsNotAppliedResult(error); throw error; }
-    // A configured command remains one argument for tmux's shell. An explicit login shell on retry
+    // A configured command remains one argument for tmux's shell. An explicit login shell (a retry, or a login respawn)
     // replaces the failed wrapper even when the scoped launch environment could not be prepared.
     const launchArgv = scopedCommand ?? (command ? [command] : opts?.retryLoginShell ? [opts.retryLoginShell, "-l"] : []);
     for (const [key, value] of Object.entries(launchEnv)) argv.push("-e", `${key}=${value}`);

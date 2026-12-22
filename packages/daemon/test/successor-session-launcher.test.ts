@@ -12,6 +12,7 @@ import type { TmuxOptionDefaultsApplier } from "../src/domain/tmux-option-defaul
 import type { SettingsStore } from "../src/domain/user-settings/settings-store.js";
 import { claudePane, codexPane, type Pane } from "./fixtures/runtime-exit-pane.js";
 import { claudePostureFlag } from "../src/adapters/yolo-mode.js";
+import { OmpRuntimeAdapter } from "../src/adapters/omp-runtime-adapter.js";
 
 describe("SuccessorSessionLauncher", () => {
   let db: Database.Database;
@@ -636,6 +637,43 @@ describe("SuccessorSessionLauncher", () => {
     expect(killSession).not.toHaveBeenCalled();
     // No discovery candidate was committed for a failed successor.
     expect(discoveryRepo.listDiscovered()).toHaveLength(0);
+  });
+
+  it("#5222: respawns the default shell as a login shell, as a fresh pane starts it, so it reads the same startup files", async () => {
+    const res = await launcher().createSuccessor({ node: { id: "n", runtime: "codex", cwd: "/w" }, departingSessionName: "a@r" });
+    expect(res.ok).toBe(true);
+    expect(respawnPane).toHaveBeenCalledTimes(1);
+    // The command stays the explicit default shell (KI-14); the option starts it with -l.
+    expect(respawnPane).toHaveBeenCalledWith("%7", "/bin/zsh", expect.objectContaining({ loginShell: true, processLimitsMode: "recovery" }));
+  });
+
+  it("#5222: a successor whose runner never reports ready fails with what its pane printed, not only the timeout", async () => {
+    // The real OMP adapter: it types the runner's launch into the pane, then waits for the runner's state for this launch.
+    // The pane's shell can't find `node`, so the runner never starts and never writes it.
+    const files: Record<string, string> = {};
+    const fsOps = {
+      readFile: (p: string) => { if (!(p in files)) throw new Error(`ENOENT: ${p}`); return files[p]!; },
+      writeFile: (p: string, c: string) => { files[p] = c; },
+      exists: (p: string) => p in files,
+      mkdirp: () => {},
+      listFiles: () => [],
+    };
+    const sendShellCommand = vi.fn(async () => ({ ok: true as const }));
+    const capturePaneContent = vi.fn(async () => "$ /bin/sh '/tmp/launch'\nenv: 'node': No such file or directory\n$ \n");
+    const tmux = { createSession, listPanes, killSession, respawnPane, setRemainOnExit, signalPaneProcess, isPaneDead, getDefaultShell, getPaneCommand,
+      getSessionEnv, setSessionEnv, unsetSessionEnv, sendShellCommand, capturePaneContent } as unknown as TmuxAdapter;
+    const omp = new OmpRuntimeAdapter({ tmux, fsOps, stateRoot: "/state/omp", runnerEntryPath: "/dist/pi-runner.js", sleep: async () => {} });
+    const subject = new SuccessorSessionLauncher(tmux, discoveryRepo, { runtimeAdapters: { omp }, sleep: async () => {}, exitPollMs: 1, exitTimeoutMs: 5 });
+
+    const res = await subject.createSuccessor({ node: { id: "n", runtime: "omp", cwd: "/w" }, departingSessionName: "a@r" });
+
+    expect(sendShellCommand).toHaveBeenCalledTimes(1);
+    expect(res).toMatchObject({ ok: false, step: "start_agent", code: "successor_launch_failed", replacementStarted: true });
+    expect((res as { message: string }).message).toBe("Successor harness launch failed: omp launch: timed out waiting for the runner to report ready. "
+      + `The pane's last lines: "$ /bin/sh '/tmp/launch'" / "env: 'node': No such file or directory" / "$".`);
+    // The pane read is the successor's own.
+    expect(capturePaneContent).toHaveBeenCalledWith("%7", 40);
+    expect(killSession).not.toHaveBeenCalled();
   });
 
   it("readiness timeout → structured start_agent failure, preserved seat NOT killed, no candidate", async () => {

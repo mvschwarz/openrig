@@ -505,7 +505,9 @@ export class NodeLauncher {
     // leaves the session as it was.
     const folderWarning = seatFolderEnvWarning(sessionName, await recordSeatFolderEnvInSession(this.tmuxAdapter, sessionName, env));
     shell ??= (await this.tmuxAdapter.getDefaultShell()) ?? "/bin/sh";
-    const respawned = await this.tmuxAdapter.respawnPane(inputTarget, shell, { ...(cwd ? { cwd } : {}), env, processLimitsMode: "recovery" });
+    // #5222: a login shell, as a fresh pane's is, so it reads the same startup files before the runtime launches into it.
+    const respawned = await this.tmuxAdapter.respawnPane(inputTarget, shell,
+      { ...(cwd ? { cwd } : {}), env, processLimitsMode: "recovery", loginShell: true });
     if (!respawned.ok) {
       return { ok: false, code: "pane_not_respawned", ...(folderWarning ? { warnings: [folderWarning] } : {}),
         message: `The seat's process in pane ${pane} ended, but a shell couldn't start there: ${respawned.message}` };

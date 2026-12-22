@@ -32,6 +32,7 @@ import { writeManagedGuidanceBlock, type ManagedBlockRecords } from "../domain/m
 import { guidanceFileSharedByLink } from "../domain/restore-guidance.js";
 import { observePiResourceTrust, observeOmpApprovalMode } from "../domain/permission-drift.js";
 import { insideMissingFolder } from "../domain/cwd-resolution.js";
+import { describePaneTail, withUnrunLaunch } from "../domain/unrun-launch.js";
 import {
   piSeatPaths, parsePiRunnerState, buildPiRunnerCommand, buildWindowsPiRunnerCommand, buildWindowsPiRunnerLaunch, buildPendingRunnerState, type PiRunnerLaunchOpts,
   PI_RUNNER_READY_MARKER, PI_RUNNER_ERROR_MARKER, PI_RUNNER_EXIT_MARKER,
@@ -455,7 +456,7 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
 
       // The runner writes the sidecar after its first successful get_state;
       // that sidecar (not pane content) is the token source of truth (FR-5).
-      const state = await this.waitForRunnerReady(location.sessionName, launchId, location.stateRoot);
+      const state = await this.waitForRunnerReady(location.sessionName, launchId, location.stateRoot, binding.tmuxPane || sessionName);
       if (!state.ok) return state.failure;
 
       const sessionFile = state.value.sessionFile;
@@ -566,6 +567,8 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
     sessionName: string,
     launchId: string,
     stateRoot = this.stateRootForSession(sessionName),
+    /** The pane the launch was typed into. */
+    paneTarget = sessionName,
   ): Promise<{ ok: true; value: PiRunnerState } | { ok: false; failure: HarnessLaunchResult }> {
     const pollMs = 250;
     const attempts = 60; // ~15s: runner boot + pi spawn + first get_state
@@ -593,11 +596,14 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
       }
       if (attempt < attempts - 1) await this.sleep(pollMs);
     }
+    // #5222: the runner never reported ready for this launch. Its pane's last lines say why when it never started (the
+    // shell couldn't find `node`, say), or what it printed meanwhile.
     return {
       ok: false,
       failure: {
         ok: false,
-        error: `${this.runtime} launch: timed out waiting for the runner to report ready`,
+        error: withUnrunLaunch(`${this.runtime} launch: timed out waiting for the runner to report ready`,
+          await describePaneTail(this.tmux, paneTarget)),
         recovery: "attention_required",
       },
     };

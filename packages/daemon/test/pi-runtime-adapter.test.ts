@@ -471,6 +471,22 @@ describe("PiRuntimeAdapter.launchHarness", () => {
       expect(result.evidence).toContain("bad provider config");
     }
   });
+
+  it("#5222: a runner that never reports ready says what the pane printed, not only that it timed out", async () => {
+    // The launch is typed, but the pane's shell can't find `node`: the runner never starts, so it writes nothing for this
+    // launch and only the adapter's own pending record is there.
+    const fs = memFs();
+    const sendShellCommand = vi.fn(async () => ({ ok: true as const }));
+    const capturePaneContent = vi.fn(async () => "$ /bin/sh '/tmp/launch'\nenv: 'node': No such file or directory\n$ \n");
+    const adapter = adapterWith(fs, mockTmux({ sendShellCommand, capturePaneContent }));
+    const result = await adapter.launchHarness({ tmuxSession: SESSION, tmuxPane: "%4", cwd: "/work" } as never, { name: SESSION });
+    expect(sendShellCommand).toHaveBeenCalledTimes(1);
+    expect(result).toEqual({ ok: false, recovery: "attention_required",
+      error: "pi launch: timed out waiting for the runner to report ready. "
+        + `The pane's last lines: "$ /bin/sh '/tmp/launch'" / "env: 'node': No such file or directory" / "$".` });
+    // The pane the launch was typed into.
+    expect(capturePaneContent).toHaveBeenCalledWith("%4", 40);
+  });
 });
 
 describe("PiRuntimeAdapter.checkReady / readSessionFile", () => {

@@ -391,9 +391,11 @@ export class SuccessorSessionLauncher {
     // Adopted/hand-recovered panes carry a full harness invocation there (`codex … resume
     // <old-token>`), which is exactly how the 2026-08-22 wave's "fresh" successors booted 14-day-old
     // contexts. An explicit shell also resets the pane's respawn default, self-healing the pane.
+    // #5222: it starts as a login shell, as a fresh pane's does, so it reads the same startup files (a login profile that
+    // sets PATH included) before the successor's launch is typed into it.
     const blankShell = (await this.tmuxAdapter.getDefaultShell()) ?? "/bin/sh";
     const respawned = await this.tmuxAdapter.respawnPane(inputTarget, blankShell, {
-      cwd, env, processLimitsMode: "recovery", seatEnvironment,
+      cwd, env, processLimitsMode: "recovery", seatEnvironment, loginShell: true,
     });
     if (!respawned.ok) {
       return {

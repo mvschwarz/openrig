@@ -1701,6 +1701,8 @@ describe("#3253: a seat with process limits: a restart in place never stops for 
       const opts = w.respawnOpts[0] as { cwd: string; launchEnv?: Record<string, string> };
       expect(opts.launchEnv, `keep=${keep}`).toEqual({ OPENRIG_SEAT_LAUNCH_DIR: opts.cwd });
       expect(opts, `keep=${keep}`).not.toHaveProperty("env");
+      // #5222: the respawn runs the agent's own command, so it is not a login-shell respawn.
+      expect(opts, `keep=${keep}`).not.toHaveProperty("loginShell");
     }
   });
 

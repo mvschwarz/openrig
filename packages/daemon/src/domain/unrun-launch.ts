@@ -19,20 +19,30 @@ export async function describeUnrunLaunch(
   pane?: string | null,
 ): Promise<string | undefined> {
   if (!target || tmux.stagedLaunchUnread?.(target) !== true) return undefined;
+  const shown = await describePaneTail(tmux, pane || target);
+  return "OpenRig typed its launch line, and its launch script is still present, so OpenRig hasn't confirmed the pane's "
+    + "shell ran it. The shell's startup may still be running or may have taken the typed line as input, or the script "
+    + `may have run and failed to remove itself. ${shown} Look at the pane with rig capture ${target}.`;
+}
+
+/** What a failed launch's pane last printed, as one sentence: its last non-blank lines, or that its screen couldn't be read
+ *  or showed no text. #5222: a runner that never reported ready says what its pane printed (`env: 'node': No such file or
+ *  directory`), not only that it timed out. */
+export async function describePaneTail(
+  tmux: Partial<Pick<TmuxAdapter, "capturePaneContent">>,
+  target: string,
+): Promise<string> {
   // capturePaneContent answers null when the capture failed (a missing pane or session included); a pane that shows
   // nothing still captures, as blank lines.
   let screen: string | null = null;
-  try { screen = (await tmux.capturePaneContent?.(pane || target, 40)) ?? null; } catch { screen = null; }
+  try { screen = (await tmux.capturePaneContent?.(target, 40)) ?? null; } catch { screen = null; }
   const lines = (screen ?? "").split("\n").map((line) => line.trimEnd()).filter((line) => line.trim().length > 0)
     .slice(-TAIL_LINES).map((line) => line.length > LINE_CHARS ? `${line.slice(0, LINE_CHARS)}…` : line);
-  const shown = screen === null
+  return screen === null
     ? "The pane's screen couldn't be read (the pane or its shell may have exited)."
     : lines.length > 0
       ? `The pane's last lines: ${lines.map((line) => JSON.stringify(line)).join(" / ")}.`
       : "The pane's screen showed no text.";
-  return "OpenRig typed its launch line, and its launch script is still present, so OpenRig hasn't confirmed the pane's "
-    + "shell ran it. The shell's startup may still be running or may have taken the typed line as input, or the script "
-    + `may have run and failed to remove itself. ${shown} Look at the pane with rig capture ${target}.`;
 }
 
 /** `text` with the diagnosis after it as another sentence: a period only when `text` doesn't already end one. */
