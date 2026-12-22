@@ -15,6 +15,12 @@ import type Database from "better-sqlite3";
  * select it. Single source of truth for the drain query only.
  */
 export const WAKE_INTENT_PREFIX = "wake-intent-";
+/** A queue row's retry wake when no wake intent was committed (QueueRepository's guard nudge): `<prefix><qitem>-<hash>`.
+ *  The typing guard can retain it like a wake intent, so the readers of a row's held wakes take both prefixes. The
+ *  wake-intent drain doesn't. */
+export const GUARD_NUDGE_PREFIX = "guard-nudge-";
+/** The two prefixes a row's own wake can carry at its seat are both 12 characters, which the readers' SQL relies on. */
+const ROW_WAKE_PREFIX_LENGTH = WAKE_INTENT_PREFIX.length;
 /** #48: a held queue row's one notice to its sender in one held episode (`<prefix><qitem>-<episode>`). */
 export const HELD_SENDER_NOTICE_PREFIX = "held-sender-notice-";
 /** The sender a watchdog's reminders carry; their audit pointer is the job. */
@@ -62,9 +68,9 @@ export function rowWakeAtSeat(db: Database.Database, qitemId: string, destinatio
   let rows: Array<{ delivery_state: string; retired_by: string | null; retirement_reason: string | null }>;
   try {
     rows = db.prepare(`SELECT delivery_state, retired_by, retirement_reason FROM outbox_entries
-      WHERE audit_pointer = ? AND destination_session = ? AND substr(outbox_id, 1, ?) = ? AND delivery_state IN ('retained', 'retired')
+      WHERE audit_pointer = ? AND destination_session = ? AND substr(outbox_id, 1, ?) IN (?, ?) AND delivery_state IN ('retained', 'retired')
       ORDER BY ts_dispatched DESC, rowid DESC`)
-      .all(qitemId, destinationSession, WAKE_INTENT_PREFIX.length, WAKE_INTENT_PREFIX) as typeof rows;
+      .all(qitemId, destinationSession, ROW_WAKE_PREFIX_LENGTH, WAKE_INTENT_PREFIX, GUARD_NUDGE_PREFIX) as typeof rows;
   } catch (error) { return { state: "unknown", error: readError(error) }; }
   if (rows.some(r => r.delivery_state === "retained")) return { state: "held" };
   const newest = rows[0];
@@ -75,8 +81,20 @@ export function rowWakeAtSeat(db: Database.Database, qitemId: string, destinatio
   return { state: "retired" };
 }
 const readError = (error: unknown) => (error instanceof Error ? error.message : String(error)).slice(0, 200);
-/** What to tell a reader about a row whose held result `seat` no longer confirms, or null while a wake of it is held there. */
-export function unheldWakeWords(at: RowWakeAtSeat, qitemId: string, seat: string): string | null {
+/** What to tell a reader about a row whose held result `seat` no longer confirms, or null while a wake of it is held there.
+ *  `claimed`: the row is claimed (an auto-unpark keeps its claim), so it keeps that claim rather than waiting unclaimed,
+ *  and foldedWakes, which lists unclaimed rows only, doesn't name it. */
+export function unheldWakeWords(at: RowWakeAtSeat, qitemId: string, seat: string, claimed = false): string | null {
+  if (claimed) {
+    if (at.state === "folded") return `its wake was folded into ${at.into}, a later held message from the same sender, so nothing held at ${seat} `
+      + `names ${qitemId}; ${seat} keeps its claim on it (rig queue show ${qitemId})`;
+    if (at.state === "retired") return `its held wake was retired at ${seat}, and ${seat} keeps its claim on ${qitemId} (rig queue show ${qitemId})`;
+    if (at.state === "none") return `no held wake for ${qitemId} is on record at ${seat}, so its hold isn't confirmed; ${seat} keeps its claim on it `
+      + `(rig queue show ${qitemId})`;
+    if (at.state === "unknown") return `whether a wake for ${qitemId} is still held at ${seat} couldn't be read (${at.error}); ${seat} keeps its `
+      + `claim on it (rig queue show ${qitemId})`;
+    return null;
+  }
   if (at.state === "folded") return `its wake was folded into ${at.into}, a later held message from the same sender, so nothing held at ${seat} `
     + `names ${qitemId}; it still waits there unclaimed (rig seat held-messages ${seat} lists it under foldedWakes; rig queue show ${qitemId})`;
   if (at.state === "retired") return `its held wake was retired at ${seat}, and ${qitemId} still waits there unclaimed (rig queue show ${qitemId})`;
@@ -914,12 +932,12 @@ export class OutboxHandler {
         SELECT e.outbox_id, e.audit_pointer, e.delivery_state, e.retired_by, e.retirement_reason, e.ts_dispatched, e.rowid AS rid,
           ROW_NUMBER() OVER (PARTITION BY e.audit_pointer ORDER BY e.ts_dispatched DESC, e.rowid DESC) AS rn
         FROM queue_items q JOIN outbox_entries e ON e.audit_pointer = q.qitem_id AND e.destination_session = q.destination_session
-        WHERE q.state = 'pending' AND q.claimed_at IS NULL AND substr(e.outbox_id, 1, ?) = ?
+        WHERE q.state = 'pending' AND q.claimed_at IS NULL AND substr(e.outbox_id, 1, ?) IN (?, ?)
           AND e.delivery_state IN ('retained', 'retired') AND json_extract(e.guard_binding, '$.nodeId') = ?)
       SELECT outbox_id, audit_pointer, retirement_reason FROM latest l
       WHERE rn = 1 AND delivery_state = 'retired' AND retired_by = ? AND substr(retirement_reason, 1, ?) = ?
         AND NOT EXISTS (SELECT 1 FROM latest h WHERE h.audit_pointer = l.audit_pointer AND h.delivery_state = 'retained')`;
-    const args = [WAKE_INTENT_PREFIX.length, WAKE_INTENT_PREFIX, nodeId, COALESCE_ACTOR, COALESCED_INTO.length, COALESCED_INTO];
+    const args = [ROW_WAKE_PREFIX_LENGTH, WAKE_INTENT_PREFIX, GUARD_NUDGE_PREFIX, nodeId, COALESCE_ACTOR, COALESCED_INTO.length, COALESCED_INTO];
     try {
       const foldedTotal = (this.db.prepare(`SELECT COUNT(*) AS n FROM (${latest})`).get(...args) as { n: number }).n;
       if (foldedTotal === 0) return {};

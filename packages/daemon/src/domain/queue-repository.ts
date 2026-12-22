@@ -96,7 +96,7 @@ export interface RecordRelayOwnerNotificationTransportFailedInput extends Format
   qitemId: string;
   actorSession?: string;
 }
-import { DRAFT_HELD_ELIGIBLE_TAG, HELD_RETRY_NOT_ADMITTED, HELD_SENDER_NOTICE_PREFIX, WAKE_INTENT_PREFIX, rowWakeAtSeat, unheldWakeWords, type DraftHeldPassEnd, type OutboxHandler, type OutboxEntry } from "./outbox-handler.js";
+import { DRAFT_HELD_ELIGIBLE_TAG, GUARD_NUDGE_PREFIX, HELD_RETRY_NOT_ADMITTED, HELD_SENDER_NOTICE_PREFIX, WAKE_INTENT_PREFIX, rowWakeAtSeat, unheldWakeWords, type DraftHeldPassEnd, type OutboxHandler, type OutboxEntry } from "./outbox-handler.js";
 import { readStandbyStop } from "./seat-standby.js";
 import { classifyColdStartStop } from "./seat-cold-start.js";
 import { stopBeforeStart } from "./seat-stop-before-start.js";
@@ -3656,7 +3656,7 @@ export class QueueRepository {
         : undefined;
       text = wrapPaneEnvelope(sourceSession, destinationSession, bareBody, { stampISO, genUuid, replyToQitem: qitemId, networkRequester: this.networkRequesterFor(qitemId), ...this.senderReach(sourceSession) });
     }
-    const deliveryId = `guard-nudge-${qitemId}-${createHash("sha256").update(JSON.stringify([sourceSession, destinationSession, bodyOverride ?? null])).digest("hex")}`;
+    const deliveryId = `${GUARD_NUDGE_PREFIX}${qitemId}-${createHash("sha256").update(JSON.stringify([sourceSession, destinationSession, bodyOverride ?? null])).digest("hex")}`;
     const held = !committedOutboxIds ? this.outbox?.getById(deliveryId) : null;
     if (held?.guardBinding) {
       // Same logical nudge reuses its original frozen envelope, not a new timestamp.
@@ -10496,9 +10496,12 @@ export class QueueRepository {
           note: "The person answers the native prompt. Ordinary recovery resumes when current permission evidence no longer establishes the wait." };
       } else if (!awaitingHuman && view.state === "pending" && (inHand ?? this.db.prepare("SELECT last_nudge_result FROM queue_items WHERE qitem_id = ?")
         .get(qitemId) as { last_nudge_result: string | null } | undefined)?.last_nudge_result === "retained:typing_guard") {
-        const unheld = unheldWakeWords(rowWakeAtSeat(this.db, qitemId, view.owner), qitemId, view.owner);
+        // An auto-unpark returns a row to pending with its claim kept: such a row keeps its claim, not waits unclaimed.
+        const claimed = Boolean((inHand ?? this.db.prepare("SELECT claimed_at FROM queue_items WHERE qitem_id = ?").get(qitemId) as
+          { claimed_at: string | null } | undefined)?.claimed_at);
+        const unheld = unheldWakeWords(rowWakeAtSeat(this.db, qitemId, view.owner), qitemId, view.owner, claimed);
         if (unheld) {
-          // #5196: its wake isn't held any more, so the ordinary unclaimed backstop above stands; say what became of the wake.
+          // #5196: its wake isn't held any more, so the ordinary backstop above stands; say what became of the wake.
           view.nextBackstop = { ...view.nextBackstop, note: `Nothing was typed into ${view.owner}: ${unheld}.` };
         } else {
           // Held at the seat on purpose: not stuck, and not picked up. Nothing replays it; reading or delivering it is a

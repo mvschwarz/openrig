@@ -155,6 +155,18 @@ describe("waiting face names the next action the existing ladder can actually ta
     expect(later.some((a) => a.action.startsWith("escalate-"))).toBe(true); // the one held notice
   });
 
+  it("a claimed pending row whose held wake is no longer on record says it keeps its claim, not that it waits unclaimed", async () => {
+    const id = await handoff();
+    await queue.claim({ qitemId: id, destinationSession: "worker@rig" });
+    // An auto-unpark returns a row to pending and keeps its claim. Its wake was then held by the typing guard, and no held
+    // wake of it is on record at the seat now.
+    db.prepare("UPDATE queue_items SET state = 'pending' WHERE qitem_id = ?").run(id);
+    queue.recordNudgeAttempt(id, "retained:typing_guard");
+    const note = view(id).nextBackstop.note ?? "";
+    expect(note).toContain("worker@rig keeps its claim on it");
+    expect(note).not.toMatch(/unclaimed|foldedWakes/);
+  });
+
   it("does not let a retained nudge claim ownership of a claimed parked-owner row (#344 follow-up)", async () => {
     // The retained class is scoped to unclaimed batons. A CLAIMED in-progress row
     // whose last wake was retained must stay not-owned: the ladder's claimed-row

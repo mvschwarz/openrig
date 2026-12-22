@@ -4,7 +4,7 @@
 // ID, and the newest names it.
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { COALESCE_ACTOR, OutboxHandler, OutboxHandlerError, rowWakeAtSeat, rowWakeStillHeld } from "../src/domain/outbox-handler.js";
+import { COALESCE_ACTOR, GUARD_NUDGE_PREFIX, OutboxHandler, OutboxHandlerError, rowWakeAtSeat, rowWakeStillHeld, unheldWakeWords } from "../src/domain/outbox-handler.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
@@ -270,5 +270,30 @@ describe("#5196: a queue wake folded into a later one stays listed while its tas
     } finally {
       db.close();
     }
+  });
+
+  it("a row's retry wake (sent when no wake intent was committed) reads like its wake intent: held, then folded and listed", async () => {
+    const { db, outbox, make, hold } = setup();
+    try {
+      const a = await make(), b = await make();
+      const retry = `${GUARD_NUDGE_PREFIX}${a}-0123abcd`;
+      hold(a, retry);
+      expect(rowWakeAtSeat(db, a, "seat-a@rig")).toEqual({ state: "held" });
+      hold(b); // the same sender's later wake folds a's retry wake into itself (#2430)
+      expect(rowWakeAtSeat(db, a, "seat-a@rig")).toEqual({ state: "folded", into: `wake-intent-${b}` });
+      expect(outbox.heldForNode("seat-a", 100).foldedWakes).toEqual([{ outboxId: retry, qitemId: a, foldedInto: `wake-intent-${b}`, read: `rig queue show ${a}` }]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("a claimed row whose wake isn't held keeps its claim in the words, with no unclaimed wait or foldedWakes pointer", () => {
+    for (const at of [{ state: "folded", into: "wake-intent-x" }, { state: "retired" }, { state: "none" }, { state: "unknown", error: "locked" }] as const) {
+      const words = unheldWakeWords(at, "qitem-a", "seat-a@rig", true) ?? "";
+      expect(words).toContain("seat-a@rig keeps its claim");
+      expect(words).not.toMatch(/unclaimed|foldedWakes/);
+      expect(unheldWakeWords(at, "qitem-a", "seat-a@rig")).toMatch(/unclaimed/); // an unclaimed row reads as before
+    }
+    expect(unheldWakeWords({ state: "held" }, "qitem-a", "seat-a@rig", true)).toBeNull();
   });
 });
