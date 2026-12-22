@@ -854,6 +854,37 @@ describe("OPR.0.4.1.10 rig send prompt/permission guard (keystone)", () => {
     expect(sendKeys).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["PermissionRequest", "a working screen", true],
+    ["PermissionRequest", "an approval", false],
+    ["PermissionPromptConfirmed", "a working screen", true],
+    ["PermissionPromptConfirmed", "an approval", false],
+  ])("a 59x2 Codex pane behind a %s hook is read enlarged: %s", async (hook, shows, delivered) => {
+    const fixedNow = new Date("2026-10-11T05:00:00.000Z");
+    const seat = seedCodexSeat();
+    seedCodexHook(fixedNow, hook, 600_000, seat);
+    const { sendText, sendKeys } = spies();
+    let height = 2, own: string | null = null, recorded = "";
+    const full = shows === "an approval" ? CODEX_APPROVAL : "› \n\n  test-model · ~/code";
+    const tmux = Object.assign(mockTmux({ capturePaneContent: async () => height < 24 ? "\n\n" : full, sendText, sendKeys }), {
+      readWindow: async () => ({ id: "@2", userOption: recorded }),
+      listPanes: async () => [{ id: "%1", index: 0, cwd: "/", width: 59, height, active: true }],
+      getWindowLocalOption: async () => own,
+      setWindowOption: async (_t: string, _o: string, value: string) => { recorded = value; return { ok: true as const }; },
+      resizeWindow: async (_t: string, _w: number, h: number) => { height = h; own = "manual"; return { ok: true as const }; },
+      restoreWindowOption: async (_t: string, option: string, value: string | null) => {
+        if (option === "window-size") own = value; else recorded = value ?? "";
+        return { ok: true as const };
+      },
+      capturePaneScreen: async () => full,
+    });
+    const transport = makeTransport(tmux, { now: () => fixedNow });
+    const result = await transport.send(seat, "follow up", { force: true });
+    expect(result.ok).toBe(delivered);
+    if (!delivered) expect(sendText).not.toHaveBeenCalled();
+    expect({ height, own, recorded }).toEqual({ height: 2, own: null, recorded: "" });
+  });
+
   it("a clock-stale pending permission still fails safe on an unreadable pane", async () => {
     const fixedNow = new Date("2026-10-11T05:00:00.000Z");
     const seat = seedCodexSeat();
