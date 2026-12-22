@@ -1,4 +1,14 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+// The agent's command is resolved before it starts only on Windows; one test makes that resolver fail here.
+const resolver = vi.hoisted(() => ({ fail: undefined as string | undefined }));
+vi.mock("../src/acp/agent-command.js", async (original) => {
+  const real = await original<typeof import("../src/acp/agent-command.js")>();
+  return { ...real, resolveAcpAgentCommand: (...args: Parameters<typeof real.resolveAcpAgentCommand>) => {
+    if (resolver.fail) throw new Error(resolver.fail);
+    return real.resolveAcpAgentCommand(...args);
+  } };
+});
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -223,6 +233,19 @@ describe("nothing local reaches the stream", () => {
     expect(outcome.kind).toBe("failed");
     expect(runOutcome(outcome)).toEqual({ outcome: "failed", error: { code: "agent_not_started", message: "the agent couldn't be started" } });
     expect(JSON.stringify(e.events)).not.toContain("no-such-agent-command-4903");
+  });
+
+  it("an agent command Windows can't resolve fails with the fixed error, naming no path", async () => {
+    resolver.fail = "C:\\Users\\someone\\agents\\agent.cmd isn't on PATH";
+    try {
+      const q = memoryQueue("scenario:reply PONG");
+      const e = sink();
+      const outcome = await runAcpAssignment(q.queue, run({ events: e.s }));
+      expect(outcome.kind).toBe("failed");
+      expect(runOutcome(outcome)).toEqual({ outcome: "failed", error: { code: "agent_not_started", message: "the agent couldn't be started" } });
+      expect(JSON.stringify(e.events)).not.toContain("someone");
+      expect(JSON.stringify(runOutcome(outcome))).not.toContain("agent.cmd");
+    } finally { resolver.fail = undefined; }
   });
 
   it("an agent without loadSession fails with a fixed error naming no session", async () => {
