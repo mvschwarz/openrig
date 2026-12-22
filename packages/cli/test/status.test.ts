@@ -304,7 +304,9 @@ describe("rig status", () => {
     // startup prompt never submitted, so nothing flagged it, and the person's agent read it as normal idle.
     it("#5275: a kernel started with Claude's sign-in unconfirmed reads as started, lists each Claude seat's sign-in, and says so in --json", async () => {
       const note = "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran.";
-      const signedOut = (seat: string) => ({ canonicalSessionName: seat, runtime: "claude-code", needsAttention: true, startupStatus: "ready", latestError: null,
+      // Each signed-out seat also carries the startup's recorded error, which says to continue it; the sign-in failure replaces it.
+      const signedOut = (seat: string) => ({ canonicalSessionName: seat, runtime: "claude-code", needsAttention: true, startupStatus: "attention_required",
+        latestError: `Startup requires attention: Not logged in · Please run /login. The startup context is still owed.; After resolving it in ${seat}, run: rig seat continue '${seat}'`,
         agentActivity: { state: "unknown", reason: "provider_auth_error", evidenceSource: "runtime_hook", sampledAt: "2026-12-22T19:00:00Z", evidence: null,
           rawEvent: "StopFailure", rawSubtype: "authentication_failed", stale: false } });
       const finished = (seat: string) => ({ canonicalSessionName: seat, runtime: "claude-code", needsAttention: false, startupStatus: "ready", latestError: null,
@@ -351,6 +353,12 @@ describe("rig status", () => {
         expect(parsed.kernel.attention.signIn).toEqual({ note, seats: ["advisor-lead@kernel", "operator-agent@kernel", "queue-worker@kernel"],
           confirmed: [], unconfirmed: ["advisor-lead@kernel"], signedOut: ["operator-agent@kernel", "queue-worker@kernel"] });
         expect(parsed.kernel.attention.attention.map((a: { seat: string }) => a.seat)).toEqual(["operator-agent@kernel", "queue-worker@kernel"]);
+        // Only the fresh launch, in the text and the JSON: never the startup's continue advice for a seat whose sign-in failed.
+        expect(parsed.kernel.attention.attention.map((a: { reason: string }) => a.reason))
+          .toEqual(["provider_auth_error (authentication_failed)", "provider_auth_error (authentication_failed)"]);
+        expect(output).not.toContain("run: rig seat continue");
+        expect(output).toContain('    rig seat launch operator-agent@kernel --fresh --stop --reason "Claude sign-in"');
+        expect(output).toContain('    rig seat launch queue-worker@kernel --fresh --stop --reason "Claude sign-in"');
       } finally {
         await c5.close();
       }

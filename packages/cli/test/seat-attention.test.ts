@@ -319,3 +319,40 @@ it("#5275: the fresh-launch command is offered only for a Claude seat whose turn
   expect(check.signIn?.signedOut).toEqual(["signedout@kernel"]);
   expect(attentionLines(check, "pane")).toContain("Claude sign-in failed for signedout@kernel. Once Claude's login is in place (a stored login, or CLAUDE_CODE_OAUTH_TOKEN exported in your shell's startup files), start it again in a new terminal. rig seat continue, rig seat restart and a daemon restart keep the old terminal, which never sees the new login.");
 });
+
+// #5275: a seat whose startup turn failed on its Claude sign-in carries the startup's own recorded error too, which says to continue
+// the seat. Continuing keeps its old terminal, which never sees a new login, so while the kernel's sign-in is unconfirmed that seat's
+// reason is the sign-in failure and its one recovery is the fresh launch. A startup that stopped for another reason keeps its
+// continue advice.
+it("#5275: a seat whose sign-in failed gets only the fresh launch, not the startup's continue advice; another startup stop keeps it", async () => {
+  const note = "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran.";
+  const owed = (seat: string, why: string) =>
+    `Startup requires attention: ${why}. The startup context is still owed.; After resolving it in ${seat}, run: rig seat continue '${seat}'`;
+  const authFailure = { state: "unknown", reason: "provider_auth_error", evidenceSource: "runtime_hook", sampledAt: "2026-12-22T19:00:00Z",
+    evidence: null, rawEvent: "StopFailure", rawSubtype: "authentication_failed", stale: false };
+  const { client: c } = client({
+    "/api/kernel/status": { status: 200, data: { kernel_state: "ready", sign_in_unconfirmed: note, agents: [
+      { session_name: "worker@kernel", runtime: "claude-code", startup_status: "attention_required" },
+      { session_name: "trust@kernel", runtime: "claude-code", startup_status: "attention_required" } ] } },
+    "/api/ps": { status: 200, data: [{ rigId: "k1", rigName: "kernel" }] },
+    "/api/rigs/k1/nodes": { status: 200, data: [
+      { canonicalSessionName: "worker@kernel", runtime: "claude-code", needsAttention: true, startupStatus: "attention_required",
+        latestError: owed("worker@kernel", "Not logged in · Please run /login"), agentActivity: authFailure },
+      { canonicalSessionName: "trust@kernel", runtime: "claude-code", needsAttention: true, startupStatus: "attention_required",
+        latestError: owed("trust@kernel", "the workspace trust dialog is open") },
+    ] },
+  });
+  const check = await checkKernelAttention(c);
+  // The structured result, as rig status --json and rig start --json carry it.
+  expect(check.attention).toEqual([
+    { seat: "worker@kernel", reason: "provider_auth_error (authentication_failed)", waitingOnPerson: false },
+    { seat: "trust@kernel", reason: owed("trust@kernel", "the workspace trust dialog is open"), waitingOnPerson: false },
+  ]);
+  expect(check.signIn?.signedOut).toEqual(["worker@kernel"]);
+  // The rendered advice: no continue instruction for the signed-out seat, the fresh launch for it alone.
+  const lines = attentionLines(check, "pane");
+  const text = lines.join("\n");
+  expect(text).not.toContain("rig seat continue 'worker@kernel'");
+  expect(text).toContain("rig seat continue 'trust@kernel'");
+  expect(lines.filter(line => line.includes("rig seat launch"))).toEqual(['  rig seat launch worker@kernel --fresh --stop --reason "Claude sign-in"']);
+});

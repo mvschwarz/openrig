@@ -117,8 +117,13 @@ export async function checkSeatAttention(client: DaemonClient, seats: readonly s
         }
         const question = servesQuestion(node);
         // A live question names its own reason. An older recorded error would describe something else.
-        check.attention.push({ seat, reason: question ? questionReason(node) ?? "reason unavailable" : attentionReason(node), waitingOnPerson: question });
-        if (check.signIn?.seats.includes(seat) && claudeSignInFailed(node)) check.signIn.signedOut.push(seat);
+        // #5275: while the kernel's sign-in is unconfirmed, a Claude seat whose turn failed on its sign-in gets one recovery, the fresh
+        // launch (attentionLines). Its reason is that failure, not a recorded startup error that says to continue the seat: continuing
+        // keeps its old terminal, which never sees a new login. Every other seat keeps its own reason and advice.
+        const signedOut = !question && !!check.signIn?.seats.includes(seat) && claudeSignInFailed(node);
+        check.attention.push({ seat, reason: question ? questionReason(node) ?? "reason unavailable"
+          : signedOut ? providerFailureReason(node)! : attentionReason(node), waitingOnPerson: question });
+        if (signedOut) check.signIn!.signedOut.push(seat);
       }
     }
     for (const seat of wanted) {
