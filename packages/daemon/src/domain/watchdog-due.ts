@@ -49,3 +49,23 @@ export function nextDueAt(
   if (Number.isNaN(last) || last === 0) return null;
   return last + cadenceMs;
 }
+
+/**
+ * #5132: when a job next fires, as a reader should show it. Not paused: the schedule's own next due time. Paused with no
+ * end: never (it fires only after an operator resumes it). Paused until a time: one cadence after the pause ends, because
+ * a resume measures the schedule from the resume, not from the old due time.
+ */
+export function projectedNextFire(
+  job: Pick<WatchdogJob, "policy" | "specYaml" | "registeredAt" | "intervalSeconds" | "scanIntervalSeconds" | "lastEvaluationAt">
+    & { pausedAt?: string | null; pausedUntil?: string | null },
+  nowMs: number,
+): { nextDueAt: string | null; dueNow: boolean } {
+  if (job.pausedAt == null) {
+    const due = nextDueAt(job);
+    return { nextDueAt: due === null ? null : isoOrNull(due), dueNow: due === null || due <= nowMs };
+  }
+  if (job.pausedUntil == null) return { nextDueAt: null, dueNow: false };
+  const until = Date.parse(job.pausedUntil);
+  const resumeMs = Number.isNaN(until) ? nowMs : Math.max(until, nowMs);
+  return { nextDueAt: isoOrNull(resumeMs + (job.scanIntervalSeconds ?? job.intervalSeconds) * 1000), dueNow: false };
+}

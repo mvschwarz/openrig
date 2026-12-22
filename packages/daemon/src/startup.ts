@@ -179,6 +179,7 @@ import {
   WatchdogPolicyEngine,
 } from "./domain/watchdog-policy-engine.js";
 import { WatchdogScheduler } from "./domain/watchdog-scheduler.js";
+import { projectedNextFire } from "./domain/watchdog-due.js";
 import { SeatReaperService } from "./domain/seat-reaper-service.js";
 import { deriveResumeToken } from "./domain/resume-token-capture.js";
 import { KeepAliveSupervisor } from "./domain/keep-alive-supervisor.js";
@@ -3243,6 +3244,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         queueRepoInstance.reconcileWaitReminders();
         void retryMissedDutyNotices()?.catch((error) => console.error(`[watchdog] missed-duty notices not retried: ${(error as Error).message}`));
       },
+      // #5132: a pause whose --until has come is lifted by the scheduler's pass; say so for anyone watching.
+      onPauseEnded: (job) => eventBus.emit({ type: "watchdog.job_resumed", jobId: job.jobId, trigger: "until",
+        nextDueAt: projectedNextFire(job, Date.now()).nextDueAt }),
     });
     deps.watchdogPolicyEngine = watchdogPolicyEngine;
     deps.watchdogScheduler = watchdogScheduler;
