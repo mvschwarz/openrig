@@ -398,8 +398,15 @@ startup or missing-seat problems.
 `rig setup` itself does not start the daemon. Preserve a daemon and kernel that
 already exist: daemon startup does not boot a second kernel when one is managed,
 and `OPENRIG_NO_KERNEL=1` (`--no-kernel`) skips automatic kernel startup,
-including the restore below. If neither runtime is authenticated, kernel boot
-reports `auth_blocked`.
+including the restore below. If neither runtime is signed in, kernel boot
+reports `auth_blocked`. A sign-in check that can't decide doesn't count as signed
+out: the kernel starts that runtime, and `rig daemon start --wait-for-kernel`
+says its sign-in wasn't confirmed. That's the case for Claude signed in with
+`CLAUDE_CODE_OAUTH_TOKEN` when Claude Code runs `rig daemon start`: Claude Code
+doesn't pass the token to the commands it runs, so the daemon can't see it. The
+kernel's seats start in new terminals that run your shell's startup files, so a
+token exported there reaches them; a seat that isn't signed in shows it in
+`rig ps --nodes --rig kernel`.
 
 Daemon startup restores one existing kernel by itself: a managed kernel whose
 seats are all `detached` and still bound to their newest session, which is what

@@ -385,6 +385,7 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
             ? attentionLines(await checkKernelAttention(new DaemonClient(baseUrl)), "pane").map(line => `  ${line}`) : [];
           if (result.ok) {
             console.log(`Kernel ${result.kernelState}; variant=${result.variant ?? "(none)"}`);
+            if (result.signInUnconfirmed) console.log(`  ${result.signInUnconfirmed}`);
             for (const line of heldLines) console.log(line);
           } else if (result.entrance) {
             // OPENRIG_URL's entrance stopped the wait early, so this says nothing about the kernel: name the entrance, not a timeout
@@ -404,6 +405,7 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
                 "\n" +
                 "Fix: inspect `rig ps --rig kernel` for stalled agents, or run `claude auth status` / `codex login status` to confirm runtime auth.",
             );
+            if (result.signInUnconfirmed) console.error(`  ${result.signInUnconfirmed}`);
             for (const line of heldLines) console.error(line);
             process.exitCode = 1;
           }

@@ -94,6 +94,13 @@ it("a partial_ready kernel names the seat that needs attention and why, and any 
   expect(process.exitCode).toBeUndefined();
 });
 
+it("a kernel whose Claude sign-in wasn't confirmed says why under its ready line", async () => {
+  const note = "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran.";
+  await startWaiting({ ok: true, kernelState: "ready", variant: "rig-claude-only.yaml", signInUnconfirmed: note });
+  expect(logs).toContain("Kernel ready; variant=rig-claude-only.yaml");
+  expect(logs).toContain(`  ${note}`);
+});
+
 it("a ready kernel asks nothing more of the daemon", async () => {
   await startWaiting({ ok: true, kernelState: "ready", variant: "claude-only" });
   expect(checkKernelAttention).not.toHaveBeenCalled();
