@@ -104,9 +104,10 @@ const openrigActor = (actor, provenance) => provenance == null && (typeof actor 
 // A request this Studio sent through Core's binding (network.to): who it went to, never the relay.
 export const netFromWords = (n) => (n && "to" in n ? `Sent to ${n.to || "a network agent"} through the network` : n?.from ? `From ${n.from} via the network` : "From the network");
 /** The same words drawn on a page: From -> To keep the agent's name, with its address in the name's tooltip. @param {any} n */
-/** named: the page's names (Live's one rule), so a network agent beside a namesake here reads apart ("From dev-build · beta via the network"). */
+/** named: the page's names (Live's one rule), so a network agent beside a namesake here reads apart ("From dev-build · beta via the network").
+ *  Without a namesake it keeps the name the network lists for it (a listed label such as "bench-answer"), as namedWords does. */
 export const netFromHtml = (n, /** @type {((a: string) => string) | null} */ named = null) => {
-  const say = (/** @type {string} */ nm, /** @type {unknown} */ addr) => (named && typeof addr === "string" && addr ? named(addr) : nm);
+  const say = (/** @type {string} */ nm, /** @type {unknown} */ addr) => { const x = named && typeof addr === "string" && addr ? named(addr) : ""; return x.includes(" · ") ? x : nm; };
   return n && "to" in n ? html`Sent to ${nameWithAddress(say(n.to || "a network agent", n.toAddress), n.toAddress)} through the network`
     : n?.from ? html`From ${nameWithAddress(say(n.from, n.fromAddress), n.fromAddress)} via the network` : netFromWords(n);
 };

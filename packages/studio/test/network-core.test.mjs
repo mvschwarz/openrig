@@ -406,6 +406,15 @@ test("Work: an outbound network row reads as its task, Sent to <agent> through t
   assert.equal(toItem(q, { who: {} }).network.to, "qa-answerer", "no roster read: the seat's own name, never the address");
   assert.equal(netFromWords({ from: "x" }), "From x via the network", "inbound words unchanged");
 });
+test("Work's table: a network agent with no namesake keeps the name the network lists for it, on its network line too", async () => {
+  const { listModel, tableTpl } = await import("../web/places/work/list.mjs");
+  const q = row("qitem-20261206073000-0123456789abcdef", ANSWERER, "What is the capital of Australia?", { state: "pending" });
+  const i = toItem(q, { who: { netName: (s) => (s === ANSWERER ? "bench-answer" : null) } });
+  const ctx = { href: (/** @type {any} */ x) => (x.item ? `/work/item/${x.item}` : "/") };
+  const text = toHtml(tableTpl(/** @type {any} */ (listModel([i])), ctx)).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
+  assert.match(text, /Sent to bench-answer through the network/);
+  assert.doesNotMatch(text, /Sent to qa-answerer/, "never its pod-seat in place of its listed name");
+});
 test("composer: Waiting ends when its own request is answered, failed or withdrawn; not for another request", () => {
   assert.equal(requestsEnded([{ id: "q1", state: "pending" }], "q1"), false);
   assert.equal(requestsEnded([{ id: "q1", state: "done" }], "q1"), true);

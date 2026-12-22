@@ -139,3 +139,20 @@ test("a cut-short read: stalled named only when the claimed list was read whole"
     assert.ok(n.some((x) => /couldn't check/.test(x)));
   }
 });
+
+
+test("a Work page waits for the shared stuck read no longer than its own read: a slow read is a failed one for that page, and the next uses it", async () => {
+  const { sharedStuck, WORK_STUCK_WAIT_MS } = await import("../server/places/work.mjs");
+  assert.equal(WORK_STUCK_WAIT_MS, 15_000);
+  let settle = /** @type {any} */ (null);
+  const slow = new Promise((res) => { settle = res; });
+  const t0 = Date.now();
+  const j = await sharedStuck({ stuckRead: () => slow, stuckWaitMs: 30 });
+  assert.ok(Date.now() - t0 < 1000, "it didn't wait for the slow read");
+  assert.equal(j.known, false, "not known: the page says it couldn't check");
+  // Each row's own stalled claim (Core's pickup on the row) still stands, as for any failed read.
+  assert.deepEqual(j.of({ qitemId: "q1", state: "in-progress", pickup: { state: "stalled-after-claim" }, claimedAt: "2026-12-20T00:00:00Z" }), { kind: "stalled", since: "2026-12-20T00:00:00Z" });
+  settle({ status: 200, body: { stuck: {}, at: new Date().toISOString(), more: false } });
+  const k = await sharedStuck({ stuckRead: () => slow, stuckWaitMs: 30 });
+  assert.equal(k.known, true, "once the read has landed, the next page uses it");
+});

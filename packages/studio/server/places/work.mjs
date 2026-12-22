@@ -702,7 +702,13 @@ export function stuckOf(row, now = Date.now()) {
  *  @param {any} args */
 export async function sharedStuck(args) {
   if (typeof args?.stuckRead !== "function") return { of: (/** @type {any} */ row) => stuckOf(row), known: true };
-  const r = await Promise.resolve().then(() => args.stuckRead()).catch(() => null);
+  // A Work page waits for the shared read no longer than a page's own read (WORK_STUCK_WAIT_MS). The read itself may take longer on a busy
+  // machine and goes on in the background; until it lands this answer is a failed read (the couldn't-check notice, and each row's own
+  // stalled claims), and the next page uses the finished read.
+  const wait = Number.isFinite(args.stuckWaitMs) ? args.stuckWaitMs : WORK_STUCK_WAIT_MS;
+  let timer = /** @type {any} */ (null);
+  const r = await Promise.race([Promise.resolve().then(() => args.stuckRead()).catch(() => null),
+    new Promise((res) => { timer = setTimeout(() => res(null), wait); timer?.unref?.(); })]).finally(() => clearTimeout(timer));
   const ok = r?.status === 200 && r.body?.stuck && typeof r.body.stuck === "object" && !Array.isArray(r.body.stuck);
   const map = ok && !r.body.more ? r.body.stuck : null;
   // Cut short only in its waiting list: the claimed list was read whole, so a stalled claim is still known (Live keeps the same). Cut short
@@ -719,6 +725,8 @@ export async function sharedStuck(args) {
     if (!Number.isFinite(at) || (Number.isFinite(moved) && moved >= Math.floor(at / 1000) * 1000)) return null;
     return { kind: "unclaimed", since: j.since ?? row.tsCreated ?? null }; } };
 }
+/** How long a Work page waits for the shared stuck read: a page's own read limit (the host's 15 s), never the shared read's longer one. */
+export const WORK_STUCK_WAIT_MS = 15_000;
 /** Said where the shared read couldn't answer: stuck isn't known, never "nothing's stuck" (the services' words). */
 export const STUCK_UNKNOWN = "Studio couldn't check whether open items are past their pickup deadline, so some stuck items may not be marked.";
 const judgedAsIs = { of: (/** @type {any} */ row) => stuckOf(row), known: true };

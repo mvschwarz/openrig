@@ -153,9 +153,11 @@ export function serveLive(req, res, hub, { setTimer = setInterval, clearTimer = 
 // - GET /api/live/seen, PUT /api/live/seen {seq}: where the viewer left off, kept in the host's data folder. A Studio has one admitted
 //   viewer today (viewerOf), so it is one point per host; per person behind a door waits for the door's person.
 export const USUAL_TTL_MS = 10 * 60_000, STUCK_TTL_MS = 60_000, WAITING_TTL_MS = 5 * 60_000, OPEN_MAX = 10_000;
-/** The shared stuck read's own limit per daemon read. It runs behind every tab (cached, one at a time, never on a page's first load), so
- *  it can wait longer than a page's own read: on a busy machine Core's claimed list alone took 17.7 s, past the host's usual 15 s, and a
- *  read that can't finish leaves Live and Work saying different things. Finished but cut short, it says so (more, cut). */
+/** The shared stuck read's own limit per daemon read. It's cached and made one at a time for every tab, so it can wait longer than a page's
+ *  own read: on a busy machine Core's claimed list alone took 17.7 s, past the host's usual 15 s, and a read that can't finish leaves Live
+ *  and Work saying different things. Finished but cut short, it says so (more, cut). A Work page waits for it no longer than its own 15 s
+ *  (work.mjs WORK_STUCK_WAIT_MS): on a cold read past that, that page says it couldn't check, and the next one uses the finished read. Live's
+ *  stuck words read it in the background and never hold its first load. */
 export const STUCK_READ_MS = 60_000;
 export function createLiveReads({ daemon, file = null, now = () => Date.now(), readFile, writeFile, types = LIVE_TYPES } = {}) {
   let usual = null, usualAt = 0, seen = null, stuck = null, stuckAt = 0, stuckRead = null, waitingRead = /** @type {{ at: number, rows: any[], more: boolean } | null} */ (null);
