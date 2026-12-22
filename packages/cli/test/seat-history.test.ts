@@ -38,7 +38,7 @@ describe("rig seat history", () => {
   const otherRigId = "01M5FH6C2XEGA4B56J40RF9Q2H";
   // The daemon's rig list answers the name lookup; every other path answers with `body`.
   const withRigs = (rigs: Array<{ id: string; name: string; archivedAt: string | null }>, body: unknown) =>
-    vi.fn(async (path: string) => path === "/api/rigs/summary?includeArchived=true" ? { status: 200, data: rigs } : { status: 200, data: body });
+    vi.fn(async (path: string) => path === "/api/rigs?includeArchived=true" ? { status: 200, data: rigs } : { status: 200, data: body });
 
   it("reads a seat's history by its rig's name", async () => {
     const body = { ok: true, snapshotId, histories: [{ snapshotId, historySessionId, resumeType: "claude_id", tokenState: "unverified" }] };
@@ -75,7 +75,7 @@ describe("rig seat history", () => {
   });
 
   it("sends the value as typed when the rig list can't be read", async () => {
-    const get = vi.fn(async (path: string) => path.startsWith("/api/rigs/summary") ? { status: 503, data: {} } : { status: 200, data: { ok: true, snapshotId: null, histories: [] } });
+    const get = vi.fn(async (path: string) => path.startsWith("/api/rigs?includeArchived=true") ? { status: 503, data: {} } : { status: 200, data: { ok: true, snapshotId: null, histories: [] } });
     await run([], { get, post: vi.fn() }, lifecycleDeps(), true, "demo");
     expect(get).toHaveBeenLastCalledWith(`/api/startup/demo/nodes/${nodeId}/history`, auth);
   });
@@ -104,7 +104,7 @@ describe("rig seat history", () => {
     expect(client.post).toHaveBeenCalledWith(`/api/startup/${rigId}/nodes/${nodeId}/history/validate`,
       { snapshotId, historySessionId }, { headers: { Authorization: "Bearer test-terminal-token" } });
     // The only read is the rig list, for the name lookup.
-    expect(client.get.mock.calls).toEqual([["/api/rigs/summary?includeArchived=true"]]);
+    expect(client.get.mock.calls).toEqual([["/api/rigs?includeArchived=true"]]);
     expect(JSON.parse(lines.join("\n"))).toEqual(body);
   });
 

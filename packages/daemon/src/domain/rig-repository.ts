@@ -1267,7 +1267,7 @@ export class RigRepository {
     };
   }
 
-  listRigs(filter?: RigArchiveFilter, observe?: import("./request-phase-observer.js").QueryObservation): Rig[] {
+  listRigs(filter?: RigArchiveFilter, observe?: import("./request-phase-observer.js").QueryObservation): Array<Rig & { archivedAt: string | null }> {
     const cond = archiveWhereClause("archived_at", filter);
     const where = cond ? `WHERE ${cond}` : "";
     let rows: RigRow[];
@@ -1279,7 +1279,7 @@ export class RigRepository {
       throw error;
     }
     try { observe?.("end", false); } catch { /* Preserve the query result. */ }
-    return rows.map((r) => this.rowToRig(r));
+    return rows.map((r) => ({ ...this.rowToRig(r), archivedAt: r.archived_at }));
   }
 
   /**
@@ -1592,6 +1592,7 @@ interface RigRow {
   name: string;
   created_at: string;
   updated_at: string;
+  archived_at: string | null;
 }
 
 interface NodeRow {

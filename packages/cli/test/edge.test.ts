@@ -114,7 +114,7 @@ describe("rig edge", () => {
       : ["remove", "team", "edge-1", "--plan"];
     const result = await run({ get, post, delete: del } as never, args);
     expect(result.exitCode).toBeUndefined();
-    expect(get).toHaveBeenCalledWith("/api/rigs/summary?includeArchived=true");
+    expect(get).toHaveBeenCalledWith("/api/rigs?includeArchived=true");
     if (verb === "add") expect(post).toHaveBeenCalledWith("/api/rigs/rig-1/edges", expect.any(Object));
     else expect(del).toHaveBeenCalledWith("/api/rigs/rig-1/edges/edge-1?plan=1");
   });

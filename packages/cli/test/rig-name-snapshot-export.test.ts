@@ -35,12 +35,20 @@ function lifecycleDeps(): LifecycleDeps {
 }
 
 /** A daemon that resolves only exact rig ids, as the real routes do, with two rigs named "solo" and "twin". */
-function fakeDaemon(rigs: Array<{ id: string; name: string; archivedAt?: string | null }> = [{ id: RIG_ID, name: "solo" }]) {
+function fakeDaemon(
+  rigs: Array<{ id: string; name: string; archivedAt?: string | null }> = [{ id: RIG_ID, name: "solo" }],
+  legacy = false,
+) {
   const requests: string[] = [];
   const client = {
     get: vi.fn(async (path: string) => {
       requests.push(`GET ${path}`);
-      if (path.startsWith("/api/rigs/summary")) return { status: 200, data: rigs.map((r) => ({ archivedAt: null, ...r })) };
+      if (path === "/api/rigs?includeArchived=true") {
+        return { status: 200, data: rigs.map(({ id, name, archivedAt = null }) => legacy ? { id, name } : { id, name, archivedAt }) };
+      }
+      if (legacy && path === "/api/rigs/summary?includeArchived=true") {
+        return { status: 200, data: rigs.map((r) => ({ archivedAt: null, ...r })) };
+      }
       const m = /^\/api\/rigs\/([^/]+)\/snapshots$/.exec(path);
       if (m) return { status: 200, data: SNAPSHOTS[decodeURIComponent(m[1]!)] ?? [] };
       const snapshot = /^\/api\/rigs\/([^/]+)\/snapshots\/([^/]+)$/.exec(path);
@@ -88,6 +96,7 @@ describe("rig snapshot list", () => {
     const d = fakeDaemon();
     const { out, exitCode } = await run(snapshotCommand(d.deps), ["snapshot", "list", "solo"]);
     expect(d.requests).toContain(`GET /api/rigs/${RIG_ID}/snapshots`);
+    expect(d.requests).not.toContain("GET /api/rigs/summary?includeArchived=true");
     expect(out).toContain("snap-1");
     expect(exitCode).toBeUndefined();
   });
@@ -140,7 +149,7 @@ describe("rig snapshot list", () => {
   it("stops a restore when the exact-id history returns an object instead of a list", async () => {
     const d = fakeDaemon();
     vi.mocked(d.deps.clientFactory("").get)
-      .mockResolvedValueOnce({ status: 200, data: [{ id: RIG_ID, name: "solo" }] })
+      .mockResolvedValueOnce({ status: 200, data: [{ id: RIG_ID, name: "solo", archivedAt: null }] })
       .mockResolvedValueOnce({ status: 200, data: {} });
     const { out, exitCode } = await run(restoreCommand(d.deps), ["restore", "snap-1", "--rig", "solo"]);
     expect(exitCode).toBe(1);
@@ -174,6 +183,31 @@ describe("rig snapshot list", () => {
 });
 
 describe("rig snapshot, rig export and rig restore --rig", () => {
+  it.each(["solo", RIG_ID])("exports %s through the lightweight rig list", async (handle) => {
+    const d = fakeDaemon([
+      { id: REMOVED_RIG_ID, name: "solo", archivedAt: "2026-10-21" },
+      { id: RIG_ID, name: "solo" },
+    ]);
+    const writeFile = vi.fn();
+    const { exitCode } = await run(exportCommand({ ...d.deps, writeFile } as ExportDeps), ["export", handle, "-o", "out.yaml"]);
+    expect(d.requests).toEqual(["GET /api/rigs?includeArchived=true", `GET /api/rigs/${RIG_ID}/spec`]);
+    expect(writeFile).toHaveBeenCalledOnce();
+    expect(exitCode).toBeUndefined();
+  });
+
+  it("uses archive metadata from an older daemon's summary", async () => {
+    const d = fakeDaemon([
+      { id: REMOVED_RIG_ID, name: "solo", archivedAt: "2026-10-21" },
+      { id: RIG_ID, name: "solo" },
+    ], true);
+    const { exitCode } = await run(exportCommand({ ...d.deps, writeFile: vi.fn() } as ExportDeps), ["export", "solo", "-o", "out.yaml"]);
+    expect(d.requests).toEqual([
+      "GET /api/rigs?includeArchived=true",
+      "GET /api/rigs/summary?includeArchived=true",
+      `GET /api/rigs/${RIG_ID}/spec`,
+    ]);
+    expect(exitCode).toBeUndefined();
+  });
   it("snapshot creates under the named rig's id", async () => {
     const d = fakeDaemon();
     const { out } = await run(snapshotCommand(d.deps), ["snapshot", "solo"]);
@@ -320,7 +354,7 @@ describe("rig snapshot, rig export and rig restore --rig", () => {
       fetchImpl: async (input, init) => {
         const url = new URL(String(input));
         requests.push(`${init?.method ?? "GET"} ${url.pathname}${url.search}`);
-        if (url.pathname === "/api/rigs/summary") return Response.json([{ id: RIG_ID, name }]);
+        if (url.pathname === "/api/rigs") return Response.json([{ id: RIG_ID, name, archivedAt: null }]);
         if (url.pathname === `/api/rigs/${RIG_ID}/snapshots`) return Response.json(SNAPSHOTS[RIG_ID]);
         if (url.pathname === `/api/rigs/${RIG_ID}/restore/snap-1`) return Response.json({ attemptId: 7, status: "started" }, { status: 202 });
         return Response.json({ error: "unexpected normalized route" }, { status: 404 });
@@ -334,9 +368,9 @@ describe("rig snapshot, rig export and rig restore --rig", () => {
     expect(listed.exitCode).toBeUndefined();
     expect(restored.exitCode).toBeUndefined();
     expect(requests).toEqual([
-      "GET /api/rigs/summary?includeArchived=true",
+      "GET /api/rigs?includeArchived=true",
       `GET /api/rigs/${RIG_ID}/snapshots`,
-      "GET /api/rigs/summary?includeArchived=true",
+      "GET /api/rigs?includeArchived=true",
       `POST /api/rigs/${RIG_ID}/restore/snap-1`,
     ]);
   });

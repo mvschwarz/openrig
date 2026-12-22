@@ -27,7 +27,7 @@ function lifecycleDeps(): LifecycleDeps {
 describe("rig snapshot list columns", () => {
   it("keeps every column under its heading when a kind is wider than 'Kind'", async () => {
     const client = {
-      get: vi.fn(async (path: string) => path.startsWith("/api/rigs/summary")
+      get: vi.fn(async (path: string) => path.startsWith("/api/rigs?includeArchived=true")
         ? { status: 200, data: [{ id: RIG_ID, name: "solo", archivedAt: null }] }
         : { status: 200, data: [
           { id: "01M5FH6F8XV2FEEQDHCGKF3TFA", kind: "auto-pre-down", status: "complete", createdAt: "2026-10-21 15:27:38" },

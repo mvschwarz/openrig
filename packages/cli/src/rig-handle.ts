@@ -1,10 +1,21 @@
 import type { DaemonClient } from "./client.js";
 
-interface RigSummaryEntry {
+interface RigHandleEntry {
   id: string;
   name: string;
   archivedAt?: string | null;
-  lifecycleState?: string;
+}
+
+/** Read the rig rows without projecting node inventory. Older daemons omit archivedAt on every row. */
+export async function listRigHandles(client: DaemonClient): Promise<RigHandleEntry[] | null> {
+  let res = await client.get<RigHandleEntry[]>("/api/rigs?includeArchived=true");
+  if (res.status === 404 || (
+    res.status === 200 && Array.isArray(res.data) && res.data.length > 0 &&
+    res.data.every((rig) => rig?.archivedAt === undefined)
+  )) {
+    res = await client.get<RigHandleEntry[]>("/api/rigs/summary?includeArchived=true");
+  }
+  return res.status === 200 && Array.isArray(res.data) ? res.data : null;
 }
 
 /**
@@ -18,21 +29,20 @@ export type HandleResolution =
   | { kind: "resolved"; id: string; byName: boolean }
   | { kind: "ambiguous"; name: string; ids: string[] }
   | { kind: "not_found"; handle: string }
-  // Summary unavailable (non-200 / fetch error): fall back to today's id-only
+  // Rig list unavailable (non-200 / fetch error): fall back to the id-only
   // behavior - POST the raw handle as the id and let the daemon resolve it by
   // exact id (404 if absent). Safe: the daemon matches a single exact id, so a
   // name posted this way cannot reach the wrong rig.
   | { kind: "passthrough"; handle: string };
 
 /** A rig list entry as the daemon writes it: a string id and name, and archivedAt a string or null. */
-function isSummaryEntry(entry: unknown): boolean {
+function isRigHandleEntry(entry: unknown): boolean {
   const rig = (entry ?? {}) as Record<string, unknown>;
   return typeof rig.id === "string" && typeof rig.name === "string" && (rig.archivedAt === null || typeof rig.archivedAt === "string");
 }
 
 /**
- * Resolve a rig handle (rig name OR id) to a concrete rig id, mirroring the
- * `/api/rigs/summary` path `rig up` uses. Resolution is a PRE-STEP: each
+ * Resolve a rig handle (rig name OR id) to a concrete rig id. Resolution is a pre-step: each
  * command's existing request + guards downstream are unchanged; this only maps
  * the handle to an id.
  *
@@ -45,7 +55,7 @@ function isSummaryEntry(entry: unknown): boolean {
  *     - >1 active matches      -> AMBIGUOUS: halt, never guess;
  *     - 0 active matches       -> NOT_FOUND.
  *
- * `/api/rigs/summary` defaults to ACTIVE-only and exposes `archivedAt`; we fetch
+ * `/api/rigs` defaults to active-only; we fetch
  * with `includeArchived=true` so an archived id still id-matches, then filter
  * names to active. So an active+archived same-name pair is NOT ambiguous (only
  * the active candidate counts), and an archived-only name does not resolve by
@@ -59,28 +69,22 @@ export async function resolveRigHandle(
   // count an incomplete list as an answer.
   opts: { archived?: boolean; strict?: boolean } = {},
 ): Promise<HandleResolution> {
-  let summaries: RigSummaryEntry[];
+  let rigs: RigHandleEntry[] | null;
   try {
-    // includeArchived=true so an archived rig's id still id-matches below;
-    // names are filtered to active.
-    const res = await client.get<RigSummaryEntry[]>("/api/rigs/summary?includeArchived=true");
-    if (res.status !== 200 || !Array.isArray(res.data)) {
-      return { kind: "passthrough", handle };
-    }
-    if (opts.strict && !res.data.every(isSummaryEntry)) return { kind: "passthrough", handle };
-    summaries = res.data;
+    rigs = await listRigHandles(client);
   } catch {
     return { kind: "passthrough", handle };
   }
+  if (!rigs || (opts.strict && !rigs.every(isRigHandleEntry))) return { kind: "passthrough", handle };
 
   // 1. id-exact-match first, across ALL rigs incl. archived (ids are never
   //    ambiguous; archived ids still reach the id path).
-  if (summaries.some((r) => r.id === handle)) {
+  if (rigs.some((r) => r.id === handle)) {
     return { kind: "resolved", id: handle, byName: false };
   }
 
   // 2. name-filter over ACTIVE (non-archived) rigs only, symmetric with `up`.
-  const activeNameMatches = summaries.filter((r) => r.name === handle && (opts.archived ? r.archivedAt != null : r.archivedAt == null));
+  const activeNameMatches = rigs.filter((r) => r.name === handle && (opts.archived ? r.archivedAt != null : r.archivedAt == null));
   if (activeNameMatches.length === 1) {
     return { kind: "resolved", id: activeNameMatches[0]!.id, byName: true };
   }
