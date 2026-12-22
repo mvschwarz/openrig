@@ -325,6 +325,37 @@ describe("Down CLI", () => {
       expect(post).toHaveBeenCalledWith("/api/down", expect.objectContaining({ stopScopes: true }), { timeoutMs: 165_000 });
     } finally { post.mockRestore(); }
   });
+  for (const status of [409, 500]) it.each([false, true])(`retains partial scope reports and cause on HTTP ${status} (json=%s)`, async json => {
+    const body = { rigId: "rig-1", sessionsKilled: 1, snapshotId: null, deleted: false, deleteBlocked: status === 409,
+      alreadyStopped: false, errors: ["Kill failed for sibling: fixture failure"], scopeStops: [
+        { session: "a@fixture", state: "stopped", unit: "openrig-seat-a-1234.scope", message: "Captured scope stopped" },
+        { session: "b@fixture", state: "unverified", unit: "openrig-seat-b-5678.scope", message: "Target changed; scope left alone" },
+      ] };
+    responseOverride = { status, body };
+    const { logs, exitCode } = await captureLogs(() => makeCmd().parseAsync(["down", "rig-1", "--stop-scopes",
+      ...(status === 409 ? ["--delete"] : []), ...(json ? ["--json"] : [])], { from: "user" }).then(() => {}));
+    expect(exitCode).toBe(2);
+    if (json) expect(JSON.parse(logs[0]!)).toEqual(body);
+    else {
+      const printed = logs.join("\n");
+      expect(printed).toContain("fixture failure");
+      for (const report of body.scopeStops) {
+        expect(printed).toContain(report.session); expect(printed).toContain(report.unit); expect(printed).toContain(report.message);
+      }
+      expect(printed).not.toContain("unknown error");
+    }
+  });
+  it.each([
+    { body: { error: "legacy refusal" }, message: "legacy refusal" },
+    { body: { code: "legacy-refusal" }, message: "unknown error" },
+  ])("keeps an ordinary HTTP failure without scope reports ($message)", async ({ body, message }) => {
+    responseOverride = { status: 500, body };
+    let parseError: unknown;
+    const { logs, exitCode } = await captureLogs(() => makeCmd().parseAsync(["down", "rig-1"], { from: "user" })
+      .then(() => {}, error => { parseError = error; }));
+    expect(parseError).toBeUndefined(); expect(exitCode).toBe(2);
+    expect(logs.join("\n")).toContain(`Down failed: ${message}`);
+  });
 
   it("down success prints summary and exits 0", async () => {
     responseOverride = null;

@@ -29,8 +29,9 @@ describe("remote down operation outcomes", () => {
   let noticeAtTeardown = "";
   let callerRig: string | null = null;
   let teardownCalls = 0;
+  let responseLookupError = false;
 
-  beforeEach(() => { callerRig = null; teardownCalls = 0; });
+  beforeEach(() => { callerRig = null; teardownCalls = 0; responseLookupError = false; });
   afterEach(() => { vi.unstubAllEnvs(); });
 
   beforeAll(async () => {
@@ -38,7 +39,7 @@ describe("remote down operation outcomes", () => {
     app.use("*", async (c, next) => {
       c.set("teardownOrchestrator" as never, { teardown: async () => { teardownCalls++; noticeAtTeardown = String(vi.mocked(console.error).mock.calls.at(-1)?.[0] ?? ""); return outcome; } } as never);
       c.set("rigRepo" as never, {
-        getRig: () => ({ rig: { name: "owned-rig" } }),
+        getRig: () => { if (responseLookupError) throw new Error("fixture response lookup failed"); return { rig: { name: "owned-rig" } }; },
         findRigsByName: () => [{ id: "owned-rig-id" }],
       } as never);
       await next();
@@ -58,6 +59,27 @@ describe("remote down operation outcomes", () => {
 
   afterAll(async () => {
     await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  });
+
+  for (const status of [409, 500]) it.each([false, true])(`retains remote partial reports on HTTP ${status} (json=%s)`, async json => {
+    const reports = [{ session: "a@fixture", state: "stopped", unit: "openrig-seat-a-1234.scope", message: "Captured scope stopped" }];
+    outcome = { rigId: "owned-rig-id", sessionsKilled: 1, snapshotId: null, deleted: false, deleteBlocked: status === 409,
+      alreadyStopped: false, errors: ["Kill failed for sibling: fixture failure"], scopeStops: reports };
+    responseLookupError = status === 500;
+    const deps: StatusDeps & Pick<RemoteHostDeps, "hostRegistryLoader"> = {
+      lifecycleDeps: remoteLifecycleDeps, clientFactory: baseUrl => new DaemonClient(baseUrl),
+      hostRegistryLoader: () => ({ ok: true, registry: { hosts: [{ id: "owned-host", transport: "http", url }] } }),
+    };
+    const previousExitCode = process.exitCode;
+    const log = vi.spyOn(console, "log").mockImplementation(() => {}), error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await downCommand(deps).parseAsync(["owned-rig", "--host", "owned-host", "--stop-scopes",
+        ...(status === 409 ? ["--delete"] : []), ...(json ? ["--json"] : [])], { from: "user" });
+      expect(process.exitCode).toBe(1);
+      const printed = JSON.parse(String(log.mock.calls[0]?.[0]));
+      expect(json ? printed.data.scopeStops : printed.scopeStops).toEqual(reports);
+      expect(json ? printed.data.errors : printed.errors).toContain("Kill failed for sibling: fixture failure");
+    } finally { log.mockRestore(); error.mockRestore(); process.exitCode = previousExitCode; }
   });
 
   it("allows the same combined teardown and scope window on a remote host", async () => {

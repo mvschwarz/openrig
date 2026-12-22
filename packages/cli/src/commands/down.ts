@@ -28,6 +28,10 @@ function requireScopeStopReport<T extends Partial<TeardownResult>>(result: T): T
     "The daemon did not report scope cleanup; sessions may have stopped. Upgrade the daemon before using --stop-scopes."] };
 }
 
+function printScopeStopReports(reports: TeardownResult["scopeStops"]): void {
+  for (const scope of reports ?? []) console.log(`${scope.session}: ${scope.unit && !scope.message.includes(scope.unit) ? `${scope.unit}: ` : ""}${scope.message}`);
+}
+
 interface OwnRigWarning {
   fact: string;
   consequence: string;
@@ -227,6 +231,9 @@ the command warns and exits without stopping; re-run with --yes to confirm expli
           console.log(JSON.stringify(result.data, null, 2));
         } else {
           console.error(`Error on host ${opts.host}: ${result.error}`);
+          if (result.data && typeof result.data === "object" && "scopeStops" in result.data && Array.isArray(result.data.scopeStops)) {
+            console.log(JSON.stringify(result.data, null, 2));
+          }
           process.exitCode = 1;
         }
         if (result.ok) {
@@ -316,8 +323,10 @@ the command warns and exits without stopping; re-run with --yes to confirm expli
 
       // HTTP error
       if (res.status >= 400) {
-        const errMsg = (res.data as { error: string }).error ?? "unknown error";
+        const errMsg = "error" in res.data ? res.data.error
+          : Array.isArray(res.data.errors) && res.data.errors.length ? res.data.errors.join("; ") : "unknown error";
         console.error(`Down failed: ${errMsg} (HTTP ${res.status}). Check rig ID with: rig ps`);
+        if ("scopeStops" in res.data) printScopeStopReports(res.data.scopeStops);
         process.exitCode = 2;
         return;
       }
@@ -361,7 +370,7 @@ the command warns and exits without stopping; re-run with --yes to confirm expli
         console.log(`Agent's exit not confirmed: ${exit.session}. ${exit.detail}`);
       }
 
-      for (const scope of result.scopeStops ?? []) console.log(`${scope.session}: ${scope.message}`);
+      printScopeStopReports(result.scopeStops);
       // Exit code: errors first, then deleted, then alreadyStopped
       if (result.errors.length > 0) {
         console.log(`Rig ${rigId}: ${result.sessionsKilled} session(s) killed`);
