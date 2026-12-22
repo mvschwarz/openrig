@@ -15,7 +15,7 @@
 import type Database from "better-sqlite3";
 import { runNetworkProviderRemovalPass } from "./network-provider-removal.js";
 import { createHash } from "node:crypto";
-import { QueueRepositoryError, type QueueItem, type QueueRepository } from "../queue-repository.js";
+import { QueueRepositoryError, type KeptWake, type QueueItem, type QueueRepository } from "../queue-repository.js";
 import type { PersistedEvent } from "../types.js";
 import { isNetworkAddress, NetworkBindingError, readNetworkCredential, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
 import { connectMcpHub, HubError, teamYou, type HubConnect, type HubItem, type HubSession } from "./hub-client.js";
@@ -758,9 +758,10 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
 
 /** What carrying a binding did (carryHeldBinding): the binding as it stands now; the seat it was carried from, or, when it
  *  was on the chosen seat already, the seat of work a pass had made at a seat it left, which the same carry again moved (null
- *  when there was none); each open item moved, by its id there and its id now (the same id for a wait moved in place); and
- *  whether the account lists it as the chosen seat now, with why not when that isn't confirmed. */
-export interface NetworkCarry { binding: NetworkBinding; from: string | null; moved: Array<{ from: string; to: string }>; listed: boolean; problem: string | null }
+ *  when there was none); each open item moved, by its id there and its id now (the same id for a wait moved in place), with
+ *  `wake` when its wake couldn't go with it as it was and a timer for the new seat took its place; and whether the account
+ *  lists it as the chosen seat now, with why not when that isn't confirmed. */
+export interface NetworkCarry { binding: NetworkBinding; from: string | null; moved: Array<{ from: string; to: string; wake?: string }>; listed: boolean; problem: string | null }
 
 /** Whether a seat's node is gone, or in an archived rig (a rig launched again after `rig down` makes a new rig and archives
  *  the stopped one, with its nodes). */
@@ -862,13 +863,16 @@ function carryOwedWork(deps: Pick<NetworkConnectorDeps, "db" | "queueRepo">, car
   const stopped = (qitemId: string, error: unknown) => new NetworkBindingError("carry_stopped",
     `${qitemId} couldn't be moved to ${session} (${error instanceof Error ? error.message : String(error)})${from ? `, so ${binding.id} stays on ${from} for now` : ""}${moved.length ? `; ${moved.map((m) => m.from).join(", ")} moved already` : ""}. Run the same command again.`,
     error instanceof QueueRepositoryError ? 409 : 500);
+  /** A moved item's entry: with what became of its wake when it couldn't go as it was (KeptWake `replaced`). */
+  const entry = (from: string, to: string, wake: KeptWake | null): NetworkCarry["moved"][number] => wake?.kind !== "replaced" ? { from, to }
+    : { from, to, wake: `its wake couldn't go with it as it was (${wake.reason}), so a timer for ${session} takes its place, due ${Date.parse(wake.dueAt) <= Date.now() ? "at once" : `at ${wake.dueAt}`}` };
   /** Moves one item with its wait: in place when `lead` is null, else handed off with `lead` first in its body, and for work
    *  the network sent, the links of `receipt` (the item its receipt names) moved to the item it becomes (carryLinks). */
   const move = (item: QueueItem, lead: string | null, receipt?: string): void => {
     try {
       if (lead === null) {
-        queueRepo.routeToFallback(item.qitemId, session, note, { expectState: item.state, keepWait: true });
-        moved.push({ from: item.qitemId, to: item.qitemId });
+        const { keptWake } = queueRepo.routeToFallbackKeepingWait(item.qitemId, session, note, { expectState: item.state });
+        moved.push(entry(item.qitemId, item.qitemId, keptWake));
         return;
       }
       // A handoff wakes the new seat, unless the item goes on waiting there: its blocker's close or its timer wakes the seat
@@ -879,11 +883,11 @@ function carryOwedWork(deps: Pick<NetworkConnectorDeps, "db" | "queueRepo">, car
         const handed = queueRepo.handoffWithinTransaction({ qitemId: item.qitemId, fromSession: LOCAL_SOURCE, toSession: session, transitionNote: note,
           summary: item.summary ?? null, body: `${lead}\n\n${item.body ?? ""}`, ...(keepWait ? { keepWait } : {}) });
         const links = receipt ? carryLinks(deps, receipt, handed.created.qitemId, session) : [];
-        return { to: handed.created.qitemId, events: [...handed.persistedEvents, ...links], wakes: handed.wakeIds };
+        return { to: handed.created.qitemId, events: [...handed.persistedEvents, ...links], wakes: handed.wakeIds, keptWake: handed.keptWake };
       }).immediate();
       queueRepo.notifyCommitted(done.events);
       queueRepo.deliverWakeIntentsAfterCommit(done.wakes);
-      moved.push({ from: item.qitemId, to: done.to });
+      moved.push(entry(item.qitemId, done.to, done.keptWake));
     } catch (error) {
       throw stopped(item.qitemId, error);
     }

@@ -632,15 +632,12 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
     // leave a new queue item with no receipt for the connector to read. No hub create or subscriber runs in this transaction.
     let callerRefusal: unknown;
     const prepareLocal = deps.db.transaction(() => {
-      // A caller may have completed preparation while requester discovery awaited the hub. Keep its original receipt.
-      const raced = deps.db.prepare("SELECT * FROM network_requests WHERE local_qitem_id = ?").get(requestId) as RequestRow | undefined;
-      const events: Parameters<QueueRepository["notifyCommitted"]>[0][number][] = [];
-      if (raced) return { existing: raced, events };
       // A binding carried to another seat while the hub was asked (network-connector.ts carryHeldBinding): the request is
       // that seat's now, as the binding's carried work is. It's recorded for the seat the binding is on, under the hub id that
       // seat's node gives it, so its answer and the wait for it go there and a same-id retry from there reads it. Only reads
       // reached the hub before this, so nothing went out under the other id; the hub knows the participant by its
-      // connection, which the carry keeps.
+      // connection, which the carry keeps. Read before a competing call's receipt below, which the carry also moved (or
+      // which that call recorded at the new seat): it's compared with the binding as it is now.
       const carried = deps.bindings.get(binding.id);
       const carriedSeat = carried && carried.nodeId !== binding.nodeId ? currentSession(deps.db, carried.nodeId) : null;
       if (carried && carriedSeat) {
@@ -653,6 +650,10 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
         session = carriedSeat;
         hubId = networkHubRequestId(carried, requestId);
       }
+      // A caller may have completed preparation while requester discovery awaited the hub. Keep its original receipt.
+      const raced = deps.db.prepare("SELECT * FROM network_requests WHERE local_qitem_id = ?").get(requestId) as RequestRow | undefined;
+      const events: Parameters<QueueRepository["notifyCommitted"]>[0][number][] = [];
+      if (raced) return { existing: raced, events };
       // What may have changed for the caller while the hub was asked is checked where the request is recorded.
       try { input.beforeRecord?.(); } catch (error) { callerRefusal = error; throw error; }
       let requesterHub: string | null = null;

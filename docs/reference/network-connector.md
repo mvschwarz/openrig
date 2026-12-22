@@ -42,7 +42,9 @@ sends that participant runs on your seat, under your accounts, and the result go
     the result goes back to the original request on the network. To ask that request's requester, the new seat uses the
     new item's id (`rig network request --requester-of <id>`). Work that was blocked stays blocked at the new seat, on the
     same item or question, with a `--wake-after` timer due when it was. The new seat isn't woken for it then: it's woken
-    when what the work waits on closes, or its timer fires. A wait for the answer to a request the held seat sent moves to
+    when what the work waits on closes, or its timer fires. A wake that can't move as it is (one already on its way to the
+    held seat, or a watchdog attached to the work) gets an ordinary timer for the new seat in its place, due when it was,
+    and the command's output says so for that item. A wait for the answer to a request the held seat sent moves to
     the new seat too, answered or not, with its timer. A request sent through the binding while it's being carried is
     recorded for the new seat. Each item moves whole or not at all, so a carry that stops partway leaves the rest where it
     was; running the same command again moves it.

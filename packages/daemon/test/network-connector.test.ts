@@ -5683,6 +5683,36 @@ describe("network connector", () => {
         expect(jobs.getById(after.ref)!.state).not.toBe("active");
       });
 
+      // Red before: a timer the move couldn't set again as it was (here its wake was already on its way to, or held for, the
+      // old seat) was ended with the old item, and the new item was left blocked on a gate nothing here closes, with no wake
+      // at all and nothing said.
+      it.each(["pending", "retained"])("work waiting on an outside gate whose timer's wake is %s for the old seat still has a wake at the new seat: a timer for it due when the old one was, said in the carry's result, and the old wake left where it was", async (deliveryState) => {
+        const { held, oldNode, lab, local } = await heldSeat();
+        await repo.update({ qitemId: local, actorSession: OLD, state: "blocked", blockedOn: "external:vendor-approval", wakeAfterSeconds: 1800 });
+        const before = repo.getParkWakeStatus(local)!;
+        expect(before).toMatchObject({ kind: "timer", live: true });
+        const jobs = new WatchdogJobsRepository(db);
+        const started = jobs.getById(before.ref)!.lastEvaluationAt;
+        db.prepare(`INSERT INTO outbox_entries (outbox_id, sender_session, destination_session, body, audit_pointer, delivery_state, ts_dispatched)
+          VALUES ('watchdog-occurrence-carry-1', 'watchdog@system', ?, 'Wake timer fired.', ?, ?, ?)`).run(OLD, before.ref, deliveryState, new Date().toISOString());
+        relaunchRenamed(lab, oldNode);
+        const carried = await carry(NEW, held.id);
+        expect(carried.status).toBe(200);
+        const [moved] = carried.body.carried.moved as Array<{ from: string; to: string; wake?: string }>;
+        const successor = moved!.to;
+        expect(repo.getById(successor)).toMatchObject({ state: "blocked", blockedOn: "external:vendor-approval", destinationSession: NEW });
+        const after = repo.getParkWakeStatus(successor)!;
+        expect(after).toMatchObject({ kind: "timer", live: true, intervalSeconds: 1800 });
+        expect(jobs.getById(after.ref)).toMatchObject({ targetSession: NEW, intervalSeconds: 1800, state: "active", lastEvaluationAt: started });
+        expect(jobs.getById(after.ref)!.specYaml).toContain(successor);
+        const due = new Date(Date.parse(started!) + 1800 * 1000).toISOString();
+        const heldOrOnItsWay = deliveryState === "retained" ? `its wake is held for ${OLD}` : `its wake is on its way to ${OLD}`;
+        expect(moved!.wake).toBe(`its wake couldn't go with it as it was (its timer ${before.ref} fired, and ${heldOrOnItsWay}), so a timer for ${NEW} takes its place, due at ${due}`);
+        // The old wake isn't touched: it's addressed to the old seat as it was, and the new item doesn't depend on it.
+        expect(db.prepare("SELECT destination_session, delivery_state FROM outbox_entries WHERE outbox_id = 'watchdog-occurrence-carry-1'").get())
+          .toEqual({ destination_session: OLD, delivery_state: deliveryState });
+      });
+
       /** A seat whose name keeps the network's rule, connected through the account and listed there by that name, beside the
        *  other seat on the same enrollment: the seat a rig down and up with its member renamed leaves archived. */
       const VALID = "dev-reader@lab";
@@ -5854,6 +5884,35 @@ describe("network connector", () => {
         const again = await originateNetworkRequest(deps, bindings.get(reader.id)!, { peer: PEER, requestId: "req-during-carry", body: "Review the release notes" });
         expect(again).toMatchObject({ state: "sent", hubQitemId: hubId, continuationQitemId: sent.continuationQitemId });
         expect(hub.creates).toBe(creates);
+      });
+
+      // Controlled: the first call waits on its peer lookup while a second call with the same id, peer and body records the
+      // request, at the new seat after the carry, or at the old one just before it (the carry then moves that record with the
+      // binding). Red before: the first call found that record, compared it with the seat it had read at its start, and said
+      // its id named another request, to be sent again under a new id.
+      it.each(["after", "before"] as const)("controlled: two calls with one request id across a carry, the second recorded %s it, both answer with the one saved request and its wait at the new seat", async (when) => {
+        const { reader, oldNode, lab } = await validSeat();
+        relaunchRenamed(lab, oldNode);
+        const ask = (through?: HubConnect) => originateNetworkRequest(through ? { ...deps, connect: through } : deps, bindings.get(reader.id)!,
+          { peer: PEER, requestId: "req-twice", body: "Review the release notes" });
+        const creates = hub.creates;
+        const second: Array<Awaited<ReturnType<typeof originateNetworkRequest>>> = [];
+        const first = await ask(async (url, token, signal) => {
+          if (!second.length) {
+            if (when === "before") second.push(await ask());
+            expect((await carry(NEW, reader.id)).status).toBe(200);
+            if (when === "after") second.push(await ask());
+          }
+          return connect(url, token, signal);
+        });
+        expect(second).toEqual([expect.objectContaining({ state: "sent" })]);
+        expect(first).toMatchObject({ state: "sent", hubQitemId: second[0]!.hubQitemId, continuationQitemId: second[0]!.continuationQitemId });
+        expect(first.message).not.toContain("new id");
+        expect(hub.creates).toBe(creates + 1);
+        // One request, one wait for its answer, at the new seat.
+        expect(repo.list({ limit: 500 }).filter((item) => (item.tags ?? []).includes("network-request:req-twice")).map((item) => item.qitemId))
+          .toEqual([first.continuationQitemId]);
+        expect(repo.getById(first.continuationQitemId!)).toMatchObject({ state: "blocked", destinationSession: NEW });
       });
     });
   });
