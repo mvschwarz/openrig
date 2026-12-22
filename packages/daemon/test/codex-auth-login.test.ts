@@ -28,6 +28,7 @@ case "$FAKE_CODEX_MODE" in
   hang) exec sleep 30 ;;
   stubborn) trap '' TERM; exec sleep 30 ;;
   change) sleep 0.2; printf 'changed by someone else' > "$FAKE_PROFILE"; save; exit 0 ;;
+  pin) sleep 0.2; save; chmod 500 "$(dirname "$CODEX_HOME")"; exit 0 ;;
 esac
 exit 9
 `;
@@ -215,4 +216,48 @@ describe("authLogin", () => {
     expect(fs.existsSync(path.join(fakeDir, "pid"))).toBe(false);
     expectTargetUnchanged();
   });
+
+  it("reports an attempt folder it couldn't remove after a save, and a later run removes it as that save, not a changed profile", async () => {
+    const first = await run("pin");
+    expect(first.result).toMatchObject({ outcome: "saved", replaced: false });
+    expect(first.result.attemptDir).toBeDefined();
+    expect(fs.existsSync(first.result.attemptDir!)).toBe(true);
+    const savedBytes = fs.readFileSync(profile());
+    const second = await run("fail");
+    expect(second.events.filter((e) => e.state === "earlier_attempt")).toEqual([]);
+    expect(second.result.earlierAttempts).toBeUndefined();
+    expect(fs.readFileSync(profile()).equals(savedBytes)).toBe(true);
+    expect(attempts()).toEqual([]);
+    expectNoLeak({ first, second });
+  });
+
+  it("leaves an attempt alone, reported unknown, while its codex is alive past the deadline", async () => {
+    const leftover = path.join(loginDir(), "orphan");
+    fs.mkdirSync(leftover, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(leftover, "attempt.json"), JSON.stringify({ name: "work", startedAt: "2026-01-01T00:00:00.000Z",
+      deadline: "2026-01-01T00:16:00.000Z", pid: 2 ** 22 + 12345, codexPid: process.pid, profileStart: { absent: true } }));
+    fs.writeFileSync(path.join(leftover, "auth.json"), `{"leftover":"${SENTINEL}"}`, { mode: 0o600 });
+    const { result } = await run("fail");
+    expect(result.earlierAttempts).toEqual([{ name: "work", outcome: "unknown", attemptDir: leftover }]);
+    expect(fs.existsSync(profile())).toBe(false);
+    expect(fs.existsSync(path.join(leftover, "auth.json"))).toBe(true);
+  });
+
+  it("removes, without a report, a leftover whose recorded save still matches the profile", async () => {
+    fs.mkdirSync(path.dirname(profile()), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(profile(), `{"saved":"${SENTINEL}"}`, { mode: 0o600 });
+    const st = fs.statSync(profile());
+    const { createHash } = await import("node:crypto");
+    const savedProfile = { dev: st.dev, ino: st.ino, size: st.size, mtimeMs: st.mtimeMs, sha256: createHash("sha256").update(fs.readFileSync(profile())).digest("hex") };
+    const leftover = path.join(loginDir(), "kept");
+    fs.mkdirSync(leftover, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(leftover, "attempt.json"), JSON.stringify({ name: "work", startedAt: "2026-01-01T00:00:00.000Z",
+      deadline: "2026-01-01T00:16:00.000Z", pid: 2 ** 22 + 12345, profileStart: { absent: true }, savedProfile }));
+    fs.writeFileSync(path.join(leftover, "auth.json"), `{"saved":"${SENTINEL}"}`, { mode: 0o600 });
+    const { result } = await run("fail");
+    expect(result.earlierAttempts).toBeUndefined();
+    expect(attempts()).toEqual([]);
+    expect(fs.readFileSync(profile(), "utf8")).toBe(`{"saved":"${SENTINEL}"}`);
+  });
 });
+

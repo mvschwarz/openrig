@@ -705,6 +705,9 @@ interface AttemptRecord {
   pid: number;
   codexPid?: number;
   profileStart: ProfileState;
+  /** Written just before a saved attempt is removed: a folder a later run finds with this still matching the profile is
+   *  that save's leftover, removed without a report, not a changed profile. */
+  savedProfile?: ProfileState;
 }
 
 interface CodexExit {
@@ -793,9 +796,20 @@ function createAttemptHome(loginRoot: string, record: AttemptRecord): string | n
   }
 }
 
-/** Removed directly: running codex logout or login here could revoke the sign-in a saved profile shares. */
-function removeAttemptHome(attemptDir: string): void {
-  try { fs.rmSync(attemptDir, { recursive: true, force: true }); } catch { /* left for a later run to reconcile */ }
+/** Removed directly: running codex logout or login here could revoke the sign-in a saved profile shares. False when any
+ *  of it is still there, left for a later run to reconcile. */
+function removeAttemptHome(attemptDir: string): boolean {
+  try { fs.rmSync(attemptDir, { recursive: true, force: true }); } catch { /* reported by the check below */ }
+  return lstatSafe(attemptDir) === null;
+}
+
+function dirIsEmpty(dir: string): boolean {
+  try { return fs.readdirSync(dir).length === 0; } catch { return false; }
+}
+
+function pastDeadline(record: Partial<AttemptRecord>): boolean {
+  const deadline = typeof record.deadline === "string" ? Date.parse(record.deadline) : NaN;
+  return Number.isFinite(deadline) && Date.now() > deadline + DEFAULT_KILL_GRACE_MS;
 }
 
 function pidAlive(pid: unknown): boolean {
@@ -805,9 +819,7 @@ function pidAlive(pid: unknown): boolean {
 
 /** An earlier attempt may still be signing in while its run or its codex is alive and its deadline has not passed. */
 function attemptMayBeRunning(record: Partial<AttemptRecord> | null): boolean {
-  if (record === null) return false;
-  const deadline = typeof record.deadline === "string" ? Date.parse(record.deadline) : NaN;
-  if (Number.isFinite(deadline) && Date.now() > deadline + DEFAULT_KILL_GRACE_MS) return false;
+  if (record === null || pastDeadline(record)) return false;
   return pidAlive(record.pid) || pidAlive(record.codexPid);
 }
 
@@ -832,8 +844,13 @@ function reconcileAttempt(
   }
   const saved = authSave({ ...paths, activeAuth: login }, name);
   if (!saved.ok) return { outcome: "unknown", attemptDir };
-  removeAttemptHome(attemptDir);
-  return { outcome: "saved", replaced: saved.replaced, profilePath: saved.path };
+  const record = readAttemptRecord(attemptDir);
+  const savedProfile = profileState(saved.path);
+  if (record !== null && savedProfile !== null) {
+    try { writeAttemptRecord(attemptDir, { ...record, savedProfile } as AttemptRecord); } catch { /* the removal may still succeed */ }
+  }
+  const done = { outcome: "saved" as const, replaced: saved.replaced, profilePath: saved.path };
+  return removeAttemptHome(attemptDir) ? done : { ...done, attemptDir };
 }
 
 /** Attempts left by earlier runs, reconciled by the same rules. One that may still be signing in is left alone. */
@@ -844,8 +861,21 @@ function reconcileLeftovers(paths: CodexAuthPaths, loginRoot: string): Array<Rec
   for (const entry of entries.filter((e) => e.isDirectory()).sort((a, b) => a.name.localeCompare(b.name))) {
     const attemptDir = path.join(loginRoot, entry.name);
     const record = readAttemptRecord(attemptDir);
-    if (attemptMayBeRunning(record)) continue;
     const name = validateProfileName(record?.name) ? record.name : null;
+    // An earlier save whose folder couldn't be removed (its codex had stopped), or that removal's empty remains: nothing
+    // left to report.
+    const savedNow = name !== null && record?.savedProfile ? profileState(path.join(paths.profileDir, `${name}.json`)) : null;
+    if ((savedNow !== null && record?.savedProfile && sameProfileState(savedNow, record.savedProfile))
+      || (record === null && dirIsEmpty(attemptDir))) {
+      removeAttemptHome(attemptDir);
+      continue;
+    }
+    if (attemptMayBeRunning(record)) continue;
+    // Its run is gone but its codex is alive past the deadline: an orphan that may still write a login. Kept, not read.
+    if (record !== null && pastDeadline(record) && pidAlive(record.codexPid)) {
+      results.push({ outcome: "unknown", attemptDir, name });
+      continue;
+    }
     const start = record?.profileStart && typeof record.profileStart === "object" ? record.profileStart : undefined;
     results.push({ ...reconcileAttempt(paths, attemptDir, name, start, undefined), name });
   }

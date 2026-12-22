@@ -213,6 +213,9 @@ code and the outcome cross the connection. Without --codex-home it uses that use
           console.log(`activate_with: rig auth switch ${shellWord(r.name)}${via} --codex-home ${shellWord(home.codexHome)}`);
           if (r.storeNote) console.log(`note: ${r.storeNote}`);
           console.log("note: Nothing was activated and no seat was restarted.");
+          if (r.attemptDir) {
+            console.log(`note: The sign-in's own folder couldn't be removed; the next rig auth login here removes it: ${r.attemptDir}`);
+          }
           return;
         }
         if (r.attemptDir) console.log(`staged_login: ${r.attemptDir}`);
