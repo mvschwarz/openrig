@@ -154,6 +154,23 @@ attention stays unknown while its existing prompt, startup and error hints remai
 - **DONE-UNSEEN** — finished work whose completion nobody consumed (herdr derives it as
   idle ∧ unseen). Declared as a concept only; no surface computes it yet.
 
+## Park history in the held view
+
+`rig view show held [--rig <name>] [--limit <n>]` includes `park_history` for
+currently blocked rows. `startedAt` is the first recorded transition in the
+current uninterrupted blocked period. Changing the blocker while remaining
+blocked keeps that start; leaving blocked begins a new period on the next park.
+`recordedRearms` counts subsequent transitions with an armed-wake receipt after
+the initial arm. Notes and fired-wake receipts do not add to it. This describes
+recorded history, including archived transitions, rather than current wake health.
+
+`status: "unknown"`, a null value and a `reason` identify missing facts. Without
+the preceding nonblocked boundary, both values are unknown. If the boundary is
+known but wake history or the initial arm is absent, the start remains known and
+the count is unknown. Row creation and last-update times are never substitutes.
+The view preserves its existing filters and ordering. Reading it creates no work
+and wakes nobody because a park is old or has been re-armed often.
+
 ## Reconciliation with prior art
 
 | ours | herdr (`src/detect/mod.rs:11`) | omnigent (`schemas.py:2767`) |
