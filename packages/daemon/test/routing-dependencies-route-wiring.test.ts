@@ -13,7 +13,7 @@ import Database from "better-sqlite3";
 import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { runRoutingWorker } from "../src/domain/routing-dependencies-process.js";
+import { routingWorkerSlotsInUse, runRoutingWorker } from "../src/domain/routing-dependencies-process.js";
 import { routingDependenciesRoutes } from "../src/routes/routing-dependencies.js";
 
 vi.mock("node:child_process", async (importOriginal) => {
@@ -104,8 +104,9 @@ describe("the production routing-dependencies route picks its file with cooperat
       expect(db.pragma("journal_mode", { simple: true })).toBe("delete");
       return db;
     }],
-    // The next two already read as no-file from db.name alone (":memory:" and ""); they pin the behaviour, they are not
-    // what tells the new wiring from the old.
+    // Same HTTP answer on the old wiring for both of these (the worker already says no-file for ":memory:" and ""). The
+    // memory case still tells the wirings apart on the exact-argument check below (old: ":memory:", new: ""); the
+    // temporary database cannot (its db.name is already ""), so it only pins the behaviour.
     ["a memory database", () => track(new Database(":memory:"))],
     ["a temporary database", () => track(new Database(""))],
   ];
@@ -113,6 +114,7 @@ describe("the production routing-dependencies route picks its file with cooperat
   it.each(NO_FILE)("answers 503 no-file, with no child, for %s", async (_name, open) => {
     const db = open();
     const worker = vi.mocked(runRoutingWorker);
+    expect(routingWorkerSlotsInUse()).toEqual({ host: false, rig: false });
 
     const response = await app(db).request("/api/routing-dependencies");
 
@@ -121,10 +123,12 @@ describe("the production routing-dependencies route picks its file with cooperat
     expect(worker).toHaveBeenCalledTimes(1);
     expect(worker.mock.calls[0]![0]).toBe("");
     expect(childProcess.spawn).not.toHaveBeenCalled();
-    // The rig-scoped slot is untouched too: a following request is not reported busy.
+    expect(routingWorkerSlotsInUse()).toEqual({ host: false, rig: false });
+    // The rig-scoped request answers no-file too, still with no child and no slot taken.
     const again = await app(db).request("/api/routing-dependencies?rigId=rig-team");
     expect(await again.json()).toEqual({ error: "routing_report_unavailable", why: "no-file" });
     expect(childProcess.spawn).not.toHaveBeenCalled();
+    expect(routingWorkerSlotsInUse()).toEqual({ host: false, rig: false });
   });
 
   it("still answers a bad request before it asks the connection anything", async () => {
