@@ -474,16 +474,33 @@ export const MISSED_WORDS = Object.freeze({
   down: (/** @type {string} */ name) => `${name} wasn't running.`,
   unknown: (/** @type {string} */ name) => `${name} couldn't be reached.`,
   seeNeeds: "See it in Needs you", seeAgent: (/** @type {string} */ name) => `Open ${name}`,
+  // Over, and its writer is working again (Home's roster): history, said once per writer in the past, never as a fault banner (two
+  // "wasn't written" lines on top of a Home whose writer had already recovered read as something still wrong).
+  past: (/** @type {string} */ pieces, /** @type {boolean} */ two, /** @type {string} */ name, /** @type {string} */ why) =>
+    `${pieces} ${two ? "weren't" : "wasn't"} written while ${name} was ${why === "prompt" ? "waiting at a prompt in its terminal" : why === "down" ? "not running" : "out of reach"}. It's working again.`,
 });
+/** Two missed pieces in one phrase: "Yesterday's front page and post" when they share a day, else "This morning's front page and yesterday's post". */
+const bothPieces = (/** @type {string[]} */ names) => {
+  if (names.length < 2) return names[0] ?? "";
+  const [a, b] = names, [da, ...ra] = a.split(" "), [db, ...rb] = b.split(" ");
+  return da === db ? `${a} and ${rb.join(" ")}` : `${a} and ${db.toLowerCase()} ${rb.join(" ")}`;
+};
 /**
  * One line per Press piece that didn't reach its writer (the server's missed, from Core's watchdog record), so a missed front page is
  * never silent: what was missed, what its writer is waiting on, and where the person can act (Needs you holds a waiting prompt; otherwise
  * the writer's page). @param {any} p the Press read @param {any} ctx @param {(seat: string) => string} name
  */
-export function missedTpl(p, ctx, name = (s) => s.split("@")[0], now = Date.now()) {
-  const list = Array.isArray(p?.missed) ? p.missed.filter((/** @type {any} */ m) => m && (m.piece === "front" || m.piece === "post") && typeof m.seat === "string" && m.seat) : [];
-  if (!list.length) return nothing;
-  return html`${list.map((/** @type {any} */ m) => {
+export function missedTpl(p, ctx, name = (s) => s.split("@")[0], now = Date.now(), agents = null) {
+  const all = Array.isArray(p?.missed) ? p.missed.filter((/** @type {any} */ m) => m && (m.piece === "front" || m.piece === "post") && typeof m.seat === "string" && m.seat) : [];
+  if (!all.length) return nothing;
+  // An occurrence that's over, whose writer Home's roster shows working now (there, not at a prompt, not held): history, folded into one
+  // quiet past line per writer. Without the roster, or while the writer is still stuck, each miss keeps its own line as before.
+  const working = (/** @type {string} */ seat) => { const a = agents instanceof Map ? agents.get(seat) : null; return !!a && !a.prompt && !a.held; };
+  const settled = all.filter((/** @type {any} */ m) => m.ended !== false && working(m.seat)), list = all.filter((/** @type {any} */ m) => !settled.includes(m));
+  const bySeat = new Map(); for (const m of settled) bySeat.set(m.seat, [...(bySeat.get(m.seat) ?? []), m]);
+  const pastTpl = [...bySeat].map(([seat, ms]) => { const who = name(seat);
+    return html`<p class="press-missed press-missed-past" data-press-missed-past=${ms.map((/** @type {any} */ m) => m.piece).join(" ")}>${MISSED_WORDS.past(bothPieces(ms.map((/** @type {any} */ m) => missedPiece(m, now))), ms.length > 1, who, ms[0].why)} <a class="lnk" href=${ctx.href({ agent: seat })}>${MISSED_WORDS.seeAgent(who)} →</a></p>`; });
+  return html`${pastTpl}${list.map((/** @type {any} */ m) => {
     // Only a miss still being retried says the agent IS at a prompt and points at Needs you; an ended one says it was, and opens the agent.
     const now2 = m.why === "prompt" && m.ended === false;
     const who = name(m.seat), why = m.why === "prompt" ? (now2 ? MISSED_WORDS.prompt(who) : MISSED_WORDS.wasPrompt(who)) : m.why === "down" ? MISSED_WORDS.down(who) : MISSED_WORDS.unknown(who);
@@ -894,7 +911,7 @@ const home = /** @satisfies {import("../../types").Place} */ ({
       let blocked = false, signinOk = false, providers = /** @type {string[] | null} */ ([]), signedIn = /** @type {string[]} */ ([]);   // Core's team couldn't start for want of a sign-in (kernelBlocked), and whether Sign-ins works here
       let machines = /** @type {any} */ (null);   // the other machines' lines: drawn when their read answers, never holding Today up
       Promise.resolve(ctx.api("/api/places/fleetwork/today")).catch(() => null).then((m) => { if (signal.aborted || !m) return; machines = m; drawToday(); });
-      const drawToday = () => { if (!signal.aborted) render(todayTpl({ name: String(ctx.workspace ?? ""), lead, talk: talkTo(), askTo, leadUp, askReading, checking: askReading && checking(), noShell: typeof ctx.has === "function" && ctx.has("noShell"), apps, done, needs: needsN, foot, ctx, signin, signinSure, missed: missedTpl(p, ctx, nameOf), machines, blocked, signinOk, providers, signedIn, kernelStarting, kernelFailed }), root); };
+      const drawToday = () => { if (!signal.aborted) render(todayTpl({ name: String(ctx.workspace ?? ""), lead, talk: talkTo(), askTo, leadUp, askReading, checking: askReading && checking(), noShell: typeof ctx.has === "function" && ctx.has("noShell"), apps, done, needs: needsN, foot, ctx, signin, signinSure, missed: missedTpl(p, ctx, nameOf, Date.now(), agents), machines, blocked, signinOk, providers, signedIn, kernelStarting, kernelFailed }), root); };
       drawToday();
       const [ar, wr, nb, si, ro] = await Promise.all([ctx.api("/api/studio/apps").catch(() => null), ctx.api("/api/places/work/latest").catch(() => null), ctx.api("/api/places/needs/badge").catch(() => null),
         Promise.resolve(ctx.api("/api/signin")).catch(() => null), Promise.resolve(ctx.api("/api/studio/agents")).catch(() => null)]);
@@ -1002,7 +1019,7 @@ const home = /** @satisfies {import("../../types").Place} */ ({
       if (signal.aborted) return;
       if (!d || d.ok === false) { render(wrap(html`<p class="v2-none">${d?.why ?? PWORDS.notHere}</p>`), root); return; }
       const content = d.broken ? brokenTpl(d.broken.rel, d.broken.reasons, { author: d.broken.author ?? "", lead: ctx.lead ?? "" }) : d.older ? olderTpl(d, ctx, journals) : d.frame ? frameTpl(d, { ...route, view: target.view }) : d.kind === "post" ? postTpl(d, body, agents) : nothing;
-      paint(el, wrap(html`${barTpl(d, agents, { ...target, ...findOnly(route) }, ctx)}${missedTpl(p, ctx, (s) => agents.get(s)?.name || s.split("@")[0])}${marksNoteTpl(d, target)}${steps()}${notesTpl(d)}${content}${!chosen ? machinesTodayTpl(machines) : nothing}${postsOnly && d.kind === "post" ? html`<p class="press-explainer">${trusted(icon("home", { size: 14 }))}<span>${PWORDS.explainer}${frontLine(p.schedule) ? ` ${frontLine(p.schedule)}` : ""}</span></p>` : nothing}`, !d.broken && !d.older && !!d.frame), root);
+      paint(el, wrap(html`${barTpl(d, agents, { ...target, ...findOnly(route) }, ctx)}${missedTpl(p, ctx, (s) => agents.get(s)?.name || s.split("@")[0], Date.now(), agents)}${marksNoteTpl(d, target)}${steps()}${notesTpl(d)}${content}${!chosen ? machinesTodayTpl(machines) : nothing}${postsOnly && d.kind === "post" ? html`<p class="press-explainer">${trusted(icon("home", { size: 14 }))}<span>${PWORDS.explainer}${frontLine(p.schedule) ? ` ${frontLine(p.schedule)}` : ""}</span></p>` : nothing}`, !d.broken && !d.older && !!d.frame), root);
       // On a phone the day chips scroll sideways: the day being read is brought to the middle once they overflow (never up or down).
       const ol = el.querySelector?.(".press-steps ol"), at = ol?.querySelector?.('[aria-current="step"]');
       if (!centred && ol && at && ol.scrollWidth > ol.clientWidth) { ol.scrollLeft += at.getBoundingClientRect().left - ol.getBoundingClientRect().left - (ol.clientWidth - at.offsetWidth) / 2; centred = true; }
