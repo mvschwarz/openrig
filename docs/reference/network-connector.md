@@ -40,8 +40,12 @@ sends that participant runs on your seat, under your accounts, and the result go
   - The binding keeps its id, its connection, its history and its record of each piece of network work. Its open network
     work at the held seat is handed to the new seat, with a note naming the carry. The new seat closes it as usual, and
     the result goes back to the original request on the network. To ask that request's requester, the new seat uses the
-    new item's id (`rig network request --requester-of <id>`); work waiting on such a question keeps waiting for its answer.
-    A wait for the answer to a request the held seat sent moves to the new seat too, answered or not.
+    new item's id (`rig network request --requester-of <id>`). Work that was blocked stays blocked at the new seat, on the
+    same item or question, with a `--wake-after` timer due when it was. The new seat isn't woken for it then: it's woken
+    when what the work waits on closes, or its timer fires. A wait for the answer to a request the held seat sent moves to
+    the new seat too, answered or not, with its timer. A request sent through the binding while it's being carried is
+    recorded for the new seat. Each item moves whole or not at all, so a carry that stops partway leaves the rest where it
+    was; running the same command again moves it.
   - The account then lists the new seat on the same connection, and the network gives it a new key. The held seat's key
     is never used again. If the account can't be reached, the binding waits on the new seat with no key and takes no
     network work: run the same command again once the account answers, or restart the daemon, and it takes its new key
