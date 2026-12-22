@@ -1430,7 +1430,16 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       // An active repeating reminder of its own that last reached the owner still wakes it, as parked diagnosis counts
       // it; a spent one-shot timer doesn't, so that row stays reportable.
       if (deps.queueRepo.parkWakeServedByOwnReminder(qitemId)) return null;
-      const evidenceAt = latestIso(lastMeaningfulTransition(deps.db, row.qitemId)?.at, row.tsUpdated,
+      // A one-shot timer that has since fired took away this row's backstop: its fire is evidence too, so a finding
+      // closed while that timer was live is renewed once it has fired.
+      const spentTimerAt = wake.kind === "timer" && wake.phase === "fired" && !wake.recoveryOwner
+        ? (deps.db.prepare(
+          `SELECT t.ts FROM queue_transition_wakes w JOIN queue_transitions t ON t.transition_id = w.transition_id
+            WHERE w.qitem_id = ? AND w.phase = 'fired' AND w.wake_ref = ? AND w.transition_id > ?
+            ORDER BY w.transition_id DESC LIMIT 1`,
+        ).get(qitemId, wake.ref, wake.armedTransitionId ?? 0) as { ts: string } | undefined)?.ts
+        : undefined;
+      const evidenceAt = latestIso(lastMeaningfulTransition(deps.db, row.qitemId)?.at, row.tsUpdated, spentTimerAt,
         ...(wake.blockerPath ?? loop).map((id) => lastMeaningfulTransition(deps.db, id)?.at));
       if (initialReport && now.getTime() - Date.parse(evidenceAt) <= resolvePickupThresholdMinutes() * 60_000) return null;
       return { kind: "blocker-loop", row, route: resolveOrch(row.destinationSession, row) ?? row.sourceSession,
@@ -2073,7 +2082,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       WHERE state = 'pending' AND claimed_at IS NULL AND tags LIKE ?`)
       .all(`%"${STUCK_SWEEP_FINDING_TAG}"%`);
     const perRowKinds: readonly StuckFindingKind[] = ["overdue-claim", "undelivered-wake", "undelivered-human-notice",
-      "unclaimed-obligation", "dangling-closure", "stalled-after-claim", "unconsumed-wait", "parked-owner-no-input"];
+      "unclaimed-obligation", "dangling-closure", "stalled-after-claim", "unconsumed-wait", "parked-owner-no-input", "blocker-loop"];
     for (const ref of pendingFindings) {
       if (dueToYield()) await yieldLoop();
       if (!missingRig(ref.destination_session)) continue;

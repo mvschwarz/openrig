@@ -118,6 +118,38 @@ describe("#4712 blocker loops", () => {
     expect(repo.getParkWakeStatus(x)?.blockerLoop).toBeUndefined();
   });
 
+  describe("when the loop check can't be read", () => {
+    const failPersonLookups = (blocker: string) => {
+      const real = repo.isPersonAddress.bind(repo);
+      vi.spyOn(repo, "isPersonAddress").mockImplementation((value: string) => {
+        if (value === blocker) throw new Error("person lookup failed");
+        return real(value);
+      });
+    };
+    afterEach(() => { vi.restoreAllMocks(); });
+
+    it("a timer park still reads as its live timer, marked loop-unavailable rather than loop-free", async () => {
+      const x = await claimed("a@rig");
+      const y = await claimed("b@rig");
+      repo.update({ qitemId: x, actorSession: "a@rig", state: "blocked", blockedOn: y, wakeAfterSeconds: 3600, transitionNote: "wait" });
+      failPersonLookups(y);
+      const wake = repo.getParkWakeStatus(x)!;
+      expect(wake).toMatchObject({ kind: "timer", live: true, intervalSeconds: 3600, blockerLoopUnavailable: true });
+      expect(wake.blockerLoop).toBeUndefined();
+    });
+
+    it("a loop that can be read is still reported, with no unavailable mark", async () => {
+      const x = await claimed("a@rig");
+      const y = await claimed("b@rig");
+      repo.update({ qitemId: x, actorSession: "a@rig", state: "blocked", blockedOn: y, wakeAfterSeconds: 3600, transitionNote: "wait" });
+      park(y, "b@rig", x);
+      failPersonLookups("unrelated@elsewhere");
+      const wake = repo.getParkWakeStatus(x)!;
+      expect(wake).toMatchObject({ kind: "timer", live: true, blockerLoop: [y, x, y] });
+      expect(wake.blockerLoopUnavailable).toBeUndefined();
+    });
+  });
+
   describe("a park whose wake is a timer or watchdog still carries its loop", () => {
     it("live timer: the timer stays live and keeps the row healthy, and the diagnosis names the loop", async () => {
       const x = await claimed("a@rig");
@@ -263,6 +295,29 @@ describe("#4712 blocker loops", () => {
     expect(repo.getById(created.findingQitemId!)?.state).toBe("pending");
   });
 
+  it("recovers an open blocker-loop finding whose destination rig goes missing, like the other per-row findings", async () => {
+    const x = await claimed("a@rig");
+    const y = await claimed("b@rig");
+    const z = await claimed("c@rig");
+    park(x, "a@rig", y);
+    park(y, "b@rig", x);
+    park(z, "c@rig", x);
+    const later = new Date(Date.now() + 6 * 60 * 60_000);
+    const sweep = () => runStuckSweep({
+      db, queueRepo: repo, status: createStuckSweepStatus(), now: later, unclaimedAgeMinutes: 60, log: () => {},
+      isRegisteredHost: () => false, resolveRecoveryAgentSeat: () => null, resolveOperatorSeat: () => null,
+    });
+    const created = (await sweep()).findings.find((f) => f.kind === "blocker-loop")!;
+    const finding = repo.getById(created.findingQitemId!)!;
+    const real = repo.acceptsDestination.bind(repo);
+    vi.spyOn(repo, "acceptsDestination").mockImplementation((seat: string) => seat !== finding.destinationSession && real(seat));
+
+    const recovered = await sweep();
+    vi.restoreAllMocks();
+    expect(recovered.findings).toContainEqual(expect.objectContaining({ kind: "blocker-loop", qitemId: finding.qitemId,
+      action: "unreported", destination: finding.destinationSession }));
+  });
+
   describe("on a moving clock", () => {
     const start = Date.parse("2026-01-01T00:00:00.000Z");
     const at = (minutes: number) => vi.setSystemTime(start + minutes * 60_000);
@@ -352,6 +407,36 @@ describe("#4712 blocker loops", () => {
       expect(repo.getParkWakeStatus(z)?.blockerLoop).toEqual([a, b, a]);
       at(12 * 60 + 4);
       const second = await findingFor(z);
+      expect(second).toMatchObject({ qitemId: z, action: "created" });
+      expect(second?.findingQitemId).not.toBe(first.findingQitemId);
+    });
+
+    it("reports the waiting row again when a later one-shot timer that closed its finding fires", async () => {
+      const x = await claimed("a@rig");
+      const y = await claimed("b@rig");
+      const z = await claimed("c@rig");
+      park(x, "a@rig", y);
+      park(y, "b@rig", x);
+      park(z, "c@rig", x);
+      at(6 * 60);
+      const first = (await loopFinding())!;
+      expect(first).toMatchObject({ qitemId: z, action: "created" });
+
+      // z is re-parked on the same loop with a timer: a live backstop, so the finding closes.
+      at(6 * 60 + 1);
+      repo.update({ qitemId: z, actorSession: "c@rig", state: "blocked", blockedOn: x, wakeAfterSeconds: 3600, transitionNote: "wait" });
+      at(6 * 60 + 2);
+      await sweep();
+      expect(repo.getById(first.findingQitemId!)?.state).toBe("done");
+
+      // The one-shot fires and nothing else changes: the backstop is gone, and the loop is reported again.
+      at(7 * 60 + 1);
+      repo.recordWatchdogWakeAttempt(repo.getParkWakeStatus(z)!.ref, "verified");
+      expect(repo.getParkWakeStatus(z)).toMatchObject({ kind: "timer", phase: "fired", live: false, blockerLoop: [x, y, x] });
+      at(7 * 60 + 2);
+      expect(await loopFinding()).toBeUndefined(); // within the pickup age of the fire
+      at(13 * 60);
+      const second = await loopFinding();
       expect(second).toMatchObject({ qitemId: z, action: "created" });
       expect(second?.findingQitemId).not.toBe(first.findingQitemId);
     });

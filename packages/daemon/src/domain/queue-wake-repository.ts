@@ -60,6 +60,9 @@ export interface ParkWakeStatus {
   /** #4712: with `blockerLoop`, every row from the blocker through the loop, each once (the rows leading into the loop
    *  included): the dependency path whose changes renew a loop finding. */
   blockerPath?: string[];
+  /** #4712: the loop check couldn't be read this time: whether the row is in a loop is unknown, not "no loop". The rest
+   *  of the status (kind, liveness, delivery) is read as usual. */
+  blockerLoopUnavailable?: true;
 }
 
 interface WakeRow {
@@ -169,13 +172,15 @@ export class QueueWakeRepository {
       if (current?.state !== "blocked" || !current.blocked_on
         || isTypedGateBlocker(current.blocked_on) || this.isPersonAddress(current.blocked_on)) return null;
       // #4712: a row parked on itself, or on a row whose chain loops, is shown with its loop: never live.
-      const walk = this.blockerWalk(current.blocked_on);
+      const blockedOn = current.blocked_on;
+      const { walk, unavailable } = this.loopCheck(() => this.blockerWalk(blockedOn));
       if (walk) {
         return { kind: "blocker", ref: current.blocked_on, phase: "armed", live: false, deliveryStatus: null, unconsumed: false,
           blockerLoop: walk.loop, blockerPath: walk.path };
       }
       if (current.blocked_on === qitemId || !this.isLive("blocker", current.blocked_on)) return null;
-      return { kind: "blocker", ref: current.blocked_on, phase: "armed", live: true, deliveryStatus: null, unconsumed: false };
+      return { kind: "blocker", ref: current.blocked_on, phase: "armed", live: true, deliveryStatus: null, unconsumed: false,
+        ...(unavailable ? { blockerLoopUnavailable: true as const } : {}) };
     }
     const fired = this.db.prepare(
       `SELECT * FROM ${this.localWakes}
@@ -198,9 +203,12 @@ export class QueueWakeRepository {
     // #4712: the loop comes from the row's current `blocked_on` chain whatever wakes it: a timer or watchdog still wakes
     // the owner (its liveness is its own), but the blocker it waits on will never release it. A blocker wake in a loop is
     // never live. One walk per read.
-    const loopRef = current?.state === "blocked" && current.blocked_on && !isTypedGateBlocker(current.blocked_on)
-      && !this.isPersonAddress(current.blocked_on) ? current.blocked_on : kind === "blocker" ? armed.wake_ref : null;
-    const walk = loopRef === null ? null : this.blockerWalk(loopRef);
+    const loop = this.loopCheck(() => {
+      const loopRef = current?.state === "blocked" && current.blocked_on && !isTypedGateBlocker(current.blocked_on)
+        && !this.isPersonAddress(current.blocked_on) ? current.blocked_on : kind === "blocker" ? armed.wake_ref : null;
+      return loopRef === null ? null : this.blockerWalk(loopRef);
+    });
+    const walk = loop.walk;
     return {
       kind,
       ref: armed.wake_ref,
@@ -213,7 +221,19 @@ export class QueueWakeRepository {
       ...(repeating ? { recoveryOwner: "queue-stuck-sweep" as const } : {}),
       ...(expiresAt ? { expiresAt } : {}),
       ...(walk ? { blockerLoop: walk.loop, blockerPath: walk.path } : {}),
+      ...(loop.unavailable ? { blockerLoopUnavailable: true as const } : {}),
     };
+  }
+
+  /** #4712: the loop check is a read beside the wake, not part of it. When it can't be read (a person-address or row
+   *  lookup fails), the wake is still reported, marked `blockerLoopUnavailable` rather than read as having no loop. */
+  private loopCheck(read: () => { loop: string[]; path: string[] } | null):
+    { walk: { loop: string[]; path: string[] } | null; unavailable: boolean } {
+    try {
+      return { walk: read(), unavailable: false };
+    } catch {
+      return { walk: null, unavailable: true };
+    }
   }
 
   /** #4712: follow `blocked_on` from `ref` through rows that are themselves `blocked` on another queue row. When the walk
