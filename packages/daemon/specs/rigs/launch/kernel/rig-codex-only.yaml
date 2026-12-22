@@ -1,5 +1,6 @@
 version: "0.2"
 name: kernel
+seat_slice: rig
 summary: >
   Codex-only kernel variant: all three agents run on Codex. Selected
   by rig daemon start when codex login status is green but claude auth

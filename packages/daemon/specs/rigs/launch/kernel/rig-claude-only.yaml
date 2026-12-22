@@ -1,5 +1,6 @@
 version: "0.2"
 name: kernel
+seat_slice: rig
 summary: >
   Claude-only kernel variant: all three agents run on Claude Code.
   Selected by rig daemon start when claude auth status is green but

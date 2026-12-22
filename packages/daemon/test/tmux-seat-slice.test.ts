@@ -8,6 +8,10 @@
 // nothing here touches the host's systemd, cgroups or tmux. tmux-seat-slice.integration.test.ts runs a real user manager.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { RigSpecCodec } from "../src/domain/rigspec-codec.js";
+import { RigSpecSchema } from "../src/domain/rigspec-schema.js";
 
 type Answer = string | Error;
 const RT = "/run/user/1000";
@@ -112,6 +116,52 @@ afterEach(() => {
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
 });
+
+for (const variant of ["rig.yaml", "rig-claude-only.yaml", "rig-codex-only.yaml"]) {
+  describe(`shipped kernel grouping (${variant})`, () => {
+    const raw = RigSpecCodec.parse(readFileSync(join(__dirname, "../specs/rigs/launch/kernel", variant), "utf8"));
+    const isRecord = (value: unknown): value is Record<string, unknown> =>
+      value !== null && typeof value === "object" && !Array.isArray(value);
+    if (!isRecord(raw)) throw new Error(`Kernel variant ${variant} must be a YAML mapping`);
+    const validation = RigSpecSchema.validate(raw);
+    if (!validation.valid) throw new Error(validation.errors.join("\n"));
+    const spec = RigSpecSchema.normalize(raw);
+    const members = spec.pods.flatMap(pod => pod.members.map(member => ({ ...member, logicalId: `${pod.id}.${member.id}` })));
+
+    it("keeps all four members, including the human terminal", () => {
+      expect(members.map(member => member.logicalId).sort()).toEqual(["advisor.lead", "operator.agent", "operator.human", "queue.worker"]);
+      expect(members.find(member => member.logicalId === "operator.human")?.runtime).toBe("terminal");
+    });
+
+    for (const logicalId of ["advisor.lead", "operator.agent", "operator.human", "queue.worker"]) {
+      it(`${logicalId} launches in the kernel slice without resource-limit defaults`, async () => {
+        const member = members.find(entry => entry.logicalId === logicalId);
+        expect(member).toBeDefined();
+        expect(member).not.toHaveProperty("processLimits");
+        const h = makeAdapter({ sliceRigs: spec.seatSlice === "rig" ? { [logicalId]: spec.name } : {} });
+        const name = `${logicalId}@${spec.name}`;
+        const result = await h.adapter.createSession(name, "/work/kernel", { OPENRIG_NODE_ID: logicalId, OPENRIG_SESSION_NAME: name });
+        expect(result).toMatchObject({ ok: true });
+        if (!result.ok) throw new Error(result.message);
+        expect(result.warnings ?? []).toEqual([]);
+        const scopes = h.seatScopes();
+        expect(scopes).toHaveLength(1);
+        expect(sliceOf(scopes[0]!)).toBe("openrigseats-kernel.slice");
+        expect([...h.shellCalls, ...scopes].join("\n")).not.toMatch(/TasksMax|MemoryMax|MemorySwapMax|CPUWeight|CPUQuota|set-property/);
+      });
+
+      it(`${logicalId} keeps the warning and plain launch when grouping is unsupported`, async () => {
+        const h = makeAdapter({ sliceRigs: spec.seatSlice === "rig" ? { [logicalId]: spec.name } : {},
+          groupedProbe: fail("Failed to start transient scope unit: Access denied") });
+        const name = `${logicalId}@${spec.name}`;
+        const result = await h.adapter.createSession(name, "/work/kernel", { OPENRIG_NODE_ID: logicalId, OPENRIG_SESSION_NAME: name });
+        expect(result).toMatchObject({ ok: true, warnings: expect.arrayContaining([expect.stringContaining("seat_slice requested, grouping not applied")]) });
+        expect(h.seatScopes()).toEqual([]);
+        expect(h.tmuxCalls("new-session")).toHaveLength(1);
+      });
+    }
+  });
+}
 
 describe("a rig with seat_slice: rig puts every seat it launches beneath its own slice", () => {
   it("a seat without a limit gets a scope with no limit, beneath openrigseats-<rig>.slice", async () => {
