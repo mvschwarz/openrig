@@ -1933,6 +1933,13 @@ It's off by default. Without it, nothing relaunches a fallen seat, as before: yo
 
 ### Seat grouping by rig (`seat_slice`, Linux/systemd)
 
+**Upgrade note for built-in kernels:** newly created kernels use `seat_slice: rig` in all three built-in variants:
+`rig.yaml`, `rig-claude-only.yaml` and `rig-codex-only.yaml`. This covers all four members, including the human
+terminal, without adding memory, swap or CPU limits. Existing kernels keep their stored spec, and running seats are
+not moved. Grouped kernel seats leave the terminal server's scope, so limits on that scope no longer cover them;
+apply desired resource policy to `openrigseats-kernel.slice` or the individual seat scopes instead. On unsupported
+hosts, the existing warning and ungrouped fallback still apply. Migrating an existing kernel is a separate step.
+
 Set `seat_slice: rig` at the top of a rig spec to start every seat that rig launches in a scope beneath a slice of the
 rig's own, so the systemd user manager can share the machine between rigs rather than between seats:
 
