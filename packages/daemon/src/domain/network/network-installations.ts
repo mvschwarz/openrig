@@ -332,6 +332,12 @@ function agentMessage(raw: unknown): AgentMessage | null {
 /** One change at a time to an installation's participant list, across the stores each request makes. */
 const listTurns = new Map<string, Promise<void>>();
 
+/** The connector's stop as a list sees it. `signal`: the stop began. A list still waiting for its turn then ends, since it
+ *  has sent nothing, and nothing new goes to the account. `cutoff`: a list already with the account is closed, and an
+ *  answer read after this is never used, while one read before it is stored. The connector aborts it when the stop's
+ *  grace ends. Without it, `signal` is the cutoff too. */
+export interface ListStop { signal?: AbortSignal; cutoff?: AbortSignal }
+
 /** A list the connector's stop cut short, waiting for its turn or for the account: nothing the account answered is stored,
  *  and the daemon's next start sends the list again (resync). */
 const connectorStopped = () => new NetworkBindingError("stopped",
@@ -347,8 +353,8 @@ const RUNTIMES_REFUSED_RETRY_MS = 3_600_000;
  *  refusal was bad_names, an account that doesn't take runtimes on their own). Kept in memory, across the stores each
  *  request makes: after a restart, the start's own list (resync) sends them again. */
 const runtimesSent = new Map<string, { account: string; runtimes: string; retryAt?: number; refused?: boolean; unsupported?: boolean }>();
-/** `signal`: the connector's stop. Once it's aborted, a wait for the turn ends at once and nothing runs, so a stop isn't held
- *  by another change's time with the account. */
+/** `signal`: the connector's stop (ListStop). Once it's aborted, a wait for the turn ends at once and nothing runs: nothing
+ *  was sent, so no answer is lost, and a stop isn't held by another change's time with the account. */
 async function inListTurn<T>(installationId: string, run: () => Promise<T>, signal?: AbortSignal): Promise<T> {
   const before = listTurns.get(installationId) ?? Promise.resolve();
   let release!: () => void;
@@ -785,10 +791,11 @@ export class NetworkInstallationStore {
    *  every listed seat's address, connection and network, and each binding is brought up to date in place: a binding
    *  made before connections were kept gets its connection, and a renamed seat's address moves. Each enrollment takes
    *  its own turn and deadline; one that fails is reported and leaves the others to go on. `only` names one enrollment
-   *  (the connector's, for a seat renamed since its last list). `signal`: the connector's stop. Once it's aborted, a list
-   *  waiting for its turn or for the account is cut short, nothing the account answered is stored, and each enrollment
-   *  not brought up to date is reported in the stop's words; the next start sends its list again. */
-  async resync(bindings: NetworkBindingStore, only?: string, opts: { signal?: AbortSignal } = {}): Promise<{ resynced: string[]; problems: string[] }> {
+   *  (the connector's, for a seat renamed since its last list). `opts`: the connector's stop (ListStop). Once it begins, a
+   *  list waiting for its turn ends and none is sent. One already with the account is stored if its answer is read before
+   *  the cutoff, and otherwise closed with nothing stored. Each enrollment not brought up to date is reported in the
+   *  stop's words, and the next start sends its list again. */
+  async resync(bindings: NetworkBindingStore, only?: string, opts: ListStop = {}): Promise<{ resynced: string[]; problems: string[] }> {
     const out = { resynced: [] as string[], problems: [] as string[] };
     for (const installation of this.list().filter((i) => only === undefined || i.id === only)) {
       if (!bindings.listed().some((b) => b.installationId === installation.id)) continue;
@@ -797,7 +804,7 @@ export class NetworkInstallationStore {
         await inListTurn(installation.id, async () => {
           const current = this.get(installation.id);
           if (current.endedAt || !bindings.listed().some((b) => b.installationId === current.id)) return;
-          await this.setParticipants(bindings, current, until, undefined, opts.signal);
+          await this.setParticipants(bindings, current, until, undefined, opts);
           out.resynced.push(current.id);
         }, opts.signal);
       } catch (error) {
@@ -1130,9 +1137,9 @@ export class NetworkInstallationStore {
    *  runtime by its name, when any is known (runtimesFor). The answer is what this account
    *  installation now lists. Each listed seat's binding is brought up to date from it (`applyAnswer`), and a binding that
    *  ended while listed under it, missing from it, is confirmed dropped. A name listed under an earlier installation is
-   *  never confirmed here. `signal`: the connector's stop, which closes the call and leaves any answer unused. */
+   *  never confirmed here. `stop`: the connector's stop (ListStop). Its cutoff closes the call and leaves any answer unused. */
   private async setParticipants(bindings: NetworkBindingStore, installation: NetworkInstallation, until: number, connecting?: { nodeId: string; local: string },
-    signal?: AbortSignal): Promise<Identities> {
+    stop: ListStop = {}): Promise<Identities> {
     const instance = this.instance();
     const repair = `Get a new code from the account page and run rig network enroll <code> --site ${installation.site} --replace.`;
     const key = readPrivateToken(networkInstallationKeyFile(this.home, installation.id),
@@ -1156,14 +1163,15 @@ export class NetworkInstallationStore {
       const idOf = (p: Listed) => (p.connection ? { connection: p.connection } : p.previous ? { previous: p.previous } : {});
       return this.call(installation.site, "PUT", "/api/connector/identities", key, { instance, host: instance, ...(hostLabel ? { hostLabel } : {}),
         participants: sent.map((p) => (p.local ? { local: p.local, ...idOf(p) } : { held: "name_rule", ...idOf(p) })), leads,
-        ...(runtimesText !== "{}" ? { runtimes } : {}) }, until, {}, signal);
+        ...(runtimesText !== "{}" ? { runtimes } : {}) }, until, {}, stop);
     };
     let answer = await put();
     // The account couldn't apply a drop while something else changed this installation: the list is read and sent once more.
+    // Once the connector's stop began, this second try isn't sent (call): a new list could spend a key the cutoff then loses.
     if (answer.status === 409 && errorCode(answer.body) === "drop_failed") answer = await put();
-    // An answer read once the connector has stopped is never used, so nothing changes here after the stop. From this check to
-    // the last write below nothing waits, so a stop can't land among the writes either.
-    if (signal?.aborted) throw connectorStopped();
+    // An answer read after the stop's cutoff is never used, so nothing changes here after it. From this check to the last
+    // write below nothing waits, so the cutoff can't land among the writes either.
+    if ((stop.cutoff ?? stop.signal)?.aborted) throw connectorStopped();
     if (answer.status !== 200) {
       const error = errorCode(answer.body);
       if (answer.status === 409 && error === "drop_failed") {
@@ -1359,10 +1367,12 @@ export class NetworkInstallationStore {
     }
   }
 
-  /** `signal`: the connector's stop, which closes the call as its deadline does. */
+  /** `stop`: the connector's stop (ListStop). Once it began no call is sent, and its cutoff closes a call as its deadline
+   *  does. */
   private async call(site: string, method: string, path: string, key: string | null, payload: unknown, until: number,
-    extraHeaders: Record<string, string> = {}, signal?: AbortSignal): Promise<{ status: number; body: unknown; retryAfterSeconds: number | null }> {
-    if (signal?.aborted) throw connectorStopped();
+    extraHeaders: Record<string, string> = {}, stop: ListStop = {}): Promise<{ status: number; body: unknown; retryAfterSeconds: number | null }> {
+    if (stop.signal?.aborted) throw connectorStopped();
+    const cutoff = stop.cutoff ?? stop.signal;
     const left = until - Date.now();
     if (left <= 0) throw new NotSent("account_unavailable", `The account at ${site} wasn't reached in time: this command's time with the account ran out.`, 503);
     let res;
@@ -1373,10 +1383,10 @@ export class NetworkInstallationStore {
         headers: { "Content-Type": "application/json", ...extraHeaders, ...(key ? { Authorization: `Bearer ${key}` } : {}) },
         ...(payload === undefined ? {} : { body: JSON.stringify(payload) }),
         redirect: "error",
-        signal: signal ? AbortSignal.any([AbortSignal.timeout(left), signal]) : AbortSignal.timeout(left),
+        signal: cutoff ? AbortSignal.any([AbortSignal.timeout(left), cutoff]) : AbortSignal.timeout(left),
       });
     } catch (error) {
-      if (signal?.aborted) throw connectorStopped();
+      if (cutoff?.aborted) throw connectorStopped();
       const cause = (error as { cause?: { message?: unknown } }).cause?.message;
       if (typeof cause === "string" && /redirect/i.test(cause)) {
         throw new NetworkBindingError("account_redirected", `The account at ${site} answered with a redirect, which isn't followed with the installation key. Use the site's own URL.`, 502);

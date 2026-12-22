@@ -54,6 +54,13 @@ const INBOUND_CHECK_TIMEOUT_MS = 8_000;
 const INBOUND_CHECK_LIMIT = 5;
 /** How many signalled hub ids a binding's looks remember, newest kept: ten looks' worth. */
 const INBOUND_SEEN_LIMIT = 50;
+/** At stop, the one window shared by every list already with the account (the start's, and a pass's for a renamed seat),
+ *  counted from the stop, in which an answer still arriving is stored. Such an answer can carry a key the account gives
+ *  only once. Past it the lists are closed, so a slow or silent account holds the connector's step this long at most. */
+export const ACCOUNT_STOP_GRACE_MS = 3_000;
+/** What the window always leaves of the daemon's shutdown budget for the steps after the connector's. The window is at
+ *  most the budget left minus this, so it's shorter when little is left, and there's none when less than this is left. */
+export const ACCOUNT_STOP_MARGIN_MS = 2_000;
 
 /** The local item for a new hub item, by what it is: the seat's node, the participant's connection and the hub item. A
  *  retry, a restart, a new binding for the same seat and connection, a rename, a location fix or a new front URL lands on
@@ -220,9 +227,10 @@ async function learnHubIds(deps: NetworkConnectorDeps, binding: NetworkBinding, 
 }
 
 /** One pass for one binding, bounded by its deadline and the connector's stop. Never throws: a failure is recorded on
- *  the binding and returned. */
+ *  the binding and returned. `accountCutoff`: when the stop's grace for a list already with the account ends (ListStop);
+ *  without it, the stop is the cutoff. */
 export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding: NetworkBinding,
-  opts: { signal?: AbortSignal } = {}): Promise<NetworkPassResult> {
+  opts: { signal?: AbortSignal; accountCutoff?: AbortSignal } = {}): Promise<NetworkPassResult> {
   const now = deps.now ?? (() => new Date());
   const started = performance.now();
   const result: NetworkPassResult = { bindingId: binding.id, taken: 0, pickupsSent: 0, resultsSent: 0, unknown: 0, findingsAnswered: 0 };
@@ -255,12 +263,13 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
       return { ...result, error: "held" };
     }
     if (deps.installations && named.local !== binding.participantName) {
-      // The connector's stop cuts the list short (resync), so a stop isn't held by the account.
-      const listed = await deps.installations.resync(deps.bindings, binding.installationId, { signal: opts.signal }).catch(() => null);
+      // The connector's stop cuts the list short (resync) once its grace ends, so a stop isn't held by the account.
+      const listed = await deps.installations.resync(deps.bindings, binding.installationId, { signal: opts.signal, cutoff: opts.accountCutoff })
+        .catch(() => null);
       // The name this binding records differs from the seat's name here: a rename, or a binding recorded in an earlier name
       // form. Which can't be told from here, so the words say only that the names differ.
       for (const problem of listed?.problems ?? []) deps.log?.(`network ${binding.id}: this binding records ${binding.participantName ?? "no name"} and its seat is ${named.local} here, so its enrollment's list was to be sent again, and couldn't be: ${problem}`);
-      // Stopped meanwhile: the pass goes no further, and the hub isn't reached.
+      // Stopped meanwhile, whether or not the answer came within the grace: the pass goes no further, and the hub isn't reached.
       if (opts.signal?.aborted) return { ...result, error: "unavailable" };
       const now = deps.bindings.get(binding.id);
       if (!now || now.state !== "active" || !currentRevision()) return { ...result, error: "credential_changed" };
@@ -936,10 +945,13 @@ export class NetworkConnectorService {
   private removalTimer: ReturnType<typeof setTimeout> | null = null;
   private removalInFlight: Promise<void> | null = null;
   private inFlight: Promise<void> | null = null;
-  /** The enrollments' lists sent again at start, with what follows their answer: stop cuts it short and waits for it. */
+  /** The enrollments' lists sent again at start, with what follows their answer: stop gives it its grace, then cuts it short,
+   *  and waits for it. */
   private startResync: Promise<void> | null = null;
   private stopped = false;
   private stopping: AbortController | null = null;
+  /** Aborted when the stop's grace ends: what's still with the account is closed (ListStop's cutoff). */
+  private accountCutoff: AbortController | null = null;
   /** Each binding's next pass. `failing` is whether its last pass failed and it's backing off: kept apart from `backoffMs`,
    *  which can equal the interval when the interval is at the backoff cap. `receivesRevision` is the credential revision
    *  whose pass found the binding takes work, or null: looks go only to that revision, so a replaced credential gets none
@@ -984,10 +996,13 @@ export class NetworkConnectorService {
   start(): void {
     this.stopped = false;
     this.stopping = new AbortController();
+    this.accountCutoff = new AbortController();
     // Each enrollment's identities go to the account again, so its bindings have their addresses, connections and networks
     // as the account answers them now; one brought up to date is due at once. A failure is said, and changes nothing here.
-    // A stop cuts the lists short and says so the same way, and the next start sends them again.
-    this.startResync = this.deps.installations?.resync(this.deps.bindings, undefined, { signal: this.stopping.signal })
+    // A stop cuts the lists short (after its grace for one already with the account) and says so the same way, and the
+    // next start sends them again.
+    this.startResync = this.deps.installations?.resync(this.deps.bindings, undefined,
+      { signal: this.stopping.signal, cutoff: this.accountCutoff.signal })
       .then(({ resynced, problems }) => {
         for (const problem of problems) this.deps.log?.(`network connector: an enrollment's identities couldn't be sent again at start: ${problem}`);
         this.resultReady(this.deps.bindings.active().filter((b) => b.installationId !== null && resynced.includes(b.installationId)).map((b) => b.id));
@@ -1006,7 +1021,8 @@ export class NetworkConnectorService {
     this.scheduleInbound(this.inboundTick());
   }
 
-  async stop(): Promise<void> {
+  /** `budgetMs`: what's left of the daemon's shutdown budget, which bounds the grace for lists already with the account. */
+  async stop(opts: { budgetMs?: number } = {}): Promise<void> {
     this.stopped = true;
     this.stopping?.abort();
     this.unsubscribeChanges?.();
@@ -1019,9 +1035,22 @@ export class NetworkConnectorService {
     if (this.inboundTimer) clearTimeout(this.inboundTimer);
     this.inboundTimer = null;
     const checks = [...this.inbound.values()].map((state) => { state.abort?.abort(); return state.check; });
-    // The abort above ends the start's lists and a pass's list for a renamed seat at once, so this wait stays short even
-    // when the account doesn't answer, and no answer is used after it.
-    await Promise.all([this.inFlight, this.removalInFlight, this.startResync, ...checks]);
+    // A list still waiting for its turn ended with the abort above: it has sent nothing, so there's no answer to lose. A
+    // list already with the account (the start's, or a pass's for a renamed seat) may hold a key the account gives only
+    // once, so all of them share one grace, counted from here and bounded by the shutdown budget left, for their answers
+    // to arrive and be stored. Then the cutoff closes what's still waiting, and an answer read after it is never used.
+    // This step ends only once they've all settled, so no answer is stored after it.
+    const cutoff = this.accountCutoff;
+    const graceMs = Math.max(0, Math.floor(Math.min(ACCOUNT_STOP_GRACE_MS, (opts.budgetMs ?? Infinity) - ACCOUNT_STOP_MARGIN_MS)));
+    let grace: ReturnType<typeof setTimeout> | null = null;
+    if (cutoff && graceMs > 0) grace = setTimeout(() => cutoff.abort(), graceMs);
+    else cutoff?.abort();
+    try {
+      await Promise.all([this.inFlight, this.removalInFlight, this.startResync, ...checks]);
+    } finally {
+      if (grace) clearTimeout(grace);
+      cutoff?.abort();
+    }
   }
 
   /** New work is waiting on the hub for these bindings: the same due signal as a ready result. */
@@ -1171,7 +1200,8 @@ export class NetworkConnectorService {
         // A look for new work still in flight for this binding is the pass's to answer now.
         this.inbound.get(binding.id)?.abort?.abort();
         let pass: NetworkPassResult;
-        try { pass = await runNetworkBindingPass(this.deps, binding, { signal: this.stopping?.signal }); } finally { this.passing = null; }
+        try { pass = await runNetworkBindingPass(this.deps, binding, { signal: this.stopping?.signal, accountCutoff: this.accountCutoff?.signal }); }
+        finally { this.passing = null; }
         // A result that became ready during this pass may have been read before it closed; it keeps the binding due.
         const readyMeanwhile = (this.readySignals.get(binding.id) ?? 0) !== signalsBefore;
         // Soon after connect, a network still setting the participant up isn't a failure to back off from.
