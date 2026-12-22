@@ -255,10 +255,13 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
       return { ...result, error: "held" };
     }
     if (deps.installations && named.local !== binding.participantName) {
-      const listed = await deps.installations.resync(deps.bindings, binding.installationId).catch(() => null);
+      // The connector's stop cuts the list short (resync), so a stop isn't held by the account.
+      const listed = await deps.installations.resync(deps.bindings, binding.installationId, { signal: opts.signal }).catch(() => null);
       // The name this binding records differs from the seat's name here: a rename, or a binding recorded in an earlier name
       // form. Which can't be told from here, so the words say only that the names differ.
       for (const problem of listed?.problems ?? []) deps.log?.(`network ${binding.id}: this binding records ${binding.participantName ?? "no name"} and its seat is ${named.local} here, so its enrollment's list was to be sent again, and couldn't be: ${problem}`);
+      // Stopped meanwhile: the pass goes no further, and the hub isn't reached.
+      if (opts.signal?.aborted) return { ...result, error: "unavailable" };
       const now = deps.bindings.get(binding.id);
       if (!now || now.state !== "active" || !currentRevision()) return { ...result, error: "credential_changed" };
       binding = now;
@@ -933,6 +936,8 @@ export class NetworkConnectorService {
   private removalTimer: ReturnType<typeof setTimeout> | null = null;
   private removalInFlight: Promise<void> | null = null;
   private inFlight: Promise<void> | null = null;
+  /** The enrollments' lists sent again at start, with what follows their answer: stop cuts it short and waits for it. */
+  private startResync: Promise<void> | null = null;
   private stopped = false;
   private stopping: AbortController | null = null;
   /** Each binding's next pass. `failing` is whether its last pass failed and it's backing off: kept apart from `backoffMs`,
@@ -981,11 +986,12 @@ export class NetworkConnectorService {
     this.stopping = new AbortController();
     // Each enrollment's identities go to the account again, so its bindings have their addresses, connections and networks
     // as the account answers them now; one brought up to date is due at once. A failure is said, and changes nothing here.
-    const resync = this.deps.installations?.resync(this.deps.bindings);
-    void resync?.then(({ resynced, problems }) => {
-      for (const problem of problems) this.deps.log?.(`network connector: an enrollment's identities couldn't be sent again at start: ${problem}`);
-      this.resultReady(this.deps.bindings.active().filter((b) => b.installationId !== null && resynced.includes(b.installationId)).map((b) => b.id));
-    }).catch((error: unknown) => this.deps.log?.(`network connector: the identities couldn't be sent again at start: ${(error as Error).message}`));
+    // A stop cuts the lists short and says so the same way, and the next start sends them again.
+    this.startResync = this.deps.installations?.resync(this.deps.bindings, undefined, { signal: this.stopping.signal })
+      .then(({ resynced, problems }) => {
+        for (const problem of problems) this.deps.log?.(`network connector: an enrollment's identities couldn't be sent again at start: ${problem}`);
+        this.resultReady(this.deps.bindings.active().filter((b) => b.installationId !== null && resynced.includes(b.installationId)).map((b) => b.id));
+      }).catch((error: unknown) => this.deps.log?.(`network connector: the identities couldn't be sent again at start: ${(error as Error).message}`)) ?? null;
     // A credential whose binding isn't active has nothing left to do here: one a stop left before its row, or one
     // whose removal failed when its binding ended.
     const swept = this.deps.bindings.sweepCredentials();
@@ -1013,7 +1019,9 @@ export class NetworkConnectorService {
     if (this.inboundTimer) clearTimeout(this.inboundTimer);
     this.inboundTimer = null;
     const checks = [...this.inbound.values()].map((state) => { state.abort?.abort(); return state.check; });
-    await Promise.all([this.inFlight, this.removalInFlight, ...checks]);
+    // The abort above ends the start's lists and a pass's list for a renamed seat at once, so this wait stays short even
+    // when the account doesn't answer, and no answer is used after it.
+    await Promise.all([this.inFlight, this.removalInFlight, this.startResync, ...checks]);
   }
 
   /** New work is waiting on the hub for these bindings: the same due signal as a ready result. */

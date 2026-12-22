@@ -307,6 +307,15 @@ rig queue update <local item> --state done --closure-reason no-follow-on --resol
   too.
 - The derived id makes the queue item unique, not the work's outside effects. Anything your agent did outside OpenRig
   before a crash is neither undone nor deduplicated.
+- **A daemon stop doesn't wait on the account.** Each time the daemon starts, it sends each enrollment's list to the
+  account again, and the account's answer brings each binding's address, connection and network up to date. A pass
+  sends the list first for a seat whose name has changed since its enrollment's last list. If the daemon stops while
+  one of these lists is waiting for the account, or waiting behind another change to the same list, the call is
+  closed at once. Nothing the account answers is stored, so the stop finishes on time even when the account doesn't
+  answer. The daemon's log names each enrollment that was cut short, for example
+  `[network] network connector: an enrollment's identities couldn't be sent again at start: <enrollment> (<network>): This daemon is stopping, so this list was cut short: nothing the account answered was stored here, and the daemon's next start sends the list again.`
+  For a seat whose name changed, the same words follow its binding's line. The next start sends the list again. Only
+  these lists are cut short by a stop. A `connect`, `disconnect` or carry that's waiting on the account isn't.
 
 ## Send a request from a bound seat
 
