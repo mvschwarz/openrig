@@ -420,6 +420,8 @@ export function routingDependencies(db: Database.Database, options: RoutingRepor
     // sessions, not only the newest by id) and, for a delegation parent, the seats declared to delegate to this one (the
     // resolver names one of their sessions, by creation time). Only if one of them is in the scope can the owner change what
     // the report says about it. No candidate at all, or a read that fails, leaves that open, so the entry is kept.
+    // A terminal member is not an agent seat (readSeats leaves it out, as nothing routes to it), so an owner that is one is
+    // never in the scope and is not named here.
     const ownerMayBeInScope = (seat: Seat, ownerName: string, outcome: string): boolean => {
       try {
         const candidates = new Set((db.prepare("SELECT DISTINCT node_id AS id FROM sessions WHERE session_name = ?")
