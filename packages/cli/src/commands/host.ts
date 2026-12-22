@@ -833,7 +833,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
     .option("--no-queue-pull", "Stop pulling from that host (clears queue_pull; clear --queue-pull-as with it)")
     .option("--queue-pull-as <name>", "Receiver name to pull as on that host (ssh or http transport, with queue_pull; empty string clears the value)")
     .option("--notes <text>", "Free-form operator note (empty string clears the value)")
-    .option("--typing-off <seats>", "Seats on that machine (member@rig, comma-separated) whose input this machine's daemon doesn't relay: watching, capture and queue work still pass; the daemon reads it for each frame and send, so no restart — http or reverse transport (empty string clears the value)")
+    .option("--typing-off <seats>", "Seats on that machine (member@rig, comma-separated) whose input this machine's daemon doesn't relay: watching, capture and queue work still pass; the daemon reads it for each frame and send, so no restart — http or reverse transport (empty string clears the value). It covers what goes through this daemon's relay: typing and sends from Studio, and every --host verb to a machine that dials in. A rig send --host (or rig_send with a host) from here to an http entry goes from the CLI straight to that machine's daemon, outside the relay, so this list doesn't stop it; nor does it stop that machine's own users")
     .option("--json", "JSON output")
     .addHelpText("after", rewritesRegistry)
     .action(async (id: string, opts: { hostId?: string; target?: string; user?: string; url?: string; headersFile?: string; queueDelivery?: string; queuePull?: boolean; queuePullAs?: string; notes?: string; typingOff?: string; json?: boolean }) => {

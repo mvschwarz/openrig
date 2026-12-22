@@ -18,7 +18,7 @@ import { createHash } from "node:crypto";
 import { QueueRepositoryError, type QueueItem, type QueueRepository } from "../queue-repository.js";
 import { isNetworkAddress, NetworkBindingError, readNetworkCredential, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
 import { connectMcpHub, HubError, teamYou, type HubConnect, type HubItem, type HubSession } from "./hub-client.js";
-import { networkRequestContinuation, noteEndedBindingRequests, reconcileNetworkRequests } from "./network-requests.js";
+import { FINAL_ITEM_HOPS, finalItem, networkRequestContinuation, noteEndedBindingRequests, reconcileNetworkRequests } from "./network-requests.js";
 import { resolveSessionNodeId } from "../queue-owner.js";
 import { awaitingReconnectWords, networkLocalOf, type NetworkInstallationStore } from "./network-installations.js";
 import { giveNetworkInstructions } from "./network-instructions.js";
@@ -39,8 +39,6 @@ const REPORT_SHARE = 0.75;
 /** Taking new work stops at this share of the deadline, so a long intake never uses up reporting's window: what finished
  *  here keeps reaching the hub while new work keeps arriving. */
 const INTAKE_SHARE = 0.5;
-/** How many local handoffs a hub item's local chain is followed through, for its result and its turn to report. */
-const FINAL_ITEM_HOPS = 20;
 /** A network answers a new connection `grant_authority_unavailable` on purpose until it has set the participant up. A
  *  binding that has never had contact asks again this soon, instead of backing off, for this long after it was made. */
 const SETUP_RETRY_MS = 5_000;
@@ -556,18 +554,6 @@ async function answerFinding(deps: NetworkConnectorDeps, binding: NetworkBinding
     }
   }
   return true;
-}
-
-/** The item a local item ends at, following local handoffs: a successor names the item it came from. Null when a
- *  handed-off item has no one successor here (handed to another host, or the record is gone): its outcome is unknown. */
-function finalItem(repo: QueueRepository, start: QueueItem): QueueItem | null {
-  let current = start;
-  for (let hop = 0; hop < FINAL_ITEM_HOPS && current.state === "handed-off"; hop++) {
-    const next = repo.list({ handedOffFrom: current.qitemId, limit: 2 });
-    if (next.length !== 1) return null;
-    current = next[0]!;
-  }
-  return current.state === "handed-off" ? null : current;
 }
 
 /** The active bindings whose unsent result an item's close just made ready: the item's own receipt, or the receipt of the

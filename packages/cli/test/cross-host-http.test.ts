@@ -537,6 +537,23 @@ describe("send --host (http branch)", () => {
     expect(process.exitCode).toBe(1);
   });
 
+  // The remote found no seat by that name: the message reached no one. Red before: exit 0 without --verify, and the target's
+  // unknown-location hint wasn't printed (capture printed it for the same address).
+  it("a recorded send to a location the host doesn't know: Recorded, not delivered, the location hint, exit 1", async () => {
+    const h = mockClient(() => ({ status: 200, data: { ok: true, outcome: "recorded", sent: false, persisted: true, outboxIds: ["outbox-fixture"],
+      warning: "Message recorded in the sender outbox, not delivered. No forwarding or automatic reassignment was performed.",
+      destinationStatus: { status: "missing", message: "No local rig my-rig@nope; no live seat by this name on this daemon. The row keeps the exact destination." } } }));
+    const cmd = sendCommand(httpDeps(h));
+    await cmd.parseAsync(["--host", "vps-b", "dev-impl@my-rig@nope", "hello"], { from: "user" });
+    expect(h.calls.map((c) => `${c.method} ${c.path}`)).toEqual(["POST /api/transport/send"]);
+    expect(captured.stdoutLines.join("\n")).toContain("Recorded, not delivered to dev-impl@my-rig@nope.");
+    expect(captured.stdoutLines.join("\n")).not.toContain("Sent to");
+    const err = captured.stderrLines.join("\n");
+    expect(err).toContain("Destination status: No local rig my-rig@nope");
+    expect(err).toContain("hint: no registered host 'nope'");
+    expect(process.exitCode).toBe(1);
+  });
+
   it("json envelope: cross_host {host, target, transport:http} + the raw result", async () => {
     const h = mockClient(() => ({ status: 200, data: { verified: true } }));
     const cmd = sendCommand(httpDeps(h));

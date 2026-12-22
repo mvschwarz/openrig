@@ -1678,6 +1678,10 @@ export interface QueueDestinationAdvisory {
   message: string;
 }
 
+/** Who asks for a destination advisory. `fromAnotherHost`: a send that came from another machine (`rig send --host`, or a
+ *  relay), whose caller already chose this machine, so the advisory doesn't tell it to pass --host. */
+export interface QueueDestinationAdvisoryContext { fromAnotherHost?: boolean }
+
 export { buildQueueTransfer } from "./queue-transfer-export.js";
 
 export class QueueRepository {
@@ -1685,7 +1689,7 @@ export class QueueRepository {
   readonly deliveryDrains: RigDeliveryDrainStore;
   readonly transitionLog: QueueTransitionLog;
   private readonly eventBus: EventBus;
-  readonly destinationAdvisory: (sessionRef: string) => QueueDestinationAdvisory | null;
+  readonly destinationAdvisory: (sessionRef: string, context?: QueueDestinationAdvisoryContext) => QueueDestinationAdvisory | null;
   private readonly validateRig: (sessionRef: string) => boolean;
   private readonly canRecordDestination: (sessionRef: string) => boolean;
   private readonly hasLateAnswers: boolean;
@@ -1778,7 +1782,7 @@ export class QueueRepository {
       validateRig?: (sessionRef: string) => boolean;
       /** Write admission may keep a destination that receiver selection cannot yet use. Defaults to validateRig. */
       canRecordDestination?: (sessionRef: string) => boolean;
-      destinationAdvisory?: (sessionRef: string) => QueueDestinationAdvisory | null;
+      destinationAdvisory?: (sessionRef: string, context?: QueueDestinationAdvisoryContext) => QueueDestinationAdvisory | null;
       /**
        * R1 fix (PL-004 Phase A revision): durable+waking-by-default transport
        * for create / handoff / handoff-and-complete. When provided, the

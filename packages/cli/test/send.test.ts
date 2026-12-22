@@ -304,7 +304,8 @@ describe("Send CLI", () => {
     expect(logs.join("\n")).toContain("Sent to dev-impl@my-rig");
   });
 
-  it.each([{ json: false, remote: false }, { json: true, remote: false }, { json: false, remote: true }, { json: true, remote: true }])("a recorded send never prints sent or probes delivery (%j)", async ({ json, remote }) => {
+  // A recorded send reached no seat's terminal, so it exits 1 with or without --verify. Red before for verify false: it exited 0.
+  it.each([false, true].flatMap((verify) => [{ json: false, remote: false, verify }, { json: true, remote: false, verify }, { json: false, remote: true, verify }, { json: true, remote: true, verify }]))("a recorded send never prints sent or probes delivery, and exits 1 (%j)", async ({ json, remote, verify }) => {
     const data = { ok: true, outcome: "recorded", persisted: true, sent: false, verified: false,
       outboxIds: ["outbox-fixture"], warning: "Message recorded in the sender outbox, not delivered.",
       destinationStatus: { status: "missing", message: "No live seat by this name." } };
@@ -313,7 +314,7 @@ describe("Send CLI", () => {
     const testDeps: SendDeps = { ...runningDeps(port), clientFactory: () => client,
       hostRegistryLoader: () => ({ ok: true, registry: { hosts: [{ id: "remote-fixture", transport: "http", url: "http://fixture.test:7433" }] } }) };
     const result = await captureChannels(() => makeCmd(testDeps).parseAsync([
-      "node", "rig", "send", "reader@missing-rig", "keep work", "--verify", ...(json ? ["--json"] : []), ...(remote ? ["--host", "remote-fixture"] : []),
+      "node", "rig", "send", "reader@missing-rig", "keep work", ...(verify ? ["--verify"] : []), ...(json ? ["--json"] : []), ...(remote ? ["--host", "remote-fixture"] : []),
     ]));
     expect(result.exitCode).toBe(1);
     expect(post).toHaveBeenCalledTimes(1);
@@ -1732,6 +1733,24 @@ describe("Send CLI", () => {
     expect(helpText).toMatch(/PROCEEDS with an\s+advisory/); // \s+ tolerates the help line-wrap
     // The positive-picker refusal contract is still documented.
     expect(helpText.toLowerCase()).toContain("refused");
+  });
+
+  // Red before: the help didn't say what the exit status means, and a script reading exit 0 took "Recorded, not delivered"
+  // for a delivery; nor did it say a direct --host send is outside this machine's typing_off list for that host.
+  it("send --help says what each exit status means, and that a direct --host send isn't covered by typing_off", () => {
+    const cmd = sendCommand(runningDeps(port));
+    let helpText = "";
+    cmd.configureOutput({ writeOut: (s) => { helpText += s; }, writeErr: (s) => { helpText += s; } });
+    cmd.exitOverride();
+    try { cmd.parse(["node", "send", "--help"]); } catch { /* exitOverride throws on --help */ }
+    const text = helpText.replace(/\s+/g, " ");
+    expect(text).toContain("Exit status: 0 The message was typed into the seat");
+    expect(text).toContain("1 It was refused. Or it reached no seat's terminal and was kept only in the outbox (\"Recorded, not delivered\"; the Destination status line says why: no seat or rig by that name, an archived rig, a hosted member, a conversation that reads the queue, or a status that couldn't be read).");
+    // A daemon that can't be reached exits 1, not 2, and a lost answer may have delivered.
+    expect(text).toContain("Or a daemon couldn't be reached, or its answer was lost: a lost answer may still have delivered the message, so check with rig capture before resending.");
+    expect(text).toContain("2 This machine's daemon answered with a server error (HTTP 5xx). A native receipt's server error, a --json fan-out's and a --host send's exit 1.");
+    expect(text).toContain("read the printed result, or the JSON outcome");
+    expect(text).toContain("a typing_off list this machine keeps for that host (rig host edit --typing-off) doesn't apply to it");
   });
 
   // -------------------------------------------------------------------------

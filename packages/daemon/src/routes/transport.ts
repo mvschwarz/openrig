@@ -213,7 +213,9 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       let destinationStatus: QueueDestinationAdvisory | undefined;
       if (resolved.code === "not_found") {
         try {
-          destinationStatus = (c.get("queueRepo" as never) as QueueRepository | undefined)?.destinationAdvisory(body.session) ?? undefined;
+          // A send from another machine already chose this one: its status doesn't tell it to pass --host.
+          destinationStatus = (c.get("queueRepo" as never) as QueueRepository | undefined)?.destinationAdvisory(body.session,
+            { fromAnotherHost: body.fromAnotherHost === true }) ?? undefined;
         } catch {
           destinationStatus = { code: "destination_status", status: "unknown", destinationSession: body.session,
             availableDestinations: [], message: "Destination status unknown: registry lookup unavailable." };

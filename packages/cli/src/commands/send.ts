@@ -395,12 +395,32 @@ read, and the answer may join or submit what is there.
 it does not clear anything and may join or submit existing text. Human typing
 can still race a capture and paste; the check is not atomic.
 
+Exit status:
+  0  The message was typed into the seat, including "Typed into <seat>,
+     unconfirmed", or the seat's own typing setting held it ("Retained, not
+     delivered"; rig seat held-messages lists it).
+  1  It was refused. Or it reached no seat's terminal and was kept only in
+     the outbox ("Recorded, not delivered"; the Destination status line says
+     why: no seat or rig by that name, an archived rig, a hosted member, a
+     conversation that reads the queue, or a status that couldn't be read).
+     Or, with --verify or a native receipt, its effect isn't confirmed. Or a
+     daemon couldn't be reached, or its answer was lost: a lost answer may
+     still have delivered the message, so check with rig capture before
+     resending.
+  2  This machine's daemon answered with a server error (HTTP 5xx). A
+     native receipt's server error, a --json fan-out's and a --host send's
+     exit 1.
+Exit 0 alone doesn't tell "Sent to <seat>" from the other 0 cases: read the
+printed result, or the JSON outcome.
+
 --host sends on a remote host declared in ~/.openrig/hosts.yaml. The host
 entry's transport decides the path: ssh hosts run the same command via
 single-hop ssh (SSH success is NOT verify success: the remote rig's
 'Verified: yes/no' line is what counts and is surfaced verbatim); http hosts
 (e.g. pair-registered) go CLI-direct to the remote daemon's send route — the
-result and verify verdict are the REMOTE's, verbatim. A target
+result and verify verdict are the REMOTE's, verbatim. That direct call doesn't
+go through this machine's daemon, so a typing_off list this machine keeps for
+that host (rig host edit --typing-off) doesn't apply to it. A target
 pod-seat@rig@location names the seat at a machine: this machine when the
 location is its id; else the registered host whose machine id it is (declared,
 or learned by rig host doctor); else the host with that name in hosts.yaml,
@@ -633,7 +653,7 @@ different hosts is an error).`)
         return;
       }
 
-      if (printRecordedSend(res.data, session, Boolean(opts.json), Boolean(opts.verify))) return;
+      if (printRecordedSend(res.data, session, Boolean(opts.json), crossHostHint)) return;
       if (printNativeSend(res.data, session, Boolean(opts.json), Boolean(opts.verify))) {
         if (!opts.json) printContextNotices(console.log);
         if (res.status >= 400) process.exitCode = 1;
@@ -982,6 +1002,9 @@ async function runCrossHostSend(
     if (result.stderr) process.stderr.write(result.stderr);
     return;
   }
+  // The remote `rig send` ran and exited nonzero (a refusal, "Recorded, not delivered", an unconfirmed --verify): its own
+  // result lines come first, verbatim, before the one-line failure.
+  if (result.failedStep === "remote-command-failed" && result.stdout) process.stdout.write(result.stdout);
   emitCrossHostFailure(host.id, hostDisplayTarget(host), result, opts.json);
 }
 
@@ -1066,7 +1089,7 @@ async function runHttpHostSend(
       ...(opts.verify ? { effectCheck: { checked: false, why: "cross-host http — the pane-effect check does not run cross-host" } } : {}),
       ...(!result.ok && hint ? { hint } : {}),
     }));
-    if (!result.ok || (opts.verify && (result.data as Record<string, unknown> | undefined)?.["outcome"] === "recorded")) process.exitCode = 1;
+    if (!result.ok || (result.data as Record<string, unknown> | undefined)?.["outcome"] === "recorded") process.exitCode = 1;
     return;
   }
 
@@ -1091,7 +1114,7 @@ async function runHttpHostSend(
 
   console.log(`[via host=${host.id} (${hostDisplayTarget(host)})]`);
   const data = (result.data ?? {}) as Record<string, unknown>;
-  if (printRecordedSend(data, session, false, Boolean(opts.verify))) return;
+  if (printRecordedSend(data, session, false, hint)) return;
   if (data["outcome"] === "retained") {
     console.log(`Retained for ${session}; not delivered. ${data["warning"] ?? ""}`);
     return;
@@ -1146,10 +1169,15 @@ function printNativeSend(data: Record<string, unknown>, session: string, json: b
   return true;
 }
 
-function printRecordedSend(data: Record<string, unknown>, session: string, json: boolean, verify: boolean): boolean {
+/** The daemon found no terminal to type into (no seat or rig by that name, an archived rig, a hosted member, a conversation
+ *  that reads the queue, or a status it couldn't read; the Destination status line says which). The message reached no
+ *  terminal and is kept only in the outbox, so it exits 1, as a refusal does, with or without --verify. The target's
+ *  near-miss host hint rides it, as it rides the other failures. */
+function printRecordedSend(data: Record<string, unknown>, session: string, json: boolean, hint?: string): boolean {
   if (data["outcome"] !== "recorded") return false;
   console.log(json ? JSON.stringify(data) : `Recorded, not delivered to ${session}. ${String(data["warning"] ?? "")}`);
-  if (verify) process.exitCode = 1;
+  if (!json && hint) console.error(`hint: ${hint}`);
+  process.exitCode = 1;
   return true;
 }
 

@@ -4686,12 +4686,67 @@ describe("network connector", () => {
       return { b: bindings.get(old.id)!, hubId };
     };
     // The held words offer only what works: a new, separate request under a new id, and the queue's own cancel-and-replace
-    // to retire the held one here. The receipt keeps their first 500 characters.
+    // to retire the held one here. The receipt keeps them whole; one held before kept their first 500 characters (heldNoted).
     const heldWords = (bindingId: string, requestId: string) => `This request was recorded before the address change. No confirmation was recorded and the network has no item under its saved id, so its recipient can't be confirmed (that doesn't prove no one got it), and it isn't sent again. To send the work now, make a new, separate request with a new id to a current full address (its retries keep that id): rig network request ${bindingId} <pod-seat@rig@location> --id <new-request-id> --body-file <file>. That doesn't release a wait on this request. To retire this one here, keeping its history: rig queue update ${requestId} --state canceled --closure-reason superseded --closure-target <new-request-id> (nothing on the network is canceled).`;
     const heldNoted = (bindingId: string, requestId: string) => heldWords(bindingId, requestId).slice(0, 500);
     const heldCount = (bindingId: string) => (db.prepare("SELECT local_qitem_id AS id, last_error AS noted FROM network_requests WHERE local_qitem_id LIKE 'req-held-%' AND settled_at IS NULL")
-      .all() as Array<{ id: string; noted: string | null }>).filter((row) => row.noted === heldNoted(bindingId, row.id)).length;
+      .all() as Array<{ id: string; noted: string | null }>).filter((row) => row.noted === heldWords(bindingId, row.id)).length;
     const LEGACY_UNKNOWN = "OpenRig couldn't tell whether this request reached the network. It will check again by the same request id.";
+    /** A request's waiting task, as 0.8.1 made one: OpenRig's item for the seat, blocked on the request. */
+    const waitFor = async (requestId: string, hubId: string, seat: string) => {
+      const id = `qitem-netwait-${createHash("sha256").update(hubId).digest("hex").slice(0, 20)}`;
+      await repo.create({ qitemId: id, sourceSession: OPENRIG_SENDER, destinationSession: seat, summary: `Resume network request ${requestId}`,
+        body: "Resume the purpose of your request.", nudge: false, tags: [`network-request:${requestId}`, `network-request-hub:${hubId}`] });
+      repo.update({ qitemId: id, actorSession: OPENRIG_SENDER, state: "blocked", blockedOn: requestId });
+      return id;
+    };
+    /** What a held request's waiting task is told. */
+    const toldWait = (requestId: string, words: string) =>
+      `The request this task waits on, ${requestId}, is held, so no answer will release this task: ${words} Retiring ${requestId} here releases this task.`;
+
+    // A request made on 0.8.1 after its hub was updated never reached the hub, and after the upgrade it isn't sent again (the
+    // contract keeps no automatic replay). Red before: its waiting task stayed blocked with no note, and the receipt kept
+    // only the first 500 characters of the words.
+    it("a held request's waiting task is told why, in the whole words, once; it stays blocked until the person retires the request", async () => {
+      const { b, hubId } = await beforeTheSwitch("req-cutover");
+      const wait = await waitFor("req-cutover", hubId, b.localSession);
+      await pass(b.id);
+      const words = heldWords(b.id, "req-cutover");
+      expect(request("req-cutover")).toMatchObject({ last_error: words, outcome: null, hub_created_at: null });
+      expect(repo.listTransitions("req-cutover").filter((t) => t.transitionNote === words)).toHaveLength(1);
+      expect(repo.listTransitions(wait).filter((t) => t.transitionNote === toldWait("req-cutover", words))).toHaveLength(1);
+      expect(repo.getById(wait)).toMatchObject({ state: "blocked", blockedOn: "req-cutover" });
+      // Said once: a later pass and a same-id retry add nothing, and nothing is created.
+      await pass(b.id);
+      expect((await send(b.id, "req-cutover", LEGACY_PEER)).state).toBe("unknown");
+      expect(repo.listTransitions("req-cutover").filter((t) => t.transitionNote === words)).toHaveLength(1);
+      expect(repo.listTransitions(wait).filter((t) => t.transitionNote === toldWait("req-cutover", words))).toHaveLength(1);
+      expect(hub.creates).toBe(0);
+      // The person retires the request here: that releases the task.
+      repo.update({ qitemId: "req-cutover", actorSession: b.localSession, state: "done", closureReason: "canceled" });
+      expect(repo.getById(wait)!.state).not.toBe("blocked");
+      expect(hub.creates).toBe(0);
+    });
+
+    // Red before: a request held before this change kept its cut words, and its waiting task was never told.
+    it("a request held before its words were kept whole has its waiting task told at the next pass, once, with no second note on the request and no hub read", async () => {
+      const { b, hubId } = await beforeTheSwitch("req-held-cut");
+      const wait = await waitFor("req-held-cut", hubId, b.localSession);
+      // As an earlier pass left it: the request noted, the receipt keeping the first 500 characters, the task not told.
+      const words = heldWords(b.id, "req-held-cut");
+      repo.update({ qitemId: "req-held-cut", actorSession: OPENRIG_SENDER, transitionNote: words });
+      db.prepare("UPDATE network_requests SET last_error = ? WHERE local_qitem_id = 'req-held-cut'").run(heldNoted(b.id, "req-held-cut"));
+      const shows: string[] = [];
+      hub.duringShow = (id) => { shows.push(id); };
+      await pass(b.id);
+      await pass(b.id);
+      expect(shows).toEqual([]);
+      expect(request("req-held-cut")).toMatchObject({ last_error: words, outcome: null });
+      expect(repo.listTransitions(wait).filter((t) => t.transitionNote === toldWait("req-held-cut", words))).toHaveLength(1);
+      expect(repo.listTransitions("req-held-cut").filter((t) => t.transitionNote === words)).toHaveLength(1);
+      expect(repo.getById(wait)!.state).toBe("blocked");
+      expect(hub.creates).toBe(0);
+    });
 
     it("a request recorded before 0.8.2 that the hub says it never got is held in words and never created, even after its old peer name is reused", async () => {
       const { b, hubId } = await beforeTheSwitch("req-legacy");
@@ -4699,7 +4754,7 @@ describe("network connector", () => {
       hub.duringShow = (id) => { if (id === hubId) shows.push(id); };
       await pass(b.id);
       expect(shows).toEqual([hubId]);
-      expect(request("req-legacy")).toMatchObject({ last_error: heldNoted(b.id, "req-legacy"), outcome: null, hub_created_at: null, peer_connection: null });
+      expect(request("req-legacy")).toMatchObject({ last_error: heldWords(b.id, "req-legacy"), outcome: null, hub_created_at: null, peer_connection: null });
       expect(repo.getById("req-legacy")!.state).toBe("blocked");
       expect(repo.listTransitions("req-legacy").filter((t) => t.transitionNote === heldWords(b.id, "req-legacy"))).toHaveLength(1);
       // Its old peer name is taken before the next pass: it's out of the network flow, so it isn't read or created again.
@@ -4754,13 +4809,47 @@ describe("network connector", () => {
       expect(hub.creates).toBe(0);
     });
 
+    // A controlled interleaving, labelled as one: while the hub is asked, the seat's session changes to a name that breaks the
+    // network's rule, as `rig attach --self` or `rig bind` of a stopped seat under another session name records it. Red
+    // before: the hold was decided once, before those awaits, so the request was recorded and created on the hub anyway.
+    it("a seat that breaks the network's rule while the hub is asked is held where the request is recorded and right before its create", async () => {
+      const session = podSeat("dev", "bob");
+      const b = enrolled(session, IDS);
+      const hold = `scratch@lab can't join the network: its session name 'scratch@lab' isn't '${session}', the name its records give it.`;
+      let attached = 0;
+      const attachAs = (name: string) => db.prepare("INSERT INTO sessions (id, node_id, session_name, status, created_at) VALUES (?, ?, ?, 'running', ?)")
+        .run(`s-attached-${++attached}`, b.nodeId, name, `2999-01-0${attached} 00:00:00`);
+      // At the local record: the peer lookup's connection is where it changes.
+      hub.duringConnect = () => { hub.duringConnect = null; attachAs("scratch@lab"); };
+      await expect(send(b.id, "req-held-at-record")).rejects.toMatchObject({ code: "held", status: 409, message: expect.stringContaining(hold) });
+      expect(repo.getById("req-held-at-record")).toBeNull();
+      expect(request("req-held-at-record")).toBeUndefined();
+      expect(hub.creates).toBe(0);
+      // Back under its own name; this time it changes after the request is recorded, on the create's connection.
+      attachAs(session);
+      let connects = 0;
+      hub.duringConnect = () => { if (++connects === 2) attachAs("scratch@lab"); };
+      const atCreate = await send(b.id, "req-held-at-create");
+      expect(atCreate.state).toBe("unknown");
+      expect(atCreate.message).toContain(`req-held-at-create is recorded here, and whether the hub has hub item ${networkHubRequestId(b, "req-held-at-create")} is unknown. It isn't sent or read while this seat is held: ${hold}`);
+      expect(repo.getById("req-held-at-create")!.state).toBe("blocked");
+      expect(request("req-held-at-create")).toMatchObject({ hub_created_at: null, outcome: null, last_error: null });
+      expect(hub.creates).toBe(0);
+      // Its own name again: the connector's pass creates it under the same id.
+      hub.duringConnect = null;
+      attachAs(session);
+      await pass(b.id);
+      expect(hub.creates).toBe(1);
+      expect(request("req-held-at-create")!.hub_created_at).not.toBeNull();
+    });
+
     // The held words' command under the request's own id, with a current recipient's address, is refused as another request
     // and the request stays held; only a new id sends, as a separate request. Whether the original id should resume is a
     // contract question, not changed here.
     it("a held request from before 0.8.2, retried under its own id to a current recipient's address, is refused as another request and stays held", async () => {
       const { b } = await beforeTheSwitch("req-legacy-resume");
       await pass(b.id);
-      expect(request("req-legacy-resume")).toMatchObject({ last_error: heldNoted(b.id, "req-legacy-resume") });
+      expect(request("req-legacy-resume")).toMatchObject({ last_error: heldWords(b.id, "req-legacy-resume") });
       await expect(send(b.id, "req-legacy-resume", PEER)).rejects.toMatchObject({ code: "request_id_reused", status: 409 });
       expect(repo.getById("req-legacy-resume")!.state).toBe("blocked");
       expect(hub.creates).toBe(0);
@@ -4774,7 +4863,7 @@ describe("network connector", () => {
       const { b, hubId } = await beforeTheSwitch("req-legacy-old");
       await pass(b.id);
       const words = heldWords(b.id, "req-legacy-old");
-      expect(request("req-legacy-old")).toMatchObject({ last_error: heldNoted(b.id, "req-legacy-old") });
+      expect(request("req-legacy-old")).toMatchObject({ last_error: heldWords(b.id, "req-legacy-old") });
       expect(repo.listTransitions("req-legacy-old").filter((t) => t.transitionNote === words)).toHaveLength(1);
       // A wait on the held request, as the guide's manual wait makes one.
       const wait = await repo.create({ qitemId: "req-legacy-old-wait", sourceSession: b.localSession, destinationSession: b.localSession, body: "Resume the release notes review", nudge: false });
@@ -4874,7 +4963,7 @@ describe("network connector", () => {
       answer = "not-found";
       await pass(b.id);
       expect(shows).toHaveLength(4);
-      expect(request("req-unread")!.last_error).toBe(heldNoted(b.id, "req-unread"));
+      expect(request("req-unread")!.last_error).toBe(heldWords(b.id, "req-unread"));
       expect(hub.creates).toBe(0);
     });
 
@@ -4906,7 +4995,7 @@ describe("network connector", () => {
       await pass(b.id);
       noteEndedBindingRequests(deps, bindings.get(b.id)!);
       // Red before this change: the binding-ended words replaced the held words, and a note was added for them.
-      expect(request("req-held-ended")).toMatchObject({ last_error: heldNoted(b.id, "req-held-ended"), outcome: null });
+      expect(request("req-held-ended")).toMatchObject({ last_error: heldWords(b.id, "req-held-ended"), outcome: null });
       expect(repo.listTransitions("req-held-ended").filter((t) => t.actorSession === OPENRIG_SENDER && !!t.transitionNote).map((t) => t.transitionNote))
         .toEqual([heldWords(b.id, "req-held-ended")]);
     });
@@ -5008,6 +5097,20 @@ describe("network connector", () => {
       expect(request("req-other-network")).toBeUndefined();
       expect(hub.creates).toBe(1);
       expect(hub.teamCalls).toEqual([undefined]);
+    });
+
+    // Red before: the retired @n- form of this same network was refused in words calling it another network ("names the
+    // network n-net7f3a9c, but … is on net7f3a9c"). It's still refused, with no alias, and nothing is recorded.
+    it("a peer named with the retired @n- form of a network is refused as the old form, pointing to @<network id>", async () => {
+      const b = bind();
+      for (const [id, network] of [["req-old-id", `n-${NETWORK}`], ["req-old-handle", "n-acme"]] as const) {
+        await expect(send(b.id, id, `${PEER}@${network}`)).rejects.toMatchObject({ code: "crossing_networks", status: 409,
+          message: `'${PEER}@${network}' names its network the old way (@n-…), which OpenRig no longer reads: an address names a network by its id alone, @<network id>. ${PARTICIPANT} is on ${NETWORK}: use ${PEER}@${NETWORK}, or ${PEER} alone. Nothing was sent.` });
+        expect(repo.getById(id)).toBeNull();
+        expect(request(id)).toBeUndefined();
+      }
+      expect(hub.creates).toBe(0);
+      expect(hub.teamCalls).toEqual([]);
     });
 
     it("a peer lookup that fails, or finds an agent the hub gives no connection for, records nothing; the same id goes once the lookup answers", async () => {
@@ -5548,6 +5651,39 @@ describe("network connector", () => {
         await pass(held.id);
         expect(hub.creates).toBe(creates);
       });
+
+      // Red before: the same-id retry read state sent with nothing saying the request had closed, and called its released
+      // wait "already closed and was not reopened" without naming the item the carry handed it to, the one to resume from.
+      it("a settled request retried under its own id after the carry: its recorded state, and the item its released wait was carried to", async () => {
+        const { held, oldNode, lab } = await heldSeat();
+        const hubId = "qitem-netout-settled-wait";
+        const text = "Review the release notes";
+        const waitId = `qitem-netwait-${createHash("sha256").update(hubId).digest("hex").slice(0, 20)}`;
+        await repo.create({ qitemId: "req-settled-wait", sourceSession: OLD, destinationSession: OPENRIG_SENDER, body: text, nudge: false });
+        await repo.update({ qitemId: "req-settled-wait", actorSession: OPENRIG_SENDER, state: "done", closureReason: "no-follow-on", resolution: "Looks good." });
+        await repo.create({ qitemId: waitId, sourceSession: OPENRIG_SENDER, destinationSession: OLD, body: "Resume the purpose of your request.", nudge: false,
+          tags: ["network-request:req-settled-wait", `network-request-hub:${hubId}`] });
+        const at = new Date().toISOString();
+        db.prepare(`INSERT INTO network_requests (local_qitem_id, binding_id, node_id, hub_url, hub_seat, connection_id, peer, peer_connection, hub_qitem_id, body_sha256,
+          created_at, hub_created_at, settled_at, outcome) VALUES ('req-settled-wait', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'done')`)
+          .run(held.id, oldNode, MCP, `${OLD}@${HOST}`, HELD, PEER, PEER_CONNECTION, hubId, createHash("sha256").update(text).digest("hex"), at, at, at);
+        relaunchRenamed(lab, oldNode);
+        const resumed = (await carry(NEW, held.id)).body.carried.moved.find((m) => m.from === waitId)!;
+        expect(repo.getById(resumed.to)).toMatchObject({ state: "pending", destinationSession: NEW });
+        const creates = hub.creates;
+        const retried = await send(held.id, "req-settled-wait", PEER, text);
+        expect(retried).toMatchObject({ state: "sent", localState: "done", continuationQitemId: waitId, continuationSuccessorQitemId: resumed.to });
+        expect(retried.message.startsWith(`req-settled-wait was already sent to ${PEER} as hub item ${hubId}. It has closed; read its actual disposition with rig queue show req-settled-wait.`)).toBe(true);
+        expect(retried.message).toContain(`Continuation ${waitId} was handed on to ${resumed.to}, now pending for ${NEW}: resume from ${resumed.to}.`);
+        expect(retried.message).not.toContain("already closed and was not reopened");
+        expect(hub.creates).toBe(creates);
+        // Once the new seat has closed it, it's named as closed, and not reopened.
+        await repo.update({ qitemId: resumed.to, actorSession: NEW, state: "done", closureReason: "no-follow-on", resolution: "Resumed." });
+        const after = await send(held.id, "req-settled-wait", PEER, text);
+        expect(after).toMatchObject({ localState: "done", continuationSuccessorQitemId: resumed.to });
+        expect(after.message).toContain(`Continuation ${waitId} was handed on to ${resumed.to}, which is done for ${NEW} and was not reopened.`);
+        expect(repo.getById(resumed.to)!.state).toBe("done");
+      });
     });
   });
 
@@ -5872,6 +6008,87 @@ describe("a connected seat's standing instructions for its network, from OpenRig
     const second = current(again).id;
     expect(second.slice(0, 43)).not.toBe(first.slice(0, 43));
     expect(notices().map((n) => [n.qitemId, n.destinationSession])).toEqual([[first, "dev-impl@lab"], [second, "dev-impl2@lab"]]);
+  });
+
+  /** Another seat in the lab rig, for a binding to be carried to. */
+  const otherSeat = (member: string) => {
+    const node = rigs.addNode(rigs.listRigs().find((r) => r.name === "lab")!.id, member, { runtime: "claude-code" });
+    db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES (?, ?, ?, 'running')").run(`s-${member}`, node.id, `dev-${member}@lab`);
+    return `dev-${member}@lab`;
+  };
+  const openAt = (session: string) => notices().filter((n) => n.destinationSession === session && ["pending", "in-progress", "blocked"].includes(n.state)).map((n) => n.qitemId);
+  /** The note on a notice a carried binding closed at the seat it left. */
+  const moved = (bindingId: string, current: string, to: string) =>
+    `Closed by OpenRig: the network binding these standing instructions came through moved to another seat or connection (${bindingId}). Its current standing instructions are ${current}, given to ${to}.`;
+
+  // Red before: after a carry, the notice given to the seat the binding left stayed pending under that seat's name, and a
+  // later seat that took the name had it beside its own.
+  it("a binding carried to another seat gives that seat its own notice, then closes the one it gave the seat it left; a later seat under the old name has only its own", async () => {
+    const to = otherSeat("impl2");
+    const b = bind();
+    await pass(b.id);
+    const before = current(b).id;
+    // The binding moves to the other seat's node, as rig network connect <seat> --binding does at its end.
+    const carried = bindings.carry(b.id, b.nodeId, to);
+    await pass(b.id);
+    const mine = current(carried).id;
+    expect(mine).not.toBe(before);
+    expect(repo.getById(mine)).toMatchObject({ state: "pending", destinationSession: to });
+    expect(repo.getById(before)).toMatchObject({ state: "done", closureReason: "canceled", destinationSession: "dev-impl@lab" });
+    expect(repo.listTransitions(before).at(-1)).toMatchObject({ actorSession: "daemon@kernel", transitionNote: moved(b.id, mine, to) });
+    expect(networkInstructionsState(db, bindings.get(b.id)!)).toMatchObject({ item: mine, state: "given" });
+    // A seat under the old name connects on its own connection: at that name, only its own notice is open.
+    const later = bind({ hubSeat: "alex2@team@host-1a2b3c4d", connection: "con_alex_2" });
+    await pass(later.id);
+    expect(openAt("dev-impl@lab")).toEqual([current(later).id]);
+    expect(openAt(to)).toEqual([mine]);
+    // Later passes change nothing.
+    clock += GUIDANCE_RECHECK_MS;
+    await pass(b.id);
+    await pass(later.id);
+    expect(openAt("dev-impl@lab")).toEqual([current(later).id]);
+    expect(openAt(to)).toEqual([mine]);
+  });
+
+  // Red before: the notice closed at the seat the binding left was taken as that seat's current one when the binding came back,
+  // so no new notice was given, the other seat's was closed, and the seat was left with no open standing instructions.
+  it("a binding carried away and back gives the seat it came back to a new notice, and closes the one it gave the other seat", async () => {
+    const to = otherSeat("impl4");
+    const b = bind();
+    await pass(b.id);
+    const first = current(b).id;
+    const away = bindings.carry(b.id, b.nodeId, to);
+    await pass(b.id);
+    const there = current(away).id;
+    expect(openAt("dev-impl@lab")).toEqual([]);
+    // Back to the first seat, within the guidance's recheck interval.
+    const back = bindings.carry(b.id, away.nodeId, "dev-impl@lab");
+    await pass(b.id);
+    const again = openAt("dev-impl@lab");
+    expect(again).toHaveLength(1);
+    expect(again[0]).not.toBe(first);
+    expect(current(back).id).toBe(again[0]);
+    expect(repo.getById(again[0]!)!.body).not.toContain("They replace your earlier ones");
+    expect(repo.getById(there)).toMatchObject({ state: "done", closureReason: "canceled" });
+    expect(repo.listTransitions(there).at(-1)!.transitionNote).toBe(moved(b.id, again[0]!, "dev-impl@lab"));
+    expect(openAt(to)).toEqual([]);
+    expect(networkInstructionsState(db, bindings.get(b.id)!)).toMatchObject({ item: again[0], state: "given" });
+    // Later passes change nothing.
+    clock += GUIDANCE_RECHECK_MS;
+    await pass(b.id);
+    expect(openAt("dev-impl@lab")).toEqual(again);
+  });
+
+  it("a binding carried and then disconnected before its next pass closes the notice it gave the seat it left", async () => {
+    const to = otherSeat("impl3");
+    const b = bind();
+    await pass(b.id);
+    const before = current(b).id;
+    bindings.carry(b.id, b.nodeId, to);
+    // Red before: the disconnect closed only notices under the carried binding's key now, and the earlier seat's stayed open.
+    expect(noteEndedBindingRequests({ db, queueRepo: repo }, bindings.disconnect(b.id))).toBeUndefined();
+    expect(repo.getById(before)).toMatchObject({ state: "done", closureReason: "canceled" });
+    expect(openAt("dev-impl@lab")).toEqual([]);
   });
 
   it("a disconnect closes the seat's open notice, saying its connection ended; a later binding gets its own single open notice, on a new connection or the same one", async () => {

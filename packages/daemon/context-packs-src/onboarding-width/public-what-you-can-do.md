@@ -235,7 +235,14 @@ unseen — which makes messages the one delivery channel that never gets skipped
   about the delivery, not proof the agent read it; where the input landed can read unknown, and a
   missing record doesn't show there was no send.
   Since 0.7.16 a direct send that finds no receiver keeps the message in your outbox: the CLI
-  prints "Recorded, not delivered", `--verify` exits nonzero, and `rig walk` stops there. A queue
+  prints "Recorded, not delivered" and `rig walk` stops there. It reached no seat's terminal (the
+  Destination status line says why: no such seat or rig, an archived rig, a hosted member, or a
+  conversation that reads the queue), so `rig send` exits 1 for it, as for a refusal (earlier
+  versions exited 0 unless `--verify` was given). Exit 0 still covers `Typed into <seat>,
+  unconfirmed` and a message the seat's own setting held (`Retained, not delivered`), so read the
+  printed result to tell those from `Sent to <seat>`. A daemon that can't be reached, or whose
+  answer is lost, exits 1 too, and a lost answer may still have delivered: check with
+  `rig capture <seat>` before resending. A queue
   row to an absent rig or seat keeps its exact address, with a destination advisory
   (`destination_status`, or `unmatched_destination_seat` for a missing seat in a known rig) naming
   missing, archived, hosted or unknown. Nothing is forwarded or retried: restore the seat or

@@ -2242,9 +2242,11 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         const data = (res.data ?? {}) as Record<string, unknown>;
         if (options.conversationKey && conversation && typeof data.returnRoute === "string"
           && (data.returnRouteBasis === "issued" || data.returnRouteBasis === "issued-actor")) issuedToThisServer.add(data.returnRoute);
+        // A waiting task handed on (a carry to a renamed seat) goes on as its successor, which is the one to use now.
+        const waitingTask = typeof data.continuationSuccessorQitemId === "string" ? data.continuationSuccessorQitemId : data.continuationQitemId;
         const followUp = "Read the actual disposition, result and closing note with rig_queue_show and qitemId equal to localQitemId. OpenRig owns that request. "
-          + (typeof data.continuationQitemId === "string"
-            ? `The bound local seat's waiting task is ${data.continuationQitemId}; use that task, without creating another. Its ordinary wake can mean an answer, failure or local cancellation. Read its current state before waiting; a consumed or canceled task is not reopened. `
+          + (typeof waitingTask === "string"
+            ? `The bound local seat's waiting task is ${waitingTask}; use that task, without creating another. Its ordinary wake can mean an answer, failure or local cancellation. Read its current state before waiting; a consumed or canceled task is not reopened. `
             : "No automatic waiting task is recorded. To wait manually, create and claim a separate task addressed to you, then rig_queue_update it with state blocked and blockedOn equal to localQitemId. Check the request once after blocking; if closed, read the outcome and close your wait. If missing, close your wait and report the outcome as unknown. ")
           + "Existing delivery rules apply; an external MCP client must check again, with no promised wake.";
         return mapResult({ ...res, data: { ...data, followUp } }, (value) => value.state === "refused",

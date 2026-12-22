@@ -376,6 +376,16 @@ describe("cross-host target resolution — the 0.8.2 address steps", () => {
     expect((await resolve(`orch-lead@acme@laptop@net0b0b0b`, activeOnNet())).ok).toBe(false);
   });
 
+  // Red before: the retired @n- form of this machine's own network was refused as another network ("names the network
+  // 'n-<id>', but this machine is connected only to '<id>'"). Still refused, no alias; the words say it's the old form.
+  it("@n-<network id or handle>, the retired form, is refused as the old form, pointing to the address without it", async () => {
+    for (const old of [`orch-lead@acme@box-c@n-${NET}`, "orch-lead@acme@box-c@n-acme"]) {
+      expect(await resolve(old, activeOnNet())).toEqual({ ok: false,
+        error: `'${old}' names its network the old way (@n-…), which OpenRig no longer reads: an address names a network by its id `
+          + "alone, @<network id>. For a seat on your own network, use orch-lead@acme@box-c." });
+    }
+  });
+
   // --host is the explicit transport selector for a 4-part address too: a location nothing here knows goes to that host as the
   // whole address, @<network id> included, and the network isn't read. Red before: refused as crossing networks, or sent on with
   // @<network id> stripped. A location that names a machine here still takes the network check, then the host matching above.

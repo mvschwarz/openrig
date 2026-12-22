@@ -116,6 +116,15 @@ describe("rig host edit / rig host remove (issue #2128 command path)", () => {
     expect(refused.err.join(" ")).toContain("typing_off");
   });
 
+  // Red before: the help said only "whose input this machine's daemon doesn't relay", and a direct rig send --host to an
+  // http entry, which isn't relayed, delivered while the seat was listed with nothing telling the person why.
+  it("--typing-off's help names the relay it covers and the direct rig send --host it doesn't", () => {
+    const edit = hostCommand().commands.find((c) => c.name() === "edit")!;
+    const help = edit.options.find((o) => o.long === "--typing-off")!.description;
+    expect(help).toContain("It covers what goes through this daemon's relay: typing and sends from Studio, and every --host verb to a machine that dials in.");
+    expect(help).toContain("A rig send --host (or rig_send with a host) from here to an http entry goes from the CLI straight to that machine's daemon, outside the relay, so this list doesn't stop it");
+  });
+
   it("edit on an unknown id is exit 1 naming the known ids", async () => {
     seed();
     const { err, exitCode } = await capture(() => run(["edit", "nope", "--target", "x"]));
