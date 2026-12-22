@@ -1693,8 +1693,9 @@ members:
 
 #### Example: give one seat its own short `TMPDIR`
 
-Some tools create a Unix socket under `$TMPDIR`. A socket's whole path has to be short (at most 107 bytes on Linux and
-103 on macOS), and seats that share one temporary directory can block each other: a socket name left behind by one gives
+Some tools create a Unix socket under `$TMPDIR`. A socket's whole path has to be short: the usual budget, a path stored
+with its terminating NUL in a `sockaddr_un` address, is 107 bytes on Linux and 103 on macOS. Seats that share one
+temporary directory can also block each other: a socket name left behind by one gives
 the next `EADDRINUSE`. To give one seat a short directory of its own without changing any other seat, name the directory
 in that seat's `env:`, and set the seat's `launch_wrapper` to a small script that creates the directory before the
 seat's program starts:
