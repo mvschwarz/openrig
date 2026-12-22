@@ -309,6 +309,18 @@ window.harness.run = async () => {
     check("placing: Try again asks the Sign in app to use that account", !!used && (typeof used.body === "string" ? JSON.parse(used.body) : used.body).accountId === acct.accountId, JSON.stringify(ctx.posts));
     c.abort();
   }
+  // A login ended elsewhere (claude auth logout): Core's reading of the running seat can lag it, so the chip never says "Signed in on this
+  // computer" beside "aren't signed in ... any more".
+  {
+    const acct = { accountId: "claude-bbbbbbbbbbbb", label: "maya@example.invalid", active: false };
+    const ended = { box: "box", current: { claude: { signedIn: false }, codex: { signedIn: false } }, attempts: [], accounts: { claude: [acct], codex: [] } };
+    const roster = { agents: [{ app: "claude-code", state: "running", about: { thisMachine: true, startedAt: new Date(Date.now() - 600_000).toISOString() } }] };
+    const c = await run(world(base({ "/api/signin": ended, "/api/studio/agents": roster })));
+    const words = card("claude")?.textContent.replace(/\s+/g, " ") ?? "";
+    check("ended elsewhere: the line says so", /any more/.test(words), words);
+    check("ended elsewhere: no 'Signed in on this computer' chip beside it", !words.includes("Signed in on this computer"), words);
+    c.abort();
+  }
   return out;
 };
 window.harnessReady = true;
