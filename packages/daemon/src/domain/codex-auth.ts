@@ -631,6 +631,8 @@ export function authSignOut(paths: CodexAuthPaths, profile?: string): AuthSignOu
 
 const LOGIN_DIR = "auth-login";
 const ATTEMPT_FILE = "attempt.json";
+const STAGING_SUFFIX = ".new";
+const STAGING_STALE_MS = 60 * 60 * 1000;
 const ATTEMPT_CONFIG = 'cli_auth_credentials_store = "file"\n';
 const DEFAULT_LOGIN_TIMEOUT_MS = 16 * 60_000;
 const DEFAULT_HEARTBEAT_MS = 15_000;
@@ -705,9 +707,6 @@ interface AttemptRecord {
   pid: number;
   codexPid?: number;
   profileStart: ProfileState;
-  /** Written just before a saved attempt is removed: a folder a later run finds with this still matching the profile is
-   *  that save's leftover, removed without a report, not a changed profile. */
-  savedProfile?: ProfileState;
 }
 
 interface CodexExit {
@@ -779,19 +778,24 @@ function readAttemptRecord(attemptDir: string): Partial<AttemptRecord> | null {
 
 /** A fresh 0700 attempt home with its record and its own file-store config; null when it can't be made safely. */
 function createAttemptHome(loginRoot: string, record: AttemptRecord): string | null {
-  const dir = path.join(loginRoot, `${Date.now()}-${randomBytes(4).toString("hex")}`);
+  const id = `${Date.now()}-${randomBytes(4).toString("hex")}`;
+  // Made under a dot name that reconciling skips, then renamed into place whole, so a run reconciling at the same time
+  // never finds it half made.
+  const staging = path.join(loginRoot, `.${id}${STAGING_SUFFIX}`);
+  const dir = path.join(loginRoot, id);
   try {
-    fs.mkdirSync(dir, { mode: 0o700 }); // not recursive: fails if anything is already there
+    fs.mkdirSync(staging, { mode: 0o700 }); // not recursive: fails if anything is already there
   } catch { return null; }
   try {
-    const st = fs.lstatSync(dir);
+    const st = fs.lstatSync(staging);
     if (!st.isDirectory()) throw new Error("not a folder");
-    fs.chmodSync(dir, 0o700);
-    writeAttemptRecord(dir, record);
-    fs.writeFileSync(path.join(dir, "config.toml"), ATTEMPT_CONFIG, { mode: 0o600, flag: "wx" });
+    fs.chmodSync(staging, 0o700);
+    writeAttemptRecord(staging, record);
+    fs.writeFileSync(path.join(staging, "config.toml"), ATTEMPT_CONFIG, { mode: 0o600, flag: "wx" });
+    fs.renameSync(staging, dir);
     return dir;
   } catch {
-    removeAttemptHome(dir);
+    removeAttemptHome(staging);
     return null;
   }
 }
@@ -801,6 +805,14 @@ function createAttemptHome(loginRoot: string, record: AttemptRecord): string | n
 function removeAttemptHome(attemptDir: string): boolean {
   try { fs.rmSync(attemptDir, { recursive: true, force: true }); } catch { /* reported by the check below */ }
   return lstatSafe(attemptDir) === null;
+}
+
+/** The attempt's login and the profile hold the same bytes: authSave copies them unchanged, so that save happened. Only
+ *  the hashes are compared; the copy is a new file, so its inode and times differ. */
+function alreadySaved(paths: CodexAuthPaths, attemptDir: string, name: string): boolean {
+  const staged = profileState(path.join(attemptDir, "auth.json"));
+  const saved = profileState(path.join(paths.profileDir, `${name}.json`));
+  return staged !== null && saved !== null && !("absent" in staged) && !("absent" in saved) && staged.sha256 === saved.sha256;
 }
 
 function dirIsEmpty(dir: string): boolean {
@@ -844,11 +856,6 @@ function reconcileAttempt(
   }
   const saved = authSave({ ...paths, activeAuth: login }, name);
   if (!saved.ok) return { outcome: "unknown", attemptDir };
-  const record = readAttemptRecord(attemptDir);
-  const savedProfile = profileState(saved.path);
-  if (record !== null && savedProfile !== null) {
-    try { writeAttemptRecord(attemptDir, { ...record, savedProfile } as AttemptRecord); } catch { /* the removal may still succeed */ }
-  }
   const done = { outcome: "saved" as const, replaced: saved.replaced, profilePath: saved.path };
   return removeAttemptHome(attemptDir) ? done : { ...done, attemptDir };
 }
@@ -858,15 +865,19 @@ function reconcileLeftovers(paths: CodexAuthPaths, loginRoot: string): Array<Rec
   let entries: fs.Dirent[];
   try { entries = fs.readdirSync(loginRoot, { withFileTypes: true }); } catch { return []; }
   const results: Array<Reconciled & { name: string | null }> = [];
-  for (const entry of entries.filter((e) => e.isDirectory()).sort((a, b) => a.name.localeCompare(b.name))) {
+  for (const entry of entries.filter((e) => e.isDirectory() && e.name.startsWith("."))) {
+    // A half-made attempt home holds no login (codex never ran in it); one older than STAGING_STALE_MS was abandoned.
+    const staging = path.join(loginRoot, entry.name);
+    const st = entry.name.endsWith(STAGING_SUFFIX) ? lstatSafe(staging) : null;
+    if (st !== null && Date.now() - st.mtimeMs > STAGING_STALE_MS) removeAttemptHome(staging);
+  }
+  for (const entry of entries.filter((e) => e.isDirectory() && !e.name.startsWith(".")).sort((a, b) => a.name.localeCompare(b.name))) {
     const attemptDir = path.join(loginRoot, entry.name);
     const record = readAttemptRecord(attemptDir);
     const name = validateProfileName(record?.name) ? record.name : null;
-    // An earlier save whose folder couldn't be removed (its codex had stopped), or that removal's empty remains: nothing
-    // left to report.
-    const savedNow = name !== null && record?.savedProfile ? profileState(path.join(paths.profileDir, `${name}.json`)) : null;
-    if ((savedNow !== null && record?.savedProfile && sameProfileState(savedNow, record.savedProfile))
-      || (record === null && dirIsEmpty(attemptDir))) {
+    // An earlier save whose folder couldn't be removed (its login is already the profile, byte for byte), or that
+    // removal's empty remains: nothing left to report.
+    if ((name !== null && alreadySaved(paths, attemptDir, name)) || (record === null && dirIsEmpty(attemptDir))) {
       removeAttemptHome(attemptDir);
       continue;
     }
@@ -926,11 +937,16 @@ function runDeviceLogin(
   if (options.signal?.aborted) return Promise.resolve({ ...exit, aborted: true });
   return new Promise((resolve) => {
     let child: ChildProcess;
+    // On Windows an npm-installed codex is a Node launcher whose own child signs in, and killing the launcher doesn't
+    // reach that child: a job object that ends every descendant does, as for this module's other codex runs.
+    let job: ReturnType<typeof prepareWindowsJobProcess> | undefined;
     try {
       const launch = resolveCodexCommand(env);
-      child = (options.spawn ?? spawn)(launch.command, [...launch.prefix, "login", "--device-auth"],
-        { env, stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
-    } catch { resolve(exit); return; }
+      const args = [...launch.prefix, "login", "--device-auth"];
+      const spawnOptions: SpawnOptions = { env, stdio: ["ignore", "pipe", "ignore"], windowsHide: true };
+      if (process.platform === "win32") job = prepareWindowsJobProcess(launch.command, args, spawnOptions);
+      child = (options.spawn ?? spawn)(job?.file ?? launch.command, job?.args ?? args, job?.options ?? spawnOptions);
+    } catch { job?.dispose(); resolve(exit); return; }
     const timers: NodeJS.Timeout[] = [];
     const stop = () => {
       if (child.exitCode !== null || child.signalCode !== null) return;
@@ -945,6 +961,7 @@ function runDeviceLogin(
       for (const timer of timers) clearTimeout(timer);
       options.signal?.removeEventListener("abort", onAbort);
       child.stdout?.destroy();
+      job?.dispose();
       if (exit.code === 0) emit({ state: "signed_in" });
       resolve(exit);
     };

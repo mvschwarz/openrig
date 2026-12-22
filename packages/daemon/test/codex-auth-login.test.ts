@@ -243,21 +243,42 @@ describe("authLogin", () => {
     expect(fs.existsSync(path.join(leftover, "auth.json"))).toBe(true);
   });
 
-  it("removes, without a report, a leftover whose recorded save still matches the profile", async () => {
+  it("removes, without a report, a leftover whose login is already the profile byte for byte (its save succeeded)", async () => {
     fs.mkdirSync(path.dirname(profile()), { recursive: true, mode: 0o700 });
     fs.writeFileSync(profile(), `{"saved":"${SENTINEL}"}`, { mode: 0o600 });
-    const st = fs.statSync(profile());
-    const { createHash } = await import("node:crypto");
-    const savedProfile = { dev: st.dev, ino: st.ino, size: st.size, mtimeMs: st.mtimeMs, sha256: createHash("sha256").update(fs.readFileSync(profile())).digest("hex") };
     const leftover = path.join(loginDir(), "kept");
     fs.mkdirSync(leftover, { recursive: true, mode: 0o700 });
     fs.writeFileSync(path.join(leftover, "attempt.json"), JSON.stringify({ name: "work", startedAt: "2026-01-01T00:00:00.000Z",
-      deadline: "2026-01-01T00:16:00.000Z", pid: 2 ** 22 + 12345, profileStart: { absent: true }, savedProfile }));
+      deadline: "2026-01-01T00:16:00.000Z", pid: 2 ** 22 + 12345, profileStart: { absent: true } }));
     fs.writeFileSync(path.join(leftover, "auth.json"), `{"saved":"${SENTINEL}"}`, { mode: 0o600 });
     const { result } = await run("fail");
     expect(result.earlierAttempts).toBeUndefined();
     expect(attempts()).toEqual([]);
     expect(fs.readFileSync(profile(), "utf8")).toBe(`{"saved":"${SENTINEL}"}`);
+  });
+
+  it("never touches an attempt home another run is still making, and removes one abandoned for over an hour", async () => {
+    const making = path.join(loginDir(), ".1-aaaa.new");
+    const abandoned = path.join(loginDir(), ".2-bbbb.new");
+    for (const dir of [making, abandoned]) {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(path.join(dir, "config.toml"), 'cli_auth_credentials_store = "file"\n');
+    }
+    const hourAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    fs.utimesSync(abandoned, hourAgo, hourAgo);
+    const { result } = await run("fail");
+    expect(result.outcome).toBe("failed");
+    expect(result.earlierAttempts).toBeUndefined();
+    expect(attempts()).toEqual([".1-aaaa.new"]);
+  });
+
+  it("makes its attempt home under a dot name and renames it into place whole", async () => {
+    const seen: string[][] = [];
+    await run("save", { onProgress: (e) => { if (e.state === "waiting") seen.push(attempts()); } });
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toHaveLength(1);
+    expect(seen[0]![0]).toMatch(/^\d+-[0-9a-f]{8}$/);
+    expect(fs.readFileSync(path.join(fakeDir, "home"), "utf8").trim()).toBe(path.join(loginDir(), seen[0]![0]!));
   });
 });
 
