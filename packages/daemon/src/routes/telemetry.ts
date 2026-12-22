@@ -5,7 +5,7 @@
 import { Hono } from "hono";
 import type { Database } from "better-sqlite3";
 import { queryUsageSeries, computeTopBurn, computeCostView } from "../domain/usage-series.js";
-import { readTelemetryPage, TelemetryInputError, type TelemetrySource, type TelemetryStream } from "../domain/finite-telemetry.js";
+import { readTelemetryPage, readTelemetryTimeline, TelemetryInputError, type TelemetrySource } from "../domain/finite-telemetry.js";
 import { timeBoundAdvisory } from "../domain/time-bound-advisory.js";
 import { SQL_LIMIT_BOUND } from "./query-limit.js";
 
@@ -20,12 +20,15 @@ export function telemetryRoutes(deps: TelemetryRouteDeps): Hono {
   const app = new Hono();
   const now = deps.nowIso ?? (() => new Date().toISOString());
 
-  for (const [path, stream] of [["/v1/events", "events"], ["/v1/queue-transitions", "queue-transitions"], ["/v1/nodes/:nodeId/tenures", "tenures"]] as const) {
+  for (const [path, stream] of [["/v1/events", "events"], ["/v1/queue-transitions", "queue-transitions"], ["/v1/nodes/:nodeId/tenures", "tenures"], ["/v1/timeline", "timeline"]] as const) {
     app.get(path, (c) => {
       try {
         const input = { cursor: c.req.query("cursor"), start: c.req.query("start"), limit: c.req.query("limit"),
           nodeId: stream === "tenures" ? c.req.param("nodeId") : c.req.query("nodeId"), rigId: c.req.query("rigId"), qitemId: c.req.query("qitemId") };
-        return c.json(readTelemetryPage(deps.db(), deps.source ?? { hostId: null, bootEpoch: null }, stream as TelemetryStream, input, now()));
+        const source = deps.source ?? { hostId: null, bootEpoch: null };
+        if (stream === "timeline")
+          return c.json(readTelemetryTimeline(deps.db(), source, { ...input, since: c.req.query("since"), until: c.req.query("until") }, now()));
+        return c.json(readTelemetryPage(deps.db(), source, stream, input, now()));
       } catch (error) {
         if (error instanceof TelemetryInputError) return c.json({ code: "telemetry_invalid_request", error: error.message }, 400);
         // Database paths, SQL and stored content are not an error-response surface.
