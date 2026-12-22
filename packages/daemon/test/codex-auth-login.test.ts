@@ -285,9 +285,15 @@ describe("authLogin", () => {
     // Another run's reconcile is set off at the moment this one writes its attempt record: authLogin reconciles
     // synchronously before its first await, so it runs exactly then.
     const write = fs.writeFileSync;
+    const homes = new Set<string>(); // each login's attempt home, by id, whether staged or in place
     let other: ReturnType<typeof run> | undefined;
     const spy = vi.spyOn(fs, "writeFileSync").mockImplementation(((file: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
-      if (other === undefined && typeof file === "string" && file.endsWith("attempt.json.tmp")) other = run("fail", {}, "other");
+      if (typeof file === "string" && file.endsWith("attempt.json.tmp")) {
+        // Noted before the other login starts: it writes its own record here too, before run() returns.
+        const isFirst = homes.size === 0;
+        homes.add(path.basename(path.dirname(file)).replace(/^\.|\.new$/g, ""));
+        if (isFirst) other = run("fail", {}, "other");
+      }
       return (write as (...a: unknown[]) => void)(file, ...rest);
     }) as typeof fs.writeFileSync);
     try {
@@ -298,6 +304,7 @@ describe("authLogin", () => {
       expect(fs.existsSync(profile())).toBe(true);
       expect(second.result.outcome).toBe("failed");
       expect(second.result.earlierAttempts).toBeUndefined();
+      expect(homes.size).toBe(2); // this login and exactly one other
     } finally {
       spy.mockRestore();
     }
