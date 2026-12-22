@@ -639,7 +639,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         : this.tmux.sendShellCommand(session, staged, undefined, shellOptions);
     };
     const launchNotes = () => (tokenWarnings.length ? { warnings: [...tokenWarnings] } : {});
-    const posture = claudePostureFlag(process.env, binding.launchPosture, binding.permissionMode);
+    const posture = claudePostureFlag(process.env, binding.launchPosture, binding.permissionMode, binding.claudeNativeDefault);
     const autoMode = claudeAutoModeForLaunch(binding.claudeAutoMode);
     if (autoMode.warning) tokenWarnings.push(autoMode.warning);
     let statusLineDecision: import("../domain/types.js").StatusLineDecision | null = null;

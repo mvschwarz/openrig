@@ -769,11 +769,13 @@ export async function listNativeProcesses(options: { claudeLaunchPaths?: boolean
 }
 
 /** The same listing, but a failed enumeration rejects instead of reading as an empty table. A caller that shares or
- *  reuses one listing needs this: an empty array is a legitimate success, so it cannot also mean "failed". */
-export async function listNativeProcessesOrThrow(options: { claudeLaunchPaths?: boolean; frozenExecutable?: string } = {}): Promise<NativeProcessRow[]> {
+ *  reuses one listing needs this: an empty array is a legitimate success, so it cannot also mean "failed".
+ *  `fresh` begins a new OS read instead of joining a table sample that started before this call. */
+export async function listNativeProcessesOrThrow(options: { claudeLaunchPaths?: boolean; frozenExecutable?: string; fresh?: boolean } = {}): Promise<NativeProcessRow[]> {
   if (process.platform === "win32") return readWindowsProcessesStrict();
   // Copies: the table is shared with concurrent readers, and executable paths are added below.
-  const rows: NativeProcessRow[] = (await runAsyncSite("codex.runtime.list_processes", readProcessTable)).map((row) => ({ ...row }));
+  const rows: NativeProcessRow[] = (await runAsyncSite("codex.runtime.list_processes",
+    options.fresh ? () => readProcessTableCensusNow().then(census => census.rows) : readProcessTable)).map(row => ({ ...row }));
   // `claudeLaunchPaths`: the caller is proving a launch through a `#!` script, which needs the OS path of the
   // foreground path-named Claude too. `frozenExecutable`: the caller is proving a launch that froze that file (the
   // installer's symlink resolved to its versioned file), which needs the path only of a path-named Claude whose

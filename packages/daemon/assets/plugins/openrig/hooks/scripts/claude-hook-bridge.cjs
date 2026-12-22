@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // The hook bridge: hooks that wake an agent at a turn boundary with what OpenRig holds for it. It never types into a terminal.
 //
-// Slice 13, an opted-in Claude seat, run by the hooks its OpenRig launch adds:
+// Seat mode, an opted-in Claude seat, run by the hooks its OpenRig launch adds:
 //   node claude-hook-bridge.cjs waiter   SessionStart, Stop and StopFailure, as `asyncRewake` command hooks: arm with the daemon at
 //                                        this turn boundary, poll for the seat's queued messages, write them to stderr
 //                                        and exit 2, which wakes Claude with them in its context. Exits 0 when superseded
@@ -12,7 +12,7 @@
 // $OPENRIG_HOME/activity-endpoint.json) and names its seat by OPENRIG_SESSION_NAME, OPENRIG_NODE_ID and
 // OPENRIG_OCCUPANT_GENERATION.
 //
-// Slice 15, a person's own conversation in Claude Code or Codex (not a seat), run by the hooks the `openrig` plugin ships:
+// Conversation mode, a person's own conversation in Claude Code or Codex (not a seat), run by the hooks the `openrig` plugin ships:
 //   conversation-waiter   Claude Code SessionStart and Stop, as `asyncRewake` hooks: read the return-route addresses OpenRig
 //                         issued to this conversation from OpenRig's own record (the rows tagged with this conversation's key,
 //                         see conversationKey), poll their pending tasks, and write the ones not yet shown in this session,
@@ -30,7 +30,7 @@
 //                         A failed read or queue is tried again after a longer wait each time, up to five minutes. On a
 //                         Codex whose `codex queue` has no `--resume`, it queues without it, for the thread's next turn,
 //                         and says so once in the thread.
-// These modes exit at once in an OpenRig seat (OPENRIG_SESSION_NAME or OPENRIG_NODE_ID set), which keeps slice 13 and typed
+// These modes exit at once in an OpenRig seat (OPENRIG_SESSION_NAME or OPENRIG_NODE_ID set), which keeps seat mode and typed
 // delivery. They read OpenRig with the `rig` command, as the person's agent does: the one findRig names, which the plugin's
 // MCP launcher (scripts/run-rig.cjs) runs too. With none, they read nothing and say so once for the plugin's install, again
 // only after one was found and then lost. The openrig plugin ships a copy of this file in hooks/scripts/, byte-equal to
@@ -184,7 +184,7 @@ async function waiter({ hookEvent, out = process.stderr, deps = {} } = {}) {
   return 0;
 }
 
-// ---- Slice 15: a person's own conversation (Claude Code or Codex, not a seat) ----
+// ---- Conversation mode: a person's own conversation (Claude Code or Codex, not a seat) ----
 
 /** The tag `rig queue create --return-route auto` (and the MCP server's create) records beside an issued address: the key of
  *  the conversation that handed the work over. The hooks read the addresses recorded under their own key back with
@@ -196,7 +196,7 @@ const CONVERSATION_POLL_MS = 15000;
 const ROUTES_REFRESH_MS = 5 * 60 * 1000;
 /** A Codex watcher waits twice as long after each tick whose read or `codex queue` failed, up to this. */
 const RETRY_MAX_MS = 5 * 60 * 1000;
-/** As slice 13's waiter: its hook timeout (7200 s, the plugin's hooks file) less a margin, after which it exits 0. */
+/** As seat mode's waiter: its hook timeout (7200 s, the plugin's hooks file) less a margin, after which it exits 0. */
 const CONVERSATION_WAITER_MS = (7200 - 120) * 1000;
 /** Without a Codex pid to observe, stop an orphan watcher after this long without rollout growth. */
 const CODEX_IDLE_EXIT_MS = 6 * 3600 * 1000;
@@ -216,7 +216,7 @@ const ISSUED_BASES = new Set(["issued", "issued-actor"]);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CONVERSATION_MODES = new Set(["conversation-waiter", "conversation-turn", "codex-start", "codex-end", "codex-watch"]);
 
-/** An OpenRig seat runs its own delivery (slice 13, typed delivery): the conversation modes never run there, even when the
+/** An OpenRig seat runs its own delivery (seat mode, typed delivery): the conversation modes never run there, even when the
  *  plugin is enabled in a config folder its seats share. */
 function inSeat(env = process.env) {
   return !!first(env.OPENRIG_SESSION_NAME, env.RIGGED_SESSION_NAME, env.OPENRIG_NODE_ID, env.RIGGED_NODE_ID);
@@ -600,7 +600,7 @@ function provenanceText(session, provenance) {
 const oneLine = (text) => String(text ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 300);
 
 /** What the agent reads: one plain paragraph saying what this is and where it came from, then each task with its address,
- *  the handed-over work that address belongs to, and its sender as the daemon recorded it. As slice 13's framing: no
+ *  the handed-over work that address belongs to, and its sender as the daemon recorded it. As seat mode's framing: no
  *  wording asks for more than any message would get. */
 function renderConversationTasks(fresh) {
   const count = fresh.length === 1 ? "a task" : `${fresh.length} tasks`;
@@ -639,8 +639,8 @@ function routeWatch(key, transcriptPath, rig, now, statSize = (p) => fs.statSync
 }
 
 /** The pending tasks at this conversation's routes not yet shown in this session, each with its recorded sender; null
- *  when OpenRig couldn't be read. */
-function freshTasks(routes, state, rig) {
+ *  when OpenRig couldn't be read. `waiting` collects every task still pending there, shown or not. */
+function freshTasks(routes, state, rig, waiting = new Set()) {
   if (routes.size === 0) return [];
   const shown = new Set(state.read("shown.json", []));
   const fresh = [];
@@ -648,6 +648,7 @@ function freshTasks(routes, state, rig) {
     const pending = pendingAt(route, rig);
     if (!pending) return null;
     for (const row of pending) {
+      waiting.add(row.qitemId);
       if (!shown.has(row.qitemId) && !fresh.some((task) => task.row.qitemId === row.qitemId)) fresh.push({ route, goal, row });
     }
   }
@@ -661,6 +662,47 @@ function markShown(state, fresh) {
   const shown = new Set(state.read("shown.json", []));
   for (const task of fresh) shown.add(task.row.qitemId);
   state.write("shown.json", [...shown]);
+}
+
+/** Beside shown.json: the shown tasks found closed since, each looked at once, so an answer given elsewhere is told once. */
+const SETTLED = "settled.json";
+/** A person's address, by the daemon's own test (session-name.ts): `human…@kernel` or `@host`, or `…@external`. */
+const PERSON_ADDRESS = /^(?:human(?:-[A-Za-z0-9._-]+)?@(?:kernel|host)|[A-Za-z0-9._:-]+@external)$/;
+
+/** The questions shown in this session that the person answered somewhere else since (in Studio's Needs you): no longer
+ *  waiting, closed done by a person rather than by this conversation, with their words. `waiting` holds the tasks still
+ *  pending, which need no read. Every shown task found closed is settled, told or not; one that can't be read now is
+ *  settled too, since the daemon just answered the pending read. Returns the answers and the settled list to keep once
+ *  they're told. */
+function answeredElsewhere(state, waiting, rig) {
+  const settled = new Set(state.read(SETTLED, []));
+  const before = settled.size;
+  const answered = [];
+  for (const qitemId of state.read("shown.json", [])) {
+    if (settled.has(qitemId) || waiting.has(qitemId)) continue;
+    const row = rig(["queue", "show", qitemId, "--full", "--json"]);
+    if (row && ["pending", "in-progress", "blocked"].includes(row.state)) continue;
+    settled.add(qitemId);
+    const close = row && row.closingTransition;
+    if (row && row.state === "done" && close && close.actorSession !== row.destinationSession && PERSON_ADDRESS.test(String(close.actorSession))
+      && typeof row.resolution === "string" && row.resolution.trim()) {
+      answered.push({ row, by: String(close.actorSession), at: typeof close.ts === "string" ? close.ts : "", words: row.resolution });
+    }
+  }
+  return { answered, settled: settled.size > before ? [...settled] : null };
+}
+
+/** What the agent reads when the person answered a question elsewhere: the question, and their words exactly, once. */
+function renderAnsweredElsewhere(answered) {
+  const lead = `This is not an error. OpenRig's hook bridge, from the openrig plugin in this app, found ${answered.length === 1 ? "a question" : `${answered.length} questions`} `
+    + "the team asked in this conversation that the person already answered in OpenRig Studio (Needs you). The team has that "
+    + "answer, so don't ask them again or close the question here; tell them once that it was answered there, in their words below.";
+  const items = answered.map(({ row, by, at, words }) => [
+    `- ${row.qitemId}: ${oneLine(row.summary) || "(no summary)"}`,
+    `  Answered in Studio: ${String(words).replace(/\r?\n/g, "\n    ")}`,
+    `  By ${by}${at ? ` at ${at}` : ""}.`,
+  ].join("\n"));
+  return [lead, ...items].join("\n\n") + "\n";
 }
 
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
@@ -764,7 +806,8 @@ async function conversationWaiter({ input = {}, out = process.stderr, deps = {} 
     if (Number(state.read("turn.json", {}).at ?? 0) > me.startedAt) { await wait(CONVERSATION_POLL_MS); continue; }
     const current = routes();
     if (current && current.size === 0) { state.log("no address under this conversation's key: nothing to wait for until a turn hands work over"); return 0; }
-    const fresh = current && freshTasks(current, state, rig);
+    const waiting = new Set();
+    const fresh = current && freshTasks(current, state, rig, waiting);
     if (!fresh) {
       failures += 1;
       state.log(`OpenRig couldn't be read, trying again in ${retryIn() / 1000} s`);
@@ -778,6 +821,15 @@ async function conversationWaiter({ input = {}, out = process.stderr, deps = {} 
       state.log(`woke with ${fresh.map((task) => task.row.qitemId).join(",")}`);
       return 2;
     }
+    // A question shown here that the person answered in Studio instead: said here once, with their words.
+    const { answered, settled } = answeredElsewhere(state, waiting, rig);
+    if (answered.length > 0) {
+      if (!(await writeAll(out, renderAnsweredElsewhere(answered)))) return 0;
+      state.write(SETTLED, settled);
+      state.log(`woke: answered in Studio ${answered.map((task) => task.row.qitemId).join(",")}`);
+      return 2;
+    }
+    if (settled) state.write(SETTLED, settled);
     await wait(CONVERSATION_POLL_MS);
   }
   state.log("deadline");
@@ -1002,7 +1054,8 @@ async function codexWatch({ sessionId = "", transcriptPath = "", codexPid = 0, c
       routes = routeWatch(key, transcriptPath, rig, now, statSize);
     }
     const read = routes();
-    const fresh = read && freshTasks(read, state, rig);
+    const waiting = new Set();
+    const fresh = read && freshTasks(read, state, rig, waiting);
     if (!fresh) {
       failures += 1;
       state.log(`OpenRig couldn't be read, trying again in ${retryIn() / 1000} s`);
@@ -1025,6 +1078,20 @@ async function codexWatch({ sessionId = "", transcriptPath = "", codexPid = 0, c
       }
     } else {
       failures = 0;
+      // A question shown here that the person answered in Studio instead: said in the thread once, with their words.
+      const { answered, settled } = answeredElsewhere(state, waiting, rig);
+      if (answered.length > 0 && owns()) {
+        const told = queue(renderAnsweredElsewhere(answered));
+        if (told.ok) {
+          state.write(SETTLED, settled);
+          state.log(`queued for the thread: answered in Studio ${answered.map((task) => task.row.qitemId).join(",")}`);
+        } else {
+          failures += 1;
+          state.log(`codex queue failed, trying again in ${retryIn() / 1000} s: ${told.detail}`);
+        }
+      } else if (answered.length === 0 && settled) {
+        state.write(SETTLED, settled);
+      }
     }
     await wait(retryIn());
   }
@@ -1057,7 +1124,7 @@ async function main() {
 if (require.main === module) void main();
 module.exports = {
   render, waiter, endpoint,
-  CONVERSATION_KEY_TAG_PREFIX, conversationKey, conversationKeyTag, processReader, conversationRoutes, renderConversationTasks,
+  CONVERSATION_KEY_TAG_PREFIX, conversationKey, conversationKeyTag, processReader, conversationRoutes, renderConversationTasks, renderAnsweredElsewhere,
   conversationWaiter, conversationTurn, codexStart, codexEnd, codexWatch, findRig, loginShellPath, recordedRig, sessionRig,
   desktopConfigPath, desktopOpenRigServers, desktopServersContext,
 };

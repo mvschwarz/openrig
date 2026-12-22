@@ -105,6 +105,8 @@ export class ClaudeResumeAdapter {
     occupantGeneration?: string,
     observeClaudeReopen?: boolean,
     script?: string,
+    /** A seat on Claude's own mode: no permission flag, as on its fresh launch. */
+    claudeNativeDefault?: boolean,
     automaticPermissionFallback?: AutomaticPermissionFallback,
   ): Promise<ResumeResult> {
     if (!this.canResume(resumeType, resumeToken)) {
@@ -159,7 +161,7 @@ export class ClaudeResumeAdapter {
       hookBridge: nodeId ? (await this.options.hookBridgeLaunch?.(nodeId,
         (managed ? managed.selectedScript ?? managed.executable : script ?? executable) ?? undefined)) === true : false,
       remoteControl: nodeId ? this.options.remoteControlLaunch?.(nodeId) ?? null : null };
-    const posture = claudePostureFlag(process.env, resolvedPosture, selectedPermissionMode);
+    const posture = claudePostureFlag(process.env, resolvedPosture, selectedPermissionMode, claudeNativeDefault);
     const autoMode = claudeAutoModeForLaunch(claudeAutoMode);
     if (autoMode.warning) tokenWarnings.push(autoMode.warning);
     const restorePolicy = this.options.restoreReadPolicy?.() ?? {};

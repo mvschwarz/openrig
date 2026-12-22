@@ -463,6 +463,14 @@ export class QueueWakeRepository {
     return row ? isQueueWait(row.spec_yaml) : false;
   }
 
+  /** A scheduled duty: an active, recurring `periodic-reminder` that no park generated, that isn't a queue wait, and that no
+   *  parked row is waiting on. A missed occurrence of one stays owed for its service day (watchdog-delivery-receipts.ts);
+   *  park and wait timers keep their own lifecycle. */
+  isScheduledDuty(jobId: string): boolean {
+    if (!this.available) return false;
+    return this.isRecurringReminder(jobId) && !this.isRepeatingTimer(jobId) && this.findLiveQitemsByAttachedWatchdog(jobId).length === 0;
+  }
+
   /** An active `periodic-reminder` that no park generated (no park armed it as its timer): it repeats on its interval. */
   private isRecurringReminder(ref: string): boolean {
     return this.db.prepare(
