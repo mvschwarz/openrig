@@ -318,9 +318,8 @@ function savedMemberToInput(m: SavedViewMember): ViewMemberInput {
 
 const BULK_UNSUPPORTED_PROVIDERS = new Set(["herdr-app", "cmux", "rex"]);
 
-/** The optional pin read's own deadline — well inside the status call's 5s CLI budget, so a
- *  stalled tmux listing can never cost the caller the provider liveness it asked for. An
- *  internal constant: not a new configuration. */
+/** An internal constant, deliberately not a configuration: the pin read is optional,
+ *  so its budget is a fixed fraction of the status call's, never a knob. */
 const PIN_READ_DEADLINE_MS = 1500;
 
 function normalizeTerminalSession(raw: unknown): { ok: true; session: string } | { ok: false; code: "invalid_terminal_session"; error: string } {
