@@ -28,3 +28,35 @@ test("Calm: a failed open read never says nothing is being worked on; it says th
   assert.match(await calm({ events: [] }), /Nothing is being worked on right now\./);
   assert.doesNotMatch(await calm({ events: [] }), /couldn't read the open requests/);
 });
+
+test("Calm: a partial open read never says nothing is being worked on; it says some open requests aren't shown", async () => {
+  const page = await calm({ events: [], more: true });
+  assert.doesNotMatch(page, /Nothing is being worked on/); assert.match(page, /Some open requests aren't shown\./);
+  assert.doesNotMatch(page, /couldn't read the open requests/, "partial is not failed");
+});
+
+test("Calm: while the open read is still loading, nothing is said about what's being worked on", async () => {
+  let release; const pending = new Promise((ok) => { release = ok; });
+  const doc = { createElement: () => mk() };
+  function mk() { const e = /** @type {any} */ ({ style: {}, parentNode: null, html: "", ownerDocument: doc, querySelector: () => null, append() {}, insertBefore() {},
+    replaceChildren(...kids) { for (const k of kids) k.parentNode = e; e.kids = kids; } }); e._$litPart$ = { _$AI: (v) => { e.html = toHtml(v); } }; return e; }
+  const el = mk(), ac = new AbortController();
+  const done = runLevel(el, { r: { view: "missions" }, ctx: { href: (v) => JSON.stringify(v), api: async (p) => (p === "/api/live/open" ? pending : { ok: false, status: 404 }) },
+    signal: ac.signal, head: { at: 0 }, paint: () => {}, now: () => NOW, win: {} });
+  await new Promise((ok) => setTimeout(ok, 10));
+  assert.doesNotMatch(el.__lw?.say?.html ?? "", /Nothing is being worked on|couldn't read|aren't shown/, "loading says none of the three");
+  release({ events: [] }); await done; ac.abort();
+});
+
+test("Live: followLog says when the open snapshot couldn't be read (openFailed), so Live never calls it quiet either", async () => {
+  const { followLog } = await import("../web/places/work/live-work.mjs");
+  const run = async (open) => {
+    const ac = new AbortController();
+    const ctx = { api: async (p) => (p === "/api/live/open" ? open : { events: [], next: 0, more: false }) };
+    const log = await followLog(ctx, ac.signal, { win: {}, now: () => NOW, onSteps: () => {} }); ac.abort(); return log;
+  };
+  assert.equal((await run({ ok: false, status: 502 }))?.openFailed, true, "red before: no such state, so the page took an unread snapshot as nothing open");
+  assert.equal((await run(null))?.openFailed, true);
+  assert.equal((await run({ events: [], more: false }))?.openFailed, false);
+  assert.equal((await run({ events: [], more: true }))?.openMore, true);
+});

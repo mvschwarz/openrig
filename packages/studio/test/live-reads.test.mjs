@@ -2,7 +2,7 @@
 // bounded pages of the log with Live's types forced; and where the viewer left off, kept and never moved back.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createLiveReads, USUAL_TTL_MS, STUCK_TTL_MS, WAITING_TTL_MS, LIVE_TYPES, OPEN_MAX, STUCK_READ_MS } from "../server/live.mjs";
+import { createLiveReads, USUAL_TTL_MS, STUCK_TTL_MS, WAITING_TTL_MS, LIVE_TYPES, OPEN_MAX, OPEN_FIRST, OPEN_READ_MS, STUCK_READ_MS } from "../server/live.mjs";
 import { stuckOf } from "../server/places/work.mjs";
 
 test("usual is read once per TTL; a daemon without it says so; pages force Live's types; seen is kept and never moves back", async () => {
@@ -56,7 +56,7 @@ test("open includes a backlog older than the replay window when it exceeds the i
   const out = await r.open();
   assert.equal(out.body.events.filter((e) => e.type === "queue.created").length, rows.length);
   assert.equal(out.body.more, false);
-  assert.deepEqual(limits, [OPEN_MAX], "one read of the whole snapshot: the daemon pays per row returned, so no growing re-reads");
+  assert.deepEqual(limits, [OPEN_FIRST, OPEN_MAX], "a first page, then the whole list in one read: never growing re-reads");
 });
 
 test("a very large open snapshot keeps its bound and reports that more requests remain", async () => {
@@ -66,7 +66,7 @@ test("a very large open snapshot keeps its bound and reports that more requests 
   const out = await r.open();
   assert.equal(out.body.events.length, OPEN_MAX);
   assert.equal(out.body.more, true);
-  assert.deepEqual(limits, [OPEN_MAX], "one read, never the first rows again");
+  assert.deepEqual(limits, [OPEN_FIRST, OPEN_MAX], "a first page, then one whole read");
 });
 
 test("stuck is Work's own rule over Core's waiting rows (in full, for the backstop) and claimed rows, one read shared by every tab for its TTL", async () => {
@@ -158,4 +158,26 @@ test("the shared stuck read waits longer than a page's own read, so a busy machi
   const p2 = createLiveReads({ daemon: async (p, timeoutMs) => { page.push(timeoutMs); return { status: 200, body: [] }; } });
   await p2.open(); await p2.usual();
   assert.deepEqual(page, [undefined, undefined]);
+});
+
+// The bounded read (a busy machine, where one read of 10,000 rows passed the host's 15 s and Calm showed nothing open): a first page under
+// the usual wait, then the whole list with longer to finish; a whole read that fails still answers the first page as a partial list.
+test("open: a small list is one read; a full first page is followed by the whole list with OPEN_READ_MS; a failed whole read answers the first page as partial", async () => {
+  const many = (n) => Array.from({ length: n }, (_, i) => ({ qitemId: `q${i}`, tsCreated: "2026-01-01T09:00:00.000Z", state: "pending" }));
+  const reads = [];
+  const small = await createLiveReads({ daemon: async (p, ms) => { reads.push([Number(new URL(p, "http://d").searchParams.get("limit")), ms]); return { status: 200, body: many(12) }; } }).open();
+  assert.deepEqual(reads, [[OPEN_FIRST, undefined]], "a list shorter than the first page is whole after one read, at the usual wait");
+  assert.equal(small.body.more, false);
+  reads.length = 0;
+  const big = many(OPEN_FIRST + 40);
+  const slow = await createLiveReads({ daemon: async (p, ms) => { const n = Number(new URL(p, "http://d").searchParams.get("limit")); reads.push([n, ms]);
+    return n === OPEN_FIRST ? { status: 200, body: big.slice(0, n) } : { status: 504, body: null }; } }).open();
+  assert.deepEqual(reads, [[OPEN_FIRST, undefined], [OPEN_MAX, OPEN_READ_MS]], "the whole list gets longer to finish");
+  assert.equal(slow.status, 200, "red before: the one 10,000-row read failed and the page read nothing");
+  assert.equal(slow.body.events.filter((e) => e.type === "queue.created").length, OPEN_FIRST, "the first page is answered");
+  assert.equal(slow.body.more, true, "said as not whole, so nothing reads it as everything open");
+  const whole = await createLiveReads({ daemon: async (p) => { const n = Number(new URL(p, "http://d").searchParams.get("limit")); return { status: 200, body: big.slice(0, n) }; } }).open();
+  assert.equal(whole.body.events.length, big.length); assert.equal(whole.body.more, false);
+  // A first page that can't be read is the only failure.
+  assert.equal((await createLiveReads({ daemon: async () => ({ status: 504, body: null }) }).open()).status, 502);
 });

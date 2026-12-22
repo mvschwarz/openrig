@@ -528,7 +528,8 @@ export async function followLog(ctx, signal, { win = globalThis, now = () => Dat
     for (const s of steps.filter((x) => (x.k === "ask" || x.k === "need") && x.t < cutoff)) if (!openNow.has(s.id) && !closed.has(s.id)) steps.push({ seq: 0, t: cutoff, id: s.id, k: "done", how: "unseen", by: null });
   }
   steps = mergeSteps(steps); ready = true; tell();
-  return { steps: () => steps, status: () => status, from, openMore: !!open?.more, historyPartial: cover.incomplete() };
+  // openFailed: the open snapshot couldn't be read at all (Core's 502, or no answer): what's open now isn't known, so nothing may say it's quiet.
+  return { steps: () => steps, status: () => status, from, openMore: !!open?.more, openFailed: !open || open.ok === false || !Array.isArray(open.events), historyPartial: cover.incomplete() };
 }
 /** The requests at a moment. @param {any[]} steps @param {number} t */
 export const requestsAt = (steps, t) => applyLog(steps, t, { doneHoldMs: 0 }).requests;
@@ -662,7 +663,7 @@ export async function runLevel(el, { r, ctx, signal, head, paint, scope = () => 
   if (!log || signal.aborted) return;
   logFrom = log.from;
   followStuck(ctx, signal, (m) => { stuckNow = m; draw(); }, { win });
-  partial = log.openMore; historyPartial = log.historyPartial; top();
+  unread = !!log.openFailed; partial = !unread && log.openMore; historyPartial = log.historyPartial; top();
   bar = timeBar(f.bar, { now, win, from: log.from, connection: () => connection, onT: (x, o) => { t = x; following = !!o?.live; shown(); } });
   bar.setSteps(steps);
   signal.addEventListener("abort", () => { bar?.stop(); clearTimeout(again); }, { once: true });
