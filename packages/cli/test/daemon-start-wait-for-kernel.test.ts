@@ -94,11 +94,42 @@ it("a partial_ready kernel names the seat that needs attention and why, and any 
   expect(process.exitCode).toBeUndefined();
 });
 
-it("a kernel whose Claude sign-in wasn't confirmed says why under its ready line", async () => {
+// #5275 C5: every seat started and none was signed in. "Ready" would tell the person the seats can help, so the kernel reads as
+// started, each Claude seat's sign-in is listed, and the exit status stays 0 (the wait was for the kernel to start).
+it("a kernel whose Claude sign-in wasn't confirmed reads as started, not ready, and lists each Claude seat's sign-in", async () => {
   const note = "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran.";
+  vi.mocked(checkKernelAttention).mockResolvedValue({
+    attention: [{ seat: "operator-agent@kernel", reason: "provider_auth_error (authentication_failed)", waitingOnPerson: false }],
+    unknown: [],
+    signIn: { note, seats: ["advisor-lead@kernel", "operator-agent@kernel"], confirmed: [], unconfirmed: ["advisor-lead@kernel"] } });
+  await startWaiting({ ok: true, kernelState: "ready", variant: "rig-claude-only.yaml", signInUnconfirmed: note });
+  expect(checkKernelAttention).toHaveBeenCalledTimes(1);
+  expect(logs).toEqual(expect.arrayContaining([
+    "Kernel started, but its Claude seats' sign-in isn't confirmed (kernel_state=ready); variant=rig-claude-only.yaml",
+    `  ${note}`,
+    "  operator-agent@kernel needs attention: provider_auth_error (authentication_failed). Look at it with: rig capture operator-agent@kernel",
+    "  advisor-lead@kernel: Claude sign-in not confirmed. It hasn't finished a turn and has no sign-in failure recorded, so OpenRig can't tell whether it can work. Look at it with: rig capture advisor-lead@kernel",
+  ]));
+  expect(logs).not.toContain("Kernel ready; variant=rig-claude-only.yaml");
+  expect(process.exitCode).toBeUndefined();
+});
+
+it("a kernel whose Claude seats have each finished a turn reads ready again, with what showed it", async () => {
+  const note = "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran.";
+  vi.mocked(checkKernelAttention).mockResolvedValue({ attention: [], unknown: [],
+    signIn: { note, seats: ["advisor-lead@kernel"], confirmed: ["advisor-lead@kernel"], unconfirmed: [] } });
   await startWaiting({ ok: true, kernelState: "ready", variant: "rig-claude-only.yaml", signInUnconfirmed: note });
   expect(logs).toContain("Kernel ready; variant=rig-claude-only.yaml");
-  expect(logs).toContain(`  ${note}`);
+  expect(logs).toContain("  advisor-lead@kernel finished a turn, so its Claude sign-in works.");
+  expect(logs).not.toContain(`  ${note}`);
+});
+
+it("a kernel whose sign-in couldn't be checked at all stays started, never ready", async () => {
+  const note = "Claude's sign-in wasn't confirmed: `claude auth status` didn't answer within 5 s.";
+  vi.mocked(checkKernelAttention).mockResolvedValue({ attention: [], unknown: [{ seat: "kernel", why: "the kernel status couldn't be read (HTTP 503)" }] });
+  await startWaiting({ ok: true, kernelState: "ready", variant: "rig-claude-only.yaml", signInUnconfirmed: note });
+  expect(logs).toContain("Kernel started, but its Claude seats' sign-in isn't confirmed (kernel_state=ready); variant=rig-claude-only.yaml");
+  expect(logs).toContain("  Couldn't check whether kernel needs attention: the kernel status couldn't be read (HTTP 503).");
 });
 
 it("a ready kernel asks nothing more of the daemon", async () => {

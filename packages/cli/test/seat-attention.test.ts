@@ -1,5 +1,5 @@
 import { expect, it, vi } from "vitest";
-import { attentionLines, checkKernelAttention, checkSeatAttention } from "../src/seat-attention.js";
+import { attentionLines, checkKernelAttention, checkSeatAttention, kernelSignInConfirmed } from "../src/seat-attention.js";
 
 type Reply = { status: number; data: unknown } | Error;
 function client(routes: Record<string, Reply>) {
@@ -173,4 +173,81 @@ it("#3571: names a Claude authentication or billing failure the daemon counted, 
     { seat: "generic@r", reason: "reason unavailable", waitingOnPerson: false },
     { seat: "stale@r", reason: "reason unavailable", waitingOnPerson: false },
   ]);
+});
+
+// #5275 C5: the kernel started Claude while its sign-in check couldn't decide. A stored "ready" then says only that a seat started,
+// so every Claude seat is read: a recorded sign-in failure needs attention, a finished turn (Stop) shows the sign-in works, and
+// anything else stays unconfirmed. A started seat, a typed prompt or a missing attention flag never counts as signed in.
+it("#5275 C5: with Claude's sign-in unconfirmed, every Claude seat is checked even when stored ready, and only a finished turn confirms it", async () => {
+  const note = "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran.";
+  const hook = (rawEvent: string, over: Record<string, unknown> = {}) =>
+    ({ state: rawEvent === "Stop" ? "idle" : "unknown", reason: rawEvent === "Stop" ? "turn_complete" : "provider_auth_error", evidenceSource: "runtime_hook",
+      sampledAt: "2026-12-22T19:00:00Z", evidence: null, rawEvent, rawSubtype: rawEvent === "Stop" ? null : "authentication_failed", stale: false, ...over });
+  const seat = (name: string, over: Record<string, unknown> = {}) =>
+    ({ canonicalSessionName: name, runtime: "claude-code", needsAttention: false, startupStatus: "ready", latestError: null, ...over });
+  const status = { kernel_state: "ready", sign_in_unconfirmed: note, agents: [
+    { session_name: "advisor-lead@kernel", runtime: "claude-code", startup_status: "ready" },
+    { session_name: "operator-agent@kernel", runtime: "claude-code", startup_status: "ready" },
+    { session_name: "operator-human@kernel", runtime: "terminal", startup_status: "ready" },
+    { session_name: "queue-worker@kernel", runtime: "claude-code", startup_status: "ready" },
+    { session_name: "stale-lead@kernel", runtime: "claude-code", startup_status: "ready" },
+    { session_name: "fallback-lead@kernel", runtime: "claude-code", startup_status: "ready" },
+  ] };
+  const { client: c } = client({
+    "/api/kernel/status": { status: 200, data: status },
+    "/api/ps": { status: 200, data: [{ rigId: "k1", rigName: "kernel" }] },
+    "/api/rigs/k1/nodes": { status: 200, data: [
+      // C5's Advisor: its startup prompt sat unsent, so no turn ended and nothing flagged it.
+      seat("advisor-lead@kernel"),
+      // A turn that failed on its sign-in (StopFailure authentication_failed), which the daemon flags.
+      seat("operator-agent@kernel", { needsAttention: true, agentActivity: hook("StopFailure") }),
+      { canonicalSessionName: "operator-human@kernel", runtime: "terminal", needsAttention: false, startupStatus: "ready", latestError: null },
+      // A finished turn: Claude answered it.
+      seat("queue-worker@kernel", { agentActivity: hook("Stop") }),
+      // A Stop that isn't the current occupant's, or isn't a hook's: no evidence.
+      seat("stale-lead@kernel", { agentActivity: hook("Stop", { stale: true }) }),
+      seat("fallback-lead@kernel", { agentActivity: hook("Stop", { fallback: true }) }),
+    ] },
+  });
+  const check = await checkKernelAttention(c);
+  expect(check.attention).toEqual([{ seat: "operator-agent@kernel", reason: "provider_auth_error (authentication_failed)", waitingOnPerson: false }]);
+  expect(check.unknown).toEqual([]);
+  expect(check.signIn).toEqual({ note,
+    seats: ["advisor-lead@kernel", "operator-agent@kernel", "queue-worker@kernel", "stale-lead@kernel", "fallback-lead@kernel"],
+    confirmed: ["queue-worker@kernel"], unconfirmed: ["advisor-lead@kernel", "stale-lead@kernel", "fallback-lead@kernel"] });
+  expect(kernelSignInConfirmed(check.signIn)).toBe(false);
+  expect(attentionLines(check, "pane")).toEqual([
+    "operator-agent@kernel needs attention: provider_auth_error (authentication_failed). Look at it with: rig capture operator-agent@kernel",
+    "advisor-lead@kernel: Claude sign-in not confirmed. It hasn't finished a turn and has no sign-in failure recorded, so OpenRig can't tell whether it can work. Look at it with: rig capture advisor-lead@kernel",
+    "stale-lead@kernel: Claude sign-in not confirmed. It hasn't finished a turn and has no sign-in failure recorded, so OpenRig can't tell whether it can work. Look at it with: rig capture stale-lead@kernel",
+    "fallback-lead@kernel: Claude sign-in not confirmed. It hasn't finished a turn and has no sign-in failure recorded, so OpenRig can't tell whether it can work. Look at it with: rig capture fallback-lead@kernel",
+    "queue-worker@kernel finished a turn, so its Claude sign-in works.",
+  ]);
+});
+
+it("#5275 C5: the sign-in reads confirmed only when every Claude seat finished a turn; a seat it couldn't read keeps it open", async () => {
+  const note = "Claude's sign-in wasn't confirmed: `claude auth status` didn't answer within 5 s.";
+  const done = (name: string) => ({ canonicalSessionName: name, runtime: "claude-code", needsAttention: false, startupStatus: "ready", latestError: null,
+    agentActivity: { state: "idle", reason: "turn_complete", evidenceSource: "runtime_hook", sampledAt: "2026-12-22T19:00:00Z", evidence: null, rawEvent: "Stop", stale: false } });
+  const agents = [{ session_name: "a@kernel", runtime: "claude-code", startup_status: "ready" }, { session_name: "b@kernel", runtime: "claude-code", startup_status: "ready" }];
+  const all = client({ "/api/kernel/status": { status: 200, data: { kernel_state: "ready", sign_in_unconfirmed: note, agents } },
+    "/api/ps": { status: 200, data: [{ rigId: "k1", rigName: "kernel" }] }, "/api/rigs/k1/nodes": { status: 200, data: [done("a@kernel"), done("b@kernel")] } });
+  expect(kernelSignInConfirmed((await checkKernelAttention(all.client)).signIn)).toBe(true);
+  const missing = client({ "/api/kernel/status": { status: 200, data: { kernel_state: "ready", sign_in_unconfirmed: note, agents } },
+    "/api/ps": { status: 200, data: [{ rigId: "k1", rigName: "kernel" }] }, "/api/rigs/k1/nodes": { status: 200, data: [done("a@kernel")] } });
+  const open = await checkKernelAttention(missing.client);
+  expect(open.unknown).toEqual([{ seat: "b@kernel", why: "not in kernel's seats on this daemon" }]);
+  expect(kernelSignInConfirmed(open.signIn)).toBe(false);
+  // No Claude seat listed: nothing confirms it.
+  const none = client({ "/api/kernel/status": { status: 200, data: { kernel_state: "ready", sign_in_unconfirmed: note, agents: [] } } });
+  const empty = await checkKernelAttention(none.client);
+  expect(empty).toEqual({ attention: [], unknown: [], signIn: { note, seats: [], confirmed: [], unconfirmed: [] } });
+  expect(kernelSignInConfirmed(empty.signIn)).toBe(false);
+});
+
+it("a ready kernel whose sign-in the daemon confirmed reads no seats", async () => {
+  const { get, client: c } = client({ "/api/kernel/status": { status: 200, data: { kernel_state: "ready",
+    agents: [{ session_name: "a@kernel", runtime: "claude-code", startup_status: "ready" }] } } });
+  expect(await checkKernelAttention(c)).toEqual({ attention: [], unknown: [] });
+  expect(get).toHaveBeenCalledTimes(1);
 });

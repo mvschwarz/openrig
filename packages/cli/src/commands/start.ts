@@ -16,6 +16,7 @@ import {
   type LifecycleDeps, daemonStatusGuard } from "../daemon-lifecycle.js";
 import { shouldAutoStartDaemon } from "../daemon-reachability.js";
 import { freshSeatCommand, launchFreshSeat } from "../fresh-seat-command.js";
+import { attentionLines, checkKernelAttention, kernelSignInConfirmed, type AttentionCheck } from "../seat-attention.js";
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
 
@@ -356,8 +357,22 @@ ever run). Left-out rigs don't change the exit code.
           process.exitCode = 1;
           return;
         }
-      } else if (!opts.json) {
-        console.log("Kernel ready.");
+      }
+      // The kernel started Claude while its sign-in check couldn't decide: its seats having started doesn't show they can work. Each
+      // Claude seat is checked; the kernel reads as ready only once every one has answered a turn (--json: kernelSignIn).
+      let kernelSignIn: { claudeSignIn: "confirmed" | "unconfirmed"; note: string; attention: AttentionCheck } | undefined;
+      if (kernelResult.ok && kernelResult.signInUnconfirmed) {
+        const attention = await checkKernelAttention(client);
+        kernelSignIn = { claudeSignIn: kernelSignInConfirmed(attention.signIn) ? "confirmed" : "unconfirmed", note: kernelResult.signInUnconfirmed, attention };
+      }
+      if (kernelResult.ok && !opts.json) {
+        if (kernelSignIn?.claudeSignIn === "unconfirmed") {
+          console.log("Kernel started, but its Claude seats' sign-in isn't confirmed.");
+          console.log(`  ${kernelSignIn.note}`);
+        } else {
+          console.log("Kernel ready.");
+        }
+        for (const line of kernelSignIn ? attentionLines(kernelSignIn.attention, "pane") : []) console.log(`  ${line}`);
       }
 
       // Verify UI is actually serving before announcing the URL.
@@ -480,7 +495,7 @@ ever run). Left-out rigs don't change the exit code.
             restoredRigs: [],
             previewErrors: previewErrors.length > 0 ? previewErrors : undefined,
             leftOut: leftOut.length > 0 ? leftOut : undefined,
-            kernelRestore,
+            kernelRestore, kernelSignIn,
           }));
         } else {
           const notRestored = leftOut.filter((entry) => !entry.neverLaunched).length;
@@ -530,7 +545,7 @@ ever run). Left-out rigs don't change the exit code.
           console.error("No TTY available. Use --last, --all, or --rigs <names> for headless mode.");
           if (opts.json) {
             console.log(JSON.stringify({ status: "started", candidates: candidates.map((c) => ({ rigName: c.rigName, lifecycleState: c.lifecycleState })), restoredRigs: [],
-              leftOut: leftOut.length > 0 ? leftOut : undefined, kernelRestore }));
+              leftOut: leftOut.length > 0 ? leftOut : undefined, kernelRestore, kernelSignIn }));
           }
           process.exitCode = 1;
           return;
@@ -572,7 +587,7 @@ ever run). Left-out rigs don't change the exit code.
             restoredRigs: [],
             previewErrors: previewErrors.length > 0 ? previewErrors : undefined,
             leftOut: leftOut.length > 0 ? leftOut : undefined,
-            kernelRestore,
+            kernelRestore, kernelSignIn,
           }));
         }
         if (lastOnly && previewErrors.length > 0) process.exitCode = 1;
@@ -587,7 +602,7 @@ ever run). Left-out rigs don't change the exit code.
         const error = `${message} No selected rigs were restored.`;
         console.error(error);
         if (opts.json) console.log(JSON.stringify({ status: "started_with_errors", error, restoredRigs: [], previewErrors,
-          leftOut: leftOut.length > 0 ? leftOut : undefined, kernelRestore,
+          leftOut: leftOut.length > 0 ? leftOut : undefined, kernelRestore, kernelSignIn,
           kernelStatus: { state: kernelResult.kernelState, detail: kernelResult.detail } }));
         process.exitCode = 1;
       };
@@ -810,7 +825,7 @@ ever run). Left-out rigs don't change the exit code.
           restoredRigs: results,
           previewErrors: previewErrors.length > 0 ? previewErrors : undefined,
           leftOut: leftOut.length > 0 ? leftOut : undefined,
-          kernelRestore,
+          kernelRestore, kernelSignIn,
           warnings: warnings.length > 0 ? warnings : undefined,
           skippedFresh: skippedFresh.length ? skippedFresh : undefined,
         }));

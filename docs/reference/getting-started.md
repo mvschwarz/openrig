@@ -401,13 +401,19 @@ and `OPENRIG_NO_KERNEL=1` (`--no-kernel`) skips automatic kernel startup,
 including the restore below. If neither runtime is signed in, kernel boot
 reports `auth_blocked`. When Claude's sign-in check can't decide, Claude doesn't
 count as signed out: the kernel starts Claude, and
-`rig daemon start --wait-for-kernel` says its sign-in wasn't confirmed. That's the case for Claude
+`rig daemon start --wait-for-kernel`, `rig start` and `rig status` say the kernel
+started but its Claude seats' sign-in isn't confirmed. That's the case for Claude
 signed in with `CLAUDE_CODE_OAUTH_TOKEN` when Claude Code runs `rig daemon start`:
 Claude Code doesn't pass the token to the commands it runs, so the daemon can't
 see it. The kernel's seats start in new terminals that run your shell's startup
 files, so a token exported there reaches them, and a token set only in the
-terminal you started Claude Code from doesn't. A seat that isn't signed in shows
-it in `rig ps --nodes --rig kernel`.
+terminal you started Claude Code from doesn't. Those commands then list each
+Claude seat: one that failed a turn on its sign-in needs attention, one that
+finished a turn is signed in, and one that hasn't finished a turn yet can't be
+told either way, so look at it with `rig capture <seat>`. They say the kernel is
+ready once every Claude seat has finished a turn. An unconfirmed sign-in doesn't
+change their exit status. `rig ps --nodes --rig kernel` flags a seat that isn't signed in only after a
+turn has failed on it.
 
 Daemon startup restores one existing kernel by itself: a managed kernel whose
 seats are all `detached` and still bound to their newest session, which is what

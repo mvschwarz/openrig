@@ -928,6 +928,25 @@ describe("rig start (OPR.0.3.4.1)", () => {
     expect(applyBodies).toHaveLength(0);
   });
 
+  it("#5275 C5: a kernel started with Claude's sign-in unconfirmed says started, not ready, and each seat it couldn't check; --json carries kernelSignIn", async () => {
+    const note = "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran.";
+    routes["/api/kernel/status"] = () => ({ kernel_state: "ready", sign_in_unconfirmed: note,
+      agents: [{ session_name: "advisor-lead@kernel", runtime: "claude-code", startup_status: "ready" }] });
+    // This daemon serves no rig list (an empty 404 the client can't read), so the seat's sign-in can't be checked: unknown, never ready.
+    const unreadable = "the rig list couldn't be read (The daemon returned an unreadable response (HTTP 404).)";
+    const human = await captureLogs(async () => { await makeCmd().parseAsync(["node", "rig", "start", "--last"]); });
+    const output = human.logs.join("\n");
+    expect(output).toContain("Kernel started, but its Claude seats' sign-in isn't confirmed.");
+    expect(output).toContain(`  ${note}`);
+    expect(output).toContain(`  Couldn't check whether advisor-lead@kernel needs attention: ${unreadable}.`);
+    expect(output).not.toContain("Kernel ready.");
+    expect(human.exitCode).not.toBe(1);
+    const json = await captureLogs(async () => { await makeCmd().parseAsync(["node", "rig", "start", "--last", "--json"]); });
+    expect(JSON.parse(json.logs.find(line => line.startsWith("{"))!).kernelSignIn).toEqual({ claudeSignIn: "unconfirmed", note, attention: {
+      attention: [], unknown: [{ seat: "advisor-lead@kernel", why: unreadable }],
+      signIn: { note, seats: ["advisor-lead@kernel"], confirmed: [], unconfirmed: [] } } });
+  });
+
   // ---- IDEMPOTENT RERUN ----
 
   describe.each([

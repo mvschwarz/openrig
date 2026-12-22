@@ -18,6 +18,35 @@ export interface AttentionCheck {
   attention: SeatAttention[];
   /** Seats whose attention couldn't be read, and why. */
   unknown: Array<{ seat: string; why: string }>;
+  /** Present when the kernel started Claude while its sign-in check couldn't decide (the daemon's sign_in_unconfirmed). */
+  signIn?: KernelSignIn;
+}
+
+/** What OpenRig can tell about the sign-in of a kernel's Claude seats when the daemon couldn't confirm it. A seat with a recorded
+ *  sign-in failure is in `attention`, and one whose evidence couldn't be read is in `unknown`. A started seat, a typed prompt or a
+ *  missing attention flag never counts as signed in. */
+export interface KernelSignIn {
+  /** The daemon's reason the sign-in wasn't confirmed. */
+  note: string;
+  /** Every Claude seat the kernel lists. */
+  seats: string[];
+  /** Claude seats whose latest turn finished: Claude answered them, so their sign-in works. */
+  confirmed: string[];
+  /** Claude seats with neither a finished turn nor a recorded sign-in failure: OpenRig can't tell. */
+  unconfirmed: string[];
+}
+
+/** Every Claude seat in the kernel has answered a turn, so its sign-in works despite the daemon's unconfirmed check. */
+export function kernelSignInConfirmed(signIn: KernelSignIn | undefined): boolean {
+  return !!signIn && signIn.seats.length > 0 && signIn.seats.every(seat => signIn.confirmed.includes(seat));
+}
+
+/** The seat's latest hook is a finished Claude turn (Stop): Claude answered it. A turn that fails to sign in ends in StopFailure
+ *  instead (Claude Code hooks reference), so a Stop is evidence the seat's sign-in works. */
+function finishedClaudeTurn(node: NodeEntry): boolean {
+  const activity = node.agentActivity;
+  return node.runtime === "claude-code" && activity?.evidenceSource === "runtime_hook" && activity.rawEvent === "Stop"
+    && activity.stale !== true && activity.fallback !== true;
 }
 
 function failure(res: { status: number; data?: unknown }): string {
@@ -26,9 +55,12 @@ function failure(res: { status: number; data?: unknown }): string {
 }
 
 /** The given local seats (session names, `member@rig`) checked against the daemon's node inventory. A rig whose read
- *  fails leaves its seats unknown and keeps the other rigs' answers. */
-export async function checkSeatAttention(client: DaemonClient, seats: readonly string[]): Promise<AttentionCheck> {
-  const check: AttentionCheck = { attention: [], unknown: [] };
+ *  fails leaves its seats unknown and keeps the other rigs' answers. With `signIn`, each of its seats that needs no attention is
+ *  sorted into confirmed (it finished a turn) or unconfirmed. */
+export async function checkSeatAttention(client: DaemonClient, seats: readonly string[],
+  signIn?: { note: string; seats: readonly string[] }): Promise<AttentionCheck> {
+  const check: AttentionCheck = { attention: [], unknown: [],
+    ...(signIn ? { signIn: { note: signIn.note, seats: [...signIn.seats], confirmed: [], unconfirmed: [] } } : {}) };
   const byRig = new Map<string, Set<string>>();
   for (const seat of seats) {
     const at = seat.indexOf("@");
@@ -68,7 +100,10 @@ export async function checkSeatAttention(client: DaemonClient, seats: readonly s
         if (!seat || !wanted.has(seat) || found.has(seat)) continue;
         found.add(seat);
         if (node.needsAttention === undefined) { check.unknown.push({ seat, why: "the daemon served no attention evidence for it" }); continue; }
-        if (!node.needsAttention) continue;
+        if (!node.needsAttention) {
+          if (check.signIn?.seats.includes(seat)) (finishedClaudeTurn(node) ? check.signIn.confirmed : check.signIn.unconfirmed).push(seat);
+          continue;
+        }
         const question = servesQuestion(node);
         // A live question names its own reason. An older recorded error would describe something else.
         check.attention.push({ seat, reason: question ? questionReason(node) ?? "reason unavailable" : attentionReason(node), waitingOnPerson: question });
@@ -81,15 +116,21 @@ export async function checkSeatAttention(client: DaemonClient, seats: readonly s
   return check;
 }
 
-/** The kernel's seats that aren't ready, checked the same way. */
+/** The kernel's seats that aren't ready, checked the same way. When the kernel started Claude with its sign-in unconfirmed, a
+ *  stored "ready" says only that a seat started, so every Claude seat is checked and its sign-in reported (`signIn`). */
 export async function checkKernelAttention(client: DaemonClient): Promise<AttentionCheck> {
   try {
-    const res = await client.get<{ agents?: Array<{ session_name?: string; startup_status?: string; down?: boolean }> }>("/api/kernel/status");
+    const res = await client.get<{ agents?: Array<{ session_name?: string; runtime?: string; startup_status?: string; down?: boolean }>;
+      sign_in_unconfirmed?: string }>("/api/kernel/status");
     if (res.status >= 400) return { attention: [], unknown: [{ seat: "kernel", why: `the kernel status couldn't be read (${failure(res)})` }] };
-    const unready = (res.data?.agents ?? [])
-      .filter(agent => agent.startup_status !== "ready" || agent.down)
-      .flatMap(agent => agent.session_name ? [agent.session_name] : []);
-    return unready.length ? checkSeatAttention(client, unready) : { attention: [], unknown: [] };
+    const agents = res.data?.agents ?? [];
+    const named = (list: typeof agents) => list.flatMap(agent => agent.session_name ? [agent.session_name] : []);
+    const unready = named(agents.filter(agent => agent.startup_status !== "ready" || agent.down));
+    const note = typeof res.data?.sign_in_unconfirmed === "string" && res.data.sign_in_unconfirmed ? res.data.sign_in_unconfirmed : null;
+    const signIn = note ? { note, seats: named(agents.filter(agent => agent.runtime === "claude-code")) } : undefined;
+    const seats = [...new Set([...unready, ...(signIn?.seats ?? [])])];
+    return seats.length ? checkSeatAttention(client, seats, signIn)
+      : { attention: [], unknown: [], ...(signIn ? { signIn: { ...signIn, confirmed: [], unconfirmed: [] } } : {}) };
   } catch (err) {
     return { attention: [], unknown: [{ seat: "kernel", why: `the kernel status couldn't be read (${err instanceof Error ? err.message : String(err)})` }] };
   }
@@ -100,6 +141,10 @@ export function attentionLines(check: AttentionCheck, where: "tile" | "pane"): s
   const lines = check.attention.map(({ seat, reason, waitingOnPerson }) => waitingOnPerson
     ? `${seat} is waiting on a person: ${reason}. Read it with: rig capture ${seat}. Only a prompt with no ask is answered in its ${where === "tile" ? "tile" : "terminal"}: if its ask (qitem-runner-permission-…) is in your queue, answer that with rig seat decide-permission instead.`
     : `${seat} needs attention: ${reason}. Look at it ${where === "tile" ? "in its tile " : ""}with: rig capture ${seat}`);
+  for (const seat of check.signIn?.unconfirmed ?? []) {
+    lines.push(`${seat}: Claude sign-in not confirmed. It hasn't finished a turn and has no sign-in failure recorded, so OpenRig can't tell whether it can work. Look at it ${where === "tile" ? "in its tile " : ""}with: rig capture ${seat}`);
+  }
+  for (const seat of check.signIn?.confirmed ?? []) lines.push(`${seat} finished a turn, so its Claude sign-in works.`);
   const byWhy = new Map<string, string[]>();
   for (const { seat, why } of check.unknown) byWhy.set(why, [...(byWhy.get(why) ?? []), seat]);
   for (const [why, seats] of byWhy) {

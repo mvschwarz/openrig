@@ -373,19 +373,26 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
         // need a kernel-ready signal opt in here.
         if (opts.waitForKernel) {
           const { waitForKernelReady, skippedKernelMessage, kernelEntranceMessage, kernelStartupFailed } = await import("../daemon-lifecycle.js");
-          const { attentionLines, checkKernelAttention } = await import("../seat-attention.js");
+          const { attentionLines, checkKernelAttention, kernelSignInConfirmed } = await import("../seat-attention.js");
           const { DaemonClient } = await import("../client.js");
           const timeoutMs = opts.waitForKernelMs && /^\d+$/.test(opts.waitForKernelMs)
             ? parseInt(opts.waitForKernelMs, 10)
             : 60_000;
           const baseUrl = `http://${formatDaemonHostForUrl(state.host ?? "127.0.0.1")}:${state.port}`;
           const result = await waitForKernelReady(baseUrl, timeoutMs);
-          // A kernel seat held at a startup prompt or sign-in keeps the kernel short of ready: name it and why.
-          const heldLines = result.kernelState !== "ready" && result.kernelState !== "skipped"
-            ? attentionLines(await checkKernelAttention(new DaemonClient(baseUrl)), "pane").map(line => `  ${line}`) : [];
+          // A kernel seat held at a startup prompt or sign-in keeps the kernel short of ready: name it and why. A kernel that started
+          // Claude with its sign-in unconfirmed is checked too, since its seats having started doesn't show they can work.
+          const check = result.kernelState !== "skipped" && (result.kernelState !== "ready" || result.signInUnconfirmed)
+            ? await checkKernelAttention(new DaemonClient(baseUrl)) : null;
+          const heldLines = check ? attentionLines(check, "pane").map(line => `  ${line}`) : [];
+          // "Ready" only once every Claude seat has answered a turn; until then the kernel has started, nothing more is known.
+          // The exit status stays 0: the wait was for the kernel to start, and an unknown sign-in isn't a failure.
+          const signInOpen = !!result.signInUnconfirmed && !kernelSignInConfirmed(check?.signIn);
           if (result.ok) {
-            console.log(`Kernel ${result.kernelState}; variant=${result.variant ?? "(none)"}`);
-            if (result.signInUnconfirmed) console.log(`  ${result.signInUnconfirmed}`);
+            console.log(signInOpen
+              ? `Kernel started, but its Claude seats' sign-in isn't confirmed (kernel_state=${result.kernelState}); variant=${result.variant ?? "(none)"}`
+              : `Kernel ${result.kernelState}; variant=${result.variant ?? "(none)"}`);
+            if (signInOpen) console.log(`  ${result.signInUnconfirmed}`);
             for (const line of heldLines) console.log(line);
           } else if (result.entrance) {
             // OPENRIG_URL's entrance stopped the wait early, so this says nothing about the kernel: name the entrance, not a timeout
