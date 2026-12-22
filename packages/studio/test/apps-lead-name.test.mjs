@@ -8,7 +8,7 @@ import { toHtml } from "./browser/tpl-string.mjs";
 test("the kernel's members by name, another team's lead by its short session name", () => {
   assert.equal(leadName("advisor-lead@kernel"), "your Advisor");
   assert.equal(leadName("operator-agent@kernel"), "your Operator");
-  assert.equal(leadName("advisor-lead@kernel@mac-mini"), "your Advisor", "with a location too");
+  assert.equal(leadName("advisor-lead@kernel@mac-mini"), "Advisor · mac-mini", "another computer's: with its location, never 'your'");
   assert.equal(leadName("ops-lead@kitchen"), "ops-lead");
 });
 

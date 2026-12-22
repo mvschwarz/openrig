@@ -7,6 +7,7 @@
 // escaped: markdown()'s output, and the shared string helpers from work/view.mjs and shell/window.mjs (tagline, textHtml,
 // recordedAnswerHtml, tourChip, windowLine) until those have template versions.
 import { liveClient } from "../../live.mjs";
+import { kernelRole } from "../agents/names.mjs";
 import { qs } from "../../shell/html.mjs";
 import { oneLine, subjectOf, decisionText, savedTitle } from "./decision-title.mjs";
 import { splitCard } from "./card-parts.mjs";   // a card's text in its parts: read open, each answer's result, background folded
@@ -19,7 +20,6 @@ import { personSub } from "../../shell/people.mjs";
 import { dayWords, sinceClock } from "../../shell/times.mjs";
 import { installCopy } from "../../kit/copy.mjs";
 import { addressAfter } from "../agents/address-view.mjs";   // the asker's network address, muted, after its name
-import { kernelNameOf } from "../agents/kernel-team.mjs";   // the kernel's members by their names (the one mapping)
 import { icon } from "../../kit/icons.mjs";
 import { pairedMachines, hasPaired } from "../../shell/paired.mjs";
 import { seatWorkHref } from "../work/fleet.mjs";
@@ -456,7 +456,7 @@ const savedLine = (n, ctx) => (n.decision?.id && ctx?.href ? html`<a class="lnk"
   : n.decisionWhy ? html`<span class="sub">${n.decisionWhy}</span>` : nothing);
 // Where the answer went: a person's own conversation by the card's words ("your conversation with Claude Code"), never its issued id.
 const sentToWords = (n, named = pageNamed) => (n.sentWho?.kind === "conversation" && n.sentWho.address === n.sentTo ? whoWords(n.sentWho)
-  : nameIn({ kind: "unknown", address: n.sentTo }, named, n.sentTo.split("@")[0]));
+  : nameIn({ kind: "unknown", address: n.sentTo }, named, seatWords(n.sentTo)));
 /** The decided card's " Sent to …." line: where the answer went; the person's own words Core sent on to judge went to the agent they were
  *  talking to (toConversation). @param {any} n */
 export const sentToLine = (n) => (n.sentTo && n.passedOn ? ` ${DECIDED_WORDS.passedOn(sentToWords(n), !!n.judge)}` : n.sentTo ? ` Sent to ${sentToWords(n)}.` : n.toConversation ? ` ${n.notNotified ? DECIDED_WORDS.toConversationNotNotified : DECIDED_WORDS.toConversation}` : "");
@@ -664,10 +664,9 @@ export const fromWords = (from, named = null) => { const a = from?.kind === "age
   const apart = named && partyAddress(from) ? named(partyAddress(from)) : "";
   if (apart && apart.includes(" · ")) return apart;
   return a && /^[^\s@]+@[^\s@]+(@[^\s@]+)?$/.test(a) ? seatWords(a) : whoWords(from); };
-/** An agent's seat in the person's words: a kernel member by its kernel name (kernelNameOf), "your Operator" for this computer's own
- *  (a two-part address); another computer's (a three-part one) is never "your": "Operator · <its location>", the only place the card
- *  names. Any other agent by its short name. @param {string} address */
-export const seatWords = (address) => { const [seat, , loc] = String(address).split("@"), k = kernelNameOf(address); return k ? (loc ? `${k} · ${loc}` : `your ${k}`) : seat; };
+/** An agent's seat in the person's words: a kernel member as people know it (names.mjs kernelRole: "your Operator" for this computer's
+ *  own, "Operator · <its location>" for another computer's, never "your"), else its short name. @param {string} address */
+export const seatWords = (address) => kernelRole(address) ?? String(address).split("@")[0];
 /** A To-do (no questions, not an update) that can be answered here gets a one-click Done. @param {any} i @param {any} data */
 const todoDone = (i, data, layer = "") => !i?.update && kindKey(i) === "todo" && answerableHere(i, data, layer);
 export const answerableHere = (i, data, layer = "") => {
@@ -836,7 +835,7 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
     // machine too). With conversations, another machine's agent is asked through the lead; only home's own agents are asked in the card.
     // With an owning agent, Ask opens the thread inside this card; without one it leaves for the lead's conversation, as before.
     link ? nothing : owner ? (th?.open ? nothing : html`<button class="btn ghost" type="button" data-tstart=${keyOf(i)}>Ask ${owner.name}</button>`)
-    : (noNetwork && (decided || i.open === false)) ? nothing : html`<button class="btn ghost" type="button" data-focusreply=${noNetwork ? keyOf(i) : nothing} data-ask=${noNetwork ? nothing : keyOf(i)}>${noNetwork ? "Add a note" : `Ask ${from?.kind === "agent" && !i.machine ? nameIn(from, named, from.name) : ctx.lead ? ctx.lead.split("@")[0] : "your lead"} about this`}</button>`}${
+    : (noNetwork && (decided || i.open === false)) ? nothing : html`<button class="btn ghost" type="button" data-focusreply=${noNetwork ? keyOf(i) : nothing} data-ask=${noNetwork ? nothing : keyOf(i)}>${noNetwork ? "Add a note" : `Ask ${from?.kind === "agent" && !i.machine ? agentName(from, named) : ctx.lead ? seatWords(ctx.lead) : "your lead"} about this`}</button>`}${
     // The board: Decline sits apart at the row's end, in words; it opens the reason box (a Decline tells whoever asked).
     !link && canAct && canAnswer && r.layer === "current" && !i.inTerminal && !promptPick ? html`<button class="or-act nd-withdraw" type="button" data-more=${keyOf(i)} aria-expanded="false">Decline</button>` : nothing}</div>${
     !link && canAct && canAnswer && !i.inTerminal && !promptPick ? html`<div class="withdraw" data-wd=${keyOf(i)} hidden><label><span class="sub">${withdrawWords(from, named)}</span><input type="text" maxlength="300" data-keep=${keyOf(i)} data-reason=${keyOf(i)}></label><div class="row"><button class="btn sec sm" type="button" data-withdraw=${keyOf(i)}>Decline</button></div></div>` : nothing}${

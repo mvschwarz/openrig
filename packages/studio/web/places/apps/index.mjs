@@ -7,13 +7,13 @@
 // versions or update times, so none are drawn.
 import { html, render, nothing, repeat, mount, trusted } from "../../shell/tpl.mjs";
 import { namesOf } from "../../live-log.mjs";   // the one naming rule (Live's): two with one short name read apart
-import { kernelNameOf } from "../agents/kernel-team.mjs";   // the kernel's members by their names (the one mapping)
 import { markdown } from "../../shell/markdown.mjs";
 import { ICONS } from "../../kit/icons.mjs";
+import { kernelRole } from "../agents/names.mjs";
 
 /** The lead as people know it: a kernel member by its name ("your Advisor", never its address advisor-lead@kernel); another team's
  *  lead by its session name's short form. The sidebar's New app and the empty state say it the same way. @param {string} lead */
-export const leadName = (lead) => { const k = kernelNameOf(lead); return k ? `your ${k}` : String(lead ?? "").split("@")[0]; };
+export const leadName = (lead) => kernelRole(lead) ?? String(lead ?? "").split("@")[0];
 /** Apps with none yet (not a failed read): what lands here and the one way to get one, asking the team's lead. @param {any} ctx */
 export const emptyTpl = (ctx) => { const lead = typeof ctx?.lead === "string" && ctx.lead ? ctx.lead : "", name = leadName(lead);
   return html`<div class="ap-empty" data-apps-empty><span class="ap-empty-ic" aria-hidden="true"><or-icon name="apps" size="22"></or-icon></span><h2 class="ap-empty-t">${AWORDS.emptyTitle}</h2><p class="v2-sub">${AWORDS.emptyLede}</p>${
