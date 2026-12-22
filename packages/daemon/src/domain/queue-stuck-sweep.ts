@@ -889,8 +889,8 @@ function deliveryResolutionEvidence(
   if (kind === "unclaimed-obligation" && !quiet && deps.queueRepo.isRegisteredHumanUpdate(row) && !deps.queueRepo.deliveryOutcomeFor(qitemId)) {
     return "informational update to a registered human requires no claim";
   }
-  // A temporary hold resolves a failed wake, but unclaimed work still needs its existing standing finding. (#5196: only
-  // while the wake is still held at the seat, not once it was folded into a later one or retired.)
+  // A temporary hold resolves a failed wake, but unclaimed work still needs its existing standing finding. (#5196: only a
+  // hold the seat's records confirm; a wake folded, retired, not on record or unreadable resolves nothing.)
   if (kind === "undelivered-wake" && row.lastNudgeResult === "retained:typing_guard" && rowWakeStillHeld(deps.db, qitemId, row.destinationSession)) {
     return "source wake held by the seat typing guard";
   }
@@ -1553,8 +1553,9 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       // unless its quiet-hours hold has been orphaned before release.
       if (!quiet && deps.queueRepo.isRegisteredHumanUpdate(row)) return null;
       // The seat's typing guard or interruption level held its wake on purpose: it's held and readable at the seat, not
-      // stuck. (A handed-off baton's one held notice is the wake ladder's.) #5196: only while that wake is still held. One
-      // folded into a later held message from the same sender, or retired, leaves the row unnamed at the seat.
+      // stuck. (A handed-off baton's one held notice is the wake ladder's.) #5196: only while the seat's records confirm that
+      // wake is held. One folded into a later held message from the same sender, or retired, leaves the row unnamed at the
+      // seat, and a hold that isn't on record or can't be read isn't certified: the row stays eligible here.
       if (row.lastNudgeResult === "retained:typing_guard" && rowWakeStillHeld(deps.db, row.qitemId, row.destinationSession)) return null;
       // A queue-only seat's cold watchdog reminder (#3076) waits, with no nudge, for a person or the seat's next turn:
       // held and readable at the seat, not stuck. A finding would be a poller compensating for the level.

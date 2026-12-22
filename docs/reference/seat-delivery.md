@@ -348,10 +348,15 @@ marking to the newest. Never coalesced: the other parts of the same send, a
 watchdog's reminders (one per job), and an unattributed sender.
 
 A queue wake points at its own task, so a coalesced one doesn't take its task with it. While that task is still
-pending and unclaimed at the seat, `rig seat held-messages` lists it under `foldedWakes`, with the task's ID and the
-held message it was folded into, even after that message is read or retired. The task is no longer held at the seat,
-so the stuck sweep treats it as unclaimed work again, and the queue's wait and escalation messages say where its wake
-went. Coalescing is unchanged: quota and delivery work as above.
+pending and unclaimed at the seat, `rig seat held-messages` lists it under `foldedWakes`, once per task, with the task's
+ID and the held message it was folded into, even after that message is read or retired. That list pages with the same
+`--limit` and `--offset` as the held messages; `foldedTotal` and `foldedTruncated` describe it, while `total` and
+`truncated` stay the held messages' own. A list that can't be read is reported in `foldedWakesError`. The task is no
+longer held at the seat, so the stuck sweep treats it as unclaimed work again, and the queue's wait and escalation
+messages say where its wake went, in the past tense. A task whose last wake result reads held only counts as held while
+its wake is on record as held at the seat: with no such record, or one that can't be read, it stays eligible for the
+stuck sweep, and its wait view says so. Nothing is delivered or replayed because of it. Coalescing is unchanged: quota
+and delivery work as above.
 
 A backlog held before this change clears at that sender's next held message to the
 seat, or at once with `rig seat retire-held-message`.

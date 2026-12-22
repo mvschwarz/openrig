@@ -1327,11 +1327,18 @@ describe("supported seat and queue integration", () => {
       f.db.prepare("UPDATE queue_items SET ts_created = ? WHERE qitem_id = ?").run(new Date(Date.now() - 45 * 60_000).toISOString(), id);
     }
     await tick(); await tick();
-    expect(notes(f, first.qitemId, "escalation-rung:")[0]).toContain(`its wake was folded into wake-intent-${second.qitemId}`);
+    // Past tense for the folded one: it was held, and nothing claims it's held now.
+    const firstReason = notes(f, first.qitemId, "escalation-rung:")[0]!;
+    expect(firstReason).toContain(`held earlier by worker@test's typing guard`);
+    expect(firstReason).toContain(`its wake was folded into wake-intent-${second.qitemId}`);
+    expect(firstReason).not.toContain("held by worker@test's typing guard for");
     expect(notes(f, second.qitemId, "escalation-rung:")[0]).toContain("read it with rig seat held-messages worker@test");
     const told = f.submissions.filter(s => s.includes(`Your queue row ${first.qitemId} to worker@test is still waiting, not lost`));
     expect(told).toHaveLength(1);
+    expect(told[0]).toContain(`typing guard held its wake`);
     expect(told[0]).toContain(`its wake was folded into wake-intent-${second.qitemId}`);
+    expect(told[0]).not.toContain("holds its wakes");
+    expect(f.repo.waitingView(first.qitemId)!.nextBackstop.held).toBeUndefined();
     expect(typedInto(f, "a")).toEqual([]);
   });
 

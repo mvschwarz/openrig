@@ -3,8 +3,8 @@
 // there into itself and names them. Nothing is lost: held messages are never replayed, a coalesced one stays readable by
 // ID, and the newest names it.
 import Database from "better-sqlite3";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { COALESCE_ACTOR, OutboxHandler, OutboxHandlerError, rowWakeAtSeat } from "../src/domain/outbox-handler.js";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { COALESCE_ACTOR, OutboxHandler, OutboxHandlerError, rowWakeAtSeat, rowWakeStillHeld } from "../src/domain/outbox-handler.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
@@ -192,20 +192,26 @@ describe("one held message per sender at a seat (#2430)", () => {
 });
 
 describe("#5196: a queue wake folded into a later one stays listed while its task waits", () => {
-  it("lists each folded wake whose task is still pending and unclaimed at the seat, after the newest is read too, and drops a claimed one", async () => {
+  const setup = () => {
     const db = cloneAllMigrationsTestDb();
+    const outbox = new OutboxHandler(db);
+    const repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
+    const make = async () => (await repo.create({ sourceSession: "lead@rig", destinationSession: "seat-a@rig", body: "work", nudge: false })).qitemId;
+    const hold = (qitemId: string, id = `wake-intent-${qitemId}`) => outbox.retain({ outboxId: id, senderSession: "lead@rig",
+      destinationSession: "seat-a@rig", body: `wake ${id}`, auditPointer: qitemId }, binding("seat-a"));
+    return { db, outbox, repo, make, hold };
+  };
+
+  it("lists each folded wake whose task is still pending and unclaimed at the seat, after the newest is read too, and drops a claimed one", async () => {
+    const { db, outbox, repo, make, hold } = setup();
     try {
-      const outbox = new OutboxHandler(db);
-      const repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
-      const make = async () => (await repo.create({ sourceSession: "lead@rig", destinationSession: "seat-a@rig", body: "work", nudge: false })).qitemId;
-      const hold = (qitemId: string) => outbox.retain({ outboxId: `wake-intent-${qitemId}`, senderSession: "lead@rig",
-        destinationSession: "seat-a@rig", body: `wake for ${qitemId}`, auditPointer: qitemId }, binding("seat-a"));
       const a = await make(), b = await make(), c = await make();
       hold(a); hold(b); hold(c); // one sender: the newest, c's, folds a's and b's into itself (#2430), unchanged
       const page = outbox.heldForNode("seat-a", 100);
       expect(page.items.map((item) => item.outboxId)).toEqual([`wake-intent-${c}`]);
       expect(page.total).toBe(1);
       expect(page.foldedWakes).toEqual([a, b].map((id) => ({ outboxId: `wake-intent-${id}`, qitemId: id, foldedInto: `wake-intent-${c}`, read: `rig queue show ${id}` })));
+      expect(page).toMatchObject({ foldedTotal: 2, foldedTruncated: false });
       expect(outbox.retentionUsage("seat-a").count).toBe(1); // listing them takes no quota
       // The newest is read and retired: nothing held names a or b, and they're still listed.
       outbox.retire(`wake-intent-${c}`, "seat-a@rig", "read it");
@@ -216,7 +222,51 @@ describe("#5196: a queue wake folded into a later one stays listed while its tas
       expect(rowWakeAtSeat(db, b, "seat-a@rig")).toEqual({ state: "folded", into: `wake-intent-${c}` });
       expect(rowWakeAtSeat(db, c, "seat-a@rig")).toEqual({ state: "retired" });
       expect(rowWakeAtSeat(db, "qitem-none", "seat-a@rig")).toEqual({ state: "none" });
-      expect(outbox.heldForNode("seat-a", 100, 1).foldedWakes).toBeUndefined(); // named on the first page only
+    } finally {
+      db.close();
+    }
+  });
+
+  it("pages folded tasks past the page size with their own totals, one entry per task by its newest wake", async () => {
+    const { db, outbox, make, hold } = setup();
+    try {
+      const a = await make(), b = await make(), c = await make();
+      // a has two wakes (its create wake, then an unpark wake): both fold, and a is named once, by the newer.
+      hold(a); hold(a, "wake-intent-blocker-1"); hold(b); hold(c);
+      outbox.retire(`wake-intent-${c}`, "seat-a@rig", "read it"); // the surviving held message is gone too
+      const first = outbox.heldForNode("seat-a", 1, 0);
+      expect(first).toMatchObject({ items: [], total: 0, truncated: false, foldedTotal: 2, foldedTruncated: true });
+      expect(first.foldedWakes).toEqual([{ outboxId: "wake-intent-blocker-1", qitemId: a, foldedInto: `wake-intent-${c}`, read: `rig queue show ${a}` }]);
+      const second = outbox.heldForNode("seat-a", 1, 1);
+      expect(second).toMatchObject({ foldedTotal: 2, foldedTruncated: false });
+      expect(second.foldedWakes?.map((f) => f.qitemId)).toEqual([b]);
+      expect(outbox.heldForNode("seat-a", 1, 2)).toMatchObject({ foldedWakes: [], foldedTotal: 2, foldedTruncated: false });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("says so when the folded list or a task's wake can't be read, instead of an empty list or a hold", async () => {
+    const { db, outbox, make, hold } = setup();
+    try {
+      const a = await make(), b = await make();
+      hold(a); hold(b);
+      // Only these reads fail (as a locked or damaged table would): the folded list's, and a task's wake state.
+      const prepare = db.prepare.bind(db);
+      const failing = vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
+        if (sql.includes("WITH latest") || sql.includes("WHERE audit_pointer = ? AND destination_session = ?")) throw new Error("database is locked");
+        return prepare(sql);
+      }) as typeof db.prepare);
+      const page = outbox.heldForNode("seat-a", 100);
+      expect(page.items.map((item) => item.outboxId)).toEqual([`wake-intent-${b}`]); // the held messages still list
+      expect(page.foldedWakes).toBeUndefined();
+      expect(page.foldedWakesError).toBe("Folded queue wakes couldn't be read (database is locked); rig queue list shows this seat's unclaimed work.");
+      expect(rowWakeAtSeat(db, b, "seat-a@rig")).toEqual({ state: "unknown", error: "database is locked" });
+      expect(rowWakeStillHeld(db, b, "seat-a@rig")).toBe(false); // unreadable isn't certified held, even for a held wake
+      failing.mockRestore();
+      expect(rowWakeStillHeld(db, b, "seat-a@rig")).toBe(true);
+      expect(rowWakeStillHeld(db, "qitem-none", "seat-a@rig")).toBe(false); // nothing on record isn't a hold either
+      expect(rowWakeAtSeat(db, a, "seat-a@rig")).toEqual({ state: "folded", into: `wake-intent-${b}` });
     } finally {
       db.close();
     }
