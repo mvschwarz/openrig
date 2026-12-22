@@ -718,10 +718,16 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
   }
   if (existing) {
     hubId = existing.hub_qitem_id;
+    // A question to a requester names its recipient by the work it's about, its requester link, which a carry to a renamed
+    // seat moves to the work's new item (network-connector.ts finishCarriedWork); its peer text keeps the id the question was
+    // asked with, which its stored head is built from, so it's left as it is and not compared. The same question is asked about
+    // the linked work, or an item that work was handed on from. Any other request compares its peer.
+    const sameRecipient = existing.requester_local_qitem_id
+      ? requesterLocal !== null && handedOnTo(deps.queueRepo, requesterLocal, existing.requester_local_qitem_id)
+      : requesterLocal === null && existing.peer === peer;
     // A saved request, or one a competing first call recorded meanwhile, keeps its pinned recipient: a call that chose another
     // connection is another request under this id, and nothing about the saved one changes.
-    if (existing.node_id !== binding.nodeId || existing.connection_id !== binding.connectionId
-      || existing.peer !== peer || existing.body_sha256 !== bodySha || (existing.requester_local_qitem_id ?? null) !== requesterLocal
+    if (existing.node_id !== binding.nodeId || existing.connection_id !== binding.connectionId || !sameRecipient || existing.body_sha256 !== bodySha
       || (chosenConnection !== undefined && existing.peer_connection !== null && existing.peer_connection !== chosenConnection)) throw reused();
     if (existing.outcome === "refused") return reply(existing, "refused", `The hub refused this request earlier: ${existing.last_error ?? "no reason recorded"}. ${requestId} is closed failed.`);
     if (existing.hub_created_at) {
@@ -805,6 +811,16 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
   }
   return reply(receipt, "sent", `${outcome.kind === "found" ? `${requestId} is already on the hub as hub item ${hubId}` : `Sent to ${peer} as hub item ${hubId}`}. `
     + `Its answer comes back to ${requestId}: read it with rig queue show ${requestId}.`);
+}
+
+/** Whether `from` is the item `to`, or one `to` came from through local handoffs (its handed_off_from, followed up to 20 hops). */
+function handedOnTo(queueRepo: QueueRepository, from: string, to: string): boolean {
+  let at: string | null = to;
+  for (let hop = 0; at !== null && hop <= 20; hop++) {
+    if (at === from) return true;
+    at = queueRepo.getById(at)?.handedOffFrom ?? null;
+  }
+  return false;
 }
 
 function result(receipt: RequestRow, state: NetworkRequestState, message: string): NetworkRequestResult {

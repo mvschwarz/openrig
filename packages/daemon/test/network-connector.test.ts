@@ -5453,6 +5453,45 @@ describe("network connector", () => {
         expect(repo.getById(back.qitemId)!.state).toBe("pending");
       });
 
+      // Red before: the carry moved the question's link to the new item but its recipient text still named the old one, so a
+      // same-id retry by either id was refused as another request, with words to use a new id, which would ask the requester
+      // the same question a second time.
+      it("a question asked before the hold, retried under its own id after the carry, is the same question: pending, then answered, by the new item's id or the old one; a changed body is still another request, and a new id asks again", async () => {
+        const { held, oldNode, lab, local } = await heldSeat();
+        await questionBeforeHold(held, oldNode, local);
+        relaunchRenamed(lab, oldNode);
+        const successor = (await carry(NEW, held.id)).body.carried.moved[0]!.to;
+        await pass(held.id);
+        expect(hub.items.get(QUESTION_HUB_ID)).toMatchObject({ state: "pending", requesterOf: WORK });
+        const creates = hub.creates;
+        const ask = (requesterOf: string, body = "Which audience?", requestId = "q-before-hold") =>
+          originateNetworkRequest(deps, bindings.get(held.id)!, { requesterOf, requestId, body });
+        // Still waiting on the hub: the same id and body, by the new item's id or the old one, is the question already sent.
+        const pending = await ask(successor);
+        expect(pending).toMatchObject({ state: "sent", hubQitemId: QUESTION_HUB_ID });
+        expect(pending.message.startsWith(`q-before-hold was already sent to requester of ${successor} as hub item ${QUESTION_HUB_ID}. Its answer comes back to q-before-hold: read it with rig queue show q-before-hold.`)).toBe(true);
+        expect(await ask(local)).toMatchObject({ state: "sent", hubQitemId: QUESTION_HUB_ID });
+        expect(hub.creates).toBe(creates);
+        // Another body under its id is another request, as before.
+        await expect(ask(successor, "Which audience, and why?")).rejects.toMatchObject({ code: "request_id_reused" });
+        // Answered: the same retry reads the answer it saved.
+        Object.assign(hub.items.get(QUESTION_HUB_ID)!, { state: "done", closureReason: "no-follow-on", resolution: "For the release team." });
+        await pass(held.id);
+        expect(repo.getById("q-before-hold")).toMatchObject({ state: "done", resolution: "For the release team." });
+        const answered = await ask(successor);
+        expect(answered).toMatchObject({ state: "sent", hubQitemId: QUESTION_HUB_ID });
+        expect(answered.message.startsWith(`q-before-hold was already sent to requester of ${successor} as hub item ${QUESTION_HUB_ID}. It has closed; read its actual disposition with rig queue show q-before-hold.`)).toBe(true);
+        expect(hub.creates).toBe(creates);
+        // The question as recorded: its recipient text as asked, its link on the new item, its hub work and its answer.
+        expect(db.prepare("SELECT peer, requester_local_qitem_id, requester_hub_qitem_id, outcome FROM network_requests WHERE local_qitem_id = 'q-before-hold'").get())
+          .toEqual({ peer: `requester of ${local}`, requester_local_qitem_id: successor, requester_hub_qitem_id: WORK, outcome: "done" });
+        // A new id about the same work asks a new question, as ever.
+        const next = await ask(successor, "And which format?", "q-new-after-carry");
+        expect(next.state).toBe("sent");
+        expect(hub.creates).toBe(creates + 1);
+        expect(hub.items.get(next.hubQitemId)).toMatchObject({ requesterOf: WORK });
+      });
+
       // Red before: only the binding's open requests moved to the new seat, so a same-id retry of a settled one was refused as
       // another request, with words to use a new id, which would send the peer the request a second time.
       it("a request settled before the hold, retried under its own id from the renamed seat, gets its recorded answer; a changed body or recipient is still another request", async () => {
