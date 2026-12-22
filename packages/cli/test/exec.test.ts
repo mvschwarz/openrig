@@ -119,6 +119,14 @@ function record(h: Home, runId: string, fields: Partial<ExecRun>): string {
 }
 
 describe("rig exec", () => {
+  it("rejects waiting on multiple status targets before looking them up", async () => {
+    const h = setup();
+    const wait = start(h, ["status", "exec-first", "exec-second", "--wait", "--json"]);
+    expect(await wait.exited).toBe(1);
+    expect(wait.stderr()).toContain("requires exactly one run ID or row ID");
+    expect(wait.stdout()).toBe("");
+  }, 40_000);
+
   it("returns batch status around a run whose settlement cannot be published", async () => {
     const h = setup();
     for (const id of ["exec-first", "exec-last"]) {
@@ -170,6 +178,9 @@ describe("rig exec", () => {
     const single = await rig(h, ["status", "exec-second", "--json"]);
     expect(single.code).toBe(0);
     expect(JSON.parse(single.out)).toMatchObject({ runId: "exec-second", outcome: "failed" });
+    const waited = await rig(h, ["status", "exec-second", "--wait", "--json"]);
+    expect(waited.code).toBe(2);
+    expect(JSON.parse(waited.out)).toMatchObject({ runId: "exec-second", outcome: "failed" });
   }, 40_000);
 
   it("keeps the adapter from a relative PATH entry when the run changes directory", async () => {
@@ -271,6 +282,19 @@ describe("rig exec", () => {
     expect(status.out).toContain("finished, outcome completed: the agent ended its turn (end_turn)");
     expect(status.out).toContain("The outcome is the agent's report, not acceptance: the row stays open for its custodian to judge and close.");
     expect(status.out).toContain("Usage as the agent reported it: tokens unknown");
+  }, 40_000);
+
+  it("waits for the existing run selected by queue row and prints one final JSON record", async () => {
+    const h = setup("scenario:slow");
+    const detached = await rig(h, ["run", "qitem-task", "--", process.execPath, FAKE_AGENT]);
+    expect(detached.code, detached.out).toBe(0);
+    const runId = startedId(detached.out);
+    expect(runId).toBeDefined();
+
+    const waited = await rig(h, ["status", "qitem-task", "--wait", "--json"]);
+    expect(waited.code).toBe(0);
+    expect(JSON.parse(waited.out)).toMatchObject({ runId, state: "finished", outcome: "completed" });
+    expect(runIds(h)).toEqual([runId]);
   }, 40_000);
 
   it.each([

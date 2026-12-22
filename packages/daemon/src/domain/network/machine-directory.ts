@@ -10,8 +10,10 @@ import type { NetworkInstallation } from "./network-installations.js";
 
 /** What this build implements, as the account and Studio name it. Studio branches on these, never on the version. Each
  *  is on main: files read-through (#4695), earlier native sessions (#4487), the terminal geometry frame (#3775), the
- *  terminal relay to a linked machine (#4437) and the terminal WebSocket. */
-export const CORE_CAPABILITIES = ["files-read-through", "native-sessions", "terminal-geometry", "terminal-relay", "terminal-ws"] as const;
+ *  terminal relay to a linked machine (#4437) and the terminal WebSocket; and files write-through: saving a linked
+ *  machine's file, its versions and raw bytes, with a root that machine's Studio keeps saved and versioned by Studio. */
+export const CORE_CAPABILITIES = ["files-read-through", "files-write-through", "native-sessions", "terminal-geometry", "terminal-relay",
+  "terminal-ws"] as const;
 
 /** How often an enrollment's directory is read, and how long a good read counts as fresh without a newer one. */
 export const DIRECTORY_REFRESH_MS = 300_000;

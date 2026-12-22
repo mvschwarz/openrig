@@ -260,6 +260,16 @@ export function seatNativeRecord(db: Database.Database, nodeId: string, runtime:
   return findNativeRecord(seatRecordHome(db, nodeId, runtime, opts.env ?? process.env, opts.homedir ?? os.homedir()), runtime, nativeId);
 }
 
+/** Whether Claude has never saved the conversation `nativeId` names in a seat's records: its projects folder is there and
+ *  readable, and holds no file for that id. A missing projects folder (records kept somewhere OpenRig doesn't know) or an
+ *  unreadable one is never read as "never saved". Claude saves a conversation once it takes a prompt. */
+export function claudeConversationNeverSaved(db: Database.Database, nodeId: string, nativeId: string,
+  opts: { env?: NodeJS.ProcessEnv; homedir?: string } = {}): boolean {
+  const home = seatRecordHome(db, nodeId, "claude-code", opts.env ?? process.env, opts.homedir ?? os.homedir());
+  try { if (!fs.statSync(path.join(home, "projects")).isDirectory()) return false; } catch { return false; }
+  return findNativeRecord(home, "claude-code", nativeId) === "absent";
+}
+
 /** The home a seat's records live in: the seat's own, else the daemon's, else the runtime's native default. */
 function seatRecordHome(db: Database.Database, nodeId: string, runtime: "claude-code" | "codex", env: NodeJS.ProcessEnv, homedir: string): string {
   return effectiveRuntimeHome(db, nodeId, runtime, env[RUNTIME_HOME_VAR[runtime]] || undefined) ?? path.join(homedir, DEFAULT_HOME[runtime]);

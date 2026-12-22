@@ -458,13 +458,18 @@ export function execCommand(deps: ExecDeps = {}): Command {
       await sleep(pollMs);
     }
   };
-  const finish = (result: ExecRun | "left", runId: string) => {
+  const printRun = (run: ExecRun, json?: boolean) => {
+    console.log(json ? JSON.stringify(printedRun(run), null, 2) : describeRun(run));
+  };
+  const finish = (result: ExecRun | "left", runId: string, json?: boolean) => {
     if (result === "left") {
-      console.log(`\n[rig exec] stopped waiting; ${runId} keeps running. rig exec status ${runId} shows it; rig exec cancel ${runId} cancels it.`);
+      const message = `\n[rig exec] stopped waiting; ${runId} keeps running. rig exec status ${runId} shows it; rig exec cancel ${runId} cancels it.`;
+      if (json) console.error(message);
+      else console.log(message);
       process.exitCode = 3;
       return;
     }
-    console.log(describeRun(result));
+    printRun(result, json);
     process.exitCode = exitFor(result);
   };
   /** Every path that holds the row's run ends here: a run that has ended exits by its outcome (0 completed, 2 any
@@ -674,15 +679,31 @@ Guide: rig context get reference/acp-agents.md`)
     .command("status <runIdOrQitemId...>")
     .description("Show runs' states, the outcomes as the agents reported them, usage and cost, and what still runs")
     .option("--json", "JSON output")
-    .action(async (targets: string[], opts: { json?: boolean }) => {
+    .option("--wait", "Wait for the outcome of a single run; Ctrl-C only stops waiting")
+    .action(async (targets: string[], opts: { json?: boolean; wait?: boolean }) => {
+      if (opts.wait && targets.length !== 1) {
+        console.error("rig exec status --wait requires exactly one run ID or row ID");
+        process.exitCode = 1;
+        return;
+      }
       const results = [];
       for (const target of targets) {
         try {
           const runId = readRun(target) ? target : rowRun(target);
           const run = runId ? readRun(runId) : undefined;
           if (run) {
-            const current = await reconcileRun(run, queueFor);
-            results.push(opts.json ? printedRun(current) : describeRun(current));
+            const waiter = armWait(opts.wait);
+            try {
+              const current = await reconcileRun(run, queueFor);
+              if (waiter) {
+                const result = current.endedAt ? current : await waitForEnd(current.runId, waiter);
+                finish(result, current.runId, opts.json);
+                return;
+              }
+              results.push(opts.json ? printedRun(current) : describeRun(current));
+            } finally {
+              if (waiter) process.removeListener("SIGINT", waiter.leave);
+            }
             continue;
           }
           console.error(`No rig exec run for ${target} on this machine`);

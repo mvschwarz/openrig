@@ -1,0 +1,176 @@
+/* OpenRig UI kit: THE token file (kit/tokens.css). A product that uses it keeps an exact copy, pinned to a release,
+   so change it here and copy it out again; release.json's sha256 shows where a copy is stale. kit/tokens.mjs
+   carries the same text as a string for pages built on the server; kit/reference.html shows every token. Dark only.
+   Fonts: the design system's stacks, no web fonts. The mono stack adds ui-monospace and Menlo, so a Mac without SF Mono under
+   that name gets Menlo, not Courier. Swapping a face later means changing only --or-sans or --or-mono here.
+
+   OpenRig app theme: OpenRig's design system (as openrig.ai's home page serves it), used across
+   the whole site. Where the design system has no app screen, its rules are the principles. Plain CSS, no framework.
+
+   - Colour: the design system's tokens. Two functional colours have no counterpart in its palette, so they're kept and tuned to sit with it, and
+     status green (connected) and danger red (disconnect, errors; always paired with words). Links are ink.
+   - Type: the design system's stacks (Helvetica Neue / Helvetica / Arial; SFMono / Consolas), no web fonts (everything
+     is served from the site itself). Whole pixels; every line height a multiple of 4 (a 4px baseline); weights 400 / 500 (headings, emphasis) / 600 (buttons,
+     agent names). Roles map onto its scale: an app page title is its H2, a section heading its H3, data and tables its Body small or Small,
+     labels its mono Label. Sizes step down at its breakpoints.
+   - Shape: two corner sizes, 8px for outer cards and panels and 4px for every control and everything inside a card. 1px lines are
+     inset shadows, not borders.
+   - Focus: exactly the served home's ring, 3px orange, offset 6px (one focus ring for the whole site).
+   - Breakpoints: 1200 and up, 1024-1199, 768-1023, under 768. Content widths 1128 / 928 / 688 / width − 48. */
+:root {
+  /* Colour. */
+  --or-base: #111210;      /* --bg: page */
+  --or-panel: #191b18;     /* cards and panels */
+  --or-raised: #1f211d;    /* a surface above a panel: menus, the selected tab or segment */
+  --or-text: #eeeae2;      /* --ink: primary text, arrows, outlined buttons */
+  --or-muted: #b1b3aa;     /* secondary text, nav links */
+  --or-dim: #9fa397;
+  --or-line: #34372f;      /* --edge: all 1px lines and outlines */
+  --or-signal: #ff943d;    /* --accent: the primary button, the one current thing */
+  --or-signal-hover: #ffa45b;   /* the primary button under the pointer */
+  --or-on-signal: #1a140d; /* text on the orange button */
+  --or-accent-edge: #8d6842;
+  --or-connect: var(--or-text);   /* links are ink; the old blue is retired */
+  /* Functional colours (kept, tuned to the palette). */
+  --or-success: #a3c98b;
+  --or-danger: #ee7b65;
+  /* Status (dots and chips): connected, waiting, off/disconnected. */
+  --or-ok: #a3c98b;
+  --or-wait: #e2c27a;
+  --or-off: #6f6d65;
+  --or-signal-tint: rgba(255, 148, 61, 0.08);
+  --or-scrim: rgba(0, 0, 0, 0.44);   /* behind a drawer or dialog */
+
+  /* Type families. */
+  --or-sans: "Helvetica Neue", Helvetica, Arial, sans-serif;
+  --or-mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
+  --or-serif: Georgia, "Times New Roman", serif;   /* headlines in a newspaper voice (Studio's front page), 1.4.1 */
+
+  /* Roles: size / line height / weight / tracking, on the design system's scale, desktop values first. */
+  --or-display-size: 76px; --or-display-lh: 76px; --or-display-weight: 500; --or-display-track: -2px;   /* its H1 */
+  --or-title-size: 48px;   --or-title-lh: 52px;   --or-title-weight: 500;   --or-title-track: -2px;     /* app page title = its H2 */
+  --or-subhead-size: 23px; --or-subhead-lh: 28px; --or-subhead-weight: 500; --or-subhead-track: -1px;   /* section heading = its H3 */
+  --or-numeral-size: 36px; --or-numeral-lh: 48px; --or-numeral-weight: 400; --or-numeral-track: -2px;   /* its Price */
+  --or-body-size: 17px;    --or-body-lh: 28px;    --or-body-weight: 400;    --or-body-track: 0;
+  --or-data-size: 16px;    --or-data-lh: 24px;    --or-data-weight: 400;    --or-data-track: 0;         /* its Body small */
+  --or-label-size: 14px;   --or-label-lh: 24px;   --or-label-weight: 400;   --or-label-track: 0;        /* its Small */
+  --or-meta-size: 14px;    --or-meta-lh: 24px;    --or-meta-weight: 400;    --or-meta-track: 0;
+  --or-caption-size: 13px; --or-caption-lh: 20px;
+  --or-micro-size: 12px;   --or-micro-lh: 20px;
+  --or-mono-label: 400 12px/16px var(--or-mono);  /* its Label: mono, uppercase, +1px */
+  --or-mono-label-track: 1px;
+  --or-button-size: 15px;  --or-button-lh: 24px;  --or-button-weight: 600;
+
+  /* Space (a 4px grid) and shape. */
+  --or-space-1: 4px; --or-space-2: 8px; --or-space-3: 12px; --or-space-4: 16px; --or-space-5: 24px; --or-space-6: 32px; --or-space-7: 40px;
+  --or-space-8: 48px; --or-space-9: 64px; --or-space-10: 88px;
+  --or-radius-card: 8px;
+  --or-radius-control: 4px;
+  --or-radius: var(--or-radius-card);
+  --or-card-pad: 24px;
+  /* 1px lines as inset shadows. --or-stroke stays for the few real borders (the dashed disabled outline). */
+  --or-edge: inset 0 0 0 1px var(--or-line);
+  --or-edge-bottom: inset 0 -1px 0 var(--or-line);
+  --or-stroke: 1px solid var(--or-line);
+  /* Shadows: 1 for a menu or popover just above the page, 2 for a panel or dialog over the scrim. */
+  --or-shadow-1: 0 12px 30px rgba(0, 0, 0, 0.53);
+  --or-shadow-2: 0 24px 60px rgba(0, 0, 0, 0.53);
+
+  /* Layout: the design system's content widths and gutters; reading pages (forms, account) keep an inner measure. */
+  --or-wrap: 1128px;
+  --or-margin: max(24px, calc((100vw - var(--or-wrap)) / 2));
+  --or-measure: 760px;
+  --or-head: 96px;
+  --or-brand-w: 132px;
+
+  /* Interaction. */
+  --or-focus: 3px solid var(--or-signal);
+  --or-focus-offset: 6px;
+  --or-target: 48px;   /* the design system's buttons are 48 tall */
+  color-scheme: dark;
+}
+@media (max-width: 1199px) {
+  :root { --or-wrap: 928px; --or-title-size: 40px; --or-title-lh: 44px; --or-title-track: -1px; --or-display-size: 64px; --or-display-lh: 64px; --or-space-10: 80px; }
+}
+@media (max-width: 1023px) {
+  :root { --or-wrap: 688px; --or-title-size: 36px; --or-title-lh: 40px; --or-display-size: 56px; --or-display-lh: 56px; --or-head: 80px; --or-space-10: 72px; }
+}
+@media (max-width: 767px) {
+  :root {
+    --or-wrap: calc(100vw - 48px); --or-margin: 24px; --or-head: 64px; --or-brand-w: 120px; --or-space-10: 56px;
+    --or-title-size: 32px; --or-title-lh: 36px; --or-display-size: 40px; --or-display-lh: 44px; --or-display-track: -1px;
+    --or-subhead-size: 21px; --or-numeral-size: 32px; --or-numeral-lh: 40px;
+    --or-body-size: 16px; --or-body-lh: 24px; --or-data-size: 15px;
+  }
+}
+:root {
+  /* Short names a consumer's pages can use, pointing at the tokens above. */
+  --bg: var(--or-base); --panel: var(--or-panel); --ink: var(--or-text); --muted: var(--or-muted); --line: var(--or-line);
+  --accent: var(--or-signal); --accent-ink: var(--or-on-signal); --link: var(--or-connect);
+  --warn: var(--or-signal); --warn-bg: var(--or-signal-tint); --bad: var(--or-danger);
+}
+/* The Studio app scope (1.6.0): inside <openrig-shell> (the network's pages and
+   Studio, which both render in it) or an element marked .or-app, every token takes the app's values, and the app's own tokens join them.
+   Public pages sit outside the scope and keep the values above, unchanged: a change to a public page is made on its own.
+   A token defined as var(...) resolves where it's defined, so the composites and the short names are restated here, not inherited. */
+:where(openrig-shell, .or-app) {
+  /* Colour: dark, warm-neutral; status is dots, rings, tags and text colour, never colour blocks. */
+  --or-base: #121211; --or-panel: #181816; --or-raised: #1f1f1c; --or-text: #eeeae2; --or-muted: #9d9a91; --or-dim: #8d8a82; --or-line: #2a2a26;
+  --or-signal: #f39a4a; --or-signal-hover: #f6ac69; --or-on-signal: #121211; --or-accent-edge: #a8723c; --or-connect: var(--or-signal);
+  --or-success: #a6d189; --or-ok: #a6d189; --or-danger: #e5907b; --or-wait: #e5c07b; --or-off: #6f6d66;
+  --or-signal-tint: rgba(243, 154, 74, 0.08);
+  --or-terminal: #0b0b0a; --or-surface-lead: #191815; --or-surface-open: #1c1b18; --or-side-selected: #1f1f1c; --or-nav-active: #23231f;
+  --or-control-on: #2a2a25; --or-amber-surface: #1c1912; --or-amber-surface-2: #1d1a12; --or-amber-surface-3: #2e2a1e;
+  --or-text-agent: #e4e1d8; --or-text-2: #c9c6bd; --or-placeholder: #8d8a82; --or-faint: #6f6d66;
+  --or-card-ring: #2e2e2a; --or-row-line: #24241f; --or-control-ring: #34342f;
+  --or-amber-ring: #6b5a2e; --or-amber-ring-2: #5e4d26; --or-red-ring: #6b3a2e; --or-red-ring-2: #4a2e2a;
+  --or-mark-claude-code: #d97757; --or-mark-codex: #e8e4da; --or-mark-gemini: #8ab4f8; --or-mark-hermes: #c9a96e;
+  /* The place kinds (1.7.1): the shell's band and switcher dot, and any place dot the app draws, take one colour per kind. */
+  --or-place-network: var(--or-signal); --or-place-studio: #5ec4b6; --or-place-rig: var(--or-muted);
+  /* The Studio app (1.8.0): the O mark; the idle dot; a selected row or menu item (the sidebar tree, a list's current item, the open
+     network) and the stronger ring around it and around a popover; a popover's surface; a control's ring while its popover is open (the
+     network chooser); the sidebar tree's indent guides; a count tile's ring when it's the filter; a meter's track and the second chart
+     series; the green tag ring. Faint (--or-faint, --or-idle) is for dots and rules only, never text: no text is dimmer than
+     --or-placeholder. */
+  --or-chip-on: #2c2b26; --or-mark: #ffb84d; --or-idle: #5d5b55; --or-ready: #8fb2d6; --or-selected: #262622; --or-selected-ring: #3d3d36; --or-popover: #1d1d1a;
+  --or-control-ring-open: #4a4a42; --or-guide: #23231f; --or-tile-ring-on: #6d6b62; --or-meter-track: #2c2c28; --or-chart-2: #8fb8de;
+  --or-ok-ring: #3d5a2e;
+  /* Type: sans-serif only (no serif anywhere in the app); labels, table heads, tags and the terminal in mono capitals. */
+  --or-sans: "Helvetica Neue", Helvetica, Arial, sans-serif; --or-mono: "SF Mono", Menlo, monospace; --or-serif: var(--or-sans);
+  --or-display-size: 24px; --or-display-lh: 32px; --or-display-weight: 500; --or-display-track: 0;
+  --or-title-size: 24px;   --or-title-lh: 32px;   --or-title-weight: 500;   --or-title-track: 0;      /* page title */
+  --or-agent-title-size: 22px; --or-agent-title-lh: 28px;                                               /* an agent's name on its page */
+  --or-drawer-title-size: 20px; --or-drawer-title-lh: 28px;                                             /* a drawer's title */
+  --or-subhead-size: 17px; --or-subhead-lh: 24px; --or-subhead-weight: 500; --or-subhead-track: 0;      /* section heads, a Needs you question */
+  --or-list-title-size: 16px; --or-list-title-lh: 24px;                                                 /* list titles (500) */
+  --or-numeral-size: 24px; --or-numeral-lh: 32px; --or-numeral-weight: 500; --or-numeral-track: 0;
+  --or-body-size: 15px;    --or-body-lh: 22px;    --or-body-weight: 400;    --or-body-track: 0;         /* body, table rows, tabs */
+  --or-data-size: 15px;    --or-data-lh: 22px;    --or-data-weight: 400;    --or-data-track: 0;
+  --or-label-size: 14px;   --or-label-lh: 20px;   --or-label-weight: 400;   --or-label-track: 0;        /* sidebar items, buttons */
+  --or-meta-size: 13px;    --or-meta-lh: 18px;    --or-meta-weight: 400;    --or-meta-track: 0;         /* meta and helper text */
+  --or-caption-size: 13px; --or-caption-lh: 18px;
+  --or-micro-size: 12px;   --or-micro-lh: 16px;                                                         /* small caps labels, badges */
+  --or-tag-size: 11px;     --or-tag-lh: 14px;                                                           /* mono tags, tool-strip labels */
+  --or-tag-sm-size: 10px;  --or-tag-sm-lh: 12px;                                                        /* mono key hints, a card's small caps (1.8.0) */
+  --or-mono-label: 400 12px/16px "SF Mono", Menlo, monospace; --or-mono-label-track: 0.12em;
+  --or-button-size: 14px;  --or-button-lh: 20px;  --or-button-weight: 600;
+  /* Shape (1.19.0, two corners): 8 on every outer box (cards, tables, panels, popovers, a large
+     card), 4 on everything nested in one (controls, chips, badges, tags, progress); chat bubbles keep 10, the one exception. */
+  --or-radius-card: 8px; --or-radius-control: 4px; --or-radius: 8px; --or-radius-badge: 4px; --or-radius-bubble: 10px; --or-card-pad: 16px;
+  --or-radius-lg: 8px;   /* 1.8.0: a larger card, a detail pane, a popover */
+  /* Rings, not borders: controls on the control ring, cards and tables on the card ring, rows split by the row line. */
+  --or-edge: inset 0 0 0 1px var(--or-control-ring); --or-card-edge: inset 0 0 0 1px var(--or-card-ring);
+  --or-edge-bottom: inset 0 -1px 0 var(--or-row-line); --or-stroke: 1px solid var(--or-line);
+  --or-focus: 3px solid var(--or-signal); --or-target: 32px;
+  /* The frame: top bar 52, tool strip 72, context sidebar 256, a beside drawer 360. */
+  --or-topbar: 52px; --or-toolstrip: 72px; --or-sidebar: 256px; --or-drawer-w: 392px;
+  /* The short names, restated so they take the app's values here. */
+  --bg: var(--or-base); --panel: var(--or-panel); --ink: var(--or-text); --muted: var(--or-muted); --line: var(--or-line);
+  --accent: var(--or-signal); --accent-ink: var(--or-on-signal); --link: var(--or-connect);
+  --warn: var(--or-signal); --warn-bg: var(--or-signal-tint); --bad: var(--or-danger);
+}
+/* Icons (kit/icons.mjs, <or-icon>): Lucide's line set drawn in the text colour (currentColor, so ink unless the words around it are muted
+   or orange) at this stroke. The rule sits every icon on the text's baseline and keeps it from shrinking in a flex row. */
+:root { --or-icon-stroke: 1.75; }
+.or-icon { display: inline-block; flex: none; vertical-align: -0.1875em; stroke: currentColor; stroke-width: var(--or-icon-stroke); }
+or-icon { display: inline-flex; vertical-align: -0.1875em; }   /* the element's own box; its <svg> inside carries .or-icon */

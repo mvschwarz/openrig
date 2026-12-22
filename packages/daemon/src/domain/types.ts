@@ -822,6 +822,8 @@ export interface AgentActivity {
   /** #99: when a Claude usage limit (StopFailure/rate_limit) says it resets, read by the relay from Claude's own
    *  message. Only the instant is kept, never the message. */
   resetsAt?: string | null;
+  /** Claude Code's own permission_mode on this hook ("default" is Manual): the mode the seat runs in. */
+  claudePermissionMode?: string;
   rawEvent?: string | null;
   rawSubtype?: string | null;
   runtime?: string | null;

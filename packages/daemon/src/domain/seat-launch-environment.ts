@@ -10,7 +10,7 @@ import { shellQuote } from "../adapters/shell-quote.js";
 import { getOpenRigHome } from "../openrig-compat.js";
 import type { CodexRigReachPaths } from "./codex-member-permissions.js";
 import { SEAT_NODE_ENV, SEAT_PROJECT_DIR_ENV } from "./claude-core-plugin-env.js";
-import { parseLiteralLaunchWords, powershellQuote, renderWindowsLaunch, renderWindowsArgvForwarder } from "../adapters/windows-launch.js";
+import { parseLiteralLaunchWords, powershellQuote, renderWindowsLaunch, renderWindowsLaunchArgv, renderWindowsArgvForwarder } from "../adapters/windows-launch.js";
 import { resolveWindowsProviderCommand } from "./windows-provider-command.js";
 import { resolveWindowsCommand } from "./windows-command.js";
 import { buildWindowsOmpLaunch, type OmpLaunchOpts } from "../adapters/omp-seat-protocol.js";
@@ -24,6 +24,8 @@ export const SEAT_PUBLIC_ENV_KEYS = [
   "OPENRIG_NODE_ID", "OPENRIG_SESSION_NAME", "OPENRIG_RUNTIME",
   "OPENRIG_OCCUPANT_GENERATION", "OPENRIG_TRANSCRIPTS_LINES",
   "OPENRIG_TRANSCRIPTS_POLL_INTERVAL_SECONDS",
+  // When Core runs Studio: its UI folder and config (studioSeatEnvironment), for skills that check work with Studio's own rules.
+  "OPENRIG_STUDIO_UI_DIR", "OPENRIG_STUDIO_UI_CONFIG",
 ] as const;
 
 /** The absolute working directory a seat's launch used (#3328): launch metadata for seat-scoped tools such as an MCP
@@ -156,6 +158,22 @@ function rigAliasDirectory(home: string, cli: string, cwd = process.cwd(), platf
   return path.resolve(cwd, home, "run", "seat-bin", identity.digest("hex"));
 }
 
+/** Resolve Codex's POSIX executable (and pinned Node interpreter for `#!/usr/bin/env node`) on `searchPath`. */
+export function resolveCodexPosixArgv(searchPath: string, cwd: string): string[] {
+  const executable = launchExecutable("codex", searchPath, cwd, false);
+  const fd = openSync(executable, "r");
+  let firstLine: string;
+  try {
+    const bytes = Buffer.alloc(512);
+    firstLine = bytes.subarray(0, readSync(fd, bytes, 0, bytes.length, 0)).toString("utf8").split("\n")[0]!;
+  } finally { closeSync(fd); }
+  if (/^#!\s*\/usr\/bin\/env(?:\s|$)/.test(firstLine)) {
+    if (!/^#![ \t]*\/usr\/bin\/env[ \t]+node[ \t]*\r?$/.test(firstLine)) throw new Error("Unsupported env shebang");
+    return [launchExecutable("node", searchPath, cwd), executable];
+  }
+  return [executable];
+}
+
 /** Pin npm Codex's interpreter as well as its entry file to the probe PATH.
  * Child tools still inherit the pane PATH. Unrecognised env shebang syntax
  * falls back to the old literal-PATH command instead of guessing its meaning.
@@ -165,18 +183,7 @@ function codexEntry(searchPath: string, cwd: string, windows = false, env: Reado
     const selected = resolveWindowsProviderCommand("codex", { ...env, PATH: searchPath }, cwd);
     return [selected.command, ...selected.prefix].map(shellQuote).join(" ");
   }
-  const executable = launchExecutable("codex", searchPath, cwd, windows);
-  const fd = openSync(executable, "r");
-  let firstLine: string;
-  try {
-    const bytes = Buffer.alloc(512);
-    firstLine = bytes.subarray(0, readSync(fd, bytes, 0, bytes.length, 0)).toString("utf8").split("\n")[0]!;
-  } finally { closeSync(fd); }
-  if (/^#!\s*\/usr\/bin\/env(?:\s|$)/.test(firstLine)) {
-    if (!/^#![ \t]*\/usr\/bin\/env[ \t]+node[ \t]*\r?$/.test(firstLine)) throw new Error("Unsupported env shebang");
-    return `${shellQuote(launchExecutable("node", searchPath, cwd))} ${shellQuote(executable)}`;
-  }
-  return shellQuote(executable);
+  return resolveCodexPosixArgv(searchPath, cwd).map(shellQuote).join(" ");
 }
 
 /** Resolve exactly on the daemon launch PATH, without consulting the pane rc. */
@@ -276,6 +283,18 @@ export class SeatLaunchEnvironment {
   resolveLaunchWrapper(wrapper: readonly string[]): string[] {
     const platform = this.launchPlatform === "win32" ? "win32" : "linux";
     return resolveLaunchWrapperArgv(wrapper, readPlatformEnv(this.sessionEnv, "PATH", platform) ?? "", this.daemonCwd, platform);
+  }
+
+  /** Launch environment defaults for probing the Codex binary this seat launches (#5016). */
+  codexProbeContext(): { searchPath?: string; daemonCwd: string; codexHome?: string; platform: NodeJS.Platform; baseEnv: Readonly<Record<string, string | undefined>> } {
+    const platform: NodeJS.Platform = this.launchPlatform === "win32" ? "win32" : "linux";
+    return {
+      searchPath: readPlatformEnv(this.sessionEnv, "PATH", platform),
+      daemonCwd: this.daemonCwd,
+      codexHome: this.codexHome,
+      platform,
+      baseEnv: this.sessionEnv,
+    };
   }
 
   /** The persisted account selection, also used to decide whether a bare launch fallback is safe. */
@@ -419,6 +438,27 @@ export class SeatLaunchEnvironment {
         if (target.nativeOmp) {
           return buildWindowsOmpLaunch(target.nativeOmp, { searchPath, pathExt: readPlatformEnv(this.sessionEnv, "PATHEXT", platform),
             resolveCwd: this.daemonCwd, seatEnv: env, wrapper: wrapperArgv, prependPath: binDir });
+        }
+        if (target.launcherPrefix) {
+          // The community adapter emits nested /usr/bin/env calls. Apply their
+          // assignments and removals to the native child instead.
+          const words = parseLiteralLaunchWords(target.launcherPrefix);
+          const remove: string[] = accountHome ? [...scrub] : [];
+          for (let i = 0; i < words.length; i++) {
+            const word = words[i]!;
+            if (word === "/usr/bin/env") continue;
+            if (word === "-u") {
+              const key = words[++i]!;
+              delete env[key];
+              remove.push(key);
+            } else {
+              const equals = word.indexOf("=");
+              env[word.slice(0, equals)] = word.slice(equals + 1);
+            }
+          }
+          const argv = resolveWindowsCommand(parseLiteralLaunchWords(command), `${binDir}${path.delimiter}${searchPath}`,
+            readPlatformEnv(this.sessionEnv, "PATHEXT", platform), target.cwd);
+          return renderWindowsLaunchArgv([...wrapperArgv, ...argv], env, { prependPath: binDir, remove });
         }
         env.PATH = `${binDir}${path.delimiter}${searchPath}`;
         // Classic Claude prefixes command-scoped assignments (renderer, resume

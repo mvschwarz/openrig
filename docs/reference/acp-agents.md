@@ -161,7 +161,8 @@ rig exec run <row> --harness claude --plan       # what would run, with versions
 rig exec run <row> --harness claude [--wait]     # start it; --wait waits here for the outcome
 rig exec run <row> --cwd /workspace -- cursor-agent acp
 rig exec status <runId|row>                      # state, outcome, usage and cost, and what still runs
-rig exec status <runId> <otherRunId> --json       # status records in argument order
+rig exec status <runId|row> --wait --json        # wait for an existing run and print its final record
+rig exec status <runId> <otherRunId> --json      # status records in argument order
 rig exec history --json                         # this rig's exec runs, newest first
 rig exec run <row> --from-run <runId> --wait       # another turn in the recorded native session
 rig exec cancel <runId>
@@ -175,7 +176,7 @@ rig exec cancel <runId>
 - **Check several runs.** Pass run IDs, row IDs, or a mix to `rig exec status`. With `--json`, one argument
   returns one record and multiple arguments return an array in argument order. An unknown ID or a failure
   to reconcile a run is reported on stderr and gives exit code 1. In a batch its array entry is `null`
-  and the other results are still printed.
+  and the other results are still printed. `status --wait` takes one run ID or row ID.
 - **Interrupted.** A run whose connector died without recording an outcome reads `interrupted`, outcome unknown, with
   one note on the row, the next time `status`, `run` or `--wait` looks at it. Whether any of the agent's processes
   remain is said there too.
@@ -184,8 +185,9 @@ rig exec cancel <runId>
   reads `failed`, with the agent's code and message, and no new session is started either way.
 - **The outcome is the agent's report.** `finished` with `completed` means the turn ended; accepting the work stays
   with you, on the row. `--wait` exits 0 for `completed`, 2 for any other outcome, and 3 when you stop waiting.
-  Without `--wait`, a run that has already ended exits the same way, and one still going exits 0. Either way the code
-  follows the row's run, including one another caller started.
+  With `rig exec run` without `--wait`, a run that has already ended exits the same way, and one still going exits 0.
+  Use `rig exec status --wait` to wait for an existing run from another terminal or script. An unknown run exits 1.
+  With `--json`, a completed wait prints one final record to stdout. If you stop waiting, the message goes to stderr.
 - **Permissions:** the agent keeps its own mode, and `rig exec` adds no policy; your environment passes through.
   `rig exec harnesses` lists what each harness reads.
 

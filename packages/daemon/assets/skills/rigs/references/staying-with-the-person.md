@@ -28,16 +28,29 @@ SKILL.md step 2 has the handoff, its reply paragraph, the wait's command and how
     waits for the person, and a setting can turn them off while the plugin's tools stay (`disableAllHooks`, or an
     organization's managed-hooks-only setting). When both bring a task, it can wake you twice: handle it once. Without
     the wait, the team's questions wait at your address until the person asks you. Use your shell tool's background
-    option (in Claude Code versions that wake you when a background command ends), with your address in place of
-    `<address>`:
+    option (in Claude Code versions that wake you when a background command ends). It's the wait your create's receipt
+    printed, with your address in place of `<address>` and the ID of the task you handed over (the create printed it) in
+    place of `<id>`:
 
-        until OPENRIG_SESSION_NAME='<address>' rig queue list --owned --state pending --json 2>/dev/null | grep -q '"qitemId"'; do sleep 20; done
+        OPENRIG_SESSION_NAME='<address>' rig queue wait --claimed <id>
 
-    It runs only `rig` and `sleep`, so it spends no model tokens while it waits, and it reads the same in bash and zsh.
-    When it ends, claim each pending task at once (claiming isn't answering: it stays open until the person answers),
-    handle what's waiting (below), then start the wait again, so it ends only on new work. Run one at a time: if the
-    one you started hasn't ended (you haven't been told it did), it's still waiting, because the hooks can bring a task
-    you claim before the wait's next check, so don't start another. If you can't tell whether one is still running (after
+    It runs only `rig`, so it spends no model tokens while it waits, and it reads the same in bash, zsh and PowerShell
+    (there, set `$env:OPENRIG_SESSION_NAME` for it as your route line shows). When it ends with new work, claim each
+    pending task at once (claiming isn't answering: it stays open until the person answers), handle what's waiting
+    (below), then start the next wait it printed, with the same `OPENRIG_SESSION_NAME` in front. The wait watches the
+    tasks you took or sent: the ones it names with `--claimed` (the request you handed over among them), the ones in
+    progress at your address, and any you claim while it runs (the hooks can bring one). So it ends on new work and
+    also when someone else closes one of those tasks. The person can answer a question in Studio, which closes it
+    there, and a seat answers a request by closing it: the wait then says which task and who closed it. Read that task
+    (`rig queue show <id> --full`) and tell the person what was recorded there and by whom before you say anything else
+    about it, and don't ask it again. A task you close yourself just drops off the list. When you start a wait, add
+    `--claimed <id>` for any task you took or sent since the last wait printed its line. Without that line (after the
+    conversation resumed, say), list your address's tasks
+    (`OPENRIG_SESSION_NAME=<address> rig queue list --owned --state pending,in-progress`), read any you took or sent
+    that's no longer listed, and name each one still open with `--claimed <id>` when you start the wait. A read that
+    fails ends the wait with the error, never as a close: list the tasks and start it again. Run one at a time: if the
+    one you started hasn't ended (you haven't been told it did), it's still waiting, and it watches a task you claim
+    while it runs too, so don't start another. If you can't tell whether one is still running (after
     the conversation resumed in a new process, say), start one: a second wait costs one extra wake. Stop it only once the
     team has sent the result and nothing in the work is still open, following each handed-on item to its successor
     (`rig queue show <id> --full`): a handoff closes the item it came from while the work goes on. A harness with no
@@ -50,7 +63,7 @@ SKILL.md step 2 has the handoff, its reply paragraph, the wait's command and how
     `OPENRIG_SESSION_NAME=<address> rig queue update <id> --state done --closure-reason no-follow-on --resolution '<their words>'`,
     keeping their words in single quotes and writing each `'` in them as `'\''`, so the shell runs and changes nothing in them.
     Add no label, quotation marks or notes of your own, and don't turn their words into a yes or a no: the agent that
-    asked decides what they mean. Then, unless it's still running, start the wait above again before you end your turn:
+    asked decides what they mean. Then, unless it's still running, start the next wait above before you end your turn:
     the team's next question comes as a new task, and nothing else tells you it arrived. Through the plugin's tools
     with no seat, close it the same way, with `rig_queue_claim`
     and then `rig_queue_update`: they act as the address OpenRig issued this conversation. Never answer a question
@@ -74,9 +87,12 @@ SKILL.md step 2 has the handoff, its reply paragraph, the wait's command and how
 
   - **What wakes this chat:** in Claude Code and Codex, the openrig plugin's hooks (step 2), when a task reaches an
     address OpenRig issued it: the team's questions, and its result when the lead or operator sends it there as a task.
-    A task closed with no result sent wakes nothing. Without the plugin, only the wait above does, where your app has
-    one. While its work is open, start each of your turns by listing your address's tasks (above), before anything
-    else, including when the person talks to you and when they come back. A Claude Desktop scheduled task can pick the
+    The hooks don't wake you when the task you handed over closes with no result sent; the wait above names that task,
+    so it does. Without the plugin, only that wait wakes you, where your app has one. While its work is open, start each of your turns by listing your
+    address's tasks (above), before anything else, including when the person talks to you and when they come back, and
+    read any task you took or sent that's no longer listed (`rig queue show <id> --full`): someone else may have closed
+    it, as the person can answer a question in Studio. Tell them what was recorded there and by whom, and don't ask it
+    again. A Claude Desktop scheduled task can pick the
     team's results up on a schedule, in a fresh session, not this chat. Offer it if they'd like that, and say what it
     needs: where Desktop asks before each OpenRig call, each run waits there and shows them only "Needs your input"
     until they approve it, or choose an approval that lasts across runs ("Always allow", or "Allow for all scheduled

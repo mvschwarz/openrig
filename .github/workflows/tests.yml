@@ -120,7 +120,7 @@ jobs:
 
   package-tests:
     if: ${{ github.event_name != 'push' }}
-    # tui and ui run on Ubuntu under the linux-seat-environment confinement on every push. The daemon and cli
+    # tui, ui and studio run on Ubuntu under the linux-seat-environment confinement on every push. The daemon and cli
     # suites run on macOS, the platform OpenRig runs on, in macos-package-tests.yml, for a head a maintainer
     # approved; they keep the same `package-tests (<package>)` check names.
     # The explicit name keeps each check as `package-tests (<package>)`.
@@ -130,7 +130,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        package: [tui, ui]
+        package: [tui, ui, studio]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
