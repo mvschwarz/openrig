@@ -106,6 +106,10 @@ test("setup --workstream keeps the journal reminder it registered when the --con
     specYaml: `message: ${JSON.stringify(`node /s/digests.mjs draft journal payments --config ${quoted(config + ".bak")}.`)}\n` }], `Sam's "Studio".json`);
   bak.setup("--workstream", "payments", "--lead", lead);
   assert.equal(bak.jobs().length, 2, "another config's reminder (a .bak beside it) isn't counted");
+  const block = fixture(t, (config) => [{ jobId: "block", policy: "periodic-reminder", state: "active", targetSession: lead,
+    specYaml: `message: |\n  node /s/digests.mjs draft journal payments --config ${quoted(config)}\n` }], `Sam's Studio.json`);
+  assert.match(block.setup("--workstream", "payments", "--lead", lead), /already exists \(block\); nothing registered/, "a block-scalar spec holds the path as written");
+  assert.equal(block.jobs().length, 1);
 });
 
 test("stopped handover duties are replaced once; a live duty and its registrar survive reruns and a zone change", t => {
