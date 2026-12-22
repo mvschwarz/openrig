@@ -325,7 +325,7 @@ export function pruneDrafts(now = Date.now()) {
 // confirm line is inline; there's no Undo (Core can't reopen an answered ask). Save for later stays view-only.
 export const WITHDRAW = { tell: (/** @type {string} */ asker) => `Decline it. Say why; we'll tell ${asker}.`,
   done: (/** @type {string} */ asker) => `Declined. ${asker} is told you won't answer this.`,
-  told: (/** @type {string} */ asker) => `${asker} is told you won't answer it.` };
+  told: (/** @type {string} */ asker) => `${String(asker).replace(/^your /, "Your ")} is told you won't answer it.` };
 /** The page's names (Live's one rule), kept by the last render for what's drawn outside its card loop (a decided card's note, a decline's
  *  note). @type {((a: string) => string) | null} */
 let pageNamed = null;
@@ -335,7 +335,7 @@ export const needsNames = (page) => namesFor(page.flatMap((/** @type {any} */ i)
   i?.answeredIn?.by, i?.answeredIn?.decider, i?.resumed?.agent, i?.withdrawnBy, typeof i?.next?.asker === "string" ? i.next.asker : null]));
 /** A party's words on this page: its own plain words, or read apart from a namesake on the page. @param {any} w @param {any} named @param {string} plain */
 const nameIn = (w, named, plain) => { const a = partyAddress(w), n = a && named ? named(a) : ""; return n.includes(" · ") ? n : plain; };
-const withdrawWords = (/** @type {any} */ from, /** @type {any} */ named = pageNamed) => WITHDRAW.tell(nameIn(from, named, from?.kind === "agent" ? from.name ?? whoWords(from) : whoWords(from)));
+const withdrawWords = (/** @type {any} */ from, /** @type {any} */ named = pageNamed) => WITHDRAW.tell(nameIn(from, named, from?.kind === "agent" ? agentName(from) : whoWords(from)));
 const updateButtons = (i, size) => html`<button class="btn ghost ${size}" type="button" data-layer="later" data-id=${keyOf(i)}>Acknowledge</button><button class="btn ghost ${size}" type="button" data-layer="withdrawn" data-id=${keyOf(i)}>Hide</button>`;
 
 // Every queue card takes a reply, and the person sees whether it landed.
@@ -410,7 +410,7 @@ function threadHtml(i, th, o, ctx, draft, activity = null) {
     : !th.status && answered && activity === "working" ? html`<p class="muted" role="status">${o.name} is still working on it…</p>`
     : waitingOn && !th.status ? (th.idle ? html`<p class="muted" role="status">Still waiting. <button class="or-link" type="button" data-tcheck=${keyOf(i)}>Check again</button></p>`
       : html`<p class="muted" role="status">Waiting for ${o.name} to answer…</p>`) : nothing}${
-    box ? html`<label class="own"><span class="vh">Your question for ${o.name}</span><textarea rows="2" data-keep=${keyOf(i)} data-tq=${keyOf(i)} maxlength="3800" placeholder=${`Ask ${o.name}…`} .value=${live(draft)}></textarea></label>` : nothing}<div class="row">${
+    box ? html`<label class="own"><span class="vh">Your question for ${agentName(o)}</span><textarea rows="2" data-keep=${keyOf(i)} data-tq=${keyOf(i)} maxlength="3800" placeholder=${`Ask ${agentName(o)}…`} .value=${live(draft)}></textarea></label>` : nothing}<div class="row">${
     box ? html`<button class="btn sec sm" type="button" data-tsend=${keyOf(i)} ?disabled=${th.pending === true}>${th.pending ? "Sending…" : "Ask"}</button>`
       : th.canSend !== false && answered ? html`<button class="or-link" type="button" data-tfollow=${keyOf(i)}>Ask a follow-up</button>` : nothing}${
       // Not while the agent is still working or at a terminal choice: the line above says so, and the thread keeps reading.
@@ -834,7 +834,7 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
     // Without conversations, Ask opens this card's note box (the note lands on the asking agent's row, on its
     // machine too). With conversations, another machine's agent is asked through the lead; only home's own agents are asked in the card.
     // With an owning agent, Ask opens the thread inside this card; without one it leaves for the lead's conversation, as before.
-    link ? nothing : owner ? (th?.open ? nothing : html`<button class="btn ghost" type="button" data-tstart=${keyOf(i)}>Ask ${owner.name}</button>`)
+    link ? nothing : owner ? (th?.open ? nothing : html`<button class="btn ghost" type="button" data-tstart=${keyOf(i)}>Ask ${agentName(owner)}</button>`)
     : (noNetwork && (decided || i.open === false)) ? nothing : html`<button class="btn ghost" type="button" data-focusreply=${noNetwork ? keyOf(i) : nothing} data-ask=${noNetwork ? nothing : keyOf(i)}>${noNetwork ? "Add a note" : `Ask ${from?.kind === "agent" && !i.machine ? agentName(from, named) : ctx.lead ? seatWords(ctx.lead) : "your lead"} about this`}</button>`}${
     // The board: Decline sits apart at the row's end, in words; it opens the reason box (a Decline tells whoever asked).
     !link && canAct && canAnswer && r.layer === "current" && !i.inTerminal && !promptPick ? html`<button class="or-act nd-withdraw" type="button" data-more=${keyOf(i)} aria-expanded="false">Decline</button>` : nothing}</div>${
@@ -932,7 +932,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         // "Not linked" only beside a named workstream (or while chosen): alone, on a fresh team, it groups nothing.
         d.none && (busy.length || r.stream === "none") ? ws("none", NWORDS.notLinked, d.none) : nothing}${
         quiet ? html`<p class="v2-none nd-quiet">${NWORDS.quiet(quiet)}</p>` : nothing}${
-        ctx.lead ? html`<a class="nd-newws" href=${ctx.href({ agent: ctx.lead })}>+ New workstream: ask ${String(ctx.lead).split("@")[0]}…</a>` : nothing}</nav></div>`, root);
+        ctx.lead ? html`<a class="nd-newws" href=${ctx.href({ agent: ctx.lead })}>+ New workstream: ask ${seatWords(ctx.lead)}…</a>` : nothing}</nav></div>`, root);
     };
     draw();
   },
@@ -1755,7 +1755,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         notes.set("declined:last", { key: ds.withdraw, title: find(ds.withdraw)?.title ?? "", layer: r.layer, at: Date.now(), words: NWORDS.declining }); draw();
         const res = await writeApi("/api/places/needs/layer", { method: "POST", body: { id: find(ds.withdraw)?.id ?? ds.withdraw, layer: "withdrawn", reason, viewKey: viewOf(find(ds.withdraw)), ...(find(ds.withdraw)?.machine ? { machine: find(ds.withdraw).machine } : {}) } }); if (res.ok === false) { notes.delete("declined:last"); notes.set(ds.withdraw, { outcome: "refused", why: res.why }); } else { const it = find(ds.withdraw), f = it?.from;
         notes.set("declined:last", { key: ds.withdraw, title: it?.title ?? "", layer: r.layer, at: Date.now(),
-          words: res.tell?.told === false ? String(res.tell.why ?? "") : WITHDRAW.told(nameIn(f, pageNamed, f?.kind === "agent" ? f.name ?? whoWords(f) : whoWords(f))) }); } await moved(t, ds.withdraw, res); return; }
+          words: res.tell?.told === false ? String(res.tell.why ?? "") : WITHDRAW.told(nameIn(f, pageNamed, f?.kind === "agent" ? agentName(f) : whoWords(f))) }); } await moved(t, ds.withdraw, res); return; }
       if (ds.tstart) {
         const id = ds.tstart;
         if (ctx.has && !ctx.has("network")) {   // no network module: only where the conversation can actually be read
