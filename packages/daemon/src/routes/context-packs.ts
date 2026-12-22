@@ -381,8 +381,6 @@ export function contextPacksRoutes(): Hono {
     }
     const requestedRuntime = c.req.query("runtime");
     const runtime = requestedRuntime === "claude-code" ? "claude" : requestedRuntime;
-    if (runtime === "claude" && loadCommunityHarnessPreset(runtime).ok)
-      return c.json({ error: "invalid_runtime", message: 'Community harness "claude" collides with the reserved context profile alias "claude"; rename the preset.' }, 400);
     if (!isContextProfileRuntime(runtime) || (runtime !== "claude" && !BUILT_IN_RUNTIMES.has(runtime) && !loadCommunityHarnessPreset(runtime).ok)) {
       return c.json({ error: "invalid_runtime", message: `Unknown context profile runtime '${requestedRuntime ?? "(missing)"}'; use a built-in runtime or a registered community harness.` }, 400);
     }
@@ -435,6 +433,8 @@ export function contextPacksRoutes(): Hono {
     const contextAtoms: Partial<Record<"project" | "mission" | "seat" | "slice", ContextPackAtom[]>> = {};
     const workMeta = new Map<string, { altitude: "project" | "mission" | "seat" | "slice"; source: "default" | "manifest" }>();
     const warnings: string[] = [];
+    if (runtime === "claude" && loadCommunityHarnessPreset(runtime).ok)
+      warnings.push('Community harness "claude" collides with the reserved context profile alias "claude"; composing built-in Claude content. Rename the preset to select it as a community runtime.');
     const SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
     const rig = c.req.query("rig");
     const seat = c.req.query("seat");

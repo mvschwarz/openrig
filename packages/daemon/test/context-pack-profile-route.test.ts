@@ -149,14 +149,19 @@ profiles:
       expect(await res.json()).toMatchObject({ runtime, pieces: [{ atomId: "atom-0" }, { atomId: runtime === "claude" ? "atom-1" : "atom-2" }] });
     });
 
-    it.each(["claude", "claude-code"])("names a registered claude preset's collision with profile selector %s", async runtime => {
+    it.each([
+      { runtime: "claude", situation: "fresh" }, { runtime: "claude-code", situation: "fresh" },
+      { runtime: "claude", situation: "post-compaction" }, { runtime: "claude-code", situation: "post-compaction" },
+    ])("warns about a claude preset collision while preserving built-in $runtime $situation context", async ({ runtime, situation }) => {
       const presets = join(tmp, "home", "community-harnesses");
       mkdirSync(presets, { recursive: true });
       writeFileSync(join(presets, "claude.yaml"), "format: 1\nname: claude\ncommand: example\nmaintainer: example\n");
       expect(loadCommunityHarnessPreset("claude").ok).toBe(true);
-      const res = await app.request(url(`situation=fresh&runtime=${runtime}`));
-      expect(res.status).toBe(400);
-      expect(await res.json()).toMatchObject({ error: "invalid_runtime", message: expect.stringMatching(/claude.*collid.*alias/i) });
+      const res = await app.request(url(`situation=${situation}&runtime=${runtime}&rig=r1&seat=s1`));
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ runtime: "claude", pieces: [{ atomId: situation === "fresh" ? "welcome" : "recap" }],
+        warnings: expect.arrayContaining([expect.stringMatching(/claude.*collid.*alias.*built-in/i)]),
+      });
     });
 
     it.each(["missing", "invalid"])("names a runtime with a %s registration as unknown, without composing Claude", async mode => {
