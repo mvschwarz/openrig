@@ -141,9 +141,12 @@ test("a cut-short read: stalled named only when the claimed list was read whole"
 });
 
 
-test("a Work page waits for the shared stuck read no longer than its own read: a slow read is a failed one for that page, and the next uses it", async () => {
+test("a Work page waits for the shared stuck read no longer than its own read: a slow read is a failed one for that page, and the next uses it", async (t) => {
   const { sharedStuck, WORK_STUCK_WAIT_MS } = await import("../server/places/work.mjs");
   assert.equal(WORK_STUCK_WAIT_MS, 15_000);
+  // The wait's timer is unref'd (it never holds a server open), and the slow read never settles here, so the test holds the loop itself.
+  const alive = setInterval(() => {}, 1000);
+  t.after(() => clearInterval(alive));
   let settle = /** @type {any} */ (null);
   const slow = new Promise((res) => { settle = res; });
   const t0 = Date.now();
