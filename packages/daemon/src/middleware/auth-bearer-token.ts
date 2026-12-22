@@ -68,6 +68,22 @@ export interface AuthBearerTokenOpts {
   diagnosticContext?: "terminal";
 }
 
+/** The one bearer check: whether an Authorization header value carries the expected token.
+ *  A null expected token authorizes (nothing is configured). The middleware below enforces this
+ *  result with a 401; callers that must not reject read it advisedly instead. */
+export type BearerTokenCheck =
+  | { authorized: true }
+  | { authorized: false; reason: "missing_header" | "not_bearer_scheme" | "token_mismatch" };
+
+export function checkBearerToken(headerValue: string | undefined, expectedToken: string | null): BearerTokenCheck {
+  if (expectedToken === null) return { authorized: true };
+  if (headerValue === undefined) return { authorized: false, reason: "missing_header" };
+  const match = /^Bearer\s+(.+)$/i.exec(headerValue);
+  if (!match) return { authorized: false, reason: "not_bearer_scheme" };
+  if (!constantTimeEqual(match[1]!.trim(), expectedToken)) return { authorized: false, reason: "token_mismatch" };
+  return { authorized: true };
+}
+
 /**
  * Hono middleware that enforces bearer-token auth on the routes it
  * is mounted on. Returns 401 with a three-part error body for missing
@@ -81,26 +97,15 @@ export function authBearerTokenMiddleware(
   opts: AuthBearerTokenOpts,
 ): MiddlewareHandler {
   const { expectedToken, diagnosticContext } = opts;
+  const bodyFor = {
+    missing_header: "missing Authorization header",
+    not_bearer_scheme: "Authorization header must be 'Bearer <token>'",
+    token_mismatch: "bearer token does not match",
+  } as const;
   return async (c, next) => {
-    if (expectedToken === null) {
-      // No token configured for this check. Pass through.
-      await next();
-      return;
-    }
-    const header = c.req.header("Authorization") ?? c.req.header("authorization");
-    if (!header) {
-      return c.json(unauthorizedBody("missing Authorization header", diagnosticContext), 401);
-    }
-    const match = /^Bearer\s+(.+)$/i.exec(header);
-    if (!match) {
-      return c.json(
-        unauthorizedBody("Authorization header must be 'Bearer <token>'", diagnosticContext),
-        401,
-      );
-    }
-    const provided = match[1]!.trim();
-    if (!constantTimeEqual(provided, expectedToken)) {
-      return c.json(unauthorizedBody("bearer token does not match", diagnosticContext), 401);
+    const check = checkBearerToken(c.req.header("Authorization") ?? c.req.header("authorization"), expectedToken);
+    if (!check.authorized) {
+      return c.json(unauthorizedBody(bodyFor[check.reason], diagnosticContext), 401);
     }
     await next();
   };

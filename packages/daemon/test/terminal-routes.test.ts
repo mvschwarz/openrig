@@ -32,6 +32,7 @@ function okResult(view: string): OpenViewResult {
 function makeApp(opts: {
   service?: unknown;
   openImpl?: (req: OpenReq) => OpenViewResult;
+  terminalBearerToken?: string | null;
 } = {}) {
   const openCalls: OpenReq[] = [];
   const service =
@@ -48,6 +49,7 @@ function makeApp(opts: {
   const app = new Hono();
   app.use("*", async (c, next) => {
     (c.set.bind(c) as (k: string, v: unknown) => void)("terminalService", service);
+    (c.set.bind(c) as (k: string, v: unknown) => void)("terminalBearerToken", opts.terminalBearerToken ?? null);
     await next();
   });
   app.route("/api/terminal", terminalRoutes());
@@ -124,6 +126,46 @@ describe("GET /api/terminal/views + /status", () => {
     const res = await app.request("/api/terminal/status?provider=cmux");
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({ providers: [{ name: "cmux" }] });
+  });
+});
+
+describe("GET /api/terminal/status — the seat pin report's bearer boundary", () => {
+  const pinReport = {
+    providers: [{ name: "herdr", status: { provider: "herdr", available: true, capabilities: {} }, liveness: { alive: true } }],
+    pins: [{ session: "seat@rig", window: "@1", pin: { width: 100, height: 29 }, tile: { width: 100, height: 29 }, tiles: { writable: 1, readOnly: 0 }, focusFitted: false, state: "in-sync" }],
+    handFixed: 0,
+  };
+  const pinService = { status: async () => ({ ...pinReport }) };
+
+  it("with no bearer configured, the report rides the route's Host check as before", async () => {
+    const { app } = makeApp({ service: pinService });
+    const res = await app.request("/api/terminal/status");
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual(pinReport);
+  });
+
+  it("with a bearer configured, a valid bearer (any header case) keeps the report", async () => {
+    const { app } = makeApp({ service: pinService, terminalBearerToken: "secret" });
+    const upper = await app.request("/api/terminal/status", { headers: { Authorization: "Bearer secret" } });
+    expect(upper.status).toBe(200);
+    expect(await upper.json()).toEqual(pinReport);
+    const lower = await app.request("/api/terminal/status", { headers: { authorization: "Bearer secret" } });
+    expect(lower.status).toBe(200);
+    expect(await lower.json()).toEqual(pinReport);
+  });
+
+  it("with a bearer configured and none sent, the report is omitted with the reason, liveness kept", async () => {
+    const { app } = makeApp({ service: pinService, terminalBearerToken: "secret" });
+    const res = await app.request("/api/terminal/status");
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ providers: pinReport.providers, pinsOmitted: "terminal_bearer_required" });
+  });
+
+  it("with a bearer configured and a wrong one sent, the same as none", async () => {
+    const { app } = makeApp({ service: pinService, terminalBearerToken: "secret" });
+    const res = await app.request("/api/terminal/status", { headers: { Authorization: "Bearer wrong" } });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ providers: pinReport.providers, pinsOmitted: "terminal_bearer_required" });
   });
 });
 

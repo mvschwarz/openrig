@@ -1,4 +1,4 @@
-import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
+import { authBearerTokenMiddleware, checkBearerToken } from "../middleware/auth-bearer-token.js";
 // OPR.0.4.6.02 C3 — the terminal-provider-ride daemon routes.
 //
 // ONE canonical, NON-rig-scoped composer for EVERY view kind (arch R1 / guard
@@ -208,7 +208,16 @@ export function terminalRoutes(opts?: { bearerToken?: string | null }): Hono {
     const target = readHerdrAppQuery(c.req.query("appHome"));
     if ("error" in target) return c.json({ code: "body_invalid", error: target.error }, 400);
     const result = await svc.status(provider, session, "herdrApp" in target ? target.herdrApp : undefined);
-    return c.json(result, result.code ? statusForOpen(false, result.code) : 200);
+    const status = result.code ? statusForOpen(false, result.code) : 200;
+    // The pin report describes seat windows, so once an operator configured a terminal bearer it
+    // needs that bearer; with none configured, the route's Host check remains the trust boundary.
+    // Liveness is never withheld: a reader can tell this apart from "no drift" by the reason.
+    if (result.pins !== undefined
+      && !checkBearerToken(c.req.header("Authorization") ?? c.req.header("authorization"), (c.get("terminalBearerToken" as never) as string | null | undefined) ?? null).authorized) {
+      const { pins: _pins, handFixed: _handFixed, ...rest } = result;
+      return c.json({ ...rest, pinsOmitted: "terminal_bearer_required" }, status);
+    }
+    return c.json(result, status);
   });
 
   return app;

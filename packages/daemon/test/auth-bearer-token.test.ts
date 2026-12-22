@@ -4,6 +4,7 @@ import {
   AuthBearerTokenStartupError,
   assertBindAuthInvariant,
   authBearerTokenMiddleware,
+  checkBearerToken,
   constantTimeEqual,
   isLoopbackBind,
   isTailscaleBind,
@@ -17,6 +18,30 @@ import dns from "node:dns";
 describe("auth-bearer-token middleware (PL-005 Phase B)", () => {
   it("constantTimeEqual returns true for equal strings", () => {
     expect(constantTimeEqual("abc", "abc")).toBe(true);
+  });
+
+  describe("checkBearerToken (the one check, before the middleware enforces it)", () => {
+    it("a null expected token authorizes anything (nothing is configured)", () => {
+      expect(checkBearerToken(undefined, null)).toEqual({ authorized: true });
+      expect(checkBearerToken("Bearer anything", null)).toEqual({ authorized: true });
+    });
+
+    it("a missing header is not authorized", () => {
+      expect(checkBearerToken(undefined, "secret")).toEqual({ authorized: false, reason: "missing_header" });
+    });
+
+    it("a non-Bearer scheme is not authorized", () => {
+      expect(checkBearerToken("Basic dXNlcjpwYXNz", "secret")).toEqual({ authorized: false, reason: "not_bearer_scheme" });
+    });
+
+    it("a wrong token is not authorized", () => {
+      expect(checkBearerToken("Bearer wrong", "secret")).toEqual({ authorized: false, reason: "token_mismatch" });
+    });
+
+    it("the right token is authorized, with surrounding whitespace tolerated", () => {
+      expect(checkBearerToken("Bearer secret", "secret")).toEqual({ authorized: true });
+      expect(checkBearerToken("Bearer   secret  ", "secret")).toEqual({ authorized: true });
+    });
   });
 
   it("constantTimeEqual returns false for different strings (same length)", () => {

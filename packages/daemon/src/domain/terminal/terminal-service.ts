@@ -1243,7 +1243,9 @@ export class TerminalService {
       }
       return { name, status: await p.status(), liveness: await p.liveness() };
     }));
-    const seatPins = await this.readSeatPins();
+    // A provider-filtered call narrows the provider reports, so it narrows the pin report too;
+    // pins carry no provider to filter by, so a filtered call omits them (the doctor path is unfiltered).
+    const seatPins = providerName === undefined ? await this.readSeatPins() : null;
     return { providers, following: this.following?.list() ?? [], ...(tmux ? { tmux } : {}), ...(seatPins ? { pins: seatPins.pins, handFixed: seatPins.handFixed } : {}) };
   }
 

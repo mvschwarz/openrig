@@ -81,7 +81,7 @@ function readSeat(seat: ReturnType<typeof seatOn>) {
   return { ...window, tiles: seatTiles(clients, window.statusLines) };
 }
 
-const statusOf = async (seats: ReturnType<typeof seatOn>[], opts?: { countCalls?: Map<string, number>; extraRows?: BulkSeatRow[]; failingInventory?: boolean }) => {
+const statusService = (seats: ReturnType<typeof seatOn>[], opts?: { countCalls?: Map<string, number>; extraRows?: BulkSeatRow[]; failingInventory?: boolean }) => {
   const rows: BulkSeatRow[] = seats.map((seat) => ({ canonicalSessionName: seat.session, attachmentType: "tmux", tmuxSession: seat.session }));
   const svc = new TerminalService({
     resolveProvider: () => null, viewsStore: { get: () => null, list: () => [] },
@@ -93,11 +93,14 @@ const statusOf = async (seats: ReturnType<typeof seatOn>[], opts?: { countCalls?
       return Promise.resolve(tmux(seats[0]!.socket, args));
     },
   } as unknown as TerminalServiceDeps);
-  return svc.status() as Promise<{
+  return svc;
+};
+
+const statusOf = async (seats: ReturnType<typeof seatOn>[], opts?: { countCalls?: Map<string, number>; extraRows?: BulkSeatRow[]; failingInventory?: boolean }) =>
+  statusService(seats, opts).status() as Promise<{
     pins?: Array<{ session: string; state: string; pin: { width: number; height: number }; tile: { width: number; height: number } | null; tiles: { writable: number; readOnly: number } }>;
     handFixed?: number;
   }>;
-};
 
 const comparableSizes = (read: ReturnType<typeof readSeat>) =>
   read.tiles.filter((tile) => tile.comparable && tile.size !== null).map((tile) => tile.size!);
@@ -334,6 +337,23 @@ describe("reading a seat's pin back, strictly read-only", () => {
     const status = await statusOf([seat], { failingInventory: true });
     expect(status.pins).toBeUndefined();
     expect(status.handFixed).toBeUndefined();
+  });
+
+  it("a provider-filtered call omits the pin report; the unfiltered doctor path keeps it", async () => {
+    const seat = seatOn("pfilter", "seat@rig", []);
+    const tile = tileOn(seat);
+    expect(await awaitClients(seat)).toBe(1);
+    expect(await eventually(() => seat.option(SEAT_PIN_WIDTH_OPTION), "100")).toBe("100");
+    const svc = statusService([seat]);
+    const filtered = await svc.status("herdr");
+    expect(filtered.pins).toBeUndefined();
+    expect(filtered.handFixed).toBeUndefined();
+    const unfiltered = await svc.status();
+    expect(unfiltered.pins).toEqual([{
+      session: seat.session, window: "@1", state: "in-sync", pin: { width: 100, height: 29 },
+      tile: { width: 100, height: 29 }, tiles: { writable: 1, readOnly: 0 }, focusFitted: false,
+    }]);
+    tile.close();
   });
 
   it("status carries the pins array for a pinned seat and nothing for an unmanaged one", async () => {
