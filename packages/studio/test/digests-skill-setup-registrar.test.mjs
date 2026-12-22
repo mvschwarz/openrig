@@ -68,6 +68,19 @@ test("setup without a registrar keeps the registering person's identity", t => {
   assert.equal(f.jobs()[0].registeredBySession, lead);
 });
 
+test("setup --workstream keeps an existing journal reminder for that workstream and lead, never doubled", t => {
+  const journal = (jobId, o = {}) => ({ jobId, policy: "periodic-reminder", state: "active", targetSession: lead,
+    registeredBySession: "openrig-studio", specYaml: 'message: "node /s/digests.mjs draft journal payments --config /c.json"', ...o });
+  const f = fixture(t, [journal("studio-journal"), journal("other-ws", { specYaml: 'message: "node /s/digests.mjs draft journal payments-2"' }),
+    journal("other-lead", { targetSession: "x@yard" }), journal("stopped", { state: "stopped" })]);
+  const out = f.setup("--workstream", "payments", "--lead", lead);
+  assert.match(out, /already exists \(studio-journal\); nothing registered/);
+  assert.equal(f.jobs().length, 4, "nothing registered beside Studio's reminder");
+  f.setup("--workstream", "payments-3", "--lead", lead);
+  f.setup("--workstream", "payments-3", "--lead", lead);
+  assert.equal(f.jobs().filter(j => j.specYaml.includes("draft journal payments-3")).length, 1, "a rerun keeps the reminder it registered");
+});
+
 test("stopped handover duties are replaced once; a live duty and its registrar survive reruns and a zone change", t => {
   const stopped = (jobId, command) => ({ jobId, policy: "periodic-reminder", state: "stopped",
     targetSession: lead, registeredBySession: lead, registeredByGeneration: "old-generation",

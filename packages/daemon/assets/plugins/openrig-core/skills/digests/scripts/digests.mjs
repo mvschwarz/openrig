@@ -564,6 +564,23 @@ export function podReminders(run, { pod, lead, rig = null, host = null }) {
   return out;
 }
 
+/** Matches a spec whose reminder names this workstream's journal (`draft journal <id>`, never a longer id). */
+const journalSpec = (/** @type {string} */ workstream) => new RegExp(`digests\\.mjs draft journal ${String(workstream).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w.-])`);
+
+/** A workstream's active journal reminders for its lead: [jobIds], or null when the watchdog list can't be read (then nothing is registered). */
+export function journalReminders(run, { workstream, lead }) {
+  let jobs; try { const d = run(["watchdog", "list", "--json", "--full"]); jobs = Array.isArray(d) ? d : (d?.jobs ?? d?.items ?? null); } catch { return null; }
+  if (!Array.isArray(jobs)) return null;
+  const re = journalSpec(workstream), out = [];
+  for (const j of jobs) {
+    if (j?.policy !== "periodic-reminder" || j?.targetSession !== lead || j?.state !== "active") continue;
+    let spec = typeof j.specYaml === "string" ? j.specYaml : null;
+    if (spec === null) { try { const sj = run(["watchdog", "show", String(j.jobId), "--json"]); spec = String((sj?.job ?? sj)?.specYaml ?? ""); } catch { return null; } }
+    if (re.test(spec)) out.push(j.jobId);
+  }
+  return out;
+}
+
 /** The teams that write a daily post: those named by an active post reminder (`draft post --pod <pod>`, with --rig and --host for another
  *  rig's team), whoever it reminds, in a stable order: [{ pod, rig, host }]. null when the reminders can't be read. Pods with seats but no
  *  post reminder (housekeeping, say) aren't teams here. */
@@ -805,7 +822,7 @@ export const journalDue = (/** @type {string} */ tz, now = Date.now()) => second
 export function settleJournal({ run, update, workstream, lead, tz, now = Date.now() }) {
   let jobs; try { const d = run(["watchdog", "list", "--json", "--full"]); jobs = Array.isArray(d) ? d : (d?.jobs ?? d?.items ?? null); } catch { return []; }
   if (!Array.isArray(jobs)) return [];
-  const re = new RegExp(`digests\\.mjs draft journal ${String(workstream).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w.-])`);
+  const re = journalSpec(workstream);
   const due = now + journalDue(tz, now) * 1000, changed = [];
   for (const j of jobs) {
     if (j?.policy !== "periodic-reminder" || j?.state !== "active" || j?.targetSession !== lead || !re.test(String(j.specYaml ?? ""))) continue;
@@ -1088,7 +1105,7 @@ async function main(argv) {
     if (host && !(rig && flags.pod && flags.lead)) { console.error("digests: with --host, name the team and its writer here: --rig <rig> --pod <pod> --lead <seat>"); process.exit(2); }
     // A whole rig has no lead of its own: its writer is always named, never the first seat of its first pod.
     if (flags.pod === WHOLE_RIG && !(rig && flags.lead)) { console.error("digests: --pod @rig is a whole rig: name it and its writer here: --rig <rig> --lead <seat>"); process.exit(2); }
-    let team = null;
+    let team = null, journalLead = null;
     if (flags.pod) {
       const p = podSeats(runOn(rigRun, host), flags.pod, rig);
       const lead = flags.lead || leadOf(p);
@@ -1105,6 +1122,7 @@ async function main(argv) {
       if (!lead) { console.error(`digests: no lead for ${flags.workstream} in Studio's workstreams; name the workstream's lead with --lead`); process.exit(1); }
       // First due at the next journal time (06:00) in the owner's zone (JOURNAL_AT); draft journal keeps it there after each firing.
       const tz = zoneOf(flags, configOf(where.config));
+      journalLead = lead;
       r = reminder({ kind: "journal", name: flags.workstream, lead, me: registeredBy, specDir, config: flags.config ?? null, interval: journalDue(tz) });
       say(`Workstream ${flags.workstream}: ${lead} writes its journal every morning at ${hhmm(JOURNAL_AT)} ${zoneWords(tz)}, from the posts since its last journal, before the ${hhmm(FRONT_AT)} front page.`);
     } else if (flags["front-page"]) {
@@ -1130,6 +1148,12 @@ async function main(argv) {
       if (have.post.length) say(`A daily post reminder for ${teamWords(team ?? { pod: p.pod })} already exists (${have.post.join(", ")}); nothing registered.`);
       else { fs.mkdirSync(specDir, { recursive: true }); fs.writeFileSync(r.spec, r.yaml); say(execFileSync(RIG, r.args, { encoding: "utf8", env: registrationEnv })); }
       for (const id of have.team) { execFileSync(RIG, ["watchdog", "stop", String(id)], { encoding: "utf8" }); say(`Stopped the reminder from before the Press: ${id}.`); }
+    } else if (flags.register && journalLead) {
+      // One journal reminder per workstream and lead: one Studio (or an earlier setup) registered is kept.
+      const have = journalReminders(rigRun, { workstream: flags.workstream, lead: journalLead });
+      if (!have) { console.error("digests: the watchdog list couldn't be read, so nothing was registered (a second reminder would ask for two journals a day)."); process.exit(1); }
+      if (have.length) say(`A journal reminder for ${flags.workstream} already exists (${have.join(", ")}); nothing registered.`);
+      else { fs.mkdirSync(specDir, { recursive: true }); fs.writeFileSync(r.spec, r.yaml); say(execFileSync(RIG, r.args, { encoding: "utf8", env: registrationEnv })); }
     } else if (flags.register) { fs.mkdirSync(specDir, { recursive: true }); fs.writeFileSync(r.spec, r.yaml); say(execFileSync(RIG, r.args, { encoding: "utf8", env: registrationEnv })); }
     return;
   }
