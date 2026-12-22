@@ -3500,11 +3500,25 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
     // with its reason — the sweep cleans up after itself, no human unwind.
     const openFindings = deps.db
       .prepare(
-        `SELECT qitem_id, tags FROM queue_items
+        `SELECT qitem_id, tags, ts_created FROM queue_items
           WHERE state IN ('pending', 'in-progress', 'blocked')
             AND tags LIKE ?`,
       )
-      .all(`%"${STUCK_SWEEP_FINDING_TAG}"%`) as Array<{ qitem_id: string; tags: string }>;
+      .all(`%"${STUCK_SWEEP_FINDING_TAG}"%`) as Array<{ qitem_id: string; tags: string; ts_created: string }>;
+    // #5218: whether a claimed row is still unmoved since a stall finding about it opened: still claimed, with no
+    // meaningful transition (a note included) after the finding's first one, and no heartbeat after it opened. Only the
+    // row's own evidence counts. Transition ids order the two exactly; a clock can give both one millisecond.
+    const claimUnmovedSince = (qitemId: string, findingId: string, since: string): boolean => {
+      const row = deps.queueRepo.getById(qitemId, { waiting: false });
+      if (!row || isSweepExempt(row) || (row.state !== "pending" && row.state !== "in-progress") || !row.claimedAt) return false;
+      const moved = lastMeaningfulTransition(deps.db, qitemId);
+      let opened: number | null = null;
+      try {
+        opened = (deps.db.prepare("SELECT MIN(transition_id) AS id FROM queue_transitions WHERE qitem_id = ?").get(findingId) as { id: number | null } | undefined)?.id ?? null;
+      } catch { /* no transition log: the times decide */ }
+      if (moved && ((opened !== null && moved.id > opened) || evidenceIsNewer(moved.at, since))) return false;
+      return !evidenceIsNewer(row.lastHeartbeat ?? "", since);
+    };
     for (const f of openFindings) {
       if (dueToYield()) await yieldLoop();
       let tags: string[] = [];
@@ -3533,6 +3547,10 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       // answered permission wait isn't counted) is not resolved: the grace stops new detection, and an open stall recovery
       // stays open, so the ceiling's expiry stays actionable.
       if (kind === "stalled-after-claim" && stuckId && deps.queueRepo.getById(stuckId, { waiting: false })?.pickup?.grace) continue;
+      // #5218: nor is a claim that reads working while its row hasn't moved. A working read only pauses detection, up to
+      // the activity ceiling; closing on it left a closed recovery holding custody of a row that never moved, so no
+      // finding opened again. Open, the recovery goes to the owner's parent route on the next pass the row reads stalled.
+      if (kind === "stalled-after-claim" && stuckId && claimUnmovedSince(stuckId, f.qitem_id, f.ts_created)) continue;
       let resolution = "no longer detected";
       if (stuckId && (kind === "undelivered-wake" || kind === "undelivered-human-notice" || kind === "unclaimed-obligation")) {
         const evidence = deliveryResolutionEvidence(deps, kind, stuckId, now);

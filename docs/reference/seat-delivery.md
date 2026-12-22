@@ -650,7 +650,9 @@ An owner with open obligations whose activity is unknown is also eligible; the r
 activity was unknown. `rig parked` still reports that uncertainty. Unknown activity gets no waiting-state grace.
 For a positively idle seat, its first reminder waits until the waiting state has been unchanged for 5 minutes, then goes
 on the next watchdog tick, so a seat that just handed work off or asked a person isn't interrupted; a seat still holding the work after
-that is reminded as before. A seat at an approval or question prompt gets no grace, so the prompt-blocked alert isn't delayed.
+that is reminded as before. The grace holds a reminder back for at most 15 minutes from the first tick that skipped the seat for it,
+however often the waiting state changes meanwhile (a pane that keeps redrawing can restart it every few minutes); a seat that goes
+5 minutes without such a skip starts a new grace. A seat at an approval or question prompt gets no grace, so the prompt-blocked alert isn't delayed.
 A recorded success to the same known occupant waits for a change in its obligations, and then for that owner's
 minimum interval: one hour by default, counted from the reminder that was typed and submitted (an attempt that may or
 may not have been sent, a failed one and a refused one start nothing), and tied to the agent running as the owner, so a

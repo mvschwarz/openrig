@@ -122,6 +122,27 @@ export const PARKED_OWNER_EVALUATE_SITE = "parked_owner.evaluate";
 /** A seat that just handed work off or asked a person has only started waiting (#1933): its first reminder waits
  *  until its arbitrated waiting state has been unchanged this long. A seat at a prompt gets no grace. */
 export const PARKED_OWNER_IDLE_GRACE_MS = 5 * 60_000;
+/** #5218: the waiting grace's ceiling. The grace runs from the seat's last arbitrated change, which a redrawing pane or a
+ *  flapping rung can restart every few minutes, so on its own it could hold a reminder back indefinitely. Counted from the
+ *  first recorded waiting-grace skip of the seat's current run of them, it can't slide. */
+export const PARKED_OWNER_WAITING_GRACE_CEILING_MS = 3 * PARKED_OWNER_IDLE_GRACE_MS;
+
+/** When the seat's current run of recorded waiting-grace skips began, from the job's history (newest first), or null when
+ *  there is none. A run breaks where the seat went one grace without such a skip: it worked, or nothing was deferred. */
+export function waitingGraceRunStart(recent: readonly WatchdogHistoryEntry[], seat: string, nowMs: number): number | null {
+  let start: number | null = null;
+  let after = nowMs;
+  for (const e of recent) {
+    const skipped = e.evaluationNotes?.["skippedSeats"];
+    if (!Array.isArray(skipped) || !skipped.some((s) => s?.seat === seat && s?.why === "waiting-grace")) continue;
+    const at = Date.parse(e.evaluatedAt);
+    if (!Number.isFinite(at)) continue;
+    if (after - at > PARKED_OWNER_IDLE_GRACE_MS) break;
+    start = at;
+    after = at;
+  }
+  return start;
+}
 /** How long a delivered reminder's rows may stay pending and unclaimed, with the seat idle and nothing changed, before
  *  someone who can act is told. */
 export const PARKED_OWNER_ESCALATE_AFTER_MS = 15 * 60_000;
@@ -531,9 +552,14 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
             // how long its waiting state has been unchanged; with no start known, the reminder goes as before. A seat at a
             // prompt gets no grace: this attempt's refusal is what alerts whoever can clear the prompt.
             // Unknown activity does not establish a recent idle handoff, so it gets no waiting-state grace.
+            // #5218: and only once: past the ceiling from the first skip of its current run, the reminder goes however
+            // recently the waiting state last changed.
             const waitingSince = seat.activity.since ? Date.parse(seat.activity.since) : Number.NaN;
+            const nowMs = deps.now?.() ?? Date.now();
+            const runStart = waitingGraceRunStart(recent, seat.sessionName, nowMs);
             if (seat.parked === true && seat.activity.needsInput.count === 0 && Number.isFinite(waitingSince)
-              && (deps.now?.() ?? Date.now()) - waitingSince < PARKED_OWNER_IDLE_GRACE_MS) {
+              && nowMs - waitingSince < PARKED_OWNER_IDLE_GRACE_MS
+              && (runStart === null || nowMs - runStart < PARKED_OWNER_WAITING_GRACE_CEILING_MS)) {
               skipped.push({ seat: seat.sessionName, why: "waiting-grace" });
               return undefined;
             }

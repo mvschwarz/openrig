@@ -916,6 +916,52 @@ describe("#1933: the first reminder waits a grace after the seat starts waiting"
     expect((await evaluate(atPrompt)).action).toBe("send");
   });
 
+  describe("#5218: the grace can't slide: a run of waiting-grace skips ends at a ceiling", () => {
+    const CEILING_MS = 3 * GRACE_MS;
+    // The job's own recorded skips of the seat, every 2 min (the job's interval), newest first, as listForJob reads them.
+    const skips = (fromMs: number, toMs: number, seat = SEAT): WatchdogHistoryEntry[] => {
+      const out: WatchdogHistoryEntry[] = [];
+      for (let ago = toMs; ago <= fromMs; ago += 2 * 60_000) {
+        out.push({ historyId: ulid(NOW - ago), jobId: "job-1", evaluatedAt: new Date(NOW - ago).toISOString(), outcome: "skipped",
+          skipReason: "all-parked-owners-deferred", deliveryTargetSession: null, deliveryStatus: null, deliveryMessage: null,
+          evaluationNotes: { skippedSeats: [{ seat, why: "waiting-grace" }] } });
+      }
+      return out;
+    };
+    const withHistory = (seat: ParkedSeatDiagnosisView, history: WatchdogHistoryEntry[]) =>
+      makeParkedOwnerConsumerPolicy({ ...makeDeps([seat], new RowStore(), history), now: () => NOW } as ParkedOwnerConsumerDeps).evaluate(makeJob());
+
+    it("a seat whose waiting state keeps restarting is reminded once its run of skips passes the ceiling", async () => {
+      // Its state last changed 1 min ago, as a redrawing pane makes it read every few minutes, but it has been skipped
+      // for the grace on every pass for 16 min.
+      const ev = await withHistory(waitingFor(60_000), skips(CEILING_MS + 60_000, 2 * 60_000));
+      expect(ev.action).toBe("send");
+      expect((ev as { target?: { session: string } }).target?.session).toBe(SEAT);
+    });
+
+    it("inside the ceiling the grace still holds", async () => {
+      const ev = await withHistory(waitingFor(60_000), skips(CEILING_MS - 3 * 60_000, 2 * 60_000));
+      expect((ev as { notes?: { skippedSeats?: unknown } }).notes?.skippedSeats).toEqual([{ seat: SEAT, why: "waiting-grace" }]);
+    });
+
+    it("a seat that worked for longer than a grace and then stopped gets its one grace again", async () => {
+      // An old run ended 20 min ago: no skip of it since, so its new wait starts a new run.
+      const ev = await withHistory(waitingFor(60_000), skips(60 * 60_000, 20 * 60_000));
+      expect((ev as { notes?: { skippedSeats?: unknown } }).notes?.skippedSeats).toEqual([{ seat: SEAT, why: "waiting-grace" }]);
+    });
+
+    it("another seat's skips don't count toward this seat's ceiling", async () => {
+      const ev = await withHistory(waitingFor(60_000), skips(CEILING_MS + 60_000, 2 * 60_000, "other-seat@rig"));
+      expect((ev as { notes?: { skippedSeats?: unknown } }).notes?.skippedSeats).toEqual([{ seat: SEAT, why: "waiting-grace" }]);
+    });
+
+    it("an unreadable history keeps the grace as before", async () => {
+      const ev = await makeParkedOwnerConsumerPolicy({ ...makeDeps([waitingFor(60_000)], new RowStore()), now: () => NOW,
+        history: { listForJob: () => { throw new Error("history unreadable"); }, countForJob: () => 0 } } as ParkedOwnerConsumerDeps).evaluate(makeJob());
+      expect((ev as { notes?: { skippedSeats?: unknown } }).notes?.skippedSeats).toEqual([{ seat: SEAT, why: "waiting-grace" }]);
+    });
+  });
+
   it("the grace reaches the consumer from the shipped diagnosis: the arbitrated state's last change is the start of the wait", async () => {
     const { diagnoseRigParked } = await import("../src/domain/parked-query.js");
     const seatState = (changedAt: string) => ({

@@ -117,6 +117,40 @@ describe("#331 stall findings reach a capable owner first", () => {
     expect(open(await findingsFor(row.qitemId))).toHaveLength(0);
   });
 
+  it("#5218: a working read doesn't retire the finding for an unmoved claim; unanswered, it moves once, and a note closes it", async () => {
+    const row = await stalledClaim();
+    await sweep();
+    const [finding] = open(await findingsFor(row.qitemId));
+    expect(finding).toMatchObject({ destinationSession: "worker@r" });
+    // A working read with no queue change (a redrawing pane, a short burst) isn't evidence the claimed work moved.
+    activity = { activity: "working", needsInput: { count: 0, reason: null } };
+    expect(repo.getById(row.qitemId)!.pickup).toEqual({ state: "working" });
+    const working = await sweep();
+    expect(working.findings).not.toContainEqual(expect.objectContaining({ findingQitemId: finding!.qitemId, action: "closed" }));
+    expect(repo.getById(finding!.qitemId)).toMatchObject({ state: "pending" });
+    // Idle again and unanswered past the bound: the same recovery moves once to the parent route; no second finding opens.
+    activity = { activity: "idle", needsInput: { count: 0, reason: null } };
+    ageFinding(finding!.qitemId, 31);
+    await sweep();
+    const [moved] = open(await findingsFor(row.qitemId));
+    expect(moved).toMatchObject({ destinationSession: "orch@r", handedOffFrom: finding!.qitemId });
+    expect(open(await findingsFor(row.qitemId))).toHaveLength(1);
+    // The owner's note on the row is the answer: the finding closes on the next pass.
+    await repo.update({ qitemId: row.qitemId, actorSession: "worker@r", transitionNote: "still on it" });
+    await sweep();
+    expect(open(await findingsFor(row.qitemId))).toHaveLength(0);
+  });
+
+  it("#5218: a heartbeat on the row after the finding opened also closes it on a working read", async () => {
+    const row = await stalledClaim();
+    await sweep();
+    const [finding] = open(await findingsFor(row.qitemId));
+    activity = { activity: "working", needsInput: { count: 0, reason: null } };
+    db.prepare("UPDATE queue_items SET last_heartbeat = ? WHERE qitem_id = ?").run(new Date(Date.now() + 1_000).toISOString(), row.qitemId);
+    await sweep();
+    expect(repo.getById(finding!.qitemId)).toMatchObject({ state: "done" });
+  });
+
   it("claiming a finding does not hide an unanswered task after the bound", async () => {
     const row = await stalledClaim();
     await sweep();
