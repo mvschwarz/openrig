@@ -3,6 +3,7 @@ import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
 import { startupRevision } from "../src/routes/startup.js";
 import { defaultProbeRuntimes } from "../src/domain/kernel-boot.js";
 import { SeatLifecycleService } from "../src/domain/seat-lifecycle-service.js";
+import { RestoreOrchestrator } from "../src/domain/restore-orchestrator.js";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -132,6 +133,118 @@ describe("startup consent and effect boundary", () => {
     expect(body.seats.map((entry: { observed: { state: string } }) => entry.observed.state)).toEqual(Array(9).fill("stopped"));
     expect(setup.tmuxAdapter.probeSession).toHaveBeenCalledTimes(9);
     expect(peak).toBe(4);
+  });
+  // After `rig seat stop` or `rig seat clean` (no binding row), the review looks for the seat where restore would launch it: the
+  // name its newest OpenRig-launched session ran under. An adopted newest session names nothing to keep, so it still derives.
+  it("looks for a seat with no binding under the name it last ran under; an adopted newest session still derives", async () => {
+    const { rig, node, session } = seat();
+    setup.sessionRegistry.updateStatus(session.id, "exited");
+    setup.sessionRegistry.clearBinding(node.id);
+    const chosen = setup.sessionRegistry.registerSession(node.id, "desk@selected");
+    setup.sessionRegistry.updateStatus(chosen.id, "exited");
+    const observed = async () => (await (await setup.app.request(`/api/startup/${rig.id}`)).json()).seats[0].observed;
+    expect(await observed()).toMatchObject({ state: "stopped", sessionName: "desk@selected" });
+    expect(setup.tmuxAdapter.probeSession).toHaveBeenLastCalledWith("desk@selected");
+    setup.sessionRegistry.registerClaimedSession(node.id, "found-terminal");
+    setup.sessionRegistry.clearBinding(node.id);
+    expect(await observed()).toMatchObject({ state: "stopped", sessionName: "r00-selected-operator_agent" });
+  });
+  // The fresh and continue actions find the seat by its own address in its current rig. A kept name can be any name the seat
+  // was given, another rig's spelling included, and the seat lookup reads a name by its rig.
+  it("starts a seat fresh by its own address, not by a kept name spelled for another rig", async () => {
+    const { rig, node, session } = seat();
+    setup.sessionRegistry.updateStatus(session.id, "exited");
+    setup.sessionRegistry.clearBinding(node.id);
+    const kept = setup.sessionRegistry.registerSession(node.id, "agent@previous");
+    setup.sessionRegistry.updateStatus(kept.id, "exited");
+    const other = setup.rigRepo.addNode(setup.rigRepo.createRig("previous").id, "agent", { runtime: "codex" });
+    let resolved: string | undefined;
+    vi.spyOn(SeatLifecycleService.prototype, "launchFresh").mockImplementation(async function (this: unknown, input: { seatRef: string }) {
+      resolved = (this as { resolveSeat(ref: string): { nodeId?: string } }).resolveSeat(input.seatRef).nodeId;
+      return { ok: false, code: "launch_unavailable", message: "Stopped here by the test." } as never;
+    });
+    expect((await post(rig.id, startupRevision(db, node))).status).toBe(409);
+    expect(resolved).toBe(node.id);
+    expect(resolved).not.toBe(other.id);
+  });
+  // A seat with no pod is found by its logical id at its rig (agent@selected). Its derived terminal name (r00-selected-agent)
+  // isn't a reference the lifecycle resolves to it: a reference with no rig matches only seats' latest session names.
+  describe("a seat with no pod is found by its logical id at its rig", () => {
+    function flatSeat(variant: "kept" | "taken") {
+      const rig = setup.rigRepo.createRig("selected");
+      const node = setup.rigRepo.addNode(rig.id, "agent", { runtime: "codex" });
+      if (variant === "kept") {
+        const kept = setup.sessionRegistry.registerSession(node.id, "r41-kept");
+        setup.sessionRegistry.updateStatus(kept.id, "exited");
+      } else {
+        const other = setup.rigRepo.addNode(setup.rigRepo.createRig("elsewhere").id, "worker", { runtime: "codex" });
+        setup.sessionRegistry.registerSession(other.id, "r00-selected-agent");
+      }
+      setup.tmuxAdapter.probeSession = vi.fn(async () => ({ state: "absent" as const }));
+      return { rig, node };
+    }
+    it.each([
+      ["fresh", "kept", "when it last ran under another name"],
+      ["fresh", "taken", "when another seat last ran under its derived terminal name"],
+      ["continue", "kept", "when it last ran under another name"],
+      ["continue", "taken", "when another seat last ran under its derived terminal name"],
+    ] as const)("%s, %s: %s", async (action, variant) => {
+      const { rig, node } = flatSeat(variant);
+      let resolved: string | null | undefined = null;
+      vi.spyOn(SeatLifecycleService.prototype, action === "fresh" ? "launchFresh" : "continueStartup").mockImplementation(async function (this: unknown, input: unknown) {
+        const ref = typeof input === "string" ? input : (input as { seatRef: string }).seatRef;
+        resolved = (this as { resolveSeat(ref: string): { nodeId?: string } }).resolveSeat(ref).nodeId;
+        return { ok: false, code: "launch_unavailable", message: "Stopped here by the test." } as never;
+      });
+      const response = await setup.app.request(`/api/startup/${rig.id}/agent`, { method: "POST",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action, revision: startupRevision(db, node) }) });
+      expect(response.status).toBe(409);
+      expect(resolved).toBe(node.id);
+    });
+  });
+  // Another seat may take a stopped seat's kept name. Its terminal is then that seat's: the review says so, the other seat's
+  // terminal is never probed for this one, and resume and continue start nothing there. A fresh start doesn't use the kept
+  // name: the lifecycle launches it under the seat's own address, so it goes on while that address has no terminal, and is
+  // refused while one is there. Red before: continue answered a generic "continuation unavailable", and fresh was refused.
+  it("reports a kept name another seat now runs under as a conflict; resume and continue start nothing, and fresh goes on at its own address", async () => {
+    const { rig, node, session } = seat();
+    setup.sessionRegistry.updateStatus(session.id, "exited");
+    setup.sessionRegistry.clearBinding(node.id);
+    const kept = setup.sessionRegistry.registerSession(node.id, "reader@selected");
+    setup.sessionRegistry.updateStatus(kept.id, "exited");
+    const taker = setup.rigRepo.addNode(rig.id, "other.agent", { runtime: "codex" });
+    const taken = setup.sessionRegistry.registerSession(taker.id, "reader@selected");
+    setup.sessionRegistry.updateStatus(taken.id, "running");
+    setup.sessionRegistry.updateBinding(taker.id, { tmuxSession: "reader@selected", tmuxPane: "%2" });
+    const seats = (await (await setup.app.request(`/api/startup/${rig.id}`)).json()).seats;
+    expect(seats.find((entry: { nodeId: string }) => entry.nodeId === node.id)).toMatchObject({ freshAllowed: true,
+      observed: { state: "address_conflict", sessionName: "reader@selected", freshFree: true,
+        detail: expect.stringMatching(/other-agent@selected now runs under reader@selected.*start this seat fresh under its own address operator-agent@selected/) } });
+    // The review observes the other seat too, at its own name; from here only this seat's actions probe.
+    vi.mocked(setup.tmuxAdapter.probeSession).mockClear();
+    const launch = vi.spyOn(SeatLifecycleService.prototype, "launchFresh")
+      .mockResolvedValue({ ok: false, code: "launch_unavailable", message: "Stopped here by the test." } as never);
+    const resumeContinuation = vi.spyOn(SeatLifecycleService.prototype, "continueStartup");
+    const restore = vi.spyOn(RestoreOrchestrator.prototype, "launchSingleNode");
+    for (const action of ["resume", "continue"]) {
+      const response = await post(rig.id, startupRevision(db, node), action);
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ ok: false, code: "address_conflict", message: expect.stringContaining("other-agent@selected") });
+    }
+    expect(resumeContinuation).not.toHaveBeenCalled();
+    expect(restore).not.toHaveBeenCalled();
+    await post(rig.id, startupRevision(db, node), "fresh");
+    expect(launch).toHaveBeenCalledWith(expect.objectContaining({ seatRef: "operator-agent@selected", fresh: true }));
+    expect(setup.tmuxAdapter.probeSession).not.toHaveBeenCalledWith("reader@selected");
+    // A terminal at its own address: fresh is refused, as for any present pane, and isn't offered.
+    vi.mocked(setup.tmuxAdapter.probeSession).mockImplementation(async (name: string) => ({ state: name === "operator-agent@selected" ? "present" : "absent" }) as never);
+    launch.mockClear();
+    const refused = await post(rig.id, startupRevision(db, node), "fresh");
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toMatchObject({ code: "address_conflict" });
+    expect(launch).not.toHaveBeenCalled();
+    const again = (await (await setup.app.request(`/api/startup/${rig.id}`)).json()).seats;
+    expect(again.find((entry: { nodeId: string }) => entry.nodeId === node.id)).toMatchObject({ freshAllowed: false, observed: { freshFree: false } });
   });
   describe("a seat whose pane command reads as a shell", () => {
     function shellPane(runtime: "claude-code" | "codex", proven: boolean) {

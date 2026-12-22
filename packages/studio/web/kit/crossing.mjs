@@ -7,17 +7,22 @@
 /** The agent page's sections that an address may name; anything else is left out (the page opens its default). */
 export const AGENT_SECTIONS = Object.freeze(["conv", "work", "about"]);
 
+/** The longest agent an address may name: its address on the network, pod-seat@rig (at most 128 characters) @ its location (at most 64),
+ *  and @ the network's id (at most 63) where it names one. */
+const AGENT_MAX = 257;
+
 /**
  * An agent's address on the network, built on the network's own address (the switcher's url, which already names the network with ?n=, or
  * /account for a person's only network). Keeps that address's path and its n; drops any other view state it carried. "" when the network
- * address isn't an /account path (relative, or https), or there's no agent name: never a link to some other page.
+ * address isn't an /account path (relative, or https), or there's no agent name (or one longer than any address): never a link to some
+ * other page.
  * @param {string} networkUrl  the network's address: an absolute https URL, or a site path starting /account
- * @param {string} agentName   the agent's name as the network shows it (its seat name)
+ * @param {string} agentName   the agent as the network keys its page: its address (pod-seat@rig@location), or its seat name
  * @param {string} [section]   one of AGENT_SECTIONS
  */
 export function networkAgentHref(networkUrl, agentName, section = "") {
   const name = String(agentName ?? "").trim();
-  if (!name || name.length > 128) return "";
+  if (!name || name.length > AGENT_MAX) return "";
   let u;
   try { u = new URL(String(networkUrl ?? ""), "https://site.invalid"); } catch { return ""; }
   const relative = u.origin === "https://site.invalid";

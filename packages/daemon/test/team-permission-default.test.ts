@@ -101,7 +101,7 @@ describe("team launch permission defaults", () => {
         ...(mode === "fork" ? { forkSource: { kind: "native_id" as const, value: "original" } } : {}) });
       assertDefault(t.send.mock.calls[0]![1], runtime);
       expect(t.fsOps.writeFile).not.toHaveBeenCalled();
-      if (runtime === "codex") expect(t.prepareTeamWorkspace).toHaveBeenCalledExactlyOnceWith(f.session.sessionName);
+      if (runtime === "codex") expect(t.prepareTeamWorkspace).toHaveBeenCalledExactlyOnceWith(f.session.sessionName, true);
     });
   }
   for (const runtime of ["claude-code", "codex"]) {
@@ -171,7 +171,7 @@ describe("team launch permission defaults", () => {
         // A spaced team workspace must not hide the conversation in an unquoted process line.
         expect(codexCommandResumeToken(command.replace(/'/g, ""))).toBe("original");
         expect(command).toContain("resume 'original' --add-dir '/configured/work space' --add-dir '/configured/shared/rigs/workshop/state/dev'");
-        expect(t.prepareTeamWorkspace).toHaveBeenCalledExactlyOnceWith(f.session.sessionName);
+        expect(t.prepareTeamWorkspace).toHaveBeenCalledExactlyOnceWith(f.session.sessionName, true);
       }
     });
   }

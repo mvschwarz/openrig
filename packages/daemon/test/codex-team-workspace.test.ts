@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { codexQueueStateRoot, codexTeamWorkspaceArg, prepareCodexTeamWorkspace } from "../src/domain/codex-team-workspace.js";
+import { codexQueueStateRoot, codexTeamWorkspaceRoots, prepareCodexTeamWorkspace } from "../src/domain/codex-team-workspace.js";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); vi.restoreAllMocks(); });
@@ -40,10 +40,11 @@ describe("Codex team workspace preparation", () => {
     }
     expect(codexQueueStateRoot("dev-code-review@team", "/shared")).toBe("/shared/rigs/team/state/dev");
   });
-  it("quotes spaces and preserves launch availability when optional preparation fails", () => {
-    expect(codexTeamWorkspaceArg(() => ["/custom work", "/state"], "seat")).toBe(" --add-dir '/custom work' --add-dir '/state'");
+  it("returns the prepared roots and preserves launch availability when optional preparation fails", () => {
+    expect(codexTeamWorkspaceRoots(() => ["/custom work", "/state"], "seat")).toEqual({ roots: ["/custom work", "/state"], failed: false });
+    expect(codexTeamWorkspaceRoots(undefined, "seat")).toEqual({ roots: [], failed: false });
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    expect(codexTeamWorkspaceArg(() => { throw new Error("settings unavailable"); }, "seat")).toBe("");
+    expect(codexTeamWorkspaceRoots(() => { throw new Error("settings unavailable"); }, "seat")).toEqual({ roots: [], failed: true });
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("settings unavailable"));
   });
 });

@@ -20,6 +20,7 @@ import { pathToFileURL, fileURLToPath } from "node:url";
 import { resolveFileReference } from "./file-reference.mjs";
 import { HOST_ID as MACHINE_ID, machineRootOf } from "./places/machinefiles.mjs";   // a paired machine's id and shared-folder id: one rule
 import { splitRosterName } from "../web/places/agents/names.mjs";
+import { shownAddress } from "../web/places/agents/address.mjs";
 import { isNotSignedInBanner } from "../web/places/agents/signin-banner.mjs";
 import { displaySummary } from "./places/lib/items.mjs";
 import { workBookkeeping } from "./places/lib/housekeeping.mjs";
@@ -29,7 +30,8 @@ import { startNotify, promptsOf } from "./places/needs-notify.mjs";
 import { promptCommandOf, promptProgramOf } from "./places/lib/prompt-command.mjs";
 /** Core's person at the terminal, unattributed (human@host), and the view Studio reads Needs you under when no one is registered. */
 const UNATTRIBUTED_PERSON = "human@host", UNATTRIBUTED_VIEW = "human";
-import createCoreNetwork, { OWNER_NOTICE } from "../modules/network/core.mjs";
+import createCoreNetwork, { ADDRESS as NETWORK_ADDRESS } from "../modules/network/core.mjs";
+import { readNetworkMessages } from "./places/lib/network-messages.mjs";   // a network agent's direct messages, for its Conversation
 import { MARK_FILES, MARK_HEAD, markBytes, markManifest } from "../web/kit/mark.mjs";
 import { seatKnowledge, seatFile } from "./places/lib/seatknow.mjs";
 import { seatCwdOf, storeFor } from "./places/lib/context.mjs";
@@ -727,10 +729,12 @@ export function leadNetworkOf(r, seats) {
   const safe = (x) => typeof x === "string" && x && !/@|\bcus-/.test(x) ? x : null;   // a hub address never reaches the page
   return { name: safe(str(r.network?.name)), as: safe(str(as)) };
 }
-// The network agents the page may see: a whitelist by name (the module already left this workspace's own seats out).
+// The network agents the page may see: a whitelist by name (the module already left this workspace's own seats out). Each keeps the
+// module's opaque id (keyed by its connection, so a rename keeps it) and its address (pod-seat@rig@location, byte-exact), the one name a
+// person sees and the page's links use. Never the flat <slug>@n-<id>.
 export function projectNetworkAgents(list) {
   return (Array.isArray(list) ? list : []).filter((a) => /^[A-Za-z0-9_-]{1,80}$/.test(String(a?.id))).map((a) => ({
-    id: String(a.id), name: String(a.name ?? ""), app: typeof a.app === "string" && a.app ? a.app : null,
+    id: String(a.id), ...(shownAddress(a.address) ? { address: a.address } : {}), name: String(a.name ?? ""), app: typeof a.app === "string" && a.app ? a.app : null,
     // Its owner's opaque id too when the network sends one, so two members with the same name stay two people.
     owner: a.owner && typeof a.owner.label === "string" && a.owner.label ? { label: a.owner.label, role: ["yours", "member", "shared"].includes(a.owner.role) ? a.owner.role : null,
       ...(typeof a.owner.id === "string" && /^[A-Za-z0-9_-]{1,80}$/.test(a.owner.id) ? { id: a.owner.id } : {}) } : null,
@@ -740,7 +744,6 @@ export function projectNetworkAgents(list) {
     useWhen: str(a.useWhen, 400), caveat: str(a.caveat, 400), lastCallAt: iso(a.lastCallAt),
     // Through Core's binding (core.mjs): the seat's own name when two agents share a name, and the hub's sentence for a disconnected one.
     ...(typeof a.tellApart === "string" && a.tellApart && !/@|\bcus-/.test(a.tellApart) ? { tellApart: a.tellApart.slice(0, 80) } : {}),
-    ...(typeof a.machineKey === "string" && /^[a-z0-9]{8}$/.test(a.machineKey) ? { machineKey: a.machineKey } : {}),
     ...(typeof a.unavailable === "string" && a.unavailable ? { unavailable: a.unavailable.slice(0, 300) } : {}),
     ...(iso(a.disconnectedAt) ? { disconnectedAt: iso(a.disconnectedAt) } : {}),
     ...(iso(a.connectedAt) ? { connectedAt: iso(a.connectedAt) } : {}),
@@ -1238,24 +1241,30 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const linkAccept = (p, b) => p === "/api/config/pairing.accept_network_tickets" && !!b && typeof b === "object"
     && (JSON.stringify(b) === JSON.stringify({ value: "true" }) || JSON.stringify(b) === JSON.stringify({ value: "false" }));
   // A network request through Core's binding (modules/network/core.mjs): Core's POST /api/network/bindings/<id>/requests, exactly
-  // { peer, requestId, body, summary }: a hub seat on a network, a minted request id, 1-4400 characters, a summary of at most 120 (the owner
-  // notice's fields up to OWNER_NOTICE_SUMMARY_MAX, below). No sender
+  // { peer, requestId, body, summary }, plus peerConnection for an agent the hub gave one: an agent's address on the network, a minted
+  // request id, 1-4400 characters, a summary of at most 120 (a person notice's fields up to OWNER_NOTICE_SUMMARY_MAX, below). No sender
   // header: Core records the request as the bound seat's (the team's lead), which the page says before sending.
   const NET_REQUEST_FIELDS = ["body", "peer", "requestId", "summary"];
   const OWNER_NOTICE_SUMMARY_MAX = 2200;   // 66 + 10 x (60 + 1 + 120 + 1) + newlines, with room
-  const CHAT_PEER = /^[a-z0-9][a-z0-9-]{0,39}@[a-z0-9][a-z0-9-]{0,62}@[a-z0-9][a-z0-9-]{0,62}$/;   // the same shape as core.mjs CHAT_ADDRESS
+  // A notice to a person: the hub's reserved person:owner, or person:<their shown name> (needs-notify.mjs's named notices, as core.mjs
+  // notifyOwner cleans it: up to 120 characters, no control character, no space at either end).
+  const personNotice = (peer) => typeof peer === "string" && /^person:[^\u0000-\u001f\u007f]{1,120}$/.test(peer) && peer.slice(7).trim() === peer.slice(7);
   const networkRequest = (p, b) => /^\/api\/network\/bindings\/[A-Za-z0-9._-]{1,80}\/requests$/.test(p) && !!b && typeof b === "object"
-    && JSON.stringify(Object.keys(b).sort()) === JSON.stringify(NET_REQUEST_FIELDS)
-    // A hub seat; a chat agent's own address, <pod-seat>@<rig>@<location> (the network lists chat agents by it, modules/network/core.mjs
-    // CHAT_ADDRESS; refused here, every send to a chat agent was "not a write this machine makes"); or the hub's reserved notice to the
-    // network's owner (needs-notify.mjs), whose body is one https link and nothing else.
-    && typeof b.peer === "string" && (/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}@n-[a-z0-9][a-z0-9-]{1,62}$/.test(b.peer) || CHAT_PEER.test(b.peer)
-      || (b.peer === OWNER_NOTICE && typeof b.body === "string" && /^https:\/\/[^\s<>"]{1,2000}$/.test(b.body)))
+    && JSON.stringify(Object.keys(b).filter((k) => k !== "peerConnection").sort()) === JSON.stringify(NET_REQUEST_FIELDS)
+    // An agent's address, <pod-seat>@<rig>@<location> (or with the network's id as a fourth part, or <pod-seat>@<rig> for an agent the
+    // network places on no computer yet), the one roster rule (NETWORK_ADDRESS: a
+    // computer's seat and a chat agent alike; a narrower gate here refused every send to a chat agent as "not a write this machine makes");
+    // or a notice to a person (the network's owner, or one named), whose body is one https link and nothing else.
+    && typeof b.peer === "string" && (NETWORK_ADDRESS.test(b.peer)
+      || (personNotice(b.peer) && typeof b.body === "string" && /^https:\/\/[^\s<>"]{1,2000}$/.test(b.body)))
+    // The agent's join-issued connection, which Core pins the request to (opaque, as modules/network/server.mjs memberConnection bounds
+    // it): only beside an agent's address, never a person notice.
+    && (!("peerConnection" in b) || (typeof b.peerConnection === "string" && /^[!-~]{1,256}$/.test(b.peerConnection) && NETWORK_ADDRESS.test(b.peer)))
     && typeof b.requestId === "string" && /^qitem-[0-9]{14}-[0-9a-f]{16}$/.test(b.requestId)
     && typeof b.body === "string" && b.body.trim().length >= 1 && b.body.length <= 4400 && typeof b.summary === "string"
-    // The owner notice's summary is its fields (needs-notify ownerNoticeSummary, cleaned by notifyOwner): one question is "asker=" (66) plus
+    // A person notice's summary is its fields (needs-notify ownerNoticeSummary, cleaned by notifyOwner): one question is "asker=" (66) plus
     // its question (300), several are up to 11 lines of "<name>\t<question>" (a 120-character cap refused owner notices with longer questions).
-    && b.summary.length <= (b.peer === OWNER_NOTICE ? OWNER_NOTICE_SUMMARY_MAX : 120);
+    && b.summary.length <= (personNotice(b.peer) ? OWNER_NOTICE_SUMMARY_MAX : 120);
   const daemonPost = async (p, body, timeoutMs = 15000) => {
     const talk = studioTalk(p, body), decide = linkDecide(p, body);
     if (!DAEMON_WRITES.has(p) && !DECISION_WRITE.test(p) && !decisionNotice(p, body) && !studioAsk(p, body) && !studioCorrection(p, body) && !talk && !linkStart(p, body) && !linkAttempt(p, body) && !decide && !linkForget(p, body) && !linkFeed(p, body) && !linkAccept(p, body) && !networkRequest(p, body)) return { status: 403, body: { error: "not a write this machine makes" } };
@@ -2171,8 +2180,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       // Roster receipts are skipped below, so read past a seat's pile of them (one per team start) to its real work.
       const r = await daemon(`/api/queue/list?${new URLSearchParams({ destinationSession: a.id, state, limit: "25" })}`, 5000).catch(() => null);
       if (!(r?.status === 200 && Array.isArray(r.body))) throw new Error("queue unreadable");   // unknown, never "nothing open"
-      // A roster receipt records the team, not work left for a stopped agent. Use Work's exact Core markers.
-      const row = r.body.find((x) => typeof x?.qitemId === "string" && workBookkeeping(x) !== "team-notice");
+      // A roster receipt records the team, and a network's standing instructions are the seat's to read: neither is work left
+      // for a stopped agent. Use Work's exact Core markers.
+      const row = r.body.find((x) => typeof x?.qitemId === "string" && !["team-notice", "network-instructions"].includes(workBookkeeping(x) ?? ""));
       if (row) return { id: row.qitemId, title: displaySummary(row) || "an item in Work" };
     }
     return null;
@@ -2701,10 +2711,18 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const v = { ...viewer, ownerName: cfg.owner?.name ? String(cfg.owner.name) : null, entityId: viewId, viewEntityId: viewId, ...(unregistered && viewId === UNATTRIBUTED_VIEW ? { unattributed: true } : {}), actorEntityId, actorSession, actorLocal: true, name: people?.find((h) => h.id === viewId)?.name ?? null, people: (people ?? []).map(({ id, name }) => ({ id, name })),
           // People the config hides from the people read (routing-only entities): a place that lists people to choose drops them too.
           ...(cfg.hiddenPeople?.length ? { hiddenPeople: [...cfg.hiddenPeople] } : {}) };
-        // A network hub seat's listed name for Work's titles, never its address.
-        const netName = (session) => { try { const n = net?.nameFor?.(session); return typeof n === "string" && n ? splitRosterName(n).name || n : null; } catch { return null; } };
-        // A network hub seat's agent id in the network module (matchSeats), so a page can say which machine a same-named agent runs on.
-        const netId = (session) => { try { const r = net?.matchSeats?.([session]); return r?.known === true && typeof r.ids?.[0] === "string" ? r.ids[0] : null; } catch { return null; } };
+        // A network agent's listed name for Work's titles, never its address. With the connection Core's row records (its requester's or
+        // its recipient's): that agent's, wherever its address is now, never whoever holds the row's address since.
+        const netName = (session, connection) => { try { const n = net?.nameFor?.(session, connection); return typeof n === "string" && n ? splitRosterName(n).name || n : null; } catch { return null; } };
+        // A network agent's id in the network module, so a page can say which machine a same-named agent runs on: by the row's connection
+        // when it records one (idFor; a module without it names none, never the address's holder), else by its address (matchSeats).
+        const netId = (session, connection) => { try {
+          if (connection) { const id = net?.idFor?.(connection); return typeof id === "string" && id ? id : null; }
+          const r = net?.matchSeats?.([session]); return r?.known === true && typeof r.ids?.[0] === "string" ? r.ids[0] : null;
+        } catch { return null; } };
+        // A network agent's address where it is now, by the row's connection (addressFor), for a page to show beside its name: never the
+        // address's later holder, never the flat form.
+        const netAddress = (_session, connection) => { try { return connection ? shownAddress(net?.addressFor?.(connection)) || null : null; } catch { return null; } };
         // The network this Studio shows, by id (core.mjs's chosen binding), for the machines place's Hosted names; a slow hub: unknown, never a wait.
         const deskNetwork = async () => {
           if (typeof net?.network !== "function") return null;
@@ -2712,7 +2730,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const id = /** @type {any} */ (r)?.network?.id;
           return typeof id === "string" && /^[a-z0-9][a-z0-9-]{1,62}$/.test(id) ? id : null;
         };
-        const done = await handle(req, res, { path: pm[2] ?? "/", viewer: v, netName, netId, daemon: pm[1] === "settings" ? settingsCore : { get: daemon, post: daemonPost }, protect, ...(pm[1] === "machines" ? { deskNetwork } : {}), ...(pm[1] === "needs" ? { recovery: (/** @type {any} */ _c, /** @type {{ keptOnly?: boolean }} */ o = {}) => recoveryFor(viewer, o),
+        const done = await handle(req, res, { path: pm[2] ?? "/", viewer: v, netName, netId, netAddress, daemon: pm[1] === "settings" ? settingsCore : { get: daemon, post: daemonPost }, protect, ...(pm[1] === "machines" ? { deskNetwork } : {}), ...(pm[1] === "needs" ? { recovery: (/** @type {any} */ _c, /** @type {{ keptOnly?: boolean }} */ o = {}) => recoveryFor(viewer, o),
           dismissRecovery: (/** @type {string} */ id, /** @type {string | null} */ by) => { const r = conditionHistory.dismiss(id, by); if (r.ok) recoveryKept = null; return r; } } : {}), ...(pm[1] === "home" ? { pressDue: () => duties.firstDue(), pressMissed: () => duties.missed(), pressOff: () => duties.off(), canTurnOn: cfg.writes === true } : {}), json: (code, obj) => {
           if (pm[1] === "needs" && pm[2] === "/items" && Array.isArray(obj?.items)) {
             const addresses = obj.items.filter((x) => x.layer === "current").flatMap((x) => [x.from, x.asker]).filter((x) => x?.kind === "agent" && typeof x.address === "string").map((x) => x.address);
@@ -2747,6 +2765,15 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           return json(res, 200, { machineOf, ...(asOf ? { stale: true, asOf } : {}) });
         } catch { return json(res, 503, { ok: false, machineOf: {}, why: "Network agent relationships couldn't be read right now." }); }
       }
+      // A network agent's direct messages with other agents, for its Conversation beside its requests (places/lib/network-messages.mjs):
+      // read-only, for anyone admitted, names and text only. Never an error: anything but a good read is { available: false, messages: [], why },
+      // and the Conversation shows its requests as before, with a line saying its messages with other agents couldn't be shown.
+      const dmm = p.match(/^\/api\/studio\/network\/([A-Za-z0-9_-]{1,80})\/messages$/);
+      if (dmm && req.method === "GET") {
+        if (!net) return json(res, 200, { available: false, messages: [], why: "unavailable" });
+        try { await refreshOwnSeats(viewer); return json(res, 200, await readNetworkMessages({ net, get: (q) => daemon(q) }, dmm[1])); }
+        catch { return json(res, 200, { available: false, messages: [], why: "unavailable" }); }
+      }
       if (p === "/api/studio/network/sent" && req.method === "GET") {
         if (!net || typeof net.sent !== "function") return json(res, 404, { ok: false, why: "Network agents aren't available in Studio yet." });
         try {
@@ -2755,9 +2782,13 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           // Core's binding module on a Core with no network binding: exactly as with no module.
           if (r?.notSetUp === true) return json(res, 404, { ok: false, why: "Network agents aren't available in Studio yet." });
           return json(res, 200, { sent: (r?.sent ?? []).map((x) => ({ id: String(x.id), agentId: typeof x.agentId === "string" && x.agentId ? x.agentId : null,
+            // The agent's address where it is now (a listed one), for the name's tooltip.
+            ...(x.agentId && shownAddress(x.agentAddress) ? { agentAddress: x.agentAddress } : {}),
             agentName: splitRosterName(String(x.agentName ?? "")).name || String(x.agentName ?? ""), agentApp: typeof x.agentApp === "string" && x.agentApp ? x.agentApp : null,
             summary: typeof x.summary === "string" && x.summary ? x.summary : null, state: String(x.state ?? ""), at: String(x.at ?? ""), claimedAt: iso(x.claimedAt), answeredAt: iso(x.answeredAt), closureReason: typeof x.closureReason === "string" && /^[a-z_]{1,40}$/.test(x.closureReason) ? x.closureReason : null,
             ...(x.summaryTruncated === true ? { summaryTruncated: true } : {}),   // the summary was really cut
+            // Named by its address alone (a row from before rows carried the agent's connection): its agentName says so too.
+            ...(x.addressOnly === true ? { addressOnly: true } : {}),
             ...(x.textUnavailable === true ? { textUnavailable: true } : {}), ...(x.textNotLoaded === true && x.textUnavailable !== true ? { textNotLoaded: true } : {}),
             // Answered whenever sent() recorded an answer; its text may be '' once the shared answer
             // budget is spent, but answerLength is always set. Still a flag only: no answer text leaves the host.
@@ -2785,7 +2816,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
               ...networkReadIssue(r, "agents"), ...(r?.stale === true && r?.why && iso(r?.asOf) ? { stale: true } : {}), agents: projectNetworkAgents(r?.agents) });
           }
           if (nm[1] && coreNet) { const t = await net.network(); if (t?.notSetUp === true) return json(res, 404, { ok: false, notSetUp: true, why: "Network agents aren't available in Studio yet." }); }
-          if (nm[1] && req.method === "GET") { const r = await net.requests(nm[1]); return json(res, 200, { requests: (r?.requests ?? []).map((x) => ({ id: String(x.id), summary: String(x.summary ?? ""), ...(x.summaryTruncated === true ? { summaryTruncated: true } : {}), state: String(x.state ?? ""), direction: x.direction === "received" ? "received" : "sent", at: String(x.at ?? ""), claimedAt: iso(x.claimedAt), answeredAt: iso(x.answeredAt), closureReason: typeof x.closureReason === "string" && /^[a-z_]{1,40}$/.test(x.closureReason) ? x.closureReason : null, ...(typeof x.text === "string" ? { text: x.text, textLength: Number.isSafeInteger(x.textLength) && x.textLength >= x.text.length ? x.textLength : x.text.length, textTruncated: x.textTruncated === true } : {}), ...(x.textUnavailable === true ? { textUnavailable: true } : {}), ...(x.textNotLoaded === true && x.textUnavailable !== true ? { textNotLoaded: true } : {}), ...(typeof x.answer === "string" ? { answer: x.answer, ...(Number.isSafeInteger(x.answerLength) && x.answerLength >= x.answer.length ? { answerLength: x.answerLength, answerTruncated: x.answerTruncated === true } : {}) } : {}) })), bounded: r?.bounded === true, ...networkReadIssue(r, "requests") }); }
+          if (nm[1] && req.method === "GET") { const r = await net.requests(nm[1]); return json(res, 200, { requests: (r?.requests ?? []).map((x) => ({ id: String(x.id), summary: String(x.summary ?? ""), ...(x.summaryTruncated === true ? { summaryTruncated: true } : {}), state: String(x.state ?? ""), direction: x.direction === "received" ? "received" : "sent", at: String(x.at ?? ""), claimedAt: iso(x.claimedAt), answeredAt: iso(x.answeredAt), closureReason: typeof x.closureReason === "string" && /^[a-z_]{1,40}$/.test(x.closureReason) ? x.closureReason : null, ...(x.addressOnly === true ? { addressOnly: true } : {}), ...(typeof x.text === "string" ? { text: x.text, textLength: Number.isSafeInteger(x.textLength) && x.textLength >= x.text.length ? x.textLength : x.text.length, textTruncated: x.textTruncated === true } : {}), ...(x.textUnavailable === true ? { textUnavailable: true } : {}), ...(x.textNotLoaded === true && x.textUnavailable !== true ? { textNotLoaded: true } : {}), ...(typeof x.answer === "string" ? { answer: x.answer, ...(Number.isSafeInteger(x.answerLength) && x.answerLength >= x.answer.length ? { answerLength: x.answerLength, answerTruncated: x.answerTruncated === true } : {}) } : {}) })), bounded: r?.bounded === true, ...networkReadIssue(r, "requests") }); }
           if (nm[1] && req.method === "POST") {
             let b; try { b = JSON.parse(await readBody(req) || "{}"); } catch { return json(res, 400, { ok: false, why: "Not a valid message." }); }
             const text = String(b.text ?? "").trim(); if (!text || text.length > 4000) return json(res, 400, { ok: false, why: "Write the message first (up to 4,000 characters)." });

@@ -1,6 +1,6 @@
 {
   "release": {
-    "upgradeFrom": [],
+    "upgradeFrom": ["0.8.0"],
     "customerOwned": ["studio.json", "extensions", "project", "data"]
   },
   "sdk": {

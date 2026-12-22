@@ -1,12 +1,13 @@
 import { Command } from "commander";
 import { resolveEffectiveHost } from "../host-selection.js";
 import { DaemonClient } from "../client.js";
-import { getDaemonStatus, getDaemonUrl , daemonStatusGuard} from "../daemon-lifecycle.js";
+import { getDaemonStatus, getDaemonUrl , daemonStatusGuard, fetchSelfHostId } from "../daemon-lifecycle.js";
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
 import { loadHostRegistry, resolveHost, hostDisplayTarget } from "../host-registry.js";
 import { emitCrossHostError, emitRemoteHttpFailure } from "../cross-host-cli-helpers.js";
-import { resolveCrossHostTarget } from "../cross-host-target.js";
+import { loadCrossHostNetworkView, resolveCrossHostTarget } from "../cross-host-target.js";
+import { resolveLocalDaemonUrl } from "./send.js";
 import { runRemoteHttpOp } from "../remote-host-ops.js";
 
 export interface TranscriptDeps extends StatusDeps {
@@ -39,9 +40,11 @@ Examples:
 ~/.openrig/hosts.yaml, CLI-direct against that daemon's shipped transcript
 routes (http-registered hosts, e.g. pair-registered; an ssh-registered host
 fails with the structured transport-requirement error). Output shape is the
-origin's, verbatim. A session of the form agent@rig@host is sugar for --host
-when the suffix is a REGISTERED host id (explicit --host > sugar > persisted
-selection).`)
+origin's, verbatim. A session pod-seat@rig@location names the seat at a
+machine, as rig send reads it: this machine, the registered host whose machine
+id the location is, else the host with that name (and the result says which
+machine that is). --host names a registered host directly (explicit --host >
+the address > persisted selection).`)
     .addHelpText("after", `
 Thin output for a CLAUDE seat almost always means the seat runs Claude Code's
 fullscreen renderer, which draws to the terminal ALTERNATE screen and emits no
@@ -58,7 +61,13 @@ OPENRIG_CLAUDE_DISABLE_ALTERNATE_SCREEN=0 — relaunch it to restore scrollback.
       opts.host = resolveEffectiveHost(opts.host);
       const deps = getDeps();
 
-      const targetResolution = resolveCrossHostTarget(session, explicitHost, deps.hostRegistryLoader);
+      // A host-qualified target reads this machine's self-host id (as send does) and, only when its location
+      // or its network part needs them, its network bindings, from the local daemon. A plain target reads neither.
+      const qualified = session.split("@").length > 2;
+      const localDaemonUrl = qualified ? await resolveLocalDaemonUrl(deps) : undefined;
+      const selfHostId = localDaemonUrl ? await fetchSelfHostId(deps.lifecycleDeps, localDaemonUrl) : undefined;
+      const targetResolution = await resolveCrossHostTarget(session, explicitHost, deps.hostRegistryLoader, selfHostId, undefined,
+        localDaemonUrl ? () => loadCrossHostNetworkView(deps.clientFactory(localDaemonUrl)) : undefined, "Reached");
       if (!targetResolution.ok) {
         console.error(targetResolution.error);
         process.exitCode = 1;
@@ -67,7 +76,9 @@ OPENRIG_CLAUDE_DISABLE_ALTERNATE_SCREEN=0 — relaunch it to restore scrollback.
       session = targetResolution.target;
       const crossHostHint = targetResolution.hint;
       if (targetResolution.warning) console.error(targetResolution.warning);
-      opts.host = explicitHost ?? targetResolution.sugarHost ?? opts.host;
+      if (targetResolution.notice) console.error(targetResolution.notice);
+      // A target qualified with this machine's own id is read here, whatever host is selected.
+      opts.host = targetResolution.localHost ? undefined : explicitHost ?? targetResolution.sugarHost ?? opts.host;
 
       // --grep takes precedence over --tail when both given
       const useGrep = !!opts.grep;
