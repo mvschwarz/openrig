@@ -178,7 +178,9 @@ export class ExecRunEvents {
     const item = this.repo.getById(batch.qitemId);
     if (!item) throw new ExecRunRefusal(404, "row_not_found", `There's no queue row ${batch.qitemId}.`);
     const before = this.db.prepare("SELECT * FROM exec_runs WHERE run_id = ?").get(runId) as RunRow | undefined;
-    if (before?.erased_at) throw new ExecRunRefusal(409, "run_erased", `Run ${runId}'s row was erased; its events aren't kept.`);
+    // An erased row's run keeps nothing, including a first batch that arrives after the row was scrubbed while claimed.
+    const rowErased = (this.db.prepare("SELECT content_erased_at FROM queue_items WHERE qitem_id = ?").get(batch.qitemId) as { content_erased_at: string | null } | undefined)?.content_erased_at;
+    if (before?.erased_at || rowErased) throw new ExecRunRefusal(409, "run_erased", `Run ${runId}'s row was erased; its events aren't kept.`);
     if (before && before.qitem_id !== batch.qitemId) throw new ExecRunRefusal(409, "run_row_mismatch", `Run ${runId} is ${before.qitem_id}'s run, not ${batch.qitemId}'s.`);
     // The run has its outcome (its own, or the daemon's once its row left the run's claim): nothing after it is taken
     // or recorded.
@@ -208,12 +210,18 @@ export class ExecRunEvents {
           .run(runId, batch.qitemId, session, claimedAt, now);
       }
       const inGap = this.db.prepare("SELECT 1 FROM exec_run_gaps WHERE run_id = ? AND ? BETWEEN from_seq AND to_seq");
+      const permissionErased = this.db.prepare(`SELECT 1 FROM queue_items WHERE qitem_id = ? AND content_erased_at IS NOT NULL
+        UNION ALL SELECT 1 FROM queue_erased_ids WHERE qitem_id = ?`);
       const insert = this.db.prepare(`INSERT OR IGNORE INTO exec_run_events (run_id, seq, qitem_id, type, data_json, truncated, permission_qitem_id, at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
       for (const event of [...batch.events].sort((a, b) => a.seq - b.seq)) {
         if (inGap.get(runId, event.seq)) continue;
         // runId, qitemId and at are the daemon's, set when served: an event's own are dropped.
         const { runId: _runId, qitemId: _qitemId, at: _at, ...own } = event.data;
+        // A permission row erased before its event arrives: the event is kept as erasure leaves the ones already stored.
+        if (event.type.startsWith("permission.") && typeof own.permissionQitemId === "string" && permissionErased.get(own.permissionQitemId, own.permissionQitemId)) {
+          delete own.toolCall; delete own.options;
+        }
         let dataJson = JSON.stringify(own);
         let truncated = event.truncated === true;
         if (Buffer.byteLength(dataJson) > EXEC_RUN_EVENT_MAX_BYTES) { dataJson = "{}"; truncated = true; }

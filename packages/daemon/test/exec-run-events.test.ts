@@ -537,3 +537,29 @@ describe("exec run events: a lost range is what isn't already kept", () => {
     expect(replayed.map((e) => e.event === "gap" ? `gap ${e.data.fromSeq}-${e.data.toSeq}` : e.id)).toEqual(["gap 1-3", "4", "5", "6", "gap 7-8", "9"]);
   });
 });
+
+describe("exec run events: what arrives after an erasure stays erased", () => {
+  const options = [{ optionId: "allow", name: "Allow", kind: "allow_once" }];
+  it("refuses a first batch for a row that was scrubbed while claimed, and keeps nothing", async () => {
+    const f = fixture(); await f.claimed("qitem-a");
+    await eraseQueue(f.db, { scope: { kind: "ids", entries: [{ qitemId: "qitem-a", action: "scrub" }] }, apply: true, nowIso: NOW });
+    const late = await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started"), update(2)] });
+    expect(late.status).toBe(409);
+    expect(await late.json()).toMatchObject({ code: "run_erased" });
+    expect(f.db.prepare("SELECT COUNT(*) AS n FROM exec_run_events").get()).toEqual({ n: 0 });
+    expect(f.events.run("run-a") ?? null).toBeNull();
+  });
+
+  for (const action of ["scrub", "delete"] as const) {
+    it(`stores a permission event that arrives after its permission row was erased (${action}) without its tool call or options`, async () => {
+      const f = fixture(); await f.claimed("qitem-a");
+      await f.repo.create({ qitemId: "qitem-ask", sourceSession: SEAT, destinationSession: OTHER, body: "Synthetic ask", nudge: false });
+      await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started")] });
+      await eraseQueue(f.db, { scope: { kind: "ids", entries: [{ qitemId: "qitem-ask", action }] }, apply: true, nowIso: NOW });
+      await f.post("run-a", { qitemId: "qitem-a", events: [{ seq: 2, type: "permission.requested", at: NOW,
+        data: { requestId: 7, toolCall: { title: "secret tool" }, options, permissionQitemId: "qitem-ask" } }] });
+      const stored = JSON.parse((f.db.prepare("SELECT data_json FROM exec_run_events WHERE run_id = 'run-a' AND seq = 2").get() as { data_json: string }).data_json);
+      expect(stored).toEqual({ requestId: 7, permissionQitemId: "qitem-ask" });
+    });
+  }
+});
