@@ -66,6 +66,38 @@ it("leaves Feed rows without an asker unchanged", () => {
   expect(screen.contentTargets.some(target => target.action.type === "act" && target.action.act === "open-terminal")).toBe(false);
 });
 
+it("reuses Feed rows across navigation and updates wrapping, time and asker links with their inputs", () => {
+  const item = { ...feedRequest, asker: localAsker, summary: "中文 👩🏽‍💻 e\u0301 ".repeat(12).trim() };
+  const read: AttentionRead = { scope: "instance", readAt: item.at!, items: [item], sources: [], detail: null, detailError: null };
+  const snap = { ...demoSnapshot(), attentionRead: read };
+  const view = createViewState({ instanceId: "feed-layout", getSnapshot: () => snap });
+  view.dispatch({ type: "attention-view", view: "default" });
+  const screen = (snapshot: FleetSnapshot, cols: number) => renderScreen(view.get(), snapshot, { cols, rows: 40 });
+  const initial = screen(snap, 120);
+  const first = initial.contentTargets.find(target => target.action.type === "attention-open")!;
+  expect(initial.lines[first.y - 1]).toContain("›");
+  expect(initial.lines[first.y - 1]).toContain("中文 👩🏽‍💻 e\u0301");
+  expect(initial.contentTargets.some(target => target.action.type === "act")).toBe(true);
+
+  view.dispatch({ type: "filter", text: "missing" });
+  expect(screen(snap, 120).contentTargets.some(target => target.action.type === "attention-open")).toBe(false);
+  view.dispatch({ type: "filter", text: "中文" });
+  const filtered = screen(snap, 120);
+  expect(filtered).toEqual(screen({ ...snap, attentionRead: { ...read } }, 120));
+  expect(screen(snap, 75).contentTargets.find(target => target.action.type === "act")!.y)
+    .toBeGreaterThan(filtered.contentTargets.find(target => target.action.type === "act")!.y);
+
+  const before = screen(snap, 120).lines;
+  view.dispatch({ type: "time-setting", timeZone: "Pacific/Honolulu", timeZoneWarning: null });
+  const after = screen(snap, 120).lines;
+  expect(after.find(line => line.includes("instance ·"))).toContain("15:00");
+  expect(after.find(line => line.includes("instance ·"))).not.toEqual(before.find(line => line.includes("instance ·")));
+  expect(screen({ ...snap, hosts: [] }, 120).contentTargets.some(target => target.action.type === "act")).toBe(false);
+  const refreshed = { ...read, items: [{ ...item, id: "queue:replacement" }] };
+  expect(screen({ ...snap, attentionRead: refreshed }, 120).contentTargets.map(target => target.action))
+    .toContainEqual({ type: "attention-open", id: "queue:replacement" });
+});
+
 it.each([140, 80])("keeps readable summaries, passive exact source navigation and Back at width %i", async width => {
   const requests: string[] = [];
   const item = { id: "queue:request", kind: "action" as const, summary: "Choose the readable cover for the book", unblocks: "Print the approved edition", urgency: "urgent", at: "2026-09-10T01:00:00Z", scope: "project alpha", project: { id: "alpha", root: "/books/alpha" }, source: "/api/queue/request" };

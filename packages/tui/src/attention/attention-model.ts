@@ -64,6 +64,32 @@ export function composeHumanUpdates(attention: AttentionRead | null, updates: De
   return read;
 }
 
+type ItemLayout = {
+  hosts: FleetSnapshot["hosts"];
+  width: number;
+  timeZone: string;
+  rows: WeakMap<AttentionItem, ContentLine[]>;
+};
+
+// Hydration replaces the read. Keep only one width and zone per read, and
+// share item rows across filters without retaining the filtered lists.
+const itemLayouts = new WeakMap<AttentionRead, ItemLayout>();
+
+function attentionItemRows(item: AttentionItem, snap: FleetSnapshot, layout: ItemLayout): ContentLine[] {
+  const cached = layout.rows.get(item);
+  if (cached) return cached;
+  const lines = [listItem(`[${item.urgency}] ${item.summary}`, { type: "attention-open", id: item.id })];
+  if (item.asker) lines.push(askerTerminalLink(snap, item.asker, 4) ?? { text: `    From: ${item.asker}` });
+  if (item.recipient) lines.push({ text: `    To: ${item.recipient}` });
+  if (item.humanQuestions?.length) lines.push({ text: `    Questions: ${item.humanQuestions.length}, ${unansweredCount(item)} unanswered` });
+  if (item.id.startsWith("human-update:") || item.id.startsWith("queue-update:")) lines.push({ text: "    No action needed" });
+  if (item.unblocks) lines.push({ text: `    Unblocks: ${item.unblocks}` });
+  lines.push({ text: `    ${item.scope} · ${displayTime(item.at, layout.timeZone)}` });
+  const rows = wrapDetailLines(lines, layout.width);
+  layout.rows.set(item, rows);
+  return rows;
+}
+
 export function attentionLines(state: ViewState, snap: FleetSnapshot, width: number): ContentLine[] {
   const read = snap.attentionRead;
   const lines: ContentLine[] = [{ text: feedTitle(read?.perspective) }];
@@ -127,28 +153,36 @@ export function attentionLines(state: ViewState, snap: FleetSnapshot, width: num
       lines.push({ text: `Source: ${d.item.source}` });
     }
   } else {
+    let layout = itemLayouts.get(read);
+    if (!layout || layout.width !== width || layout.timeZone !== state.timeZone || layout.hosts !== snap.hosts) {
+      layout = { width, timeZone: state.timeZone, hosts: snap.hosts, rows: new WeakMap() };
+      itemLayouts.set(read, layout);
+    }
+    const wrapped: ContentLine[] = [];
+    const filter = state.filter.toLowerCase();
     const bad = read.sources.filter(s => s.state !== "available");
     if (bad.length) lines.push({ text: "Some sources unavailable or partial; this feed is incomplete." });
     for (const [kind, title] of [["action", "Human requests"], ["update", "Updates"]] as const) {
       if (state.attentionCategory && state.attentionCategory !== kind) continue;
       lines.push({ text: "" }, { text: title });
-      const items = read.items.filter(i => i.kind === kind && (!state.filter || `${i.summary} ${i.scope}`.toLowerCase().includes(state.filter.toLowerCase())));
+      const items = read.items.filter(i => i.kind === kind && (!filter || `${i.summary} ${i.scope}`.toLowerCase().includes(filter)));
       if (!items.length) lines.push({ text: state.filter ? "  No matches in the served items." : bad.some(s => kind === "action" ? s.source === "queue" : s.source !== "queue") ? "  Unknown: a required source is unavailable or partial." : "  No current items in the available source window." });
+      wrapped.push(...wrapDetailLines(lines, width));
+      lines.length = 0;
       for (const i of items) {
-        lines.push(listItem(`[${i.urgency}] ${i.summary}`, { type: "attention-open", id: i.id }));
-        if (i.asker) lines.push(askerTerminalLink(snap, i.asker, 4) ?? { text: `    From: ${i.asker}` });
-        if (i.recipient) lines.push({ text: `    To: ${i.recipient}` });
-        if (i.humanQuestions?.length) lines.push({ text: `    Questions: ${i.humanQuestions.length}, ${unansweredCount(i)} unanswered` });
-        if (i.id.startsWith("human-update:") || i.id.startsWith("queue-update:")) lines.push({ text: "    No action needed" });
-        if (i.unblocks) lines.push({ text: `    Unblocks: ${i.unblocks}` });
-        lines.push({ text: `    ${i.scope} · ${displayTime(i.at, state.timeZone)}` });
+        for (const row of attentionItemRows(i, snap, layout)) wrapped.push(row);
       }
     }
     lines.push({ text: "" }, { text: `Read at ${displayTime(read.readAt, state.timeZone)}` }, ...read.sources.map(s => ({ text: `${s.source}: ${s.state} · ${s.detail}` })));
+    lines.push(...feedFooter);
+    wrapped.push(...wrapDetailLines(lines, width));
+    return wrapped;
   }
-  lines.push({ text: "" }, { text: "Viewing is not approval. Each request's detail says whether it went to Slack and where to answer it." });
+  lines.push(...feedFooter);
   return wrapDetailLines(lines, width);
 }
+
+const feedFooter = [{ text: "" }, { text: "Viewing is not approval. Each request's detail says whether it went to Slack and where to answer it." }];
 
 /** The mission-control write for an answer act. Terminal acts carry the primary user's authority; the daemon records who
  *  that is and whose ask it was. */
