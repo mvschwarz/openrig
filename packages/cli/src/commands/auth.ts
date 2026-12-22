@@ -2,7 +2,7 @@
 // Capability-grouped with runtime as an orthogonal flag (NOT `rig codex-auth`, NOT a `rig codex` noun)
 // per conventions/cli-read-command-grammar. Every line printed here is built ONLY from the structured,
 // non-secret result fields of the secret-safe lib — a token value can never reach stdout/stderr.
-import { Command } from "commander";
+import { Command, Option } from "commander";
 import { userInfo } from "node:os";
 import nodePath from "node:path";
 import {
@@ -146,6 +146,7 @@ the login stays on that machine.`)
   withHome(withRuntime(auth.command("login <profile>")))
     .description("Sign in to Codex in a fresh home of its own and save that login as a named profile (activates nothing).")
     .option("--timeout <seconds>", "How long to wait for the sign-in (default: 960; Codex gives up after 15 minutes)")
+    .addOption(new Option("--via-host <id>", "Run for another machine's rig auth login --host <id>: the switch it names carries --host").hideHelp())
     .addHelpText("after", `
 It signs in inside a fresh home that belongs to this attempt, inside the Codex home (<home>/auth-login/<id>/, 0700),
 asking Codex to keep that login in a file, and shows only the verification link and one-time code. Once the sign-in is
@@ -156,13 +157,20 @@ isn't overwritten, and the staged login is kept for you to decide. A login an ea
 
 With --host, it runs on that machine, over its SSH entry, and the sign-in and its login stay there: only the link, the
 code and the outcome cross the connection. Without --codex-home it uses that user's default Codex home there.`)
-    .action(async (profile: string, opts: HomeOpts & { timeout?: string }) => {
+    .action(async (profile: string, opts: HomeOpts & { timeout?: string; viaHost?: string }) => {
       if (!ensureRuntime(opts.runtime)) return;
       const timeoutSeconds = opts.timeout === undefined ? undefined : Number(opts.timeout);
       if (timeoutSeconds !== undefined && (!Number.isInteger(timeoutSeconds) || timeoutSeconds <= 0)) {
         return fail("--timeout takes a whole number of seconds");
       }
-      if (opts.host) return onHost("login", [profile, ...(opts.timeout ? ["--timeout", opts.timeout] : [])], opts, true);
+      // Node's timers hold at most 2^31-1 ms; a longer one fires at once and would stop the sign-in straight away.
+      if (timeoutSeconds !== undefined && timeoutSeconds * 1000 > 2_147_483_647) {
+        return fail("--timeout takes at most 2147483 seconds");
+      }
+      // The machine it runs on names its own switch with --host (B1), since that's where the profile is.
+      if (opts.host) {
+        return onHost("login", [profile, "--via-host", opts.host, ...(opts.timeout ? ["--timeout", opts.timeout] : [])], opts, true);
+      }
       const home = paths(opts.codexHome);
       console.log(`codex_home: ${home.codexHome}`);
       console.log(`user: ${accountName()}`);
@@ -190,18 +198,19 @@ code and the outcome cross the connection. Without --codex-home it uses that use
               console.log("state: waiting for the sign-in");
             } else if (event.state === "heartbeat" && heartbeat) console.log("state: waiting for the sign-in");
             else if (event.state === "signed_in") console.log("state: signed in");
+            else if (event.state === "earlier_attempt") {
+              console.log(`earlier_attempt: ${event.name ?? "unnamed"} ${event.outcome}${event.attemptDir ? ` (kept: ${event.attemptDir})` : ""}`);
+            }
           },
         });
-        for (const earlier of r.earlierAttempts ?? []) {
-          console.log(`earlier_attempt: ${earlier.name ?? "unnamed"} ${earlier.outcome}${earlier.attemptDir ? ` (kept: ${earlier.attemptDir})` : ""}`);
-        }
         console.log(`outcome: ${r.outcome}${r.fromEarlierAttempt ? " (an earlier attempt's sign-in)" : ""}`);
         if (r.reason) console.log(`reason: ${r.reason}`);
         if (r.outcome === "saved") {
           console.log(`saved_profile: ${r.name}`);
           console.log(`replaced_profile: ${r.replaced ? "yes" : "no"}`);
           if (r.profilePath) console.log(`profile_path: ${r.profilePath}`);
-          console.log(`activate_with: rig auth switch ${shellWord(r.name)} --codex-home ${shellWord(home.codexHome)}`);
+          const via = opts.viaHost ? ` --host ${shellWord(opts.viaHost)}` : "";
+          console.log(`activate_with: rig auth switch ${shellWord(r.name)}${via} --codex-home ${shellWord(home.codexHome)}`);
           if (r.storeNote) console.log(`note: ${r.storeNote}`);
           console.log("note: Nothing was activated and no seat was restarted.");
           return;

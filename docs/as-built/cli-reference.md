@@ -23,7 +23,7 @@ strings or an installed CLI from a different commit.
 
 There are **96 top-level registrations**, **509 registered command objects**
 below `rig` (including groups and the hidden `restore apply` and `exec connector` commands), and
-**1,796 explicitly registered option objects**, including the root version
+**1,797 explicitly registered option objects**, including the root version
 option. Aliases do not add command objects; short and long spellings of one option do not add option
 objects. Commander-generated help is additional. These counts were taken from `createProgram()` at
 `99c84f13`, not from a deployed release. The snapshot covers the `exec`, `environment`

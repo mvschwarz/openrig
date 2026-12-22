@@ -645,7 +645,9 @@ export type AuthLoginEvent =
   | { state: "replaces"; profile: string; note: string }
   | { state: "waiting"; verificationUrl: string; userCode: string }
   | { state: "heartbeat" }
-  | { state: "signed_in" };
+  | { state: "signed_in" }
+  /** An attempt an earlier run left, reconciled before this one signs in, so it's said before the code. */
+  | { state: "earlier_attempt"; name: string | null; outcome: AuthLoginOutcome; attemptDir?: string };
 
 export type AuthLoginOutcome =
   | "saved"
@@ -950,6 +952,7 @@ export async function authLogin(paths: CodexAuthPaths, name: string, options: Au
   const same = earlier.find((r) => r.name === name && r.outcome === "saved");
   const others = earlier.filter((r) => r !== same).map(({ name: n, outcome, attemptDir }) => ({ name: n, outcome, ...(attemptDir ? { attemptDir } : {}) }));
   const earlierAttempts = others.length > 0 ? { earlierAttempts: others } : {};
+  for (const other of others) emit({ state: "earlier_attempt", ...other });
   if (same) {
     const { name: _name, ...reconciled } = same;
     return result(reconciled, { fromEarlierAttempt: true, ...earlierAttempts });

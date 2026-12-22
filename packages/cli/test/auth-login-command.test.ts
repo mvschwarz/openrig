@@ -14,6 +14,7 @@ const SENTINEL = "SENTINEL_TOKEN_CLI_LOGIN_9c1d_DO_NOT_PRINT";
 const FAKE_CODEX = `#!/bin/sh
 grep -q '^cli_auth_credentials_store = "file"$' "$CODEX_HOME/config.toml" || exit 7
 printf 'debug %s\\n' "$SENTINEL"
+printf 'stderr %s\\n' "$SENTINEL" >&2
 printf '\\n1. Open this link in your browser and sign in to your account\\n   \\033[94mhttps://auth.example.test/codex/device\\033[0m\\n\\n'
 printf '2. Enter this one-time code \\033[90m(expires in 15 minutes)\\033[0m\\n   \\033[94mWXYZ-5678\\033[0m\\n\\n'
 case "$FAKE_CODEX_MODE" in
@@ -122,7 +123,7 @@ describe("rig auth login --host", () => {
     const r = await capture(() => authCommand({ env: { HOME: root }, host: remote(
       { ok: true, failedStep: "none", stdout: "verification_url: https://auth.example.test/codex/device\nuser_code: WXYZ-5678\n", stderr: "", remoteExitCode: 0 }, seen) })
       .parseAsync(["login", "work", "--host", "box-ssh", "--codex-home", "/srv/codex"], { from: "user" }));
-    expect(seen.argv).toEqual(["rig", "auth", "login", "work", "--runtime", "codex", "--codex-home", "/srv/codex"]);
+    expect(seen.argv).toEqual(["rig", "auth", "login", "work", "--via-host", "box-ssh", "--runtime", "codex", "--codex-home", "/srv/codex"]);
     expect(seen.streamed).toBe(true);
     expect(r.out.split("\n").filter((l) => l === "user_code: WXYZ-5678")).toHaveLength(1);
   });
@@ -134,5 +135,43 @@ describe("rig auth login --host", () => {
     expect(r.err).toContain("remote-outcome-unknown");
     expect(r.err).toContain("rig auth list --host box-ssh");
     expect(r.code).toBe(1);
+  });
+});
+
+describe("rig auth login, review fixes (dev-review2 on f6fd307cc)", () => {
+  it("run for another machine (--via-host), names the switch with that machine's --host (B1)", async () => {
+    const r = await login("save", ["--via-host", "box-ssh"]);
+    expect(r.out.split("\n")).toContain(`activate_with: rig auth switch work --host box-ssh --codex-home ${home}`);
+  });
+
+  it("refuses a --timeout past Node's timer limit, which would stop the sign-in at once (N1)", async () => {
+    const r = await login("save", ["--timeout", "3000000"]);
+    expect(r.err).toContain("--timeout takes at most 2147483 seconds");
+    expect(r.code).toBe(1);
+    expect(fs.existsSync(path.join(home, "auth-login"))).toBe(false);
+  });
+
+  it("reports an earlier attempt before the code (N2)", async () => {
+    const left = path.join(home, "auth-login", "left");
+    fs.mkdirSync(left, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(left, "attempt.json"), JSON.stringify({ name: "other", startedAt: "2026-01-01T00:00:00.000Z", deadline: "2026-01-01T00:16:00.000Z", pid: 1, profileStart: { absent: true } }));
+    fs.writeFileSync(path.join(left, "auth.json"), '{"tokens":{}}', { mode: 0o600 });
+    const lines = (await login("save")).out.split("\n");
+    const earlier = lines.findIndex((l) => l.startsWith("earlier_attempt: other saved"));
+    expect(earlier).toBeGreaterThanOrEqual(0);
+    expect(earlier).toBeLessThan(lines.indexOf("user_code: WXYZ-5678"));
+  });
+
+  it("never lets Codex's own output through, its stderr included, in a real process (T1)", async () => {
+    const { spawnSync } = await import("node:child_process");
+    const entry = path.join(root, "run-login.mjs");
+    fs.writeFileSync(entry, `import { authCommand } from ${JSON.stringify(new URL("../src/commands/auth.ts", import.meta.url).pathname)};\n`
+      + "await authCommand({ env: process.env }).parseAsync(process.argv.slice(2), { from: \"user\" });\n");
+    const run = spawnSync(process.execPath, ["--import", "tsx", entry, "login", "work", "--codex-home", home], {
+      env: { ...process.env, HOME: root, PATH: `${bin}:${process.env.PATH ?? ""}`, FAKE_CODEX_MODE: "save", SENTINEL },
+      encoding: "utf8", timeout: 60_000,
+    });
+    expect(run.stdout).toContain("outcome: saved");
+    expect(`${run.stdout}\n${run.stderr}`).not.toContain(SENTINEL);
   });
 });
