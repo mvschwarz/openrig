@@ -473,6 +473,31 @@ export function queueRoutes(opts: {
   /** A person's own conversation closed a question addressed to it with their words: the point where the rigs skill
    *  makes the openrig plugin offer, if it hasn't been made. Agents reliably read this output, and setup's printed
    *  reminder may never have been shown. */
+  /** Closing work a person sent from Slack sends them nothing: OpenRig doesn't publish a close or its resolution to them.
+   *  When the seat closing it (or a successor of it) hasn't sent them an update that replies to it, the close says how to,
+   *  once, beside its receipt. It's advice only: the close stands, and an answer that isn't needed needs nothing more. */
+  function slackUnansweredAdvisory(repo: QueueRepository, item: QueueItem, actorSession: string) {
+    if (item.state !== "done" || item.destinationSession !== actorSession) return null;
+    const chain = [item.qitemId, ...(item.chainOfRecord ?? [])];
+    const originId = chain.find((id) => id.startsWith("qitem-slack-inbound-"));
+    const origin = originId ? repo.getById(originId) : null;
+    // A person's message (a bot's post carries no founder-slack tag), not closed by that person.
+    if (!origin || !origin.tags?.includes("founder-slack") || origin.sourceSession === actorSession) return null;
+    let answered = true;
+    try {
+      answered = !!repo.db.prepare(`SELECT 1 FROM queue_items WHERE reply_to IN (${chain.map(() => "?").join(", ")}) AND human_intent = 'update' LIMIT 1`)
+        .get(...chain);
+    } catch { /* a database without the column: say nothing */ }
+    if (answered) return null;
+    const person = origin.sourceSession;
+    return {
+      code: "slack_closed_without_answer",
+      qitemId: item.qitemId,
+      message: `${origin.qitemId} came from ${person} in Slack, and closing it sends them nothing. To answer them there, send an update `
+        + `that replies to it: rig queue create --destination ${person} --human-intent update --summary "<subject>" --reply-to ${origin.qitemId} --verify. `
+        + "If they need no answer, nothing more is needed.",
+    };
+  }
   function conversationAnswerAdvisory(repo: QueueRepository, item: QueueItem, actorSession: string, resolution: unknown) {
     if (item.state !== "done" || typeof resolution !== "string" || !resolution.trim() || item.destinationSession !== actorSession
       || item.sourceSession === actorSession || !(repo.isIssuedConversation(actorSession) || repo.isSelfRoutedConversation(actorSession))) return null;
@@ -2655,7 +2680,7 @@ export function queueRoutes(opts: {
         body.state === "blocked" ? blankBlockerAdvisory(item) : null, body.state === "blocked" ? blockerNoLocalItemAdvisory(getRepo(c), item) : null,
         noteOnly ? noteWithoutWakeAdvisory(getRepo(c), item, actorSession) : null, ...unstoredAdvisories(body, item),
         codexConfigAdvisory(c, () => getRepo(c).isIssuedConversation(actorSession) || getRepo(c).isSelfRoutedConversation(actorSession)),
-        conversationAnswerAdvisory(getRepo(c), item, actorSession, body.resolution)]
+        conversationAnswerAdvisory(getRepo(c), item, actorSession, body.resolution), slackUnansweredAdvisory(getRepo(c), item, actorSession)]
         .filter((advisory) => advisory !== null);
       const lateAnswer = getRepo(c).lateAnswerStatus(item);
       const parkReceipt = body.state === "blocked" && item.state === "blocked"

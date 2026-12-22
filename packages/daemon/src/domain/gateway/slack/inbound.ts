@@ -173,7 +173,21 @@ export function shouldIngest(ev: SlackEvent): boolean {
  *  registry that itself failed to load — is REFUSED with LOUD teaching, never a fabricated seat. */
 export type InboundSenderResolution =
   | { admitted: true; source: string; entityId?: string; sharedChannel?: SharedChannelContext }
-  | { admitted: false; teaching: string };
+  /** `refused`: why, for the sender's reply (absent reads as "unregistered"). `teaching` is the operator's log line. */
+  | { admitted: false; teaching: string; refused?: "unregistered" | "registry-unavailable" };
+
+/** What a person reads in their message's thread when OpenRig refuses their message, instead of silence: what happened, and
+ *  what can change it. Their message went to no one; a reply that only acknowledged it would read as acceptance. */
+export const REFUSED_MESSAGE_REPLIES = {
+  unregistered: "This message wasn't passed on to anyone: this OpenRig takes messages here only from people it knows, and it "
+    + "doesn't know your Slack account. Ask whoever set up OpenRig to register you (rig gateway human add), or to set this "
+    + "channel up to take messages from anyone in it (rig gateway channel add).",
+  "registry-unavailable": "This message wasn't passed on to anyone: OpenRig couldn't check who you are just now. Send it "
+    + "again in a little while, or tell whoever set up OpenRig.",
+} as const;
+
+/** A person whose messages are refused hears why at most this often; every refusal is still logged. */
+const REFUSED_REPLY_SPACING_MS = 60 * 60 * 1000;
 
 /** A message in a registered shared channel (0.7.3). `asChannel`: the sender isn't a registered person, so the row's
  *  source is the channel participant and the message is correspondence by construction: it never answers, closes or
@@ -238,7 +252,8 @@ export interface InboundDeps {
 export class InboundRouter {
   private readonly inflight = new Set<string>(); // same-channel message identity double-dispatch guard
   private relayAttemptsInFlight = 0;
-  private readonly replyingTo = new Set<string>(); // click replies being posted now
+  private readonly replyingTo = new Set<string>(); // click replies, and refused-message replies, being posted now
+  private readonly refusedReplyAt = new Map<string, number>(); // the last refused-message reply per Slack user, at most one an hour
   private retryPass: Promise<{ retried: number; landed: number }> | undefined;
   private readonly botApps = new Map<string, string>(); // bot_id → its app, from bots.info
   private readonly botLookups = new Map<string, ReturnType<BotLookup>>(); // one bots.info call in flight per bot
@@ -263,7 +278,7 @@ export class InboundRouter {
   }
 
   /** The row's summary names the person who actually wrote (their registered address); its tags stay as they were. */
-  private summaryOf(ev: SlackEvent, sender: string, transfer?: InboundFileResult | null, correlationQitemId?: string, envelope?: string): { summary: string; body: string; attachments?: string } {
+  private summaryOf(ev: SlackEvent, sender: string, transfer?: InboundFileResult | null, correlationQitemId?: string, envelope?: string, answerTo?: string): { summary: string; body: string; attachments?: string } {
     const text = String(ev.text ?? "");
     const meta = `slack channel=${ev.channel} user=${ev.user} ts=${ev.ts}`;
     // OPR.0.5.6.2 — attachments ride the row BODY by LOCAL path (Slack owns
@@ -297,7 +312,11 @@ export class InboundRouter {
     const headline = text.trim() ? text : firstFileName ? `[file] ${firstFileName}` : text;
     return {
       summary: `${ev.recoveredAfterGap ? "[Recovered after gap] " : ""}${sender} via Slack: ${headline.slice(0, 90)}`,
-      body: `${sections.filter((s) => s.length > 0).join("\n\n")}\n\n---\nSource: ${meta}${correlationQitemId ? `\nIn reply to: ${correlationQitemId}` : ""}\nRouted by openrig slack-inbound. Default destination per config; re-route via queue as needed.`,
+      // `answerTo`: this row's id, on a message that answers no ask. How to answer the person goes in the footer, which a
+      // person-facing view leaves out (its last line stays "Routed by"): closing the row alone sends them nothing.
+      body: `${sections.filter((s) => s.length > 0).join("\n\n")}\n\n---\nSource: ${meta}${correlationQitemId ? `\nIn reply to: ${correlationQitemId}` : ""}`
+        + (answerTo ? `\nTo answer ${sender} there: rig queue create --destination ${sender} --human-intent update --summary "<subject>" --reply-to ${answerTo} --verify (closing this item sends them nothing).` : "")
+        + "\nRouted by openrig slack-inbound. Default destination per config; re-route via queue as needed.",
       ...(attachments ? { attachments } : {}),
     };
   }
@@ -321,6 +340,8 @@ export class InboundRouter {
     landed: boolean;
     qitemId?: string;
     reason?: "dup" | "inflight" | "inactive" | "create_failed" | "resolve_failed" | "unregistered";
+    /** With reason "unregistered": why the sender was refused, for their reply. */
+    refused?: "unregistered" | "registry-unavailable";
     correlationQitemId?: string;
     replyResolution?: "resolved" | "resolved-uncertain" | "already-resolved" | "not-applicable";
   }> {
@@ -335,7 +356,7 @@ export class InboundRouter {
     const who = this.deps.resolveSender(ev.user ?? "", ev.channel);
     if (!who.admitted) {
       this.deps.log?.(`inbound REFUSED — unregistered sender ${ev.user} (ts=${ts}): ${who.teaching}`);
-      return { landed: false, reason: "unregistered" };
+      return { landed: false, reason: "unregistered", refused: who.refused ?? "unregistered" };
     }
     // Admitted as a shared channel (an unregistered customer): correspondence by construction, never an answer.
     const asChannel = who.sharedChannel?.asChannel === true;
@@ -374,7 +395,10 @@ export class InboundRouter {
       if (!isCurrent()) return { landed: false, reason: "inactive" };
       // S10 — deterministic route (thread map) when wired; static destination otherwise.
       const route = this.deps.resolveRoute?.(ev) ?? { destination: this.deps.destination };
-      const { summary, body: incomingBody, attachments } = this.summaryOf(ev, who.source, transfer, route.correlationQitemId, who.sharedChannel?.envelope);
+      // A message that answers no ask says on its row how to answer the person (an ask's answer keeps its footer as before,
+      // which a replay matches).
+      const { summary, body: incomingBody, attachments } = this.summaryOf(ev, who.source, transfer, route.correlationQitemId, who.sharedChannel?.envelope,
+        route.correlationQitemId ? undefined : this.inboundQitemId(ev));
       // A person's top-level message (not a reply in a thread) becomes the root its answer lands under.
       const mintsRoot = Boolean(this.deps.mintThread && ev.channel && (!ev.thread_ts || ev.thread_ts === ev.ts));
       const correlated = route.correlationQitemId ? this.deps.queue.getQitem?.(route.correlationQitemId) : null;
@@ -538,7 +562,39 @@ export class InboundRouter {
       this.deps.log?.(`dead-lettered ts=${ev.ts} (attempt ${attempts + 1})`);
     }
     const disposition = r.landed ? "accepted" : r.reason === "unregistered" ? "refused" : (r.reason === "dup" || r.reason === "inflight" || r.reason === "inactive") ? "ignored" : "dead-lettered";
+    // A live message only: history a recovery replays (recoveredAfterGap) was refused when it was posted, or before this
+    // reply existed, and its sender isn't waiting on it now.
+    if (disposition === "refused" && attempts === 0 && !ev.recoveredAfterGap) await this.replyRefused(ev, r.refused ?? "unregistered");
     return { landed: r.landed, qitemId: r.qitemId, disposition, reason: r.reason, correlationQitemId: r.correlationQitemId, replyResolution: r.replyResolution };
+  }
+
+  /** Tells a person in their message's thread that it went to no one, and why, instead of leaving it silent. Once per message
+   *  (Slack sends a mention as two events with the same channel and ts, and can redeliver either): a posted reply is recorded
+   *  in the durable seen store, and one being posted is held in memory. At most one an hour per person, so a busy channel of
+   *  people OpenRig doesn't know isn't answered on every message; each refusal is still logged. A reply that fails to post
+   *  is only logged: the refusal stands either way. */
+  private async replyRefused(ev: SlackEvent, why: "unregistered" | "registry-unavailable"): Promise<void> {
+    const threadTs = ev.thread_ts ?? ev.ts;
+    if (!threadTs || !ev.user || !this.deps.acknowledgeAnswer) return; // nothing can post (no bot token)
+    const key = `refused-reply:${this.inboundEventId(ev)}`;
+    if (this.replyingTo.has(key) || this.deps.seen.load().has(key)) return;
+    const now = this.deps.now?.() ?? Date.now();
+    const last = this.refusedReplyAt.get(ev.user);
+    if (last !== undefined && now - last < REFUSED_REPLY_SPACING_MS) return;
+    this.replyingTo.add(key);
+    try {
+      const posted = await this.deps.acknowledgeAnswer({ channel: ev.channel, threadTs, text: REFUSED_MESSAGE_REPLIES[why] });
+      if (posted !== false) {
+        this.deps.seen.mark(key, "refused-reply");
+        this.refusedReplyAt.set(ev.user, now);
+      } else {
+        this.deps.log?.(`refused-message reply not posted thread=${threadTs}`);
+      }
+    } catch (e) {
+      this.deps.log?.(`refused-message reply failed thread=${threadTs}: ${(e as Error).message}`);
+    } finally {
+      this.replyingTo.delete(key);
+    }
   }
 
   /**

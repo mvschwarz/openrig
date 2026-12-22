@@ -76,8 +76,16 @@ export interface OutboundDriverDeps {
    *  the seen-store the delivery layer marks. This callback seam is for tests observing sweeps. */
   onSweep?: (result: SweepResult) => void;
   intervalMs?: number;
+  /** Committed queue changes (QueueRepository.subscribeChanges): each one asks for a sweep soon, so a new post doesn't wait
+   *  for the interval. The interval sweep stays as the backstop. Absent: the interval alone, as before. */
+  changes?: (onChange: () => void) => () => void;
   log?: (msg: string) => void;
 }
+
+/** A change asks for a sweep this long after it, so a burst of changes (a create and its own receipts) is one sweep. */
+const CHANGE_SWEEP_DELAY_MS = 250;
+/** Sweeps that changes ask for start at least this far apart, so a busy queue doesn't sweep on every write. */
+const CHANGE_SWEEP_SPACING_MS = 1000;
 
 export interface SweepResult {
   alerts: number;
@@ -90,6 +98,11 @@ export class SlackOutboundDriver {
   private readonly inflight = new Set<string>();
   private timer: ReturnType<typeof setInterval> | undefined;
   private sweeping = false;
+  /** A sweep was asked for while one ran: it runs again once that one ends, so a change made meanwhile isn't missed. */
+  private sweepAgain = false;
+  private changeTimer: ReturnType<typeof setTimeout> | undefined;
+  private lastChangeSweepAt = Number.NEGATIVE_INFINITY;
+  private unsubscribe: (() => void) | undefined;
 
   constructor(private readonly deps: OutboundDriverDeps) {}
 
@@ -107,16 +120,41 @@ export class SlackOutboundDriver {
     if (typeof (this.timer as unknown as { unref?: () => void }).unref === "function") {
       (this.timer as unknown as { unref: () => void }).unref();
     }
+    this.unsubscribe = this.deps.changes?.(() => this.sweepSoon());
+  }
+
+  /** A queue change: sweep soon, through the same sweep as the interval (its seen, in-flight and buffer rules), coalescing a
+   *  burst of changes into one sweep and spacing such sweeps out. */
+  sweepSoon(): void {
+    if (this.changeTimer || this.timer === undefined) return;
+    const wait = Math.max(CHANGE_SWEEP_DELAY_MS, this.lastChangeSweepAt + CHANGE_SWEEP_SPACING_MS - Date.now());
+    this.changeTimer = setTimeout(() => {
+      this.changeTimer = undefined;
+      this.lastChangeSweepAt = Date.now();
+      void this.sweepOnce();
+    }, wait);
+    if (typeof (this.changeTimer as unknown as { unref?: () => void }).unref === "function") {
+      (this.changeTimer as unknown as { unref: () => void }).unref();
+    }
   }
 
   /** One sweep: fresh = active human alerts minus seen minus inflight. Dispatch each. */
   async sweepOnce(): Promise<SweepResult> {
-    if (this.sweeping) return { alerts: 0, fresh: 0, dispatched: [], refused: [] };
+    if (this.sweeping) {
+      this.sweepAgain = true;
+      return { alerts: 0, fresh: 0, dispatched: [], refused: [] };
+    }
     this.sweeping = true;
     try {
       const alerts = await this.deps.queue.listHumanAlerts(this.deps.filter);
       const seen = this.deps.seen.load();
-      const fresh = alerts.filter((q) => !seen.has(notificationKey(q)) && !this.inflight.has(notificationKey(q)));
+      const candidates = alerts.filter((q) => !seen.has(notificationKey(q)) && !this.inflight.has(notificationKey(q)));
+      // A decision another path made for the same row (a deferral's fire, a quiet release, a digest, a re-presented ask) is
+      // pending in the durable buffer until it's delivered, and replay owns its retry, as start() seeds for a restart. A
+      // sweep soon after a change can meet it while it's still out, and the row's key can have moved on meanwhile (a reply
+      // on it is a newer transition), so no new decision is made for that row until the pending one is delivered.
+      const pending = candidates.length > 0 ? this.pendingRows() : new Set<string>();
+      const fresh = candidates.filter((q) => !pending.has(q.qitemId) && !pending.has(notificationKey(q)));
       const dispatched: string[] = [];
       const refused: { qitemId: string; error: string }[] = [];
       for (const alert of fresh) {
@@ -153,6 +191,24 @@ export class SlackOutboundDriver {
       return result;
     } finally {
       this.sweeping = false;
+      if (this.sweepAgain) {
+        this.sweepAgain = false;
+        this.sweepSoon();
+      }
+    }
+  }
+
+  /** The rows (by id, and by notification key) the durable buffer holds pending decisions for. A buffer that can't be read
+   *  names none, so posting goes on as it did before this check (delivery still dedups by decision id), and the log says so. */
+  private pendingRows(): Set<string> {
+    try {
+      return new Set(new DispatchBuffer(this.deps.home).pendingStrict().flatMap((d) => {
+        const payload = d.payload as OutboundPostPayload | undefined;
+        return [payload?.qitemId, payload?.notificationKey].filter((key): key is string => typeof key === "string" && key.length > 0);
+      }));
+    } catch (error) {
+      this.deps.log?.(`outbound sweep couldn't read the dispatch buffer, so it didn't check for decisions already pending: ${(error as Error).message}`);
+      return new Set();
     }
   }
 
@@ -179,6 +235,10 @@ export class SlackOutboundDriver {
   stop(): void {
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
+    this.unsubscribe?.();
+    this.unsubscribe = undefined;
+    if (this.changeTimer) clearTimeout(this.changeTimer);
+    this.changeTimer = undefined;
   }
 }
 

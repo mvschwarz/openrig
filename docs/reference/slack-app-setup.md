@@ -58,6 +58,9 @@ not fill in; if so, follow the form.
    can be admitted as that channel participant; the envelope preserves the actual Slack
    sender. `rig slack enable` needs a readable human registry: on a fresh install with no
    registry, or with an invalid one, it is refused.
+   A message from anyone else goes to no agent. Its sender gets one short reply in the message's
+   thread saying so, and how to be let in (`rig gateway human add`, or `rig gateway channel add`
+   for the channel), at most once an hour per person. A message recovery finds later gets none.
 10. Run `rig slack setup --channel <channel-id> --secrets-env-file <path>`, then
     `rig slack verify`, then `rig slack enable`.
 11. Enabling treats the asks already open as seen, so none of them post. To see them in Slack, run
@@ -246,8 +249,9 @@ channels the bot token can see, with their ids ([Writing a daemon client](daemon
   channel. When OpenRig itself posted the thread rather than a seat (a health finding's or a wake
   escalation's alert, for example), the reply goes where a new message in that channel goes: the
   channel's `inbound` seat or its rig's representative, else the connector's inbound destination.
-  To answer it in the same thread, the seat sends `rig queue create --human-intent update
-  --summary "<subject>" --reply-to <the inbound reply's row>`. To ask the person to decide something
+  To answer it in the same thread, the seat sends `rig queue create --destination <the person>
+  --human-intent update --summary "<subject>" --reply-to <the inbound reply's row>`; the row's
+  footer names that command. Closing the row alone sends the person nothing, and the close says so. To ask the person to decide something
   instead, it sends a new `--human-intent decision` item without `--reply-to`, naming the item it
   follows: a decision keeps its own thread.
   - **A new message a person starts in a rig's channel** goes to that rig's representative, the

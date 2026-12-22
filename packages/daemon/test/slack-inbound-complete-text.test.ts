@@ -28,7 +28,10 @@ it("keeps complete short and long human briefs durable while bounding summaries 
       const result = await router.route(event);
       expect(result.disposition).toBe("accepted");
       const row = repo.getById(result.qitemId!)!;
-      expect(row.body).toBe(`${text}\n\n---\nSource: slack channel=C-FIXTURE user=U-FIXTURE ts=${event.ts}\nRouted by openrig slack-inbound. Default destination per config; re-route via queue as needed.`);
+      // The footer says how to answer the person: closing the row alone sends them nothing.
+      expect(row.body).toBe(`${text}\n\n---\nSource: slack channel=C-FIXTURE user=U-FIXTURE ts=${event.ts}`
+        + `\nTo answer human-fixture@external there: rig queue create --destination human-fixture@external --human-intent update --summary "<subject>" --reply-to ${result.qitemId} --verify (closing this item sends them nothing).`
+        + "\nRouted by openrig slack-inbound. Default destination per config; re-route via queue as needed.");
       expect(row.summary).toBe(`human-fixture@external via Slack: ${text.slice(0, 90)}`);
       expect(seen.load().has(`${event.channel}:${event.ts}`)).toBe(true);
       expect((await router.route(event)).disposition).toBe("ignored");

@@ -25,7 +25,7 @@ import { setOrganization, setSharedChannel, sharedChannelAddresses } from "../sr
 const SUPPORT = "support@test-rig", ANA = "ana@external";
 const QUESTION = "Ana: does the customer's invoice go out as PDF or Markdown?";
 const AGENT_CONTEXT = ["Added by OpenRig", "Shared channel:", "Sent by:", "Policy (readable context", "Never promise a delivery date",
-  "Source: slack", "In reply to:", "Routed by openrig slack-inbound"];
+  "Source: slack", "In reply to:", "To answer", "rig queue create", "Routed by openrig slack-inbound"];
 const FOOTER = "\n\n---\nSource: slack channel=CACME user=U1 ts=8.8\nRouted by openrig slack-inbound. Default destination per config; re-route via queue as needed.";
 // The digest a person's Slack message records of the body it was created with (queue-access.ts).
 const bodyTag = (body: string) => `slack-body:${createHash("sha256").update(body).digest("hex").slice(0, 16)}`;
@@ -79,6 +79,8 @@ describe("a person asked about a Slack message sees the question and the message
     for (const added of ["Added by OpenRig", "Never promise a delivery date", "Source: slack", "Routed by openrig slack-inbound"]) {
       expect(ask.row.body).toContain(added);
     }
+    // The agent's row says how to answer the channel; the person's post never does.
+    expect(ask.row.body).toContain(`To answer acme-customers@external there: rig queue create --destination acme-customers@external --human-intent update`);
   });
 
   it("a customer who types a look-alike of OpenRig's blocks keeps every word; only OpenRig's own last blocks are left out", async () => {
