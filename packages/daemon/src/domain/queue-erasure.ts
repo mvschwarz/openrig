@@ -9,6 +9,7 @@ import { REPLY_TO_CHOICE_ACTOR } from "./reply-to-choice.js";
 import { noteEventsRewritten } from "./event-rewrites.js";
 import { awaitingStagedPulls, awaitingStagedPullsOf, removeAwaitingStagedPulls, selfHostIdOf } from "./queue-pull.js";
 import { REPLY_LINKED_NOTE_PREFIX, replyLinkedNoteSqlFor } from "./queue-transition-log.js";
+import { retentionCutoffIso } from "./retention-cutoff.js";
 
 /**
  * Queue erasure: the maintained way to remove queue content, for closed-work retention and account deletion on a
@@ -262,12 +263,6 @@ const DEFAULT_EVENTS_WINDOW = 1_000;
 /** Rows erased per transaction. Each one rechecks its rows and rewrites their events, so it's kept smaller than a
  *  selection page: on a 2.4M-event store, 500 rows held the daemon up to 0.5 s, and 100 up to 0.25 s. */
 const ROWS_PER_TRANSACTION = 100;
-
-function cutoffIso(nowIso: string, days: number): string {
-  const now = new Date(nowIso);
-  if (Number.isNaN(now.getTime())) throw new Error(`queue-erasure: invalid nowIso ${JSON.stringify(nowIso)}`);
-  return new Date(now.getTime() - days * 86_400_000).toISOString();
-}
 
 function yieldToLoop(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
@@ -915,8 +910,8 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
   const stagedRecords = [...new Map(listed.filter((entry) => entry.record === STAGED_PULL_STATE && !plainIds.has(entry.qitemId))
     .map((entry) => [entry.qitemId, entry.action])).entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   const plainOnly = (ids: readonly string[]) => ids.filter((id) => plainIds.has(id));
-  const contentCutoff = scope.kind === "routine" && scope.contentDays > 0 ? cutoffIso(opts.nowIso, scope.contentDays) : null;
-  const metadataCutoff = scope.kind === "routine" && scope.metadataDays > 0 ? cutoffIso(opts.nowIso, scope.metadataDays) : null;
+  const contentCutoff = scope.kind === "routine" && scope.contentDays > 0 ? retentionCutoffIso(opts.nowIso, scope.contentDays) : null;
+  const metadataCutoff = scope.kind === "routine" && scope.metadataDays > 0 ? retentionCutoffIso(opts.nowIso, scope.metadataDays) : null;
 
   // What routine retention does with a row now: delete it past the row window, scrub it past the content window while
   // it has content, or nothing. A scrubbed row written to since (a note appends a transition without touching

@@ -199,6 +199,19 @@ describe("routine closed-work retention", () => {
     expect(everything()).not.toContain("secret-r-old-done");
   });
 
+  it.each([
+    [30, 100_100_000, "r-old-done", "scrub"],
+    [100_100_000, 90, "r-ancient-canceled", "delete"],
+  ] as const)("applies the %i-day content and %i-day metadata windows independently", async (contentDays, metadataDays, id, action) => {
+    const report = await eraseQueue(db, {
+      scope: { kind: "routine", contentDays, metadataDays }, apply: true, nowIso: NOW,
+    });
+    const expected = action === "scrub"
+      ? [["r-ancient-canceled", "scrub"], [id, action]]
+      : [[id, action]];
+    expect(report.qitems.map((q) => [q.qitemId, q.action])).toEqual(expected);
+  });
+
   it("runs from the retention sweep only when a window is set", async () => {
     const off = await runQueueRetentionSweep(db, { nowIso: NOW });
     expect([off.closedScrubbed, off.closedDeleted]).toEqual([0, 0]);

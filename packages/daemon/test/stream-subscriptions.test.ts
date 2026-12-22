@@ -115,7 +115,9 @@ describe("stream hub readers (slice 22 outcome 9)", () => {
     leases.acquire("intake@rig");
     classifier.classify({ streamItemId: "P2", classifierSession: "intake@rig", leaseId: leases.getActiveLease()!.leaseId, action: "no_action" });
     // Count cap: keep the newest 1 unreferenced item (P4); P2 is classified and stays.
-    expect(pruneStreamItems(db, { nowIso: new Date().toISOString(), streamMaxItems: 1 })).toEqual({ deletedRows: 2 });
+    expect(pruneStreamItems(db, {
+      nowIso: new Date().toISOString(), streamMaxItems: 1, streamRetentionDays: 100_100_000,
+    })).toEqual({ deletedRows: 2 });
     expect(stream.list({ limit: 10 }).map(i => i.streamItemId)).toEqual(["P2", "P4"]);
     const page = readPage(db, "hub@rig")!;
     expect(ids(page)).toEqual(["P2", "P4"]);

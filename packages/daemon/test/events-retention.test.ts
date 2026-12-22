@@ -311,6 +311,36 @@ describe("events retention — bounded work", () => {
 });
 
 describe("events retention — the sweep and the scheduler", () => {
+  it.each([
+    "transitionsRetentionDays",
+    "watchdogRetentionDays",
+    "usageSamplesRetentionDays",
+    "streamRetentionDays",
+  ] as const)("still prunes aged events with a very long %s window", async (setting) => {
+    const db = makeDb();
+    db.prepare(`INSERT INTO queue_items
+      (qitem_id, ts_created, ts_updated, source_session, destination_session, body, state)
+      VALUES ('old', ?, ?, 'a@r', 'b@r', '', 'done')`).run(NOW, NOW);
+    insert(db, "queue.claimed", ago(20));
+    const recent = insert(db, "queue.claimed", ago(1));
+
+    const summary = await runQueueRetentionSweep(db, { nowIso: NOW, ...noPause, [setting]: 100_100_000 });
+
+    expect(summary.eventsDeleted).toBe(1);
+    expect(seqs(db)).toEqual([recent]);
+  });
+
+  it("keeps aged events intact with a cutoff before the stored timestamp range", async () => {
+    const db = makeDb();
+    const old = insert(db, "queue.claimed", ago(20));
+    const recent = insert(db, "queue.claimed", ago(1));
+
+    const result = await pruneEvents(db, { nowIso: NOW, ...noPause, eventsRetentionDays: 100_100_000 });
+
+    expect(result).toEqual({ deletedRows: 0, batches: 0, lowWater: null });
+    expect(seqs(db)).toEqual([old, recent]);
+  });
+
   it("honours eventsRetentionDays in the sweep and reports eventsDeleted, eventsBatches and eventsLowWater", async () => {
     const db = makeDb();
     const fourDays = insert(db, "queue.claimed", ago(4));
