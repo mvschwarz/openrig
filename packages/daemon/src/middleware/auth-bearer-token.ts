@@ -77,7 +77,8 @@ export type BearerTokenCheck =
 
 export function checkBearerToken(headerValue: string | undefined, expectedToken: string | null): BearerTokenCheck {
   if (expectedToken === null) return { authorized: true };
-  if (headerValue === undefined) return { authorized: false, reason: "missing_header" };
+  // An absent AND an empty header both read as missing (the middleware always did).
+  if (!headerValue) return { authorized: false, reason: "missing_header" };
   const match = /^Bearer\s+(.+)$/i.exec(headerValue);
   if (!match) return { authorized: false, reason: "not_bearer_scheme" };
   if (!constantTimeEqual(match[1]!.trim(), expectedToken)) return { authorized: false, reason: "token_mismatch" };

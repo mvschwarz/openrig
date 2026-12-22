@@ -30,6 +30,10 @@ describe("auth-bearer-token middleware (PL-005 Phase B)", () => {
       expect(checkBearerToken(undefined, "secret")).toEqual({ authorized: false, reason: "missing_header" });
     });
 
+    it("an empty Authorization header reads as missing, as the middleware always classified it", () => {
+      expect(checkBearerToken("", "secret")).toEqual({ authorized: false, reason: "missing_header" });
+    });
+
     it("a non-Bearer scheme is not authorized", () => {
       expect(checkBearerToken("Basic dXNlcjpwYXNz", "secret")).toEqual({ authorized: false, reason: "not_bearer_scheme" });
     });
@@ -384,6 +388,16 @@ describe("auth-bearer-token middleware (PL-005 Phase B)", () => {
       expect(res.status).toBe(401);
       const body = (await res.json()) as { what_failed: string };
       expect(body.what_failed).toContain("Bearer");
+    });
+
+    it("returns 401 with the missing-header body when Authorization is empty", async () => {
+      const app = appWithMiddleware("secret");
+      const res = await app.request("/", {
+        headers: { Authorization: "" },
+      });
+      expect(res.status).toBe(401);
+      const body = (await res.json()) as { what_failed: string };
+      expect(body.what_failed).toContain("missing Authorization header");
     });
 
     it("returns 401 when Bearer token does not match", async () => {
