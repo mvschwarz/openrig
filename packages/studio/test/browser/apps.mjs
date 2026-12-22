@@ -134,19 +134,23 @@ window.harness.run = async () => {
   check("place: a large set is a grid per group, headed with its count", [...main.querySelectorAll(".ap-section")].map((x) => `${x.querySelector(".v2-sech").textContent}:${x.querySelector(".v2-secmeta").textContent}:${x.querySelectorAll(".ap-card").length}`).join() === "desk:8 apps:8,field:4 apps:4"
     && main.querySelector(".v2-head .v2-sub")?.textContent.endsWith("· 12 apps in 2 groups"), [...main.querySelectorAll(".ap-section")].map((x) => x.textContent.slice(0, 30)).join(" | "));
   main = fresh("main"); await apps.main(main, { app: "kept" }, ctxOf(placeList), sig());
-  check("an app open: Apps › its group, its name, Kept by and Talk to <keeper>", [...main.querySelectorAll(".or-crumbs li")].map((l) => l.textContent).join(" > ") === "Apps > web" && main.querySelector(".or-crumbs a")?.getAttribute("href") === "/apps/"
-    && main.querySelector("#apptitle")?.textContent === "Kept one" && main.querySelector(".ap-sub")?.textContent === "Kept by its agent.Kept by rosa" && main.querySelector("a[data-app-talk]")?.getAttribute("href") === "/agents/rosa@team"
-    && main.querySelector("a[data-app-talk]")?.textContent === "Talk to rosa" && !main.querySelector("a[data-app-newtab]"), clean(main).slice(0, 500));
-  // A long summary beside About, Talk to and Archive: the summary gives way (one line, an ellipsis); "Apps" and the name stay whole.
+  // One short row: Apps › the name; no summary or Kept by line; Talk to <keeper>, About and Archive in the "…" menu.
+  const menuOf = (m) => [...m.querySelectorAll(".ap-more [role=menuitem]")].map((x) => x.textContent).join(" | ");
+  check("an app open: Apps › its group, its name; About, Talk to <keeper> and Archive in its menu, no summary line", [...main.querySelectorAll(".or-crumbs li")].map((l) => l.textContent).join(" > ") === "Apps > web" && main.querySelector(".or-crumbs a")?.getAttribute("href") === "/apps/"
+    && main.querySelector("#apptitle")?.textContent === "Kept one" && !main.querySelector(".ap-head .ap-sub") && !/Kept by/.test(main.querySelector(".ap-head")?.textContent ?? "")
+    && main.querySelector(".ap-more a[data-app-talk]")?.getAttribute("href") === "/agents/rosa@team" && menuOf(main) === "About | Talk to rosa | Archive"
+    && main.querySelector(".ap-more a[data-app-about]")?.getAttribute("href") === "/apps/kept" && !main.querySelector("a[data-app-newtab]"), `${menuOf(main)} ${clean(main).slice(0, 500)}`);
+  // A long summary: none of it in the row, which stays one line (Apps › the name, Open in a new tab, "…") under which the frame fills the rest.
   main = fresh("main"); main.style.width = "900px";
-  const wordy = { id: "wordy", name: "Writing", folder: "media", readme: true, by: "rosa@team", archived: false,
+  const wordy = { id: "wordy", name: "Writing", folder: "media", readme: true, by: "rosa@team", archived: false, url: "https://writing.fixture.test/",
     sub: "Posts, threads and scripts on their way out: the exact text and media, what changed, where each stands, and a calendar of what goes out when." };
   await apps.main(main, { app: "wordy" }, ctxOf({ apps: [wordy], archive: { state: "available" } }), sig());
   const whole = (el) => !!el && el.scrollWidth <= el.clientWidth + 1;
-  const wsub = main.querySelector(".ap-sub"), wline = parseFloat(getComputedStyle(wsub ?? main).lineHeight) || 20;
-  check("an app open with a long summary: Apps and its name stay whole; the summary is one line that gives way", whole(main.querySelector("#apptitle")) && whole(main.querySelector(".ap-head .or-crumbs"))
-    && !!main.querySelector("a[data-app-about]") && !!wsub && wsub.offsetHeight <= wline * 1.5 && wsub.scrollWidth > wsub.clientWidth,
-    [main.querySelector("#apptitle")?.clientWidth, main.querySelector(".ap-head .or-crumbs")?.clientWidth, wsub?.offsetHeight, wline].join(" "));
+  const whead = main.querySelector(".ap-head"), wnew = main.querySelector("a[data-app-newtab]");
+  check("an app open with a long summary: one short row, Apps and its name whole, the summary not in it; the address is the new tab's tooltip", whole(main.querySelector("#apptitle")) && whole(main.querySelector(".ap-head .or-crumbs"))
+    && !!whead && whead.offsetHeight <= 48 && !whead.textContent.includes("Posts, threads") && !whead.textContent.includes("writing.fixture.test") && wnew?.title === "writing.fixture.test"
+    && !!main.querySelector(".ap-more a[data-app-about]") && main.querySelector("#archstate")?.offsetHeight === 0,
+    [main.querySelector("#apptitle")?.clientWidth, main.querySelector(".ap-head .or-crumbs")?.clientWidth, whead?.offsetHeight, wnew?.title].join(" "));
   main.style.width = "";
   check("an empty Studio says so", (await (async () => { side = fresh("side"); await apps.sidebar(side, { app: "" }, ctxOf({ apps: [], archive: { state: "available" }, why: XSS }), sig()); return side.textContent.includes("No apps yet.") && !side.textContent.includes(XSS) && !side.querySelector("img"); })()));
 
@@ -158,9 +162,10 @@ window.harness.run = async () => {
   check("open app: the frame is the path, with the project app's clipboard allowance", f?.getAttribute("src") === "/zine-preview-assets/local-zine" && f.title === "Zine" && f.getAttribute("allow") === "clipboard-read; clipboard-write"
     && f.getAttribute("style") === "flex:1;border:0;width:100%;min-height:0;background:var(--bg);color-scheme:normal", f?.outerHTML);
   check("open app: the earlier own-tab guidance, no round trip", /Open it in its own tab once, then/.test(main.textContent) && !/data-app-signin|auth-return/.test(main.innerHTML) && main.querySelector("[data-app-reload]"));
-  check("open app: the head names it, its line and address, Open in a new tab", /<h1 class="ap-title"><span class="ap-mark"><\/span><span id="apptitle">Zine<\/span><\/h1><p class="ap-sub"><span class="ap-part" id="appcrumb">Your product<\/span><span class="ap-part ap-url">studio-b\.fixture\.test\/zine-preview-assets\/local-zine<\/span><span class="ap-part" id="archstate"><\/span><\/p>/.test(clean(main))
+  check("open app: the head names it, no line under it, Open in a new tab with its address as the tooltip", /<h1 class="ap-title" title="Tools"><span class="ap-mark"><\/span><span id="apptitle">Zine<\/span><\/h1><span class="ap-crumb" id="appcrumb"><\/span><span class="or-chip ap-chip" id="archstate"><\/span><\/div>/.test(clean(main))
+    && main.querySelector("a[data-app-newtab]")?.title === "studio-b.fixture.test/zine-preview-assets/local-zine"
     && main.querySelector('a[data-app-newtab][target="_blank"][rel="noopener"]')?.textContent === "Open in a new tab (opens in a new tab)" && main.querySelector("a[data-app-newtab]").getAttribute("href") === zine.url
-    && main.querySelector(".ap-frame > iframe") === f, clean(main).slice(0, 400));
+    && main.querySelector(".ap-frame > iframe") === f, clean(main).slice(clean(main).indexOf("<h1"), clean(main).indexOf("<h1") + 300));
 
   // 8. Sign-in round trip and addresses.
   const drawMain = async (route, l, k = {}) => { H.went = []; const el = fresh("main"); await apps.main(el, route, ctxOf({ apps: l, archive: { state: "available" } }, k), sig()); return { el, html: clean(el), went: H.went.slice() }; };
@@ -193,10 +198,17 @@ window.harness.run = async () => {
   main = fresh("main"); H.posts = []; H.refreshed = 0;
   await apps.main(main, { app: "tool" }, ctxOf({ apps: [{ id: "tool", name: "Tool", frame: "/surfaces/tool.html", archived: false }], archive: { state: "available" } }), sig());
   const ab = main.querySelector("#archbtn");
-  check("open app: Archive offered, Check again hidden", ab.textContent === "Archive" && ab.title === "Hide it in Archived; nothing about the app changes" && main.querySelector("#archcheck").hidden);
+  check("open app: Archive offered in the menu, Check again hidden, no chip yet", ab.textContent === "Archive" && ab.getAttribute("role") === "menuitem" && !!ab.closest(".ap-more .or-menu-panel")
+    && ab.title === "Hide it in Archived; nothing about the app changes" && ab.getAttribute("aria-disabled") === "false" && main.querySelector("#archcheck").hidden && main.querySelector("#archstate").offsetHeight === 0);
   ab.click(); await wait(30);
   check("Archive: posted, the bar says archived, Restore offered, the rail refreshed", H.posts.join() === "/api/studio/apps/tool/archive" && main.querySelector("#archstate").textContent === "archived"
-    && ab.textContent === "Restore" && /Moved to Archived\. The app is still open\./.test(main.querySelector("#archmsg").textContent) && H.refreshed === 1, `${H.posts} ${ab.textContent} ${H.refreshed}`);
+    && ab.textContent === "Restore" && /Moved to Archived\. The app is still open\./.test(main.querySelector("#archmsg").textContent) && H.refreshed === 1
+    && main.querySelector(".ap-head #archstate.or-chip").offsetHeight > 0, `${H.posts} ${ab.textContent} ${H.refreshed}`);
+  // The archive list unreadable: Archive can't be chosen (the kit's aria-disabled menu item: reachable, a click does nothing), Check again shows.
+  main = fresh("main"); H.posts = [];
+  await apps.main(main, { app: "tool" }, ctxOf({ apps: [{ id: "tool", name: "Tool", frame: "/surfaces/tool.html", archived: false }], archive: { state: "unknown" } }), sig());
+  const ub = main.querySelector("#archbtn"); ub.click(); await wait(30);
+  check("archive list unknown: Archive is aria-disabled and does nothing; Check again offered", ub.getAttribute("aria-disabled") === "true" && !ub.disabled && H.posts.length === 0 && !main.querySelector("#archcheck").hidden);
 
   // 10. Leaving: an aborted draw draws nothing; the frame bridge is removed.
   main = fresh("main"); const lc = new AbortController();

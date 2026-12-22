@@ -16,12 +16,37 @@ test("the opened app: no card, no padding, the frame takes the height left under
   assert.match(css, /#studio > openrig-shell:has\(\.ap-open\)::part\(main\)\{padding:0\}/, "the shell's gutter goes while an app is open");
 });
 
-test("on a phone: the screen between the top bar and the tool bar; the row is the name, Open in a new tab and a menu for the rest", () => {
+test("on a phone: the screen between the top bar and the tool bar; the row is the name, Open in a new tab and a menu for the rest, as at every width", () => {
   assert.match(rule("openrig-shell[narrow] .ap-open"), /height:calc\(100dvh - var\(--or-topbar\) - 72px/);
   assert.match(css, /openrig-shell\[narrow\] \.ap-actions \.or-btn:not\(\[data-app-newtab\]\)\{display:none\}/);
-  assert.match(css, /openrig-shell\[narrow\] \.ap-more\{display:inline-block\}/, "Talk to and Archive stay reachable in the phone's menu");
   assert.match(css, /\.ap-more\{display:inline-block\}/, "the \u2026 menu shows at every width");
-  assert.match(css, /\.ap-actions #archbtn\{display:none\}/, "Archive is only in the menu, never a stray click away in the row");
+  assert.doesNotMatch(css, /#archbtn|data-app-talk-menu/, "no row copy of a menu item to hide: About, Talk to and Archive are only in the menu");
+});
+
+// With Writing open there were two headers, Studio's and the app's own. Studio's is one short row: Apps › the name, an
+// "archived" chip when it is, Open in a new tab and "…" (About, Talk to <keeper>, Archive). The summary, keeper and address are in About.
+test("the open app's row is one line: no summary line; About, Talk to and Archive in the menu; the summary reachable in About", async () => {
+  const src = fs.readFileSync(new URL("../web/places/apps/index.mjs", import.meta.url), "utf8");
+  const row = src.slice(src.indexOf('fresh(el, html`<div class="ap-open"><header class="ap-head">'), src.indexOf("</header>", src.indexOf('<div class="ap-open"><header class="ap-head">')));
+  assert.ok(row.length > 100, "found the open app's row");
+  assert.doesNotMatch(row, /ap-sub|ap-part|a\.sub|AWORDS\.keptBy/, "no subtitle line, summary or Kept by in the row");
+  const menu = row.slice(row.indexOf('<div class="or-menu-panel" role="menu"'));
+  for (const hook of ["data-app-about=", "data-app-talk>", 'id="archbtn"']) assert.ok(menu.includes(hook), `${hook} is in the menu`);
+  assert.equal((row.match(/class="or-btn small"/g) ?? []).length, 1, "the row's one button is Open in a new tab");
+  assert.match(row, /title=\$\{shownAddress\(a\.url\)\} data-app-newtab/, "its address is the new tab's tooltip");
+  assert.match(row, /<span class="or-chip ap-chip" id="archstate">/, "archived stays visible on the line, as a chip");
+  assert.match(rule(".ap-crumb:empty,.ap-chip:empty"), /display:none/);
+  const { toHtml } = await import("./browser/tpl-string.mjs");
+  const { aboutOf } = await import("../web/places/apps/index.mjs");
+  const writing = { id: "writing", name: "Writing", folder: "media", sub: "Posts on their way out.", by: "rosa@team", url: "https://w.fixture.test/", readme: false };
+  const asked = [], ctx = { api: async (u) => { asked.push(u); return { apps: [writing], archive: { state: "available" } }; } };
+  const v = await aboutOf("writing", ctx);
+  const h = toHtml(v.tpl);
+  assert.deepEqual(v.head, { kind: "About", name: "Writing" });
+  assert.match(h, /<p class="ap-desc" data-app-about-summary>Posts on their way out\.<\/p>/, "the summary, at the top of About");
+  assert.match(h, /Kept by rosa/); assert.match(h, /href="https:\/\/w\.fixture\.test\/" target="_blank" rel="noopener" data-app-about-url>w\.fixture\.test</);
+  assert.doesNotMatch(h, /no About page/, "an app with a summary has an About, README or not");
+  assert.deepEqual(asked, ["/api/studio/apps"], "no README read for an app the list says has none");
 });
 
 test("no apps yet, or an app that can't show here: a small centred block, not a lone line in the corner", async () => {

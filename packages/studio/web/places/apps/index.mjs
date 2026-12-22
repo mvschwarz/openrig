@@ -1,9 +1,9 @@
 // @ts-check
 // Apps: the small apps your team builds for you.
 // The place (/apps): the sidebar (Find an app, All apps, a group per category, Archived, "New app · ask <lead>") and, in the main area, a card
-// per app: its mark, name, category, summary, who keeps it (only when the host says), and Open. An app open (/apps/<key>): a breadcrumb back
-// to Apps, its name, its line (summary or the app's own crumb, keeper, address), Talk to <keeper>, Open in a new tab, Archive, and the app
-// in its frame. The list is the host's (registered apps + archive state). Nothing is invented: the registry holds no usage, owners, ratings,
+// per app: its mark, name, category, summary, who keeps it (only when the host says), and Open. An app open (/apps/<key>): one short row (a breadcrumb back
+// to Apps, its name, archived when it is, Open in a new tab, and "…" with About, Talk to <keeper> and Archive), then the app in its frame.
+// Its summary, keeper and address are in About. The list is the host's (registered apps + archive state). Nothing is invented: the registry holds no usage, owners, ratings,
 // versions or update times, so none are drawn.
 import { html, render, nothing, repeat, mount, trusted } from "../../shell/tpl.mjs";
 import { markdown } from "../../shell/markdown.mjs";
@@ -223,14 +223,13 @@ export default /** @satisfies {import("../../types").Place} */ ({
       ? html`<p class="ap-note">Blank, or asking you to sign in? <a class="or-link" href=${back} data-app-signin>Sign in to ${a.name}</a> and you’ll come back here, or <button class="or-btn small" type="button" data-app-reload>Reload</button></p>`
       : html`<p class="ap-note">Blank, or asking you to sign in? Open it in its own tab once, then <button class="or-btn small" type="button" data-app-reload>Reload</button></p>`)(authReturnHref(a, location.origin)) : "";
     const by = a.by ? short(a.by) : "";
-    fresh(el, html`<div class="ap-open"><header class="ap-head"><div class="ap-headtext"><nav class="or-crumbs" aria-label="Breadcrumb"><ol><li><a href=${ctx.href({ app: "" })}>${AWORDS.title}</a></li><li><span>${folderOf(a)}</span></li></ol></nav><h1 class="ap-title"><span class="ap-mark">${appMark(a, 20)}</span><span id="apptitle">${a.name}</span></h1><p class="ap-sub"><span class="ap-part" id="appcrumb">${a.sub ?? ""}</span>${
-      by ? html`<span class="ap-part">${AWORDS.keptBy(by)}</span>` : nothing}${a.url ? html`<span class="ap-part ap-url">${shownAddress(a.url)}</span>` : nothing}<span class="ap-part" id="archstate">${a.archived ? AWORDS.isArchived : ""}</span></p></div><div class="ap-actions"><span class="ap-appacts" id="appactions" role="group" aria-label=${`${a.name} actions`}></span>${
-      a.readme === true ? html`<a class="or-btn small" href=${ctx.href({ app: route.app, peek: { kind: "app-about", ref: a.id } })} data-app-about=${a.id}>${AWORDS.about}</a>` : nothing}${
-      by ? html`<a class="or-btn small" href=${ctx.href({ agent: a.by })} data-app-talk>${AWORDS.talk(by)}</a>` : nothing}${
-      a.url ? html`<a class="or-btn small" href=${a.url} target="_blank" rel="noopener" data-app-newtab>${AWORDS.newTab}<or-icon name="external" size="14"></or-icon><span class="or-sr"> (opens in a new tab)</span></a>` : nothing}<button class="or-btn small" type="button" id="archbtn" title=${a.archived ? "Show it with your apps again" : "Hide it in Archived; nothing about the app changes"}>${a.archived ? AWORDS.restore : AWORDS.archive}</button>${
-      // On a phone the row is the name and Open in a new tab; Talk to and Archive move into this menu, so nothing is out of reach.
-      html`<or-menu class="ap-more" label=${`More for ${a.name}`}><details class="or-menu"><summary aria-label=${`More for ${a.name}`}><or-icon name="more" size="18"></or-icon></summary><div class="or-menu-panel" role="menu" aria-label=${`More for ${a.name}`}>${
-        by ? html`<a role="menuitem" href=${ctx.href({ agent: a.by })} data-app-talk-menu>${AWORDS.talk(by)}</a>` : nothing}<button role="menuitem" type="button" id="archbtn2">${a.archived ? AWORDS.restore : AWORDS.archive}</button></div></details></or-menu>`}</div></header>${
+    // One short row (Studio's header gets out of the way of the app's own): Apps › the name, an "archived" chip when it
+    // is, any crumb or actions the app declares, Open in a new tab (its address in the tooltip), and "…" with About, Talk to <keeper> and
+    // Archive at every width. The summary, the keeper and the address are in About (aboutOf), so the app's own bar is the only bar under it.
+    fresh(el, html`<div class="ap-open"><header class="ap-head"><div class="ap-headtext"><nav class="or-crumbs" aria-label="Breadcrumb"><ol><li><a href=${ctx.href({ app: "" })}>${AWORDS.title}</a></li><li><span>${folderOf(a)}</span></li></ol></nav><h1 class="ap-title" title=${folderOf(a)}><span class="ap-mark">${appMark(a, 20)}</span><span id="apptitle">${a.name}</span></h1><span class="ap-crumb" id="appcrumb"></span><span class="or-chip ap-chip" id="archstate">${a.archived ? AWORDS.isArchived : ""}</span></div><div class="ap-actions"><span class="ap-appacts" id="appactions" role="group" aria-label=${`${a.name} actions`}></span>${
+      a.url ? html`<a class="or-btn small" href=${a.url} target="_blank" rel="noopener" title=${shownAddress(a.url)} data-app-newtab>${AWORDS.newTab}<or-icon name="external" size="14"></or-icon><span class="or-sr"> (opens in a new tab)</span></a>` : nothing}${
+      html`<or-menu class="ap-more" label=${`More for ${a.name}`}><details class="or-menu"><summary aria-label=${`More for ${a.name}`}><or-icon name="more" size="18"></or-icon></summary><div class="or-menu-panel" role="menu" aria-label=${`More for ${a.name}`}><a role="menuitem" href=${ctx.href({ app: route.app, peek: { kind: "app-about", ref: a.id } })} data-app-about=${a.id}>${AWORDS.about}</a>${
+        by ? html`<a role="menuitem" href=${ctx.href({ agent: a.by })} data-app-talk>${AWORDS.talk(by)}</a>` : nothing}<button role="menuitem" type="button" id="archbtn" title=${a.archived ? "Show it with your apps again" : "Hide it in Archived; nothing about the app changes"}>${a.archived ? AWORDS.restore : AWORDS.archive}</button></div></details></or-menu>`}</div></header>${
       // The box owner's one-line note for the preview (why this Studio has two apps; the host passes it as a.note), plain text.
       a.note ? html`<p class="ap-note" data-app-note>${a.note}</p>` : ""}${signin}<div class="ap-frame">${a.frame ? html`<iframe title=${a.name} src=${a.frame} allow=${a.own ? "clipboard-read; clipboard-write" : nothing} style="flex:1;border:0;width:100%;min-height:0;background:var(--bg);color-scheme:normal"></iframe>` : html`<p class="v2-sub ap-empty">${a.url ? AWORDS.ownTab : AWORDS.gone}</p>`}</div><span class="ap-msg" id="archmsg" role="status"></span><button class="or-btn small ap-recheck" type="button" id="archcheck">Check again</button></div>`);
     el.querySelector("[data-app-reload]")?.addEventListener("click", () => { const f = /** @type {HTMLIFrameElement | null} */ (el.querySelector("iframe")); if (f) { f.style.colorScheme = "normal"; f.src = a.frame; } });
@@ -247,7 +246,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         if (e.source !== frame.contentWindow || e.origin !== location.origin) return;
         const h = headerState(e.data);
         if (h) {
-          titleEl.textContent = h.title ?? a.name; crumbEl.textContent = h.crumb !== undefined ? h.crumb : (a.sub ?? "");
+          titleEl.textContent = h.title ?? a.name; crumbEl.textContent = h.crumb ?? "";   // the summary is in About now; the row shows only a crumb the app declares
           render(html`${repeat(h.actions, (x) => x.id, (x) => html`<button class="or-btn small" type="button" data-header-action=${x.id} aria-pressed=${x.on ? "true" : nothing} @click=${() => reply({ t: "header-action", id: x.id })}>${x.label}</button>`)}`, actionsEl);
           if (h.dropped.length) {
             console.warn(`${a.name}: the header shows at most ${HEADER_ACTIONS_MAX} actions; dropped ${h.dropped.join(", ")}`);
@@ -267,9 +266,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const recheck = el.querySelector("#archcheck");
     const draw = (unknown, why = "") => {
       el.querySelector("#archstate").textContent = a.archived === true ? AWORDS.isArchived : "";
-      btn.disabled = unknown; btn.textContent = a.archived ? AWORDS.restore : AWORDS.archive;
-      const btn2 = el.querySelector("#archbtn2");   // the phone's menu item: the same action, the same words
-      if (btn2) { btn2.textContent = btn.textContent; btn2.setAttribute?.("aria-disabled", String(unknown)); }
+      // A menu item that can't be chosen stays reachable (the kit's menu: aria-disabled, so its note is heard), and a click does nothing.
+      btn.setAttribute("aria-disabled", String(unknown)); btn.textContent = a.archived ? AWORDS.restore : AWORDS.archive;
       btn.title = a.archived ? "Show it with your apps again" : "Hide it in Archived; nothing about the app changes";
       msg.textContent = unknown ? ARCHIVE_UNKNOWN : why; recheck.hidden = !unknown;
     };
@@ -282,26 +280,44 @@ export default /** @satisfies {import("../../types").Place} */ ({
       ctx.refreshSidebar();
     };
     btn.onclick = async () => {
-      btn.disabled = true;
+      if (btn.getAttribute("aria-disabled") === "true") return;
+      btn.setAttribute("aria-disabled", "true");
       const r = await ctx.api(`/api/studio/apps/${encodeURIComponent(a.id)}/${a.archived ? "restore" : "archive"}`, { method: "POST", body: {} });
       if (signal.aborted) return;
       if (r.ok === false) { draw(true, r.why); msg.textContent = r.why || ARCHIVE_UNKNOWN; return; }
       a.archived = r.archived; draw(false, a.archived ? "Moved to Archived. The app is still open." : "Restored to your apps.");
       ctx.refreshSidebar();
     };
-    const btn2 = /** @type {HTMLButtonElement | null} */ (el.querySelector("#archbtn2"));
-    if (btn2) btn2.onclick = () => { if (!btn.disabled) btn.click(); };   // the menu's Archive is the row's Archive
   },
 });
 
-/** About this app, for the drawer: its README read and rendered (escape-first, no links into this machine's files or apps), headed
- * About <name>; an app without one (404) or one too large to show (413) says so, and any other failed read says that instead. It reads
- * the status, as ctx.api answers a refusal ({ ok: false, status, why }: the shell passes no code). -> { head, tpl } (null if aborted). */
+/** About this app, for the drawer: what the open app's row used to carry (its summary, who keeps it, its address, archived), read from the
+ * apps list, then its README read and rendered (escape-first, no links into this machine's files or apps), headed About <name>. An app the
+ * list says has no README isn't asked for one. An app without one (404) shows only what the list says, or says it has no About page when
+ * the list says nothing; one too large to show (413) says so, and any other failed read says that instead. It reads the status, as ctx.api
+ * answers a refusal ({ ok: false, status, why }: the shell passes no code). -> { head, tpl } (null if aborted). */
 export async function aboutOf(id, ctx, signal) {
-  const r = await Promise.resolve(ctx.api(`/api/studio/apps/${encodeURIComponent(id)}/readme`)).catch(() => null); if (signal?.aborted) return null;
-  if (!r || r.ok !== true || typeof r.text !== "string")
-    return { head: { kind: AWORDS.aboutKind, name: id }, tpl: html`<p class="v2-sub" role="status" data-app-about-none>${r?.status === 404 ? AWORDS.aboutNone : r?.status === 413 ? AWORDS.aboutTooLarge : AWORDS.aboutUnread}</p>` };
+  const listed = await Promise.resolve(list(ctx, signal)).catch(() => null); if (signal?.aborted) return null;
+  const a = (Array.isArray(listed?.apps) ? listed.apps : []).find((x) => x?.id === id) ?? null;
+  const r = a && a.readme !== true ? { ok: false, status: 404 }
+    : await Promise.resolve(ctx.api(`/api/studio/apps/${encodeURIComponent(id)}/readme`)).catch(() => null); if (signal?.aborted) return null;
+  const head = { kind: AWORDS.aboutKind, name: a?.name || (typeof r?.name === "string" && r.name ? r.name : id) };
+  const facts = aboutFacts(a);
+  if (!r || r.ok !== true || typeof r.text !== "string") {
+    const line = r?.status === 404 ? (facts === nothing ? AWORDS.aboutNone : "") : r?.status === 413 ? AWORDS.aboutTooLarge : AWORDS.aboutUnread;
+    return { head, tpl: html`${facts}${line ? html`<p class="v2-sub" role="status" data-app-about-none>${line}</p>` : nothing}` };
+  }
   const rendered = await markdown(r.text, { ctx, localFiles: false, appLinks: false, signal }); if (signal?.aborted) return null;
-  return { head: { kind: AWORDS.aboutKind, name: typeof r.name === "string" && r.name ? r.name : id }, tpl: html`<article class="doc" data-app-about-doc>${trusted(rendered)}</article>` };
+  return { head, tpl: html`${facts}<article class="doc" data-app-about-doc>${trusted(rendered)}</article>` };
+}
+/** The top of About: the app's summary (not when it's only its group's name), then Kept by <keeper>, its address (a link, in a new tab) and
+ *  archived, as far as the list says. Nothing when it says none of them. */
+export function aboutFacts(/** @type {any} */ a) {
+  if (!a) return nothing;
+  const summary = typeof a.sub === "string" && a.sub && a.sub !== folderOf(a) ? a.sub : "", by = a.by ? short(a.by) : "";
+  if (!summary && !by && !a.url && a.archived !== true) return nothing;
+  return html`<div class="ap-facts" data-app-about-facts>${summary ? html`<p class="ap-desc" data-app-about-summary>${summary}</p>` : nothing}${
+    by || a.url || a.archived === true ? html`<p class="ap-note"><span class="ap-part">${by ? AWORDS.keptBy(by) : ""}</span>${
+      a.url ? html`<span class="ap-part"><a class="or-link ap-url" href=${a.url} target="_blank" rel="noopener" data-app-about-url>${shownAddress(a.url)}</a></span>` : nothing}<span class="ap-part">${a.archived === true ? AWORDS.isArchived : ""}</span></p>` : nothing}</div>`;
 }
 
