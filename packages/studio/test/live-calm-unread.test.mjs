@@ -84,3 +84,30 @@ test("Live: no render ever says nothing is being worked on while the open snapsh
     assert.match(sayRenders.at(-1), open.ok === false ? /couldn't read the open requests/ : /Some open requests aren't shown/);
   }
 });
+
+// Through the page's shared stale-while-revalidate cache (the shell's ctx.api): an empty snapshot read earlier in the tab, then a read that
+// fails. Red before: the second visit got the cached { events: [] } at once and said "Nothing is being worked on right now." while the fresh
+// read behind it failed.
+test("Calm and Live read the open snapshot fresh: a cached empty answer never says nothing is being worked on while the fresh read fails", async () => {
+  const { swrCache } = await import("../web/shell/cache.mjs");
+  let t = NOW, n = 0;
+  const host = async (p) => (p === "/api/live/open" ? (n++ === 0 ? { events: [] } : { ok: false, status: 502 }) : { events: [], next: 0, more: false });
+  const cache = swrCache(host, { now: () => t });
+  const visit = async (live) => {
+    const said = [], doc = { createElement: () => mk() };
+    function mk() { const e = /** @type {any} */ ({ style: {}, parentNode: null, html: "", ownerDocument: doc, querySelector: () => null, querySelectorAll: () => [], append() {},
+      insertBefore() {}, addEventListener() {}, setAttribute() {}, classList: { toggle() {}, add() {}, remove() {} },
+      replaceChildren(...kids) { for (const k of kids) k.parentNode = e; e.kids = kids; } }); e._$litPart$ = { _$AI: (v) => { e.html = toHtml(v); said.push([e, e.html]); } }; return e; }
+    const el = mk(), ac = new AbortController();
+    await runLevel(el, { r: { view: "missions", ...(live ? { live: true } : {}) }, ctx: { href: (v) => JSON.stringify(v), api: cache.reader() }, signal: ac.signal,
+      head: { at: 0 }, paint: () => {}, now: () => t, win: {} }).catch(() => {});
+    ac.abort();
+    return said.filter(([e]) => e === el.__lw?.say).map(([, h]) => h);
+  };
+  const first = await visit(false);
+  assert.match(first.at(-1), /Nothing is being worked on right now\./, "the first read was empty: said, truly");
+  t += 60_000;
+  for (const h of await visit(false)) assert.doesNotMatch(h, /Nothing is being worked on/, `Calm, second visit: ${h}`);
+  t += 60_000;
+  for (const h of await visit(true)) assert.doesNotMatch(h, /Nothing is being worked on/, `Live, third visit: ${h}`);
+});

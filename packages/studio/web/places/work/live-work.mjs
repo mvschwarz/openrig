@@ -516,7 +516,8 @@ export async function followLog(ctx, signal, { win = globalThis, now = () => Dat
     else if (m.status) { transport = m.status; if (m.status === "up") void cover.gap(); else tell(); }
   });
   signal.addEventListener("abort", () => off?.(), { once: true });
-  const open = await ctx.api("/api/live/open").catch(() => null); if (signal.aborted) return null;
+  // Read fresh, never the page cache's last answer: an earlier empty snapshot shown while this read fails would say nothing is open.
+  const open = await ctx.api("/api/live/open", { fresh: true }).catch(() => null); if (signal.aborted) return null;
   // The snapshot's state goes to the page before any step is published (onSteps), so no render ever reads a failed or partial snapshot as
   // the whole of what's open.
   const openFailed = !open || open.ok === false || !Array.isArray(open.events);
@@ -639,7 +640,8 @@ export async function runLevel(el, { r, ctx, signal, head, paint, scope = () => 
   top(); draw();
   if (!live) {
     // Calm: still. The open requests once, for the pieces and the line that opens Live.
-    const open = await ctx.api("/api/live/open").catch(() => null); if (signal.aborted) return;
+    // Fresh, never the page cache's last answer (an earlier empty snapshot isn't what's open now): until the host answers, nothing is said.
+    const open = await ctx.api("/api/live/open", { fresh: true }).catch(() => null); if (signal.aborted) return;
     steps = (open?.events ?? []).map((/** @type {any} */ e) => stepOf(e, { isPerson })).filter(Boolean);
     requests = requestsAt(steps, Infinity);
     stuckNow = await readStuck(ctx); if (signal.aborted) return;
