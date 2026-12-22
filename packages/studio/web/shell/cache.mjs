@@ -16,6 +16,7 @@ export function swrCache(api, { onChange = () => {}, now = () => Date.now(), min
   let gen = 0;                 // bumped by every write and reset: a read that started before it is never stored
   let seq = 0;                 // each read's start order: an answer never replaces one from a read that STARTED later:
                                // a slow read behind finishing after a newer poll must not put back the older answer and redraw it
+  const invalidate = () => { gen++; good.clear(); flying.clear(); };
   const isGet = (init) => !init?.method || String(init.method).toUpperCase() === "GET";
   const keep = (path, body, g, s) => {
     if (g !== gen || !body || typeof body !== "object" || body.ok === false) return false;
@@ -29,7 +30,7 @@ export function swrCache(api, { onChange = () => {}, now = () => Date.now(), min
     if (flying.has(path)) return flying.get(path);
     const g = gen, s = ++seq;
     const p = Promise.resolve(api(path, {})).then((body) => { if (keep(path, body, g, s)) onChange(path); }, () => {})
-      .finally(() => flying.delete(path));
+      .finally(() => { if (flying.get(path) === p) flying.delete(path); });
     flying.set(path, p);
     return p;
   }
@@ -38,9 +39,9 @@ export function swrCache(api, { onChange = () => {}, now = () => Date.now(), min
     const seen = new Set();
     const read = async (path, init = {}) => {
       if (!isGet(init)) {
-        gen++; good.clear();
+        invalidate();
         const r = await api(path, init);
-        gen++; good.clear();   // and anything that started reading while the write ran
+        invalidate();   // and anything that started reading while the write ran
         return r;
       }
       const hit = good.get(path);
@@ -61,7 +62,7 @@ export function swrCache(api, { onChange = () => {}, now = () => Date.now(), min
     read.seen = seen; read.missed = 0;
     return read;
   }
-  return { reader, reset() { gen++; good.clear(); }, has: (path) => good.has(path), size: () => good.size };
+  return { reader, reset: invalidate, has: (path) => good.has(path), size: () => good.size };
 }
 
 /** True while the person is typing in the view, or has an unsent draft there: a redraw would lose it. */
