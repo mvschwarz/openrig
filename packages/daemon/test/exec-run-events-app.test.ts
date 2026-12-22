@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { Hono } from "hono";
+import { CoreAppJob } from "../src/domain/core-app-job.js";
+import { MissionControlWriteContract } from "../src/domain/mission-control/mission-control-write-contract.js";
+import { MissionControlActionLog } from "../src/domain/mission-control/mission-control-action-log.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { CoreAppAccess } from "../src/domain/core-app-access.js";
@@ -24,8 +27,11 @@ function fixture() {
     transport: { send: async () => ({ ok: true, verified: true, sent: true }) } });
   const access = new CoreAppAccess(db, repo);
   const runEvents = new ExecRunEvents(db, repo);
+  // A working human-answer job, so a human-answer read is shown to work, not only to be not refused.
+  const log = new MissionControlActionLog(db), writes = new MissionControlWriteContract({ db, eventBus: bus, queueRepo: repo, actionLog: log });
+  const job = new CoreAppJob(access, repo, bus, writes, log);
   const app = new Hono();
-  app.route("/api/apps", coreAppRoutes({ access, operatorToken: "operator", runEvents }));
+  app.route("/api/apps", coreAppRoutes({ access, operatorToken: "operator", runEvents, job }));
   app.route("/api/exec", execRunRoutes({ events: runEvents }));
   const send = (path: string, body?: unknown, token: string | null = "operator", method = body === undefined ? "GET" : "POST", signal?: AbortSignal) =>
     app.request(`/api/apps${path}`, { method, signal, headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), "Content-Type": "application/json" },
@@ -114,7 +120,9 @@ describe("what a credential may do", () => {
     expect(refused.status).toBe(403);
     expect(await refused.json()).toEqual({ error: "job_outside_scope" });
     expect((await f.send(`/v1/events`, undefined, reader)).status).toBe(403);
-    expect((await f.send(`/v1/needs-me?actor=${encodeURIComponent(PERSON)}`, undefined, answerer)).status).not.toBe(403);
+    const answered = await f.send(`/v1/needs-me?actor=${encodeURIComponent(PERSON)}`, undefined, answerer);
+    expect(answered.status).toBe(200);
+    expect(await answered.json()).toMatchObject({ requests: expect.any(Array), cursor: expect.anything() });
   });
 
   it("capabilities list run-read for a credential that has it, with its rigs and the route", async () => {
@@ -161,13 +169,27 @@ describe("reading a run's events with the app credential", () => {
     await f.run("run-a", "qitem-a");
     const issued = (await f.issue({ job: "run-read", runs: { rigs: ["test"] } })).body;
     const controller = new AbortController();
-    const reading = frames(await f.send("/v1/runs/run-a/events?replay=none", undefined, issued.token, "GET", controller.signal), 2, 2000);
+    const response = await f.send("/v1/runs/run-a/events?replay=none", undefined, issued.token, "GET", controller.signal);
+    // Read until the server ends the stream (done) or this reader gives up: only the server's end counts.
+    const reader = response.body!.getReader();
+    const reading = (async () => {
+      const chunks: string[] = []; const deadline = Date.now() + 3_000;
+      while (Date.now() < deadline) {
+        const next = await Promise.race([reader.read(), new Promise<null>((resolve) => setTimeout(() => resolve(null), Math.max(1, deadline - Date.now())))]);
+        if (next === null) return { closed: false, chunks };
+        if (next.done) return { closed: true, chunks };
+        chunks.push(new TextDecoder().decode(next.value));
+      }
+      return { closed: false, chunks };
+    })();
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect((await f.send(`/v1/credentials/${issued.credentialId}`, undefined, "operator", "DELETE")).status).toBe(200);
-    // The credential is checked at most once a second as items go out: past that, nothing more reaches the app.
+    // The credential is checked at most once a second as items go out: past that, the server ends the stream.
     await new Promise((resolve) => setTimeout(resolve, 1_100));
     expect((await f.post("run-a", "qitem-a", 2)).status).toBe(200);
-    expect(await reading).toEqual([]);
+    const read = await reading;
+    expect(read.closed).toBe(true);
+    expect(read.chunks.join("")).not.toContain("session.update");
     controller.abort();
   });
 });
