@@ -6,6 +6,7 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { RECOVERY_INDEX_SQL, findQueueRecovery, recoveryTag, withRecoveryIndex } from "../src/domain/queue-recovery.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { RECOVERY_INDEX_MIN_ROWS } from "../src/domain/queue-wake-ladder.js";
 
 describe("withRecoveryIndex: one recovery index per listing", () => {
   let db: Database.Database, repo: QueueRepository;
@@ -103,6 +104,28 @@ describe("withRecoveryIndex: one recovery index per listing", () => {
     expect(outside).toBe(30);
     const listing = recoveryLookups(() => repo.list({ destinationSession: "orq@r", state: ["pending"], limit: 1000 }));
     expect(listing).toBe(0);
+  });
+
+  it("an attention listing reads the recovery rows once, not once per listed row, and finds the same recovery", () => {
+    for (let i = 0; i < 30; i++) {
+      row(`qitem-${i}`, "pending", "[]", at, "human-alice@kernel");
+      row(`rec-${i}`, i % 2 ? "done" : "in-progress", JSON.stringify([recoveryTag(`qitem-${i}`)]));
+    }
+    const perRow = recoveryLookups(() => repo.list({ destinationSession: "human-alice@kernel", state: ["pending"], limit: 1000 }));
+    expect(perRow).toBe(0);
+    const backstops = (items: Array<{ qitemId: string; waiting?: { nextBackstop?: unknown } }>) =>
+      Object.fromEntries(items.map((item) => [item.qitemId, item.waiting?.nextBackstop ?? null]));
+    const expected = backstops(repo.list({ destinationSession: "human-alice@kernel", state: ["pending"], limit: 1000 }));
+    // The recovery rows are what each row's waiting view reports, so the comparison below reads them.
+    expect(Object.values(expected).filter((b) => (b as { recovery?: unknown } | null)?.recovery)).toHaveLength(30);
+    let attention: ReturnType<QueueRepository["listAttention"]> = [];
+    expect(recoveryLookups(() => { attention = repo.listAttention({ limit: 1000 }); })).toBe(0);
+    expect(attention).toHaveLength(30);
+    expect(backstops(attention)).toEqual(expected);
+    // Below the threshold a short attention listing reads each row's recovery itself, and builds no index.
+    let few: ReturnType<QueueRepository["listAttention"]> = [];
+    expect(indexBuilds(() => { few = repo.listAttention({ limit: RECOVERY_INDEX_MIN_ROWS - 2 }); })).toBe(0);
+    expect(backstops(few)).toEqual(Object.fromEntries(few.map((item) => [item.qitemId, expected[item.qitemId]])));
   });
 
   it("is scoped to the call: after it, a new recovery row is seen at once; nested calls reuse the index", () => {
