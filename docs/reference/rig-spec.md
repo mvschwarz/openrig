@@ -754,6 +754,7 @@ pods:
   - With `terminal.inherit_tmux_environment` on, a seat gets tmux's environment as before, and OpenRig adds neither name. On macOS, and for a daemon started without `XDG_RUNTIME_DIR`, nothing changes.
   - Codex passes only a fixed list of variables to the MCP servers it starts, so a Codex seat's MCP server gets the runtime directory only when its entry in `config.toml` names it: `env_vars = ["XDG_RUNTIME_DIR"]`. Codex's hooks and shell commands get it without that, and so do Claude Code's MCP servers and hooks. Pi and OMP agent processes don't get it (see below).
   - It applies at a seat's next launch, restore or handover; a seat that is up keeps the environment it started with.
+- **A seat's own `TMPDIR`.** For a tool that puts a Unix socket under `$TMPDIR`, one seat can have its own short directory, created with mode 0700 before it starts: see [the launch wrapper example](#launch-wrapper-seat-tmpdir).
 - Names starting `OPENRIG_` are reserved for OpenRig and refused. Empty values are refused, because the launch omits empty variables.
 - **`OPENRIG_SEAT_LAUNCH_DIR`, the seat's launch folder.** Set on every Claude Code and Codex seat OpenRig launches, whether or not it selected a plugin.
   - **Value:** the absolute working directory that launch started the seat in, exactly as given: a `cwd:` resolved against the rig root, `rig up --cwd`, a restore's `--cwd`, or a git worktree's own folder. Never the Git root, a guessed project root or the daemon's directory. Symlinks in it aren't resolved (no realpath), so a tool that compares it with another path should resolve both.
@@ -1687,6 +1688,76 @@ members:
 - **Fail-closed (never unwraps):** The selected wrapper applies across fresh launch, relaunch, rebuild, resume, fork, restore, handover and supported runtime switches. Invalid stored metadata, non-POSIX panes, unavailable wrapper support, missing session identity or an unusable wrapper refuses launch. Failures after dispatch remain visible in the pane or Pi runner's markers; OpenRig never runs unwrapped, including Pi's long-command (`launch_path_too_long`) host-runner retry.
 - **Persistence and clear:** On new seats, absent or `launch_wrapper: []` stores no wrapper. Applying an authored spec to an existing seat retains the stored selection when absent, clears it with `launch_wrapper: []`, and replaces it with a non-empty array. Recreation/import uses the incoming spec; older snapshots preserve the current selection. First-start retry refuses wrapper changes. Runtime switches carry it to supported successors; validation occurs at execution. There is no live edit verb: change the spec and use the supported create/recreate/apply flow. Export and node inventory include the configured value.
 - **Boundary:** An argv prefix is not proof of sandbox isolation, tooling availability, memory wiring or governance enforcement. Verify the wrapper and runtime independently.
+
+<a id="launch-wrapper-seat-tmpdir"></a>
+
+#### Example: give one seat its own short `TMPDIR`
+
+Some tools create a Unix socket under `$TMPDIR`. A socket's whole path has to be short (at most 107 bytes on Linux and
+103 on macOS), and seats that share one temporary directory can block each other: a socket name left behind by one gives
+the next `EADDRINUSE`. To give one seat a short directory of its own without changing any other seat, name the directory
+in that seat's `env:`, and set the seat's `launch_wrapper` to a small script that creates the directory before the
+seat's program starts:
+
+```yaml
+members:
+  - id: worker-a
+    agent_ref: local:agents/impl
+    profile: default
+    runtime: claude-code
+    cwd: .
+    env:
+      TMPDIR: /tmp/seat-a
+    launch_wrapper: ["/home/me/bin/seat-tmpdir"]
+  - id: worker-b
+    agent_ref: local:agents/impl
+    profile: default
+    runtime: claude-code
+    cwd: .
+    env:
+      TMPDIR: /tmp/seat-b
+    launch_wrapper: ["/home/me/bin/seat-tmpdir"]
+```
+
+Save the script as `/home/me/bin/seat-tmpdir` and make it executable (`chmod +x /home/me/bin/seat-tmpdir`):
+
+```sh
+#!/bin/sh
+# A launch_wrapper for one seat: make its own TMPDIR with mode 0700, then run the seat's program in this process.
+set -eu
+case "${TMPDIR-}" in
+  /*) ;;
+  *) echo "seat-tmpdir: set TMPDIR to an absolute path in this seat's env:" >&2; exit 1 ;;
+esac
+mkdir -p -m 700 "$TMPDIR"  # a new directory gets mode 0700
+chmod 700 "$TMPDIR"        # so does one already there; this fails, and the seat doesn't start, if another user owns it
+exec "$@"                  # the seat's program replaces this script: same process, environment, signals and terminal
+```
+
+- **What OpenRig runs.** OpenRig starts the script with the seat's program and that program's arguments after it, in
+  the seat's environment, so `$TMPDIR` is the value from `env:`. `exec "$@"` then replaces the script with that program
+  in the same process. Its environment, working folder and terminal (on Pi, the pipes OpenRig talks to it over) stay as
+  they were, signals sent to the seat reach it directly, and no wrapper process is left behind. Write any messages to
+  stderr: on Pi, the program's stdout is that channel.
+- **Only this seat changes.** A seat without these two lines keeps the `TMPDIR` it would have had. `XDG_RUNTIME_DIR` is
+  left as it was (see "The runtime directory, on Linux" under [Launch environment](#launch-environment)), so tools that
+  use the shared runtime directory still find it. Put `TMPDIR` in the member's `env:`, not the rig's, so that each seat
+  gets its own directory.
+- **You choose the directories.** The script doesn't make up names, look for clashes between seats or clean the
+  directory out. A socket left there by an earlier run is the tool's to remove or reuse, as it would be outside OpenRig.
+- **Check the whole socket path in the tool.** A short directory doesn't on its own make the socket fit. Check the full
+  path (the directory plus the tool's own socket name) against the limit above in the tool's own start-up script, where
+  that name is known.
+- **A shell startup file can override it.** If a startup file of the seat's shell, such as `~/.bash_profile`, sets
+  `TMPDIR`, that value wins over `env:`, and the script prepares that directory instead.
+- **Where it has been run.** Checked with OpenRig 0.8.2 and Claude Code 2.1.330 on Linux, on a seat with the default
+  permission setting and on one with `permission_policy: none` (OpenRig starts Claude Code differently for each), on a
+  first launch and on `rig up <rig> --existing`. Claude Code ran as the terminal's foreground process with no wrapper
+  process left behind. Claude Code and the commands it ran saw the chosen `TMPDIR`, with mode 0700, whether the
+  directory was new or already there with mode 0755. `XDG_RUNTIME_DIR` was unchanged, each seat answered in its
+  terminal, two seats each bound a socket of the same name in their own directory, and `rig down` stopped each Claude
+  Code with its stop signal. Pi, OMP and Codex seats accept the same two lines, and their launch passes `TMPDIR` on, but
+  this example hasn't been run on them.
 
 ### Process limits (Linux/systemd)
 
