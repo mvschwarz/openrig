@@ -14,6 +14,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { ContextPackLibraryService } from "../src/domain/context-packs/context-pack-library-service.js";
 import { contextPacksRoutes } from "../src/routes/context-packs.js";
+import { loadCommunityHarnessPreset } from "../src/domain/community-harness-presets.js";
 
 const MANIFEST = `
 name: world-install
@@ -146,6 +147,16 @@ profiles:
       const res = await app.request(url(`situation=fresh&runtime=${runtime}`));
       expect(res.status).toBe(200);
       expect(await res.json()).toMatchObject({ runtime, pieces: [{ atomId: "atom-0" }, { atomId: runtime === "claude" ? "atom-1" : "atom-2" }] });
+    });
+
+    it.each(["claude", "claude-code"])("names a registered claude preset's collision with profile selector %s", async runtime => {
+      const presets = join(tmp, "home", "community-harnesses");
+      mkdirSync(presets, { recursive: true });
+      writeFileSync(join(presets, "claude.yaml"), "format: 1\nname: claude\ncommand: example\nmaintainer: example\n");
+      expect(loadCommunityHarnessPreset("claude").ok).toBe(true);
+      const res = await app.request(url(`situation=fresh&runtime=${runtime}`));
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({ error: "invalid_runtime", message: expect.stringMatching(/claude.*collid.*alias/i) });
     });
 
     it.each(["missing", "invalid"])("names a runtime with a %s registration as unknown, without composing Claude", async mode => {

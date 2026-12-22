@@ -83,6 +83,7 @@ function parsePreset(name: string, path: string, text: string): CommunityHarness
     message: `community harness "${name}": the preset at ${path} can't be used: ${localReason}`,
     diagnostic: { reason, ...(field === undefined ? {} : { field }) },
   });
+  if (name === "any") return bad('"any" is reserved for runtime-independent context atoms', "name");
   let doc: unknown;
   try { doc = parseYaml(text); } catch { return bad("it isn't valid YAML"); }
   if (!doc || typeof doc !== "object" || Array.isArray(doc)) return bad("it isn't a YAML mapping");

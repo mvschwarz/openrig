@@ -187,6 +187,12 @@ describe("community harness presets", () => {
     }
   });
 
+  it("rejects any as a reserved runtime-independent profile selector at registration", () => {
+    const dir = presets({ "any.yaml": GOOD.replace("name: synth", "name: any") });
+    expect(loadCommunityHarnessPreset("any", dir)).toMatchObject({ ok: false, kind: "incompatible",
+      diagnostic: { field: "name", reason: expect.stringContaining("reserved") } });
+  });
+
   it("lists every preset file, usable or not", () => {
     const dir = presets({ "synth.yaml": GOOD, "codex.yaml": GOOD.replace("name: synth", "name: codex"), "notes.txt": "x" });
     expect(listCommunityHarnessPresets(dir).map(found => found.ok)).toEqual([false, true]);

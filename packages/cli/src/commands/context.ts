@@ -442,8 +442,8 @@ Examples:
       ...(result.worlds ?? []).map((selection) => ({ selection, from: "project" as const })),
     ];
     if (selections.length === 0) return [];
-    const requested = runtimeOpt ?? process.env["OPENRIG_RUNTIME"];
-    const runtime = requested === "codex" ? "codex" : "claude";
+    const requested = runtimeOpt ?? (process.env["OPENRIG_RUNTIME"] || "claude");
+    const runtime = requested === "claude-code" ? "claude" : requested;
     let client: DaemonClient;
     try {
       client = await getClient();
