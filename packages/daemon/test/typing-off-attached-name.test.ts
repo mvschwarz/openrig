@@ -11,6 +11,7 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { SelfAttachService } from "../src/domain/self-attach-service.js";
 import { SeatStatusService } from "../src/domain/seat-status-service.js";
 import { DiscoveryRepository } from "../src/domain/discovery-repository.js";
+import { QueueRepository } from "../src/domain/queue-repository.js";
 import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
 import { seatNamesFor } from "../src/domain/hosts/typing-off.js";
@@ -136,17 +137,29 @@ describe("typing_off and a seat's attached tmux name (real seat status and bindi
       expect(await seatNamesFor("box", "lead-desk@team@box-self@net-other", { loadRegistry: registry, fetchImpl })).toEqual([]);
     });
 
-    // That machine's seat verbs, as the cases below serve them: its own delivery guard over its real binding resolution, and the
-    // runtime switch's dependencies. Only the native wake's delivery is recorded. The seats named run a runtime the switch serves,
-    // so its dry run answers with the seat it planned for.
+    // That machine's seat verbs, as the cases below serve them: its own delivery guard over its real binding resolution, the
+    // runtime switch's dependencies and the queue a move of a seat's work reads. Only the native wake's delivery is recorded. The
+    // seats named run a runtime the switch serves, so its dry run answers with the seat it planned for.
     let wakes: string[];
     const serveSeatVerbs = (...logicalIds: string[]) => {
       for (const id of logicalIds) db.prepare("UPDATE nodes SET runtime = 'codex' WHERE logical_id = ?").run(id);
       const guard = new SeatDeliveryGuard(db, (name) => resolveGuardTarget(db, name));
+      const eventBus = new EventBus(db);
       wakes = [];
-      extra = { sessionRegistry: new SessionRegistry(db), eventBus: new EventBus(db), discoveryRepo: new DiscoveryRepository(db),
+      extra = { sessionRegistry: new SessionRegistry(db), eventBus, discoveryRepo: new DiscoveryRepository(db),
+        queueRepo: new QueueRepository(db, eventBus, { validateRig: () => true }),
         tmuxAdapter: { deliveryGuard: guard },
         sessionTransport: { deliveryGuard: guard, sendNativeWake: async (session: string) => { wakes.push(session); return { ok: true }; } } };
+    };
+    // A seat's session detached with its binding kept, as the session registry records a session it can no longer find.
+    const detach = (logicalId: string) => {
+      const session = db.prepare("SELECT s.id FROM sessions s JOIN nodes n ON n.id = s.node_id WHERE n.logical_id = ? ORDER BY s.id DESC LIMIT 1")
+        .get(logicalId) as { id: string };
+      new SessionRegistry(db).markDetached(session.id);
+    };
+    const read = async (path: string) => {
+      const res = await target.request(path);
+      return { status: res.status, body: await res.json() as Record<string, unknown> };
     };
     const statusOf = async (seat: string) => await (await target.request(`/api/seat/status/${encodeURIComponent(seat)}`)).json() as Record<string, unknown>;
     const post = async (path: string, body: unknown) => {
@@ -167,7 +180,7 @@ describe("typing_off and a seat's attached tmux name (real seat status and bindi
         serveSeatVerbs("lead.desk", "assist.worker");
       });
 
-      it("seat status, the native command, a seat preference and the runtime switch all name the seat whose address it is", async () => {
+      it("seat status, the native command, a seat preference, the runtime switch, the lifecycle verbs and a move of its work all name the seat whose address it is", async () => {
         expect(await statusOf(COLLIDING)).toMatchObject({ rig_name: "team", logical_id: "lead.desk", current_occupant: "desk@elsewhere" });
         expect((await post(`/api/seat/command/${encodeURIComponent(COLLIDING)}`, { type: "wake", requestId: "wake-1", question: "where are you?" })).status).toBe(202);
         expect(wakes).toEqual(["desk@elsewhere"]);
@@ -178,6 +191,16 @@ describe("typing_off and a seat's attached tmux name (real seat status and bindi
           .toMatchObject(planned);
         expect((await post("/api/provider/switch", { seat: COLLIDING, clearAccountHome: true, reason: "check the plan", dryRun: true })).body)
           .toMatchObject(planned);
+        // The runtime home (a lifecycle read `rig ask` makes when a wake fails), and `rig seat move-work`'s dry run.
+        expect(await read(`/api/seat/runtime-home/${encodeURIComponent(COLLIDING)}`)).toMatchObject({ status: 200, body: { ok: true, seat: { logicalId: "lead.desk" } } });
+        expect(await post("/api/seat/move-work", { source: COLLIDING, destination: "worker-a@team", dryRun: true, operator: "operator@team" }))
+          .toMatchObject({ status: 200, body: { ok: true, dryRun: true, source: { session: "desk@elsewhere" }, destination: { session: "worker@nowhere" } } });
+      });
+
+      it("with the other seat's session detached and its binding kept, that name is still this seat's", async () => {
+        detach("assist.worker");
+        expect(await statusOf(COLLIDING)).toMatchObject({ rig_name: "team", logical_id: "lead.desk" });
+        expect(await read(`/api/seat/wake-window/${encodeURIComponent(COLLIDING)}`)).toMatchObject({ status: 200, body: { ok: true, session: "desk@elsewhere" } });
       });
 
       it("the other seat is reached by its own address, by every one of them", async () => {
@@ -203,9 +226,10 @@ describe("typing_off and a seat's attached tmux name (real seat status and bindi
     });
 
     // The lone seat: its own attached tmux name ends in that machine's id, and the shorter name names no seat there. That name is
-    // still this seat's for its status, the native command and the runtime switch, as the command and the switch read it before,
-    // and a relay's typing_off check follows it. (Send, capture and transcript read only the shorter name, as before.) Red before:
-    // status said not found while the command and the switch reached the seat.
+    // still this seat's for its status, the native command, the runtime switch and the lifecycle verbs, as the command and the
+    // switch read it before, and a relay's typing_off check follows it. (Send, capture and transcript read only the shorter name,
+    // as before.) Red before: status said not found while the command and the switch reached the seat, and then the lifecycle
+    // verbs said not found while status and the command reached it.
     describe("for a seat whose own attached tmux name ends in that machine's id, when no seat has the shorter name", () => {
       const LONE = "kiosk@lab@box-self";
       beforeEach(async () => {
@@ -215,14 +239,31 @@ describe("typing_off and a seat's attached tmux name (real seat status and bindi
         serveSeatVerbs("solo.agent");
       });
 
-      it("seat status, the native command and the runtime switch all reach it by that name", async () => {
+      it("seat status, the native command, the runtime switch and the lifecycle verbs all reach it by that name", async () => {
         expect(await statusOf(LONE)).toMatchObject({ rig_name: "crew", logical_id: "solo.agent", current_occupant: LONE });
         expect((await post(`/api/seat/command/${encodeURIComponent(LONE)}`, { type: "wake", requestId: "wake-3", question: "where are you?" })).status).toBe(202);
         expect(wakes).toEqual([LONE]);
         expect((await post(`/api/seat/set-runtime/${encodeURIComponent(LONE)}`, { runtime: "codex", reason: "check the plan", dryRun: true })).body)
           .toMatchObject({ ok: true, dryRun: true, changed: false, seat: { ref: "solo-agent@crew", session: LONE } });
+        // The runtime home `rig ask` reads when a wake fails: a lifecycle read, whose lookup effort, stop, restart and the other
+        // lifecycle verbs share.
+        expect(await read(`/api/seat/runtime-home/${encodeURIComponent(LONE)}`))
+          .toMatchObject({ status: 200, body: { ok: true, seat: { rigName: "crew", logicalId: "solo.agent" }, variable: "CODEX_HOME" } });
         // A relay's typing_off lookup for that name finds the seat, so a list naming it by its address applies.
         expect(await seatNamesFor("box", LONE, { loadRegistry: registry, fetchImpl })).toContain("solo-agent@crew");
+      });
+
+      // A session detached with its binding kept: the delivery guard finds the seat by that kept tmux name, so a seat preference
+      // and the held-message history it reads still reach the seat by that name, as before, and by its address. Red before: the
+      // name was shortened to one that names no seat, and the guard answered guard_target_unknown.
+      it("once its session is detached and its binding kept, the reads the delivery guard serves still reach it by that name", async () => {
+        expect(await post(`/api/seat/wake-window/${encodeURIComponent(LONE)}`, { seconds: 15, reason: "quiet hours" }))
+          .toMatchObject({ status: 200, body: { ok: true, session: LONE, windowSeconds: 15 } });
+        detach("solo.agent");
+        for (const name of [LONE, "solo-agent@crew"]) {
+          expect(await read(`/api/seat/wake-window/${encodeURIComponent(name)}`)).toMatchObject({ status: 200, body: { ok: true, session: LONE, windowSeconds: 15 } });
+          expect(await read(`/api/seat/held-messages/${encodeURIComponent(name)}`)).toMatchObject({ status: 200, body: { items: [] } });
+        }
       });
     });
   });

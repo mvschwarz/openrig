@@ -707,8 +707,9 @@ seatRoutes.post("/move-work", async (c) => {
   const registry = c.get("sessionRegistry" as never) as SessionRegistry | undefined;
   const service = new SeatMoveWorkService({ db: queueRepo.db, queueRepo, resolveSeat: (ref) => lifecycle.resolveSeatForMove(ref),
     ...(registry ? { admitAddress: (nodeId: string, sessionName: string) => registry.assertAddressAvailable(nodeId, sessionName, true) } : {}) });
+  // Each side is read as seat status reads it (requestedSeat), so a move reaches the seats status names.
   const result = service.run({
-    source: body.source, destination: body.destination, actor,
+    source: requestedSeat(c, body.source), destination: requestedSeat(c, body.destination), actor,
     reason: typeof body.reason === "string" && body.reason.trim() ? body.reason.trim() : "seat move",
     dryRun: body.dryRun === true,
     ...(typeof body.moveId === "string" ? { moveId: body.moveId } : {}),

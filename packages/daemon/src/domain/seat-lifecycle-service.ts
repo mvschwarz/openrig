@@ -27,6 +27,7 @@ import { shellQuote } from "../adapters/shell-quote.js";
 import { EFFORT_SHAPE, piThinkingValue } from "../adapters/pi-runner-protocol.js";
 import type { NodeInventoryEntry, PersistedEvent } from "./types.js";
 import { deriveCanonicalFromEntry, getNodeInventory } from "./node-inventory.js";
+import { SeatStatusService } from "./seat-status-service.js";
 import { deriveSessionName, parseSessionName } from "./session-name.js";
 import type { NodeLauncher } from "./node-launcher.js";
 import { getLatestStartupFailedEvent, type PendingStartupContext, type StartupOrchestrator } from "./startup-orchestrator.js";
@@ -3520,14 +3521,20 @@ export class SeatLifecycleService {
    *  (seat-status-service.ts) so every seat verb resolves identically: a canonical
    *  `name@rig` ref scopes to that rig's inventory; a bare ref scans all rigs;
    *  matches are by canonicalSessionName or logicalId; >1 match is a listed
-   *  ambiguity, never a pick. */
+   *  ambiguity, never a pick. A name that parse places nowhere is read through
+   *  its current binding, the step status reads first (SeatStatusService.currentSeat):
+   *  a self-attached tmux session keeps its own name, whose "@" part needn't be its
+   *  rig, and status finds the seat by it. Only such a name reads it, so a name
+   *  that found a seat here before still finds that seat. */
   private resolveSeat(seatRef: string): ResolvedSeat | SeatRefusal {
     const ref = seatRef?.trim() ?? "";
     if (!ref) {
       return { ok: false, code: "seat_ref_required", message: "seat reference is required", guidance: SEAT_LOOKUP_GUIDANCE };
     }
 
-    const matches = this.findMatches(ref);
+    const parsed = this.findMatches(ref);
+    const current = parsed.length === 0 ? new SeatStatusService({ rigRepo: this.rigRepo }).currentSeat(ref) : null;
+    const matches = current ? [current] : parsed;
     if (matches.length === 0) {
       return {
         ok: false,

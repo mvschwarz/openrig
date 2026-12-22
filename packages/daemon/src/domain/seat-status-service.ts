@@ -216,7 +216,10 @@ export class SeatStatusService {
     );
   }
 
-  private currentSeat(ref: string): NodeInventoryEntry | null {
+  /** The seat a name reaches through a current binding, as delivery reaches it: a current session's exact tmux name, then the
+   *  derived address (resolveCurrentSessionAddress). Null when none or several. Status reads it first; the lifecycle verbs read
+   *  it for a name their member@rig parse places nowhere (seat-lifecycle-service.ts resolveSeat). */
+  currentSeat(ref: string): NodeInventoryEntry | null {
     let current: ReturnType<typeof resolveCurrentSessionAddress>;
     // A read model without bindings or sessions has no current binding to resolve.
     try { current = resolveCurrentSessionAddress(this.rigRepo.db, ref); } catch { return null; }
