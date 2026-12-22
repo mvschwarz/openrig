@@ -1,3 +1,4 @@
+import { transportSenderSession } from "./require-sender-identity.js";
 import { DeliveryGuardError } from "../domain/seat-delivery-guard.js";
 import { Hono } from "hono";
 import type { RigTeardownOrchestrator } from "../domain/rig-teardown.js";
@@ -28,6 +29,14 @@ downRoutes.post("/", async (c) => {
   const force = body["force"] === true;
   const snapshot = body["snapshot"] === true;
 
+  // #2319: record who asked — the transport sender the CLI stamps from the acting seat's
+  // environment, else the operator the request body named (the seat stop route's own contract).
+  // Neither source may name an internal daemon actor, so a caller cannot forge reaper
+  // attribution; such a claim records null. A stated identity, not an authenticated one.
+  const sender = transportSenderSession(c);
+  const claimed = sender ?? (typeof body["operator"] === "string" ? body["operator"] : null);
+  const requester = claimed?.startsWith("daemon:") ? null : claimed;
+
   if (!rigId) {
     return c.json({ error: "rigId is required" }, 400);
   }
@@ -37,6 +46,7 @@ downRoutes.post("/", async (c) => {
       delete: deleteRig,
       force,
       snapshot,
+      requester,
     });
 
     // Determine HTTP status

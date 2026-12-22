@@ -29,6 +29,12 @@ export interface TeardownResult {
   deleteBlocked: boolean;
   alreadyStopped: boolean;
   errors: string[];
+  /** #2319: who asked for this down, as the caller stated it — the transport sender the CLI
+   * stamps from the acting seat's environment (X-OpenRig-Session), else the operator the request body named.
+   * A stated identity, not an authenticated one; `operator`/`reason` beside it stay the acting component and
+   * its cause, so a recorded requester never presents an anonymous caller as an OpenRig agent. Null says
+   * plainly that none was given. */
+  requestedBy: string | null;
   /** OPR.0.7.0.13: team skill files left in seats' own storage because they were edited, or were never recorded as
    *  OpenRig's. Present only when something was kept. */
   keptSkills?: string[];
@@ -67,6 +73,8 @@ interface TeardownOptions {
   /** Close the seats' terminals at once, without first letting each agent exit through its own shutdown (#3901). */
   force?: boolean;
   snapshot?: boolean;
+  /** #2319: the caller's stated identity, recorded on the result and on each session.stopped event. */
+  requester?: string | null;
 }
 
 interface TeardownDeps {
@@ -135,7 +143,7 @@ export class RigTeardownOrchestrator {
     if (guard && ids.some(id => !guard.ownsLifecycle(id))) return guard.lifecycle(ids, () => this.teardown(rigId, opts));
     const result: TeardownResult = {
       rigId, sessionsKilled: 0, snapshotId: null,
-      deleted: false, deleteBlocked: false, alreadyStopped: false, errors: [],
+      deleted: false, deleteBlocked: false, alreadyStopped: false, requestedBy: opts?.requester ?? null, errors: [],
     };
     const archived = this.db.prepare("SELECT archived_at FROM rigs WHERE id = ?").get(rigId) as { archived_at: string | null };
     // OPR.0.7.0.13: read the seats' storage keys now; a delete removes the node rows. Only a seat whose consumer is
@@ -166,7 +174,7 @@ export class RigTeardownOrchestrator {
       } catch (err) {
         result.errors.push(`Stop request could not be recorded for the keep_alive seats already down, so they may be relaunched: ${(err as Error).message}`);
       }
-      await this.recordAlreadyStoppedIntent(rigId).catch(() => {});
+      await this.recordAlreadyStoppedIntent(rigId, opts?.requester ?? null).catch(() => {});
       this.cleanupManagedGuidanceFiles(rigId, currentLiveGuidanceTargets(), result);
       this.cleanupClaudeCwds(rigId, result);
       result.alreadyStopped = true;
@@ -298,7 +306,7 @@ export class RigTeardownOrchestrator {
         if (!ownedByAnotherRig) stopTranscriptRotation(session.sessionName);
         // Success or already gone — update DB atomically
         this.atomicNodeCleanup(session, { ownedByAnotherRig });
-        this.cleanupManagedGuidanceFileForNode(rigId, session.runtime, session.cwd, currentLiveGuidanceTargets(), result, session.nodeId);
+        this.atomicNodeCleanup(session, { ownedByAnotherRig, requester: opts?.requester });
         if (killResult.ok) result.sessionsKilled++;
         if (killResult.ok && communityHarnessOf(session.communityHarness, session.runtime)) (result.paneOnly ??= []).push(session.sessionName);
       } else {
@@ -308,7 +316,7 @@ export class RigTeardownOrchestrator {
       }
     }
     // Stop live sessions before probing historical rows; bookkeeping must not fail down.
-    await this.recordAlreadyStoppedIntent(rigId).catch(() => {});
+    await this.recordAlreadyStoppedIntent(rigId, opts?.requester ?? null).catch(() => {});
     this.cleanupManagedGuidanceFiles(rigId, currentLiveGuidanceTargets(), result);
     this.cleanupClaudeCwds(rigId, result);
 
@@ -429,14 +437,14 @@ export class RigTeardownOrchestrator {
    *  an archived rig's stale row whose name a live rig now owns (#3173 round 5): the transcript
    *  subscriber stops rotation by session name alone, so the shared-name event would end a live
    *  seat's capture — and a stale row needs no cold-start attribution. */
-  private atomicNodeCleanup(session: Pick<LatestNodeSession, "sessionId" | "nodeId" | "sessionName">, opts?: { ownedByAnotherRig?: boolean }): void {
+  private atomicNodeCleanup(session: Pick<LatestNodeSession, "sessionId" | "nodeId" | "sessionName">, opts?: { ownedByAnotherRig?: boolean; requester?: string | null }): void {
     const tx = this.db.transaction(() => {
       this.deps.sessionRegistry.markIntentionallyStopped(session.sessionId);
       if (!opts?.ownedByAnotherRig) {
         const node = this.db.prepare("SELECT rig_id FROM nodes WHERE id = ?").get(session.nodeId) as { rig_id: string };
         this.deps.eventBus.persistWithinTransaction({ type: "session.stopped", rigId: node.rig_id,
           nodeId: session.nodeId, sessionId: session.sessionId, sessionName: session.sessionName,
-          operator: "rig-teardown", reason: "rig_down" });
+        operator: "rig-teardown", reason: "rig_down", requestedBy: opts?.requester ?? null });
       }
       this.deps.sessionRegistry.clearBinding(session.nodeId);
     });
@@ -476,7 +484,7 @@ export class RigTeardownOrchestrator {
   /** An explicit down also covers already-detached seats, and a failed start's rolled-back (superseded) session,
    * but neither a stale row nor an unavailable probe proves that its session is absent. A requested stop that isn't
    * confirmed yet (its attempt still set, its status still detached, or its binding still there) is checked again. */
-  private async recordAlreadyStoppedIntent(rigId: string): Promise<void> {
+  private async recordAlreadyStoppedIntent(rigId: string, requester: string | null = null): Promise<void> {
     const probe = this.deps.tmuxAdapter.probeSession;
     if (!probe) return;
     const eligible = this.db.prepare(`
@@ -523,7 +531,7 @@ export class RigTeardownOrchestrator {
           else this.deps.sessionRegistry.markIntentionallyStopped(row.id);
           this.deps.eventBus.persistWithinTransaction({ type: "session.stopped", rigId,
             nodeId: row.node_id, sessionId: row.id, sessionName: row.session_name,
-            operator: "rig-teardown", reason: "rig_down" });
+            operator: "rig-teardown", reason: "rig_down", requestedBy: requester ?? null });
           this.deps.sessionRegistry.clearBinding(row.node_id);
         }
       })();

@@ -238,3 +238,72 @@ describe("POST /api/down route", () => {
     }
   });
 });
+
+describe("#2319 — rig down records who asked, beside the acting component", () => {
+  function rigWithOneLiveSeat(db: ReturnType<typeof createFullTestDb>, testApp: ReturnType<typeof createTestApp>) {
+    const rig = testApp.rigRepo.createRig("requester-rig");
+    const node = testApp.rigRepo.addNode(rig.id, "impl");
+    const session = testApp.sessionRegistry.registerSession(node.id, "r01-impl");
+    testApp.sessionRegistry.updateStatus(session.id, "running");
+    return { rig, node, session };
+  }
+
+  const stoppedEvent = (db: ReturnType<typeof createFullTestDb>, sessionId: string): Record<string, unknown> => {
+    const row = db.prepare(
+      "SELECT payload FROM events WHERE type='session.stopped' AND json_extract(payload, '$.sessionId') = ? ORDER BY seq DESC LIMIT 1",
+    ).get(sessionId) as { payload: string } | undefined;
+    return row ? JSON.parse(row.payload) : {};
+  };
+
+  it("records the transport sender in the result and in the session.stopped payload, beside operator/reason", async () => {
+    const db = createFullTestDb();
+    const testApp = createTestApp(db);
+    const { rig, session } = rigWithOneLiveSeat(db, testApp);
+    const res = await testApp.app.request("/api/down", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-OpenRig-Session": "ops@ctrl" },
+      body: JSON.stringify({ rigId: rig.id }),
+    });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.requestedBy).toBe("ops@ctrl");
+    expect(stoppedEvent(db, session.id)).toMatchObject({
+      operator: "rig-teardown",
+      reason: "rig_down",
+      requestedBy: "ops@ctrl",
+    });
+    db.close();
+  });
+
+  it("records plainly that no requester was given, and the down still proceeds", async () => {
+    const db = createFullTestDb();
+    const testApp = createTestApp(db);
+    const { rig, session } = rigWithOneLiveSeat(db, testApp);
+    const res = await testApp.app.request("/api/down", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ rigId: rig.id }),
+    });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.requestedBy).toBe(null);
+    expect(body.sessionsKilled).toBe(1);
+    expect(stoppedEvent(db, session.id)).toMatchObject({ operator: "rig-teardown", requestedBy: null });
+    db.close();
+  });
+
+  it("drops a daemon-prefixed sender claim instead of recording it as a requester", async () => {
+    const db = createFullTestDb();
+    const testApp = createTestApp(db);
+    const { rig } = rigWithOneLiveSeat(db, testApp);
+    const res = await testApp.app.request("/api/down", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-OpenRig-Session": "daemon:seat-reaper" },
+      body: JSON.stringify({ rigId: rig.id }),
+    });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.requestedBy).toBe(null);
+    db.close();
+  });
+});
