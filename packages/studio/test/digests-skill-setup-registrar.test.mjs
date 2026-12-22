@@ -8,10 +8,10 @@ import { fileURLToPath } from "node:url";
 
 const script = fileURLToPath(new URL("../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs", import.meta.url));
 const lead = "workshop-lead@team";
-function fixture(t, jobs = []) {
+function fixture(t, jobs = [], configName = "studio.json") {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "press-registrar-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const data = path.join(dir, "jobs.json"), rig = path.join(dir, "rig"), config = path.join(dir, "studio.json");
+  const data = path.join(dir, "jobs.json"), rig = path.join(dir, "rig"), config = path.join(dir, configName);
   // jobs(config): jobs whose specs name the --config this fixture's setup runs with.
   fs.writeFileSync(data, JSON.stringify(typeof jobs === "function" ? jobs(config) : jobs));
   fs.writeFileSync(rig, `#!${process.execPath}
@@ -94,6 +94,18 @@ test("setup --workstream registers this Studio's journal beside another Studio's
   assert.equal(mine.length, 1, "this Studio gets its own reminder");
   assert.match(f.setup("--workstream", "launch", "--lead", lead), /already exists \(seat-own\); nothing registered/);
   assert.equal(f.jobs().length, 3);
+});
+
+test("setup --workstream keeps the journal reminder it registered when the --config path needs quoting", t => {
+  const f = fixture(t, [], `Sam's "Studio".json`);
+  f.setup("--workstream", "payments", "--lead", lead);
+  assert.match(f.setup("--workstream", "payments", "--lead", lead), /already exists \(new-0\); nothing registered/);
+  assert.equal(f.jobs().length, 1, "a rerun keeps the reminder it registered");
+  const quoted = (p) => `'${p.replace(/'/g, "'\\''")}'`;
+  const bak = fixture(t, (config) => [{ jobId: "bak", policy: "periodic-reminder", state: "active", targetSession: lead,
+    specYaml: `message: ${JSON.stringify(`node /s/digests.mjs draft journal payments --config ${quoted(config + ".bak")}.`)}\n` }], `Sam's "Studio".json`);
+  bak.setup("--workstream", "payments", "--lead", lead);
+  assert.equal(bak.jobs().length, 2, "another config's reminder (a .bak beside it) isn't counted");
 });
 
 test("stopped handover duties are replaced once; a live duty and its registrar survive reruns and a zone change", t => {

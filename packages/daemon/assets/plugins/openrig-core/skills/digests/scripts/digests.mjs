@@ -574,7 +574,8 @@ export function journalReminders(run, { workstream, lead, config = null }) {
   let jobs; try { const d = run(["watchdog", "list", "--json", "--full"]); jobs = Array.isArray(d) ? d : (d?.jobs ?? d?.items ?? null); } catch { return null; }
   if (!Array.isArray(jobs)) return null;
   const re = journalSpec(workstream), out = [];
-  const mine = config ? new RegExp(`--config ${shellWord(config).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![^\\s,."]|\\.[^\\s"])`) : null;
+  // The spec holds the message as a JSON string (reminder), so the token is matched as it's written there: a quoted path's "\" is "\\".
+  const mine = config ? new RegExp(`--config ${JSON.stringify(shellWord(config)).slice(1, -1).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![^\\s,."]|\\.[^\\s"])`) : null;
   const ofThisStudio = (/** @type {string} */ spec) => !mine || !/--config\s/.test(spec) || mine.test(spec);
   for (const j of jobs) {
     if (j?.policy !== "periodic-reminder" || j?.targetSession !== lead || j?.state !== "active") continue;
