@@ -1,5 +1,5 @@
 import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { promisify } from "node:util";
@@ -147,6 +147,11 @@ describe.skipIf(!hasTmux || process.platform === "win32")("runner conformance ch
   // The stubborn agent a 7c launch left, found by its scenario file in the check's own temp folder.
   const stubbornAgents = (bin: string) => spawnSync("pgrep", ["-f", `${basename(bin)}/runner-check-7c-.*scenario.json`], { encoding: "utf8" })
     .stdout.split("\n").filter(Boolean).map(Number);
+  // pgrep finds an agent before it has loaded, when a hangup still ends it. Its "started" line says it now ignores one.
+  const readyAgents = (bin: string) => stubbornAgents(bin).filter((pid) => readdirSync(bin).some((name) => {
+    const log = join(bin, name, "agent.jsonl");
+    return existsSync(log) && readFileSync(log, "utf8").includes(`"event":"started","pid":${pid},`);
+  }));
   const withShimmedPs = async (shim: (real: string, counter: string) => string, run: (env: NodeJS.ProcessEnv, bin: string) => Promise<void>) => {
     const bin = mkdtempSync(join(tmpdir(), "ps-shim-"));
     const real = execFileSync("/bin/sh", ["-c", "command -v ps"], { encoding: "utf8" }).trim();
@@ -207,7 +212,7 @@ describe.skipIf(!hasTmux || process.platform === "win32")("runner conformance ch
       const runner = `${JSON.stringify(process.execPath)} ${JSON.stringify(join(__dirname, "fixtures/runner-conformance/minimal-acp-runner.mjs"))} --agent {agent} --break leave-agent`;
       const child = spawn(process.execPath, [CHECK, "--runner", runner, "--name", "minimal", "--cases", "7c"], { stdio: "ignore", env });
       try {
-        expect(await until(() => stubbornAgents(bin).length > 0, 30_000)).toBe(true);
+        expect(await until(() => readyAgents(bin).length > 0, 30_000)).toBe(true);
         await sleep(1500); // the agent is identified and the wait on it has begun
         const exited = new Promise((resolve) => child.once("exit", resolve));
         child.kill("SIGTERM");
@@ -226,7 +231,7 @@ describe.skipIf(!hasTmux || process.platform === "win32")("runner conformance ch
       const runner = `${JSON.stringify(process.execPath)} ${JSON.stringify(join(__dirname, "fixtures/runner-conformance/minimal-acp-runner.mjs"))} --agent {agent} --break leave-agent`;
       const child = spawn(process.execPath, [CHECK, "--runner", runner, "--name", "minimal", "--cases", "7c"], { stdio: "ignore", env });
       try {
-        expect(await until(() => stubbornAgents(bin).length > 0, 30_000)).toBe(true);
+        expect(await until(() => readyAgents(bin).length > 0, 30_000)).toBe(true);
         await sleep(1500);
         const exited = new Promise((resolve) => child.once("exit", resolve));
         child.kill("SIGTERM");
@@ -251,7 +256,7 @@ describe.skipIf(!hasTmux || process.platform === "win32")("runner conformance ch
       const bystander = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
       const { child } = stopDuring7c(env, bin, bystander.pid!, ["--keep"]); // --keep: the agent can only end by being signalled, not by its files going
       try {
-        expect(await until(() => stubbornAgents(bin).length > 0, 30_000)).toBe(true);
+        expect(await until(() => readyAgents(bin).length > 0, 30_000)).toBe(true);
         const exited = new Promise((resolve) => child.once("exit", resolve));
         child.kill("SIGTERM");
         await exited;
@@ -266,7 +271,7 @@ describe.skipIf(!hasTmux || process.platform === "win32")("runner conformance ch
       const bystander = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
       const { child } = stopDuring7c(env, bin, bystander.pid!);
       try {
-        expect(await until(() => stubbornAgents(bin).length > 0, 30_000)).toBe(true);
+        expect(await until(() => readyAgents(bin).length > 0, 30_000)).toBe(true);
         const exited = new Promise((resolve) => child.once("exit", resolve));
         child.kill("SIGTERM");
         await exited;
