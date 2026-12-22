@@ -357,7 +357,7 @@ export function claudeAuthProbeStatus(outcome: ProbeOutcome, startedFromClaudeCo
   const signedOut = (outcome.exitCode === 0 || outcome.exitCode === 1)
     && (loggedIn === false || LOGGED_OUT_PHRASES.some((phrase) => text.includes(phrase)));
   const unconfirmed = (why: string) => ({ status: "unconfirmed" as const,
-    note: `Claude's sign-in wasn't confirmed: ${why}. The kernel starts Claude anyway; a seat that isn't signed in will show it.` });
+    note: `Claude's sign-in wasn't confirmed: ${why}. The kernel starts Claude anyway. Its seats open in new terminals, which need a Claude login of their own: a stored login, or CLAUDE_CODE_OAUTH_TOKEN exported in your shell's startup files. Check them with \`rig ps --nodes --rig kernel\`.` });
   if (signedOut) {
     return startedFromClaudeCode
       ? unconfirmed("this daemon was started by a command Claude Code ran, and Claude Code doesn't pass CLAUDE_CODE_OAUTH_TOKEN to those, so `claude auth status` here can't see a token login")
