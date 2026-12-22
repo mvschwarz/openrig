@@ -257,11 +257,11 @@ Only actually reported window percentages and resets are measurements. A rejecte
 is separate from subscription rejection. Readings and their times survive daemon restart, marked historical until refreshed. Files with
 different references/labels stay separate; equal resets or matching labels on another host never establish one allowance or extra room.
 
-A Codex row also carries `codexCredits`: the credit and spend-control facts Codex's `account/rateLimits/read` reported
-for that bucket, kept as reported:
+A Codex row also carries `items[].observations[].row.codexCredits`: the credit and spend-control facts Codex's
+`account/rateLimits/read` reported for that bucket, kept as reported (the `credits.` names below are under it):
 - `credits.hasCredits` and `credits.unlimited`;
 - `credits.balance`, the provider's string, with no currency or precision read into it;
-- `spendControlReached`.
+- `items[].observations[].row.codexCredits.spendControlReached`.
 
 A value Codex didn't report (missing, null, or not of the schema's type) is `null`, never `false`.
 
@@ -269,8 +269,9 @@ The facts belong to that row's account and bucket, and carry their own `observed
 windows. A reading from before a restart, superseded by a later read, older than a failed refresh, or more than
 15 minutes old is never current.
 
-`creditAvailability` is `available` or `unavailable` only from a reported `hasCredits` on a fresh reading; otherwise
-it is `unknown`, with `availabilityReason` saying why.
+`items[].observations[].row.codexCredits.creditAvailability` is `available` or `unavailable` only from a reported
+`credits.hasCredits` on a fresh reading; otherwise it is `unknown`, with
+`items[].observations[].row.codexCredits.availabilityReason` saying why.
 
 These facts say nothing about whether a request used credits or whether a seat can run, and nothing acts on them. The
 plain view prints them on one `credits:` line under the row. An older daemon's rows don't carry the field.
