@@ -33,7 +33,7 @@ export const LW_WORDS = Object.freeze({
   // A past moment: slices the log can't place (nothing in it yet, a step it doesn't record, a close it didn't see) aren't placed, and the page says how many.
   notYet: (/** @type {number} */ n) => `Where ${n === 1 ? "1 slice" : `${n} slices`} stood at this moment isn't recorded, so ${n === 1 ? "it isn't" : "they aren't"} placed.`, more: (/** @type {number} */ n) => `and ${n} more`, onHold: "On hold", noOne: "No one on it", nobody: "No one", notStarted: "Not started", done: "Done",
   services: "Services", missions: "Missions",
-  partial: "Some open requests aren't shown.",
+  partial: "Some open requests aren't shown.", unreadOpen: "Studio couldn't read the open requests just now.",
   // The night's history couldn't be read whole (a failed read, the page cap, or events pruned by retention): the replay may miss steps.
   historyPartial: "Some of the night's history couldn't be read, so the replay may be missing steps.",
 });
@@ -606,13 +606,13 @@ export async function runLevel(el, { r, ctx, signal, head, paint, scope = () => 
   const f = workFrame(el), live = isLive(r);
   // requests: the log at reqAt, the moment they were read for (t moves with the time bar before the next read of them, so every draw and
   // the drawer take reqAt with them, never t).
-  /** @type {Map<string, any>} */ let requests = new Map(); let count = /** @type {number | null} */ (null), t = now(), reqAt = t, partial = false, historyPartial = false; /** @type {any[]} */ let steps = [];
+  /** @type {Map<string, any>} */ let requests = new Map(); let count = /** @type {number | null} */ (null), t = now(), reqAt = t, partial = false, historyPartial = false, unread = false; /** @type {any[]} */ let steps = [];
   /** @type {Map<string, any> | null} */ let stuckNow = null;   // Core's stuck judgement, read now and every STUCK_MS (null: not known)
   let following = true;   // the time bar follows Now (its { live }); otherwise it shows a past moment, however recent
   const inScope = () => { const s = scope(), at = now(); return [...requests.values()].filter((q) => q.st !== "done" && !onHold(q, at) && inProject(q, r?.project) && (!s || inMissions(q, s))).length; };
   // The level line and the switches on top; under the page's title (its [data-lw-under] spot), what's moving and stuck, then the time bar.
   const top = () => { if (f.top) render(html`${levelLine({ ...head, r, ctx })}<div class="lw-h">${switchesTpl(r, ctx, head.views ?? viewsOf(r))}</div>`, f.top);
-    if (f.say) render(html`${partial || (count === null && !requests.size) ? nothing : sayTpl({ requests, now: live ? reqAt : now(), scope: scope(), live, r, ctx, stuck: !live || following ? stuckNow : null })}${partial ? html`<p class="sub" role="status">${LW_WORDS.partial}${live ? nothing : html` <a href=${ctx.href({ work: { ...r, live: true } })}>${LW_WORDS.watch}</a>`}</p>` : nothing}${historyPartial ? html`<p class="sub" role="status" data-lw-history-partial>${LW_WORDS.historyPartial}</p>` : nothing}`, f.say); };
+    if (f.say) render(html`${unread ? html`<p class="sub" role="status" data-lw-unread>${LW_WORDS.unreadOpen}${live ? nothing : html` <a href=${ctx.href({ work: { ...r, live: true } })}>${LW_WORDS.watch}</a>`}</p>` : nothing}${unread || partial || (count === null && !requests.size) ? nothing : sayTpl({ requests, now: live ? reqAt : now(), scope: scope(), live, r, ctx, stuck: !live || following ? stuckNow : null })}${partial ? html`<p class="sub" role="status">${LW_WORDS.partial}${live ? nothing : html` <a href=${ctx.href({ work: { ...r, live: true } })}>${LW_WORDS.watch}</a>`}</p>` : nothing}${historyPartial ? html`<p class="sub" role="status" data-lw-history-partial>${LW_WORDS.historyPartial}</p>` : nothing}`, f.say); };
   const spot = () => { if (!f.under || signal.aborted) return; const s = f.body.querySelector?.("[data-lw-under]");
     if (s) { if (f.under.parentNode !== s) s.append(f.under); } else if (f.under.parentNode !== el) el.insertBefore(f.under, f.body); };
   if (f.under && typeof MutationObserver === "function") { const mo = new MutationObserver(spot); mo.observe(f.body, { childList: true, subtree: true }); signal.addEventListener("abort", () => mo.disconnect(), { once: true }); }
@@ -638,7 +638,10 @@ export async function runLevel(el, { r, ctx, signal, head, paint, scope = () => 
     steps = (open?.events ?? []).map((/** @type {any} */ e) => stepOf(e, { isPerson })).filter(Boolean);
     requests = requestsAt(steps, Infinity);
     stuckNow = await readStuck(ctx); if (signal.aborted) return;
-    partial = !!open?.more; count = partial ? null : inScope(); top(); draw(); return;
+    // A read that failed (Core's 502 while it can't list its open requests, or no answer) read nothing: it never says "Nothing is being
+    // worked on", only that the open requests couldn't be read.
+    unread = !open || open.ok === false || !Array.isArray(open.events);
+    partial = !unread && !!open?.more; count = partial || unread ? null : inScope(); top(); draw(); return;
   }
   if (!f.bar) return;
   render(html`<div class="lw-tm"><span class="sub">${LW_WORDS.reading}</span></div>`, f.bar);
