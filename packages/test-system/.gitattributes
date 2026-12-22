@@ -1,0 +1,3 @@
+ci/**/*.mjs linguist-generated=true
+delivery/**/*.mjs linguist-generated=true
+evals/**/*.mjs linguist-generated=true

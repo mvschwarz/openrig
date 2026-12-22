@@ -149,8 +149,8 @@ export function extractQueuePreconditions(env: Record<string, unknown> | undefin
       ...(e.state === "blocked" ? { state: "blocked" as const, blockedOn: typeof e.blocked_on === "string" ? e.blocked_on : undefined } : {}),
       ...(Array.isArray(e.tags) && e.tags.every(t => typeof t === "string") ? { tags: e.tags as string[] } : {}),
       ...(e.unclaim === true ? { unclaim: true } : {}),
-      ...(e.resolve !== undefined ? { resolve: e.resolve } : {}),
-      ...(e.handoff !== undefined ? { handoff: e.handoff } : {}),
+      ...(e.resolve !== undefined ? { resolve: e.resolve as string } : {}),
+      ...(e.handoff !== undefined ? { handoff: e.handoff as string } : {}),
       ...(typeof e.handoff_summary === "string" && e.handoff_summary ? { handoffSummary: e.handoff_summary } : {}),
     };
   });
@@ -274,7 +274,7 @@ export function loadScenarioFile(path: string, opts: LoadScenarioOptions = {}): 
   }
 
   const result = validateScenario(doc, { topologyKind: opts.topologyKind });
-  if (!result.ok) return { ok: false, errors: result.errors };
+  if (result.ok === false) return { ok: false, errors: result.errors };
 
   // Queue preconditions are fixture content too: refuse an invalid env.queue at
   // the SAME load boundary as any other content problem, so the pure loader
@@ -300,7 +300,7 @@ export interface RunScenarioFileOptions {
   /** Base environment for the hermetic scaffold (HOME/PATH/TERM). */
   baseEnv?: Record<string, string | undefined>;
   /** Overrides forwarded to buildRealDeps, including an explicit test fault controller. */
-  deps?: Partial<Pick<RealDepsOptions, "now" | "sleep" | "appendRecord" | "defaults" | "normalizer" | "seedRegression" | "refocusEnv" | "onHookContext">>;
+  deps?: Partial<Pick<RealDepsOptions, "now" | "sleep" | "appendRecord" | "defaults" | "normalizer" | "seedRegression" | "refocusEnv" | "onHookContext" | "runRig">>;
   /**
    * 51-04 opt-in: how the scenario-local daemon is stood up. ABSENT => host-mode,
    * byte-identical to pre-51-04 (`defaultHostDaemon` = spawnScenarioDaemon with rigBin).
@@ -389,7 +389,7 @@ export async function runScenarioFile(
   opts: RunScenarioFileOptions,
 ): Promise<RunScenarioResult> {
   const loaded = loadScenarioFile(path, { topologyKind: opts.topologyKind });
-  if (!loaded.ok) {
+  if (loaded.ok === false) {
     throw new ScenarioLoadError(path, `validation failed:\n  ${loaded.errors.map((e) => `${e.path}: ${e.message}`).join("\n  ")}`);
   }
 

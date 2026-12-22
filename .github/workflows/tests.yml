@@ -64,6 +64,10 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run lint
+      - name: Check test-system types and JavaScript entry points
+        run: |
+          npx --no-install tsc -p packages/test-system/tsconfig.json
+          node --import tsx packages/test-system/scripts/sync-entrypoints.mts --check
 
   repo-checks:
     runs-on: ubuntu-latest
