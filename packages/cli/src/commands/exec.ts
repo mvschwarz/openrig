@@ -291,10 +291,17 @@ type Liveness = "live" | "dead" | "unknown";
 /** A started run is live while its recorded process is still the one that recorded itself. A requested run is live
  *  only while a process carries its connector marker: the record then names the requester, which isn't the connector
  *  and may itself be waiting. */
+function scanRunProcesses(runId: string, marker: string, probeTimeout?: number) {
+  return findRunProcesses(runId, marker, probeTimeout).catch((error) => {
+    if (probeTimeout !== undefined) throw error;
+    return undefined;
+  });
+}
+
 async function liveness(run: ExecRun, probeTimeout?: number): Promise<Liveness> {
   if (run.endedAt) return "dead";
   if (run.state !== "requested" && run.processStart !== undefined && processStart(run.pid, probeTimeout) === run.processStart) return "live";
-  const found = await findRunProcesses(run.connectorId ?? run.runId, CONNECTOR_MARKER, probeTimeout).catch(() => undefined);
+  const found = await scanRunProcesses(run.connectorId ?? run.runId, CONNECTOR_MARKER, probeTimeout);
   return found === undefined ? "unknown" : found.length > 0 ? "live" : "dead";
 }
 
@@ -322,7 +329,7 @@ export async function reconcileRun(
   if (run.endedAt || (await liveness(run, probeTimeout)) !== "dead") return run;
   const current = readRun(run.runId) ?? run;
   if (current.endedAt || (current.state !== run.state && (await liveness(current, probeTimeout)) !== "dead")) return current;
-  const left = await findRunProcesses(run.runId, RUN_MARKER, probeTimeout).catch(() => undefined);
+  const left = await scanRunProcesses(run.runId, RUN_MARKER, probeTimeout);
   const agent = left === undefined ? "whether an agent process remains is unknown (the process table couldn't be read)"
     : left.length === 0 ? "no process carrying the run's marker remains"
       : `${left.length} process(es) carrying the run's marker still run (${left.map((p) => p.pid).join(", ")})`;

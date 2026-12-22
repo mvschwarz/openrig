@@ -178,8 +178,9 @@ rig exec cancel <runId>
   stderr and gives exit code 1. A reconciliation error also gives exit code 1. For a single target with
   `--json`, that error is a JSON object on stdout. Otherwise it is reported on stderr. In a batch an unknown
   ID or a reconciliation error gives a `null` array entry and the other results are still printed.
-  Batch status gives each `ps` probe up to five seconds. If the connector process scan times out or fails,
-  a status snapshot can return the last recorded state with the connector's liveness still unverified.
+  Batch status gives each `ps` probe up to five seconds. If a required process scan fails or times out,
+  batch status reports an error for that target and leaves its settlement for a later query. A single-target
+  snapshot can return the last recorded state if the connector process scan fails.
   `status --wait` takes one run ID or row ID.
 - **Interrupted.** A run whose connector died without recording an outcome reads `interrupted`, outcome unknown, with
   one note on the row, the next time `status`, `run` or `--wait` looks at it. Whether any of the agent's processes
