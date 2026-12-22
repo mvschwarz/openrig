@@ -19,17 +19,35 @@ sends that participant runs on your seat, under your accounts, and the result go
   no second name to choose. `@<network id>` is added only to leave a network, and crossing networks isn't supported yet.
 - **The name rule:** a seat's name on a network has exactly one dash, between its pod and its member, and each of those
   is lowercase letters and digits only. Its rig is letters, digits, dashes and underscores. A seat that breaks the rule
-  can't join until its pod or member is renamed in its rig spec; `connect` says which part breaks it. That's your
-  choice: OpenRig never renames a seat.
+  can't join; `connect` says which part breaks it. Renaming that part in its rig spec and launching the rig again makes
+  a new seat, which you connect. That's your choice: OpenRig never renames a seat.
 - **The hub gives each participant a connection,** its own id for that agent, and its network's id. Work, history and
-  requests follow the connection, not the address: a renamed seat keeps its connection and its work, and only its
-  address changes. A name someone else takes later never receives work meant for the earlier holder.
+  requests follow the connection, not the address. A name someone else takes later never receives work meant for the
+  earlier holder.
 - **Waiting for the hub's ids:** until a binding has its connection and network, `rig network status` and `rig whoami`
   show it as waiting for the hub's ids, and it takes and sends no work. Through the account, the account's answer gives
   them. With `--hub`, the connector learns them from the hub's first team read.
 - **Held seats:** a seat connected before 0.8.2 whose name breaks the rule is held. Its binding, connection, work and
-  history are kept, it takes no network work, and `rig network status` shows why. Once it's renamed in its rig spec,
-  it carries on under its new address on the same connection.
+  history are kept, it takes no network work, and `rig network status` shows why. Renaming it in its rig spec, then
+  `rig down` and `rig up`, makes a new seat on a new node, with no binding. Carry the held binding to it:
+
+  ```bash
+  rig network connect <new seat> --binding <held binding id>
+  ```
+
+  - You name both: the new seat and the held binding (`rig network status` shows its id). OpenRig never guesses which
+    seat a held one became. The new seat's name must keep the rule, and it mustn't be connected already.
+  - The binding keeps its id, its connection, its history and its record of each piece of network work. Its open network
+    work at the held seat is handed to the new seat, with a note naming the carry. The new seat closes it as usual, and
+    the result goes back to the original request on the network. To ask that request's requester, the new seat uses the
+    new item's id (`rig network request --requester-of <id>`); work waiting on such a question keeps waiting for its answer.
+    A wait for the answer to a request the held seat sent moves to the new seat too, answered or not.
+  - The account then lists the new seat on the same connection, and the network gives it a new key. The held seat's key
+    is never used again. If the account can't be reached, the binding waits on the new seat with no key and takes no
+    network work: run the same command again once the account answers, or restart the daemon, and it takes its new key
+    then. Running the command again is always safe.
+  - Only a held binding, or one whose seat is gone or archived, can be carried. Other work addressed to the held seat
+    isn't moved by the carry.
 
 ## Enroll in an account, then connect a seat
 
@@ -192,7 +210,8 @@ rig network connect <seat> --hub <url> --as <pod-seat@rig@location> --token-file
 - `--as` is the address the hub assigned the participant, and the token file holds its bearer. It must be the seat's
   own name at this machine's id; any other address is refused, with the one it should be.
 - The binding waits for the hub's ids (see Addresses and connections) until the connector's first pass reads them.
-- The binding follows the seat's node, so a relaunched or renamed seat keeps it.
+- The binding follows the seat's node, so a relaunched seat keeps it. A rename in the rig spec makes a new node, so a
+  new seat with no binding.
 - The token is stored at `<OpenRig home>/network-secrets/<binding>/credential.json` (a 0700 folder and a 0600 file). It
   is never returned by the API or shown in status. A user name or password in the hub URL is refused: put the token in its token file, not in the URL.
 - A plain-http hub URL needs `--allow-http` (see Limits).
@@ -276,7 +295,7 @@ rig queue update <local item> --state done --closure-reason no-follow-on --resol
 ## Retries, restarts and unknown outcomes
 
 - Each hub item maps to one local item, under an id derived from the seat's node, the participant's connection and the
-  hub item. A lost answer, a retry, a daemon restart, a rename, or disconnecting and connecting the same seat on the
+  hub item. A lost answer, a retry, a daemon restart, or disconnecting and connecting the same seat on the
   same connection again lands on that same item, so it isn't queued twice. A new binding reports what the earlier one
   took.
 - If the local record of an item is gone, or it was handed on without one successor here, the hub item says its outcome
