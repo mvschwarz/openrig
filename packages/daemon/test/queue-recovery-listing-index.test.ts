@@ -2,6 +2,9 @@
 // recovery-tagged row per listed row, and findQueueRecovery still chooses exactly the row the query chooses.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { RECOVERY_INDEX_SQL, findQueueRecovery, recoveryTag, withRecoveryIndex } from "../src/domain/queue-recovery.js";
@@ -126,6 +129,77 @@ describe("withRecoveryIndex: one recovery index per listing", () => {
     let few: ReturnType<QueueRepository["listAttention"]> = [];
     expect(indexBuilds(() => { few = repo.listAttention({ limit: RECOVERY_INDEX_MIN_ROWS - 2 }); })).toBe(0);
     expect(backstops(few)).toEqual(Object.fromEntries(few.map((item) => [item.qitemId, expected[item.qitemId]])));
+  });
+
+  // A write between two rows' lookups (here from inside the listing, as a projection callback could make, or from another
+  // connection) must read as the per-row query reads it after that write: the shared index is only a cache of unchanged data.
+  describe("a recovery-affecting write during a shared-index listing reads as the per-row query reads it", () => {
+    const setupRows = () => {
+      // Five attention rows, newest first in the listing; each has its own destination, so the activity reader can tell them apart.
+      for (let i = 0; i < 5; i++) row(`qitem-w${i}`, "pending", "[]", `2026-10-09T10:0${i}:00.000Z`, `human-w${i}@kernel`);
+      db.prepare("UPDATE queue_items SET ts_created = ts_updated WHERE qitem_id LIKE 'qitem-w%'").run();
+      for (let i = 0; i < 5; i++) row(`rec-w${i}`, "in-progress", JSON.stringify([recoveryTag(`qitem-w${i}`)]), "2026-10-09T11:00:00.000Z");
+    };
+    const recoveryOf = (items: ReturnType<QueueRepository["listAttention"]>, id: string) =>
+      ((items.find((item) => item.qitemId === id) as { waiting?: { nextBackstop?: { recovery?: { qitemId: string; state: string } } } } | undefined)
+        ?.waiting?.nextBackstop?.recovery ?? null);
+    // Runs `write` once, when the listing reaches the second row (after the first row's lookup built the index).
+    const listWithWriteAtSecondRow = (write: () => void) => {
+      let fired = false;
+      repo.attachActivityReader((session: string) => {
+        if (!fired && session === "human-w3@kernel") { fired = true; write(); }
+        return null;
+      });
+      const builds = { n: 0 };
+      const items = (() => { let out: ReturnType<QueueRepository["listAttention"]> = []; builds.n = indexBuilds(() => { out = repo.listAttention({ limit: 100 }); }); return out; })();
+      expect(fired).toBe(true);
+      expect(builds.n).toBe(1);
+      return items;
+    };
+    const cases: Array<[string, () => void, { qitemId: string; state: string } | null]> = [
+      ["a new recovery candidate", () => row("rec-w3-new", "pending", JSON.stringify([recoveryTag("qitem-w3")]), "2026-10-09T12:00:00.000Z"),
+        { qitemId: "rec-w3-new", state: "pending" }],
+      ["a candidate closed, so another one now ranks first",
+        () => { row("rec-w3-old", "blocked", JSON.stringify([recoveryTag("qitem-w3")]), "2026-10-09T09:00:00.000Z");
+          db.prepare("UPDATE queue_items SET state = 'done', ts_updated = '2026-10-09T12:00:00.000Z' WHERE qitem_id = 'rec-w3'").run(); },
+        { qitemId: "rec-w3-old", state: "blocked" }],
+      ["a candidate folded into the backlog, so it no longer counts",
+        () => db.prepare("UPDATE queue_items SET tags = ? WHERE qitem_id = 'rec-w3'").run(JSON.stringify([recoveryTag("qitem-w3"), "stuck-sweep-folded-into-backlog"])),
+        null],
+    ];
+    it.each(cases)("%s", (_name, write, expected) => {
+      setupRows();
+      // Without the write, every row's recovery is its own active row.
+      expect(recoveryOf(repo.listAttention({ limit: 100 }), "qitem-w3")).toEqual({ qitemId: "rec-w3", state: "in-progress" });
+      const items = listWithWriteAtSecondRow(write);
+      expect(recoveryOf(items, "qitem-w3")).toEqual(expected);
+      // Exactly what the per-row query reads after the write, and the rows after it agree too.
+      expect(recoveryOf(items, "qitem-w3")).toEqual(findQueueRecovery(db, "qitem-w3"));
+      for (const id of ["qitem-w4", "qitem-w2", "qitem-w1", "qitem-w0"]) expect(recoveryOf(items, id)).toEqual(findQueueRecovery(db, id));
+    });
+
+    it("a write by another connection reads the same way", () => {
+      setupRows();
+      const dir = mkdtempSync(join(tmpdir(), "recovery-index-"));
+      const file = join(dir, "db.sqlite");
+      writeFileSync(file, db.serialize());
+      db.close();
+      db = new Database(file);
+      db.pragma("journal_mode = WAL");
+      const other = new Database(file);
+      repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+      try {
+        const items = listWithWriteAtSecondRow(() => other.prepare(`INSERT INTO queue_items(qitem_id,ts_created,ts_updated,source_session,destination_session,state,tags,body)
+          VALUES ('rec-w3-other', ?, ?, 'sender@r', 'worker@r', 'pending', ?, 'body')`).run(at, "2026-10-09T12:00:00.000Z", JSON.stringify([recoveryTag("qitem-w3")])));
+        expect(recoveryOf(items, "qitem-w3")).toEqual({ qitemId: "rec-w3-other", state: "pending" });
+      } finally { other.close(); rmSync(dir, { recursive: true, force: true }); }
+    });
+
+    it("with no write, the listing keeps one index for every row", () => {
+      setupRows();
+      repo.attachActivityReader(() => null);
+      expect(recoveryLookups(() => repo.listAttention({ limit: 100 }))).toBe(0);
+    });
   });
 
   it("is scoped to the call: after it, a new recovery row is seen at once; nested calls reuse the index", () => {

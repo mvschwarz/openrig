@@ -73,10 +73,17 @@ const RECOVERY_ORDER = "ORDER BY +CASE WHEN state IN ('pending','in-progress','b
 /** A listing's recovery index, built by SQLite's own json_each (the same values, and the same truthy excludeTag
  * test, as the per-row query): for each string tag value, the rows that carry it in RECOVERY_ORDER, and each row's
  * string values. Built lazily, on the first lookup inside `withRecoveryIndex`, so a listing that never asks (a
- * compact one) pays nothing; scoped to that synchronous span, so no write can land between the read and its use.
+ * compact one) pays nothing. It is only a cache of unchanged data: each lookup first checks that nothing was written
+ * since it was built (by this connection, as a callback inside the listing could, or by another one), and after a write
+ * the rest of the span reads each row with the original query, so every lookup reads as that query would read it then.
  * Outside it every lookup is the original query. */
 type RecoveryRow = { qitem_id: string; state: string; ts_updated: string; values: Set<string> };
-type RecoveryScope = { db: Database.Database; byTag: Map<string, RecoveryRow[]> | null };
+type RecoveryScope = { db: Database.Database; byTag: Map<string, RecoveryRow[]> | null; version?: string; stale?: boolean };
+/** Changes whenever this connection writes (total_changes) or another one commits (data_version). */
+function writeVersion(db: Database.Database): string {
+  const v = db.prepare("SELECT total_changes() AS c, data_version AS d FROM pragma_data_version").get() as { c: number; d: number };
+  return `${v.c}:${v.d}`;
+}
 let scope: RecoveryScope | null = null;
 /** Statement text of the index read; exported for tests that count how often a listing builds it. */
 export const RECOVERY_INDEX_SQL = `SELECT q.qitem_id, q.state, q.ts_updated, j.value AS value
@@ -108,10 +115,23 @@ export function withRecoveryIndex<T>(db: Database.Database, fn: () => T): T {
 export function findQueueRecovery(db: Database.Database, qitemId: string, excludeTag?: string): { qitemId: string; state: string } | null {
   const tag = recoveryTag(qitemId);
   let row: { qitem_id: string; state: string; ts_updated: string } | undefined;
-  if (scope?.db === db) {
-    const byTag = scope.byTag ??= buildRecoveryIndex(db);
-    row = pickFromIndex(byTag, qitemId, excludeTag);
-  } else {
+  let indexed = false;
+  if (scope?.db === db && !scope.stale) {
+    const version = writeVersion(db);
+    if (!scope.byTag) {
+      scope.byTag = buildRecoveryIndex(db);
+      scope.version = version;
+    }
+    if (scope.version === version) {
+      row = pickFromIndex(scope.byTag, qitemId, excludeTag);
+      indexed = true;
+    } else {
+      // Written since the index was read: it may be out of date, so this span reads each row itself from now on.
+      scope.byTag = null;
+      scope.stale = true;
+    }
+  }
+  if (!indexed) {
     row = db.prepare(`SELECT qitem_id, state, ts_updated FROM queue_items
     WHERE ${RECOVERY_TAG_ROWS} AND json_valid(tags) AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)
     AND NOT EXISTS (SELECT 1 FROM json_each(tags) WHERE value = '${BACKLOG_FOLDED_TAG}')
@@ -154,6 +174,6 @@ export function createRecoveryLookup(db: Database.Database): {
       scope = own;
       try { return fn(); } finally { scope = previous; }
     },
-    invalidate: () => { own.byTag = null; },
+    invalidate: () => { own.byTag = null; own.stale = false; },
   };
 }
