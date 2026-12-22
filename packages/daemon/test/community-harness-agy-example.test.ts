@@ -34,10 +34,12 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   const fail = (code, text) => send({ id: message.id, error: { code, message: text } });
   switch (message.method) {
     case "initialize": return reply({ protocolVersion: 1, agentCapabilities: JSON.parse(process.env.FAKE_CAPS ?? "{}"), agentInfo: { name: "agy" } });
-    case "session/new": session = "sess-new-1"; return reply({ sessionId: session, models: { currentModelId: "gemini-3.1-pro-low" } });
-    case "session/set_model": return reply({});
+    case "session/new": session = "sess-new-1"; return reply({ sessionId: session, ...JSON.parse(process.env.FAKE_SESSION_RESULT ?? '{"models":{"currentModelId":"gemini-3.1-pro-low"}}') });
+    case "session/set_model": return process.env.FAKE_REJECT_MODEL ? fail(-32602, "model unavailable")
+      : reply(JSON.parse(process.env.FAKE_SET_MODEL_RESULT ?? JSON.stringify({ models: { currentModelId: message.params.modelId } })));
     // agy 1.5.13: session/resume of an unknown id fails; session/load of one succeeds silently.
-    case "session/resume": return fail(-32603, "Failed to read session");
+    case "session/resume": if (!process.env.FAKE_RESUME_OK) return fail(-32603, "Failed to read session");
+      session = message.params.sessionId; return reply(JSON.parse(process.env.FAKE_SESSION_RESULT ?? '{"models":{"currentModelId":"gemini-3.1-pro-low"}}'));
     case "session/load": session = message.params.sessionId; return reply({});
     case "session/list": return reply({ sessions: [] });
     case "session/cancel": if (held) { held(); held = null; } return;
@@ -85,7 +87,7 @@ async function fakeOpenRig(mode: "permit" | "deny" = "permit") {
   return { url: `http://127.0.0.1:${(server.address() as { port: number }).port}`, hooks, submits };
 }
 
-function start(openrig: { url: string }, opts: { args?: string[]; env?: Record<string, string> } = {}) {
+function start(openrig: { url: string }, opts: { args?: string[]; model?: string | null; env?: Record<string, string> } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "agy-example-"));
   const fake = join(dir, "fake-agy.mjs");
   writeFileSync(fake, FAKE_AGY);
@@ -97,7 +99,8 @@ function start(openrig: { url: string }, opts: { args?: string[]; env?: Record<s
   const logFile = join(dir, "agy.log");
   const launchResult = join(dir, "launch", "result.json");
   mkdirSync(join(dir, "launch"));
-  const args = opts.args ?? ["--agy-home", agyHome, "--agy", fake, "--key-file", keyFile, "--model", "gemini-4-neon-high"];
+  const args = opts.args ?? ["--agy-home", agyHome, "--agy", fake, "--key-file", keyFile,
+    ...(opts.model === null ? [] : ["--model", opts.model ?? "gemini-4-neon-high"])];
   const child: ChildProcess = spawn(process.execPath, [RUNNER, ...args], { cwd: dir, stdio: "pipe", env: {
     PATH: process.env["PATH"]!, FAKE_LOG: logFile, OPENRIG_HOME: join(dir, "home"),
     OPENRIG_URL: openrig.url, OPENRIG_ACTIVITY_HOOK_TOKEN: "test-token",
@@ -140,6 +143,67 @@ const events = (hooks: Hook[]) => hooks.filter((hook) => hook.body.hookEvent).ma
 const requests = (log: Array<Record<string, unknown>>, method: string) => log.filter((entry) => entry.method === method);
 
 describe("the documented agy example runner", () => {
+  describe("model confirmation reporting", () => {
+    const resume = { OPENRIG_RESUME_REF: "kept-conversation", FAKE_RESUME_OK: "1",
+      FAKE_CAPS: JSON.stringify({ sessionCapabilities: { resume: {} } }) };
+
+    it.each([false, true])("keeps conversation readiness and startup input after rejected selection (resume=%s)", async resumed => {
+      const openrig = await fakeOpenRig();
+      const inputRoot = mkdtempSync(join(tmpdir(), "agy-model-input-"));
+      cleanups.push(() => rmSync(inputRoot, { recursive: true, force: true }));
+      const input = join(inputRoot, "first-input.txt");
+      writeFileSync(input, "Read the startup instructions.");
+      const seat = start(openrig, { env: { ...(resumed ? resume : {}), FAKE_REJECT_MODEL: "1",
+        OPENRIG_RUN_ID: "run-1", OPENRIG_FIRST_INPUT: input } });
+      await waitFor(() => seat.out().includes("ready"), "ready with model uncertainty");
+      const prompt = await waitFor(() => requests(seat.log(), "session/prompt")[0], "startup input despite rejected model");
+      const id = resumed ? "kept-conversation" : "sess-new-1";
+      expect(seat.launch()).toMatchObject({ nativeRef: id });
+      expect(prompt.params).toMatchObject({ sessionId: id, prompt: [{ type: "text", text: "Read the startup instructions." }] });
+      expect(requests(seat.log(), "session/new")).toHaveLength(resumed ? 0 : 1);
+      expect(requests(seat.log(), "session/resume")).toHaveLength(resumed ? 1 : 0);
+      const ready = seat.out().split("\n").find(line => line.includes("[openrig-agy] ready"));
+      expect(ready).toContain("requested model gemini-4-neon-high: not applied or confirmed");
+      expect(ready).toContain("effective model unknown");
+      expect(seat.out()).not.toContain("agy's own default stays");
+      expect(openrig.hooks.filter(hook => hook.body.observations)).toEqual([]);
+    });
+
+    it.each([false, true])("uses the provider's model report without an explicit selection (resume=%s)", async resumed => {
+      const openrig = await fakeOpenRig();
+      const seat = start(openrig, { model: null, env: { ...(resumed ? resume : {}), OPENRIG_RUN_ID: "run-1",
+        FAKE_SESSION_RESULT: JSON.stringify({ models: { currentModelId: "provider-reported-model" } }) } });
+      await waitFor(() => seat.out().includes("ready"), "ready with provider model");
+      const observation = await waitFor(() => openrig.hooks.find(hook => hook.body.observations), "provider model observation");
+      expect(observation.body).toMatchObject({ observations: { model: { id: "provider-reported-model" } } });
+      expect(seat.out()).toContain("effective model provider-reported-model");
+      expect(requests(seat.log(), "session/set_model")).toHaveLength(0);
+      expect(requests(seat.log(), "session/new")).toHaveLength(resumed ? 0 : 1);
+      expect(seat.launch()).toMatchObject({ nativeRef: resumed ? "kept-conversation" : "sess-new-1" });
+    });
+
+    it.each([{}, { models: { currentModelId: 42 } }])("keeps an accepted selection unconfirmed without a valid provider report: %j", async response => {
+      const openrig = await fakeOpenRig();
+      const seat = start(openrig, { env: { OPENRIG_RUN_ID: "run-1", FAKE_SET_MODEL_RESULT: JSON.stringify(response) } });
+      await waitFor(() => seat.out().includes("ready"), "ready after accepted setter");
+      expect(seat.launch()).toMatchObject({ nativeRef: "sess-new-1" });
+      expect(seat.out()).toContain("effective model unknown");
+      expect(seat.out()).toContain("requested model gemini-4-neon-high: accepted, not confirmed");
+      expect(openrig.hooks.filter(hook => hook.body.observations)).toEqual([]);
+    });
+
+    it("reports a different provider model instead of inferring the requested model from a successful setter", async () => {
+      const openrig = await fakeOpenRig();
+      const seat = start(openrig, { env: { OPENRIG_RUN_ID: "run-1",
+        FAKE_SET_MODEL_RESULT: JSON.stringify({ models: { currentModelId: "different-provider-model" } }) } });
+      await waitFor(() => seat.out().includes("ready"), "ready after accepted selection");
+      const observation = await waitFor(() => openrig.hooks.find(hook => hook.body.observations), "reported effective model");
+      expect(observation.body).toMatchObject({ observations: { model: { id: "different-provider-model" } } });
+      expect(seat.out()).toContain("effective model different-provider-model");
+      expect(seat.out()).toContain("requested model gemini-4-neon-high: accepted, not confirmed");
+    });
+  });
+
   it("gives agy the key in its environment only, pins the model, then writes the launch record and reports the model", async () => {
     const openrig = await fakeOpenRig();
     const seat = start(openrig, { env: { OPENRIG_RUN_ID: "run-1" } });
@@ -152,6 +216,7 @@ describe("the documented agy example runner", () => {
     const observed = await waitFor(() => openrig.hooks.find((hook) => hook.body.observations), "the model observation");
     expect(observed.body).toMatchObject({ runId: "run-1", observations: { model: { id: "gemini-4-neon-high" } } });
     await waitFor(() => seat.out().includes("ready"), "the ready line");
+    expect(seat.out()).toContain("requested model gemini-4-neon-high: confirmed");
     expect(seat.out()).not.toContain(KEY);
     expect(seat.launchText()).not.toContain(KEY);
     expect(JSON.stringify(openrig.hooks)).not.toContain(KEY);
