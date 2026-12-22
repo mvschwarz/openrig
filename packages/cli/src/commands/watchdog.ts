@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { Command } from "commander";
 import { DaemonClient } from "../client.js";
-import { positiveIntArg } from "../cli-error.js";
+import { positiveIntArg, wakeDurationSeconds } from "../cli-error.js";
 import { getDaemonStatus, getDaemonUrl , daemonStatusGuard} from "../daemon-lifecycle.js";
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
@@ -54,6 +54,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** `--until` as the daemon takes it: a duration from now (the --wake-after form), or a time it resolves (an ISO time with an
+ *  offset, or HH:MM in this machine's timezone). A value of digits and letters is a duration, so 7d is refused here. */
+function untilArg(value: string): { forSeconds: number } | { until: string; timezone: string } {
+  const text = value.trim();
+  if (/^\d+[a-z]*$/i.test(text)) return { forSeconds: wakeDurationSeconds(text) };
+  return { until: text, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone };
+}
+
 function compactWatchdogJob(job: Record<string, unknown>): Record<string, unknown> {
   return {
     jobId: job.jobId,
@@ -68,6 +76,7 @@ function compactWatchdogJob(job: Record<string, unknown>): Record<string, unknow
     registeredAt: job.registeredAt,
     terminalReason: job.terminalReason,
     bindingState: job.bindingState,
+    ...(job.pausedAt ? { pausedAt: job.pausedAt, pausedUntil: job.pausedUntil } : {}),
     // A job whose stored spec the daemon can't use: kept in the compact list, since it's what needs fixing.
     ...(job.invalid !== undefined ? { invalid: job.invalid } : {}),
   };
@@ -310,7 +319,7 @@ The returned job id can be attached to a deliberate park with: rig queue block <
     .option("-a, --all", "Include stopped and terminal history")
     .option("--full", "Show complete per-job fields")
     .option("--limit <n>", "Result limit (default: 100 unless --full)", positiveIntArg)
-    .option("--state <states>", "Only jobs in these states (active, stopped, terminal; comma-separated), chosen by the daemon")
+    .option("--state <states>", "Only jobs in these states XX")
     .option("--target <session>", "Only jobs that target this session, chosen by the daemon")
     .option("--json", "JSON output for agents (compact unless --full)")
     .addHelpText("after", `
@@ -396,7 +405,7 @@ The HTTP API also pages: GET /api/watchdog/list?state=&target=&limit=&after= ret
 
   cmd
     .command("stop <jobId>")
-    .description("Stop a watchdog job (operator-stopped; scheduler skips it). A stopped job stays stopped and can't be turned back on from the CLI (update refuses it). For a seat-pool job, registering the same target again adds a new active job beside the stopped one, which runs the pool until a daemon start retires it (the stopped job wins)")
+    .description("Stop a watchdog job (operator-stopped; scheduler skips it). A stopped job stays stopped and can't be turned back on from the CLI (update refuses it). To stop it only for a while, use rig watchdog pause, which rig watchdog resume undoes. For a seat-pool job, registering the same target again adds a new active job beside the stopped one, which runs the pool until a daemon start retires it (the stopped job wins)")
     .option("--reason <text>", "Stop reason (free-form; recorded in terminal_reason)")
     .option("--json", "JSON output for agents")
     .action(async (jobId: string, opts: { reason?: string; json?: boolean }) => {
@@ -416,7 +425,8 @@ The HTTP API also pages: GET /api/watchdog/list?state=&target=&limit=&after= ret
       "attachment still holds), its registration, history and every field you don't name. A new interval takes " +
       "effect immediately, measured from the job's last evaluation (or its registration if it has never run), " +
       "and the last-evaluation and fire records are not rewritten. A stopped or finished job is refused, not " +
-      "restarted; so are a change of policy, target or registering agent, and a spec invalid for the job's policy",
+      "restarted; so are a change of policy, target or registering agent, and a spec invalid for the job's policy. " +
+      "A paused job stays paused; a new interval applies from when it resumes",
     )
     .option("--interval-seconds <n>", "New evaluation interval (positive integer)")
     .option("--message <text>", "New message; the rest of the spec stays as written")
@@ -449,6 +459,81 @@ The HTTP API also pages: GET /api/watchdog/list?state=&target=&limit=&after= ret
           specYaml,
         });
         printResult(opts.json ?? false, res.data, res.status);
+      });
+    });
+
+  cmd
+    .command("pause [jobId]")
+    .description("Pause a watchdog job and keep it (id, history, target and queue attachments); it doesn't fire until resumed by hand or at --until")
+    .option("--until <when>", "When to resume on its own: a duration (90m, 12h, 72h), HH:MM, or an ISO time with an offset", untilArg)
+    .option("--rig <rig>", "Pause every plain reminder that wakes a seat in this rig")
+    .option("--session <seat>", "Pause every plain reminder that wakes this seat")
+    .option("--reason <text>", "Why it is paused (kept on the job)")
+    .option("--json", "JSON output for agents")
+    .addHelpText("after", `
+On resume (rig watchdog resume, or at --until) its schedule starts again from that moment: it next fires one
+interval later, and the runs it missed while paused are not replayed. The answer says when it next fires.
+
+--until takes a duration from now (90m, 12h, 72h: the --wake-after form), HH:MM (its next occurrence in this
+machine's timezone) or an ISO time with an offset (2026-12-26T09:00:00-05:00). Pausing a paused job again replaces
+its end time.
+
+--rig and --session pause only plain reminders (periodic-reminder) that wake that rig's seats or that seat, whether
+registered with rig watchdog register or declared in the rig spec. They leave running, and list with the reason:
+recovery and delivery jobs (every other policy), queue timers and waits (rig queue block), a reminder that is a blocked
+row's wake, a delivery drain's review reminder, and jobs already paused. Pause one of those by its id if you mean to.
+OpenRig never pauses a job on its own.
+
+Examples:
+  rig watchdog pause <jobId> --until 66h --reason "team parked until the usage window resets"
+  rig watchdog pause --rig my-team --until 2026-12-26T09:00:00-05:00
+  rig watchdog resume --rig my-team`)
+    .action(async (jobId: string | undefined, opts: { until?: Record<string, unknown>; rig?: string; session?: string; reason?: string; json?: boolean }) => {
+      const given = [jobId, opts.rig, opts.session].filter((v) => v !== undefined).length;
+      if (given !== 1) {
+        console.error("Give one of <jobId>, --rig <rig> or --session <seat>");
+        process.exitCode = 1;
+        return;
+      }
+      const body = {
+        ...(opts.until ?? {}),
+        ...(opts.reason !== undefined ? { reason: opts.reason } : {}),
+        ...(opts.rig !== undefined ? { rig: opts.rig } : {}),
+        ...(opts.session !== undefined ? { session: opts.session } : {}),
+      };
+      const deps = getDeps();
+      await withClient(deps, async (client) => {
+        const res = await client.post<unknown>(
+          jobId !== undefined ? `/api/watchdog/${encodeURIComponent(jobId)}/pause` : "/api/watchdog/pause", body);
+        printResult(opts.json ?? false, res.data, res.status);
+        if (jobId === undefined && res.status < 400 && isRecord(res.data) && res.data.matched === 0) {
+          console.error(`No active watchdog job wakes ${opts.rig !== undefined ? `a seat in rig ${opts.rig}` : opts.session}`);
+        }
+      });
+    });
+
+  cmd
+    .command("resume [jobId]")
+    .description("Turn a paused job back on (or every paused job that wakes a rig's seats or one seat). Its schedule starts from now: it next fires one interval later, and the runs it missed are not replayed. The answer says when")
+    .option("--rig <rig>", "Resume every paused job that wakes a seat in this rig")
+    .option("--session <seat>", "Resume every paused job that wakes this seat")
+    .option("--json", "JSON output for agents")
+    .action(async (jobId: string | undefined, opts: { rig?: string; session?: string; json?: boolean }) => {
+      const given = [jobId, opts.rig, opts.session].filter((v) => v !== undefined).length;
+      if (given !== 1) {
+        console.error("Give one of <jobId>, --rig <rig> or --session <seat>");
+        process.exitCode = 1;
+        return;
+      }
+      const deps = getDeps();
+      await withClient(deps, async (client) => {
+        const res = await client.post<unknown>(
+          jobId !== undefined ? `/api/watchdog/${encodeURIComponent(jobId)}/resume` : "/api/watchdog/resume",
+          { ...(opts.rig !== undefined ? { rig: opts.rig } : {}), ...(opts.session !== undefined ? { session: opts.session } : {}) });
+        printResult(opts.json ?? false, res.data, res.status);
+        if (jobId === undefined && res.status < 400 && isRecord(res.data) && res.data.matched === 0) {
+          console.error(`No paused watchdog job wakes ${opts.rig !== undefined ? `a seat in rig ${opts.rig}` : opts.session}`);
+        }
       });
     });
 

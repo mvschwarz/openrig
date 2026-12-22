@@ -29,6 +29,19 @@ export function positiveIntArg(value: string): number {
   return n;
 }
 
+// Commander option parser. InvalidArgumentError (like positiveIntArg/enumArg) is what Commander
+// renders as its usual "option ... argument ... is invalid" error; a plain Error would escape parse.
+const WAKE_DURATION_FORMAT = "must be a positive integer with an optional s, m or h suffix (for example 90s, 15m, 168h)";
+export function wakeDurationSeconds(value: string): number {
+  const match = /^(\d+)(s|m|h)?$/i.exec(value.trim());
+  if (!match) throw new InvalidArgumentError(`${WAKE_DURATION_FORMAT}; got '${value}'`);
+  const amount = Number.parseInt(match[1]!, 10);
+  const factor = match[2]?.toLowerCase() === "h" ? 3600 : match[2]?.toLowerCase() === "m" ? 60 : 1;
+  const seconds = amount * factor;
+  if (!Number.isSafeInteger(seconds) || seconds <= 0) throw new InvalidArgumentError(`${WAKE_DURATION_FORMAT}; got '${value}'`);
+  return seconds;
+}
+
 /** Commander option parser factory — the value must be one of `allowed` (finding 3). */
 export function enumArg(allowed: readonly string[]): (value: string) => string {
   return (value: string): string => {
