@@ -172,13 +172,33 @@ describe("opt-in scope cleanup at stop boundaries", () => {
     const stopping = f.down.teardown(f.rig.id, { force: true, stopScopes: true });
     try {
       await first;
-      expect(started).toHaveLength(2);
+      await vi.waitFor(() => expect(started).toHaveLength(2));
     } finally {
       release();
       const result = await stopping;
       expect(result.scopeStops).toHaveLength(2);
       expect(result.errors).toEqual([]);
     }
+  });
+  it("stops an earlier seat's scope even when a later session stop throws", async () => {
+    const f = fixture();
+    const captured = await f.adapter.captureSeatScope("%1", f.node.id);
+    if (captured.state !== "captured") throw new Error(JSON.stringify(captured));
+    const sibling = f.sessionRegistry.registerSession(f.sibling.id, "b@scope-fixture");
+    f.sessionRegistry.updateStatus(sibling.id, "running");
+    f.sessionRegistry.updateStartupStatus(sibling.id, "ready");
+    f.sessionRegistry.updateBinding(f.sibling.id, { attachmentType: "tmux", tmuxSession: sibling.sessionName, tmuxPane: "%2" });
+    vi.spyOn(f.adapter, "captureSeatScope").mockResolvedValue(captured);
+    vi.spyOn(f.adapter, "checkSeatScope").mockResolvedValue(true);
+    vi.mocked(f.adapter.probeSession).mockResolvedValue({ state: "present" });
+    const stopScope = vi.spyOn(f.adapter, "stopSeatScope").mockResolvedValue({ state: "stopped", unit: UNIT, message: "scope stopped" });
+    f.kill.mockImplementation(async (name, before) => {
+      if (name === sibling.sessionName) throw new Error("later session stop failed");
+      await before?.();
+      return { ok: true };
+    });
+    await expect(f.down.teardown(f.rig.id, { force: true, stopScopes: true })).rejects.toThrow("later session stop failed");
+    expect(stopScope).toHaveBeenCalledExactlyOnceWith(captured);
   });
   it("down retains scope cleanup after an ordinary session-stop failure", async () => {
     const f = fixture();

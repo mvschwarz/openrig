@@ -258,7 +258,7 @@ export class RigTeardownOrchestrator {
     let killFailures = 0;
     const external = new Set<string>();
     const toRelease: LatestNodeSession[] = [];
-    const scopeStops: Array<() => Promise<{ session: string; report: SeatScopeStopReport; sessionStopped: boolean }>> = [];
+    const scopeStops: Array<Promise<{ session: string; report: SeatScopeStopReport; sessionStopped: boolean }>> = [];
     for (const session of liveSessions) {
       const disposition = this.downDisposition(session, archived.archived_at !== null);
       // OpenRig neither launches nor stops a seat joined with `rig attach` as an external CLI, and it has no tmux session:
@@ -322,8 +322,8 @@ export class RigTeardownOrchestrator {
             message: `Scope ${scope.unit} left alone: the session stop did not confirm its final target check.` };
         }
         const selectedScope = scope;
-        scopeStops.push(async () => ({ session: session.sessionName, sessionStopped: killResult.ok || absent,
-          report: selectedScope.state === "captured" ? await this.deps.tmuxAdapter.stopSeatScope(selectedScope) : selectedScope }));
+        scopeStops.push((async () => ({ session: session.sessionName, sessionStopped: killResult.ok || absent,
+          report: selectedScope.state === "captured" ? await this.deps.tmuxAdapter.stopSeatScope(selectedScope) : selectedScope }))());
       }
 
       const missingSession = (killResult as { code?: string; message?: string }).code === "session_not_found" &&
@@ -346,7 +346,7 @@ export class RigTeardownOrchestrator {
     }
     // Each scope follows its own guarded terminal stop. Independent systemd waits run together,
     // so their per-scope deadlines do not add; Promise.all keeps reports in session order.
-    for (const { session, report, sessionStopped } of await Promise.all(scopeStops.map(stop => stop()))) {
+    for (const { session, report, sessionStopped } of await Promise.all(scopeStops)) {
       (result.scopeStops ??= []).push({ session, ...report });
       if (report.state === "failed" || report.state === "unverified") {
         result.errors.push(`Session ${session}: ${sessionStopped ? "stopped" : "stop failed"}; ${report.message}`);
