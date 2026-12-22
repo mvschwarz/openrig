@@ -153,6 +153,58 @@ export async function checkKernelAttention(client: DaemonClient): Promise<Attent
   }
 }
 
+/** #5275: what to do about Claude seats whose sign-in failed while the kernel's sign-in is unconfirmed. They keep their first
+ *  terminal through rig seat continue, rig seat restart and a daemon restart, so a login added since never reaches them; a fresh
+ *  launch opens a new terminal that reads it. */
+export function signInRecoverySentence(seats: readonly string[]): string {
+  const named = seats.length === 1 ? seats[0] : `${seats.slice(0, -1).join(", ")} and ${seats[seats.length - 1]}`;
+  return `Claude sign-in failed for ${named}. Once Claude's login is in place (a stored login, or CLAUDE_CODE_OAUTH_TOKEN exported in your shell's startup files), start ${seats.length === 1 ? "it" : "each"} again in a new terminal. rig seat continue, rig seat restart and a daemon restart keep the old terminal, which never sees the new login.`;
+}
+
+export function signInLaunchCommand(seat: string): string {
+  return `rig seat launch ${seat} --fresh --stop --reason "Claude sign-in"`;
+}
+
+/** The kernel's startup error without its advice to continue these seats (the seats whose sign-in failed), so it doesn't
+ *  contradict their one recovery, which the seat lines give. When no continue advice is left, the startup's note on what
+ *  continuing would deliver goes too. Anything else in the error stays. */
+export function withoutContinueAdvice(text: string, seats: readonly string[]): string {
+  if (seats.length === 0) return text;
+  const parts = text.split("; ").filter(part => !(part.includes("rig seat continue") && seats.some(seat => part.includes(seat))));
+  const left = parts.some(part => part.includes("rig seat continue")) ? parts
+    : parts.map(part => part.replace(/\s*Continuing delivers the whole startup again[^.]*\./, "")).filter(part => part.trim() !== "");
+  return left.join("; ");
+}
+
+/** `rig ps`'s nodes, with each kernel Claude seat whose sign-in failed while the kernel's sign-in is unconfirmed showing that
+ *  failure and its fresh launch in place of a recorded startup error that says to continue it (the rule checkSeatAttention
+ *  applies). The kernel's status is read only when a listed seat could be one; an unreadable status leaves every seat as recorded. */
+export async function withKernelSignInRecovery(client: DaemonClient, nodes: NodeEntry[],
+  options?: Parameters<DaemonClient["get"]>[1]): Promise<{ nodes: NodeEntry[]; signedOut: Set<string> }> {
+  const signedOut = new Set<string>();
+  const candidate = (node: NodeEntry) => !!node.canonicalSessionName && claudeSignInFailed(node)
+    && !!node.latestError?.includes("rig seat continue") && !(node.needsAttention === true && servesQuestion(node));
+  if (!nodes.some(candidate)) return { nodes, signedOut };
+  let claudeSeats: Set<string>;
+  try {
+    const res = await client.get<{ agents?: Array<{ session_name?: string; runtime?: string }>; sign_in_unconfirmed?: string }>(
+      "/api/kernel/status", options);
+    if (res.status >= 400 || typeof res.data?.sign_in_unconfirmed !== "string" || !res.data.sign_in_unconfirmed) return { nodes, signedOut };
+    claudeSeats = new Set((res.data.agents ?? []).flatMap(agent => agent.runtime === "claude-code" && agent.session_name ? [agent.session_name] : []));
+  } catch {
+    return { nodes, signedOut };
+  }
+  return {
+    nodes: nodes.map(node => {
+      const seat = node.canonicalSessionName;
+      if (!seat || !candidate(node) || !claudeSeats.has(seat)) return node;
+      signedOut.add(seat);
+      return { ...node, latestError: `${providerFailureReason(node)}. ${signInRecoverySentence([seat])} Start it with: ${signInLaunchCommand(seat)}` };
+    }),
+    signedOut,
+  };
+}
+
 /** One line per seat that needs attention, then one line per reason a check couldn't be made. */
 export function attentionLines(check: AttentionCheck, where: "tile" | "pane"): string[] {
   const lines = check.attention.map(({ seat, reason, waitingOnPerson }) => waitingOnPerson
@@ -167,9 +219,8 @@ export function attentionLines(check: AttentionCheck, where: "tile" | "pane"): s
   // fresh launch opens a new terminal that reads it. It also replaces the seat's conversation, so no other attention gets it.
   const signedOut = check.signIn?.signedOut ?? [];
   if (signedOut.length) {
-    const named = signedOut.length === 1 ? signedOut[0] : `${signedOut.slice(0, -1).join(", ")} and ${signedOut[signedOut.length - 1]}`;
-    lines.push(`Claude sign-in failed for ${named}. Once Claude's login is in place (a stored login, or CLAUDE_CODE_OAUTH_TOKEN exported in your shell's startup files), start ${signedOut.length === 1 ? "it" : "each"} again in a new terminal. rig seat continue, rig seat restart and a daemon restart keep the old terminal, which never sees the new login.`);
-    for (const seat of signedOut) lines.push(`  rig seat launch ${seat} --fresh --stop --reason "Claude sign-in"`);
+    lines.push(signInRecoverySentence(signedOut));
+    for (const seat of signedOut) lines.push(`  ${signInLaunchCommand(seat)}`);
   }
   const byWhy = new Map<string, string[]>();
   for (const { seat, why } of check.unknown) byWhy.set(why, [...(byWhy.get(why) ?? []), seat]);

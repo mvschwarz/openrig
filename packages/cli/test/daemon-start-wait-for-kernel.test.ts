@@ -139,3 +139,29 @@ it("a ready kernel asks nothing more of the daemon", async () => {
   await startWaiting({ ok: true, kernelState: "ready", variant: "claude-only" });
   expect(checkKernelAttention).not.toHaveBeenCalled();
 });
+
+// #5275: a boot that failed because a Claude seat's startup turn failed on its sign-in. The kernel's detail carries that seat's
+// recorded error, which says to continue it; with the sign-in unconfirmed, the seat's one recovery is the fresh launch.
+it("a kernel that failed on a seat's Claude sign-in gives that seat only the fresh launch, not the detail's continue advice", async () => {
+  const note = "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran.";
+  const detail = "Claude is running but cannot continue until the user logs in.; The seat hasn't read its startup context. "
+    + "Continuing delivers the whole startup again, the refused turn included.; "
+    + "After resolving it in queue-worker@kernel, run: rig seat continue 'queue-worker@kernel'";
+  vi.mocked(checkKernelAttention).mockResolvedValue({
+    attention: [{ seat: "queue-worker@kernel", reason: "provider_auth_error (authentication_failed)", waitingOnPerson: false }],
+    unknown: [],
+    signIn: { note, seats: ["queue-worker@kernel"], confirmed: [], unconfirmed: [], signedOut: ["queue-worker@kernel"] } });
+  const out = await startWaiting({ ok: false, kernelState: "bootstrap_failed", variant: "rig-claude-only.yaml", detail, signInUnconfirmed: note });
+  expect(out).toContain("Reason: kernel_state=bootstrap_failed; Claude is running but cannot continue until the user logs in.; "
+    + "The seat hasn't read its startup context.\n");
+  expect(out).not.toContain("rig seat continue 'queue-worker@kernel'");
+  expect(out).not.toContain("Continuing delivers");
+  expect(errors).toContain('    rig seat launch queue-worker@kernel --fresh --stop --reason "Claude sign-in"');
+  expect(process.exitCode).toBe(1);
+});
+
+it("a failed kernel whose sign-in was confirmed keeps the detail's own advice", async () => {
+  const detail = "Startup requires attention: the workspace trust dialog is open.; After resolving it in trust@kernel, run: rig seat continue 'trust@kernel'";
+  const out = await startWaiting({ ok: false, kernelState: "bootstrap_failed", variant: "rig-claude-only.yaml", detail });
+  expect(out).toContain(`Reason: kernel_state=bootstrap_failed; ${detail}\n`);
+});

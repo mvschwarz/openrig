@@ -1538,7 +1538,11 @@ async function handleNodes(
   }
   if (skippedRigs.length > 0) process.exitCode = 3;
 
-  let narrowed = allNodes;
+  // #5275: a kernel Claude seat whose sign-in failed while the kernel's sign-in is unconfirmed shows that failure and its fresh
+  // launch, not a recorded startup error that says to continue it, in every view below (--json included).
+  const { withKernelSignInRecovery } = await import("../seat-attention.js");
+  const signIn = await withKernelSignInRecovery(client, allNodes, requestOptions);
+  let narrowed = signIn.nodes;
   if (opts.rig) narrowed = narrowed.filter((n) => n.rigName === opts.rig);
   if (opts.session) narrowed = narrowed.filter((n) => n.canonicalSessionName === opts.session);
 
@@ -1732,7 +1736,8 @@ async function handleNodes(
   }
   // Keep an actionable startup continuation outside the table's clipped cells.
   for (const n of humanList as NodeEntry[]) {
-    if (n.startupStatus === "attention_required" && n.latestError?.includes("rig seat continue ")) {
+    if (n.startupStatus === "attention_required"
+      && (n.latestError?.includes("rig seat continue ") || signIn.signedOut.has(n.canonicalSessionName ?? ""))) {
       console.log(`Startup details (${n.canonicalSessionName ?? n.logicalId}): ${n.latestError}`);
     }
   }

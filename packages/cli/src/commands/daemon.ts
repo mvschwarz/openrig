@@ -373,7 +373,7 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
         // need a kernel-ready signal opt in here.
         if (opts.waitForKernel) {
           const { waitForKernelReady, skippedKernelMessage, kernelEntranceMessage, kernelStartupFailed } = await import("../daemon-lifecycle.js");
-          const { attentionLines, checkKernelAttention, kernelSignInConfirmed } = await import("../seat-attention.js");
+          const { attentionLines, checkKernelAttention, kernelSignInConfirmed, withoutContinueAdvice } = await import("../seat-attention.js");
           const { DaemonClient } = await import("../client.js");
           const timeoutMs = opts.waitForKernelMs && /^\d+$/.test(opts.waitForKernelMs)
             ? parseInt(opts.waitForKernelMs, 10)
@@ -404,11 +404,13 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
             console.error(skippedKernelMessage(result.detail));
             process.exitCode = 1;
           } else {
-            // Honest 3-part error per banked discipline.
+            // Honest 3-part error per banked discipline. #5275: the detail drops its advice to continue a seat whose sign-in failed
+            // while the sign-in is unconfirmed; that seat's one recovery, the fresh launch, is in the seat lines below.
+            const detail = result.detail ? withoutContinueAdvice(result.detail, check?.signIn?.signedOut ?? []) : "";
             console.error(
               (kernelStartupFailed(result.kernelState) ? "Error: kernel failed to start.\n" : `Error: kernel did not reach ready / partial_ready within ${timeoutMs}ms.\n`) +
                 `Reason: kernel_state=${result.kernelState ?? "unknown"}` +
-                (result.detail ? `; ${result.detail}` : "") +
+                (detail ? `; ${detail}` : "") +
                 "\n" +
                 "Fix: inspect `rig ps --rig kernel` for stalled agents, or run `claude auth status` / `codex login status` to confirm runtime auth.",
             );

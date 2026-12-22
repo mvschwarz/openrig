@@ -16,7 +16,7 @@ import {
   type LifecycleDeps, daemonStatusGuard } from "../daemon-lifecycle.js";
 import { shouldAutoStartDaemon } from "../daemon-reachability.js";
 import { freshSeatCommand, launchFreshSeat } from "../fresh-seat-command.js";
-import { attentionLines, checkKernelAttention, kernelSignInConfirmed, type AttentionCheck } from "../seat-attention.js";
+import { attentionLines, checkKernelAttention, kernelSignInConfirmed, withoutContinueAdvice, type AttentionCheck } from "../seat-attention.js";
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
 
@@ -326,6 +326,14 @@ ever run). Left-out rigs don't change the exit code.
       // Restoring an existing kernel a reboot left down: before that restore existed the kernel read
       // `skipped` here and start went on to the other rigs, so it still does, saying what it saw.
       let kernelRestore: { state: "restoring" | "failed"; kernelState: string | null; detail: string | null } | undefined;
+      // #5275: a kernel that failed with its Claude sign-in unconfirmed has each Claude seat checked. Its detail drops the advice to
+      // continue a seat whose sign-in failed, and the seat lines printed after it give that seat's one recovery, the fresh launch.
+      const failedSignIn = async (): Promise<{ detail: string; lines: string[] }> => {
+        const check = kernelResult.signInUnconfirmed ? await checkKernelAttention(client) : null;
+        const detail = kernelResult.detail ? withoutContinueAdvice(kernelResult.detail, check?.signIn?.signedOut ?? []) : "";
+        return { detail: detail || "none",
+          lines: check ? [`  ${kernelResult.signInUnconfirmed}`, ...attentionLines(check, "pane").map(line => `  ${line}`)] : [] };
+      };
       if (!kernelResult.ok && kernelResult.entrance) {
         // OPENRIG_URL's entrance (a sign-in door) stopped the wait, so this says nothing about the kernel: name the entrance. It comes
         // first, since a restore an earlier poll read is no longer known.
@@ -337,7 +345,10 @@ ever run). Left-out rigs don't change the exit code.
         const failed = kernelResult.existingRestore === "finished" || kernelResult.kernelState === "bootstrap_failed";
         kernelRestore = { state: failed ? "failed" : "restoring", kernelState: kernelResult.kernelState, detail: kernelResult.detail };
         if (failed) {
-          console.error(`Kernel restore did not bring the kernel up: state=${kernelResult.kernelState ?? "unknown"}, detail=${kernelResult.detail ?? "none"}`);
+          const { detail, lines } = await failedSignIn();
+          kernelRestore.detail = detail === "none" ? null : detail;
+          console.error(`Kernel restore did not bring the kernel up: state=${kernelResult.kernelState ?? "unknown"}, detail=${detail}`);
+          for (const line of lines) console.error(line);
           console.error("Recover it with: rig up kernel --existing");
           process.exitCode = 1;
         } else if (!opts.json) {
@@ -351,7 +362,9 @@ ever run). Left-out rigs don't change the exit code.
           if (!opts.json) console.log(skippedKernelMessage(kernelResult.detail));
         } else {
           const terminalFailure = kernelStartupFailed(kernelResult.kernelState);
-          console.error(`${terminalFailure ? "Kernel failed to start" : "Kernel did not report ready before the deadline"}: state=${kernelResult.kernelState ?? "unknown"}, detail=${kernelResult.detail ?? "none"}`);
+          const { detail, lines } = await failedSignIn();
+          console.error(`${terminalFailure ? "Kernel failed to start" : "Kernel did not report ready before the deadline"}: state=${kernelResult.kernelState ?? "unknown"}, detail=${detail}`);
+          for (const line of lines) console.error(line);
           console.error("Cannot proceed to rig restore without a working kernel.");
           console.error("Fix: resolve the kernel issue, then rerun: rig start");
           process.exitCode = 1;

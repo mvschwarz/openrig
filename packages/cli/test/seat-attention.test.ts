@@ -1,5 +1,6 @@
 import { expect, it, vi } from "vitest";
-import { attentionLines, checkKernelAttention, checkSeatAttention, kernelSignInConfirmed } from "../src/seat-attention.js";
+import { attentionLines, checkKernelAttention, checkSeatAttention, kernelSignInConfirmed, withKernelSignInRecovery, withoutContinueAdvice }
+  from "../src/seat-attention.js";
 
 type Reply = { status: number; data: unknown } | Error;
 function client(routes: Record<string, Reply>) {
@@ -355,4 +356,60 @@ it("#5275: a seat whose sign-in failed gets only the fresh launch, not the start
   expect(text).not.toContain("rig seat continue 'worker@kernel'");
   expect(text).toContain("rig seat continue 'trust@kernel'");
   expect(lines.filter(line => line.includes("rig seat launch"))).toEqual(['  rig seat launch worker@kernel --fresh --stop --reason "Claude sign-in"']);
+});
+
+// A kernel boot whose queue worker's startup turn failed on its Claude sign-in records this error, and the kernel's detail
+// carries it too: its advice to continue the seat contradicts the seat's one recovery, the fresh launch.
+const STARTUP_SIGN_IN_FAILED = "Claude is running but cannot continue until the user logs in.; The seat hasn't read its startup context. "
+  + "Continuing delivers the whole startup again, the refused turn included.; "
+  + "After resolving it in queue-worker@kernel, run: rig seat continue 'queue-worker@kernel'";
+
+it("#5275: the kernel's error drops its continue advice for a seat whose sign-in failed, and keeps another seat's", () => {
+  expect(withoutContinueAdvice(STARTUP_SIGN_IN_FAILED, ["queue-worker@kernel"]))
+    .toBe("Claude is running but cannot continue until the user logs in.; The seat hasn't read its startup context.");
+  // Another seat's startup stop keeps its own continue advice, and so the note on what continuing delivers.
+  const trust = "After resolving it in trust@kernel, run: rig seat continue 'trust@kernel'";
+  expect(withoutContinueAdvice(`${STARTUP_SIGN_IN_FAILED}; ${trust}`, ["queue-worker@kernel"])).toBe(
+    "Claude is running but cannot continue until the user logs in.; The seat hasn't read its startup context. "
+    + `Continuing delivers the whole startup again, the refused turn included.; ${trust}`);
+  // With no seat whose sign-in failed, the error is unchanged.
+  expect(withoutContinueAdvice(STARTUP_SIGN_IN_FAILED, [])).toBe(STARTUP_SIGN_IN_FAILED);
+});
+
+it("#5275: rig ps shows a kernel seat whose sign-in failed with that failure and its fresh launch, only while the sign-in is unconfirmed", async () => {
+  const note = "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran.";
+  const authFailure = { state: "unknown", reason: "provider_auth_error", evidenceSource: "runtime_hook", sampledAt: "2026-12-22T23:00:00Z",
+    evidence: null, rawEvent: "StopFailure", rawSubtype: "authentication_failed", stale: false };
+  const worker = { canonicalSessionName: "queue-worker@kernel", rigName: "kernel", runtime: "claude-code", needsAttention: true,
+    startupStatus: "attention_required", latestError: STARTUP_SIGN_IN_FAILED, agentActivity: authFailure };
+  // A seat in another rig with the same failure and advice isn't the kernel's, so it keeps its recorded error.
+  const elsewhere = { ...worker, canonicalSessionName: "builder@work", rigName: "work",
+    latestError: STARTUP_SIGN_IN_FAILED.replaceAll("queue-worker@kernel", "builder@work") };
+  const status = (data: Record<string, unknown>) => ({ "/api/kernel/status": { status: 200, data: { kernel_state: "bootstrap_failed", agents: [
+    { session_name: "queue-worker@kernel", runtime: "claude-code", startup_status: "attention_required" },
+    { session_name: "operator-human@kernel", runtime: "terminal", startup_status: "ready" } ], ...data } } });
+
+  const { client: unconfirmed } = client(status({ sign_in_unconfirmed: note }));
+  const shown = await withKernelSignInRecovery(unconfirmed, [worker, elsewhere] as never);
+  expect([...shown.signedOut]).toEqual(["queue-worker@kernel"]);
+  expect(shown.nodes[0]!.latestError).toBe("provider_auth_error (authentication_failed). Claude sign-in failed for queue-worker@kernel. "
+    + "Once Claude's login is in place (a stored login, or CLAUDE_CODE_OAUTH_TOKEN exported in your shell's startup files), start it again "
+    + "in a new terminal. rig seat continue, rig seat restart and a daemon restart keep the old terminal, which never sees the new login. "
+    + 'Start it with: rig seat launch queue-worker@kernel --fresh --stop --reason "Claude sign-in"');
+  expect(shown.nodes[1]).toBe(elsewhere);
+
+  // A kernel whose sign-in was confirmed, or a status that can't be read, leaves every seat as recorded.
+  for (const routes of [status({}), { "/api/kernel/status": { status: 503, data: { error: "busy" } } }, { "/api/kernel/status": new Error("socket hang up") }]) {
+    const { client: c } = client(routes as Record<string, Reply>);
+    const kept = await withKernelSignInRecovery(c, [worker] as never);
+    expect(kept.nodes[0]).toBe(worker);
+    expect(kept.signedOut.size).toBe(0);
+  }
+
+  // With no listed seat it could apply to (a live question keeps its own reason), the kernel's status isn't read.
+  const { get, client: quiet } = client(status({ sign_in_unconfirmed: note }));
+  const asking = { ...worker, arbitratedNeedsInput: true,
+    activityState: { activity: "needs_input", display: "needs input", needsInput: { count: 1, reason: "selection_prompt" }, decidedBy: "pane" } };
+  await withKernelSignInRecovery(quiet, [asking, { ...worker, latestError: "Readiness timeout after 30s" }] as never);
+  expect(get).not.toHaveBeenCalled();
 });
