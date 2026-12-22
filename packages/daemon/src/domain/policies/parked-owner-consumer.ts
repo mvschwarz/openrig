@@ -136,12 +136,19 @@ export function waitingGraceRunStart(recent: readonly WatchdogHistoryEntry[], se
     const skipped = e.evaluationNotes?.["skippedSeats"];
     if (!Array.isArray(skipped) || !skipped.some((s) => s?.seat === seat && s?.why === "waiting-grace")) continue;
     const at = Date.parse(e.evaluatedAt);
-    if (!Number.isFinite(at)) continue;
+    // A skip dated after now (the wall clock stepped back) can't start the run: it would extend the grace by the step.
+    if (!Number.isFinite(at) || at > nowMs) continue;
     if (after - at > PARKED_OWNER_IDLE_GRACE_MS) break;
     start = at;
     after = at;
   }
   return start;
+}
+/** How many of the job's history rows the waiting grace reads: one is recorded per tick, so enough to span the ceiling
+ *  at the job's interval, and never fewer than the 25 its other readers use. */
+export function waitingGraceHistoryRows(intervalSeconds: number): number {
+  const tickMs = intervalSeconds * 1000;
+  return Number.isFinite(tickMs) && tickMs > 0 ? Math.max(25, Math.ceil(PARKED_OWNER_WAITING_GRACE_CEILING_MS / tickMs) + 2) : 25;
 }
 /** How long a delivered reminder's rows may stay pending and unclaimed, with the seat idle and nothing changed, before
  *  someone who can act is told. */
@@ -342,6 +349,13 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
         // Missing telemetry or note writes cannot prevent a current input attempt.
         let recent: WatchdogHistoryEntry[] = [];
         try { recent = deps.history.listForJob(job.jobId, 25); } catch { /* telemetry is not admission */ }
+        // #5218: the waiting grace's run is read over the whole ceiling, which at a short interval is more than 25 ticks.
+        // The other readers keep the 25 rows above.
+        let graceHistory = recent;
+        const graceRows = waitingGraceHistoryRows(job.intervalSeconds);
+        if (graceRows > 25) {
+          try { graceHistory = deps.history.listForJob(job.jobId, graceRows); } catch { /* telemetry is not admission */ }
+        }
         const latestRows = new Set<string>();
         for (const e of recent) {
           if (e.outcome === "skipped" || e.outcome === "terminal" || !e.deliveryStatus) continue;
@@ -376,12 +390,12 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
             }
           } catch { /* reporting failure is not permission to lose the next message */ }
         }
-        return { d, recent };
+        return { d, recent, graceHistory };
       });
       if (!start) {
         return { action: "skip", reason: "indeterminate-not-parked", notes: { rig: rigName } };
       }
-      const { d, recent } = start;
+      const { d, recent, graceHistory } = start;
 
       // The owner's minimum interval runs from its newest reminder that was typed and sent (the transport accepted the
       // submit, whether or not the screen confirmed it) to the occupant running as that owner now, timed from when that
@@ -556,7 +570,7 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
             // recently the waiting state last changed.
             const waitingSince = seat.activity.since ? Date.parse(seat.activity.since) : Number.NaN;
             const nowMs = deps.now?.() ?? Date.now();
-            const runStart = waitingGraceRunStart(recent, seat.sessionName, nowMs);
+            const runStart = waitingGraceRunStart(graceHistory, seat.sessionName, nowMs);
             if (seat.parked === true && seat.activity.needsInput.count === 0 && Number.isFinite(waitingSince)
               && nowMs - waitingSince < PARKED_OWNER_IDLE_GRACE_MS
               && (runStart === null || nowMs - runStart < PARKED_OWNER_WAITING_GRACE_CEILING_MS)) {

@@ -7,7 +7,7 @@ import { ulid } from "ulid";
 // OPR.0.5.6.24 F-14 + R2 repair — the parked-owner consumer contract.
 // Current reminders do not depend on old attempt notes. Positive prompt refusal
 // and failure history remains available to the real wake-or-escalate ladder.
-import { makeParkedOwnerConsumerPolicy, makeRigAnchor, RESERVE_PREFIX, CLOSE_PREFIX, DELIVERED_PREFIX, ESCALATED_PREFIX, REFUSED_PREFIX, FAILED_PREFIX, openPromptRefusals, currentParkedOwnerNoInputFailure, NUDGE_FAIL_PREFIX, PARKED_OWNER_POLICY_NAME, parkedOwnerSpecYaml, intervalWords, type ParkedOwnerConsumerDeps, type ParkedSeatDiagnosisView, type RowTransitionView } from "../src/domain/policies/parked-owner-consumer.js";
+import { makeParkedOwnerConsumerPolicy, makeRigAnchor, RESERVE_PREFIX, CLOSE_PREFIX, DELIVERED_PREFIX, ESCALATED_PREFIX, REFUSED_PREFIX, FAILED_PREFIX, openPromptRefusals, currentParkedOwnerNoInputFailure, NUDGE_FAIL_PREFIX, PARKED_OWNER_POLICY_NAME, parkedOwnerSpecYaml, intervalWords, waitingGraceRunStart, waitingGraceHistoryRows, type ParkedOwnerConsumerDeps, type ParkedSeatDiagnosisView, type RowTransitionView } from "../src/domain/policies/parked-owner-consumer.js";
 import type { WatchdogHistoryEntry } from "../src/domain/watchdog-history-log.js";
 import type { PolicyJob } from "../src/domain/policies/types.js";
 import { migrate } from "../src/db/migrate.js";
@@ -918,10 +918,11 @@ describe("#1933: the first reminder waits a grace after the seat starts waiting"
 
   describe("#5218: the grace can't slide: a run of waiting-grace skips ends at a ceiling", () => {
     const CEILING_MS = 3 * GRACE_MS;
-    // The job's own recorded skips of the seat, every 2 min (the job's interval), newest first, as listForJob reads them.
-    const skips = (fromMs: number, toMs: number, seat = SEAT): WatchdogHistoryEntry[] => {
+    // The job's own recorded skips of the seat, every 2 min (the job's interval) unless `stepMs` says otherwise, newest
+    // first, as listForJob reads them.
+    const skips = (fromMs: number, toMs: number, seat = SEAT, stepMs = 2 * 60_000): WatchdogHistoryEntry[] => {
       const out: WatchdogHistoryEntry[] = [];
-      for (let ago = toMs; ago <= fromMs; ago += 2 * 60_000) {
+      for (let ago = toMs; ago <= fromMs; ago += stepMs) {
         out.push({ historyId: ulid(NOW - ago), jobId: "job-1", evaluatedAt: new Date(NOW - ago).toISOString(), outcome: "skipped",
           skipReason: "all-parked-owners-deferred", deliveryTargetSession: null, deliveryStatus: null, deliveryMessage: null,
           evaluationNotes: { skippedSeats: [{ seat, why: "waiting-grace" }] } });
@@ -959,6 +960,23 @@ describe("#1933: the first reminder waits a grace after the seat starts waiting"
       const ev = await makeParkedOwnerConsumerPolicy({ ...makeDeps([waitingFor(60_000)], new RowStore()), now: () => NOW,
         history: { listForJob: () => { throw new Error("history unreadable"); }, countForJob: () => 0 } } as ParkedOwnerConsumerDeps).evaluate(makeJob());
       expect((ev as { notes?: { skippedSeats?: unknown } }).notes?.skippedSeats).toEqual([{ seat: SEAT, why: "waiting-grace" }]);
+    });
+
+    it("a skip dated after now (the wall clock stepped back) doesn't start the run, so the ceiling still holds", async () => {
+      // After a 10-min step back, the newest recorded skip reads 10 min ahead of now.
+      const history = [...skips(-10 * 60_000, -10 * 60_000), ...skips(CEILING_MS + 60_000, 2 * 60_000)];
+      expect(waitingGraceRunStart(history, SEAT, NOW)).toBe(NOW - (CEILING_MS + 60_000));
+      expect((await withHistory(waitingFor(60_000), history)).action).toBe("send");
+    });
+
+    it("at a 30 s interval the grace reads enough of the job's history to reach its ceiling", async () => {
+      // 25 ticks at 30 s cover 12.5 min, short of the 15-min ceiling; the grace reads its own 32.
+      const history = skips(CEILING_MS + 60_000, 30_000, SEAT, 30_000);
+      const ev = await makeParkedOwnerConsumerPolicy({ ...makeDeps([waitingFor(60_000)], new RowStore(), history), now: () => NOW } as ParkedOwnerConsumerDeps)
+        .evaluate(makeJob({ intervalSeconds: 30 }));
+      expect(ev.action).toBe("send");
+      expect(waitingGraceHistoryRows(30)).toBe(32);
+      expect(waitingGraceHistoryRows(120)).toBe(25);
     });
   });
 

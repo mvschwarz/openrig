@@ -151,6 +151,17 @@ describe("#331 stall findings reach a capable owner first", () => {
     expect(repo.getById(finding!.qitemId)).toMatchObject({ state: "done" });
   });
 
+  it("#5218: a row transition older than the finding but dated after it (a clock that stepped back) doesn't close it", async () => {
+    const row = await stalledClaim();
+    await sweep();
+    const [finding] = open(await findingsFor(row.qitemId));
+    // The row's own transitions all came before the finding's first one, but a backward clock step left them dated later.
+    db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = ?").run(new Date(Date.now() + 60_000).toISOString(), row.qitemId);
+    activity = { activity: "working", needsInput: { count: 0, reason: null } };
+    await sweep();
+    expect(repo.getById(finding!.qitemId)).toMatchObject({ state: "pending" });
+  });
+
   it("claiming a finding does not hide an unanswered task after the bound", async () => {
     const row = await stalledClaim();
     await sweep();

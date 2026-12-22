@@ -3516,7 +3516,9 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       try {
         opened = (deps.db.prepare("SELECT MIN(transition_id) AS id FROM queue_transitions WHERE qitem_id = ?").get(findingId) as { id: number | null } | undefined)?.id ?? null;
       } catch { /* no transition log: the times decide */ }
-      if (moved && ((opened !== null && moved.id > opened) || evidenceIsNewer(moved.at, since))) return false;
+      // The ids decide when the finding's first transition is known, and the times only when it isn't: a clock that
+      // stepped back can date an older transition after `since` and close a finding whose claim didn't move.
+      if (moved && (opened !== null ? moved.id > opened : evidenceIsNewer(moved.at, since))) return false;
       return !evidenceIsNewer(row.lastHeartbeat ?? "", since);
     };
     for (const f of openFindings) {
