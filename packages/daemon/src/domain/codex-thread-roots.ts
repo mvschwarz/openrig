@@ -53,7 +53,9 @@ function canonicalRoot(root: string): string {
   try {
     return fs.realpathSync.native(resolved);
   } catch {
-    return resolved;
+    // A folder that isn't there: its nearest existing parent's real path, so it still compares with one that is.
+    const parent = nodePath.dirname(resolved);
+    return parent === resolved ? resolved : nodePath.join(canonicalRoot(parent), nodePath.basename(resolved));
   }
 }
 
@@ -263,20 +265,62 @@ export function findMissingCodexRoots(expectedRoots: readonly string[], restored
   return uniqueExpected.filter((root) => !restoredSet.has(canonicalRoot(root)));
 }
 
-/** The names Codex keeps read-only directly inside a writable root unless the list names that path itself
- *  (codex-rs protocol/src/permissions.rs PROTECTED_METADATA_PATH_NAMES and default_read_only_subpaths_for_writable_root
- *  at rust-v0.179.0). */
-const CODEX_PROTECTED_NAMES = new Set([".git", ".agents", ".codex", ".aws"]);
+/** What is at `path`, or "unknown" when the filesystem can't say. */
+function pathKind(path: string): "dir" | "file" | "none" | "unknown" {
+  try {
+    const stat = fs.statSync(path);
+    return stat.isDirectory() ? "dir" : stat.isFile() ? "file" : "none";
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "ENOENT" || code === "ENOTDIR" ? "none" : "unknown";
+  }
+}
 
-/** A writable `root` lets the seat write in `folder` below it (canonical paths, whole path parts, so /a/bc isn't inside
- *  /a/b), unless the folder's first path part below the root is a protected name. Codex protects only that first part
- *  (permissions.rs default_read_only_subpaths_for_writable_root, and sandboxing/src/seatbelt.rs
- *  seatbelt_protected_metadata_name_regex `^<root>/<name>(/.*)?$`, at rust-v0.179.0), so `<root>/sub/.git` is covered. */
-function codexRootCovers(root: string, folder: string): boolean {
-  const base = canonicalRoot(root);
-  const path = canonicalRoot(folder);
-  if (path === base || !isPathInsideRoot(path, base)) return false;
-  return !CODEX_PROTECTED_NAMES.has(nodePath.relative(base, path).split(nodePath.sep)[0]!);
+/**
+ * The folders Codex 0.179.0 keeps read-only inside the writable root `base` (canonical), under its own conditions
+ * (codex-rs protocol/src/permissions.rs default_read_only_subpaths_for_writable_root :2799-2842, gitdir pointer
+ * :3091-3158): `.git`, the folder a `.git` file's `gitdir: <path>` names when it exists (relative to the root),
+ * `.agents` and `.aws` when they're folders, and `.codex` when it's a folder or the root is the working folder.
+ * `.git` counts here even when it isn't there. Null when the root's `.git` can't be read, so nothing in it is counted
+ * as covered; any other unreadable entry counts as read-only.
+ */
+function codexReadOnlyInside(base: string, isCwd: boolean): string[] | null {
+  const dotGit = nodePath.join(base, ".git");
+  const readOnly = [dotGit];
+  const git = pathKind(dotGit);
+  if (git === "unknown") return null;
+  if (git === "file") {
+    let text: string;
+    try {
+      text = fs.readFileSync(dotGit, "utf8").trim();
+    } catch {
+      return null;
+    }
+    const colon = text.indexOf(":");
+    const gitdir = colon >= 0 && text.slice(0, colon).trim() === "gitdir" ? text.slice(colon + 1).trim() : "";
+    const target = gitdir ? nodePath.resolve(base, gitdir) : undefined;
+    if (target && pathKind(target) !== "none") readOnly.push(target);
+  }
+  for (const name of [".agents", ".aws", ".codex"]) {
+    const path = nodePath.join(base, name);
+    if ((name === ".codex" && isCwd) || ["dir", "unknown"].includes(pathKind(path))) readOnly.push(path);
+  }
+  return readOnly.map(canonicalRoot);
+}
+
+/** Whether `folder` is writable through one of these writable roots: inside one (canonical paths, whole path parts, so
+ *  /a/bc isn't inside /a/b) and not in a folder Codex keeps read-only there. */
+function codexRootsCover(roots: readonly string[], cwd: string): (folder: string) => boolean {
+  const cwdKey = canonicalRoot(cwd);
+  const bases = [...new Set(roots.map(canonicalRoot))].map((base) => ({ base, readOnly: undefined as string[] | null | undefined }));
+  return (folder) => {
+    const path = canonicalRoot(folder);
+    return bases.some((root) => {
+      if (!isPathInsideRoot(path, root.base)) return false;
+      if (root.readOnly === undefined) root.readOnly = codexReadOnlyInside(root.base, root.base === cwdKey);
+      return root.readOnly !== null && !root.readOnly.some((readOnly) => isPathInsideRoot(path, readOnly));
+    });
+  };
 }
 
 /**
@@ -302,10 +346,11 @@ export function codexOmittedRootsWarning(opts: {
   if (opts.replacedBy?.length) {
     // The list replaces what the conversation saved, so a saved folder OpenRig doesn't expect is lost too (#4925: Codex
     // 0.179.0 dropped all four saved extra folders, and a note from OpenRig's own list named three).
-    // A folder inside the working folder or a listed root is still writable, except under a name Codex protects there.
+    // A folder inside the working folder or a listed root is still writable, except where Codex keeps it read-only.
     const known = opts.saved.state === "explicit" ? [...opts.expectedRoots, ...opts.saved.roots] : opts.expectedRoots;
     const retained = [opts.cwd, ...opts.replacedBy];
-    const lost = findMissingCodexRoots(known, retained).filter((folder) => !retained.some((root) => codexRootCovers(root, folder)));
+    const covered = codexRootsCover(retained, opts.cwd);
+    const lost = findMissingCodexRoots(known, retained).filter((folder) => !covered(folder));
     const replaced = `${refused}. This seat's codex_permissions set writable_roots to ${JSON.stringify(opts.replacedBy)}, which replaces the folders ${conversation} saved`;
     const keep = "To keep them on this same conversation, add them to writable_roots in this seat's codex_permissions (rig seat set-permissions --codex-permissions), then stop the seat with rig seat stop and launch it with rig launch (for a seat outside a pod, with --snapshot-id), which resumes this conversation with that list in place of the saved one.";
     if (opts.saved.state === "unavailable") {
