@@ -270,6 +270,19 @@ describe("exec run events: a run erased before it ended", () => {
   }
 });
 
+describe("exec run events: an ended run erased later", () => {
+  it("goes once its end is past the window, though its erasure is recent, and its stream answers 404", async () => {
+    const f = fixture(); await f.claimed("qitem-a");
+    await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started"), { seq: 2, type: "run.outcome", at: NOW, data: { outcome: "completed" } }] });
+    f.db.prepare("UPDATE exec_runs SET ended_at = ? WHERE run_id = 'run-a'").run(new Date(Date.parse(NOW) - 31 * 86_400_000).toISOString());
+    await eraseQueue(f.db, { scope: { kind: "ids", entries: [{ qitemId: "qitem-a", action: "scrub" }] }, apply: true, nowIso: NOW });
+    expect((await runQueueRetentionSweep(f.db, { nowIso: NOW, execRunEventsRetentionDays: 30 })).execRunsDeleted).toBe(1);
+    const read = await f.get("run-a");
+    expect(read.status).toBe(404);
+    expect((await f.post("run-a", { qitemId: "qitem-a", events: [update(3)] })).status).toBe(409);
+  });
+});
+
 describe("exec run events: retention past any date", () => {
   it("a retention longer than dates reach keeps every run, and the sweep goes on to its later passes", async () => {
     const f = fixture(); await f.claimed("qitem-a");
