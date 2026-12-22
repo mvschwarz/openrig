@@ -238,6 +238,13 @@ POST /api/apps/v1/credentials
   answer is 422 `invalid_runs`. An unknown or repeated job is 422 `unsupported_job`.
 - The 201 `scope` names the job (or both), the actors, `read` when it has `human-answer`, and `runs`. The grant is
   stored with the credential.
+- **What a rig grant covers.** It names rigs, not runs, so it can be given before any run exists, and a read doesn't
+  depend on a run being linked to a human question. It covers every run whose row is in a named rig:
+  - other people's and other apps' runs in that rig, not only the actors';
+  - earlier runs still retained, including ones from before the credential was issued;
+  - a rig removed and recreated under the same name, whose runs it reads like the old rig's.
+
+  Revoke the credential to end it.
 - A credential issued for `human-answer` alone, or before grants were stored, is exactly as it was. A `run-read`-only
   credential reads no human questions: every human-answer route answers 403 `job_outside_scope`. Capabilities list
   each credential's own jobs, with `links.runEvents` for `run-read`.
