@@ -111,6 +111,20 @@ with instance, rig and seat defaults; the installer also supports pod defaults.
 A shipped default is a **starting point** the occupying team appends to — it
 is never overwritten by a later rig-up (existing files win).
 
+Run `rig context craft-refresh --rig <name>` to compare the rig's shipped
+`CRAFT.md` and `ORCHESTRATION-CRAFT.md` with the files under the daemon's
+`topology.root`, including the shared instance-level defaults for that template.
+Add `--diff` for a unified diff from local to shipped or `--json` for machine-readable
+results. Non-UTF-8 files retain their comparison status without a text diff.
+With no operator token configured, a direct loopback connection can show
+diffs. Remote callers can still request a status summary without `--diff`.
+When operator authentication is configured, it applies to all previews,
+including local requests.
+Differences can come from either an upgrade or local edits. The command
+is read-only. It reports an incomparable result when the saved rig source cannot
+be matched to a built-in template in the current installation, including custom
+templates and installs that moved to a different path.
+
 Adding a discovered best practice to the shipped defaults is deliberately
 lightweight:
 

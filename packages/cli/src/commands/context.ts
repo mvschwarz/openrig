@@ -657,6 +657,46 @@ Examples:
       }
     });
 
+  cmd.command("craft-refresh")
+    .description("Compare a rig's craft files with the installed built-in defaults")
+    .requiredOption("--rig <name>", "Name of the rig whose template supplies the defaults")
+    .option("--diff", "Show a unified diff from local to shipped")
+    .option("--json", "JSON output")
+    .action(async (opts: { rig: string; diff?: boolean; json?: boolean }) => {
+      try {
+        const client = await getClient();
+        const query = new URLSearchParams({ rig: opts.rig });
+        if (opts.diff) query.set("diff", "true");
+        type Preview =
+          | { status: "incomparable"; reason: string }
+          | { status: "comparable"; template: string; files: Array<{ path: string; status: string; diff?: string }> };
+        const res = await client.get<Preview | { error: string }>(`/api/context/craft-refresh?${query}`,
+          { redirect: "manual" });
+        if (res.data && "error" in res.data) throw new Error(res.data.error);
+        if (res.status !== 200) throw new Error(`Daemon returned HTTP ${res.status}`);
+        const preview = res.data;
+        if (opts.json) {
+          console.log(JSON.stringify(preview, null, 2));
+        } else if (preview.status === "incomparable") {
+          console.log(`Incomparable: ${preview.reason}`);
+        } else if (preview.files.length === 0) {
+          console.log(`The ${preview.template} template ships no craft files.`);
+        } else {
+          for (const file of preview.files) {
+            console.log(`${file.status}\t${file.path}`);
+            if (file.diff) {
+              const safeDiff = file.diff.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g,
+                char => "\\u" + char.charCodeAt(0).toString(16).padStart(4, "0"));
+              process.stdout.write(safeDiff);
+            }
+          }
+        }
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exitCode = 1;
+      }
+    });
+
   cmd.command("preview")
     .argument("<name-or-ref>", "Context pack name or path-like ref")
     .description("Show the assembled bundle without delivering it")
