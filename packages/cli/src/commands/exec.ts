@@ -291,10 +291,17 @@ type Liveness = "live" | "dead" | "unknown";
 /** A started run is live while its recorded process is still the one that recorded itself. A requested run is live
  *  only while a process carries its connector marker: the record then names the requester, which isn't the connector
  *  and may itself be waiting. */
-async function liveness(run: ExecRun): Promise<Liveness> {
+function scanRunProcesses(runId: string, marker: string, probeTimeout?: number) {
+  return findRunProcesses(runId, marker, probeTimeout).catch((error) => {
+    if (probeTimeout !== undefined) throw error;
+    return undefined;
+  });
+}
+
+async function liveness(run: ExecRun, probeTimeout?: number): Promise<Liveness> {
   if (run.endedAt) return "dead";
-  if (run.state !== "requested" && run.processStart !== undefined && processStart(run.pid) === run.processStart) return "live";
-  const found = await findRunProcesses(run.connectorId ?? run.runId, CONNECTOR_MARKER).catch(() => undefined);
+  if (run.state !== "requested" && run.processStart !== undefined && processStart(run.pid, probeTimeout) === run.processStart) return "live";
+  const found = await scanRunProcesses(run.connectorId ?? run.runId, CONNECTOR_MARKER, probeTimeout);
   return found === undefined ? "unknown" : found.length > 0 ? "live" : "dead";
 }
 
@@ -314,11 +321,15 @@ export async function settleRun(run: ExecRun, ended: Partial<ExecRun>, note?: st
 }
 
 /** A run whose connector is gone without recording an outcome reads interrupted, outcome unknown, with one row note. */
-export async function reconcileRun(run: ExecRun, queue?: () => Promise<AcpQueue | undefined>, connectorExit?: string): Promise<ExecRun> {
-  if (run.endedAt || (await liveness(run)) !== "dead") return run;
+export async function reconcileRun(
+  run: ExecRun,
+  queue?: () => Promise<AcpQueue | undefined>,
+  { connectorExit, probeTimeout }: { connectorExit?: string; probeTimeout?: number } = {},
+): Promise<ExecRun> {
+  if (run.endedAt || (await liveness(run, probeTimeout)) !== "dead") return run;
   const current = readRun(run.runId) ?? run;
-  if (current.endedAt || (current.state !== run.state && (await liveness(current)) !== "dead")) return current;
-  const left = await findRunProcesses(run.runId, RUN_MARKER).catch(() => undefined);
+  if (current.endedAt || (current.state !== run.state && (await liveness(current, probeTimeout)) !== "dead")) return current;
+  const left = await scanRunProcesses(run.runId, RUN_MARKER, probeTimeout);
   const agent = left === undefined ? "whether an agent process remains is unknown (the process table couldn't be read)"
     : left.length === 0 ? "no process carrying the run's marker remains"
       : `${left.length} process(es) carrying the run's marker still run (${left.map((p) => p.pid).join(", ")})`;
@@ -522,7 +533,7 @@ interrupted, outcome unknown.
 The agent keeps its own permission mode, and rig exec adds no policy: your environment passes through (rig exec
 harnesses lists what each harness reads). A permission request becomes a row to --permissions-to.
 
-  rig exec status <runId|qitemId>   state, outcome, usage and cost as the agent reported them, and what still runs
+  rig exec status <runId|qitemId>...   state, outcome, usage and cost as the agent reported them, and what still runs
   rig exec cancel <runId>           asks the agent to cancel its turn; the acknowledgement isn't settlement
 
 Guide: rig context get reference/acp-agents.md`)
@@ -639,7 +650,7 @@ Guide: rig context get reference/acp-agents.md`)
       if (spawnError && current.state === "requested") {
         current = (await settleRun(current, { state: "finished", outcome: "failed", summary: `the connector couldn't be started: ${spawnError.message}`, endedAt: now() })).run;
       } else if (connectorExit && current.state === "requested") {
-        current = await reconcileRun(current, async () => queue, connectorExit);
+        current = await reconcileRun(current, async () => queue, { connectorExit });
       }
       console.log(`[rig exec] ${runId} for ${qitemId} on ${run.harness}: ${current.endedAt ? `ended, outcome ${current.outcome}: ${current.summary}` : current.state === "started" ? "started" : "requested; its connector hasn't recorded itself yet"}`);
       console.log(`  rig exec status ${runId} shows it; rig exec cancel ${runId} cancels it.`);
@@ -676,25 +687,50 @@ Guide: rig context get reference/acp-agents.md`)
     });
 
   cmd
-    .command("status <runIdOrQitemId>")
-    .description("Show a run's state, the outcome as the agent reported it, usage and cost, and what still runs")
+    .command("status <runIdOrQitemId...>")
+    .description("Show runs' states, the outcomes as the agents reported them, usage and cost, and what still runs")
     .option("--json", "JSON output")
-    .option("--wait", "Wait for the outcome of this run; Ctrl-C only stops waiting")
-    .action(async (target: string, opts: { json?: boolean; wait?: boolean }) => {
-      const runId = readRun(target) ? target : rowRun(target);
-      const run = runId ? readRun(runId) : undefined;
-      if (!run) { console.error(`No rig exec run for ${target} on this machine`); process.exitCode = 1; return; }
-      const waiter = armWait(opts.wait);
-      try {
-        const current = await reconcileRun(run, queueFor);
-        if (!waiter) {
-          printRun(current, opts.json);
-          return;
+    .option("--wait", "Wait for the outcome of a single run; Ctrl-C only stops waiting")
+    .action(async (targets: string[], opts: { json?: boolean; wait?: boolean }) => {
+      if (opts.wait && targets.length !== 1) {
+        console.error("rig exec status --wait requires exactly one run ID or row ID");
+        process.exitCode = 1;
+        return;
+      }
+      const results = [];
+      for (const target of targets) {
+        try {
+          const runId = readRun(target) ? target : rowRun(target);
+          const run = runId ? readRun(runId) : undefined;
+          if (run) {
+            const waiter = armWait(opts.wait);
+            try {
+              const current = await reconcileRun(run, queueFor, { probeTimeout: targets.length > 1 ? 5_000 : undefined });
+              if (waiter) {
+                const result = current.endedAt ? current : await waitForEnd(current.runId, waiter);
+                finish(result, current.runId, opts.json);
+                return;
+              }
+              results.push(opts.json ? printedRun(current) : describeRun(current));
+            } finally {
+              if (waiter) process.removeListener("SIGINT", waiter.leave);
+            }
+            continue;
+          }
+          console.error(`No rig exec run for ${target} on this machine`);
+        } catch (error) {
+          if (targets.length === 1) throw error;
+          console.error(`Cannot get status for ${target}: ${(error as Error).message}`);
         }
-        const result = current.endedAt ? current : await waitForEnd(current.runId, waiter);
-        finish(result, current.runId, opts.json);
-      } finally {
-        if (waiter) process.removeListener("SIGINT", waiter.leave);
+        process.exitCode = 1;
+        results.push(null);
+      }
+      if (opts.json) {
+        if (targets.length > 1) console.log(JSON.stringify(results, null, 2));
+        else if (results[0] !== null) console.log(JSON.stringify(results[0], null, 2));
+      } else {
+        const descriptions = results.filter((result) => result !== null);
+        if (descriptions.length) console.log(descriptions.join("\n\n"));
       }
     });
 

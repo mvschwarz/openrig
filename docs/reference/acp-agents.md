@@ -162,6 +162,7 @@ rig exec run <row> --harness claude [--wait]     # start it; --wait waits here f
 rig exec run <row> --cwd /workspace -- cursor-agent acp
 rig exec status <runId|row>                      # state, outcome, usage and cost, and what still runs
 rig exec status <runId|row> --wait --json        # wait for an existing run and print its final record
+rig exec status <runId> <otherRunId> --json      # status records in argument order
 rig exec history --json                         # this rig's exec runs, newest first
 rig exec run <row> --from-run <runId> --wait       # another turn in the recorded native session
 rig exec cancel <runId>
@@ -172,6 +173,15 @@ rig exec cancel <runId>
   The row gets the same notes as with `rig acp run`.
 - **One run per row.** Running it again returns the row's run, still going or ended, instead of sending the task
   twice. `--again` starts another turn once that run has ended.
+- **Check several runs.** Pass run IDs, row IDs, or a mix to `rig exec status`. With `--json`, one argument
+  returns one record and multiple arguments return an array in argument order. An unknown ID is reported on
+  stderr and gives exit code 1. A reconciliation error also gives exit code 1. For a single target with
+  `--json`, that error is a JSON object on stdout. Otherwise it is reported on stderr. In a batch an unknown
+  ID or a reconciliation error gives a `null` array entry and the other results are still printed.
+  Batch status gives each `ps` probe up to five seconds. If a required process scan fails or times out,
+  batch status reports an error for that target and leaves its settlement for a later query. A single-target
+  snapshot can return the last recorded state if the connector process scan fails.
+  `status --wait` takes one run ID or row ID.
 - **Interrupted.** A run whose connector died without recording an outcome reads `interrupted`, outcome unknown, with
   one note on the row, the next time `status`, `run` or `--wait` looks at it. Whether any of the agent's processes
   remain is said there too.
