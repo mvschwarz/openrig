@@ -347,23 +347,30 @@ export class AgentActivityStore {
   /** #896: whether a Codex PostToolUse answers the seat's pending permission request, only where that is unambiguous. In
    *  this occupant's turn there must be exactly one request for the same tool call and no answer to it yet; every other
    *  request of the turn must already have its answer; the result must not come before the request; and, in the emitter's
-   *  own order, nothing must have happened after that request except the turn's requests and answers. A read that filled
-   *  its window must also reach back to the turn's own start. So a delayed or replayed result, two requests with the same
-   *  input, a new turn, a Stop or another tool's result answers nothing, and a request still waiting keeps waiting. When it
-   *  can't tell (a request with no fingerprint, a turn older than the read), nothing is answered.
-   *  The read is the node's newest SOURCE_ORDER_WINDOW hook records, leaving out the pane check's own prompt records, so no
-   *  number of them can hide a request. */
+   *  own order, nothing must have happened after that request except the turn's requests and answers. Those checks read the
+   *  occupant's whole retained hook history for the turn and for everything dated after the request, not a window by arrival,
+   *  so records arriving late or replayed in any number can't hide a newer request. So a delayed or replayed result, two
+   *  requests with the same input, a new turn, a Stop or another tool's result answers nothing, and a request still waiting
+   *  keeps waiting. When it can't tell (no occupant generation, a request with no fingerprint, a request not among the
+   *  newest SOURCE_ORDER_WINDOW records), nothing is answered. The pane check's own prompt records are left out of both
+   *  reads. */
   private answersCodexPermission(nodeId: string,
     post: { generation: string | null; turnId: string | null; fingerprint: string; eventAt: string }): boolean {
-    if (!post.turnId) return false;
-    const rows = this.db.prepare(`SELECT payload FROM events WHERE node_id = ? AND type = 'agent.activity'
-      AND json_extract(payload, '$.activity.rawEvent') NOT IN ('PermissionPromptConfirmed', 'PermissionPromptCleared')
-      ORDER BY seq DESC LIMIT ${SOURCE_ORDER_WINDOW}`).all(nodeId) as EventPayloadRow[];
-    const hooks = rows.map(row => parseActivityPayload(row.payload)?.activity)
-      .filter((hook): hook is AgentActivity => !!hook && (hook.generation ?? null) === post.generation);
-    // A read that filled its window must reach back to the turn's own start, or it can't show what came after it.
-    if (rows.length >= SOURCE_ORDER_WINDOW
-        && !hooks.some(hook => hook.rawEvent === "UserPromptSubmit" && hook.turnId === post.turnId)) return false;
+    if (!post.turnId || !post.generation) return false;
+    const parse = (rows: EventPayloadRow[]) => rows.map(row => parseActivityPayload(row.payload)?.activity)
+      .filter((hook): hook is AgentActivity => !!hook && hook.generation === post.generation);
+    const paneRecords = `json_extract(payload, '$.activity.rawEvent') NOT IN ('PermissionPromptConfirmed', 'PermissionPromptCleared')`;
+    // A cheap first look, newest records by arrival: most results answer no request at all.
+    const recent = parse(this.db.prepare(`SELECT payload FROM events WHERE node_id = ? AND type = 'agent.activity'
+      AND ${paneRecords} ORDER BY seq DESC LIMIT ${SOURCE_ORDER_WINDOW}`).all(nodeId) as EventPayloadRow[]);
+    const since = recent.filter(hook => hook.rawEvent === "PermissionRequest" && hook.turnId === post.turnId
+      && hook.toolCallFingerprint === post.fingerprint).map(hook => hook.eventAt).filter(Boolean).sort()[0];
+    if (!since) return false;
+    // Then the occupant's whole retained history, through its index: every record of the turn, and every record the emitter
+    // dated at or after the request, in whatever order they arrived. A window by arrival can't show that nothing is newer.
+    const hooks = parse(this.db.prepare(`SELECT payload ${RUNTIME_HOOK_ROWS} AND ${RUNTIME_HOOK_GENERATION} = ? AND ${paneRecords}
+      AND (json_extract(payload, '$.activity.turnId') = ? OR json_extract(payload, '$.activity.eventAt') >= ?)`)
+      .all(nodeId, post.generation, post.turnId, since) as EventPayloadRow[]);
     const ofTurn = (hook: AgentActivity) => hook.evidenceSource === "runtime_hook" && hook.turnId === post.turnId
       && (hook.rawEvent === "PermissionRequest" || hook.rawEvent === "PostToolUse");
     const count = (event: string, fingerprint: string | undefined) =>

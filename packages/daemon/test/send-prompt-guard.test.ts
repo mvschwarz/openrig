@@ -804,9 +804,9 @@ describe("OPR.0.4.1.10 rig send prompt/permission guard (keystone)", () => {
     const now = new Date();
     const ago = (ms: number) => new Date(now.getTime() - ms).toISOString();
     const result = (fingerprint: string, ms: number) => agentActivityStore.recordHookEvent({ runtime: "codex", sessionName: seat,
-      hookEvent: "PostToolUse", subtype: "Bash", turnId: "turn", toolCallFingerprint: fingerprint, occurredAt: ago(ms) });
+      hookEvent: "PostToolUse", subtype: "Bash", turnId: "turn", toolCallFingerprint: fingerprint, occurredAt: ago(ms), generation: "gen-1" });
     agentActivityStore.recordHookEvent({ runtime: "codex", sessionName: seat, hookEvent: "PermissionRequest", subtype: "Bash",
-      turnId: "turn", toolCallFingerprint: "a".repeat(32), occurredAt: ago(5_000) });
+      turnId: "turn", toolCallFingerprint: "a".repeat(32), occurredAt: ago(5_000), generation: "gen-1" });
     expect(result("b".repeat(32), 4_000)).toEqual({ ok: true, ignored: "not_a_permission_answer" });
     const { sendText, sendKeys } = spies();
     const t = makeTransport(mockTmux({ capturePaneContent: async () => "› ready\n\n  gpt-5.5 xhigh fast · Context [████ ] · ~/code", sendText, sendKeys }), { now: () => now });

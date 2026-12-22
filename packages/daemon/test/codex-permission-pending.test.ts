@@ -587,17 +587,43 @@ describe("real Codex permission hook chain", () => {
     expect(ladder.permission()).toBe("blocked");
   });
 
-  it("#896: a read whose window doesn't reach back to the turn's start answers nothing", async () => {
+  // review R3-F1: the turn's history decides, not a window by arrival.
+  it("#896: replayed turn starts and a replayed request, past the window, after a newer request, still leave it waiting", async () => {
+    const fixture = setup("external_cli", "gen-1");
+    const ladder = ladderReaders(fixture);
+    await fixture.hook("UserPromptSubmit", "turn-a");
+    fixture.advance(1_000);
+    await fixture.hook("PermissionRequest", "turn-a", CURL);
+    fixture.advance(2_000);
+    await fixture.hook("PostToolUse", "turn-a", CURL);
+    fixture.advance(3_000);
+    await fixture.hook("UserPromptSubmit", "turn-b");
+    fixture.advance(4_000);
+    await fixture.hook("PermissionRequest", "turn-b", "curl -sS https://example.org");
+    await at(fixture, 8_000);
+    fixture.advance(0);
+    for (let i = 0; i < 199; i++) await fixture.hook("UserPromptSubmit", "turn-a");
+    fixture.advance(1_000);
+    await fixture.hook("PermissionRequest", "turn-a", CURL);
+    fixture.advance(2_000);
+    await fixture.hook("PostToolUse", "turn-a", CURL);
+    expect(fixture.responses.at(-1)).toEqual(IGNORED);
+    await at(fixture, 12_000);
+    expect(fixture.count()).toBe(2); // B, and the replayed request
+    expect(ladder.permission()).toBe("blocked");
+  });
+
+  it("#896: older records arriving late, however many, don't stop a request's own answer", async () => {
     const fixture = setup("external_cli", "gen-1");
     fixture.advance(100);
     await fixture.hook("UserPromptSubmit", "turn");
     fixture.advance(50);
-    for (let i = 0; i < 200; i++) await fixture.hook("Stop", "turn-old"); // older records arriving late
+    for (let i = 0; i < 200; i++) await fixture.hook("Stop", "turn-old");
     fixture.advance(200);
     await fixture.hook("PermissionRequest", "turn", CURL);
     fixture.advance(300);
     await fixture.hook("PostToolUse", "turn", CURL);
-    expect(fixture.responses.at(-1)).toEqual(IGNORED);
+    expect(fixture.responses.at(-1)).toMatchObject({ activity: { reason: "permission_request_answered" } });
   });
 
   // review R0-C-F2: the pane check's own records can't hide a request from its answer.
