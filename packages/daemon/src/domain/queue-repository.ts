@@ -96,7 +96,7 @@ export interface RecordRelayOwnerNotificationTransportFailedInput extends Format
   qitemId: string;
   actorSession?: string;
 }
-import { DRAFT_HELD_ELIGIBLE_TAG, HELD_RETRY_NOT_ADMITTED, HELD_SENDER_NOTICE_PREFIX, WAKE_INTENT_PREFIX, type DraftHeldPassEnd, type OutboxHandler, type OutboxEntry } from "./outbox-handler.js";
+import { DRAFT_HELD_ELIGIBLE_TAG, HELD_RETRY_NOT_ADMITTED, HELD_SENDER_NOTICE_PREFIX, WAKE_INTENT_PREFIX, rowWakeAtSeat, unheldWakeWords, type DraftHeldPassEnd, type OutboxHandler, type OutboxEntry } from "./outbox-handler.js";
 import { readStandbyStop } from "./seat-standby.js";
 import { classifyColdStartStop } from "./seat-cold-start.js";
 import { stopBeforeStart } from "./seat-stop-before-start.js";
@@ -10496,10 +10496,16 @@ export class QueueRepository {
           note: "The person answers the native prompt. Ordinary recovery resumes when current permission evidence no longer establishes the wait." };
       } else if (!awaitingHuman && view.state === "pending" && (inHand ?? this.db.prepare("SELECT last_nudge_result FROM queue_items WHERE qitem_id = ?")
         .get(qitemId) as { last_nudge_result: string | null } | undefined)?.last_nudge_result === "retained:typing_guard") {
-        // Held at the seat on purpose: not stuck, and not picked up. Nothing replays it; reading or delivering it is a
-        // deliberate step.
-        view.nextBackstop = { owner: view.owner, mechanism: "held by the seat's typing guard", dueAt: null, intervalSeconds: null, held: true,
-          note: `Nothing was typed into ${view.owner}. Read it with rig seat held-messages ${view.owner}; changing the seat's level doesn't replay it.` };
+        const unheld = unheldWakeWords(rowWakeAtSeat(this.db, qitemId, view.owner), qitemId, view.owner);
+        if (unheld) {
+          // #5196: its wake isn't held any more, so the ordinary unclaimed backstop above stands; say what became of the wake.
+          view.nextBackstop = { ...view.nextBackstop, note: `Nothing was typed into ${view.owner}: ${unheld}.` };
+        } else {
+          // Held at the seat on purpose: not stuck, and not picked up. Nothing replays it; reading or delivering it is a
+          // deliberate step.
+          view.nextBackstop = { owner: view.owner, mechanism: "held by the seat's typing guard", dueAt: null, intervalSeconds: null, held: true,
+            note: `Nothing was typed into ${view.owner}. Read it with rig seat held-messages ${view.owner}; changing the seat's level doesn't replay it.` };
+        }
       }
     }
     if (view?.state === "blocked") {

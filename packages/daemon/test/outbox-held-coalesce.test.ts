@@ -4,7 +4,9 @@
 // ID, and the newest names it.
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { COALESCE_ACTOR, OutboxHandler, OutboxHandlerError } from "../src/domain/outbox-handler.js";
+import { COALESCE_ACTOR, OutboxHandler, OutboxHandlerError, rowWakeAtSeat } from "../src/domain/outbox-handler.js";
+import { QueueRepository } from "../src/domain/queue-repository.js";
+import { EventBus } from "../src/domain/event-bus.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const binding = (nodeId: string) => ({ nodeId, session: `${nodeId}@rig`, occupant: null, pane: "%1" });
@@ -186,5 +188,37 @@ describe("one held message per sender at a seat (#2430)", () => {
     expect(quotaCode(() => outbox.assertRetentionCapacity("seat-a", "wake", "newcomer@rig", ["wake-intent-q2"]))).toBe("retained_quota_full");
     expect(quotaCode(() => outbox.assertRetentionCapacity("seat-a", "wake", "busy@other-host", [earlier]))).toBe("retained_quota_full");
     expect(quotaCode(() => outbox.assertRetentionCapacity("seat-a", "wake"))).toBe("retained_quota_full");
+  });
+});
+
+describe("#5196: a queue wake folded into a later one stays listed while its task waits", () => {
+  it("lists each folded wake whose task is still pending and unclaimed at the seat, after the newest is read too, and drops a claimed one", async () => {
+    const db = cloneAllMigrationsTestDb();
+    try {
+      const outbox = new OutboxHandler(db);
+      const repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
+      const make = async () => (await repo.create({ sourceSession: "lead@rig", destinationSession: "seat-a@rig", body: "work", nudge: false })).qitemId;
+      const hold = (qitemId: string) => outbox.retain({ outboxId: `wake-intent-${qitemId}`, senderSession: "lead@rig",
+        destinationSession: "seat-a@rig", body: `wake for ${qitemId}`, auditPointer: qitemId }, binding("seat-a"));
+      const a = await make(), b = await make(), c = await make();
+      hold(a); hold(b); hold(c); // one sender: the newest, c's, folds a's and b's into itself (#2430), unchanged
+      const page = outbox.heldForNode("seat-a", 100);
+      expect(page.items.map((item) => item.outboxId)).toEqual([`wake-intent-${c}`]);
+      expect(page.total).toBe(1);
+      expect(page.foldedWakes).toEqual([a, b].map((id) => ({ outboxId: `wake-intent-${id}`, qitemId: id, foldedInto: `wake-intent-${c}`, read: `rig queue show ${id}` })));
+      expect(outbox.retentionUsage("seat-a").count).toBe(1); // listing them takes no quota
+      // The newest is read and retired: nothing held names a or b, and they're still listed.
+      outbox.retire(`wake-intent-${c}`, "seat-a@rig", "read it");
+      expect(outbox.heldForNode("seat-a", 100).foldedWakes?.map((f) => f.qitemId)).toEqual([a, b]);
+      // A claimed task is picked up: it drops out.
+      repo.claim({ qitemId: a, destinationSession: "seat-a@rig" });
+      expect(outbox.heldForNode("seat-a", 100).foldedWakes?.map((f) => f.qitemId)).toEqual([b]);
+      expect(rowWakeAtSeat(db, b, "seat-a@rig")).toEqual({ state: "folded", into: `wake-intent-${c}` });
+      expect(rowWakeAtSeat(db, c, "seat-a@rig")).toEqual({ state: "retired" });
+      expect(rowWakeAtSeat(db, "qitem-none", "seat-a@rig")).toEqual({ state: "none" });
+      expect(outbox.heldForNode("seat-a", 100, 1).foldedWakes).toBeUndefined(); // named on the first page only
+    } finally {
+      db.close();
+    }
   });
 });

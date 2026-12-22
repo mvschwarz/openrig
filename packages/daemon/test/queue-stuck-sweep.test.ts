@@ -3352,6 +3352,26 @@ describe("#514 unclaimed sweep and a pending ask posted to a registered human", 
     expect(await unclaimedFinding(draftRow.qitemId)).toHaveLength(1); // a draft can clear: still the sweep's
   });
 
+  it("#5196: a row whose held wake was folded into a later one, or retired by hand, is unclaimed work again; a still-held one isn't", async () => {
+    const outbox = new OutboxHandler(db);
+    const bind = { nodeId: "worker-node", session: "worker@r", occupant: null, pane: "%1" };
+    const hold = (qitemId: string, sender: string) => outbox.retain({ outboxId: `wake-intent-${qitemId}`, senderSession: sender,
+      destinationSession: "worker@r", body: `wake for ${qitemId}`, auditPointer: qitemId }, bind);
+    const make = async (sender: string) => (await repo.create({ sourceSession: sender, destinationSession: "worker@r", body: "work", nudge: false })).qitemId;
+    const folded = await make("asker@r"), later = await make("asker@r"), retired = await make("other@r");
+    hold(folded, "asker@r"); hold(later, "asker@r"); // one sender: the later held wake folds the earlier into itself (#2430)
+    hold(retired, "other@r");
+    outbox.retire(`wake-intent-${retired}`, "worker@r", "read it");
+    for (const id of [folded, later, retired]) { repo.recordNudgeAttempt(id, "retained:typing_guard"); age(id); }
+    expect(outbox.getById(`wake-intent-${folded}`)).toMatchObject({ deliveryState: "retired", retirementReason: `coalesced into wake-intent-${later}` });
+    expect(repo.waitingView(later)!.nextBackstop).toMatchObject({ held: true });
+    expect(repo.waitingView(folded)!.nextBackstop.note).toContain(`its wake was folded into wake-intent-${later}`);
+    await sweep();
+    expect(await unclaimedFinding(later)).toEqual([]);
+    expect(await unclaimedFinding(folded)).toHaveLength(1);
+    expect(await unclaimedFinding(retired)).toHaveLength(1);
+  });
+
   it("a registered alias without an intent (owner@kernel) is suppressed like its @external address", async () => {
     const row = await repo.create({ sourceSession: "asker@r", destinationSession: "owner@kernel", body: "Pick option A or B",
       summary: "A or B?", evidenceRef: "rig queue show qitem-fixture", humanAlert: true });

@@ -18,7 +18,7 @@ import { HANDED_ON_ROUTE_MINUTES, HANDED_ON_STATE_SQL, handedOnRoutedRow, isHand
   promptKindFromReason, resolveEscalationReturnRoute, routeOnThisHost, type PromptKind } from "./return-route.js";
 import { isTypedGateBlocker } from "@openrig/work-rules/queue-blocker";
 import { lastMeaningfulTransition, type WaitingView } from "./queue-waiting.js";
-import { HELD_SENDER_NOTICE_PREFIX } from "./outbox-handler.js";
+import { HELD_SENDER_NOTICE_PREFIX, rowWakeAtSeat, unheldWakeWords } from "./outbox-handler.js";
 import { readWakeOutcome } from "./connection-contract.js";
 import { recordSlowSyncSite, runSyncSite } from "./sync-site-wrap.js";
 // S01 (OPR.0.5.5.1) — WAKE OR ESCALATE ON BATONS. A handoff whose wake fails must never
@@ -488,6 +488,12 @@ function idleRetriedDraftHold(row: HeldRowFacts & { destinationSession: string }
   return row.handedOffFrom ? idleRetryOwns?.(row.destinationSession) === true : heldCreatedRow(row);
 }
 
+/** #5196: what became of a held row's wake once it isn't held at its seat any more (folded into a later held message from
+ *  the same sender, or retired); null while it is, or when nothing is on record. */
+function heldWords(db: Database.Database, row: { qitemId: string; destinationSession: string }): string | null {
+  return unheldWakeWords(rowWakeAtSeat(db, row.qitemId, row.destinationSession), row.qitemId, row.destinationSession);
+}
+
 function heldCreatedRow(row: HeldRowFacts): boolean {
   return row.state === "pending" && !row.claimedAt && !row.handedOffFrom && readWakeOutcome(row.lastNudgeResult)?.fact === "held"
     && !isOpenRigSender(row.sourceSession) && !row.sourceSession.endsWith("@system")
@@ -655,12 +661,15 @@ export function readWakeLadderBackstop(db: Database.Database, qitemId: string, a
   if (suspension) due = Math.max(due, Date.parse(suspension.until));
   const orch = disposition?.destination_session ?? escalationOwner();
   const operator = ladder.orchRung || orch === null || orch === row.destinationSession;
+  const unheld = mode === "held" ? heldWords(db, row) : null;
   return {
     owner: retry ? row.destinationSession : operator ? resolveOperatorSeat() ?? row.sourceSession : orch!,
     mechanism: retry ? "queue-wake-ladder:retry" : ladder.opEngineDispatched ? "queue-wake-ladder:operator-outcome" : operator ? "queue-wake-ladder:operator" : "queue-wake-ladder:orchestrator",
     dueAt: ladder.opEngineDispatched ? null : new Date(due).toISOString(), intervalSeconds: interval,
     ...(suspension ? { suspendedUntil: suspension.until, note: suspension.reason }
-      : mode === "held" ? { held: true, note: `Held by ${row.destinationSession}'s typing guard: nothing was typed, and it isn't retried. Read it with rig seat held-messages ${row.destinationSession}; one notice goes out if it's still waiting then.` }
+      : mode === "held" ? { held: true, note: unheld
+        ? `Held by ${row.destinationSession}'s typing guard: nothing was typed, and it isn't retried; ${unheld}. One notice goes out if it's still waiting then.`
+        : `Held by ${row.destinationSession}'s typing guard: nothing was typed, and it isn't retried. Read it with rig seat held-messages ${row.destinationSession}; one notice goes out if it's still waiting then.` }
         : { note: "Earliest eligibility; the next scheduler pass rechecks provider state, custody and the shared destination budget." }),
   };
 }
@@ -701,7 +710,10 @@ function stageHeldSenderNotice(deps: WakeLadderDeps, m: { row: QueueItem; view: 
   if (m.view.senderNoticed || held?.fact !== "held" || !sender || sender === dest || isOpenRigSender(sender)
     || /@(system|external)$/.test(sender)) return null;
   try { if (deps.queueRepo.isHumanDestination(sender)) return null; } catch { return null; }
-  const body = held.heldBy === "typing-guard"
+  const unheld = heldWords(deps.db, row);
+  const body = held.heldBy === "typing-guard" && unheld
+    ? `Your queue row ${row.qitemId} to ${dest} is still waiting, not lost: ${dest}'s typing guard holds its wakes, so nothing was typed there, and ${unheld}. A recovery row went to ${owner}.`
+    : held.heldBy === "typing-guard"
     ? `Your queue row ${row.qitemId} to ${dest} is held, not lost: ${dest}'s typing guard holds its wakes, so nothing was typed there. It's readable with rig seat held-messages ${dest}, and a recovery row went to ${owner}.`
     : `Your queue row ${row.qitemId} to ${dest} is still held after ${minutesSince(row.tsCreated, now)} min (${m.view.attempts} retries): ${dest}'s draft-aware guard stopped each try before typing anything (a draft, a prompt, a seat that wasn't ready, or input it couldn't read or reach). The row stays pending, not lost, and a recovery row went to ${owner}.`;
   const episode = lastMeaningfulTransition(deps.db, row.qitemId)?.id ?? 0;
@@ -1112,7 +1124,7 @@ export async function runWakeLadderTick(deps: WakeLadderDeps): Promise<WakeLadde
           : mode === "failed"
           ? `wake failed ${view.attempts} times over ${minutesSince(view.firstMarkerTs ?? row.tsCreated, now)} min`
           : mode === "held"
-            ? `held by ${row.destinationSession}'s typing guard for ${minutesSince(row.tsCreated, now)} min: nothing was typed, and it isn't retried; read it with rig seat held-messages ${row.destinationSession}`
+            ? `held by ${row.destinationSession}'s typing guard for ${minutesSince(row.tsCreated, now)} min: nothing was typed, and it isn't retried; ${heldWords(deps.db, row) ?? `read it with rig seat held-messages ${row.destinationSession}`}`
             : readWakeOutcome(row.lastNudgeResult)?.route === null
               ? `wake outcome unknown (unrecognised result "${row.lastNudgeResult!.slice(0, 80)}") with no pickup evidence over ${minutesSince(row.tsCreated, now)} min`
               : `unconfirmed delivery with no pickup evidence over ${minutesSince(row.tsCreated, now)} min`;

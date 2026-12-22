@@ -1313,6 +1313,28 @@ describe("supported seat and queue integration", () => {
     expect(f.outbox.getById("wake-intent-" + item.qitemId)!.deliveryState).toBe("retained");
   });
 
+  it("#5196: a hold-mode wake folded into its sender's later one says where its wake went, to the owner and the sender", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.guard.set("a", { mode: "hold" }, "human@test", "manual terminal");
+    f.db.prepare("UPDATE nodes SET runtime='claude-code' WHERE id='b'").run();
+    const first = await f.repo.create({ sourceSession: "sibling@test", destinationSession: "worker@test", body: "first work" });
+    await vi.waitFor(() => expect(f.repo.getById(first.qitemId)!.lastNudgeResult).toBe("retained:typing_guard"));
+    const second = await f.repo.create({ sourceSession: "sibling@test", destinationSession: "worker@test", body: "second work" });
+    await vi.waitFor(() => expect(f.repo.getById(second.qitemId)!.lastNudgeResult).toBe("retained:typing_guard"));
+    // One sender, one held message at the seat (#2430): the later wake folds the first into itself, as before.
+    expect(f.outbox.getById("wake-intent-" + first.qitemId)).toMatchObject({ deliveryState: "retired", retirementReason: `coalesced into wake-intent-${second.qitemId}` });
+    const tick = await heldLadder(f, 30);
+    for (const id of [first.qitemId, second.qitemId]) {
+      f.db.prepare("UPDATE queue_items SET ts_created = ? WHERE qitem_id = ?").run(new Date(Date.now() - 45 * 60_000).toISOString(), id);
+    }
+    await tick(); await tick();
+    expect(notes(f, first.qitemId, "escalation-rung:")[0]).toContain(`its wake was folded into wake-intent-${second.qitemId}`);
+    expect(notes(f, second.qitemId, "escalation-rung:")[0]).toContain("read it with rig seat held-messages worker@test");
+    const told = f.submissions.filter(s => s.includes(`Your queue row ${first.qitemId} to worker@test is still waiting, not lost`));
+    expect(told).toHaveLength(1);
+    expect(told[0]).toContain(`its wake was folded into wake-intent-${second.qitemId}`);
+    expect(typedInto(f, "a")).toEqual([]);
+  });
+
   it("tells the owner and the sender once when a draft left in the box gives no idle report, once the window passes", async () => {
     const f = fixture(undefined, { runtime: "claude-code" }); await f.enable(); f.bodies.a = "draft";
     f.db.prepare("UPDATE nodes SET runtime='claude-code' WHERE id='b'").run();
