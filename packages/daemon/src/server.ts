@@ -191,6 +191,10 @@ export function bootAllowList(envName: string, key: "daemon.allowed_hosts" | "da
 
 export interface AppDeps {
   runnerChannel?: RunnerChannel;
+  /** #5208: Codex's own list of the hooks a session started now would find, for the seats that declare tool hooks. */
+  codexHookList?: import("./domain/codex-tool-hook-status.js").CodexToolHookStatusInput["listHooks"];
+  /** The Codex home each running process was started with. */
+  codexRunningHomes?: (pids: number[]) => Promise<ReadonlyMap<number, string>>;
   environmentDriver?: EnvironmentDriver;
   environmentArtifactRoot?: string;
   environmentStateRoot?: string;
@@ -715,6 +719,8 @@ export function createApp(deps: AppDeps): Hono {
     c.set("runtimeAdapters" as never, deps.runtimeAdapters ?? {});
     c.set("transcriptStore" as never, deps.transcriptStore);
     c.set("runnerChannel" as never, deps.runnerChannel);
+    c.set("codexHookList" as never, deps.codexHookList);
+    c.set("codexRunningHomes" as never, deps.codexRunningHomes);
     c.set("sessionTransport" as never, deps.sessionTransport);
     c.set("askService" as never, deps.askService);
     c.set("wakeResolveService" as never, deps.wakeResolveService);

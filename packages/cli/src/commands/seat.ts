@@ -34,6 +34,9 @@ function resumeTokenStdinExample(session: string, reason: string): string {
 
 interface SeatStatusResponse {
   nativeInput?: { input: boolean; wake: boolean; cancel: boolean; unresolved?: Record<string, unknown>[]; recovery?: string; target: { runId: string; nativeTurnId: string } | null };
+  /** #5208: the seat declares Codex PreToolUse or PostToolUse hooks; where each stands is read from its own route. */
+  declaresCodexToolHooks?: true;
+  codexToolHooks?: Array<{ resource: string; event?: string; matcher?: string; command?: string; written: string; trusted: string; enabled: string; inEffect: string; detail: string }>;
   /** What OpenRig's own refocus hook has recorded for this seat (Claude and Codex seats). */
   refocus?: { lastRecordedAt: string | null; currentConversation: boolean | "unknown"; noIdentity?: true; detail: string };
   permission_stop?: { state: "unavailable"; command: "unavailable"; origin: "unknown" }
@@ -428,6 +431,12 @@ function printHuman(status: SeatStatusResponse): void {
   } else if (observed) console.log(`Observed compactions: unknown (${observed.reason})`);
   if (observed?.managedAttemptContext) console.log(`  Managed attempt (${observed.managedAttemptContext.stage}, not counted above): ${observed.managedAttemptContext.detail}`);
   if (status.refocus) console.log(`Refocus: ${status.refocus.detail}`);
+  if (status.declaresCodexToolHooks && !status.codexToolHooks) console.log("Codex tool hooks: declared, but where they stand couldn't be read");
+  for (const hook of status.codexToolHooks ?? []) {
+    const what = !hook.event ? "" : ` ${hook.event}${hook.matcher !== undefined ? ` on ${terminalJson(hook.matcher)}` : ""} ${terminalJson(hook.command)} (${hook.event === "PreToolUse" ? "runs before the call and can stop it" : "runs after the call and can't prevent it"})`;
+    console.log(`Codex tool hook ${terminalJson(hook.resource)}${what}: written ${hook.written}, trusted ${hook.trusted}, turned on ${hook.enabled}, in effect ${hook.inEffect}`);
+    console.log(`  ${hook.detail}`);
+  }
   const reason = sessionReason(status.session_reason);
   if (reason) console.log(`Reason: ${reason}`);
   if (status.permissions?.account) {
@@ -928,6 +937,12 @@ Examples:
 
       const client = deps.clientFactory(getDaemonUrl(daemon));
       const res = await client.get<SeatStatusResponse | SeatStatusError>(`/api/seat/status/${encodeURIComponent(seat)}`);
+      if (res.status < 400 && (res.data as SeatStatusResponse).declaresCodexToolHooks) {
+        // The daemon asks Codex here, so it gets longer, and a failed read leaves the rest of the status as it is.
+        const hooks = await client.get<{ hooks?: SeatStatusResponse["codexToolHooks"] }>(`/api/seat/codex-tool-hooks/${encodeURIComponent(seat)}`, { timeoutMs: 15_000 })
+          .then((answer) => answer.status < 400 ? answer.data.hooks : undefined, () => undefined);
+        if (hooks) (res.data as SeatStatusResponse).codexToolHooks = hooks;
+      }
 
       if (opts.json) {
         console.log(terminalJson(res.data, 2));

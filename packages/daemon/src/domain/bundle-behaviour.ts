@@ -412,6 +412,8 @@ export function describeBundleBehaviour(input: DescribeBundleInput): BundleBehav
                 // Match the adapters' declared destinations without calling them or reading host settings.
                 if (runtime === "codex" && resource.type === "codex_config_fragment") {
                   write(seat, category, "codex_home", "config.toml", fact.sourceRefs, "merge managed configuration fragment");
+                } else if (runtime === "codex" && resource.type === "codex_tool_hooks") {
+                  write(seat, category, "codex_home", "config.toml", fact.sourceRefs, "add declared PreToolUse and PostToolUse hooks");
                 } else if (runtime === "claude-code" && ["claude_settings_fragment", "claude_activity_hooks"].includes(resource.type)) {
                   write(seat, category, "seat_cwd", ".claude/settings.local.json", fact.sourceRefs, "merge settings or managed hooks");
                 } else if (runtime === "claude-code" && resource.type === "claude_mcp_fragment") {

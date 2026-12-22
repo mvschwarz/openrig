@@ -82,7 +82,7 @@ import { codexDaemonSupportProbe } from "./domain/codex-daemon-support.js";
 import { claudeConfigRootFor, declaredRuntimeHomes, seatRuntimeHome } from "./domain/seat-runtime-home.js";
 import { readWatchdogUsageLimitState } from "./domain/watchdog-usage-limit.js";
 import { seatRuntimeDir } from "./domain/seat-runtime-dir.js";
-import { codexNetworkDefaultReader } from "./domain/codex-network-default.js";
+import { codexNetworkDefaultReader, readCodexHookList } from "./domain/codex-network-default.js";
 import { codexUsageReader } from "./domain/provider/codex-usage-reader.js";
 import { CodexUsageWindows } from "./domain/provider/codex-usage-windows.js";
 import { ProviderAccountReadingsStore } from "./domain/provider/provider-account-readings.js";
@@ -2137,6 +2137,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     runtimeAdapters: runtimeAdaptersMap,
     transcriptStore,
     runnerChannel,
+    codexHookList: (cwd, home) => readCodexHookList({ cwd, codexHome: home, launchPath: process.env.PATH, home: daemonHome }),
+    codexRunningHomes: readRunningCodexHomes,
     sessionTransport: (() => {
       const t = new SessionTransport({
         runnerChannel,
