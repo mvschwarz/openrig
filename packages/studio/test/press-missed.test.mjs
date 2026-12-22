@@ -237,7 +237,24 @@ test("agentsOf's working is a positive reading only: a known running state and a
   assert.equal(one({ state: "running", about: { activity: "working" } }), true);
   for (const [a, why] of [[{ state: "unknown", about: { activity: "idle" } }, "unknown state"], [{ state: "running", about: { activity: "unknown" } }, "unknown activity"],
     [{ state: "running" }, "no activity"], [{}, "nothing"], [{ state: "running", about: { activity: "needs-input" } }, "at a prompt"],
-    [{ state: "waiting", about: { activity: "idle" } }, "waiting"], [{ state: "starting", about: { activity: "idle" } }, "starting"], [{ state: "stopped", about: { activity: "idle" } }, "stopped"]]) {
+    [{ state: "waiting", about: { activity: "idle" } }, "waiting"], [{ state: "starting", about: { activity: "idle" } }, "starting"], [{ state: "stopped", about: { activity: "idle" } }, "stopped"],
+    // At its usage limit: Core reads the activity unknown with a reset, and a limit on an idle-looking seat still holds it.
+    [{ state: "running", about: { activity: "unknown", usageLimit: { resetsAt: "2026-12-12T09:40:00Z" } } }, "usage limit, activity unknown"],
+    [{ state: "running", about: { activity: "idle", usageLimit: { resetsAt: null } } }, "usage limit, idle"],
+    [{ state: "running", about: { activity: "idle", signinNeeded: "claude" } }, "needs a sign-in"]]) {
     assert.equal(one(a), false, why);
   }
+});
+
+test("a writer at its usage limit keeps the miss's own line: it's still stuck, never 'working again'", async () => {
+  const { agentsOf } = await import("../web/places/work/list.mjs");
+  const Y = { ...M, at: "2026-12-11T06:45:01.186Z" };
+  for (const about of [{ activity: "unknown", usageLimit: { resetsAt: "2026-12-12T09:40:00Z" } }, { activity: "idle", usageLimit: { resetsAt: null } }]) {
+    const agents = agentsOf({ agents: [{ id: "dev-build@starter", name: "Advisor", state: "running", about }] });
+    const h = toHtml(missedTpl({ missed: [Y] }, ctx, () => "Advisor", NOW, agents));
+    assert.match(h, /role="status"/); assert.doesNotMatch(h, /working again/);
+  }
+  // The same seat working again, through the real agentsOf: it folds.
+  const back = agentsOf({ agents: [{ id: "dev-build@starter", name: "Advisor", state: "running", about: { activity: "idle" } }] });
+  assert.match(toHtml(missedTpl({ missed: [Y] }, ctx, () => "Advisor", NOW, back)), /It's working again\./);
 });

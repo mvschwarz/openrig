@@ -94,9 +94,10 @@ export function agentsOf(roster) {
     const r = recoveryOf(a);
     m.set(a.id, { name: String(a.name ?? a.id.split("@")[0]), app: String(a.app ?? ""), prompt: (a.about?.activity ?? a.activity) === "needs-input" && a.state !== "stopped", terminal: a.capabilities?.terminal === true, conversation: a.capabilities?.conversation === true,
       held: r?.reason === "stopped" || (r?.reason === "signin" && !r.checking) ? r : null,   // a sign-in being checked holds nothing
-      // Working now, by a positive reading only: a known running state and a known working or idle activity. Unknown, missing, waiting or
-      // starting is never "working" (Home folds a missed piece's line only on this).
-      working: UP_STATES.has(String(a.state ?? "")) && UP_ACTIVITY.has(String(a.about?.activity ?? a.activity ?? "")) });
+      // Working now, by a positive reading only: a known running state, a known working or idle activity, and nothing holding it
+      // (recoveryOf: no sign-in, prompt, usage limit or stop). Unknown, missing, waiting, starting or at a usage limit is never "working"
+      // (Home folds a missed piece's line only on this).
+      working: UP_STATES.has(String(a.state ?? "")) && UP_ACTIVITY.has(String(a.about?.activity ?? a.activity ?? "")) && r === null });
   }
   return m;
 }
