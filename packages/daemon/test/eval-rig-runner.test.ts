@@ -1,5 +1,5 @@
 // Test-A blocker 3 round 7 — the ENTRY-LEVEL discriminator r2 round-6 HIGH-1 requires: prove the
-// PUBLIC runner seam (`run-evals.mjs --provider rig` via buildRigProviderSession) wires a
+// PUBLIC runner seam (`run-evals.mts --provider rig` via buildRigProviderSession) wires a
 // current-generation record reader, submits ONE natural prompt, and captures the current-generation
 // suffix — and that the authoritative default reader refuses LOUD when no record resolves. The green
 // helper unit tests did not reach this seam; this test does.

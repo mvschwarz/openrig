@@ -263,7 +263,7 @@ and no model cost.
    and which `expect` must catch it. A scenario counts only as a pair: it passes on healthy code
    and fails on the seeded run (`packages/test-system/README.md`).
 5. **Run it on your machine** after `npm run build`:
-   `node --import tsx packages/daemon/scripts/run-scenarios.mjs <file.yaml>`. It uses a private
+   `node --import tsx packages/daemon/scripts/run-scenarios.mts <file.yaml>`. It uses a private
    daemon and a private tmux server, and builds its environment from `HOME`, `PATH` and `TERM`
    only, so your session's `TMUX` and daemon variables are dropped and it is safe to run from
    inside tmux, including an agent's pane. It supplies no fault controller, so a

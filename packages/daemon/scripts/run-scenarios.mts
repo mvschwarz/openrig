@@ -6,8 +6,8 @@
  *
  * Usage (the tsx loader is needed for the TS pipeline import; the shebang wires it
  * when the file is executed directly, otherwise invoke via node --import tsx):
- *   packages/daemon/scripts/run-scenarios.mjs [scenario.yaml ...]
- *   node --import tsx packages/daemon/scripts/run-scenarios.mjs [scenario.yaml ...]
+ *   packages/daemon/scripts/run-scenarios.mts [scenario.yaml ...]
+ *   node --import tsx packages/daemon/scripts/run-scenarios.mts [scenario.yaml ...]
  *
  * With no args it runs the committed evidence scenarios under
  * test/fixtures/scenarios/. Prerequisite: the built rig bin (npm run build -w
@@ -26,7 +26,7 @@
 import { readdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { runScenarioFile } from "../test/helpers/scenario-pipeline.ts";
+import { runScenarioFile, type RunScenarioFileOptions } from "../test/helpers/scenario-pipeline.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DAEMON_ROOT = resolve(HERE, "..");
@@ -38,7 +38,7 @@ const argv = process.argv.slice(2);
 // B12-S safety refusal (ruled). This runner takes scenario YAML paths ONLY. Before this
 // guard, a dash-prefixed arg was resolve()'d into a bogus path that threw mid-loop and was
 // counted as one failed "scenario" WHILE the remaining files still ran in host-mode — so
-// `run-scenarios.mjs --container x.yaml` printed one [ERROR] plus a partial-success summary
+// `run-scenarios.mts --container x.yaml` printed one [ERROR] plus a partial-success summary
 // that a reader could mistake for container mode having run. Refuse BEFORE anything executes
 // so an unknown flag runs ZERO scenarios (no PASS/FAIL lines, no partial summary). A flagless
 // invocation is byte-identical to before.
@@ -53,7 +53,7 @@ const files = argv.length > 0
   : readdirSync(FIXTURES).filter((f) => /^scenario-.*\.ya?ml$/.test(f)).sort().map((f) => join(FIXTURES, f));
 
 const baseEnv = { HOME: process.env.HOME, PATH: process.env.PATH, TERM: "xterm" };
-const deps = { normalizer: (_surface, value) => value }; // v1 identity placeholder (rides 51-03)
+const deps = { normalizer: (_surface, value) => value } satisfies NonNullable<RunScenarioFileOptions["deps"]>; // v1 identity placeholder (rides 51-03)
 
 let failures = 0;
 for (const file of files) {
@@ -66,7 +66,7 @@ for (const file of files) {
     if (result.verdict !== "PASS") failures++;
   } catch (err) {
     failures++;
-    console.log(`[ERROR] ${file}\n  ${(err && err.message) || err}`);
+    console.log(`[ERROR] ${file}\n  ${err instanceof Error ? err.message : err}`);
   }
 }
 console.log(`\n${files.length - failures}/${files.length} scenarios passed`);

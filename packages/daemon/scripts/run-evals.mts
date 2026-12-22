@@ -1,14 +1,14 @@
 #!/usr/bin/env -S node --import tsx
 /*
- * slice-07 R6 — the eval runner CLI (sibling to run-scenarios.mjs; the eval gate, not the
+ * slice-07 R6 — the eval runner CLI (sibling to run-scenarios.mts; the eval gate, not the
  * determinism gate). Loads the authored cases, runs them through a provider, grades each captured
  * transcript at the deterministic DOOR, writes recorded grades, and exits nonzero on any
  * fail/error.
  *
  *   RUN IT (the TS helpers need the tsx loader, so use the package command, which supplies it):
  *     npm run eval -w packages/daemon -- [--provider fake|rig] [--transcripts <json>] [--out <json>]
- *   Or directly: node --import tsx packages/daemon/scripts/run-evals.mjs [args]
- *   (The file ships executable; ./run-evals.mjs works where `env -S` is supported.)
+ *   Or directly: node --import tsx packages/daemon/scripts/run-evals.mts [args]
+ *   (The file ships executable; ./run-evals.mts works where `env -S` is supported.)
  *
  * --provider fake (default): a deterministic provider whose transcripts come from --transcripts
  *   (a JSON map of prompt -> transcript); absent prompts ERROR (never a silent green). This is the
@@ -27,6 +27,7 @@ import { fileURLToPath } from "node:url";
 import { loadEvalCasesFromDir } from "../test/helpers/eval-cases.ts";
 import { runEvals } from "../test/helpers/eval-runner.ts";
 import { FakeProvider } from "../test/helpers/eval-provider.ts";
+import { buildRigProviderSession } from "../test/helpers/eval-rig-runner.ts";
 import { RigSeatProvider } from "../test/helpers/eval-rig-provider.ts";
 import { recordedGrade } from "../test/helpers/eval-report.ts";
 import { buildProductionPackage, resolveCaseRefs, unresolvedCases } from "../test/helpers/eval-ref-resolution.ts";
@@ -41,7 +42,7 @@ const CASES_DIR = resolve(HERE, "..", "..", "test-system", "evals", "cases");
 const PRODUCTION_PACKAGE = buildProductionPackage(REPO).dir;
 
 const argv = process.argv.slice(2);
-const opt = (name, def) => {
+const opt = (name: string, def: string | null) => {
   const i = argv.indexOf(name);
   return i >= 0 ? argv[i + 1] : def;
 };
@@ -78,7 +79,6 @@ if (providerName === "rig") {
     );
     process.exit(2);
   }
-  const { buildRigProviderSession } = await import("../test/helpers/eval-rig-runner.ts");
   provider = new RigSeatProvider({
     productionPackage: PRODUCTION_PACKAGE,
     // Round-6 Option B (r2 round-6 HIGH-1): the out-of-band boundary binds to the seat's
@@ -100,11 +100,11 @@ try {
   // Retire the persistent seat exactly once (idempotent; no-op for fake/attach).
   // A teardown failure must NOT destroy the run's results — the grades are the
   // product; a leftover rig is a named warning for manual `rig down`.
-  if (typeof provider.dispose === "function") {
+  if ("dispose" in provider) {
     try {
       await provider.dispose();
     } catch (e) {
-      console.error(`[WARN] seat retirement failed — tear the scratch rig down manually with 'rig down': ${e.message}`);
+      console.error(`[WARN] seat retirement failed — tear the scratch rig down manually with 'rig down': ${e instanceof Error ? e.message : e}`);
     }
   }
 }

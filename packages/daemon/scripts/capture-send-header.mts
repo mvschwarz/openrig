@@ -4,7 +4,7 @@
 // vs topology from the header alone (the To line + scale) — proven by the four distinct To lines.
 // Deterministic (fixed inputs) → byte-identical on re-run.
 //
-//   node --import tsx scripts/capture-send-header.mjs <out-dir>
+//   node --import tsx scripts/capture-send-header.mts <out-dir>
 import { writeFileSync, mkdirSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
@@ -12,29 +12,25 @@ import { wrapPaneEnvelope } from "../src/lib/pane-envelope.js";
 
 const OUT = process.argv[2] ?? "send-header-captures";
 mkdirSync(OUT, { recursive: true });
-const SENDER = "orch-advisor@v-openrig-build"; // member@rig
-// The ORIGIN HOST id resolved per the 51-09 shipped rendering (host registry self-id) — the THIRD
-// triple slot. This is the real founder host (mm2), DISTINCT from the rig, so From/Reply render as a
-// clean member@rig@host. (Prior capture hardcoded the rig name here → a doubled 'rig@rig' teaching
-// surface; the CODE path itself resolves the real host_id via getSelfHostId/fetchSelfHostId.)
-const HOST = "mm2";
+// Cross-host senders reach the envelope with their origin already attached.
+const SENDER = "orch-advisor@v-openrig-build@mm2";
 const STAMP = "2026-08-07T00:42:00Z"; // fixed → deterministic captures
 
 const captures = {
   // A DM — To: the single recipient.
-  dm: wrapPaneEnvelope(SENDER, "dev-driver@v-openrig-build", "one-to-one status.", HOST, { stampISO: STAMP }),
+  dm: wrapPaneEnvelope(SENDER, "dev-driver@v-openrig-build", "one-to-one status.", { stampISO: STAMP }),
   // A multi-send — To: the FULL recipient list (WHO got it).
-  multi: wrapPaneEnvelope(SENDER, "dev-driver@v-openrig-build", "coordinate the three of you.", HOST, {
+  multi: wrapPaneEnvelope(SENDER, "dev-driver@v-openrig-build", "coordinate the three of you.", {
     stampISO: STAMP,
     scope: { kind: "multi", recipients: ["dev-driver@v-openrig-build", "dev-guard@v-openrig-build", "dev-qa@v-openrig-build"] },
   }),
   // A rig-broadcast — "broadcast to <rig> (N seats)" scale line (a recipient knows peers have it).
-  "rig-broadcast": wrapPaneEnvelope(SENDER, "openrig-pm", "checkpoint review complete.", HOST, {
+  "rig-broadcast": wrapPaneEnvelope(SENDER, "openrig-pm", "checkpoint review complete.", {
     stampISO: STAMP,
     scope: { kind: "rig-broadcast", rig: "openrig-pm", seats: 11 },
   }),
   // A topology-broadcast — "broadcast to topology".
-  topology: wrapPaneEnvelope(SENDER, "*", "system maintenance in 5 minutes.", HOST, {
+  topology: wrapPaneEnvelope(SENDER, "*", "system maintenance in 5 minutes.", {
     stampISO: STAMP,
     scope: { kind: "topology" },
   }),

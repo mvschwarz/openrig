@@ -1,5 +1,5 @@
 // Test-A preflight blocker 3 (row testa-provider) — pins for the CLI-backed
-// RigSeatSession behind `run-evals.mjs --provider rig`. The exec boundary is
+// RigSeatSession behind `run-evals.mts --provider rig`. The exec boundary is
 // injected, so these pin the MECHANICS (spawn/attach identity, capture-since
 // anchoring across pane wrapping and truncation, stability polling, timeout,
 // retire-only-when-spawned) without a daemon; the live leg is the frozen

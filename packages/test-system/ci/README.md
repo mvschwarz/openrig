@@ -5,7 +5,7 @@ The `installed-scenario` job in `.github/workflows/tests.yml` builds the existin
 Linux target and proves daemon load before running the existing
 `packages/daemon/test/fixtures/scenarios/scenario-02-baton.yaml` unchanged.
 
-The runner is `runScenarioFile`, also used by `run-scenarios.mjs`. The small CI
+The runner is `runScenarioFile`, also used by `run-scenarios.mts`. The small CI
 entry binds its existing `rigBin`, daemon lifecycle and results-ledger seams.
 No second scenario engine or synthetic CLI replaces the product.
 
@@ -98,7 +98,7 @@ its documented setup/observable gaps. A callback binding does not fix these gaps
 Do not count this increment as eleven passing scenarios or native seat-resume
 coverage. Container evidence for each selected case is required for admission.
 
-The existing CLI `run-scenarios.mjs` still accepts paths only; `--container` is
+The existing CLI `run-scenarios.mts` still accepts paths only; `--container` is
 refused. This job runs the helper *inside* the isolated image, so it does not depend
 on the host-to-container staging adapter's unsupported per-seat-script path.
 
