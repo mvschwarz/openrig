@@ -431,6 +431,9 @@ describe("QueueRepository", () => {
       closureReason: "superseded", closureTarget: "qitem-typo" });
     expect(absentClosed.handoffAdvisory?.message).toContain("this host has no row with this ID");
     expect(absentClosed.handoffAdvisory?.message).toContain("typo");
+    // An ID without @host may still name a successor created on another host: point at <id>@<host>.
+    expect(absentClosed.handoffAdvisory?.message).toContain("for a successor on another host, record it as <id>@<host>");
+    expect(absentClosed.handoffAdvisory?.message).not.toContain("cannot be on another host");
     const foreign = await make();
     const foreignClosed = repo.update({ qitemId: foreign.qitemId, actorSession: "bob@rig", state: "canceled",
       closureReason: "superseded", closureTarget: "qitem-replacement@far-host" });

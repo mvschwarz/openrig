@@ -73,10 +73,11 @@ human. The qitem state machine enforces this:
 Two of those (`handed_off_to`, `escalation`) additionally
 require `closure_target` on `state=done`. `superseded` requires it too when
 recorded as `--state canceled --closure-reason superseded`; with `state=done`
-it is not required, but name the successor anyway. A successor id with no
-`@host` is looked up on this host: if it isn't found, the row still closes and
-carries an advisory saying so (check for a typo). A `qitem-…@host` successor on
-another host isn't checked here. The daemon enforces the required targets at
+it is not required, but name the successor anyway. The successor is a
+`qitem-…` id. One with no `@host` is looked up on this host: if it isn't found,
+the row still closes and carries an advisory saying so (check for a typo, or,
+for a successor on another host, record it as `<id>@<host>`). A
+`qitem-…@host` successor on another host isn't checked here. The daemon enforces the required targets at
 the domain layer; every surface (CLI, MCP, future UI) inherits the same
 guarantee.
 
