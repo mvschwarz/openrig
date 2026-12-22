@@ -2,7 +2,7 @@
 // and the session summary. Invented daemon and page context.
 import test, { beforeEach, afterEach } from 'node:test';import assert from 'node:assert/strict';import fs from 'node:fs';import os from 'node:os';import path from 'node:path';
 import {handle as needsHost,_resetPathCache} from '../server/places/needs.mjs';import {_closeStores,_resetAgents} from '../server/places/lib/context.mjs';
-import needs, { ownerOf, askeeOf, threadOf, sessionWords, WITHDRAW } from '../web/places/needs/index.mjs';
+import needs, { ownerOf, askeeOf, threadOf, sessionWords, WITHDRAW, RESUMED_WORDS } from '../web/places/needs/index.mjs';
 import { fakeEl } from './browser/tpl-string.mjs';
 
 const dirs=[];
@@ -166,6 +166,21 @@ test('a kernel card asks and declines the seat as people know it: Ask your Advis
   assert.doesNotMatch(html,/advisor-lead|operator-agent/,'no kernel address anywhere on the page');
   assert.match(html,/we'll tell your Advisor\./,'Decline names it too');
   assert.equal(WITHDRAW.told('your Advisor'),"Your Advisor is told you won't answer it.",'a capital at the sentence start');
+  assert.equal(WITHDRAW.done('your Advisor'),"Declined. Your Advisor is told you won't answer this.");
+  assert.equal(WITHDRAW.told('Sam'),"Sam is told you won't answer it.",'any other name as it is');
+  assert.equal(RESUMED_WORDS.done('your Advisor'),'Your Advisor finished it.','what happened next opens with it too');
+  // The thread under an opened card: the agent's lines and the box below them.
+  const e=fakeEl({innerHTML:'',contains:()=>true,querySelector:()=>null,addEventListener(){}}), ac=new AbortController();
+  const api=async(p)=>p.startsWith('/api/studio/agents/advisor-lead%40kernel/conversation')
+    ? {ok:true,canSend:true,messages:[{from:'me',text:'Which one?',about:{item:'k'}},{from:'agent',text:'The first.'}]}
+    : p==='/api/studio/agents'?null:body([card]);
+  await needs.main(e,{layer:'current',stream:'all',open:'k'},{api,href:()=>'/needs',badge(){},go(){},has:()=>true,lead:'operator-agent@kernel',
+    store:{get:(k,d=null)=>d,set(){}}},ac.signal);
+  for(let n=0;n<5;n++) await new Promise((res)=>setTimeout(res,0));
+  ac.abort();
+  assert.match(e.innerHTML,/<b>Your Advisor<\/b>/,'its answer is signed with its name, capitalised');
+  assert.match(e.innerHTML,/Your questions for your Advisor about this/);
+  assert.doesNotMatch(e.innerHTML,/advisor-lead|operator-agent/,'no kernel address in the thread either');
 });
 
 test('an ancestor that can\'t be read means no line, never a path with a silent gap',async()=>{

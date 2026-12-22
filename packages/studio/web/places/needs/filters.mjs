@@ -9,7 +9,7 @@ import { kernelRole } from "../agents/names.mjs";
 
 /** The words. */
 /** A name that starts a sentence ("your Operator decided" -> "Your Operator decided"); a name of its own is left as it is. @param {string} w */
-const capFirst = (w) => (typeof w === "string" && /^your /.test(w) ? `Y${w.slice(1)}` : w);
+export const capFirst = (w) => (typeof w === "string" && /^your /.test(w) ? `Y${w.slice(1)}` : w);
 export const NWORDS = {
   // Nobody chosen: everything that needs anyone on the team, each card for its person; picking a name puts theirs first.
   everyoneLine: "These need someone on your team. To see yours first, pick your name:",

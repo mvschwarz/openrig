@@ -23,7 +23,7 @@ import { addressAfter } from "../agents/address-view.mjs";   // the asker's netw
 import { icon } from "../../kit/icons.mjs";
 import { pairedMachines, hasPaired } from "../../shell/paired.mjs";
 import { seatWorkHref } from "../work/fleet.mjs";
-import { NWORDS, KINDS, kindOf, kindKey, isNew, passes, facets, sortItems, activeFilters, fewToFilter, findRef, searchHit, anyPriority, liveChips, rowWorthShowing, choseWords, sourceOf, doneAt, unseen, agentName, conversationAnsweredLine, needsPollMs, NEEDS_POLL_MS, NEEDS_IDLE_MS, NEEDS_IDLE_POLL_MS } from "./filters.mjs";
+import { capFirst, NWORDS, KINDS, kindOf, kindKey, isNew, passes, facets, sortItems, activeFilters, fewToFilter, findRef, searchHit, anyPriority, liveChips, rowWorthShowing, choseWords, sourceOf, doneAt, unseen, agentName, conversationAnsweredLine, needsPollMs, NEEDS_POLL_MS, NEEDS_IDLE_MS, NEEDS_IDLE_POLL_MS } from "./filters.mjs";
 export { kindOf };
 
 // How often an open Needs you reads again (filters.mjs, shared with an agent's page, whose asks follow the same clock).
@@ -324,8 +324,8 @@ export function pruneDrafts(now = Date.now()) {
 // <reason>' tells whoever asked, on any machine (Core sends it one reply row), and closes the ask, so the button says what it does. The
 // confirm line is inline; there's no Undo (Core can't reopen an answered ask). Save for later stays view-only.
 export const WITHDRAW = { tell: (/** @type {string} */ asker) => `Decline it. Say why; we'll tell ${asker}.`,
-  done: (/** @type {string} */ asker) => `Declined. ${asker} is told you won't answer this.`,
-  told: (/** @type {string} */ asker) => `${String(asker).replace(/^your /, "Your ")} is told you won't answer it.` };
+  done: (/** @type {string} */ asker) => `Declined. ${capFirst(asker)} is told you won't answer this.`,
+  told: (/** @type {string} */ asker) => `${capFirst(asker)} is told you won't answer it.` };
 /** The page's names (Live's one rule), kept by the last render for what's drawn outside its card loop (a decided card's note, a decline's
  *  note). @type {((a: string) => string) | null} */
 let pageNamed = null;
@@ -342,14 +342,14 @@ const updateButtons = (i, size) => html`<button class="btn ghost ${size}" type="
 /** After the answer: what the agent did with it (a mailed question's link opened later; the server's `resumed`), and the way to its
  *  conversation. The agent's own result is its words, said as its. */
 export const RESUMED_WORDS = {
-  working: (/** @type {string} */ agent) => `${agent} picked the work back up.`,
-  done: (/** @type {string} */ agent) => `${agent} finished it.`,
-  result: (/** @type {string} */ agent) => `${agent}'s result`,
+  working: (/** @type {string} */ agent) => `${capFirst(agent)} picked the work back up.`,
+  done: (/** @type {string} */ agent) => `${capFirst(agent)} finished it.`,
+  result: (/** @type {string} */ agent) => `${capFirst(agent)}'s result`,
   open: (/** @type {string} */ agent) => `Open ${agent}'s conversation →`,
 };
 export function resumedHtml(/** @type {any} */ i, /** @type {any} */ ctx, /** @type {any} */ named = pageNamed) {
   const x = i?.resumed; if (!x || typeof x !== "object") return nothing;
-  const agent = x.agent ? nameIn(x.agent, named, whoWords(x.agent)) : "The agent";
+  const agent = x.agent ? nameIn(x.agent, named, x.agent.kind === "agent" ? agentName(x.agent) : whoWords(x.agent)) : "The agent";
   const href = x.agent?.address && typeof ctx?.href === "function" ? ctx.href({ agent: x.agent.address }) : "";
   return html`<section aria-label="What happened next" data-resumed><p class="sub">${x.done ? RESUMED_WORDS.done(agent) : RESUMED_WORDS.working(agent)}${x.at ? ` · ${when(x.at)}` : ""}</p>${
     x.result ? html`<span class="lab">${RESUMED_WORDS.result(agent)}</span><div style="white-space:pre-wrap">${x.result}</div>` : nothing}${
@@ -396,21 +396,22 @@ export function threadOf(messages, item) {
 // small time); one text box at a time: the ask box shows after Ask, and once the owner answers it folds to "Ask a follow-up".
 const clock = (at) => { const d = new Date(at); return Number.isFinite(d.getTime()) ? d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : ""; };
 function threadHtml(i, th, o, ctx, draft, activity = null) {
+  const nm = agentName(o);   // the agent as people know it ("your Advisor"), never its address
   const row = (m) => (m.from === "me"
     ? html`<div class="tmsg me"><span class="tl">You${m.at ? ` · ${clock(m.at)}` : ""}</span><div class="tx">${m.text}</div></div>`
-    : html`<div class="tmsg"><span class="tl"><b>${o.name}</b>${m.at ? ` · ${clock(m.at)}` : ""}</span><div class="tx">${m.html ? (typeof m.html === "string" ? trusted(m.html) : m.html) : m.text}</div></div>`);
+    : html`<div class="tmsg"><span class="tl"><b>${capFirst(nm)}</b>${m.at ? ` · ${clock(m.at)}` : ""}</span><div class="tx">${m.html ? (typeof m.html === "string" ? trusted(m.html) : m.html) : m.text}</div></div>`);
   const msgs = th.msgs ?? null, last = msgs?.at(-1), waitingOn = last?.from === "me", answered = last?.from === "agent";
   const box = th.canSend !== false && (!answered || th.follow === true);
-  return html`<div class="thread" role="group" aria-label=${`Your questions for ${o.name} about this`}>${
-    th.why ? html`<p class="muted">${th.why}</p>` : msgs === null ? trusted(waiting(`Loading your conversation with ${o.name}…`)) : msgs.map(row)}${
+  return html`<div class="thread" role="group" aria-label=${`Your questions for ${nm} about this`}>${
+    th.why ? html`<p class="muted">${th.why}</p>` : msgs === null ? trusted(waiting(`Loading your conversation with ${nm}…`)) : msgs.map(row)}${
     // The question was delivered, then the agent stopped at a permission prompt,
     // before answering or after an interim line ("The files are under seats/ai-helper…"); the thread said "Waiting…" for ten minutes, or
     // showed the interim line as the answer. The roster Needs you already reads each poll says so (activity needs-input / working).
-    !th.status && (waitingOn || answered) && activity === "needs-input" ? html`<p class="warn" role="status">${o.name} is waiting on a choice in its terminal and can't carry on until you answer it there. Your question is still with it. <a class="lnk" href=${ctx.href({ agent: o.address, tab: "term" })}>Open its terminal →</a></p>`
-    : !th.status && answered && activity === "working" ? html`<p class="muted" role="status">${o.name} is still working on it…</p>`
+    !th.status && (waitingOn || answered) && activity === "needs-input" ? html`<p class="warn" role="status">${capFirst(nm)} is waiting on a choice in its terminal and can't carry on until you answer it there. Your question is still with it. <a class="lnk" href=${ctx.href({ agent: o.address, tab: "term" })}>Open its terminal →</a></p>`
+    : !th.status && answered && activity === "working" ? html`<p class="muted" role="status">${capFirst(nm)} is still working on it…</p>`
     : waitingOn && !th.status ? (th.idle ? html`<p class="muted" role="status">Still waiting. <button class="or-link" type="button" data-tcheck=${keyOf(i)}>Check again</button></p>`
-      : html`<p class="muted" role="status">Waiting for ${o.name} to answer…</p>`) : nothing}${
-    box ? html`<label class="own"><span class="vh">Your question for ${agentName(o)}</span><textarea rows="2" data-keep=${keyOf(i)} data-tq=${keyOf(i)} maxlength="3800" placeholder=${`Ask ${agentName(o)}…`} .value=${live(draft)}></textarea></label>` : nothing}<div class="row">${
+      : html`<p class="muted" role="status">Waiting for ${nm} to answer…</p>`) : nothing}${
+    box ? html`<label class="own"><span class="vh">Your question for ${nm}</span><textarea rows="2" data-keep=${keyOf(i)} data-tq=${keyOf(i)} maxlength="3800" placeholder=${`Ask ${nm}…`} .value=${live(draft)}></textarea></label>` : nothing}<div class="row">${
     box ? html`<button class="btn sec sm" type="button" data-tsend=${keyOf(i)} ?disabled=${th.pending === true}>${th.pending ? "Sending…" : "Ask"}</button>`
       : th.canSend !== false && answered ? html`<button class="or-link" type="button" data-tfollow=${keyOf(i)}>Ask a follow-up</button>` : nothing}${
       // Not while the agent is still working or at a terminal choice: the line above says so, and the thread keeps reading.
@@ -440,7 +441,7 @@ export const sessionWords = (s) => {
   return `${n} decision${n === 1 ? "" : "s"} · ${m} minute${m === 1 ? "" : "s"} · 0 waiting on you`;
 };
 function replyBox(i, from, answered, draft = "", asking = false, named = pageNamed) {
-  const agent = nameIn(from, named, from?.kind === "agent" ? from.name : whoWords(from));
+  const agent = nameIn(from, named, from?.kind === "agent" ? agentName(from) : whoWords(from));
   // A refused or unconfirmed send keeps the words in the editor. live(): a newer read never overwrites what
   // the person is typing (the input listener keeps the draft, so it matches the box).
   // Where Ask can't open a thread, the card's note is never called Ask: "Add a note to this request" / "Add note".
@@ -1788,9 +1789,9 @@ export default /** @satisfies {import("../../types").Place} */ ({
           { method: "POST", body: { text, about: { item: i.id, ref: i.reference?.ref ?? null, title: i.title ?? "" } } })).catch(() => ({ unknown: true }));
         // The agent page's outcomes (agents/index.mjs): unconfirmed, waiting on a choice in its terminal, refused, or sent.
         const out = s.unknown || (s.ok === false && (s.status === 0 || s.status >= 500)) || (s.ok !== false && typeof s.delivered !== "boolean")
-          ? { status: `Sent. ${o.name} hasn't confirmed it got your question yet.`, warn: false }
-          : s.ok === false && s.waiting ? { status: `Not sent. ${o.name} is waiting on a choice in its terminal. Answer it there, then ask again.`, warn: true, term: true }
-          : s.ok === false ? { status: `${o.name} couldn't take your question. ${s.why ? String(s.why).replace(/[.\s]+$/, "") + ". " : ""}Try again, or open the conversation.`, warn: true }
+          ? { status: `Sent. ${capFirst(agentName(o))} hasn't confirmed it got your question yet.`, warn: false }
+          : s.ok === false && s.waiting ? { status: `Not sent. ${capFirst(agentName(o))} is waiting on a choice in its terminal. Answer it there, then ask again.`, warn: true, term: true }
+          : s.ok === false ? { status: `${capFirst(agentName(o))} couldn't take your question. ${s.why ? String(s.why).replace(/[.\s]+$/, "") + ". " : ""}Try again, or open the conversation.`, warn: true }
           : { status: null, warn: false, sent: true };
         if (out.sent && String(notes.get(`tdraft:${id}`) ?? "").trim() === text) notes.set(`tdraft:${id}`, "");
         notes.set(k, { ...notes.get(k), pending: false, status: out.status, warn: out.warn, term: out.term === true, ...(out.sent ? { follow: false } : {}) });
@@ -1888,8 +1889,8 @@ async function repliesMain(el, ctx, signal) {
   const d = await ctx.api("/api/places/needs/sent"); if (signal.aborted) return;
   if (d?.ok === false || !d?.known) { render(html`<div class="pad"><h2 class="t">Your replies</h2><p class="muted">${d?.why ?? "Your replies couldn't be read right now."}</p></div>`, root); return; }
   const repliesNamed = namesFor((d.items ?? []).map((/** @type {any} */ x) => x?.by?.who));
-  const who = (b) => nameIn(b?.who, repliesNamed, b?.who?.kind === "agent" ? b.who.name : whoWords(b?.who));
-  const state = (x) => x.status === "answered" ? html`<span class="sub">${`${who(x.by)} answered · ${when(x.by.at)}`}</span><span class="sub">${x.answer ?? ""}</span>`
+  const who = (b) => nameIn(b?.who, repliesNamed, b?.who?.kind === "agent" ? agentName(b.who) : whoWords(b?.who));
+  const state = (x) => x.status === "answered" ? html`<span class="sub">${`${capFirst(who(x.by))} answered · ${when(x.by.at)}`}</span><span class="sub">${x.answer ?? ""}</span>`
     : x.status === "picked-up" ? html`<span class="sub">${`Picked up by ${who(x.by)} · ${when(x.by.at)}`}</span>` : html`<span class="sub">${`Sent · ${when(x.at)}`}</span>`;
   render(html`<div class="pad"><h2 class="t">Your replies</h2>${d.items.length ? html`<div class="feed">${keyed(d.items, (x) => x.id, (x) => html`<article class="ask-card"><div class="hd"><div style="min-width:0"><b class="ttl">${x.machine ? html`${x.title ?? "(no summary)"} <span class="sub" style="display:inline">· on ${x.machineName ?? x.machine}</span>` : html`<a class="lnk" href=${ctx.href({ work: { item: x.id } })}>${x.title ?? "(no summary)"}</a>`}</b><span class="prevw">${x.preview ?? ""}</span>${state(x)}</div></div></article>`)}</div>`
     : html`<p class="muted">Nothing sent from here in the last 14 days.</p>`}</div>`, root);

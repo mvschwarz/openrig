@@ -60,7 +60,7 @@ test('a lost note acknowledgement is uncertain; a definite refusal still permits
 
 test('the page: the words, and Ask opens the reply box where conversations aren\'t set up',()=>{
   const src=fs.readFileSync(new URL('../web/places/needs/index.mjs',import.meta.url),'utf8');
-  for(const w of ['Sending…','"Sent"} · ${when(n.at)}','Not confirmed. Check this card before sending again.',"Didn't send: ",'>Retry<','Your replies','Add a note for ${agent}…','Reply to ${agent}…','"Your reply"','"Add a note to this request"','"Add note"','`Picked up by ${who(x.by)} · ${when(x.by.at)}`','`${who(x.by)} answered · ${when(x.by.at)}`','data-focusreply'])
+  for(const w of ['Sending…','"Sent"} · ${when(n.at)}','Not confirmed. Check this card before sending again.',"Didn't send: ",'>Retry<','Your replies','Add a note for ${agent}…','Reply to ${agent}…','"Your reply"','"Add a note to this request"','"Add note"','`Picked up by ${who(x.by)} · ${when(x.by.at)}`','`${capFirst(who(x.by))} answered · ${when(x.by.at)}`','data-focusreply'])
     assert.ok(src.includes(w),w);
   assert.ok(!src.includes('Seen by'),'never Seen');
 });
