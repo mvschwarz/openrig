@@ -13,6 +13,12 @@ export const LWORDS = Object.freeze({
   reading: (/** @type {number} */ read, /** @type {number} */ total) => `Your Operator is reading your sessions: ${read} of ${total} so far. New items appear here as it goes.`,
   starting: "Your Operator is starting. Your first missions appear here in a minute.",
   soon: "Your first missions appear here in a minute.",
+  // Once the first pass has read everything: what it read from this computer. A zero part is left out.
+  fromComputer: (/** @type {number} */ claude, /** @type {number} */ codex) => {
+    const part = (/** @type {number} */ n, /** @type {string} */ app) => (n > 0 ? `${n} ${app}` : "");
+    const parts = [part(claude, "Claude Code"), part(codex, "Codex")].filter(Boolean);
+    return parts.length ? `From this computer: ${parts.join(" and ")} session${claude + codex === 1 ? "" : "s"}` : "";
+  },
   none: "No missions yet. New ones appear here as your Operator files them.",
   empty: "Nothing filed here yet.",
   work: "The work",
@@ -64,6 +70,15 @@ export function progressWords(status, { firstLook = true } = {}) {
   if (status?.reading && Number.isFinite(status.read) && Number.isFinite(status.total)) return LWORDS.reading(status.read, status.total);
   return "";
 }
+/** After the first pass (nothing left to read): what it read from this computer, from SOURCES.md's per-app line, or "".
+ *  @param {any} status SOURCES.md's (server sourcesStatus) */
+export function fromWords(status) {
+  if (!status || status.notStarted || status.reading !== false || !status.apps) return "";
+  return LWORDS.fromComputer(Number(status.apps.claude) || 0, Number(status.apps.codex) || 0);
+}
+/** The library home's line once the first pass is done. @param {any} status */
+export const fromTpl = (/** @type {any} */ status) => { const w = fromWords(status);
+  return w ? html`<p class="lib-progress lib-from" data-first-pass>${w}</p>` : nothing; };
 /** The offer to add Claude chats, quietly, under the progress line (or where it would be): only with a project, and only while the
  *  server says this machine has no network connection. @param {any} lib the page's library @param {boolean} hasProject */
 export const chatsTpl = (lib, hasProject) => (hasProject && lib?.offerChats === true ? html`<p class="lib-offer" data-chats-offer>${LWORDS.chats}</p>` : nothing);
@@ -257,7 +272,7 @@ export function libraryHome(el, r, d, plan, ctx, draw) {
     m.intent ? html`<span class="sub">${m.intent}</span>` : nothing}<span class="sub">${countsWords(m.slices) || LWORDS.empty}</span></a>`;
   // The library's own page carries no kind label, only its name; before any project exists its title is "Missions".
   draw(el, html`<div class="v2-page wk-page lib-page"><div class="v2-headtext"><h1 class="v2-title">${ms.length ? plan.title || r.project : LWORDS.home}</h1></div>${teachMissions(TEACH_LIBRARY)}${
-    ms.length ? html`${progressTpl(status)}${chatsTpl(plan.library, true)}<div class="relcards">${ms.map(card)}</div>` : firstLookTpl(status)}${workTpl(d?.items, ctx)}</div>`);
+    ms.length ? html`${progressTpl(status)}${fromTpl(status)}${chatsTpl(plan.library, true)}<div class="relcards">${ms.map(card)}</div>` : firstLookTpl(status)}${workTpl(d?.items, ctx)}</div>`);
 }
 
 /** A project (a library mission): its threads, each with its rows. @param {any} el @param {any} r @param {any} d @param {any} plan @param {any} ctx @param {(el: any, t: any) => void} draw */
