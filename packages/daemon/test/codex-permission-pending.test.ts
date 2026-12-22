@@ -613,6 +613,23 @@ describe("real Codex permission hook chain", () => {
     expect(ladder.permission()).toBe("blocked");
   });
 
+  // review R4-F1: a rival turn at the same millisecond can't be shown earlier, so the request isn't answered.
+  it("#896: another turn's start and request at the same time as the request leave it unanswered; strictly earlier ones don't", async () => {
+    for (const rivalAt of [1_000, 999]) {
+      const fixture = setup("external_cli", "gen-1");
+      await fixture.hook("UserPromptSubmit", "turn-a");
+      fixture.advance(1_000);
+      await fixture.hook("PermissionRequest", "turn-a", CURL);
+      fixture.advance(rivalAt);
+      await fixture.hook("UserPromptSubmit", "turn-b");
+      await fixture.hook("PermissionRequest", "turn-b", "curl -sS https://example.org");
+      fixture.advance(2_000);
+      await fixture.hook("PostToolUse", "turn-a", CURL);
+      if (rivalAt === 1_000) expect([rivalAt, fixture.responses.at(-1)]).toEqual([rivalAt, IGNORED]);
+      else expect(fixture.responses.at(-1)).toMatchObject({ activity: { reason: "permission_request_answered" } });
+    }
+  });
+
   it("#896: older records arriving late, however many, don't stop a request's own answer", async () => {
     const fixture = setup("external_cli", "gen-1");
     fixture.advance(100);

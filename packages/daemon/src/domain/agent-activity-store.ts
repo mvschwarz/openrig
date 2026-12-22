@@ -386,7 +386,10 @@ export class AgentActivityStore {
     if (requests.some(hook => !hook.toolCallFingerprint
       || (hook.toolCallFingerprint !== post.fingerprint
         && count("PostToolUse", hook.toolCallFingerprint) < count("PermissionRequest", hook.toolCallFingerprint)))) return false;
-    return !hooks.some(hook => !ofTurn(hook) && hookPrecedes(request, hook));
+    // Anything else read must be demonstrably earlier than the request. An equal time with no sequence to order the two
+    // (Codex's relay sends milliseconds and no sequence) can't be, so it answers nothing. The turn's own start isn't a rival.
+    return !hooks.some(hook => !ofTurn(hook) && !(hook.rawEvent === "UserPromptSubmit" && hook.turnId === post.turnId)
+      && !hookPrecedes(hook, request));
   }
 
   /** Observation-only ingress. The receipt and dedup decision share the existing event transaction;
