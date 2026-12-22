@@ -272,7 +272,7 @@ async function itemPage(el, id, ctx, signal) {
   ]}</div>`); };
   paint();
   // The item opens before the chain walk finishes: the walk's reads have timeouts and later hops wait on earlier ones.
-  ctx.api(`/api/places/work/item/${encodeURIComponent(id)}`).then((t) => { if (!signal.aborted) paint(t); }).catch(() => { if (!signal.aborted) paint(null); });
+  ctx.api(`/api/places/work/item/${encodeURIComponent(id)}`).then((t) => { if (!signal.aborted) paint(t.ok === false ? null : t); }).catch(() => { if (!signal.aborted) paint(null); });
   followItem(id, i, ctx, signal, () => ctx.go(location.pathname + location.search, { replace: true }), { busy: () => busyTyping(el, globalThis.document?.activeElement), roster });
   if (globalThis.document?.createElement && typeof el.addEventListener === "function") { const off = installCopy(el); signal.addEventListener?.("abort", off, { once: true }); }
   el.addEventListener("click", (e) => {
