@@ -280,7 +280,7 @@ describe("the documented agy example runner", () => {
     const seat = start({ url: "http://127.0.0.1:1" }, { env: { RUNNER_PERMISSION_POLICY: selected } });
     await waitFor(seat.launch, "launch"); seat.type("POLICY");
     expect((await policyAnswer(seat)).result).toEqual({ outcome: { outcome: "selected", optionId: "reject" } });
-    expect(seat.out()).toContain("couldn't be reached");
+    await waitFor(() => seat.out().includes("couldn't be reached"), "the unreachable endpoint line");
   });
 
   it("does not grant an input changed while the server was deciding", async () => {
@@ -396,7 +396,7 @@ describe("the documented agy example runner", () => {
     expect((await policyAnswer(seat)).result).toEqual({ outcome: { outcome: "selected", optionId: "reject" } });
     await waitFor(() => openrig.withdraws.length, "withdrawal of the unanswered ask");
     expect(openrig.withdraws).toEqual([{ askId: "ask-old-daemon", body: { reason: "turn_ended" } }]);
-    expect(seat.out()).toContain("closure of routed approval work is unconfirmed");
+    await waitFor(() => seat.out().includes("closure of routed approval work is unconfirmed"), "the unconfirmed closure line");
   });
 
   it.each([false, true])("uses the offered once refusal and daemon reason through real routes (blanket deny: %s)", async (deny) => {
@@ -405,7 +405,7 @@ describe("the documented agy example runner", () => {
       FAKE_UPDATE: JSON.stringify({ rawInput: { command: "printf refused", cwd: "/fixture" } }) } });
     await waitFor(seat.launch, "launch"); seat.type("POLICY");
     expect((await policyAnswer(seat)).result).toEqual({ outcome: deny ? { outcome: "cancelled" } : { outcome: "selected", optionId: "reject" } });
-    expect(seat.out()).toContain(deny ? "operator chose to refuse" : "No runner permission policy allow rule matches this complete input.");
+    await waitFor(() => seat.out().includes(deny ? "operator chose to refuse" : "No runner permission policy allow rule matches this complete input."), "the refusal reason");
     expect(openrig.queue.list({ limit: 100 })).toHaveLength(0);
     await waitFor(() => events(openrig.hooks).includes("Notification/permission_prompt"), "held refusal");
   });
@@ -415,7 +415,7 @@ describe("the documented agy example runner", () => {
     const seat = start(openrig, { env: { ...openrig.env, RUNNER_PERMISSION_POLICY: selected } });
     await waitFor(seat.launch, "launch"); seat.type("POLICY");
     expect((await policyAnswer(seat)).result).toEqual({ outcome: { outcome: "selected", optionId: "reject" } });
-    expect(seat.out()).toContain("the routed approval work was closed");
+    await waitFor(() => seat.out().includes("the routed approval work was closed"), "the closing line");
     const rows = openrig.queue.list({ limit: 100 });
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ state: "canceled" });
