@@ -487,6 +487,19 @@ describe("PiRuntimeAdapter.launchHarness", () => {
     // The pane the launch was typed into.
     expect(capturePaneContent).toHaveBeenCalledWith("%4", 40);
   });
+
+  it("#5222: a credential the pane printed is masked in that error, and the failure still shows", async () => {
+    // Built at run time, so no credential-shaped literal sits in the source.
+    const token = ["ghp", "A".repeat(36)].join("_");
+    const fs = memFs();
+    const capturePaneContent = vi.fn(async () => `export GITHUB_TOKEN=${token}\nenv: 'node': No such file or directory\n$ \n`);
+    const adapter = adapterWith(fs, mockTmux({ sendShellCommand: vi.fn(async () => ({ ok: true as const })), capturePaneContent }));
+    const result = await adapter.launchHarness({ tmuxSession: SESSION, tmuxPane: "%4", cwd: "/work" } as never, { name: SESSION });
+    expect(result).toEqual({ ok: false, recovery: "attention_required",
+      error: "pi launch: timed out waiting for the runner to report ready. "
+        + `The pane's last lines: "export GITHUB_TOKEN=[REDACTED]" / "env: 'node': No such file or directory" / "$".` });
+    expect(JSON.stringify(result)).not.toContain(token);
+  });
 });
 
 describe("PiRuntimeAdapter.checkReady / readSessionFile", () => {

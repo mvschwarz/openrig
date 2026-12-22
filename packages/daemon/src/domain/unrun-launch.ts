@@ -1,4 +1,5 @@
 import type { TmuxAdapter } from "../adapters/tmux.js";
+import { redactTranscriptContent } from "./transcript-redaction.js";
 
 /** How many of the pane's last non-blank lines a failed launch quotes, and how much of each line. */
 const TAIL_LINES = 5;
@@ -36,7 +37,9 @@ export async function describePaneTail(
   // nothing still captures, as blank lines.
   let screen: string | null = null;
   try { screen = (await tmux.capturePaneContent?.(target, 40)) ?? null; } catch { screen = null; }
-  const lines = (screen ?? "").split("\n").map((line) => line.trimEnd()).filter((line) => line.trim().length > 0)
+  // The quoted lines go into a launch error that is kept and shown, so a credential the pane printed (a shell startup
+  // file that echoes a token, say) is masked first, by the same rule transcripts use, before lines are cut.
+  const lines = redactTranscriptContent(screen ?? "").split("\n").map((line) => line.trimEnd()).filter((line) => line.trim().length > 0)
     .slice(-TAIL_LINES).map((line) => line.length > LINE_CHARS ? `${line.slice(0, LINE_CHARS)}…` : line);
   return screen === null
     ? "The pane's screen couldn't be read (the pane or its shell may have exited)."
