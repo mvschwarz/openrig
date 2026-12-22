@@ -512,3 +512,28 @@ describe("exec run events: the first run.outcome ends the run, in a batch too", 
     expect(await (await f.post("run-a", { qitemId: "qitem-a", events: [update(3)] })).json()).toMatchObject({ code: "run_ended" });
   });
 });
+
+describe("exec run events: a lost range is what isn't already kept", () => {
+  const gaps = (f: ReturnType<typeof fixture>) => f.db.prepare("SELECT from_seq, to_seq, reason FROM exec_run_gaps WHERE run_id = 'run-a' ORDER BY from_seq").all();
+
+  it("never reports a stored event as lost, so trimming it later still works", async () => {
+    const f = fixture({ maxEvents: 3 }); await f.claimed("qitem-a");
+    await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started"), update(2), state(3, "running")] });
+    // The reporter dropped 2 while it was in flight, then reported it lost; the daemon already has it.
+    expect((await f.post("run-a", { qitemId: "qitem-a", events: [], lost: [{ fromSeq: 2, toSeq: 2 }] })).status).toBe(200);
+    expect(gaps(f)).toEqual([]);
+    // Over the bound, 2 is trimmed: one trimmed gap, and the batch is taken.
+    expect((await f.post("run-a", { qitemId: "qitem-a", events: [update(4)] })).status).toBe(200);
+    expect(gaps(f)).toEqual([{ from_seq: 2, to_seq: 2, reason: "trimmed" }]);
+  });
+
+  it("records what a retry's longer range adds past what's kept", async () => {
+    const f = fixture(); await f.claimed("qitem-a");
+    await f.post("run-a", { qitemId: "qitem-a", events: [update(4), update(5), update(6)], lost: [{ fromSeq: 1, toSeq: 3 }] });
+    // The acknowledgement was lost; meanwhile 7 and 8 overflowed, so the retry's range grew to 1-8.
+    await f.post("run-a", { qitemId: "qitem-a", events: [update(9)], lost: [{ fromSeq: 1, toSeq: 8 }] });
+    expect(gaps(f)).toEqual([{ from_seq: 1, to_seq: 3, reason: "not-received" }, { from_seq: 7, to_seq: 8, reason: "not-received" }]);
+    const replayed = await frames(await f.get("run-a"), 10, 1500);
+    expect(replayed.map((e) => e.event === "gap" ? `gap ${e.data.fromSeq}-${e.data.toSeq}` : e.id)).toEqual(["gap 1-3", "4", "5", "6", "gap 7-8", "9"]);
+  });
+});

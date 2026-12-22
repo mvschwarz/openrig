@@ -223,10 +223,22 @@ export class ExecRunEvents {
           added.push({ kind: "event", event: { runId, qitemId: batch.qitemId, seq: event.seq, type: event.type, at, data: JSON.parse(dataJson), ...(truncated ? { truncated: true as const } : {}) } });
         }
       }
+      // A lost range is only what isn't already kept: a stored event (one the reporter dropped while it was in flight)
+      // or a recorded gap is never reported again, and a retry's longer range adds what lies past them.
+      const storedIn = this.db.prepare("SELECT seq AS from_seq, seq AS to_seq FROM exec_run_events WHERE run_id = ? AND seq BETWEEN ? AND ?");
+      const gapsIn = this.db.prepare("SELECT from_seq, to_seq FROM exec_run_gaps WHERE run_id = ? AND to_seq >= ? AND from_seq <= ?");
       for (const range of batch.lost ?? []) {
-        if (this.db.prepare("INSERT OR IGNORE INTO exec_run_gaps (run_id, from_seq, to_seq, reason) VALUES (?, ?, ?, 'not-received')")
-          .run(runId, range.fromSeq, range.toSeq).changes > 0) {
-          added.push({ kind: "gap", gap: { runId, fromSeq: range.fromSeq, toSeq: range.toSeq, reason: "not-received" } });
+        const kept = [...storedIn.all(runId, range.fromSeq, range.toSeq), ...gapsIn.all(runId, range.fromSeq, range.toSeq)] as Array<{ from_seq: number; to_seq: number }>;
+        let next = range.fromSeq;
+        const missing: Array<{ fromSeq: number; toSeq: number }> = [];
+        for (const k of kept.sort((a, b) => a.from_seq - b.from_seq)) {
+          if (k.from_seq > next) missing.push({ fromSeq: next, toSeq: Math.min(k.from_seq - 1, range.toSeq) });
+          next = Math.max(next, k.to_seq + 1);
+        }
+        if (next <= range.toSeq) missing.push({ fromSeq: next, toSeq: range.toSeq });
+        for (const m of missing) {
+          this.db.prepare("INSERT INTO exec_run_gaps (run_id, from_seq, to_seq, reason) VALUES (?, ?, ?, 'not-received')").run(runId, m.fromSeq, m.toSeq);
+          added.push({ kind: "gap", gap: { runId, fromSeq: m.fromSeq, toSeq: m.toSeq, reason: "not-received" } });
         }
       }
       const highest = Math.max(0, ...batch.events.map((e) => e.seq), ...(batch.lost ?? []).map((r) => r.toSeq));
@@ -237,8 +249,9 @@ export class ExecRunEvents {
     });
     const trimmed = store();
     // What was trimmed in the same batch is sent as its gap, never as events.
-    const trimmedSeqs = new Set(trimmed.flatMap((gap) => Array.from({ length: gap.toSeq - gap.fromSeq + 1 }, (_, i) => gap.fromSeq + i)));
-    const sent = [...added.filter((i) => i.kind !== "event" || !trimmedSeqs.has(i.event.seq)), ...trimmed.map((gap) => ({ kind: "gap" as const, gap }))]
+    // Checked against the gaps' intervals: a trimmed gap can span the run's whole history.
+    const wasTrimmed = (seq: number) => trimmed.some((gap) => seq >= gap.fromSeq && seq <= gap.toSeq);
+    const sent = [...added.filter((i) => i.kind !== "event" || !wasTrimmed(i.event.seq)), ...trimmed.map((gap) => ({ kind: "gap" as const, gap }))]
       .sort((a, b) => itemSeq(a) - itemSeq(b));
     for (const item of sent) live.emit(`item:${runId}`, item);
     const run = this.run(runId)!;
