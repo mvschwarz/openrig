@@ -415,7 +415,9 @@ Neither is a Google-supported integration.
 - **Request the model.** After opening or resuming a conversation, `--model` requests `session/set_model`. The ready line
   distinguishes conversation readiness from model confirmation. It reports an effective model only from a provider
   response, otherwise unknown; accepting the setter without reporting the model does not confirm the requested id.
-  A rejected selection reports that the requested model could not be applied or confirmed. The launch record still
+  A rejected selection, or no answer within the example's five-second model-selection deadline, reports that the requested
+  model could not be applied or confirmed. Late setter replies are ignored; with MCP selected, raw error diagnostics are withheld.
+  The launch record still
   identifies the same conversation, and `OPENRIG_FIRST_INPUT` can still be submitted with an unconfirmed model.
   This reporting does not enforce strict model fidelity. With no explicit selection, the runner uses the model report
   from opening or resuming the conversation, if present.

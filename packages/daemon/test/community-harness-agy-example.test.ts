@@ -38,8 +38,12 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   switch (message.method) {
     case "initialize": return reply({ protocolVersion: 1, agentCapabilities: JSON.parse(process.env.FAKE_CAPS ?? "{}"), agentInfo: { name: "agy" } });
     case "session/new": if (process.env.FAKE_ECHO_MCP_FAIL) { process.stderr.write(JSON.stringify(message.params)); return fail(-32603, JSON.stringify(message.params)); } session = "sess-new-1"; return reply({ sessionId: session, ...JSON.parse(process.env.FAKE_SESSION_RESULT ?? '{"models":{"currentModelId":"gemini-3.1-pro-low"}}') });
-    case "session/set_model": return process.env.FAKE_REJECT_MODEL ? fail(-32602, "model unavailable")
-      : reply(JSON.parse(process.env.FAKE_SET_MODEL_RESULT ?? JSON.stringify({ models: { currentModelId: message.params.modelId } })));
+    case "session/set_model": {
+      if (process.env.FAKE_SILENT_MODEL) return;
+      const answer = () => reply(JSON.parse(process.env.FAKE_SET_MODEL_RESULT ?? JSON.stringify({ models: { currentModelId: message.params.modelId } })));
+      if (process.env.FAKE_MODEL_DELAY_MS) return setTimeout(() => { answer(); log({ lateModelReply: true }); }, Number(process.env.FAKE_MODEL_DELAY_MS));
+      return process.env.FAKE_REJECT_MODEL ? fail(-32602, "model unavailable") : answer();
+    }
     // agy 1.5.13: session/resume of an unknown id fails; session/load of one succeeds silently.
     case "session/resume": if (!process.env.FAKE_RESUME_OK) return fail(-32603, "Failed to read session");
       session = message.params.sessionId; return reply(JSON.parse(process.env.FAKE_SESSION_RESULT ?? '{"models":{"currentModelId":"gemini-3.1-pro-low"}}'));
@@ -174,6 +178,7 @@ describe("the documented agy example runner", () => {
       const ready = seat.out().split("\n").find(line => line.includes("[openrig-agy] ready"));
       expect(ready).toContain("requested model gemini-4-neon-high: not applied or confirmed");
       expect(ready).toContain("effective model unknown");
+      expect(seat.out()).toContain("model unavailable");
       expect(seat.out()).not.toContain("agy's own default stays");
       expect(openrig.hooks.filter(hook => hook.body.observations)).toEqual([]);
     });
@@ -189,6 +194,40 @@ describe("the documented agy example runner", () => {
       expect(requests(seat.log(), "session/set_model")).toHaveLength(0);
       expect(requests(seat.log(), "session/new")).toHaveLength(resumed ? 0 : 1);
       expect(seat.launch()).toMatchObject({ nativeRef: resumed ? "kept-conversation" : "sess-new-1" });
+    });
+
+    it.each([false, true])("keeps conversation readiness and startup input when the model setter stays silent (resume=%s)", async resumed => {
+      const openrig = await fakeOpenRig();
+      const inputRoot = mkdtempSync(join(tmpdir(), "agy-model-silent-"));
+      cleanups.push(() => rmSync(inputRoot, { recursive: true, force: true }));
+      const input = join(inputRoot, "first-input.txt");
+      writeFileSync(input, "Read the startup instructions.");
+      const seat = start(openrig, { env: { ...(resumed ? resume : {}), FAKE_SILENT_MODEL: "1",
+        OPENRIG_RUN_ID: "run-1", OPENRIG_FIRST_INPUT: input } });
+      await waitFor(() => seat.out().includes("ready"), "ready after silent model setter", 7_000);
+      const id = resumed ? "kept-conversation" : "sess-new-1";
+      const prompt = await waitFor(() => requests(seat.log(), "session/prompt")[0], "startup after model deadline");
+      expect(prompt.params).toMatchObject({ sessionId: id, prompt: [{ type: "text", text: "Read the startup instructions." }] });
+      expect(seat.launch()).toMatchObject({ nativeRef: id });
+      expect(requests(seat.log(), "session/new")).toHaveLength(resumed ? 0 : 1);
+      expect(requests(seat.log(), "session/resume")).toHaveLength(resumed ? 1 : 0);
+      expect(seat.out()).toContain("requested model gemini-4-neon-high: not applied or confirmed");
+      expect(seat.out()).toContain("effective model unknown");
+      expect(openrig.hooks.filter(hook => hook.body.observations)).toEqual([]);
+    });
+
+    it("ignores a late model setter reply after continuing startup", async () => {
+      const openrig = await fakeOpenRig();
+      const seat = start(openrig, { env: { FAKE_MODEL_DELAY_MS: "5500", OPENRIG_RUN_ID: "run-1" } });
+      await waitFor(() => seat.out().includes("ready"), "ready before late setter", 7_000);
+      expect(seat.log().some(entry => entry.lateModelReply)).toBe(false);
+      await waitFor(() => seat.log().some(entry => entry.lateModelReply), "late setter response");
+      seat.type("continue after late model reply");
+      await waitFor(() => requests(seat.log(), "session/prompt")[0], "prompt after late reply");
+      expect(seat.launch()).toMatchObject({ nativeRef: "sess-new-1" });
+      expect(requests(seat.log(), "session/new")).toHaveLength(1);
+      expect(seat.out()).toContain("effective model unknown");
+      expect(openrig.hooks.filter(hook => hook.body.observations)).toEqual([]);
     });
 
     it.each([{}, { models: { currentModelId: 42 } }])("keeps an accepted selection unconfirmed without a valid provider report: %j", async response => {
@@ -223,6 +262,8 @@ describe("the documented agy example runner", () => {
       expect(seat.launch()).toMatchObject({ nativeRef: resumed ? "kept-conversation" : "sess-new-1" });
       expect(seat.out()).toContain('MCP sent: ["local"]');
       expect(seat.out()).toContain("effective model unknown");
+      expect(seat.out()).toContain("MCP session diagnostics withheld");
+      expect(seat.out()).not.toContain("model unavailable");
       expect(openrig.hooks.filter(hook => hook.body.observations)).toEqual([]);
     });
   });

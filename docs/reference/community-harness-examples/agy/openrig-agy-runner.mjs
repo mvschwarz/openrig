@@ -28,6 +28,7 @@ const WORK_LIVENESS_SECONDS = 30;
 const WORK_BEAT_MS = 10_000;
 const ACTIVE_EVERY_MS = 15_000;
 const POST_TIMEOUT_MS = 2_000;
+const MODEL_SELECTION_TIMEOUT_MS = 5_000;
 const WAIT_SECONDS = 25;
 const READ_TRIES = 3; // reads in a row that get no answer before the runner permits
 // Refusals that say the request certainly isn't the seat's current occupant's live one: cancel it, and hold nothing.
@@ -129,9 +130,17 @@ class AgentPeer {
     });
   }
 
-  request(method, params) {
+  request(method, params, timeoutMs) {
     const id = this.#next++;
-    return new Promise((resolve, reject) => { this.#waiting.set(id, { resolve, reject }); this.#write({ id, method, params }); });
+    let timer;
+    return new Promise((resolve, reject) => {
+      this.#waiting.set(id, { resolve, reject });
+      if (timeoutMs !== undefined) timer = setTimeout(() => {
+        this.#waiting.delete(id);
+        reject(new Error(`${method} did not answer within ${timeoutMs} ms`));
+      }, timeoutMs);
+      this.#write({ id, method, params });
+    }).finally(() => clearTimeout(timer));
   }
 
   notify(method, params) { this.#write({ method, params }); }
@@ -770,11 +779,11 @@ async function main() {
   if (requestedModel) {
     state.model = null;
     try {
-      state.model = reportedModel(await peer.request("session/set_model", { sessionId: state.sessionId, modelId: requestedModel }));
+      state.model = reportedModel(await peer.request("session/set_model", { sessionId: state.sessionId, modelId: requestedModel }, MODEL_SELECTION_TIMEOUT_MS));
       modelSelection = state.model === requestedModel ? "confirmed" : "accepted, not confirmed";
     } catch (error) {
       modelSelection = "not applied or confirmed";
-      say(`[openrig-agy] couldn't apply or confirm requested model ${requestedModel} (${error.message}); effective model unknown`);
+      say(`[openrig-agy] couldn't apply or confirm requested model ${requestedModel} (${mcpSelected ? MCP_DIAGNOSTICS : error.message}); effective model unknown`);
     }
   }
   writeLaunchRecord({ nativeRef: state.sessionId, producer });
