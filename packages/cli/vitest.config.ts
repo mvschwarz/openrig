@@ -1,6 +1,12 @@
 import { defineConfig } from "vitest/config";
+import { fileURLToPath } from "node:url";
 
 export default defineConfig({
+  resolve: {
+    alias: {
+      "@openrig/daemon/snapshot-diff": fileURLToPath(new URL("../daemon/src/snapshot-diff.ts", import.meta.url)),
+    },
+  },
   test: {
     // Vitest 5 defaults clearMocks to true. Keep Vitest 4's behavior: mock-call history made at module scope, in a
     // setup file or in a beforeAll survives into each test, so a "never called" assertion still sees those calls.

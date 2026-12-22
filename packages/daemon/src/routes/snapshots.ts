@@ -7,6 +7,8 @@ import type { SessionRegistry } from "../domain/session-registry.js";
 import type { ResumeMetadataRefresher } from "../domain/resume-metadata-refresher.js";
 import type { RigRepository } from "../domain/rig-repository.js";
 import { deriveRestoreAttemptReceipt } from "../domain/restore-attempt-receipt.js";
+import { PodRepository } from "../domain/pod-repository.js";
+import { compareLiveSnapshot } from "../domain/live-snapshot-diff.js";
 
 export const snapshotsRoutes = new Hono();
 export const restoreRoutes = new Hono();
@@ -110,6 +112,30 @@ snapshotsRoutes.get("/:id", (c) => {
   }
 
   return c.json(snapshot);
+});
+
+// GET /api/rigs/:rigId/snapshots/:id/live-diff — return a redacted comparison.
+snapshotsRoutes.get("/:id/live-diff", (c) => {
+  const rigId = c.req.param("rigId")!;
+  const snapshotId = c.req.param("id")!;
+  const { rigRepo, snapshotRepo } = getDeps(c);
+  const result = rigRepo.db.transaction(() => {
+    const rig = rigRepo.getRig(rigId);
+    if (!rig) return { status: 404, report: { error: "Rig not found" } } as const;
+    const selected = snapshotRepo.selectRestoreUsable(rigId, snapshotId);
+    if (!selected.ok) {
+      return selected.code === "snapshot_unusable"
+        ? { status: 409, report: { error: "Snapshot is not structurally restore-usable" } } as const
+        : { status: 404, report: { error: "Snapshot not found in the selected rig" } } as const;
+    }
+    const pods = new PodRepository(rigRepo.db).getPodsForRig(rigId);
+    try {
+      return { status: 200, report: compareLiveSnapshot(rig, pods, selected.snapshot) } as const;
+    } catch {
+      return { status: 409, report: { error: "Invalid topology data" } } as const;
+    }
+  })();
+  return c.json(result.report, result.status);
 });
 
 // POST /api/rigs/:rigId/restore/:snapshotId
