@@ -1,6 +1,6 @@
 // authLogin: sign in to Codex in a fresh attempt home inside the target home, then import only that attempt's login into
 // the named profile. Every case runs a fake `codex` on PATH in a temp target home; the real codex never runs.
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -279,6 +279,28 @@ describe("authLogin", () => {
     expect(seen[0]).toHaveLength(1);
     expect(seen[0]![0]).toMatch(/^\d+-[0-9a-f]{8}$/);
     expect(fs.readFileSync(path.join(fakeDir, "home"), "utf8").trim()).toBe(path.join(loginDir(), seen[0]![0]!));
+  });
+
+  it("a login that starts while another is still making its attempt home leaves that home alone, and both finish", async () => {
+    // Another run's reconcile is set off at the moment this one writes its attempt record: authLogin reconciles
+    // synchronously before its first await, so it runs exactly then.
+    const write = fs.writeFileSync;
+    let other: ReturnType<typeof run> | undefined;
+    const spy = vi.spyOn(fs, "writeFileSync").mockImplementation(((file: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+      if (other === undefined && typeof file === "string" && file.endsWith("attempt.json.tmp")) other = run("fail", {}, "other");
+      return (write as (...a: unknown[]) => void)(file, ...rest);
+    }) as typeof fs.writeFileSync);
+    try {
+      const first = await run("save");
+      expect(other).toBeDefined();
+      const second = await other!;
+      expect(first.result).toMatchObject({ outcome: "saved", name: "work" });
+      expect(fs.existsSync(profile())).toBe(true);
+      expect(second.result.outcome).toBe("failed");
+      expect(second.result.earlierAttempts).toBeUndefined();
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
 
