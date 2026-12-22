@@ -344,12 +344,13 @@ export class AgentActivityStore {
     return { ok: true, activity, event };
   }
 
-  /** #896: whether a Codex PostToolUse answers the seat's pending permission request. It must match this occupant's
-   *  PermissionRequest for the same turn and tool call, and not come before it; it must not repeat an answer already
-   *  recorded; every other request this occupant raised in the turn must already be answered; and, in the emitter's own
-   *  order, nothing must have happened after that request except the turn's other requests and answers. So a delayed or
-   *  replayed result, a new turn, a Stop or another tool's result answers nothing, and a request still waiting keeps
-   *  waiting. When it can't tell (a request with no fingerprint, a request older than the read), nothing is answered.
+  /** #896: whether a Codex PostToolUse answers the seat's pending permission request, only where that is unambiguous. In
+   *  this occupant's turn there must be exactly one request for the same tool call and no answer to it yet; every other
+   *  request of the turn must already have its answer; the result must not come before the request; and, in the emitter's
+   *  own order, nothing must have happened after that request except the turn's requests and answers. A read that filled
+   *  its window must also reach back to the turn's own start. So a delayed or replayed result, two requests with the same
+   *  input, a new turn, a Stop or another tool's result answers nothing, and a request still waiting keeps waiting. When it
+   *  can't tell (a request with no fingerprint, a turn older than the read), nothing is answered.
    *  The read is the node's newest SOURCE_ORDER_WINDOW hook records, leaving out the pane check's own prompt records, so no
    *  number of them can hide a request. */
   private answersCodexPermission(nodeId: string,
@@ -360,14 +361,24 @@ export class AgentActivityStore {
       ORDER BY seq DESC LIMIT ${SOURCE_ORDER_WINDOW}`).all(nodeId) as EventPayloadRow[];
     const hooks = rows.map(row => parseActivityPayload(row.payload)?.activity)
       .filter((hook): hook is AgentActivity => !!hook && (hook.generation ?? null) === post.generation);
+    // A read that filled its window must reach back to the turn's own start, or it can't show what came after it.
+    if (rows.length >= SOURCE_ORDER_WINDOW
+        && !hooks.some(hook => hook.rawEvent === "UserPromptSubmit" && hook.turnId === post.turnId)) return false;
     const ofTurn = (hook: AgentActivity) => hook.evidenceSource === "runtime_hook" && hook.turnId === post.turnId
       && (hook.rawEvent === "PermissionRequest" || hook.rawEvent === "PostToolUse");
+    const count = (event: string, fingerprint: string | undefined) =>
+      hooks.filter(hook => ofTurn(hook) && hook.rawEvent === event && hook.toolCallFingerprint === fingerprint).length;
+    // Unambiguous only: exactly one request for this tool call and no answer to it yet. Two requests with the same input,
+    // a repeat or a replay leave it waiting.
     const requests = hooks.filter(hook => ofTurn(hook) && hook.rawEvent === "PermissionRequest");
-    const answered = new Set(hooks.filter(hook => ofTurn(hook) && hook.rawEvent === "PostToolUse").map(hook => hook.toolCallFingerprint));
-    const request = requests.filter(hook => hook.toolCallFingerprint === post.fingerprint)
-      .reduce<AgentActivity | null>((newest, hook) => !newest || hookPrecedes(newest, hook) ? hook : newest, null);
-    if (!request || answered.has(post.fingerprint) || hookPrecedes({ eventAt: post.eventAt }, request)) return false;
-    if (requests.some(hook => hook.toolCallFingerprint !== post.fingerprint && !answered.has(hook.toolCallFingerprint))) return false;
+    const matched = requests.filter(hook => hook.toolCallFingerprint === post.fingerprint);
+    if (matched.length !== 1 || count("PostToolUse", post.fingerprint) !== 0) return false;
+    const request = matched[0]!;
+    if (hookPrecedes({ eventAt: post.eventAt }, request)) return false;
+    // Every other request of the turn already answered, one answer each.
+    if (requests.some(hook => !hook.toolCallFingerprint
+      || (hook.toolCallFingerprint !== post.fingerprint
+        && count("PostToolUse", hook.toolCallFingerprint) < count("PermissionRequest", hook.toolCallFingerprint)))) return false;
     return !hooks.some(hook => !ofTurn(hook) && hookPrecedes(request, hook));
   }
 

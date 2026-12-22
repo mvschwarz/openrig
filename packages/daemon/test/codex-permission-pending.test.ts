@@ -550,6 +550,56 @@ describe("real Codex permission hook chain", () => {
     expect(fixture.count()).toBe(1);
   });
 
+  // review R1-F1: two requests with the same input in one turn are ambiguous, so neither is answered.
+  it("#896: of two requests with the same input in one turn, the first result answers neither, so the other keeps waiting", async () => {
+    const fixture = setup("external_cli", "gen-1");
+    await fixture.hook("PermissionRequest", "turn", CURL);
+    fixture.advance(500);
+    await fixture.hook("PermissionRequest", "turn", CURL);
+    await at(fixture, 4_000);
+    expect(fixture.count()).toBe(1);
+    fixture.advance(5_000);
+    await fixture.hook("PostToolUse", "turn", CURL);
+    expect(fixture.responses.at(-1)).toEqual(IGNORED);
+    expect(fixture.count()).toBe(1);
+  });
+
+  // review R1-F2: a read that more than its window of replayed records fills can't show the newer request, so it answers nothing.
+  it("#896: an older pair replayed past the read's window, after a newer request, still leaves the newer one waiting", async () => {
+    const fixture = setup("external_cli", "gen-1");
+    const ladder = ladderReaders(fixture);
+    await fixture.hook("UserPromptSubmit", "turn-a");
+    await fixture.hook("PermissionRequest", "turn-a", CURL);
+    fixture.advance(1_000);
+    await fixture.hook("PostToolUse", "turn-a", CURL);
+    fixture.advance(2_000);
+    await fixture.hook("UserPromptSubmit", "turn-b");
+    fixture.advance(3_000);
+    await fixture.hook("PermissionRequest", "turn-b", "curl -sS https://example.org");
+    await at(fixture, 7_000);
+    fixture.advance(0);
+    for (let i = 0; i < 201; i++) await fixture.hook("PermissionRequest", "turn-a", CURL);
+    fixture.advance(1_000);
+    await fixture.hook("PostToolUse", "turn-a", CURL);
+    expect(fixture.responses.at(-1)).toEqual(IGNORED);
+    await at(fixture, 12_000);
+    expect(fixture.count()).toBe(2); // B, and the replayed request
+    expect(ladder.permission()).toBe("blocked");
+  });
+
+  it("#896: a read whose window doesn't reach back to the turn's start answers nothing", async () => {
+    const fixture = setup("external_cli", "gen-1");
+    fixture.advance(100);
+    await fixture.hook("UserPromptSubmit", "turn");
+    fixture.advance(50);
+    for (let i = 0; i < 200; i++) await fixture.hook("Stop", "turn-old"); // older records arriving late
+    fixture.advance(200);
+    await fixture.hook("PermissionRequest", "turn", CURL);
+    fixture.advance(300);
+    await fixture.hook("PostToolUse", "turn", CURL);
+    expect(fixture.responses.at(-1)).toEqual(IGNORED);
+  });
+
   // review R0-C-F2: the pane check's own records can't hide a request from its answer.
   it("#896: a request still matches its answer after many pane-check records; a new turn in between still stops it", async () => {
     for (const newTurn of [false, true]) {
