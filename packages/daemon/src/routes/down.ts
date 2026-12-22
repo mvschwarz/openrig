@@ -37,6 +37,7 @@ downRoutes.post("/", async (c) => {
       delete: deleteRig,
       force,
       snapshot,
+      ...(body["stopScopes"] === true ? { stopScopes: true } : {}),
     });
 
     // Determine HTTP status

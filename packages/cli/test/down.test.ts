@@ -297,6 +297,27 @@ describe("Down CLI", () => {
   });
 
   // T1: down success -> exit 0
+  it.each([false, true])("reports an older daemon's missing scope outcome (json=%s)", async json => {
+    responseOverride = { status: 200, body: { rigId: "rig-1", sessionsKilled: 1, deleted: false, errors: [] } };
+    const { logs, exitCode } = await captureLogs(() => makeCmd().parseAsync([
+      "down", "rig-1", "--stop-scopes", ...(json ? ["--json"] : []),
+    ], { from: "user" }).then(() => {}));
+    expect(exitCode).toBe(2);
+    expect(logs.join("\n")).toContain("did not report scope cleanup");
+    if (json) expect(JSON.parse(logs[0]!).errors).toHaveLength(1);
+  });
+  it("forwards opt-in scope cleanup and succeeds when already stopped", async () => {
+    responseOverride = { status: 200, body: { rigId: "rig-1", sessionsKilled: 0, alreadyStopped: true, deleted: false,
+      errors: [], scopeStops: [{ session: "a@fixture", state: "not_scoped", message: "No running process" }] } };
+    let parseError: unknown;
+    const { logs, exitCode } = await captureLogs(() => makeCmd().parseAsync(["down", "rig-1", "--stop-scopes"], { from: "user" })
+      .then(() => {}, error => { parseError = error; }));
+    expect(parseError).toBeUndefined();
+    expect(lastBody).toMatchObject({ stopScopes: true });
+    expect(exitCode).toBeUndefined();
+    expect(logs.join("\n")).toContain("No running process");
+  });
+
   it("down success prints summary and exits 0", async () => {
     responseOverride = null;
     const { logs, exitCode } = await captureLogs(async () => {

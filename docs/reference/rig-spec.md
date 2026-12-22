@@ -1802,9 +1802,17 @@ members:
   (the stored request can't be read; only this seat is affected, and the value is kept). A seat with no limit stored
   shows nothing and is not read at all, so a seat whose limit was cleared while it ran stays in its launch's scope,
   unreported, until its next fresh launch starts it without one. With `tasks_max`, it also shows `pids.current` and how many times a fork hit the limit (`pids.events` `max`). With `memory_max`, apart from those, it shows `memory.current`, how many times the seat's usage was about to go over the limit (`memory.events` `max`), and how many processes in its scope an OOM killer killed (`memory.events` `oom_kill`: any OOM killer, so a kill there is not proof that this limit ended the seat). Never
-  stop a seat's scope by hand: that kills every process in it; use `rig seat stop`. Stopping a seat ends its session,
-  not its scope: a process the seat left running detached stays in that old scope, under its limit, until it exits,
-  and the status, which reads only the running seat's pane, doesn't show it.
+  stop a seat's scope by hand: that kills every process in it; use `rig seat stop`. By default a stop ends the session,
+  leaving detached processes in its old scope, under its limit, until they exit. On Linux/systemd, `rig seat stop <seat>
+  --reason <text> --stop-scopes` or `rig down <rig> --stop-scopes` also stops the exact scope observed from the process
+  before shutdown. The unit must match this seat's launch name and contain neither the terminal server nor the daemon;
+  an inner seat inheriting an outer seat's scope leaves that scope alone. Each scope and session outcome is reported separately. No scope, no running process, or an unsupported
+  host is reported without a process-name search or fallback. An unloaded unit counts as stopped; repeating a stop with
+  this flag succeeds when the session is already gone. Scope names are not saved with launches: after an earlier agent
+  exit or failed scope cleanup, a later stop cannot rediscover the old unit. A failed captured-unit stop names that unit
+  for manual cleanup. A scope stop waits up to two minutes; a timeout is unconfirmed and the unit may still be stopping.
+  A CLI talking to a daemon that does not report scope cleanup exits unsuccessfully, preserving its session result.
+  Status reads only the running pane and does not show those old scopes.
 - **Values:** `tasks_max` takes any count from 1 (systemd's own minimum) to 4194304 (the kernel's `PID_MAX_LIMIT`). No
   floor is imposed for every runtime: how many tasks a harness needs is the operator's choice, and a fork past the
   limit fails visibly as a limit hit. `memory_max` takes an integer number of bytes or a string `<n>K`, `<n>M`, `<n>G`

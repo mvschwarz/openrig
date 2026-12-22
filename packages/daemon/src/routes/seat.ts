@@ -622,7 +622,7 @@ function seatLifecycleStatus(code: string): 400 | 404 | 409 | 422 | 500 | 502 {
     || code === "missing_home" || code === "invalid_home" || code === "missing_expectation" || code === "invalid_operation_id"
     || code === "plan_required" || code === "missing_env" || code === "invalid_env") return 400;
   if (code === "seat_not_found") return 404;
-  if (code === "tmux_probe_failed") return 502;
+  if (code === "tmux_probe_failed" || code === "scope_stop_failed") return 502;
   // #3253: a seat whose process limit can't be applied; only an unverified check may pass on retry (409).
   if (code === "process_limits_unsupported" || code === "process_limits_setup" || code === "process_limits_invalid") return 422;
   if (code === "launch_unavailable" || code === "runtime_adapter_missing" || code === "launch_failed" || code === "startup_failed"
@@ -1070,6 +1070,7 @@ seatRoutes.post("/stop/:seatRef", async (c) => {
     seatRef: c.req.param("seatRef")!,
     reason: typeof body["reason"] === "string" ? body["reason"] : "",
     operator,
+    ...(body["stopScopes"] === true ? { stopScopes: true } : {}),
     ...(Object.prototype.hasOwnProperty.call(body, "expected") ? { expected: body["expected"] } : {}),
   });
   if (result.ok) return c.json(result);

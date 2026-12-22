@@ -1,0 +1,215 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { TmuxAdapter, type TmuxResult } from "../src/adapters/tmux.js";
+import { SeatLifecycleService } from "../src/domain/seat-lifecycle-service.js";
+import { RigTeardownOrchestrator } from "../src/domain/rig-teardown.js";
+import { RigRepository } from "../src/domain/rig-repository.js";
+import { SessionRegistry } from "../src/domain/session-registry.js";
+import { EventBus } from "../src/domain/event-bus.js";
+import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
+import { SnapshotRepository } from "../src/domain/snapshot-repository.js";
+import { CheckpointStore } from "../src/domain/checkpoint-store.js";
+import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { Pane, claude, T, timing } from "./fixtures/runtime-exit-pane.js";
+
+const UNIT = "openrig-seat-a_scope-fixture-1234abcd.scope";
+const closes: Array<() => void> = [];
+afterEach(() => { closes.splice(0).forEach(close => close()); vi.restoreAllMocks(); });
+
+function fixture(runtime = "stub", ready = true) {
+  const db = createAllMigrationsTestDb();
+  closes.push(() => db.close());
+  const rigRepo = new RigRepository(db), sessionRegistry = new SessionRegistry(db), eventBus = new EventBus(db);
+  const rig = rigRepo.createRig("scope-fixture");
+  const node = rigRepo.addNode(rig.id, "a", { runtime });
+  const sibling = rigRepo.addNode(rig.id, "b", { runtime: "stub" });
+  const session = sessionRegistry.registerSession(node.id, "a@scope-fixture");
+  sessionRegistry.updateStatus(session.id, "running");
+  if (ready) sessionRegistry.updateStartupStatus(session.id, "ready");
+  sessionRegistry.updateBinding(node.id, { attachmentType: "tmux", tmuxSession: session.sessionName, tmuxPane: "%1" });
+  let alive = true;
+  const effects: string[] = [];
+  const adapter = new TmuxAdapter(async command => { effects.push(command); return ""; });
+  adapter.resolveExecutable = () => "/usr/bin/systemctl";
+  adapter.dirExists = () => true;
+  adapter.procRead = async path => path.endsWith("/stat") ? `42 (agent) S ${Array(18).fill("0").join(" ")} 100 0`
+    : path === "/proc/42/cgroup" || path === "/proc/200/cgroup" ? `0::/user.slice/openrigseats.slice/${UNIT}\n`
+    : "0::/user.slice/openrig-tmux-server.scope\n";
+  vi.spyOn(adapter, "paneTerminal").mockResolvedValue({ sessionName: session.sessionName, sessionId: "$1", server: { pid: "5", start: "6" } });
+  vi.spyOn(adapter, "getSessionEnv").mockResolvedValue(node.id);
+  vi.spyOn(adapter, "getPanePid").mockResolvedValue(42);
+  vi.spyOn(adapter, "probeSession").mockImplementation(async () => alive ? { state: "present" } : { state: "absent" });
+  const kill = vi.spyOn(adapter, "killSession").mockImplementation(async (_name, before) => {
+    await before?.(); effects.push("session stopped"); alive = false; return { ok: true };
+  });
+  const snapshotCapture = new SnapshotCapture({ db, rigRepo, sessionRegistry, eventBus,
+    snapshotRepo: new SnapshotRepository(db), checkpointStore: new CheckpointStore(db) });
+  const deps = { db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: adapter, snapshotCapture };
+  return { ...deps, node, sibling, rig, session, effects, adapter, kill,
+    seat: new SeatLifecycleService(deps), down: new RigTeardownOrchestrator(deps) };
+}
+
+describe("opt-in scope cleanup at stop boundaries", () => {
+  it.each([false, true])("does not mutate an absent non-keep-alive seat on repeat stop (checked=%s)", async checked => {
+    const f = fixture();
+    f.sessionRegistry.updateStartupStatus(f.session.id, "ready");
+    f.sessionRegistry.updateStatus(f.session.id, "exited");
+    vi.mocked(f.adapter.probeSession).mockResolvedValue({ state: "absent" });
+    const guard = new SeatDeliveryGuard(f.db, target => resolveGuardTarget(f.db, target));
+    guard.recoverActivation(); f.adapter.deliveryGuard = guard;
+    const before = f.db.prepare("SELECT * FROM sessions WHERE id=?").get(f.session.id);
+    const binding = f.sessionRegistry.getBindingForNode(f.node.id);
+    const expected = f.seat.stopPrecondition(f.session.sessionName);
+    if (!("expected" in expected)) throw new Error(JSON.stringify(expected));
+    for (let i = 0; i < 2; i++) {
+      expect(await f.seat.stopSeat({ seatRef: f.session.sessionName, reason: "repeat", stopScopes: true,
+        ...(checked ? { expected: expected.expected } : {}) })).toMatchObject({ ok: true, alreadyDown: true, scopeStop: { state: "not_scoped" } });
+    }
+    expect(f.db.prepare("SELECT * FROM sessions WHERE id=?").get(f.session.id)).toEqual(before);
+    expect(f.sessionRegistry.getBindingForNode(f.node.id)).toEqual(binding);
+    expect(f.db.prepare("SELECT COUNT(*) AS n FROM events WHERE type='session.stopped'").get()).toEqual({ n: 0 });
+    expect(f.effects).toEqual([]);
+  });
+  it.each([false, true])("records a never-ready seat's stop before first start (checked=%s)", async checked => {
+    const f = fixture("stub", false);
+    f.sessionRegistry.updateStatus(f.session.id, "exited");
+    vi.mocked(f.adapter.probeSession).mockResolvedValue({ state: "absent" });
+    const guard = new SeatDeliveryGuard(f.db, target => resolveGuardTarget(f.db, target));
+    guard.recoverActivation(); f.adapter.deliveryGuard = guard;
+    const expected = f.seat.stopPrecondition(f.session.sessionName);
+    if (!("expected" in expected)) throw new Error(JSON.stringify(expected));
+    expect(await f.seat.stopSeat({ seatRef: f.session.sessionName, reason: "before start", stopScopes: true,
+      ...(checked ? { expected: expected.expected } : {}) })).toMatchObject({ ok: true, beforeFirstStart: true, scopeStop: { state: "not_scoped" } });
+    expect(f.db.prepare("SELECT reason FROM seat_stops_before_start WHERE node_id=?").get(f.node.id)).toEqual({ reason: "before start" });
+    expect(f.effects).toEqual([]);
+  });
+  it("keeps the default seat stop unchanged", async () => {
+    const f = fixture();
+    expect((await f.seat.stopSeat({ seatRef: f.session.sessionName, reason: "test" })).ok).toBe(true);
+    expect(f.effects).toEqual(["session stopped"]);
+  });
+  it("stops the selected seat's scope after its session, leaving siblings untouched, and succeeds again", async () => {
+    const f = fixture();
+    const result = await f.seat.stopSeat({ seatRef: f.session.sessionName, reason: "test", stopScopes: true });
+    expect(result).toMatchObject({ ok: true, scopeStop: { state: "stopped", unit: UNIT } });
+    expect(f.effects[0]).toBe("session stopped");
+    expect(f.effects).toHaveLength(2);
+    expect(f.effects[1]).toContain(UNIT);
+    expect(f.kill).toHaveBeenCalledExactlyOnceWith(f.session.sessionName, expect.any(Function));
+    expect(await f.seat.stopSeat({ seatRef: f.session.sessionName, reason: "again", stopScopes: true })).toMatchObject({ ok: true, alreadyDown: true });
+    expect(f.effects).toHaveLength(2);
+  });
+  it("leaves a changed process's scope alone while preserving the session stop", async () => {
+    const f = fixture();
+    f.kill.mockImplementation(async (_name, before) => {
+      vi.mocked(f.adapter.getPanePid).mockResolvedValue(43);
+      await before?.(); f.effects.push("session stopped"); return { ok: true };
+    });
+    expect(await f.seat.stopSeat({ seatRef: f.session.sessionName, reason: "test", stopScopes: true }))
+      .toMatchObject({ ok: false, code: "scope_stop_failed", scopeStop: { state: "unverified", unit: UNIT } });
+    expect(f.effects).toEqual(["session stopped"]);
+  });
+  it.each(["session", "scope"])("reports partial failure of the %s separately", async failure => {
+    const f = fixture();
+    if (failure === "session") f.kill.mockImplementation(async (_name, before) => {
+      await before?.(); return { ok: false, code: "unknown", message: "session failure" };
+    });
+    else vi.spyOn(f.adapter, "stopSeatScope").mockResolvedValue({ state: "failed", unit: UNIT, message: `Scope ${UNIT} failed` });
+    const result = await f.seat.stopSeat({ seatRef: f.session.sessionName, reason: "test", stopScopes: true });
+    expect(result.ok).toBe(false);
+    expect(result).toMatchObject({ scopeStop: { state: failure === "scope" ? "failed" : "stopped", unit: UNIT } });
+    if (!result.ok) expect(result.message).toContain(failure === "scope" ? "Session stopped" : "Session stop failed");
+    expect(f.db.prepare("SELECT intentionally_stopped FROM sessions WHERE id=?").get(f.session.id)).toEqual({ intentionally_stopped: 1 });
+  });
+  it("reports an unscoped seat without touching a shared scope", async () => {
+    const f = fixture();
+    f.adapter.procRead = async path => path.endsWith("/stat") ? `42 (shell) S ${Array(18).fill("0").join(" ")} 100 0`
+      : "0::/user.slice/openrig-tmux-server.scope\n";
+    expect(await f.seat.stopSeat({ seatRef: f.session.sessionName, reason: "test", stopScopes: true }))
+      .toMatchObject({ ok: true, scopeStop: { state: "not_scoped" } });
+    expect(f.effects).toEqual(["session stopped"]);
+  });
+  it("keeps default down unchanged and reports scopes only when requested", async () => {
+    const f = fixture();
+    expect(await f.down.teardown(f.rig.id, { force: true })).not.toHaveProperty("scopeStops");
+    expect(f.effects).toEqual(["session stopped"]);
+  });
+  it("reports an empty scope result when all session probes fail before cleanup", async () => {
+    const f = fixture();
+    vi.mocked(f.adapter.probeSession).mockRejectedValue(new Error("fixture probe unavailable"));
+    const result = await f.down.teardown(f.rig.id, { force: true, stopScopes: true });
+    expect(result.scopeStops).toEqual([]);
+    expect(result.errors.length).toBeGreaterThan(0);
+    expect(f.effects).toEqual([]);
+  });
+  it.each(["external_cli", "claimed"])("reports no scope cleanup when the only live seat is %s", async kind => {
+    const f = fixture();
+    if (kind === "external_cli") f.sessionRegistry.updateBinding(f.node.id, { attachmentType: "external_cli" });
+    else f.db.prepare("UPDATE sessions SET origin='claimed' WHERE id=?").run(f.session.id);
+    const release = vi.fn(async () => ({ ok: true as const }));
+    const down = new RigTeardownOrchestrator({ ...f, releaseClaimedSession: release });
+    const result = await down.teardown(f.rig.id, { force: true, stopScopes: true });
+    expect(result).toMatchObject({ scopeStops: [], errors: [], sessionsKilled: 0 });
+    expect(f.effects).toEqual([]);
+    expect(release).toHaveBeenCalledTimes(kind === "claimed" ? 1 : 0);
+  });
+  it("down cleans only its stopped sessions and reports a repeated down without rediscovery", async () => {
+    const f = fixture();
+    expect(await f.down.teardown(f.rig.id, { force: true, stopScopes: true }))
+      .toMatchObject({ sessionsKilled: 1, errors: [], scopeStops: [{ session: f.session.sessionName, state: "stopped", unit: UNIT }] });
+    expect(await f.down.teardown(f.rig.id, { stopScopes: true })).toMatchObject({ alreadyStopped: true, errors: [] });
+    expect(f.effects).toHaveLength(2);
+  });
+  it.each([false, true])("carries a graceful root exit's scope only when its process was unchanged (changed=%s)", async changed => {
+    const f = fixture("claude-code");
+    const pane = new Pane([{ ...claude(), ppid: 1 }], 200);
+    pane.session = f.session.sessionName;
+    Object.assign(f.adapter, pane.tmux());
+    vi.spyOn(f.adapter, "getSessionEnv").mockResolvedValue(f.node.id);
+    // Model the same final callback boundary as the real adapter's guarded kill.
+    vi.spyOn(f.adapter, "killSession").mockImplementation(async (_name, before): Promise<TmuxResult> => {
+      await before?.(); f.effects.push("session stopped"); return { ok: true };
+    });
+    if (changed) pane.beforeRuntimeEffect = () => { pane.rows = [{ ...claude(T("59")), ppid: 1 }]; };
+    const down = new RigTeardownOrchestrator({ ...f, tmuxAdapter: f.adapter, listProcesses: pane.list, runtimeExitTiming: timing });
+    const result = await down.teardown(f.rig.id, { stopScopes: true });
+    expect(result.scopeStops?.[0]).toMatchObject({ state: changed ? "unverified" : "stopped", unit: UNIT });
+    expect(f.effects.filter(effect => effect.includes("systemctl"))).toHaveLength(changed ? 0 : 1);
+    if (!changed) expect(pane.dead).toBe(true);
+  });
+  it.each(["unrecognised", "shell"])("uses guarded pane cleanup when no native exit was sent (%s)", async kind => {
+    const f = fixture("claude-code");
+    const pane = new Pane([{ ...claude(), ppid: 1,
+      command: kind === "shell" ? "-bash" : "/bin/sleep 120", executableName: kind === "shell" ? "bash" : "sleep" }], 200);
+    pane.session = f.session.sessionName;
+    Object.assign(f.adapter, pane.tmux());
+    vi.spyOn(f.adapter, "getSessionEnv").mockResolvedValue(f.node.id);
+    vi.spyOn(f.adapter, "killSession").mockImplementation(async (_name, before): Promise<TmuxResult> => {
+      await before?.(); f.effects.push("session stopped"); return { ok: true };
+    });
+    const result = await new RigTeardownOrchestrator({ ...f, tmuxAdapter: f.adapter, listProcesses: pane.list, runtimeExitTiming: timing })
+      .teardown(f.rig.id, { stopScopes: true });
+    expect(result).toMatchObject({ sessionsKilled: 1, errors: [], scopeStops: [{ state: "stopped", unit: UNIT }] });
+    expect(result.runtimeExits?.[0]).toMatchObject({ path: kind === "shell" ? "graceful" : "unverified",
+      detail: expect.stringContaining(kind === "shell" ? "only its shell" : "couldn't be identified") });
+    expect(pane.effects).toEqual([]);
+    expect(f.effects.filter(effect => effect.includes("systemctl"))).toHaveLength(1);
+  });
+  it("does not recapture from the pane after sending a native exit whose end is unproven", async () => {
+    const f = fixture("claude-code");
+    const pane = new Pane([{ ...claude(), ppid: 1 }], 200);
+    pane.session = f.session.sessionName;
+    pane.runtimeIgnores.add("TERM"); pane.runtimeIgnores.add("KILL");
+    Object.assign(f.adapter, pane.tmux());
+    vi.spyOn(f.adapter, "getSessionEnv").mockResolvedValue(f.node.id);
+    vi.spyOn(f.adapter, "killSession").mockImplementation(async (_name, before): Promise<TmuxResult> => {
+      await before?.(); f.effects.push("session stopped"); return { ok: true };
+    });
+    const result = await new RigTeardownOrchestrator({ ...f, tmuxAdapter: f.adapter, listProcesses: pane.list, runtimeExitTiming: timing })
+      .teardown(f.rig.id, { stopScopes: true });
+    expect(result.scopeStops?.[0]).toMatchObject({ state: "unverified", unit: UNIT });
+    expect(result.errors).toHaveLength(1);
+    expect(pane.effects).toContain("TERM 200");
+    expect(f.effects.filter(effect => effect.includes("systemctl"))).toHaveLength(0);
+  });
+});
