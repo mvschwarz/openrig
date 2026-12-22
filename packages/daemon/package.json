@@ -136,10 +136,13 @@
     }
   },
   "scripts": {
-    "build": "node -e \"require('node:fs').rmSync('dist/db/migrations', { recursive: true, force: true })\" && tsc && node scripts/copy-workflow-specs.mjs",
+    "build": "node -e \"require('node:fs').rmSync('dist/db/migrations', { recursive: true, force: true })\" && tsc && npm run build:assets && node scripts/copy-workflow-specs.mjs",
+    "build:assets": "tsc -p tsconfig.assets.json",
     "gen:control-plane-json": "node scripts/gen-control-plane-json.mjs",
+    "pretest": "npm run build:assets",
     "test": "vitest run",
     "eval": "node --import tsx scripts/run-evals.mjs",
+    "pretest:watch": "npm run build:assets",
     "test:watch": "vitest",
     "dev": "tsx watch src/index.ts"
   },

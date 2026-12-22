@@ -1,0 +1,5 @@
+
+# Host JavaScript emitted by tsconfig.assets.json
+/assets/omp/openrig-seat.js
+/assets/plugins/openrig-core/omp/index.js
+/assets/herdr-app/mods/*/main.js

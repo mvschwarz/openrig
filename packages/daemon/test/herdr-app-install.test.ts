@@ -13,6 +13,7 @@ describe("installRigMods", () => {
     const first = await installRigMods(home);
     expect(first).toMatchObject({ ok: true, installed: [...RIG_MODS], refused: [] });
     for (const name of RIG_MODS) {
+      expect(readdirSync(join(home, "mods", name)).sort()).toEqual(["main.js", "mod.json"]);
       expect(readFileSync(join(home, "mods", name, "main.js"), "utf8")).toBe(readFileSync(join(SHIPPED_MODS_DIR, name, "main.js"), "utf8"));
     }
     expect(await installRigMods(home)).toMatchObject({ ok: true, installed: [], updated: [], unchanged: [...RIG_MODS] });
