@@ -62,6 +62,9 @@ export interface RunCrossHostCommandOpts {
    *  `sh -lc` line, after any origin, so the remote CLI tells its daemon (see SEND_FROM_ANOTHER_HOST_ENV). Absent ⇒ no
    *  prefix. An older remote CLI ignores the variable. */
   fromAnotherHost?: boolean;
+  /** #3628: each piece of the remote command's stdout as it arrives, for a command that waits (a sign-in shows its link
+   *  and code while it waits). The whole stdout is still returned at the end. Absent ⇒ stdout is only returned. */
+  onStdout?: (text: string) => void;
 }
 
 /**
@@ -146,7 +149,9 @@ export async function runCrossHostCommand(
   const stderrDecoder = new StringDecoder("utf8");
   if (child.stdout) {
     child.stdout.on("data", (chunk: Buffer | string) => {
-      stdout += typeof chunk === "string" ? chunk : stdoutDecoder.write(chunk);
+      const text = typeof chunk === "string" ? chunk : stdoutDecoder.write(chunk);
+      stdout += text;
+      if (text) opts.onStdout?.(text);
     });
   }
   if (child.stderr) {

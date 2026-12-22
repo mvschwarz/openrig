@@ -10,6 +10,7 @@ import {
   authStatus,
   authList,
   authSave,
+  authLogin,
   authSwitch,
   authSignOut,
   authValidate,
@@ -71,7 +72,7 @@ export function authCommand(depsOverride?: AuthCommandDeps): Command {
     .option("--codex-home <dir>", "The Codex home to act on (default: CODEX_HOME, else ~/.codex)")
     .option("--host <id>", "Run it on this registered machine instead, over its SSH entry, as this seat");
   type HomeOpts = { runtime: string; codexHome?: string; host?: string };
-  const onHost = async (verb: string, args: string[], opts: HomeOpts) => {
+  const onHost = async (verb: string, args: string[], opts: HomeOpts, stream = false) => {
     const seat = (env.OPENRIG_SESSION_NAME ?? env.RIGGED_SESSION_NAME)?.trim() || undefined;
     const origin = await originFor(seat, depsOverride?.host?.selfHostId ?? (() => localSelfHostId(realDeps())));
     const home = opts.codexHome ? ["--codex-home", opts.codexHome] : [];
@@ -82,6 +83,9 @@ export function authCommand(depsOverride?: AuthCommandDeps): Command {
       // A switch or a save changes that home; status and list only read.
       ...(verb === "switch" ? { changes: { check: `rig auth status --host ${shellWord(opts.host!)}${homeFlag}`, note: "A switch copies the same saved profile again if repeated." } } : {}),
       ...(verb === "save" ? { changes: { check: `rig auth list --host ${shellWord(opts.host!)}${homeFlag}`, note: "It lists the profile names in that home; a name there doesn't show whether this save ran, replaced a profile, or which login it holds. A repeated save copies that home's login as it is then, which may have changed since, and replaces a profile of the same name." } } : {}),
+      // #3628: the sign-in goes on on that machine until it is reconciled there; a rerun reconciles it before signing in again.
+      ...(verb === "login" ? { changes: { check: `rig auth list --host ${shellWord(opts.host!)}${homeFlag}`, note: "That machine stops this attempt's sign-in once it notices the connection is gone and saves its login if it had one; rig auth login with the same profile and home reconciles that attempt first, before it starts another." } } : {}),
+      ...(stream ? { stream: true } : {}),
     }, depsOverride?.host);
   };
 
@@ -137,6 +141,77 @@ the login stays on that machine.`)
       console.log(`replaced_profile: ${r.replaced ? "yes" : "no"}`);
       console.log(`profile_path: ${r.path}`);
       console.log(`profile_mode: ${r.mode}`);
+    });
+
+  withHome(withRuntime(auth.command("login <profile>")))
+    .description("Sign in to Codex in a fresh home of its own and save that login as a named profile (activates nothing).")
+    .option("--timeout <seconds>", "How long to wait for the sign-in (default: 960; Codex gives up after 15 minutes)")
+    .addHelpText("after", `
+It signs in inside a fresh home that belongs to this attempt, inside the Codex home (<home>/auth-login/<id>/, 0700),
+asking Codex to keep that login in a file, and shows only the verification link and one-time code. Once the sign-in is
+done it copies only that attempt's login into the named profile, with rig auth save's protections, and removes the
+attempt. The home's active login, its configuration and its running seats stay as they are: rig auth switch activates
+the profile. A profile of the same name is replaced, and it says so before the code; one that changes while it waits
+isn't overwritten, and the staged login is kept for you to decide. A login an earlier run left is reconciled first.
+
+With --host, it runs on that machine, over its SSH entry, and the sign-in and its login stay there: only the link, the
+code and the outcome cross the connection. Without --codex-home it uses that user's default Codex home there.`)
+    .action(async (profile: string, opts: HomeOpts & { timeout?: string }) => {
+      if (!ensureRuntime(opts.runtime)) return;
+      const timeoutSeconds = opts.timeout === undefined ? undefined : Number(opts.timeout);
+      if (timeoutSeconds !== undefined && (!Number.isInteger(timeoutSeconds) || timeoutSeconds <= 0)) {
+        return fail("--timeout takes a whole number of seconds");
+      }
+      if (opts.host) return onHost("login", [profile, ...(opts.timeout ? ["--timeout", opts.timeout] : [])], opts, true);
+      const home = paths(opts.codexHome);
+      console.log(`codex_home: ${home.codexHome}`);
+      console.log(`user: ${accountName()}`);
+      console.log(`profile: ${profile}`);
+      // Ctrl-C, the end of the connection that runs it (a write that fails) or a stop stop this attempt's sign-in, which
+      // is then reconciled.
+      const stop = new AbortController();
+      const abort = () => stop.abort();
+      const onWriteError = (error: NodeJS.ErrnoException) => { if (error.code === "EPIPE") abort(); };
+      process.stdout.on("error", onWriteError);
+      const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+      for (const signal of signals) process.once(signal, abort);
+      // A heartbeat only where nobody reads a terminal (over SSH): a dropped connection then shows up as a failed write.
+      const heartbeat = !process.stdout.isTTY;
+      try {
+        const r = await authLogin(home, profile, {
+          env,
+          signal: stop.signal,
+          ...(timeoutSeconds !== undefined ? { timeoutMs: timeoutSeconds * 1000 } : {}),
+          onProgress: (event) => {
+            if (event.state === "replaces") console.log(`note: ${event.note}`);
+            else if (event.state === "waiting") {
+              console.log(`verification_url: ${event.verificationUrl}`);
+              console.log(`user_code: ${event.userCode}`);
+              console.log("state: waiting for the sign-in");
+            } else if (event.state === "heartbeat" && heartbeat) console.log("state: waiting for the sign-in");
+            else if (event.state === "signed_in") console.log("state: signed in");
+          },
+        });
+        for (const earlier of r.earlierAttempts ?? []) {
+          console.log(`earlier_attempt: ${earlier.name ?? "unnamed"} ${earlier.outcome}${earlier.attemptDir ? ` (kept: ${earlier.attemptDir})` : ""}`);
+        }
+        console.log(`outcome: ${r.outcome}${r.fromEarlierAttempt ? " (an earlier attempt's sign-in)" : ""}`);
+        if (r.reason) console.log(`reason: ${r.reason}`);
+        if (r.outcome === "saved") {
+          console.log(`saved_profile: ${r.name}`);
+          console.log(`replaced_profile: ${r.replaced ? "yes" : "no"}`);
+          if (r.profilePath) console.log(`profile_path: ${r.profilePath}`);
+          console.log(`activate_with: rig auth switch ${shellWord(r.name)} --codex-home ${shellWord(home.codexHome)}`);
+          if (r.storeNote) console.log(`note: ${r.storeNote}`);
+          console.log("note: Nothing was activated and no seat was restarted.");
+          return;
+        }
+        if (r.attemptDir) console.log(`staged_login: ${r.attemptDir}`);
+        process.exitCode = 1;
+      } finally {
+        process.stdout.off("error", onWriteError);
+        for (const signal of signals) process.off(signal, abort);
+      }
     });
 
   withHome(withRuntime(auth.command("switch <profile>")))

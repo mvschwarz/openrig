@@ -565,3 +565,27 @@ describe("runCrossHostCommand timeoutMs (#3269)", () => {
     expect(result).toMatchObject({ ok: true, stdout: "{}\n" });
   });
 });
+
+// ---------------------------------------------------------------------------
+// #3628: onStdout, for a remote command that waits (a sign-in)
+// ---------------------------------------------------------------------------
+
+describe("runCrossHostCommand onStdout", () => {
+  it("hands each stdout chunk over as it arrives, before the command ends, and still returns the whole stdout", async () => {
+    let child: MockChild | undefined;
+    const spawn = (() => {
+      child = makeMockChild();
+      return child as never;
+    }) as SpawnFn;
+    const seen: string[] = [];
+    const running = runCrossHostCommand(HOST, ["rig", "auth", "login", "work"], { spawn, onStdout: (text) => seen.push(text) });
+    await new Promise((resolve) => setImmediate(resolve));
+    child!.stdout.emit("data", Buffer.from("state: waiting\n", "utf-8"));
+    expect(seen).toEqual(["state: waiting\n"]);
+    child!.stdout.emit("data", Buffer.from("outcome: saved\n", "utf-8"));
+    child!.emit("close", 0);
+    const result = await running;
+    expect(seen).toEqual(["state: waiting\n", "outcome: saved\n"]);
+    expect(result).toMatchObject({ ok: true, stdout: "state: waiting\noutcome: saved\n" });
+  });
+});

@@ -36,6 +36,9 @@ export interface RunOnHostOptions {
   /** For a command that changes something there: the read that shows whether it ran, when the connection is lost. */
   changes?: { check: string; note?: string };
   json?: boolean;
+  /** #3628: write the remote command's stdout as it arrives, for one that waits (rig auth login shows a sign-in's link
+   *  and code while it waits), instead of all of it when it ends. */
+  stream?: boolean;
 }
 
 /** Run `rig <argv>` on `hostId`'s SSH entry as `origin`. The remote command's stdout, stderr and exit status come back
@@ -60,11 +63,16 @@ export async function runOnSshHost(hostId: string, command: string, argv: readon
     return;
   }
   const target = hostDisplayTarget(host);
-  const result = await (deps.crossHostRun ?? runCrossHostCommand)(host, ["rig", ...argv], opts.origin ? { originTriple: opts.origin } : {});
-  console.error(`[via host=${host.id} (${target})]`);
+  // Streamed, the via line comes first, since the remote output follows it as it arrives.
+  if (opts.stream) console.error(`[via host=${host.id} (${target})]`);
+  const result = await (deps.crossHostRun ?? runCrossHostCommand)(host, ["rig", ...argv], {
+    ...(opts.origin ? { originTriple: opts.origin } : {}),
+    ...(opts.stream ? { onStdout: (text: string) => void process.stdout.write(text) } : {}),
+  });
+  if (!opts.stream) console.error(`[via host=${host.id} (${target})]`);
   if (result.ok || result.failedStep === "remote-command-failed" || result.failedStep === "remote-command-not-found" || result.failedStep === "remote-daemon-unreachable") {
     // The remote shell answered: its output and status are the answer, refusals included.
-    if (result.stdout) process.stdout.write(result.stdout);
+    if (result.stdout && !opts.stream) process.stdout.write(result.stdout);
     if (result.stderr) process.stderr.write(result.stderr);
     if (!result.ok && result.failedStep === "remote-command-not-found") console.error(result.hint);
     if (!result.ok) process.exitCode = result.remoteExitCode || 1;
