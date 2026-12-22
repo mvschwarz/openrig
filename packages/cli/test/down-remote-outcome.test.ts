@@ -7,6 +7,7 @@ import { downCommand } from "../src/commands/down.js";
 import type { StatusDeps } from "../src/commands/status.js";
 import type { RemoteHostDeps } from "../src/remote-host-ops.js";
 import { downRoutes } from "../../daemon/src/routes/down.js";
+import { allowFetchTarget } from "./fetch-guard.js";
 
 describe("remote down operation outcomes", () => {
   let server: ReturnType<typeof serve>;
@@ -15,6 +16,7 @@ describe("remote down operation outcomes", () => {
   let noticeAtTeardown = "";
   let callerRig: string | null = null;
   let teardownCalls = 0;
+  const finding = { kind: "dependency", seat: "lead@owned-rig", message: "Effective default receiver" };
 
   beforeEach(() => { callerRig = null; teardownCalls = 0; });
   afterEach(() => { vi.unstubAllEnvs(); });
@@ -36,10 +38,15 @@ describe("remote down operation outcomes", () => {
     app.get("/api/rigs/owned-rig-id/nodes", c => c.json([
       { logicalId: "lead", canonicalSessionName: "lead@owned-rig", nodeKind: "agent", sessionStatus: "running", activityState: { display: "working" } },
     ]));
+    app.get("/api/rigs/routing-diagnostics", c => {
+      expect(c.req.query("rig")).toBe("owned-rig-id");
+      return c.json([finding]);
+    });
     app.route("/api/down", downRoutes);
     server = serve({ fetch: app.fetch, hostname: "127.0.0.1", port: 0 });
     if (!server.listening) await new Promise<void>(resolve => server.once("listening", resolve));
     url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    allowFetchTarget(url);
   });
 
   afterAll(async () => {
@@ -144,7 +151,8 @@ describe("remote down operation outcomes", () => {
           // the HTTP request succeeded, even when teardown reports partial work.
           expect(json ? printed.data.errors : printed.errors).toEqual(testCase.errors);
           if (json) expect(printed.ok).toBe(true);
-          expect(noticeAtTeardown).toBe(json ? "" : "Before stopping owned-rig-id: recorded agent sessions: lead@owned-rig (activity: working).");
+          expect(noticeAtTeardown).toBe(json ? "" : "  [dependency] lead@owned-rig: Effective default receiver");
+          if (json) expect(printed.routingDiagnostics).toEqual([finding]);
         } finally {
           process.exitCode = originalExit;
           log.mockRestore();

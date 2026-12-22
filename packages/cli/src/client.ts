@@ -213,6 +213,8 @@ export function formatDaemonHostForUrl(host: string): string {
 
 interface DaemonRequestOptions {
   timeoutMs?: number;
+  /** Best-effort diagnostics can make one attempt without retry output. */
+  retry?: false;
   /** Caller cancellation applies to the request and its finite response body. */
   signal?: AbortSignal;
   /** Per-call header overrides (e.g., `Authorization: Bearer ...`). */
@@ -621,7 +623,7 @@ export class DaemonClient {
     const start = performance.now();
     const policy = new ConfigStore().resolveTransport();
     // One budget per call: its own deadline. A caller that wants a longer retry window asks for a longer timeout.
-    const retry = policy.retryEnabled;
+    const retry = options?.retry !== false && policy.retryEnabled;
     const budgetMs = options?.timeoutMs ?? this.timeoutMs;
     const attempts = retry ? policy.retryAttempts : 1;
     const remaining = () => Math.floor(start + budgetMs - performance.now());

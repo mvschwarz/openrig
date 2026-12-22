@@ -29,6 +29,11 @@ as setup, including a configured Codex provider credential variable. A set varia
 seats receive it. Doctor does not run an agent task: also inspect `rig ps --nodes --rig <rig>`. If the daemon is involved, `rig daemon status` and `rig daemon logs` show its state
 and recent output.
 
+Doctor's routing diagnostics distinguish recorded seat state from routing dependencies. Before stopping a rig,
+`rig down` reports dependencies on its seats, such as the effective receiver or queued work that returns to them.
+The report only suggests actions. The stop proceeds if the diagnostic is unavailable. JSON reports may include
+an additive `routingDiagnostics` array with each finding's `kind`, `seat`, and `message`.
+
 **If OpenRig won't install or `rig` won't run, start here anyway.** Record the attempted package version, install
 command and error. Leave unknown values unknown. A working daemon or a passing diagnostic is not required to ask for
 help.
