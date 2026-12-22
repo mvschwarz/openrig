@@ -2641,6 +2641,41 @@ describe("mvschwarz/openrig#5016: what Codex 0.178 and later restore, read the w
     expect(codexOmittedRootsWarning({ ...base, saved, replacedBy: ["/example/extra"] })).toBeUndefined();
   });
 
+  it("names every folder a seat's writable_roots replaces, saved ones OpenRig doesn't expect included, and how to keep them", () => {
+    // Red before this change (#4925): with writable_roots set, the note compared only OpenRig's expected folders with the
+    // list, so a folder the conversation saved that OpenRig doesn't expect went unnamed (Codex 0.179.0 dropped all four
+    // saved extra folders and the note named three), and it named no way to keep them on the same conversation.
+    const base = { codexVersion: "0.179.0", threadId: "t-replaced", cwd: "/example/workspace",
+      expectedRoots: ["/example/state", "/example/workspace/.git", "/example/seat"] };
+    const saved = { state: "explicit" as const, source: "settings" as const, cwd: "/example/workspace",
+      roots: ["/example/workspace", "/example/state", "/example/workspace/.git", "/example/seat", "/example/shared"] };
+    const replacedBy = ["/example/newroot"];
+    const replaced = `Codex 0.179.0 refuses --add-dir on resume, so OpenRig left it out. This seat's codex_permissions set writable_roots to ["/example/newroot"], which replaces the folders conversation t-replaced saved`;
+    const keep = "To keep them on this same conversation, add them to writable_roots in this seat's codex_permissions (rig seat set-permissions --codex-permissions), then stop the seat with rig seat stop and launch it with rig launch, which resumes this conversation with that list in place of the saved one.";
+
+    // The four saved folders, each once, and never the working folder (Codex adds it to a writable_roots list).
+    expect(codexOmittedRootsWarning({ ...base, saved, replacedBy }))
+      .toBe(`${replaced}, so the resumed seat can't write in /example/state, /example/workspace/.git, /example/seat, /example/shared. ${keep}`);
+    // A saved folder the list keeps isn't named.
+    expect(codexOmittedRootsWarning({ ...base, saved, replacedBy: ["/example/newroot", "/example/shared"] }))
+      .toContain("so the resumed seat can't write in /example/state, /example/workspace/.git, /example/seat. To keep them");
+    // With no saved list Codex would restore the working folder alone, so only OpenRig's expected folders are lost.
+    expect(codexOmittedRootsWarning({ ...base, saved: { state: "missing_metadata", source: "settings", cwd: "/example/workspace" }, replacedBy }))
+      .toBe(`${replaced}, so the resumed seat can't write in /example/state, /example/workspace/.git, /example/seat. ${keep}`);
+
+    // A saved list OpenRig couldn't read: the expected folders the list leaves out are named, and the note says there may
+    // be others rather than claiming the list is complete, even when the list holds every expected folder.
+    const unread = { state: "unavailable" as const, reason: "its saved record wasn't found" };
+    expect(codexOmittedRootsWarning({ ...base, saved: unread, replacedBy }))
+      .toBe(`${replaced}. OpenRig couldn't check which ones (its saved record wasn't found), so the resumed seat can't write in /example/state, /example/workspace/.git, /example/seat, and may not be able to write in other folders it saved. ${keep}`);
+    expect(codexOmittedRootsWarning({ ...base, saved: unread, replacedBy: [...base.expectedRoots] }))
+      .toContain("OpenRig couldn't check which ones (its saved record wasn't found), so the resumed seat may not be able to write in some of them. To keep them");
+
+    // Control: a list that holds every saved and expected folder, with or without the working folder, loses nothing.
+    expect(codexOmittedRootsWarning({ ...base, saved, replacedBy: [...saved.roots] })).toBeUndefined();
+    expect(codexOmittedRootsWarning({ ...base, saved, replacedBy: saved.roots.slice(1) })).toBeUndefined();
+  });
+
   it("warns a workspace-write resume whose saved folders leave out its working folder, and not a full-access or read-only one", async () => {
     // Red before this change: the saved list [a1] covered the seat's git folder, so the managed and the restore resume
     // named only its seat folder (a2), never the working folder, which Codex doesn't add back to a saved list.
@@ -2669,6 +2704,32 @@ describe("mvschwarz/openrig#5016: what Codex 0.178 and later restore, read the w
       { ...makeBinding(), cwd: ws, codexPermissions: { sandbox: "read-only", approval: "on-request" } }, { name: SEAT, resumeToken: "t-nocwd" });
     expect(readOnly.ok).toBe(true);
     if (readOnly.ok) expect(readOnly.warnings).toBeUndefined();
+  });
+
+  it("names a saved folder OpenRig doesn't expect when the seat's writable_roots replaces the saved folders, on both resume routes", async () => {
+    // Red before this change (#4925): both routes named only OpenRig's expected folders (a1, a2), never the saved extra
+    // folder the list also replaces, and no way to keep them on the same conversation.
+    const { ws, a1, a2, home } = folders();
+    const extra = nodePath.join(tmpDir, "extra");
+    const newRoot = nodePath.join(tmpDir, "newroot");
+    for (const dir of [extra, newRoot]) fs.mkdirSync(dir, { recursive: true });
+    writeNativeRollout(home, "t-replaced", [sessionMeta("t-replaced", ws, [ws, a1, a2, extra]), userMessage,
+      settingsRecord("t-replaced", { cwd: ws, runtime_workspace_roots: [ws, a1, a2, extra] })]);
+    const perms = validateCodexMemberPermissions({ sandbox: "workspace-write", approval: "never", network_access: false,
+      writable_roots: [newRoot], exclude_tmpdir_env_var: false, exclude_slash_tmp: false });
+    const lost = `which replaces the folders conversation t-replaced saved, so the resumed seat can't write in ${a1}, ${a2}, ${extra}. To keep them on this same conversation, add them to writable_roots in this seat's codex_permissions`;
+
+    const managed = await seatAdapter("0.178.0", "t-replaced", home, a1, a2).adapter.launchHarness(
+      { ...makeBinding(), cwd: ws, codexPermissions: perms }, { name: SEAT, resumeToken: "t-replaced" });
+    expect(managed.ok).toBe(true);
+    if (managed.ok) expect(managed.warnings).toEqual([expect.stringContaining(lost)]);
+
+    const { tmux } = makeTmux();
+    const restore = new CodexResumeAdapter(tmux, { codexHome: home, codexVersion: async () => "0.178.0",
+      resolveGitAddDirs: async () => [a1], prepareSeatFolder: () => a2, pollMs: 1, maxWaitMs: 1, sleep: async () => {}, listProcesses: () => [] });
+    const restored = await restore.resume(SEAT, "codex_id", "t-replaced", ws, null, undefined, undefined, undefined, undefined, undefined, false, undefined, perms);
+    expect(restored.ok).toBe(true);
+    if (restored.ok) expect(restored.warnings).toEqual([expect.stringContaining(lost)]);
   });
 });
 

@@ -265,11 +265,12 @@ export function findMissingCodexRoots(expectedRoots: readonly string[], restored
 /**
  * The launch note for a resume on Codex 0.178.0 or later, which leaves out --add-dir: the folders OpenRig would have added
  * that Codex won't restore. `replacedBy` is a nonempty writable_roots list this launch sets, which replaces the saved
- * folders (Codex adds the working folder to it). A saved list is restored exactly as it is: Codex adds the working folder
- * only when there is no saved list (core config/mod.rs at rust-v0.178.0 uses a given list as supplied). So a saved list
- * without the working folder loses it, and an empty one leaves the seat no workspace folder at all (Codex 0.179.0 wrote
- * write access to its temporary folders only, and /status showed "custom permissions"). With no saved list Codex restores
- * the working folder alone.
+ * folders (Codex adds the working folder to it): the note names every folder the conversation saved or OpenRig expects
+ * that the list leaves out, and says to add them to that list, which a resume uses as given. A saved list is restored
+ * exactly as it is: Codex adds the working folder only when there is no saved list (core config/mod.rs at rust-v0.178.0
+ * uses a given list as supplied). So a saved list without the working folder loses it, and an empty one leaves the seat
+ * no workspace folder at all (Codex 0.179.0 wrote write access to its temporary folders only, and /status showed "custom
+ * permissions"). With no saved list Codex restores the working folder alone.
  */
 export function codexOmittedRootsWarning(opts: {
   codexVersion: string;
@@ -279,22 +280,32 @@ export function codexOmittedRootsWarning(opts: {
   saved: CodexThreadSavedRoots;
   replacedBy?: readonly string[];
 }): string | undefined {
+  const conversation = opts.threadId?.trim() ? `conversation ${opts.threadId.trim()}` : "the latest conversation (--last)";
+  const refused = `Codex ${opts.codexVersion} refuses --add-dir on resume, so OpenRig left it out`;
+  if (opts.replacedBy?.length) {
+    // The list replaces what the conversation saved, so a saved folder OpenRig doesn't expect is lost too (#4925: Codex
+    // 0.179.0 dropped all four saved extra folders, and a note from OpenRig's own list named three).
+    const known = opts.saved.state === "explicit" ? [...opts.expectedRoots, ...opts.saved.roots] : opts.expectedRoots;
+    const lost = findMissingCodexRoots(known, [opts.cwd, ...opts.replacedBy]);
+    const replaced = `${refused}. This seat's codex_permissions set writable_roots to ${JSON.stringify(opts.replacedBy)}, which replaces the folders ${conversation} saved`;
+    const keep = "To keep them on this same conversation, add them to writable_roots in this seat's codex_permissions (rig seat set-permissions --codex-permissions), then stop the seat with rig seat stop and launch it with rig launch, which resumes this conversation with that list in place of the saved one.";
+    if (opts.saved.state === "unavailable") {
+      const cant = lost.length ? `can't write in ${lost.join(", ")}, and may not be able to write in other folders it saved`
+        : "may not be able to write in some of them";
+      return `${replaced}. OpenRig couldn't check which ones (${opts.saved.reason}), so the resumed seat ${cant}. ${keep}`;
+    }
+    if (lost.length === 0) return undefined;
+    return `${replaced}, so the resumed seat can't write in ${lost.join(", ")}. ${keep}`;
+  }
   const expected = findMissingCodexRoots(opts.expectedRoots, [opts.cwd]);
   // A saved list without the working folder, an empty one included, loses the working folder too. Only a seat that
   // expects writable folders is told so (full access writes anywhere and read-only writes nowhere; both are called with
   // no expected roots).
-  const cwdLost = opts.expectedRoots.length > 0 && !opts.replacedBy?.length && opts.saved.state === "explicit"
+  const cwdLost = opts.expectedRoots.length > 0 && opts.saved.state === "explicit"
     && findMissingCodexRoots([opts.cwd], opts.saved.roots).length > 0;
   if (expected.length === 0 && !cwdLost) return undefined;
-  const conversation = opts.threadId?.trim() ? `conversation ${opts.threadId.trim()}` : "the latest conversation (--last)";
-  const refused = `Codex ${opts.codexVersion} refuses --add-dir on resume, so OpenRig left it out`;
   const lead = `${refused}; Codex restores the folders ${conversation} saved instead.`;
   const fix = "Starting the seat fresh adds them again; resuming this conversation can't.";
-  if (opts.replacedBy?.length) {
-    const missing = findMissingCodexRoots(expected, opts.replacedBy);
-    if (missing.length === 0) return undefined;
-    return `${refused}. This seat's codex_permissions set writable_roots to ${JSON.stringify(opts.replacedBy)}, which replaces the folders ${conversation} saved, so the resumed seat can't write in ${missing.join(", ")}.`;
-  }
   if (opts.saved.state === "unavailable") {
     return `${lead} OpenRig couldn't check which ones (${opts.saved.reason}), so the resumed seat may not be able to write in ${expected.join(", ")}.`;
   }
