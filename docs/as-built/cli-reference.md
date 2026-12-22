@@ -21,9 +21,9 @@ The inventory below comes from the actual Commander tree returned by
 [`createProgram()`](../../packages/cli/src/index.ts), not a grep of command
 strings or an installed CLI from a different commit.
 
-There are **96 top-level registrations**, **508 registered command objects**
+There are **96 top-level registrations**, **509 registered command objects**
 below `rig` (including groups and the hidden `restore apply` and `exec connector` commands), and
-**1,792 explicitly registered option objects**, including the root version
+**1,796 explicitly registered option objects**, including the root version
 option. Aliases do not add command objects; short and long spellings of one option do not add option
 objects. Commander-generated help is additional. These counts were taken from `createProgram()` at
 `99c84f13`, not from a deployed release. The snapshot covers the `exec`, `environment`
@@ -987,6 +987,7 @@ It drives the maintained OpenShell reference; see the [OpenShell example](../ref
 | `rig auth status` | — | `--runtime <runtime>`<br>`--codex-home <dir>`<br>`--host <id>` |
 | `rig auth list` | — | `--runtime <runtime>`<br>`--codex-home <dir>`<br>`--host <id>` |
 | `rig auth save <profile>` | — | `--runtime <runtime>`<br>`--codex-home <dir>`<br>`--host <id>` |
+| `rig auth login <profile>` | — | `--runtime <runtime>`<br>`--codex-home <dir>`<br>`--host <id>`<br>`--timeout <seconds>` |
 | `rig auth switch <profile>` | — | `--runtime <runtime>`<br>`--codex-home <dir>`<br>`--host <id>` |
 | `rig auth sign-out` | — | `--runtime <runtime>`<br>`--profile <profile>`<br>`--codex-home <dir>`<br>`--json` |
 | `rig auth validate <profile>` | — | `--runtime <runtime>` |
