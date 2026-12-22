@@ -444,8 +444,9 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     return typeof name === "string" && name.trim() ? name.trim() : null;
   }
 
-  /** The id that machine gives itself (its own GET /healthz `selfHostId`), or null when it doesn't answer or say. Read only to join a
-   *  known machine to the network's directory, beside its name; `?host=` resolves exactly as before. */
+  /** The id that machine gives itself (its own GET /healthz `selfHostId`), or null when it doesn't answer or say. Read to join a known
+   *  machine to the network's directory, beside its name, and to mark an entry that is this machine (`self: true`); `?host=` resolves
+   *  exactly as before. */
   async function remoteSelfId(host: HostEntry, timeoutMs = 1500, fetchImpl?: typeof fetch): Promise<string | null> {
     if (host.transport !== "http") return null;
     const res = await remoteJsonRequest(host, "/healthz", { method: "GET", timeoutMs, ...(fetchImpl ? { fetchImpl } : {}) });
