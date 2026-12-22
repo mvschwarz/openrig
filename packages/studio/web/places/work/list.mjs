@@ -10,8 +10,9 @@ import { icon } from "../../kit/icons.mjs";
 import { logoParts } from "../../kit/logos.mjs";
 import { blockerOf, blockerLabel, isOwnerHold, waitWords } from "./blocker.mjs";
 import { stepWords } from "./step.mjs";
+import { namesOf } from "../../live-log.mjs";   // the one naming rule (Live's)
 import { stuckWords } from "./services.mjs";
-import { whoCell, titleHtml, tourChip, netFromHtml, whoWords, rowKeys, gi, WHERE_WORDS } from "./view.mjs";
+import { whoCell, listNames, titleHtml, tourChip, netFromHtml, whoWords, rowKeys, gi, WHERE_WORDS } from "./view.mjs";
 import { WWORDS } from "../agents/agent-work.mjs";
 import { updatedWords, dayClock, byNewest } from "../../shell/times.mjs";
 import { recoveryOf, PROVIDER } from "../agents/recovery.mjs";   // team recovery: the one reason an agent can't work
@@ -94,6 +95,8 @@ export function agentsOf(roster) {
     m.set(a.id, { name: String(a.name ?? a.id.split("@")[0]), app: String(a.app ?? ""), prompt: (a.about?.activity ?? a.activity) === "needs-input" && a.state !== "stopped", terminal: a.capabilities?.terminal === true, conversation: a.capabilities?.conversation === true,
       held: r?.reason === "stopped" || (r?.reason === "signin" && !r.checking) ? r : null });   // a sign-in being checked holds nothing
   }
+  // Two seats of this machine's rigs with one short name read apart (Live's one rule), in the notices and wherever the roster names them.
+  const nm = namesOf([...m.keys()]); for (const [id, a] of m) { const n = nm(id); if (n.includes(" · ")) a.name = n; }
   return m;
 }
 
@@ -239,7 +242,7 @@ export function rowActTpl(r, ctx) {
 /** The table (the kit's .or-table, stacked on a phone): one row per item, the whole row a link to the item.
  *  @param {ReturnType<typeof listModel>} m @param {any} ctx @param {{ me?: string }} o */
 export function tableTpl(m, ctx, { me = "" } = {}) {
-  const byId = new Map(m.rows.map((r) => [r.i.id, r.i]));
+  const byId = new Map(m.rows.map((r) => [r.i.id, r.i])), named = listNames(m.rows.map((r) => r.i));
   const youTpl = html`<span class="v2-who">${me ? html`<span class="or-avatar wk-av" aria-hidden="true">${me[0].toUpperCase()}</span>` : nothing}<b class="wk-you">${WKWORDS.you}</b></span>`;
   const where = (/** @type {any} */ q) => { if (q.slice) return html`<span class="wk-in">${gi("slice")}${q.slice}</span>`;
     const next = q.nextItem ? byId.get(q.nextItem) : null;   // a handed-on item says where the work continued (the old Where column's rule)
@@ -247,7 +250,7 @@ export function tableTpl(m, ctx, { me = "" } = {}) {
   const sep = (/** @type {unknown[]} */ xs) => xs.filter((x) => x && x !== nothing).map((x, n) => html`${n ? " · " : ""}${x}`);
   const tr = (/** @type {any} */ r) => {
     const q = r.i, p = r.progress, u = updatedWords(q.updatedAt);
-    const who = q.assignee?.kind === "agent" && q.open && !q.nextItem ? html`<span class="v2-who">${markTpl(r.a?.app ?? "")}${whoCell(q, byId)}</span>` : whoCell(q, byId, youTpl);
+    const who = q.assignee?.kind === "agent" && q.open && !q.nextItem ? html`<span class="v2-who">${markTpl(r.a?.app ?? "")}${whoCell(q, byId, undefined, named)}</span>` : whoCell(q, byId, youTpl, named);
     return html`<tr data-item=${q.id} class=${r.stuck ? "wk-stuck" : ""}><td data-label=${WKWORDS.cols.item}><a class="or-row-link wk-title" href=${ctx.href({ item: q.id })}>${q.title ? titleHtml(q.title) : WKWORDS.noSummary}</a>${q.tour ? html` ${tourChip(q)}` : nothing}<span class="wk-meta">${
       q.reference?.ref ? html`<span class="wk-ref">${q.reference.ref}</span>` : nothing}${sep([q.stream?.name, where(q), q.from?.kind === "person" ? `from ${whoWords(q.from)}` : "", q.network ? netFromHtml(q.network) : ""])}</span></td>${
       html`<td data-label=${WKWORDS.cols.progress} class=${`wk-prog ${p.tone}`}>${p.bar ? barTpl(p.bar, p.tone) : nothing}<span class="wk-progw">${p.words}</span>${rowActTpl(r, ctx)}</td>`}${

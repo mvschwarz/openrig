@@ -109,7 +109,7 @@ test('the item page shows Started: <slice> → in place of "not in a slice", and
   assert.ok(src.includes('Started: ${gi("slice")}${started.title} →</a>'), "Started: <slice> → (a template part: escaped by lit-html)");
   // The state chip sits beside the title, and the Ended here line follows straight under them.
   assert.ok(src.includes('${itemChip(i)}${'));
-  assert.ok(src.includes('</div>${\n      d.startedSlice?.ending && !d.ending ? legacy(endingHtml(d.startedSlice.ending, ctx)) : ""}'));
+  assert.ok(src.includes('</div>${\n      d.startedSlice?.ending && !d.ending ? legacy(endingHtml(d.startedSlice.ending, ctx, itemNames(i, d.history ?? []))) : ""}'));
 });
 
 // An origin row in this exact shape has no tags; its children record request/project/mission membership.

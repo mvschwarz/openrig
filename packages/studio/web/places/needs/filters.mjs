@@ -114,28 +114,30 @@ export const NWORDS = {
   feedOn: "Show their questions here",
   feedFailed: "That didn't turn on just now. Try again in a moment.",
 };
-/** An agent as the page names it (work/view.mjs whoWords' rule for one): its name, else its seat. @param {any} w */
-export const agentName = (w) => w?.name || (typeof w?.address === "string" && w.address ? w.address.split("@")[0] : "an agent");
+/** An agent as the page names it (work/view.mjs whoWords' rule for one): its name, else its seat; read apart from a namesake on the page
+ *  (named: Live's one rule over the page's parties). @param {any} w @param {any} [named] */
+export const agentName = (w, named = null) => { const a = typeof w?.address === "string" && w.address ? w.address : "", n = a && typeof named === "function" ? named(a) : "";
+  return n.includes(" · ") ? n : w?.name || (a ? a.split("@")[0] : "an agent"); };
 /** The option chosen on an ask, by its label ("Allow once"), from Core's answers; "" when none can be named. @param {any} i */
 const chosenLabel = (i) => { for (const [q, o] of Object.entries(i?.ask?.answers ?? {})) { const l = (i.ask?.questions ?? []).find((x) => x.id === q)?.options?.find((x) => x.id === o)?.label; if (l) return l; } return ""; };
 /** Who answered a conversation question in Studio, as the line's subject: "You", a person's name, else "Someone". @param {any} by */
-const answererOf = (by) => (!by || by.kind === "you" ? "You" : by.kind === "person" ? by.name || "Someone" : agentName(by));
+const answererOf = (by, named = null) => (!by || by.kind === "you" ? "You" : by.kind === "person" ? by.name || "Someone" : agentName(by, named));
 /** A question from the person's conversation, answered: "You answered in your conversation with <asker>" when it was answered there
  *  ("Answered in the conversation with <asker>" behind a sign-in door), "You answered: <words>" in Studio, with " · <when>" when given. @param {any} i @param {string} [at] */
-export function conversationAnsweredLine(i, at = "") {
+export function conversationAnsweredLine(i, at = "", named = null) {
   const a = i?.answeredIn; if (!a) return "";
   // Their words whole: Core's words (its untruncated record of the same words); the trimmed said only where Core gave no words.
   const own = String(a.words ?? a.said ?? "").trim();
-  if (a.answeredAs === "words" && a.ended) return NWORDS.wordsEnded(a.by?.kind === "terminal" ? "Someone" : answererOf(a.by), own, at, a.ended === "answered_in_terminal");
-  if (a.answeredAs === "words") return NWORDS.wordsSent(a.by?.kind === "terminal" ? "Someone" : answererOf(a.by), own, at);
+  if (a.answeredAs === "words" && a.ended) return NWORDS.wordsEnded(a.by?.kind === "terminal" ? "Someone" : answererOf(a.by, named), own, at, a.ended === "answered_in_terminal");
+  if (a.answeredAs === "words") return NWORDS.wordsSent(a.by?.kind === "terminal" ? "Someone" : answererOf(a.by, named), own, at);
   if (a.answeredAs === "relayed" || a.answeredAs === "agent") {
-    const who = a.decider ? agentName(a.decider) : NWORDS.yourAgent;
+    const who = a.decider ? agentName(a.decider, named) : NWORDS.yourAgent;
     return a.answeredAs === "relayed" ? NWORDS.passedOn(who, a.reported ?? a.said ?? "", at) : NWORDS.decidedFor(who, chosenLabel(i), a.reported ?? a.said ?? "", at);
   }
   // A pick on a seat's permission prompt reads as its option ("Allow once"); Core's words for it repeat the prompt with the seat's address.
-  if (a.place === "studio" && i.permission && chosenLabel(i)) return a.by?.kind === "terminal" ? NWORDS.answeredAtTerminal(chosenLabel(i), at) : NWORDS.answeredWith(answererOf(a.by), chosenLabel(i), at);
-  if (a.place === "conversation") return (a.door ? NWORDS.answeredInThe : NWORDS.answeredIn)(agentName(i.asker ?? i.from), at);
-  if (a.place === "studio") return a.by?.kind === "terminal" ? NWORDS.answeredAtTerminal(a.words ?? "", at) : NWORDS.answeredWith(answererOf(a.by), a.words ?? "", at);
+  if (a.place === "studio" && i.permission && chosenLabel(i)) return a.by?.kind === "terminal" ? NWORDS.answeredAtTerminal(chosenLabel(i), at) : NWORDS.answeredWith(answererOf(a.by, named), chosenLabel(i), at);
+  if (a.place === "conversation") return (a.door ? NWORDS.answeredInThe : NWORDS.answeredIn)(agentName(i.asker ?? i.from, named), at);
+  if (a.place === "studio") return a.by?.kind === "terminal" ? NWORDS.answeredAtTerminal(a.words ?? "", at) : NWORDS.answeredWith(answererOf(a.by, named), a.words ?? "", at);
   return NWORDS.answeredElsewhere(at);
 }
 
@@ -267,10 +269,10 @@ export const liveChips = (xs, cur) => xs.filter((x) => x.count > 0 || x.key === 
 export const rowWorthShowing = (/** @type {{ key: string, count: number }[]} */ xs, /** @type {string} */ cur) => !!cur || xs.filter((x) => x.count > 0).length > 1;
 /** "You chose: Ship Thursday" / "Kai chose: yes": who answered and with what, from Core's record. "" when it isn't recorded.
  *  @param {any} i */
-export function choseWords(i) {
-  if (i.answeredIn) { const line = conversationAnsweredLine(i); return line.length > 80 ? `${line.slice(0, 79)}…` : line; }
+export function choseWords(i, named = null) {
+  if (i.answeredIn) { const line = conversationAnsweredLine(i, "", named); return line.length > 80 ? `${line.slice(0, 79)}…` : line; }
   const r = i.ask?.recorded, by = r?.by ?? i.delegatedDecision?.by ?? null;
-  const who = !by ? "" : by.kind === "you" ? "You" : by.name || (by.kind === "agent" ? String(by.address ?? "").split("@")[0] : "Someone");
+  const who = !by ? "" : by.kind === "you" ? "You" : by.kind === "agent" ? agentName(by, named) : by.name || "Someone";
   const labels = Object.entries(i.ask?.answers ?? {}).map(([q, o]) => (i.ask?.questions ?? []).find((x) => x.id === q)?.options.find((x) => x.id === o)?.label).filter(Boolean);
   const what = labels.length ? labels.join(", ") : typeof r?.text === "string" ? r.text.trim().split("\n")[0] : "";
   if (!who) return "";
