@@ -47,4 +47,23 @@ describe("runOnSshHost stream", () => {
       runOnSshHost("box-ssh", "auth status", ["auth", "status"], {}, { hostRegistryLoader: () => REGISTRY, crossHostRun }));
     expect(lines).toEqual(["err [via host=box-ssh (box.local)]", "out codex_home: /h"]);
   });
+
+  it("a signal or a closed stdout while it streams stops the ssh and says the outcome is unknown, instead of ending this process", async () => {
+    for (const end of ["SIGINT", "SIGTERM", "SIGHUP", "EPIPE"] as const) {
+      let stopped = false;
+      const crossHostRun = async (_host: HostEntry, _argv: readonly string[], opts?: RunCrossHostCommandOpts): Promise<CrossHostResult> => {
+        if (end === "EPIPE") process.stdout.emit("error", Object.assign(new Error("write EPIPE"), { code: "EPIPE" }));
+        else process.emit(end);
+        stopped = opts?.signal?.aborted === true;
+        return { ok: false, failedStep: "ssh-unreachable", sshStderr: "stopped here; the remote command may still be running" };
+      };
+      const lines = await capture(() => runOnSshHost("box-ssh", "auth login", ["auth", "login", "work"],
+        { stream: true, changes: { check: "rig auth list --host box-ssh" } }, { hostRegistryLoader: () => REGISTRY, crossHostRun }));
+      expect(stopped, end).toBe(true);
+      expect(lines.join("\n"), end).toContain("remote-outcome-unknown");
+      expect(lines.join("\n"), end).toContain("rig auth list --host box-ssh");
+      expect(process.listenerCount(end === "EPIPE" ? "SIGINT" : end), end).toBe(0);
+    }
+  });
 });
+

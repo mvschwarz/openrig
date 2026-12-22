@@ -65,10 +65,28 @@ export async function runOnSshHost(hostId: string, command: string, argv: readon
   const target = hostDisplayTarget(host);
   // Streamed, the via line comes first, since the remote output follows it as it arrives.
   if (opts.stream) console.error(`[via host=${host.id} (${target})]`);
-  const result = await (deps.crossHostRun ?? runCrossHostCommand)(host, ["rig", ...argv], {
-    ...(opts.origin ? { originTriple: opts.origin } : {}),
-    ...(opts.stream ? { onStdout: (text: string) => void process.stdout.write(text) } : {}),
-  });
+  // A streaming command waits: an interrupt or a closed stdout stops the ssh, and the answer is an unknown outcome that
+  // names its check, never this process ending without one (CodeRabbit on #5251).
+  const stop = new AbortController();
+  const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+  const abort = () => stop.abort();
+  const onWriteError = (error: NodeJS.ErrnoException) => { if (error.code === "EPIPE") abort(); };
+  if (opts.stream) {
+    for (const signal of signals) process.once(signal, abort);
+    process.stdout.on("error", onWriteError);
+  }
+  let result: CrossHostResult;
+  try {
+    result = await (deps.crossHostRun ?? runCrossHostCommand)(host, ["rig", ...argv], {
+      ...(opts.origin ? { originTriple: opts.origin } : {}),
+      ...(opts.stream ? { signal: stop.signal, onStdout: (text: string) => { if (!stop.signal.aborted) process.stdout.write(text); } } : {}),
+    });
+  } finally {
+    if (opts.stream) {
+      for (const signal of signals) process.off(signal, abort);
+      process.stdout.off("error", onWriteError);
+    }
+  }
   if (!opts.stream) console.error(`[via host=${host.id} (${target})]`);
   if (result.ok || result.failedStep === "remote-command-failed" || result.failedStep === "remote-command-not-found" || result.failedStep === "remote-daemon-unreachable") {
     // The remote shell answered: its output and status are the answer, refusals included.

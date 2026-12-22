@@ -65,6 +65,9 @@ export interface RunCrossHostCommandOpts {
   /** #3628: each piece of the remote command's stdout as it arrives, for a command that waits (a sign-in shows its link
    *  and code while it waits). The whole stdout is still returned at the end. Absent ⇒ stdout is only returned. */
   onStdout?: (text: string) => void;
+  /** Stops the ssh process (SIGTERM, then SIGKILL after KILL_GRACE_MS) when it aborts, for a caller that was itself
+   *  interrupted: reported as `ssh-unreachable`, since the remote command may still be running. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -197,7 +200,25 @@ export async function runCrossHostCommand(
       }, KILL_GRACE_MS);
     }, opts.timeoutMs)
     : undefined;
+  let stoppedByCaller = false;
+  const onAbort = () => {
+    if (ended || timedOut) return;
+    stoppedByCaller = true;
+    child.kill("SIGTERM");
+    killTimer = setTimeout(() => {
+      if (ended) return;
+      child.kill("SIGKILL");
+      settle(-1);
+      for (const stream of [child.stdin, child.stdout, child.stderr]) {
+        if (stream && typeof stream.destroy === "function") stream.destroy();
+      }
+      if (typeof child.unref === "function") child.unref();
+    }, KILL_GRACE_MS);
+  };
+  if (opts.signal?.aborted) onAbort();
+  else opts.signal?.addEventListener("abort", onAbort, { once: true });
   const exitCode = await settled;
+  opts.signal?.removeEventListener("abort", onAbort);
   if (timer) clearTimeout(timer);
   if (killTimer) clearTimeout(killTimer);
 
@@ -205,6 +226,9 @@ export async function runCrossHostCommand(
   stderr += stderrDecoder.end();
   if (timedOut) {
     return { ok: false, failedStep: "ssh-unreachable", sshStderr: `timed out after ${opts.timeoutMs} ms; the remote command may still have run${stderr.trim() ? `\n${stderr.trim()}` : ""}` };
+  }
+  if (stoppedByCaller) {
+    return { ok: false, failedStep: "ssh-unreachable", sshStderr: `stopped here; the remote command may still be running${stderr.trim() ? `\n${stderr.trim()}` : ""}` };
   }
   return classifyResult(exitCode, stdout, stderr);
 }

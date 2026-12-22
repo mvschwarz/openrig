@@ -589,3 +589,22 @@ describe("runCrossHostCommand onStdout", () => {
     expect(result).toMatchObject({ ok: true, stdout: "state: waiting\noutcome: saved\n" });
   });
 });
+
+describe("runCrossHostCommand signal (CodeRabbit on #5251)", () => {
+  it("stops the ssh process when the caller's signal aborts, and reports that the remote command may still run", async () => {
+    let child: (MockChild & { kill: (s: string) => boolean }) | undefined;
+    const kills: string[] = [];
+    const spawn = (() => {
+      child = Object.assign(makeMockChild(), { kill: (s: string) => { kills.push(s); queueMicrotask(() => child!.emit("close", null)); return true; } });
+      return child as never;
+    }) as SpawnFn;
+    const stop = new AbortController();
+    const running = runCrossHostCommand(HOST, ["rig", "auth", "login", "work"], { spawn, signal: stop.signal });
+    await new Promise((resolve) => setImmediate(resolve));
+    stop.abort();
+    const result = await running;
+    expect(kills).toEqual(["SIGTERM"]);
+    expect(result).toMatchObject({ ok: false, failedStep: "ssh-unreachable" });
+    expect((result as { sshStderr: string }).sshStderr).toContain("stopped here; the remote command may still be running");
+  });
+});
