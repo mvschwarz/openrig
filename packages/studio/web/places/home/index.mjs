@@ -493,9 +493,10 @@ const bothPieces = (/** @type {string[]} */ names) => {
 export function missedTpl(p, ctx, name = (s) => s.split("@")[0], now = Date.now(), agents = null) {
   const all = Array.isArray(p?.missed) ? p.missed.filter((/** @type {any} */ m) => m && (m.piece === "front" || m.piece === "post") && typeof m.seat === "string" && m.seat) : [];
   if (!all.length) return nothing;
-  // An occurrence that's over, whose writer Home's roster shows working now (there, not at a prompt, not held): history, folded into one
-  // quiet past line per writer. Without the roster, or while the writer is still stuck, each miss keeps its own line as before.
-  const working = (/** @type {string} */ seat) => { const a = agents instanceof Map ? agents.get(seat) : null; return !!a && !a.prompt && !a.held; };
+  // An occurrence that's over, whose writer Home's roster positively shows working now (agentsOf's working: a known running state and
+  // activity; not at a prompt, not held): history, folded into one quiet past line per writer. Without the roster, with a state it can't
+  // read, or while the writer is still stuck, each miss keeps its own line as before.
+  const working = (/** @type {string} */ seat) => { const a = agents instanceof Map ? agents.get(seat) : null; return !!a && a.working === true && !a.prompt && !a.held; };
   const settled = all.filter((/** @type {any} */ m) => m.ended !== false && working(m.seat)), list = all.filter((/** @type {any} */ m) => !settled.includes(m));
   const bySeat = new Map(); for (const m of settled) bySeat.set(m.seat, [...(bySeat.get(m.seat) ?? []), m]);
   const pastTpl = [...bySeat].map(([seat, ms]) => { const who = name(seat);
