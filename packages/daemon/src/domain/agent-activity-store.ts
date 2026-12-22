@@ -344,26 +344,31 @@ export class AgentActivityStore {
     return { ok: true, activity, event };
   }
 
-  /** #896: whether a Codex PostToolUse answers the seat's pending permission request. Passing over the prompt records the
-   *  pane check writes, the seat's newest hook must be this occupant's PermissionRequest for the same turn and tool call,
-   *  and must not come after the PostToolUse. A Stop, a new turn, an earlier answer or another tool's result answers
-   *  nothing, so a request still waiting on a person keeps waiting. */
+  /** #896: whether a Codex PostToolUse answers the seat's pending permission request. It must match this occupant's
+   *  PermissionRequest for the same turn and tool call, and not come before it; it must not repeat an answer already
+   *  recorded; every other request this occupant raised in the turn must already be answered; and, in the emitter's own
+   *  order, nothing must have happened after that request except the turn's other requests and answers. So a delayed or
+   *  replayed result, a new turn, a Stop or another tool's result answers nothing, and a request still waiting keeps
+   *  waiting. When it can't tell (a request with no fingerprint, a request older than the read), nothing is answered.
+   *  The read is the node's newest SOURCE_ORDER_WINDOW hook records, leaving out the pane check's own prompt records, so no
+   *  number of them can hide a request. */
   private answersCodexPermission(nodeId: string,
     post: { generation: string | null; turnId: string | null; fingerprint: string; eventAt: string }): boolean {
     if (!post.turnId) return false;
-    const rows = this.db.prepare(
-      "SELECT payload FROM events WHERE node_id = ? AND type = 'agent.activity' ORDER BY seq DESC LIMIT 16"
-    ).all(nodeId) as EventPayloadRow[];
-    for (const row of rows) {
-      const hook = parseActivityPayload(row.payload)?.activity;
-      if (!hook) return false;
-      if (hook.rawEvent === "PermissionPromptConfirmed" || hook.rawEvent === "PermissionPromptCleared") continue;
-      return hook.rawEvent === "PermissionRequest" && hook.evidenceSource === "runtime_hook"
-        && (hook.generation ?? null) === post.generation && hook.turnId === post.turnId
-        && hook.toolCallFingerprint === post.fingerprint
-        && !hookPrecedes({ eventAt: post.eventAt }, { eventAt: hook.eventAt });
-    }
-    return false;
+    const rows = this.db.prepare(`SELECT payload FROM events WHERE node_id = ? AND type = 'agent.activity'
+      AND json_extract(payload, '$.activity.rawEvent') NOT IN ('PermissionPromptConfirmed', 'PermissionPromptCleared')
+      ORDER BY seq DESC LIMIT ${SOURCE_ORDER_WINDOW}`).all(nodeId) as EventPayloadRow[];
+    const hooks = rows.map(row => parseActivityPayload(row.payload)?.activity)
+      .filter((hook): hook is AgentActivity => !!hook && (hook.generation ?? null) === post.generation);
+    const ofTurn = (hook: AgentActivity) => hook.evidenceSource === "runtime_hook" && hook.turnId === post.turnId
+      && (hook.rawEvent === "PermissionRequest" || hook.rawEvent === "PostToolUse");
+    const requests = hooks.filter(hook => ofTurn(hook) && hook.rawEvent === "PermissionRequest");
+    const answered = new Set(hooks.filter(hook => ofTurn(hook) && hook.rawEvent === "PostToolUse").map(hook => hook.toolCallFingerprint));
+    const request = requests.filter(hook => hook.toolCallFingerprint === post.fingerprint)
+      .reduce<AgentActivity | null>((newest, hook) => !newest || hookPrecedes(newest, hook) ? hook : newest, null);
+    if (!request || answered.has(post.fingerprint) || hookPrecedes({ eventAt: post.eventAt }, request)) return false;
+    if (requests.some(hook => hook.toolCallFingerprint !== post.fingerprint && !answered.has(hook.toolCallFingerprint))) return false;
+    return !hooks.some(hook => !ofTurn(hook) && hookPrecedes(request, hook));
   }
 
   /** Observation-only ingress. The receipt and dedup decision share the existing event transaction;
@@ -546,7 +551,8 @@ export class AgentActivityStore {
   /** How long the seat waited at permission prompts the person has since answered, counting only the part inside
    *  [sinceMs, untilMs], and when the latest of those waits ended. A wait starts at a hook that shows the seat at a
    *  permission prompt (permissionPromptHook, as the ladder's "blocked" reads it) and ends at the same occupant's next hook
-   *  that shows it running or idle, or that clears the prompt. A wait still open, one another occupant's hook ends, and a
+   *  that shows it running or idle, or that ends the prompt (permissionPromptEnded: a cleared prompt, or a Codex request's
+   *  answer). A wait still open, one another occupant's hook ends, and a
    *  request no prompt hook confirmed aren't counted: not knowing isn't an answer. The read covers the whole range, however
    *  many hooks followed the wait, up to PERSON_WAIT_READ_CAP records back. Null when no answered wait falls inside it. */
   endedPersonWaits(input: { sessionName: string; sinceMs: number; untilMs: number }): { waitedMs: number; lastEndedAt: string } | null {
@@ -616,7 +622,8 @@ export class AgentActivityStore {
         if (open.since !== null) { open.segments.push([open.since, at]); open.since = null; }
         continue;
       }
-      if (activity.rawEvent !== "PermissionPromptCleared" && state !== "running" && state !== "idle") continue;
+      // A Codex PostToolUse is recorded only as the answer to the seat's request (#896), so it ends the wait at its own time.
+      if (!permissionPromptEnded(activity, runtime) && state !== "running" && state !== "idle") continue;
       if (open.since !== null) open.segments.push([open.since, at]);
       if (at > sinceMs) {
         for (const [startMs, endMs] of open.segments) if (endMs > startMs) waits.push({ startMs, endMs, endedAt: activity.eventAt! });

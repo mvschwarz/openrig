@@ -514,6 +514,78 @@ describe("real Codex permission hook chain", () => {
     expect(ladder.permission()).toBe("blocked");
   });
 
+  // review R0-C-F1: arrival order alone can't settle a newer request.
+  it("#896: a delayed or replayed older request and result, after a newer request, leave the newer one waiting", async () => {
+    const fixture = setup("external_cli", "gen-1");
+    const ladder = ladderReaders(fixture);
+    await fixture.hook("PermissionRequest", "turn-a", CURL);
+    fixture.advance(1_000);
+    await fixture.hook("PostToolUse", "turn-a", CURL);
+    fixture.advance(2_000);
+    await fixture.hook("UserPromptSubmit", "turn-b");
+    fixture.advance(3_000);
+    await fixture.hook("PermissionRequest", "turn-b", "curl -sS https://example.org");
+    await at(fixture, 7_000);
+    expect(fixture.count()).toBe(1); // B waits; its pane can't be read
+    // A's pair again, with its original times, arriving after B.
+    fixture.advance(0);
+    await fixture.hook("PermissionRequest", "turn-a", CURL);
+    fixture.advance(1_000);
+    await fixture.hook("PostToolUse", "turn-a", CURL);
+    expect(fixture.responses.at(-1)).toEqual(IGNORED);
+    await at(fixture, 12_000);
+    // B still waits, and so does the replayed request itself: A's replayed result answered neither.
+    expect(fixture.count()).toBe(2);
+    expect(ladder.permission()).toBe("blocked");
+  });
+
+  it("#896: one of two requests pending together is answered only once the other is too, so the other keeps waiting", async () => {
+    const fixture = setup("external_cli", "gen-1");
+    await fixture.hook("PermissionRequest", "turn", CURL);
+    await fixture.hook("PermissionRequest", "turn", "curl -sS https://example.org");
+    await at(fixture, 4_000);
+    expect(fixture.count()).toBe(1);
+    await fixture.hook("PostToolUse", "turn", "curl -sS https://example.org");
+    expect(fixture.responses.at(-1)).toEqual(IGNORED);
+    expect(fixture.count()).toBe(1);
+  });
+
+  // review R0-C-F2: the pane check's own records can't hide a request from its answer.
+  it("#896: a request still matches its answer after many pane-check records; a new turn in between still stops it", async () => {
+    for (const newTurn of [false, true]) {
+      const fixture = setup("external_cli", "gen-1");
+      await fixture.hook("PermissionRequest", "turn", CURL);
+      for (let i = 1; i <= 20; i++) {
+        fixture.advance(i * 100);
+        fixture.store.recordHookEvent({ sessionName: fixture.sessionName, runtime: "codex", generation: "gen-1",
+          hookEvent: "PermissionPromptConfirmed", ...(i % 2 ? { subtype: "unverified" } : {}) });
+      }
+      if (newTurn) await fixture.hook("UserPromptSubmit", "turn-2");
+      fixture.advance(3_000);
+      await fixture.hook("PostToolUse", "turn", CURL);
+      if (newTurn) expect(fixture.responses.at(-1)).toEqual(IGNORED);
+      else expect(fixture.responses.at(-1)).toMatchObject({ activity: { reason: "permission_request_answered" } });
+    }
+  });
+
+  // review R0-C-F3: the answer ends the person's wait at its own time.
+  it("#896: a confirmed wait ends at its request's answer, not at the turn's much later Stop; an unverified one earns nothing", async () => {
+    for (const unverified of [false, true]) {
+      const fixture = setup("external_cli", "gen-1");
+      await fixture.hook("PermissionRequest", "turn", CURL);
+      fixture.advance(3_000);
+      fixture.store.recordHookEvent({ sessionName: fixture.sessionName, runtime: "codex", generation: "gen-1",
+        hookEvent: "PermissionPromptConfirmed", ...(unverified ? { subtype: "unverified" } : {}) });
+      fixture.advance(10_000);
+      await fixture.hook("PostToolUse", "turn", CURL);
+      const waited = () => fixture.store.endedPersonWaits({ sessionName: fixture.sessionName, sinceMs: 0, untilMs: 500_000 });
+      expect(waited()).toEqual(unverified ? null : { waitedMs: 7_000, lastEndedAt: new Date(10_000).toISOString() });
+      fixture.advance(400_000);
+      await fixture.hook("Stop", "turn");
+      expect(waited()).toEqual(unverified ? null : { waitedMs: 7_000, lastEndedAt: new Date(10_000).toISOString() });
+    }
+  });
+
   it("#896: an answered request doesn't hide the turn's next one", async () => {
     const fixture = setup("tmux", "gen-1");
     const rebuilt = new SeatActivityService({ tmux: { readPaneLastActivity: async () => null } as never, defaultWindowSeconds: 3,
