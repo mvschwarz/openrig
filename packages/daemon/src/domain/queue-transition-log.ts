@@ -4,6 +4,7 @@ import type { ClosureReason } from "@openrig/work-rules/hot-potato-enforcer";
 import { archiveWhereClause } from "./rig-repository.js";
 import { isHumanSeatSessionRef, parseSessionName } from "./session-name.js";
 import { REPLY_TO_CHOICE_ACTOR } from "./reply-to-choice.js";
+import { isRecognisedDateOrTime } from "./time-bound-advisory.js";
 
 /** The note a cross-host handoff's delivery record starts with (#4345): a note-only transition by the daemon that keeps what a handoff
  *  delivered while its source kept a canceled, failed or denied state. It is a note, never a state change or a close. */
@@ -652,7 +653,7 @@ export class QueueTransitionLog {
     }
     if (!first) return { status: "unknown", startedAt: null, recordedRearms: null, reason: "current-park-not-recorded" };
     if (!hasBoundary) return { status: "unknown", startedAt: null, recordedRearms: null, reason: "park-boundary-not-recorded" };
-    if (!Number.isFinite(Date.parse(first.ts))) return { status: "unknown", startedAt: null, recordedRearms: null, reason: "invalid-park-timestamp" };
+    if (!isRecognisedDateOrTime(first.ts) || !Number.isFinite(Date.parse(first.ts))) return { status: "unknown", startedAt: null, recordedRearms: null, reason: "invalid-park-timestamp" };
     if (!this.hasParkWakeHistory) return { status: "unknown", startedAt: first.ts, recordedRearms: null, reason: "wake-history-not-recorded" };
     if (!first.armed) return { status: "unknown", startedAt: first.ts, recordedRearms: null, reason: "initial-wake-not-recorded" };
     return { status: "recorded", startedAt: first.ts, recordedRearms: arms - 1 };

@@ -75,12 +75,19 @@ describe("held view: recorded history of the current blocked period", () => {
       recordedRearms: null, reason: "wake-history-not-recorded" } });
   });
 
-  it("does not present an invalid recorded timestamp as a known start", async () => {
+  it.each(["invalid", "2026-02-30T00:00:00.000Z", "2025-02-29T00:00:00.000Z", "2026-04-31T00:00:00.000Z"])("does not present invalid recorded timestamp %s as a known start", async timestamp => {
     const id = await create();
     const first = park(id);
-    db.prepare("UPDATE queue_transitions SET ts = 'invalid' WHERE transition_id = ?").run(first.transitionId);
+    db.prepare("UPDATE queue_transitions SET ts = ? WHERE transition_id = ?").run(timestamp, first.transitionId);
     expect(shown(id)).toMatchObject({ park_history: { status: "unknown", startedAt: null,
       recordedRearms: null, reason: "invalid-park-timestamp" } });
+  });
+
+  it.each(["2024-02-29T00:00:00.000Z", "2026-12-22T00:00:00.000+05:30"])("keeps valid recorded timestamp %s unchanged", async timestamp => {
+    const id = await create();
+    const first = park(id);
+    db.prepare("UPDATE queue_transitions SET ts = ? WHERE transition_id = ?").run(timestamp, first.transitionId);
+    expect(shown(id)).toMatchObject({ park_history: { status: "recorded", startedAt: timestamp, recordedRearms: 0 } });
   });
 
   it("does not substitute row timestamps when the park boundary is missing", async () => {
