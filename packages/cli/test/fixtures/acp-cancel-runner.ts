@@ -17,7 +17,7 @@ writeFileSync(join(home, "ready"), "ready");
 try {
   const outcome = await runAcpAssignment(queue, {
     qitemId: "qitem-x", self: "fixture@test", runId: `cancel-fixture-${process.pid}`, cwd: home,
-    agent: [process.execPath, fileURLToPath(new URL("./fake-acp-agent.mjs", import.meta.url))],
+    agent: [process.execPath, "--experimental-strip-types", fileURLToPath(new URL("./fake-acp-agent.mts", import.meta.url))],
     logPath: join(home, "run.jsonl"), cancelRequested,
   });
   writeFileSync(join(home, "outcome.json"), JSON.stringify(outcome));

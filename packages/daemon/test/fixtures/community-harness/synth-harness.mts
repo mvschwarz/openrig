@@ -4,7 +4,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
-const write = (text) => process.stdout.write(text);
+const write = (text: string) => process.stdout.write(text);
 write("synth-harness 1.0 started\napp> ");
 if (process.env.OPENRIG_FIRST_INPUT) {
   const text = readFileSync(process.env.OPENRIG_FIRST_INPUT, "utf8");

@@ -8,8 +8,8 @@ import { expect, it } from "vitest";
 it("reports when every exhausted Claude window can reset through the cache and usage route", () => {
   const home = mkdtempSync(join(tmpdir(), "openrig-blocking-reset-"));
   try {
-    const result = spawnSync(process.execPath, [
-      fileURLToPath(new URL("./fixtures/provider-blocking-reset.mjs", import.meta.url)), home,
+    const result = spawnSync(process.execPath, ["--experimental-strip-types",
+      fileURLToPath(new URL("./fixtures/provider-blocking-reset.mts", import.meta.url)), home,
     ], { env: { ...process.env, HOME: home, TMUX: "" }, encoding: "utf8", timeout: 10000 });
     expect(result.error, result.stderr).toBeUndefined();
     expect(result.status, result.stderr).toBe(0);

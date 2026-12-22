@@ -21,7 +21,7 @@ import { QueueRepository } from "../src/domain/queue-repository.js";
 
 const run = promisify(execFile);
 const pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
-const composer = fileURLToPath(new URL("./fixtures/draft-composer.mjs", import.meta.url));
+const composer = fileURLToPath(new URL("./fixtures/draft-composer.mts", import.meta.url));
 
 // The YAML stub runner cannot script editable input or its policy step yet.
 // This private tmux fixture exercises the real cursor/capture/paste/Enter path;
@@ -39,7 +39,7 @@ describe.skipIf(process.platform === "win32")("native draft-aware terminal deliv
     try {
       const panes: Record<string, string> = {};
       for (const [node, session] of [["a", "worker@test"], ["b", "sibling@test"]]) {
-        const command = [process.execPath, composer, runtime, join(scratch, `${node}.json`)].map(shellQuote).join(" ");
+        const command = [process.execPath, "--experimental-strip-types", composer, runtime, join(scratch, `${node}.json`)].map(shellQuote).join(" ");
         panes[node!] = (await tmux(["-f", "/dev/null", "new-session", "-d", "-P", "-F", "#{pane_id}", "-x", "120", "-y", "40", "-s", session!, command])).trim();
         await waitInput("", node);
       }
@@ -156,7 +156,7 @@ describe.skipIf(process.platform === "win32")("native draft-aware terminal deliv
     const db = new Database(":memory:");
     let transport: SessionTransport | undefined;
     try {
-      const command = [process.execPath, composer, "claude", stateFile, variant].map(shellQuote).join(" ");
+      const command = [process.execPath, "--experimental-strip-types", composer, "claude", stateFile, variant].map(shellQuote).join(" ");
       const wide = variant === "update-banner" || (variant.startsWith("auto-update-") && variant !== "auto-update-short");
       const [width, height] = wide ? ["120", "40"] : ["68", variant === "cursor-block" ? "31" : "30"];
       const pane = (await tmux(["-f", "/dev/null", "new-session", "-d", "-P", "-F", "#{pane_id}", "-x", width, "-y", height, "-s", "worker@test", command])).trim();
@@ -222,7 +222,7 @@ describe.skipIf(process.platform === "win32")("native draft-aware terminal deliv
     const db = new Database(":memory:");
     let transport: SessionTransport | undefined;
     try {
-      const command = [process.execPath, composer, "claude", stateFile, "context-hint"].map(shellQuote).join(" ");
+      const command = [process.execPath, "--experimental-strip-types", composer, "claude", stateFile, "context-hint"].map(shellQuote).join(" ");
       const pane = (await tmux(["-f", "/dev/null", "new-session", "-d", "-P", "-F", "#{pane_id}", "-x", "68", "-y", "30", "-s", "worker@test", command])).trim();
       await vi.waitFor(() => expect(state().input).toBe(""), { timeout: 5000 });
       migrate(db, ALL_MIGRATIONS);

@@ -18,7 +18,7 @@ import { queueCommand } from "../src/commands/queue.js";
 import { daemonAcpQueue } from "../src/commands/acp.js";
 import { answerCommand, runAcpAssignment } from "../src/acp/connector.js";
 
-const FAKE_AGENT = fileURLToPath(new URL("./fixtures/fake-acp-agent.mjs", import.meta.url));
+const FAKE_AGENT = fileURLToPath(new URL("./fixtures/fake-acp-agent.mts", import.meta.url));
 const SEAT = "builder@studio";
 let db: Database.Database;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -84,7 +84,7 @@ describe("rig acp with the real queue", () => {
         // Exactly the command the permission row and the help advertise.
         void rigQueue(answerCommand(ask).replace("<optionId>", "allow-once").split(" ").slice(2)).then((result) => { answered = result; });
       }, 10);
-      const outcome = await runAcpAssignment(queue, { qitemId: task, agent: [process.execPath, FAKE_AGENT], cwd: dir, self: SEAT, runId: `acp-real-${process.pid}`, logPath: join(dir, "run.jsonl"), pollMs: 20, exitWaitMs: 2000 });
+      const outcome = await runAcpAssignment(queue, { qitemId: task, agent: [process.execPath, "--experimental-strip-types", FAKE_AGENT], cwd: dir, self: SEAT, runId: `acp-real-${process.pid}`, logPath: join(dir, "run.jsonl"), pollMs: 20, exitWaitMs: 2000 });
       clearInterval(answering);
       expect(answered?.exit ?? 0).toBe(0);
       expect(outcome).toMatchObject({ kind: "completed", text: "permission allow-once" });

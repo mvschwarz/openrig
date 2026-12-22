@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 
 /**
- * Waits until the daemon's heartbeat worker has written once (fixtures/heartbeat-interleaving.cjs marks it). The race
+ * Waits until the daemon's heartbeat worker has written once (fixtures/heartbeat-interleaving.cts marks it). The race
  * needs that worker writing: arming earlier lets a slow start, or a heartbeat still on the main thread, which the paused
  * daemon can't run, read as the transaction's own failure.
  */

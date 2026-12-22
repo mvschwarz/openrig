@@ -3,10 +3,10 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { answerCommand, classify, chooseOption, runAcpAssignment, type AcpQueue, type AcpQueueRow, type AcpRunOptions } from "../src/acp/connector.js";
 
-const FAKE_AGENT = fileURLToPath(new URL("./fixtures/fake-acp-agent.mjs", import.meta.url));
+const FAKE_AGENT = fileURLToPath(new URL("./fixtures/fake-acp-agent.mts", import.meta.url));
 const DETACH_RUNNER = fileURLToPath(new URL("./fixtures/acp-detach-runner.ts", import.meta.url));
 const SEAT = "builder@studio";
 const dirs: string[] = [];
@@ -59,7 +59,7 @@ function memoryQueue(body: string, destinationSession = SEAT) {
 function options(extra: Partial<AcpRunOptions> = {}): AcpRunOptions {
   const dir = mkdtempSync(join(tmpdir(), "acp-run-"));
   dirs.push(dir);
-  return { qitemId: "qitem-task", agent: [process.execPath, FAKE_AGENT], cwd: dir, self: SEAT, runId: `acp-test-${dirs.length}-${process.pid}`, logPath: join(dir, "run.jsonl"), pollMs: 10, exitWaitMs: 2000, ...extra };
+  return { qitemId: "qitem-task", agent: [process.execPath, "--experimental-strip-types", FAKE_AGENT], cwd: dir, self: SEAT, runId: `acp-test-${dirs.length}-${process.pid}`, logPath: join(dir, "run.jsonl"), pollMs: 10, exitWaitMs: 2000, ...extra };
 }
 
 /** An owning seat that answers each permission row it receives with the next answer given. */
@@ -87,8 +87,8 @@ describe("rig acp run", () => {
 
   it("preserves UTF-8 stderr across pipe reads in the run log", async () => {
     const diagnostic = "警告: café 🙂\n".repeat(32_768);
-    const run = options({ agent: [process.execPath, "-e",
-      `process.stderr.write("警告: café 🙂\\n".repeat(32768)); import(${JSON.stringify(FAKE_AGENT)});`,
+    const run = options({ agent: [process.execPath, "--experimental-strip-types", "--disable-warning=ExperimentalWarning", "-e",
+      `process.stderr.write("警告: café 🙂\\n".repeat(32768)); import(${JSON.stringify(pathToFileURL(FAKE_AGENT).href)});`,
     ] });
     const q = memoryQueue("scenario:reply PONG");
     expect((await runAcpAssignment(q.queue, run)).kind).toBe("completed");

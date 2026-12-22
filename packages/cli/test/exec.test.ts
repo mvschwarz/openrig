@@ -1,3 +1,4 @@
+import { createRequire } from "node:module";
 import { afterEach, describe, expect, it } from "vitest";
 import { spawn, type ChildProcess } from "node:child_process";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
@@ -12,7 +13,7 @@ import { readRows, writeRows } from "./fixtures/exec-file-queue.js";
 // `rig exec` end to end: each `rig exec …` is its own process that exits as the CLI does, the connector it starts is
 // real and detached, and the adapters are fake installed packages whose program is the fake ACP agent.
 
-const FAKE_AGENT = fileURLToPath(new URL("./fixtures/fake-acp-agent.mjs", import.meta.url));
+const FAKE_AGENT = fileURLToPath(new URL("./fixtures/fake-acp-agent.mts", import.meta.url));
 const RUNNER = fileURLToPath(new URL("./fixtures/exec-cli-runner.ts", import.meta.url));
 const CONNECTOR_ENTRY = fileURLToPath(new URL("./fixtures/exec-connector-entry.ts", import.meta.url));
 const PRIVATE_CONSOLE = fileURLToPath(new URL("./fixtures/exec-private-console.py", import.meta.url));
@@ -26,7 +27,9 @@ function install(root: string, pkg: string, version: string, bin?: string, extra
   writeFileSync(join(dir, "package.json"), JSON.stringify({ name: pkg, version, ...(bin ? { bin: { [bin]: "dist/index.mjs" } } : {}), ...extra }));
   if (!bin) return;
   const program = join(dir, "dist", "index.mjs");
-  writeFileSync(program, `#!/usr/bin/env node\nawait import(${JSON.stringify(pathToFileURL(FAKE_AGENT).href)});\n`);
+  // Windows runs node index.mjs directly, so the shebang cannot supply loader flags.
+  const loader = pathToFileURL(createRequire(import.meta.url).resolve("tsx/esm")).href;
+  writeFileSync(program, `#!/usr/bin/env node\nimport ${JSON.stringify(loader)};\nawait import(${JSON.stringify(pathToFileURL(FAKE_AGENT).href)});\n`);
   chmodSync(program, 0o755);
   mkdirSync(join(root, "node_modules", ".bin"), { recursive: true });
   if (process.platform === "win32") {
@@ -190,7 +193,7 @@ describe("rig exec", () => {
 
   it("runs an explicit ACP executable and its arguments through the same queue lifecycle", async () => {
     const h = setup();
-    const argv = [process.execPath, FAKE_AGENT];
+    const argv = [process.execPath, "--experimental-strip-types", FAKE_AGENT];
     const started = await rig(h, ["run", "qitem-task", "--", ...argv]);
     expect(started.code).toBe(0);
     const run = await ended(h, startedId(started.out)!);

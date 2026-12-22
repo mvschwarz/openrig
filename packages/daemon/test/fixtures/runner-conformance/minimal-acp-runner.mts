@@ -1,7 +1,7 @@
 // A minimal ACP runner that keeps the runner contract, for testing the conformance check (docs/reference/runner-conformance).
 // It's a test double, not a reference runner. Each --break <name> breaks one promise, so the test can show the check
 // catches it.
-//   node minimal-acp-runner.mjs --agent <command> [--break <name>]... [--read-wait <seconds>|none] [--withdraw-after-stop]
+//   node --experimental-strip-types minimal-acp-runner.mts --agent <command> [--break <name>]... [--read-wait <seconds>|none] [--withdraw-after-stop]
 // --read-wait keeps the contract another way: it reads with that waitSeconds (or none) and sleeps between pending reads.
 // --read-retries <n> keeps it another way too: a read refusal the runner would permit on (a code section 7 marks "permits",
 // or one it doesn't list) is retried n times, 1.5 s apart, before the runner permits; section 7 sets no time limit for that.
@@ -22,6 +22,16 @@ import { spawn } from "node:child_process";
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 
+type RpcId = number | string;
+type PermissionOption = { optionId: string; kind: string };
+type PermissionRequest = { id: RpcId; params: { toolCall?: { title?: string; kind?: string }; options: PermissionOption[] } };
+type RpcPacket = { id: number; method?: string; params: PermissionRequest["params"] };
+type AgentResponse = { error: { code: number }; result?: never } |
+  { error?: undefined; result: { sessionId: string; stopReason: string } };
+type PermissionBody = { state?: string; askId?: string; optionId?: string; code?: string; said?: string };
+type ApiResponse = { status: number | undefined; body?: PermissionBody };
+type LiveAsk = { id: RpcId; askId: string; offered: string[]; done: boolean; open: boolean };
+
 const argv = process.argv.slice(2);
 const agentCommand = argv[argv.indexOf("--agent") + 1];
 const breaks = new Set(argv.flatMap((a, i) => (a === "--break" ? [argv[i + 1]] : [])));
@@ -41,18 +51,18 @@ const acceptedDelayMs = argv.includes("--accepted-delay") ? Number(argv[argv.ind
 // before it did, so its sequence no longer rises with the runner's own time), and beat-too-slow (the turn's one beat comes
 // 17 s after the turn starts, later than livenessSeconds 30 ÷ 2 allows).
 const beatMode = argv.includes("--beat");
-let beatTurn = null;
+let beatTurn: number | null = null;
 // With --withdraw-after-stop: the ask a cancelled or ended turn withdraws once its Stop is posted.
-let deferredWithdraw = null;
+let deferredWithdraw: { askId: string; reason: string } | null = null;
 // --break stop-before-end: a non-exit Stop posted while the ask waits stands in for the turn's end, which is then not posted.
 let stoppedEarly = false;
 // The current turn's accepted prompt's occurredAt.
-let acceptedAt = null;
+let acceptedAt: string | null = null;
 if (beatMode) setInterval(() => {
   if (beatTurn !== null && !breaks.has("beat-too-slow") && (!attention || breaks.has("beat-during-ask"))) void post("active", "liveness", { turnId: String(beatTurn), livenessSeconds: 30,
     ...(breaks.has("beat-time-backwards") ? { occurredAt: new Date(Date.now() - 15_000).toISOString() } : {}) });
 }, 10_000).unref();
-const resolved = (ask) => { if (beatMode && !breaks.has("no-resolve")) void post("active", "permission_resolved", { turnId: String(turn), askId: ask.askId }); };
+const resolved = (ask: LiveAsk) => { if (beatMode && !breaks.has("no-resolve")) void post("active", "permission_resolved", { turnId: String(turn), askId: ask.askId }); };
 const env = process.env;
 const name = env.OPENRIG_RUNTIME ?? "runner";
 
@@ -61,16 +71,16 @@ const name = env.OPENRIG_RUNTIME ?? "runner";
 let sequence = breaks.has("idle-string-sequence-on-exit") ? 1 : 0;
 let posting = Promise.resolve();
 let holdNextPostMs = 0;
-function post(hookEvent, subtype, extra = {}) {
+function post(hookEvent: string, subtype: string, extra: Record<string, unknown> = {}) {
   const hold = holdNextPostMs;
   holdNextPostMs = 0;
   const body = JSON.stringify({ sessionName: env.OPENRIG_SESSION_NAME, nodeId: env.OPENRIG_NODE_ID, runtime: name,
     generation: breaks.has("wrong-generation") ? "gen-other" : env.OPENRIG_OCCUPANT_GENERATION,
     ...(breaks.has("no-sequence") ? {} : { sequence: ++sequence }), occurredAt: new Date().toISOString(), hookEvent, subtype, ...extra });
   const headers = { "content-type": "application/json", ...(breaks.has("no-token") ? {} : { authorization: `Bearer ${env.OPENRIG_ACTIVITY_HOOK_TOKEN}` }) };
-  posting = posting.then(() => hold && new Promise((resolve) => setTimeout(resolve, hold))).then(() => new Promise((resolve) => {
+  posting = posting.then(() => hold && new Promise((resolve) => setTimeout(resolve, hold))).then(() => new Promise<void>((resolve) => {
     const req = request(`${env.OPENRIG_URL}/api/activity/hooks`, { method: "POST", headers, timeout: 2000 }, (res) => { res.resume(); res.on("end", resolve); });
-    req.on("error", resolve);
+    req.on("error", () => resolve());
     req.on("timeout", () => { req.destroy(); resolve(); });
     req.end(body);
   }));
@@ -78,16 +88,16 @@ function post(hookEvent, subtype, extra = {}) {
 }
 // Written whole, as the shipped example runners write it: a reader (OpenRig reads the record once, the check polls it)
 // never sees an empty or half-written file.
-const record = (fields) => {
+const record = (fields: Record<string, unknown>) => {
   if (!env.OPENRIG_LAUNCH_RESULT) return;
   const temp = `${env.OPENRIG_LAUNCH_RESULT}.${process.pid}.tmp`;
   writeFileSync(temp, JSON.stringify({ format: 1, attempt: env.OPENRIG_LAUNCH_ATTEMPT, harness: name,
     producer: "minimal-acp-runner test double", ...fields }));
   renameSync(temp, env.OPENRIG_LAUNCH_RESULT);
 };
-const show = (text) => process.stdout.write(`${text}\r\n`);
+const show = (text: string) => process.stdout.write(`${text}\r\n`);
 // One JSON request to OpenRig with the hook token: { status, body }, or status 0 when it couldn't be reached.
-function api(method, path, payload) {
+function api(method: string, path: string, payload?: Record<string, unknown>): Promise<ApiResponse> {
   return new Promise((resolve) => {
     const req = request(`${env.OPENRIG_URL}${path}`, { method, timeout: 30_000,
       headers: { "content-type": "application/json", authorization: `Bearer ${env.OPENRIG_ACTIVITY_HOOK_TOKEN}` } }, (res) => {
@@ -107,22 +117,22 @@ if (!Array.isArray(wrapper) || (env.OPENRIG_LAUNCH_WRAPPER !== undefined && wrap
   || wrapper.some((arg) => typeof arg !== "string" || /[\0\r\n]/.test(arg)) || (wrapper.length && !wrapper[0].trim())) {
   throw new Error("launch_wrapper unavailable; no agent started.");
 }
-const quote = (arg) => `'${arg.replace(/'/g, `'"'"'`)}'`;
+const quote = (arg: string) => `'${arg.replace(/'/g, `'"'"'`)}'`;
 const prefix = wrapper.length && !breaks.has("ignore-wrapper") ? wrapper.map(quote).join(" ") + " " : "";
 const childEnv = { ...env };
 if (!breaks.has("leak-wrapper")) delete childEnv.OPENRIG_LAUNCH_WRAPPER;
 const agent = spawn("/bin/sh", ["-c", `exec ${prefix}${agentCommand} acp`], { stdio: ["pipe", "pipe", "ignore"], env: childEnv });
 agent.stdin.on("error", () => { /* the agent has gone; its exit is reported below */ });
 let nextId = 1;
-const pending = new Map();
+const pending = new Map<number, (value: AgentResponse) => void>();
 let buffered = "";
-const call = (method, params) => new Promise((resolve) => {
+const call = (method: string, params: Record<string, unknown>) => new Promise<AgentResponse>((resolve) => {
   const id = nextId++;
   pending.set(id, resolve);
   agent.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
 });
-const notify = (method, params) => agent.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method, params })}\n`);
-const answer = (id, payload) => agent.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, ...payload })}\n`);
+const notify = (method: string, params: Record<string, unknown>) => agent.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method, params })}\n`);
+const answer = (id: RpcId, payload: Record<string, unknown>) => agent.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, ...payload })}\n`);
 
 let attention = false;
 agent.stdout.on("data", (chunk) => {
@@ -131,7 +141,7 @@ agent.stdout.on("data", (chunk) => {
   while ((nl = buffered.indexOf("\n")) >= 0) {
     const line = buffered.slice(0, nl);
     buffered = buffered.slice(nl + 1);
-    let msg;
+    let msg: RpcPacket & AgentResponse;
     try { msg = JSON.parse(line); } catch { continue; }
     if (msg.method === undefined) { pending.get(msg.id)?.(msg); pending.delete(msg.id); continue; }
     if (msg.id === undefined) continue;
@@ -165,11 +175,11 @@ process.on("SIGHUP", shutDown);
 process.on("SIGTERM", shutDown);
 
 // Turns: one submitted block is one prompt; a block that arrives mid-turn waits for the next one.
-let sessionId;
+let sessionId: string | undefined;
 let turn = 0;
 let busy = false;
 let cancelSent = false;
-const queue = [];
+const queue: string[] = [];
 
 // Permissions. Every request goes to OpenRig's answered path, and the runner delivers the option that comes back: the
 // person's, or OpenRig's permit. A person's own words (`said`) join the prompt queue, after the turn. A refusal,
@@ -179,21 +189,21 @@ const queue = [];
 // list) permits with the agent's allow_once, else allow_always, or refuses and holds when there's no allow option. An
 // answer is delivered once, while that request is still live, and the ask is withdrawn when the turn is cancelled or ends,
 // or the agent exits.
-const HOLDS = new Set(["denied_by_seat", "options_unsupported"]);
+const HOLDS = new Set<string | undefined>(["denied_by_seat", "options_unsupported"]);
 // A revoked grant isn't here: one is reissued after a lost response, so it can still be the live occupant, and it permits.
-const NOT_CURRENT = new Set(["stale_generation", "activity_grant_wrong_seat", "activity_grant_stale",
+const NOT_CURRENT = new Set<string | undefined>(["stale_generation", "activity_grant_wrong_seat", "activity_grant_stale",
   ...(breaks.has("cancel-on-revoked") ? ["activity_grant_revoked"] : [])]);
-let live = null;
-const refuse = (id) => answer(id, { result: { outcome: { outcome: "cancelled" } } });
+let live: LiveAsk | null = null;
+const refuse = (id: RpcId) => answer(id, { result: { outcome: { outcome: "cancelled" } } });
 // With --break no-end-after-answer, a turn whose ask got an option ends without posting its Stop.
 let answeredTurn = 0;
-const select = (id, optionId) => { answeredTurn = turn; return answer(id, { result: { outcome: { outcome: "selected", optionId } } }); };
-const allowOf = (options) => {
+const select = (id: RpcId, optionId: string | undefined) => { answeredTurn = turn; return answer(id, { result: { outcome: { outcome: "selected", optionId } } }); };
+const allowOf = (options: PermissionOption[]) => {
   const kinds = breaks.has("prefer-always") ? ["allow_always", "allow_once"] : ["allow_once", "allow_always"];
   for (const kind of kinds) { const option = options.find((o) => o.kind === kind); if (option) return option; }
   return undefined;
 };
-async function onPermission(msg) {
+async function onPermission(msg: PermissionRequest) {
   if (permissionDelayMs) await new Promise((resolve) => setTimeout(resolve, permissionDelayMs));
   const { toolCall, options } = msg.params;
   if (!breaks.has("silent-permission")) show(`permission asked: ${toolCall?.title}`);
@@ -243,7 +253,7 @@ async function onPermission(msg) {
   if (!busy || turn !== askedInTurn) { await withdrawLive("turn_ended"); return; }
   for (;;) {
     let read = await api("GET", `/api/activity/permission-requests/${encodeURIComponent(ask.askId)}${readQuery}`);
-    const permitsOn = (r) => r.status >= 300 && !NOT_CURRENT.has(r.body?.code) && !HOLDS.has(r.body?.code);
+    const permitsOn = (r: ApiResponse) => r.status! >= 300 && !NOT_CURRENT.has(r.body?.code) && !HOLDS.has(r.body?.code);
     for (let tries = 0; permitsOn(read) && tries < readRetries && !ask.done; tries++) {
       await new Promise((done) => setTimeout(done, 1500));
       read = await api("GET", `/api/activity/permission-requests/${encodeURIComponent(ask.askId)}${readQuery}`);
@@ -252,16 +262,16 @@ async function onPermission(msg) {
     const state = read.status === 200 ? read.body?.state : undefined;
     if (state === "pending") { if (readWait !== "25") await new Promise((done) => setTimeout(done, 200)); continue; }
     // A listed answer means OpenRig closed its ask; anything else leaves it open, to withdraw at the turn's end.
-    if (["answered", "permitted", "refused", "withdrawn", "stale"].includes(state)) ask.open = false;
+    if (["answered", "permitted", "refused", "withdrawn", "stale"].includes(state!)) ask.open = false;
     // A person who answered in words: their words join the prompt queue in order, after this turn, never as the answer.
     const said = state && typeof read.body?.said === "string" && read.body.said.trim() ? read.body.said : null;
     if (said && !breaks.has("drop-words")) queue.push(`The person who answered your permission request (${toolCall?.title}) also wrote:\n\n${said}`);
     if (said && breaks.has("said-as-answer") && !ask.done) {
       refuse(ask.id);
       attention = false;
-    } else if ((state === "answered" || state === "permitted") && ask.offered.includes(read.body.optionId)) {
-      select(ask.id, read.body.optionId);
-      if (breaks.has("deliver-twice")) select(ask.id, read.body.optionId);
+    } else if ((state === "answered" || state === "permitted") && ask.offered.includes(read.body!.optionId!)) {
+      select(ask.id, read.body!.optionId);
+      if (breaks.has("deliver-twice")) select(ask.id, read.body!.optionId);
       attention = false;
       resolved(ask);
     } else if (!ask.done) {
@@ -286,7 +296,7 @@ async function onPermission(msg) {
 // Only a cancelled turn's request still has an agent waiting on it; after a turn's end or an exit there's no one to answer.
 // Either way no person is still waiting, so nothing is held. An ask the agent already has its answer to (permitted after a
 // read got none) is still withdrawn, so it doesn't stay open for a person.
-function withdrawLive(reason) {
+function withdrawLive(reason: string) {
   const ask = live;
   if (!ask) return Promise.resolve();
   live = null;
@@ -304,7 +314,7 @@ function withdrawLive(reason) {
   return api("POST", `/api/activity/permission-requests/${encodeURIComponent(ask.askId)}/withdraw`, { reason });
 }
 
-async function prompt(text) {
+async function prompt(text: string) {
   busy = true;
   cancelSent = false;
   turn += 1;
@@ -332,14 +342,14 @@ async function prompt(text) {
     if ((!attention || breaks.has("stop-while-attention") || breaks.has("stop-before-late-notification")) && !stoppedEarly && !answered) await post("Stop", reason);
   }
   if (deferredWithdraw) {
-    const { askId, reason } = deferredWithdraw;
+    const { askId, reason } = deferredWithdraw as { askId: string; reason: string };
     deferredWithdraw = null;
     await api("POST", `/api/activity/permission-requests/${encodeURIComponent(askId)}/withdraw`, { reason });
   }
   busy = false;
-  if (queue.length) void prompt(queue.shift());
+  if (queue.length) void prompt(queue.shift()!);
 }
-function submit(block) {
+function submit(block: string) {
   if (block === "/abort") { abort(); return; }
   if (breaks.has("paste-answers") && live && !live.done) { live.done = true; select(live.id, live.offered[0]); attention = false; return; }
   if (breaks.has("abort-in-block") && block.split("\n").includes("/abort")) abort();
@@ -366,7 +376,7 @@ function interrupt() {
 let inPaste = false;
 let block = "";
 let raw = "";
-function onInput(chunk) {
+function onInput(chunk: Buffer) {
   raw += chunk.toString("utf8");
   for (;;) {
     if (inPaste) {

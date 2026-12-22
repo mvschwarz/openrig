@@ -10,19 +10,19 @@ import { pathToFileURL, fileURLToPath } from "node:url";
 // in package tests; the native source audit may supply its own checkout explicitly.
 const [phase, home, sourceRoot] = process.argv.slice(2);
 const moduleRoot = sourceRoot ? join(sourceRoot, "packages/daemon/src") : fileURLToPath(new URL("../../dist/", import.meta.url));
-const load = (path) => import(pathToFileURL(join(moduleRoot, path + (sourceRoot ? ".ts" : ".js"))));
-const { startSocketInbound } = await load("domain/gateway/slack/socket-inbound");
-const { InboundRouter } = await load("domain/gateway/slack/inbound");
-const { SeenStore, DeadLetterStore, InboundReceiptStore } = await load("domain/gateway/slack/state-store");
-const { makeQueuePorts } = await load("domain/gateway/slack/queue-access");
-const { createDb } = await load("db/connection");
-const { migrate } = await load("db/migrate");
-const { ALL_MIGRATIONS } = await load("db/all-migrations");
-const { QueueRepository } = await load("domain/queue-repository");
-const { EventBus } = await load("domain/event-bus");
+const load = <Module,>(path: string): Promise<Module> => import(pathToFileURL(join(moduleRoot, path + (sourceRoot ? ".ts" : ".js"))).href);
+const { startSocketInbound } = await load<typeof import("../../src/domain/gateway/slack/socket-inbound.js")>("domain/gateway/slack/socket-inbound");
+const { InboundRouter } = await load<typeof import("../../src/domain/gateway/slack/inbound.js")>("domain/gateway/slack/inbound");
+const { SeenStore, DeadLetterStore, InboundReceiptStore } = await load<typeof import("../../src/domain/gateway/slack/state-store.js")>("domain/gateway/slack/state-store");
+const { makeQueuePorts } = await load<typeof import("../../src/domain/gateway/slack/queue-access.js")>("domain/gateway/slack/queue-access");
+const { createDb } = await load<typeof import("../../src/db/connection.js")>("db/connection");
+const { migrate } = await load<typeof import("../../src/db/migrate.js")>("db/migrate");
+const { ALL_MIGRATIONS } = await load<typeof import("../../src/db/all-migrations.js")>("db/all-migrations");
+const { QueueRepository } = await load<typeof import("../../src/domain/queue-repository.js")>("domain/queue-repository");
+const { EventBus } = await load<typeof import("../../src/domain/event-bus.js")>("domain/event-bus");
 const deadDir = join(home, "dead");
 mkdirSync(deadDir);
-const dead = new DeadLetterStore(join(deadDir, "letters.jsonl"));
+const dead = new DeadLetterStore<import("../../src/domain/gateway/slack/inbound.js").SlackEvent>(join(deadDir, "letters.jsonl"));
 const seen = new SeenStore(join(home, "seen.jsonl"));
 const db = createDb(join(home, "state.sqlite"));
 migrate(db, ALL_MIGRATIONS);
@@ -34,11 +34,11 @@ const router = new InboundRouter({
 const event = { type: "message", user: "U-FIXTURE", channel: "C-FIXTURE", text: "durable recovery", ts: "1000.1" };
 let faults = 0;
 let requests = 0;
-const sockets = new Set();
+const sockets = new Set<import("node:stream").Duplex>();
 const server = createServer((_request, response) => {
   requests++;
   response.setHeader("content-type", "application/json");
-  response.end(JSON.stringify({ ok: true, url: `ws://127.0.0.1:${server.address().port}/socket` }));
+  response.end(JSON.stringify({ ok: true, url: `ws://127.0.0.1:${(server.address() as import("node:net").AddressInfo).port}/socket` }));
 });
 server.on("upgrade", (request, socket) => {
   sockets.add(socket);
@@ -51,12 +51,12 @@ server.listen(0, "127.0.0.1");
 await once(server, "listening");
 const inject = () => { dead.append(event, 1); chmodSync(deadDir, 0o500); };
 if (phase === "onopen") inject();
-let handle;
+let handle: ReturnType<typeof startSocketInbound> | undefined;
 try {
   handle = startSocketInbound("synthetic-app-token", router, {
     retryIntervalMs: 30,
     receipts: new InboundReceiptStore(join(home, "receipts.jsonl")),
-    fetchImpl: (_url, init) => fetch(`http://127.0.0.1:${server.address().port}`, init),
+    fetchImpl: (_url, init) => fetch(`http://127.0.0.1:${(server.address() as import("node:net").AddressInfo).port}`, init),
     log: (message) => {
       if (!message.includes("dead-letter retry failed")) return;
       assert.match(message, /EACCES|EPERM/);
