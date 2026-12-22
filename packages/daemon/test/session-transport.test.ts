@@ -3254,7 +3254,8 @@ describe("SessionTransport", () => {
     await transport.broadcast({ sessions: ["dev-impl@my-rig"] }, "status", { envelopeSender: "r00-legacy-worker-a", stampISO: "2026-08-06T17:42:09Z" });
 
     expect(sent.map((text) => text.split("\n").at(-1))).toEqual([
-      "↩ No reply by rig send: planner@global has no session.",
+      // rig send's path doesn't read the person registry, so the note only points to it.
+      `↩ No reply by rig send: ${["planner", "global"].join("@")} has no session. If a person sent it, reply to their registered address (rig gateway human list --json lists who's registered, with their addresses).`,
       '↩ Reply: rig send r00-legacy-worker-a "..."',
     ]);
   });
