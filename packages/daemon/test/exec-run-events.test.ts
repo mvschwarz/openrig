@@ -247,6 +247,16 @@ describe("exec run events: retention by age", () => {
   });
 });
 
+describe("exec run events: retention past any date", () => {
+  it("a retention longer than dates reach keeps every run, and the sweep goes on to its later passes", async () => {
+    const f = fixture(); await f.claimed("qitem-a");
+    await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started"), { seq: 2, type: "run.outcome", at: NOW, data: { outcome: "completed" } }] });
+    const summary = await runQueueRetentionSweep(f.db, { nowIso: NOW, execRunEventsRetentionDays: 100_100_000 });
+    expect(summary.execRunsDeleted).toBe(0);
+    expect(f.db.prepare("SELECT COUNT(*) AS n FROM exec_runs").get()).toEqual({ n: 1 });
+  });
+});
+
 describe("exec run events: the daemon's routes", () => {
   it("are mounted at /api/exec on the daemon's app, with no bearer, as the queue's are", async () => {
     const db = cloneAllMigrationsTestDb(); closes.push(() => db.close());

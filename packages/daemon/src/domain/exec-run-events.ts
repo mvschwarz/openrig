@@ -368,7 +368,10 @@ export function eraseExecRunEvents(db: Database.Database, qitemIds: string[], er
 export function pruneExecRunEvents(db: Database.Database, nowIso: string, days: number, limit = 500): number {
   if (!(days > 0)) return 0;
   if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'exec_runs'").get()) return 0;
-  const cutoff = new Date(Date.parse(nowIso) - days * 86_400_000).toISOString();
+  // A window reaching before any date a run can have keeps every run (and must not throw, which would stop the sweep).
+  const cutoffMs = Date.parse(nowIso) - days * 86_400_000;
+  if (!Number.isFinite(new Date(cutoffMs).getTime())) return 0;
+  const cutoff = new Date(cutoffMs).toISOString();
   const runs = db.prepare(`SELECT r.run_id FROM exec_runs r
     WHERE COALESCE(r.ended_at, (SELECT MAX(e.at) FROM exec_run_events e WHERE e.run_id = r.run_id), r.created_at) < ? LIMIT ?`)
     .all(cutoff, limit) as Array<{ run_id: string }>;
