@@ -695,6 +695,7 @@ async function main() {
   try {
     init = await peer.request("initialize", { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "openrig-agy-runner", version: "1" } });
   } catch (error) {
+    say(`[openrig-agy] version check: ${version ? `answered ${version}` : "no version reported"}`);
     return fatal(`agy didn't complete the ACP handshake (${error.message})`, 1);
   }
   const capabilities = init?.agentCapabilities ?? {};
