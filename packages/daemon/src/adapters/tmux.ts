@@ -75,6 +75,9 @@ export type ArgvExecFn = ((argv: string[], options?: {
   env?: Readonly<Record<string,string|undefined>>;
   /** A shorter deadline for this one call; the command is ended at it, as at the usual one. */
   timeoutMs?: number;
+  /** Ends the command when the signal fires (as at a timeout), so a caller's own deadline
+   *  can end an in-flight read without waiting out the exec's usual budget. */
+  signal?: AbortSignal;
 }) => Promise<string>) & {
   supportsEnvironment?: true;
 };

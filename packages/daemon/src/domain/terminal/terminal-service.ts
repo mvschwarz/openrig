@@ -158,6 +158,9 @@ export interface TerminalStatusResult {
   pins?: SeatPinStatus[];
   /** OpenRig-managed windows sized by hand (manual with no pin record) on the same server: counted, never reported as drift. */
   handFixed?: number;
+  /** The pin report was dropped because its read outran its own deadline: the reason the
+   *  reader sees instead of guessing between "no drift" and "not read". */
+  pinsOmitted?: "pin_read_timeout";
   error?: string;
   code?: string;
 }
@@ -281,7 +284,7 @@ export interface TerminalServiceDeps {
   /** Directory storing `<sha256(endpoint)>.json` rig-viewer ownership ledgers. Omit for isolated memory in tests. */
   rigViewersDir?: string;
   /** Injectable tmux command runner on the daemon's tmux server (used for close --all and tests). */
-  tmuxExec?(args: string[]): Promise<string>;
+  tmuxExec?(args: string[], options?: { signal?: AbortSignal }): Promise<string>;
   /** Injectable daemon tmux server args (default: `daemonTmuxServerArgs()`). */
   tmuxServerArgs?(): readonly string[];
 }
@@ -314,6 +317,11 @@ function savedMemberToInput(m: SavedViewMember): ViewMemberInput {
 }
 
 const BULK_UNSUPPORTED_PROVIDERS = new Set(["herdr-app", "cmux", "rex"]);
+
+/** The optional pin read's own deadline — well inside the status call's 5s CLI budget, so a
+ *  stalled tmux listing can never cost the caller the provider liveness it asked for. An
+ *  internal constant: not a new configuration. */
+const PIN_READ_DEADLINE_MS = 1500;
 
 function normalizeTerminalSession(raw: unknown): { ok: true; session: string } | { ok: false; code: "invalid_terminal_session"; error: string } {
   const session = typeof raw === "string" ? raw.trim() : "";
@@ -722,10 +730,10 @@ export class TerminalService {
     return this.deps.tmuxServerArgs ? this.deps.tmuxServerArgs() : daemonTmuxServerArgs();
   }
 
-  private async runDaemonTmux(args: string[], serverArgs: readonly string[] = this.getTmuxServerArgs()): Promise<string> {
-    if (this.deps.tmuxExec) return this.deps.tmuxExec(args);
+  private async runDaemonTmux(args: string[], serverArgs: readonly string[] = this.getTmuxServerArgs(), options?: { signal?: AbortSignal }): Promise<string> {
+    if (this.deps.tmuxExec) return this.deps.tmuxExec(args, options);
     const bin = (await this.resolveLocalTmux()) ?? "tmux";
-    return execArgvCommand([bin, ...serverArgs, ...args]);
+    return execArgvCommand([bin, ...serverArgs, ...args], options);
   }
 
   private async rigIdentities(): Promise<Array<{ id: string; name: string }>> {
@@ -1158,8 +1166,29 @@ export class TerminalService {
    *  status call, so every seat's tiles come from the same client sample, and a server that
    *  vanishes between the two reads omits the report rather than reading as a detached seat.
    *  Any failure omits the report: nothing in it may fail or delay the shared status response.
-   *  Hand-fixed windows are counted, never reported as drift. */
-  private async readSeatPins(): Promise<{ pins: SeatPinStatus[]; handFixed: number } | null> {
+   *  Hand-fixed windows are counted, never reported as drift.
+   *
+   *  The whole read runs under its own deadline (PIN_READ_DEADLINE_MS), well inside the
+   *  status call's 5s CLI budget — a stalled tmux listing must never cost the caller the
+   *  provider liveness it asked for. On the deadline the in-flight read-only tmux calls are
+   *  aborted (the signal reaches the exec child) and this returns the timeout reason for the
+   *  status response to name, instead of the pins. */
+  private async readSeatPins(): Promise<{ pins: SeatPinStatus[]; handFixed: number } | "pin_read_timeout" | null> {
+    const abort = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = new Promise<"pin_read_timeout">((resolve) => {
+      timer = setTimeout(() => { abort.abort(); resolve("pin_read_timeout"); }, PIN_READ_DEADLINE_MS);
+    });
+    try {
+      return await Promise.race([this.readSeatPinsWithin(abort.signal), timedOut]);
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async readSeatPinsWithin(signal: AbortSignal): Promise<{ pins: SeatPinStatus[]; handFixed: number } | null> {
     try {
       const identities = await this.rigIdentities();
       const inventory = await this.deps.listRigSeatsBatch?.(identities.map((rig) => rig.id));
@@ -1170,10 +1199,12 @@ export class TerminalService {
         .flatMap((rows) => rows.filter((row) => row.attachmentType === "tmux").map((row) => row.tmuxSession))
         .filter((session): session is string => typeof session === "string" && session !== ""));
       // The adapter is the specified path for the client snapshot; its argvExec routes through
-      // runDaemonTmux, so an injected tmuxExec serves tests exactly as production's exec.
-      const adapter = new TmuxAdapter(execCommand, undefined, (argv) => this.runDaemonTmux(argv.slice(1)));
+      // runDaemonTmux, so an injected tmuxExec serves tests exactly as production's exec. The
+      // deadline's abort signal is bound into this read's exec calls, so the in-flight child
+      // is ended at the deadline, never left running past the request.
+      const adapter = new TmuxAdapter(execCommand, undefined, (argv) => this.runDaemonTmux(argv.slice(1), undefined, { signal }));
       const clients = await adapter.listClientSizes();
-      const windows = (await this.runDaemonTmux(["list-windows", "-a", "-F", WINDOW_PIN_FORMAT]))
+      const windows = (await this.runDaemonTmux(["list-windows", "-a", "-F", WINDOW_PIN_FORMAT], undefined, { signal }))
         .split(/\r?\n/).map((line) => line.trim()).filter((line) => line !== "")
         .map((line) => parseWindowPinLine(line)).filter((read): read is NonNullable<typeof read> => read !== null)
         .filter((read) => managed.has(read.session));
@@ -1246,7 +1277,9 @@ export class TerminalService {
     // A provider-filtered call narrows the provider reports, so it narrows the pin report too;
     // pins carry no provider to filter by, so a filtered call omits them (the doctor path is unfiltered).
     const seatPins = providerName === undefined ? await this.readSeatPins() : null;
-    return { providers, following: this.following?.list() ?? [], ...(tmux ? { tmux } : {}), ...(seatPins ? { pins: seatPins.pins, handFixed: seatPins.handFixed } : {}) };
+    return { providers, following: this.following?.list() ?? [], ...(tmux ? { tmux } : {}),
+      ...(seatPins === "pin_read_timeout" ? { pinsOmitted: "pin_read_timeout" }
+        : seatPins ? { pins: seatPins.pins, handFixed: seatPins.handFixed } : {}) };
   }
 
   /** Resolve a view argument into composer-ready members (precedence in the file header). */
