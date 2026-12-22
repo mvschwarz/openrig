@@ -59,7 +59,7 @@ export function canonicalSenderSession(session: string, selfId: string | null = 
   return `${parts[0]}@${parts[1]}`;
 }
 
-/** The seat an address names on this machine, for send, capture and transcript.
+/** The seat an address names on this machine, for send, capture and transcript, and every seat a request names (requested-seat.ts).
  *  `x@rig@L` with L this machine's id is `x@rig`, and so is `x@rig@L@N` when N is also a network this machine is
  *  connected to, as an active binding records it. A sender that hasn't learned this machine's id sends the address
  *  whole with --host. Any other address is kept as typed, with today's outcome: another location, or a network this

@@ -53,8 +53,10 @@ export interface SeatStatus {
    *  stop, restart and clean refuse; null with no session or an unreadable record. */
   origin: "launched" | "claimed" | null;
   current_occupant: string | null;
-  /** The session record's own status. A pane OpenRig can't confirm as the seat's runtime (a bare shell) keeps it
-   *  `running`; `lifecycle_state` says how the seat reads. */
+  /** The session status node inventory serves (its sessionStatus, as rig ps --nodes reads it): the record's own status, except
+   *  `exited` for a running record whose pane is verified exited, `detached` for a running record whose session is confirmed
+   *  missing, and `attached` for a running or detached record of a seat joined from an outside program (`rig attach`). A pane
+   *  OpenRig can't confirm as the seat's runtime (a bare shell) keeps it `running`; `lifecycle_state` says how the seat reads. */
   session_status: string | null;
   /** The same capture-free activity projection served by rig ps --nodes. */
   activityState?: NodeInventoryEntry["activityState"];
@@ -165,6 +167,12 @@ export class SeatStatusService {
     }
 
     return { ok: true, status: this.projectStatus(ref, matches[0]!.entry) };
+  }
+
+  /** Whether a reference names a seat here (one or several), by getStatus's own match, without reading any seat's status. */
+  namesSeat(seatRef: string): boolean {
+    const ref = seatRef.trim();
+    return ref !== "" && this.findMatches(ref).length > 0;
   }
 
   getStatusByNodeId(nodeId: string): SeatStatusResult {

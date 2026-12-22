@@ -3,6 +3,7 @@ import { Hono, type Context } from "hono";
 import { CAPTURE_INPUT_BOX_DEADLINE_MS, CAPTURE_READABLE_BUDGET_MS, type SessionTransport, type TargetSpec } from "../domain/session-transport.js";
 import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
 import { localSeatAddress, requireSenderIdentity, resolveRecordedIdentity, transportSenderSession } from "./require-sender-identity.js";
+import { requestedSeat } from "./requested-seat.js";
 import { OCCUPANT_GENERATION_HEADER, runtimeSwitchCustodyRefusal } from "./runtime-switch-custody.js";
 import { runtimeSwitchCommittedSince, runtimeSwitchSummary } from "../domain/seat-runtime-switch-service.js";
 import type Database from "better-sqlite3";
@@ -558,7 +559,10 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       return c.json(reply.body, reply.status);
     }
 
-    const result = await transport.broadcast(target, body.text, {
+    // As for a send: a seat named at this machine's own location is this machine's (requestedSeat), the seat its status reads.
+    const local = "sessions" in target && Array.isArray(target.sessions)
+      ? { sessions: target.sessions.map((s) => typeof s === "string" ? requestedSeat(c, s) : s) } : target;
+    const result = await transport.broadcast(local, body.text, {
       verify: body.verify,
       force: body.force,
       waitForIdleMs: body.waitForIdleMs,
