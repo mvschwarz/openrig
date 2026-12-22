@@ -84,7 +84,7 @@ Otherwise it's refused (`erase_rig_mismatch`, `erase_rig_had_sessions` or `erase
 |---|---|---|
 | `retention.closed_content_days` | `0` (off) | Scrub closed rows this many days after they closed |
 | `retention.closed_metadata_days` | `0` (off) | Delete closed rows, keeping only their ids, this many days after they closed |
-| `retention.exec_run_events_days` | `30` | Remove an exec run's stored events this many days after the run ends (`0` keeps them). Only the daily sweep and the daemon-start sweep run it, not `--routine` |
+| `retention.exec_run_events_days` | `30` | Remove an exec run (its record, events and gaps) this many days after the run ends, or after its row was erased if that's earlier, so an erased run that never ended goes too (`0` keeps them). Its stream then answers 404. Only the daily sweep and the daemon-start sweep run it, not `--routine` |
 | `retention.erasure_ledger` | empty (none) | An absolute file path, on local disk, since each batch appends to it while it holds the daemon. Every applied erasure, by the sweep or the command, appends each row's id, action, record, erased-id origin (`originHostId`), erased-id record kind (`markerKind`) and batch id there, one JSON line each, before anything in its batch changes, then a commit line once the batch commits (an abort line if it rolls back). A path that can't be written stops the run before it changes anything |
 
 - **Closed** means `done`, `canceled`, `denied` or `handed-off`. `failed` and open work are never touched by the windows.

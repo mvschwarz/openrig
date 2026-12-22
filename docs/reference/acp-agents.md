@@ -249,8 +249,9 @@ server-sent events. An app reads the same stream through its app credential ([Co
   (the connector's, or the daemon's for a run whose connector is gone). The default is 30. Set it to `0` to keep them.
   The daily retention sweep removes them. A run that hasn't ended is kept, however quiet, since its row still holds the
   claim it began under; the daemon ends it once that changes, and its days count from then. A run whose row was erased
-  keeps only its id (no events, seat or claim), which refuses the old connector's late reports, and that id goes the
-  same number of days after the erasure.
+  keeps only its id (no events, seat or claim) and reads as erased. That id goes once either its end or its erasure is
+  past the window, whichever comes first. The old connector's late reports stay refused either way, by the row's own
+  erasure. Once a run is removed, its stream answers 404, as for a run never seen.
 - **Erasure:** erasing the run's row deletes its events, scrub and delete alike; erasing a permission row removes the
   tool call and options from the run events that name it ([queue erasure](queue-erasure.md)). The transcript files
   aren't touched.
