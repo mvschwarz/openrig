@@ -38,7 +38,8 @@ function tileOn(seat: ReturnType<typeof seatOn>, { size = ["100", "30"] } = {}) 
   const socket = server("tile");
   const argv = pinnedTileAttachArgv("tmux", ["-L", seat.socket], seat.session);
   tmux(socket, ["new-session", "-d", "-s", "tile", "-x", size[0]!, "-y", size[1]!, `env -u TMUX ${argv.map(shellQuote).join(" ")}`]);
-  return { socket, close: () => tmux(socket, ["kill-server"]) };
+  const focus = (key: "49" | "4f") => tmux(socket, ["send-keys", "-t", "tile", "-H", "1b", "5b", key]);
+  return { socket, focusIn: () => focus("49"), focusOut: () => focus("4f"), close: () => tmux(socket, ["kill-server"]) };
 }
 
 /** A client attached read-only: present in list-clients with client_readonly=1, never comparable. */
@@ -73,19 +74,19 @@ function windowSnapshot(seat: ReturnType<typeof seatOn>) {
 }
 
 function readSeat(seat: ReturnType<typeof seatOn>) {
-  const window = parseWindowPinLine(tmux(seat.socket, ["list-windows", "-a", "-F", WINDOW_PIN_FORMAT])
-    .split(/\r?\n/).map((line) => line.trim()).find((line) => line.startsWith(`${seat.session}|`))!)!;
   const clients = parseLines(tmux(seat.socket, ["list-clients", "-F", CLIENT_SIZE_FORMAT]), parseClientSizeLine)
     .filter((client) => client.session === seat.session);
+  const window = parseWindowPinLine(tmux(seat.socket, ["list-windows", "-a", "-F", WINDOW_PIN_FORMAT])
+    .split(/\r?\n/).map((line) => line.trim()).find((line) => line.startsWith(`${seat.session}|`))!)!;
   return { ...window, tiles: seatTiles(clients, window.statusLines) };
 }
 
-const statusOf = async (seats: ReturnType<typeof seatOn>[], opts?: { countCalls?: Map<string, number> }) => {
+const statusOf = async (seats: ReturnType<typeof seatOn>[], opts?: { countCalls?: Map<string, number>; extraRows?: BulkSeatRow[]; failingInventory?: boolean }) => {
   const rows: BulkSeatRow[] = seats.map((seat) => ({ canonicalSessionName: seat.session, attachmentType: "tmux", tmuxSession: seat.session }));
   const svc = new TerminalService({
     resolveProvider: () => null, viewsStore: { get: () => null, list: () => [] },
     listRigSeats: () => null, listPodSeats: () => null, listRigNames: () => ["rig1"],
-    listRigSeatsBatch: () => Promise.resolve(new Map([["rig1", rows]])),
+    listRigSeatsBatch: () => opts?.failingInventory ? Promise.reject(new Error("inventory unavailable")) : Promise.resolve(new Map([["rig1", [...rows, ...(opts?.extraRows ?? [])]]])),
     resolveHost: () => null, hasSession: () => true,
     tmuxExec: (args: string[]) => {
       if (opts?.countCalls) opts.countCalls.set(args[0]!, (opts.countCalls.get(args[0]!) ?? 0) + 1);
@@ -269,6 +270,70 @@ describe("reading a seat's pin back, strictly read-only", () => {
     expect(calls.get("list-clients")).toBe(1);
     tileA.close();
     tileB.close();
+  });
+
+  it("parses a session name that itself contains the field separator", async () => {
+    const seat = seatOn("sep", "seat|aux@rig", []);
+    const tile = tileOn(seat);
+    expect(await awaitClients(seat)).toBe(1);
+    expect(await eventually(() => seat.option(SEAT_PIN_WIDTH_OPTION), "100")).toBe("100");
+    const read = readSeat(seat);
+    expect(read.session).toBe("seat|aux@rig");
+    expect(read.pin).toEqual({ width: 100, height: 29 });
+    expect(pinDriftState(read.pin, comparableSizes(read))).toBe("in-sync");
+    const status = await statusOf([seat]);
+    expect(status.pins![0]!.session).toBe("seat|aux@rig");
+    tile.close();
+  });
+
+  it("an external_cli seat's name does not admit a namesake window into the report", async () => {
+    const seat = seatOn("xcli", "seat@rig", []);
+    const tile = tileOn(seat);
+    expect(await awaitClients(seat)).toBe(1);
+    expect(await eventually(() => seat.option(SEAT_PIN_WIDTH_OPTION), "100")).toBe("100");
+    // A pinned manual window whose session name matches an external_cli row's canonicalSessionName.
+    tmux(seat.socket, ["new-session", "-d", "-s", "stranger@rig", "-x", "90", "-y", "30"]);
+    tmux(seat.socket, ["set-option", "-w", "-t", "=stranger@rig:", "window-size", "manual"]);
+    tmux(seat.socket, ["set-option", "-w", "-t", "=stranger@rig:", SEAT_PIN_WIDTH_OPTION, "90"]);
+    tmux(seat.socket, ["set-option", "-w", "-t", "=stranger@rig:", SEAT_PIN_HEIGHT_OPTION, "30"]);
+    const externalRow = { canonicalSessionName: "stranger@rig", attachmentType: "external_cli", tmuxSession: "stranger@rig" } as BulkSeatRow;
+    const status = await statusOf([seat], { extraRows: [externalRow] });
+    expect(status.pins!.map((pin) => pin.session)).toEqual(["seat@rig"]);
+    tile.close();
+  });
+
+  it("focusFitted holds only while the fitted client is still attached", async () => {
+    const seat = seatOn("focus", "seat@rig", []);
+    const tile = tileOn(seat);
+    expect(await awaitClients(seat)).toBe(1);
+    expect(await eventually(() => seat.option(SEAT_PIN_WIDTH_OPTION), "100")).toBe("100");
+    tile.focusIn();
+    // The focus hook fits the window to the tile and records its client.
+    await eventually(() => seat.option("@openrig-pin-focused-client") !== "" ? "set" : "", "set");
+    const fitted = readSeat(seat);
+    expect(fitted.focusedClient).not.toBeNull();
+    const statusWhileAttached = await statusOf([seat]);
+    expect(statusWhileAttached.pins![0]!.focusFitted).toBe(true);
+    tile.close();
+    // Whether or not the hangup hook cleared the marker, a fit with no attached client is false.
+    await eventually(() => tmux(seat.socket, ["list-clients", "-F", "#{client_name}"]).trim(), "");
+    const statusAfter = await statusOf([seat]);
+    expect(statusAfter.pins![0]!.focusFitted).toBe(false);
+    // A stale marker naming a departed client still reads as no fit: the marker survives some
+    // paths, but only a client in the same sample makes the fit current.
+    const departed = fitted.focusedClient!;
+    tmux(seat.socket, ["set-option", "-w", "-t", `=${seat.session}:`, "@openrig-pin-focused-client", departed]);
+    const stale = readSeat(seat);
+    expect(stale.focusedClient).toBe(departed);
+    const statusStale = await statusOf([seat]);
+    expect(statusStale.pins![0]!.focusFitted).toBe(false);
+  });
+
+  it("a failing seat inventory omits the report without failing the status itself", async () => {
+    const seat = seatOn("invfail", "seat@rig", []);
+    const status = await statusOf([seat], { failingInventory: true });
+    expect(status.pins).toBeUndefined();
+    expect(status.handFixed).toBeUndefined();
   });
 
   it("status carries the pins array for a pinned seat and nothing for an unmanaged one", async () => {

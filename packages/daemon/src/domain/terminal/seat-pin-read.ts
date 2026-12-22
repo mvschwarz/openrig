@@ -43,8 +43,11 @@ export interface SeatWindowPin {
 
 export function parseWindowPinLine(line: string): SeatWindowPin | null {
   const parts = line.split("|");
-  if (parts.length !== 10) return null;
-  const [session, window, ww, wh, ws, st, pw, ph, prior, focused] = parts as [string, string, string, string, string, string, string, string, string, string];
+  if (parts.length < 10) return null;
+  // A session name may itself contain separators (session-name.ts permits them), so the
+  // nine trailing metadata fields are fixed and everything before them is the session.
+  const session = parts.slice(0, -9).join("|");
+  const [window, ww, wh, ws, st, pw, ph, prior, focused] = parts.slice(-9) as [string, string, string, string, string, string, string, string, string];
   if (session === "" || window === "") return null;
   const number = (value: string): number | null => (/^\d+$/.test(value) ? Number(value) : null);
   const windowWidth = number(ww);

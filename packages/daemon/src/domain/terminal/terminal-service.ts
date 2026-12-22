@@ -1154,60 +1154,65 @@ export class TerminalService {
   }
 
   /** Every OpenRig-managed seat window with an OpenRig pin on the daemon's tmux server, with
-   *  its drift state — strictly read-only: one `list-windows -a` and one `list-clients` per
-   *  status call, so every seat's tiles come from the same client sample. Null when
-   *  that server cannot be read. Hand-fixed windows are counted, never reported as drift. */
+   *  its drift state — strictly read-only: one `list-clients` and one `list-windows -a` per
+   *  status call, so every seat's tiles come from the same client sample, and a server that
+   *  vanishes between the two reads omits the report rather than reading as a detached seat.
+   *  Any failure omits the report: nothing in it may fail or delay the shared status response.
+   *  Hand-fixed windows are counted, never reported as drift. */
   private async readSeatPins(): Promise<{ pins: SeatPinStatus[]; handFixed: number } | null> {
-    const identities = await this.rigIdentities();
-    const inventory = await this.deps.listRigSeatsBatch?.(identities.map((rig) => rig.id));
-    const managed = new Set([...(inventory?.values() ?? [])]
-      .flatMap((rows) => rows.map((row) => row.tmuxSession))
-      .filter((session): session is string => typeof session === "string" && session !== ""));
-    let windows;
-    let clients: TmuxClientSize[];
     try {
-      windows = (await this.runDaemonTmux(["list-windows", "-a", "-F", WINDOW_PIN_FORMAT]))
-        .split(/\r?\n/).map((line) => line.trim()).filter((line) => line !== "")
-        .map((line) => parseWindowPinLine(line)).filter((read): read is NonNullable<typeof read> => read !== null)
-        .filter((read) => managed.has(read.session));
+      const identities = await this.rigIdentities();
+      const inventory = await this.deps.listRigSeatsBatch?.(identities.map((rig) => rig.id));
+      // Only a tmux attachment's row names a managed tmux session; an external_cli seat's
+      // canonicalSessionName is not one, and admitting it would let an unrelated namesake
+      // window into the report (the same filter deriveViewMembers applies).
+      const managed = new Set([...(inventory?.values() ?? [])]
+        .flatMap((rows) => rows.filter((row) => row.attachmentType === "tmux").map((row) => row.tmuxSession))
+        .filter((session): session is string => typeof session === "string" && session !== ""));
       // The adapter is the specified path for the client snapshot; its argvExec routes through
       // runDaemonTmux, so an injected tmuxExec serves tests exactly as production's exec.
       const adapter = new TmuxAdapter(execCommand, undefined, (argv) => this.runDaemonTmux(argv.slice(1)));
-      clients = await adapter.listClientSizes();
+      const clients = await adapter.listClientSizes();
+      const windows = (await this.runDaemonTmux(["list-windows", "-a", "-F", WINDOW_PIN_FORMAT]))
+        .split(/\r?\n/).map((line) => line.trim()).filter((line) => line !== "")
+        .map((line) => parseWindowPinLine(line)).filter((read): read is NonNullable<typeof read> => read !== null)
+        .filter((read) => managed.has(read.session));
+      const clientsBySession = new Map<string, TmuxClientSize[]>();
+      for (const client of clients) {
+        const list = clientsBySession.get(client.session) ?? [];
+        list.push(client);
+        clientsBySession.set(client.session, list);
+      }
+      let handFixed = 0;
+      const pins: SeatPinStatus[] = [];
+      for (const read of windows) {
+        if (read.handFixed) { handFixed += 1; continue; }
+        if (!read.pin) continue;
+        const tiles = seatTiles(clientsBySession.get(read.session) ?? [], read.statusLines);
+        const comparable = tiles.filter((tile) => tile.comparable && tile.size !== null);
+        const sizes = comparable.map((tile) => tile.size!);
+        const state = pinDriftState(read.pin, sizes);
+        const one = new Set(sizes.map(({ width, height }) => `${width}x${height}`));
+        const tile = one.size === 1 ? sizes[0]! : null;
+        pins.push({
+          session: read.session,
+          window: read.window,
+          pin: read.pin,
+          tile,
+          tiles: {
+            writable: tiles.filter((entry) => !entry.readOnly).length,
+            readOnly: tiles.filter((entry) => entry.readOnly).length,
+          },
+          // The focus marker outlives the client it fitted (a hung-up tile leaves it set), so the
+          // fit only counts while that client is still in the same sample that supplies the tiles.
+          focusFitted: read.focusedClient !== null && tiles.some((entry) => entry.name === read.focusedClient),
+          state,
+        });
+      }
+      return { pins, handFixed };
     } catch {
       return null;
     }
-    const clientsBySession = new Map<string, TmuxClientSize[]>();
-    for (const client of clients) {
-      const list = clientsBySession.get(client.session) ?? [];
-      list.push(client);
-      clientsBySession.set(client.session, list);
-    }
-    let handFixed = 0;
-    const pins: SeatPinStatus[] = [];
-    for (const read of windows) {
-      if (read.handFixed) { handFixed += 1; continue; }
-      if (!read.pin) continue;
-      const tiles = seatTiles(clientsBySession.get(read.session) ?? [], read.statusLines);
-      const comparable = tiles.filter((tile) => tile.comparable && tile.size !== null);
-      const sizes = comparable.map((tile) => tile.size!);
-      const state = pinDriftState(read.pin, sizes);
-      const one = new Set(sizes.map(({ width, height }) => `${width}x${height}`));
-      const tile = one.size === 1 ? sizes[0]! : null;
-      pins.push({
-        session: read.session,
-        window: read.window,
-        pin: read.pin,
-        tile,
-        tiles: {
-          writable: tiles.filter((entry) => !entry.readOnly).length,
-          readOnly: tiles.filter((entry) => entry.readOnly).length,
-        },
-        focusFitted: read.focusedClient !== null,
-        state,
-      });
-    }
-    return { pins, handFixed };
   }
 
   /** Provider availability + liveness (doctor). Unknown named provider → empty report for it. */
