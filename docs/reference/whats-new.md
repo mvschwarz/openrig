@@ -1,6 +1,6 @@
 # What changed in OpenRig 0.8.4
 
-OpenRig 0.8.4 is a small update to Studio's Live and Work views. Your own team's agents now read as Advisor, Operator and Queue worker in Live and Work. An agent reached over an OpenRig network reads apart from a same-named agent on this machine. Live no longer counts OpenRig's own team notice as work. Live's first read of open requests no longer reads the same requests twice, and Live and Work share one check for stuck work that has longer to finish. Otherwise 0.8.4 is the same as 0.8.3. If you're upgrading from 0.8.0 or 0.8.1, read Before you upgrade first.
+OpenRig 0.8.4 is a small update to Studio's Live and Work views. Your own team's agents now read as Advisor, Operator and Queue worker in Live and Work. An agent reached over an OpenRig network reads apart from a same-named agent on this machine. Live no longer counts OpenRig's own team notice as work. Live now reads the open requests it starts from in at most two reads instead of widening the read step by step, and Live and Work share one check for stuck work that has longer to finish. When Studio can't read the open requests, Work now says so instead of saying nothing is being worked on. Otherwise 0.8.4 is the same as 0.8.3. If you're upgrading from 0.8.0 or 0.8.1, read Before you upgrade first.
 
 ## Before you upgrade
 
@@ -27,18 +27,21 @@ On Home, a post's author who isn't in this machine's agent list now reads apart 
 
 **Live doesn't count OpenRig's team notice as work.** OpenRig sends each new seat a notice, "Team seats and edges recorded (information only)". Live no longer shows it as a request, open or finished, or in its feed. Work's Calm view already set it aside.
 
-**A more useful first Live read.**
-- Live reads the open requests it starts from in one read of up to 10,000. Before, it widened the read step by step and read the first requests again each time.
-- The check for stuck work that Live and Work share now has up to 60 seconds for each of its reads instead of the usual 15. On a busy machine it can then finish, and it says so when it was cut short, instead of failing and leaving the two views saying different things.
+**A more useful first Live read, unless your backlog is very large.**
+- Live reads the open requests it starts from in at most two reads: a first page of 500 and, when that page is full, the whole list of up to 10,000, which reads those first 500 again. Before, it widened the read step by step and read the first requests again each time.
+- The check for stuck work that Live and Work share now has up to 60 seconds for each of its reads instead of the usual 15. On a busy machine it can then finish instead of failing, and it says so when it was cut short.
 - A Work page waits for that check no longer than 15 seconds. If the first check is slower, that page says it couldn't check, and the next page uses the finished check.
+- On a very large backlog, Live's and Work's first loads can still take minutes, and the two views can still disagree about stuck work after the check finishes. See Known issues.
+
+**Work says when it couldn't read the open requests.** If Studio can't read the open requests, Work's Calm and Live views now say "Studio couldn't read the open requests just now." instead of saying nothing is being worked on. A partial read still says "Some open requests aren't shown."
 
 **For tools that read the daemon:** `GET /api/queue/usual?host=<machine>` is now listed by name among the reads the daemon forwards to a paired machine, the way its queue list is. It already reached that machine through the general rule for reading a single item, so the answer doesn't change. Without `host`, it reads this machine.
 
 ## Known issues
 
-Two came with Live in 0.8.3. One is narrowed:
-- **On a very large backlog, Live and Work can say different things about stuck work while the stuck-work check is still running.** Work's first page says it couldn't check, and still marks the stalls it found in the requests it read; the next page uses the finished check. Live says nothing about stuck work until the check finishes. Neither view says that nothing is stuck.
-- **Live's first load can stay on "Reading the work…".** In one 0.8.3 test, a Live page stayed on that message for more than two minutes. We don't yet know why. 0.8.4 removes the repeated reads described above, but whether they were the cause isn't known.
+Two came with Live in 0.8.3, and both remain:
+- **On a very large backlog, Live and Work can say different things about stuck work, even after the stuck-work check finishes.** In 0.8.4 the check can finish instead of failing, but in testing the two views still gave different stuck counts after it finished. While the check is still running, Work's first page says it couldn't check, and still marks the stalls it found in the requests it read; Live says nothing about stuck work until the check finishes. Neither view says that nothing is stuck.
+- **On a very large backlog, Live's and Work's first loads can take minutes.** Live can stay on "Reading the work…" for minutes; in one 0.8.3 test it stayed there for more than two minutes. A Work page with nothing cached yet can also take minutes, and until then it says it's still reading or that the work couldn't be read. This is still a limit in 0.8.4: the change to Live's first read described above isn't a fix for it, and we don't yet know why it happens.
 
 The name collisions listed as limits in 0.8.3 are fixed, as described above: a network agent and a local agent with the same short name now read apart, and so do Home authors who aren't in this machine's agent list.
 
