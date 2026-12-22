@@ -7072,7 +7072,11 @@ export class QueueRepository {
     if (isBlockerLive(currentState)) return null;
     const transitions = this.transitionLog.listForQitem(qitemId);
     let closing = null;
-    for (let i = transitions.length - 1; i >= 0 && transitions[i]!.state === currentState; i--) closing = transitions[i]!;
+    let i = transitions.length - 1;
+    for (; i >= 0 && transitions[i]!.state === currentState; i--) closing = transitions[i]!;
+    // A history containing only late notes does not establish who closed the work. A closure record or an observed
+    // boundary from another state does; do not credit the first surviving note's writer when that boundary is missing.
+    if (closing && closing.closureReason === null && i < 0) return null;
     return closing;
   }
 

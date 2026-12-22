@@ -2407,7 +2407,9 @@ describe("one item across push and pull: identity is the sending daemon and its 
         }, LOCAL));
         expect(res.status).toBe(200);
         expect(await res.json()).toMatchObject({ qitemId: "qitem-wb-1",
-          advisories: [expect.objectContaining({ code: "other_items_under_id", localQitemIds: [moved] })] });
+          advisories: [expect.objectContaining({ code: "other_items_under_id", localQitemIds: [moved] }),
+            expect.objectContaining({ code: "note_without_wake", closedState: "done", closedBy: "dev@rig-b",
+              message: expect.stringContaining("this update notified no one") })] });
       }
       // Each note is on the row under the id, and the other item is untouched.
       const notes = (id: string) => laptop.repo.listTransitions(id).map((t) => t.transitionNote);
