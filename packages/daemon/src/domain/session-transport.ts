@@ -1170,12 +1170,16 @@ export function makeLivePermissionPromptReader(deps: {
 }): (sessionName: string, runtime: string, opts?: { enlarge: boolean }) => Promise<boolean | null> {
   return async (sessionName, runtime, opts) => {
     if (runtime === "claude-code" && !deps.claudeInTmux(sessionName)) return null;
+    // Name the pane before the first read, so an enlarged retry can't read a window the session has since switched to.
+    const panes = runtime === "codex" && opts?.enlarge
+      ? await listNamedSessionPanes(deps.tmuxAdapter, sessionName).catch(() => []) : [];
+    const pane = (panes.find(candidate => candidate.active) ?? panes[0])?.id;
     const probe = () => probeSessionActivity({ sessionName, runtime, attachmentType: "tmux", tmuxAdapter: deps.tmuxAdapter,
-      visibleScreenOnly: runtime === "claude-code" });
+      visibleScreenOnly: runtime === "claude-code", ...(pane ? { binding: { nodeId: null, occupant: null, pane } } : {}) });
     let activity = await probe();
     const transport = deps.transport();
     if (activity.state === "unknown" && runtime === "codex" && opts?.enlarge && transport) {
-      activity = await transport.readEnlarged(sessionName, probe);
+      activity = await transport.readEnlarged(pane ?? sessionName, probe);
     }
     if (activity.state === "unknown") return null;
     if (runtime === "claude-code" && activity.state === "needs_input"
@@ -5602,14 +5606,26 @@ export class SessionTransport {
       postCompactTurnBoundary: input.postCompactTurnBoundary === true,
     });
     // Managed compaction must read a tiled Claude pane at the same size as a readable capture.
-    let probe = input.readinessFromPaneOnly && input.runtime === "claude-code"
-      ? await this.readEnlarged(input.sessionName, readPane)
-      : await readPane();
+    let enlarged = input.readinessFromPaneOnly === true && input.runtime === "claude-code";
+    let probe = enlarged ? await this.readEnlarged(input.sessionName, readPane) : await readPane();
     // A Codex permission hook fires whether or not a person is asked, and a pane tiled to a few rows reads unknown:
     // read it at a readable size before refusing on that hook.
     if (probe.state === "unknown" && input.runtime === "codex"
         && (permissionPending || (hookActivity && latestHookWaitsOnPerson(hookActivity, input.runtime)))) {
       probe = await this.readEnlarged(input.sessionName, readPane);
+      enlarged = true;
+    }
+    // Enlarging and giving back takes seconds, and a request that arrives meanwhile isn't on the screen that was read.
+    if (enlarged) {
+      const latest = this.agentActivityStore?.getLatestForNode({
+        sessionName: input.sessionName,
+        now: this.now(),
+        order: input.runtime === "claude-code" ? "source" : "arrival",
+      });
+      if (latest && latest.eventSeq !== hookActivity?.eventSeq
+          && (latestHookPermissionPending(latest, input.runtime) || latestHookWaitsOnPerson(latest, input.runtime))) {
+        return { ...latest, state: "needs_input" };
+      }
     }
     // A Codex empty-composer placeholder is also on screen while Codex streams with its status
     // row hidden, so a placeholder-only idle verdict must not override a display-fresh (<5min)
@@ -5887,9 +5903,10 @@ export class SessionTransport {
     return value.ok ? { ...value, readable } : value;
   }
 
-  /** `read` with a small seat window briefly enlarged, for a pane reader that got nothing from it. */
-  async readEnlarged<T>(sessionName: string, read: () => Promise<T>): Promise<T> {
-    return (await this.readAtReadableSize(sessionName, { width: 120, height: 40 },
+  /** `read` with a small seat window briefly enlarged, for a pane reader that got nothing from it. `target` is a session
+   *  (its current window) or a pane id. */
+  async readEnlarged<T>(target: string, read: () => Promise<T>): Promise<T> {
+    return (await this.readAtReadableSize(target, { width: 120, height: 40 },
       { remainingMs: CAPTURE_READABLE_BUDGET_MS }, read)).value;
   }
 
@@ -5988,7 +6005,9 @@ export class SessionTransport {
     let last: string | null = null;
     for (let look = 0; look < 12 && this.now().getTime() + 150 <= deadline; look++) {
       await this.sleep(150);
-      const screen = await captureNamedSessionScreen(this.tmuxAdapter, sessionName).catch(() => null);
+      // A pane id is a target of its own; only a session name takes the exact-name read.
+      const screen = await (/^%\d+$/.test(sessionName) ? this.tmuxAdapter.capturePaneScreen(sessionName)
+        : captureNamedSessionScreen(this.tmuxAdapter, sessionName)).catch(() => null);
       if (screen !== null && screen === last) return;
       last = screen;
     }

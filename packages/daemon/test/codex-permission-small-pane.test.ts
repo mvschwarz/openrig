@@ -65,6 +65,22 @@ describe("reading a Codex permission prompt in a pane too small to draw", () => 
       fixture.restored();
     });
 
+  it("retries on the pane it first read, though the session has since switched windows", async () => {
+    const fixture = tinyWindow(APPROVAL);
+    const read = fixture.tmux.capturePaneContent;
+    const byName = fixture.tmux.readWindow;
+    let switched = false;
+    // After the first, blank read the session's current window is another one, showing ordinary work.
+    fixture.tmux.capturePaneContent = async (target?: string) => {
+      const screen = target !== "%1" && switched ? WORKING : await read();
+      switched = true;
+      return screen;
+    };
+    fixture.tmux.capturePaneScreen = fixture.tmux.capturePaneContent;
+    expect(await fixture.reader("worker@rig", "codex", { enlarge: true })).toBe(true);
+    expect(byName).toHaveBeenCalledWith("%1", expect.anything());
+  });
+
   it("two reads at once both finish and the window ends at its own size", async () => {
     const fixture = tinyWindow(APPROVAL);
     const results = await Promise.all([1, 2].map(() => fixture.reader("worker@rig", "codex", { enlarge: true })));
