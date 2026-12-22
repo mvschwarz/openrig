@@ -595,6 +595,33 @@ describe("routing dependencies (#5017): report-only", () => {
         expect(report.unavailable).toEqual([]);
       });
 
+      // #5129 maintainer scope fix: the unresolved owner is only uncertainty for the report when one of the seats it could
+      // belong to is in the scope. A parent and child that both sit in an unrelated rig can name a parent session (by creation
+      // time) that differs from the report's id-latest one; that must not make another rig's report partial.
+      it("an inverted parent outside the inspected scope names nothing unavailable", () => {
+        const { s } = invertedParent();
+        s.rig("rig-other", "other");
+        s.seat("rig-other", "dev.other", "running");
+        const report = routingDependencies(s.db, { rigId: "rig-other", configuredReceiver: unset, now: NOW });
+        expect(report.unavailable).toEqual([]);
+        expect(report.findings.some((f) => f.seat.endsWith("@team"))).toBe(false);
+      });
+
+      it("an inverted parent outside the scope stays out of a host report where every candidate is live", () => {
+        const { s, lead } = invertedParent();
+        s.db.prepare("UPDATE sessions SET status = 'running' WHERE node_id = ?").run(lead);
+        const report = routingDependencies(s.db, { configuredReceiver: unset, now: NOW });
+        expect(report.unavailable).toEqual([]);
+      });
+
+      it("an inverted parent that is in the scope is still named unavailable when its child is outside it", () => {
+        const { s, worker } = invertedParent();
+        // An external-CLI seat is left running by an ordinary rig down, so it is outside the scope while its parent is in it.
+        s.binding(worker, "external_cli");
+        const report = routingDependencies(s.db, { rigId: "rig-team", configuredReceiver: unset, now: NOW });
+        expect(report.unavailable).toEqual(["escalation owner of dev-worker@team (orch-lead-new@team) matches no seat's current session"]);
+      });
+
       it("the same owner in order is attributed as before, with nothing unavailable", () => {
         const { s, lead } = team();
         s.db.prepare("UPDATE sessions SET status = 'exited', intentionally_stopped = 1 WHERE node_id = ?").run(lead);
