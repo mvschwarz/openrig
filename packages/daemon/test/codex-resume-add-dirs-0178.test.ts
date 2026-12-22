@@ -2651,7 +2651,7 @@ describe("mvschwarz/openrig#5016: what Codex 0.178 and later restore, read the w
       roots: ["/example/workspace", "/example/state", "/example/workspace/.git", "/example/seat", "/example/shared"] };
     const replacedBy = ["/example/newroot"];
     const replaced = `Codex 0.179.0 refuses --add-dir on resume, so OpenRig left it out. This seat's codex_permissions set writable_roots to ["/example/newroot"], which replaces the folders conversation t-replaced saved`;
-    const keep = "To keep them on this same conversation, add them to writable_roots in this seat's codex_permissions (rig seat set-permissions --codex-permissions), then stop the seat with rig seat stop and launch it with rig launch, which resumes this conversation with that list in place of the saved one.";
+    const keep = "To keep them on this same conversation, add them to writable_roots in this seat's codex_permissions (rig seat set-permissions --codex-permissions), then stop the seat with rig seat stop and launch it with rig launch (for a seat outside a pod, with --snapshot-id), which resumes this conversation with that list in place of the saved one.";
 
     // The four saved folders, each once, and never the working folder (Codex adds it to a writable_roots list).
     expect(codexOmittedRootsWarning({ ...base, saved, replacedBy }))
@@ -2674,6 +2674,41 @@ describe("mvschwarz/openrig#5016: what Codex 0.178 and later restore, read the w
     // Control: a list that holds every saved and expected folder, with or without the working folder, loses nothing.
     expect(codexOmittedRootsWarning({ ...base, saved, replacedBy: [...saved.roots] })).toBeUndefined();
     expect(codexOmittedRootsWarning({ ...base, saved, replacedBy: saved.roots.slice(1) })).toBeUndefined();
+  });
+
+  it("doesn't name a replaced folder the working folder or a listed root still covers, except below a name Codex protects", () => {
+    // Red before this change (#4925 review): exact paths were compared, so a saved subfolder of the working folder or of a
+    // listed root was called unwritable. Codex writes anywhere below a writable root except a protected name (.git,
+    // .agents, .codex, .aws) directly under it, which stays read-only unless the list names it (codex-rs protocol
+    // permissions.rs default_read_only_subpaths_for_writable_root, and the Seatbelt rule, at rust-v0.179.0).
+    const base = { codexVersion: "0.179.0", threadId: "t-covered", cwd: "/example/workspace", expectedRoots: ["/example/state"] };
+    const savedWith = (...roots: string[]) => ({ state: "explicit" as const, source: "settings" as const, cwd: "/example/workspace",
+      roots: ["/example/workspace", ...roots] });
+    const lostOnly = (folders: string) => `which replaces the folders conversation t-covered saved, so the resumed seat can't write in ${folders}. To keep them`;
+
+    // An ordinary subfolder of the working folder, and one of a listed root, are still writable.
+    expect(codexOmittedRootsWarning({ ...base, saved: savedWith("/example/workspace/src"), replacedBy: ["/example/state", "/example/newroot"] }))
+      .toBeUndefined();
+    expect(codexOmittedRootsWarning({ ...base, saved: savedWith("/example/shared/child"), replacedBy: ["/example/state", "/example/shared"] }))
+      .toBeUndefined();
+    // Control: a folder outside every retained root is named, and so is a sibling whose name only starts like a listed root.
+    expect(codexOmittedRootsWarning({ ...base, saved: savedWith("/example/outside", "/example/shared-other"), replacedBy: ["/example/state", "/example/shared"] }))
+      .toContain(lostOnly("/example/outside, /example/shared-other"));
+    // A protected name directly under a kept root is still named, with anything below it: the working folder's .git, a
+    // folder inside that .git, and a listed root's .codex.
+    expect(codexOmittedRootsWarning({ ...base, saved: savedWith("/example/workspace/.git"), replacedBy: ["/example/state"] }))
+      .toContain(lostOnly("/example/workspace/.git"));
+    expect(codexOmittedRootsWarning({ ...base, saved: savedWith("/example/workspace/.git/worktrees/one", "/example/shared/.codex"), replacedBy: ["/example/state", "/example/shared"] }))
+      .toContain(lostOnly("/example/workspace/.git/worktrees/one, /example/shared/.codex"));
+    // Deeper down, Codex doesn't protect the name, so a nested repository's .git stays writable and isn't named.
+    expect(codexOmittedRootsWarning({ ...base, saved: savedWith("/example/workspace/sub/.git"), replacedBy: ["/example/state"] }))
+      .toBeUndefined();
+    // Named in the list itself, a .git folder is writable.
+    expect(codexOmittedRootsWarning({ ...base, saved: savedWith("/example/workspace/.git"), replacedBy: ["/example/state", "/example/workspace/.git"] }))
+      .toBeUndefined();
+    // The same holds for OpenRig's expected folders when the saved list couldn't be read: none is called unwritable.
+    expect(codexOmittedRootsWarning({ ...base, expectedRoots: ["/example/workspace/build"], saved: { state: "unavailable", reason: "its saved record wasn't found" }, replacedBy: ["/example/newroot"] }))
+      .toContain("so the resumed seat may not be able to write in some of them. To keep them");
   });
 
   it("warns a workspace-write resume whose saved folders leave out its working folder, and not a full-access or read-only one", async () => {

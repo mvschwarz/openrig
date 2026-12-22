@@ -15,6 +15,7 @@ import { parse as parseToml } from "smol-toml";
 import { shellWords } from "../adapters/shell-quote.js";
 import { scanRolloutTail, type CodexPermissionEnvelope } from "./codex-rebuild-permissions.js";
 import { resolveCodexDbPaths } from "./codex-thread-id.js";
+import { isPathInsideRoot } from "./cwd-resolution.js";
 import { findNativeRecord } from "./native-session-history.js";
 
 /** How far back from a rollout's end the reader looks for the conversation's newest settings record. */
@@ -262,6 +263,22 @@ export function findMissingCodexRoots(expectedRoots: readonly string[], restored
   return uniqueExpected.filter((root) => !restoredSet.has(canonicalRoot(root)));
 }
 
+/** The names Codex keeps read-only directly inside a writable root unless the list names that path itself
+ *  (codex-rs protocol/src/permissions.rs PROTECTED_METADATA_PATH_NAMES and default_read_only_subpaths_for_writable_root
+ *  at rust-v0.179.0). */
+const CODEX_PROTECTED_NAMES = new Set([".git", ".agents", ".codex", ".aws"]);
+
+/** A writable `root` lets the seat write in `folder` below it (canonical paths, whole path parts, so /a/bc isn't inside
+ *  /a/b), unless the folder's first path part below the root is a protected name. Codex protects only that first part
+ *  (permissions.rs default_read_only_subpaths_for_writable_root, and sandboxing/src/seatbelt.rs
+ *  seatbelt_protected_metadata_name_regex `^<root>/<name>(/.*)?$`, at rust-v0.179.0), so `<root>/sub/.git` is covered. */
+function codexRootCovers(root: string, folder: string): boolean {
+  const base = canonicalRoot(root);
+  const path = canonicalRoot(folder);
+  if (path === base || !isPathInsideRoot(path, base)) return false;
+  return !CODEX_PROTECTED_NAMES.has(nodePath.relative(base, path).split(nodePath.sep)[0]!);
+}
+
 /**
  * The launch note for a resume on Codex 0.178.0 or later, which leaves out --add-dir: the folders OpenRig would have added
  * that Codex won't restore. `replacedBy` is a nonempty writable_roots list this launch sets, which replaces the saved
@@ -285,10 +302,12 @@ export function codexOmittedRootsWarning(opts: {
   if (opts.replacedBy?.length) {
     // The list replaces what the conversation saved, so a saved folder OpenRig doesn't expect is lost too (#4925: Codex
     // 0.179.0 dropped all four saved extra folders, and a note from OpenRig's own list named three).
+    // A folder inside the working folder or a listed root is still writable, except under a name Codex protects there.
     const known = opts.saved.state === "explicit" ? [...opts.expectedRoots, ...opts.saved.roots] : opts.expectedRoots;
-    const lost = findMissingCodexRoots(known, [opts.cwd, ...opts.replacedBy]);
+    const retained = [opts.cwd, ...opts.replacedBy];
+    const lost = findMissingCodexRoots(known, retained).filter((folder) => !retained.some((root) => codexRootCovers(root, folder)));
     const replaced = `${refused}. This seat's codex_permissions set writable_roots to ${JSON.stringify(opts.replacedBy)}, which replaces the folders ${conversation} saved`;
-    const keep = "To keep them on this same conversation, add them to writable_roots in this seat's codex_permissions (rig seat set-permissions --codex-permissions), then stop the seat with rig seat stop and launch it with rig launch, which resumes this conversation with that list in place of the saved one.";
+    const keep = "To keep them on this same conversation, add them to writable_roots in this seat's codex_permissions (rig seat set-permissions --codex-permissions), then stop the seat with rig seat stop and launch it with rig launch (for a seat outside a pod, with --snapshot-id), which resumes this conversation with that list in place of the saved one.";
     if (opts.saved.state === "unavailable") {
       const cant = lost.length ? `can't write in ${lost.join(", ")}, and may not be able to write in other folders it saved`
         : "may not be able to write in some of them";
