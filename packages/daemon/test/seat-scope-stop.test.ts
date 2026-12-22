@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { TmuxAdapter } from "../src/adapters/tmux.js";
+import { sessionStopTargetUnconfirmed, TmuxAdapter } from "../src/adapters/tmux.js";
 
 const UNIT = "openrig-seat-worker_demo-1234abcd.scope";
 const stat = (start: string) => `42 (a process) S ${Array(18).fill("0").join(" ")} ${start} 0`;
@@ -26,6 +26,20 @@ function fixture() {
 }
 
 describe("captured seat scope stop", () => {
+  it.each([
+    ["unknown", false], ["session_not_found", false], ["duplicate_session", false],
+    ["selection_changed", true], ["guard_target_changed", true], ["guard_target_unknown", true],
+    ["seat_target_unproven", true], ["guard_unavailable", true], ["delivery_in_progress", true],
+    ["typing_guard_enabled", true], ["guard_lease_required", true], ["draft_aware_lifecycle", true],
+    ["draft_input_changed", true], ["draft_input_unknown", true], ["draft_input_busy", true],
+    ["invalid_typing_guard", true], ["guard_reason_required", true], ["typing_guard_unavailable", true],
+    ["guard_operation_in_progress", true], ["future_target_refusal", true],
+  ] as const)("classifies the stop result %s without a second refusal list", (code, unconfirmed) => {
+    expect(sessionStopTargetUnconfirmed({ ok: false, code, message: "fixture result" })).toBe(unconfirmed);
+  });
+  it("accepts the successful session stop target", () => {
+    expect(sessionStopTargetUnconfirmed({ ok: true })).toBe(false);
+  });
   it("accepts this node's exact unit name used by an in-place respawn", async () => {
     const { adapter, commands } = fixture();
     const unit = "openrig-seat-node-a-1234abcd.scope";
@@ -71,15 +85,14 @@ describe("captured seat scope stop", () => {
     expect(await adapter.captureSeatScope("%1", "node-a")).toMatchObject({ state: "not_scoped" });
     expect(commands).toEqual([]);
   });
-  it("detects a reused PID, a changed pane and a changed cgroup", async () => {
+  it.each(["reused PID", "changed cgroup", "changed pane"])("detects %s independently", async change => {
     const { adapter } = fixture();
     const captured = await adapter.captureSeatScope("%1", "node-a");
     if (captured.state !== "captured") throw new Error(JSON.stringify(captured));
-    adapter.procRead = async path => path.endsWith("/stat") ? stat("101") : `0::/user.slice/${UNIT}\n`;
-    expect(await adapter.checkSeatScope(captured)).toBe(false);
-    adapter.procRead = async path => path.endsWith("/stat") ? stat("100") : "0::/user.slice/openrig-seat-worker_demo-new.scope\n";
-    expect(await adapter.checkSeatScope(captured)).toBe(false);
-    vi.mocked(adapter.getPanePid).mockResolvedValue(43);
+    const read = adapter.procRead;
+    if (change === "reused PID") adapter.procRead = async path => path === "/proc/42/stat" ? stat("101") : read(path);
+    if (change === "changed cgroup") adapter.procRead = async path => path === "/proc/42/cgroup" ? "0::/user.slice/openrig-seat-worker_demo-new.scope\n" : read(path);
+    if (change === "changed pane") vi.mocked(adapter.getPanePid).mockResolvedValue(43);
     expect(await adapter.checkSeatScope(captured)).toBe(false);
   });
   it.each(["server", "daemon"])("invalidates a capture when the %s enters its unit before the stop", async owner => {

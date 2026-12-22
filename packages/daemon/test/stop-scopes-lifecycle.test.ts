@@ -119,7 +119,7 @@ describe("opt-in scope cleanup at stop boundaries", () => {
       .toMatchObject({ ok: false, code: "scope_stop_failed", scopeStop: { state: "unverified", unit: UNIT } });
     expect(f.effects).toEqual(["session stopped"]);
   });
-  for (const checked of [false, true]) it.each(["guard_target_changed", "guard_target_unknown", "selection_changed"] as const)(
+  for (const checked of [false, true]) it.each(["guard_target_changed", "guard_target_unknown", "selection_changed", "seat_target_unproven", "guard_unavailable", "future_target_refusal"] as const)(
     `leaves the captured scope alone after the final %s refusal (checked=${checked})`, async code => {
       const f = fixture();
       const guard = new SeatDeliveryGuard(f.db, target => resolveGuardTarget(f.db, target));
@@ -135,7 +135,7 @@ describe("opt-in scope cleanup at stop boundaries", () => {
         .toMatchObject({ ok: false, scopeStop: { state: "unverified", unit: UNIT } });
       expect(f.effects).toEqual([]);
     });
-  it.each(["guard_target_changed", "guard_target_unknown", "selection_changed"] as const)(
+  it.each(["guard_target_changed", "guard_target_unknown", "selection_changed", "seat_target_unproven", "guard_unavailable", "future_target_refusal"] as const)(
     "down leaves the scope alone after the final %s refusal", async code => {
       const f = fixture();
       f.kill.mockImplementation(async (_name, before) => {
@@ -211,20 +211,46 @@ describe("opt-in scope cleanup at stop boundaries", () => {
     expect(f.effects).toHaveLength(1);
     expect(f.effects[0]).toContain(UNIT);
   });
-  it("down leaves even a proven native-exit capture alone after a final target refusal", async () => {
+  it.each(["guard_target_changed", "seat_target_unproven", "guard_unavailable", "future_target_refusal"])("down leaves even a proven native-exit capture alone after %s", async code => {
     const f = fixture("claude-code");
     const pane = new Pane([{ ...claude(), ppid: 1 }], 200);
     pane.session = f.session.sessionName;
     Object.assign(f.adapter, pane.tmux());
     vi.spyOn(f.adapter, "getSessionEnv").mockResolvedValue(f.node.id);
     vi.spyOn(f.adapter, "killSession").mockImplementation(async (_name, before): Promise<TmuxResult> => {
-      await before?.(); return { ok: false, code: "guard_target_changed", message: "Final terminal changed", stopPhase: "detach_attempted" };
+      await before?.(); return { ok: false, code, message: "Final terminal changed", stopPhase: "detach_attempted" };
     });
     const result = await new RigTeardownOrchestrator({ ...f, tmuxAdapter: f.adapter, listProcesses: pane.list, runtimeExitTiming: timing })
       .teardown(f.rig.id, { stopScopes: true });
     expect(result.runtimeExits?.[0]).toMatchObject({ path: "graceful" });
     expect(result.scopeStops?.[0]).toMatchObject({ state: "unverified", unit: UNIT });
     expect(f.effects).toEqual([]);
+  });
+  it.each(["persistence", "finalization"])("cleans the killed seat's scope before rethrowing a %s error", async phase => {
+    const f = fixture();
+    const error = new Error(`post-kill ${phase} failed`);
+    if (phase === "persistence") vi.spyOn(f.eventBus, "persistWithinTransaction").mockImplementation(() => { throw error; });
+    else vi.spyOn(f.eventBus, "notifySubscribers").mockImplementation(() => { throw error; });
+    await expect(f.seat.stopSeat({ seatRef: f.session.sessionName, reason: "test", stopScopes: true })).rejects.toBe(error);
+    expect(f.effects[0]).toBe("session stopped");
+    expect(f.effects).toHaveLength(2);
+    expect(f.effects[1]).toContain(`stop -- ${UNIT}`);
+  });
+  it.each(["persistence", "finalization"])("a checked post-kill %s failure needs no second stop-intent write", async phase => {
+    const f = fixture();
+    const guard = new SeatDeliveryGuard(f.db, target => resolveGuardTarget(f.db, target));
+    guard.recoverActivation(); f.adapter.deliveryGuard = guard;
+    const precondition = f.seat.stopPrecondition(f.session.sessionName);
+    if (!("expected" in precondition)) throw new Error(JSON.stringify(precondition));
+    const record = f.sessionRegistry.requestStop.bind(f.sessionRegistry);
+    const request = vi.spyOn(f.sessionRegistry, "requestStop").mockImplementationOnce((...args) => record(...args))
+      .mockImplementation(() => { throw new Error("bookkeeping unavailable after kill"); });
+    if (phase === "persistence") vi.spyOn(f.eventBus, "persistWithinTransaction").mockImplementation(() => { throw new Error("persist failed"); });
+    else vi.spyOn(f.eventBus, "notifySubscribers").mockImplementation(() => { throw new Error("finalize failed"); });
+    const result = await f.seat.stopSeat({ seatRef: f.session.sessionName, reason: "test", stopScopes: true, expected: precondition.expected });
+    expect(result).toMatchObject({ ok: false, code: "stop_uncertain", scopeStop: { state: "stopped", unit: UNIT } });
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(f.effects[1]).toContain(`stop -- ${UNIT}`);
   });
   it.each(["session", "scope"])("reports partial failure of the %s separately", async failure => {
     const f = fixture();

@@ -1,7 +1,7 @@
 import type Database from "better-sqlite3";
 import type { RigRepository } from "./rig-repository.js";
 import type { SessionRegistry } from "./session-registry.js";
-import { isMissingTmuxServer, probeShowsNoServer, type TmuxAdapter } from "../adapters/tmux.js";
+import { isMissingTmuxServer, probeShowsNoServer, sessionStopTargetUnconfirmed, type TmuxAdapter } from "../adapters/tmux.js";
 import type { SnapshotCapture } from "./snapshot-capture.js";
 import type { EventBus } from "./event-bus.js";
 import { RigNotFoundError } from "./errors.js";
@@ -311,13 +311,12 @@ export class RigTeardownOrchestrator {
           scope = { state: "unverified", unit: scope.unit, message: `Scope ${scope.unit} left alone: its process or terminal changed before the stop.` };
         }
       } : undefined;
-      const killResult = absent ? { ok: false, code: "session_not_found" } : beforeScopeKill
+      const killResult = absent ? { ok: false as const, code: "session_not_found", message: "Session is already absent." } : beforeScopeKill
         ? await this.deps.tmuxAdapter.killSession(session.sessionName, beforeScopeKill)
         : await this.deps.tmuxAdapter.killSession(session.sessionName);
 
       if (scope) {
-        if (scope.state === "captured" && ((!provenExit && !rechecked) || (!killResult.ok
-          && (killResult.code === "selection_changed" || killResult.code === "guard_target_changed" || killResult.code === "guard_target_unknown")))) {
+        if (scope.state === "captured" && ((!provenExit && !rechecked) || sessionStopTargetUnconfirmed(killResult))) {
           scope = { state: "unverified", unit: scope.unit,
             message: `Scope ${scope.unit} left alone: the session stop did not confirm its final target check.` };
         }

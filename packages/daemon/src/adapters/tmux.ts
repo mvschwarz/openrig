@@ -144,6 +144,12 @@ export type TmuxResult =
     /** #3253: a fresh launch whose limit can't be applied (`process_limits_*`); retryable when unverified. */
     retryable?: boolean; processLimits?: SeatProcessLimitsProblem };
 
+/** killSession's target refusals never authorize scope cleanup. Only its ordinary command failures or positive
+ *  absence may retain a previously verified capture; an unfamiliar code leaves that capture alone too. */
+export function sessionStopTargetUnconfirmed(result: TmuxResult): boolean {
+  return !result.ok && result.code !== "unknown" && result.code !== "session_not_found" && result.code !== "duplicate_session";
+}
+
 /** How a launch treats a seat's limit it can't apply (#3253): a fresh launch is not started; a recovery (a handover, a
  *  provider switch, a restart in place) goes ahead without it, with a structured warning. */
 export type ProcessLimitsMode = "fresh" | "recovery";
@@ -2933,6 +2939,7 @@ export class TmuxAdapter {
   }
 
   /** With a delivery guard, terminate by immutable tmux session ID; checked callers validate before detach and kill.
+   *  Callers carrying a scope capture classify this return with sessionStopTargetUnconfirmed before cleaning it up.
    *  A seat's session is stopped only when it carries that seat's OpenRig marker, and each effect runs only while that
    *  id still names a session on the server it was read from: a replaced server reuses ids for other terminals.
    *  A checked caller's validation may be asynchronous (a fresh process observation); it's awaited right before each
