@@ -65,6 +65,8 @@ export interface ProjectionPlan {
   conflicts: ProjectionEntry[];
   noOps: ProjectionEntry[];
   diagnostics: string[];
+  /** Runtime omissions surfaced to the operator; collision advisories already have their preflight surface. */
+  runtimeWarnings?: string[];
 }
 
 export interface ProjectionFsOps {
@@ -112,6 +114,7 @@ const CATEGORY_MAP: Record<string, ProjectionEntry["category"]> = {
 export function planProjection(input: ProjectionInput): PlanResult {
   const { config, collisions, fsOps } = input;
   const diagnostics: string[] = [];
+  const runtimeWarnings: string[] = [];
   const entries: ProjectionEntry[] = [];
 
   const rejections = projectionRejections(config, collisions);
@@ -133,7 +136,9 @@ export function planProjection(input: ProjectionInput): PlanResult {
         const rr = qr.resource as { runtime: string; type?: string };
         if (rr.runtime === "*" && rr.type === ROLE_MCP_RESOURCE) {
           if (config.runtime !== "claude-code" && config.runtime !== "codex") {
-            diagnostics.push(`${qr.effectiveId}: role MCP declarations are not supported by ${config.runtime}; no role servers configured.`);
+            const warning = `${qr.effectiveId}: role MCP declarations are not supported by ${config.runtime}; no role servers configured.`;
+            diagnostics.push(warning);
+            runtimeWarnings.push(warning);
             continue;
           }
         } else if (rr.runtime !== config.runtime) continue;
@@ -258,6 +263,7 @@ export function planProjection(input: ProjectionInput): PlanResult {
       conflicts,
       noOps,
       diagnostics,
+      ...(runtimeWarnings.length ? { runtimeWarnings } : {}),
     },
   };
 }

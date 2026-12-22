@@ -39,6 +39,8 @@ afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup();
 function setup() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "claude-mcp-"));
   cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
+  // Keep the pre-trusted root independent of repository markers in the host's temp ancestors.
+  execFileSync("git", ["init", "--quiet", root]);
   const home = path.join(root, "home"), configDir = path.join(home, ".claude");
   fs.mkdirSync(configDir, { recursive: true });
   vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);

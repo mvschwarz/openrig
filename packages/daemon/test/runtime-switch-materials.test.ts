@@ -176,10 +176,17 @@ describe("a runtime switch plans the successor from the seat's own agent spec", 
 
   it("reports an unsupported role declaration in the runtime-switch warnings", () => {
     writeFileSync(nodePath.join(agentDir, "agent.yaml"), AGENT_YAML
+      .replace('version: "1.0.0"', 'version: "1.0.0"\nimports:\n  - ref: local:../lib')
       .replace("  skills:\n", "  runtime_resources:\n    - id: tools\n      runtime: '*'\n      type: mcp_servers\n      path: tools.json\n  skills:\n")
       .replace("      skills: [review]", "      skills: [review]\n      runtime_resources: [tools]"));
+    const library = nodePath.join(agentDir, "..", "lib");
+    mkdirSync(library, { recursive: true });
+    writeFileSync(nodePath.join(library, "agent.yaml"), 'name: lib\nversion: "1.0.0"\nresources:\n  skills:\n    - id: review\n      path: skills/review\nprofiles: {}\n');
     const materials = plan(seat("codex"), "codex", "pi");
     expect(materials.warnings.join(" ")).toContain("role MCP declarations are not supported by pi; no role servers configured.");
+    expect(materials.warnings.filter(warning => warning.includes("role MCP declarations"))).toHaveLength(1);
+    expect(materials.plan.diagnostics.join(" ")).toContain("Collision in skills");
+    expect(materials.warnings.join(" ")).not.toContain("Collision in skills");
     expect(materials.plan.entries.some(entry => entry.resourceType === "mcp_servers")).toBe(false);
   });
 

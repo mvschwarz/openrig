@@ -131,7 +131,7 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
       lastHashLookup: (file) => manifests.lastHash(file) });
     if (!projected.ok) throw new Error(`The seat's materials can't be planned for ${runtime}: ${projected.errors.join("; ")}`);
     plan = projected.plan;
-    warnings.push(...projectionConflictWarnings(plan), ...plan.diagnostics);
+    warnings.push(...projectionConflictWarnings(plan), ...(plan.runtimeWarnings ?? []));
     // As at launch: an operator-edited skill target is protected, not overwritten.
     if (runtime === "codex") plan.entries = plan.entries.filter((entry) => entry.category !== "skill" || entry.classification !== "operator_conflict");
   } else if (input.saved?.plan.entries.length) {
