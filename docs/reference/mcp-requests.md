@@ -35,7 +35,9 @@ reach") means the grant doesn't allow it: say so, and don't look for another way
   unchanged. Read it first: if it's your own earlier attempt at this request, it's already sent, so follow it. Choose a
   new id only for a different request.
 - **If a create fails with `qitem_id_reuse`** ("… is already taken"), the id belongs to another item. Choose a new id and
-  send it again.
+  send it again. When its message says this id was already sent from here another way (through the network, pushed to a
+  host, or staged for one), it's this same request: read it where the message says, and use a new id only for a
+  different request, or once you know the earlier send didn't arrive.
 
 ## Following a request
 
@@ -72,7 +74,7 @@ this update recorded a timer (`parkTimerRecorded`). An attached app checks its i
 | `destination_not_found` ("No seat here is named …") or `destination_ambiguous` | the address isn't exactly one seat the list shows | use an address exactly as listed, or ask your person which |
 | `out_of_scope` | your connection's grant doesn't reach it | say so |
 | `createWarning`: `qitem_body_not_saved` | the id was an earlier request's; nothing new was sent | read the returned item; follow it if it's the same request, and use a new id only for a different request |
-| `qitem_id_reuse` | the id is taken by another item | choose a new id and send again |
+| `qitem_id_reuse` | the id is taken by another item, or this request was already sent from here another way (the message says where) | choose a new id and send again; if it was already sent, read it where the message says instead |
 | `fair_use_retry_later` | a limit on new work held this create back, and this call wrote nothing | retry after `retryAfterSeconds` with the same id; work you already have continues. With `earlierAttempt: "unknown"`, an earlier try with this id may have landed: `rig_queue_show` it first |
 | a timeout, or an error after sending | the create's outcome is unknown | `rig_queue_show` that id first; retry only with the same id |
 | `requestsAdvisory` on a create | the recipient takes no requests, or whether it does is unknown | tell your person, and send it to someone else if they want |

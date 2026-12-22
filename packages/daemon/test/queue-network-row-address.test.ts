@@ -4,7 +4,7 @@
 // machine is known to be another one, and otherwise delivers and says what it did; or the network, through the sender
 // seat's own binding and no other, for a create only. A handoff to the network is refused in words, and nothing is
 // created or closed. Today's paths stay as they were for a sender with no binding.
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type Database from "better-sqlite3";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -81,6 +81,8 @@ describe("the queue write route and the network address", () => {
   let registryFailure: { ok: false; error: string; missing?: true } | null;
   let learned: Record<string, { hostId: string; observedUrl?: string; conflict?: { hostId: string } }>;
   let forwarded: string[];
+  /** How a registered host's daemon answers a forward, when a test changes it; null: it stores the create and answers with its row. */
+  let forwardAnswer: ((url: string, init?: RequestInit) => Promise<Response>) | null;
   /** A hosts.yaml that replaces `registry` once the next read has been answered, as another process rewriting it would. */
   let replacedAfterRead: HostRegistry | null;
   /** The route reads the database too, for the runtime-switch custody check. */
@@ -104,6 +106,7 @@ describe("the queue write route and the network address", () => {
     learned = { laptop: { hostId: LAPTOP_ID, observedUrl: LAPTOP_URL } };
     registryFailure = null;
     forwarded = [];
+    forwardAnswer = null;
     replacedAfterRead = null;
     routeReadsDb = false;
   });
@@ -129,8 +132,9 @@ describe("the queue write route and the network address", () => {
       });
       set("hostBindingsLoader", () => ({ version: 1, bindings: learned }));
       // A registered host's daemon: it stores the forwarded create and answers with its row.
-      set("remoteFetchImpl", (async (url: string | URL | Request) => {
+      set("remoteFetchImpl", (async (url: string | URL | Request, init?: RequestInit) => {
         forwarded.push(String(url));
+        if (forwardAnswer) return forwardAnswer(String(url), init);
         return new Response(JSON.stringify({ qitemId: "qitem-forwarded-1", state: "pending" }), { status: 201, headers: { "Content-Type": "application/json" } });
       }) as unknown as typeof fetch);
       await next();
@@ -460,6 +464,138 @@ describe("the queue write route and the network address", () => {
     expect((await create({ hostId: ELSEWHERE, qitemId: "req-push-first" })).status).toBe(201);
     expect(forwarded).toEqual([`${BOX_URL}/api/queue/create`, `${BOX_URL}/api/queue/create`]);
     expect(db.prepare("SELECT count(*) AS n FROM network_requests").get()).toEqual({ n: 0 });
+  });
+
+  // The same identity after a push: the box keeps the row and matches a same-id retry from this sender, but the hub would
+  // hold a network request under an id of its own, which the box couldn't match. So a retry of a pushed id that the routing
+  // later sends through the network isn't sent there, whatever became of the push, and its answer says which it was.
+  const withBox = (): HostRegistry => ({ hosts: [...registry.hosts, { id: "box", transport: "http", url: BOX_URL, hostId: ELSEWHERE }] });
+  const withoutBox = (): HostRegistry => ({ hosts: registry.hosts.filter((host) => host.id !== "box") });
+  const PUSHED_CASES = [
+    ["the same id", "req-pushed", "req-pushed"],
+    ["an id pushed with surrounding spaces, retried without them", "  req-pushed-padded  ", "req-pushed-padded"],
+  ] as const;
+
+  it.each(PUSHED_CASES)("a retry of a pushed id isn't also sent through the network once the host's entry is removed: %s", async (_case, firstId, retryId) => {
+    connect(SENDER);
+    registry = withBox();
+    expect((await create({ hostId: ELSEWHERE, qitemId: firstId })).status).toBe(201);
+    registry = withoutBox();
+    const retried = await create({ hostId: ELSEWHERE, qitemId: retryId });
+    // Red before: 201, a network request under the pushed id, so the box and the hub each held the work.
+    expect(retried.status).toBe(409);
+    const answer = await retried.json() as { message: string };
+    expect(answer).toMatchObject({ error: "qitem_id_reuse", qitemId: firstId.trim(), hostId: ELSEWHERE, forwardOutcome: "delivered" });
+    expect(answer.message).toContain(`qitem ${firstId.trim()} was already sent from here to host '${ELSEWHERE}', which answered with its row, so it isn't also sent through the network. Nothing was sent.`);
+    expect(answer.message).toContain(`rig queue show ${firstId.trim()} --host ${ELSEWHERE}`);
+    expect(forwarded).toEqual([`${BOX_URL}/api/queue/create`]);
+    expect(db.prepare("SELECT count(*) AS n FROM network_requests").get()).toEqual({ n: 0 });
+    expect(items()).toBe(0);
+    expect(hub.creates).toEqual([]);
+  });
+
+  // A push whose answer didn't come in time may still have been made there. A retry through the network is refused and says
+  // the outcome isn't known; the push isn't made unretryable: the same id goes to that host again (registered again here),
+  // which answers with its row, and the note then says it arrived.
+  it("a retry of a push that timed out isn't sent through the network; the same id still goes to that host", async () => {
+    connect(SENDER);
+    registry = withBox();
+    let atBox!: () => void;
+    const reached = new Promise<void>((resolve) => { atBox = resolve; });
+    // The box takes the push and hasn't answered when the forward's deadline passes.
+    forwardAnswer = (_url, init) => {
+      atBox();
+      return new Promise<Response>((_resolve, reject) => { init?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true }); });
+    };
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    let first!: Response;
+    try {
+      const pending = create({ hostId: ELSEWHERE, qitemId: "req-timed-out" });
+      await reached;
+      await vi.advanceTimersByTimeAsync(10_000);
+      first = await pending;
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(first.status).toBe(502);
+    expect(await first.json()).toMatchObject({ error: "remote_queue_write_failed", failureClass: "unreachable", outcome: "indeterminate" });
+    forwardAnswer = null;
+
+    registry = withoutBox();
+    const throughNetwork = await create({ hostId: ELSEWHERE, qitemId: "req-timed-out" });
+    // Red before: 201, a network request under the id the box may have committed.
+    expect(throughNetwork.status).toBe(409);
+    const refusal = await throughNetwork.json() as { message: string };
+    expect(refusal).toMatchObject({ error: "qitem_id_reuse", qitemId: "req-timed-out", hostId: ELSEWHERE, forwardOutcome: "unknown" });
+    expect(refusal.message).toContain(`qitem req-timed-out was sent from here to host '${ELSEWHERE}', and whether it arrived there isn't known, so it isn't also sent through the network. Nothing was sent.`);
+    expect(refusal.message).toContain(`rig queue show req-timed-out --host ${ELSEWHERE}`);
+    expect(refusal.message).toContain(`send it to that host again with the same id (--host ${ELSEWHERE} --id req-timed-out)`);
+    expect(refusal.message).toContain("Use a new id only once you know it didn't arrive.");
+    expect(hub.creates).toEqual([]);
+
+    registry = withBox();
+    expect((await create({ hostId: ELSEWHERE, qitemId: "req-timed-out" })).status).toBe(201);
+    expect(forwarded).toEqual([`${BOX_URL}/api/queue/create`, `${BOX_URL}/api/queue/create`]);
+    registry = withoutBox();
+    const again = await create({ hostId: ELSEWHERE, qitemId: "req-timed-out" });
+    expect(again.status).toBe(409);
+    expect(await again.json()).toMatchObject({ error: "qitem_id_reuse", qitemId: "req-timed-out", forwardOutcome: "delivered" });
+    expect(db.prepare("SELECT count(*) AS n FROM network_requests").get()).toEqual({ n: 0 });
+    expect(hub.creates).toEqual([]);
+  });
+
+  // A push the box refused made nothing there, so the note it made goes with it, and the id can still go through the network.
+  it("a push the host refused leaves its id free to go through the network", async () => {
+    connect(SENDER);
+    registry = withBox();
+    forwardAnswer = async () => new Response(JSON.stringify({ error: "unknown_destination_rig", message: "no rig named team here" }),
+      { status: 400, headers: { "Content-Type": "application/json" } });
+    const first = await create({ hostId: ELSEWHERE, qitemId: "req-refused-push" });
+    expect(first.status).toBe(502);
+    expect(await first.json()).toMatchObject({ error: "remote_queue_write_failed", failureClass: "remote-error", remoteStatus: 400 });
+    forwardAnswer = null;
+    registry = withoutBox();
+    const retried = await create({ hostId: ELSEWHERE, qitemId: "req-refused-push" });
+    // Control: this passed before the change too.
+    expect(retried.status).toBe(201);
+    expect(await retried.json()).toMatchObject({ localQitemId: "req-refused-push", state: "sent" });
+    expect(hub.creates).toHaveLength(1);
+  });
+
+  // The same push made while a network create waits on the hub's peer lookup: the note is checked again where the request is
+  // recorded, so the id keeps the one delivery that was pushed.
+  it("a same-id push made while a network create waits on the peer lookup: the push stands, and nothing goes to the network", async () => {
+    connect(SENDER);
+    let atLookup!: () => void, resume!: () => void;
+    const reached = new Promise<void>((resolve) => { atLookup = resolve; });
+    const held = new Promise<void>((resolve) => { resume = resolve; });
+    hubAnswers((session) => ({ team: async () => { atLookup(); await held; return session.team(); } }));
+    const first = create({ hostId: ELSEWHERE, qitemId: "req-overlap-push" });
+    await reached;
+    registry = withBox();
+    expect((await create({ hostId: ELSEWHERE, qitemId: "req-overlap-push" })).status).toBe(201);
+    resume();
+    const res = await first;
+    // Red before: 201, a network request recorded and created on the hub under the id just pushed to the box.
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ error: "qitem_id_reuse", qitemId: "req-overlap-push", hostId: ELSEWHERE, forwardOutcome: "delivered" });
+    expect(forwarded).toEqual([`${BOX_URL}/api/queue/create`]);
+    expect(db.prepare("SELECT count(*) AS n FROM network_requests").get()).toEqual({ n: 0 });
+    expect(items()).toBe(0);
+    expect(hub.creates).toEqual([]);
+  });
+
+  it("a network request and its same-id retry are unchanged: one hub item, and the retry says where it stands", async () => {
+    connect(SENDER);
+    const first = await create({ hostId: ELSEWHERE, qitemId: "req-net-retry" });
+    expect(first.status).toBe(201);
+    expect(await first.json()).toMatchObject({ localQitemId: "req-net-retry", state: "sent" });
+    const retried = await create({ hostId: ELSEWHERE, qitemId: "req-net-retry" });
+    // Control: this passed before the change too.
+    expect(retried.status).toBe(201);
+    expect(await retried.json()).toMatchObject({ localQitemId: "req-net-retry", state: "sent", message: expect.stringContaining(`req-net-retry was already sent to ${PEER}`) });
+    expect(hub.creates).toHaveLength(1);
+    expect(forwarded).toEqual([]);
   });
 
   // The host the routing chose is the one written to: hosts.yaml replaced after that read can't move the write.
