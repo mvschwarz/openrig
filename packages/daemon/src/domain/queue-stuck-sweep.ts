@@ -1426,10 +1426,19 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       if (!row || isSweepExempt(row) || row.state !== "blocked") return null;
       const wake = deps.queueRepo.getParkWakeStatus(qitemId);
       const loop = wake?.blockerLoop;
-      if (!wake || wake.live || !loop || loop.includes(row.qitemId)) return null;
+      // A loop check that couldn't be read is no evidence either way: it never makes a first report, and it never resolves
+      // an open finding (the loop may still be there), so the recheck of an open one keeps it.
+      const unknownLoop = !loop && wake?.blockerLoopUnavailable === true;
+      if (!wake || wake.live || (!loop && !(unknownLoop && !initialReport)) || loop?.includes(row.qitemId)) return null;
       // An active repeating reminder of its own that last reached the owner still wakes it, as parked diagnosis counts
       // it; a spent one-shot timer doesn't, so that row stays reportable.
       if (deps.queueRepo.parkWakeServedByOwnReminder(qitemId)) return null;
+      if (!loop) {
+        const evidenceAt = latestIso(lastMeaningfulTransition(deps.db, row.qitemId)?.at, row.tsUpdated);
+        return { kind: "blocker-loop", row, route: resolveOrch(row.destinationSession, row) ?? row.sourceSession,
+          ageMinutes: wholeMinutesSince(evidenceAt, now), evidenceAt,
+          why: `blocked on ${row.blockedOn}; the blocker-loop check couldn't be read, so the finding stays open until it can.` };
+      }
       // A one-shot timer that has since fired took away this row's backstop: its fire is evidence too, so a finding
       // closed while that timer was live is renewed once it has fired.
       const spentTimerAt = wake.kind === "timer" && wake.phase === "fired" && !wake.recoveryOwner

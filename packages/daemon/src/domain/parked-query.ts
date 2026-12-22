@@ -52,6 +52,8 @@ export interface ParkWakeDiagnosis {
   blockerLoop?: string[];
   /** #4712: with `blockerLoop`, every row from the blocker through the loop, each once. */
   blockerPath?: string[];
+  /** #4712: the loop check couldn't be read: whether the blocker chain loops is unknown (a blocker wake is not live). */
+  blockerLoopUnavailable?: true;
 }
 
 export interface HeldObligation extends ObligationRow {
@@ -144,6 +146,7 @@ function parseWake(value: unknown): ParkWakeDiagnosis | null {
       ? { blockerLoop: wake.blockerLoop as string[] } : {}),
     ...(Array.isArray(wake.blockerPath) && wake.blockerPath.every((id) => typeof id === "string")
       ? { blockerPath: wake.blockerPath as string[] } : {}),
+    ...(wake.blockerLoopUnavailable === true ? { blockerLoopUnavailable: true as const } : {}),
   };
 }
 
@@ -237,7 +240,10 @@ export function diagnoseSeatParked(
   const eventOnlyCount = held.filter((row) => row.eventOnly).length;
   // A held row kept healthy by a live timer or watchdog can still wait on a loop: its loop is named too.
   const loops = blockerLoopLines(held);
-  const loopNote = loops.length > 0 ? `${loops.join(" ")} ${LOOP_REMEDY}` : "";
+  // A blocker wake whose loop check couldn't be read is not counted healthy: say why, rather than call it loop-free.
+  const unknownLoops = held.filter((row) => row.wake?.blockerLoopUnavailable && row.wake.kind === "blocker")
+    .map((row) => `${row.qitemId} waits on ${row.wake!.ref}, but whether its blocker chain loops couldn't be read: the hold isn't counted as live.`);
+  const loopNote = [...(loops.length > 0 ? [`${loops.join(" ")} ${LOOP_REMEDY}`] : []), ...unknownLoops].join(" ");
   const remedy = loopNote ? `${loopNote} ${HELD_REMEDY}` : HELD_REMEDY;
   const healthyLoopNote = loopNote ? `. ${loopNote}` : "";
   const reason = parked

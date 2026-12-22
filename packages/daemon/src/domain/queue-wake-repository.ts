@@ -61,7 +61,8 @@ export interface ParkWakeStatus {
    *  included): the dependency path whose changes renew a loop finding. */
   blockerPath?: string[];
   /** #4712: the loop check couldn't be read this time: whether the row is in a loop is unknown, not "no loop". The rest
-   *  of the status (kind, liveness, delivery) is read as usual. */
+   *  of the status (kind, liveness, delivery) is read as usual, except that a blocker wake is not live: its release
+   *  depends on the chain that couldn't be read. A timer or watchdog keeps its own liveness. */
   blockerLoopUnavailable?: true;
 }
 
@@ -179,7 +180,8 @@ export class QueueWakeRepository {
           blockerLoop: walk.loop, blockerPath: walk.path };
       }
       if (current.blocked_on === qitemId || !this.isLive("blocker", current.blocked_on)) return null;
-      return { kind: "blocker", ref: current.blocked_on, phase: "armed", live: true, deliveryStatus: null, unconsumed: false,
+      // An open blocker whose chain couldn't be read may still loop: its release is unknown, so the hold isn't live.
+      return { kind: "blocker", ref: current.blocked_on, phase: "armed", live: !unavailable, deliveryStatus: null, unconsumed: false,
         ...(unavailable ? { blockerLoopUnavailable: true as const } : {}) };
     }
     const fired = this.db.prepare(
@@ -202,7 +204,7 @@ export class QueueWakeRepository {
     const heldBack = fired?.delivery_status === "retained" && !repeating;
     // #4712: the loop comes from the row's current `blocked_on` chain whatever wakes it: a timer or watchdog still wakes
     // the owner (its liveness is its own), but the blocker it waits on will never release it. A blocker wake in a loop is
-    // never live. One walk per read.
+    // never live, and neither is one whose loop check couldn't be read (an unknown loop isn't a release). One walk per read.
     const loop = this.loopCheck(() => {
       const loopRef = current?.state === "blocked" && current.blocked_on && !isTypedGateBlocker(current.blocked_on)
         && !this.isPersonAddress(current.blocked_on) ? current.blocked_on : kind === "blocker" ? armed.wake_ref : null;
@@ -214,7 +216,7 @@ export class QueueWakeRepository {
       ref: armed.wake_ref,
       armedTransitionId: armed.transition_id,
       phase: fired ? "fired" : "armed",
-      live: fired && !repeating && !heldBack ? false : kind === "blocker" && walk ? false : this.isLive(kind, armed.wake_ref),
+      live: fired && !repeating && !heldBack ? false : kind === "blocker" && (walk || loop.unavailable) ? false : this.isLive(kind, armed.wake_ref),
       deliveryStatus: fired?.delivery_status ?? null,
       unconsumed: fired !== undefined && !heldBack && state === "blocked",
       ...(intervalSeconds !== undefined ? { intervalSeconds } : {}),

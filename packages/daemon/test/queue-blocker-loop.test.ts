@@ -10,6 +10,7 @@ import { createStuckSweepStatus, runStuckSweep, STUCK_SWEEP_FINDING_TAG } from "
 import { makeParkedOwnerConsumerPolicy, makeRigAnchor, PARKED_OWNER_POLICY_NAME } from "../src/domain/policies/parked-owner-consumer.js";
 import type { PolicyJob } from "../src/domain/policies/types.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
+import type { QueueWakeRepository } from "../src/domain/queue-wake-repository.js";
 import { WatchdogHistoryLog } from "../src/domain/watchdog-history-log.js";
 import { watchdogHistorySchema } from "../src/db/migrations/032_watchdog_history.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
@@ -147,6 +148,51 @@ describe("#4712 blocker loops", () => {
       const wake = repo.getParkWakeStatus(x)!;
       expect(wake).toMatchObject({ kind: "timer", live: true, blockerLoop: [y, x, y] });
       expect(wake.blockerLoopUnavailable).toBeUndefined();
+    });
+
+    /** Every blocker walk fails, as a failed row lookup would. */
+    const failLoopReads = () => {
+      const wakeRepo = (repo as unknown as { wakeRepo: QueueWakeRepository }).wakeRepo;
+      vi.spyOn(wakeRepo, "blockerWalk").mockImplementation(() => { throw new Error("row lookup failed"); });
+    };
+
+    it("a blocker park on an open row is not live, and the diagnosis says the loop check couldn't be read", async () => {
+      const x = await claimed("a@rig");
+      const y = await claimed("b@rig");
+      park(x, "a@rig", y);
+      failLoopReads();
+      expect(repo.getParkWakeStatus(x)).toMatchObject({ kind: "blocker", ref: y, live: false, blockerLoopUnavailable: true });
+      const d = seatDiagnosis("a@rig");
+      expect(d.obligations.held).toEqual([expect.objectContaining({ qitemId: x, healthy: false })]);
+      expect(d.reason).toContain(`${x} waits on ${y}, but whether its blocker chain loops couldn't be read`);
+    });
+
+    it("keeps an open blocker-loop finding while the loop can't be read, and makes no new one from it", async () => {
+      const x = await claimed("a@rig");
+      const y = await claimed("b@rig");
+      const z = await claimed("c@rig");
+      park(x, "a@rig", y);
+      park(y, "b@rig", x);
+      park(z, "c@rig", x);
+      const later = new Date(Date.now() + 6 * 60 * 60_000);
+      const sweep = () => runStuckSweep({
+        db, queueRepo: repo, status: createStuckSweepStatus(), now: later, unclaimedAgeMinutes: 60, log: () => {},
+        isRegisteredHost: () => false, resolveRecoveryAgentSeat: () => null, resolveOperatorSeat: () => null,
+      });
+      const created = (await sweep()).findings.find((f) => f.kind === "blocker-loop")!;
+      expect(created).toMatchObject({ qitemId: z, action: "created" });
+
+      failLoopReads();
+      expect(repo.getParkWakeStatus(z)).toMatchObject({ kind: "blocker", live: false, blockerLoopUnavailable: true });
+      const during = await sweep();
+      expect(repo.getById(created.findingQitemId!)?.state).toBe("pending");
+      expect(during.findings.filter((f) => f.kind === "blocker-loop" && f.action === "created")).toEqual([]);
+
+      // Once the loop reads again and is gone, the finding resolves as usual.
+      vi.restoreAllMocks();
+      repo.update({ qitemId: y, actorSession: "b@rig", state: "done", closureReason: "no-follow-on", transitionNote: "dropped" });
+      await sweep();
+      expect(repo.getById(created.findingQitemId!)?.state).toBe("done");
     });
   });
 
