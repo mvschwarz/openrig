@@ -950,10 +950,14 @@ function serveNativeRecord(c: Context, o: {
     o.assertCurrent?.();
     if (o.sinceRaw === undefined) return c.json({ generationId, sessionId: o.sessionId, runtime: o.runtime, totalBytes, ...o.receipt });
     if (o.since > totalBytes) return c.json({ error: "record_truncated", message: "Generation record shrank below the requested byte boundary." }, 409);
-    const length = Math.min(totalBytes - o.since, MAX_SUFFIX_BYTES);
+    // Read one lookahead byte so a capped suffix can leave a whole UTF-8 character
+    // for the next read. Replacing a cut sequence with U+FFFD also changes its byte length.
+    const length = Math.min(totalBytes - o.since, MAX_SUFFIX_BYTES + 1);
     const buf = Buffer.alloc(length);
     const read = fs.readSync(fd, buf, 0, length, o.since);
-    return c.json({ generationId, sessionId: o.sessionId, runtime: o.runtime, totalBytes, ...o.receipt, suffix: buf.subarray(0, read).toString("utf8"), truncated: totalBytes - o.since > read });
+    let returned = Math.min(read, MAX_SUFFIX_BYTES);
+    while (returned > 0 && returned < read && (buf[returned]! & 0xc0) === 0x80) returned--;
+    return c.json({ generationId, sessionId: o.sessionId, runtime: o.runtime, totalBytes, ...o.receipt, suffix: buf.subarray(0, returned).toString("utf8"), truncated: totalBytes - o.since > returned });
   } finally {
     fs.closeSync(fd);
   }
