@@ -1061,7 +1061,7 @@ Product-native switching of agent auth profiles from the CLI. The runtime is a *
 rig auth status --runtime codex          # presence / mode / parseability / login-state (never prints token contents)
 rig auth list --runtime codex            # saved profiles
 rig auth save <profile> --runtime codex  # snapshot the auth FILE (mode-guarded), never echoes contents
-rig auth login <profile> [--codex-home <home>] [--host <id>]  # sign in in a fresh home of its own; shows only the link + code; saves that login as the profile; activates nothing
+rig auth login <profile> [--codex-home <home>] [--host <id>]  # sign in in a fresh home of its own; passes on only the link + code from Codex; saves that login as the profile; activates nothing
 rig auth switch <profile> --runtime codex
 rig auth validate <profile> --runtime codex
 rig auth sign-out --runtime codex [--profile <p>] [--codex-home <home>]  # remove that login's matching auth.json and auth-profiles/*.json from one home (not the OS keyring; can end incomplete, exit 1); revokes nothing at OpenAI
@@ -1098,10 +1098,12 @@ successor there with a handover). A Claude seat moves differently; see the next 
 
 1. **Save each login once, in that home:** `rig auth login <name> --codex-home <home>` shows a link and a one-time code
    for the person to sign in with, in a fresh home of its own, and saves only that login as the profile: the home's
-   active login and its running seats stay as they are. On another machine, add `--host <its SSH entry>`: only the link,
-   the code and the outcome cross the connection, and the login stays there. A login already active in a home can be
-   saved as it is with `rig auth save <name> --codex-home <home>` (with `--host` too). `rig auth list --codex-home <home>`
-   lists them. Then run
+   active login and its running seats stay as they are. On another machine, add `--host <its SSH entry>`: the login and
+   Codex's own output stay there, and what comes back is the link, the code and the result (that machine's home, account
+   name, profile path and outcome). A login already active in a home, kept in its `auth.json` file, can be saved as it
+   is with `rig auth save <name> --codex-home <home>` (with `--host` too); one kept only in the OS keyring can't, so sign
+   in with `rig auth login` instead. `rig auth list --codex-home <home>` lists them (with `--host <its SSH entry>` for
+   another machine). Then run
    steps 2 to 4 on that machine, with its own `rig`: `rig provider precheck` and `rig provider switch` act on the daemon
    `rig` talks to and take no `--host`, so run from here they neither check nor move a seat there. A save replaces a
    profile of the same name and says so (`replaced_profile`).
