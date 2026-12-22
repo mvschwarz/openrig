@@ -130,6 +130,8 @@ declared intent and context files. `rig context work-install` lists what the pro
 restored task needs. `--deliver` prints them all, and when several projects are declared (`--json` lists the
 ids), select one with `--project <id>` instead of guessing.
 
+Before resuming older work, apply [queue-handoff's receiver check](../queue-handoff/SKILL.md#before-resuming-older-or-parked-work).
+
 ## Proof standard
 
 Proof should include a deliberate compaction/restart of a seat with
