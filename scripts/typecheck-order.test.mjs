@@ -24,3 +24,11 @@ test("lint builds the daemon dist BEFORE the cli tsc", () => {
 test("typecheck:prep builds the daemon (emitting the dist the cli tsc consumes)", () => {
   assert.match(pkg.scripts["typecheck:prep"], /build\b.*packages\/daemon|build -w packages\/daemon/);
 });
+
+test("lint typechecks the daemon health probes after building the TUI dist they import", () => {
+  const lint = pkg.scripts.lint;
+  const prepAt = lint.indexOf("typecheck:prep");
+  const probesAt = lint.indexOf("packages/daemon/scripts/tsconfig.probes.json");
+  assert.ok(probesAt > prepAt, "lint must typecheck the probe project after typecheck:prep");
+  assert.match(pkg.scripts["typecheck:prep"], /build -w packages\/tui/);
+});
