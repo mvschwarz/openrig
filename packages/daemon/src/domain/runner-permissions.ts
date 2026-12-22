@@ -631,7 +631,10 @@ export class RunnerPermissions {
     const policy = decideRunnerPolicy(this.deps.policyOf?.(seat.nodeId), request.policyDigest, request.toolCall);
     // Policy decisions never open a human ask; retire their predecessor here
     // without changing default permits or putting a cleanup ahead of --deny.
-    if (policy.state !== "off") this.withdrawEarlierGenerations(seat);
+    if (policy.state !== "off") {
+      try { this.withdrawEarlierGenerations(seat); }
+      catch (error) { console.error(`[runner-permissions] the predecessor asks of ${seat.sessionName} weren't retired`, error); }
+    }
     // Existing runners treat unknown errors as an outage and permit by default. Use their established refusal code
     // even when they have not relaunched with the policy (or do not implement policy-aware mode).
     if (policy.state === "refused") return { ok: false, code: "denied_by_seat", refusalSource: "policy", message: policy.reason };

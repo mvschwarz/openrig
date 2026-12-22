@@ -162,6 +162,45 @@ describe("a runner seat's answered permission path", () => {
     } finally { cleanup.mockRestore(); }
   });
 
+  it.each([true, false])("returns the selected policy answer when predecessor cleanup fails (allowed: %s)", async (allowed) => {
+    const f = fixture();
+    const previous = String((await f.submit()).body.askId);
+    f.relaunch();
+    const policy = JSON.stringify({ version: 1, rules: [{ effect: "allow", kind: "execute",
+      rawInput: { command: "printf policy-ok", cwd: "/fixture" } }] });
+    f.rigs.setNodeEnv(f.runner.id, { RUNNER_PERMISSION_POLICY: policy });
+    const failure = new Error("cleanup write failed");
+    const cleanup = vi.spyOn(f.queueRepo, "update").mockImplementation(() => { throw failure; });
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const response = await f.submitResponse({ requestId: "successor-policy-cleanup-failed",
+        policyDigest: createHash("sha256").update(policy).digest("hex"),
+        toolCall: { toolCallId: "successor-call", kind: "execute", rawInput: { command: allowed ? "printf policy-ok" : "printf refused", cwd: "/fixture" } } });
+      expect(response.status).toBe(allowed ? 200 : 409);
+      expect(await response.json()).toMatchObject(allowed ? { ok: true, state: "permitted", optionId: "allow" }
+        : { ok: false, code: "denied_by_seat", refusalSource: "policy" });
+      expect(cleanup).toHaveBeenCalledOnce();
+      expect(log).toHaveBeenCalledWith(expect.stringContaining(SEAT), failure);
+      expect(f.queueRepo.getById(previous)).toMatchObject({ state: "pending" });
+      expect(f.queueRepo.list({ limit: 100 })).toHaveLength(1);
+    } finally { cleanup.mockRestore(); log.mockRestore(); }
+  });
+
+  it("keeps the existing unselected human-ask error when predecessor cleanup fails", async () => {
+    const f = fixture();
+    const previous = String((await f.submit()).body.askId);
+    f.relaunch();
+    const cleanup = vi.spyOn(f.queueRepo, "update").mockImplementation(() => { throw new Error("cleanup write failed"); });
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const response = await f.submitResponse({ requestId: "successor-unselected-cleanup-failed" });
+      expect(response.status).toBe(500);
+      expect(cleanup).toHaveBeenCalledOnce();
+      expect(f.queueRepo.getById(previous)).toMatchObject({ state: "pending" });
+      expect(f.queueRepo.list({ limit: 100 })).toHaveLength(1);
+    } finally { cleanup.mockRestore(); log.mockRestore(); }
+  });
+
   it.each([true, false])("retires a predecessor's pending ask when its successor submits under policy (allowed: %s)", async (allowed) => {
     const f = fixture();
     const previous = String((await f.submit()).body.askId);
