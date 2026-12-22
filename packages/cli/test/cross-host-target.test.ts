@@ -299,6 +299,18 @@ describe("cross-host target resolution — the 0.8.2 address steps", () => {
     expect(network).toHaveBeenCalledTimes(1);
   });
 
+  // --host is the explicit transport selector: the address goes to that host unchanged, as before 0.8.2, and the network isn't
+  // read. Red before: the active binding refused it. Without --host the row above still refuses, and an alias of another
+  // machine beside a different --host is still a conflict.
+  it("a location nothing here knows, with --host on a machine with an active network binding, goes to that host unchanged", async () => {
+    const network = activeOnNet();
+    expect(await resolve("orch-lead@acme@box-c", network, "studio")).toEqual({ ok: true, target: "orch-lead@acme@box-c",
+      sugarHost: undefined, hint: expect.stringContaining("no registered host 'box-c'") });
+    expect(network).not.toHaveBeenCalled();
+    expect(await resolve("orch-lead@acme@cloud1", activeOnNet(), "studio"))
+      .toEqual({ ok: false, error: "ambiguous host: --host studio conflicts with the target's host qualifier @cloud1 — name one host" });
+  });
+
   it("a location nothing here knows, with no active network binding: today's pass-through and hint, unchanged", async () => {
     for (const network of [noNetwork, onNetwork({ state: "revoked", networkId: NET }, { state: "disconnected", networkId: null })]) {
       const r = await resolve("orch-lead@acme@box-c", network);
@@ -362,6 +374,28 @@ describe("cross-host target resolution — the 0.8.2 address steps", () => {
     }
     // Even a known host with a foreign network qualifier is refused: nothing is sent to a second place.
     expect((await resolve(`orch-lead@acme@laptop@net0b0b0b`, activeOnNet())).ok).toBe(false);
+  });
+
+  // --host is the explicit transport selector for a 4-part address too: a location nothing here knows goes to that host as the
+  // whole address, @<network id> included, and the network isn't read. Red before: refused as crossing networks, or sent on with
+  // @<network id> stripped. A location that names a machine here still takes the network check, then the host matching above.
+  it("a 4-part address whose location nothing here knows, with --host, goes to that host whole, without reading the network", async () => {
+    for (const networkId of ["net0b0b0b", NET]) {
+      for (const network of [activeOnNet(), onNetwork(), unreadable("the daemon answered HTTP 500")]) {
+        expect(await resolve(`orch-lead@acme@box-c@${networkId}`, network, "studio")).toEqual({ ok: true,
+          target: `orch-lead@acme@box-c@${networkId}`, sugarHost: undefined, hint: expect.stringContaining("no registered host 'box-c'") });
+        expect(network).not.toHaveBeenCalled();
+      }
+    }
+    expect(await resolve(`orch-lead@acme@laptop@net0b0b0b`, activeOnNet(), "laptop")).toEqual({ ok: false,
+      error: `'orch-lead@acme@laptop@net0b0b0b' names the network 'net0b0b0b', but this machine is connected only to '${NET}'. `
+        + "Crossing networks isn't supported yet. For a seat on your own network, use orch-lead@acme@laptop." });
+    expect(await resolve(`orch-lead@acme@laptop@${NET}`, activeOnNet(), "laptop"))
+      .toEqual({ ok: true, target: "orch-lead@acme", sugarHost: "laptop", hint: undefined });
+    expect(await resolve(`orch-lead@acme@cloud1@${NET}`, activeOnNet(), "studio"))
+      .toEqual({ ok: false, error: "ambiguous host: --host studio conflicts with the target's host qualifier @cloud1 — name one host" });
+    expect(await resolve(`orch-lead@acme@${SELF}@${NET}`, activeOnNet(), "studio"))
+      .toEqual({ ok: false, error: `ambiguous host: --host studio conflicts with the target's host qualifier @${SELF} — name one host` });
   });
 
   // Whether the network is this machine's can't be told, so the address goes on without it, as the steps above route it,

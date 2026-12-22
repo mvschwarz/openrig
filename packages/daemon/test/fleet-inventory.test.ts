@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { migrate } from "../src/db/migrate.js";
-import { NetworkBindingStore, writePrivateToken, type NetworkBinding } from "../src/domain/network/network-bindings.js";
+import { NetworkBindingError, NetworkBindingStore, writePrivateToken, type NetworkBinding } from "../src/domain/network/network-bindings.js";
 import { NetworkInstallationStore, networkInstallationKeyFile, type AccountFetch } from "../src/domain/network/network-installations.js";
 import {
   buildFleetInventory, FleetInventoryExporter, INVENTORY_CAPS, loadInventoryRegistry,
@@ -1161,4 +1161,25 @@ it("a sharing choice made while a replace waits on the old installation's end st
   expect((await store.enroll(new NetworkBindingStore(db, home), { code: "ec1.third", site: "https://account.example", replace: true, shareInventory: true })).inventorySharing).toBe("on");
   store.setInventorySharing(target, "auto");
   expect((await store.enroll(new NetworkBindingStore(db, home), { code: "ec1.retry", site: "https://account.example", shareInventory: true })).inventorySharing).toBe("on");
+});
+
+it("each round asks every enrollment to refresh its seat runtimes, shared or not; a failure is logged and the inventory still goes", async () => {
+  const account = new Account();
+  account.own = false;
+  const { store, installation } = await enrolled(account);
+  const asked: string[] = [];
+  const lines: string[] = [];
+  let fail = true;
+  const exp = new FleetInventoryExporter({ ...readDeps(), installations: store, log: (line) => lines.push(line),
+    identities: { refreshRuntimes: async (i) => { asked.push(i.id); if (fail) throw new NetworkBindingError("account_unavailable", "down", 503); return "sent"; } } });
+  store.setInventorySharing(installation.id, "off");
+  account.answer = () => NOT_SHARED;
+  await exp.round();
+  expect(asked).toEqual([installation.id]);
+  expect(lines).toContain(`seat runtimes: ${installation.id} not delivered (account_unavailable)`);
+  expect(account.puts.at(-1)!.body).toEqual(OFF);
+  fail = false;
+  await exp.round();
+  expect(asked).toEqual([installation.id, installation.id]);
+  expect(lines).toContain(`seat runtimes: sent for ${installation.id}`);
 });

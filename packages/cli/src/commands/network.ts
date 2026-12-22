@@ -35,6 +35,25 @@ interface Binding {
   accountRemoval?: "confirmed" | "unconfirmed" | "old-installation" | null;
   /** For a binding made through an enrollment: which one, its network when known, and whether it was unenrolled. */
   network?: { enrollment: string; network: Network | null; ended?: boolean } | null;
+  /** The seat's standing instructions for its network, which OpenRig gives it: not given yet, given (in its queue, not read
+   *  yet), read (the seat claimed or closed them), or closed some other way. Null before the binding has its ids. */
+  instructions?: { item: string | null; state: "not_given" | "given" | "read" | "closed"; at: string | null; closedAs?: string | null; withoutGuidance?: boolean } | null;
+  /** A seat on an account's network whose name breaks the network's rule: why, in the rule's words. */
+  held?: string | null;
+}
+
+/** Where an active binding's standing instructions stand, on their own line: given isn't read. */
+function instructionsNote(b: Binding): string {
+  const i = b.instructions;
+  // A held seat takes no network work until it's renamed, and its last error says why.
+  if (!i || b.state !== "active" || b.held) return "";
+  const at = i.at ? ` ${i.at}` : "";
+  if (i.state === "not_given") return "\n  standing instructions: not given yet; OpenRig gives them on the connector's next pass";
+  // Given without the network's sharing guidance, because the hub's answer couldn't be read: OpenRig reads it again.
+  const without = i.withoutGuidance ? "; without the network's sharing guidance, which OpenRig reads again" : "";
+  if (i.state === "given") return `\n  standing instructions: given${at}, not read yet (rig queue show ${i.item})${without}`;
+  if (i.state === "read") return `\n  standing instructions: read by the seat${at} (${i.item})`;
+  return `\n  standing instructions: ${i.closedAs ?? "closed"} without being read (${i.item})`;
 }
 
 interface Network { id: string; handle: string | null; label: string | null }
@@ -155,7 +174,7 @@ function line(b: Binding): string {
   const through = b.network?.network ? `  in ${networkName(b.network.network)}` : b.networkId ? `  in ${b.networkId}` : "";
   // A binding the hub hasn't given its ids yet takes no work: said where the person reads the binding.
   const ids = b.state === "active" && (b.connectionId === null || b.networkId === null) ? "  waiting for the hub's ids" : "";
-  return `${b.id}  ${b.localSession} -> ${b.hubSeat} at ${shownHubUrl(b.hubUrl)}${through}${plain}${ids}  ${state}${b.lastError && b.state === "active" ? `  last error: ${b.lastError}` : ""}${conflicts}${accountNote(b)}${cleanup}`;
+  return `${b.id}  ${b.localSession} -> ${b.hubSeat} at ${shownHubUrl(b.hubUrl)}${through}${plain}${ids}  ${state}${b.lastError && b.state === "active" ? `  last error: ${b.lastError}` : ""}${instructionsNote(b)}${conflicts}${accountNote(b)}${cleanup}`;
 }
 
 /** An exact local connection identity, never a display name or a claim about the hub's thread: the participant is its
@@ -307,15 +326,47 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
     });
 
   cmd.command("connect")
-    .description("Connect a local seat to its network: through the enrolled account, as its own name, or with a hub URL and token file")
+    .description("Connect a local seat to its network: through the enrolled account, as its own name, or with a hub URL and token file. With --binding, carry a held seat's binding to it")
     .argument("<seat>", "The local seat to connect (its name, pod-seat@rig). Its address on the network is that name at this machine's id, pod-seat@rig@location")
     .option("--as <address>", "With --hub only: the seat's address the hub assigned, pod-seat@rig@location, where the location is this machine's id")
     .option("--hub <url>", "The hub's MCP URL, to connect without the account (with --token-file and --as)")
     .option("--token-file <path>", "A file holding the participant's token (with --hub)")
     .option("--allow-http", "Accept a plain-http hub for this binding: its token and work cross the network unencrypted")
     .option("--network <network>", "Through the account, when this daemon is enrolled in several networks: the one to connect through (its handle, id or label)")
+    .option("--binding <binding id>", "Carry a held seat's binding, with its connection and open work, to <seat>: the new seat a rename in the rig spec made. rig network status shows the id")
     .option("--json", "Print JSON")
-    .action(async (seat: string, opts: { hub?: string; as?: string; tokenFile?: string; allowHttp?: boolean; network?: string; json?: boolean }) => {
+    .action(async (seat: string, opts: { hub?: string; as?: string; tokenFile?: string; allowHttp?: boolean; network?: string; binding?: string; json?: boolean }) => {
+      if (opts.binding !== undefined) {
+        if (opts.hub || opts.tokenFile || opts.as !== undefined || opts.network !== undefined || opts.allowHttp) {
+          console.error("A carried binding stays on its own network and connection: give only the seat and --binding.");
+          process.exitCode = 1;
+          return;
+        }
+        const daemon = await client();
+        if (!daemon) return;
+        const res = await daemon.post<Record<string, unknown>>("/api/network/bindings", { session: seat, binding: opts.binding },
+          { headers: operatorAuthHeaders(), timeoutMs: ACCOUNT_WRITE_TIMEOUT_MS });
+        finish(res.status, res.data, opts.json, (raw) => {
+          type Carry = { from: string | null; moved?: Array<{ from: string; to: string }>; listed?: boolean; problem?: string | null };
+          const b = raw as unknown as Binding & { carried?: Carry };
+          const carried: Carry = b.carried ?? { from: null };
+          const moved = carried.moved ?? [];
+          const lines = [`Carried ${line(b)}`];
+          if (carried.from === null) lines.push(`It was on ${seat} already, so nothing moved.`);
+          else lines.push(moved.length
+            ? `Its open work moved from ${carried.from}: ${moved.map((m) => (m.from === m.to ? `${m.from} (still waiting)` : `${m.from} is ${m.to} now`)).join(", ")}.`
+            : `It had no open work at ${carried.from} to move.`);
+          // A binding still active kept a key that works; one carried from a held seat waits, with no key, for its new one,
+          // and only a list brings that: this command again, or the daemon's start.
+          lines.push(carried.listed
+            ? `The network lists it as ${b.hubSeat}, on the same connection: its work goes on from ${seat}.`
+            : b.state === "active"
+              ? `The account didn't confirm it under ${seat}'s name yet (${carried.problem ?? "no answer"}). It keeps working with its key; run this command again to list it.`
+              : `The account didn't give it a new key yet (${carried.problem ?? "no answer"}), so it takes no network work, and its held key isn't used. Run this command again once the account answers, or restart the daemon: either lists it again.`);
+          return lines.join("\n");
+        });
+        return;
+      }
       if (!opts.hub !== !opts.tokenFile) {
         console.error("Give both --hub and --token-file, or neither to connect through the enrolled account.");
         process.exitCode = 1;
@@ -354,7 +405,9 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
         const waiting = !bound.connectionId || !bound.networkId
           ? `\nIt takes no work until the hub gives its ids (its connection and network), which the connector asks for on its first pass; rig network status shows where it stands.`
           : `\nWork for ${bound.hubSeat} reaches ${seat} once the connector runs; rig network status shows its last contact.`;
-        return `Connected ${line(bound)}${waiting}`;
+        // Nobody else has to send the seat its instructions: OpenRig does, before its first network work.
+        const instructions = `\nOpenRig gives ${seat} this network's standing instructions itself, before its first network work; rig network status shows whether it has read them.`;
+        return `Connected ${line(bound)}${waiting}${instructions}`;
       });
     });
 

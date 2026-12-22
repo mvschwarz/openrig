@@ -20,6 +20,7 @@ import { blockerLabel, waitWords } from "./blocker.mjs";
 import { workState, netName } from "../agents/index.mjs";   // the agent's own Work tab's words, so both tables read the same
 import { hereName, hhmm } from "../agents/machines.mjs";
 import { NWORDS } from "../agents/network-words.mjs";   // the outage line on Sent
+import { addressAfter, nameWithAddress } from "../agents/address-view.mjs";   // a network agent's address: after its name, or in its tooltip
 import { markdown } from "../../shell/markdown.mjs";
 import { servicesOverview, servicePage, areaPage, missionsOverview, serviceRows, servicesTable, flagDot } from "./services.mjs";
 import { decisionsMain, decisionPeek } from "./decisions.mjs";   // Work › Decisions; a decision in the one drawer
@@ -249,7 +250,8 @@ async function itemPage(el, id, ctx, signal) {
   const paint = (tl, src) => { const s = src ?? d; const i = src ? src.item : s.item; const tlLink = (row, label) => tl.timelineOn ? html`${label}` : html`<a class="lnk" href="${ctx.href({ item: row })}">${label}</a>`; draw(el, html`<div class="v2-page wk-page wk-item">${crumb(i, ctx, s.startedSlice, s.names)}${[
     html`<div class="v2-headtext"><div class="wk-ititle"><h1 class="v2-title">${i.title ?? "(no summary)"}</h1>${itemChip(i)}${
       ref ? html`<button class="or-ref" type="button" data-copy=${ref} aria-label=${`Copy ref ${ref}`}>${ref} ${trusted(icon("copy", { size: 11 }))}</button>` : ""}</div>${
-      s.startedSlice?.ending && !s.ending ? legacy(endingHtml(s.startedSlice.ending, ctx)) : ""}${i.network ? html`<p class="wk-iline">${netFromWords(same ? { ...i.network, [same.dir]: same.net } : i.network)}</p>` : ""}${tourLine(i)}${
+      s.startedSlice?.ending && !s.ending ? legacy(endingHtml(s.startedSlice.ending, ctx)) : ""}${i.network ? html`<p class="wk-iline" data-network-line>${netFromWords(same ? { ...i.network, [same.dir]: same.net } : i.network)}${
+        addressAfter("to" in i.network ? i.network.toAddress : i.network.fromAddress)}</p>` : ""}${tourLine(i)}${
       html`<p class="wk-iline">Assigned to ${agent ? html`<a href="${ctx.href({ agent: agentHrefId })}">${markTpl(a?.app ?? "")}${same && agent.name === same.name ? (same.dir === "to" ? same.net : same.here) : agent.name}</a>` : html`<b>${whoWords(i.assignee)}</b>`}${
         i.stream ? ` · ${i.stream.name}` : ""} · ${u ? html`Updated <span title=${dayClock(i.updatedAt)}>${u}</span>` : "Last updated not recorded"}</p>`}</div>`,
     showProg ? html`<div class=${`wk-iprog wk-prog ${p.tone}`}>${p.bar ? html`<span class=${`or-steps ${p.tone === "warn" || p.tone === "bad" ? p.tone : ""}`} aria-hidden="true">${Array.from({ length: p.bar.n }, (_, j) => html`<i class=${j < p.bar.k ? "on" : ""}></i>`)}</span>` : ""}<span class="wk-progw">${p.words}</span></div>` : "",
@@ -445,8 +447,9 @@ async function sentMain(el, ctx, signal, fresh = false) {
     const link = href ? html`<a href="${href}"><b style="font-weight:500">${title}</b></a>` : html`<b style="font-weight:500">${title}</b>`;
     // The whole row opens it, as the line under the table says (it used to be only the link's own text); the link stays the
     // keyboard path (rowLinks).
-    return html`<tr data-href=${href || nothing}><td>${link}<span class="sent-agent-phone">${appIcon(q.agentApp)}${name}</span></td><td><span class="chip">${workState({ state: q.state, claimedAt: q.claimedAt, closureReason: q.closureReason, answer: q.answered ? "1" : "" }, q.agentApp)}</span></td>${
-      html`<td class="hide-p"><span class="row" style="gap:8px;flex-wrap:nowrap">${appIcon(q.agentApp)}${name}</span></td><td class="hide-p muted">${q.at ? when(q.at) : ""}</td>`}</tr>`;
+    // The agent it went to: its name, with its address (while the network lists it) in the tooltip.
+    return html`<tr data-href=${href || nothing}><td>${link}<span class="sent-agent-phone">${appIcon(q.agentApp)}${nameWithAddress(name, q.agentAddress)}</span></td><td><span class="chip">${workState({ state: q.state, claimedAt: q.claimedAt, closureReason: q.closureReason, answer: q.answered ? "1" : "" }, q.agentApp)}</span></td>${
+      html`<td class="hide-p"><span class="row" style="gap:8px;flex-wrap:nowrap">${appIcon(q.agentApp)}${nameWithAddress(name, q.agentAddress)}</span></td><td class="hide-p muted">${q.at ? when(q.at) : ""}</td>`}</tr>`;
   };
   // The hub out of reach: the line at the top of this section, with the last good read's time; nothing at the bottom.
   const outage = s.stale === true ? html`<p class="sub" role="status" data-net-outage>${NWORDS.asOf(String(s.why ?? ""), s.asOf ? hhmm(s.asOf) : "")}</p>` : "";

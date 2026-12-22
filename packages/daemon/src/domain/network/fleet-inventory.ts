@@ -373,6 +373,10 @@ export interface FleetInventoryDeps extends FleetInventoryReadDeps {
     /** The network's machine directory read (machine-directory.ts): the account's answer as it came. */
     readDirectory?(installation: NetworkInstallation, report: { coreVersion: string | null; capabilities: readonly string[] }): Promise<{ status: number; body: unknown }>;
   };
+  /** Each enrollment's seat runtimes, sent on their own (no participant list) when they changed since this process last sent
+   *  them (network-installations.ts refreshRuntimes). Checked every round, shared or not: what agent a connected seat runs
+   *  is part of its listing, not of the fleet inventory. */
+  identities?: { refreshRuntimes(installation: NetworkInstallation): Promise<"sent" | "unchanged" | "busy" | "none" | "refused"> };
   /** Where each enrollment's machine directory is kept. With it, each round also reads the directory of every enrollment
    *  that's due, whether or not its inventory is shared: discovery doesn't depend on sharing. */
   directory?: MachineDirectory;
@@ -478,6 +482,8 @@ export class FleetInventoryExporter {
       this.fresh.clear();
       await this.readDirectories(installations, at);
       if (this.stopRequested) return;
+      await this.refreshRuntimes(installations);
+      if (this.stopRequested) return;
       const due = installations.filter((installation) => {
         const entry = this.entry(installation);
         if (entry.state.state === "stopped") return false;
@@ -561,6 +567,21 @@ export class FleetInventoryExporter {
       }
       const waitMs = directory.record(installation, answer);
       this.directoryDue.set(installation.id, { account: installation.installationId, nextAt: this.now().getTime() + waitMs });
+    }
+  }
+
+  /** Each enrollment's seat runtimes, one at a time, each bounded by the account deadline. Nothing goes unless they changed;
+   *  a failure is logged and tried again later, and never holds up the inventory. */
+  private async refreshRuntimes(installations: NetworkInstallation[]): Promise<void> {
+    const identities = this.deps.identities;
+    if (!identities) return;
+    for (const installation of installations) {
+      if (this.stopRequested) return;
+      try {
+        if (await identities.refreshRuntimes(installation) === "sent") this.deps.log?.(`seat runtimes: sent for ${installation.id}`);
+      } catch (error) {
+        this.deps.log?.(`seat runtimes: ${installation.id} not delivered (${error instanceof NetworkBindingError ? error.code : "local_error"})`);
+      }
     }
   }
 

@@ -41,7 +41,10 @@ test("the item page's read carries how it ended, with the whole answer (not cut 
   assert.equal(b.ending.reason, "no-follow-on");
   assert.ok(b.ending.resolution.startsWith("Answered: the sample trip zine is made"));
   assert.ok(b.ending.resolution.length > 600, "the item page has room for the whole answer");
-  assert.ok(!JSON.stringify(b).includes(HUB) && !JSON.stringify(b).includes(OURS), "no network address anywhere in the read");
+  // The sender's address rides beside its name (item.network.fromAddress, shown muted or in a tooltip); never in the words or the answer.
+  assert.equal(b.item.network.fromAddress, HUB);
+  const { network: _n, ...words } = b.item;
+  assert.ok(!JSON.stringify({ ...b, item: words }).includes(HUB) && !JSON.stringify(b).includes(OURS), "no network address in the read's words");
   assert.ok(b.ending.resolution.endsWith("Sent to northwind-helper."), "an address in the answer reads as its pod-seat");
   // An answer past the page's 20,000 characters says it was cut.
   const cut = await item(row({ resolution: "x".repeat(20050) }));

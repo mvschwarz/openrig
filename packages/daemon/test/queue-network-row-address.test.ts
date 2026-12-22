@@ -161,6 +161,19 @@ describe("the queue write route and the network address", () => {
   };
   const VERBS = ["handoff", "handoff-and-complete"] as const;
 
+  // A seat its account's network holds (its name breaks the network's rule) doesn't originate work under its old address
+  // through the queue either. Red before: the create went to the hub.
+  it("a create from a seat its account's network holds is refused in the held words, and nothing is recorded or sent", async () => {
+    bindings.create({ session: SENDER, hubUrl: "https://hub.example/mcp", hubSeat: `${SENDER}@${SELF}`, token: "tok-1", connection: "con_alex",
+      network: NETWORK, installation: { id: "neti-0123456789abcdef0123", name: SENDER, account: "acct-1" } });
+    const before = items();
+    const res = await create({ hostId: ELSEWHERE, qitemId: "req-held" });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ error: "held", message: expect.stringContaining(`${SENDER} can't join the network: it isn't in a pod`) });
+    expect(hub.creates).toEqual([]);
+    expect(items()).toBe(before);
+  });
+
   it("a create to an agent at a location no host here has goes to the network through the sender's own binding, as a network request", async () => {
     const own = connect(SENDER);
     const res = await create({ hostId: ELSEWHERE, qitemId: "req-network" });
