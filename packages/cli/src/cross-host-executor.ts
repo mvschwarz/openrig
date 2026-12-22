@@ -164,6 +164,7 @@ export async function runCrossHostCommand(
   }
 
   let timedOut = false;
+  let stoppedByCaller = false;
   let ended = false;
   let killTimer: ReturnType<typeof setTimeout> | undefined;
   // The first of close, error or the end of the grace period settles; later events are ignored.
@@ -178,42 +179,36 @@ export async function runCrossHostCommand(
   child.on("close", (code: number | null) => settle(code ?? -1));
   child.on("error", (err: Error) => {
     if (!ended) stderr += `\n[spawn error] ${err.message}`;
-    // After the limit asked the child to stop, an error (a failed signal, say) doesn't settle the call: the grace timer
-    // still forces SIGKILL and stream cleanup unless the child closes first.
-    if (!timedOut) settle(-1);
+    // After the limit or the caller asked the child to stop, an error (a failed signal, say) doesn't settle the call: the
+    // grace timer still forces SIGKILL and stream cleanup unless the child closes first.
+    if (!timedOut && !stoppedByCaller) settle(-1);
   });
   // SIGTERM first; an ssh that hasn't closed KILL_GRACE_MS later gets SIGKILL, so the limit really ends it. The call
   // settles then without waiting for close: a helper holding a stdio stream open could delay close for ever.
-  const timer = opts.timeoutMs !== undefined
-    ? setTimeout(() => {
-      timedOut = true;
-      child.kill("SIGTERM");
-      killTimer = setTimeout(() => {
-        if (ended) return;
-        child.kill("SIGKILL");
-        settle(-1);
-        // Release the pipes and the handle so they can't keep this process alive.
-        for (const stream of [child.stdin, child.stdout, child.stderr]) {
-          if (stream && typeof stream.destroy === "function") stream.destroy();
-        }
-        if (typeof child.unref === "function") child.unref();
-      }, KILL_GRACE_MS);
-    }, opts.timeoutMs)
-    : undefined;
-  let stoppedByCaller = false;
-  const onAbort = () => {
-    if (ended || timedOut) return;
-    stoppedByCaller = true;
+  const stopChild = () => {
     child.kill("SIGTERM");
     killTimer = setTimeout(() => {
       if (ended) return;
       child.kill("SIGKILL");
       settle(-1);
+      // Release the pipes and the handle so they can't keep this process alive.
       for (const stream of [child.stdin, child.stdout, child.stderr]) {
         if (stream && typeof stream.destroy === "function") stream.destroy();
       }
       if (typeof child.unref === "function") child.unref();
     }, KILL_GRACE_MS);
+  };
+  const timer = opts.timeoutMs !== undefined
+    ? setTimeout(() => {
+      if (stoppedByCaller) return;
+      timedOut = true;
+      stopChild();
+    }, opts.timeoutMs)
+    : undefined;
+  const onAbort = () => {
+    if (ended || timedOut) return;
+    stoppedByCaller = true;
+    stopChild();
   };
   if (opts.signal?.aborted) onAbort();
   else opts.signal?.addEventListener("abort", onAbort, { once: true });

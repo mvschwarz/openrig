@@ -608,3 +608,42 @@ describe("runCrossHostCommand signal (CodeRabbit on #5251)", () => {
     expect((result as { sshStderr: string }).sshStderr).toContain("stopped here; the remote command may still be running");
   });
 });
+
+describe("runCrossHostCommand signal, round 2 (CodeRabbit on #5251)", () => {
+  it("an error after the caller's SIGTERM (a failed signal) keeps the forced SIGKILL and stream cleanup", async () => {
+    vi.useFakeTimers();
+    try {
+      const child = makeMockChild() as MockChild & { kill: (signal?: string) => boolean; unref: () => void };
+      const killed: Array<string | undefined> = [];
+      const destroyed: string[] = [];
+      child.kill = (signal?: string) => {
+        killed.push(signal);
+        if (signal === "SIGTERM") queueMicrotask(() => child.emit("error", new Error("kill EPERM")));
+        return signal !== "SIGTERM";
+      };
+      child.unref = vi.fn();
+      Object.assign(child.stdin, { destroy: () => destroyed.push("stdin") });
+      Object.assign(child.stdout, { destroy: () => destroyed.push("stdout") });
+      Object.assign(child.stderr, { destroy: () => destroyed.push("stderr") });
+      const spawn = (() => child) as unknown as SpawnFn;
+      const stop = new AbortController();
+      let settled = false;
+      const pending = runCrossHostCommand(HOST, ["rig", "auth", "login", "work"], { spawn, signal: stop.signal })
+        .then((r) => { settled = true; return r; });
+      await vi.advanceTimersByTimeAsync(1);
+      stop.abort();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(killed).toEqual(["SIGTERM"]);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(KILL_GRACE_MS);
+      expect(settled).toBe(true);
+      expect(killed).toEqual(["SIGTERM", "SIGKILL"]);
+      expect(destroyed.sort()).toEqual(["stderr", "stdin", "stdout"]);
+      expect(child.unref).toHaveBeenCalledTimes(1);
+      const result = await pending;
+      expect(result.ok ? "" : "sshStderr" in result ? result.sshStderr : "").toMatch(/^stopped here; the remote command may still be running[\s\S]*kill EPERM/);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

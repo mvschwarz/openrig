@@ -155,8 +155,10 @@ attempt. The home's active login, its configuration and its running seats stay a
 the profile. A profile of the same name is replaced, and it says so before the code; one that changes while it waits
 isn't overwritten, and the staged login is kept for you to decide. A login an earlier run left is reconciled first.
 
-With --host, it runs on that machine, over its SSH entry, and the sign-in and its login stay there: only the link, the
-code and the outcome cross the connection. Without --codex-home it uses that user's default Codex home there.`)
+With --host, it runs on that machine, over its SSH entry, and the sign-in, its login and Codex's own output stay there.
+What comes back is this command's output from there: the link, the code and the result, including that machine's Codex
+home, account name, profile path, the switch to activate it and, when one is kept, the staged login's folder. Without
+--codex-home it uses that user's default Codex home there.`)
     .action(async (profile: string, opts: HomeOpts & { timeout?: string; viaHost?: string }) => {
       if (!ensureRuntime(opts.runtime)) return;
       const timeoutSeconds = opts.timeout === undefined ? undefined : Number(opts.timeout);
