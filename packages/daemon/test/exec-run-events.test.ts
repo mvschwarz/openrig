@@ -228,7 +228,7 @@ describe("exec run events: erasure", () => {
 });
 
 describe("exec run events: retention by age", () => {
-  it("the daily sweep removes a run's events a set number of days after its outcome, or after its last event when it has none", async () => {
+  it("the daily sweep removes a run's events a set number of days after it ends, and never a run that hasn't ended", async () => {
     const f = fixture();
     const daysAgo = (days: number) => new Date(Date.parse(NOW) - days * 86_400_000).toISOString();
     for (const [run, qitem] of [["run-old", "qitem-old"], ["run-recent", "qitem-recent"], ["run-abandoned", "qitem-abandoned"]] as const) {
@@ -241,9 +241,10 @@ describe("exec run events: retention by age", () => {
     await runQueueRetentionSweep(f.db, { nowIso: NOW, execRunEventsRetentionDays: 0 });
     expect(f.db.prepare("SELECT COUNT(*) AS n FROM exec_runs").get()).toEqual({ n: 3 });
     const summary = await runQueueRetentionSweep(f.db, { nowIso: NOW, execRunEventsRetentionDays: 30 });
-    expect(f.db.prepare("SELECT run_id FROM exec_runs ORDER BY run_id").all()).toEqual([{ run_id: "run-recent" }]);
-    expect(f.db.prepare("SELECT DISTINCT run_id FROM exec_run_events").all()).toEqual([{ run_id: "run-recent" }]);
-    expect(summary.execRunsDeleted).toBe(2);
+    // run-abandoned has no outcome and its row still holds the claim it began under: it hasn't ended, however quiet.
+    expect(f.db.prepare("SELECT run_id FROM exec_runs ORDER BY run_id").all()).toEqual([{ run_id: "run-abandoned" }, { run_id: "run-recent" }]);
+    expect(f.db.prepare("SELECT DISTINCT run_id FROM exec_run_events ORDER BY run_id").all()).toEqual([{ run_id: "run-abandoned" }, { run_id: "run-recent" }]);
+    expect(summary.execRunsDeleted).toBe(1);
   });
 });
 
