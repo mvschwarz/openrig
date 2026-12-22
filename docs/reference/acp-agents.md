@@ -174,9 +174,11 @@ rig exec cancel <runId>
 - **One run per row.** Running it again returns the row's run, still going or ended, instead of sending the task
   twice. `--again` starts another turn once that run has ended.
 - **Check several runs.** Pass run IDs, row IDs, or a mix to `rig exec status`. With `--json`, one argument
-  returns one record and multiple arguments return an array in argument order. An unknown ID or an error
-  raised while reconciling a run is reported on stderr and gives exit code 1. In a batch its array entry is
-  `null` and the other results are still printed. If the connector process scan times out or fails,
+  returns one record and multiple arguments return an array in argument order. An unknown ID is reported on
+  stderr and gives exit code 1. A reconciliation error also gives exit code 1. For a single target with
+  `--json`, that error is a JSON object on stdout. Otherwise it is reported on stderr. In a batch an unknown
+  ID or a reconciliation error gives a `null` array entry and the other results are still printed.
+  Batch status gives each `ps` probe up to five seconds. If the connector process scan times out or fails,
   a status snapshot can return the last recorded state with the connector's liveness still unverified.
   `status --wait` takes one run ID or row ID.
 - **Interrupted.** A run whose connector died without recording an outcome reads `interrupted`, outcome unknown, with

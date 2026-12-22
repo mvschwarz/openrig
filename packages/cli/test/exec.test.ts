@@ -153,6 +153,12 @@ describe("rig exec", () => {
       null,
       expect.objectContaining({ runId: "exec-last" }),
     ]);
+    const single = start(h, ["status", "exec-broken", "--json"]);
+    expect(await single.exited).toBe(1);
+    expect(single.stderr()).toBe("");
+    expect(JSON.parse(single.stdout())).toEqual({
+      ok: false, error: { code: "cli_error", message: "settlement unavailable" },
+    });
   }, 40_000);
 
   it("returns batch status in argument order and keeps the records around an unknown target", async () => {

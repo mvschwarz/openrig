@@ -187,11 +187,12 @@ export function processStart(pid: number, timeout?: number): string | undefined 
       const script = `$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; (Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().ToFileTimeUtc().ToString()`;
       const output = execFileSync(windowsPowerShell(),
         ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")],
-        { encoding: "utf8", windowsHide: true, timeout: timeout ?? 5_000, maxBuffer: 64 * 1024, stdio: ["ignore", "pipe", "pipe"] }).trim();
+        { encoding: "utf8", windowsHide: true, timeout: 5_000, maxBuffer: 64 * 1024, stdio: ["ignore", "pipe", "pipe"] }).trim();
       return /^\d+$/.test(output) ? output : undefined;
     }
     return processIdentity(execFileSync("ps", ["-o", "uid=", "-o", "lstart=", "-p", String(pid)], {
-      encoding: "utf8", env: { ...process.env, LC_ALL: "C" }, timeout, killSignal: "SIGKILL",
+      encoding: "utf8", env: { ...process.env, LC_ALL: "C" },
+      ...(timeout === undefined ? {} : { timeout, killSignal: "SIGKILL" as const }),
     }))?.start;
   } catch { return undefined; }
 }

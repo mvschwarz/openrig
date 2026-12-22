@@ -36,11 +36,19 @@ afterEach(() => {
 });
 
 it("bounds both macOS status probes and leaves the run unsettled when ps times out", async () => {
-  expect(await reconcileRun(run)).toBe(run);
+  expect(await reconcileRun(run, undefined, { probeTimeout: 5_000 })).toBe(run);
   for (const probe of [execFileSync, execFile]) {
     const [command, , options] = vi.mocked(probe).mock.calls[0]!;
     expect(command).toBe("ps");
     expect(options).toMatchObject({ timeout: 5_000, killSignal: "SIGKILL" });
+  }
+});
+
+it("keeps the macOS reconciliation probes unbounded by default", async () => {
+  expect(await reconcileRun(run)).toBe(run);
+  for (const probe of [execFileSync, execFile]) {
+    const [, , options] = vi.mocked(probe).mock.calls[0]!;
+    expect(options).not.toHaveProperty("timeout");
   }
 });
 
@@ -54,7 +62,7 @@ it("settles a started run when the PID lookup times out but the census finds no 
     writeFileSync(record, JSON.stringify(run));
     census.mockReturnValue("43 /usr/bin/unrelated\n");
 
-    const settled = await reconcileRun(run);
+    const settled = await reconcileRun(run, undefined, { probeTimeout: 5_000 });
 
     expect(execFileSync).toHaveBeenCalledTimes(1);
     expect(settled).toMatchObject({ state: "interrupted", outcome: "unknown", endedAt: expect.any(String) });

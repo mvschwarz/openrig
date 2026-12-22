@@ -6,6 +6,7 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { runProgram } from "../../src/cli-error.js";
 import { claimRow, execCommand } from "../../src/commands/exec.js";
 import { fileQueue } from "./exec-file-queue.js";
 
@@ -15,7 +16,7 @@ const queue = fileQueue(process.env.EXEC_QUEUE_FILE!);
 const connector = process.env.EXEC_TEST_CONNECTOR;
 const winner = process.env.EXEC_TEST_WINNER;
 const stall = Number(process.env.EXEC_TEST_STALL_MS ?? 0);
-await execCommand({
+const program = execCommand({
   queue: async () => queue,
   connectorCommand: (runId) => connector === "die" ? [process.execPath, "-e", "process.exit(3)"]
     : [process.execPath, "--import", "tsx", connector === "instant" ? instant : entry, runId],
@@ -31,4 +32,5 @@ await execCommand({
     }));
     claimRow("qitem-task", "exec-winner");
   } : undefined,
-}).parseAsync(["node", "rig", ...process.argv.slice(2)]);
+});
+process.exitCode = await runProgram(program, ["node", "rig", ...process.argv.slice(2)]);

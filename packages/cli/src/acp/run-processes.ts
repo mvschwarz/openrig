@@ -15,7 +15,7 @@ export interface RunProcess { pid: number }
 
 /** The caller's processes carrying this run's marker (`rig exec` names its connector's own). Linux reads /proc;
  *  elsewhere `ps e` shows own environments. */
-export async function findRunProcesses(runId: string, markerName = RUN_MARKER): Promise<RunProcess[]> {
+export async function findRunProcesses(runId: string, markerName = RUN_MARKER, timeout?: number): Promise<RunProcess[]> {
   const marker = `${markerName}=${runId}`;
   if (process.platform === "win32") return findWindowsRunProcesses(marker);
   if (process.platform === "linux") {
@@ -31,7 +31,8 @@ export async function findRunProcesses(runId: string, markerName = RUN_MARKER): 
     return found;
   }
   const { stdout } = await promisify(execFile)("ps", ["axeww", "-o", "pid=,command="], {
-    maxBuffer: 32 * 1024 * 1024, timeout: 5_000, killSignal: "SIGKILL",
+    maxBuffer: 32 * 1024 * 1024,
+    ...(timeout === undefined ? {} : { timeout, killSignal: "SIGKILL" as const }),
   });
   return stdout.split("\n").flatMap((line) => {
     const match = /^\s*(\d+)\s+(.*)$/.exec(line);
