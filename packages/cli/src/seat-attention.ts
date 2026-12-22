@@ -41,12 +41,15 @@ export function kernelSignInConfirmed(signIn: KernelSignIn | undefined): boolean
   return !!signIn && signIn.seats.length > 0 && signIn.seats.every(seat => signIn.confirmed.includes(seat));
 }
 
-/** The seat's latest hook is a finished Claude turn (Stop): Claude answered it. A turn that fails to sign in ends in StopFailure
- *  instead (Claude Code hooks reference), so a Stop is evidence the seat's sign-in works. */
+/** The seat finished a Claude turn (Stop) that no later sign-in failure followed: Claude answered it. A turn that fails to sign in
+ *  ends in StopFailure instead (Claude Code hooks reference), so a Stop is evidence the seat's sign-in works. The daemon serves it
+ *  as finishedTurnAt, which holds while the seat idles; the served activity's own fresh Stop counts too, for a daemon that
+ *  doesn't serve it. */
 function finishedClaudeTurn(node: NodeEntry): boolean {
+  if (node.runtime !== "claude-code") return false;
+  if (typeof node.finishedTurnAt === "string" && node.finishedTurnAt) return true;
   const activity = node.agentActivity;
-  return node.runtime === "claude-code" && activity?.evidenceSource === "runtime_hook" && activity.rawEvent === "Stop"
-    && activity.stale !== true && activity.fallback !== true;
+  return activity?.evidenceSource === "runtime_hook" && activity.rawEvent === "Stop" && activity.stale !== true && activity.fallback !== true;
 }
 
 function failure(res: { status: number; data?: unknown }): string {
@@ -145,6 +148,13 @@ export function attentionLines(check: AttentionCheck, where: "tile" | "pane"): s
     lines.push(`${seat}: Claude sign-in not confirmed. It hasn't finished a turn and has no sign-in failure recorded, so OpenRig can't tell whether it can work. Look at it ${where === "tile" ? "in its tile " : ""}with: rig capture ${seat}`);
   }
   for (const seat of check.signIn?.confirmed ?? []) lines.push(`${seat} finished a turn, so its Claude sign-in works.`);
+  // #5275 C5: the recovery proven on a TEST lane. A seat started without a login keeps its first terminal through rig seat continue,
+  // rig seat restart and a daemon restart, so a login added since never reaches it; a fresh launch opens a new terminal that reads it.
+  const held = check.signIn ? check.attention.filter(({ seat }) => check.signIn!.seats.includes(seat)).map(({ seat }) => seat) : [];
+  if (held.length) {
+    lines.push("If a Claude seat above isn't signed in: once Claude's login is in place (a stored login, or CLAUDE_CODE_OAUTH_TOKEN exported in your shell's startup files), start it again in a new terminal. rig seat continue, rig seat restart and a daemon restart keep its old terminal, which never sees the new login.");
+    for (const seat of held) lines.push(`  rig seat launch ${seat} --fresh --stop --reason "Claude sign-in"`);
+  }
   const byWhy = new Map<string, string[]>();
   for (const { seat, why } of check.unknown) byWhy.set(why, [...(byWhy.get(why) ?? []), seat]);
   for (const [why, seats] of byWhy) {

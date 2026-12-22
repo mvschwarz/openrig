@@ -109,6 +109,8 @@ it("a kernel whose Claude sign-in wasn't confirmed reads as started, not ready, 
     `  ${note}`,
     "  operator-agent@kernel needs attention: provider_auth_error (authentication_failed). Look at it with: rig capture operator-agent@kernel",
     "  advisor-lead@kernel: Claude sign-in not confirmed. It hasn't finished a turn and has no sign-in failure recorded, so OpenRig can't tell whether it can work. Look at it with: rig capture advisor-lead@kernel",
+    // The proven recovery for the seat that failed its sign-in, never rig seat continue.
+    '    rig seat launch operator-agent@kernel --fresh --stop --reason "Claude sign-in"',
   ]));
   expect(logs).not.toContain("Kernel ready; variant=rig-claude-only.yaml");
   expect(process.exitCode).toBeUndefined();

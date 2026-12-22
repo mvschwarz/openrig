@@ -2511,7 +2511,20 @@ export async function attachAgentActivity(
     })),
     };
   }));
-  return attached.map(unseenIdleIsUnknown);
+  return attached.map((entry) => withFinishedTurn(unseenIdleIsUnknown(entry), deps.activityStore, sampledAt));
+}
+
+/** #5275 C5: a Claude seat's newest finished turn that no later sign-in failure followed (latestUnsupersededFinishedTurn), served
+ *  as `finishedTurnAt`. The served activity can't carry it: once the Stop hook ages out, the row serves the pane's reading. A
+ *  store that can't read it gives null, never a turn; a seat whose executor is confirmed stopped, or another runtime's, gets
+ *  nothing. */
+function withFinishedTurn(entry: NodeInventoryEntry, store: Partial<Pick<AgentActivityStore, "latestUnsupersededFinishedTurn">> | undefined,
+  now: Date): NodeInventoryEntry {
+  if (entry.runtime !== "claude-code" || !entry.canonicalSessionName || typeof store?.latestUnsupersededFinishedTurn !== "function"
+    || identityVerdictConfirmsExecutorStopped(entry.identityVerdict)) return entry;
+  let turn: AgentActivity | null;
+  try { turn = store.latestUnsupersededFinishedTurn({ nodeId: entry.nodeId, sessionName: entry.canonicalSessionName, now }); } catch { turn = null; }
+  return { ...entry, finishedTurnAt: turn ? turn.eventAt ?? turn.sampledAt : null };
 }
 
 /** This sweep couldn't reach the seat's tmux, so whether it still runs is unknown. */

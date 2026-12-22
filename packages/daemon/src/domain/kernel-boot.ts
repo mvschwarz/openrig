@@ -357,7 +357,7 @@ export function claudeAuthProbeStatus(outcome: ProbeOutcome, startedFromClaudeCo
   const signedOut = (outcome.exitCode === 0 || outcome.exitCode === 1)
     && (loggedIn === false || LOGGED_OUT_PHRASES.some((phrase) => text.includes(phrase)));
   const unconfirmed = (why: string) => ({ status: "unconfirmed" as const,
-    note: `Claude's sign-in wasn't confirmed: ${why}. The kernel starts Claude anyway. Its seats open in new terminals, which need a Claude login of their own: a stored login, or CLAUDE_CODE_OAUTH_TOKEN exported in your shell's startup files. \`rig status\` shows, for each seat, a sign-in failure, a finished turn, or that OpenRig can't tell yet.` });
+    note: `Claude's sign-in wasn't confirmed: ${why}. The kernel starts Claude anyway. Its seats open in new terminals, which need a Claude login of their own: a stored login, or CLAUDE_CODE_OAUTH_TOKEN exported in your shell's startup files. \`rig status\` shows, for each seat, a sign-in failure, a finished turn, or that OpenRig can't tell yet. A seat that started without a login stays signed out: once the login is in place, start it again with \`rig seat launch <seat> --fresh --stop --reason "Claude sign-in"\`, which opens it in a new terminal that reads the login. \`rig seat continue\` and a daemon restart keep its old terminal.` });
   if (signedOut) {
     return startedFromClaudeCode
       ? unconfirmed("this daemon was started by a command Claude Code ran, and Claude Code doesn't pass CLAUDE_CODE_OAUTH_TOKEN to those, so `claude auth status` here can't see a token login")

@@ -354,6 +354,21 @@ describe("rig status", () => {
       } finally {
         await c5.close();
       }
+      // Quality's C5 run on 902fef28e: a boot that failed (bootstrap_failed) with the same note keeps its own state, never "started",
+      // as rig daemon start says "failed to start". The note and the seat lines still show.
+      const failedBoot = createDaemonServer([], { available: false },
+        { code: 200, body: { kernel_state: "bootstrap_failed", sign_in_unconfirmed: note, agents } },
+        { "/api/ps": [{ rigId: "k1", rigName: "kernel" }], "/api/rigs/k1/nodes": [signedOut("operator-agent@kernel")] });
+      const failedPort = await failedBoot.listen();
+      try {
+        const output = await run(failedPort, []);
+        expect(output).toContain("Kernel: bootstrap_failed (boots on daemon-start; distinct from daemon health)");
+        expect(output).not.toContain("Kernel: started");
+        expect(output).toContain(`  ${note}`);
+        expect(output).toContain("  operator-agent@kernel needs attention: provider_auth_error (authentication_failed). Look at it with: rig capture operator-agent@kernel");
+      } finally {
+        await failedBoot.close();
+      }
       // C2: the same note, and every Claude seat has since finished a turn: ready, with what showed it.
       const c2 = serve([finished("advisor-lead@kernel"), finished("operator-agent@kernel"), finished("queue-worker@kernel")]);
       const c2Port = await c2.listen();

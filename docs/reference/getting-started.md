@@ -410,10 +410,16 @@ files, so a token exported there reaches them, and a token set only in the
 terminal you started Claude Code from doesn't. Those commands then list each
 Claude seat: one that failed a turn on its sign-in needs attention, one that
 finished a turn is signed in, and one that hasn't finished a turn yet can't be
-told either way, so look at it with `rig capture <seat>`. They say the kernel is
-ready once every Claude seat has finished a turn. An unconfirmed sign-in doesn't
-change their exit status. `rig ps --nodes --rig kernel` flags a seat that isn't signed in only after a
-turn has failed on it.
+told either way, so look at it with `rig capture <seat>`. The commands say the
+kernel is ready once every Claude seat has finished a turn. An unconfirmed
+sign-in doesn't change their exit status. `rig ps --nodes --rig kernel` flags a
+seat that isn't signed in only after a turn has failed on it.
+
+A seat that started without a login stays signed out after you add one, because
+`rig seat continue`, `rig seat restart` and a daemon restart keep its old
+terminal. Once the login is in place, start the seat again with
+`rig seat launch <seat> --fresh --stop --reason "Claude sign-in"`, which opens
+it in a new terminal that reads the login.
 
 Daemon startup restores one existing kernel by itself: a managed kernel whose
 seats are all `detached` and still bound to their newest session, which is what

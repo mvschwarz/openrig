@@ -182,7 +182,9 @@ export function statusCommand(depsOverride?: StatusDeps): Command {
       // unconfirmed, every Claude seat is checked, and the kernel reads as started until each has answered a turn.
       const check = kernelRes.data.kernel_state !== "ready" || signInNote ? await checkKernelAttention(client) : null;
       const signInOpen = !!signInNote && !kernelSignInConfirmed(check?.signIn);
-      console.log(signInOpen
+      // "Started" only for a kernel whose seats started (ready or partial_ready); a failed or unfinished boot keeps its own state.
+      const started = kernelRes.data.kernel_state === "ready" || kernelRes.data.kernel_state === "partial_ready";
+      console.log(signInOpen && started
         ? `Kernel: started, Claude sign-in unconfirmed (kernel_state=${kernelRes.data.kernel_state}; boots on daemon-start; distinct from daemon health)`
         : `Kernel: ${kernelRes.data.kernel_state} (boots on daemon-start; distinct from daemon health)`);
       if (signInOpen) console.log(`  ${signInNote}`);

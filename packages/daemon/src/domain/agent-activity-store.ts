@@ -137,6 +137,10 @@ export class AgentActivityStore {
   /** Rows of window reads by read and node, with the window key they were read under. Only rows are kept: occupant,
    *  freshness and time decisions are made from them on every call. */
   private readonly windowMemo = new Map<string, { key: string; rows: unknown[] }>();
+  /** latestUnsupersededFinishedTurn's scan of one remembered window (by the rows' identity, so a changed window is scanned
+   *  again): the Stop it found, before the occupant check, which is made on every call. A burst of node reads parses a
+   *  seat's window once instead of once per read. */
+  private readonly finishedTurnScans = new WeakMap<object, AgentActivity | null>();
 
   constructor(deps: AgentActivityStoreDeps) {
     this.db = deps.db;
@@ -872,6 +876,36 @@ export class AgentActivityStore {
         generationProvenance: verdict.provenance };
     }
     return null;
+  }
+
+  /** #5275 C5: the current occupant's newest finished Claude turn (a Stop hook) that no later sign-in or billing failure
+   *  followed, or null. Claude sends StopFailure instead of Stop when a turn ends on an API error, so such a Stop is evidence
+   *  the seat's sign-in works. Walks the same records as latestUnsupersededProviderFailure, newest first by the emitter's
+   *  order: a typed authentication or billing StopFailure ends it, and the Stop must be the live occupant's by
+   *  getLatestForNode's generation rules (an unknown, unresolvable or replaced occupant reads null). Only the node's newest
+   *  SOURCE_ORDER_WINDOW records are read. It isn't aged by the freshness window, so it holds while the seat idles. */
+  latestUnsupersededFinishedTurn(input: { nodeId?: string | null; sessionName: string; now?: Date }): AgentActivity | null {
+    const sessionName = physicalSessionName(this.db, input.sessionName);
+    const nodeId = input.nodeId ?? this._resolveSession({ sessionName })?.node_id;
+    if (!nodeId) return null;
+    const rows = this.sessionWindow(nodeId, sessionName);
+    let found = this.finishedTurnScans.get(rows);
+    if (found === undefined) {
+      found = null;
+      for (const row of rows) {
+        const activity = parseActivityPayload(row.payload)?.activity;
+        if (!activity) continue;
+        if (activity.rawEvent === "StopFailure") {
+          const reason = claudeProviderFailureReason(activity.runtime, activity.rawEvent, activity.rawSubtype);
+          if (reason === "provider_auth_error" || reason === "provider_billing_error") break;
+          continue;
+        }
+        if (activity.rawEvent === "Stop" && activity.runtime === "claude-code" && activity.evidenceSource === "runtime_hook") { found = activity; break; }
+      }
+      this.finishedTurnScans.set(rows, found);
+    }
+    if (!found) return null;
+    return "demoted" in this.occupantVerdict(nodeId, found, input.now ?? this.now()) ? null : found;
   }
 
   /** W2a-1 — the dead-tenure verdict: the claim's occupant generation is REGISTERED FOR THIS NODE and

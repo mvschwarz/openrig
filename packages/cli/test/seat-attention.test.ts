@@ -222,7 +222,18 @@ it("#5275 C5: with Claude's sign-in unconfirmed, every Claude seat is checked ev
     "stale-lead@kernel: Claude sign-in not confirmed. It hasn't finished a turn and has no sign-in failure recorded, so OpenRig can't tell whether it can work. Look at it with: rig capture stale-lead@kernel",
     "fallback-lead@kernel: Claude sign-in not confirmed. It hasn't finished a turn and has no sign-in failure recorded, so OpenRig can't tell whether it can work. Look at it with: rig capture fallback-lead@kernel",
     "queue-worker@kernel finished a turn, so its Claude sign-in works.",
+    // The recovery proven on a TEST lane (Quality, 902fef28e C5), for the Claude seats that need attention.
+    "If a Claude seat above isn't signed in: once Claude's login is in place (a stored login, or CLAUDE_CODE_OAUTH_TOKEN exported in your shell's startup files), start it again in a new terminal. rig seat continue, rig seat restart and a daemon restart keep its old terminal, which never sees the new login.",
+    '  rig seat launch operator-agent@kernel --fresh --stop --reason "Claude sign-in"',
   ]);
+});
+
+it("#5275 C5: no recovery line when no Claude seat needs attention, or the kernel's sign-in was confirmed", () => {
+  const signIn = { note: "n", seats: ["a@kernel"], confirmed: [], unconfirmed: ["a@kernel"] };
+  expect(attentionLines({ attention: [], unknown: [], signIn }, "pane").join("\n")).not.toContain("rig seat launch");
+  // A seat needing attention with no sign-in question in play (the daemon confirmed it): the startup's own reason stands alone.
+  expect(attentionLines({ attention: [{ seat: "a@kernel", reason: "held: x", waitingOnPerson: false }], unknown: [] }, "pane").join("\n"))
+    .not.toContain("rig seat launch");
 });
 
 it("#5275 C5: the sign-in reads confirmed only when every Claude seat finished a turn; a seat it couldn't read keeps it open", async () => {
@@ -250,4 +261,28 @@ it("a ready kernel whose sign-in the daemon confirmed reads no seats", async () 
     agents: [{ session_name: "a@kernel", runtime: "claude-code", startup_status: "ready" }] } } });
   expect(await checkKernelAttention(c)).toEqual({ attention: [], unknown: [] });
   expect(get).toHaveBeenCalledTimes(1);
+});
+
+// #5275 C5 (Quality's Q1): a few minutes after a turn the Stop ages out and the row serves the pane's idle with no rawEvent. The
+// daemon's finishedTurnAt keeps the finished turn as evidence, so a working kernel doesn't flip back to "can't tell".
+it("#5275 C5: a seat that idled after a signed-in turn stays confirmed by the daemon's finishedTurnAt; null or missing stays unconfirmed", async () => {
+  const note = "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran.";
+  const paneIdle = { state: "idle", reason: "idle_prompt", evidenceSource: "pane_heuristic", sampledAt: "2026-12-22T20:19:31Z", evidence: null };
+  const seat = (name: string, over: Record<string, unknown>) =>
+    ({ canonicalSessionName: name, runtime: "claude-code", needsAttention: false, startupStatus: "ready", latestError: null, agentActivity: paneIdle, ...over });
+  const agents = ["idled", "never", "older"].map(name => ({ session_name: `${name}@kernel`, runtime: "claude-code", startup_status: "ready" }));
+  const { client: c } = client({
+    "/api/kernel/status": { status: 200, data: { kernel_state: "ready", sign_in_unconfirmed: note, agents } },
+    "/api/ps": { status: 200, data: [{ rigId: "k1", rigName: "kernel" }] },
+    "/api/rigs/k1/nodes": { status: 200, data: [
+      seat("idled@kernel", { finishedTurnAt: "2026-12-22T20:16:02Z" }),
+      // No finished turn the daemon could find (none yet, a later sign-in failure, or another occupant's).
+      seat("never@kernel", { finishedTurnAt: null }),
+      // An older daemon that serves no finishedTurnAt.
+      seat("older@kernel", {}),
+    ] },
+  });
+  const check = await checkKernelAttention(c);
+  expect(check.signIn).toMatchObject({ confirmed: ["idled@kernel"], unconfirmed: ["never@kernel", "older@kernel"] });
+  expect(kernelSignInConfirmed(check.signIn)).toBe(false);
 });
