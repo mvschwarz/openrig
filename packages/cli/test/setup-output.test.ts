@@ -307,3 +307,38 @@ describe("setup's whole run: the router line beside other options, --json progre
     }
   });
 });
+
+// A guided install (a setup paste whose own steps say what comes next) ran setup and its agent met a second, longer path meant for an
+// installing agent: the TUI, the operator handover, the plugin and the permission menu. --guided prints what setup did and checked only.
+describe("setup --guided leaves the next steps to its guide", () => {
+  for (const mode of ["ready", "failed"] as const) {
+    it(`${mode}: the outcome and the checks, never the installing-agent path, the manual path or the permission menu`, async () => {
+      process.exitCode = undefined;
+      vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 503 })));
+      const logs: string[] = [];
+      vi.spyOn(console, "log").mockImplementation((...args) => { logs.push(args.map(String).join(" ")); });
+      const program = new Command().addCommand(setupCommand(fixture(mode === "failed")));
+      await program.parseAsync(["node", "rig", "setup", "--guided", "--providers", "claude", "--no-ghostty", "--router-line", "no"]);
+      const output = logs.join("\n");
+      expect(output.includes("Setup complete.")).toBe(mode === "ready");
+      if (mode === "failed") { expect(output).toContain("fixture login missing"); expect(process.exitCode).toBe(1); }
+      for (const absent of ["Installing agent", "Manual path", "Permission policy (optional", "hand them to the ready operator", "rig terminal open saved:kernel", "openrig plugin"])
+        expect(output, absent).not.toContain(absent);
+      expect(output, "the router line it already answered isn't asked again").not.toContain("Answer: rig setup --router-line");
+    });
+  }
+  it("--guided counts as a setup option: with --router-line alone it still runs setup, not only the answer", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 503 })));
+    const logs: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((...args) => { logs.push(args.map(String).join(" ")); });
+    await new Command().addCommand(setupCommand(fixture(false))).parseAsync(["node", "rig", "setup", "--guided", "--router-line", "no"]);
+    expect(logs.join("\n")).toContain("Setup complete.");
+  });
+  it("JSON keeps its nextSteps for a program that reads them", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 503 })));
+    const logs: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((...args) => { logs.push(args.map(String).join(" ")); });
+    await new Command().addCommand(setupCommand(fixture(false))).parseAsync(["node", "rig", "setup", "--guided", "--json"]);
+    expect((JSON.parse(logs.join("\n")) as { nextSteps: string[] }).nextSteps.length).toBeGreaterThan(0);
+  });
+});
