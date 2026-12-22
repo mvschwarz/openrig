@@ -338,7 +338,9 @@ export function workflowRoutes(): Hono {
   // runtime.continue()'s enriched instance.
   app.get("/list", (c) => {
     const status = c.req.query("status");
-    const parsedStatus = status === "active" || status === "waiting" || status === "completed" || status === "failed" || status === "aborted" ? status : undefined;
+    if (status !== undefined && status !== "active" && status !== "waiting" && status !== "completed" && status !== "failed" && status !== "aborted") {
+      return c.json({ error: "status_invalid", message: "status must be active, waiting, completed, failed, or aborted" }, 400);
+    }
     const rawLimit = c.req.query("limit");
     if (rawLimit !== undefined && (!/^[1-9]\d*$/.test(rawLimit) || Number(rawLimit) > 10000)) return c.json({ error: "limit_invalid", message: "limit must be an integer from 1 to 10000" }, 400);
     const fields = ["project", "mission", "slice", "rig", "name"] as const;
@@ -351,7 +353,7 @@ export function workflowRoutes(): Hono {
     if (tags?.some((tag) => !tag.trim())) return c.json({ error: "filter_invalid", message: "tag must not be empty" }, 400);
     if (tags?.length) filters.tags = tags;
     if (rawLimit !== undefined) filters.limit = Number(rawLimit);
-    return c.json(getRuntime(c).listInstancesWithDeadline(parsedStatus, Object.keys(filters).length ? filters : undefined));
+    return c.json(getRuntime(c).listInstancesWithDeadline(status, Object.keys(filters).length ? filters : undefined));
   });
 
   // Lists every cached workflow_spec with an `isBuiltIn` flag computed

@@ -335,6 +335,12 @@ describe("workflow routes (PL-004 Phase D)", () => {
     expect(body).toHaveLength(0);
   });
 
+  it.each(["done", ""])("rejects an invalid workflow status filter %j", async (status) => {
+    const response = await app.request(`/api/workflow/list?status=${status}`);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: "status_invalid" });
+  });
+
   it("filters instance scope before the limit and combines exact selectors", async () => {
     const ids: string[] = [];
     for (let i = 0; i < 3; i++) {
