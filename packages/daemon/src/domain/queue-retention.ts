@@ -1,6 +1,7 @@
 import type Database from "better-sqlite3";
 import { TERMINAL_QUEUE_STATES } from "./queue-repository.js";
 import { eraseQueue } from "./queue-erasure.js";
+import { retentionCutoffIso } from "./retention-cutoff.js";
 
 /**
  * OPR.0.4.6 FS-1 (daemon read-path hardening) — W2 retention/prune runner.
@@ -161,21 +162,12 @@ export interface RetentionOptions {
  *  long history, and several times that under a CPU quota, so a request waited behind a whole batch. */
 const ARCHIVE_STEP_TARGET_MS = 16;
 
-/** ISO cutoff = now minus `days`. Pure; derived from the injected `nowIso` so
- *  the same seed always yields the same boundary (no ambient Date). */
-function cutoffIso(nowIso: string, days: number): string {
-  const now = new Date(nowIso);
-  if (Number.isNaN(now.getTime())) {
-    throw new Error(`queue-retention: invalid nowIso ${JSON.stringify(nowIso)}`);
-  }
-  return new Date(now.getTime() - days * 24 * 60 * 60 * 1000).toISOString();
-}
-
 /** The events cutoff in SQLite's own text format (`YYYY-MM-DD HH:MM:SS`, what `datetime('now')` writes into
  *  events.created_at). Comparing that column to an ISO `…T…Z` string would be wrong for up to a day, because
  *  ' ' sorts before 'T'. */
-export function eventsCutoffSql(nowIso: string, days: number): string {
-  return cutoffIso(nowIso, days).slice(0, 19).replace("T", " ");
+export function eventsCutoffSql(nowIso: string, days: number): string | null {
+  const cutoff = retentionCutoffIso(nowIso, days);
+  return cutoff === null ? null : cutoff.slice(0, 19).replace("T", " ");
 }
 
 /** Cooperative yield between bounded batches so a large prune cannot starve the
@@ -211,7 +203,7 @@ export function archiveAgedTerminalTransitions(
 ): ArchiveBatchResult {
   const terminalStates = opts.terminalStates ?? DEFAULT_TERMINAL_STATES;
   const batchSize = opts.batchSize ?? RETENTION_DEFAULTS.batchSize;
-  const cutoff = cutoffIso(
+  const cutoff = retentionCutoffIso(
     opts.nowIso,
     opts.transitionsRetentionDays ?? RETENTION_DEFAULTS.transitionsRetentionDays,
   );
@@ -330,7 +322,7 @@ export function pruneWatchdogHistory(
 ): PruneBatchResult {
   const batchSize = opts.batchSize ?? RETENTION_DEFAULTS.batchSize;
   const keepPerJob = opts.watchdogKeepPerJob ?? RETENTION_DEFAULTS.watchdogKeepPerJob;
-  const cutoff = cutoffIso(
+  const cutoff = retentionCutoffIso(
     opts.nowIso,
     opts.watchdogRetentionDays ?? RETENTION_DEFAULTS.watchdogRetentionDays,
   );
@@ -368,7 +360,7 @@ export function pruneUsageSamples(
   opts: RetentionOptions,
 ): PruneBatchResult {
   const batchSize = opts.batchSize ?? RETENTION_DEFAULTS.batchSize;
-  const cutoff = cutoffIso(
+  const cutoff = retentionCutoffIso(
     opts.nowIso,
     opts.usageSamplesRetentionDays ?? RETENTION_DEFAULTS.usageSamplesRetentionDays,
   );
@@ -422,7 +414,7 @@ export function pruneStreamItems(
   const floorParams = floor ? [floor.ts, floor.key] : [];
   const batchSize = opts.batchSize ?? RETENTION_DEFAULTS.batchSize;
   const maxItems = opts.streamMaxItems ?? RETENTION_DEFAULTS.streamMaxItems;
-  const cutoff = cutoffIso(opts.nowIso, opts.streamRetentionDays ?? RETENTION_DEFAULTS.streamRetentionDays);
+  const cutoff = retentionCutoffIso(opts.nowIso, opts.streamRetentionDays ?? RETENTION_DEFAULTS.streamRetentionDays);
   // The oldest kept item under the count cap is the maxItems-th newest unreferenced one; anything older goes.
   const doomed = db.prepare(
     `SELECT s.stream_item_id AS id, s.ts_emitted AS ts, s.stream_sort_key AS key FROM stream_items s
@@ -513,6 +505,7 @@ export async function pruneEvents(db: Database.Database, opts: RetentionOptions)
   if (!bounds) return { deletedRows: 0, batches: 0, lowWater: validMark };
 
   const cutoffSql = eventsCutoffSql(opts.nowIso, days);
+  if (cutoffSql === null) return { deletedRows: 0, batches: 0, lowWater: validMark };
   // Up to the row before the newest: the newest stays, whatever its age.
   const last = bounds.hi - 1;
   // The previous sweep hit its batch cap above a kept row: continue where it stopped, keeping the mark below that row.
