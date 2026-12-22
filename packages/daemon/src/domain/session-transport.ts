@@ -254,7 +254,7 @@ function wireFingerprint(wire: { text: string; at: string } | null): { wireSha25
 
 function enterWithheld(reason: string | undefined): boolean {
   return typeof reason === "string" && (reason.startsWith("expected_identity_") || reason === EXPECTED_ACTIVITY_SUPERSEDED
-    || reason.startsWith("draft_") || reason === "managed_compaction_pending");
+    || reason.startsWith("draft_") || reason === "managed_compaction_pending" || reason === "target_needs_input");
 }
 
 /** What a send's own result shows reached the seat's input. A send that succeeded without being retained issued the text
@@ -4490,6 +4490,8 @@ export class SessionTransport {
       ? (text.endsWith("A") ? "Up" : "Down") : undefined;
     // Positive evidence of an interactive prompt: there an Enter after a consumed answer lands in the next prompt.
     let overrideAtPrompt = false;
+    // What the readiness check last read on this send (a wait's own reading is in waitEvidence).
+    let checkedActivity: AgentActivity | undefined;
     if (waitForIdleMs === undefined || promptOverride) {
       const readiness = await this.classifySendReadiness({
         sessionName,
@@ -4497,6 +4499,7 @@ export class SessionTransport {
         attachmentType: sessionMeta.attachmentType,
         binding: observed?.binding,
       }, opts?.dangerouslyInteract === true);
+      checkedActivity = readiness;
 
       // Explicit interaction selects key input even when readiness cannot recognize the prompt.
       // A named OMP key always requires a successful audit, as does overriding a recognized prompt.
@@ -4838,6 +4841,22 @@ export class SessionTransport {
             : "prompt-override: answer sent as unbracketed input; no input box was recognized on the screen, so Enter was sent without confirming the staged answer."].filter(Boolean).join(" ");
       }
 
+      // A dialog drawn after the readiness check, while this message was being typed, takes the Enter as its answer: Claude
+      // Code 2.1.316 accepts a permission prompt's highlighted Yes. A seat mid-turn can start a tool and show its permission
+      // dialog at any moment, so unless the check read the seat idle, the screen is read once more just before the Enter,
+      // with the readiness check's own dialog reader, and a dialog there withholds it. A deliberate answer
+      // (--dangerously-interact) has its own check above.
+      if (!promptOverride && (checkedActivity ?? waitEvidence.activity)?.state !== "idle") {
+        const dialog = await this.dialogOnScreen({ sessionName, runtime, attachmentType: sessionMeta.attachmentType, binding: observed?.binding,
+          ...(boxBefore ? { screen: boxBefore.pane } : {}) });
+        if (dialog) {
+          if (rechecksBinding && bindingChanged()) return observe(changedRecipient(true));
+          return observe({ ok: false, sessionName, reason: "target_needs_input", outcome: "failed", inputPhase: "written", sent: true,
+            activity: dialog, ...(waitMode ? waitEvidence : {}),
+            error: `Text was pasted into '${sessionName}', but Enter was not sent: a prompt opened there while the message was being typed (${dialog.reason}), and a message must not answer it.${promptRoute(sessionName, dialog)} The text may be in its input box or may have been taken by the prompt; inspect it before sending again.` });
+        }
+      }
+
       // #14: the runtime's own report that it took this message, watched from just before the Enter (#4096's watch): Claude's
       // UserPromptSubmit hook. A Codex seat is confirmed from its input box, and its report counts only once the box no
       // longer shows this message (`confirmTypedSubmission`). A typed message only: an audited prompt answer and managed compaction's own input keep
@@ -5103,6 +5122,35 @@ export class SessionTransport {
 
   /** One input-box read, timed by the slow-op recorder and raced against the deadline. Null on timeout or
    *  error; an abandoned read is ignored. A read never decides whether Enter is sent. */
+  /** A dialog on the screen now, classified as the readiness check's dialog reader classifies one, on a runtime declared
+   *  to read dialogs: a permission prompt or a picker (on Codex, its command approval or hook trust gate). A draft,
+   *  including text this send just pasted, isn't a dialog. Null when there is none, or the screen can't be read in time. */
+  private async dialogOnScreen(input: {
+    sessionName: string; runtime: string | null; attachmentType: string | null; binding?: ObservedBinding;
+    /** The capture this send already took after the paste (transport.verify_input_box), classified instead of capturing
+     *  again; null when that capture didn't come back in time, which isn't read again (uncertainty is never a refusal). */
+    screen?: string | null;
+  }): Promise<AgentActivity | null> {
+    const { runtime } = input;
+    if (input.screen === null) return null;
+    if (runtime !== "claude-code" && runtime !== "omp-tui" && runtime !== "codex") return null;
+    if (declaredCapabilities("typed", runtime).observe.dialog !== "supported") return null;
+    if (seatInboundTransport(resolveSeatKind(input.attachmentType as "tmux" | "external_cli" | null | undefined)) === "none") return null;
+    // The seat's own pane, resolved as the readiness check resolves it.
+    let pane = input.binding?.pane;
+    if (!pane) { try { pane = this.getSessionMeta(input.sessionName).pane ?? undefined; } catch { /* the session name, as the readiness check falls back */ } }
+    const target = pane ?? input.sessionName;
+    const screen = typeof input.screen === "string" ? input.screen
+      : await this.readWithinDeadline("session_transport.pre_enter_dialog", () => this.tmuxAdapter.capturePaneContent(target, 20));
+    if (typeof screen !== "string") return null;
+    const seen = classifyPaneActivity(screen, { runtime, currentClaudeDialogueOnly: true });
+    const dialog = seen.reason === "selection_prompt"
+      || (seen.reason === "permission_prompt" && (runtime !== "codex" || isCodexCommandApprovalEvidence(seen.evidence)))
+      || (runtime === "codex" && seen.reason === "hook_trust_gate");
+    return dialog ? { state: "needs_input", reason: seen.reason, evidence: seen.evidence, evidenceSource: "pane_heuristic",
+      sampledAt: this.now().toISOString(), fallback: true } : null;
+  }
+
   private async readWithinDeadline<T>(site: string, read: () => Promise<T>): Promise<T | null> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
