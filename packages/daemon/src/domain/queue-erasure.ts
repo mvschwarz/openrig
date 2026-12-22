@@ -473,21 +473,36 @@ function recordedOrigins(st: Statements, ids: readonly string[]): Map<string, st
 /** A park-generated timer of a row being deleted stops with it (#5019), as closing the row retires it. Its wake records go
  *  with the row, so a job left active would read as an operator's reminder and keep firing at a row that is gone. A timer
  *  another row still attaches to keeps running for that row, as the close path leaves a shared timer running; a row
- *  transferred to another host keeps no timer here, so its attachment doesn't hold the timer (#4479). `laterDeletes`: rows
- *  this run deletes in a later batch; their attachment doesn't hold the timer either, since by then the timer's own row is
- *  gone and nothing else would retire it. */
-function retireDeletedParkTimers(db: Database.Database, st: Statements, ids: string[], laterDeletes: (qitemId: string) => boolean = () => false): void {
+ *  transferred to another host keeps no timer here, so its attachment doesn't hold the timer (#4479). A timer a row outside
+ *  this batch still attaches to is added to `held`, not retired: that row may be kept by its own batch, so
+ *  `retireHeldParkTimers` re-checks it after each batch's deletes, in that batch's transaction. */
+function retireDeletedParkTimers(db: Database.Database, st: Statements, ids: string[], held: Set<string>): void {
   const wakes = new QueueWakeRepository(db);
   const jobs = new WatchdogJobsRepository(db);
   const deleting = new Set(ids);
-  const transferred = (qitemId: string) => st.hasTable("queue_transfer_relinquished")
-    && st.get("SELECT 1 FROM queue_transfer_relinquished WHERE qitem_id = ?").get(qitemId) !== undefined;
   for (const qitemId of ids) {
     const armed = wakes.getStatus(qitemId);
     if (armed?.kind !== "timer" || !armed.live) continue;
     if (wakes.findLiveQitemsByAttachedWatchdog(armed.ref)
-      .some(({ qitemId: attached }) => !deleting.has(attached) && !laterDeletes(attached) && !transferred(attached))) continue;
+      .some(({ qitemId: attached }) => !deleting.has(attached) && !transferredHere(st, attached))) { held.add(armed.ref); continue; }
     jobs.markTerminal(armed.ref, "park_ended:erased");
+  }
+}
+
+function transferredHere(st: Statements, qitemId: string): boolean {
+  return st.hasTable("queue_transfer_relinquished")
+    && st.get("SELECT 1 FROM queue_transfer_relinquished WHERE qitem_id = ?").get(qitemId) !== undefined;
+}
+
+/** After a batch's deletes: a held timer with no live, non-transferred attachment left stops now; one a surviving row
+ *  still attaches to keeps running for it and stays held. */
+function retireHeldParkTimers(db: Database.Database, st: Statements, held: ReadonlySet<string>): void {
+  const wakes = new QueueWakeRepository(db);
+  const jobs = new WatchdogJobsRepository(db);
+  for (const jobId of held) {
+    if (jobs.getById(jobId)?.state === "terminal") continue;
+    if (wakes.findLiveQitemsByAttachedWatchdog(jobId).some(({ qitemId }) => !transferredHere(st, qitemId))) continue;
+    jobs.markTerminal(jobId, "park_ended:erased");
   }
 }
 
@@ -1214,8 +1229,8 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
     //    committed; its ledger lines are written in the transaction, before anything in it changes.
     stage = "rows";
     const perTransaction = Math.min(batchSize, ROWS_PER_TRANSACTION);
-    // Where each row this run deletes sits in the batches, so a batch can tell which rows are deleted in a later one.
-    const deleteAt = new Map(candidates.flatMap((row, index) => row.action === "delete" ? [[row.qitemId, index] as const] : []));
+    // Timers whose row was deleted while another row still attached to them; each batch re-checks them after its deletes.
+    const heldTimers = new Set<string>();
     for (let start = 0; start < candidates.length; start += perTransaction) {
       const chunk = candidates.slice(start, start + perTransaction);
       // Ids scope: an id can also be a staged pull item still waiting here (#3269); it goes in the same batch as the row.
@@ -1255,8 +1270,10 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
         const remove = [...planned.rows.filter((row) => row.action === "delete").map((row) => row.qitemId), ...planned.absent];
         if (scrub.length > 0 || remove.length > 0) redactCoreAppSubmissions(db, [...scrub, ...remove], opts.nowIso);
         if (scrub.length > 0) scrubRows(st, scrub, opts.nowIso);
-        if (remove.length > 0) retireDeletedParkTimers(db, st, remove, (qitemId) => (deleteAt.get(qitemId) ?? -1) >= start + perTransaction);
+        if (remove.length > 0) retireDeletedParkTimers(db, st, remove, heldTimers);
         if (remove.length > 0) deleteRows(st, remove, opts.nowIso, reason, originOf, (qitemId) => carried.has(qitemId), rowKind);
+        // The batch that deletes the last row attached to a held timer retires it, in its own transaction.
+        if (remove.length > 0 && heldTimers.size > 0) retireHeldParkTimers(db, st, heldTimers);
         // A delete merges both records into one marker. A scrub keeps the queue row and marks only the removed stage.
         markErased(st, stagedWithRows.map((qitemId) => ({ qitemId, origin: stagedOrigin(qitemId) })),
           opts.nowIso, reason, "merge", STAGED_PULL_STATE);
