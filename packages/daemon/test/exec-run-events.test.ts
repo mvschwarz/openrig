@@ -371,6 +371,16 @@ describe("exec run events: a run whose connector is gone", () => {
     });
   }
 
+  it("keeps the bounds when it adds the outcome: a full run trims to make room, and keeps the outcome", async () => {
+    const f = fixture({ maxEvents: 3 }); await f.claimed("qitem-a");
+    await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started"), update(2), state(3, "running")] });
+    f.repo.unclaim("qitem-a", SEAT, "test");
+    const kept = f.db.prepare("SELECT seq, type FROM exec_run_events WHERE run_id = 'run-a' ORDER BY seq").all() as Array<{ seq: number; type: string }>;
+    expect(kept.length).toBeLessThanOrEqual(3);
+    expect(kept.at(-1)).toEqual({ seq: 5, type: "run.outcome" });
+    expect(f.db.prepare("SELECT from_seq, to_seq, reason FROM exec_run_gaps WHERE run_id = 'run-a' AND reason = 'trimmed'").all()).toEqual([{ from_seq: 2, to_seq: 2, reason: "trimmed" }]);
+  });
+
   it("leaves a run alone while its row stays claimed by it: a runtime switch, or no change at all", async () => {
     const f = fixture(); await f.claimed("qitem-a");
     await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started")] });

@@ -143,8 +143,10 @@ export class ExecRunEvents {
           VALUES (?, ?, ?, 'run.outcome', ?, 0, NULL, ?)`).run(run.run_id, now + 2, run.qitem_id, JSON.stringify(data), at);
         this.db.prepare("UPDATE exec_runs SET last_seq = ?, ended_at = COALESCE(ended_at, ?) WHERE run_id = ?").run(now + 2, at, run.run_id);
         added.push({ kind: "gap", gap }, { kind: "event", event: { runId: run.run_id, qitemId: run.qitem_id, seq: now + 2, type: "run.outcome", at, data } });
+        // The outcome counts toward the run's bounds as any event does; what it trims is reported, in order.
+        added.push(...this.trim(run.run_id).map((trimmed) => ({ kind: "gap" as const, gap: trimmed })));
       })();
-      for (const item of added) live.emit(`item:${run.run_id}`, item);
+      for (const item of added.sort((a, b) => itemSeq(a) - itemSeq(b))) live.emit(`item:${run.run_id}`, item);
     }
   }
 
