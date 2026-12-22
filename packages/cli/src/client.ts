@@ -673,7 +673,7 @@ export class DaemonClient {
         const attemptMs = remaining();
         let receivedHeaders = false;
         try {
-          return await this.fetchAttempt(fetchImpl, url, request, options?.suppressOriginWarning === true, {
+          return await this.fetchAttempt(fetchImpl, url, request, {
             timeoutMs: attemptMs,
             // The attempt gets whatever is left of the call's deadline, so its timer ends when the deadline does. Either
             // timer firing first, the person reads the deadline they asked for, not what was left when the attempt began.
@@ -682,7 +682,7 @@ export class DaemonClient {
               receivedHeaders = true;
               await consumeResponse?.(response);
             },
-          });
+          }, options?.suppressOriginWarning === true);
         } catch (err) {
           if (caller?.aborted || receivedHeaders || !(err instanceof DaemonConnectionError)) throw err;
           const retryable = !requestMayHaveArrived(err) || (read && (
@@ -724,7 +724,9 @@ export class DaemonClient {
     }
   }
 
-  private async fetchAttempt(fetchImpl: typeof fetch, url: string, init: RequestInit, quietOrigin: boolean, options: Parameters<typeof fetchWithTimeout>[3]): Promise<Response> {
+  // `options` stays the fourth argument (a test spies on this method and reads it there); the flag follows it and defaults
+  // to the old behaviour, so a caller that doesn't pass it is unchanged.
+  private async fetchAttempt(fetchImpl: typeof fetch, url: string, init: RequestInit, options: Parameters<typeof fetchWithTimeout>[3], quietOrigin = false): Promise<Response> {
     let responseStatus: number | undefined;
     try {
       const response = await fetchWithTimeout(
