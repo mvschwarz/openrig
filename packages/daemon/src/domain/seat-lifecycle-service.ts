@@ -2156,8 +2156,12 @@ export class SeatLifecycleService {
       if (!file.required || !file.appliesOn.includes("fresh_start") || isSeatSkillsBootstrapLine(file)) continue;
       // Ordinary community harnesses ignore filesystem delivery; send_text can still enter their initial prompt.
       if (!takesFilesystem && file.deliveryHint !== "auto" && file.deliveryHint !== "send_text") continue;
+      let fd: number | undefined;
       try {
-        const content = fs.readFileSync(file.absolutePath, "utf8");
+        // Do not wait for a FIFO writer; inspect and read the same opened target.
+        fd = fs.openSync(file.absolutePath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+        if (!fs.fstatSync(fd).isFile()) throw new Error("Startup input is not a regular file");
+        const content = fs.readFileSync(fd, "utf8");
         if (!takesFilesystem && file.deliveryHint === "auto" && resolveConcreteHint(file.path, content, file.orientation) !== "send_text") continue;
         checks.push({ path: file.path, status: "readable" });
       } catch (error) {
@@ -2166,7 +2170,7 @@ export class SeatLifecycleService {
         const missing = error !== null && typeof error === "object" && "code" in error
           && (error.code === "ENOENT" || error.code === "ENOTDIR");
         checks.push({ path: file.path, status: missing ? "missing" : "unknown" });
-      }
+      } finally { if (fd !== undefined) fs.closeSync(fd); }
     }
     return checks;
   }

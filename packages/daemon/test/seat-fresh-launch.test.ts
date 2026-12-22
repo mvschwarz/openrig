@@ -1272,13 +1272,30 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
       expect(launchBinding).toBeNull();
     });
 
+    it.skipIf(process.platform === "win32")("refuses a required device file before replacing the occupant", async () => {
+      const seat = startupSeat();
+      fs.unlinkSync(seat.files[0]!.absolutePath);
+      fs.symlinkSync("/dev/null", seat.files[0]!.absolutePath);
+      const before = db.serialize();
+      expect(await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true }))
+        .toMatchObject({ complete: false, launchable: null, startup: {
+          fileChecks: expect.arrayContaining([{ path: "agent.md", status: "unknown" }]),
+        } });
+      expect(await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "replace" }))
+        .toMatchObject({ ok: false, code: "startup_file_unknown" });
+      expectSameBytes(db.serialize(), before);
+      expect(killed).toEqual([]);
+      expect(livePanes.get(seat.sessionName)).toBe("%old");
+      expect(launchBinding).toBeNull();
+    });
+
     it("names an unreadable required file as unknown, without exposing the read error or changing the occupant", async () => {
       const seat = startupSeat();
       const unreadable = seat.files[0]!;
-      const read = fs.readFileSync;
-      const spy = vi.spyOn(fs, "readFileSync").mockImplementation((...args: Parameters<typeof fs.readFileSync>) => {
+      const open = fs.openSync;
+      const spy = vi.spyOn(fs, "openSync").mockImplementation((...args: Parameters<typeof fs.openSync>) => {
         if (args[0] === unreadable.absolutePath) throw Object.assign(new Error("PRIVATE_READ_ERROR"), { code: "EACCES" });
-        return read(...args);
+        return open(...args);
       });
       try {
         const before = db.serialize();
