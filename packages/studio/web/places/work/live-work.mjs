@@ -492,9 +492,9 @@ const isPerson = (/** @type {unknown} */ a) => /^person:|@external$|^human@/i.te
 /**
  * Follow the work's log for a Work page: reads once, then keeps up from the stream (or catches up by pages after a gap).
  * onSteps(steps, fresh): every change; fresh holds the new steps (empty on the first read). -> { steps(), status(), from }
- * @param {any} ctx @param {AbortSignal} signal @param {{ win?: any, now?: () => number, onSteps: (steps: any[], fresh: any[]) => void, onStatus?: (status: string, c?: { incomplete: boolean }) => void }} o
+ * @param {any} ctx @param {AbortSignal} signal @param {{ win?: any, now?: () => number, onSteps: (steps: any[], fresh: any[]) => void, onStatus?: (status: string, c?: { incomplete: boolean }) => void, onOpen?: (o: { failed: boolean, more: boolean }) => void }} o
  */
-export async function followLog(ctx, signal, { win = globalThis, now = () => Date.now(), onSteps, onStatus = () => {} }) {
+export async function followLog(ctx, signal, { win = globalThis, now = () => Date.now(), onSteps, onStatus = () => {}, onOpen = () => {} }) {
   /** @type {any[]} */ let steps = []; let lastSeq = 0, status = "reading", ready = false;
   const { from } = lastNight(now());
   const seqOf = (/** @type {any[]} */ evs) => { for (const e of evs) if (Number(e.seq) > lastSeq) lastSeq = Number(e.seq); return evs.map((e) => stepOf(e, { isPerson })).filter(Boolean); };
@@ -517,6 +517,10 @@ export async function followLog(ctx, signal, { win = globalThis, now = () => Dat
   });
   signal.addEventListener("abort", () => off?.(), { once: true });
   const open = await ctx.api("/api/live/open").catch(() => null); if (signal.aborted) return null;
+  // The snapshot's state goes to the page before any step is published (onSteps), so no render ever reads a failed or partial snapshot as
+  // the whole of what's open.
+  const openFailed = !open || open.ok === false || !Array.isArray(open.events);
+  onOpen({ failed: openFailed, more: !openFailed && !!open?.more });
   steps = [...seqOf(open?.events ?? []), ...steps];
   await cover.start(`since=${encodeURIComponent(new Date(from).toISOString())}&limit=${PAGE_LIMIT}`, !!open?.events && !open.more); if (signal.aborted) return null;
   // A request the log saw asked, that isn't open now and whose close the log never read, closed out of sight: never "waiting" for
@@ -529,7 +533,7 @@ export async function followLog(ctx, signal, { win = globalThis, now = () => Dat
   }
   steps = mergeSteps(steps); ready = true; tell();
   // openFailed: the open snapshot couldn't be read at all (Core's 502, or no answer): what's open now isn't known, so nothing may say it's quiet.
-  return { steps: () => steps, status: () => status, from, openMore: !!open?.more, openFailed: !open || open.ok === false || !Array.isArray(open.events), historyPartial: cover.incomplete() };
+  return { steps: () => steps, status: () => status, from, openMore: !!open?.more, openFailed, historyPartial: cover.incomplete() };
 }
 /** The requests at a moment. @param {any[]} steps @param {number} t */
 export const requestsAt = (steps, t) => applyLog(steps, t, { doneHoldMs: 0 }).requests;
@@ -655,7 +659,7 @@ export async function runLevel(el, { r, ctx, signal, head, paint, scope = () => 
     if (busy) { moveAgain(); return; } busy = true;
     try { const was = snap(f.body, "data-lw-slice"), was2 = snap(f.body, "data-step-slice"); await reread(); if (signal.aborted) return; glide(f.body, "data-lw-slice", was, { win }); glide(f.body, "data-step-slice", was2, { win }); }
     finally { busy = false; } }, 1_500); };
-  const log = await followLog(ctx, signal, { win, now, onStatus: (status, c) => { connection = status; historyPartial = !!c?.incomplete; top(); }, onSteps: (s, fresh) => {
+  const log = await followLog(ctx, signal, { win, now, onOpen: (o) => { unread = o.failed; partial = o.more; }, onStatus: (status, c) => { connection = status; historyPartial = !!c?.incomplete; top(); }, onSteps: (s, fresh) => {
     steps = s; bar?.setSteps(s); all = requestsAt(s, Infinity);
     if (fresh.length) { if (movesScope(fresh.map((x) => ({ ...all.get(x.id), ...x })), scope(), r?.project)) moveAgain(); }
     shown();

@@ -60,3 +60,27 @@ test("Live: followLog says when the open snapshot couldn't be read (openFailed),
   assert.equal((await run({ events: [], more: false }))?.openFailed, false);
   assert.equal((await run({ events: [], more: true }))?.openMore, true);
 });
+
+// Live: every render of the line under the title, from the first published steps on, with a failed or partial open snapshot and a history
+// that holds a pending request. Red before: the first onSteps drew before the page knew the snapshot's state, so one render said "Nothing is
+// being worked on right now; 1 request is waiting." from history alone.
+test("Live: no render ever says nothing is being worked on while the open snapshot failed or is partial, even with history steps", async () => {
+  const ask = { seq: 10, type: "queue.created", qitemId: "q1", createdAt: new Date(NOW - 60_000).toISOString(), sourceSession: "plan-lead@demo",
+    destinationSession: "build-one@demo", summary: "Draw the garden", mission: "garden" };
+  for (const open of [{ ok: false, status: 502 }, { events: [], more: true }]) {
+    const said = [], doc = { createElement: () => mk() };
+    function mk() { const e = /** @type {any} */ ({ style: {}, parentNode: null, html: "", ownerDocument: doc, querySelector: () => null, querySelectorAll: () => [], append() {},
+      insertBefore() {}, addEventListener() {}, setAttribute() {}, classList: { toggle() {}, add() {}, remove() {} },
+      replaceChildren(...kids) { for (const k of kids) k.parentNode = e; e.kids = kids; } }); e._$litPart$ = { _$AI: (v) => { e.html = toHtml(v); said.push([e, e.html]); } }; return e; }
+    const el = mk(), ac = new AbortController();
+    const ctx = { href: (v) => JSON.stringify(v), api: async (p) => (p === "/api/live/open" ? open : p.startsWith("/api/live/stuck") ? { ok: false, status: 502 }
+      : { events: [ask], next: 10, more: false }) };
+    await runLevel(el, { r: { view: "missions", live: true }, ctx, signal: ac.signal, head: { at: 0 }, paint: () => {}, now: () => NOW, win: {} }).catch(() => {});
+    const say = el.__lw?.say;
+    const sayRenders = said.filter(([e]) => e === say).map(([, h]) => h);
+    ac.abort();
+    assert.ok(sayRenders.length > 0, `the line was drawn (${JSON.stringify(open)})`);
+    for (const h of sayRenders) assert.doesNotMatch(h, /Nothing is being worked on/, `${JSON.stringify(open)}: ${h}`);
+    assert.match(sayRenders.at(-1), open.ok === false ? /couldn't read the open requests/ : /Some open requests aren't shown/);
+  }
+});
