@@ -41,6 +41,8 @@ without an owner.
   show it has happened, and what resumes then. Record those facts in
   `--continuation`; use the optional `--evidence-ref` to point to the event's
   source, such as a CI run, vendor ticket or dated record.
+  If the item already has an evidence reference, keep it and name the event's
+  source in `--continuation`.
 - **Asking another seat a question, or answering one.** Ask with a queue item
   addressed to them, and park the work that waits on it (`rig queue block <id>
   --on <question id>`): their close of that item returns your work with a wake.
