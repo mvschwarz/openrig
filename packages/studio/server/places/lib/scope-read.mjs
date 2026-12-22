@@ -113,6 +113,23 @@ export function runOf(items, { recordedOwner = null, proven = false, started = f
     awaitingProof: !open.length && !proven && finished,
     // The drift: it moved (a proof dropped, or work that closed without finishing) and nothing is open now, nor finished, nor proven.
     noOne: !open.length && !proven && !finished && (started || items.some((i) => !i.open)),
+    // When each step began, from the records that set it (Live's board): build work opened, a review or QA gate's item opened, the last
+    // finished item closed (awaiting proof). Proven has no time here: the items don't record when its proof landed.
+    since: sinceOf(items, open, GATED),
+  };
+}
+function sinceOf(items, open, GATED) {
+  const ms = (/** @type {any} */ s) => { const n = Date.parse(s); return Number.isFinite(n) ? n : null; };
+  const pick = (/** @type {any[]} */ xs, /** @type {(i: any) => any} */ f, /** @type {boolean} */ last) => xs.reduce((/** @type {number | null} */ m, i) => {
+    const v = ms(f(i)); return v != null && (m == null || (last ? v > m : v < m)) ? v : m; }, null);
+  const gated = (/** @type {any} */ i, /** @type {string[]} */ gs) => (i.gates ?? []).some((/** @type {string} */ g) => gs.includes(g));
+  const iso = (/** @type {number | null} */ n) => (n == null ? null : new Date(n).toISOString());
+  const build = open.filter((i) => !gated(i, GATED));
+  return {
+    building: iso(pick(build.length ? build : open, (i) => i.createdAt, false)),
+    review: iso(pick(open.filter((i) => gated(i, ["review", "spec-review"])), (i) => i.createdAt, false)),
+    qa: iso(pick(open.filter((i) => gated(i, ["qa"])), (i) => i.createdAt, false)),
+    finished: iso(pick(items.filter((i) => !i.open && !i.canceled && (i.state === "done" || i.state === "handed-off")), (i) => i.updatedAt, true)),
   };
 }
 

@@ -8,6 +8,7 @@ import { blockerOf, blockerLabel, keyWords } from "./blocker.mjs";
 import { lastUpdated, byNewest } from "../../shell/times.mjs";
 import { stepHtml } from "./step.mjs";
 import { nameWithAddress } from "../agents/address-view.mjs";   // a network agent: its name, its address in the tooltip
+import { namesOf } from "../../live-log.mjs";   // the one naming rule (Live's): two agents with one short name read apart
 
 export const glyph = { mission: "⚑", slice: "◔", item: "▢" };
 export const gi = (k) => html`<span class="gi" aria-hidden="true">${glyph[k] ?? ""}</span>`;
@@ -25,7 +26,14 @@ export const when = (iso) => { const t = Date.parse(iso ?? ""); return Number.is
 /** Who, in words: you / a person / an agent's name / the raw address (unknown). */
 // Plain names in view, with the seat or the raw id in a tooltip.
 const SEAT_SUFFIX = /^(.*\S)\s*\(([^()\s]+@[^()\s]+)\)$/;
-export function whoHtml(w) {
+/** A party's address when it may be an agent's: a live seat ("agent") or, as Core sends a seat that isn't one on this daemon (another
+ *  machine's sender, a seat gone), "unknown" with an address: the wire shape. A person's address never gets a
+ *  team added: Live's address parse (live-log addressParts) reads it as no agent. @param {any} w */
+export const partyAddress = (w) => ((w?.kind === "agent" || w?.kind === "unknown") && typeof w.address === "string" && w.address ? w.address : "");
+export function whoHtml(w, named = null) {
+  // Two agents on the page with one short name read apart, as Live names them ("builder1 · studio", "builder1 · lab").
+  const apart = named && partyAddress(w) ? named(partyAddress(w)) : "";
+  if (apart && apart.includes(" · ")) return html`<span title="${partyAddress(w)}">${apart}</span>`;
   const words = whoWords(w), m = SEAT_SUFFIX.exec(words);
   const seat = m ? m[2] : w?.kind === "agent" && w.address && w.address !== words ? w.address : "";
   return seat ? html`<span title="${seat}">${m ? m[1] : words}</span>` : html`${words}`;
@@ -116,16 +124,17 @@ export function provenSeat(actor, provenance) {
   if (!m || /^human(?:-[\w.-]+)?$/i.test(m[1]) && /^(?:kernel|host)$/i.test(m[2]) || /^daemon$/i.test(m[1]) && /^kernel$/i.test(m[2])) return null;
   return !/^cus-/i.test(m[1]) && m[2] !== "external" ? m[1] : null;
 }
-const delegatedBy = (d) => `${d.by?.name || d.by?.address?.split("@")[0] || "an agent"}, deciding for you`;
+const delegatedBy = (d, named = null) => { const a = typeof d.by?.address === "string" ? d.by.address : "", n = a && named ? named(a) : "";
+  return `${n.includes(" · ") ? n : d.by?.name || a.split("@")[0] || "an agent"}, deciding for you`; };   // read apart from a namesake on the page
 // A Slack answer's history step says what happened ('Answered by you in Slack'), never 'Done by'.
 export const historyLabel = (h) => (inSlack(h.provenance, h.via) ? "Answered" : h.state ? (h.state[0].toUpperCase() + h.state.slice(1)).replace("-", " ") : "Updated");
 // Long runs of bare "Blocked" / "Pending" steps (a wait re-parked, or a sweep re-pending it) read as
 // one line each. Consecutive steps with the same label and the same named actor become ONE line with how many times and the first..last
 // time; a step with a different label or actor starts a new line. Nothing is dropped: the count says how many steps the line stands for.
-export function historyRuns(history, i, ending = null) {
+export function historyRuns(history, i, ending = null, named = itemNames(i, history ?? [])) {
   const out = [];
   for (const h of history ?? []) {
-    const label = historyLabel(h), a = h.by ? historyActor(h, i) : "someone";
+    const label = historyLabel(h), a = h.by ? historyActor(h, i, named) : "someone";
     // A network request's steps that Core's own daemon recorded (it relays them): never
     // "by OpenRig". An answered request this Studio sent reads "Done by <the agent it went to>"; any other relayed step names no doer.
     const relayed = i?.network && a === "OpenRig";
@@ -141,12 +150,16 @@ export function historyRuns(history, i, ending = null) {
   }
   return out;
 }
-export function historyActor(h, i) {
+export function historyActor(h, i, named = itemNames(i)) {
   const d = i.delegatedDecision;
   return d?.applicationId && h.note?.includes(`delegated-decision application=${d.applicationId}`)
-    ? delegatedBy(d) : inSlack(h.provenance, h.via) ? actorWords(h.actor, h.provenance, h.via).replace(", in Slack", " in Slack")
-    : actorWords(h.actor, h.provenance, h.via);
+    ? delegatedBy(d, named) : inSlack(h.provenance, h.via) ? actorWords(h.actor, h.provenance, h.via).replace(", in Slack", " in Slack")
+    : apartWords(actorWords(h.actor, h.provenance, h.via), h.actor, named);
 }
+/** An actor's words, read apart from a namesake (named) when the words are its name: never a person's, never "someone" or "OpenRig".
+ *  @param {string} w @param {any} actor @param {any} named */
+export const apartWords = (w, actor, named) => { if (!named || w === "someone" || w === "OpenRig" || !partyAddress(actor)) return w;
+  const n = named(partyAddress(actor)); return n.includes(" · ") ? n : w; };
 // A headerless Studio write names a registered person, but Core does not stamp the answer's principal.
 // Say "as" for that recorded declaration; never promote it to a verified "by".
 // The same holds for a person's own answer. Local Core records the picked person
@@ -154,12 +167,14 @@ export function historyActor(h, i) {
 const declaredAnswerer = (i) => i.ask?.recorded && !i.ask.recorded.via
   && [null, undefined, "claimed:v1"].includes(i.ask.recorded.provenance) && ["you", "person"].includes(i.ask.recorded.by?.kind)
   && whoWords(i.ask.recorded.by) !== "someone" ? whoWords(i.ask.recorded.by) : null;   // a person with no name on record stays "someone", never "as someone"
-export function recordedAnswerAttribution(i) {
+export function recordedAnswerAttribution(i, named = itemNames(i)) {
   const r = i?.ask?.recorded; if (!r) return "";
-  const declared = declaredAnswerer(i), who = actorWords(r.by, r.provenance, r.via);
+  const declared = declaredAnswerer(i), who = apartWords(actorWords(r.by, r.provenance, r.via), r.by, named);
   return i.answeredFor ? `For ${whoWords(i.answeredFor)} · answered ${declared ? `as ${declared}` : `by ${who.replace(", in Slack", " in Slack")}`}` : declared ? `as ${declared}` : who;   // a declaration reads "as" everywhere (Work's ended line says the same)
 }
-export function recordedAnswerHtml(i) {
+/** The item page's recorded answer (and a delegated decision) with the page's names. @param {any} i @param {any} d the item read */
+export const itemAnswerHtml = (i, d) => recordedAnswerHtml(i, itemNames(i, d?.history ?? []));   // the same set as its History and Ending
+export function recordedAnswerHtml(i, named = itemNames(i)) {
   const d = i.delegatedDecision;
   let delegated = /** @type {unknown} */ ("");
   if (d) {
@@ -168,13 +183,13 @@ export function recordedAnswerHtml(i) {
       return o ? `${q.question}: ${o.label}` : null;
     });
     const text = lines.length && lines.every(Boolean) ? lines.join("\n") : "An answer was recorded, but its details aren’t available.";
-    delegated = html`<section aria-label="Delegated decision"><span class="lab">Decided</span><p class="sub">${delegatedBy(d)}${d.at ? ` · ${when(d.at)}` : ""}</p><div style="white-space:pre-wrap">${text}</div>${d.reason ? html`<p>${d.reason}</p>` : ""}</section>`;
+    delegated = html`<section aria-label="Delegated decision"><span class="lab">Decided</span><p class="sub">${delegatedBy(d, named)}${d.at ? ` · ${when(d.at)}` : ""}</p><div style="white-space:pre-wrap">${text}</div>${d.reason ? html`<p>${d.reason}</p>` : ""}</section>`;
     if (!i.ask?.recorded && !i.ask?.answers) return delegated;
   }
   const r = i.ask?.recorded;
   const text = recordedAnswerText(i) ?? "An answer was recorded, but its details aren’t available.";
   // An ask this person answered for someone else (Decided): "For Sam · answered by you in Slack".
-  const line = recordedAnswerAttribution(i);
+  const line = recordedAnswerAttribution(i, named);
   return html`${delegated}<section aria-label="Recorded answer"><span class="lab">Answered</span>${r ? html`<p class="sub">${line}${r.at ? ` · ${when(r.at)}` : ""}</p>` : ""}<div style="white-space:pre-wrap">${text}</div></section>`;
 }
 export const stateChip = (i) => {
@@ -198,14 +213,20 @@ const howHtml = (r, said) => (CLOSE_HOW[r] && CLOSE_HOW[r] !== said ? html` <spa
 // reads like a hidden person.
 export const NOT_RECORDED_WHO = "not recorded";
 const doerHtml = (w) => (w === "you" ? html`<b style="font-weight:600">you</b>` : w === "someone" ? html`<span class="muted">${NOT_RECORDED_WHO}</span>` : w);
-export function endedWhoHtml(q, said) {
+export function endedWhoHtml(q, said, named = null) {
   const rec = q.ask?.recorded;
   const declared = declaredAnswerer(q);
   if (declared) return html`as ${doerHtml(declared)} <span class="sub" style="display:inline">· answered</span>`;
-  if (rec?.by) { const w = actorWords(rec.by, rec.provenance, rec.via); if (w !== "someone") return html`${doerHtml(w)} <span class="sub" style="display:inline">· answered</span>`; }
+  if (rec?.by) { const w = actorWords(rec.by, rec.provenance, rec.via);
+    // An agent that answered reads apart from a namesake on the page, as Live names it (a person's answer never gets a team).
+    const apart = w !== "someone" && named && partyAddress(rec.by) ? named(partyAddress(rec.by)) : "";
+    if (apart.includes(" · ")) return html`<span title="${partyAddress(rec.by)}">${apart}</span> <span class="sub" style="display:inline">· answered</span>`;
+    if (w !== "someone") return html`${doerHtml(w)} <span class="sub" style="display:inline">· answered</span>`; }
   if (q.closer?.actor) {
     const w = actorWords(q.closer.actor, q.closer.provenance), seat = provenSeat(q.closer.actor, q.closer.provenance);
-    return html`${seat && w === seat ? html`<span title="${q.closer.actor.address}">${w}</span>` : doerHtml(w)}${howHtml(q.closer.reason, said)}`;
+    // A seat that closed it reads apart from a namesake on the page, as Live names it.
+    const apart = seat && w === seat && named && q.closer.actor.address ? named(q.closer.actor.address) : "";
+    return html`${seat && w === seat ? html`<span title="${q.closer.actor.address}">${apart.includes(" · ") ? apart : w}</span>` : doerHtml(w)}${howHtml(q.closer.reason, said)}`;
   }
   // Say what happened. "not answered" only when the row carried Core's answers and there were none (answersRead);
   // otherwise it's only known that it ended.
@@ -215,32 +236,44 @@ export function endedWhoHtml(q, said) {
   if (answered) return html`<span class="muted">${NOT_RECORDED_WHO}</span> <span class="sub" style="display:inline">· answered</span>`;
   if (q.assignee?.kind === "you") return html`<span class="muted">to you · ${q.answersRead ? "not answered" : "ended"}</span>`;
   // Never the bare addressee, as if they did it. Say it was theirs and that it ended.
-  return html`<span class="muted">to ${whoHtml(q.assignee)} · ${q.answersRead ? "not answered" : "ended"}</span>`;   // the same rule as "to you"
+  return html`<span class="muted">to ${whoHtml(q.assignee, named)} · ${q.answersRead ? "not answered" : "ended"}</span>`;   // the same rule as "to you"
 }
 
 /** A row's Who (the Work tables, old and v2): an ended item's who ended it; a handed-on one where it went; else its assignee. byId: the
  *  list's items by id (a hand-on's next item, when it's in the same list). `you` draws "you" (the v2 table puts the person's mark first). */
-export function whoCell(q, byId = new Map(), you = html`<b style="font-weight:600">you</b>`) {
+export function whoCell(q, byId = new Map(), you = html`<b style="font-weight:600">you</b>`, named = null) {
   // A hand-on Core closed as 'done' reads like a 'handed-off' one: Who is where it went, the next item's owner when
   // that item is in this list.
   const onward = q.handedTo ?? (q.nextItem ? byId.get(q.nextItem)?.assignee ?? null : null);
-  const arrow = (to) => html`<span class="muted">→ ${to.kind === "you" ? "you" : whoHtml(to)}</span>`;
-  return q.state === "handed-off" ? (onward ? arrow(onward) : html`<span class="muted">${whoHtml(q.assignee)}</span>`)
+  const arrow = (to) => html`<span class="muted">→ ${to.kind === "you" ? "you" : whoHtml(to, named)}</span>`;
+  return q.state === "handed-off" ? (onward ? arrow(onward) : html`<span class="muted">${whoHtml(q.assignee, named)}</span>`)
     : q.nextItem && onward ? arrow(onward)
-    : ENDED.has(q.state) ? endedWhoHtml(q) : q.assignee?.kind === "you" ? you : whoHtml(q.assignee);
+    : ENDED.has(q.state) ? endedWhoHtml(q, undefined, named) : q.assignee?.kind === "you" ? you : whoHtml(q.assignee, named);
 }
+/** whoWords, with a namesake on the page read apart (named: listNames). For a line built as plain text. @param {any} w @param {any} named */
+export const namedWords = (w, named = null) => { const a = partyAddress(w), n = a && named ? named(a) : ""; return n.includes(" · ") ? n : whoWords(w); };
+/** Live's namesOf over any parties: a party object (partyAddress) or an address string. @param {any[]} parties */
+export const namesFor = (parties) => namesOf(parties.map((w) => (typeof w === "string" ? w : partyAddress(w))).filter(Boolean));
+/** One item's parties: who sent it, has it, it went on to, answered it, closed it, and every step's actor. @param {any} q @param {any[]} [steps] */
+export const partiesOf = (q, steps = []) => [q?.from, q?.asker, q?.assignee, q?.handedTo, q?.ask?.recorded?.by, q?.closer?.actor, q?.delegatedDecision?.by, ...steps.map((h) => h?.actor)];
+/** The names on one item's own page: its parties (its history's actors too), so an item from builder1@studio to builder1@lab reads apart
+ *  by itself. @param {any} i @param {any[]} [history] */
+export const itemNames = (i, history = []) => namesFor(partiesOf(i, history ?? []));
+/** The names for one list's agents: Live's namesOf over every party of its items (sender, assignee, hand-on, answerer, closer), the set
+ *  Live names over, so a row reads as Live reads it beside it. @param {any[]} items */
+export const listNames = (items) => namesFor(items.flatMap((q) => partiesOf(q)));
 /** The Work table's Where words. */
 export const WHERE_WORDS = Object.freeze({ none: "not in a slice", continued: "continued in" });
 /** The Work table (design: qtable). rows: items. ctx: for links. Rows are keyed by item id, so a redraw updates them in place. */
-export function table(rows, ctx, { selected = "", empty = "Nothing here." } = {}) {
+export function table(rows, ctx, { selected = "", empty = "Nothing here.", named: pageNamed = null } = {}) {
   // A network request handed on to an item in a slice used to read 'not in a slice' beside that item.
   // When the next item is in this same list, a handed-on row says where the work continued.
-  const byId = new Map(rows.map((r) => [r.id, r]));
+  const byId = new Map(rows.map((r) => [r.id, r])), named = pageNamed ?? listNames(rows);
   const sliceHtml = (s) => html`<span class="row" style="gap:6px;flex-wrap:nowrap;white-space:nowrap">${gi("slice")}${s}</span>`;
   const where = (q) => { if (q.slice) return sliceHtml(q.slice);
     const next = q.nextItem ? byId.get(q.nextItem) : null;   // nextItem is set only on a handed-on item (either of Core's shapes)
     return next?.slice ? html`<span class="sub" style="display:inline">${WHERE_WORDS.continued} </span>${sliceHtml(next.slice)}` : html`<span class="sub" style="display:inline">${WHERE_WORDS.none}</span>`; };
-  const who = (q) => whoCell(q, byId);
+  const who = (q) => whoCell(q, byId, undefined, named);
   const tr = (q) => html`<tr data-item="${q.id}" class="${selected === q.id ? "sel" : ""}"><td><a class="row" style="gap:8px;flex-wrap:nowrap;align-items:flex-start" href="${ctx.href({ item: q.id })}">${gi("item")}<span><b style="font-weight:500">${q.title ? titleHtml(q.title) : "(no summary)"}</b>${q.tour ? html` ${tourChip(q)}` : ""}${q.reference ? html` ${refc(q.reference)}` : ""}${q.from?.kind === "person" ? html`<span class="sub">from ${whoWords(q.from)}</span>` : ""}${q.network ? html`<span class="sub">${netFromHtml(q.network)}</span>` : ""}${lu(q, "show-p")}</span></a></td>${[
     html`<td>${stateChip(q)}${stepHtml(q)}${q.blockedOn ? ((b) => html`<span class="sub">on ${b?.kind === "item" ? "another item" : b?.words ? keyWords(String(b.words).trim()) : blockerLabel(b?.kind)}</span>`)(blockerOf(q.blockedOn)) : ""}</td>`,
     // A handed-on row reads as history: its plain (Done-like) 'Handed on' chip, and Who is where it went.

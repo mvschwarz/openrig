@@ -570,7 +570,7 @@ test("same name, received: this Studio's own assignee by this machine; the item 
   // The item page: "Assigned to" our own lead by this machine (never the same words twice).
   const src = fs.readFileSync(new URL("../web/places/work/index.mjs", import.meta.url), "utf8");
   assert.match(src, /netFromWords\(same \? \{ \.\.\.i\.network, \[same\.dir\]: same\.net \} : i\.network\)/);
-  assert.match(src, /same && agent\.name === same\.name \? \(same\.dir === "to" \? same\.net : same\.here\) : agent\.name/);
+  assert.match(src, /same && agent\.name === same\.name \? \(same\.dir === "to" \? same\.net : same\.here\) : namedWords\(agent, itemNames\(i, d\.history \?\? \[\]\)\)/);
 });
 
 test("a send while the network can't be reached: refused as unreachable, nothing sent; the composer says the outage line", async (t) => {
