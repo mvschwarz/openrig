@@ -640,9 +640,9 @@ describe("Claude provider interruptions (#99)", () => {
     });
   });
 
-  // #5275 C5: a finished Claude turn is evidence the seat's sign-in works (Claude sends StopFailure instead of Stop when a turn ends
+  // #5275: a finished Claude turn is evidence the seat's sign-in works (Claude sends StopFailure instead of Stop when a turn ends
   // on an API error). The nodes route serves it as finishedTurnAt, so it holds once the Stop ages out and the row serves the pane.
-  describe("a finished turn stays sign-in evidence while the seat idles (#5275 C5)", () => {
+  describe("a finished turn stays sign-in evidence while the seat idles (#5275)", () => {
     async function attached(runtime = "claude-code") {
       const capturePaneContent = vi.fn(async () => "output\n❯ ");
       const structuralActivity = new SeatStructuralActivityService({ capturePaneContent }, () => new Date(T0));

@@ -4,7 +4,7 @@
 // never as "nothing needs attention".
 
 import type { DaemonClient } from "./client.js";
-import { attentionReason, questionReason, servesQuestion, type NodeEntry } from "./commands/ps.js";
+import { attentionReason, providerFailureReason, questionReason, servesQuestion, type NodeEntry } from "./commands/ps.js";
 
 export interface SeatAttention {
   seat: string;
@@ -34,6 +34,14 @@ export interface KernelSignIn {
   confirmed: string[];
   /** Claude seats with neither a finished turn nor a recorded sign-in failure: OpenRig can't tell. */
   unconfirmed: string[];
+  /** Claude seats (also in `attention`) whose current served activity is a Claude authentication failure: the seats the fresh
+   *  launch is for. A question, a held message, a billing failure or a startup error isn't one. */
+  signedOut: string[];
+}
+
+/** The seat's served activity is a current Claude authentication failure (a StopFailure the daemon still counts, not stale). */
+function claudeSignInFailed(node: NodeEntry): boolean {
+  return node.runtime === "claude-code" && providerFailureReason(node)?.split(" ")[0] === "provider_auth_error";
 }
 
 /** Every Claude seat in the kernel has answered a turn, so its sign-in works despite the daemon's unconfirmed check. */
@@ -63,7 +71,7 @@ function failure(res: { status: number; data?: unknown }): string {
 export async function checkSeatAttention(client: DaemonClient, seats: readonly string[],
   signIn?: { note: string; seats: readonly string[] }): Promise<AttentionCheck> {
   const check: AttentionCheck = { attention: [], unknown: [],
-    ...(signIn ? { signIn: { note: signIn.note, seats: [...signIn.seats], confirmed: [], unconfirmed: [] } } : {}) };
+    ...(signIn ? { signIn: { note: signIn.note, seats: [...signIn.seats], confirmed: [], unconfirmed: [], signedOut: [] } } : {}) };
   const byRig = new Map<string, Set<string>>();
   for (const seat of seats) {
     const at = seat.indexOf("@");
@@ -110,6 +118,7 @@ export async function checkSeatAttention(client: DaemonClient, seats: readonly s
         const question = servesQuestion(node);
         // A live question names its own reason. An older recorded error would describe something else.
         check.attention.push({ seat, reason: question ? questionReason(node) ?? "reason unavailable" : attentionReason(node), waitingOnPerson: question });
+        if (check.signIn?.seats.includes(seat) && claudeSignInFailed(node)) check.signIn.signedOut.push(seat);
       }
     }
     for (const seat of wanted) {
@@ -133,7 +142,7 @@ export async function checkKernelAttention(client: DaemonClient): Promise<Attent
     const signIn = note ? { note, seats: named(agents.filter(agent => agent.runtime === "claude-code")) } : undefined;
     const seats = [...new Set([...unready, ...(signIn?.seats ?? [])])];
     return seats.length ? checkSeatAttention(client, seats, signIn)
-      : { attention: [], unknown: [], ...(signIn ? { signIn: { ...signIn, confirmed: [], unconfirmed: [] } } : {}) };
+      : { attention: [], unknown: [], ...(signIn ? { signIn: { ...signIn, confirmed: [], unconfirmed: [], signedOut: [] } } : {}) };
   } catch (err) {
     return { attention: [], unknown: [{ seat: "kernel", why: `the kernel status couldn't be read (${err instanceof Error ? err.message : String(err)})` }] };
   }
@@ -148,12 +157,14 @@ export function attentionLines(check: AttentionCheck, where: "tile" | "pane"): s
     lines.push(`${seat}: Claude sign-in not confirmed. It hasn't finished a turn and has no sign-in failure recorded, so OpenRig can't tell whether it can work. Look at it ${where === "tile" ? "in its tile " : ""}with: rig capture ${seat}`);
   }
   for (const seat of check.signIn?.confirmed ?? []) lines.push(`${seat} finished a turn, so its Claude sign-in works.`);
-  // #5275 C5: the recovery proven on a TEST lane. A seat started without a login keeps its first terminal through rig seat continue,
-  // rig seat restart and a daemon restart, so a login added since never reaches it; a fresh launch opens a new terminal that reads it.
-  const held = check.signIn ? check.attention.filter(({ seat }) => check.signIn!.seats.includes(seat)).map(({ seat }) => seat) : [];
-  if (held.length) {
-    lines.push("If a Claude seat above isn't signed in: once Claude's login is in place (a stored login, or CLAUDE_CODE_OAUTH_TOKEN exported in your shell's startup files), start it again in a new terminal. rig seat continue, rig seat restart and a daemon restart keep its old terminal, which never sees the new login.");
-    for (const seat of held) lines.push(`  rig seat launch ${seat} --fresh --stop --reason "Claude sign-in"`);
+  // #5275: the recovery for a seat that started without a login, and only for one whose turn failed on its sign-in. It keeps its
+  // first terminal through rig seat continue, rig seat restart and a daemon restart, so a login added since never reaches it; a
+  // fresh launch opens a new terminal that reads it. It also replaces the seat's conversation, so no other attention gets it.
+  const signedOut = check.signIn?.signedOut ?? [];
+  if (signedOut.length) {
+    const named = signedOut.length === 1 ? signedOut[0] : `${signedOut.slice(0, -1).join(", ")} and ${signedOut[signedOut.length - 1]}`;
+    lines.push(`Claude sign-in failed for ${named}. Once Claude's login is in place (a stored login, or CLAUDE_CODE_OAUTH_TOKEN exported in your shell's startup files), start ${signedOut.length === 1 ? "it" : "each"} again in a new terminal. rig seat continue, rig seat restart and a daemon restart keep the old terminal, which never sees the new login.`);
+    for (const seat of signedOut) lines.push(`  rig seat launch ${seat} --fresh --stop --reason "Claude sign-in"`);
   }
   const byWhy = new Map<string, string[]>();
   for (const { seat, why } of check.unknown) byWhy.set(why, [...(byWhy.get(why) ?? []), seat]);

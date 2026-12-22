@@ -175,10 +175,10 @@ it("#3571: names a Claude authentication or billing failure the daemon counted, 
   ]);
 });
 
-// #5275 C5: the kernel started Claude while its sign-in check couldn't decide. A stored "ready" then says only that a seat started,
+// #5275: the kernel started Claude while its sign-in check couldn't decide. A stored "ready" then says only that a seat started,
 // so every Claude seat is read: a recorded sign-in failure needs attention, a finished turn (Stop) shows the sign-in works, and
 // anything else stays unconfirmed. A started seat, a typed prompt or a missing attention flag never counts as signed in.
-it("#5275 C5: with Claude's sign-in unconfirmed, every Claude seat is checked even when stored ready, and only a finished turn confirms it", async () => {
+it("#5275: with Claude's sign-in unconfirmed, every Claude seat is checked even when stored ready, and only a finished turn confirms it", async () => {
   const note = "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran.";
   const hook = (rawEvent: string, over: Record<string, unknown> = {}) =>
     ({ state: rawEvent === "Stop" ? "idle" : "unknown", reason: rawEvent === "Stop" ? "turn_complete" : "provider_auth_error", evidenceSource: "runtime_hook",
@@ -197,7 +197,7 @@ it("#5275 C5: with Claude's sign-in unconfirmed, every Claude seat is checked ev
     "/api/kernel/status": { status: 200, data: status },
     "/api/ps": { status: 200, data: [{ rigId: "k1", rigName: "kernel" }] },
     "/api/rigs/k1/nodes": { status: 200, data: [
-      // C5's Advisor: its startup prompt sat unsent, so no turn ended and nothing flagged it.
+      // An Advisor whose startup prompt sat unsent: no turn ended and nothing flagged it.
       seat("advisor-lead@kernel"),
       // A turn that failed on its sign-in (StopFailure authentication_failed), which the daemon flags.
       seat("operator-agent@kernel", { needsAttention: true, agentActivity: hook("StopFailure") }),
@@ -214,7 +214,8 @@ it("#5275 C5: with Claude's sign-in unconfirmed, every Claude seat is checked ev
   expect(check.unknown).toEqual([]);
   expect(check.signIn).toEqual({ note,
     seats: ["advisor-lead@kernel", "operator-agent@kernel", "queue-worker@kernel", "stale-lead@kernel", "fallback-lead@kernel"],
-    confirmed: ["queue-worker@kernel"], unconfirmed: ["advisor-lead@kernel", "stale-lead@kernel", "fallback-lead@kernel"] });
+    confirmed: ["queue-worker@kernel"], unconfirmed: ["advisor-lead@kernel", "stale-lead@kernel", "fallback-lead@kernel"],
+    signedOut: ["operator-agent@kernel"] });
   expect(kernelSignInConfirmed(check.signIn)).toBe(false);
   expect(attentionLines(check, "pane")).toEqual([
     "operator-agent@kernel needs attention: provider_auth_error (authentication_failed). Look at it with: rig capture operator-agent@kernel",
@@ -222,21 +223,21 @@ it("#5275 C5: with Claude's sign-in unconfirmed, every Claude seat is checked ev
     "stale-lead@kernel: Claude sign-in not confirmed. It hasn't finished a turn and has no sign-in failure recorded, so OpenRig can't tell whether it can work. Look at it with: rig capture stale-lead@kernel",
     "fallback-lead@kernel: Claude sign-in not confirmed. It hasn't finished a turn and has no sign-in failure recorded, so OpenRig can't tell whether it can work. Look at it with: rig capture fallback-lead@kernel",
     "queue-worker@kernel finished a turn, so its Claude sign-in works.",
-    // The recovery proven on a TEST lane (Quality, 902fef28e C5), for the Claude seats that need attention.
-    "If a Claude seat above isn't signed in: once Claude's login is in place (a stored login, or CLAUDE_CODE_OAUTH_TOKEN exported in your shell's startup files), start it again in a new terminal. rig seat continue, rig seat restart and a daemon restart keep its old terminal, which never sees the new login.",
+    // The fresh launch, for the Claude seat whose turn failed on its sign-in.
+    "Claude sign-in failed for operator-agent@kernel. Once Claude's login is in place (a stored login, or CLAUDE_CODE_OAUTH_TOKEN exported in your shell's startup files), start it again in a new terminal. rig seat continue, rig seat restart and a daemon restart keep the old terminal, which never sees the new login.",
     '  rig seat launch operator-agent@kernel --fresh --stop --reason "Claude sign-in"',
   ]);
 });
 
-it("#5275 C5: no recovery line when no Claude seat needs attention, or the kernel's sign-in was confirmed", () => {
-  const signIn = { note: "n", seats: ["a@kernel"], confirmed: [], unconfirmed: ["a@kernel"] };
+it("#5275: no recovery line when no Claude seat needs attention, or the kernel's sign-in was confirmed", () => {
+  const signIn = { note: "n", seats: ["a@kernel"], confirmed: [], unconfirmed: ["a@kernel"], signedOut: [] };
   expect(attentionLines({ attention: [], unknown: [], signIn }, "pane").join("\n")).not.toContain("rig seat launch");
   // A seat needing attention with no sign-in question in play (the daemon confirmed it): the startup's own reason stands alone.
   expect(attentionLines({ attention: [{ seat: "a@kernel", reason: "held: x", waitingOnPerson: false }], unknown: [] }, "pane").join("\n"))
     .not.toContain("rig seat launch");
 });
 
-it("#5275 C5: the sign-in reads confirmed only when every Claude seat finished a turn; a seat it couldn't read keeps it open", async () => {
+it("#5275: the sign-in reads confirmed only when every Claude seat finished a turn; a seat it couldn't read keeps it open", async () => {
   const note = "Claude's sign-in wasn't confirmed: `claude auth status` didn't answer within 5 s.";
   const done = (name: string) => ({ canonicalSessionName: name, runtime: "claude-code", needsAttention: false, startupStatus: "ready", latestError: null,
     agentActivity: { state: "idle", reason: "turn_complete", evidenceSource: "runtime_hook", sampledAt: "2026-12-22T19:00:00Z", evidence: null, rawEvent: "Stop", stale: false } });
@@ -252,7 +253,7 @@ it("#5275 C5: the sign-in reads confirmed only when every Claude seat finished a
   // No Claude seat listed: nothing confirms it.
   const none = client({ "/api/kernel/status": { status: 200, data: { kernel_state: "ready", sign_in_unconfirmed: note, agents: [] } } });
   const empty = await checkKernelAttention(none.client);
-  expect(empty).toEqual({ attention: [], unknown: [], signIn: { note, seats: [], confirmed: [], unconfirmed: [] } });
+  expect(empty).toEqual({ attention: [], unknown: [], signIn: { note, seats: [], confirmed: [], unconfirmed: [], signedOut: [] } });
   expect(kernelSignInConfirmed(empty.signIn)).toBe(false);
 });
 
@@ -263,9 +264,9 @@ it("a ready kernel whose sign-in the daemon confirmed reads no seats", async () 
   expect(get).toHaveBeenCalledTimes(1);
 });
 
-// #5275 C5 (Quality's Q1): a few minutes after a turn the Stop ages out and the row serves the pane's idle with no rawEvent. The
+// #5275: a few minutes after a turn the Stop ages out and the row serves the pane's idle with no rawEvent. The
 // daemon's finishedTurnAt keeps the finished turn as evidence, so a working kernel doesn't flip back to "can't tell".
-it("#5275 C5: a seat that idled after a signed-in turn stays confirmed by the daemon's finishedTurnAt; null or missing stays unconfirmed", async () => {
+it("#5275: a seat that idled after a signed-in turn stays confirmed by the daemon's finishedTurnAt; null or missing stays unconfirmed", async () => {
   const note = "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran.";
   const paneIdle = { state: "idle", reason: "idle_prompt", evidenceSource: "pane_heuristic", sampledAt: "2026-12-22T20:19:31Z", evidence: null };
   const seat = (name: string, over: Record<string, unknown>) =>
@@ -285,4 +286,36 @@ it("#5275 C5: a seat that idled after a signed-in turn stays confirmed by the da
   const check = await checkKernelAttention(c);
   expect(check.signIn).toMatchObject({ confirmed: ["idled@kernel"], unconfirmed: ["never@kernel", "older@kernel"] });
   expect(kernelSignInConfirmed(check.signIn)).toBe(false);
+});
+
+// #5275: the fresh launch replaces a seat's conversation and recovers only a seat that started without a login, so it is offered only
+// for a seat whose turn failed on its Claude sign-in. A question, a held message, a billing failure or a startup error keeps its own
+// guidance, even while the kernel's sign-in is unconfirmed.
+it("#5275: the fresh-launch command is offered only for a Claude seat whose turn failed on its sign-in", async () => {
+  const note = "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran.";
+  const failed = (error: string, reason: string) => ({ state: "unknown", reason, evidenceSource: "runtime_hook", sampledAt: "2026-12-22T19:00:00Z",
+    evidence: null, rawEvent: "StopFailure", rawSubtype: error, stale: false });
+  const seat = (name: string, over: Record<string, unknown>) =>
+    ({ canonicalSessionName: name, runtime: "claude-code", needsAttention: true, startupStatus: "ready", latestError: null, ...over });
+  const names = ["asked", "billing", "held", "startup", "signedout"].map(name => `${name}@kernel`);
+  const { client: c } = client({
+    "/api/kernel/status": { status: 200, data: { kernel_state: "ready", sign_in_unconfirmed: note,
+      agents: names.map(session_name => ({ session_name, runtime: "claude-code", startup_status: "ready" })) } },
+    "/api/ps": { status: 200, data: [{ rigId: "k1", rigName: "kernel" }] },
+    "/api/rigs/k1/nodes": { status: 200, data: [
+      seat("asked@kernel", { arbitratedNeedsInput: true,
+        activityState: { activity: "needs_input", display: "needs input", needsInput: { count: 1, reason: "permission_prompt" }, decidedBy: "hook" } }),
+      seat("billing@kernel", { agentActivity: failed("billing_error", "provider_billing_error") }),
+      seat("held@kernel", { heldReason: "awaiting-decision" }),
+      seat("startup@kernel", { startupStatus: "failed", latestError: "Readiness timeout after 30s — harness did not become interactive: unknown" }),
+      seat("signedout@kernel", { agentActivity: failed("authentication_failed", "provider_auth_error") }),
+    ] },
+  });
+  const check = await checkKernelAttention(c);
+  expect(check.attention.map(({ seat }) => seat)).toEqual(names);
+  // The behaviour first: one launch command, for the seat whose sign-in failed, and none for the other four.
+  const launches = attentionLines(check, "pane").filter(line => line.includes("rig seat launch"));
+  expect(launches).toEqual(['  rig seat launch signedout@kernel --fresh --stop --reason "Claude sign-in"']);
+  expect(check.signIn?.signedOut).toEqual(["signedout@kernel"]);
+  expect(attentionLines(check, "pane")).toContain("Claude sign-in failed for signedout@kernel. Once Claude's login is in place (a stored login, or CLAUDE_CODE_OAUTH_TOKEN exported in your shell's startup files), start it again in a new terminal. rig seat continue, rig seat restart and a daemon restart keep the old terminal, which never sees the new login.");
 });

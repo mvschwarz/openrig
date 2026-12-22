@@ -137,7 +137,7 @@ export interface NodeEntry {
     stale?: boolean;
     fallback?: boolean;
   };
-  /** A Claude seat's newest finished turn that no later sign-in failure followed (#5275 C5); kept while the seat idles. Missing on
+  /** A Claude seat's newest finished turn that no later sign-in failure followed (#5275); kept while the seat idles. Missing on
    *  an older daemon and for other runtimes. */
   finishedTurnAt?: string | null;
   statusLineDecision?: { decision: "kept_custom"; layer?: "user" | "project" | "local" | "--settings"; collectorAdded: false }

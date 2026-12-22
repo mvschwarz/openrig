@@ -300,9 +300,9 @@ describe("rig status", () => {
       }
     });
 
-    // #5275 C5 (Quality's run): every agent stored ready, no Claude seat signed in. Two failed a turn on their sign-in; the Advisor's
+    // #5275: every agent stored ready, no Claude seat signed in. Two failed a turn on their sign-in; the Advisor's
     // startup prompt never submitted, so nothing flagged it, and the person's agent read it as normal idle.
-    it("#5275 C5: a kernel started with Claude's sign-in unconfirmed reads as started, lists each Claude seat's sign-in, and says so in --json", async () => {
+    it("#5275: a kernel started with Claude's sign-in unconfirmed reads as started, lists each Claude seat's sign-in, and says so in --json", async () => {
       const note = "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran.";
       const signedOut = (seat: string) => ({ canonicalSessionName: seat, runtime: "claude-code", needsAttention: true, startupStatus: "ready", latestError: null,
         agentActivity: { state: "unknown", reason: "provider_auth_error", evidenceSource: "runtime_hook", sampledAt: "2026-12-22T19:00:00Z", evidence: null,
@@ -349,12 +349,12 @@ describe("rig status", () => {
         const parsed = JSON.parse(await run(c5Port, ["--json"]));
         expect(parsed.kernel).toMatchObject({ state: "ready", claudeSignIn: "unconfirmed", signInUnconfirmed: note });
         expect(parsed.kernel.attention.signIn).toEqual({ note, seats: ["advisor-lead@kernel", "operator-agent@kernel", "queue-worker@kernel"],
-          confirmed: [], unconfirmed: ["advisor-lead@kernel"] });
+          confirmed: [], unconfirmed: ["advisor-lead@kernel"], signedOut: ["operator-agent@kernel", "queue-worker@kernel"] });
         expect(parsed.kernel.attention.attention.map((a: { seat: string }) => a.seat)).toEqual(["operator-agent@kernel", "queue-worker@kernel"]);
       } finally {
         await c5.close();
       }
-      // Quality's C5 run on 902fef28e: a boot that failed (bootstrap_failed) with the same note keeps its own state, never "started",
+      // A boot that failed (bootstrap_failed) with the same note keeps its own state, never "started",
       // as rig daemon start says "failed to start". The note and the seat lines still show.
       const failedBoot = createDaemonServer([], { available: false },
         { code: 200, body: { kernel_state: "bootstrap_failed", sign_in_unconfirmed: note, agents } },
@@ -369,7 +369,7 @@ describe("rig status", () => {
       } finally {
         await failedBoot.close();
       }
-      // C2: the same note, and every Claude seat has since finished a turn: ready, with what showed it.
+      // The same note, and every Claude seat has since finished a turn: ready, with what showed it.
       const c2 = serve([finished("advisor-lead@kernel"), finished("operator-agent@kernel"), finished("queue-worker@kernel")]);
       const c2Port = await c2.listen();
       try {

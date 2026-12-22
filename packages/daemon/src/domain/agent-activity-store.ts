@@ -878,7 +878,7 @@ export class AgentActivityStore {
     return null;
   }
 
-  /** #5275 C5: the current occupant's newest finished Claude turn (a Stop hook) that no later sign-in or billing failure
+  /** #5275: the current occupant's newest finished Claude turn (a Stop hook) that no later sign-in or billing failure
    *  followed, or null. Claude sends StopFailure instead of Stop when a turn ends on an API error, so such a Stop is evidence
    *  the seat's sign-in works. Walks the same records as latestUnsupersededProviderFailure, newest first by the emitter's
    *  order: a typed authentication or billing StopFailure ends it, and the Stop must be the live occupant's by

@@ -50,7 +50,7 @@ test("the host says the kernel is ready only on Core's kernel_state ready: start
   assert.equal((await agents(t, { kernel: null, roster: [listed(LEAD, "operator.agent")], nodes: operator })).leadUp, undefined,
     "the kernel's status unread: nothing said, never ready");
   assert.equal((await agents(t, { kernel: "degraded", nodes: operator })).leadUp, false, "degraded (past Core's 90 s deadline, still going): still starting, never ready");
-  // #5275 C5: Core started Claude while its sign-in check couldn't decide. Its seats having started doesn't show they can work.
+  // #5275: Core started Claude while its sign-in check couldn't decide. Its seats having started doesn't show they can work.
   assert.equal((await agents(t, { kernel: "ready", roster: [listed(LEAD, "operator.agent")], nodes: operator,
     kernelMore: { sign_in_unconfirmed: "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran." } })).leadUp, undefined,
     "ready with Claude's sign-in unconfirmed: no ready claim, and not starting either");

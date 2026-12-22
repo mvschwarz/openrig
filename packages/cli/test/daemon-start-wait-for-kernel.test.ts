@@ -94,14 +94,15 @@ it("a partial_ready kernel names the seat that needs attention and why, and any 
   expect(process.exitCode).toBeUndefined();
 });
 
-// #5275 C5: every seat started and none was signed in. "Ready" would tell the person the seats can help, so the kernel reads as
+// #5275: every seat started and none was signed in. "Ready" would tell the person the seats can help, so the kernel reads as
 // started, each Claude seat's sign-in is listed, and the exit status stays 0 (the wait was for the kernel to start).
 it("a kernel whose Claude sign-in wasn't confirmed reads as started, not ready, and lists each Claude seat's sign-in", async () => {
   const note = "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran.";
   vi.mocked(checkKernelAttention).mockResolvedValue({
     attention: [{ seat: "operator-agent@kernel", reason: "provider_auth_error (authentication_failed)", waitingOnPerson: false }],
     unknown: [],
-    signIn: { note, seats: ["advisor-lead@kernel", "operator-agent@kernel"], confirmed: [], unconfirmed: ["advisor-lead@kernel"] } });
+    signIn: { note, seats: ["advisor-lead@kernel", "operator-agent@kernel"], confirmed: [], unconfirmed: ["advisor-lead@kernel"],
+      signedOut: ["operator-agent@kernel"] } });
   await startWaiting({ ok: true, kernelState: "ready", variant: "rig-claude-only.yaml", signInUnconfirmed: note });
   expect(checkKernelAttention).toHaveBeenCalledTimes(1);
   expect(logs).toEqual(expect.arrayContaining([
@@ -119,7 +120,7 @@ it("a kernel whose Claude sign-in wasn't confirmed reads as started, not ready, 
 it("a kernel whose Claude seats have each finished a turn reads ready again, with what showed it", async () => {
   const note = "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran.";
   vi.mocked(checkKernelAttention).mockResolvedValue({ attention: [], unknown: [],
-    signIn: { note, seats: ["advisor-lead@kernel"], confirmed: ["advisor-lead@kernel"], unconfirmed: [] } });
+    signIn: { note, seats: ["advisor-lead@kernel"], confirmed: ["advisor-lead@kernel"], unconfirmed: [], signedOut: [] } });
   await startWaiting({ ok: true, kernelState: "ready", variant: "rig-claude-only.yaml", signInUnconfirmed: note });
   expect(logs).toContain("Kernel ready; variant=rig-claude-only.yaml");
   expect(logs).toContain("  advisor-lead@kernel finished a turn, so its Claude sign-in works.");

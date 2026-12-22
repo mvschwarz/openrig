@@ -415,11 +415,15 @@ kernel is ready once every Claude seat has finished a turn. An unconfirmed
 sign-in doesn't change their exit status. `rig ps --nodes --rig kernel` flags a
 seat that isn't signed in only after a turn has failed on it.
 
-A seat that started without a login stays signed out after you add one, because
-`rig seat continue`, `rig seat restart` and a daemon restart keep its old
-terminal. Once the login is in place, start the seat again with
+A seat whose turn failed on its sign-in (`rig status` lists it as needing
+attention with `provider_auth_error`) stays signed out after you add a login,
+because `rig seat continue`, `rig seat restart` and a daemon restart keep its old
+terminal. Once the login is in place, start that seat again with
 `rig seat launch <seat> --fresh --stop --reason "Claude sign-in"`, which opens
-it in a new terminal that reads the login.
+it in a new terminal that reads the login; `rig status` prints the command for
+each such seat. It replaces the seat's conversation, so don't use it for a seat
+that's only "not confirmed": that seat may be signed in and still on its first
+turn.
 
 Daemon startup restores one existing kernel by itself: a managed kernel whose
 seats are all `detached` and still bound to their newest session, which is what

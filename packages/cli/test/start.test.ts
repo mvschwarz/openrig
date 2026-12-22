@@ -928,7 +928,7 @@ describe("rig start (OPR.0.3.4.1)", () => {
     expect(applyBodies).toHaveLength(0);
   });
 
-  it("#5275 C5: a kernel started with Claude's sign-in unconfirmed says started, not ready, and each seat it couldn't check; --json carries kernelSignIn", async () => {
+  it("#5275: a kernel started with Claude's sign-in unconfirmed says started, not ready, and each seat it couldn't check; --json carries kernelSignIn", async () => {
     const note = "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran.";
     routes["/api/kernel/status"] = () => ({ kernel_state: "ready", sign_in_unconfirmed: note,
       agents: [{ session_name: "advisor-lead@kernel", runtime: "claude-code", startup_status: "ready" }] });
@@ -944,7 +944,7 @@ describe("rig start (OPR.0.3.4.1)", () => {
     const json = await captureLogs(async () => { await makeCmd().parseAsync(["node", "rig", "start", "--last", "--json"]); });
     expect(JSON.parse(json.logs.find(line => line.startsWith("{"))!).kernelSignIn).toEqual({ claudeSignIn: "unconfirmed", note, attention: {
       attention: [], unknown: [{ seat: "advisor-lead@kernel", why: unreadable }],
-      signIn: { note, seats: ["advisor-lead@kernel"], confirmed: [], unconfirmed: [] } } });
+      signIn: { note, seats: ["advisor-lead@kernel"], confirmed: [], unconfirmed: [], signedOut: [] } } });
   });
 
   // ---- IDEMPOTENT RERUN ----

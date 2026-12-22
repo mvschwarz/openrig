@@ -2514,7 +2514,7 @@ export async function attachAgentActivity(
   return attached.map((entry) => withFinishedTurn(unseenIdleIsUnknown(entry), deps.activityStore, sampledAt));
 }
 
-/** #5275 C5: a Claude seat's newest finished turn that no later sign-in failure followed (latestUnsupersededFinishedTurn), served
+/** #5275: a Claude seat's newest finished turn that no later sign-in failure followed (latestUnsupersededFinishedTurn), served
  *  as `finishedTurnAt`. The served activity can't carry it: once the Stop hook ages out, the row serves the pane's reading. A
  *  store that can't read it gives null, never a turn; a seat whose executor is confirmed stopped, or another runtime's, gets
  *  nothing. */
