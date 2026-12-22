@@ -116,7 +116,10 @@ export async function runAcpAssignment(queue: AcpQueue, options: AcpRunOptions):
   };
   let executable: ReturnType<typeof resolveAcpAgentCommand>;
   try { executable = resolveAcpAgentCommand(options.agent[0]!, options.cwd); }
-  catch (error) { return record({ kind: "failed", text: "", summary: `the agent couldn't be run: ${(error as Error).message}` }); }
+  catch (error) {
+    return record({ kind: "failed", text: "", summary: `the agent couldn't be run: ${(error as Error).message}`,
+      error: { code: "agent_not_started", message: "the agent couldn't be started" } });
+  }
   // Leave the marker on the connector for process discovery, but exclude it from the agent and its descendants.
   const env: NodeJS.ProcessEnv = { ...process.env, [RUN_MARKER]: options.runId };
   delete env[CONNECTOR_MARKER];

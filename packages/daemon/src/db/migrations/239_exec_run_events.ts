@@ -5,7 +5,7 @@ import type { Migration } from "../migrate.js";
  *  `exec_run_events` keeps each numbered event once, bounded per run; `exec_run_gaps` says what isn't there and why
  *  (`trimmed` by the bound, `not-received` from the connector). Erasing the run's row deletes both and sets `erased_at`. */
 export const execRunEventsSchema: Migration = {
-  name: "229_exec_run_events.sql",
+  name: "239_exec_run_events.sql",
   sql: `
 CREATE TABLE exec_runs (
   run_id TEXT PRIMARY KEY,

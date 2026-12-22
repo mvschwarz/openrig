@@ -216,6 +216,15 @@ describe("nothing local reaches the stream", () => {
     expect(JSON.stringify(e.events)).not.toContain("no-such-agent");
   });
 
+  it("an agent command that can't be found fails with the same fixed error, naming no command", async () => {
+    const q = memoryQueue("scenario:reply PONG");
+    const e = sink();
+    const outcome = await runAcpAssignment(q.queue, run({ agent: ["no-such-agent-command-4903"], events: e.s }));
+    expect(outcome.kind).toBe("failed");
+    expect(runOutcome(outcome)).toEqual({ outcome: "failed", error: { code: "agent_not_started", message: "the agent couldn't be started" } });
+    expect(JSON.stringify(e.events)).not.toContain("no-such-agent-command-4903");
+  });
+
   it("an agent without loadSession fails with a fixed error naming no session", async () => {
     const q = memoryQueue("scenario:reply PONG");
     const outcome = await runAcpAssignment(q.queue, run({ loadSession: "local-session-xyz", agent: [process.execPath, FAKE_AGENT] }));
