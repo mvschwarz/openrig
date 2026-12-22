@@ -5,6 +5,7 @@
 // are never fetched as local ids; they and gaps are said where they sit in the chain, with why. Invented records.
 import test from "node:test"; import assert from "node:assert/strict";
 import { handle } from "../server/places/work.mjs";
+import { displaySummary } from "../server/places/lib/items.mjs";
 import { _closeStores, _resetAgents } from "../server/places/lib/context.mjs";
 import fs from "node:fs";
 test.afterEach(() => { _closeStores(); _resetAgents(); });
@@ -23,7 +24,9 @@ async function item(r, others = {}, trans = {}, query = "") {
     cfg: { daemon: "http://invented", daemonId: "invented-w39", roots: {} }, json: (_r, _s, b) => { body = b; return true; },
     daemon: async (p) => { const u = new URL(p, "http://fake"); fetched.push(decodeURIComponent(u.pathname));   // decoded: ids go out encoded (pulled%3A...)
       if (u.pathname.endsWith("/transitions")) { const id = decodeURIComponent(u.pathname.slice("/api/queue/".length, -"/transitions".length));
-        return trans[id] === null ? { status: 500, body: null } : { status: 200, body: { transitions: trans[id] ?? [] } }; }
+        if (trans[id] === null) return { status: 500, body: null };
+        if (trans[id] === "malformed") return { status: 200, body: null }; // a 200 whose body is not a history
+        return { status: 200, body: { transitions: trans[id] ?? [] } }; }
       const id = decodeURIComponent(u.pathname.replace("/api/queue/", ""));
       if (id === r.qitemId) return { status: 200, body: r }; if (others[id] === null) return { status: 500, body: null }; if (others[id]) return { status: 200, body: others[id] }; return { status: 404, body: null }; } });
   return body;
@@ -114,6 +117,42 @@ test("a chain longer than 30 rows is trimmed, and the trim is said", async () =>
   assert.equal(b.timeline.at(-1).row, C, "the item keeps its place at the end of the chain");
 });
 
+test("a 200 history body that is null or malformed is a gap, not silence", async () => {
+  const b = await item(row(C, { chainOfRecord: [A] }), { [A]: row(A) }, { [A]: "malformed", [C]: [step("2026-11-25T00:00:00Z", "done")] });
+  assert.deepEqual(b.timeline.filter((e) => e.kind === "gap").map((e) => [e.id, e.gap]), [[A, "unread"]], "the stretch is said where the row sits");
+});
+
+test("contentErasedAt marks the row erased and keeps its surviving steps", async () => {
+  const b = await item(row(C, { contentErasedAt: "2026-11-26T00:00:00Z", chainOfRecord: [A] }), { [A]: row(A) },
+    { [A]: [step("2026-11-25T00:00:00Z", "pending")], [C]: [step("2026-11-25T03:00:00Z", "done")] });
+  assert.deepEqual(b.timeline.filter((e) => e.kind === "gap").map((e) => [e.id, e.gap]), [[C, "erased"]]);
+  assert.ok(b.timeline.some((e) => e.kind === "step" && e.row === C), "the surviving state and time records stay");
+});
+
+test("an ancestor whose content was erased is a gap at its place in the chain", async () => {
+  const b = await item(row(C, { chainOfRecord: [A] }), { [A]: row(A, { contentErasedAt: "2026-11-26T00:00:00Z" }) }, { [C]: [step("2026-11-25T03:00:00Z", "done")] });
+  assert.deepEqual(b.timeline.filter((e) => e.kind === "gap").map((e) => [e.id, e.gap]), [[A, "erased"]]);
+});
+
+test("row labels go through the shared displaySummary formatter", async () => {
+  const r = row(C, { chainOfRecord: [A], summary: "ping bob@external about the thing" });
+  const b = await item(r, { [A]: row(A) }, { [C]: [step("2026-11-25T03:00:00Z", "done")] });
+  assert.equal(b.timeline.find((e) => e.kind === "step" && e.row === C)?.rowLabel, displaySummary(r, {}));
+});
+
+test("the item draws while an ancestor read stays pending: ?timeline=0 pays no walk", async () => {
+  const paths = [];
+  let body;
+  await handle({ method: "GET", url: `http://x/api/places/work/item/${C}?timeline=0` }, {}, { path: `/item/${C}`, viewer: { owner: true, entityId: "maya" },
+    cfg: { daemon: "http://invented", daemonId: "invented-w39", roots: {} }, json: (_r, _s, b) => { body = b; return true; },
+    daemon: async (p) => { paths.push(p);
+      if (p.includes(encodeURIComponent(A))) return new Promise(() => {}); // the ancestor read never answers
+      return { status: 200, body: row(C, { chainOfRecord: [A] }) }; } });
+  assert.equal(body.ok, true, "the basic item came back");
+  assert.equal(body.timeline, undefined, "the walk was not paid for");
+  assert.ok(!paths.some((p) => p.includes(encodeURIComponent(A))), "no ancestor read was even started");
+});
+
 test("the page draws the Timeline section: rows linked, origins named, gaps said", () => {
   const src = fs.readFileSync(new URL("../web/places/work/index.mjs", import.meta.url), "utf8");
   assert.ok(src.includes("<h2>Timeline</h2>"), "the section is named");
@@ -123,6 +162,9 @@ test("the page draws the Timeline section: rows linked, origins named, gaps said
   assert.ok(src.includes("not on this host: missing, archived or erased"), "a missing row says why");
   assert.ok(src.includes("couldn't be read just now"), "an unread row says why");
   assert.ok(src.includes("Clock times may not give an exact order."), "fuzzy order is said");
+  assert.ok(src.includes("recorded links"), "the section says these are recorded links, not verified handoffs");
+  assert.ok(src.includes("content erased"), "an erased stretch says why");
+  assert.ok(src.includes("Loading…"), "the item opens while the walk is pending");
   assert.ok(src.includes("Related:"), "replyTo is drawn as related");
   assert.ok(src.includes('e.state[0].toUpperCase() + e.state.slice(1).replaceAll("-", " ")'), "a state reads once, capitalised: Done, not Ddone");
 });
@@ -170,8 +212,8 @@ test("an item read from a paired machine says so: its Timeline rows are that mac
   assert.deepEqual(body.timeline.map((e) => e.row), [A, C], "the chain read from that machine");
   assert.equal(body.timelineOn, "Workshop 2", "the rows' machine is named");
   const src = fs.readFileSync(new URL("../web/places/work/index.mjs", import.meta.url), "utf8");
-  assert.ok(src.includes("d.timelineOn ? html`${label}`"), "rows and Related are not linked when they're another machine's");
-  assert.ok(src.includes("These items are on ${d.timelineOn}"), "and that is said");
+  assert.ok(src.includes("tl.timelineOn ? html`${label}`"), "rows and Related are not linked when they're another machine's");
+  assert.ok(src.includes("These items are on ${tl.timelineOn}"), "and that is said");
 });
 
 test("the walk follows each row's own references: a workflow chain naming only its last packet still reaches the first", async () => {

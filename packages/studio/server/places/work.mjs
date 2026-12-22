@@ -17,7 +17,7 @@ import fs, { machineBase, machinePathOf, setMachineReads, machinesUnread, noteMa
 import nodePath from "node:path";
 import { createHash } from "node:crypto";
 import { parseSpec, parseProof, readMissionYaml, missionShape, workshapeOf, deliveredRef, parseDelivered, releasePhases, missionEnded, projectTitle, parseSliceYaml, derive, layout, requirementRows, markMissingEvidence, evidenceTarget, frontmatter, unquote, noteLinks, flowMap, sourcesStatus } from "./lib/planproof.mjs";
-import { tagValues, STATE_WORDS, systemRow, namePeople, scrubHubBody, idForRef } from "./lib/items.mjs";
+import { tagValues, STATE_WORDS, systemRow, namePeople, scrubHubBody, idForRef, displaySummary } from "./lib/items.mjs";
 import { windowOf, windowed } from "./lib/window.mjs";
 import { coversAny } from "./lib/workstreams.mjs";
 import { resolveFileReference } from "../file-reference.mjs";
@@ -1502,7 +1502,7 @@ export async function handle(req, res, args) {
       // Walked back from the item, one hop at a time: each row read names its own references, since a workflow packet records only
       // the packet before it. Each row is read once (a loop ends), a row on another host ends its branch unread, and at most 30 rows
       // in all are kept, the nearest ones.
-      const reads = [{ id: arg, summary: one.body.summary, trans: hist ?? [], gap: hist ? null : "unread", refs: ownRefs }]; // just read from this host: only its history failed
+      const reads = [{ id: arg, row: one.body, summary: one.body.summary, trans: hist ?? [], gap: one.body.contentErasedAt ? "erased" : hist ? null : "unread", refs: ownRefs }]; // just read from this host: only its history failed
       const seenIds = new Set([arg]);
       let next = ownRefs;
       while (next.length) {
@@ -1514,9 +1514,11 @@ export async function handle(req, res, args) {
           if (remoteOf(id)) return { id, remote: true, refs: [] };
           const [r, t] = await Promise.all([at(`/api/queue/${encodeURIComponent(id)}`).catch(() => null), at(`/api/queue/${encodeURIComponent(id)}/transitions`).catch(() => null)]);
           const rowOk = r?.status === 200 && r.body?.qitemId === id, transOk = t?.status === 200;
-          return { id, summary: rowOk && typeof r.body?.summary === "string" ? r.body.summary : null,
-            trans: transOk ? (Array.isArray(t.body) ? t.body : Array.isArray(t.body?.transitions) ? t.body.transitions : []) : [],
-            gap: rowOk ? (transOk ? null : "unread") : r?.status === 404 ? "not-on-host" : "unread", // only a 404 says the row isn't here
+          // A 200 whose history body is null or malformed is not an empty history: the stretch is said, not shown as complete.
+          const tb = transOk ? (Array.isArray(t.body) ? t.body : Array.isArray(t.body?.transitions) ? t.body.transitions : null) : null;
+          return { id, row: rowOk ? r.body : null, summary: rowOk && typeof r.body?.summary === "string" ? r.body.summary : null,
+            trans: tb ?? [],
+            gap: rowOk && r.body?.contentErasedAt ? "erased" : rowOk ? (tb ? null : "unread") : r?.status === 404 ? "not-on-host" : "unread", // only a 404 says the row isn't here
             refs: rowOk ? refsOf(r.body) : [] };
         }));
         reads.push(...got);
@@ -1530,7 +1532,8 @@ export async function handle(req, res, args) {
       for (const x of reads) place(x.id); // a row reached only through a loop still gets a place
       chainIds = [...chainIds.filter((id) => id !== arg), arg];
       const byId = new Map(reads.map((x) => [x.id, x]));
-      const labels = new Map(reads.map((x) => [x.id, typeof x.summary === "string" && x.summary.trim() ? x.summary.trim().slice(0, 80) : null]));
+      // Row labels go through the shared formatter: external person IDs become display names, hub addresses are redacted.
+      const labels = new Map(reads.map((x) => { const s = displaySummary(x.row ?? {}, c.who); return [x.id, typeof s === "string" && s.trim() ? s.trim().slice(0, 80) : null]; }));
       const all = reads.flatMap((x) => (x.trans ?? []).map((t) => ({ ...t, ord: chainIds.indexOf(x.id) })));
       timelineBounded = all.length > 300;
       const disp = (t) => String(t.ts ?? t.at ?? ""); // sort on the value the page shows
@@ -1555,7 +1558,8 @@ export async function handle(req, res, args) {
     const replyTo = typeof one.body.replyTo === "string" && ID.test(one.body.replyTo) && !chainIds.includes(one.body.replyTo) ? one.body.replyTo : null;
     if (wantTimeline && replyTo) {
       const rel = await at(`/api/queue/${encodeURIComponent(replyTo)}`).catch(() => null);
-      related = [{ id: replyTo, label: rel?.status === 200 && typeof rel.body?.summary === "string" ? rel.body.summary.trim().slice(0, 80) : null }];
+      const rl = rel?.status === 200 ? displaySummary(rel.body ?? {}, c.who) : null;
+      related = [{ id: replyTo, label: typeof rl === "string" && rl.trim() ? rl.trim().slice(0, 80) : null }];
     }
     let waitingOn = null;
     const blocker = blockerOf(it.blockedOn);
