@@ -28,11 +28,12 @@ export interface AttentionCheck {
 export interface KernelSignIn {
   /** The daemon's reason the sign-in wasn't confirmed. */
   note: string;
-  /** Every Claude seat the kernel lists. */
+  /** Every Claude seat the kernel lists (of the seats checked, when the check read the kernel's status itself). */
   seats: string[];
-  /** Claude seats whose latest turn finished: Claude answered them, so their sign-in works. */
+  /** Claude seats whose latest turn finished: Claude answered them, so their sign-in works. Sorted only when the caller passed the
+   *  kernel's sign-in (rig status, rig start, rig daemon start); otherwise empty. */
   confirmed: string[];
-  /** Claude seats with neither a finished turn nor a recorded sign-in failure: OpenRig can't tell. */
+  /** Claude seats with neither a finished turn nor a recorded sign-in failure: OpenRig can't tell. Sorted as `confirmed` is. */
   unconfirmed: string[];
   /** Claude seats (also in `attention`) whose current served activity is a Claude authentication failure: the seats the fresh
    *  launch is for. A question, a held message, a billing failure or a startup error isn't one. */
@@ -42,6 +43,27 @@ export interface KernelSignIn {
 /** The seat's served activity is a current Claude authentication failure (a StopFailure the daemon still counts, not stale). */
 function claudeSignInFailed(node: NodeEntry): boolean {
   return node.runtime === "claude-code" && providerFailureReason(node)?.split(" ")[0] === "provider_auth_error";
+}
+
+/** #5275: the kernel's Claude sign-in, when its status says the daemon couldn't confirm it: the daemon's note and the kernel's
+ *  Claude seats. null when it was confirmed or the status couldn't be read, so every seat keeps its recorded guidance. */
+async function readKernelSignIn(client: DaemonClient, options?: Parameters<DaemonClient["get"]>[1]):
+  Promise<{ note: string; claudeSeats: Set<string> } | null> {
+  try {
+    const res = await client.get<{ agents?: Array<{ session_name?: string; runtime?: string }>; sign_in_unconfirmed?: string }>(
+      "/api/kernel/status", options);
+    const note = res.status < 400 && typeof res.data?.sign_in_unconfirmed === "string" ? res.data.sign_in_unconfirmed : "";
+    if (!note) return null;
+    return { note, claudeSeats: new Set((res.data?.agents ?? []).flatMap(agent =>
+      agent.runtime === "claude-code" && agent.session_name ? [agent.session_name] : [])) };
+  } catch {
+    return null;
+  }
+}
+
+/** A checked seat the sign-in rule could apply to: a Claude seat whose sign-in failed, with no live question. */
+function signInFailureCandidate(node: NodeEntry): boolean {
+  return !!node.canonicalSessionName && node.needsAttention === true && !servesQuestion(node) && claudeSignInFailed(node);
 }
 
 /** Every Claude seat in the kernel has answered a turn, so its sign-in works despite the daemon's unconfirmed check. */
@@ -69,9 +91,12 @@ function failure(res: { status: number; data?: unknown }): string {
  *  fails leaves its seats unknown and keeps the other rigs' answers. With `signIn`, each of its seats that needs no attention is
  *  sorted into confirmed (it finished a turn) or unconfirmed. */
 export async function checkSeatAttention(client: DaemonClient, seats: readonly string[],
-  signIn?: { note: string; seats: readonly string[] }): Promise<AttentionCheck> {
+  signIn?: { note: string; seats: readonly string[] } | null): Promise<AttentionCheck> {
   const check: AttentionCheck = { attention: [], unknown: [],
     ...(signIn ? { signIn: { note: signIn.note, seats: [...signIn.seats], confirmed: [], unconfirmed: [], signedOut: [] } } : {}) };
+  // #5275: a caller that didn't pass the kernel's sign-in (rig terminal open, say) gets the same rule for a kernel seat whose sign-in
+  // failed. The kernel's status is read once, and only when a checked seat could be one. `null` says the caller read it: confirmed.
+  let kernelRead = signIn !== undefined;
   const byRig = new Map<string, Set<string>>();
   for (const seat of seats) {
     const at = seat.indexOf("@");
@@ -106,13 +131,18 @@ export async function checkSeatAttention(client: DaemonClient, seats: readonly s
         failures.push(`${rigName}'s seats couldn't be read (${err instanceof Error ? err.message : String(err)})`);
         continue;
       }
+      if (!kernelRead && nodes.some(node => wanted.has(node.canonicalSessionName ?? "") && signInFailureCandidate(node))) {
+        kernelRead = true;
+        const kernel = await readKernelSignIn(client);
+        if (kernel) check.signIn = { note: kernel.note, seats: seats.filter(seat => kernel.claudeSeats.has(seat)), confirmed: [], unconfirmed: [], signedOut: [] };
+      }
       for (const node of nodes) {
         const seat = node.canonicalSessionName;
         if (!seat || !wanted.has(seat) || found.has(seat)) continue;
         found.add(seat);
         if (node.needsAttention === undefined) { check.unknown.push({ seat, why: "the daemon served no attention evidence for it" }); continue; }
         if (!node.needsAttention) {
-          if (check.signIn?.seats.includes(seat)) (finishedClaudeTurn(node) ? check.signIn.confirmed : check.signIn.unconfirmed).push(seat);
+          if (signIn && check.signIn?.seats.includes(seat)) (finishedClaudeTurn(node) ? check.signIn.confirmed : check.signIn.unconfirmed).push(seat);
           continue;
         }
         const question = servesQuestion(node);
@@ -146,7 +176,7 @@ export async function checkKernelAttention(client: DaemonClient): Promise<Attent
     const note = typeof res.data?.sign_in_unconfirmed === "string" && res.data.sign_in_unconfirmed ? res.data.sign_in_unconfirmed : null;
     const signIn = note ? { note, seats: named(agents.filter(agent => agent.runtime === "claude-code")) } : undefined;
     const seats = [...new Set([...unready, ...(signIn?.seats ?? [])])];
-    return seats.length ? checkSeatAttention(client, seats, signIn)
+    return seats.length ? checkSeatAttention(client, seats, signIn ?? null)
       : { attention: [], unknown: [], ...(signIn ? { signIn: { ...signIn, confirmed: [], unconfirmed: [], signedOut: [] } } : {}) };
   } catch (err) {
     return { attention: [], unknown: [{ seat: "kernel", why: `the kernel status couldn't be read (${err instanceof Error ? err.message : String(err)})` }] };
@@ -182,22 +212,14 @@ export function withoutContinueAdvice(text: string, seats: readonly string[]): s
 export async function withKernelSignInRecovery(client: DaemonClient, nodes: NodeEntry[],
   options?: Parameters<DaemonClient["get"]>[1]): Promise<{ nodes: NodeEntry[]; signedOut: Set<string> }> {
   const signedOut = new Set<string>();
-  const candidate = (node: NodeEntry) => !!node.canonicalSessionName && claudeSignInFailed(node)
-    && !!node.latestError?.includes("rig seat continue") && !(node.needsAttention === true && servesQuestion(node));
+  const candidate = (node: NodeEntry) => signInFailureCandidate(node) && !!node.latestError?.includes("rig seat continue");
   if (!nodes.some(candidate)) return { nodes, signedOut };
-  let claudeSeats: Set<string>;
-  try {
-    const res = await client.get<{ agents?: Array<{ session_name?: string; runtime?: string }>; sign_in_unconfirmed?: string }>(
-      "/api/kernel/status", options);
-    if (res.status >= 400 || typeof res.data?.sign_in_unconfirmed !== "string" || !res.data.sign_in_unconfirmed) return { nodes, signedOut };
-    claudeSeats = new Set((res.data.agents ?? []).flatMap(agent => agent.runtime === "claude-code" && agent.session_name ? [agent.session_name] : []));
-  } catch {
-    return { nodes, signedOut };
-  }
+  const kernel = await readKernelSignIn(client, options);
+  if (!kernel) return { nodes, signedOut };
   return {
     nodes: nodes.map(node => {
       const seat = node.canonicalSessionName;
-      if (!seat || !candidate(node) || !claudeSeats.has(seat)) return node;
+      if (!seat || !candidate(node) || !kernel.claudeSeats.has(seat)) return node;
       signedOut.add(seat);
       return { ...node, latestError: `${providerFailureReason(node)}. ${signInRecoverySentence([seat])} Start it with: ${signInLaunchCommand(seat)}` };
     }),

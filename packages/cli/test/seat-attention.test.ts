@@ -413,3 +413,42 @@ it("#5275: rig ps shows a kernel seat whose sign-in failed with that failure and
   await withKernelSignInRecovery(quiet, [asking, { ...worker, latestError: "Readiness timeout after 30s" }] as never);
   expect(get).not.toHaveBeenCalled();
 });
+
+it("#5275: a check whose caller passed no sign-in reads the kernel's itself, so a seat whose sign-in failed gets only the fresh launch", async () => {
+  const note = "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran.";
+  const worker = { canonicalSessionName: "queue-worker@kernel", runtime: "claude-code", needsAttention: true, startupStatus: "attention_required",
+    latestError: STARTUP_SIGN_IN_FAILED, agentActivity: { state: "unknown", reason: "provider_auth_error", evidenceSource: "runtime_hook",
+      sampledAt: "2026-12-22T23:00:00Z", evidence: null, rawEvent: "StopFailure", rawSubtype: "authentication_failed", stale: false } };
+  const trustError = "Startup requires attention: the workspace trust dialog is open.; After resolving it in trust@kernel, run: rig seat continue 'trust@kernel'";
+  const trust = { canonicalSessionName: "trust@kernel", runtime: "claude-code", needsAttention: true, startupStatus: "attention_required", latestError: trustError };
+  const agents = [{ session_name: "queue-worker@kernel", runtime: "claude-code", startup_status: "attention_required" },
+    { session_name: "trust@kernel", runtime: "claude-code", startup_status: "attention_required" }];
+  const routes = (status: Reply) => ({ "/api/ps": { status: 200, data: [{ rigId: "k1", rigName: "kernel" }] },
+    "/api/rigs/k1/nodes": { status: 200, data: [worker, trust] }, "/api/kernel/status": status });
+
+  // As rig terminal open asks: no sign-in passed, and the kernel's sign-in is unconfirmed.
+  const { get, client: c } = client(routes({ status: 200, data: { kernel_state: "bootstrap_failed", sign_in_unconfirmed: note, agents } }));
+  const check = await checkSeatAttention(c, ["queue-worker@kernel", "trust@kernel"]);
+  expect(check.attention).toEqual([
+    { seat: "queue-worker@kernel", reason: "provider_auth_error (authentication_failed)", waitingOnPerson: false },
+    { seat: "trust@kernel", reason: trustError, waitingOnPerson: false },
+  ]);
+  // Only the sign-in failure is sorted: the caller didn't ask which seats are confirmed.
+  expect(check.signIn).toEqual({ note, seats: ["queue-worker@kernel", "trust@kernel"], confirmed: [], unconfirmed: [], signedOut: ["queue-worker@kernel"] });
+  const text = attentionLines(check, "tile").join("\n");
+  expect(text).not.toContain("rig seat continue 'queue-worker@kernel'");
+  expect(text).toContain("rig seat continue 'trust@kernel'");
+  expect(text).toContain('rig seat launch queue-worker@kernel --fresh --stop --reason "Claude sign-in"');
+  expect(get.mock.calls.filter(([url]) => url === "/api/kernel/status")).toHaveLength(1);
+
+  // A kernel whose sign-in was confirmed: the recorded error and its continue advice stay, and nothing is offered.
+  const { client: confirmed } = client(routes({ status: 200, data: { kernel_state: "bootstrap_failed", agents } }));
+  const kept = await checkSeatAttention(confirmed, ["queue-worker@kernel"]);
+  expect(kept.attention).toEqual([{ seat: "queue-worker@kernel", reason: STARTUP_SIGN_IN_FAILED, waitingOnPerson: false }]);
+  expect(kept.signIn).toBeUndefined();
+
+  // The kernel's own check, which has read the status already, doesn't read it again for its seats.
+  const { get: once, client: kernel } = client(routes({ status: 200, data: { kernel_state: "partial_ready", agents } }));
+  expect((await checkKernelAttention(kernel)).attention[0]!.reason).toBe(STARTUP_SIGN_IN_FAILED);
+  expect(once.mock.calls.filter(([url]) => url === "/api/kernel/status")).toHaveLength(1);
+});
