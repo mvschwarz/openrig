@@ -186,6 +186,18 @@ const context = (r: Run): string => (r.stdout.trim() ? JSON.parse(r.stdout).hook
 const stateOf = (f: Fixture) => JSON.parse(readFileSync(join(f.home, "refocus", `${SEAT}__s1.json`), "utf8")) as Record<string, any>;
 const savedFiles = (f: Fixture) => readdirSync(join(f.home, "refocus")).filter((name) => name.endsWith(".context.txt"));
 const standing = (f: Fixture, text: string) => { const file = join(f.root, "standing.md"); writeFileSync(file, text); return file; };
+const ON_DEMAND = "REFOCUS (on demand). Use these checks to guide your next action without reciting the checklist. Report relevant findings, progress or blockers as usual.";
+// About 1.2 KB of standing instructions, the size #5211 reported.
+const STANDING = Array.from({ length: 16 }, (_, i) => `${i + 1}. Name the outcome the person wants before the next action; 漢字 🙂`).join("\n");
+
+/** A trace for a seat with many parked rows, shaped like #5211's: about 4 KB of missions to name, then a 7 KB held list. */
+function parkedTrace(f: Fixture): { file: string; lastHeld: string } {
+  const missions = Array.from({ length: 15 }, (_, i) => `- mission-${i}: ${"Ship the guide so its readers can publish accurate pages — ".repeat(4).trim()}`);
+  const held = Array.from({ length: 20 }, (_, i) => `- q-held-${i} — ${"parked until the gate opens; 漢字 🙂 ".repeat(4)}— blocked on q-gate-${i} — continuation: ${"resume the build and rerun the check ".repeat(3)}[mission: mission-${i % 15}]`);
+  const file = join(f.root, "trace.txt");
+  writeFileSync(file, ["## WORK — name it", ...missions, "HELD WORK (blocked; this is not next):", ...held].join("\n"));
+  return { file, lastHeld: held.at(-1)! };
+}
 
 describe("refocus on Claude stays within the hook field", () => {
   it("delivers long standing instructions once, shortened, with the complete text saved", async ({ onTestFinished }) => {
@@ -200,8 +212,7 @@ describe("refocus on Claude stays within the hook field", () => {
     expect(text).not.toContain("STANDING END");
     const full = readFileSync(savedPath(text), "utf8");
     expect(full.startsWith("REFOCUS (just compacted")).toBe(true);
-    expect(full).toContain("TRACE OK");
-    expect(full.endsWith(readFileSync(content, "utf8"))).toBe(true);
+    expect(full.endsWith(`${readFileSync(content, "utf8")}\n\nTRACE OK\n\nRole file: no-record`)).toBe(true);
     const state = stateOf(f);
     expect(state.contextOutput).toMatchObject({
       status: "shortened", limitFieldBytes: FIELD, originalChars: full.length, originalFieldBytes: fieldBytes(full),
@@ -214,28 +225,78 @@ describe("refocus on Claude stays within the hook field", () => {
     expect(context(await refocus(f, "UserPromptSubmit", { OPENRIG_REFOCUS_CONTENT_FILE: content }))).toBe("");
   });
 
-  it("keeps a long trace's notice and path at the top; the standing instructions after it are in the saved file", async ({ onTestFinished }) => {
+  it("keeps the whole standing text when a long held list runs past the bound; the trace's lists are what's cut (#5211)", async ({ onTestFinished }) => {
     const f = fixture(onTestFinished);
-    const trace = join(f.root, "trace.txt");
-    writeFileSync(trace, `TRACE START\n${MIXED.repeat(400)}\nTRACE END`);
-    const content = standing(f, "STANDING SHORT");
-    await refocus(f, "PostCompact");
-    const run = await refocus(f, "UserPromptSubmit", { STUB_TRACE_FILE: trace, OPENRIG_REFOCUS_CONTENT_FILE: content });
+    const { file, lastHeld } = parkedTrace(f);
+    const run = await refocus(f, "UserPromptSubmit", { OPENRIG_REFOCUS_NOW: "1", STUB_TRACE_FILE: file, OPENRIG_REFOCUS_CONTENT_FILE: standing(f, STANDING) });
     const text = context(run);
     expectWithinCap(text, run.stdout);
+    // The notice and the saved file's path first, then the header and the whole standing text, then the trace.
     expect(text.startsWith("[REFOCUS SHORTENED: this refocus (")).toBe(true);
-    expect(text).not.toContain("STANDING SHORT");
+    expect(text).toContain("Read that file before your next action");
+    expect(text).toContain(`]\n\n${ON_DEMAND}\n\n${STANDING}\n\n## WORK — name it\n`);
+    // The cut falls in the held list: its first rows are inline; its last row and the role line are only in the saved file.
+    expect(text).toContain("HELD WORK (blocked; this is not next):");
+    expect(text).not.toContain(lastHeld);
+    expect(text).not.toContain("Role file: no-record");
+    expect(text).toMatch(/\n\[\d+ more characters are in the saved file\.\]$/);
     const full = readFileSync(savedPath(text), "utf8");
-    expect(full).toContain(readFileSync(trace, "utf8"));
-    expect(full.endsWith("STANDING SHORT")).toBe(true);
+    expect(full).toBe(`${ON_DEMAND}\n\n${STANDING}\n\n${readFileSync(file, "utf8")}\n\nRole file: no-record`);
+    const output = stateOf(f).contextOutput;
+    expect(output).toMatchObject({ status: "shortened", originalChars: full.length, fullPath: savedPath(text) });
+    expect(output.prefixChars).toBeGreaterThan(full.indexOf("HELD WORK"));
+  });
+
+  it("keeps the whole standing text within Codex's budget when a long held list runs past it (#5211)", async ({ onTestFinished }) => {
+    const f = fixture(onTestFinished);
+    const { file, lastHeld } = parkedTrace(f);
+    const text = context(await refocus(f, "UserPromptSubmit", { OPENRIG_REFOCUS_NOW: "1", STUB_TRACE_FILE: file, OPENRIG_REFOCUS_CONTENT_FILE: standing(f, STANDING) }, { harness: "codex" }));
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(2_500 * 4);
+    expect(text).not.toContain("\uFFFD");
+    expect(text.startsWith(`${ON_DEMAND}\n\n${STANDING}\n\n## WORK — name it\n`)).toBe(true);
+    expect(text).toContain("HELD WORK (blocked; this is not next):");
+    expect(text).not.toContain(lastHeld);
+    expect(text).toMatch(/\n\n\[REFOCUS SHORTENED: omitted \d+ trailing UTF-8 bytes from the assembled standing instructions, trace and role\. Full text saved to: \S+\.context\.txt\]$/);
+    const output = stateOf(f).contextOutput;
+    expect(output.status).toBe("shortened");
+    expect(text).toContain(`Full text saved to: ${output.fullPath}]`);
+    const full = readFileSync(output.fullPath, "utf8");
+    expect(full).toBe(`${ON_DEMAND}\n\n${STANDING}\n\n${readFileSync(file, "utf8")}\n\nRole file: no-record`);
+    expect(output.prefixBytes).toBeGreaterThan(Buffer.byteLength(full.slice(0, full.indexOf("HELD WORK"))));
+  });
+
+  it.for(["claude", "codex"] as const)("after a compaction on %s: the header, the work context, then the whole standing text, ahead of a long trace", async (harness, { onTestFinished }) => {
+    const f = fixture(onTestFinished);
+    const { file, lastHeld } = parkedTrace(f);
+    await refocus(f, "PostCompact", {}, { harness });
+    const text = context(await refocus(f, "UserPromptSubmit", { STUB_TRACE_FILE: file, OPENRIG_REFOCUS_CONTENT_FILE: standing(f, STANDING) }, { harness }));
+    expect(text).toContain("REFOCUS SHORTENED");
+    const header = text.indexOf("REFOCUS (just compacted — your picture is lossy). ");
+    const work = text.indexOf("\n\nPOST-COMPACTION CONTEXT: ");
+    const instructions = text.indexOf(`\n\n${STANDING}\n\n## WORK — name it\n`);
+    expect(header).toBeGreaterThanOrEqual(0);
+    // The work context starts right after the header line, and the standing text right after the work context's block.
+    expect(work).toBe(text.indexOf("\n", header));
+    expect(instructions).toBeGreaterThan(work);
+    expect(text.slice(work + 2, instructions)).not.toContain("\n\n");
+    expect(text).toContain("HELD WORK (blocked; this is not next):");
+    expect(text).not.toContain(lastHeld);
+  });
+
+  it.for(["claude", "codex"] as const)("delivers a short refocus on %s whole: the header, the standing text, then the trace and role", async (harness, { onTestFinished }) => {
+    const f = fixture(onTestFinished);
+    const text = context(await refocus(f, "UserPromptSubmit", { OPENRIG_REFOCUS_NOW: "1", OPENRIG_REFOCUS_CONTENT_FILE: standing(f, "SHORT STANDING") }, { harness }));
+    expect(text).toBe(`${ON_DEMAND}\n\nSHORT STANDING\n\nTRACE OK\n\nRole file: no-record`);
+    expect(stateOf(f).contextOutput).toMatchObject({ status: "full" });
+    expect(savedFiles(f)).toEqual([]);
   });
 
   it("leaves a refocus within the bound exactly as it was and saves nothing", async ({ onTestFinished }) => {
     const f = fixture(onTestFinished);
     await refocus(f, "PostCompact");
     const text = context(await refocus(f, "UserPromptSubmit", { OPENRIG_REFOCUS_CONTENT_FILE: standing(f, "SHORT STANDING") }));
-    expect(text.startsWith("REFOCUS (just compacted")).toBe(true);
-    expect(text.endsWith("SHORT STANDING")).toBe(true);
+    // Every part whole and in order: the header, the work context's block, the standing text, then the trace and role.
+    expect(text).toMatch(/^REFOCUS \(just compacted — your picture is lossy\)\. [^\n]+\n\nPOST-COMPACTION CONTEXT: [^\n]+(?:\n[^\n]+)*\n\nSHORT STANDING\n\nTRACE OK\n\nRole file: no-record$/);
     expect(stateOf(f).contextOutput).toEqual({
       status: "full", limitFieldBytes: FIELD, originalChars: text.length, originalFieldBytes: fieldBytes(text),
       outputChars: text.length, outputFieldBytes: fieldBytes(text), omittedChars: 0,
@@ -325,10 +386,10 @@ describe("refocus on Claude stays within the hook field", () => {
     const text = context(await refocus(f, "UserPromptSubmit", { OPENRIG_REFOCUS_CONTENT_FILE: content }, { harness: "codex" }));
     expect(Buffer.byteLength(text)).toBeLessThanOrEqual(2_500 * 4);
     expect(text.startsWith("REFOCUS (just compacted")).toBe(true);
-    expect(text).toMatch(/\n\n\[REFOCUS SHORTENED: omitted \d+ trailing UTF-8 bytes from the assembled trace, role and standing instructions\. Full text saved to: \S+\.context\.txt\]$/);
+    expect(text).toMatch(/\n\n\[REFOCUS SHORTENED: omitted \d+ trailing UTF-8 bytes from the assembled standing instructions, trace and role\. Full text saved to: \S+\.context\.txt\]$/);
     const output = stateOf(f).contextOutput;
     expect(Object.keys(output).sort()).toEqual(["fullPath", "limitTokens", "omittedBytes", "originalBytes", "outputBytes", "prefixBytes", "status"]);
-    expect(readFileSync(output.fullPath, "utf8").endsWith("STANDING END")).toBe(true);
+    expect(readFileSync(output.fullPath, "utf8").endsWith("STANDING END\n\nTRACE OK\n\nRole file: no-record")).toBe(true);
   });
 });
 
