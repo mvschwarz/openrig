@@ -1021,8 +1021,34 @@ It drives the maintained OpenShell reference; see the [OpenShell example](../ref
 |---|---|---|
 | `rig usage` | — | — |
 | `rig usage top` | — | `--window <duration>`<br>`--top <n>`<br>`--json` |
+| `rig usage compare` | — | `--window <duration>`<br>`--seat <session>`<br>`--json` |
 | `rig usage cost` | — | `--seat <session>`<br>`--json` |
 | `rig usage series` | — | `--seat <session>`<br>`--lane <lane>`<br>`--since <iso>`<br>`--until <iso>`<br>`--limit <n>`<br>`--json` |
+
+`rig usage compare --window 90m` compares the last 90 minutes with the 90 minutes immediately before
+them. The default is one hour per window. Each window includes its start and excludes its end.
+The report lists seats with context samples in either window. It sums observed input and output
+counter growth between samples within the same counter history and window. The sample and pair
+counts show how much evidence was available. Reset transitions are counted and excluded from
+the token sums. Gaps at window edges and across resets leave some activity unmeasured.
+
+If a window has no comparable pair, its token total and the seat's change are unknown
+(`null` with `--json`). This includes seats first observed in the current window. An observed
+zero in the previous window still allows an absolute change, with the percentage left undefined.
+For windows with more than 20,000 context samples in total, shorten `--window` or use `--seat`.
+
+Rig summaries include each sampled seat's contribution, observed token subtotals, reset counts,
+and the number of members with comparable readings in each window. The rig change is unknown
+if any included member lacks readings for either window. Members are ranked by observed tokens
+in the current window. Each share uses its window's observed rig subtotal and is unknown when
+the member lacks readings or the subtotal is zero. With `--seat`, the rig summary covers
+only the selected seat session. Seats with no samples in either window are outside the report.
+
+Attribution uses the recorded node ID and its current rig in the daemon registry for both windows.
+A move therefore attributes both windows to the node's current rig. Usage samples do not store
+historical membership. Rig IDs distinguish rigs that share a display name. Samples from removed
+or unresolved nodes stay in the seat report as unassigned, outside rig totals. When the daemon
+does not supply membership, JSON reports `attribution: "unavailable"` and the seat report still works.
 
 ### telemetry
 

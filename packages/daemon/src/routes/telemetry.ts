@@ -56,6 +56,7 @@ export function telemetryRoutes(deps: TelemetryRouteDeps): Hono {
       sinceIso,
       untilIso,
       limit,
+      includeRig: c.req.query("include_rig") === "true",
     });
     // An unrecognised bound is compared as text against captured_at, as before; say so.
     const advisories = [timeBoundAdvisory("since", sinceIso, "captured_at"), timeBoundAdvisory("until", untilIso, "captured_at")]

@@ -24,6 +24,7 @@ export interface UsageSeriesQuery {
   sinceIso?: string;
   untilIso?: string;
   limit?: number;
+  includeRig?: boolean;
 }
 
 export interface UsageSeriesRow {
@@ -43,6 +44,8 @@ export interface UsageSeriesRow {
   /** Present once the cost columns exist: the sample's native session and Claude's cost estimate for it (history). */
   nativeSessionId?: string | null;
   clientCostEstimateUsd?: number | null;
+  /** Current registry membership, when requested. No capture-time membership is stored. */
+  currentRig?: { id: string; name: string } | null;
 }
 
 /** Captures are stored at millisecond precision in UTC. Keep the indexed column
@@ -82,10 +85,12 @@ function readUsageSeries(db: Database, q: UsageSeriesQuery, complete: boolean): 
   const withCost = hasClientCostColumns(db);
   const rows = db
     .prepare(
-      `SELECT id, lane, seat_session, node_id, source, sampled_at, captured_at,
+      `SELECT usage_samples.id AS id, lane, seat_session, usage_samples.node_id, source, sampled_at, captured_at,
               total_input_tokens, total_output_tokens, used_percentage,
               window, window_used_percent, resets_at${withCost ? ", native_session_id, client_cost_estimate_usd" : ""}
+              ${q.includeRig ? ", rigs.id AS current_rig_id, rigs.name AS current_rig_name" : ""}
          FROM usage_samples
+        ${q.includeRig ? "LEFT JOIN nodes ON nodes.id = usage_samples.node_id LEFT JOIN rigs ON rigs.id = nodes.rig_id" : ""}
         ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
         ORDER BY captured_at ASC, id ASC
         ${complete ? "" : "LIMIT ?"}`,
@@ -107,6 +112,8 @@ function readUsageSeries(db: Database, q: UsageSeriesQuery, complete: boolean): 
     resetsAt: (r.resets_at as string | null) ?? null,
     ...(withCost ? { nativeSessionId: (r.native_session_id as string | null) ?? null,
       clientCostEstimateUsd: (r.client_cost_estimate_usd as number | null) ?? null } : {}),
+    ...(q.includeRig ? { currentRig: r.current_rig_id === null ? null
+      : { id: r.current_rig_id as string, name: r.current_rig_name as string } } : {}),
   }));
 }
 

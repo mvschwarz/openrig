@@ -6,6 +6,8 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import BetterSqlite3, { type Database } from "better-sqlite3";
 import { usageSamplesSchema } from "../src/db/migrations/062_usage_samples.js";
+import { coreSchema } from "../src/db/migrations/001_core_schema.js";
+import { telemetryRoutes } from "../src/routes/telemetry.js";
 import { UsageSamplesStore } from "../src/domain/usage-samples-store.js";
 import { queryUsageSeries, computeTopBurn } from "../src/domain/usage-series.js";
 
@@ -91,6 +93,32 @@ describe("queryUsageSeries — raw rows, time-bounded, per-seat", () => {
     const rows = queryUsageSeries(db, { seatSession: "a@r", sinceIso: "2026-08-07T10:00:00.000Z" });
     expect(rows.length).toBe(1);
     expect(rows[0]!.totalInputTokens).toBe(2000);
+  });
+
+  it("opts into current rig membership by node ID through the series route", async () => {
+    db.exec(coreSchema.sql);
+    db.exec(`INSERT INTO rigs (id, name) VALUES ('r1', 'workers'), ('r2', 'workers');
+      INSERT INTO nodes (id, rig_id, logical_id) VALUES ('n-a', 'r1', 'worker'), ('n-b', 'r2', 'worker');`);
+    const times = ["2026-08-07T10:00:00.000Z", "2026-08-07T11:00:00.000Z", NOW];
+    for (const [i, nodeId] of ["n-a", "n-b", "n-removed"].entries()) {
+      const at = times[i]!;
+      store.appendContextSample({ nodeId, seatSession: "worker", source: "fixture", sampledAt: at,
+        totalInputTokens: 10, totalOutputTokens: 0, usedPercentage: 0 }, at);
+    }
+    const app = telemetryRoutes({ db: () => db });
+    const plain = await app.request("/usage/series?lane=context");
+    expect((await plain.json()).rows.every((row: object) => !("currentRig" in row))).toBe(true);
+    const query = "/usage/series?lane=context&seat=worker&since=2026-08-07T10:00:00.000Z&include_rig=true&limit=3";
+    const attributed = await app.request(query);
+    expect(attributed.status).toBe(200);
+    expect((await attributed.json()).rows).toMatchObject([
+      { nodeId: "n-a", currentRig: { id: "r1", name: "workers" } },
+      { nodeId: "n-b", currentRig: { id: "r2", name: "workers" } },
+      { nodeId: "n-removed", currentRig: null },
+    ]);
+    db.exec("UPDATE nodes SET rig_id = 'r2', logical_id = 'moved' WHERE id = 'n-a'");
+    const moved = await app.request(query);
+    expect((await moved.json()).rows[0].currentRig.id).toBe("r2");
   });
 });
 
