@@ -80,9 +80,11 @@ describe("direct endpoint attribution", () => {
     await c.get("/api/routing-dependencies", {suppressOriginWarning:true});
     expect(console.error).not.toHaveBeenCalled();
     expect(requests.at(-1)?.headers).toMatchObject({"X-OpenRig-Session":"rig-admin@ops","X-OpenRig-Origin-Unknown":"true"});
-    await c.post("/write",{}); await c.post("/again",{});
+    await c.post("/write",{});
     expect(console.error).toHaveBeenCalledTimes(1);
     expect(console.error).toHaveBeenCalledWith(expect.stringContaining("Origin instance unknown"));
+    await c.post("/again",{});
+    expect(console.error).toHaveBeenCalledTimes(1);
   });
   it("without suppressOriginWarning an ordinary GET still warns, once", async () => {
     const {factory}=client("parent-origin"); const c=factory("http://parent:7433");
