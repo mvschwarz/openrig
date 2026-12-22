@@ -216,6 +216,10 @@ interface DaemonRequestOptions {
   timeoutMs?: number;
   /** Suppress only this request's retry/give-up lines on stderr; retries, deadlines and errors are unchanged. */
   suppressRetryLog?: boolean;
+  /** Skip the one-time "Origin instance unknown" stderr line for this request only, and leave it pending for the next
+   *  request that doesn't set this. The provenance headers are sent as before. For an advisory read whose answer may be
+   *  discarded, so a discarded answer prints nothing; an actual operation's request keeps the line. */
+  suppressOriginWarning?: boolean;
   /** Caller cancellation applies to the request and its finite response body. */
   signal?: AbortSignal;
   /** Per-call header overrides (e.g., `Authorization: Bearer ...`). */
@@ -669,7 +673,7 @@ export class DaemonClient {
         const attemptMs = remaining();
         let receivedHeaders = false;
         try {
-          return await this.fetchAttempt(fetchImpl, url, request, {
+          return await this.fetchAttempt(fetchImpl, url, request, options?.suppressOriginWarning === true, {
             timeoutMs: attemptMs,
             // The attempt gets whatever is left of the call's deadline, so its timer ends when the deadline does. Either
             // timer firing first, the person reads the deadline they asked for, not what was left when the attempt began.
@@ -720,7 +724,7 @@ export class DaemonClient {
     }
   }
 
-  private async fetchAttempt(fetchImpl: typeof fetch, url: string, init: RequestInit, options: Parameters<typeof fetchWithTimeout>[3]): Promise<Response> {
+  private async fetchAttempt(fetchImpl: typeof fetch, url: string, init: RequestInit, quietOrigin: boolean, options: Parameters<typeof fetchWithTimeout>[3]): Promise<Response> {
     let responseStatus: number | undefined;
     try {
       const response = await fetchWithTimeout(
@@ -736,7 +740,8 @@ export class DaemonClient {
         },
       );
       init.signal?.throwIfAborted();
-      if (response.ok && this.originUnknown) {
+      // A request that asked to be quiet neither prints the line nor uses it up: the next ordinary request still says it.
+      if (response.ok && this.originUnknown && !quietOrigin) {
         console.error("Origin instance unknown: local durable identity is unavailable; delivery continues with origin-unknown provenance.");
         this.originUnknown = false;
       }

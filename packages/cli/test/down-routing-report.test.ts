@@ -324,6 +324,74 @@ describe("rig down's routing report never changes the stop", () => {
     }
   });
 
+  // #5129 CodeRabbit F2: with the sender's origin unknown, each client prints "Origin instance unknown" on its first successful
+  // request. The advisory report GET gets its own client over --host, so a 200 answer that is then discarded (partial, wrong
+  // rig, not a report) must not add that line; the actual operations keep theirs, as they do with the report turned off.
+  it("over --host with an unknown origin: a discarded report adds no stderr line, and the stop's own warnings stay", async () => {
+    const { serve } = await import("@hono/node-server");
+    const { Hono } = await import("hono");
+    let remoteMode: "partial" | "wrong-rig" | "malformed" | "report" = "partial";
+    const app = new Hono();
+    app.get("/api/ps", c => c.json([{ rigId: "remote-rig-id", name: "remote-rig" }]));
+    app.get("/api/routing-dependencies", c => remoteMode === "partial" ? c.json({ ...REPORT, rigId: "remote-rig-id", unavailable: ["open rows"] })
+      : remoteMode === "wrong-rig" ? c.json({ ...REPORT, rigId: "some-other-rig" })
+      : remoteMode === "malformed" ? c.json({ scope: "rig", findings: "not a list", unavailable: [] })
+      : c.json({ ...REPORT, rigId: "remote-rig-id" }));
+    app.post("/api/down", c => c.json({ rigId: "remote-rig-id", sessionsKilled: 1, snapshotId: null, deleted: false, deleteBlocked: false, alreadyStopped: false, errors: [] }));
+    const remote = serve({ fetch: app.fetch, hostname: "127.0.0.1", port: 0 });
+    if (!remote.listening) await new Promise<void>(resolve => remote.once("listening", resolve));
+    const url = `http://127.0.0.1:${(remote.address() as { port: number }).port}`;
+    // A seat identity without an origin, and no durable origin on this machine: the origin is unknown.
+    const home = mkdtempSync(join(tmpdir(), "openrig-down-origin-"));
+    vi.stubEnv("OPENRIG_HOME", home); vi.stubEnv("OPENRIG_DB", join(home, "absent.sqlite")); vi.stubEnv("RIGGED_DB", "");
+    vi.stubEnv("OPENRIG_URL", ""); vi.stubEnv("RIGGED_URL", ""); vi.stubEnv("OPENRIG_SESSION_NAME", "rig-admin@ops");
+    const runRemote = async (disabled = false) => {
+      const stdout: string[] = [];
+      const stderr: string[] = [];
+      const log = vi.spyOn(console, "log").mockImplementation((...a) => { stdout.push(a.join(" ")); });
+      const err = vi.spyOn(console, "error").mockImplementation((...a) => { stderr.push(a.join(" ")); });
+      const origExit = process.exitCode;
+      process.exitCode = undefined;
+      try {
+        const program = new Command();
+        program.exitOverride();
+        program.addCommand(downCommand({
+          lifecycleDeps: { readFile: () => null } as never, clientFactory: (u: string) => new DaemonClient(u),
+          hostRegistryLoader: () => ({ ok: true, registry: { hosts: [{ id: "h1", transport: "http", url }] } }),
+          ...(disabled ? { routingReport: false } : {}),
+        } as never));
+        await program.parseAsync(["down", "remote-rig", "--host", "h1"], { from: "user" });
+        return { stdout, stderr, exitCode: process.exitCode };
+      } finally {
+        process.exitCode = origExit;
+        log.mockRestore();
+        err.mockRestore();
+      }
+    };
+    try {
+      const baseline = await runRemote(true);
+      // The actual operations (rig lookup, teardown) still say the origin is unknown, as before.
+      expect(baseline.stderr.filter((line) => line.includes("Origin instance unknown")).length).toBeGreaterThan(0);
+      for (const mode of ["partial", "wrong-rig", "malformed"] as const) {
+        remoteMode = mode;
+        const result = await runRemote();
+        expect(result.stdout, mode).toEqual(baseline.stdout);
+        expect(result.stderr, mode).toEqual(baseline.stderr);
+        expect(result.exitCode, mode).toBe(baseline.exitCode);
+      }
+      // A shown report still adds only its own text: the warnings are the baseline's, none extra.
+      remoteMode = "report";
+      const shown = await runRemote();
+      expect(shown.stderr.filter((line) => line.includes("Origin instance unknown")))
+        .toEqual(baseline.stderr.filter((line) => line.includes("Origin instance unknown")));
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(home, { recursive: true, force: true });
+      (remote as unknown as http.Server).closeAllConnections();
+      await new Promise<void>(resolve => remote.close(() => resolve()));
+    }
+  });
+
   it("--json reads no report and prints exactly what it did before", async () => {
     const baseline = await run(["--json"]);
     mode = "report";

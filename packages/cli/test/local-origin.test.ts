@@ -74,6 +74,21 @@ describe("direct endpoint attribution", () => {
     expect(requests.at(-1)?.headers).toMatchObject({"X-OpenRig-Session":"rig-admin@ops","X-OpenRig-Origin-Unknown":"true"});
     expect(console.error).toHaveBeenCalledWith(expect.stringContaining("Origin instance unknown"));
   });
+  // #5129 CodeRabbit F2: an advisory read whose answer may be discarded prints nothing, and does not use up the warning.
+  it("suppressOriginWarning: the advisory request is silent but still carries the marker; the next ordinary request warns once", async () => {
+    const {factory,requests}=client("parent-origin"); const c=factory("http://parent:7433");
+    await c.get("/api/routing-dependencies", {suppressOriginWarning:true});
+    expect(console.error).not.toHaveBeenCalled();
+    expect(requests.at(-1)?.headers).toMatchObject({"X-OpenRig-Session":"rig-admin@ops","X-OpenRig-Origin-Unknown":"true"});
+    await c.post("/write",{}); await c.post("/again",{});
+    expect(console.error).toHaveBeenCalledTimes(1);
+    expect(console.error).toHaveBeenCalledWith(expect.stringContaining("Origin instance unknown"));
+  });
+  it("without suppressOriginWarning an ordinary GET still warns, once", async () => {
+    const {factory}=client("parent-origin"); const c=factory("http://parent:7433");
+    await c.get("/api/routing-dependencies"); await c.get("/api/routing-dependencies");
+    expect(console.error).toHaveBeenCalledTimes(1);
+  });
   it("ordinary default local requests do not need an origin read/probe", async () => {
     vi.stubEnv("OPENRIG_URL",""); const {factory,requests}=client(); await factory("http://localhost:7433").post("/write",{});
     expect(requests).toHaveLength(1); expect(requests[0]?.headers).toMatchObject({"X-OpenRig-Session":"rig-admin@ops"});

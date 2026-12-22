@@ -210,7 +210,7 @@ the command warns and exits without stopping; re-run with --yes to confirm expli
           if (deps.routingReport !== false) await showRoutingBeforeDown(rigIdResult.rigId, async () => {
             const query = new URLSearchParams({ rigId: rigIdResult.rigId, ...(opts.delete ? { delete: "1" } : {}) });
             const report = await runRemoteHttpOp(opts.host!, "GET", `/api/routing-dependencies?${query}`, undefined, deps,
-              { timeoutMs: deps.routingReportTimeoutMs ?? ROUTING_REPORT_TIMEOUT_MS, suppressRetryLog: true, maxResponseBytes: ROUTING_REPORT_MAX_BYTES });
+              { timeoutMs: deps.routingReportTimeoutMs ?? ROUTING_REPORT_TIMEOUT_MS, suppressRetryLog: true, suppressOriginWarning: true, maxResponseBytes: ROUTING_REPORT_MAX_BYTES });
             // A JSON 404 reads "HTTP 404"; an older daemon's plain-text 404 reads "... unreadable response (HTTP 404).".
             if (!report.ok) {
               const why = report.error ?? "the remote host gave no reason";
@@ -294,7 +294,7 @@ the command warns and exits without stopping; re-run with --yes to confirm expli
         if (deps.routingReport !== false) await showRoutingBeforeDown(rigId, async () => {
           const query = new URLSearchParams({ rigId, ...(opts.delete ? { delete: "1" } : {}) });
           const report = await client.get<unknown>(`/api/routing-dependencies?${query}`,
-            { timeoutMs: deps.routingReportTimeoutMs ?? ROUTING_REPORT_TIMEOUT_MS, suppressRetryLog: true, maxResponseBytes: ROUTING_REPORT_MAX_BYTES })
+            { timeoutMs: deps.routingReportTimeoutMs ?? ROUTING_REPORT_TIMEOUT_MS, suppressRetryLog: true, suppressOriginWarning: true, maxResponseBytes: ROUTING_REPORT_MAX_BYTES })
             .catch((error: unknown) => { throw error instanceof DaemonResponseError && error.status === 404 ? new RoutingReportNotOffered() : error; });
           if (report.status !== 200) throw report.status === 404 ? new RoutingReportNotOffered() : new Error(`HTTP ${report.status}`);
           return report.data;
