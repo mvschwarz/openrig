@@ -94,6 +94,21 @@ function jsonBytesAtMost(value: unknown, depth = 0): number {
   return total;
 }
 
+/** `ranges` without the numbers in `taken`: each range kept, cut or split around them. */
+function withoutNumbers(ranges: Array<{ fromSeq: number; toSeq: number }>, taken: Array<{ fromSeq: number; toSeq: number }>): Array<{ fromSeq: number; toSeq: number }> {
+  let left = ranges.map((range) => ({ ...range }));
+  for (const cut of taken) {
+    left = left.flatMap((range) => {
+      if (cut.toSeq < range.fromSeq || cut.fromSeq > range.toSeq) return [range];
+      return [
+        ...(range.fromSeq < cut.fromSeq ? [{ fromSeq: range.fromSeq, toSeq: cut.fromSeq - 1 }] : []),
+        ...(cut.toSeq < range.toSeq ? [{ fromSeq: cut.toSeq + 1, toSeq: range.toSeq }] : []),
+      ];
+    });
+  }
+  return left;
+}
+
 export class RunEventReporter implements RunEventSink {
   private seq = 0;
   private buffer: RunEvent[] = [];
@@ -139,12 +154,14 @@ export class RunEventReporter implements RunEventSink {
   private kick(): void {
     if (!this.isReady || this.stopped || this.sending || this.retry) return;
     if (this.buffer.length === 0 && this.lost.length === 0) return;
-    this.sending = this.sendBatch().finally(() => { this.sending = null; });
+    // The next batch starts once this one is settled, so an event that arrived meanwhile goes out without waiting for
+    // another.
+    this.sending = this.sendBatch().finally(() => { this.sending = null; this.kick(); });
   }
 
   private async sendBatch(): Promise<void> {
     const events = this.buffer.slice(0, this.batchMax);
-    const lost = this.lost.slice();
+    const lost = this.lost.map((range) => ({ ...range })); // a copy: an overflow meanwhile extends this.lost, not what's sent
     let result: RunEventSendResult;
     try {
       result = await this.send({ qitemId: this.options.qitemId, events, ...(lost.length ? { lost } : {}) });
@@ -161,11 +178,11 @@ export class RunEventReporter implements RunEventSink {
       this.retry.unref?.();
       return;
     }
-    // Taken: drop exactly what was sent (more may have arrived, or been dropped, meanwhile).
+    // Taken: drop exactly what was sent (more may have arrived, or been dropped, meanwhile). An event dropped from the
+    // buffer while it was being sent was taken, so it's no longer lost either.
     const sent = new Set(events.map((e) => e.seq));
     this.buffer = this.buffer.filter((e) => !sent.has(e.seq));
-    this.lost = this.lost.filter((range) => !lost.some((r) => r.fromSeq === range.fromSeq && r.toSeq === range.toSeq));
-    queueMicrotask(() => this.kick());
+    this.lost = withoutNumbers(this.lost, [...lost, ...events.map((e) => ({ fromSeq: e.seq, toSeq: e.seq }))]);
   }
 
   /** Sends what's left, waiting at most `closeWaitMs`; then stops. A run never hangs on its report. */

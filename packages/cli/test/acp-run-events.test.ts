@@ -34,6 +34,52 @@ function daemon(results: RunEventSendResult[] = ["ok"]) {
 const settle = () => new Promise((resolve) => setTimeout(resolve, 30));
 
 describe("the connector's run event reporter", () => {
+  it("sends an event that arrives during a send once that send is taken, without waiting for another event", async () => {
+    const batches: RunEventBatch[] = [];
+    let release!: () => void;
+    const first = new Promise<void>((resolve) => { release = resolve; });
+    const reporter = new RunEventReporter(async (batch) => {
+      batches.push(structuredClone(batch));
+      if (batches.length === 1) await first;
+      return "ok";
+    }, { qitemId: "qitem-task", retryMs: 5 });
+    reporter.ready();
+    reporter.emit("run.state", { state: "started" });
+    reporter.emit("session.update", { update: {} }); // arrives while event 1 is being sent
+    release();
+    await settle();
+    // Nothing else arrives and the run isn't closed: event 2 still goes out.
+    expect(batches.flatMap((b) => b.events.map((e) => e.seq))).toEqual([1, 2]);
+    await reporter.close();
+  });
+
+  it("keeps what overflowed during a send in its lost range: a taken send clears only what it carried", async () => {
+    const batches: RunEventBatch[] = [];
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let holding = false;
+    const reporter = new RunEventReporter(async (batch) => {
+      batches.push(structuredClone(batch));
+      if (holding) await held;
+      return "ok";
+    }, { qitemId: "qitem-task", retryMs: 5, maxBuffered: 2, batchMax: 1 });
+    // Before the run holds its row, 1 and 2 overflow: lost 1-2, buffer [3, 4].
+    for (let i = 0; i < 4; i += 1) reporter.emit("session.update", { update: {} });
+    holding = true;
+    reporter.ready(); // sends [3] with lost 1-2, and is held
+    reporter.emit("session.update", { update: {} }); // 5: drops 3, which is being sent
+    reporter.emit("session.update", { update: {} }); // 6: drops 4, which never was
+    holding = false;
+    release();
+    await reporter.close();
+    expect(batches[0]!.events.map((e) => e.seq)).toEqual([3]);
+    expect(batches[0]!.lost).toEqual([{ fromSeq: 1, toSeq: 2 }]);
+    const later = batches.slice(1);
+    // 4 is reported lost; 3, which the daemon took, never is; and every number is either sent or reported.
+    expect(later.flatMap((b) => b.lost ?? [])).toEqual([{ fromSeq: 4, toSeq: 4 }]);
+    expect(later.flatMap((b) => b.events.map((e) => e.seq))).toEqual([5, 6]);
+  });
+
   it("numbers events from 1 and sends nothing until the run holds its row, then sends them in order", async () => {
     const d = daemon();
     const reporter = new RunEventReporter(d.send, { qitemId: "qitem-task", retryMs: 5 });
@@ -183,7 +229,9 @@ describe("the connector reports what it does", () => {
     const cancelRequested = new Promise<void>((resolve) => { cancel = resolve; });
     const e = sink();
     const running = runAcpAssignment(q.queue, run({ events: e.s, cancelRequested }));
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    // Cancel once the permission is asked, however long the agent takes to get there.
+    const deadline = Date.now() + 10_000;
+    while (!e.events.some((x) => x.type === "permission.requested") && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
     cancel();
     await running;
     const answered = e.events.filter((x) => x.type === "permission.answered");
