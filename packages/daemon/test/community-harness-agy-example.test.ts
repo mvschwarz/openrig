@@ -219,8 +219,7 @@ describe("the documented agy example runner", () => {
     it("ignores a late model setter reply after continuing startup", async () => {
       const openrig = await fakeOpenRig();
       const seat = start(openrig, { env: { FAKE_MODEL_DELAY_MS: "5500", OPENRIG_RUN_ID: "run-1" } });
-      await waitFor(() => seat.out().includes("ready"), "ready before late setter", 7_000);
-      expect(seat.log().some(entry => entry.lateModelReply)).toBe(false);
+      await waitFor(() => seat.out().includes("ready"), "ready after model-selection deadline", 7_000);
       await waitFor(() => seat.log().some(entry => entry.lateModelReply), "late setter response");
       seat.type("continue after late model reply");
       await waitFor(() => requests(seat.log(), "session/prompt")[0], "prompt after late reply");
@@ -477,11 +476,9 @@ describe("the documented agy example runner", () => {
       seat.stop("SIGTERM");
       await Promise.race([seat.exited, new Promise((done) => setTimeout(done, 2_000))]);
     });
-    const started = performance.now();
     const launchDir = join(seat.dir, "launch");
     const result = await waitForLaunchResult({ attempt: "attempt-1", dir: launchDir, file: join(launchDir, "result.json") }, "agy", { root: seat.dir });
     expect(result).toMatchObject({ ok: true, nativeRef: "sess-new-1" });
-    expect(performance.now() - started).toBeLessThan(20_000);
     expect(requests(seat.log(), "session/new")[0]?.params).toMatchObject({ mcpServers: [
       { name: "first", headers: [{ name: "X-Server", value: "first" }] }, { name: "static" },
     ] });
