@@ -248,6 +248,28 @@ describe("exec run events: retention by age", () => {
   });
 });
 
+describe("exec run events: a run erased before it ended", () => {
+  for (const action of ["scrub", "delete"] as const) {
+    it(`keeps only its run id once its row is erased (${action}), is removed after the window, and stays refused`, async () => {
+      const f = fixture(); await f.claimed("qitem-a");
+      await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started")] });
+      await eraseQueue(f.db, { scope: { kind: "ids", entries: [{ qitemId: "qitem-a", action }] }, apply: true, nowIso: NOW });
+      // Nothing naming the seat or the claim is left on the marker.
+      expect(f.db.prepare("SELECT session, claimed_at, ended_at, erased_at FROM exec_runs WHERE run_id = 'run-a'").get())
+        .toEqual({ session: "", claimed_at: null, ended_at: null, erased_at: NOW });
+      // It never ended, but erased: it goes once the window has passed since the erasure.
+      const later = new Date(Date.parse(NOW) + 400 * 86_400_000).toISOString();
+      expect((await runQueueRetentionSweep(f.db, { nowIso: later, execRunEventsRetentionDays: 30 })).execRunsDeleted).toBe(1);
+      expect(f.db.prepare("SELECT COUNT(*) AS n FROM exec_runs").get()).toEqual({ n: 0 });
+      // A late batch from the old connector is still refused, and nothing is kept.
+      const late = await f.post("run-a", { qitemId: "qitem-a", events: [update(2)] });
+      expect(late.status).toBe(action === "scrub" ? 409 : 404);
+      expect(await late.json()).toMatchObject({ code: action === "scrub" ? "run_erased" : "row_not_found" });
+      expect(f.db.prepare("SELECT COUNT(*) AS n FROM exec_runs").get()).toEqual({ n: 0 });
+    });
+  }
+});
+
 describe("exec run events: retention past any date", () => {
   it("a retention longer than dates reach keeps every run, and the sweep goes on to its later passes", async () => {
     const f = fixture(); await f.claimed("qitem-a");

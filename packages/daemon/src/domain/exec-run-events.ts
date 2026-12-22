@@ -371,7 +371,9 @@ export function eraseExecRunEvents(db: Database.Database, qitemIds: string[], er
   for (const run of runs) {
     db.prepare("DELETE FROM exec_run_events WHERE run_id = ?").run(run.run_id);
     db.prepare("DELETE FROM exec_run_gaps WHERE run_id = ?").run(run.run_id);
-    db.prepare("UPDATE exec_runs SET erased_at = ? WHERE run_id = ?").run(erasedAt, run.run_id);
+    // What's left is the marker that refuses the run's late batches: its id and its row's id, as erasure keeps ids.
+    // The seat and the claim's time go with the row.
+    db.prepare("UPDATE exec_runs SET erased_at = ?, session = '', claimed_at = NULL WHERE run_id = ?").run(erasedAt, run.run_id);
   }
   db.prepare(`UPDATE exec_run_events SET data_json = json_remove(data_json, '$.toolCall', '$.options')
     WHERE permission_qitem_id IN (SELECT value FROM json_each(?))`).run(ids);
@@ -386,8 +388,8 @@ export function eraseExecRunEvents(db: Database.Database, qitemIds: string[], er
 }
 
 /** The daily sweep's pass (`retention.exec_run_events_days`): removes each run, its events and gaps, `days` after it
- *  ended (its `run.outcome`, the connector's or the daemon's). A run that hasn't ended is kept: its row still holds the
- *  claim it began under, and the daemon ends it once that changes. 0 keeps them. Returns runs removed, `limit` at most
+ *  ended (its `run.outcome`, the connector's or the daemon's) or after its row was erased. A run that hasn't ended is
+ *  otherwise kept: its row still holds the claim it began under, and the daemon ends it once that changes. 0 keeps them. Returns runs removed, `limit` at most
  *  per call. */
 export function pruneExecRunEvents(db: Database.Database, nowIso: string, days: number, limit = 500): number {
   if (!(days > 0)) return 0;
@@ -396,8 +398,10 @@ export function pruneExecRunEvents(db: Database.Database, nowIso: string, days: 
   const cutoffMs = Date.parse(nowIso) - days * 86_400_000;
   if (!Number.isFinite(new Date(cutoffMs).getTime())) return 0;
   const cutoff = new Date(cutoffMs).toISOString();
-  const runs = db.prepare(`SELECT r.run_id FROM exec_runs r WHERE r.ended_at IS NOT NULL AND r.ended_at < ? LIMIT ?`)
-    .all(cutoff, limit) as Array<{ run_id: string }>;
+  // An erased run, ended or not, goes the same window after its erasure: its row's erasure refuses its late batches.
+  const runs = db.prepare(`SELECT r.run_id FROM exec_runs r
+    WHERE (r.ended_at IS NOT NULL AND r.ended_at < @cutoff) OR (r.erased_at IS NOT NULL AND r.erased_at < @cutoff) LIMIT @limit`)
+    .all({ cutoff, limit }) as Array<{ run_id: string }>;
   if (runs.length === 0) return 0;
   const ids = JSON.stringify(runs.map((r) => r.run_id));
   db.transaction(() => {
