@@ -251,6 +251,21 @@ describe("withRecoveryIndex: one recovery index per listing", () => {
       expect(lookup.run(() => findQueueRecovery(db, "qitem-w1"))).toEqual(findQueueRecovery(db, "qitem-w1"));
     });
 
+    it("a write that a lent lookup sees leaves find()'s snapshot as it was until invalidate(), with no rebuild", () => {
+      setupRows();
+      const lookup = createRecoveryLookup(db);
+      expect(lookup.find("qitem-w1")).toEqual({ qitemId: "rec-w1", state: "in-progress" });
+      row("rec-w1-new", "pending", JSON.stringify([recoveryTag("qitem-w1")]), "2026-10-09T12:00:00.000Z");
+      // The lookup run() lends it to sees the write, and reads the row itself.
+      expect(lookup.run(() => findQueueRecovery(db, "qitem-w1"))).toEqual({ qitemId: "rec-w1-new", state: "pending" });
+      // find() is a snapshot from its first lookup until invalidate(): no rebuild, and the row it was built with.
+      let snapshot: unknown;
+      expect(indexBuilds(() => { snapshot = lookup.find("qitem-w1"); })).toBe(0);
+      expect(snapshot).toEqual({ qitemId: "rec-w1", state: "in-progress" });
+      lookup.invalidate();
+      expect(lookup.find("qitem-w1")).toEqual({ qitemId: "rec-w1-new", state: "pending" });
+    });
+
     it("with no write, the listing keeps one index for every row", () => {
       setupRows();
       repo.attachActivityReader(() => null);

@@ -132,8 +132,7 @@ export function findQueueRecovery(db: Database.Database, qitemId: string, exclud
       indexed = true;
     } else {
       // Written since the index was read, or the counters can't be read: it may be out of date, so this span reads each
-      // row itself from now on.
-      scope.byTag = null;
+      // row itself from now on. The index stays: a held lookup's find() keeps its snapshot until invalidate() clears both.
       scope.stale = true;
     }
   }
