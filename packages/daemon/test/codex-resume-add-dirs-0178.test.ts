@@ -2751,6 +2751,43 @@ describe("mvschwarz/openrig#5016: what Codex 0.178 and later restore, read the w
     expect(warn(nodePath.join(shared, "child"), [shared])).toBeUndefined();
   });
 
+  /** A working folder whose .git file points into a second kept root, shared (#4925 review, round 3). */
+  const crossRootGitdir = () => {
+    const project = nodePath.join(tmpDir, "project");
+    const shared = nodePath.join(tmpDir, "shared");
+    const sharedMetadata = nodePath.join(shared, "repo-metadata");
+    for (const dir of [project, sharedMetadata]) fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(nodePath.join(project, ".git"), `gitdir: ${sharedMetadata}\n`);
+    const warn = (folder: string, replacedBy: string[]) => codexOmittedRootsWarning({ codexVersion: "0.179.0", threadId: "t-cross",
+      cwd: project, expectedRoots: [], saved: { state: "explicit", source: "settings", cwd: project, roots: [project, folder] }, replacedBy });
+    const named = (folder: string) => `so the resumed seat can't write in ${folder}. To keep them`;
+    return { project, shared, sharedMetadata, elsewhere: nodePath.join(tmpDir, "elsewhere"), warn, named };
+  };
+
+  it("follows Codex for a gitdir under another kept root: that folder is named unless it's listed itself", () => {
+    // Red before this change: a gitdir under a different kept root was counted as covered by that root. Codex collects every
+    // kept root's gitdir and carves it out of each broader root (codex-rs protocol/src/permissions.rs :1824-1875 and
+    // :1994-2052, at rust-v0.179.0).
+    const { shared, sharedMetadata, warn, named } = crossRootGitdir();
+    expect(warn(sharedMetadata, [shared])).toContain(named(sharedMetadata));
+    expect(warn(sharedMetadata, [shared, sharedMetadata])).toBeUndefined();
+    expect(warn(nodePath.join(shared, "child"), [shared])).toBeUndefined();
+  });
+
+  it("follows Codex for a .git file it can't read: no gitdir, and the root still covers its ordinary folders", () => {
+    // Red before this change: a .git file that couldn't be read made its root cover nothing, so an ordinary subfolder was
+    // called unwritable. Codex reads that error as naming no gitdir (permissions.rs :3096-3106, :3147-3148, :2812-2818).
+    const { project, shared, sharedMetadata, elsewhere, warn, named } = crossRootGitdir();
+    const realRead = fs.readFileSync;
+    vi.spyOn(fs, "readFileSync").mockImplementation(((...args: Parameters<typeof fs.readFileSync>) => {
+      if (nodePath.basename(String(args[0])) === ".git") throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+      return realRead(...args);
+    }) as typeof fs.readFileSync);
+    expect(warn(nodePath.join(project, "src"), [elsewhere])).toBeUndefined();
+    expect(warn(nodePath.join(project, ".git"), [elsewhere])).toContain(named(nodePath.join(project, ".git")));
+    expect(warn(sharedMetadata, [shared])).toBeUndefined();
+  });
+
   it("warns a workspace-write resume whose saved folders leave out its working folder, and not a full-access or read-only one", async () => {
     // Red before this change: the saved list [a1] covered the seat's git folder, so the managed and the restore resume
     // named only its seat folder (a2), never the working folder, which Codex doesn't add back to a saved list.

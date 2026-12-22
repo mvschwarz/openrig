@@ -265,61 +265,62 @@ export function findMissingCodexRoots(expectedRoots: readonly string[], restored
   return uniqueExpected.filter((root) => !restoredSet.has(canonicalRoot(root)));
 }
 
-/** What is at `path`, or "unknown" when the filesystem can't say. */
-function pathKind(path: string): "dir" | "file" | "none" | "unknown" {
+/** What is at `path`, read the way Codex's Rust `is_dir`, `is_file` and `exists` read it: a path whose metadata can't be
+ *  read counts as absent. Codex runs as the same user, so it sees the same. */
+function pathKind(path: string): "dir" | "file" | "other" | "none" {
   try {
     const stat = fs.statSync(path);
-    return stat.isDirectory() ? "dir" : stat.isFile() ? "file" : "none";
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    return code === "ENOENT" || code === "ENOTDIR" ? "none" : "unknown";
+    return stat.isDirectory() ? "dir" : stat.isFile() ? "file" : "other";
+  } catch {
+    return "none";
   }
+}
+
+/** The existing folder a root's `.git` file names with `gitdir: <path>` (relative to the root), read as Codex 0.179.0 reads
+ *  it (codex-rs protocol/src/permissions.rs read_gitdir_pointer and resolve_gitdir_from_file :3096-3158): a `.git` file
+ *  that can't be read names none. */
+function codexGitdirTarget(root: string): string | undefined {
+  const dotGit = nodePath.join(root, ".git");
+  if (pathKind(dotGit) !== "file") return undefined;
+  let text: string;
+  try {
+    text = fs.readFileSync(dotGit, "utf8").trim();
+  } catch {
+    return undefined;
+  }
+  const colon = text.indexOf(":");
+  const gitdir = colon >= 0 && text.slice(0, colon).trim() === "gitdir" ? text.slice(colon + 1).trim() : "";
+  const target = gitdir ? nodePath.resolve(root, gitdir) : undefined;
+  return target && pathKind(target) !== "none" ? canonicalRoot(target) : undefined;
 }
 
 /**
- * The folders Codex 0.179.0 keeps read-only inside the writable root `base` (canonical), under its own conditions
- * (codex-rs protocol/src/permissions.rs default_read_only_subpaths_for_writable_root :2799-2842, gitdir pointer
- * :3091-3158): `.git`, the folder a `.git` file's `gitdir: <path>` names when it exists (relative to the root),
- * `.agents` and `.aws` when they're folders, and `.codex` when it's a folder or the root is the working folder.
- * `.git` counts here even when it isn't there. Null when the root's `.git` can't be read, so nothing in it is counted
- * as covered; any other unreadable entry counts as read-only.
+ * Whether `folder` is writable through one of these writable roots: inside one (canonical paths, whole path parts, so
+ * /a/bc isn't inside /a/b) and not in a folder Codex 0.179.0 keeps read-only there (codex-rs protocol/src/permissions.rs):
+ * - `.git`, here always, and `.agents` and `.aws` when they're folders, and `.codex` when it's a folder or the root is
+ *   the working folder (default_read_only_subpaths_for_writable_root :2799-2842);
+ * - the folder any root's `.git` file points to, inside every broader root, unless the list names it exactly (:1824-1875
+ *   collects them from every writable entry; :1994-2052 carves them out of broader roots).
  */
-function codexReadOnlyInside(base: string, isCwd: boolean): string[] | null {
-  const dotGit = nodePath.join(base, ".git");
-  const readOnly = [dotGit];
-  const git = pathKind(dotGit);
-  if (git === "unknown") return null;
-  if (git === "file") {
-    let text: string;
-    try {
-      text = fs.readFileSync(dotGit, "utf8").trim();
-    } catch {
-      return null;
-    }
-    const colon = text.indexOf(":");
-    const gitdir = colon >= 0 && text.slice(0, colon).trim() === "gitdir" ? text.slice(colon + 1).trim() : "";
-    const target = gitdir ? nodePath.resolve(base, gitdir) : undefined;
-    if (target && pathKind(target) !== "none") readOnly.push(target);
-  }
-  for (const name of [".agents", ".aws", ".codex"]) {
-    const path = nodePath.join(base, name);
-    if ((name === ".codex" && isCwd) || ["dir", "unknown"].includes(pathKind(path))) readOnly.push(path);
-  }
-  return readOnly.map(canonicalRoot);
-}
-
-/** Whether `folder` is writable through one of these writable roots: inside one (canonical paths, whole path parts, so
- *  /a/bc isn't inside /a/b) and not in a folder Codex keeps read-only there. */
 function codexRootsCover(roots: readonly string[], cwd: string): (folder: string) => boolean {
   const cwdKey = canonicalRoot(cwd);
-  const bases = [...new Set(roots.map(canonicalRoot))].map((base) => ({ base, readOnly: undefined as string[] | null | undefined }));
+  const bases = [...new Set(roots.map(canonicalRoot))];
+  const gitdirs = bases.map(codexGitdirTarget).filter((target): target is string => !!target && !bases.includes(target));
+  const readOnly = new Map<string, string[]>();
+  const readOnlyIn = (base: string): string[] => {
+    let paths = readOnly.get(base);
+    if (!paths) {
+      const named = [".git", ".agents", ".aws", ".codex"].filter((name) => name === ".git"
+        || (name === ".codex" && base === cwdKey) || pathKind(nodePath.join(base, name)) === "dir");
+      paths = [...named.map((name) => canonicalRoot(nodePath.join(base, name))),
+        ...gitdirs.filter((target) => isPathInsideRoot(target, base))];
+      readOnly.set(base, paths);
+    }
+    return paths;
+  };
   return (folder) => {
     const path = canonicalRoot(folder);
-    return bases.some((root) => {
-      if (!isPathInsideRoot(path, root.base)) return false;
-      if (root.readOnly === undefined) root.readOnly = codexReadOnlyInside(root.base, root.base === cwdKey);
-      return root.readOnly !== null && !root.readOnly.some((readOnly) => isPathInsideRoot(path, readOnly));
-    });
+    return bases.some((base) => isPathInsideRoot(path, base) && !readOnlyIn(base).some((inside) => isPathInsideRoot(path, inside)));
   };
 }
 
