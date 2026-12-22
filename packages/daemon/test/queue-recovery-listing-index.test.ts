@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
-import { RECOVERY_INDEX_SQL, findQueueRecovery, recoveryTag, withRecoveryIndex } from "../src/domain/queue-recovery.js";
+import { RECOVERY_INDEX_SQL, createRecoveryLookup, findQueueRecovery, recoveryTag, withRecoveryIndex } from "../src/domain/queue-recovery.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 import { RECOVERY_INDEX_MIN_ROWS } from "../src/domain/queue-wake-ladder.js";
 
@@ -193,6 +193,62 @@ describe("withRecoveryIndex: one recovery index per listing", () => {
           VALUES ('rec-w3-other', ?, ?, 'sender@r', 'worker@r', 'pending', ?, 'body')`).run(at, "2026-10-09T12:00:00.000Z", JSON.stringify([recoveryTag("qitem-w3")])));
         expect(recoveryOf(items, "qitem-w3")).toEqual({ qitemId: "rec-w3-other", state: "pending" });
       } finally { other.close(); rmSync(dir, { recursive: true, force: true }); }
+    });
+
+    // The counters can't always be read (a closing or failing connection): an index nobody can check is never trusted.
+    const failCounters = (from: () => boolean) => {
+      const prepare = db.prepare.bind(db);
+      const counts = { builds: 0, perRow: 0 };
+      const spy = vi.spyOn(db, "prepare").mockImplementation((sql: string) => {
+        if (sql.includes("pragma_data_version") && from()) throw new Error("counter read failed");
+        if (sql === RECOVERY_INDEX_SQL) counts.builds++;
+        if (sql.includes("json_each(tags) WHERE value = ?") && sql.includes("qitem_id DESC LIMIT 1")) counts.perRow++;
+        return prepare(sql);
+      });
+      return { counts, restore: () => spy.mockRestore() };
+    };
+
+    it("when the counters can't be read from the start, the listing builds no index and reads each row itself", () => {
+      setupRows();
+      repo.attachActivityReader(() => null);
+      const expected = Object.fromEntries(["qitem-w0", "qitem-w1", "qitem-w2", "qitem-w3", "qitem-w4"].map((id) => [id, findQueueRecovery(db, id)]));
+      const failing = failCounters(() => true);
+      let items: ReturnType<QueueRepository["listAttention"]> = [];
+      try { items = repo.listAttention({ limit: 100 }); } finally { failing.restore(); }
+      expect(failing.counts.builds).toBe(0);
+      expect(failing.counts.perRow).toBe(5);
+      for (const id of Object.keys(expected)) expect(recoveryOf(items, id)).toEqual(expected[id]);
+    });
+
+    it("when the counters stop being readable after the index was built, a write they would have shown still reads fresh", () => {
+      setupRows();
+      let broken = false;
+      const failing = failCounters(() => broken);
+      let items: ReturnType<QueueRepository["listAttention"]> = [];
+      let fired = false;
+      repo.attachActivityReader((session: string) => {
+        if (!fired && session === "human-w3@kernel") {
+          fired = true;
+          row("rec-w3-new", "pending", JSON.stringify([recoveryTag("qitem-w3")]), "2026-10-09T12:00:00.000Z");
+          broken = true;
+        }
+        return null;
+      });
+      try { items = repo.listAttention({ limit: 100 }); } finally { failing.restore(); }
+      expect(fired).toBe(true);
+      expect(failing.counts.builds).toBe(1);
+      expect(recoveryOf(items, "qitem-w3")).toEqual({ qitemId: "rec-w3-new", state: "pending" });
+      for (const id of ["qitem-w3", "qitem-w2", "qitem-w1", "qitem-w0"]) expect(recoveryOf(items, id)).toEqual(findQueueRecovery(db, id));
+    });
+
+    it("a held lookup's index, built by find(), is still shared by the lookups run() lends it to while nothing is written", () => {
+      setupRows();
+      const lookup = createRecoveryLookup(db);
+      expect(lookup.find("qitem-w0")).toEqual({ qitemId: "rec-w0", state: "in-progress" });
+      expect(recoveryLookups(() => lookup.run(() => findQueueRecovery(db, "qitem-w1")))).toBe(0);
+      lookup.invalidate();
+      row("rec-w1-new", "pending", JSON.stringify([recoveryTag("qitem-w1")]), "2026-10-09T12:00:00.000Z");
+      expect(lookup.run(() => findQueueRecovery(db, "qitem-w1"))).toEqual(findQueueRecovery(db, "qitem-w1"));
     });
 
     it("with no write, the listing keeps one index for every row", () => {

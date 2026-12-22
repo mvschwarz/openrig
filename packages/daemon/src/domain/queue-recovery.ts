@@ -79,10 +79,15 @@ const RECOVERY_ORDER = "ORDER BY +CASE WHEN state IN ('pending','in-progress','b
  * Outside it every lookup is the original query. */
 type RecoveryRow = { qitem_id: string; state: string; ts_updated: string; values: Set<string> };
 type RecoveryScope = { db: Database.Database; byTag: Map<string, RecoveryRow[]> | null; version?: string; stale?: boolean };
-/** Changes whenever this connection writes (total_changes) or another one commits (data_version). */
-function writeVersion(db: Database.Database): string {
-  const v = db.prepare("SELECT total_changes() AS c, data_version AS d FROM pragma_data_version").get() as { c: number; d: number };
-  return `${v.c}:${v.d}`;
+/** Changes whenever this connection writes (total_changes) or another one commits (data_version); null when it can't be
+ *  read, which no index may be trusted against. */
+function writeVersion(db: Database.Database): string | null {
+  try {
+    const v = db.prepare("SELECT total_changes() AS c, data_version AS d FROM pragma_data_version").get() as { c: number; d: number };
+    return `${v.c}:${v.d}`;
+  } catch {
+    return null;
+  }
 }
 let scope: RecoveryScope | null = null;
 /** Statement text of the index read; exported for tests that count how often a listing builds it. */
@@ -118,15 +123,16 @@ export function findQueueRecovery(db: Database.Database, qitemId: string, exclud
   let indexed = false;
   if (scope?.db === db && !scope.stale) {
     const version = writeVersion(db);
-    if (!scope.byTag) {
+    if (version !== null && !scope.byTag) {
       scope.byTag = buildRecoveryIndex(db);
       scope.version = version;
     }
-    if (scope.version === version) {
+    if (version !== null && scope.byTag && scope.version === version) {
       row = pickFromIndex(scope.byTag, qitemId, excludeTag);
       indexed = true;
     } else {
-      // Written since the index was read: it may be out of date, so this span reads each row itself from now on.
+      // Written since the index was read, or the counters can't be read: it may be out of date, so this span reads each
+      // row itself from now on.
       scope.byTag = null;
       scope.stale = true;
     }
@@ -167,13 +173,17 @@ export function createRecoveryLookup(db: Database.Database): {
 } {
   const own: RecoveryScope = { db, byTag: null };
   return {
-    find: (qitemId, excludeTag) => settleRecovery(db, qitemId, pickFromIndex(own.byTag ??= buildRecoveryIndex(db), qitemId, excludeTag)),
+    find: (qitemId, excludeTag) => {
+      // Recorded with the index, so a lookup run() lends it to can tell whether it is still current.
+      if (!own.byTag) { own.version = writeVersion(db) ?? undefined; own.byTag = buildRecoveryIndex(db); }
+      return settleRecovery(db, qitemId, pickFromIndex(own.byTag, qitemId, excludeTag));
+    },
     run: (fn) => {
       if (scope?.db === db) return fn();
       const previous = scope;
       scope = own;
       try { return fn(); } finally { scope = previous; }
     },
-    invalidate: () => { own.byTag = null; own.stale = false; },
+    invalidate: () => { own.byTag = null; own.version = undefined; own.stale = false; },
   };
 }
