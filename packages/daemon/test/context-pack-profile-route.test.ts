@@ -42,10 +42,13 @@ describe("GET /library/by-ref/profile — situation-composed delivery (Atom 4b)"
   let tmp: string;
   let libRoot: string;
   let app: Hono;
+  let lib: ContextPackLibraryService;
   const savedTopologyRoot = process.env["OPENRIG_TOPOLOGY_ROOT"];
+  const savedHome = process.env["OPENRIG_HOME"];
 
   beforeEach(() => {
     tmp = mkdtempSync(join(tmpdir(), "s05-profile-route-"));
+    process.env["OPENRIG_HOME"] = join(tmp, "home");
     libRoot = join(tmp, "lib");
     const packDir = join(libRoot, "packs", "world");
     mkdirSync(packDir, { recursive: true });
@@ -56,7 +59,7 @@ describe("GET /library/by-ref/profile — situation-composed delivery (Atom 4b)"
     mkdirSync(seatDir, { recursive: true });
     writeFileSync(join(seatDir, "RECAP.md"), "## Recent Decisions\nwe chose X because Y");
     process.env["OPENRIG_TOPOLOGY_ROOT"] = join(tmp, "topology");
-    const lib = new ContextPackLibraryService({ roots: [{ path: libRoot, sourceType: "user_file" }] });
+    lib = new ContextPackLibraryService({ roots: [{ path: libRoot, sourceType: "user_file" }] });
     lib.scan();
     app = new Hono();
     app.use("*", async (c, next) => {
@@ -70,9 +73,95 @@ describe("GET /library/by-ref/profile — situation-composed delivery (Atom 4b)"
     rmSync(tmp, { recursive: true, force: true });
     if (savedTopologyRoot === undefined) delete process.env["OPENRIG_TOPOLOGY_ROOT"];
     else process.env["OPENRIG_TOPOLOGY_ROOT"] = savedTopologyRoot;
+    if (savedHome === undefined) delete process.env["OPENRIG_HOME"];
+    else process.env["OPENRIG_HOME"] = savedHome;
   });
 
   const url = (qs: string) => `/api/context-packs/library/by-ref/profile?ref=${encodeURIComponent("packs/world")}&${qs}`;
+
+  describe("community runtime profiles", () => {
+    function runtimePack(runtime: string) {
+      const presets = join(tmp, "home", "community-harnesses");
+      mkdirSync(presets, { recursive: true });
+      const preset = join(presets, `${runtime}.yaml`);
+      writeFileSync(preset, `format: 1\nname: ${runtime}\ncommand: example\nmaintainer: example\n`);
+      const runtimes = ["any", "claude", "codex", runtime];
+      writeFileSync(join(libRoot, "packs", "world", "manifest.yaml"), `
+name: runtime-world
+version: "1"
+taxonomy: world
+files: [{ path: walk.md, role: world }]
+atoms:
+${runtimes.map((name, index) => `  - { id: atom-${index}, address: "walk.md#${name}", taxonomy: world, situations: [fresh], purpose: depth, runtime: ${name}, order: ${index}, priority: core }`).join("\n")}
+profiles:
+  - id: own-profile
+    situations: [fresh]
+    runtimes: [${runtime}]
+    phases: [{ id: start, atoms: [atom-0, atom-3] }]
+`);
+      writeFileSync(join(libRoot, "packs", "world", "walk.md"), runtimes.map(name => `## ${name}\nOnly ${name} content.`).join("\n\n"));
+      lib.scan();
+      return preset;
+    }
+
+    it.each(["gemini-example", "other-example"])("preserves registered %s through manifest matching and composition", async runtime => {
+      runtimePack(runtime);
+      const res = await app.request(url(`situation=fresh&runtime=${runtime}`));
+      expect(res.status).toBe(200);
+      const body = await res.json() as { runtime: string; pieces: Array<{ atomId: string; text: string }> };
+      expect(body.runtime).toBe(runtime);
+      expect(body.pieces.map(piece => piece.atomId)).toEqual(["atom-0", "atom-3"]);
+      expect(body.pieces.map(piece => piece.text)).toEqual(["## any\nOnly any content.\n", `## ${runtime}\nOnly ${runtime} content.`]);
+      expect(JSON.stringify(body)).not.toContain("Only claude content");
+    });
+
+    it.each(["pi", "omp", "omp-tui", "terminal", "stub"])("preserves built-in %s under its own name without requiring a community preset", async runtime => {
+      // A file with a reserved built-in name is not a usable community registration.
+      const preset = runtimePack(runtime);
+      rmSync(preset);
+      const res = await app.request(url(`situation=fresh&runtime=${runtime}`));
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ runtime, pieces: [{ atomId: "atom-0" }, { atomId: "atom-3" }] });
+    });
+
+    it.each(["pi", "omp-tui"])("serves an existing any-only pack to a %s seat", async runtime => {
+      const res = await app.request(url(`situation=fresh&runtime=${runtime}`));
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ runtime, pieces: [{ atomId: "welcome" }] });
+    });
+
+    it("matches a named profile to the registered runtime itself", async () => {
+      runtimePack("gemini-example");
+      const res = await app.request(url("situation=fresh&runtime=gemini-example&profile=own-profile"));
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ runtime: "gemini-example", profileId: "own-profile",
+        pieces: [{ atomId: "atom-0" }, { atomId: "atom-3" }] });
+      const mismatch = await app.request(url("situation=fresh&runtime=claude&profile=own-profile"));
+      expect(mismatch.status).toBe(400);
+      expect(await mismatch.json()).toMatchObject({ error: "profile_runtime_mismatch" });
+    });
+
+    it.each(["claude", "codex"])("preserves %s filtering in a manifest with community atoms", async runtime => {
+      runtimePack("gemini-example");
+      const res = await app.request(url(`situation=fresh&runtime=${runtime}`));
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ runtime, pieces: [{ atomId: "atom-0" }, { atomId: runtime === "claude" ? "atom-1" : "atom-2" }] });
+    });
+
+    it.each(["missing", "invalid"])("names a runtime with a %s registration as unknown, without composing Claude", async mode => {
+      const presets = join(tmp, "home", "community-harnesses");
+      mkdirSync(presets, { recursive: true });
+      const preset = join(presets, "gemini-example.yaml");
+      writeFileSync(preset, "format: 1\nname: gemini-example\ncommand: example\nmaintainer: example\n");
+      if (mode === "missing") rmSync(preset);
+      else writeFileSync(preset, "format: 1\nname: gemini-example\n");
+      const res = await app.request(url("situation=fresh&runtime=gemini-example"));
+      expect(res.status).toBe(400);
+      const body = await res.json();
+      expect(body).toMatchObject({ error: "invalid_runtime", message: expect.stringMatching(/unknown.*gemini-example/i) });
+      expect(body).not.toHaveProperty("pieces");
+    });
+  });
 
   it("composes HANDOVER with a SEAT-TREE-homed recap assembled by address, source label visible", async () => {
     const res = await app.request(url("situation=handover&runtime=claude&rig=r1&seat=s1"));
