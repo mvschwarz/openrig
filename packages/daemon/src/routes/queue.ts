@@ -38,11 +38,11 @@ import { LOCAL_CREATE_ORIGIN_DIGEST, RECEIPT_MATCH_UNCHECKED_NOTE, ackStagedPull
 import { eligibleQueueBindings, loadLearnedHostBindings } from "../domain/hosts/learned-host-bindings.js";
 import { NetworkBindingError, NetworkBindingStore, type NetworkBinding } from "../domain/network/network-bindings.js";
 import { networkRequestRecordedAs, originateNetworkRequest, type NetworkRequestDeps } from "../domain/network/network-requests.js";
-import { hostForwardOf, hostForwardRefusal, noteHostForward, settleHostForward, type HostForwardNote, type HostForwardOutcome } from "../domain/queue-host-forwards.js";
+import { hostForwardAdvisory, hostForwardOf, hostForwardRefusal, noteHostForward, settleHostForward, type HostForward, type HostForwardNote, type HostForwardOutcome, type HostForwardSettlement } from "../domain/queue-host-forwards.js";
 import type { HubConnect } from "../domain/network/hub-client.js";
 import { OPENRIG_HOME } from "../openrig-compat.js";
 import { getSelfHostId, resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
-import { remoteJsonRequest } from "../domain/hosts/remote-daemon-http.js";
+import { remoteJsonRequest, requestNeverConnected } from "../domain/hosts/remote-daemon-http.js";
 import type { SettingsStore } from "../domain/user-settings/settings-store.js";
 import { DEFAULT_QUEUE_WAIT_MAX_SECONDS, isQueueWaitCeiling, QUEUE_WAIT_MAX_SECONDS_KEY } from "../queue-wait-settings.js";
 import {
@@ -973,7 +973,9 @@ export function queueRoutes(opts: {
     extraHeaders: Record<string, string> = {},
   ): Promise<
     | { ok: true; payload: unknown; status: number }
-    | { ok: false; response: Response }
+    /** `neverConnected`: the connection was never made (requestNeverConnected), so nothing reached that host. It's for this
+     *  daemon's own bookkeeping only: the answer reads as unreachable either way. */
+    | { ok: false; response: Response; neverConnected?: true }
   > {
     const registryLoader =
       (c.get("hostRegistryLoader" as never) as (() => ReturnType<typeof loadHostRegistry>) | undefined) ??
@@ -1025,7 +1027,7 @@ export function queueRoutes(opts: {
           "indeterminate",
         );
       case "network":
-        return fail(res.detail, "unreachable", res.status, res.outcome);
+        return { ...fail(res.detail, "unreachable", res.status, res.outcome), ...(requestNeverConnected(res) ? { neverConnected: true as const } : {}) };
       case "http":
         // The origin refused (its own validation/auth/conflict) — its
         // structured error rides through; NO fake success.
@@ -1050,6 +1052,23 @@ export function queueRoutes(opts: {
     const serverError = answer?.failureClass === "remote-error" && typeof answer.remoteStatus === "number" && answer.remoteStatus >= 500;
     const unknown = fwd.ok || answer?.failureClass === "unreachable" || answer?.outcome === "indeterminate" || serverError;
     return { outcome: unknown ? "unknown" : "refused", detail: fwd.ok ? "the receiver's answer named no row" : (answer?.detail ?? answer?.error ?? "refused") };
+  }
+
+  /** Whether a host token names an entry in this daemon's registry now, as a push resolves it (its id, a declared hostId or
+   *  a learned binding the forward would route by), read afresh since it only says where a row can be read. No hosts.yaml
+   *  at all is a machine with no hosts; null when the registry can't be read. */
+  function hostRegisteredHere(c: { get: (key: string) => unknown }, token: string): boolean | null {
+    try {
+      const registryLoader =
+        (c.get("hostRegistryLoader" as never) as (() => ReturnType<typeof loadHostRegistry>) | undefined) ?? loadHostRegistry;
+      const reg = registryLoader();
+      if (!reg.ok) return reg.missing ? false : null;
+      const bindingsLoader =
+        (c.get("hostBindingsLoader" as never) as (() => ReturnType<typeof loadLearnedHostBindings>) | undefined) ?? loadLearnedHostBindings;
+      return resolveHost(reg.registry, token, eligibleQueueBindings(reg.registry, bindingsLoader())).ok;
+    } catch {
+      return null;
+    }
   }
 
   /**
@@ -1640,10 +1659,16 @@ export function queueRoutes(opts: {
       // isn't also sent through the network, as it isn't also pushed or made a queue row. It's checked again where the
       // request is recorded: a retry can be staged while the peer lookup waits on the hub. The request records its id without
       // surrounding spaces, so a stage under that id counts as well as one under the id as given.
-      // An id pushed from here to a host isn't sent through the network either, whatever became of the push: the push's own
-      // note (queue-host-forwards.ts) is checked beside the stage, and the answer says whether that host has confirmed it.
-      // A push that host refused, or one stopped here before it left, left no note, so its id can still go this way.
-      const sentAnotherWay = (): QueueRepositoryError | null => {
+      // An id pushed from here to a host is checked beside the stage, in the push's own note (queue-host-forwards.ts). A push
+      // that host confirmed isn't sent through the network as well: the answer names the row that host holds, and says when
+      // that host isn't registered here any more. A push whose outcome isn't known (no answer, an interrupted one, a server
+      // error, or one still out or cut off by a crash before its outcome was kept) doesn't stop this create: uncertainty
+      // delivers, and the answer says it may be a second delivery (possible_duplicate). So does a confirmed push when this id
+      // is already a network request here, which a retry answers where it stands: refusing it would prevent nothing. A push
+      // that host refused, or one that never left here, left no note. A note that can't be read decides nothing, as one
+      // that can't be written: the log says so.
+      const earlierPush: { advisory: { code: string; message: string } | null } = { advisory: null };
+      const sentAnotherWay = (networkRecorded = false): QueueRepositoryError | null => {
         // Only a string id is trimmed: any other value meets the request's own id check, as before.
         const ids = typeof createId === "string" ? [createId, createId.trim()] : createId ? [createId] : [];
         const staged = ids.find((id) => id && getStagedPull(getRepo(c).db, id));
@@ -1651,11 +1676,21 @@ export function queueRoutes(opts: {
           return new QueueRepositoryError("qitem_id_reuse",
             `qitem ${staged} is staged on this host for a pull receiver, so it isn't also sent through the network. Nothing was sent.`, { qitemId: staged });
         }
-        const pushed = hostForwardOf(getRepo(c).db, createId);
-        return pushed ? new QueueRepositoryError("qitem_id_reuse", hostForwardRefusal(pushed),
-          { qitemId: pushed.qitemId, hostId: pushed.host, forwardOutcome: pushed.deliveredAt ? "delivered" : "unknown" }) : null;
+        let pushed: HostForward | null = null;
+        try { pushed = hostForwardOf(getRepo(c).db, createId); } catch (err) {
+          console.warn(`[queue] The push note for ${String(createId)} couldn't be read here, so it decides nothing and this create goes through the network: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        const registered = pushed ? hostRegisteredHere(c, pushed.host) : null;
+        if (pushed?.deliveredAt && !networkRecorded) {
+          return new QueueRepositoryError("qitem_id_reuse", hostForwardRefusal(pushed, registered),
+            { qitemId: pushed.qitemId, hostId: pushed.host, forwardOutcome: "delivered", ...(pushed.remoteQitemId ? { remoteQitemId: pushed.remoteQitemId } : {}) });
+        }
+        earlierPush.advisory = pushed ? { code: "possible_duplicate", message: hostForwardAdvisory(pushed, registered) } : null;
+        return null;
       };
-      { const earlier = sentAnotherWay(); if (earlier) return errorResponse(c, earlier); }
+      let networkRecorded = false;
+      try { networkRecorded = typeof createId === "string" && networkRequestRecordedAs(getRepo(c).db, createId) !== null; } catch { networkRecorded = false; }
+      { const earlier = sentAnotherWay(networkRecorded); if (earlier) return errorResponse(c, earlier); }
       // The runtime-switch custody check above, made again where the request is recorded: a switch that commits while the hub's
       // peer lookup waits holds this create as it would have at the start, and nothing is recorded.
       let custodyHeld: Response | null = null;
@@ -1688,7 +1723,11 @@ export function queueRoutes(opts: {
         ];
         const optionWords = notCarried.length > 0
           ? { optionsNotCarried: `Network requests carry only their body, summary and id, so these options aren't carried: ${notCarried.join("; ")}.` } : {};
-        return c.json({ ...result, network: { bindingId: networkRow.binding.id, networkId: networkRow.network, address: networkRow.address }, ...routeWords, ...optionWords }, 201);
+        // A push this may duplicate, as the check last read it (where the request was recorded, for a new one), unless the
+        // hub refused this request, so nothing went this way.
+        const pushAdvisory = earlierPush.advisory && result.state !== "refused" ? { advisories: [earlierPush.advisory] } : {};
+        return c.json({ ...result, network: { bindingId: networkRow.binding.id, networkId: networkRow.network, address: networkRow.address }, ...routeWords, ...optionWords,
+          ...pushAdvisory }, 201);
       } catch (error) {
         if (custodyHeld) return custodyHeld;
         if (error instanceof NetworkBindingError) return c.json({ error: error.code, message: error.message }, error.status);
@@ -1773,11 +1812,12 @@ export function queueRoutes(opts: {
       }
       // The receiving host keeps the row, and nothing else here records the push, so its id and host are noted first, with no
       // wait between the note and the network check above, and the note keeps the push's outcome. A retry of this id that the
-      // routing later sends through the network (the host's entry removed, say) meets the note there instead of becoming a
-      // second delivery, whether the host answered with its row or its outcome is unknown. A retry to the same host still
-      // comes this way, and the receiver answers it as before. A push the host refused, or one stopped here before it left,
-      // removes the note it made. A note that can't be written decides nothing, as the network record above: the push goes as
-      // it did before notes, and the log says so.
+      // routing later sends through the network (the host's entry removed, say) meets the note there: refused when the host
+      // answered with its row, whose id the note keeps, and delivered with a possible-duplicate advisory when the outcome
+      // isn't known. A retry to the same host still comes this way, and the receiver answers it as before. Every push of the
+      // id is counted on the one note until its outcome is kept, so a push the host refused, or one that never left here,
+      // removes the note only when no other push of the id is out or may have arrived. A note that can't be written decides
+      // nothing, as the network record above: the push goes as it did before notes, and the log says so.
       let noted: HostForwardNote | null = null;
       try { noted = stagingRepo ? noteHostForward(stagingRepo.db, mintedId, body.hostId) : null; } catch (err) {
         console.warn(`[queue] The push of ${String(mintedId)} to host '${body.hostId}' couldn't be noted here, so a later retry through the network won't find it: ${err instanceof Error ? err.message : String(err)}`);
@@ -1786,10 +1826,13 @@ export function queueRoutes(opts: {
       // record writes a relayed actor instead of falling back to a bare body claim.
       const fwd = await forwardQueueWrite(routed, body.hostId, "/api/queue/create", forwardBody, true);
       if (noted && stagingRepo) {
-        const { outcome } = await forwardedCreateOutcome(fwd);
-        // The note was made as unknown, so one this can't settle stays that way: the push's own answer still goes back.
-        try { settleHostForward(stagingRepo.db, noted, outcome); } catch (err) {
-          console.warn(`[queue] The push of ${noted.qitemId} to host '${noted.host}' was ${outcome}, but that couldn't be noted here; it stays noted as unknown: ${err instanceof Error ? err.message : String(err)}`);
+        // A connection that was never made sent nothing, so the note keeps it as a push that never left, though its answer
+        // (and a staged push's label for it, queue-pull.md) still reads as unreachable. Any other outcome is the classifier's.
+        const settled: HostForwardSettlement = !fwd.ok && fwd.neverConnected ? { outcome: "refused" } : await forwardedCreateOutcome(fwd);
+        // The push stays counted as out until this settles, so one this can't settle reads as unknown: the push's own answer
+        // still goes back.
+        try { settleHostForward(stagingRepo.db, noted, settled); } catch (err) {
+          console.warn(`[queue] The push of ${noted.qitemId} to host '${noted.host}' was ${settled.outcome}, but that couldn't be noted here; a retry through the network reads it as unknown: ${err instanceof Error ? err.message : String(err)}`);
         }
       }
       if (!fwd.ok) return fwd.response;

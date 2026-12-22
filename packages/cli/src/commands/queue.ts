@@ -2319,6 +2319,11 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
             if (typeof res.data.returnRouteNotCarried === "string" && res.data.returnRouteNotCarried.length > 0) console.error(`Note: ${res.data.returnRouteNotCarried}`);
             // So is a priority, tier, tags or lineage given with it.
             if (typeof res.data.optionsNotCarried === "string" && res.data.optionsNotCarried.length > 0) console.error(`Note: ${res.data.optionsNotCarried}`);
+            // And a possible second delivery: the daemon pushed this id to one of its hosts earlier, and may have delivered it there.
+            const advisories = Array.isArray(res.data.advisories) ? res.data.advisories as Array<{ code?: unknown; message?: unknown }> : [];
+            for (const advisory of advisories) {
+              if (advisory.code === "possible_duplicate" && typeof advisory.message === "string") console.error(`Note: ${advisory.message}`);
+            }
           }
           if (opts.verify && !refused) console.error("Note: --verify has no delivery to wait for here: this work went to the network.");
           if (refused) process.exitCode = 1;
