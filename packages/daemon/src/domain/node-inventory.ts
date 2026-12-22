@@ -47,7 +47,7 @@ import {
   resolveDisplayedRestorePosture,
   resolvePersistedRestorePosture,
 } from "./permission-policy/persisted-restore-posture.js";
-import { readReadyFreshLaunchFences } from "./fresh-occupant-relation.js";
+import { readFreshOccupantRelations, readReadyFreshLaunchFences } from "./fresh-occupant-relation.js";
 import { daemonTmuxAttachCommand, daemonTmuxServerArgs, daemonTmuxServerInfo, tmuxAttachCommand } from "../adapters/tmux-server.js";
 import { communityHarnessLabel } from "./community-harness-presets.js";
 import { communityHarnessOf } from "./built-in-runtimes.js";
@@ -967,6 +967,7 @@ function projectRigInventoryItems(db: Database.Database, rigId: string, nodeId?:
   const permissionSelections = readPermissionSelectionsMap(db);
   const customPolicyCache = new Map<string, string | null>();
   const launchSnapshotByRig = new Map<string, Snapshot | null>();
+  const freshOccupantRelationsByRig = new Map<string, Record<string, string | null>>();
 
   const rows = nodeId === undefined
     ? queryInventoryRows(db, rigId)
@@ -983,6 +984,7 @@ function projectRigInventoryItems(db: Database.Database, rigId: string, nodeId?:
       permissionSelections,
       customPolicyCache,
       launchSnapshotByRig,
+      freshOccupantRelationsByRig,
     }),
   );
 }
@@ -1176,6 +1178,9 @@ interface InventoryBuildContext {
   /** Per-inventory-build cache of each rig's launch snapshot selection (`findLatestRestoreUsable`), so a rig's stopped
    *  seats share one selection per build instead of each reading and decoding the rig's snapshots again. */
   launchSnapshotByRig: Map<string, Snapshot | null>;
+  /** Per-inventory-build cache of each rig's fresh-occupant relation (`readFreshOccupantRelations`), so a rig's stopped
+   *  seats share one read per build instead of each reading and parsing the rig's whole fresh-launch history. */
+  freshOccupantRelationsByRig: Map<string, Record<string, string | null>>;
 }
 
 interface ProjectedNodeInventoryItem {
@@ -1204,6 +1209,7 @@ function buildInventoryItem(
     permissionSelections,
     customPolicyCache,
     launchSnapshotByRig,
+    freshOccupantRelationsByRig,
   } = ctx;
   const launchWrapper = parseStoredLaunchWrapper(row.launch_wrapper, `Seat ${row.node_id} launch_wrapper`);
   if (launchWrapper && !isLaunchWrapperRuntime(row.runtime)) {
@@ -1284,7 +1290,7 @@ function buildInventoryItem(
     usableSnapshot,
     identityVerdict: identityVerdict?.verdict ?? null,
     currentSeatSession: sessionStatus !== "running"
-      ? psCurrentSeatSession(db, row.rig_id, row.node_id, row.runtime, row.restore_policy, usableSnapshot, launchSnapshotByRig) : undefined,
+      ? psCurrentSeatSession(db, row.rig_id, row.node_id, row.runtime, row.restore_policy, usableSnapshot, launchSnapshotByRig, freshOccupantRelationsByRig) : undefined,
   });
   const agentLiveness = deriveAgentLiveness(row.runtime, sessionStatus, startupStatus, identityVerdict);
   const conversationUnverified = deriveConversationUnverified(db, row, sessionStatus, startupStatus, restore);
@@ -1400,9 +1406,11 @@ function buildInventoryItem(
 
 /** The explicit relaunch's current-session decision for a seat that isn't running, read from this projection's snapshot
  *  as the launch reads its occupant and carried source. When the newest snapshot names no running occupant (every seat
- *  was down), this projection has none, and the launch's own selection is read instead, once per rig per build. */
+ *  was down), this projection has none, and the launch's own selection is read instead, once per rig per build. The rig's
+ *  fresh-occupant relation is likewise read once per rig per build. */
 function psCurrentSeatSession(db: Database.Database, rigId: string, nodeId: string, runtime: string | null,
-  restorePolicy: string | null, usable: Snapshot | null, launchSnapshotByRig: Map<string, Snapshot | null>): CurrentSeatSessionFollow | undefined {
+  restorePolicy: string | null, usable: Snapshot | null, launchSnapshotByRig: Map<string, Snapshot | null>,
+  freshOccupantRelationsByRig: Map<string, Record<string, string | null>>): CurrentSeatSessionFollow | undefined {
   if ((restorePolicy ?? "resume_if_possible") !== "resume_if_possible") return undefined;
   try {
     let snapshot = usable;
@@ -1418,7 +1426,12 @@ function psCurrentSeatSession(db: Database.Database, rigId: string, nodeId: stri
     const sessions = db.prepare("SELECT id, node_id AS nodeId, status, resume_type AS resumeType, resume_token AS resumeToken FROM sessions WHERE node_id = ?")
       .all(nodeId) as Session[];
     const source = captured.kind === "resolved" ? captured.session : carried?.nodeId === nodeId ? carried : null;
-    return followCurrentSeatSession(db, sessions, rigId, nodeId, source?.id ?? null, runtime, source?.resumeToken);
+    let recorded = freshOccupantRelationsByRig.get(rigId);
+    if (!recorded) {
+      recorded = readFreshOccupantRelations(db, rigId);
+      freshOccupantRelationsByRig.set(rigId, recorded);
+    }
+    return followCurrentSeatSession(db, sessions, rigId, nodeId, source?.id ?? null, runtime, source?.resumeToken, recorded);
   } catch {
     return undefined; // a projection read never fails on this forecast
   }
@@ -1496,6 +1509,7 @@ function buildInventoryMapFromRows(db: Database.Database, rows: InventoryRow[]):
   const permissionSelections = readPermissionSelectionsMap(db);
   const customPolicyCache = new Map<string, string | null>();
   const launchSnapshotByRig = new Map<string, Snapshot | null>();
+  const freshOccupantRelationsByRig = new Map<string, Record<string, string | null>>();
   const out = new Map<string, NodeInventoryEntry[]>();
   for (const row of rows) {
     const entry = buildInventoryEntry(db, row, {
@@ -1508,6 +1522,7 @@ function buildInventoryMapFromRows(db: Database.Database, rows: InventoryRow[]):
       permissionSelections,
       customPolicyCache,
       launchSnapshotByRig,
+      freshOccupantRelationsByRig,
     });
     let list = out.get(row.rig_id);
     if (!list) { list = []; out.set(row.rig_id, list); }
