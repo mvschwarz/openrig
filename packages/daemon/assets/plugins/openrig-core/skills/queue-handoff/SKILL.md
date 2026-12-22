@@ -36,6 +36,11 @@ without an owner.
   `rig queue block <id> --on external:<what> --wake-after <duration>
   --continuation "<what resumes>"`. It stays yours and reads parked, not
   stalled, and the timer wakes you.
+
+  For an `external:` park, name the actual outside event, who or what will
+  show it has happened, and what resumes then. Record those facts in
+  `--continuation`; use the optional `--evidence-ref` to point to the event's
+  source, such as a CI run, vendor ticket or dated record.
 - **Asking another seat a question, or answering one.** Ask with a queue item
   addressed to them, and park the work that waits on it (`rig queue block <id>
   --on <question id>`): their close of that item returns your work with a wake.
