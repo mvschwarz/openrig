@@ -24,7 +24,10 @@ const NETWORK = { id: "net7f3a9c", handle: "acme", label: "Acme" };
 const MCP = "https://account.example/n/acme/mcp";
 // Red before: the rule's words said pod-member@rig.
 const RULE = "A seat's name on a network is pod-seat@rig with exactly one dash: its pod and its member are each lowercase letters and digits only (a-z, 0-9), and its rig is letters, digits, dashes and underscores, at most 128 characters in all.";
-const renamed = (part: string) => `It can join once its ${part} is renamed in its rig spec. That's the person's choice; OpenRig doesn't rename it.`;
+/** The rename's remedy for a seat with a binding here: carry it. */
+const renamed = (part: string) => `A rename of its ${part} in its rig spec makes a new seat; rig network connect <new seat> --binding <binding id> moves this binding and work there.`;
+/** The rename's remedy for a seat with no binding: connect the renamed seat. */
+const renamedFirst = (part: string) => `A rename of its ${part} in its rig spec, then launching the rig again, makes a new seat to connect with rig network connect <new seat>.`;
 /** Said first in a refusal that keeps a binding active: its seat connects again only once that binding is disconnected. */
 const disconnectFirst = (id: string, seat = "<seat>") => `Its binding here (${id}) is still active, so run rig network disconnect ${id} first, then rig network connect ${seat}.`;
 /** The kernel's seats, as `specs/rigs/launch/kernel/rig.yaml` declares them: pod and member. */
@@ -47,6 +50,8 @@ class Account {
   reverse = false;
   /** Change an answer before it's sent, as a hub of another shape, or one with a fault, would answer. */
   rewrite: ((answer: { participants: Array<Record<string, unknown>>; mcp: string; network?: unknown }) => unknown) | null = null;
+  /** Refuse the whole participant list with this answer, as an account whose hub doesn't take this version's list would. */
+  refuseList: { status: number; body: unknown } | null = null;
   private readonly keys = new Map<string, { id: string; instance: string }>();
   private installs = 0;
   private connections = 0;
@@ -75,6 +80,7 @@ class Account {
       if (!install || install.instance !== body.instance) return reply(401, { error: "not_enrolled" });
       const sent = body as unknown as Body;
       this.bodies.push(sent);
+      if (this.refuseList) return reply(this.refuseList.status, this.refuseList.body);
       const mine = this.participants.filter((p) => p.installation === install.id && p.state !== "revoked");
       const kept = new Set<Participant>();
       const answer = sent.participants.map((entry): Record<string, unknown> => {
@@ -165,8 +171,8 @@ function seat(c: Computer, pod: string | null, member: string, rigName = "lab", 
   return node.id;
 }
 
-/** The seat's pod and member renamed in its rig spec and relaunched: its node keeps its id, with a new logical id and a
- *  new current session. */
+/** The seat's pod and member renamed with its node kept: the same id, with a new logical id and a new current session.
+ *  No command does this today (a rename in the rig spec, then down and up, makes a new node); the state is made here. */
 function rename(c: Computer, nodeId: string, pod: string, member: string, rigName = "lab"): void {
   c.db.prepare("UPDATE nodes SET logical_id = ? WHERE id = ?").run(`${pod}.${member}`, nodeId);
   c.db.prepare("INSERT INTO sessions (id, node_id, session_name, status, created_at) VALUES (?, ?, ?, 'running', '2999-01-01 00:00:00')")
@@ -225,14 +231,14 @@ it("connect lists the seat by its own name with this machine's id as its host, a
 });
 
 it.each([
-  ["a dashed member", "dev", "research-helper", "lab", "dev-research-helper@lab", `dev-research-helper@lab can't join the network: its member 'research-helper' has a dash. ${RULE} ${renamed("member")}`],
-  ["a dashed pod", "my-pod", "lead", "lab", "my-pod-lead@lab", `my-pod-lead@lab can't join the network: its pod 'my-pod' has a dash. ${RULE} ${renamed("pod")}`],
-  ["an uppercase member", "dev", "Lead", "lab", "dev-Lead@lab", `dev-Lead@lab can't join the network: its member 'Lead' has an uppercase letter. ${RULE} ${renamed("member")}`],
-  ["an underscore in a member", "dev", "qa_lead", "lab", "dev-qa_lead@lab", `dev-qa_lead@lab can't join the network: its member 'qa_lead' has an underscore. ${RULE} ${renamed("member")}`],
+  ["a dashed member", "dev", "research-helper", "lab", "dev-research-helper@lab", `dev-research-helper@lab can't join the network: its member 'research-helper' has a dash. ${RULE} ${renamedFirst("member")}`],
+  ["a dashed pod", "my-pod", "lead", "lab", "my-pod-lead@lab", `my-pod-lead@lab can't join the network: its pod 'my-pod' has a dash. ${RULE} ${renamedFirst("pod")}`],
+  ["an uppercase member", "dev", "Lead", "lab", "dev-Lead@lab", `dev-Lead@lab can't join the network: its member 'Lead' has an uppercase letter. ${RULE} ${renamedFirst("member")}`],
+  ["an underscore in a member", "dev", "qa_lead", "lab", "dev-qa_lead@lab", `dev-qa_lead@lab can't join the network: its member 'qa_lead' has an underscore. ${RULE} ${renamedFirst("member")}`],
   // Red before: "so it has no pod-member name".
-  ["a seat in no pod", null, "impl", "lab", "impl@lab", `impl@lab can't join the network: it isn't in a pod, so it has no pod-seat name. ${RULE} ${renamed("pod")}`],
-  ["a rig with an @", "dev", "lead", "la@b", "dev-lead@la@b", `dev-lead@la@b can't join the network: its rig 'la@b' has an @. ${RULE} ${renamed("rig")}`],
-  ["a name over 128 characters", "dev", "lead", "r".repeat(130), `dev-lead@${"r".repeat(130)}`, `dev-lead@${"r".repeat(130)} can't join the network: its name is 139 characters. ${RULE} ${renamed("pod, member or rig")}`],
+  ["a seat in no pod", null, "impl", "lab", "impl@lab", `impl@lab can't join the network: it isn't in a pod, so it has no pod-seat name. ${RULE} ${renamedFirst("pod")}`],
+  ["a rig with an @", "dev", "lead", "la@b", "dev-lead@la@b", `dev-lead@la@b can't join the network: its rig 'la@b' has an @. ${RULE} ${renamedFirst("rig")}`],
+  ["a name over 128 characters", "dev", "lead", "r".repeat(130), `dev-lead@${"r".repeat(130)}`, `dev-lead@${"r".repeat(130)} can't join the network: its name is 139 characters. ${RULE} ${renamedFirst("pod, member or rig")}`],
 ] as const)("%s is refused before anything is sent, in words naming the seat, the part and the rule", async (_case, pod, member, rigName, session, words) => {
   const c = computer("host-a");
   seat(c, pod, member, rigName);
@@ -240,7 +246,9 @@ it.each([
   const calls = account.calls;
   const refused = await refusal(c.store.connect(c.bindings, { session }));
   expect(refused).toMatchObject({ code: "seat_name_not_allowed", status: 400 });
+  // The seat has no binding to carry, so the remedy is to connect the renamed seat. Red before: it named --binding.
   expect(refused.message).toBe(words);
+  expect(refused.message).not.toContain("--binding");
   expect(account.calls).toBe(calls);
   expect(account.bodies).toEqual([]);
   expect(c.bindings.list()).toEqual([]);
@@ -578,6 +586,23 @@ describe("an entry sent by the name it had before 0.8.2", () => {
     // Red before: the step came after the account's 400 characters, so the 500 kept cut it off inside the binding id.
     expect(stored.lastError).toContain(disconnectFirst(id, "dev-alpha@lab"));
     expect(stored.lastError).toContain("OpenRig has no agent from before for dev-alpha@lab on this computer, so it wasn't connected.");
+  });
+
+  // The start-time re-send of a binding from before 0.8.2, to an account whose hub doesn't take this version's list: refused as
+  // names (bad_names), though the name sent keeps the rule. The words keep the account's own, say the hub may not be updated
+  // yet, and say what's kept: the enrollment, and the binding as it was, still waiting for its ids. Red before: only the
+  // account's words, which blamed a name that keeps the rule. The binding and its credential are untouched either way.
+  it("refused as names by an account whose hub may not take this version yet: kept as it is and waiting, in words that don't blame the name", async () => {
+    const { c, id } = await before082("con_alex");
+    account.refuseList = { status: 400, body: { error: "bad_names", message: "Names are lowercase letters, digits and inner dashes." } };
+    const { problems } = await c.store.resync(c.bindings);
+    expect(problems).toHaveLength(1);
+    expect(problems[0]).toContain("The account refused this machine's participant list: \"Names are lowercase letters, digits and inner dashes.\" "
+      + "Every name in it keeps OpenRig's network name rule, so the account's network hub may not be updated for this version of OpenRig yet.");
+    expect(problems[0]).toMatch(/This machine's enrollment \(neti-[0-9a-f]{20}\) and its seats' bindings are kept as they were, and one still waiting for its hub ids keeps waiting/);
+    expect(problems[0]).not.toMatch(/Nothing was changed|renamed|disconnect/);
+    expect(c.bindings.get(id)).toMatchObject(asItWas);
+    expect(readNetworkCredential(c.home, id)).toBe("tok-before");
   });
 
   it("refused because its address is taken: kept as it is, with the network's words", async () => {
