@@ -276,6 +276,27 @@ describe.skipIf(!hasTmux || process.platform === "win32")("runner conformance ch
       } finally { child.kill("SIGKILL"); bystander.kill("SIGKILL"); spawnSync("tmux", ["-L", `openrig-runner-check-${child.pid}`, "kill-server"]); }
     }), 90_000);
 
+  // An agent outside the pane's process group is observed, never signalled.
+  type Shutdown = { status: string; met?: boolean; unresolved?: string; checks: Array<{ detail?: string }> };
+  it("7c credits a detached agent that ended", async () => {
+    const { report } = await check(["--cases", "7c"], " --detach-agent");
+    const result = report.results.find((r) => r.id === "7c")! as unknown as Shutdown;
+    expect(result).toMatchObject({ status: "advisory", met: true });
+    expect(result.unresolved).toBeUndefined();
+  }, 90_000);
+
+  it("7c reports a detached agent that's still running, signals nothing of it and keeps the launch files", () => withShimmedPs(
+    (real) => `#!/bin/sh\nexec '${real}' "$@"\n`,
+    async (env, bin) => {
+      const { report } = await check(["--cases", "7c"], " --detach-agent --break leave-agent", [], 90_000, env);
+      const result = report.results.find((r) => r.id === "7c")! as unknown as Shutdown;
+      expect(result).toMatchObject({ status: "advisory", met: false });
+      expect(result.checks.map((each) => each.detail).join()).toMatch(/still running/);
+      expect(result.unresolved).toMatch(/still running/);
+      expect(stubbornAgents(bin).length).toBeGreaterThan(0);
+      expect(readdirSync(bin).some((name) => name.startsWith("runner-check-7c-"))).toBe(true);
+    }), 90_000);
+
   it("7c still counts an agent known to be gone as ended", async () => {
     const { report } = await check(["--cases", "7c"]);
     const result = report.results.find((r) => r.id === "7c")! as typeof report.results[number] & { unresolved?: string };

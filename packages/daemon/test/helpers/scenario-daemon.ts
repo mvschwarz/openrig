@@ -119,13 +119,15 @@ const send = (pid: number, signal: NodeJS.Signals) => { try { process.kill(pid, 
  * parentage, so each process is frozen before its children are listed: nothing is spawned behind the list. Each process
  * is identified when it's listed and signalled only while it still reads as that process: a child can exit between
  * the listing and the signal, and its PID can then belong to another process.
+ * Returns one line for each process left frozen: stopped here, then unreadable, so neither killed nor shown to have ended.
  */
 export function endStart(
   launcher: ChildProcess | undefined,
   identify: (pid: number) => string | undefined = processStartToken,
   signal: (pid: number, signal: NodeJS.Signals) => void = send,
-): void {
-  if (!launcher?.pid || launcher.exitCode !== null || launcher.signalCode !== null) return;
+): string[] {
+  const left: string[] = [];
+  if (!launcher?.pid || launcher.exitCode !== null || launcher.signalCode !== null) return left;
   // The launcher is this process's own child object, so it's trusted; every other process must read as it was listed.
   const tree: Array<{ pid: number; token: string | undefined; own?: boolean }> = [
     { pid: launcher.pid, token: identify(launcher.pid), own: true },
@@ -145,7 +147,13 @@ export function endStart(
       }
     }
   } catch { /* no ps: the start command itself is still ended */ }
-  for (const each of confirmed.reverse()) if (still(each)) signal(each.pid, "SIGKILL");
+  for (const each of confirmed.reverse()) {
+    if (each.own) { signal(each.pid, "SIGKILL"); continue; }
+    const state = identity(each.pid, each.token!, identify);
+    if (state === "same") signal(each.pid, "SIGKILL");
+    else if (state === "unknown") left.push(`PID ${each.pid}: stopped but not confirmed ended (its identity can't be read), so it wasn't killed`);
+  }
+  return left;
 }
 
 /** The child a start's reservation names, when it was recorded in this pid namespace. The CLI recorded its start token
@@ -213,8 +221,8 @@ function serverEnded(result: ReturnType<typeof spawnSync>): boolean {
 
 /** What a recorded process's start token says about it now: it's still the recorded one, it's known to be gone or
  *  replaced (no such PID, or the PID has another token), or it can't be told because the token can't be read. */
-function identity(pid: number, expected: string): "same" | "gone" | "unknown" {
-  const token = processStartToken(pid);
+function identity(pid: number, expected: string, identify: (pid: number) => string | undefined = processStartToken): "same" | "gone" | "unknown" {
+  const token = identify(pid);
   if (token === expected) return "same";
   if (token !== undefined) return "gone";
   try { process.kill(pid, 0); return "unknown"; }
@@ -234,9 +242,9 @@ function identity(pid: number, expected: string): "same" | "gone" | "unknown" {
 export function reapScenarioDaemonReport(
   { openrigHome, tmuxSocketPath }: Pick<HermeticScaffold, "openrigHome" | "tmuxSocketPath">,
   { launcher, daemon }: OwnedProcesses,
+  identify?: (pid: number) => string | undefined,
 ): string[] {
-  const left: string[] = [];
-  endStart(launcher);
+  const left = endStart(launcher, identify);
   if (daemon) {
     const state = identity(daemon.pid, daemon.startToken);
     if (state === "same") send(daemon.pid, "SIGTERM");

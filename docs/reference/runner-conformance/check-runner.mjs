@@ -249,7 +249,8 @@ function groupState(snapshot) {
   if (!rows) return "unknown";
   return rows.some((row) => row.pgid === snapshot.group && snapshot.members.some((m) => m.pid === row.pid && m.start === row.start)) ? "ours" : "changed";
 }
-// The agent a stubborn launch logged, taken as that launch's own only if it sits in its pane's process group.
+// The agent a stubborn launch logged. It's observed whatever group it's in (`agentSeen`, which only says what became of
+// it), and taken as that launch's own, so it may be signalled (`agentProcess`), only if it sits in its pane's process group.
 function identifyAgent(h) {
   if (h.agentProcess) return true;
   const pid = h.events("started")[0]?.pid;
@@ -258,18 +259,19 @@ function identifyAgent(h) {
   const pane = panes.split("\n").map((line) => line.split(" ")).find(([name]) => name === h.target)?.[1];
   const group = spawnSync("ps", ["-o", "pgid=", "-p", String(pid)], { encoding: "utf8", timeout: TMUX_STOP_MS }).stdout?.trim();
   const start = startOf(pid);
-  if (!pane || !start || group !== pane) return false;
-  h.agentProcess = { pid, start };
+  if (start) h.agentSeen ??= { pid, start };
+  if (!pane || !start || group !== pane || start !== h.agentSeen.start) return false;
+  h.agentProcess = h.agentSeen;
   h.paneGroup = snapshotGroup(Number(pane));
   return true;
 }
-// `running` while the identified agent still reads as it did, `gone` once its pid is absent or is another process's, and
-// `unknown` while its identity can't be read (which proves neither). `unidentified` when none was ever identified.
+// `running` while the observed agent still reads as it did, `gone` once its pid is absent or is another process's, and
+// `unknown` while its identity can't be read (which proves neither). `unobserved` when none was ever read.
 function agentState(h) {
-  if (!h.agentProcess) return "unidentified";
-  const now = readStart(h.agentProcess.pid);
+  if (!h.agentSeen) return "unobserved";
+  const now = readStart(h.agentSeen.pid);
   if (now.unreadable) return "unknown";
-  return now.start === h.agentProcess.start ? "running" : "gone";
+  return now.start === h.agentSeen.start ? "running" : "gone";
 }
 const agentRuns = (h) => agentState(h) === "running";
 for (const signal of stopSignals) process.on(signal, () => {
@@ -280,14 +282,14 @@ for (const signal of stopSignals) process.on(signal, () => {
     // that can't be read isn't confirmed ended, so nothing of its launch is signalled and its launch files stay, as a
     // finished 7c would keep them.
     const states = stubborn.map((h) => [h, agentState(h)]);
-    for (const [h, state] of states) if (state === "unknown") h.unresolved = true;
-    const pids = states.filter(([, state]) => state === "running").map(([h]) => h.agentProcess.pid);
+    for (const [h, state] of states) if (state === "unknown" || (state === "running" && !h.agentProcess)) h.unresolved = true;
+    const pids = states.filter(([h, state]) => state === "running" && h.agentProcess).map(([h]) => h.agentProcess.pid);
     // A pane's group is signalled only while a process recorded in it at launch still runs there, as 7c does: its number can
     // be another group's by now, and a pane's process reading as a group leader now says nothing about the launch's own.
     // One that can't be read, or was never recorded, isn't confirmed ended either, so its launch files stay.
     const groups = [];
     for (const [h, state] of states) {
-      if (state === "unknown") continue;
+      if (state === "unknown" && h.agentProcess) continue;
       const group = groupState(h.paneGroup);
       if (group === "ours") groups.push(-h.paneGroup.group);
       else if (group === "unknown") h.unresolved = true;
@@ -933,21 +935,31 @@ const cases = {
     h.paneGroup ??= snapshotGroup(paneGroup);
     const groupBefore = h.paneGroup;
     await h.stop();
-    // Judged by the process this launch identified, never by the logged pid's current holder. A read that fails isn't
+    // Judged by the process observed at launch, never by the logged pid's current holder. A read that fails isn't
     // evidence the agent is gone: it's retried within the wait, and if it never reads, the agent is unresolved.
+    const seen = h.agentSeen;
     let state = agentState(h);
-    const gone = known ? await waitFor(() => (state = agentState(h)) === "gone", scale(5000)) : false;
-    const unknownAgent = known && !gone && state === "unknown";
-    r.check("closing the pane ends the agent process", gone, known
-      ? unknownAgent
-        ? `agent pid ${known.pid}: its identity couldn't be read for ${scale(5000) / 1000} s, so it isn't known to have ended and nothing was signalled`
-        : `agent pid ${known.pid} still running ${scale(5000) / 1000} s later; list it in limits if that's expected`
-      : "the agent process couldn't be identified as this launch's own, so it was left alone");
-    if (unknownAgent) {
-      h.unresolved = true;
-      r.unresolved = `the agent's identity couldn't be read; launch files are kept under ${h.dir}`;
+    const gone = seen ? await waitFor(() => (state = agentState(h)) === "gone", scale(5000)) : false;
+    const after = `${scale(5000) / 1000} s`;
+    const alone = "it couldn't be identified as this launch's own, so it was left alone";
+    r.check("closing the pane ends the agent process", gone, !seen
+      ? `the agent process couldn't be identified as this launch's own, so it was left alone`
+      : state === "unknown"
+        ? `agent pid ${seen.pid}: its identity couldn't be read for ${after}, so it isn't known to have ended and nothing was signalled`
+        : `agent pid ${seen.pid} still running ${after} later; ${known ? "list it in limits if that's expected" : alone}`);
+    // Only an identified agent is signalled. Its launch files stay unless it's then read as gone.
+    let ended = gone;
+    if (known && !gone && state === "running") {
+      try { process.kill(known.pid, "SIGKILL"); } catch { /* already gone */ }
+      ended = await waitFor(() => agentState(h) === "gone", scale(5000));
     }
-    if (known && !gone && state === "running") try { process.kill(known.pid, "SIGKILL"); } catch { /* already gone */ }
+    if (!ended) {
+      h.unresolved = true;
+      const why = !seen ? "the agent was never read, so it isn't known to have ended"
+        : state === "unknown" ? "the agent's identity couldn't be read"
+        : `agent pid ${seen.pid} ${known ? "was signalled and isn't confirmed ended" : "is still running"}`;
+      r.unresolved = `${why}; launch files are kept under ${h.dir}`;
+    }
     if (!known && paneGroup > 1) {
       // The saved group number is signalled only while a process recorded in it still runs there: the number can be
       // another group's by now. Otherwise it's left alone, and unread, the launch is unresolved.

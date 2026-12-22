@@ -190,6 +190,29 @@ describe.skipIf(!hasTmux || process.platform === "win32")("scenario daemon teard
     }
   });
 
+  // A frozen process whose identity then can't be read is neither killed nor known to have ended.
+  it("reports a process it stopped but can't confirm ended, and doesn't signal it again", async () => {
+    const launcher = spawn("sh", ["-c", "sleep 60 & wait"], { stdio: "ignore" });
+    let sleeper = 0;
+    try {
+      await sleep(500);
+      sleeper = Number(spawnSync("pgrep", ["-P", String(launcher.pid)], { encoding: "utf8" }).stdout.split("\n")[0]);
+      expect(sleeper).toBeGreaterThan(0);
+      let reads = 0;
+      // The child reads when it's listed and when it's frozen, and not after that.
+      const identify = (pid: number) => pid === sleeper ? (++reads <= 2 ? "sleeper" : undefined) : `stable-${pid}`;
+      const root = mkdtempSync(join(tmpdir(), "sd-"));
+      try {
+        const left = reapScenarioDaemonReport({ openrigHome: root, tmuxSocketPath: join(root, "s") }, { launcher }, identify);
+        expect(left).toEqual([expect.stringMatching(new RegExp(`PID ${sleeper}: stopped but not confirmed ended`))]);
+        expect(spawnSync("ps", ["-o", "stat=", "-p", String(sleeper)], { encoding: "utf8" }).stdout.trim()).toMatch(/^T/);
+      } finally { rmSync(root, { recursive: true, force: true }); }
+    } finally {
+      if (sleeper) try { process.kill(sleeper, "SIGKILL"); } catch { /* gone */ }
+      launcher.kill("SIGKILL");
+    }
+  });
+
   // The tmux cleanup client can fail or run out of time. The socket path then stays, for what it still names.
   describe.each([
     ["a client that fails", "echo 'tmux: unexpected failure' >&2\nexit 3"],
