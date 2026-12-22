@@ -3,7 +3,7 @@ import path from "node:path";
 import fs from "node:fs";
 import os from "node:os";
 import { createHash } from "node:crypto";
-import { ensureSeatSkillPlugin, seatSkillLocation, seatSkillPaths } from "../src/domain/seat-skill-storage.js";
+import { ensureSeatSkillPlugin, SEAT_SKILLS_BOOTSTRAP_BLOCK_ID, seatSkillLocation, seatSkillPaths } from "../src/domain/seat-skill-storage.js";
 import { reconcileSkillLoadout, resolvePluginSkills } from "../src/domain/skill-catalog.js";
 import { prepareSeatLaunchAdditions } from "../src/domain/seat-launch-additions.js";
 import type Database from "better-sqlite3";
@@ -31,6 +31,7 @@ import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 import type { ProjectionPlan, ResolveClaudeFragments } from "../src/domain/projection-planner.js";
 import type { TmuxAdapter, TmuxResult } from "../src/adapters/tmux.js";
 import { normalizeStartupBlock } from "../src/domain/startup-validation.js";
+import { resolveStartup } from "../src/domain/startup-resolver.js";
 import { deriveOriented } from "../src/domain/startup-proof.js";
 import { deriveRehydrateSessionIdByNode } from "../src/domain/active-occupant.js";
 import { readFreshOccupantRelations } from "../src/domain/fresh-occupant-relation.js";
@@ -38,6 +39,8 @@ import type { NativeProcessLister, NativeProcessRow } from "../src/domain/native
 import type { ProcessTableRow } from "../src/domain/process-table.js";
 
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
+import { CommunityHarnessRuntimeAdapter } from "../src/adapters/community-harness-runtime-adapter.js";
+import { TerminalAdapter } from "../src/adapters/terminal-adapter.js";
 import { CLAUDE_BYPASS_CONSENT } from "./fixtures/claude-bypass-consent.js";
 import { expectSameBytes } from "./helpers/same-bytes.js";
 
@@ -183,6 +186,19 @@ describe("SeatLifecycleService.launchFresh", () => {
   });
 
   afterEach(() => db.close());
+
+  const customStartupRoots: string[] = [];
+  afterEach(() => {
+    for (const root of customStartupRoots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+  });
+  function customStartupSource(relative: string) {
+    const ownerRoot = fs.mkdtempSync(path.join(os.tmpdir(), "custom-startup-source-"));
+    customStartupRoots.push(ownerRoot);
+    const absolutePath = path.join(ownerRoot, relative);
+    fs.mkdirSync(path.dirname(absolutePath), { recursive: true });
+    fs.writeFileSync(absolutePath, "Custom startup instructions.");
+    return { ownerRoot, absolutePath };
+  }
 
   it("reports saved startup text when an override overlaps saved fresh-launch actions", async () => {
     const seat = seedSeat();
@@ -1217,6 +1233,163 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
     } finally {
       fs.rmSync(src, { recursive: true, force: true });
     }
+  });
+
+  describe("required startup files before replacement", () => {
+    const roots: string[] = [];
+    afterEach(() => {
+      for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+    });
+
+    function startupSeat() {
+      const seat = seedSeat();
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-startup-files-"));
+      roots.push(root);
+      const block = (name: string) => normalizeStartupBlock({ files: [{ path: `${name}.md`, delivery_hint: "guidance_merge", required: true }] });
+      const effective = resolveStartup({ specStartup: block("agent"), rigStartup: block("rig"),
+        podStartup: block("pod"), memberStartup: block("member"), rigCultureFile: "culture.md" });
+      const files = effective.files.map(file => ({ ...file, absolutePath: path.join(root, file.path), ownerRoot: root }));
+      for (const file of files) fs.writeFileSync(file.absolutePath, "PRIVATE_STARTUP_CONTENT");
+      const save = () => db.prepare("UPDATE node_startup_context SET resolved_files_json=? WHERE node_id=?")
+        .run(JSON.stringify(files), seat.node.id);
+      save();
+      return { ...seat, files, save };
+    }
+
+    it.each(["agent", "rig", "pod", "member", "culture"])("names a missing required %s file and preserves the running occupant", async layer => {
+      const seat = startupSeat();
+      fs.rmSync(seat.files.find(file => file.path === `${layer}.md`)!.absolutePath);
+      const before = db.serialize();
+      const plan = await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true });
+      expect(plan).toMatchObject({ ok: true, complete: true, launchable: false, wouldStop: false,
+        blockers: expect.arrayContaining([{ code: "startup_file_missing", message: expect.stringContaining(`${layer}.md`) }]) });
+      expect(JSON.stringify(plan)).not.toContain("PRIVATE_STARTUP_CONTENT");
+      expect(await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "replace" }))
+        .toMatchObject({ ok: false, code: "startup_file_missing" });
+      expectSameBytes(db.serialize(), before);
+      expect(killed).toEqual([]);
+      expect(livePanes.get(seat.sessionName)).toBe("%old");
+      expect(launchBinding).toBeNull();
+    });
+
+    it("names an unreadable required file as unknown, without exposing the read error or changing the occupant", async () => {
+      const seat = startupSeat();
+      const unreadable = seat.files[0]!;
+      const read = fs.readFileSync;
+      const spy = vi.spyOn(fs, "readFileSync").mockImplementation((...args: Parameters<typeof fs.readFileSync>) => {
+        if (args[0] === unreadable.absolutePath) throw Object.assign(new Error("PRIVATE_READ_ERROR"), { code: "EACCES" });
+        return read(...args);
+      });
+      try {
+        const before = db.serialize();
+        const plan = await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true });
+        expect(plan).toMatchObject({ ok: true, complete: false, launchable: null, wouldStop: null,
+          startup: { fileChecks: expect.arrayContaining([{ path: "agent.md", status: "unknown" }]) } });
+        expect(JSON.stringify(plan)).not.toContain("PRIVATE_READ_ERROR");
+        expect(await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "replace" }))
+          .toMatchObject({ ok: false, code: "startup_file_unknown" });
+        expectSameBytes(db.serialize(), before);
+        expect(killed).toEqual([]);
+        expect(launchBinding).toBeNull();
+      } finally { spy.mockRestore(); }
+    });
+
+    it.each(["optional", "restore-only"])("keeps a missing %s file from blocking fresh delivery", async mode => {
+      const seat = startupSeat();
+      const file = seat.files[0]!;
+      if (mode === "optional") file.required = false;
+      else file.appliesOn = ["restore"];
+      fs.rmSync(file.absolutePath);
+      seat.save();
+      const before = db.serialize();
+      expect(await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true }))
+        .toMatchObject({ complete: true, launchable: true, wouldStop: true });
+      expectSameBytes(db.serialize(), before);
+      expect(launchBinding).toBeNull();
+      const result = await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "replace" });
+      expect(result.ok).toBe(true);
+      expect(killed).toEqual([seat.sessionName]);
+      expect(livePanes.get(seat.sessionName)).toBe("%fresh");
+    });
+
+    it.each(["guidance_merge", "skill_install", "send_text", "auto"] as const)("checks required %s delivery again after a successful preview", async deliveryHint => {
+      const seat = startupSeat();
+      const file = seat.files[0]!;
+      file.deliveryHint = deliveryHint;
+      seat.save();
+      expect(await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true })).toMatchObject({ launchable: true });
+      fs.rmSync(file.absolutePath);
+      const before = db.serialize();
+      expect(await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "replace after preview" }))
+        .toMatchObject({ ok: false, code: "startup_file_missing" });
+      expectSameBytes(db.serialize(), before);
+      expect(killed).toEqual([]);
+      expect(launchBinding).toBeNull();
+    });
+
+    it("does not make the best-effort skills bootstrap line a required launch input", async () => {
+      const seat = startupSeat();
+      seat.files[0]!.path = SEAT_SKILLS_BOOTSTRAP_BLOCK_ID;
+      fs.rmSync(seat.files[0]!.absolutePath);
+      seat.save();
+      expect(await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true }))
+        .toMatchObject({ launchable: true, complete: true });
+    });
+
+    it("checks a community harness's initial text but not the filesystem startup files it doesn't deliver", async () => {
+      const seat = startupSeat();
+      const presets = path.dirname(seat.files[0]!.absolutePath);
+      fs.writeFileSync(path.join(presets, "agy.yaml"), "format: 1\nname: agy\ncommand: agy\nmaintainer: example\nfirst_input: true\n");
+      for (const file of seat.files) fs.rmSync(file.absolutePath);
+      db.prepare("UPDATE nodes SET runtime='agy' WHERE id=?").run(seat.node.id);
+      db.prepare("UPDATE node_startup_context SET runtime='agy' WHERE node_id=?").run(seat.node.id);
+      runtimeAdapters["agy"] = new CommunityHarnessRuntimeAdapter("agy", { presetsDir: () => presets, tmux: {
+        hasSession: async () => true, getPaneCommand: async () => "agy", sendShellCommand: async () => ({ ok: true }),
+      } });
+      expect(await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true }))
+        .toMatchObject({ launchable: true, complete: true });
+      seat.files[0]!.deliveryHint = "send_text";
+      seat.save();
+      expect(await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true }))
+        .toMatchObject({ launchable: false, blockers: expect.arrayContaining([{ code: "startup_file_missing", message: expect.stringContaining("agent.md") }]) });
+    });
+
+    it.each(["", "first_input: false\n"])("allows missing startup files when a community preset takes no first input (%s)", async declaration => {
+      const seat = startupSeat();
+      const presets = path.dirname(seat.files[0]!.absolutePath);
+      fs.writeFileSync(path.join(presets, "agy.yaml"), `format: 1\nname: agy\ncommand: agy\nmaintainer: example\n${declaration}`);
+      db.prepare("UPDATE nodes SET runtime='agy' WHERE id=?").run(seat.node.id);
+      db.prepare("UPDATE node_startup_context SET runtime='agy' WHERE node_id=?").run(seat.node.id);
+      seat.files[0]!.deliveryHint = "send_text";
+      seat.save();
+      for (const file of seat.files) fs.rmSync(file.absolutePath);
+      runtimeAdapters["agy"] = new CommunityHarnessRuntimeAdapter("agy", { presetsDir: () => presets, tmux: {
+        hasSession: async () => true, getPaneCommand: async () => "agy", sendShellCommand: async () => ({ ok: true }),
+      } });
+      const before = db.serialize();
+      expect(await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true }))
+        .toMatchObject({ complete: true, launchable: true, startup: { fileChecks: [] } });
+      expectSameBytes(db.serialize(), before);
+      expect(await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "replace" }))
+        .toMatchObject({ ok: true });
+      expect(killed).toEqual([seat.sessionName]);
+    });
+
+    it("allows missing startup files that the terminal adapter ignores", async () => {
+      const seat = startupSeat();
+      db.prepare("UPDATE nodes SET runtime='terminal' WHERE id=?").run(seat.node.id);
+      db.prepare("UPDATE node_startup_context SET runtime='terminal' WHERE node_id=?").run(seat.node.id);
+      runtimeAdapters["terminal"] = new TerminalAdapter();
+      for (const file of seat.files) fs.rmSync(file.absolutePath);
+      const before = db.serialize();
+      expect(await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true }))
+        .toMatchObject({ complete: true, launchable: true, startup: { fileChecks: [] } });
+      expectSameBytes(db.serialize(), before);
+      expect(await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "replace" }))
+        .toMatchObject({ ok: true });
+      expect(killed).toEqual([seat.sessionName]);
+    });
+
   });
 
   it.each([false, true])("previews fresh launch without changing target, siblings or startup state (live=%s)", async live => {
@@ -2576,13 +2749,14 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
   // a custom rig file with the same basename is delivered exactly as stored.
   it("#261 delivers stored built-ins from the running install and leaves custom files untouched", async () => {
     const seat = seedSeat({ clean: true });
+    const custom = customStartupSource("CULTURE-default.md");
     const oldAssets = "/mise/installs/npm-openrig-cli/0.6.2/node_modules/@openrig/cli/daemon/assets";
     const running = path.resolve(import.meta.dirname, "../assets");
     const meta = { deliveryHint: "guidance_merge", required: true, appliesOn: ["fresh_start", "restore"] };
     const stored = [
       { path: "CULTURE-default.md", absolutePath: `${oldAssets}/guidance/CULTURE-default.md`, ownerRoot: oldAssets, ...meta },
       { path: "openrig-onboarding-01.md", absolutePath: `${oldAssets}/onboarding/01-world-and-purpose.md`, ownerRoot: oldAssets, ...meta },
-      { path: "CULTURE-default.md", absolutePath: "/project/CULTURE-default.md", ownerRoot: "/project", ...meta },
+      { path: "CULTURE-default.md", ...custom, ...meta },
     ];
     db.prepare("UPDATE node_startup_context SET resolved_files_json=? WHERE node_id=?").run(JSON.stringify(stored), seat.node.id);
     const delivered: Array<{ path: string; absolutePath: string; ownerRoot: string; required: boolean }> = [];
@@ -2590,7 +2764,7 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
     const result = await service.launchFresh({ seatRef: seat.sessionName, fresh: true, reason: "issue 261" });
     expect(result.ok).toBe(true);
     expect(delivered.map((f) => f.absolutePath).sort()).toEqual([
-      "/project/CULTURE-default.md",
+      custom.absolutePath,
       `${running}/guidance/CULTURE-default.md`,
       `${running}/onboarding/01-world-and-purpose.md`,
     ].sort());
@@ -2647,6 +2821,7 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
   // #261 startup extension: shipped-spec startup files (kernel culture, agent role/startup context) follow the running install.
   it("#261 delivers shipped-spec startup files (pre- and post-launch) from the running install", async () => {
     const seat = seedSeat({ clean: true });
+    const custom = customStartupSource("culture/CULTURE.md");
     const oldSpecs = "/mise/installs/npm-openrig-cli/0.6.2/node_modules/@openrig/cli/daemon/specs";
     const runningSpecs = path.resolve(import.meta.dirname, "../specs");
     const kernel = "rigs/launch/kernel";
@@ -2654,7 +2829,7 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
     const stored = [
       { path: "culture/CULTURE.md", absolutePath: `${oldSpecs}/${kernel}/culture/CULTURE.md`, ownerRoot: `${oldSpecs}/${kernel}`, deliveryHint: "guidance_merge", required: true, appliesOn: ["fresh_start", "restore"] },
       { path: "guidance/role.md", absolutePath: `${oldSpecs}/${agent}/guidance/role.md`, ownerRoot: `${oldSpecs}/${agent}`, deliveryHint: "send_text", required: true, appliesOn: ["fresh_start", "restore"] },
-      { path: "culture/CULTURE.md", absolutePath: "/project/culture/CULTURE.md", ownerRoot: "/project", deliveryHint: "guidance_merge", required: true, appliesOn: ["fresh_start", "restore"] },
+      { path: "culture/CULTURE.md", ...custom, deliveryHint: "guidance_merge", required: true, appliesOn: ["fresh_start", "restore"] },
     ];
     db.prepare("UPDATE node_startup_context SET resolved_files_json=? WHERE node_id=?").run(JSON.stringify(stored), seat.node.id);
     const delivered: string[] = [];
@@ -2665,7 +2840,7 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
     expect(delivered.sort()).toEqual([
       `${runningSpecs}/${agent}/guidance/role.md`,
       `${runningSpecs}/${kernel}/culture/CULTURE.md`,
-      "/project/culture/CULTURE.md",
+      custom.absolutePath,
     ].sort());
     const persisted = JSON.parse((db.prepare("SELECT resolved_files_json AS j FROM node_startup_context WHERE node_id=?").get(seat.node.id) as { j: string }).j) as Array<{ path: string; absolutePath: string; deliveryHint: string }>;
     expect(persisted.find((f) => f.path === "guidance/role.md")).toMatchObject({ absolutePath: `${runningSpecs}/${agent}/guidance/role.md`, deliveryHint: "send_text" });

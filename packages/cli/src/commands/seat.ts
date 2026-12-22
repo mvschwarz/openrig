@@ -2207,7 +2207,9 @@ command from current settings; launch does not replay a stored wrapper command.
 The seat launch environment and managed executable selection still apply.
 Preview is a read-only snapshot, not a reservation or a native readiness check.
 A successful preview exits 0; inspect launchable to decide whether launch is allowed.
-Unreadable tmux produces complete:false and unknown eligibility unless already blocked.
+Required startup files are checked, including inherited and culture files: missing
+files block launch; unreadable files or tmux produce complete:false and unknown
+eligibility unless already blocked. Execution rechecks files before stopping anything.
 Examples:
   rig seat launch dev.impl --fresh --plan --json
   rig seat launch dev-impl@my-rig --fresh --reason "deliberate blank restart"

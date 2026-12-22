@@ -29,7 +29,7 @@ import type { NodeInventoryEntry, PersistedEvent } from "./types.js";
 import { deriveCanonicalFromEntry, getNodeInventory } from "./node-inventory.js";
 import { deriveSessionName, parseSessionName } from "./session-name.js";
 import type { NodeLauncher } from "./node-launcher.js";
-import { getLatestStartupFailedEvent, type PendingStartupContext, type StartupOrchestrator } from "./startup-orchestrator.js";
+import { getLatestStartupFailedEvent, isSeatSkillsBootstrapLine, type PendingStartupContext, type StartupOrchestrator } from "./startup-orchestrator.js";
 import type { RuntimeAdapter, ResolvedStartupFile } from "./runtime-adapter.js";
 import type { ProjectionEntry, ProjectionPlan } from "./projection-planner.js";
 import type { StartupAction } from "./types.js";
@@ -216,6 +216,8 @@ export interface SeatRefusal {
     | "startup_context_missing"
     | "startup_context_malformed"
     | "startup_context_runtime_mismatch"
+    | "startup_file_missing"
+    | "startup_file_unknown"
     | "runtime_adapter_missing"
     | "launch_unavailable"
     | "launch_failed"
@@ -464,6 +466,8 @@ export interface ParsedStartupContext {
   runtime: string;
   hash: string;
 }
+
+type FreshStartupFileCheck = { path: string; status: "readable" | "missing" | "unknown" };
 
 export class SeatLifecycleService {
   private readonly db: Database.Database;
@@ -2141,6 +2145,38 @@ export class SeatLifecycleService {
     return { nativeId: row.resume_token, runtime, record };
   }
 
+  /** Read only the required inputs this fresh delivery consumes. Saved files already include inherited layers and
+   * culture, reanchored to the running install. This neither repairs the recipe nor projects a runtime environment. */
+  private freshStartupFileChecks(startup: ParsedStartupContext, adapter: RuntimeAdapter): FreshStartupFileCheck[] {
+    if (adapter.runtime === "terminal") return [];
+    if (adapter instanceof CommunityHarnessRuntimeAdapter && !adapter.environment && !adapter.firstInput()) return [];
+    const takesFilesystem = !(adapter instanceof CommunityHarnessRuntimeAdapter) || !!adapter.environment;
+    const checks: FreshStartupFileCheck[] = [];
+    for (const file of startup.resolvedStartupFiles) {
+      if (!file.required || !file.appliesOn.includes("fresh_start") || isSeatSkillsBootstrapLine(file)) continue;
+      // Ordinary community harnesses ignore filesystem delivery; send_text can still enter their initial prompt.
+      if (!takesFilesystem && file.deliveryHint !== "auto" && file.deliveryHint !== "send_text") continue;
+      try {
+        const content = fs.readFileSync(file.absolutePath, "utf8");
+        if (!takesFilesystem && file.deliveryHint === "auto" && resolveConcreteHint(file.path, content, file.orientation) !== "send_text") continue;
+        checks.push({ path: file.path, status: "readable" });
+      } catch (error) {
+        // Partition legacy auto files as delivery does when its safe read fails.
+        if (!takesFilesystem && file.deliveryHint === "auto" && resolveConcreteHint(file.path, "", file.orientation) !== "send_text") continue;
+        const missing = error !== null && typeof error === "object" && "code" in error
+          && (error.code === "ENOENT" || error.code === "ENOTDIR");
+        checks.push({ path: file.path, status: missing ? "missing" : "unknown" });
+      }
+    }
+    return checks;
+  }
+
+  private freshStartupFileRefusal(checks: FreshStartupFileCheck[]): SeatRefusal | null {
+    const file = checks.find(file => file.status === "missing") ?? checks.find(file => file.status === "unknown");
+    return file ? { ok: false, code: file.status === "missing" ? "startup_file_missing" : "startup_file_unknown",
+      message: `Required startup file "${file.path}" is ${file.status === "missing" ? "missing" : "unreadable"}; fresh launch cannot proceed.` } : null;
+  }
+
   async planFresh(input: { seatRef: string; fresh: boolean; stop?: boolean }) {
     const refusal = (error: SeatRefusal) => ({
       ...error, planOnly: true as const, complete: error.code !== "tmux_probe_failed", launchable: false as const,
@@ -2152,16 +2188,22 @@ export class SeatLifecycleService {
     if ("code" in resolved) return refusal(resolved);
     const prepared = this.resolveFreshLaunch(resolved, input.seatRef);
     if ("code" in prepared) return refusal(prepared);
-    const { seat, rig, node, startup, canonicalSessionName } = prepared;
+    const { seat, rig, node, adapter, startup, canonicalSessionName } = prepared;
     const blockers: Array<{ code: string; message: string; guidance?: string }> = [];
     const warnings = ["Snapshot only; execution resolves and validates again. Native readiness is not checked."];
     let complete = true;
-    let tmuxUnknown = false;
+    const fileChecks = this.freshStartupFileChecks(startup, adapter);
+    for (const file of fileChecks) {
+      if (file.status === "missing") blockers.push({ code: "startup_file_missing", message: `Required startup file "${file.path}" is missing.` });
+      if (file.status === "unknown") {
+        complete = false;
+        warnings.push(`Required startup file "${file.path}" is unreadable; its availability is unknown.`);
+      }
+    }
     if (preferenceHoldsLifecycle(this.tmuxAdapter.deliveryGuard?.preference(node.id))) blockers.push({ code: "typing_guard_enabled", message: "Typing protection blocks lifecycle operations for this seat." });
     const record = (error: SeatRefusal) => {
       if (error.code === "tmux_probe_failed") {
         complete = false;
-        tmuxUnknown = true;
         warnings.push("tmux state is unknown; no server was started and no occupant was changed.");
       } else if (error.code === "claimed_session" || error.code === "session_live") {
         blockers.push({ code: error.code, message: error.message, guidance: error.guidance });
@@ -2195,12 +2237,12 @@ export class SeatLifecycleService {
     return {
       ok: true as const, planOnly: true as const, complete, launchable, seat,
       sessionName: canonicalSessionName, currentOccupant,
-      stopRequired, wouldStop: blockers.length > 0 ? false : tmuxUnknown ? null : owned && (input.stop === true || unstartedShell),
+      stopRequired, wouldStop: blockers.length > 0 ? false : !complete ? null : owned && (input.stop === true || unstartedShell),
       blockers, warnings, siblings,
       // OPR.0.7.0.9: what this seat's launch passes of its own additions (null when none).
       launchAdditions: node.runtime === "claude-code"
         ? seatLaunchAdditionsReport(seatSkillPaths({ rigId: seat.rigId, logicalId: node.logicalId, runtime: "claude-code" })) : null,
-      startup: { projectionCount: startup.plan.entries.length,
+      startup: { fileChecks, projectionCount: startup.plan.entries.length,
         fileCount: startup.resolvedStartupFiles.filter(f => f.appliesOn.includes("fresh_start")).length,
         actionCount: startup.startupActions.filter(a => a.appliesOn.includes("fresh_start")).length },
       // What `recap: true` would give this launch: the earlier session's recap, read from its record. Its presence says
@@ -2244,6 +2286,9 @@ export class SeatLifecycleService {
     const prepared = this.resolveFreshLaunch(resolved, input.seatRef);
     if ("code" in prepared) return prepared;
     const { seat, node, adapter, startup, canonicalSessionName, nodeLauncher, startupOrchestrator } = prepared;
+    const checkStartupFiles = () => this.freshStartupFileRefusal(this.freshStartupFileChecks(startup, adapter));
+    const startupFileRefusal = checkStartupFiles();
+    if (startupFileRefusal) return startupFileRefusal;
     // Chosen before the new session's row exists, so it's always an earlier session.
     const recapSource = input.recap === true ? this.freshRecapSource(node.id) : null;
     const recapWarnings = recapSource && "unavailable" in recapSource ? [`No earlier-session recap: ${recapSource.unavailable}.`] : [];
@@ -2409,6 +2454,7 @@ export class SeatLifecycleService {
         input.operator,
         false,
         shellOnly,
+        checkStartupFiles,
       );
       if (!stopped.ok) return stopped;
       // Older open views still attach once. Keep recovery guidance for those
@@ -2942,15 +2988,20 @@ export class SeatLifecycleService {
       prove?: () => Promise<SeatRefusal | null>;
       /** A seat pool's own stop: a request with no effect goes back whatever the row's status, while it carries this attempt. */
       retryable?: boolean },
+    beforeStop?: () => SeatRefusal | null,
   ): Promise<StopSeatResult> {
     const seat = this.describe(resolved);
     const refuse = (refusal: SeatRefusal): never => { throw Object.assign(new Error(refusal.message), { code: refusal.code }); };
-    const beforeEffect = checked && (async () => {
-      const unproven = await checked.prove?.();
-      if (unproven) refuse(unproven);
-      const changed = checked.selection();
-      if (changed) refuse(changed);
-      checked.guard.checkInput(resolved.nodeId);
+    const beforeEffect = (checked || (beforeStop && this.tmuxAdapter.deliveryGuard)) && (async () => {
+      if (checked) {
+        const unproven = await checked.prove?.();
+        if (unproven) refuse(unproven);
+        const changed = checked.selection();
+        if (changed) refuse(changed);
+        checked.guard.checkInput(resolved.nodeId);
+      }
+      const unavailable = beforeStop?.();
+      if (unavailable) refuse(unavailable);
     });
     // Only the checked daemon reaper requests standby. Ordinary operator stops still close the pane.
     const standby = checked && operator === "daemon:seat-reaper" && reason === "idle_reap";
@@ -2984,11 +3035,22 @@ export class SeatLifecycleService {
     const undoRequest = () => !request || this.sessionRegistry.revertStopRequest(session.id, request.attemptId, request.prev,
       checked?.retryable ? { retryable: true } : undefined);
     const keptNote = " The stop request stays recorded: the row changed meanwhile, so this attempt's request couldn't be put back.";
+    // Check immediately before dispatch too: an unguarded adapter has no before-effect callback support.
+    const unavailable = beforeStop?.();
+    if (unavailable) {
+      const kept = !undoRequest();
+      return { ...unavailable, message: `${unavailable.message}${kept ? keptNote : ""}`, partialEffect: false, stopPhase: "none" };
+    }
     const kill = target && standbyPane
       ? await this.stopStandbyPane(target, standbyPane, beforeEffect)
-      : checked
+      : beforeEffect
       ? await this.tmuxAdapter.killSession(session.session_name, beforeEffect)
       : await this.tmuxAdapter.killSession(session.session_name);
+    if (!kill.ok && beforeStop && (kill.code === "startup_file_missing" || kill.code === "startup_file_unknown")) {
+      const partialEffect = kill.stopPhase !== undefined && kill.stopPhase !== "none";
+      const kept = !partialEffect && !undoRequest();
+      return { ok: false, code: kill.code, message: `${kill.message}${kept ? keptNote : ""}`, partialEffect, stopPhase: kill.stopPhase };
+    }
     // #2940: a keep_alive seat whose session ended before the kill reached it is gone either way. Its stop is confirmed,
     // not undone, so keep-alive leaves it down as the person asked.
     const goneBeforeKill = !kill.ok && kill.code === "session_not_found" && recordStopIntent && request !== null
