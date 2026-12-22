@@ -22,7 +22,7 @@ import { connectMcpHub, HubError, hubFailure, parseHubToolResult, readHubPolicy,
 import { queueRoutes } from "../src/routes/queue.js";
 import { networkRoutes } from "../src/routes/network.js";
 import { checkNetworkInbound, NetworkConnectorService, networkBindingsReadyAfter, networkClosedElsewhere, networkLocalItemId, runNetworkBindingPass, type NetworkConnectorDeps } from "../src/domain/network/network-connector.js";
-import { listNetworkPeers, networkHubRequestId, networkRequestBlocker, noteEndedBindingRequests, originateNetworkRequest } from "../src/domain/network/network-requests.js";
+import { listNetworkPeers, listNetworkReports, REPORTS_READ, networkHubRequestId, networkRequestBlocker, noteEndedBindingRequests, originateNetworkRequest } from "../src/domain/network/network-requests.js";
 import { currentNetworkInstructions, GUIDANCE_RECHECK_MS, NETWORK_INSTRUCTIONS_TAG, networkInstructionsState } from "../src/domain/network/network-instructions.js";
 import { runQueueRetentionSweep } from "../src/domain/queue-retention.js";
 import type { HumanFragment } from "../src/domain/gateway/human-registry.js";
@@ -85,6 +85,9 @@ class FakeHub {
   /** Each create's `destination`, as it was sent (undefined for a requester question). */
   readonly createDestinations: Array<string | undefined> = [];
   readonly teamCalls: Array<string | undefined> = [];
+  /** The report items on the network (rig_queue_list team + tag report), newest first, by sender; undefined: a hub without that read. */
+  reportItems: Array<{ address: string; connection: string | null }> | undefined = [];
+  reportLimits: number[] = [];
   /** The hub's tool list can't be read. */
   failToolList = false;
   /** The network's sharing guidance its rig_policy answers. Undefined: a hub without rig_policy. */
@@ -176,6 +179,7 @@ class FakeHub {
         this.noteIssued();
         return { seats: [...this.seats].map(([session, connection]) => ({ session, connection })), ...(this.you ? { you: { ...this.you } } : {}) };
       },
+      ...(this.reportItems ? { reports: async (limit: number) => { this.reportLimits.push(limit); return this.reportItems!.slice(0, limit); } } : {}),
       // As the hub's create does: a destination is an agent's connection (one it issued, reaching whoever holds it now, or
       // refused as gone) or its address, and a requester question goes to the item's requester. The same id with the same parties
       // (by connection) returns the stored item (with a warning when the body differs), other parties are refused, and an
@@ -3577,6 +3581,25 @@ describe("network connector", () => {
       expect(res.status).toBe(201);
       expect(await res.json()).toMatchObject({ localQitemId: "req-6", hubQitemId: networkHubRequestId(b, "req-6"), peer: PEER, state: "sent" });
       expect(hub.tokens.at(-1)).toBe("tok-1");
+    });
+
+    it("reports names who filed a report on the network in one hub read, each once; a hub without that read says so", async () => {
+      const b = bind();
+      hub.reportItems = [{ address: "maya-claude1@chats@claude", connection: "con_c1" }, { address: "maya-claude1@chats@claude", connection: "con_c1" },
+        { address: "maya-chatgpt1@chats@chatgpt", connection: null }];
+      expect(await listNetworkReports(deps, b)).toEqual({ bindingId: b.id, offered: true, complete: true,
+        reporters: [{ address: "maya-claude1@chats@claude", connection: "con_c1" }, { address: "maya-chatgpt1@chats@chatgpt", connection: null }] });
+      expect(hub.reportLimits).toEqual([REPORTS_READ]);
+      hub.reportItems = Array.from({ length: REPORTS_READ + 5 }, (_, i) => ({ address: `c${i}@chats@claude`, connection: `con_${i}` }));
+      expect((await listNetworkReports(deps, b)).complete).toBe(false);
+      const app = new Hono();
+      app.use("*", async (c, next) => { c.set("rigRepo" as never, new RigRepository(db) as never); c.set("queueRepo" as never, repo as never); await next(); });
+      app.route("/api/network", networkRoutes({ home, hubConnect: hub.connect }));
+      expect((await app.request(`/api/network/bindings/${b.id}/reports`)).status).toBe(200);
+      expect((await app.request("/api/network/bindings/nobody/reports")).status).toBe(404);
+      hub.reportItems = undefined;
+      expect(await listNetworkReports(deps, b)).toEqual({ bindingId: b.id, offered: false, complete: false, reporters: [] });
+      hub.reportItems = [];
     });
 
     // The account gives a binding a new key as a new credential revision, and the earlier revision's file is removed.

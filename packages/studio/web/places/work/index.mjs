@@ -1076,7 +1076,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const thread = (/** @type {any} */ s) => cites(s) && !worked(s);
     if (plan?.ok && plan.mission?.library && k === "slice" && plan.slice && thread(plan.slice)) return libraryThread(el, r, d, plan, ctx, draw);
     if (plan?.ok && plan.mission?.library && k === "mission" && plan.itemsKnown !== false && (plan.slices ?? []).some(cites) && !(plan.slices ?? []).some(worked)) return libraryMission(el, r, d, plan, ctx, draw);
-    if (plan?.ok && plan.library && k === "project") return libraryHome(el, r, d, plan, ctx, draw);
+    if (plan?.ok && plan.library && k === "project") return libraryHome(el, r, d, plan, ctx, draw, signal);
     // A slice of a service is an area.
     if (plan?.ok && k === "slice" && plan.mission?.workshape === "service" && plan.slice?.area) {
       styles("/places/work/services.css"); draw(el, html`<div class="wl" style="max-width:1040px">${areaPage(plan, ctx)}${relatedWork(plan, ctx)}</div>`); rowLinks(el, ctx, signal); return;

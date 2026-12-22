@@ -90,6 +90,9 @@ export interface HubSession {
   /** The network's guidance for sharing outside it, as its owner wrote it (rig_policy, where the hub offers it): its text
    *  (empty when none is written), who wrote it, when it last changed, and the hub's own note on what it covers. */
   policy?(): Promise<HubPolicy>;
+  /** Who has filed a report on this network: the senders of items tagged "report", open or closed, across the team (rig_queue_list,
+   *  which any member may read), up to `limit` items, newest first. Each by address and, when the hub gives it, connection. */
+  reports?(limit: number): Promise<Array<{ address: string; connection: string | null }>>;
   end(): Promise<void>;
 }
 
@@ -232,6 +235,11 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
       const rows = await call("rig_queue_list", { owned: true, state, limit });
       if (!Array.isArray(rows)) throw new HubError("refused", "The hub's list wasn't a list.");
       return rows.map(item);
+    },
+    reports: async (limit) => {
+      const rows = await call("rig_queue_list", { team: true, all: true, tags: ["report"], limit });
+      if (!Array.isArray(rows)) throw new HubError("refused", "The hub's list wasn't a list.");
+      return rows.map(item).map((row) => ({ address: row.sourceSession, connection: row.sourceConnection ?? null }));
     },
     claim: async (qitemId) => { await call("rig_queue_claim", { qitemId }); },
     show: async (qitemId) => {

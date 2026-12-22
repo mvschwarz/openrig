@@ -228,6 +228,27 @@ export async function listNetworkPeers(deps: Pick<NetworkRequestDeps, "home" | "
   }
 }
 
+/** How many report items one read looks at: enough for any team's chats, bounded for the hub. */
+export const REPORTS_READ = 500;
+/** Who has filed a report on this binding's network (the senders of items tagged "report"), in one hub read: for Studio's first-pass
+ *  line, which takes the chats themselves from its own roster. `complete` is false when the read hit its bound (an older reporter may be
+ *  missing). `offered` is false for a hub without that read. */
+export async function listNetworkReports(deps: Pick<NetworkRequestDeps, "home" | "connect" | "hubTimeoutMs">, binding: NetworkBinding)
+  : Promise<{ bindingId: string; offered: boolean; complete: boolean; reporters: Array<{ address: string; connection: string | null }> }> {
+  const token = usableToken(deps, binding);
+  try {
+    return await withHub(deps, binding, token, async (hub) => {
+      if (!hub.reports) return { bindingId: binding.id, offered: false, complete: false, reporters: [] };
+      const rows = await hub.reports(REPORTS_READ);
+      const seen = new Map<string, { address: string; connection: string | null }>();
+      for (const row of rows) if (row.address && !seen.has(row.connection ?? row.address)) seen.set(row.connection ?? row.address, row);
+      return { bindingId: binding.id, offered: true, complete: rows.length < REPORTS_READ, reporters: [...seen.values()] };
+    });
+  } catch (error) {
+    throw hubRefusal(error);
+  }
+}
+
 const text = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
 /** A notice to a person (`person:owner`, or `person:<name>`): the hub's reserved destinations, which the hub resolves to that
  *  person's own seat and writes as a notice. It names no agent, so there's no connection to pin: it goes to the hub as given,

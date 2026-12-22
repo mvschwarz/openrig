@@ -8,6 +8,7 @@
 import { html, nothing, render } from "../../shell/tpl.mjs";
 import { table, styles } from "./view.mjs";
 import { teachMissions, TEACH_LIBRARY } from "./teaching.mjs";
+import { installCopy } from "../../kit/copy.mjs";
 
 export const LWORDS = Object.freeze({
   reading: (/** @type {number} */ read, /** @type {number} */ total) => `Your Operator is reading your sessions: ${read} of ${total} so far. New items appear here as it goes.`,
@@ -19,6 +20,11 @@ export const LWORDS = Object.freeze({
     const parts = [part(claude, "Claude Code"), part(codex, "Codex")].filter(Boolean);
     return parts.length ? `From this computer: ${parts.join(" and ")} session${claude + codex === 1 ? "" : "s"}` : "";
   },
+  // The network's chats that joined and filed a report; one that joined and hasn't gets the words to ask it (copied, never sent).
+  chatsReporting: (/** @type {number} */ n) => `${n} chat${n === 1 ? "" : "s"} joined and reporting`,
+  notReported: (/** @type {string} */ name) => `${name} joined but hasn't reported yet.`,
+  askReport: "Ask it to report", reportWords: "Report what you've been working on.", openChat: "Open the chat ↗",
+  copied: "Copied. Paste it into that chat.",
   none: "No missions yet. New ones appear here as your Operator files them.",
   empty: "Nothing filed here yet.",
   work: "The work",
@@ -76,9 +82,19 @@ export function fromWords(status) {
   if (!status || status.notStarted || status.reading !== false || !status.apps) return "";
   return LWORDS.fromComputer(Number(status.apps.claude) || 0, Number(status.apps.codex) || 0);
 }
-/** The library home's line once the first pass is done. @param {any} status */
-export const fromTpl = (/** @type {any} */ status) => { const w = fromWords(status);
-  return w ? html`<p class="lib-progress lib-from" data-first-pass>${w}</p>` : nothing; };
+/** The library home's line once the first pass is done: what it read from this computer, then the network's chats that joined and
+ *  reported (Core's chats read; nothing said of chats when it couldn't be read). Each chat that joined and hasn't reported, with
+ *  Ask it to report (the words, copied to paste in that chat) and its chat link when the network keeps one.
+ *  @param {any} status @param {any[] | null} [chats] */
+export function fromTpl(status, chats = null) {
+  if (!status || status.notStarted || status.reading !== false) return nothing;
+  const list = Array.isArray(chats) ? chats : [], n = list.filter((c) => c?.reported === true).length;
+  const w = [fromWords(status), n ? LWORDS.chatsReporting(n) : ""].filter(Boolean).join(" · ");
+  const quiet = list.filter((c) => c?.reported === false);
+  return html`${w ? html`<p class="lib-progress lib-from" data-first-pass>${w}</p>` : nothing}${quiet.length ? html`<ul class="lib-quiet" data-chats-quiet>${quiet.map((c) => html`<li data-chat=${c.address}>${
+    LWORDS.notReported(c.name || c.label || String(c.address).split("@")[0])} <button class="or-btn small" type="button" data-copy=${LWORDS.reportWords} data-ask-report>${LWORDS.askReport}</button>${
+    typeof c.chatUrl === "string" && /^(?:https:|claude:)\/\//i.test(c.chatUrl) ? html` <a class="or-link" href=${c.chatUrl} target="_blank" rel="noopener noreferrer">${LWORDS.openChat}</a>` : nothing}</li>`)}</ul>` : nothing}`;
+}
 /** The offer to add Claude chats, quietly, under the progress line (or where it would be): only with a project, and only while the
  *  server says this machine has no network connection. @param {any} lib the page's library @param {boolean} hasProject */
 export const chatsTpl = (lib, hasProject) => (hasProject && lib?.offerChats === true ? html`<p class="lib-offer" data-chats-offer>${LWORDS.chats}</p>` : nothing);
@@ -263,16 +279,35 @@ export function followLibrary(url, plan, ctx, signal, { win = globalThis, busy =
   schedule();
 }
 
+/** The network's chats per library (project id): the last good read and when, or a read in flight. A good read is kept a minute, so a
+ *  chat that reports later shows on the next visit; a failed read isn't kept, so the next draw asks again. */
+const CHATS = new Map(), CHATS_TTL = 60_000;
 /** The library itself (Work's project page for it): the progress line, then each project with its counts; before any, the first look.
- *  @param {any} el @param {any} r @param {any} d the project's items @param {any} plan its missions read (with .library) @param {any} ctx @param {(el: any, t: any) => void} draw */
-export function libraryHome(el, r, d, plan, ctx, draw) {
+ *  The chats line's read comes after the page is drawn (the hub's answer never holds Work up), and redraws it only while this view is
+ *  still the one shown (its signal), never over a page the person opened since.
+ *  @param {any} el @param {any} r @param {any} d the project's items @param {any} plan its missions read (with .library) @param {any} ctx @param {(el: any, t: any) => void} draw
+ *  @param {AbortSignal | null} [signal] this view's: aborted once the person opens another */
+export function libraryHome(el, r, d, plan, ctx, draw, signal = null) {
   styles("/places/work/library.css");
   const status = plan.library?.status, ms = (plan.missions ?? []).filter((m) => m.ok !== false && !m.ended && m.workshape !== "service");
   const card = (/** @type {any} */ m) => html`<a class="rel" href=${ctx.href({ work: { mission: m.id, project: r.project } })}><b>${plainTitle(m.title) || m.id}</b>${
     m.intent ? html`<span class="sub">${m.intent}</span>` : nothing}<span class="sub">${countsWords(m.slices) || LWORDS.empty}</span></a>`;
+  const key = String(r?.project ?? ""), held = CHATS.get(key);
+  if (status?.reading === false && typeof ctx?.api === "function" && !held?.pending && !(held?.chats && Date.now() - held.at < CHATS_TTL)) {
+    CHATS.set(key, { ...(held ?? { at: 0, chats: null }), pending: true });
+    Promise.resolve(ctx.api("/api/places/work/chats")).catch(() => null).then((c) => {
+      const ok = !!c?.ok && Array.isArray(c.chats);
+      CHATS.set(key, ok ? { at: Date.now(), chats: c.chats } : { at: 0, chats: held?.chats ?? null });
+      if (ok && !signal?.aborted) libraryHome(el, r, d, plan, ctx, draw, signal);
+    });
+  }
+  if (signal && typeof el?.addEventListener === "function" && !el._libCopyFor?.has?.(signal)) {
+    const off = installCopy(el, { copied: () => LWORDS.copied });
+    el._libCopyFor = new WeakSet([signal]); signal.addEventListener("abort", off, { once: true });
+  }
   // The library's own page carries no kind label, only its name; before any project exists its title is "Missions".
   draw(el, html`<div class="v2-page wk-page lib-page"><div class="v2-headtext"><h1 class="v2-title">${ms.length ? plan.title || r.project : LWORDS.home}</h1></div>${teachMissions(TEACH_LIBRARY)}${
-    ms.length ? html`${progressTpl(status)}${fromTpl(status)}${chatsTpl(plan.library, true)}<div class="relcards">${ms.map(card)}</div>` : firstLookTpl(status)}${workTpl(d?.items, ctx)}</div>`);
+    ms.length ? html`${progressTpl(status)}${fromTpl(status, CHATS.get(key)?.chats ?? null)}${chatsTpl(plan.library, true)}<div class="relcards">${ms.map(card)}</div>` : firstLookTpl(status)}${workTpl(d?.items, ctx)}</div>`);
 }
 
 /** A project (a library mission): its threads, each with its rows. @param {any} el @param {any} r @param {any} d @param {any} plan @param {any} ctx @param {(el: any, t: any) => void} draw */
