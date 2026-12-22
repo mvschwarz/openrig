@@ -549,6 +549,31 @@ describe("posted asks follow settlement outside Slack", () => {
     expect(postCount).toBe(1);
   });
 
+  // A row parked on a person and moved to another seat still waiting on that person (a seat move, or a network binding's
+  // carry) still asks them the same question, and their answer still resumes it. Red before: the move settled the card as
+  // Handled and took its answer hints away while the question was still open.
+  it("keeps a person's park open when its row moves to another seat still waiting on that person, and settles it once their answer resumes the row there", async () => {
+    const item = await repo.create({ sourceSession: "author@rig", destinationSession: "worker@rig", summary: "Work", body: "Work", nudge: false });
+    repo.update({ qitemId: item.qitemId, actorSession: "worker@rig", state: "blocked", blockedOn: human,
+      summary: "May I proceed?", evidenceRef: "https://example.com/proof" });
+    const ports = makeQueuePorts(repo, { loadHumanRegistry: () => registry });
+    const [alert] = await ports.listHumanAlerts({});
+    expect(wire.dispatcher.dispatch("post_message", human, alert)).toMatchObject({ ok: true });
+    await vi.waitFor(() => expect(repo.currentHumanRequiredEpisode(item.qitemId)?.receipt?.messageTs).toBe("1.000001"));
+    repo.routeToFallbackKeepingWait(item.qitemId, "worker-two@rig", "moved with its seat", { expectState: "blocked" });
+    await new Promise((r) => setTimeout(r, 25));
+    expect(updates).toHaveLength(0);
+    expect(messages[0]!.text).toContain("Reply in this thread after this question");
+    expect(await ports.listHumanAlerts({})).toEqual([]);
+    const contract = new MissionControlWriteContract({ db, eventBus: bus, queueRepo: repo, actionLog: new MissionControlActionLog(db) });
+    expect(await makeHumanReplyResolver(repo, contract)({ qitemId: item.qitemId, actorSession: human, decision: "Go ahead.",
+      messageTs: "2.000001", typedReply: true })).toBe("resolved");
+    expect(repo.getById(item.qitemId)).toMatchObject({ state: "in-progress", destinationSession: "worker-two@rig" });
+    await vi.waitFor(() => expect(updates).toHaveLength(1));
+    expect(messages[0]!.text).toMatch(/^Answered/);
+    expect(postCount).toBe(1);
+  });
+
   it("does not let six permanent read failures starve an ordinary primary", async () => {
     const bad = [await postAsk(), await postAsk(), await postAsk(), await postAsk(), await postAsk(), await postAsk()];
     const good = await postAsk();

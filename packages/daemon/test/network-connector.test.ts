@@ -13,6 +13,10 @@ import { PodRepository } from "../src/domain/pod-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { defaultParkWakeMessage, QueueRepository, QueueRepositoryError } from "../src/domain/queue-repository.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
+import { makeQueuePorts } from "../src/domain/gateway/slack/queue-access.js";
+import { makeHumanReplyResolver } from "../src/domain/gateway/slack/slack-subsystem.js";
+import { MissionControlWriteContract } from "../src/domain/mission-control/mission-control-write-contract.js";
+import { MissionControlActionLog } from "../src/domain/mission-control/mission-control-action-log.js";
 import { eraseQueue } from "../src/domain/queue-erasure.js";
 import { HELD_QUOTA_COUNT, OutboxHandler } from "../src/domain/outbox-handler.js";
 import { NetworkBindingStore, networkCredentialFile, readNetworkCredential } from "../src/domain/network/network-bindings.js";
@@ -269,6 +273,8 @@ describe("network connector", () => {
   let db: Database.Database;
   let home: string;
   let repo: QueueRepository;
+  /** The queue's event bus, for a writer that joins its notify envelope (Mission Control's). */
+  let bus: EventBus;
   let bindings: NetworkBindingStore;
   let hub: FakeHub;
   let deps: NetworkConnectorDeps;
@@ -283,7 +289,8 @@ describe("network connector", () => {
     home = mkdtempSync(join(tmpdir(), "openrig-connector-"));
     occupants = new Map([["dev-impl@lab", "gen-1"]]);
     humanEntities = [];
-    repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: humanEntities }),
+    bus = new EventBus(db);
+    repo = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: humanEntities }),
       resolveOccupantGeneration: (session) => occupants.get(session) ?? null });
     bindings = new NetworkBindingStore(db, home);
     hub = new FakeHub();
@@ -5711,6 +5718,74 @@ describe("network connector", () => {
         // The old wake isn't touched: it's addressed to the old seat as it was, and the new item doesn't depend on it.
         expect(db.prepare("SELECT destination_session, delivery_state FROM outbox_entries WHERE outbox_id = 'watchdog-occurrence-carry-1'").get())
           .toEqual({ destination_session: OLD, delivery_state: deliveryState });
+      });
+
+      // Red before: a timer that had fired for the old seat, its wake not taken up there, read as no wake at all, so the item
+      // was moved with none and nothing said so. The fire is recorded as the watchdog records one.
+      it.each(["handed on", "moved in place"] as const)("work whose timer fired for the old seat, unanswered there, still has a wake at the new seat when %s: a timer for it due at once, said in the carry's result", async (how) => {
+        const { held, oldNode, lab, local } = await heldSeat();
+        const waiting = how === "handed on" ? local : await unansweredRequest(held, oldNode);
+        const blocker = how === "handed on" ? "external:vendor-approval" : "req-unanswered";
+        await repo.update({ qitemId: waiting, actorSession: OLD, state: "blocked", blockedOn: blocker, wakeAfterSeconds: 1800 });
+        const timer = repo.getParkWakeStatus(waiting)!.ref;
+        repo.recordWatchdogWakeAttempt(timer, "ok");
+        expect(repo.getParkWakeStatus(waiting)).toMatchObject({ kind: "timer", phase: "fired", live: false, unconsumed: true });
+        relaunchRenamed(lab, oldNode);
+        const carried = await carry(NEW, held.id);
+        expect(carried.status).toBe(200);
+        const moved = (carried.body.carried.moved as Array<{ from: string; to: string; wake?: string }>).find((m) => m.from === waiting)!;
+        if (how === "moved in place") expect(moved.to).toBe(waiting);
+        expect(repo.getById(moved.to)).toMatchObject({ state: "blocked", blockedOn: blocker, destinationSession: NEW });
+        const after = repo.getParkWakeStatus(moved.to)!;
+        expect(after).toMatchObject({ kind: "timer", phase: "armed", live: true, intervalSeconds: 1800 });
+        expect(after.ref).not.toBe(timer);
+        const jobs = new WatchdogJobsRepository(db);
+        expect(jobs.getById(after.ref)).toMatchObject({ targetSession: NEW, state: "active" });
+        expect(jobs.getById(after.ref)!.specYaml).toContain(moved.to);
+        // Due at once: its start is a whole interval back.
+        expect(Date.parse(jobs.getById(after.ref)!.lastEvaluationAt!) + 1800 * 1000).toBeLessThanOrEqual(Date.now());
+        expect(moved.wake).toBe(`its wake couldn't go with it as it was (its timer ${timer} fired and its wake went to ${OLD} (ok), where nothing took it up), so a timer for ${NEW} takes its place, due at once`);
+      });
+
+      // Red before: the carry handed the work to a new item and parked that one on the person directly, with no ask of its own.
+      // The person's posted question stayed on the old item, now closed, so their answer resumed nothing.
+      it("work waiting on a person's answer to a posted ask moves in place: the same ask stays open and listed from the new seat, nothing new is asked, and the person's reply resumes the work there", async () => {
+        const PERSON = "pat@external";
+        humanEntities.push({ entityId: "pat", class: "human", displayName: "Pat", address: PERSON,
+          connectorBindings: [{ kind: "slack", connectorRef: "primary", secretsRef: "env:SLACK_BOT_TOKEN", role: "primary", handle: "UPAT" }],
+          prefs: { deliveryClass: "A" } });
+        const { held, oldNode, lab, local } = await heldSeat();
+        await repo.update({ qitemId: local, actorSession: OLD, state: "blocked", blockedOn: PERSON, summary: "May I publish the notes?",
+          evidenceRef: "https://example.com/notes", transitionNote: "Asking Pat before publishing." });
+        const episode = repo.currentHumanRequiredEpisode(local)!;
+        expect(episode).not.toBeNull();
+        // The ask was posted to the person, as the connector records a post.
+        await repo.update({ qitemId: local, actorSession: "daemon@kernel",
+          transitionNote: `slack-owner-notification-posted notification_key=${episode.key} level=ALERT kind=human-required message_ts=100.000001 thread_ts=100.000001` });
+        const ports = makeQueuePorts(repo, { loadHumanRegistry: () => ({ ok: true, entities: humanEntities }), sharedChannels: () => [] });
+        const openAsk = async () => (await ports.listOpenAsks({})).map(({ item, posted, eligible }) => ({ qitemId: item.qitemId, from: item.sourceSession, posted, eligible }));
+        expect(await openAsk()).toEqual([{ qitemId: local, from: OLD, posted: true, eligible: true }]);
+        relaunchRenamed(lab, oldNode);
+        expect((await carry(NEW, held.id)).body.carried.moved).toContainEqual({ from: local, to: local });
+        expect(handedTo(local)).toEqual([]);
+        // The same question, on the same item, at the new seat.
+        expect(repo.getById(local)).toMatchObject({ state: "blocked", blockedOn: PERSON, destinationSession: NEW, summary: "May I publish the notes?",
+          evidenceRef: "https://example.com/notes" });
+        // The same ask, still posted and open, now the new seat's; nothing new to post.
+        expect(repo.currentHumanRequiredEpisode(local)).toMatchObject({ key: episode.key, receipt: expect.objectContaining({ messageTs: "100.000001" }) });
+        expect(await openAsk()).toEqual([{ qitemId: local, from: NEW, posted: true, eligible: true }]);
+        expect(await ports.listHumanAlerts({})).toEqual([]);
+        // The same carry again asks nothing more.
+        expect((await carry(NEW, held.id)).status).toBe(200);
+        expect(repo.listTransitions(local).filter((t) => t.ownerNotificationKind === "human-required")).toHaveLength(1);
+        expect(await ports.listHumanAlerts({})).toEqual([]);
+        // The person replies in the ask's thread, after it was posted: their answer resumes the work at the new seat.
+        const contract = new MissionControlWriteContract({ db, eventBus: bus, queueRepo: repo, actionLog: new MissionControlActionLog(db) });
+        expect(await makeHumanReplyResolver(repo, contract)({ qitemId: local, actorSession: PERSON, decision: "Yes, publish them.",
+          messageTs: "101.000001", typedReply: true })).toBe("resolved");
+        expect(repo.getById(local)).toMatchObject({ state: "in-progress", destinationSession: NEW });
+        expect(repo.listTransitions(local).filter((t) => t.ownerNotificationKind === "human-decision-resolved"))
+          .toEqual([expect.objectContaining({ actorSession: PERSON, transitionNote: expect.stringContaining("Yes, publish them.") })]);
       });
 
       /** A seat whose name keeps the network's rule, connected through the account and listed there by that name, beside the

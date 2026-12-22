@@ -1103,8 +1103,9 @@ export interface QueueHandoffInput {
    *  blocked on the source's blocker, with this note, and the source's live park wake goes with it, never fewer than it had
    *  (keptWakePlan): its blocker's wake; an owed one-shot re-armed for it at the same deadline, as a seat move re-arms one;
    *  or, for any other live wake, an ordinary one-shot for the new owner due when that wake was. It gets no handoff wake
-   *  then: its blocker's close or its timer wakes it. A source that isn't blocked, or whose blocker row has closed, is
-   *  handed off as without it. Set only by OpenRig's own moves (a network binding's carry), never taken from a request. */
+   *  then: its blocker's close or its timer wakes it. A source that isn't blocked, whose blocker row has closed, or that
+   *  waits on a person (whose ask and answer are the source's: a row moved in place keeps them) is handed off as without
+   *  it. Set only by OpenRig's own moves (a network binding's carry), never taken from a request. */
   keepWait?: { transitionNote: string };
 }
 
@@ -5009,10 +5010,12 @@ export class QueueRepository {
 
     const txn = this.db.transaction(() => {
       // keepWait: the source's wait, read before the source leaves its park (which ends its timer below). A wait on a row
-      // that has closed is over, so the successor is pending then, as that row's close would have left it.
+      // that has closed is over, so the successor is pending then, as that row's close would have left it. So is one on a
+      // person: its ask, and the person's answer to it, are the source's (move such a row in place to keep them).
       const blocker = input.keepWait && source.state === "blocked" && source.blockedOn ? this.getById(source.blockedOn) : undefined;
       const kept: { blockedOn: string; plan: KeptWakePlan } | null =
         input.keepWait && source.state === "blocked" && source.blockedOn && (!blocker || isBlockerLive(blocker.state))
+          && !this.isPersonAddress(source.blockedOn)
           ? { blockedOn: source.blockedOn, plan: this.keptWakePlan(source.qitemId, input.toSession, newId, false) }
           : null;
       if (kept) nudge = false;
@@ -10235,16 +10238,18 @@ export class QueueRepository {
     return { prior, spec, sourceSpec, retire: action.retireOccurrences ?? [] };
   }
 
-  /** How a blocked row's live park wake goes with it to `destination` when OpenRig moves the row with its wait (keepWait),
-   *  read while the row is still parked where it was. Never fewer wakes than it had: a blocker's wake follows (a handoff's
+  /** How a blocked row's park wake goes with it to `destination` when OpenRig moves the row with its wait (keepWait), read
+   *  while the row is still parked where it was. Never fewer wakes than it had: a blocker's wake follows (a handoff's
    *  successor gets its own); a repeating wait follows a row moved in place, since it reads the row's owner at delivery; an
    *  owed one-shot is re-armed (owedOneShot). Any other live wake (a one-shot already on its way or held for the old owner, a
    *  spec or shared reminder that can't be set for `destination`, an attached watchdog, a repeating wait that names the row
-   *  a handoff closes) is replaced by an ordinary one-shot for `destination`, due when that wake was next due. A row with no
-   *  live wake keeps none: what it waits on releases it, as before. `wakes` is the row the new owner's wake is for. */
+   *  a handoff closes) is replaced by an ordinary one-shot for `destination`, due when that wake was next due. So is a wake
+   *  that fired for the old owner and wasn't taken up there (`unconsumed`, the wake reader's word for it): it went to the
+   *  old owner, so the new one's is due at once. A row with no live or unconsumed wake keeps none: what it waits on releases
+   *  it, as before. `wakes` is the row the new owner's wake is for. */
   private keptWakePlan(qitemId: string, destination: string, wakes: string, inPlace: boolean): KeptWakePlan {
     const wake = this.wakeRepo.getStatus(qitemId);
-    if (!wake?.live) return { kind: "none" };
+    if (!wake || (!wake.live && !wake.unconsumed)) return { kind: "none" };
     if (wake.kind === "blocker") return inPlace ? { kind: "follows" } : { kind: "blocker" };
     const job = (this.watchdogJobsRepo ?? new WatchdogJobsRepository(this.db)).getById(wake.ref);
     if (!job) return { kind: "none" };
@@ -10257,14 +10262,18 @@ export class QueueRepository {
     const occurrence = wake.kind === "timer" && wake.phase === "armed" && this.hasOutboxTable() ? (this.db.prepare(
       `SELECT delivery_state AS state FROM outbox_entries WHERE audit_pointer = ? AND substr(outbox_id, 1, 20) = 'watchdog-occurrence-'
          AND delivery_state IN ('pending', 'sending', 'indeterminate', 'retained', 'delivered') LIMIT 1`).get(job.jobId) as { state: string } | undefined)?.state : undefined;
+    const held = wake.phase === "fired" ? wake.deliveryStatus === "retained" : occurrence === "retained";
     const reason = wake.kind === "watchdog" ? `the watchdog ${job.jobId} attached to it stays with its own target`
       : repeating ? `its repeating wait ${job.jobId} is set for ${qitemId}`
-      : wake.phase === "fired" || occurrence === "retained" ? `its timer ${job.jobId} fired, and its wake is held for ${owner}`
+      : held ? `its timer ${job.jobId} fired, and its wake is held for ${owner}`
+      : wake.phase === "fired" ? `its timer ${job.jobId} fired and its wake went to ${owner} (${wake.deliveryStatus ?? "delivery not known"}), where nothing took it up`
       : occurrence ? `its timer ${job.jobId} fired, and its wake is on its way to ${owner}`
       : `its timer ${job.jobId} can't be set for ${destination} as it is`;
-    // Due when it was next due: one that fired already is due again at once, its interval counted back from the fire.
-    const startedAt = wake.phase === "fired" && job.lastFireAt
-      ? new Date(Date.parse(job.lastFireAt) - job.intervalSeconds * 1000).toISOString() : job.lastEvaluationAt ?? job.registeredAt;
+    // Due when it was next due: one that fired already is due again at once, its interval counted back from the fire (or
+    // from now, when the fire's time isn't on the job).
+    const startedAt = wake.phase === "fired"
+      ? new Date(Math.min(Date.parse(job.lastFireAt ?? new Date().toISOString()), Date.now()) - job.intervalSeconds * 1000).toISOString()
+      : job.lastEvaluationAt ?? job.registeredAt;
     return { kind: "replace", reason, intervalSeconds: job.intervalSeconds, startedAt };
   }
 

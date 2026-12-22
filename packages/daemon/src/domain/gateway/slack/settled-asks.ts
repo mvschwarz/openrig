@@ -256,7 +256,12 @@ export class SlackAskSettlement {
       return exit && exit.transitionId < replacement.transitionId && !askedAgain ? make(exit)
         : make(replacement, sameRecipient ? "Asked again" : "Handled");
     }
-    const rerouted = after.find((t) => (t.transitionNote ?? "").startsWith("fallback-routed:"));
+    // A row parked on this person and moved, still parked, to another agent's seat (a seat move, or a network binding's
+    // carry) still asks them the same question, and their answer still resumes it: that move settles nothing, and what
+    // ends the park does (below). Any other reroute moved the work on.
+    const toAgent = !(registry.ok && resolveRegisteredHumanAddress(item.destinationSession, registry.entities) !== null);
+    const rerouted = after.find((t) => (t.transitionNote ?? "").startsWith("fallback-routed:")
+      && !(episode.state === "blocked" && t.state === "blocked" && toAgent));
     if (rerouted) return make(rerouted, "Handled");
     if (terminal.has(item.state)) {
       const latest = after.filter((t) => t.state === item.state).at(-1);

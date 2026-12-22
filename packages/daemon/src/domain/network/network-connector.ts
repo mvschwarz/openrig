@@ -867,10 +867,12 @@ function carryOwedWork(deps: Pick<NetworkConnectorDeps, "db" | "queueRepo">, car
   const entry = (from: string, to: string, wake: KeptWake | null): NetworkCarry["moved"][number] => wake?.kind !== "replaced" ? { from, to }
     : { from, to, wake: `its wake couldn't go with it as it was (${wake.reason}), so a timer for ${session} takes its place, due ${Date.parse(wake.dueAt) <= Date.now() ? "at once" : `at ${wake.dueAt}`}` };
   /** Moves one item with its wait: in place when `lead` is null, else handed off with `lead` first in its body, and for work
-   *  the network sent, the links of `receipt` (the item its receipt names) moved to the item it becomes (carryLinks). */
+   *  the network sent, the links of `receipt` (the item its receipt names) moved to the item it becomes (carryLinks). An
+   *  item waiting on a person moves in place whatever `lead` says: the ask that person has (its question, its thread and
+   *  where their answer goes) is this item's, so it keeps its id, and the answer resumes it at the new seat. */
   const move = (item: QueueItem, lead: string | null, receipt?: string): void => {
     try {
-      if (lead === null) {
+      if (lead === null || (item.state === "blocked" && !!item.blockedOn && queueRepo.isPersonAddress(item.blockedOn))) {
         const { keptWake } = queueRepo.routeToFallbackKeepingWait(item.qitemId, session, note, { expectState: item.state });
         moved.push(entry(item.qitemId, item.qitemId, keptWake));
         return;
