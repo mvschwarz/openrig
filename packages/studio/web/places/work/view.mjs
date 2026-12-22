@@ -4,6 +4,7 @@
 // Every helper below that draws returns a lit-html template (shell/tpl.mjs), escaped by default; nothing here
 // builds HTML strings or escapes by hand.
 import { html, nothing, repeat } from "../../shell/tpl.mjs";
+import { kernelNameOf } from "../agents/kernel-team.mjs";
 import { blockerOf, blockerLabel, keyWords } from "./blocker.mjs";
 import { lastUpdated, byNewest } from "../../shell/times.mjs";
 import { stepHtml } from "./step.mjs";
@@ -29,7 +30,11 @@ const SEAT_SUFFIX = /^(.*\S)\s*\(([^()\s]+@[^()\s]+)\)$/;
 /** A party's address when it may be an agent's: a live seat ("agent") or, as Core sends a seat that isn't one on this daemon (another
  *  machine's sender, a seat gone), "unknown" with an address: the wire shape. A person's address never gets a
  *  team added: Live's address parse (live-log addressParts) reads it as no agent. @param {any} w */
-export const partyAddress = (w) => ((w?.kind === "agent" || w?.kind === "unknown") && typeof w.address === "string" && w.address ? w.address : "");
+/** A party's address for naming (Live's one rule): its seat's address; for a network agent (no seat here, address ""), the network's address
+ *  for it (networkAddress), so it reads apart from a same-named seat here. Never a person's. Only naming reads networkAddress: every local
+ *  action keys on .address, which stays "". @param {any} w */
+export const partyAddress = (w) => ((w?.kind === "agent" || w?.kind === "unknown") && typeof w.address === "string" && w.address ? w.address
+  : w?.kind === "agent" && typeof w.networkAddress === "string" && w.networkAddress ? w.networkAddress : "");
 export function whoHtml(w, named = null) {
   // Two agents on the page with one short name read apart, as Live names them ("builder1 · studio", "builder1 · lab").
   const apart = named && partyAddress(w) ? named(partyAddress(w)) : "";
@@ -54,12 +59,13 @@ export const titleHtml = (t) => { const s = String(t ?? ""), parts = []; let at 
 export function whoWords(w) {
   if (!w) return "not stated";
   if (w.kind === "you") return "you";
-  if (w.kind === "agent") return w.name;
+  // The kernel's members by their names (kernel-team.mjs: "Advisor", "Operator"), as the roster and Live name them.
+  if (w.kind === "agent") return kernelNameOf(w.address) || w.name;
   if (w.kind === "person") return w.name || "someone";
   // A person's own coding-agent conversation: never its issued id ("from your conversation with <agent>").
   if (w.kind === "conversation") return `your conversation${w.runtime ? ` with ${w.runtime}` : ""}`;
   // Never the whole address: its seat name, as Studio names every agent; "an agent" when even that isn't there.
-  if (typeof w.address === "string" && w.address) { const seat = w.address.split("@")[0].trim(); return seat || "an agent"; }
+  if (typeof w.address === "string" && w.address) { const seat = w.address.split("@")[0].trim(); return kernelNameOf(w.address) || seat || "an agent"; }
   return "not stated";
 }
 
@@ -98,8 +104,12 @@ const openrigActor = (actor, provenance) => provenance == null && (typeof actor 
 // A request this Studio sent through Core's binding (network.to): who it went to, never the relay.
 export const netFromWords = (n) => (n && "to" in n ? `Sent to ${n.to || "a network agent"} through the network` : n?.from ? `From ${n.from} via the network` : "From the network");
 /** The same words drawn on a page: From -> To keep the agent's name, with its address in the name's tooltip. @param {any} n */
-export const netFromHtml = (n) => (n && "to" in n ? html`Sent to ${nameWithAddress(n.to || "a network agent", n.toAddress)} through the network`
-  : n?.from ? html`From ${nameWithAddress(n.from, n.fromAddress)} via the network` : netFromWords(n));
+/** named: the page's names (Live's one rule), so a network agent beside a namesake here reads apart ("From dev-build · beta via the network"). */
+export const netFromHtml = (n, /** @type {((a: string) => string) | null} */ named = null) => {
+  const say = (/** @type {string} */ nm, /** @type {unknown} */ addr) => (named && typeof addr === "string" && addr ? named(addr) : nm);
+  return n && "to" in n ? html`Sent to ${nameWithAddress(say(n.to || "a network agent", n.toAddress), n.toAddress)} through the network`
+    : n?.from ? html`From ${nameWithAddress(say(n.from, n.fromAddress), n.fromAddress)} via the network` : netFromWords(n);
+};
 export function actorWords(actor, provenance, via = null) {
   if (openrigActor(actor, provenance)) return "OpenRig";
   // An answer the server proved came through Core's Slack gateway (recordedViaSlack: the answer's own Slack
@@ -107,7 +117,8 @@ export function actorWords(actor, provenance, via = null) {
   if (inSlack(provenance, via) && (actor?.kind === "you" || actor?.kind === "person")) return actor.kind === "you" ? "you, in Slack" : `${actor.name || "someone"}, in Slack`;
   if (!["transport:v1", "relay:v1", "claimed:v1", "principal:v1"].includes(provenance)) return "someone";
   if (actor?.kind === "you") return "you";
-  if (actor?.kind === "person" || actor?.kind === "agent") return actor.name || "someone";
+  if (actor?.kind === "agent") return kernelNameOf(actor.address) || actor.name || "someone";   // the kernel's members by their names
+  if (actor?.kind === "person") return actor.name || "someone";
   // Core's own daemon, proven by its transport, is OpenRig too.
   if (/^daemon@kernel$/i.test(actor?.address ?? "") && provenance !== "claimed:v1") return "OpenRig";
   return provenSeat(actor, provenance) ?? "someone";
@@ -122,7 +133,7 @@ export function provenSeat(actor, provenance) {
   const m = SEAT_ADDRESS.exec(actor.address ?? "");
   // Core's human terminal seats (human@kernel, human-sam@host) aren't agent names, and daemon@kernel is OpenRig's.
   if (!m || /^human(?:-[\w.-]+)?$/i.test(m[1]) && /^(?:kernel|host)$/i.test(m[2]) || /^daemon$/i.test(m[1]) && /^kernel$/i.test(m[2])) return null;
-  return !/^cus-/i.test(m[1]) && m[2] !== "external" ? m[1] : null;
+  return !/^cus-/i.test(m[1]) && m[2] !== "external" ? kernelNameOf(actor.address) || m[1] : null;
 }
 const delegatedBy = (d, named = null) => { const a = typeof d.by?.address === "string" ? d.by.address : "", n = a && named ? named(a) : "";
   return `${n.includes(" · ") ? n : d.by?.name || a.split("@")[0] || "an agent"}, deciding for you`; };   // read apart from a namesake on the page
@@ -142,7 +153,9 @@ export function historyRuns(history, i, ending = null, named = itemNames(i, hist
     // was removed) also ends in state done, and its agent did nothing; it reads "Done" alone. Named only on the ending Core's
     // connector gives an answer (no-follow-on); any other or unknown ending: "Done" alone.
     const answered = ending?.reason === "no-follow-on";
-    const who = relayed ? (h.state === "done" && i.network.to && answered ? String(i.network.to) : "") : a !== "someone" ? a : "";
+    // The network agent it went to, read apart from a same-named seat on the page (named, by its network address) like every other name here.
+    const netWho = () => { const n = i.network.toAddress && named ? named(String(i.network.toAddress)) : ""; return n.includes(" · ") ? n : String(i.network.to); };
+    const who = relayed ? (h.state === "done" && i.network.to && answered ? netWho() : "") : a !== "someone" ? a : "";
     const last = out.at(-1);
     // net: the doer named is the network agent the request went to (not one of this Studio's own), so a page can tell two of one name apart.
     if (last && last.label === label && last.who === who) { last.count++; last.to = h.at; }
@@ -173,7 +186,7 @@ export function recordedAnswerAttribution(i, named = itemNames(i)) {
   return i.answeredFor ? `For ${whoWords(i.answeredFor)} · answered ${declared ? `as ${declared}` : `by ${who.replace(", in Slack", " in Slack")}`}` : declared ? `as ${declared}` : who;   // a declaration reads "as" everywhere (Work's ended line says the same)
 }
 /** The item page's recorded answer (and a delegated decision) with the page's names. @param {any} i @param {any} d the item read */
-export const itemAnswerHtml = (i, d) => recordedAnswerHtml(i, itemNames(i, d?.history ?? []));   // the same set as its History and Ending
+export const itemAnswerHtml = (i, d, named = itemNames(i, d?.history ?? [])) => recordedAnswerHtml(i, named);   // the same set as its History and Ending
 export function recordedAnswerHtml(i, named = itemNames(i)) {
   const d = i.delegatedDecision;
   let delegated = /** @type {unknown} */ ("");

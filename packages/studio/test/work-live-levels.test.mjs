@@ -471,3 +471,18 @@ test("a waiting-cut stuck read never reads as 'Nothing is stuck', and its count 
   const whole = toHtml(sayTpl({ requests, now, scope: new Set(["m"]), live: true, r: { project: "p" }, ctx, stuck: await readStuck({ api: async () => ({ stuck: {}, at: iso(1), more: false }) }) }));
   assert.match(whole, /Nothing is stuck\./, "a whole read with nothing stuck still says so");
 });
+
+test("the Diagram's own grouping keeps two holders with one short name apart: a box each, named by their rig, never one merged box", () => {
+  const own = (a) => ({ owner: { kind: "agent", name: a, address: a } });
+  const m = { id: "m", title: "M", slices: [
+    { key: "a", title: "A", run: own("dev-build@alpha") }, { key: "b", title: "B", run: own("dev-build@alpha") },
+    { key: "c", title: "C", run: own("dev-build@beta") }, { key: "d", title: "D", run: own("writer@docs") }] };
+  const dg = toHtml(diagramTpl({ missions: [m], requests: new Map(), ctx }));
+  const boxes = [...dg.matchAll(/data-lw-agent="([^"]+)"/g)].map((x) => x[1]).sort();
+  assert.deepEqual(boxes, ["dev-build · alpha", "dev-build · beta", "writer"], "one box per holder; the namesakes by their rig, a lone agent by its short name");
+  const count = (name) => Number(new RegExp(`data-lw-agent="${name}"[^]*?<span class="sub"> · (\\d+)</span>`).exec(dg)?.[1]);
+  assert.equal(count("dev-build · alpha"), 2); assert.equal(count("dev-build · beta"), 1);
+  // Alone on the page, a dev-build holder needs no rig.
+  const one = toHtml(diagramTpl({ missions: [{ id: "m", title: "M", slices: [{ key: "a", title: "A", run: own("dev-build@alpha") }] }], requests: new Map(), ctx }));
+  assert.match(one, /data-lw-agent="dev-build"/);
+});

@@ -2,7 +2,7 @@
 // bounded pages of the log with Live's types forced; and where the viewer left off, kept and never moved back.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createLiveReads, USUAL_TTL_MS, STUCK_TTL_MS, WAITING_TTL_MS, LIVE_TYPES, OPEN_MAX } from "../server/live.mjs";
+import { createLiveReads, USUAL_TTL_MS, STUCK_TTL_MS, WAITING_TTL_MS, LIVE_TYPES, OPEN_MAX, STUCK_READ_MS } from "../server/live.mjs";
 import { stuckOf } from "../server/places/work.mjs";
 
 test("usual is read once per TTL; a daemon without it says so; pages force Live's types; seen is kept and never moves back", async () => {
@@ -56,7 +56,7 @@ test("open includes a backlog older than the replay window when it exceeds the i
   const out = await r.open();
   assert.equal(out.body.events.filter((e) => e.type === "queue.created").length, rows.length);
   assert.equal(out.body.more, false);
-  assert.ok(limits.length > 1, "only a full read needs a larger window");
+  assert.deepEqual(limits, [OPEN_MAX], "one read of the whole snapshot: the daemon pays per row returned, so no growing re-reads");
 });
 
 test("a very large open snapshot keeps its bound and reports that more requests remain", async () => {
@@ -66,7 +66,7 @@ test("a very large open snapshot keeps its bound and reports that more requests 
   const out = await r.open();
   assert.equal(out.body.events.length, OPEN_MAX);
   assert.equal(out.body.more, true);
-  assert.ok(limits.length <= 6 && Math.max(...limits) === OPEN_MAX);
+  assert.deepEqual(limits, [OPEN_MAX], "one read, never the first rows again");
 });
 
 test("stuck is Work's own rule over Core's waiting rows (in full, for the backstop) and claimed rows, one read shared by every tab for its TTL", async () => {
@@ -145,4 +145,17 @@ test("a cut-short stuck read says which list reached its limit", async () => {
   assert.deepEqual(claimedCut.cut, { waiting: false, claimed: true });
   const whole = await read(many(2, "pending", "unclaimed"), many(2, "in-progress", "stalled-after-claim"));
   assert.equal(whole.more, false); assert.deepEqual(whole.cut, { waiting: false, claimed: false });
+});
+
+test("the shared stuck read waits longer than a page's own read, so a busy machine's read finishes (cut short, and saying so) instead of failing", async () => {
+  const asked = [];
+  const r = createLiveReads({ daemon: async (p, timeoutMs) => { asked.push([new URL(p, "http://d").searchParams.get("state"), timeoutMs]); return { status: 200, body: [] }; } });
+  await r.stuck();
+  assert.deepEqual(asked.sort(), [["in-progress", STUCK_READ_MS], ["pending", STUCK_READ_MS]]);
+  assert.ok(STUCK_READ_MS > 15_000, "longer than the host's usual 15 s per read");
+  // A page's own reads keep the host's usual limit (no second argument).
+  const page = [];
+  const p2 = createLiveReads({ daemon: async (p, timeoutMs) => { page.push(timeoutMs); return { status: 200, body: [] }; } });
+  await p2.open(); await p2.usual();
+  assert.deepEqual(page, [undefined, undefined]);
 });

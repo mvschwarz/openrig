@@ -12,6 +12,7 @@
 //   same log always gives the same lanes; a card only ever moves sideways.
 // Pure: no DOM, no clock. Times are ms.
 
+import { kernelNameOf } from "./places/agents/kernel-team.mjs";
 const ms = (s) => { if (typeof s !== "string") return NaN; const iso = /Z|[+-]\d\d:?\d\d$/.test(s) ? s : `${s.replace(" ", "T")}Z`; return Date.parse(iso); };
 const DONE_STATES = new Set(["done", "canceled", "cancelled", "failed", "expired"]);
 
@@ -24,6 +25,9 @@ export function stepOf(e, { isPerson = () => false } = {}) {
   if (e.type === "chat.message") return { ...base, k: "message", from: e.sender, team: e.rigId };
   if (e.type === "agent.activity") return { ...base, k: "activity", by: e.sessionName, activity: e.activity };
   if (!base.id) return null;
+  // OpenRig's own team notice to each new seat ("Team seats and edges recorded (information only)", Core's roster-ready-notice.ts) is
+  // information, not work: it is never asked, open or finished here. Core marks it by its id.
+  if (ROSTER_NOTICE.test(String(base.id))) return null;
   switch (e.type) {
     case "queue.created":
       return { ...base, k: isPerson(e.destinationSession) ? "need" : "ask", from: e.sourceSession, to: e.destinationSession, title: e.summary ?? null,
@@ -163,7 +167,11 @@ export function mergeSteps(...logs) {
 }
 
 // ---- agents' names in one reading (the drawer, the feeds)
-export const shortName = (a) => String(a ?? "").split("@")[0] || "someone";
+// Core's roster-ready notice ids (roster-ready-notice.ts rosterReadyNoticeId / isRosterReadyNotice).
+const ROSTER_NOTICE = /^qitem-roster-ready-[a-f0-9]{20}$/;
+/** An agent's short name: the kernel's members by their names ("Advisor", "Operator": kernel-team.mjs, as the roster names them), anyone
+ *  else by the pod-seat of its address. @param {unknown} a */
+export const shortName = (a) => kernelNameOf(a) || String(a ?? "").split("@")[0] || "someone";
 /** Names for the agents in one reading: short, with the rig added when two of them share a short name ("qa · website"), and the machine
  *  too when they share the rig's name as well, on two machines ("qa · website · mac-mini"). @param {unknown[]} addresses @returns {(a: unknown) => string} */
 export function namesOf(addresses) {
@@ -171,7 +179,10 @@ export function namesOf(addresses) {
   for (const a of addresses) { const n = shortName(a), { rig } = addressParts(a); by.set(n, (by.get(n) ?? new Set()).add(String(a ?? ""))); byRig.set(`${n}@${rig}`, (byRig.get(`${n}@${rig}`) ?? new Set()).add(String(a ?? ""))); }
   return (a) => {
     const n = shortName(a), { rig, location } = addressParts(a);
-    if (!rig || (by.get(n)?.size ?? 0) < 2) return n;
+    if ((by.get(n)?.size ?? 0) < 2) return n;
+    // Two computers' kernel members read apart by their computer ("Advisor · mac-mini"); this computer's own has no location.
+    if (kernelNameOf(a)) return location ? `${n} · ${location}` : n;
+    if (!rig) return n;
     return location && (byRig.get(`${n}@${rig}`)?.size ?? 0) > 1 ? `${n} · ${rig} · ${location}` : `${n} · ${rig}`;
   };
 }

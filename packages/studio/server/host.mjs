@@ -45,7 +45,7 @@ import { zoneOf } from "./places/lib/press-read.mjs";
 import { protectedSeats, readProtected, watchFrame } from "./places/lib/protected-seats.mjs";
 import { wsInputFilter } from "./places/lib/ws-input-filter.mjs";
 import { studioServer } from "./http-server.mjs";
-import { kernelMember } from "./kernel-team.mjs";
+import { kernelMember } from "../web/places/agents/kernel-team.mjs";
 import { createLiveHub, createLiveReads, serveLive } from "./live.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -2827,7 +2827,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
             // read's time (asOf).
             const id = typeof r?.network?.id === "string" && /^[a-z0-9][a-z0-9-]{1,62}$/.test(r.network.id) ? r.network.id : null;
             const sentAs = typeof r?.sentAs === "string" && r.sentAs && !/@|\bcus-/.test(r.sentAs) ? splitRosterName(r.sentAs).name || r.sentAs : null;
-            return json(res, 200, { network: { name: String(r?.network?.name ?? ""), ...(id ? { id } : {}) }, ...(sentAs ? { sentAs } : {}), bounded: r?.bounded === true, ...(r?.membersIncomplete === true ? { membersIncomplete: true } : {}),
+            // The binding's own seat address on the network (pod-seat@rig@location): the page reads it apart from a network agent with the same short name.
+            const sentAsAddress = sentAs && typeof r?.sentAsAddress === "string" && /^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+(?:@[A-Za-z0-9._-]+)?$/.test(r.sentAsAddress) ? r.sentAsAddress : null;
+            return json(res, 200, { network: { name: String(r?.network?.name ?? ""), ...(id ? { id } : {}) }, ...(sentAs ? { sentAs } : {}), ...(sentAsAddress ? { sentAsAddress } : {}), bounded: r?.bounded === true, ...(r?.membersIncomplete === true ? { membersIncomplete: true } : {}),
               ...(r?.ended && typeof r.ended === "object" ? { ended: { state: String(r.ended.state ?? "").slice(0, 20), at: iso(r.ended.at) } } : {}), ...(iso(r?.asOf) ? { asOf: iso(r.asOf) } : {}),
               // The hub couldn't be read: these are the last good read's agents, as of asOf (core.mjs lastGood), so the page greys them.
               ...networkReadIssue(r, "agents"), ...(r?.stale === true && r?.why && iso(r?.asOf) ? { stale: true } : {}), agents: projectNetworkAgents(r?.agents) });

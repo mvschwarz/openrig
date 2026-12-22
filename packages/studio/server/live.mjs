@@ -152,7 +152,11 @@ export function serveLive(req, res, hub, { setTimer = setInterval, clearTimer = 
 //   cut: { waiting, claimed }, which list was.
 // - GET /api/live/seen, PUT /api/live/seen {seq}: where the viewer left off, kept in the host's data folder. A Studio has one admitted
 //   viewer today (viewerOf), so it is one point per host; per person behind a door waits for the door's person.
-export const USUAL_TTL_MS = 10 * 60_000, STUCK_TTL_MS = 60_000, WAITING_TTL_MS = 5 * 60_000, OPEN_CAP = 500, OPEN_MAX = 10_000;
+export const USUAL_TTL_MS = 10 * 60_000, STUCK_TTL_MS = 60_000, WAITING_TTL_MS = 5 * 60_000, OPEN_MAX = 10_000;
+/** The shared stuck read's own limit per daemon read. It runs behind every tab (cached, one at a time, never on a page's first load), so
+ *  it can wait longer than a page's own read: on a busy machine Core's claimed list alone took 17.7 s, past the host's usual 15 s, and a
+ *  read that can't finish leaves Live and Work saying different things. Finished but cut short, it says so (more, cut). */
+export const STUCK_READ_MS = 60_000;
 export function createLiveReads({ daemon, file = null, now = () => Date.now(), readFile, writeFile, types = LIVE_TYPES } = {}) {
   let usual = null, usualAt = 0, seen = null, stuck = null, stuckAt = 0, stuckRead = null, waitingRead = /** @type {{ at: number, rows: any[], more: boolean } | null} */ (null);
   const loadSeen = () => {
@@ -164,7 +168,7 @@ export function createLiveReads({ daemon, file = null, now = () => Date.now(), r
   /** A list read whole in one read of up to OPEN_MAX rows (growing a limit would read the first rows again each time): { status, rows,
    *  more } (more: cut short at OPEN_MAX). @param {string} q */
   const readAll = async (q) => {
-    const r = await daemon(`/api/queue/list?${q}&limit=${OPEN_MAX}`);
+    const r = await daemon(`/api/queue/list?${q}&limit=${OPEN_MAX}`, STUCK_READ_MS);
     if (r.status !== 200 || !Array.isArray(r.body)) return { status: r.status === 200 ? 502 : r.status, rows: [], more: false };
     return { status: 200, rows: r.body, more: r.body.length >= OPEN_MAX };
   };
@@ -216,14 +220,11 @@ export function createLiveReads({ daemon, file = null, now = () => Date.now(), r
       // When the reads began, by this machine's clock (the daemon's): a request asked after it may be missing from the snapshot, so a
       // reader infers nothing from its absence (at).
       const at = new Date(now()).toISOString();
-      let cap = OPEN_CAP, r;
-      // Old open requests can predate every replay page. Grow a full snapshot instead of relying on history to fill it.
-      for (;;) {
-        r = await daemon(`/api/queue/list?state=pending,in-progress,blocked&compact=1&limit=${cap}`);
-        if (r.status !== 200 || !Array.isArray(r.body)) return { status: r.status === 404 ? 501 : 502, body: { ok: false, why: "This computer's OpenRig can't list its open requests." } };
-        if (r.body.length < cap || cap >= OPEN_MAX) break;
-        cap = Math.min(OPEN_MAX, cap * 2);
-      }
+      // Old open requests can predate every replay page, so the snapshot is read whole: one read of up to OPEN_MAX rows. The daemon's cost
+      // is per row it returns, never the limit asked, so a quiet machine pays the same as a smaller limit, and a busy one reads each row
+      // once. (Growing the limit read the first rows again each time: 29.7 s for 10,000 open rows where one read takes 11.8 s.)
+      const r = await daemon(`/api/queue/list?state=pending,in-progress,blocked&compact=1&limit=${OPEN_MAX}`);
+      if (r.status !== 200 || !Array.isArray(r.body)) return { status: r.status === 404 ? 501 : 502, body: { ok: false, why: "This computer's OpenRig can't list its open requests." } };
       const steps = [];
       for (const q of r.body) {
         if (!q?.qitemId || typeof q.tsCreated !== "string") continue;
@@ -238,7 +239,7 @@ export function createLiveReads({ daemon, file = null, now = () => Date.now(), r
         // Blocked: on hold (waiting on something else), never moving or stuck.
         if (q.state === "blocked") steps.push({ type: "queue.updated", qitemId: q.qitemId, createdAt: typeof q.tsUpdated === "string" ? q.tsUpdated : q.tsCreated, fromState: "pending", toState: "blocked", opening: true });
       }
-      return { status: 200, body: { events: steps, more: r.body.length >= cap, at } };
+      return { status: 200, body: { events: steps, more: r.body.length >= OPEN_MAX, at } };
     },
     seen: () => ({ seq: loadSeen() }),
     setSeen(seq) {

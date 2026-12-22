@@ -11,7 +11,7 @@ import { SIDEBAR_KINDS, sidebarPeek } from "./live-sidebar.mjs";   // Live's rea
 import { lastUpdated } from "../../shell/times.mjs";
 import { html, nothing, render, trusted, mount, appIcon, live } from "../../shell/tpl.mjs";
 import { waiting, WAIT_WORDS } from "../../kit/waiting.mjs";   // one way to say a view is waiting on a read
-import { gi, table, stateChip, namedWords, itemNames, namesFor, itemAnswerHtml, when, age, textHtml, refc, historyRuns, styles, titleHtml, tourLine, tourChip, netFromWords, keyed, ORDER } from "./view.mjs";
+import { gi, table, stateChip, namedWords, partiesOf, namesFor, itemAnswerHtml, when, age, textHtml, refc, historyRuns, styles, titleHtml, tourLine, tourChip, netFromWords, keyed, ORDER } from "./view.mjs";
 import { busyTyping } from "../../shell/cache.mjs";   // an item's re-read waits while the person types
 import { WKWORDS, unreadWhy, agentsOf, listModel, summaryWords, orderTpl, chipsTpl, noticeTpl, heldTpl, tableTpl, bookkeepingTpl, markTpl, progressOf, rowOf } from "./list.mjs";
 import { icon } from "../../kit/icons.mjs";
@@ -238,7 +238,6 @@ async function itemPage(el, id, ctx, signal) {
   if (d.ending?.resolution) { try { endingMd = await markdown(d.ending.resolution, { ctx, signal, studioFallback: true }); } catch { endingMd = null; } if (signal.aborted) return; }
   const agent = i.assignee?.kind === "agent" ? i.assignee : null;
   // The lead by name, never "your lead"; with neither an agent nor a lead, just "Ask about this".
-  const askTo = agent ? namedWords(agent, itemNames(i, d.history ?? [])) : ctx.lead ? ctx.lead.split("@")[0] : "";   // apart from a namesake on the item
   const w = d.waitingOn;
   const waiting = (w) => html`<span class="ev3">${w.kind ? waitWords(w) : html`Waiting on ${w.unavailable ? "another item (not available here)" : html`<a class="lnk" href="${ctx.href({ item: w.id })}" style="font-size:13px;line-height:20px">${w.yours && w.reference ? `your decision ${w.reference.ref}` : w.title ?? "another item"} →</a>`}`}</span>`;
   // A run of the same step reads as one line
@@ -253,6 +252,12 @@ async function itemPage(el, id, ctx, signal) {
   const roster = await Promise.resolve(ctx.api("/api/studio/agents")).catch(() => null); if (signal.aborted) return;
   const agents = agentsOf(roster), row = rowOf(i, agents), p = row.progress, a = row.a, ref = i.reference?.ref ?? "";
   same = await sameNameOf(i, agents, ctx); if (signal.aborted) return;
+  // The item page's one set of names (Live's rule): the item's parties (a network agent by its network address), its history's actors, the
+  // network sender's address, and a same-named agent in this machine's roster (sameNameOf), so two agents with one short name read apart
+  // on every line here (Assigned to, Ask, History, the answer, the ending).
+  const named = namesFor([...partiesOf(i, d.history ?? []), i.network?.fromAddress, i.network?.toAddress,
+    ...(same ? [...agents.keys()].filter((/** @type {string} */ k) => agents.get(k)?.name === same.name) : [])].filter(Boolean));
+  const askTo = agent ? namedWords(agent, named) : ctx.lead ? ctx.lead.split("@")[0] : "";   // apart from a namesake on the item
   const u = updatedWords(i.updatedAt);
   const showProg = i.open && (p.bar || row.paused || row.held || row.stuck || i.step);
   // A sent request's agent is the network's (no local address): its link opens that agent's own page by its network id, never bare Agents.
@@ -260,9 +265,9 @@ async function itemPage(el, id, ctx, signal) {
   const paint = () => draw(el, html`<div class="v2-page wk-page wk-item">${crumb(i, ctx, d.startedSlice, d.names)}${[
     html`<div class="v2-headtext"><div class="wk-ititle"><h1 class="v2-title">${i.title ?? "(no summary)"}</h1>${itemChip(i)}${
       ref ? html`<button class="or-ref" type="button" data-copy=${ref} aria-label=${`Copy ref ${ref}`}>${ref} ${trusted(icon("copy", { size: 11 }))}</button>` : ""}</div>${
-      d.startedSlice?.ending && !d.ending ? legacy(endingHtml(d.startedSlice.ending, ctx, itemNames(i, d.history ?? []))) : ""}${i.network ? html`<p class="wk-iline" data-network-line>${netFromWords(same ? { ...i.network, [same.dir]: same.net } : i.network)}${
+      d.startedSlice?.ending && !d.ending ? legacy(endingHtml(d.startedSlice.ending, ctx, named)) : ""}${i.network ? html`<p class="wk-iline" data-network-line>${netFromWords(same ? { ...i.network, [same.dir]: same.net } : i.network)}${
         addressAfter("to" in i.network ? i.network.toAddress : i.network.fromAddress)}</p>` : ""}${tourLine(i)}${
-      html`<p class="wk-iline">Assigned to ${agent ? html`<a href="${ctx.href({ agent: agentHrefId })}">${markTpl(a?.app ?? "")}${same && agent.name === same.name ? (same.dir === "to" ? same.net : same.here) : namedWords(agent, itemNames(i, d.history ?? []))}</a>` : html`<b>${namedWords(i.assignee, itemNames(i, d.history ?? []))}</b>`}${
+      html`<p class="wk-iline">Assigned to ${agent ? html`<a href="${ctx.href({ agent: agentHrefId })}">${markTpl(a?.app ?? "")}${namedWords(agent, named)}</a>` : html`<b>${namedWords(i.assignee, named)}</b>`}${
         i.stream ? ` · ${i.stream.name}` : ""} · ${u ? html`Updated <span title=${dayClock(i.updatedAt)}>${u}</span>` : "Last updated not recorded"}</p>`}</div>`,
     showProg ? html`<div class=${`wk-iprog wk-prog ${p.tone}`}>${p.bar ? html`<span class=${`or-steps ${p.tone === "warn" || p.tone === "bad" ? p.tone : ""}`} aria-hidden="true">${Array.from({ length: p.bar.n }, (_, j) => html`<i class=${j < p.bar.k ? "on" : ""}></i>`)}</span>` : ""}<span class="wk-progw">${p.words}</span></div>` : "",
     row.paused ? html`<div class="or-notice warn band wk-notice" role="status" data-work-prompt><p><span class="or-dot waiting" aria-hidden="true"></span><span><b>${a?.name ?? agent?.name}</b>${WKWORDS.noticeOne("this item")}</span></p>${
@@ -272,13 +277,13 @@ async function itemPage(el, id, ctx, signal) {
     html`<div class="or-acts"><button class="or-btn small secondary" type="button" data-ask>${askTo ? `Ask ${askTo} about this` : "Ask about this"}</button><button class="or-act" type="button" data-qid aria-expanded="${showId.has(i.id)}">Item id</button></div>`,
     showId.has(i.id) ? html`<div class="row"><code class="qid">${i.id}</code><button class="or-act" type="button" data-copy-id>Copy</button><span class="sub">The id agents use. You rarely need it.</span></div>` : "",
     w ? waiting(w) : "",
-    d.ending ? legacy(itemEndingHtml(d.ending, ctx, (t) => (endingMd != null ? trusted(endingMd) : textHtml(t)), { open: showAll.has(`answer:${i.id}`), named: itemNames(i, d.history ?? []) })) : "",
+    d.ending ? legacy(itemEndingHtml(d.ending, ctx, (t) => (endingMd != null ? trusted(endingMd) : textHtml(t)), { open: showAll.has(`answer:${i.id}`), named: named })) : "",
     // Between agents, the body is one agent's brief to another: the title and
     // How it ended are the person's summary, so the brief stays folded behind its own name.
-    i.body && i.assignee?.kind === "agent" && !showAll.has(i.id) ? html`<button class="lnk" type="button" data-full style="align-self:flex-start">${WKWORDS.briefShow(agent?.name ?? i.assignee.name ?? "the agent")}</button>` :
+    i.body && i.assignee?.kind === "agent" && !showAll.has(i.id) ? html`<button class="lnk" type="button" data-full style="align-self:flex-start">${WKWORDS.briefShow(namedWords(agent, named) || agent?.name || i.assignee.name || "the agent")}</button>` :
     i.body ? html`<div class="qbody ${showAll.has(i.id) || i.assignee?.kind === "agent" ? "" : "clip"}">${bodyMd != null ? trusted(bodyMd) : textHtml(i.body)}</div><button class="lnk" type="button" data-full style="align-self:flex-start">${showAll.has(i.id) ? (i.assignee?.kind === "agent" ? WKWORDS.briefHide : "Show less") : "Show all"}</button>` : html`<p class="muted">The full text can't be read right now.</p>`,
-    i.ask?.recorded || i.ask?.answers || i.delegatedDecision ? itemAnswerHtml(i, d) : "",
-    html`<section class="wk-isec hist"><h2>History</h2><div class="wk-hist">${d.history ? html`${historyRuns(d.history, i, d.ending).map(step)}${d.historyBounded ? html`<span class="sub">The 50 most recent.</span>` : ""}` : html`<span class="sub">${d.historyWhy ?? "The history can't be read right now."}</span>`}</div></section>`]}</div>`);
+    i.ask?.recorded || i.ask?.answers || i.delegatedDecision ? itemAnswerHtml(i, d, named) : "",
+    html`<section class="wk-isec hist"><h2>History</h2><div class="wk-hist">${d.history ? html`${historyRuns(d.history, i, d.ending, named).map(step)}${d.historyBounded ? html`<span class="sub">The 50 most recent.</span>` : ""}` : html`<span class="sub">${d.historyWhy ?? "The history can't be read right now."}</span>`}</div></section>`]}</div>`);
   paint();
   followItem(id, i, ctx, signal, () => ctx.go(location.pathname + location.search, { replace: true }), { busy: () => busyTyping(el, globalThis.document?.activeElement), roster });
   if (globalThis.document?.createElement && typeof el.addEventListener === "function") { const off = installCopy(el); signal.addEventListener?.("abort", off, { once: true }); }

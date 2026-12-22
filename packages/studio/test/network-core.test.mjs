@@ -398,7 +398,11 @@ test("Work: an outbound network row reads as its task, Sent to <agent> through t
   assert.equal(i.assignee.kind, "agent"); assert.equal(i.assignee.name, "bench-answer");
   const j = JSON.stringify(i);
   assert.ok(!j.includes("hub.example.test") && !j.includes("rig queue show") && !j.includes("daemon") && !j.includes(LEAD_HUB), j);
-  assert.equal(j.split(ANSWERER).length - 1, 1, "the address only as the recipient's, never in the title or body");
+  // The address only as the recipient's: its network line (toAddress) and its party's naming address (networkAddress), never the
+  // title or body, and never the party's .address (nothing local acts on it).
+  assert.equal(j.split(ANSWERER).length - 1, 2, j);
+  assert.equal(i.assignee.networkAddress, ANSWERER); assert.equal(i.assignee.address, "");
+  assert.ok(!String(i.title).includes(ANSWERER) && !String(i.body).includes(ANSWERER), "never in the title or body");
   assert.equal(toItem(q, { who: {} }).network.to, "qa-answerer", "no roster read: the seat's own name, never the address");
   assert.equal(netFromWords({ from: "x" }), "From x via the network", "inbound words unchanged");
 });
@@ -570,7 +574,7 @@ test("same name, received: this Studio's own assignee by this machine; the item 
   // The item page: "Assigned to" our own lead by this machine (never the same words twice).
   const src = fs.readFileSync(new URL("../web/places/work/index.mjs", import.meta.url), "utf8");
   assert.match(src, /netFromWords\(same \? \{ \.\.\.i\.network, \[same\.dir\]: same\.net \} : i\.network\)/);
-  assert.match(src, /same && agent\.name === same\.name \? \(same\.dir === "to" \? same\.net : same\.here\) : namedWords\(agent, itemNames\(i, d\.history \?\? \[\]\)\)/);
+  assert.match(src, /namedWords\(agent, named\)/);
 });
 
 test("a send while the network can't be reached: refused as unreachable, nothing sent; the composer says the outage line", async (t) => {
