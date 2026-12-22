@@ -710,6 +710,31 @@ describe("rig seat status", () => {
     expect(output).toContain("  Effective lists where you run it: claude --settings '{}' auto-mode config");
   });
 
+  it.each([
+    [{ saved: { state: "recorded", names: ["claude.ai Gmail", "github"] }, lastLaunch: { state: "sent", names: ["github"] }, matchesLastLaunch: false, notes: ["Names match exactly."] },
+      ['(saved): "claude.ai Gmail", "github"', '(last launch, observed): "github"; differs from saved'], "  Names match exactly."],
+    [{ saved: { state: "recorded", names: ["github"] }, lastLaunch: { state: "sent", names: ["github"] }, matchesLastLaunch: true, notes: [] },
+      ['(saved): "github"', '(last launch, observed): "github"; same as saved'], undefined],
+    [{ saved: { state: "unavailable", error: "Seat n1: can't be read" }, lastLaunch: { state: "none" }, matchesLastLaunch: null, notes: [] },
+      ["(saved): unavailable: Seat n1: can't be read", "(last launch, observed): none; unknown whether it matches saved"], undefined],
+    [{ saved: { state: "none" }, lastLaunch: { state: "unknown", reason: "settings_file" }, matchesLastLaunch: null, notes: [] },
+      ["(saved): none", "(last launch, observed): unknown (that launch read --settings from a file OpenRig can't check); unknown whether it matches saved"], undefined],
+    [{ saved: { state: "none" }, lastLaunch: { state: "unknown" }, matchesLastLaunch: null, notes: [] },
+      ["(saved): none", "(last launch, observed): unknown; unknown whether it matches saved"], undefined],
+  ])("prints a Claude seat's denied MCP servers, saved against last sent (%#)", async (claudeDeniedMcpServers, lines, note) => {
+    const account = { summary: "Next launch: --permission-mode auto.", overrides: [], unknown: [], openRigAdds: { claudeAllow: [], claudeAsk: [], notes: [] }, controls: [] };
+    // Status prints with the daemon's permission account, and without it from an older daemon.
+    for (const extra of [{ account }, {}]) {
+      const deps = makeDeps({ status: 200, data: { ...STATUS, permissions: { selectionState: "inherit", desired: null, lastLaunchArguments: null, nativeEffect: "unverified", ...extra, claudeDeniedMcpServers } } }, []);
+      const { logs } = await captureLogs(async () => {
+        await makeCommand(deps).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig"]);
+      });
+      const printed = logs.join("\n").split("\n");
+      for (const line of lines) expect(printed).toContain(`  Claude denied MCP servers ${line}`);
+      if (note) expect(printed).toContain(note);
+    }
+  });
+
   it("prints a saved auto mode block that can't be read as unavailable, with an unknown comparison", async () => {
     const claudeAutoMode = { saved: { state: "unavailable", error: "Seat n1: the saved claude_auto_mode can't be read" },
       lastLaunch: { state: "none" }, matchesLastLaunch: null, notes: [], advisories: [] };

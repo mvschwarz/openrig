@@ -615,7 +615,7 @@ export class SeatRuntimeSwitchService {
         logicalId: node.logicalId,
         claudeMcp,
         ...(launchWrapper?.length ? { launchWrapper } : {}),
-        claudePermissions: override.claudePermissions, claudeAutoMode: override.claudeAutoMode, kernelAuthority: override.kernelAuthority, teamPermissionDefault: override.teamPermissionDefault,
+        claudePermissions: override.claudePermissions, claudeAutoMode: override.claudeAutoMode, claudeDeniedMcpServers: override.claudeDeniedMcpServers, kernelAuthority: override.kernelAuthority, teamPermissionDefault: override.teamPermissionDefault,
         ...(override.claudeNativeDefault && target === "claude-code" ? { claudeNativeDefault: true } : {}),
         automaticPermissionFallback: override.automaticPermissionFallback,
         ...(override.codexPermissions ? { codexPermissions: override.codexPermissions } : {}),

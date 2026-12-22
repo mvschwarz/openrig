@@ -23,6 +23,7 @@ export interface AppliedLaunchObservation {
   codexVersion?: string;
   /** Claude: the autoMode block this launch sent in --settings; null when it sent none, absent when not recorded. */
   claudeAutoMode?: import("./claude-auto-mode.js").AppliedClaudeAutoMode;
+  claudeDeniedMcpServers?: import("./claude-denied-mcp-servers.js").AppliedClaudeDeniedMcpServers;
   statusLineDecision?: import("./types.js").StatusLineDecision;
 }
 

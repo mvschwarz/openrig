@@ -7,10 +7,15 @@ import type {
   CodexObservedApprovalPolicy,
 } from "./permission-drift.js";
 import type { AppliedClaudeAutoMode } from "./claude-auto-mode.js";
+import type { AppliedClaudeDeniedMcpServers } from "./claude-denied-mcp-servers.js";
 
 /** "null" records a launch that sent no block; anything unreadable reads as unknown. */
 function parseAppliedAutoMode(json: string): AppliedClaudeAutoMode | undefined {
   try { return JSON.parse(json) as AppliedClaudeAutoMode; } catch { return undefined; }
+}
+
+function parseAppliedDeniedMcpServers(json: string): AppliedClaudeDeniedMcpServers | undefined {
+  try { return JSON.parse(json) as AppliedClaudeDeniedMcpServers; } catch { return undefined; }
 }
 
 function parseStatusLineDecision(json: string | null | undefined): StatusLineDecision | undefined {
@@ -44,6 +49,7 @@ interface ObservationRow {
   network_override?: number | null;
   codex_version?: string | null;
   claude_auto_mode_json?: string | null;
+  claude_denied_mcp_servers_json?: string | null;
   observed_at: string;
   status_line_decision_json?: string | null;
 }
@@ -63,6 +69,7 @@ function rowToStoredObservation(row: ObservationRow): StoredAppliedLaunchObserva
     ...(row.network_override === 0 || row.network_override === 1 ? { networkOverride: row.network_override === 1 } : {}),
     ...(row.codex_version ? { codexVersion: row.codex_version } : {}),
     ...(row.claude_auto_mode_json != null ? { claudeAutoMode: parseAppliedAutoMode(row.claude_auto_mode_json) } : {}),
+    ...(row.claude_denied_mcp_servers_json != null ? { claudeDeniedMcpServers: parseAppliedDeniedMcpServers(row.claude_denied_mcp_servers_json) } : {}),
     observedAt: row.observed_at,
   };
 }
@@ -108,18 +115,24 @@ export class AppliedLaunchObservationStore {
   recordGeneration(generationUuid: string, observation: AppliedLaunchObservation): boolean {
     try {
       const autoModeColumn = this.hasAutoModeColumn();
+      const deniedMcpServersColumn = this.hasDeniedMcpServersColumn();
       const block = observation.claudeAutoMode;
-      if (!autoModeColumn || block === undefined) return this.upsert(generationUuid, observation, autoModeColumn);
+      const denied = observation.claudeDeniedMcpServers;
+      if ((!autoModeColumn || block === undefined) && (!deniedMcpServersColumn || denied === undefined)) {
+        return this.upsert(generationUuid, observation, autoModeColumn, deniedMcpServersColumn);
+      }
       try {
         return this.db.transaction(() => {
-          if (!this.upsert(generationUuid, observation, true)) return false;
-          this.db.prepare("UPDATE applied_launch_observations SET claude_auto_mode_json = ? WHERE generation_uuid = ?")
+          if (!this.upsert(generationUuid, observation, autoModeColumn, deniedMcpServersColumn)) return false;
+          if (autoModeColumn && block !== undefined) this.db.prepare("UPDATE applied_launch_observations SET claude_auto_mode_json = ? WHERE generation_uuid = ?")
             .run(JSON.stringify(block), generationUuid);
+          if (deniedMcpServersColumn && denied !== undefined) this.db.prepare("UPDATE applied_launch_observations SET claude_denied_mcp_servers_json = ? WHERE generation_uuid = ?")
+            .run(JSON.stringify(denied), generationUuid);
           return true;
         })();
       } catch {
-        // A failed block write re-records the block as unknown. If that fallback also fails, the previous observation stays.
-        return this.upsert(generationUuid, observation, true);
+        // A failed settings write records both fields as unknown; no older value survives.
+        return this.upsert(generationUuid, observation, autoModeColumn, deniedMcpServersColumn);
       }
     } catch {
       return false;
@@ -127,7 +140,7 @@ export class AppliedLaunchObservationStore {
   }
 
   /** Writes the permission observation. Where the column exists it resets the auto mode block to unknown (NULL). */
-  private upsert(generationUuid: string, observation: AppliedLaunchObservation, autoModeColumn: boolean): boolean {
+  private upsert(generationUuid: string, observation: AppliedLaunchObservation, autoModeColumn: boolean, deniedMcpServersColumn: boolean): boolean {
     const statusLineColumn = this.hasStatusLineDecisionColumn();
     const resumeFactColumns = this.hasCodexResumeFactColumns();
     return this.db.prepare(`
@@ -147,7 +160,7 @@ export class AppliedLaunchObservationStore {
         value = excluded.value,
         reason = excluded.reason,
         approval_policy = excluded.approval_policy,
-        daemon_opt_out = excluded.daemon_opt_out,${autoModeColumn ? "\n        claude_auto_mode_json = NULL," : ""}
+        daemon_opt_out = excluded.daemon_opt_out,${autoModeColumn ? "\n        claude_auto_mode_json = NULL," : ""}${deniedMcpServersColumn ? "\n        claude_denied_mcp_servers_json = NULL," : ""}
         ${statusLineColumn ? "status_line_decision_json = excluded.status_line_decision_json," : ""}
         ${resumeFactColumns ? "network_override = excluded.network_override, codex_version = excluded.codex_version," : ""}
         observed_at = excluded.observed_at
@@ -184,6 +197,13 @@ export class AppliedLaunchObservationStore {
   }
 
   private autoModeColumn: boolean | undefined;
+  private deniedMcpServersColumn: boolean | undefined;
+
+  private hasDeniedMcpServersColumn(): boolean {
+    this.deniedMcpServersColumn ??= (this.db.prepare("PRAGMA table_info(applied_launch_observations)").all() as { name: string }[])
+      .some(column => column.name === "claude_denied_mcp_servers_json");
+    return this.deniedMcpServersColumn;
+  }
 
   /** Databases without migration 171 have no auto mode column; they still record the permission observation. */
   private hasAutoModeColumn(): boolean {

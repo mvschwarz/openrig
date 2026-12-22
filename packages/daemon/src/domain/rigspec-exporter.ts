@@ -1,5 +1,6 @@
 import { readClaudePermissionRules } from "./claude-permission-rules.js";
 import { readClaudeAutoModeForLaunch } from "./claude-auto-mode.js";
+import { readClaudeDeniedMcpServersForLaunch } from "./claude-denied-mcp-servers.js";
 import { readCodexMemberPermissions } from "./codex-member-permissions.js";
 import { isLaunchWrapperRuntime } from "./launch-wrapper.js";
 import type { RigRepository } from "./rig-repository.js";
@@ -185,6 +186,12 @@ export class RigSpecExporter {
       .map((node) => node.logicalId).sort();
   }
 
+  claudeDeniedMcpServersNotCarried(rigId: string): string[] {
+    return (this.exportableNodes(rigId)?.nodes ?? [])
+      .filter(node => node.runtime === "claude-code" && this.savedDeniedMcpServers(node.id).unreadable)
+      .map(node => node.logicalId).sort();
+  }
+
   /** #4398: the stored declarations an export writes, and why it leaves out the rest. Pod-aware exports only. */
   private exportedWatchdogs(rigId: string, rig: import("./types.js").RigWithRelations): { list: RigSpecWatchdog[]; notCarried: string[] } {
     const stored = this.rigRepo.getRigWatchdogs(rigId);
@@ -221,6 +228,11 @@ export class RigSpecExporter {
   private savedAutoMode(nodeId: string): { block?: import("./claude-auto-mode.js").ClaudeAutoMode; unreadable?: boolean } {
     const choice = readClaudeAutoModeForLaunch(this.rigRepo.db, nodeId);
     return choice === undefined ? {} : "unreadable" in choice ? { unreadable: true } : { block: choice };
+  }
+
+  private savedDeniedMcpServers(nodeId: string): { names?: string[]; unreadable?: boolean } {
+    const choice = readClaudeDeniedMcpServersForLaunch(this.rigRepo.db, nodeId);
+    return choice === undefined ? {} : "unreadable" in choice ? { unreadable: true } : { names: choice };
   }
 
   exportRig(rigId: string): LegacyRigSpec | RigSpec {
@@ -275,6 +287,8 @@ export class RigSpecExporter {
       if (rules !== undefined) specNode.claudePermissions = rules;
       const autoMode = node.runtime === "claude-code" ? this.savedAutoMode(node.id).block : undefined;
       if (autoMode !== undefined) specNode.claudeAutoMode = autoMode;
+      const deniedMcpServers = node.runtime === "claude-code" ? this.savedDeniedMcpServers(node.id).names : undefined;
+      if (deniedMcpServers !== undefined) specNode.claudeDeniedMcpServers = deniedMcpServers;
       if (node.runtime === "claude-code" && node.claudeTokenRef && !node.accountHome && node.claudeTokenRef.kind !== "api-key") specNode.claudeTokenRef = node.claudeTokenRef;
       const envelope = node.runtime === "codex" ? readCodexMemberPermissions(this.db, node.id) : undefined;
       if (envelope !== undefined) specNode.codexPermissions = envelope;
@@ -379,6 +393,8 @@ export class RigSpecExporter {
     if (rules !== undefined) member.claudePermissions = rules;
     const autoMode = node.runtime === "claude-code" ? this.savedAutoMode(node.id).block : undefined;
     if (autoMode !== undefined) member.claudeAutoMode = autoMode;
+    const deniedMcpServers = node.runtime === "claude-code" ? this.savedDeniedMcpServers(node.id).names : undefined;
+    if (deniedMcpServers !== undefined) member.claudeDeniedMcpServers = deniedMcpServers;
     if (node.runtime === "claude-code" && node.claudeTokenRef && !node.accountHome && node.claudeTokenRef.kind !== "api-key") member.claudeTokenRef = node.claudeTokenRef;
     const envelope = node.runtime === "codex" ? readCodexMemberPermissions(this.rigRepo.db, node.id) : undefined;
     if (envelope !== undefined) member.codexPermissions = envelope;

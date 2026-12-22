@@ -1,4 +1,5 @@
 import { claudeAutoModeStatus, type ClaudeAutoModeStatus } from "./claude-auto-mode.js";
+import { claudeDeniedMcpServersStatus, type ClaudeDeniedMcpServersStatus } from "./claude-denied-mcp-servers.js";
 import { readObservedCompactions, type ObservedCompactionsStatus } from "./compaction-observations.js";
 import type { ClaudeCompactionEnforcer, ObservedCompaction } from "./claude-compaction-enforcer.js";
 import path from "node:path";
@@ -107,6 +108,7 @@ export interface SeatStatus {
     account?: PermissionAccount;
     /** A Claude seat's autoMode block, saved against the last launch's; absent when neither has one. */
     claudeAutoMode?: ClaudeAutoModeStatus;
+    claudeDeniedMcpServers?: ClaudeDeniedMcpServersStatus;
   };
 }
 
@@ -376,7 +378,9 @@ export class SeatStatusService {
     const autoModeStatus = (account?: PermissionAccount) => {
       const status = runtime === "claude-code" ? claudeAutoModeStatus(this.rigRepo.db, nodeId, lastLaunchArguments?.claudeAutoMode,
         account ? /--permission-mode auto\b/.test(account.nativeArgument ?? "") : undefined) : undefined;
-      return status ? { claudeAutoMode: status } : {};
+      const denied = runtime === "claude-code" ? claudeDeniedMcpServersStatus(this.rigRepo.db, nodeId,
+        lastLaunchArguments?.claudeDeniedMcpServers) : undefined;
+      return { ...(status ? { claudeAutoMode: status } : {}), ...(denied ? { claudeDeniedMcpServers: denied } : {}) };
     };
     // Each fact is read on its own, so one that can't be read doesn't hide the others.
     const store = new NativePermissionStore(this.rigRepo.db);

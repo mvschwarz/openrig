@@ -4,6 +4,7 @@ import { promisify } from "node:util";
 import { basename } from "node:path";
 import { readNativeProcessLaunch } from "./native-process-arguments.js";
 import type { ClaudeAutoMode } from "./claude-auto-mode.js";
+import type { ClaudeDeniedMcpServers } from "./claude-denied-mcp-servers.js";
 import { lastClaudeSettingsEntry, ownClaudeSettings, type ClaudeSettingsSeat } from "../adapters/claude-settings-transport.js";
 import { shellWords } from "../adapters/shell-quote.js";
 
@@ -76,16 +77,17 @@ function settingsValues(args: string[], seat?: ClaudeSettingsSeat): { at: number
   return found;
 }
 
-/** Sets the seat's block (null: none) in captured arguments, keeping every other settings key.
- *  Undefined for a foreign or changed settings file, whose autoMode OpenRig can't see or change. */
-function withAutoMode(args: string[], block: ClaudeAutoMode | null, seat?: ClaudeSettingsSeat): string[] | undefined {
+/** Sets one saved setting (null: none) in captured arguments, keeping every other key.
+ *  Undefined for a foreign or changed settings file, whose contents OpenRig can't see or change. */
+function withManagedSetting(args: string[], key: string, value: unknown | null, seat?: ClaudeSettingsSeat): string[] | undefined {
   const found = settingsValues(args, seat);
   if (found.some(entry => !entry.value)) return undefined;
-  if (!found.length) return block ? [...args, "--settings", JSON.stringify({ autoMode: block })] : args;
+  if (!found.length) return value !== null ? [...args, "--settings", JSON.stringify({ [key]: value })] : args;
   const result = [...args];
   found.forEach((entry, index) => {
-    const { autoMode: _dropped, ...rest } = entry.value!;
-    const json = JSON.stringify(block && index === found.length - 1 ? { ...rest, autoMode: block } : rest);
+    const rest = { ...entry.value! };
+    delete rest[key];
+    const json = JSON.stringify(value !== null && index === found.length - 1 ? { ...rest, [key]: value } : rest);
     if (entry.inline) result[entry.at] = `--settings=${json}`; else result[entry.at + 1] = json;
   });
   return result;
@@ -218,11 +220,23 @@ export const CONTINUATION_RULES_NOT_APPLIED = "The running Claude's --settings i
 
 /** The autoMode block these final arguments send: null for none, undefined when a settings file makes it unknown. */
 export function sentClaudeAutoMode(args: string[], seat?: ClaudeSettingsSeat): ClaudeAutoMode | null | undefined {
+  return sentManagedSetting(args, "autoMode", seat) as ClaudeAutoMode | null | undefined;
+}
+
+/** The saved deny list these final arguments send, or unknown for an opaque settings file. */
+export function sentClaudeDeniedMcpServers(args: string[], seat?: ClaudeSettingsSeat): ClaudeDeniedMcpServers | null | undefined {
+  const sent = sentManagedSetting(args, "deniedMcpServers", seat);
+  if (sent === null || sent === undefined) return sent;
+  if (!Array.isArray(sent) || !sent.every(entry => isObject(entry) && typeof entry["serverName"] === "string")) return undefined;
+  return sent.map(entry => entry["serverName"] as string);
+}
+
+function sentManagedSetting(args: string[], key: string, seat?: ClaudeSettingsSeat): unknown | null | undefined {
   const found = settingsValues(args, seat);
   if (found.some(entry => !entry.value)) return undefined;
-  const blocks = found.filter(entry => entry.value!["autoMode"] !== undefined);
+  const blocks = found.filter(entry => entry.value![key] !== undefined);
   if (blocks.length > 1) return undefined;
-  return (blocks[0]?.value!["autoMode"] as ClaudeAutoMode | undefined) ?? null;
+  return blocks[0]?.value![key] ?? null;
 }
 
 /** Remove only named automatic allow rules from readable captured settings and native allow flags. Opaque authored
@@ -262,11 +276,14 @@ function withoutAllowRules(args: string[], rules: readonly string[], seat?: Clau
  *  rule lists and permission hook, and the running process keeps everything else. Undefined (a seat without rules)
  *  leaves captured settings as they are, except for the automatic rules named by `replacedAllows`. */
 export function resumedClaudeArguments(launch: ClaudeContinuationLaunch | undefined, fallback: string[], conversation: string, effort?: string | null, posture?: string,
-  autoMode?: ClaudeAutoMode | null, seat?: ClaudeSettingsSeat, policy?: SeatPermissionPolicy, restoreReads: readonly string[] = [], replacedAllows: readonly string[] = []): string[] {
+  autoMode?: ClaudeAutoMode | null, seat?: ClaudeSettingsSeat, policy?: SeatPermissionPolicy, restoreReads: readonly string[] = [], replacedAllows: readonly string[] = [],
+  deniedMcpServers?: ClaudeDeniedMcpServers | null): string[] {
   if (!launch?.args) return fallback;
   const captured = withoutAllowRules(launch.args, replacedAllows, seat);
   const ruled = policy === undefined ? captured : withPermissions(captured, policy, seat) ?? captured;
-  const args = autoMode === undefined ? ruled : withAutoMode(ruled, autoMode, seat) ?? ruled;
+  const withAuto = autoMode === undefined ? ruled : withManagedSetting(ruled, "autoMode", autoMode, seat) ?? ruled;
+  const args = deniedMcpServers === undefined ? withAuto : withManagedSetting(withAuto, "deniedMcpServers",
+    deniedMcpServers?.map(serverName => ({ serverName })) ?? null, seat) ?? withAuto;
   // Keep restore's existing explicit seat-effort precedence.
   if (effort) {
     const at = args.findIndex(a => a === "--effort" || a.startsWith("--effort="));

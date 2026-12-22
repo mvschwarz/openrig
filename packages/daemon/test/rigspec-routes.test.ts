@@ -101,6 +101,21 @@ describe("Rigspec export routes", () => {
     }
   });
 
+  it("names an unreadable claude_denied_mcp_servers in the export warnings header of both formats, and exports without it", async () => {
+    const rig = rigRepo.createRig("denied-export");
+    const node = rigRepo.addNode(rig.id, "worker", { runtime: "claude-code" });
+    db.prepare("UPDATE nodes SET claude_denied_mcp_servers_json='broken' WHERE id=?").run(node.id);
+    const warning = [{ logicalId: "worker", reason: "claude_denied_mcp_servers can't be read; not carried" }];
+    for (const path of ["spec", "spec.json"]) {
+      const response = await app.request(`/api/rigs/${rig.id}/${path}`);
+      expect(response.status).toBe(200);
+      expect(JSON.parse(decodeURIComponent(response.headers.get("X-OpenRig-Export-Warnings")!))).toEqual(warning);
+      const body = await response.text();
+      expect(body).not.toMatch(/claude_denied_mcp_servers:|"claudeDeniedMcpServers"/);
+      if (path === "spec") expect(body).toContain("# Not carried: worker's claude_denied_mcp_servers, because the saved list can't be read; set it again with rig seat set-permissions --denied-mcp-servers.\n");
+    }
+  });
+
   it("GET /api/rigs/:rigId/spec -> 200 + YAML content-type", async () => {
     const rig = rigRepo.createRig("r99");
     rigRepo.addNode(rig.id, "worker", { runtime: "claude-code" });

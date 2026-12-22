@@ -62,6 +62,7 @@ export interface SuccessorNode {
   automaticPermissionFallback?: import("./native-permission-selection.js").AutomaticPermissionFallback;
   claudePermissions?: import("./claude-permission-rules.js").ClaudePermissionRules;
   claudeAutoMode?: import("./claude-auto-mode.js").ClaudeAutoModeChoice;
+  claudeDeniedMcpServers?: import("./claude-denied-mcp-servers.js").ClaudeDeniedMcpServersChoice;
   claudeMcp?: import("./claude-mcp.js").ClaudeMcp;
   codexPermissions?: import("./codex-member-permissions.js").CodexMemberPermissions;
   permissionMode?: string;
@@ -838,6 +839,7 @@ function successorBinding(node: SuccessorNode, tmuxSession: string, tmuxPane: st
       automaticPermissionFallback: node.automaticPermissionFallback,
       claudePermissions: node.claudePermissions,
       claudeAutoMode: node.claudeAutoMode,
+      claudeDeniedMcpServers: node.claudeDeniedMcpServers,
       claudeMcp: node.runtime === "claude-code" ? node.claudeMcp : undefined,
       codexPermissions: node.codexPermissions,
       // Seam B: continuity — the successor launches at the departing seat's posture.

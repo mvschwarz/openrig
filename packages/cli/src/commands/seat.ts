@@ -82,6 +82,11 @@ interface SeatStatusResponse {
       lastLaunch: { state: "sent" | "none" | "unknown"; block?: Record<string, unknown>; reason?: "settings_file" };
       matchesLastLaunch: boolean | null; advisories: string[]; notes: string[]; inspect?: string;
     };
+    claudeDeniedMcpServers?: {
+      saved: { state: "recorded"; names: string[] } | { state: "none" } | { state: "unavailable"; error: string };
+      lastLaunch: { state: "sent"; names: string[] } | { state: "none" } | { state: "unknown"; reason?: "settings_file" };
+      matchesLastLaunch: boolean | null; notes: string[];
+    };
     error?: string;
     effective?: {
       effectiveMode: string;
@@ -292,6 +297,7 @@ function terminalJson(value: unknown, space?: number): string {
 }
 
 type SeatAutoModeStatus = NonNullable<NonNullable<SeatStatusResponse["permissions"]>["claudeAutoMode"]>;
+type SeatDeniedMcpServersStatus = NonNullable<NonNullable<SeatStatusResponse["permissions"]>["claudeDeniedMcpServers"]>;
 
 function autoModeCounts(block: Record<string, unknown>): string {
   const parts = ["environment", "allow", "soft_deny", "hard_deny"].filter(key => Array.isArray(block[key]))
@@ -312,6 +318,18 @@ function printClaudeAutoMode(m: SeatAutoModeStatus): void {
   for (const advisory of m.advisories) console.log(`  Warning: ${advisory}`);
   if (m.inspect) console.log(`  Effective lists where you run it: ${m.inspect}`);
   console.log("  The exact lists are in --json, under permissions.claudeAutoMode.");
+}
+
+function printClaudeDeniedMcpServers(m: SeatDeniedMcpServersStatus): void {
+  const list = (names: string[]) => names.map(name => terminalJson(name)).join(", ");
+  const saved = m.saved.state === "recorded" ? list(m.saved.names) : m.saved.state === "none" ? "none" : `unavailable: ${m.saved.error}`;
+  const last = m.lastLaunch.state === "sent" ? list(m.lastLaunch.names)
+    : m.lastLaunch.state === "none" ? "none"
+    : m.lastLaunch.reason === "settings_file" ? "unknown (that launch read --settings from a file OpenRig can't check)" : "unknown";
+  const match = m.matchesLastLaunch === true ? "same as saved" : m.matchesLastLaunch === false ? "differs from saved" : "unknown whether it matches saved";
+  console.log(`  Claude denied MCP servers (saved): ${saved}`);
+  console.log(`  Claude denied MCP servers (last launch, observed): ${last}; ${match}`);
+  for (const note of m.notes) console.log(`  ${note}`);
 }
 
 /** Show configured seat state, including selected account references, without claiming the running login is verified. */
@@ -441,6 +459,7 @@ function printHuman(status: SeatStatusResponse): void {
     if (a.openRigAdds.claudeDeny) console.log(`  Claude member rules (planned): ${a.openRigAdds.claudeDeny.length} denies; exact lists are in --json.`);
     if (a.openRigAdds.claudeAllow.length) console.log("  The exact allowance and ask lists are in --json, under permissions.account.openRigAdds.");
     if (p.claudeAutoMode) printClaudeAutoMode(p.claudeAutoMode);
+    if (p.claudeDeniedMcpServers) printClaudeDeniedMcpServers(p.claudeDeniedMcpServers);
     console.log(`  Last launch arguments (observed): ${p.lastLaunchArguments?.value ?? "unknown"}${p.lastLaunchArguments?.approvalPolicy ? `; approval=${p.lastLaunchArguments.approvalPolicy}` : ""}`);
     for (const item of a.unknown) console.log(`  Unknown: ${item}`);
     if (a.controls.length) {
@@ -469,6 +488,7 @@ function printHuman(status: SeatStatusResponse): void {
     console.log("Native permission effect: unverified by this status read");
     if (p.error) console.log(`Permission selection unavailable: ${p.error}`);
     if (p.claudeAutoMode) printClaudeAutoMode(p.claudeAutoMode);
+    if (p.claudeDeniedMcpServers) printClaudeDeniedMcpServers(p.claudeDeniedMcpServers);
   }
   // What Claude itself last reported from this occupant's hooks, with or without a planned account (every managed seat has one);
   // "default" is the mode Claude labels Manual.
@@ -1328,16 +1348,18 @@ identity remains unverified; a version number alone cannot clear it.
     .option("--rules <file>", "JSON allow/ask/deny lists for this Claude seat; replaces its recorded rules without changing its mode")
     .option("--auto-mode <file>", "JSON Claude autoMode block for this seat; replaces its recorded block without changing its mode")
     .option("--clear-auto-mode", "Clear this Claude seat's recorded autoMode block")
+    .option("--denied-mcp-servers <names...>", "MCP server names this Claude seat never connects; replaces its recorded list without changing its mode")
+    .option("--clear-denied-mcp-servers", "Clear this Claude seat's recorded denied MCP server list")
     .option("--codex-permissions <file>", "JSON sandbox/approval envelope, or filesystem policy, for this Codex seat; replaces its recorded mode")
     .option("--codex-profile <name>", "Codex config profile for this seat, or inherit to clear it; approval stays with the envelope or session")
     .requiredOption("--reason <text>", "Reason for the audited future-launch selection")
     .option("--operator <address>", "Operator recorded on the audit event when no session identity is present")
     .option("--json", "JSON output for agents")
     .description("Select native permissions for future managed launches; no relaunch or work-posture change")
-    .addHelpText("after", "\nUse inherit to clear this seat's explicit selection. Current native processes, history, rules and hooks remain unchanged. A later lifecycle action needs its own authorization.\nClaude --mode changes apply at the next managed launch, including a restore that resumes the conversation. In-place restart --keep-conversation uses the launch-time arguments, even with --restart-anyway: permission flags apply again; with none, Claude's own resume decides the mode. For a stopped seat, rig launch <rig> <node> --plan previews restore selection (requires a snapshot). Use the selected snapshot ID with rig launch <rig> <node> --snapshot-id <id>; a non-pod seat needs that explicit ID to restore rather than start a new session. A running seat is left unchanged. A fresh launch starts a new conversation; preview it without changes: rig seat launch <seat> --fresh --plan.\n--rules takes a JSON object with allow, ask and deny lists only; ask lists rules Claude asks about before running, even when an allow rule also matches (its native permissions.ask). Use empty lists to clear the seat rules. It does not remove inherited grants or change the running process. An older OpenRig without ask rules refuses to launch a seat whose rules include ask: before downgrading, record the rules without ask.\n--auto-mode takes a JSON object with Claude's environment, allow, soft_deny and hard_deny lists of prose entries, and optionally classifyAllShell. Claude adds them to your user and managed auto mode settings. Without \"$defaults\", a list may replace Claude's built-in entries for that section, unless another scope (user or managed settings) keeps \"$defaults\" there; OpenRig warns but doesn't add it. claude auto-mode config shows the effective lists. --clear-auto-mode stops OpenRig passing a block; user and managed settings are unaffected.\n--codex-permissions takes a JSON object: sandbox (workspace-write or read-only), approval (never, on-request or untrusted), and for workspace-write network_access, writable_roots (absolute paths), exclude_tmpdir_env_var and exclude_slash_tmp. Or, in place of sandbox and those fields, filesystem: a nonempty mapping of absolute paths, ~/paths or native special paths such as :minimal and :workspace_roots to read, write or deny, with approval never or on-request and an optional network_access. It replaces a recorded mode; --mode replaces the envelope. Full access stays --mode full_bypass.\n--codex-profile reports an absent, changed or unchecked profile file without refusing; a profile that fails to load is refused.")
-    .action(async (seat: string, opts: { mode?: string; rules?: string; autoMode?: string; clearAutoMode?: boolean; codexPermissions?: string; codexProfile?: string; reason: string; operator?: string; json?: boolean }) => {
-      if ([opts.mode, opts.rules, opts.autoMode, opts.clearAutoMode, opts.codexPermissions, opts.codexProfile].filter(value => value !== undefined).length !== 1) {
-        console.error("Choose exactly one of --mode, --rules <file>, --auto-mode <file>, --clear-auto-mode, --codex-permissions <file> or --codex-profile <name>."); process.exitCode = 1; return;
+    .addHelpText("after", "\nUse inherit to clear this seat's explicit selection. Current native processes, history, rules and hooks remain unchanged. A later lifecycle action needs its own authorization.\nClaude --mode changes apply at the next managed launch, including a restore that resumes the conversation. In-place restart --keep-conversation uses the launch-time arguments, even with --restart-anyway: permission flags apply again; with none, Claude's own resume decides the mode. For a stopped seat, rig launch <rig> <node> --plan previews restore selection (requires a snapshot). Use the selected snapshot ID with rig launch <rig> <node> --snapshot-id <id>; a non-pod seat needs that explicit ID to restore rather than start a new session. A running seat is left unchanged. A fresh launch starts a new conversation; preview it without changes: rig seat launch <seat> --fresh --plan.\n--rules takes a JSON object with allow, ask and deny lists only; ask lists rules Claude asks about before running, even when an allow rule also matches (its native permissions.ask). Use empty lists to clear the seat rules. It does not remove inherited grants or change the running process. An older OpenRig without ask rules refuses to launch a seat whose rules include ask: before downgrading, record the rules without ask.\n--auto-mode takes a JSON object with Claude's environment, allow, soft_deny and hard_deny lists of prose entries, and optionally classifyAllShell. Claude adds them to your user and managed auto mode settings. Without \"$defaults\", a list may replace Claude's built-in entries for that section, unless another scope (user or managed settings) keeps \"$defaults\" there; OpenRig warns but doesn't add it. claude auto-mode config shows the effective lists. --clear-auto-mode stops OpenRig passing a block; user and managed settings are unaffected.\n--denied-mcp-servers takes 1 to 100 server names, each quoted if it has spaces, such as \"claude.ai Gmail\". Names match exactly and case-sensitively, and Claude ignores an unknown name without error. The list adds to the denies in your user and managed settings and cannot remove them. --clear-denied-mcp-servers stops OpenRig passing a list. In-place restart --keep-conversation keeps the list the running process was launched with.\n--codex-permissions takes a JSON object: sandbox (workspace-write or read-only), approval (never, on-request or untrusted), and for workspace-write network_access, writable_roots (absolute paths), exclude_tmpdir_env_var and exclude_slash_tmp. Or, in place of sandbox and those fields, filesystem: a nonempty mapping of absolute paths, ~/paths or native special paths such as :minimal and :workspace_roots to read, write or deny, with approval never or on-request and an optional network_access. It replaces a recorded mode; --mode replaces the envelope. Full access stays --mode full_bypass.\n--codex-profile reports an absent, changed or unchecked profile file without refusing; a profile that fails to load is refused.")
+    .action(async (seat: string, opts: { mode?: string; rules?: string; autoMode?: string; clearAutoMode?: boolean; deniedMcpServers?: string[]; clearDeniedMcpServers?: boolean; codexPermissions?: string; codexProfile?: string; reason: string; operator?: string; json?: boolean }) => {
+      if ([opts.mode, opts.rules, opts.autoMode, opts.clearAutoMode, opts.deniedMcpServers, opts.clearDeniedMcpServers, opts.codexPermissions, opts.codexProfile].filter(value => value !== undefined).length !== 1) {
+        console.error("Choose exactly one of --mode, --rules <file>, --auto-mode <file>, --clear-auto-mode, --denied-mcp-servers <names...>, --clear-denied-mcp-servers, --codex-permissions <file> or --codex-profile <name>."); process.exitCode = 1; return;
       }
       let autoMode: unknown;
       if (opts.autoMode !== undefined) {
@@ -1355,6 +1377,7 @@ identity remains unverified; a version number alone cannot clear it.
         catch { console.error(`Cannot read JSON from ${opts.codexPermissions}; provide a sandbox/approval or filesystem mapping.`); process.exitCode = 1; return; }
       }
       const choice = opts.rules !== undefined ? { rules } : opts.autoMode !== undefined ? { autoMode } : opts.clearAutoMode ? { autoMode: null }
+        : opts.deniedMcpServers !== undefined ? { deniedMcpServers: opts.deniedMcpServers } : opts.clearDeniedMcpServers ? { deniedMcpServers: null }
         : codexPermissions !== undefined ? { codexPermissions }
         : opts.codexProfile !== undefined ? { codexProfile: opts.codexProfile } : { mode: opts.mode };
       await runLifecycleVerb("set-permissions", seat, { ...choice, reason: opts.reason, operator: opts.operator }, opts, data => {
@@ -1364,6 +1387,11 @@ identity remains unverified; a version number alone cannot clear it.
         }
         if (opts.autoMode !== undefined || opts.clearAutoMode) {
           console.log(`Claude auto mode block ${data["changed"] === false ? "unchanged" : opts.clearAutoMode || autoMode === null ? "cleared and audited" : "recorded and audited"}.`);
+          for (const advisory of (data["advisories"] as string[] | undefined) ?? []) console.log(`Warning: ${advisory}`);
+          console.log(String(data["effect"])); return;
+        }
+        if (opts.deniedMcpServers !== undefined || opts.clearDeniedMcpServers) {
+          console.log(`Claude denied MCP servers ${data["changed"] === false ? "unchanged" : opts.clearDeniedMcpServers ? "cleared and audited" : "recorded and audited"}.`);
           for (const advisory of (data["advisories"] as string[] | undefined) ?? []) console.log(`Warning: ${advisory}`);
           console.log(String(data["effect"])); return;
         }

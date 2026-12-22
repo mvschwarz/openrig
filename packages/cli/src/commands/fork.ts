@@ -33,6 +33,7 @@ interface ForkResponse {
   launchAdditions?: "carried" | "partial" | "not_carried";
   launchAdditionsNote?: string;
   claudeAutoModeNote?: string;
+  claudeDeniedMcpServersNote?: string;
   processLimitsNote?: string;
 }
 
@@ -122,6 +123,7 @@ Examples:
         if (data.launchAdditions === "partial") console.log("  Launch additions: partly carried from the source seat");
         if (data.launchAdditionsNote) console.log(`  Warning: ${data.launchAdditionsNote}`);
         if (data.claudeAutoModeNote) console.log(`  Warning: ${data.claudeAutoModeNote}`);
+        if (data.claudeDeniedMcpServersNote) console.log(`  Warning: ${data.claudeDeniedMcpServersNote}`);
         if (data.processLimitsNote) console.log(`  Warning: ${data.processLimitsNote}`);
         if (data.image) {
           console.log(`  Kept image: ${data.image.name} v${data.image.version} (pinned, protected from prune)`);

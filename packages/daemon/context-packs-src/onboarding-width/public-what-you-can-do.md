@@ -1804,7 +1804,11 @@ version, from checking the environment to a useful report to the OpenRig team.
   settings, added to user and managed settings; `--clear-auto-mode` clears it, and `claude_auto_mode` on
   the member declares it. Without `"$defaults"`, a list may replace Claude's built-in entries for that
   section, unless another scope (user or managed settings) keeps `"$defaults"` there; OpenRig warns
-  but doesn't add it, and `claude auto-mode config` shows the effective lists. `--codex-permissions <file>` gives one Codex seat its own
+  but doesn't add it, and `claude auto-mode config` shows the effective lists. `--denied-mcp-servers <names...>` lists MCP
+  servers one Claude seat never connects, such as `"claude.ai Gmail"`; `--clear-denied-mcp-servers`
+  clears the list, and `claude_denied_mcp_servers` on the member declares it. Names match exactly and
+  case-sensitively, Claude ignores an unknown name without error, and the list adds to user and
+  managed denies without removing them. `--codex-permissions <file>` gives one Codex seat its own
   sandbox and approval settings (`sandbox`, `approval`, and for `workspace-write` also
   `network_access`, `writable_roots`, `exclude_tmpdir_env_var` and `exclude_slash_tmp`), passed as
   flags on every managed launch, resume, restore and handover; `codex_permissions` on the member

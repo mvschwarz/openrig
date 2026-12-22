@@ -1,0 +1,352 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import nodePath from "node:path";
+import Database from "better-sqlite3";
+import { Hono } from "hono";
+import { migrate } from "../src/db/migrate.js";
+import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { RigExpansionService } from "../src/domain/rig-expansion-service.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { RigRepository } from "../src/domain/rig-repository.js";
+import { SessionRegistry } from "../src/domain/session-registry.js";
+import { EventBus } from "../src/domain/event-bus.js";
+import { SeatLifecycleService } from "../src/domain/seat-lifecycle-service.js";
+import { SeatStatusService } from "../src/domain/seat-status-service.js";
+import { AppliedLaunchObservationStore } from "../src/domain/applied-launch-observation-store.js";
+import { observeClaudePermission } from "../src/domain/permission-drift.js";
+import { NativePermissionStore } from "../src/domain/native-permission-store.js";
+import { RigSpecExporter } from "../src/domain/rigspec-exporter.js";
+import { PodRepository } from "../src/domain/pod-repository.js";
+import { LegacyRigSpecSchema, RigSpecSchema } from "../src/domain/rigspec-schema.js";
+import { LegacyRigSpecCodec, RigSpecCodec } from "../src/domain/rigspec-codec.js";
+import { createFullTestDb, createTestApp, mockTmuxAdapter } from "./helpers/test-app.js";
+import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
+import { seatRoutes } from "../src/routes/seat.js";
+import type { TmuxAdapter } from "../src/adapters/tmux.js";
+
+const names = ["claude.ai Gmail", "github"];
+const opened: Database.Database[] = [];
+afterEach(() => { for (const db of opened.splice(0)) db.close(); });
+
+function fixture() {
+  const db = cloneAllMigrationsTestDb(); opened.push(db);
+  const rigRepo = new RigRepository(db), rig = rigRepo.createRig("deny-test");
+  const claude = rigRepo.addNode(rig.id, "dev.claude", { runtime: "claude-code", cwd: "/project" });
+  const codex = rigRepo.addNode(rig.id, "dev.codex", { runtime: "codex", cwd: "/project" });
+  const sessions = new SessionRegistry(db), session = sessions.registerSession(claude.id, "dev-claude@deny-test");
+  sessions.updateStatus(session.id, "running");
+  const eventBus = new EventBus(db);
+  const tmux = new Proxy({}, { get: () => () => { throw new Error("A saved choice must not touch the process"); } }) as TmuxAdapter;
+  const service = new SeatLifecycleService({ db, rigRepo, sessionRegistry: sessions, eventBus, tmuxAdapter: tmux });
+  const update = (deniedMcpServers: unknown, seatRef = "dev-claude@deny-test") =>
+    service.setPermissions({ seatRef, deniedMcpServers, actor: "operator@deny-test", reason: "test" } as never);
+  const events = () => (db.prepare("SELECT payload FROM events WHERE type='node.claude_denied_mcp_servers_changed' ORDER BY seq").all() as { payload: string }[])
+    .map(row => JSON.parse(row.payload));
+  return { db, rigRepo, claude, codex, sessions, eventBus, service, update, events };
+}
+
+describe("saved denied MCP server names", () => {
+  it("T7 replaces once, leaves the process and permission mode alone, then clears with an audit", async () => {
+    const f = fixture();
+    const before = f.db.prepare("SELECT * FROM sessions WHERE node_id = ?").all(f.claude.id);
+    expect(await f.update(names)).toMatchObject({ ok: true, changed: true, from: null, to: names });
+    expect(f.db.prepare("SELECT claude_denied_mcp_servers_json FROM nodes WHERE id = ?").get(f.claude.id))
+      .toEqual({ claude_denied_mcp_servers_json: JSON.stringify(names) });
+    expect(f.db.prepare("SELECT * FROM sessions WHERE node_id = ?").all(f.claude.id)).toEqual(before);
+    expect(new NativePermissionStore(f.db).launchOverride(f.claude.id, "claude-code").claudeDeniedMcpServers).toEqual(names);
+    expect(f.events()).toEqual([expect.objectContaining({ from: null, to: names, effect: "future_launches_only" })]);
+    expect(await f.update(names)).toMatchObject({ ok: true, changed: false });
+    expect(f.events()).toHaveLength(1);
+    expect(await f.update(null)).toMatchObject({ ok: true, changed: true, from: names, to: null });
+    expect(f.events().at(-1)).toMatchObject({ to: null });
+    expect((await f.update(names, "dev-codex@deny-test"))).toMatchObject({ ok: false, code: "permission_selection_refused" });
+    expect((await f.service.setPermissions({ seatRef: "dev-claude@deny-test", deniedMcpServers: names, mode: "auto",
+      actor: "operator@deny-test", reason: "both" } as never))).toMatchObject({ ok: false, code: "permission_selection_refused" });
+  });
+
+  it("T7 route accepts a list or null and refuses two choices", async () => {
+    const f = fixture(), app = new Hono();
+    app.use("*", async (c, next) => {
+      for (const [key, value] of Object.entries({ rigRepo: f.rigRepo, eventBus: f.eventBus, sessionRegistry: f.sessions, tmuxAdapter: {} })) c.set(key as never, value as never);
+      await next();
+    });
+    app.route("/api/seat", seatRoutes);
+    const post = (body: unknown) => app.request("/api/seat/set-permissions/dev-claude%40deny-test", { method: "POST",
+      headers: { "content-type": "application/json", "x-openrig-session": "operator@deny-test" }, body: JSON.stringify(body) });
+    expect((await post({ deniedMcpServers: names, reason: "set" })).status).toBe(200);
+    expect((await post({ deniedMcpServers: null, reason: "clear" })).status).toBe(200);
+    const both = await post({ deniedMcpServers: names, mode: "auto", reason: "both" });
+    expect(both.status).toBe(400);
+    expect(JSON.stringify(await both.json())).toContain("Choose exactly one of mode, rules, autoMode, deniedMcpServers, codexPermissions or codexProfile");
+  });
+
+  it("T8 carries names through export and import", async () => {
+    const f = fixture();
+    const setup = createTestApp(f.db, { podInstantiatorFsOps: {
+      readFile: () => 'name: reader\nversion: "1.0.0"\nresources:\n  skills: []\nprofiles:\n  default:\n    uses:\n      skills: []', exists: () => true,
+    } });
+    const raw = { version: "0.2", name: "authored", pods: [{ id: "dev", label: "Dev", members: [
+      { id: "reader", agent_ref: "local:reader.agent.yaml", profile: "default", runtime: "claude-code", cwd: "/project", claude_denied_mcp_servers: names },
+    ], edges: [] }] };
+    const materialized = await setup.podInstantiator.materializeStructured(raw, "/project");
+    expect(materialized.ok).toBe(true);
+    if (!materialized.ok) return;
+    const node = setup.rigRepo.getRig(materialized.result.rigId)!.nodes[0]!;
+    expect((f.db.prepare("PRAGMA table_info(nodes)").all() as { name: string }[]).map(column => column.name))
+      .toContain("claude_denied_mcp_servers_json");
+    expect(f.db.prepare("SELECT claude_denied_mcp_servers_json FROM nodes WHERE id = ?").get(node.id))
+      .toEqual({ claude_denied_mcp_servers_json: JSON.stringify(names) });
+    const exported = new RigSpecExporter({ rigRepo: setup.rigRepo, sessionRegistry: setup.sessionRegistry, podRepo: new PodRepository(f.db) }).exportRig(materialized.result.rigId);
+    const parsed = RigSpecCodec.parse(RigSpecCodec.serialize(exported as import("../src/domain/types.js").RigSpec));
+    expect(RigSpecSchema.normalize(parsed).pods[0]!.members[0]!.claudeDeniedMcpServers).toEqual(names);
+  });
+
+  it("T8 leaves an unreadable saved list out of launches and exports, says so, and lets a new list repair it", async () => {
+    const f = fixture();
+    f.db.prepare("UPDATE nodes SET claude_denied_mcp_servers_json='broken' WHERE id=?").run(f.claude.id);
+    const override = new NativePermissionStore(f.db).launchOverride(f.claude.id, "claude-code");
+    expect(override.claudeDeniedMcpServers).toEqual({ unreadable: expect.stringContaining("dev.claude") });
+    const status = new SeatStatusService({ rigRepo: f.rigRepo }).getStatus("dev-claude@deny-test") as { ok: true; status: { permissions: Record<string, unknown> } };
+    expect(status.status.permissions.claudeDeniedMcpServers).toMatchObject({
+      saved: { state: "unavailable", error: expect.stringContaining("--clear-denied-mcp-servers") }, matchesLastLaunch: null });
+    const exporter = new RigSpecExporter({ rigRepo: f.rigRepo, sessionRegistry: f.sessions, podRepo: new PodRepository(f.db) });
+    expect(JSON.stringify(exporter.exportRig(f.claude.rigId))).not.toContain("claudeDeniedMcpServers");
+    expect(exporter.claudeDeniedMcpServersNotCarried(f.claude.rigId)).toEqual(["dev.claude"]);
+    expect(await f.update(names)).toMatchObject({ ok: true, changed: true, from: { state: "invalid", stored: "broken" }, to: names });
+    expect(exporter.claudeDeniedMcpServersNotCarried(f.claude.rigId)).toEqual([]);
+  });
+
+  it("status offers the command that sets the list, and the one that clears it once a list is saved", async () => {
+    const f = fixture();
+    const controls = () => (new SeatStatusService({ rigRepo: f.rigRepo }).getStatus("dev-claude@deny-test") as unknown as
+      { status: { permissions: { account: { controls: string[] } } } }).status.permissions.account.controls.filter(line => line.includes("denied-mcp-servers"));
+    const set = expect.stringContaining("rig seat set-permissions dev-claude@deny-test --denied-mcp-servers <names...>");
+    expect(controls()).toEqual([set]);
+    await f.update(names);
+    expect(controls()).toEqual([set, expect.stringContaining("rig seat set-permissions dev-claude@deny-test --clear-denied-mcp-servers")]);
+  });
+
+  it("T10 shows saved and sent names, drift, and an opaque settings file", async () => {
+    const f = fixture(), generation = f.sessions.currentOccupantTenure(f.claude.id)!.generationUuid;
+    const status = () => (new SeatStatusService({ rigRepo: f.rigRepo }).getStatus("dev-claude@deny-test") as { ok: true; status: { permissions: Record<string, unknown> } }).status.permissions.claudeDeniedMcpServers;
+    await f.update(names);
+    expect(status()).toMatchObject({ saved: { state: "recorded", names }, lastLaunch: { state: "unknown" }, matchesLastLaunch: null });
+    const launches = new AppliedLaunchObservationStore(f.db);
+    launches.recordGeneration(generation, { ...observeClaudePermission("--permission-mode auto"), claudeDeniedMcpServers: names } as never);
+    expect(status()).toMatchObject({ lastLaunch: { state: "sent", names }, matchesLastLaunch: true });
+    await f.update(["other"]);
+    expect(status()).toMatchObject({ saved: { state: "recorded", names: ["other"] }, matchesLastLaunch: false });
+    launches.recordGeneration(generation, { ...observeClaudePermission("--permission-mode auto"), claudeDeniedMcpServers: { unknown: "settings_file" } } as never);
+    expect(status()).toMatchObject({ lastLaunch: { state: "unknown", reason: "settings_file" }, matchesLastLaunch: null });
+  });
+
+  it("T11 creates both database columns", () => {
+    const f = fixture();
+    for (const table of ["nodes", "applied_launch_observations"]) {
+      const columns = (f.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map(column => column.name);
+      expect(columns).toContain("claude_denied_mcp_servers_json");
+    }
+  });
+
+  it("says why a change is refused, records who made it, and tells subscribers after it is saved", async () => {
+    const f = fixture(), seen: unknown[] = [];
+    f.eventBus.subscribe(event => { if (event.type === "node.claude_denied_mcp_servers_changed") seen.push([event, f.db.inTransaction]); });
+    expect(await f.update(names, "dev-codex@deny-test")).toMatchObject({ message: "claude_denied_mcp_servers is only supported for claude-code seats." });
+    expect(await f.service.setPermissions({ seatRef: "dev-claude@deny-test", actor: "operator@deny-test", reason: "none" } as never))
+      .toMatchObject({ message: "Choose exactly one of mode, rules, auto mode, denied MCP servers, codex permissions or codex profile." });
+    expect(await f.update([" github"])).toMatchObject({ ok: false, code: "permission_selection_refused", message: expect.stringContaining("whitespace") });
+    expect(seen).toEqual([]);
+    const saved = await f.service.setPermissions({ seatRef: "dev-claude@deny-test", deniedMcpServers: names, actor: " operator@deny-test ", reason: " quieter " } as never);
+    expect(saved).toMatchObject({ ok: true, advisories: [], effect: expect.stringMatching(/next managed launch or resume.*exactly and case-sensitively.*cannot remove them/) });
+    expect(seen).toEqual([[expect.objectContaining({ actor: "operator@deny-test", reason: "quieter", to: names }), false]]);
+    await f.update(names);
+    expect(seen).toHaveLength(1);
+    await f.update(null);
+    expect(f.db.prepare("SELECT claude_denied_mcp_servers_json AS saved FROM nodes WHERE id=?").get(f.claude.id)).toEqual({ saved: null });
+  });
+
+  it("refuses the change when the seat's runtime changes under it, and rolls back when the audit can't be written", async () => {
+    const f = fixture();
+    const persist = vi.spyOn(f.eventBus, "persistWithinTransaction").mockImplementationOnce(() => { throw new Error("audit failed"); });
+    expect(await f.update(names)).toMatchObject({ ok: false, message: "audit failed" });
+    expect(new NativePermissionStore(f.db).launchOverride(f.claude.id, "claude-code").claudeDeniedMcpServers).toBeUndefined();
+    persist.mockRestore();
+    const transaction = f.db.transaction.bind(f.db);
+    vi.spyOn(f.db, "transaction").mockImplementationOnce(((work: () => unknown) => {
+      f.db.prepare("UPDATE nodes SET runtime='codex' WHERE id=?").run(f.claude.id);
+      return transaction(work);
+    }) as never);
+    expect(await f.update(names)).toMatchObject({ ok: false, message: "Seat runtime changed; denied MCP servers were not changed." });
+    expect(f.events()).toEqual([]);
+  });
+
+  it("status compares every saved and sent pair", async () => {
+    const f = fixture();
+    const store = new AppliedLaunchObservationStore(f.db), generation = f.sessions.currentOccupantTenure(f.claude.id)!.generationUuid;
+    const status = (applied: unknown) => {
+      store.recordGeneration(generation, { ...observeClaudePermission("--permission-mode auto"), ...(applied === undefined ? {} : { claudeDeniedMcpServers: applied }) } as never);
+      return (new SeatStatusService({ rigRepo: f.rigRepo }).getStatus("dev-claude@deny-test") as unknown as
+        { status: { permissions: { claudeDeniedMcpServers?: unknown } } }).status.permissions.claudeDeniedMcpServers;
+    };
+    const match = "Names match exactly and case-sensitively. The list adds to user and managed settings denies; it cannot remove them.";
+    const drift = "The saved list differs from the last launch's; it applies at the next managed launch or resume.";
+    expect(status(undefined)).toBeUndefined();
+    expect(status(null)).toBeUndefined();
+    expect(status({ unknown: "settings_file" })).toEqual({ saved: { state: "none" }, lastLaunch: { state: "unknown", reason: "settings_file" }, matchesLastLaunch: null, notes: [match] });
+    expect(status(names)).toEqual({ saved: { state: "none" }, lastLaunch: { state: "sent", names }, matchesLastLaunch: false, notes: [match, drift] });
+    await f.update(names);
+    expect(status(undefined)).toEqual({ saved: { state: "recorded", names }, lastLaunch: { state: "unknown" }, matchesLastLaunch: null, notes: [match] });
+    expect(status(null)).toEqual({ saved: { state: "recorded", names }, lastLaunch: { state: "none" }, matchesLastLaunch: false, notes: [match, drift] });
+    expect(status(names)).toEqual({ saved: { state: "recorded", names }, lastLaunch: { state: "sent", names }, matchesLastLaunch: true, notes: [match] });
+    f.db.prepare("UPDATE nodes SET claude_denied_mcp_servers_json='broken' WHERE id=?").run(f.claude.id);
+    expect(status(names)).toMatchObject({ saved: { state: "unavailable" }, matchesLastLaunch: null, notes: [match] });
+  });
+
+  it("status shows no list for a seat on another runtime", async () => {
+    const f = fixture();
+    await f.update(names);
+    const shown = () => (new SeatStatusService({ rigRepo: f.rigRepo }).getStatus("dev-claude@deny-test") as unknown as
+      { status: { permissions: Record<string, unknown> } }).status.permissions;
+    expect(shown()).toHaveProperty("claudeDeniedMcpServers");
+    f.db.prepare("UPDATE nodes SET runtime='codex' WHERE id=?").run(f.claude.id);
+    expect(shown()).not.toHaveProperty("claudeDeniedMcpServers");
+  });
+
+  it("a launch record keeps the list and the auto mode block apart, and a new record without them forgets both", () => {
+    const f = fixture(), generation = f.sessions.currentOccupantTenure(f.claude.id)!.generationUuid;
+    const store = new AppliedLaunchObservationStore(f.db), seen = observeClaudePermission("--permission-mode auto"), block = { classifyAllShell: true };
+    const record = (extra: object) => { expect(store.recordGeneration(generation, { ...seen, ...extra } as never)).toBe(true); return store.readCurrent(f.claude.id)!; };
+    expect(record({ claudeDeniedMcpServers: names, claudeAutoMode: block })).toMatchObject({ claudeDeniedMcpServers: names, claudeAutoMode: block });
+    expect(store.recordGeneration("no-such-generation", { ...seen, claudeDeniedMcpServers: ["other"] } as never)).toBe(false);
+    const listOnly = record({ claudeDeniedMcpServers: null });
+    expect(listOnly.claudeDeniedMcpServers).toBeNull();
+    expect(listOnly).not.toHaveProperty("claudeAutoMode");
+    const blockOnly = record({ claudeAutoMode: block });
+    expect(blockOnly).toMatchObject({ claudeAutoMode: block });
+    expect(blockOnly).not.toHaveProperty("claudeDeniedMcpServers");
+    record({ claudeDeniedMcpServers: names, claudeAutoMode: block });
+    const neither = record({});
+    expect(neither).not.toHaveProperty("claudeDeniedMcpServers");
+    expect(neither).not.toHaveProperty("claudeAutoMode");
+    record({ claudeDeniedMcpServers: names });
+    f.db.prepare("UPDATE applied_launch_observations SET claude_denied_mcp_servers_json='broken'").run();
+    expect(store.readCurrent(f.claude.id)?.claudeDeniedMcpServers).toBeUndefined();
+    expect(store.invalidateGeneration(generation)).toBe(true);
+    expect(store.recordGeneration(generation, { ...seen, claudeDeniedMcpServers: names } as never)).toBe(false);
+    expect(store.readCurrent(f.claude.id)).toBeNull();
+  });
+
+  it("a failed write of the list leaves both settings unknown and keeps the permission", () => {
+    const f = fixture(), generation = f.sessions.currentOccupantTenure(f.claude.id)!.generationUuid;
+    const store = new AppliedLaunchObservationStore(f.db), seen = observeClaudePermission("--permission-mode auto");
+    store.recordGeneration(generation, { ...seen, claudeDeniedMcpServers: ["old"], claudeAutoMode: { classifyAllShell: true } } as never);
+    const prepare = f.db.prepare.bind(f.db);
+    const spy = vi.spyOn(f.db, "prepare").mockImplementation(((sql: string) => {
+      if (sql.startsWith("UPDATE applied_launch_observations SET claude_denied_mcp_servers_json")) throw new Error("disk full");
+      return prepare(sql);
+    }) as never);
+    expect(store.recordGeneration(generation, { ...seen, claudeDeniedMcpServers: names, claudeAutoMode: { classifyAllShell: false } } as never)).toBe(true);
+    spy.mockRestore();
+    const current = store.readCurrent(f.claude.id)!;
+    expect(current).toMatchObject(seen);
+    expect(current).not.toHaveProperty("claudeDeniedMcpServers");
+    expect(current).not.toHaveProperty("claudeAutoMode");
+  });
+
+  it.each([["239_claude_denied_mcp_servers.sql", "claudeAutoMode", "claudeDeniedMcpServers"], ["171_claude_auto_mode.sql", "claudeDeniedMcpServers", "claudeAutoMode"]])(
+    "a database without %s still records the launch and %s", (missing, kept, dropped) => {
+      const db = new Database(":memory:"); opened.push(db);
+      migrate(db, ALL_MIGRATIONS.filter(migration => migration.name !== missing));
+      const rigRepo = new RigRepository(db), rig = rigRepo.createRig("older"), node = rigRepo.addNode(rig.id, "dev.claude", { runtime: "claude-code" });
+      const sessions = new SessionRegistry(db); sessions.updateStatus(sessions.registerSession(node.id, "dev-claude@older").id, "running");
+      const store = new AppliedLaunchObservationStore(db), values = { claudeAutoMode: { classifyAllShell: true }, claudeDeniedMcpServers: names };
+      expect(store.recordGeneration(sessions.currentOccupantTenure(node.id)!.generationUuid, { ...observeClaudePermission("--permission-mode auto"), ...values } as never)).toBe(true);
+      const current = store.readCurrent(node.id)!;
+      expect(current).toMatchObject({ [kept]: values[kept as keyof typeof values] });
+      expect(current).not.toHaveProperty(dropped);
+    });
+
+  it("a refused list creates no seat", () => {
+    const f = fixture(), rigId = f.claude.rigId, count = () => f.rigRepo.getRig(rigId)!.nodes.length, before = count();
+    expect(() => f.rigRepo.addNode(rigId, "dev.other", { runtime: "codex", claudeDeniedMcpServers: names } as never)).toThrow("claude_denied_mcp_servers requires a claude-code seat");
+    expect(() => f.rigRepo.addNode(rigId, "dev.other", { runtime: "claude-code", claudeDeniedMcpServers: ["github", "github"] } as never)).toThrow('claude_denied_mcp_servers[1]: duplicate server name "github"');
+    expect(count()).toBe(before);
+    const added = f.rigRepo.addNode(rigId, "dev.other", { runtime: "claude-code", claudeDeniedMcpServers: names } as never);
+    expect(new NativePermissionStore(f.db).launchOverride(added.id, "claude-code").claudeDeniedMcpServers).toEqual(names);
+  });
+
+  it("carries the list through a rig spec of nodes, and leaves it out while the seat runs elsewhere", async () => {
+    const f = fixture(), exporter = new RigSpecExporter({ rigRepo: f.rigRepo, sessionRegistry: f.sessions });
+    await f.update(names);
+    const carried = () => {
+      const spec = LegacyRigSpecSchema.normalize(LegacyRigSpecCodec.parse(LegacyRigSpecCodec.serialize(exporter.exportRig(f.claude.rigId) as import("../src/domain/types.js").LegacyRigSpec)));
+      return spec.nodes.find(node => node.id === "dev.claude")!.claudeDeniedMcpServers;
+    };
+    expect(carried()).toEqual(names);
+    f.db.prepare("UPDATE nodes SET runtime='codex' WHERE id=?").run(f.claude.id);
+    expect(carried()).toBeUndefined();
+    f.db.prepare("UPDATE nodes SET runtime='claude-code' WHERE id=?").run(f.claude.id);
+    expect(carried()).toEqual(names);
+  });
+
+  it("names the Claude seats whose list an export leaves out, in order", () => {
+    const f = fixture(), exporter = new RigSpecExporter({ rigRepo: f.rigRepo, sessionRegistry: f.sessions });
+    const first = f.rigRepo.addNode(f.claude.rigId, "dev.a", { runtime: "claude-code" });
+    for (const id of [f.claude.id, f.codex.id, first.id]) f.db.prepare("UPDATE nodes SET claude_denied_mcp_servers_json='broken' WHERE id=?").run(id);
+    expect(exporter.claudeDeniedMcpServersNotCarried(f.claude.rigId)).toEqual(["dev.a", "dev.claude"]);
+    expect(exporter.claudeDeniedMcpServersNotCarried("no-such-rig")).toEqual([]);
+  });
+
+  it("adding a pod reads the list under its API name", async () => {
+    const f = fixture(), setup = createTestApp(f.db);
+    const service = new RigExpansionService({ db: f.db, rigRepo: setup.rigRepo, eventBus: setup.eventBus, nodeLauncher: setup.nodeLauncher,
+      podInstantiator: setup.podInstantiator, sessionRegistry: setup.sessionRegistry });
+    const result = await service.expand({ rigId: f.claude.rigId, pod: { id: "infra", label: "Infra", edges: [], members: [
+      { id: "server", runtime: "terminal", agentRef: "builtin:terminal", profile: "none", cwd: "/tmp", claudeDeniedMcpServers: names }] } } as never);
+    expect(result.ok).toBe(false);
+    expect(JSON.stringify(result)).toMatch(/claude_denied_mcp_servers: only valid when runtime is/);
+  });
+
+  it("a pod export leaves the list out while the seat runs on another runtime", async () => {
+    const f = fixture(), pods = new PodRepository(f.db), pod = pods.createPod(f.claude.rigId, "dev", "Dev");
+    f.db.prepare("UPDATE nodes SET pod_id=? WHERE rig_id=?").run(pod.id, f.claude.rigId);
+    const exporter = new RigSpecExporter({ rigRepo: f.rigRepo, sessionRegistry: f.sessions, podRepo: pods });
+    const exported = () => JSON.stringify(exporter.exportRig(f.claude.rigId));
+    await f.update(names);
+    expect(exported()).toContain("claude.ai Gmail");
+    f.db.prepare("UPDATE nodes SET runtime='codex' WHERE id=?").run(f.claude.id);
+    expect(exported()).not.toContain("claude.ai Gmail");
+  });
+
+  it("a first start that failed before launch can be retried with the list, and launches with it", async () => {
+    const root = fs.mkdtempSync(nodePath.join(os.tmpdir(), "retry-denied-"));
+    try {
+      vi.stubEnv("OPENRIG_HOME", nodePath.join(root, "home"));
+      const write = (file: string, text: string) => { const path = nodePath.join(root, file); fs.mkdirSync(nodePath.dirname(path), { recursive: true }); fs.writeFileSync(path, text); };
+      write("agent/agent.yaml", `name: implementer\nversion: "1.0.0"\nresources:\n  skills:\n    - id: review\n      path: skills/review\nprofiles:\n  default:\n    uses:\n      skills: [review]\n`);
+      write("agent/skills/review/SKILL.md", "# review");
+      const db = createFullTestDb(); opened.push(db);
+      let blocked = true;
+      const launchHarness = vi.fn(async (_binding: unknown) => ({ ok: true as const }));
+      const adapter = { runtime: "claude-code", listInstalled: async () => [], deliverStartup: async () => ({ delivered: 0, failed: [] }), checkReady: async () => ({ ready: true }), launchHarness,
+        project: async () => ({ projected: [], skipped: [], failed: blocked ? [{ effectiveId: "review", error: "EACCES: projection ancestor" }] : [] }) } as unknown as RuntimeAdapter;
+      const tmux = mockTmuxAdapter();
+      const setup = createTestApp(db, { tmux, adapters: { "claude-code": adapter }, podInstantiatorFsOps: { exists: fs.existsSync, readFile: (path: string) => fs.readFileSync(path, "utf8") } });
+      const rig = setup.rigRepo.createRig("retry-denied");
+      await setup.rigExpansionService.expand({ rigId: rig.id, pod: { id: "dev", label: "Dev", edges: [], members: [{ id: "sibling", agentRef: "builtin:terminal", profile: "none", runtime: "terminal", cwd: root }] } });
+      const member = { id: "impl", agent_ref: "local:agent", profile: "default", runtime: "claude-code", cwd: root, claude_denied_mcp_servers: names };
+      expect(await setup.podInstantiator.addMemberToPod(rig.id, "dev", member, root)).toMatchObject({ ok: true, result: { node: { status: "failed" } } });
+      tmux.probeSession = vi.fn(async () => ({ state: "absent" as const }));
+      expect(await new SeatLifecycleService({ ...setup, db, tmuxAdapter: tmux }).cleanSeat({ seatRef: "dev-impl@retry-denied", reason: "Projection failed" })).toMatchObject({ ok: true });
+      blocked = false;
+      const response = await setup.app.request(`/api/rigs/${rig.id}/nodes/dev.impl/launch`, { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ retryStartupFrom: { member, rigRoot: root } }) });
+      expect(response.status, await response.clone().text()).toBe(201);
+      expect(launchHarness.mock.calls[0]![0]).toMatchObject({ claudeDeniedMcpServers: names });
+    } finally {
+      vi.unstubAllEnvs();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});

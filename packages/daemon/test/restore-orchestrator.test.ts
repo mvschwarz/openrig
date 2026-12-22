@@ -2069,19 +2069,34 @@ describe("RestoreOrchestrator", () => {
     expect((claudeResume.mock.calls[1] as unknown[]).every(arg => !Array.isArray(arg) || !arg.includes("rtk"))).toBe(true);
   });
 
-  it("attemptResume hands a Claude seat's current auto mode block to the resume adapter as its last argument", async () => {
+  it("attemptResume hands a Claude seat's auto mode block and denied MCP names to the resume adapter", async () => {
     const claudeResume = vi.fn(async () => ({ ok: true as const }));
     const orch = createOrchestrator({ claude: { canResume: vi.fn(() => true), resume: claudeResume } as unknown as ClaudeResumeAdapter });
     const rig = rigRepo.createRig("claude-auto-mode-forward");
     const block = { environment: ["$defaults", "Source control: github.com/acme"] };
-    const seat = rigRepo.addNode(rig.id, "dev.auto", { runtime: "claude-code", cwd: "/work", claudeAutoMode: block });
+    const denied = ["claude.ai Gmail", "github"];
+    const seat = rigRepo.addNode(rig.id, "dev.auto", { runtime: "claude-code", cwd: "/work", claudeAutoMode: block, claudeDeniedMcpServers: denied });
     const plain = rigRepo.addNode(rig.id, "dev.plain", { runtime: "claude-code", cwd: "/work" });
     await (orch as any).attemptResume(seat.id, "s-auto", "claude_id", "tok-1", "/work", null, "sonnet", "floor");
     await (orch as any).attemptResume(plain.id, "s-plain", "claude_id", "tok-2", "/work", null, "sonnet", "floor");
     const call = claudeResume.mock.calls[0] as unknown[];
-    expect(call).toHaveLength(21); // 8 base arguments, then the tail up to continuation (index 19); the block is index 20
+    expect(call).toHaveLength(27); // 8 base arguments, then the tail up to the denied list (18), after the automatic fallback (17)
     expect(call[20]).toEqual(block);
+    expect(call[25]).toBeUndefined();
+    expect(call[26]).toEqual(denied);
     expect(claudeResume.mock.calls[1] as unknown[]).not.toContainEqual(block);
+  });
+
+  it("attemptResume through the real Claude adapter types the seat's denied MCP names into the resume command", async () => {
+    const tmux = mockTmux();
+    const claude = new ClaudeResumeAdapter(tmux, { pollMs: 0, maxWaitMs: 0, sleep: async () => {} });
+    const orch = createOrchestrator({ tmux, claude });
+    const rig = rigRepo.createRig("claude-denied-mcp-typed");
+    const seat = rigRepo.addNode(rig.id, "dev.denied", { runtime: "claude-code", cwd: "/work", claudeDeniedMcpServers: ["claude.ai Gmail", "github"] });
+    await (orch as any).attemptResume(seat.id, "s-denied", "claude_id", "tok-1", "/work", null, "sonnet", "floor");
+    const command = vi.mocked(tmux.sendText).mock.calls[0]?.[1];
+    expect(command).toContain("--resume");
+    expect(command).toContain('"deniedMcpServers":[{"serverName":"claude.ai Gmail"},{"serverName":"github"}]');
   });
 
   it("attemptResume fails closed before dispatching Claude when the stored launch_wrapper is corrupt", async () => {

@@ -155,15 +155,28 @@ describe("agent-images fork composer route (OPR.0.4.3.05)", () => {
     const source = rigRepo.getRig(rigRepo.findRigsByName("src-rig")[0]!.id)!.nodes[0]!;
     const block = { environment: ["$defaults", "Source control: github.com/acme"], classifyAllShell: true };
     db.prepare("UPDATE nodes SET claude_auto_mode_json=? WHERE id=?").run(JSON.stringify(block), source.id);
+    const denied = ["claude.ai Gmail", "github"];
+    db.prepare("UPDATE nodes SET claude_denied_mcp_servers_json=? WHERE id=?").run(JSON.stringify(denied), source.id);
     const addMember = vi.fn(async () => ({ ok: true, result: { podId: "p1", podNamespace: "dev", node: { logicalId: "dev.child", nodeId: "child", status: "launched" } } }) as AddMemberOutcome);
     const response = await post(buildApp({ addMember }), { sourceSession: "dev-impl@src-rig", rigId: "dst-rig", pod: "dev", member: "child" });
     expect(response.status).toBe(201);
-    expect((addMember.mock.calls[0] as unknown[])[2]).toMatchObject({ claude_auto_mode: block });
+    expect((addMember.mock.calls[0] as unknown[])[2]).toMatchObject({ claude_auto_mode: block, claude_denied_mcp_servers: denied });
     db.prepare("UPDATE nodes SET claude_auto_mode_json='broken' WHERE id=?").run(source.id);
     const broken = await post(buildApp({ addMember }), { sourceSession: "dev-impl@src-rig", rigId: "dst-rig", pod: "dev", member: "child2" });
     expect(broken.status).toBe(201);
     expect(await broken.json()).toMatchObject({ ok: true, claudeAutoModeNote: expect.stringMatching(/left out of the fork.*--clear-auto-mode/) });
     expect((addMember.mock.calls[1] as unknown[])[2]).not.toHaveProperty("claude_auto_mode");
+    expect((addMember.mock.calls[1] as unknown[])[2]).toMatchObject({ claude_denied_mcp_servers: denied });
+    db.prepare("UPDATE nodes SET claude_denied_mcp_servers_json='broken' WHERE id=?").run(source.id);
+    const noList = await post(buildApp({ addMember }), { sourceSession: "dev-impl@src-rig", rigId: "dst-rig", pod: "dev", member: "child3" });
+    expect(noList.status).toBe(201);
+    expect(await noList.json()).toMatchObject({ ok: true, claudeDeniedMcpServersNote: expect.stringMatching(/left out of the fork.*--clear-denied-mcp-servers/) });
+    expect((addMember.mock.calls[2] as unknown[])[2]).not.toHaveProperty("claude_denied_mcp_servers");
+    db.prepare("UPDATE nodes SET runtime='codex' WHERE id=?").run(source.id);
+    db.prepare("UPDATE sessions SET resume_type='codex_id' WHERE node_id=?").run(source.id);
+    const codex = await post(buildApp({ addMember }), { sourceSession: "dev-impl@src-rig", rigId: "dst-rig", pod: "dev", member: "child4" });
+    expect(codex.status).toBe(201);
+    expect(await codex.json()).not.toHaveProperty("claudeDeniedMcpServersNote");
   });
 
   it("#3871: forks the source's Remote Control choice, and sends none when the source has none", async () => {
