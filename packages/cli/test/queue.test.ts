@@ -8,6 +8,8 @@ import { DaemonConnectionError, type DaemonClient } from "../src/client.js";
 import type { QueueDeps } from "../src/commands/queue.js";
 import { resolveQueueBody, previewBody, previewCutMarker, waitForDeliveryOutcome } from "../src/commands/queue.js";
 import { createProgram } from "../src/index.js";
+import { slackAnswerCommand } from "../../daemon/src/domain/gateway/slack/inbound.js";
+import { shellQuote, shellWords } from "../../daemon/src/adapters/shell-quote.js";
 
 /**
  * `rig queue` CLI tests — PL-004 Phase A revision (R1).
@@ -333,6 +335,55 @@ describe("rig queue CLI", () => {
     const { deps, calls } = makeDeps();
     await createProgram({ queueDeps: deps }).parseAsync(["node", "rig", "queue", "create", "--destination", "human-founder@external", "--body", "Merged.", "--human-intent", "update", "--reply-to", "qitem-earlier", "--json"]);
     expect(calls.find((c) => c.path === "/api/queue/create")?.body).toMatchObject({ humanIntent: "update", replyTo: "qitem-earlier" });
+  });
+
+  // The command an inbound Slack row's footer and the close advisory print for answering the person is the daemon's
+  // slackAnswerCommand, which both print as is (the daemon's slack-inbound-complete-text and queue-slack-close-without-answer
+  // tests hold that). Filled in as an agent would, it runs through this parser and its body check, and sends the authored
+  // answer as an update replying to the person's message. A legacy person address is human-routed and takes evidence too.
+  describe("the command that answers a person in Slack runs as the daemon prints it", () => {
+    const row = "qitem-slack-inbound-0123456789abcdef0123";
+    const answer = "The build passed after a rerun.\nThe release branch is green.";
+    async function run(printed: string) {
+      const directory = fs.mkdtempSync(path.join(os.tmpdir(), "slack-answer-"));
+      const file = path.join(directory, "answer.md");
+      fs.writeFileSync(file, answer);
+      try {
+        const filled = printed.replace('"<subject>"', '"Last night\'s build"').split("<answer-file>").join(shellQuote(file));
+        const [rig, ...argv] = shellWords(filled);
+        expect(rig).toBe("rig");
+        const { deps, calls } = makeDeps({ routes: {
+          "POST /api/queue/create": { status: 201, data: { qitemId: "qitem-answer", state: "pending" } },
+          "GET /api/queue/qitem-answer": { status: 200, data: { qitemId: "qitem-answer", deliveryOutcome: "posted" } },
+        } });
+        deps.deliveryVerify = { timeoutMs: 0, intervalMs: 0, sleep: async () => {} };
+        // The body check reports on stderr directly.
+        const stderr: string[] = [];
+        vi.spyOn(process.stderr, "write").mockImplementation((chunk: string | Uint8Array) => { stderr.push(String(chunk)); return true; });
+        const program = createProgram({ queueDeps: deps });
+        program.exitOverride();
+        await program.parseAsync(["node", "rig", ...argv]);
+        return { file, stderr: stderr.join(""), create: calls.find((c) => c.path === "/api/queue/create")?.body as Record<string, unknown> | undefined };
+      } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+    }
+
+    it.each([["a registered person", "ana@external", false], ["a legacy person address", "human@kernel", true]] as const)(
+      "%s: past the body check, an update with the authored answer replying to their message", async (_name, person, legacy) => {
+        const printed = slackAnswerCommand(person, row);
+        expect(printed.includes("--evidence-ref")).toBe(legacy);
+        const { file, stderr, create } = await run(printed);
+        expect(stderr).not.toContain("Neither --body nor --body-file");
+        expect(create).toMatchObject({ destinationSession: person, humanIntent: "update", summary: "Last night's build", body: answer, replyTo: row,
+          ...(legacy ? { evidenceRef: file } : {}) });
+      });
+
+    it("control: the same command without its body file stops at the body check and never reaches the daemon", async () => {
+      const { stderr, create } = await run(slackAnswerCommand("ana@external", row).replace(" --body-file <answer-file>", ""));
+      expect(create).toBeUndefined();
+      expect(stderr).toContain("Neither --body nor --body-file");
+      expect(process.exitCode).toBe(1);
+      process.exitCode = undefined;
+    });
   });
 
   it("delivery verification names a --reply-to fallback to a top-level post", async () => {

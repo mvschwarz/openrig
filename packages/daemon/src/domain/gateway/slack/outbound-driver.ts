@@ -110,8 +110,7 @@ export class SlackOutboundDriver {
   start(): void {
     try {
       for (const d of new DispatchBuffer(this.deps.home).pending()) {
-        const payload = d.payload as OutboundPostPayload | undefined;
-        const key = payload?.notificationKey ?? payload?.qitemId;
+        const key = bufferedKey(d);
         if (key) this.inflight.add(key);
       }
     } catch { /* unreadable buffer: replay still dedups by decisionId at delivery */ }
@@ -149,12 +148,13 @@ export class SlackOutboundDriver {
       const alerts = await this.deps.queue.listHumanAlerts(this.deps.filter);
       const seen = this.deps.seen.load();
       const candidates = alerts.filter((q) => !seen.has(notificationKey(q)) && !this.inflight.has(notificationKey(q)));
-      // A decision another path made for the same row (a deferral's fire, a quiet release, a digest, a re-presented ask) is
-      // pending in the durable buffer until it's delivered, and replay owns its retry, as start() seeds for a restart. A
-      // sweep soon after a change can meet it while it's still out, and the row's key can have moved on meanwhile (a reply
-      // on it is a newer transition), so no new decision is made for that row until the pending one is delivered.
-      const pending = candidates.length > 0 ? this.pendingRows() : new Set<string>();
-      const fresh = candidates.filter((q) => !pending.has(q.qitemId) && !pending.has(notificationKey(q)));
+      // A decision another path made for the same post (a deferral's fire, a quiet release, a digest, a re-presented ask)
+      // is pending in the durable buffer until it's delivered, and replay owns its retry: no second decision is made for
+      // its key, the rule start() seeds by after a restart. A sweep soon after a change meets such decisions while they're
+      // still out. Only the key waits: a newer post on the same row has a key of its own and goes out, because a post that
+      // failed stays pending until the next start replays it, and holding its whole row would hold every later post with it.
+      const pending = candidates.length > 0 ? this.pendingKeys() : new Set<string>();
+      const fresh = candidates.filter((q) => !pending.has(notificationKey(q)));
       const dispatched: string[] = [];
       const refused: { qitemId: string; error: string }[] = [];
       for (const alert of fresh) {
@@ -198,13 +198,13 @@ export class SlackOutboundDriver {
     }
   }
 
-  /** The rows (by id, and by notification key) the durable buffer holds pending decisions for. A buffer that can't be read
-   *  names none, so posting goes on as it did before this check (delivery still dedups by decision id), and the log says so. */
-  private pendingRows(): Set<string> {
+  /** The keys the durable buffer holds pending decisions for, by start()'s rule. A buffer that can't be read names none, so
+   *  posting goes on as it did before this check (delivery still dedups by decision id), and the log says so. */
+  private pendingKeys(): Set<string> {
     try {
       return new Set(new DispatchBuffer(this.deps.home).pendingStrict().flatMap((d) => {
-        const payload = d.payload as OutboundPostPayload | undefined;
-        return [payload?.qitemId, payload?.notificationKey].filter((key): key is string => typeof key === "string" && key.length > 0);
+        const key = bufferedKey(d);
+        return key ? [key] : [];
       }));
     } catch (error) {
       this.deps.log?.(`outbound sweep couldn't read the dispatch buffer, so it didn't check for decisions already pending: ${(error as Error).message}`);
@@ -216,10 +216,7 @@ export class SlackOutboundDriver {
    *  be read counts as pending: waiting for the restart reseed is better than a duplicate post. */
   private pendingInBuffer(key: string): boolean {
     try {
-      return new DispatchBuffer(this.deps.home).pendingStrict().some((d) => {
-        const payload = d.payload as OutboundPostPayload | undefined;
-        return (payload?.notificationKey ?? payload?.qitemId) === key;
-      });
+      return new DispatchBuffer(this.deps.home).pendingStrict().some((d) => bufferedKey(d) === key);
     } catch {
       return true;
     }
@@ -269,4 +266,10 @@ export function toPayload(q: QueueItem): OutboundPostPayload {
 
 function notificationKey(q: QueueItem): string {
   return q.notificationKey ?? q.qitemId;
+}
+
+/** The key a buffered decision holds, as notificationKey() gives an alert's: its notification key, else its row. */
+function bufferedKey(d: { payload?: unknown }): string | undefined {
+  const payload = d.payload as OutboundPostPayload | undefined;
+  return (payload?.notificationKey ?? payload?.qitemId) || undefined;
 }

@@ -10,7 +10,7 @@ import type { QueueItem } from "../src/domain/gateway/slack/queue-access.js";
 // A person's answer used to wait for the driver's next 30 s sweep before it was posted. Now a committed queue change asks
 // for a sweep soon, through the same sweep (seen, in-flight and buffer rules unchanged), and the interval stays as the
 // backstop. A burst of changes is one sweep, sweeps that changes ask for are spaced out, and a change made while a sweep
-// runs is swept once it ends.
+// runs is swept once it ends. A decision pending in the durable buffer holds its own key, never its whole row.
 
 describe("the Slack outbound driver sweeps soon after a queue change", () => {
   let home: string;
@@ -97,18 +97,25 @@ describe("the Slack outbound driver sweeps soon after a queue change", () => {
     } finally { driver.stop(); }
   });
 
-  it("a row whose key moved on while its earlier post is still out (a reply is a newer transition) isn't decided again until that post is delivered", async () => {
+  it("a row whose earlier post failed (pending until the next start replays it) still posts its newer notice; the failed key waits", async () => {
     const dispatch = vi.fn(() => ({ ok: true as const }));
     const driver = driverWith(dispatch);
     driver.start();
     try {
+      // The ask's post failed after start: the wire keeps its decision pending for replay, and replay runs only at start.
       const buffer = new DispatchBuffer(home);
-      buffer.enqueue({ kind: "outbound_decision", decisionId: "manual-ask", op: "post_message",
+      buffer.enqueue({ kind: "outbound_decision", decisionId: "failed-ask", op: "post_message",
         entityBindingRef: "ana@external", payload: { qitemId: "ask", notificationKey: "ask:3" } });
+      // The row has moved on (a reply resolved it: a newer transition, a notice with its own key).
       alerts = [{ ...alert("ask"), notificationKey: "ask:7" } as QueueItem];
       onChange!();
       await vi.advanceTimersByTimeAsync(300);
-      expect(dispatch).not.toHaveBeenCalled();
+      expect(dispatch.mock.calls.map((call) => (call[2] as { notificationKey: string }).notificationKey)).toEqual(["ask:7"]);
+      // The failed post's own key is still replay's: a sweep that lists it again makes no second decision for it.
+      alerts = [{ ...alert("ask"), notificationKey: "ask:3" } as QueueItem];
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(dispatch).toHaveBeenCalledTimes(1);
+      expect(buffer.pending().map((d) => d.decisionId)).toEqual(["failed-ask"]);
     } finally { driver.stop(); }
   });
 

@@ -20,7 +20,8 @@ function memFs(): StateFsOps {
 const clock = () => new Date("2026-12-22T18:00:00Z");
 const ev = (o: Partial<SlackEvent> = {}): SlackEvent => ({ type: "message", user: "USTRANGER", text: "can someone look at the build?", ts: "300.1", channel: "C1", ...o });
 
-function makeRouter(resolveSender: () => InboundSenderResolution, opts: { posted?: boolean } = {}) {
+// `post`: what the n-th reply's post does (1-based), for a post that's slow, fails or throws.
+function makeRouter(resolveSender: () => InboundSenderResolution, opts: { posted?: boolean; post?: (n: number) => Promise<boolean> } = {}) {
   const fs = memFs();
   let now = Date.parse("2026-12-22T18:00:00Z");
   const creates: unknown[] = [];
@@ -29,7 +30,7 @@ function makeRouter(resolveSender: () => InboundSenderResolution, opts: { posted
   const router = new InboundRouter({
     queue, seen: new SeenStore("/s.jsonl", fs, clock), deadLetter: new DeadLetterStore<SlackEvent>("/d.jsonl", fs, clock),
     destination: "operator-agent@kernel", resolveSender, now: () => now,
-    acknowledgeAnswer: async (input) => { replies.push(input); return opts.posted ?? true; },
+    acknowledgeAnswer: async (input) => { replies.push(input); return opts.post ? opts.post(replies.length) : opts.posted ?? true; },
   });
   return { router, creates, replies, advance: (ms: number) => { now += ms; } };
 }
@@ -70,6 +71,28 @@ describe("a refused Slack message gets a truthful reply, not silence", () => {
     advance(51 * 60 * 1000);
     await router.route(ev({ ts: "302.1" }));
     expect(replies.map((r) => r.threadTs)).toEqual(["300.1", "302.1"]);
+  });
+
+  it("two messages from one person while the first reply is still posting: one reply; another person is told on their own", async () => {
+    let release!: () => void;
+    const slow = new Promise<void>((resolve) => { release = resolve; });
+    // People often send two lines as two messages, and Slack's events arrive without waiting for each other's handling.
+    const { router, replies } = makeRouter(unregistered, { post: async (n) => { if (n === 1) await slow; return true; } });
+    const first = router.route(ev({ ts: "300.1" }));
+    const second = router.route(ev({ ts: "300.2" }));
+    const other = router.route(ev({ user: "UOTHER", ts: "300.3" }));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    release();
+    expect((await Promise.all([first, second, other])).map((r) => r.disposition)).toEqual(["refused", "refused", "refused"]);
+    expect(replies.map((r) => r.threadTs).sort()).toEqual(["300.1", "300.3"]);
+  });
+
+  it("a reply that didn't land gives the person's hour back: their next message is told, and the one after waits the hour", async () => {
+    const { router, replies } = makeRouter(unregistered, { post: async (n) => { if (n === 1) throw new Error("slack unavailable"); return true; } });
+    await router.route(ev({ ts: "300.1" }));
+    await router.route(ev({ ts: "301.1" }));
+    await router.route(ev({ ts: "302.1" }));
+    expect(replies.map((r) => r.threadTs)).toEqual(["300.1", "301.1"]);
   });
 
   it("a registry OpenRig couldn't read says so, not that the sender is unknown", async () => {

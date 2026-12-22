@@ -18,6 +18,7 @@ import { createHash } from "node:crypto";
 import { ADMITTED_EVENT_TYPES } from "./capabilities.js";
 import { escapeSlackText, parseQuestionAction, redactSecrets } from "./message.js";
 import { humanAnswerText, formatHumanAnswers, unansweredQuestions, type RecordHumanAnswerResult } from "@openrig/work-rules/human-questions";
+import { isHumanSeatSession } from "@openrig/work-rules/human-route-enforcer";
 import { BotLimiter, DEFAULT_MAX_PER_HOUR, DEFAULT_COOLDOWN_MINUTES, type BotLookup, type NamedBot } from "./bot-inbox.js";
 import { envelopeChannel, type EnvelopeForwarder } from "./forwarding.js";
 
@@ -26,6 +27,19 @@ import { envelopeChannel, type EnvelopeForwarder } from "./forwarding.js";
 export const SLACK_ATTACHMENTS_TAG_PREFIX = "slack-attachments:";
 /** How OpenRig's attachments block begins: copies stored, or only failed transfers. */
 export const SLACK_ATTACHMENTS_HEADINGS = ["Attachments (workspace-local copies):\n", "FILE TRANSFER FAILED: "] as const;
+/** How the footer line that tells the agent how to answer the person begins. It's for the agent: a person-facing post leaves
+ *  it out, also from a body a handoff extended (queue-access.ts). */
+export const SLACK_ANSWER_LINE_PREFIX = "To answer ";
+
+/** The command that answers a person in the thread of the row their Slack message became: an update replying to that row,
+ *  whose body is the answer the agent writes in a file. The row's footer and the close advisory (routes/queue.ts) print it
+ *  as is, and a CLI test runs it through `rig queue create` itself once its two placeholders are filled in. A legacy person
+ *  address (human@kernel, human@host) is human-routed, which also takes an evidence path; the answer file serves. */
+export function slackAnswerCommand(person: string, replyTo: string): string {
+  return `rig queue create --destination ${person} --human-intent update --summary "<subject>" --body-file <answer-file>`
+    + (isHumanSeatSession(person) ? " --evidence-ref <answer-file>" : "")
+    + ` --reply-to ${replyTo} --verify`;
+}
 
 export interface SlackEvent {
   type?: string;
@@ -312,10 +326,11 @@ export class InboundRouter {
     const headline = text.trim() ? text : firstFileName ? `[file] ${firstFileName}` : text;
     return {
       summary: `${ev.recoveredAfterGap ? "[Recovered after gap] " : ""}${sender} via Slack: ${headline.slice(0, 90)}`,
-      // `answerTo`: this row's id, on a message that answers no ask. How to answer the person goes in the footer, which a
-      // person-facing view leaves out (its last line stays "Routed by"): closing the row alone sends them nothing.
+      // `answerTo`: this row's id, on a message correlated with no row. How to answer the person goes in the
+      // footer, which a person-facing post leaves out (its last line stays "Routed by"): closing the row alone sends them
+      // nothing. The command ends the line, so it can be taken whole.
       body: `${sections.filter((s) => s.length > 0).join("\n\n")}\n\n---\nSource: ${meta}${correlationQitemId ? `\nIn reply to: ${correlationQitemId}` : ""}`
-        + (answerTo ? `\nTo answer ${sender} there: rig queue create --destination ${sender} --human-intent update --summary "<subject>" --reply-to ${answerTo} --verify (closing this item sends them nothing).` : "")
+        + (answerTo ? `\n${SLACK_ANSWER_LINE_PREFIX}${sender} there (closing this item sends them nothing), write the answer in a file and run: ${slackAnswerCommand(sender, answerTo)}` : "")
         + "\nRouted by openrig slack-inbound. Default destination per config; re-route via queue as needed.",
       ...(attachments ? { attachments } : {}),
     };
@@ -395,8 +410,9 @@ export class InboundRouter {
       if (!isCurrent()) return { landed: false, reason: "inactive" };
       // S10 — deterministic route (thread map) when wired; static destination otherwise.
       const route = this.deps.resolveRoute?.(ev) ?? { destination: this.deps.destination };
-      // A message that answers no ask says on its row how to answer the person (an ask's answer keeps its footer as before,
-      // which a replay matches).
+      // A message the thread map correlates with no row (a new message, a reply in a thread OpenRig doesn't know or in a
+      // superseded root) says on its row how to answer the person. A correlated one keeps its footer as before (an ask's
+      // answer's footer is what a replay matches), and the close advisory still applies to it.
       const { summary, body: incomingBody, attachments } = this.summaryOf(ev, who.source, transfer, route.correlationQitemId, who.sharedChannel?.envelope,
         route.correlationQitemId ? undefined : this.inboundQitemId(ev));
       // A person's top-level message (not a reply in a thread) becomes the root its answer lands under.
@@ -575,24 +591,29 @@ export class InboundRouter {
    *  is only logged: the refusal stands either way. */
   private async replyRefused(ev: SlackEvent, why: "unregistered" | "registry-unavailable"): Promise<void> {
     const threadTs = ev.thread_ts ?? ev.ts;
-    if (!threadTs || !ev.user || !this.deps.acknowledgeAnswer) return; // nothing can post (no bot token)
+    const user = ev.user;
+    if (!threadTs || !user || !this.deps.acknowledgeAnswer) return; // nothing can post (no bot token)
     const key = `refused-reply:${this.inboundEventId(ev)}`;
     if (this.replyingTo.has(key) || this.deps.seen.load().has(key)) return;
     const now = this.deps.now?.() ?? Date.now();
-    const last = this.refusedReplyAt.get(ev.user);
+    const last = this.refusedReplyAt.get(user);
     if (last !== undefined && now - last < REFUSED_REPLY_SPACING_MS) return;
+    // The person's hour is taken before the post, beside the message's own guard, so another message of theirs that arrives
+    // while this reply is still posting finds it taken. A post that doesn't land gives it back, so a later one can tell them.
     this.replyingTo.add(key);
+    this.refusedReplyAt.set(user, now);
+    let posted = false;
     try {
-      const posted = await this.deps.acknowledgeAnswer({ channel: ev.channel, threadTs, text: REFUSED_MESSAGE_REPLIES[why] });
-      if (posted !== false) {
-        this.deps.seen.mark(key, "refused-reply");
-        this.refusedReplyAt.set(ev.user, now);
-      } else {
-        this.deps.log?.(`refused-message reply not posted thread=${threadTs}`);
-      }
+      posted = await this.deps.acknowledgeAnswer({ channel: ev.channel, threadTs, text: REFUSED_MESSAGE_REPLIES[why] }) !== false;
+      if (posted) this.deps.seen.mark(key, "refused-reply");
+      else this.deps.log?.(`refused-message reply not posted thread=${threadTs}`);
     } catch (e) {
       this.deps.log?.(`refused-message reply failed thread=${threadTs}: ${(e as Error).message}`);
     } finally {
+      if (!posted && this.refusedReplyAt.get(user) === now) {
+        if (last === undefined) this.refusedReplyAt.delete(user);
+        else this.refusedReplyAt.set(user, last);
+      }
       this.replyingTo.delete(key);
     }
   }
