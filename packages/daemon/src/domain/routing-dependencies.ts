@@ -416,6 +416,23 @@ export function routingDependencies(db: Database.Database, options: RoutingRepor
         });
       }
     }
+    // The seats a named owner no seat answers to could belong to: every seat that records a session of that name (any of its
+    // sessions, not only the newest by id) and, for a delegation parent, the seats declared to delegate to this one (the
+    // resolver names one of their sessions, by creation time). Only if one of them is in the scope can the owner change what
+    // the report says about it. No candidate at all, or a read that fails, leaves that open, so the entry is kept.
+    const ownerMayBeInScope = (seat: Seat, ownerName: string, outcome: string): boolean => {
+      try {
+        const candidates = new Set((db.prepare("SELECT DISTINCT node_id AS id FROM sessions WHERE session_name = ?")
+          .all(ownerName) as Array<{ id: string }>).map((row) => row.id));
+        if (outcome === "parent") {
+          for (const row of db.prepare("SELECT DISTINCT source_id AS id FROM edges WHERE target_id = ? AND kind = 'delegates_to'")
+            .all(seat.nodeId) as Array<{ id: string }>) candidates.add(row.id);
+        }
+        return candidates.size === 0 || [...candidates].some((id) => scopeIds.has(id));
+      } catch {
+        return true;
+      }
+    };
     // A seat that is itself stopped (or stopping with the rig) depends on nothing live, so only the others count.
     for (const seat of seats) {
       if (scopeIds.has(seat.nodeId)) continue;
@@ -426,7 +443,10 @@ export function routingDependencies(db: Database.Database, options: RoutingRepor
       // A named owner no seat answers to (the resolver picks a delegation parent's session by creation time, this report a
       // seat's by id, so the two can name different sessions) is uncertainty, not "nothing depends on it": a seat in scope
       // might be the one the escalation reaches. A seat outside the scope, or an ambiguous name, is handled as before.
-      if (named && owner.owner && resolved === undefined && routeOnThisHost(owner.owner) !== null) {
+      // The uncertainty is only about the scope, so it is named only when a seat the owner could be is in the scope: a
+      // parent and child in an unrelated rig can disagree the same way without touching this report.
+      if (named && owner.owner && resolved === undefined && routeOnThisHost(owner.owner) !== null
+        && ownerMayBeInScope(seat, owner.owner, owner.outcome)) {
         unavailable.push(`escalation owner of ${seat.address} (${owner.owner}) matches no seat's current session`);
       }
       const target = resolved && !isAmbiguous(resolved) && scopeIds.has(resolved.nodeId) ? resolved : undefined;
