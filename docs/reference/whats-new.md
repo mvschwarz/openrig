@@ -1,3 +1,114 @@
+# What changed in OpenRig 0.8.2
+
+In OpenRig 0.8.2, agents on an OpenRig network now have one address each, `pod-seat@rig@location`. It's the same address `rig send` already used to reach a seat on another machine, and the network tracks each agent by its connection, so work stays with the agent it was sent to. OpenRig and the network's hub make this change together, so if your machines are on a network, read Before you upgrade first. This release also lets Codex seats resume again on Codex 0.178 and later, fixes requests through an HTTPS proxy on Node 22.24.0, and makes `rig` start faster.
+
+## Before you upgrade
+
+Upgrading from 0.7.x? Read [0.8.0's Before you upgrade](https://github.com/mvschwarz/openrig/releases/tag/v0.8.0) first. 0.8.2 adds six database updates. Three of them build an index over existing history the first time 0.8.2 starts. A Studio workspace on 0.8.0 or 0.8.1 upgrades in place and keeps its settings, data, apps, team and conversation.
+
+**If your machines are on an OpenRig network, upgrade them once the network's hub is updated.** OpenRig 0.8.2 and the hub change to the new addresses together. Ask whoever operates your network's hub to confirm it is ready before upgrading your connected machines.
+- **Before the hub is updated:**
+  - 0.8.2 can't connect to it. `rig network connect` says the account's network hub "may not be updated for this version of OpenRig yet" and keeps this machine's enrollment.
+  - A connected machine that you upgrade keeps its connection, but shows "waiting for the hub's ids" and takes no network work until the hub is updated.
+- **After the hub is updated:**
+  - It accepts OpenRig 0.8.2 or later only.
+  - OpenRig 0.8.1 is refused with "The account refused the participant names. (core_update_needed)", or says it couldn't reach the hub. Upgrade that machine to 0.8.2.
+- **A network request sent from 0.8.1 after the hub was updated:**
+  - After you upgrade, it stays recorded locally and 0.8.2 doesn't send it again.
+  - Read its history with `rig queue transitions <id> --full`. The message beginning "This request was recorded before the address change…" explains how to make a new, separate request with a new id. The task waiting for the old request's answer stays blocked and isn't told.
+  - Check the original destination and what work was already received before deciding whether to send it again. A missing network record alone doesn't prove no one received it.
+- **Seat names on a network:** each connected seat's name must be `pod-seat@rig`. The `pod-seat` part has exactly one dash, between the pod and member names, which contain only lowercase letters and digits. The rig name may contain letters, digits, dashes and underscores. The whole `pod-seat@rig` name is at most 128 characters. The starter, code-review and kernel specs that come with OpenRig already fit.
+  - A seat whose name doesn't fit is held after the upgrade. Its connection, work and history are kept, but it takes and sends no network work.
+  - To fix it, rename the seat in its rig spec and run `rig down` and `rig up`, which makes a new seat. Find the held binding's id in `rig network status`, then run `rig network connect <new seat> --binding <held binding id>` to carry its connection and network work to the new seat.
+- **Use the 0.8.2 `rig` for network work.** A 0.8.1 `rig` talking to a 0.8.2 daemon still reaches hosts with `--host`, but doesn't reach the network.
+
+## What gets better
+
+**One address per agent on a network.**
+- An agent's address is `pod-seat@rig@location`, where the location is its machine's id, for example `dev-lead@acme@host-1a2b3c4d`. Add `@<network id>` only to name a network; crossing networks isn't supported yet.
+- The network tracks each agent by its connection, not its name. A request stays with the connection it was sent to, so someone who takes that name later never receives it.
+- From a connected seat, `rig queue create --destination <pod-seat@rig@location>` sends a network request.
+- `rig whoami` and `rig network status` show the seat's address, its network and hub, why a seat is held, and whether it has read its network's standing instructions.
+- With `--host`, `rig send`, `rig capture` and `rig transcript` pass an address whose location this machine doesn't know whole to that host.
+
+([#5186](https://github.com/mvschwarz/openrig/pull/5186), [#5221](https://github.com/mvschwarz/openrig/pull/5221))
+
+**Studio shows a network agent's address and its messages with other agents.**
+- Network agents show their address on cards and pages, in Copy, and in Work, Needs you and People.
+- Studio follows each agent by its connection, so a rename keeps its page and history. On an agent's page, work recorded before connections existed says "matched by address only".
+- An agent's Conversation shows its direct messages with other agents on the network.
+
+([#5186](https://github.com/mvschwarz/openrig/pull/5186), [#5216](https://github.com/mvschwarz/openrig/pull/5216))
+
+**Each connected seat gets its network's standing instructions.** After the upgrade, every connected seat gets one task from OpenRig, "OpenRig: your standing instructions for the network …". It says how to work a network request, and quotes the network owner's sharing guidance where the hub has it. The task closes when the seat disconnects, and is replaced when the guidance changes. ([#5215](https://github.com/mvschwarz/openrig/pull/5215))
+
+**Codex seats resume again on Codex 0.178 and later.** Restoring, restarting or forking a Codex seat no longer fails with `Cannot confirm --add-dir in the current workspace before resuming`. This fixes 0.8.1's known issue "Codex agents can fail to resume". Thanks to daymanondev for the fix, and to salbang for the report. A resumed conversation works with the folders it saved; see Known issues for a seat that sets its own writable folders. ([#5052](https://github.com/mvschwarz/openrig/pull/5052), [#5016](https://github.com/mvschwarz/openrig/issues/5016))
+
+**Requests through an HTTPS proxy on Node 22.24.0.** When `rig` reaches the daemon over HTTPS through a proxy, such as one an agent's sandbox supplies, it now waits for the secure handshake to finish before sending. A busy machine no longer turns that into "socket hang up". This fixes 0.8.1's known issue "Requests through a proxy can fail under load on Node 22.24.0", with a limit under Known issues. ([#5156](https://github.com/mvschwarz/openrig/pull/5156))
+
+**Steadier seats and daemon.**
+- A seat you named keeps that name after `rig seat clean` or `rig seat stop` and a relaunch, instead of coming back as `<pod>-<member>@<rig>` ([#5201](https://github.com/mvschwarz/openrig/pull/5201)).
+- Managed compaction sends a seat its restore steps only after the seat confirms it compacted. Otherwise nothing is restored, and `rig compact <seat> --state` shows the attempt as unconfirmed ([#5073](https://github.com/mvschwarz/openrig/pull/5073), from billbenetti's report [#5053](https://github.com/mvschwarz/openrig/issues/5053)).
+- The daemon keeps running when the seat identity check can't write because the database is busy (`SQLITE_BUSY`). It retries at its next check ([#5174](https://github.com/mvschwarz/openrig/pull/5174) by oodadoudou, for billbenetti's [#5163](https://github.com/mvschwarz/openrig/issues/5163)).
+- A Codex seat's context use, model and effort come only from its own Codex home. Another home, such as a stopped one, is no longer read or kept open, and a missing record reads as unknown ([#5157](https://github.com/mvschwarz/openrig/pull/5157) by Kayhusk, for [#5155](https://github.com/mvschwarz/openrig/issues/5155)).
+- After a reboot, when a snapshot saved several possible conversations for one seat, the daemon's HTTP API can resume the one you name ([#5074](https://github.com/mvschwarz/openrig/pull/5074)).
+
+**Also:**
+- The host list shows each machine's own name, not whichever network's label came first ([#5200](https://github.com/mvschwarz/openrig/pull/5200)).
+- An idle Claude Code seat whose task panel title starts with "⏺" reads as idle ([#5191](https://github.com/mvschwarz/openrig/pull/5191)).
+- A queue write no longer fails when reading a seat's activity reports a change during it ([#5154](https://github.com/mvschwarz/openrig/pull/5154)).
+- With `transport.draft_delivery` set to `refuse`, a `/compact` line that OpenRig typed itself no longer holds up delivery ([#4897](https://github.com/mvschwarz/openrig/pull/4897)).
+- The bundled `loading-addressable-markdown` skill ends a section at a heading indented up to three spaces ([#5072](https://github.com/mvschwarz/openrig/pull/5072) by cavalcanticampos, for Aummadour's [#5067](https://github.com/mvschwarz/openrig/issues/5067)). The `openrig-core` plugin goes to 0.1.65, so existing installs get it.
+- PohpeDJH made `rig`, `rig --help` and `rig --version` start much faster ([#4952](https://github.com/mvschwarz/openrig/pull/4952)), and sped up the TUI's mission view, queue history and single-seat status ([#4940](https://github.com/mvschwarz/openrig/pull/4940), [#4943](https://github.com/mvschwarz/openrig/pull/4943), [#4963](https://github.com/mvschwarz/openrig/pull/4963)). The watchdog and wake reads are faster too ([#5188](https://github.com/mvschwarz/openrig/pull/5188), [#5192](https://github.com/mvschwarz/openrig/pull/5192)).
+- **Native Windows (experimental),** from PohpeDJH:
+  - community-harness launchers get the saved conversation, the model and the first-input settings ([#4934](https://github.com/mvschwarz/openrig/pull/4934));
+  - `rig file copy` reports the real destination ([#4938](https://github.com/mvschwarz/openrig/pull/4938));
+  - PowerShell gets correctly quoted queue commands ([#4939](https://github.com/mvschwarz/openrig/pull/4939)).
+
+## Behaviour that changed
+- **Network addresses:** the flat `<name>@n-<network id>` address is retired, with no compatibility path. So is naming a seat with `rig network connect <seat> --as <name>` through the account: a seat joins as its own name.
+- **Seat names on a network** must fit the rule under Before you upgrade. A seat that doesn't fit is held and sends no network work.
+- **On a machine connected to a network,** `rig send`, `rig capture` and `rig transcript` refuse a location nothing here knows, unless you give `--host`. A machine's id now wins over a host alias spelled the same way.
+- **`rig queue handoff` to a network address is refused.** `rig queue create` to one refuses options that only a local task can hold.
+- **Each connected seat's runtime** (Claude Code or Codex) is now reported to the network, whether or not inventory sharing is on.
+- **A `--hub` connection to another OpenRig's `rig mcp serve --http`** no longer takes work; that isn't a network hub.
+- **Forking a Codex seat on Codex 0.178 and later:**
+  - The fork doesn't get OpenRig's network-on default. If the seat's Codex config leaves network access off, `rig` inside it can't reach the daemon. Set `network_access = true` under `[sandbox_workspace_write]`.
+  - A fork whose profile sets rules Codex can't confirm is refused before it starts.
+- **Managed compaction** no longer assumes the seat compacted.
+
+## Known issues
+- **Don't reassign a seat's session name while connecting it to a network.** Let `rig network connect` finish before stopping or archiving that seat and giving its session name to another seat. Doing both at once can connect the other seat under the first seat's network identity and send network work to the wrong seat.
+- **`rig send` can exit 0 when a message wasn't delivered.** It can report "Recorded, not delivered" and still exit 0. A script should read the delivery result, not the exit code.
+- **The retired `@n-<network id>` form gets misleading words.** It's correctly refused, but the message reads as if the address named a different network. Use `pod-seat@rig@location`, optionally followed by `@<network id>` to name the network.
+- **Typing off covers your daemon's relay, not a direct `rig send --host`.** A seat listed under a machine's `typing_off` in your host registry gets nothing typed when your daemon relays input to it, whichever address form you use. A `rig send --host` that calls that machine's daemon directly isn't covered by that setting, and the help doesn't make the difference clear.
+- **A Codex seat's own writable folders replace its saved ones on resume.** On Codex 0.178 or later, if a resumed Codex seat's `codex_permissions.writable_roots` lists any folder, that list replaces the extra folders its conversation saved. Include every folder the seat still needs to write. The launch warning may leave some saved folders out, so don't treat it as the full list.
+- **Choosing a saved conversation needs the terminal server running.** The HTTP API's choice of a saved conversation (above) needs that OpenRig home's tmux server to be running. Without it, the choice is refused and no conversation starts, and the refusal's words can wrongly suggest the seat is in use.
+- **Renaming a seat in its rig spec, on a network:** `rig down` and `rig up` with the new name make a new seat, and the old seat's connection and network work stay behind. Carry them with `rig network connect <new seat> --binding <held binding id>`.
+  - The carry moves network work only. It has edge cases, such as a dropped wait timer, work arriving during the carry and a late account answer, listed in [#5221's Limits](https://github.com/mvschwarz/openrig/pull/5221).
+  - Afterwards, the old seat's standing-instructions task can stay under the old name. A different seat that later takes that name sees it beside its own. `rig whoami` names the current one.
+- **Retrying a request after its route changed:** if a request to another machine times out, or that machine's host entry is removed, a retry can go over the network and record a new request under the same id. Check the original destination and id before you retry; don't switch routes or use a new id.
+- **The proxy fix's limit:** a server that sends its TLS session ticket in a separate record, for example a TLS-terminating proxy in front of the daemon, can still cause "socket hang up". The fix was tested on Linux with Node 22 and 24, not on macOS or Node 26.
+- **Smaller issues we'll fix in a later patch:**
+  - Studio's Needs-you and Work can show two same-named agents on different machines alike, so the label doesn't tell you which agent asked. Each answer still goes to its own item.
+  - Other computers' and the hub's views can show the kernel's agents as `advisor-lead` and `operator-agent` instead of Advisor and Operator.
+  - The composer calls the sending Operator the team's lead agent.
+  - A not-found message can suggest `--host` when you already gave it.
+  - A settled retry of a carried request can show `state: sent` and its old sender while its message says closed. Carried requests can keep pre-0.8.2 names in their tags and fields.
+  - In Studio's Work, a row recorded without a connection can show whoever holds that address now.
+  - If an attached seat's own name is another seat's address at this machine (`<seat>@<this machine's id>`), `rig seat status` and the checks `ask` and `provider` run first describe that other seat.
+- **Carried from 0.8.1:** every 0.8.1 known issue except "Codex agents can fail to resume" and "Requests through a proxy can fail under load on Node 22.24.0", which this release fixes, the second with the limit above. See the [0.8.1 notes](https://github.com/mvschwarz/openrig/releases/tag/v0.8.1).
+
+## For the agent doing the upgrade
+
+Use the same steps as for [0.8.0](https://github.com/mvschwarz/openrig/releases/tag/v0.8.0): stop, back up the database and its `-wal` file, install, start, or the systemd and launchd steps. Use `@openrig/cli@0.8.2` and name the backup `before-0.8.2`. On a network, upgrade once the hub is updated (see Before you upgrade), and use the 0.8.2 `rig` for network work. The bundled `openrig` plugin is 0.8.2, and `openrig-core` is 0.1.65.
+
+## Credits
+
+Thanks to PohpeDJH, daymanondev, cavalcanticampos, Kayhusk and oodadoudou for their pull requests, and to salbang, Aummadour, Kayhusk, billbenetti and klueless-io for their reports.
+
+---
+
 # What changed in OpenRig 0.8.1
 
 OpenRig 0.8.1 is a patch that finishes what 0.8.0 started. Herdr in the browser stays available on macOS, Studio opens Codex sessions, Home becomes ready on the page you already have open, and you can answer more permission requests in your own words from Needs you.
