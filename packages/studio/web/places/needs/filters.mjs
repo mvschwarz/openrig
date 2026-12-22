@@ -45,8 +45,8 @@ export const NWORDS = {
   done: "Done", doneWords: "Done.",
   // A search with nothing in this view, when another view has matching cards: where they are, one click away.
   elsewhere: (/** @type {number} */ n, /** @type {string} */ view) => `${n === 1 ? "1 card matches" : `${n} cards match`} in ${view}.`,
-  chose: (/** @type {string} */ who, /** @type {string} */ what) => `${who} chose: ${what}`,
-  answeredBy: (/** @type {string} */ who) => `${who} answered`,
+  chose: (/** @type {string} */ who, /** @type {string} */ what) => `${capFirst(who)} chose: ${what}`,
+  answeredBy: (/** @type {string} */ who) => `${capFirst(who)} answered`,
   noRef: (/** @type {string} */ r) => `No card has the ref ${r}.`,
   // An old page's ask that was closed without an answer: said where the link lands, never a dead page.
   // What find answered, said honestly: several items, a read that failed, or a still-open item not in the list yet.
@@ -92,10 +92,10 @@ export const NWORDS = {
   // decides on them now. Nothing was allowed or denied by the words themselves. That agent is the person's conversation's, whose address
   // never reaches the page, so it's named by its role, not the asker's name (the asker isn't who gets the words).
   wordsSent: (/** @type {string} */ who, /** @type {string} */ words, /** @type {string} */ at) =>
-    `${who} answered: “${words}”${at ? ` · ${at}` : ""}. The agent you were talking to has your words. It acts on them, or asks you if it isn't sure.`,
+    `${capFirst(who)} answered: “${words}”${at ? ` · ${at}` : ""}. The agent you were talking to has your words. It acts on them, or asks you if it isn't sure.`,
   // The same words, whose prompt then ended before any agent acted on them (Core's ended): answered in its terminal, or ended another way.
   wordsEnded: (/** @type {string} */ who, /** @type {string} */ words, /** @type {string} */ at, /** @type {boolean} */ inTerminal) =>
-    `${who} answered: “${words}”${at ? ` · ${at}` : ""}. ${inTerminal ? "The prompt was then answered in its terminal, before anyone acted on your words." : "The prompt ended before anyone acted on your words."}`,
+    `${capFirst(who)} answered: “${words}”${at ? ` · ${at}` : ""}. ${inTerminal ? "The prompt was then answered in its terminal, before anyone acted on your words." : "The prompt ended before anyone acted on your words."}`,
   answeredAtTerminal: (/** @type {string} */ words, /** @type {string} */ at) => `Answered at the terminal: ${words}${at ? ` · ${at}` : ""}`,
   answeredElsewhere: (/** @type {string} */ at) => `Answered elsewhere${at ? ` · ${at}` : ""}`,
   conversationUnread: "Questions from your conversations couldn't all be read just now, so some may be missing.",
