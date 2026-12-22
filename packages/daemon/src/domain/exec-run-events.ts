@@ -164,7 +164,15 @@ export class ExecRunEvents {
   /** Stores a batch from the connector holding the run's row: each numbered event once (a retried batch changes nothing),
    *  the ranges it lost as `not-received` gaps, then the bound. Streams open on the run get what's new. */
   ingest(runId: string, session: string, input: unknown): { runId: string; lastSeq: number; accepted: number } {
-    const batch = readBatch(input);
+    const received = readBatch(input);
+    // A run has one outcome, its last event: a batch's first run.outcome ends it, and anything numbered after it (a
+    // second outcome, events, lost ranges) is dropped. So one outcome (at most 64 KiB) is all the bounds never trim.
+    const end = Math.min(...received.events.filter((e) => e.type === "run.outcome").map((e) => e.seq));
+    const batch: ExecRunBatch = !Number.isFinite(end) ? received : {
+      ...received,
+      events: received.events.filter((e) => e.seq <= end && (e.type !== "run.outcome" || e.seq === end)),
+      ...(received.lost ? { lost: received.lost.filter((r) => r.fromSeq <= end).map((r) => ({ fromSeq: r.fromSeq, toSeq: Math.min(r.toSeq, end) })) } : {}),
+    };
     const item = this.repo.getById(batch.qitemId);
     if (!item) throw new ExecRunRefusal(404, "row_not_found", `There's no queue row ${batch.qitemId}.`);
     const before = this.db.prepare("SELECT * FROM exec_runs WHERE run_id = ?").get(runId) as RunRow | undefined;

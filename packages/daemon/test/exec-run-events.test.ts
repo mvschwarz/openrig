@@ -461,3 +461,33 @@ describe("exec run events: the bounds are totals over every type", () => {
     expect([...covered].sort((a, b) => a - b)).toEqual(Array.from({ length: 22 }, (_, i) => i + 1).filter((seq) => seq !== 0));
   });
 });
+
+describe("exec run events: the first run.outcome ends the run, in a batch too", () => {
+  const outcome = (seq: number, pad = "") => ({ seq, type: "run.outcome", at: NOW, data: { outcome: "completed", ...(pad ? { usage: { note: pad } } : {}) } });
+  const stored = (f: ReturnType<typeof fixture>) => f.db.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(CAST(data_json AS BLOB))), 0) AS bytes FROM exec_run_events WHERE run_id = 'run-a'").get() as { n: number; bytes: number };
+
+  it("keeps one outcome of a batch of 5,001, so the event total holds on the default bounds", async () => {
+    const f = fixture(); await f.claimed("qitem-a");
+    const response = await f.post("run-a", { qitemId: "qitem-a", events: Array.from({ length: 5_001 }, (_, i) => outcome(i + 1)) });
+    expect(response.status).toBe(200);
+    expect(stored(f).n).toBe(1);
+    expect(f.events.run("run-a")!.lastSeq).toBe(1);
+  });
+
+  it("keeps one outcome of 130 near the size cap, so the byte total holds on the default bounds", async () => {
+    const f = fixture(); await f.claimed("qitem-a");
+    await f.post("run-a", { qitemId: "qitem-a", events: Array.from({ length: 130 }, (_, i) => outcome(i + 1, "x".repeat(64 * 1024 - 200))) });
+    expect(stored(f).n).toBe(1);
+    expect(stored(f).bytes).toBeLessThanOrEqual(64 * 1024);
+  });
+
+  it("drops what a batch carries after its outcome: nothing past the end is stored, counted or reported", async () => {
+    const f = fixture(); await f.claimed("qitem-a");
+    await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started"), outcome(2), update(3), update(4)], lost: [{ fromSeq: 5, toSeq: 6 }] });
+    expect(f.db.prepare("SELECT seq, type FROM exec_run_events WHERE run_id = 'run-a' ORDER BY seq").all()).toEqual([{ seq: 1, type: "run.state" }, { seq: 2, type: "run.outcome" }]);
+    expect(f.db.prepare("SELECT COUNT(*) AS n FROM exec_run_gaps WHERE run_id = 'run-a'").get()).toEqual({ n: 0 });
+    expect(f.events.run("run-a")!.lastSeq).toBe(2);
+    // And a later batch past it is refused, as before.
+    expect(await (await f.post("run-a", { qitemId: "qitem-a", events: [update(3)] })).json()).toMatchObject({ code: "run_ended" });
+  });
+});
