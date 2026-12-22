@@ -221,7 +221,7 @@ export function nativeAnswerAttribution(queueRepo: QueueRepository, live: QueueI
   // Words nobody decided on, whose prompt then ended (answered in the seat's terminal, say): why it ended, so the card says so.
   const ended = passed ? withdrawalAfterClose(queueRepo, live) : null;
   // Those words were queued for the conversation's agent, but its wake couldn't be kept (its held messages were full): not notified.
-  const notNotified = passed && queueRepo.wakeNotRetained(nativeWordsQitemId(live.qitemId));
+  const notNotified = passed && queueRepo.wakeNotRetained(queueRepo.nativeWordsRowId(live.qitemId));
   return { by, ...(decided || human ? { answeredAs: human ? "person" as const : note.startsWith(RELAYED_DECISION) ? "relayed" as const : "agent" as const }
     : passed ? { answeredAs: "words" as const } : {}),
     said, reported: quoted(told), decided, human, ...(ended ? { ended } : {}), ...(notNotified ? { notNotified: true as const } : {}) };
@@ -230,6 +230,12 @@ export function nativeAnswerAttribution(queueRepo: QueueRepository, live: QueueI
 /** The person's note that their answer on a runner's permission request went to its receiving agent to decide (one per request). */
 export function runnerAnswerPassedNoticeId(qitemId: string): string {
   return `qitem-runner-permission-passed-${qitemId.replace(/^qitem-runner-permission-/, "").replace(/^qitem-/, "")}`;
+}
+
+/** The person's receipt that their answer is kept on a runner's permission request no receiving agent could read: one per
+ *  request, its id the request's. */
+export function runnerAnswerKeptNoticeId(qitemId: string): string {
+  return `qitem-runner-permission-kept-${qitemId.replace(/^qitem-runner-permission-/, "")}`;
 }
 
 /** Whether a native ask's own row was closed by the person's own words from Needs you (WORDS_PASSED_NOTE) and still waits on an
@@ -257,19 +263,20 @@ export function withdrawalAfterClose(queueRepo: QueueRepository, item: QueueItem
   return null;
 }
 
-/** The row that carries the person's own words on a seat's permission prompt to their conversation's agent: one per prompt. */
-export function nativeWordsQitemId(askQitemId: string): string {
-  return `qitem-runner-permission-words-${askQitemId.replace(/^qitem-runner-permission-/, "").replace(/^qitem-/, "")}`;
+/** The row that carries the person's own words on a seat's permission prompt to their conversation's agent: one per prompt,
+ *  or after an answer on it was taken back, one per answer episode (`round`, the withdrawal's transition: answerRoundKey's). */
+export function nativeWordsQitemId(askQitemId: string, round?: number): string {
+  return `qitem-runner-permission-words-${askQitemId.replace(/^qitem-runner-permission-/, "").replace(/^qitem-/, "")}${round ? `-r${round}` : ""}`;
 }
 
 /** The person's own words on a seat's permission prompt in their conversation, from Needs you (neither one of its options nor
  *  a plain yes or no), as the message their conversation's agent gets: who answered, their words, and how to decide on them.
  *  The words are data for that agent to judge against the exact action; they never decide the prompt themselves. */
-export function nativeWordsForConversation(ask: QueueItem, person: string, words: string): { qitemId: string; summary: string; body: string } {
+export function nativeWordsForConversation(ask: QueueItem, person: string, words: string, qitemId = nativeWordsQitemId(ask.qitemId)): { qitemId: string; summary: string; body: string } {
   const allowId = tagValue(ask, ALLOW_TAG) ?? "allow", rejectId = tagValue(ask, REJECT_TAG) ?? "deny";
   const answerBy = tagValue(ask, ANSWER_BY_TAG);
   return {
-    qitemId: nativeWordsQitemId(ask.qitemId),
+    qitemId,
     summary: clip(`${person} answered ${ask.sourceSession}'s permission prompt in their own words`, 200),
     body: [
       `${person} answered ${ask.sourceSession}'s permission prompt ${ask.qitemId} from Studio's Needs you, in their own words:`,

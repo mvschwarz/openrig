@@ -144,6 +144,32 @@ describe("a team's question in the person's own conversation is in their Needs y
     expect(card(await needsYou(), question.qitemId)).toMatchObject({ answer: { verb: "answer" } });
   });
 
+  it("an answer taken back reopens the question in both places, withdraws its reply, tells the asker and the conversation, and the next answer is a new reply", async () => {
+    const address = await conversation();
+    const question = await ask(address);
+    const answered = await act({ verb: "answer", qitemId: question.qitemId, actorSession: "human@host", decision: WORDS });
+    expect(answered.body).toMatchObject({ createdQitemId: humanAnswerId(question.qitemId), answerId: humanAnswerId(question.qitemId) });
+    const retracted = await act({ verb: "retract", qitemId: question.qitemId, actorSession: "human@host", answerId: answered.body.answerId });
+    expect(retracted).toMatchObject({ status: 200, body: { retract: { notices: [{ to: SEAT, outcome: "wake_requested" },
+      // The conversation reads its own queue: no wake is sent to it, and the receipt says so.
+      { to: address, outcome: "not_woken", why: expect.stringContaining("reads its own queue") }] } } });
+    expect(repo.getById(question.qitemId)).toMatchObject({ state: "pending", resolution: null, closureReason: null });
+    expect(repo.conversationAnswer(repo.getById(question.qitemId)!)).toBeNull();
+    expect(repo.getById(humanAnswerId(question.qitemId))!.tags).toContain("answer-withdrawn");
+    const noticeIds = (retracted.body.retract as { notices: Array<{ qitemId: string }> }).notices.map((notice) => notice.qitemId);
+    const told = repo.list({ limit: 100 }).filter((row) => noticeIds.includes(row.qitemId));
+    expect(told.map((row) => row.destinationSession).sort()).toEqual([SEAT, address].sort());
+    expect(told.find((row) => row.destinationSession === address)!.body).toContain("Something may already have happened because of it");
+    expect(card(await needsYou(), question.qitemId)).toMatchObject({ answer: { verb: "answer" } });
+    // Answered again, here or in the conversation: a new reply row with the new words.
+    await claimInConversation(address, question.qitemId);
+    expect((await closeInConversation(address, question.qitemId, "Yes, a new branch is fine.")).status).toBe(200);
+    const replies = answersTo(question.qitemId).filter((row) => !row.tags?.includes("answer-withdrawn"));
+    expect(replies).toHaveLength(1);
+    expect(replies[0]!.qitemId).not.toBe(humanAnswerId(question.qitemId));
+    expect(replies[0]!.body).toContain("Yes, a new branch is fine.");
+  });
+
   it("is in every person's view, as whoever is viewing, never mapped to the default person's; a view naming no one shows nothing", async () => {
     register("ada", "sarah");
     expect(setDefaultPerson("ada", home).ok).toBe(true);

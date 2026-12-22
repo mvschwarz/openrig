@@ -43,7 +43,7 @@ import { queueWriterRuntime } from "./queue-writer-runtime.js";
  *
  * Endpoints:
  *   GET  /api/mission-control/views/:view-name   read one of 7 views
- *   POST /api/mission-control/action              execute one of 7 verbs
+ *   POST /api/mission-control/action              execute one verb (MISSION_CONTROL_VERBS)
  *   GET  /api/mission-control/sse                 SSE stream of mission_control.* events
  *   GET  /api/mission-control/watch               alias of /sse
  *   GET  /api/mission-control/cli-capabilities    per-rig CLI capability cache
@@ -224,6 +224,8 @@ export function missionControlRoutes(opts?: MissionControlRoutesOpts): Hono {
     });
   }
 
+  const RETRACT_REFUSALS = new Set(["not_answered", "answer_superseded", "answer_changed", "relayed_answer_not_retractable"]);
+
   function errorResponse(
     c: { json: (body: unknown, status?: number) => Response },
     err: unknown,
@@ -251,6 +253,10 @@ export function missionControlRoutes(opts?: MissionControlRoutesOpts): Hono {
         : err.code === "answer_not_recorded" ? 400
         : err.code === "decision_revision_changed" ? 409
         : err.code === "not_an_update" ? 409
+        // retract: what can't be taken back, or isn't an answer to take back now.
+        : err.code === "retract_not_permitted" ? 403
+        : err.code === "answer_required" ? 400
+        : RETRACT_REFUSALS.has(err.code) ? 409
         : 500;
       return c.json(
         { error: err.code, message: err.message, ...(err.details ?? {}) },
@@ -331,6 +337,7 @@ export function missionControlRoutes(opts?: MissionControlRoutesOpts): Hono {
         questionId?: string;
         optionId?: string;
         closeAsk?: boolean;
+        answerId?: string;
         notify?: boolean;
         auditNotes?: Record<string, unknown>;
         authority?: string;
@@ -443,6 +450,7 @@ export function missionControlRoutes(opts?: MissionControlRoutesOpts): Hono {
         ...(typeof body.questionId === "string" ? { questionId: body.questionId } : {}),
         ...(typeof body.optionId === "string" ? { optionId: body.optionId } : {}),
         ...(body.closeAsk === true ? { closeAsk: true } : {}),
+        ...(typeof body.answerId === "string" ? { answerId: body.answerId } : {}),
         // #2446: opt-in; a request without it acts exactly as before. A forward carries it to the origin, which compares it.
         ...(typeof body.expectedRevision === "string" ? { expectedRevision: body.expectedRevision } : {}),
         notify: body.notify,

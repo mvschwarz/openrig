@@ -3703,6 +3703,9 @@ export function queueRoutes(opts: {
       // Only this daemon's rows are read: an answer another host holds isn't in them, so empty isn't proof of none.
       answers: repo.answersForAsk(qitemId),
       answersFrom: "this-daemon",
+      // The answer this row holds now, which Mission Control's retract names to take it back; null when it holds none.
+      // Relayed answers can't be taken back yet: named as such, never read as no answer.
+      activeAnswer: item.relayedAnswers ? { unsupported: "relayed" } : repo.activeAnswer(item),
       ...(notes ? { notesSinceClaim: {
         ...notes,
         transitionsCommand: `rig queue transitions ${shellQuote(qitemId)} --full`,

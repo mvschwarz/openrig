@@ -410,7 +410,8 @@ build:
 
 ```json
 { "contract": "team-operations.v1",
-  "capabilities": { "needs-me.read": "supported", "needs-me.answer": "not-supported", "needs-me.follow": "not-supported" },
+  "capabilities": { "needs-me.read": "supported", "needs-me.answer": "not-supported", "needs-me.follow": "not-supported",
+    "needs-me.retract": "supported" },
   "build": { "semver": "…", "commit": "…" } }
 ```
 
@@ -446,6 +447,32 @@ With `needs-me.read` supported:
   or a host pairing request that no receiving agent owns is answered in place, with no answer row. A pairing request a
   receiving agent owns gets the person's answer back as an ordinary reply to that agent, which then decides. `answersFrom: "this-daemon"` says where they were
   read: an answer another host holds isn't among them, so an empty list isn't proof that nobody answered.
+
+With `needs-me.retract` supported, a person can take back an answer after it went back to the asker. Read the answer the
+ask holds now from `GET /api/queue/<qitemId>`'s `activeAnswer` (`{ answerId, replyQitemId, by, at, text }`, null when it
+holds none, or `{ unsupported: "relayed" }` for relayed answers, which can't be taken back yet); an answering act's receipt
+carries the same `answerId`. Then `POST /api/mission-control/action` with
+`{"verb": "retract", "qitemId": "<ask>", "answerId": "<answerId>"}` (and `hostId` for an ask on another machine, as for
+`answer`). `answerId` is the reply row's id, or `answer:…` for an answer kept on the ask itself (a runner's permission
+request, a pairing request with no receiving agent, an answer kept because the asker's rig isn't known). Anyone who may
+answer the ask may take its answer back, recorded as themselves.
+
+The ask reopens with no active answer, so the attention read, `answers` and `activeAnswer` show it unanswered; the rows
+that carried the answer (its reply, or the row a receiving agent was handed to decide a permission request on) are tagged
+`answer-withdrawn`, and the ask's history and the action's audit keep the answer and who took it back. The asker, a
+receiving agent the answer went to, and a conversation it was asked in each get a row tagged `answer-withdrawn` saying
+something may already have happened because of it. The receipt's `retract` says what's known about each notice when the
+withdrawal committed: `notices[]` of `{ to, qitemId, outcome, why? }`, where `outcome` is `wake_requested` (the row is in the
+seat's queue and its wake was asked for; delivery follows, and a wake refused at an open prompt is retried when the prompt
+clears), `not_woken` (queued without a wake: the request said `notify: false`, or, with `why`, the seat reads its own queue and takes no wake), `wake_not_retained` (queued, but its wake
+couldn't be kept because too many messages already wait for that seat, so it wasn't notified) or `undelivered` (with `why`: no row could be recorded, or nothing on this OpenRig can reach that seat, its row then kept for the record), and `message` says it in words. None of these is proof the seat read it. Taking an answer back undoes nothing the answer set off: no permission is revoked and no pairing is reversed. The
+next answer is a new reply row with a new `answerId`.
+
+The same retract again, however late, returns the recorded withdrawal (`reconciled: true`) and writes or sends nothing. A
+retract naming an answer the ask no longer holds is refused with 409 `answer_superseded` (with `currentAnswerId`) and
+changes nothing, so a retry never takes back a later answer. It compares no `expectedRevision`. Also refused with nothing
+changed: 400 `answer_required` without an `answerId`, 409 `not_answered` for an ask that holds no answer, 409
+`relayed_answer_not_retractable` for relayed answers, and 403 `retract_not_permitted` for a seat that can't answer the ask.
 
 ### A companion app that shows a person what needs them and answers as them
 

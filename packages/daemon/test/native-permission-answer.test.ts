@@ -164,7 +164,7 @@ function fixture(options: { owner?: string | null; people?: string[]; decider?: 
     const read = await (await app.request(`/api/attention?kind=action${opened ? `&item=${encodeURIComponent(`queue:${askId}`)}` : ""}`)).json() as AttentionRead;
     return opened ? read.detail?.item : read.items.find((item) => item.id === `queue:${askId}`);
   };
-  return { db, app, node, queueRepo, generation, submit, submitRunner, read, readWaiting, withdraw, taken, answer, act, decide, batch, routedWork,
+  return { db, app, post, node, queueRepo, generation, submit, submitRunner, read, readWaiting, withdraw, taken, answer, act, decide, batch, routedWork,
     createAs, notes, asks, rowsTo, permits, card, relaunch: () => occupy("handover") };
 }
 
@@ -2137,5 +2137,109 @@ describe("a prompt that moved on, whose answer a person-routed ask holds, and a 
     const long = `npm run build -- ${"--flag ".repeat(20)}`;
     expect(await summary("Bash", { command: `${long}\necho done` })).toBe(`Permission: ${SEAT} asks to Bash: ${long.slice(0, 79)}…`);
     expect(await summary("Glob", { pattern: "**/*.ts" })).toBe(`Permission: ${SEAT} asks to Glob: "pattern": "**/*.ts"`);
+  });
+});
+
+// Mission Control's `retract` on a seat's own permission prompt: withdrawing the person's answer never revokes what the
+// hook already returned or claims a completed call was reversed. The ask reads pending again. The seat's notice is queued
+// with a wake through the ordinary delivery, which never types into an open prompt: a wake refused at the seat's prompt
+// is retried when that prompt clears.
+describe("a seat's own prompt: the person's answer taken back", () => {
+  const noticesTo = (f: ReturnType<typeof fixture>, to: string) => f.queueRepo.list({ limit: 100 })
+    .filter((row) => row.destinationSession === to && row.tags?.includes("answer-withdrawn") && !row.tags.includes("runner-permission-words"));
+  const retract = (f: ReturnType<typeof fixture>, askId: string, answerId: unknown, actor = PERSON) => f.post("/api/mission-control/action",
+    { verb: "retract", qitemId: askId, actorSession: actor, answerId }, { "Content-Type": "application/json", "X-OpenRig-Session": actor });
+
+  it("before the hook took it: the prompt's ask reads pending, the seat's note is queued with a wake, and the next answer is the one read", async () => {
+    const f = fixture();
+    f.db.prepare("INSERT INTO bindings (id, node_id, attachment_type, tmux_session, tmux_pane) VALUES ('bind-seat', ?, 'tmux', ?, '%1')").run(f.node.id, SEAT);
+    const askId = askIdOf(await f.submit());
+    const answered = await f.answer(askId, { optionId: "allow" });
+    expect(answered).toMatchObject({ status: 200 });
+    const retracted = await retract(f, askId, answered.body.answerId);
+    expect(retracted).toMatchObject({ status: 200, body: { verb: "retract",
+      retract: { notices: [{ to: SEAT, outcome: "wake_requested" }], message: expect.stringContaining(`A note went to ${SEAT}'s queue, with a wake.`) } } });
+    expect(String((retracted.body.retract as { message: string }).message)).not.toMatch(/was told/);
+    expect((await f.read(askId)).body).toMatchObject({ state: "pending" });
+    expect(noticesTo(f, SEAT)).toHaveLength(1);
+    expect(noticesTo(f, SEAT)[0]!.body).toContain("Something may already have happened because of it");
+    expect(await f.answer(askId, { optionId: "deny" })).toMatchObject({ status: 200 });
+    expect((await f.read(askId)).body).toMatchObject({ state: "answered", optionId: "deny" });
+  });
+
+  it("after the hook took it and the call ran: nothing is reversed or made up, and the history keeps the answer", async () => {
+    const f = fixture();
+    f.db.prepare("INSERT INTO bindings (id, node_id, attachment_type, tmux_session, tmux_pane) VALUES ('bind-seat', ?, 'tmux', ?, '%1')").run(f.node.id, SEAT);
+    const askId = askIdOf(await f.submit());
+    const answered = await f.answer(askId, { optionId: "allow" });
+    expect((await f.taken(askId, "allow")).body).toMatchObject({ state: "answered", optionId: "allow" });
+    await f.batch([{}]);
+    const permits = f.permits().length;
+    expect(await retract(f, askId, answered.body.answerId)).toMatchObject({ status: 200, body: { notifyAttempted: true,
+      retract: { notices: [{ to: SEAT, outcome: "wake_requested" }] } } });
+    expect((await f.read(askId)).body).toMatchObject({ state: "pending" });
+    expect(f.permits().length).toBe(permits);
+    expect(f.notes(askId).some((note) => note.includes("mission-control:retract"))).toBe(true);
+    await vi.waitFor(() => expect(noticesTo(f, SEAT)[0]!.lastNudgeAttempt).toBeTruthy());
+  });
+
+  it("words passed to the conversation, taken back before its agent decided: that row is retired, and the next words are a new row its agent decides on", async () => {
+    const f = fixture({ people: [], decider: DECIDER });
+    await f.routedWork();
+    const askId = askIdOf(await f.submit());
+    const first = await f.answer(askId, { decision: "only if it's the docs branch" }, "human@host");
+    expect(first).toMatchObject({ status: 200, body: { answer: { judging: true } } });
+    const firstRow = String(first.body.createdQitemId);
+    expect(f.queueRepo.getById(firstRow)).toMatchObject({ destinationSession: ROUTE, state: "pending" });
+
+    const retracted = await retract(f, askId, first.body.answerId, "human@host");
+    expect(retracted).toMatchObject({ status: 200 });
+    expect(f.queueRepo.getById(firstRow)).toMatchObject({ state: "done", closureReason: "canceled" });
+    expect(f.queueRepo.getById(firstRow)!.tags).toContain("answer-withdrawn");
+    expect(noticesTo(f, ROUTE)).toHaveLength(1);
+    expect((await f.read(askId)).body).toMatchObject({ state: "pending" });
+
+    const second = await f.answer(askId, { decision: "only on a branch named docs" }, "human@host");
+    expect(second).toMatchObject({ status: 200, body: { answer: { judging: true } } });
+    const secondRow = String(second.body.createdQitemId);
+    expect(secondRow).not.toBe(firstRow);
+    expect(f.queueRepo.getById(secondRow)).toMatchObject({ destinationSession: ROUTE, state: "pending" });
+    expect(f.queueRepo.getById(secondRow)!.body).toContain("only on a branch named docs");
+    expect((await f.read(askId)).body).toMatchObject({ state: "pending" });
+    // The conversation's agent decides on the new words: the decision records them, never the withdrawn ones.
+    expect((await f.decide(askId, "allow", ROUTE, { reason: "the docs branch" })).body).toMatchObject({ state: "answered", optionId: "allow" });
+    const decided = f.notes(askId).find((note) => note.startsWith("runner-permission-decided"))!;
+    expect(decided).toContain("only on a branch named docs");
+    expect(decided).not.toContain("only if it's the docs branch");
+  });
+
+  it("a note whose wake was refused at the seat's open prompt is woken once that prompt clears", async () => {
+    const f = fixture({ people: [], decider: DECIDER });
+    await f.routedWork();
+    // The seat is in a terminal, so its wake has somewhere to go.
+    f.db.prepare("INSERT INTO bindings (id, node_id, attachment_type, tmux_session, tmux_pane) VALUES ('bind-seat', ?, 'tmux', ?, '%1')").run(f.node.id, SEAT);
+    let promptOpen = true;
+    const sends: Array<{ to: string; ids: string[] }> = [];
+    f.queueRepo.attachTransport({ send: async (to: string, _text: string, opts?: { committedOutboxIds?: string[] }) => {
+      sends.push({ to, ids: [...(opts?.committedOutboxIds ?? [])] });
+      return to === SEAT && promptOpen
+        ? { ok: false, sent: false, reason: "target_needs_input", error: `Refused: '${SEAT}' is at an interactive prompt (permission_prompt). No text was sent.` }
+        : { ok: true, verified: true, sent: true };
+    } } as never);
+    const askId = askIdOf(await f.submit());
+    const first = await f.answer(askId, { decision: "only if it's the docs branch" }, "human@host");
+    const retracted = await retract(f, askId, first.body.answerId, "human@host");
+    const notice = (retracted.body.retract as { notices: Array<{ to: string; qitemId: string; outcome: string }> }).notices.find((n) => n.to === SEAT)!;
+    expect(notice.outcome).toBe("wake_requested");
+    // Refused at the open prompt: nothing typed there.
+    await vi.waitFor(() => expect(f.queueRepo.getById(notice.qitemId)!.lastNudgeResult).toMatch(/^failed:Refused: .*interactive prompt/));
+    // A new answer is given and decided, and the seat's prompt clears.
+    await f.answer(askId, { decision: "only on a branch named docs" }, "human@host");
+    expect((await f.decide(askId, "allow", ROUTE, { reason: "the docs branch" })).status).toBe(200);
+    promptOpen = false;
+    await f.queueRepo.retryPromptWakesOnClear(SEAT, "needs_input");
+    await f.queueRepo.retryPromptWakesOnClear(SEAT, "idle");
+    await vi.waitFor(() => expect(f.queueRepo.getById(notice.qitemId)!.lastNudgeResult).toBe("verified"));
+    expect(sends.filter((send) => send.to === SEAT && send.ids.includes(`wake-intent-${notice.qitemId}`)).length).toBe(2);
   });
 });
