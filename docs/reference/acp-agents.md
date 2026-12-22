@@ -243,7 +243,8 @@ server-sent events. An app reads the same stream through its app credential ([Co
   2. the run's states and session events (`run.state`, `session.bound`, `prompt.started`);
   3. its permission history (`permission.requested`, `permission.answered`).
 
-  The `run.outcome` is never removed. Every removed range is reported in place as a `trimmed` gap.
+  The `run.outcome` is never removed. A run keeps one: its first `run.outcome` ends it, and anything a batch numbers
+  after it is dropped. Every removed range is reported in place as a `trimmed` gap.
 - **By age:** a run's events are removed `retention.exec_run_events_days` days after the run ends, at its `run.outcome`
   (the connector's, or the daemon's for a run whose connector is gone). The default is 30. Set it to `0` to keep them.
   The daily retention sweep removes them. A run that never ended counts from its newest event.
