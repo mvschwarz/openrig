@@ -77,6 +77,83 @@ Every launch's command gets two more variables through the same `/usr/bin/env`, 
   override of its own, even when the rig carries a default policy - absence here means "no override on this member",
   never "no policy at all".
 
+### An intentionally separate OpenRig home
+
+A launcher may deliberately give its community harness a private `OPENRIG_HOME`.
+That also changes where native CLI configuration and its default workspace,
+System World manifest and skill catalog are found. A new home does not inherit
+the original instance's project selection or copy its libraries. Configure the
+private home's `config.json`; do not put reserved `OPENRIG_*` overrides in a rig
+member's `env`, or change the seat's runtime to Claude Code or Codex.
+
+Have the integration owner identify the intended project, the instance's selected
+System World manifest and its referenced packs and skills. Use explicit,
+non-secret sources already readable within the seat's filesystem boundary.
+A scoped workspace catalog can name just this project's root. Keep the existing
+instance connection and OpenRig-supplied seat identity; a private home is not a
+request to start another daemon. If that connection needs authentication, the
+integration must retain its existing authorized connection mechanism, rather
+than copy a terminal token, credentials or the original home's other state.
+
+In a shell already using the private home, these existing settings select the
+sources (replace the example paths with the owner's actual paths):
+
+```sh
+rig config set workspace.root /approved/project
+rig config set workspace.catalog_path /approved/selection/workspace.yaml
+rig config set context.system_world /approved/selection/system-world.yaml
+rig config set skills.root /approved/managed-skills
+```
+
+`config set` preserves other settings. Use an explicit manifest path to retain
+the instance's selected System World; a replacement manifest must not quietly
+substitute a different baseline. `context.system_world=default` instead expects
+the installed manifest under the private home's context root. The
+[instance layout](instance-layout.md#system-world) describes that selection;
+[project selection](project-workspace.md#work-install-project-selection) describes
+the catalog and its `--project` override. An uncatalogued single project can use
+`workspace.root` alone, without an explicit catalog setting.
+
+Put the following reads in the harness's existing startup instructions, delivered
+through the preset's first input or startup text:
+
+1. Run `rig context work-install --json`. Check `position.projectRoot`, the
+   selected `systemWorld.manifestPath` and any warnings. Read the existing
+   project/mission/slice files named by `pieces`, with the harness's file reader.
+   A missing workspace or System World is a setup failure, not permission to
+   discover other host folders or disable the baseline.
+2. Read every ordered `systemWorld.context` ref, then each project `worlds` ref,
+   with `rig context get <ref> --json`. Inspect the actual `bundleText` and
+   `missingFiles`: a missing referenced file can accompany exit zero. A manifest
+   listing a pack, or a successful work-install plan, does not prove its content
+   is present. `rig context list --json` identifies the library entries the
+   connected daemon actually serves.
+3. Read the selected skill sources too: System World `skills`, followed by the
+   topology and project selectors that apply to this seat. `skills.root` names
+   the managed catalog, not a harness install directory. Its committed skill
+   folders contain `SKILL.md` with the matching frontmatter `name`; read the
+   selected file and its needed references, or use the community harness's own
+   documented skill-loading mechanism. Keep one authoritative catalog and
+   record any harness-specific placement as that integration's responsibility.
+
+Pack reads use the connected daemon's library. Setting `context.root` in a
+private CLI home does not redirect that running daemon's library. The owner must
+make the selected packs available there under their declared refs. From the
+instance's own configured shell, `rig context add /approved/pack --name <ref>`
+installs a missing local pack; check `context.root` there and verify the reads
+from the seat. Copying only `system-world.yaml` supplies selectors, not pack or
+skill bytes. If selected source files are not already accessible, stop and name
+the missing source; this setup does not grant new filesystem access.
+
+For a plain community preset, these are explicit reads, not automatic guidance
+or skill projection. The `work-install --runtime` / `--apply-skills` projection
+path supports Claude Code and Codex; do not select either to make a community
+harness appear supported. On versions whose profile delivery falls back to
+Claude for an unrecognized runtime, use the whole-pack `context get` reads above
+instead of `work-install --deliver` or `context profile`. They retrieve context
+without composing a different runtime's profile. This preserves the actual
+community runtime and leaves its model, credentials and filesystem policy alone.
+
 ### Assisted startup
 
 Set `startup_assisted: true` when startup submission needs a person's check. The seat may start its first turn
