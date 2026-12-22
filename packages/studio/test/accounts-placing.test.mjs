@@ -1,0 +1,60 @@
+// A Claude sign-in that worked but didn't become the agents' sign-in. The Sign in app saves the account, then puts it in place for the
+// agents under Claude's own config lock. When that step fails (the lock stayed taken, or the config isn't JSON) or is half done, it says so
+// on the attempt (activation "failed" | "unfinished"), and its Use puts the account in place and clears the word. A first sign-in on a
+// fresh machine met this: the card said "Not signed in yet." and "aren't signed in to Claude any more ... after /logout", with only
+// Sign out, and Home said the team needed Claude signed in. Now both say what happened and offer the one way on. Invented values.
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { placingOf, SIGNIN_WORDS as W } from "../web/places/accounts/index.mjs";
+import { todayTpl, TWORDS } from "../web/places/home/index.mjs";
+import { toHtml } from "./browser/tpl-string.mjs";
+
+const page = fs.readFileSync(new URL("../web/places/accounts/index.mjs", import.meta.url), "utf8");
+const at = (m) => `2026-12-22T16:${m}:00.000Z`;
+const attempt = (over = {}) => ({ attemptId: "a1", provider: "claude", status: "verified", createdAt: at("48"), accountId: "claude-aaaaaaaaaaaa", account: "maya@example.invalid", activation: "failed", ...over });
+const read = (attempts, accounts = [{ accountId: "claude-aaaaaaaaaaaa", label: "maya@example.invalid", active: false }]) => ({ attempts, accounts: { claude: accounts }, current: { claude: { signedIn: false } } });
+
+test("placingOf: only the latest Claude attempt, verified, with a failed or unfinished placement of a saved account that isn't the agents'", () => {
+  assert.deepEqual(placingOf(read([attempt()]), "claude"), { accountId: "claude-aaaaaaaaaaaa", label: "maya@example.invalid", unfinished: false });
+  assert.equal(placingOf(read([attempt({ activation: "unfinished" })]), "claude")?.unfinished, true);
+  for (const activation of ["set", "not_requested", null, undefined]) assert.equal(placingOf(read([attempt({ activation })]), "claude"), null, String(activation));
+  assert.equal(placingOf(read([attempt({ status: "failed" })]), "claude"), null, "a sign-in that failed isn't one waiting to be placed");
+  assert.equal(placingOf(read([attempt()], [{ accountId: "claude-aaaaaaaaaaaa", label: "m", active: true }]), "claude"), null, "already the agents'");
+  assert.equal(placingOf(read([attempt()], []), "claude"), null, "no saved account to put in place");
+  assert.equal(placingOf(read([attempt(), attempt({ attemptId: "a2", createdAt: at("50"), status: "waiting", activation: undefined })]), "claude"), null, "a newer sign-in leads");
+  assert.equal(placingOf(read([{ ...attempt(), provider: "codex" }]), "codex"), null, "Codex has no such step");
+  assert.equal(placingOf(undefined, "claude"), null);
+  // The label falls back to the attempt's account, then to nothing (the words then name no one).
+  assert.equal(placingOf(read([attempt()], [{ accountId: "claude-aaaaaaaaaaaa", active: false }]), "claude")?.label, "maya@example.invalid");
+});
+
+test("the card: the placing state comes before 'Not signed in yet.' and the saved-copies line, with Try again (Use) or Finish", () => {
+  assert.equal(W.claude.placingFailed("maya@example.invalid"), "Signed in as maya@example.invalid, but your agents couldn't switch to it yet.");
+  assert.equal(W.claude.placingFailed(""), "Signed in, but your agents couldn't switch to it yet.");
+  assert.equal(W.claude.placingUnfinished("maya@example.invalid"), "Still switching your agents to maya@example.invalid.");
+  for (const w of [W.claude.placingFailed("x"), W.claude.placingUnfinished("x")]) assert.doesNotMatch(w, /any more|\/logout/i);
+  const branch = page.indexOf('} else if (cur.signedIn === false && placingOf(s, "claude")) {'), plain = page.indexOf("} else if (cur.signedIn === false) {");
+  assert.ok(branch > 0 && branch < plain, "checked before the plain signed-out state, whose body has 'Not signed in yet.' and savedRows");
+  const body = page.slice(branch, plain);
+  assert.doesNotMatch(body, /savedRows|P\.none|loginGone/, "nothing that says it ended elsewhere");
+  assert.match(body, /act\("claude", "\/api\/signin\/use", \{ provider: "claude", accountId: pl\.accountId \}\)/, "the Sign in app's Use, for that account");
+  assert.match(body, /pl\.unfinished \? P\.finishPlacing : W\.tryAgain/);
+});
+
+const base = { name: "Bench", lead: "advisor-lead@kernel", talk: "/t", apps: [], done: [], needs: 0, foot: "", ctx: { href: () => "/x" }, signin: "claude", signinOk: true, providers: ["claude"] };
+test("Home: the sign-in worked, the agents aren't using it yet, and Sign-ins has the way on; never 'needs Claude signed in'", () => {
+  for (const over of [{ blocked: true }, { blocked: false }, { blocked: true, noShell: true }]) {
+    const h = toHtml(todayTpl({ ...base, ...over, placing: true }));
+    assert.match(h, /data-today-placing/, JSON.stringify(over));
+    assert.ok(h.includes(TWORDS.placing));
+    assert.match(h, /href="\/accounts" data-today-signin-go/);
+    assert.doesNotMatch(h, /signed in on this computer|signed in first|claude auth login|rig daemon stop/, "not the signed-out lines or their commands");
+  }
+  assert.equal(TWORDS.placing, "Your Claude sign-in worked, but your agents aren't using it yet.");
+  // A team whose lead runs keeps its Ask box under the line.
+  const up = toHtml(todayTpl({ ...base, placing: true, leadUp: true, signin: "" }));
+  assert.match(up, /data-today-placing/); assert.match(up, /data-today-ask/, "the Ask box stays");
+  // CONTROL: without it, the signed-out line as before.
+  assert.doesNotMatch(toHtml(todayTpl({ ...base, blocked: true })), /data-today-placing/);
+});
