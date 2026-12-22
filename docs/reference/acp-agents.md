@@ -237,10 +237,16 @@ server-sent events. An app reads the same stream through its app credential ([Co
 
 **What's kept:**
 
-- **Per run:** 5,000 events or 8 MiB of their data. Over either, the oldest `session.update` events go first; the other
-  types are kept.
-- **By age:** a run's events are removed `retention.exec_run_events_days` days after its outcome (default 30; `0` keeps
-  them), by the daily retention sweep. A run that never reported an outcome counts from its newest event.
+- **Per run:** at most 5,000 events and 8 MiB of their data, counting every type; each event at most 64 KiB. Over
+  either total, events are removed until the run is within both, in this order, each oldest first:
+  1. `session.update`;
+  2. the run's states and session events (`run.state`, `session.bound`, `prompt.started`);
+  3. its permission history (`permission.requested`, `permission.answered`).
+
+  The `run.outcome` is never removed. Every removed range is reported in place as a `trimmed` gap.
+- **By age:** a run's events are removed `retention.exec_run_events_days` days after the run ends, at its `run.outcome`
+  (the connector's, or the daemon's for a run whose connector is gone). The default is 30. Set it to `0` to keep them.
+  The daily retention sweep removes them. A run that never ended counts from its newest event.
 - **Erasure:** erasing the run's row deletes its events, scrub and delete alike; erasing a permission row removes the
   tool call and options from the run events that name it ([queue erasure](queue-erasure.md)). The transcript files
   aren't touched.

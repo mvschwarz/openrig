@@ -255,17 +255,21 @@ export class ExecRunEvents {
     if (gap) live.emit(`item:${runId}`, { kind: "gap", gap } satisfies ExecRunItem);
   }
 
-  /** Over the run's bound, deletes its oldest `session.update`s until it's within it, and records them as `trimmed`
-   *  gaps (joined to a trimmed gap that ends just before). Returns the gaps it wrote or grew. */
+  /** Over the run's bound (a total over every stored type), deletes events until it's within it, and records them as
+   *  `trimmed` gaps (joined to a trimmed gap that ends just before). What goes first keeps the run's most useful history:
+   *  `session.update`s, then its states and session events, then its permission history, each oldest first, and never its
+   *  `run.outcome`. Returns the gaps it wrote or grew. */
   private trim(runId: string): ExecRunGap[] {
-    // One scan: the run's size in bytes of stored JSON, then its oldest session.updates in order until it's within bound.
+    // One scan: the run's size in bytes of stored JSON, then its events in trimming order until it's within bound.
     const size = this.db.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(CAST(data_json AS BLOB))), 0) AS bytes FROM exec_run_events WHERE run_id = ?")
       .get(runId) as { n: number; bytes: number };
     const removed: number[] = [];
     if (size.n > this.maxEvents || size.bytes > this.maxBytes) {
       let { n, bytes } = size;
       for (const row of this.db.prepare(`SELECT seq, LENGTH(CAST(data_json AS BLOB)) AS bytes FROM exec_run_events
-        WHERE run_id = ? AND type = 'session.update' ORDER BY seq`).iterate(runId) as IterableIterator<{ seq: number; bytes: number }>) {
+        WHERE run_id = ? AND type != 'run.outcome'
+        ORDER BY CASE type WHEN 'session.update' THEN 0 WHEN 'permission.requested' THEN 2 WHEN 'permission.answered' THEN 2 ELSE 1 END, seq`)
+        .iterate(runId) as IterableIterator<{ seq: number; bytes: number }>) {
         if (n <= this.maxEvents && bytes <= this.maxBytes) break;
         removed.push(row.seq); n -= 1; bytes -= row.bytes;
       }
@@ -274,6 +278,7 @@ export class ExecRunEvents {
       }
     }
     if (removed.length === 0) return [];
+    removed.sort((a, b) => a - b); // so each joins the gap the one before it made
     const touched = new Map<number, ExecRunGap>();
     for (const seq of removed) {
       const before = this.db.prepare("SELECT from_seq, to_seq FROM exec_run_gaps WHERE run_id = ? AND reason = 'trimmed' AND to_seq = ?").get(runId, seq - 1) as { from_seq: number; to_seq: number } | undefined;

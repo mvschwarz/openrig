@@ -162,7 +162,7 @@ describe("exec run events: the stream", () => {
     expect(replayed[1]!.data).toEqual({ runId: "run-a", fromSeq: 2, toSeq: 4, reason: "not-received" });
   });
 
-  it("over its bound trims the oldest session.updates first, keeps the rest, and says what was trimmed", async () => {
+  it("over its bound trims the oldest session.updates first, and says what was trimmed", async () => {
     const f = fixture({ maxEvents: 4 }); await f.claimed("qitem-a");
     await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "running"), update(2), update(3), update(4), update(5), state(6, "ended")] });
     const kept = f.db.prepare("SELECT seq FROM exec_run_events WHERE run_id = 'run-a' ORDER BY seq").all();
@@ -410,5 +410,54 @@ describe("exec run events: an event's own fields are the daemon's", () => {
     await f.post("run-a", { qitemId: "qitem-a", events: [{ seq: 1, type: "run.state", at: NOW, data: { state: "started", runId: "run-other", qitemId: "qitem-other", at: "1999-01-01T00:00:00.000Z" } }] });
     expect(JSON.parse((f.db.prepare("SELECT data_json FROM exec_run_events WHERE run_id = 'run-a'").get() as { data_json: string }).data_json)).toEqual({ state: "started" });
     expect((await frames(await f.get("run-a"), 1))[0]!.data).toEqual({ runId: "run-a", qitemId: "qitem-a", state: "started", at: NOW });
+  });
+});
+
+describe("exec run events: the bounds are totals over every type", () => {
+  const ask = (seq: number, pad = "") => ({ seq, type: "permission.requested", at: NOW,
+    data: { requestId: seq, toolCall: { title: `tool ${seq}${pad}` }, options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }], permissionQitemId: `qitem-ask-${seq}` } });
+  const answer = (seq: number) => ({ seq, type: "permission.answered", at: NOW, data: { requestId: seq - 1, optionId: "allow", outcome: "selected", permissionQitemId: `qitem-ask-${seq - 1}` } });
+  const outcome = (seq: number) => ({ seq, type: "run.outcome", at: NOW, data: { outcome: "completed" } });
+  const stored = (f: ReturnType<typeof fixture>) => (f.db.prepare("SELECT seq FROM exec_run_events WHERE run_id = 'run-a' ORDER BY seq").all() as Array<{ seq: number }>).map((r) => r.seq);
+  const bytes = (f: ReturnType<typeof fixture>) => (f.db.prepare("SELECT SUM(LENGTH(CAST(data_json AS BLOB))) AS b FROM exec_run_events WHERE run_id = 'run-a'").get() as { b: number }).b;
+
+  it("a permission-heavy run stays within the event total: updates go first, then the oldest other events, never the outcome", async () => {
+    const f = fixture({ maxEvents: 4 }); await f.claimed("qitem-a");
+    await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started"), update(2), ask(3), answer(4), ask(5), answer(6), ask(7), answer(8), outcome(9)] });
+    // The newest permission history and the outcome are what's kept.
+    expect(stored(f)).toEqual([6, 7, 8, 9]);
+    const replayed = await frames(await f.get("run-a"), 10, 1500);
+    expect(replayed.map((e) => e.event === "gap" ? `gap ${e.data.fromSeq}-${e.data.toSeq} ${e.data.reason}` : e.id))
+      .toEqual(["gap 1-5 trimmed", "6", "7", "8", "9"]);
+  });
+
+  it("keeps permission history over the run's states: a later state goes before an earlier ask and its answer", async () => {
+    const f = fixture({ maxEvents: 3 }); await f.claimed("qitem-a");
+    await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started"), ask(2), answer(3), state(4, "finished"), outcome(5)] });
+    expect(stored(f)).toEqual([2, 3, 5]);
+  });
+
+  it("a run of only states and its outcome stays within the event total", async () => {
+    const f = fixture({ maxEvents: 2 }); await f.claimed("qitem-a");
+    await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "requested"), state(2, "started"), state(3, "finished"), outcome(4)] });
+    expect(stored(f)).toEqual([3, 4]);
+    // A later batch keeps the total too, and joins what it trims to the gap before it.
+    expect(f.db.prepare("SELECT from_seq, to_seq, reason FROM exec_run_gaps WHERE run_id = 'run-a'").all()).toEqual([{ from_seq: 1, to_seq: 2, reason: "trimmed" }]);
+  });
+
+  it("a permission-heavy run stays within the byte total, keeping its outcome", async () => {
+    const f = fixture({ maxBytes: 2_000 }); await f.claimed("qitem-a");
+    const events = [state(1, "started")];
+    for (let seq = 2; seq <= 20; seq += 2) events.push(ask(seq, "x".repeat(300)) as never, answer(seq + 1) as never);
+    events.push(outcome(22) as never);
+    await f.post("run-a", { qitemId: "qitem-a", events });
+    expect(bytes(f)).toBeLessThanOrEqual(2_000);
+    expect(stored(f).at(-1)).toBe(22);
+    expect(stored(f).at(-2)).toBe(21);
+    // Everything not kept is reported trimmed: kept and gaps cover every number.
+    const gaps = f.db.prepare("SELECT from_seq, to_seq FROM exec_run_gaps WHERE run_id = 'run-a' AND reason = 'trimmed'").all() as Array<{ from_seq: number; to_seq: number }>;
+    const covered = new Set(stored(f));
+    for (const g of gaps) for (let seq = g.from_seq; seq <= g.to_seq; seq += 1) covered.add(seq);
+    expect([...covered].sort((a, b) => a - b)).toEqual(Array.from({ length: 22 }, (_, i) => i + 1).filter((seq) => seq !== 0));
   });
 });
