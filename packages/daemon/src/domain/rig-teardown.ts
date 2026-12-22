@@ -1,7 +1,7 @@
 import type Database from "better-sqlite3";
 import type { RigRepository } from "./rig-repository.js";
 import type { SessionRegistry } from "./session-registry.js";
-import { isMissingTmuxServer, probeShowsNoServer, sessionStopTargetUnconfirmed, type TmuxAdapter } from "../adapters/tmux.js";
+import { isMissingTmuxServer, probeShowsNoServer, sessionStopTargetUnconfirmed, type TmuxAdapter, type TmuxResult } from "../adapters/tmux.js";
 import type { SnapshotCapture } from "./snapshot-capture.js";
 import type { EventBus } from "./event-bus.js";
 import { RigNotFoundError } from "./errors.js";
@@ -259,150 +259,173 @@ export class RigTeardownOrchestrator {
     const external = new Set<string>();
     const toRelease: LatestNodeSession[] = [];
     const scopeStops: Array<Promise<{ session: string; report: SeatScopeStopReport; sessionStopped: boolean }>> = [];
-    for (const session of liveSessions) {
-      const disposition = this.downDisposition(session, archived.archived_at !== null);
-      // OpenRig neither launches nor stops a seat joined with `rig attach` as an external CLI, and it has no tmux session:
-      // a missing one isn't a stop. Keep its claim, as the historical path below does for non-tmux bindings.
-      if (disposition === "external") {
-        external.add(session.nodeId);
-        (result.leftRunning ??= []).push(session.sessionName);
-        continue;
+    let scopesCollected = false;
+    const collectScopeStops = async () => {
+      if (scopesCollected) return;
+      const reports = await Promise.all(scopeStops);
+      scopesCollected = true;
+      for (const { session, report, sessionStopped } of reports) {
+        (result.scopeStops ??= []).push({ session, ...report });
+        if (report.state === "failed" || report.state === "unverified") {
+          result.errors.push(`Session ${session}: ${sessionStopped ? "stopped" : "stop failed"}; ${report.message}`);
+        }
       }
-      const ownedByAnotherRig = disposition === "another_rig";
-      // A claimed session is released, unless it's positively gone, after the file cleanups below have counted the seat
-      // as still in use.
-      const release = disposition === "release";
-      let absent = ownedByAnotherRig;
-      if (!absent && this.deps.tmuxAdapter.probeSession) {
-        try {
-          const probe = await this.deps.tmuxAdapter.probeSession(session.sessionName);
-          // This is the daemon's own tmux namespace, as in the import guard; a missing socket file is not enough.
-          absent = probe.state === "absent" || probeShowsNoServer(probe);
-          if (probe.state !== "present" && !absent && !release) {
-            result.errors.push(`Could not confirm session '${session.sessionName}' is absent: ${probe.state === "transport_unavailable" ? probe.cause : probe.state}`);
-            killFailures++;
-            continue;
+    };
+    try {
+      for (const session of liveSessions) {
+        const disposition = this.downDisposition(session, archived.archived_at !== null);
+        // OpenRig neither launches nor stops a seat joined with `rig attach` as an external CLI, and it has no tmux session:
+        // a missing one isn't a stop. Keep its claim, as the historical path below does for non-tmux bindings.
+        if (disposition === "external") {
+          external.add(session.nodeId);
+          (result.leftRunning ??= []).push(session.sessionName);
+          continue;
+        }
+        const ownedByAnotherRig = disposition === "another_rig";
+        // A claimed session is released, unless it's positively gone, after the file cleanups below have counted the seat
+        // as still in use.
+        const release = disposition === "release";
+        let absent = ownedByAnotherRig;
+        if (!absent && this.deps.tmuxAdapter.probeSession) {
+          try {
+            const probe = await this.deps.tmuxAdapter.probeSession(session.sessionName);
+            // This is the daemon's own tmux namespace, as in the import guard; a missing socket file is not enough.
+            absent = probe.state === "absent" || probeShowsNoServer(probe);
+            if (probe.state !== "present" && !absent && !release) {
+              result.errors.push(`Could not confirm session '${session.sessionName}' is absent: ${probe.state === "transport_unavailable" ? probe.cause : probe.state}`);
+              killFailures++;
+              continue;
+            }
+          } catch (err) {
+            if (!release) {
+              result.errors.push(`Could not check session '${session.sessionName}': ${(err as Error).message}`);
+              killFailures++;
+              continue;
+            }
           }
-        } catch (err) {
-          if (!release) {
-            result.errors.push(`Could not check session '${session.sessionName}': ${(err as Error).message}`);
-            killFailures++;
-            continue;
+        }
+        if (release && !absent) {
+          toRelease.push(session);
+          continue;
+        }
+        // Native exits captured and checked the agent before their first effect, and retained the unit only on a proven
+        // exit. Direct stops recheck at the guarded kill. Never recapture from a later launch after native shutdown.
+        let scope = scopeCaptures?.get(session.sessionId);
+        const provenExit = scope?.state === "captured";
+        if (scopeCaptures && !scope && disposition === "stop") {
+          const pane = this.deps.sessionRegistry.getBindingForNode(session.nodeId)?.tmuxPane;
+          scope = absent || !pane ? { state: "not_scoped", message: "No running bound process; its old scope cannot be rediscovered." }
+            : await this.deps.tmuxAdapter.captureSeatScope(pane, session.nodeId);
+        }
+        let rechecked = false;
+        const beforeScopeKill = scope?.state === "captured" && !provenExit ? async () => {
+          rechecked = true;
+          if (scope?.state === "captured" && !await this.deps.tmuxAdapter.checkSeatScope(scope)) {
+            scope = { state: "unverified", unit: scope.unit, message: `Scope ${scope.unit} left alone: its process or terminal changed before the stop.` };
           }
-        }
-      }
-      if (release && !absent) {
-        toRelease.push(session);
-        continue;
-      }
-      // Native exits captured and checked the agent before their first effect, and retained the unit only on a proven
-      // exit. Direct stops recheck at the guarded kill. Never recapture from a later launch after native shutdown.
-      let scope = scopeCaptures?.get(session.sessionId);
-      const provenExit = scope?.state === "captured";
-      if (scopeCaptures && !scope && disposition === "stop") {
-        const pane = this.deps.sessionRegistry.getBindingForNode(session.nodeId)?.tmuxPane;
-        scope = absent || !pane ? { state: "not_scoped", message: "No running bound process; its old scope cannot be rediscovered." }
-          : await this.deps.tmuxAdapter.captureSeatScope(pane, session.nodeId);
-      }
-      let rechecked = false;
-      const beforeScopeKill = scope?.state === "captured" && !provenExit ? async () => {
-        rechecked = true;
-        if (scope?.state === "captured" && !await this.deps.tmuxAdapter.checkSeatScope(scope)) {
-          scope = { state: "unverified", unit: scope.unit, message: `Scope ${scope.unit} left alone: its process or terminal changed before the stop.` };
-        }
-      } : undefined;
-      const killResult = absent ? { ok: false as const, code: "session_not_found", message: "Session is already absent." } : beforeScopeKill
-        ? await this.deps.tmuxAdapter.killSession(session.sessionName, beforeScopeKill)
-        : await this.deps.tmuxAdapter.killSession(session.sessionName);
-
-      if (scope) {
-        if (scope.state === "captured" && ((!provenExit && !rechecked) || sessionStopTargetUnconfirmed(killResult))) {
-          scope = { state: "unverified", unit: scope.unit,
-            message: `Scope ${scope.unit} left alone: the session stop did not confirm its final target check.` };
-        }
-        const selectedScope = scope;
-        scopeStops.push((async () => ({ session: session.sessionName, sessionStopped: killResult.ok || absent,
-          report: selectedScope.state === "captured" ? await this.deps.tmuxAdapter.stopSeatScope(selectedScope) : selectedScope }))());
-      }
-
-      const missingSession = (killResult as { code?: string; message?: string }).code === "session_not_found" &&
-        !/no server running/i.test((killResult as { message?: string }).message ?? "");
-      if (killResult.ok || missingSession) {
-        // Stop capture only when termination is confirmed. A failed kill leaves
-        // the session running. An archived namesake leaves the live owner's
-        // rotation intact even when its stale row is removed.
-        if (!ownedByAnotherRig) stopTranscriptRotation(session.sessionName);
-        // Success or already gone — update DB atomically
-        this.atomicNodeCleanup(session, { ownedByAnotherRig });
-        this.cleanupManagedGuidanceFileForNode(rigId, session.runtime, session.cwd, currentLiveGuidanceTargets(), result, session.nodeId);
-        if (killResult.ok) result.sessionsKilled++;
-        if (killResult.ok && communityHarnessOf(session.communityHarness, session.runtime)) (result.paneOnly ??= []).push(session.sessionName);
-      } else {
-        // Real kill failure — don't update this node
-        result.errors.push(`Kill failed for session '${session.sessionName}': ${(killResult as { message?: string }).message ?? "unknown"}`);
-        killFailures++;
-      }
-    }
-    // Each scope follows its own guarded terminal stop. Independent systemd waits run together,
-    // so their per-scope deadlines do not add; Promise.all keeps reports in session order.
-    for (const { session, report, sessionStopped } of await Promise.all(scopeStops)) {
-      (result.scopeStops ??= []).push({ session, ...report });
-      if (report.state === "failed" || report.state === "unverified") {
-        result.errors.push(`Session ${session}: ${sessionStopped ? "stopped" : "stop failed"}; ${report.message}`);
-      }
-    }
-    // Stop live sessions before probing historical rows; bookkeeping must not fail down.
-    await this.recordAlreadyStoppedIntent(rigId).catch(() => {});
-    this.cleanupManagedGuidanceFiles(rigId, currentLiveGuidanceTargets(), result);
-    this.cleanupClaudeCwds(rigId, result);
-
-    // 5b. Tear down services if they exist
-    if (this.deps.serviceOrchestrator) {
-      try {
-        const serviceResult = await this.deps.serviceOrchestrator.teardown(rigId);
-        if (!serviceResult.ok) result.errors.push(`Service teardown warning: ${serviceResult.error}`);
-        else if (serviceResult.kept) result.errors.push(serviceResult.kept);
-      } catch (err) {
-        result.errors.push(`Service teardown warning: ${(err as Error).message}`);
-        // Best-effort — rig teardown continues
-      }
-    }
-
-    for (const session of toRelease) {
-      const released = await this.deps.releaseClaimedSession!(session.sessionId);
-      if (released.ok) {
-        external.add(session.nodeId);
-        (result.released ??= []).push(session.sessionName);
-      } else {
-        result.errors.push(`Release failed for session '${session.sessionName}': ${released.error}`);
-        killFailures++;
-      }
-    }
-
-    // Read which seats are settled before a delete removes their session rows.
-    const skillState = this.settledSkillSeats(skillSeats);
-    // 6. Delete if requested (blocked by kill failures)
-    if (opts?.delete) {
-      if (killFailures > 0) {
-        result.errors.push("Rig deletion blocked: some sessions could not be killed");
-        result.deleted = false;
-        result.deleteBlocked = true;
-      } else {
+        } : undefined;
+        let killResult: TmuxResult;
         try {
-          this.atomicDelete(rigId);
-          result.deleted = true;
+          killResult = absent ? { ok: false, code: "session_not_found", message: "Session is already absent." } : beforeScopeKill
+            ? await this.deps.tmuxAdapter.killSession(session.sessionName, beforeScopeKill)
+            : await this.deps.tmuxAdapter.killSession(session.sessionName);
+        } catch (error) {
+          if (!opts?.stopScopes) throw error;
+          killResult = { ok: false, code: "guard_target_unknown", message: `Session stop threw: ${(error as Error).message}` };
+        }
+
+        if (scope) {
+          if (scope.state === "captured" && ((!provenExit && !rechecked) || sessionStopTargetUnconfirmed(killResult))) {
+            scope = { state: "unverified", unit: scope.unit,
+              message: `Scope ${scope.unit} left alone: the session stop did not confirm its final target check.` };
+          }
+          const selectedScope = scope;
+          scopeStops.push((async () => ({ session: session.sessionName, sessionStopped: killResult.ok || absent,
+            report: selectedScope.state === "captured" ? await this.deps.tmuxAdapter.stopSeatScope(selectedScope).catch(error => ({
+              state: "failed" as const, unit: selectedScope.unit, message: `Scope ${selectedScope.unit} stop failed: ${(error as Error).message}`,
+            })) : selectedScope }))());
+        }
+
+        const missingSession = (killResult as { code?: string; message?: string }).code === "session_not_found" &&
+          !/no server running/i.test((killResult as { message?: string }).message ?? "");
+        if (killResult.ok || missingSession) {
+          // Stop capture only when termination is confirmed. A failed kill leaves
+          // the session running. An archived namesake leaves the live owner's
+          // rotation intact even when its stale row is removed.
+          if (!ownedByAnotherRig) stopTranscriptRotation(session.sessionName);
+          // Success or already gone — update DB atomically
+          this.atomicNodeCleanup(session, { ownedByAnotherRig });
+          this.cleanupManagedGuidanceFileForNode(rigId, session.runtime, session.cwd, currentLiveGuidanceTargets(), result, session.nodeId);
+          if (killResult.ok) result.sessionsKilled++;
+          if (killResult.ok && communityHarnessOf(session.communityHarness, session.runtime)) (result.paneOnly ??= []).push(session.sessionName);
+        } else {
+          // Real kill failure — don't update this node
+          result.errors.push(`Kill failed for session '${session.sessionName}': ${(killResult as { message?: string }).message ?? "unknown"}`);
+          killFailures++;
+        }
+      }
+      // Each scope follows its own guarded terminal stop. Independent systemd waits run together,
+      // so their per-scope deadlines do not add; Promise.all keeps reports in session order.
+      await collectScopeStops();
+      // Stop live sessions before probing historical rows; bookkeeping must not fail down.
+      await this.recordAlreadyStoppedIntent(rigId).catch(() => {});
+      this.cleanupManagedGuidanceFiles(rigId, currentLiveGuidanceTargets(), result);
+      this.cleanupClaudeCwds(rigId, result);
+
+      // 5b. Tear down services if they exist
+      if (this.deps.serviceOrchestrator) {
+        try {
+          const serviceResult = await this.deps.serviceOrchestrator.teardown(rigId);
+          if (!serviceResult.ok) result.errors.push(`Service teardown warning: ${serviceResult.error}`);
+          else if (serviceResult.kept) result.errors.push(serviceResult.kept);
         } catch (err) {
-          result.errors.push(`Rig deletion failed: ${(err as Error).message}`);
+          result.errors.push(`Service teardown warning: ${(err as Error).message}`);
+          // Best-effort — rig teardown continues
+        }
+      }
+
+      for (const session of toRelease) {
+        const released = await this.deps.releaseClaimedSession!(session.sessionId);
+        if (released.ok) {
+          external.add(session.nodeId);
+          (result.released ??= []).push(session.sessionName);
+        } else {
+          result.errors.push(`Release failed for session '${session.sessionName}': ${released.error}`);
+          killFailures++;
+        }
+      }
+
+      // Read which seats are settled before a delete removes their session rows.
+      const skillState = this.settledSkillSeats(skillSeats);
+      // 6. Delete if requested (blocked by kill failures)
+      if (opts?.delete) {
+        if (killFailures > 0) {
+          result.errors.push("Rig deletion blocked: some sessions could not be killed");
           result.deleted = false;
+          result.deleteBlocked = true;
+        } else {
+          try {
+            this.atomicDelete(rigId);
+            result.deleted = true;
+          } catch (err) {
+            result.errors.push(`Rig deletion failed: ${(err as Error).message}`);
+            result.deleted = false;
+          }
         }
+      } else {
+        // Emit stopped event
+        this.deps.eventBus.emit({ type: "rig.stopped", rigId });
       }
-    } else {
-      // Emit stopped event
-      this.deps.eventBus.emit({ type: "rig.stopped", rigId });
-    }
 
-    this.cleanupSeatSkills(rigId, skillSeats, skillState, result, external);
-    return result;
+      this.cleanupSeatSkills(rigId, skillSeats, skillState, result, external);
+      return result;
+    } catch (error) {
+      if (!opts?.stopScopes) throw error;
+      result.errors.push(`Teardown did not complete: ${(error as Error).message}`);
+      if (opts.delete && !result.deleted) result.deleteBlocked = true;
+      await collectScopeStops();
+      return result;
+    }
   }
 
   /**

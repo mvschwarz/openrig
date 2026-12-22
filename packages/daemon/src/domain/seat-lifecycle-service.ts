@@ -40,7 +40,7 @@ import { rebindAndVerifyPaneIdentity } from "./seat-attention-reconciler.js";
 import { observeSolePane } from "./pane-binding-observation.js";
 import { createHash, randomUUID } from "node:crypto";
 import { CLAUDE_DEFAULT_MODE, isNewTeamAutoDefault, NativePermissionStore } from "./native-permission-store.js";
-import { preferenceHoldsLifecycle } from "./seat-delivery-guard.js";
+import { DeliveryGuardError, preferenceHoldsLifecycle } from "./seat-delivery-guard.js";
 import { validateNativePermissionSelection, unresolvedClaudePermissionModes } from "./native-permission-selection.js";
 import fs from "node:fs";
 import path from "node:path";
@@ -2976,15 +2976,16 @@ export class SeatLifecycleService {
             scope = { state: "unverified", unit: scope.unit, message: `Scope ${scope.unit} left alone: the process or terminal changed before the session stop.` };
           }
         } : undefined, kill => {
-          sessionStopped = kill.ok;
-          targetUnconfirmed = sessionStopTargetUnconfirmed(kill);
+          sessionStopped ||= kill.ok;
+          targetUnconfirmed ||= sessionStopTargetUnconfirmed(kill);
         });
     } catch (error) {
-      try {
-        if (sessionStopped && rechecked && scope.state === "captured") await this.tmuxAdapter.stopSeatScope(scope);
-      } finally { throw error; }
+      // Only this opt-in wrapper changes a thrown failure into a result: its cleanup report must reach JSON callers.
+      if (!sessionStopped || error instanceof DeliveryGuardError) targetUnconfirmed = true;
+      result = { ok: false, code: "stop_uncertain", message: `Session stop could not complete: ${(error as Error).message}`,
+        ...(sessionStopped ? { partialEffect: true, stopPhase: "kill_attempted" } : {}) };
     }
-    if (scope.state === "captured" && (!rechecked || targetUnconfirmed || (!result.ok && result.code === "selection_changed"))) {
+    if (scope.state === "captured" && (!rechecked || targetUnconfirmed)) {
       scope = { state: "unverified", unit: scope.unit,
         message: `Scope ${scope.unit} left alone: the session stop did not confirm its final target check.` };
     }
@@ -2997,7 +2998,10 @@ export class SeatLifecycleService {
         scope = { state: "failed", unit: scope.unit, message: `Scope ${scope.unit} left alone: its stop request could not be recorded.` };
       }
     }
-    const scopeStop = scope.state === "captured" ? await this.tmuxAdapter.stopSeatScope(scope) : scope;
+    const selectedScope = scope;
+    const scopeStop = selectedScope.state === "captured" ? await this.tmuxAdapter.stopSeatScope(selectedScope).catch(error => ({
+      state: "failed" as const, unit: selectedScope.unit, message: `Scope ${selectedScope.unit} stop failed: ${(error as Error).message}`,
+    })) : selectedScope;
     if (result.ok && (scopeStop.state === "failed" || scopeStop.state === "unverified")) {
       return { ok: false, code: "scope_stop_failed", partialEffect: true, scopeStop, message: `Session stopped; ${scopeStop.message}` };
     }
@@ -3064,13 +3068,12 @@ export class SeatLifecycleService {
     // not undone, so keep-alive leaves it down as the person asked.
     const goneBeforeKill = !kill.ok && kill.code === "session_not_found" && recordStopIntent && request !== null
       && this.holdsKeepAliveSeatDown(resolved.nodeId, session);
-    if (!kill.ok && (kill.code === "selection_changed" || kill.code === "guard_target_changed" || kill.code === "guard_target_unknown")) {
-      const partialEffect = kill.stopPhase !== undefined && kill.stopPhase !== "none";
-      const kept = !partialEffect && !undoRequest();
-      return { ok: false, code: "selection_changed", message: `${kill.message}${kept ? keptNote : ""}`, partialEffect, stopPhase: kill.stopPhase };
-    }
     if (checked && !kill.ok && !goneBeforeKill) {
       const partialEffect = kill.stopPhase !== undefined && kill.stopPhase !== "none";
+      if (kill.code === "selection_changed" || kill.code === "guard_target_changed" || kill.code === "guard_target_unknown") {
+        const kept = !partialEffect && !undoRequest();
+        return { ok: false, code: "selection_changed", message: `${kill.message}${kept ? keptNote : ""}`, partialEffect, stopPhase: kill.stopPhase };
+      }
       // A seat pool's own stop that found the session already gone before any effect had no effect either: its request
       // goes back too. The absence is reported as `tmux_probe_failed` on purpose, not as a confirmed absence: tmux's
       // "no server running" also reads as session_not_found here, and the pool's next evaluation confirms the absence
@@ -3127,10 +3130,17 @@ export class SeatLifecycleService {
     });
     try {
       const changed = tx();
-      if (changed) return { ...changed, partialEffect: true, stopPhase: "kill_attempted" };
+      if (changed) {
+        onSessionStop?.(changed);
+        return { ...changed, partialEffect: true, stopPhase: "kill_attempted" };
+      }
     } catch (error) {
       if (!checked) throw error;
-      if ((error as { code?: string }).code === "guard_target_changed") return { ok: false, code: "selection_changed", message: (error as Error).message, partialEffect: true, stopPhase: "kill_attempted" };
+      if (error instanceof DeliveryGuardError) onSessionStop?.({ ok: false, code: "guard_target_unknown", message: error.message });
+      if ((error as { code?: string }).code === "guard_target_changed") {
+        onSessionStop?.({ ok: false, code: "guard_target_changed", message: (error as Error).message });
+        return { ok: false, code: "selection_changed", message: (error as Error).message, partialEffect: true, stopPhase: "kill_attempted" };
+      }
       return { ok: false, code: "stop_uncertain", message: `Session kill completed, but stop state could not be persisted: ${(error as Error).message}`, partialEffect: true, stopPhase: "kill_attempted" };
     }
     try {
@@ -3138,6 +3148,7 @@ export class SeatLifecycleService {
       if (persisted) this.eventBus.notifySubscribers(persisted);
     } catch (error) {
       if (!checked) throw error;
+      if (error instanceof DeliveryGuardError) onSessionStop?.({ ok: false, code: "guard_target_unknown", message: error.message });
       return { ok: false, code: "stop_uncertain", message: `Session kill completed, but stop finalization failed: ${(error as Error).message}`, partialEffect: true, stopPhase: "kill_attempted" };
     }
     return { ok: true, seat, sessionName: session.session_name, sessionId: session.id,

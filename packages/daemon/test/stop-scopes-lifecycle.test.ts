@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { Hono } from "hono";
 import { TmuxAdapter, type TmuxResult } from "../src/adapters/tmux.js";
 import { SeatLifecycleService } from "../src/domain/seat-lifecycle-service.js";
 import { RigTeardownOrchestrator } from "../src/domain/rig-teardown.js";
@@ -8,9 +9,11 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
 import { SnapshotRepository } from "../src/domain/snapshot-repository.js";
 import { CheckpointStore } from "../src/domain/checkpoint-store.js";
-import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
+import { DeliveryGuardError, SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 import { Pane, claude, T, timing } from "./fixtures/runtime-exit-pane.js";
+import { seatRoutes } from "../src/routes/seat.js";
+import { downRoutes } from "../src/routes/down.js";
 
 const UNIT = "openrig-seat-a_scope-fixture-1234abcd.scope";
 const closes: Array<() => void> = [];
@@ -57,6 +60,17 @@ function fixture(runtime = "stub", ready = true) {
   const deps = { db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: adapter, snapshotCapture };
   return { ...deps, node, sibling, rig, session, effects, adapter, kill,
     seat: new SeatLifecycleService(deps), down: new RigTeardownOrchestrator(deps) };
+}
+
+function http(f: ReturnType<typeof fixture>) {
+  const app = new Hono<{ Variables: { rigRepo: RigRepository; sessionRegistry: SessionRegistry;
+    eventBus: EventBus; tmuxAdapter: TmuxAdapter; teardownOrchestrator: RigTeardownOrchestrator } }>();
+  app.use("*", async (c, next) => {
+    c.set("rigRepo", f.rigRepo); c.set("sessionRegistry", f.sessionRegistry); c.set("eventBus", f.eventBus);
+    c.set("tmuxAdapter", f.adapter); c.set("teardownOrchestrator", f.down); await next();
+  });
+  app.route("/api/seat", seatRoutes); app.route("/api/down", downRoutes);
+  return app;
 }
 
 describe("opt-in scope cleanup at stop boundaries", () => {
@@ -120,9 +134,9 @@ describe("opt-in scope cleanup at stop boundaries", () => {
     expect(f.effects).toEqual(["session stopped"]);
   });
   for (const checked of [false, true]) it.each([
-    ["guard_target_changed", "selection_changed", "selection_changed"],
-    ["guard_target_unknown", "selection_changed", "selection_changed"],
-    ["selection_changed", "selection_changed", "selection_changed"],
+    ["guard_target_changed", "tmux_probe_failed", "selection_changed"],
+    ["guard_target_unknown", "tmux_probe_failed", "selection_changed"],
+    ["selection_changed", "tmux_probe_failed", "selection_changed"],
     ["seat_target_unproven", "tmux_probe_failed", "stop_uncertain"],
     ["guard_unavailable", "tmux_probe_failed", "stop_uncertain"],
     ["future_target_refusal", "tmux_probe_failed", "stop_uncertain"],
@@ -204,8 +218,43 @@ describe("opt-in scope cleanup at stop boundaries", () => {
       await before?.();
       return { ok: true };
     });
-    await expect(f.down.teardown(f.rig.id, { force: true, stopScopes: true })).rejects.toThrow("later session stop failed");
+    const response = await http(f).request("/api/down", { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ rigId: f.rig.id, force: true, stopScopes: true }) });
+    expect(response.status).toBe(200);
+    const result = await response.json();
+    expect(result.scopeStops).toEqual([
+      expect.objectContaining({ session: f.session.sessionName, state: "stopped", unit: UNIT }),
+      expect.objectContaining({ session: sibling.sessionName, state: "unverified", unit: UNIT }),
+    ]);
+    expect(result.errors.join(" ")).toContain("later session stop failed");
     expect(stopScope).toHaveBeenCalledExactlyOnceWith(captured);
+  });
+  it.each(["session bookkeeping", "final rig notification"])("returns started scope reports after %s throws", async phase => {
+    const f = fixture();
+    if (phase === "session bookkeeping") vi.spyOn(f.sessionRegistry, "clearBinding").mockImplementation(() => { throw new Error(phase); });
+    else vi.spyOn(f.eventBus, "emit").mockImplementation(() => { throw new Error(phase); });
+    const result = JSON.parse(JSON.stringify(await f.down.teardown(f.rig.id, { force: true, stopScopes: true })));
+    expect(result.scopeStops).toEqual([expect.objectContaining({ state: "stopped", unit: UNIT })]);
+    expect(result.errors.join(" ")).toContain(phase);
+  });
+  it("keeps the original down exception without scope cleanup", async () => {
+    const f = fixture(), error = new Error("plain down failure");
+    f.kill.mockRejectedValue(error);
+    await expect(f.down.teardown(f.rig.id, { force: true })).rejects.toBe(error);
+  });
+  it("preserves scope reports in JSON if response enrichment fails after teardown", async () => {
+    const f = fixture(), teardown = f.down.teardown.bind(f.down);
+    vi.spyOn(f.down, "teardown").mockImplementation(async (...args) => {
+      const result = await teardown(...args);
+      vi.spyOn(f.rigRepo, "getRig").mockImplementation(() => { throw new Error("response lookup failed"); });
+      return result;
+    });
+    const response = await http(f).request("/api/down", { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ rigId: f.rig.id, force: true, stopScopes: true }) });
+    expect(response.status).toBe(500);
+    const result = await response.json();
+    expect(result.scopeStops).toEqual([expect.objectContaining({ state: "stopped", unit: UNIT })]);
+    expect(result.errors.join(" ")).toContain("response lookup failed");
   });
   it("down retains scope cleanup after an ordinary session-stop failure", async () => {
     const f = fixture();
@@ -233,15 +282,86 @@ describe("opt-in scope cleanup at stop boundaries", () => {
     expect(result.scopeStops?.[0]).toMatchObject({ state: "unverified", unit: UNIT });
     expect(f.effects).toEqual([]);
   });
-  it.each(["persistence", "finalization"])("cleans the killed seat's scope before rethrowing a %s error", async phase => {
+  for (const scopeFailed of [false, true]) it.each(["persistence", "finalization"])(`returns the scope report after a %s error (scopeFailed=${scopeFailed})`, async phase => {
     const f = fixture();
     const error = new Error(`post-kill ${phase} failed`);
     if (phase === "persistence") vi.spyOn(f.eventBus, "persistWithinTransaction").mockImplementation(() => { throw error; });
     else vi.spyOn(f.eventBus, "notifySubscribers").mockImplementation(() => { throw error; });
-    await expect(f.seat.stopSeat({ seatRef: f.session.sessionName, reason: "test", stopScopes: true })).rejects.toBe(error);
+    if (scopeFailed) vi.spyOn(f.adapter, "stopSeatScope").mockResolvedValue({ state: "failed", unit: UNIT, message: "scope stop failed" });
+    const response = await http(f).request(`/api/seat/stop/${encodeURIComponent(f.session.sessionName)}`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ reason: "test", stopScopes: true }) });
+    expect(response.status).toBe(409);
+    const result = await response.json();
+    expect(result).toMatchObject({ ok: false, code: "stop_uncertain", partialEffect: true,
+      scopeStop: { state: scopeFailed ? "failed" : "stopped", unit: UNIT } });
+    expect(result.message).toContain(error.message);
     expect(f.effects[0]).toBe("session stopped");
-    expect(f.effects).toHaveLength(2);
-    expect(f.effects[1]).toContain(`stop -- ${UNIT}`);
+    if (!scopeFailed) {
+      expect(f.effects).toHaveLength(2);
+      expect(f.effects[1]).toContain(`stop -- ${UNIT}`);
+    }
+  });
+  it.each(["persistence", "finalization"])("keeps the original unscoped %s exception", async phase => {
+    const f = fixture(), error = new Error(phase);
+    if (phase === "persistence") vi.spyOn(f.eventBus, "persistWithinTransaction").mockImplementation(() => { throw error; });
+    else vi.spyOn(f.eventBus, "notifySubscribers").mockImplementation(() => { throw error; });
+    await expect(f.seat.stopSeat({ seatRef: f.session.sessionName, reason: "test" })).rejects.toBe(error);
+  });
+  it("leaves the scope alone when the terminal stop throws without confirming its target", async () => {
+    const f = fixture();
+    f.kill.mockImplementation(async (_name, before) => { await before?.(); throw new Error("terminal stop threw"); });
+    const result = JSON.parse(JSON.stringify(await f.seat.stopSeat({ seatRef: f.session.sessionName, reason: "test", stopScopes: true })));
+    expect(result).toMatchObject({ ok: false, code: "stop_uncertain", scopeStop: { state: "unverified", unit: UNIT } });
+    expect(result.message).toContain("terminal stop threw");
+    expect(f.effects).toEqual([]);
+  });
+  it.each(["selection", "guard_target_changed", "guard_target_unknown", "guard_lease_required"] as const)("leaves the scope alone after post-kill %s changes independently of the public code", async changed => {
+    const f = fixture();
+    const guard = new SeatDeliveryGuard(f.db, target => resolveGuardTarget(f.db, target));
+    guard.recoverActivation(); f.adapter.deliveryGuard = guard;
+    const selected = f.seat.stopPrecondition(f.session.sessionName);
+    if (!("expected" in selected)) throw new Error(JSON.stringify(selected));
+    let killed = false;
+    const check = guard.checkInput.bind(guard);
+    vi.spyOn(guard, "checkInput").mockImplementation(target => {
+      if (killed && changed !== "selection") throw new DeliveryGuardError(changed, "changed after kill");
+      return check(target);
+    });
+    f.kill.mockImplementation(async (_name, before) => {
+      await before?.(); killed = true; f.effects.push("session stopped");
+      if (changed === "selection") f.sessionRegistry.registerSession(f.node.id, "replacement@scope-fixture");
+      return { ok: true };
+    });
+    const result = await f.seat.stopSeat({ seatRef: f.session.sessionName, reason: "test", stopScopes: true, expected: selected.expected });
+    expect(result).toMatchObject({ ok: false, code: changed === "selection" || changed === "guard_target_changed" ? "selection_changed" : "stop_uncertain",
+      partialEffect: true, scopeStop: { state: "unverified", unit: UNIT } });
+    expect(f.effects).toEqual(["session stopped"]);
+  });
+  it.each([false, true])("leaves the scope alone after a finalization target refusal (checked=%s)", async checked => {
+    const f = fixture();
+    const guard = new SeatDeliveryGuard(f.db, target => resolveGuardTarget(f.db, target));
+    guard.recoverActivation(); f.adapter.deliveryGuard = guard;
+    const selected = f.seat.stopPrecondition(f.session.sessionName);
+    if (!("expected" in selected)) throw new Error(JSON.stringify(selected));
+    vi.spyOn(guard, "rebindLifecycle").mockImplementation(() => { throw new DeliveryGuardError("guard_target_unknown", "finalization target unknown"); });
+    const result = await f.seat.stopSeat({ seatRef: f.session.sessionName, reason: "test", stopScopes: true,
+      ...(checked ? { expected: selected.expected } : {}) });
+    expect(result).toMatchObject({ ok: false, code: "stop_uncertain", scopeStop: { state: "unverified", unit: UNIT } });
+    expect(f.effects).toEqual(["session stopped"]);
+  });
+  it("returns a failed report if the scope operation itself throws", async () => {
+    const f = fixture();
+    vi.spyOn(f.adapter, "stopSeatScope").mockRejectedValue(new Error("scope operation threw"));
+    const result = JSON.parse(JSON.stringify(await f.seat.stopSeat({ seatRef: f.session.sessionName, reason: "test", stopScopes: true })));
+    expect(result).toMatchObject({ ok: false, code: "scope_stop_failed", scopeStop: { state: "failed", unit: UNIT } });
+    expect(result.message).toContain("scope operation threw");
+  });
+  it("collects a thrown scope operation as a failed report on down", async () => {
+    const f = fixture();
+    vi.spyOn(f.adapter, "stopSeatScope").mockRejectedValue(new Error("scope operation threw"));
+    const result = JSON.parse(JSON.stringify(await f.down.teardown(f.rig.id, { force: true, stopScopes: true })));
+    expect(result.scopeStops).toEqual([expect.objectContaining({ state: "failed", unit: UNIT })]);
+    expect(result.errors.join(" ")).toContain("scope operation threw");
   });
   it.each(["persistence", "finalization"])("a checked post-kill %s failure needs no second stop-intent write", async phase => {
     const f = fixture();

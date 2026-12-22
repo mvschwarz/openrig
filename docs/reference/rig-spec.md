@@ -1814,6 +1814,9 @@ members:
   A final session-target refusal leaves the captured scope alone, even if an earlier check passed. Whole-rig cleanup
   starts independent scope stops together after the guarded session stops, so their wait windows do not add. Both
   local and remote CLI requests allow that scope window in addition to the existing teardown window.
+  With this flag, failures after cleanup starts retain the exact scope report, including in JSON: a single-seat
+  bookkeeping failure returns `stop_uncertain`, and whole-rig teardown collects started scope reports alongside later
+  errors. An unconfirmed target is left alone. Without the flag, ordinary stop errors keep their existing behavior.
   A CLI talking to a daemon that does not report scope cleanup exits unsuccessfully, preserving its session result.
   Status reads only the running pane and does not show those old scopes.
 - **Values:** `tasks_max` takes any count from 1 (systemd's own minimum) to 4194304 (the kernel's `PID_MAX_LIMIT`). No
