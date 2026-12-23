@@ -211,7 +211,8 @@ export const forgetCatalog = () => { catalog.at = 0; catalog.roots = []; catalog
 /** Where Core's catalog puts a project that no Files folder holds:
  *  - { outside: <its folder's name> } when the catalog registers it (by id, else by alias) with a root outside every Files root, and
  *    with asOf when that comes from the last good list after a failed read;
- *  - { unread: true } when the catalog hasn't been read well yet, so it isn't known;
+ *  - { unread: true } when the catalog hasn't been read well yet, or its latest read failed and the last good list doesn't place the
+ *    project (not listed, or listed more than once), so it isn't known;
  *  - null when it isn't registered, more than one entry claims the name, or its root is inside a Files root where the scan didn't find
  *    it (today's answer).
  *  Only paths are compared, and only the Files roots themselves are resolved: the project's own folder is never read.
@@ -220,7 +221,7 @@ async function catalogPlace(roots, project) {
   if (!catalog.okAt) return { unread: true };
   const byId = catalog.places.filter((p) => p.names[0] === project);
   const hits = byId.length ? byId : catalog.places.filter((p) => p.names.includes(project));
-  if (hits.length !== 1) return null;
+  if (hits.length !== 1) return catalog.failed ? { unread: true } : null;
   const root = hits[0].root, under = (/** @type {string} */ base) => root === base || root.startsWith(base.endsWith(nodePath.sep) ? base : base + nodePath.sep);
   for (const base of Object.values(roots ?? {})) {
     const b = nodePath.resolve(base);

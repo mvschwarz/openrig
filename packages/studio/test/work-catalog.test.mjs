@@ -147,6 +147,22 @@ test("a catalog never read well says so, never 'no project folder' or 'outside';
   assert.equal(kept.outside, true); assert.equal(typeof kept.asOf, "string", "said as of the last good list");
 });
 
+test("after a failed refresh, a project the last good list doesn't place (not listed, or listed twice) isn't known: never 'no project folder'", async () => {
+  const work = tmp();
+  let up = true;
+  const listed = [{ id: "other", root: path.join(tmp(), "other") }, { id: "x", aliases: ["twice"], root: path.join(tmp(), "x") }, { id: "y", aliases: ["twice"], root: path.join(tmp(), "y") }];
+  const { daemon } = core(() => (up ? { status: 200, body: { projects: listed } } : { status: 503, body: { error: "down" } }));
+  const cfg = cfgOf(work);
+  for (const id of ["acme", "twice"]) assert.equal((await missions(cfg, daemon, id)).notFound, true, `${id}: read well, and it doesn't place it: today's answer`);
+  up = false;
+  await readCatalog(daemon, Date.now() + CATALOG_MS + 1);
+  for (const id of ["acme", "twice"]) {
+    const plan = await missions({ ...cfg, daemonId: `catalog-stale-${id}` }, daemon, id);
+    assert.equal(plan.catalogUnread, true, id); assert.equal(plan.notFound, undefined, `${id}: a stale list isn't proof`); assert.equal(plan.outside, undefined, id);
+    assert.match(plan.why, /couldn't read OpenRig's list of projects/, id);
+  }
+});
+
 test("names that more than one entry claims stay apart: an id beats another project's alias; two aliases alike decide nothing", async () => {
   const work = tmp(), one = path.join(tmp(), "one-folder"), two = path.join(tmp(), "two-folder");
   const { daemon } = core([{ id: "dup", root: one }, { id: "other", aliases: ["dup", "shared"], root: two }, { id: "third", aliases: ["shared"], root: two }]);
