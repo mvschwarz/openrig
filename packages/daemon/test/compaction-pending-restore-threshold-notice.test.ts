@@ -1231,4 +1231,93 @@ describe("pending restore step over threshold (#5231)", () => {
       thresholdPercent: 40,
     });
   });
+
+  it("retains a newer qualifying reading that arrives while an earlier threshold notice callback is in flight and rejects", async () => {
+    let rejectInFlight!: (error: Error) => void;
+    let inFlightStarted!: () => void;
+    const started = new Promise<void>(resolve => { inFlightStarted = resolve; });
+    const reported: RestoreDeliveryFailure[] = [];
+    let attemptCount = 0;
+    const h = makeHarness({
+      thresholdPercent: 40,
+      onRestoreDeliveryFailure: async (failure) => {
+        attemptCount++;
+        if (attemptCount === 1) {
+          inFlightStarted();
+          await new Promise<void>((_resolve, reject) => { rejectInFlight = reject; });
+        }
+        reported.push(failure);
+      },
+    });
+    const enforcer = h.makeEnforcer("daemon-1");
+    await enforcer.maybeAutoCompact(h.sample(50));
+    await enforcer.maybeAutoCompact(h.sample(50));
+
+    h.setBusy(true);
+    clock += 10 * 60_000;
+    await enforcer.maybeAutoCompact(h.sample(55));
+    await started;
+
+    // A newer qualifying reading arrives while the 55% callback is still in flight.
+    clock += 60_000;
+    const replacementSampleAt = new Date(clock).toISOString();
+    await enforcer.maybeAutoCompact(h.sample(60, { sampledAt: replacementSampleAt }));
+
+    // When the earlier 55% callback rejects, the 60% reading must be retained for an unsampled retry.
+    rejectInFlight(new RangeError("transient failure"));
+    await flushNotices();
+    expect(reported).toHaveLength(0);
+
+    clock += 60_000;
+    await enforcer.drainPendingPostCompactStage({ sessionName: SEAT, runtime: "claude-code", sessionId: SESSION_ID });
+    await flushNotices();
+    expect(reported).toHaveLength(1);
+    expect(reported[0]!.pendingOverThreshold).toMatchObject({
+      stage: "turn_boundary",
+      usedPercentage: 60,
+      thresholdPercent: 40,
+      sampledAt: replacementSampleAt,
+    });
+  });
+
+  it("discards a queued in-flight replacement if a later below-threshold reading arrives before rejection", async () => {
+    let rejectInFlight!: (error: Error) => void;
+    let inFlightStarted!: () => void;
+    const started = new Promise<void>(resolve => { inFlightStarted = resolve; });
+    const reported: RestoreDeliveryFailure[] = [];
+    let attemptCount = 0;
+    const h = makeHarness({
+      thresholdPercent: 40,
+      onRestoreDeliveryFailure: async (failure) => {
+        attemptCount++;
+        if (attemptCount === 1) {
+          inFlightStarted();
+          await new Promise<void>((_resolve, reject) => { rejectInFlight = reject; });
+        }
+        reported.push(failure);
+      },
+    });
+    const enforcer = h.makeEnforcer("daemon-1");
+    await enforcer.maybeAutoCompact(h.sample(50));
+    await enforcer.maybeAutoCompact(h.sample(50));
+
+    h.setBusy(true);
+    clock += 10 * 60_000;
+    await enforcer.maybeAutoCompact(h.sample(55));
+    await started;
+
+    // Newer 60% reading queues a replacement, then a still-newer 25% reading clears it.
+    clock += 60_000;
+    await enforcer.maybeAutoCompact(h.sample(60));
+    clock += 60_000;
+    await enforcer.maybeAutoCompact(h.sample(25));
+
+    rejectInFlight(new RangeError("transient failure"));
+    await flushNotices();
+    clock += 60_000;
+    await enforcer.drainPendingPostCompactStage({ sessionName: SEAT, runtime: "claude-code", sessionId: SESSION_ID });
+    await flushNotices();
+    expect(reported).toHaveLength(0);
+    expect(attemptCount).toBe(1);
+  });
 });

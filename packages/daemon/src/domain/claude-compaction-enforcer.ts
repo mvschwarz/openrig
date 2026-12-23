@@ -1149,7 +1149,19 @@ export class ClaudeCompactionEnforcer {
   /** #5231: when the seat's current pending restore stage first became pending (epoch ms). */
   private readonly pendingStageSince = new Map<string, number>();
   /** #5231: attempts whose one-shot pending-restore-over-threshold notice callback is currently in flight. */
-  private readonly pendingThresholdNoticeInFlight = new Map<string, { sessionName: string; conversation: string; sampleMs: number; thresholdPercent: number; superseded: boolean }>();
+  private readonly pendingThresholdNoticeInFlight = new Map<string, {
+    sessionName: string;
+    conversation: string;
+    sampleMs: number;
+    thresholdPercent: number;
+    superseded: boolean;
+    replacement?: {
+      stage: PendingPostCompactStage;
+      conversation: string;
+      notice: RestorePendingThresholdExceeded;
+      isObservationCurrent?: () => boolean;
+    };
+  }>();
   /** #5231: captured qualifying threshold notice awaiting retry after a transient callback failure, scoped to one attempt and stage. */
   private readonly pendingThresholdRetry = new Map<string, { attemptId: string; stage: PendingPostCompactStage; conversation: string; notice: RestorePendingThresholdExceeded }>();
   // OPR.0.4.3.14 — per-seat manual-trigger surfaced state (AC-3). In-memory,
@@ -1734,7 +1746,19 @@ export class ClaudeCompactionEnforcer {
         const targetStage = activeStage;
         const attemptId = targetRecord.record.attemptId;
         let dispatchedThreshold = false;
-        const inFlight = pendingOverThreshold && threshold
+        const inFlight: {
+          sessionName: string;
+          conversation: string;
+          sampleMs: number;
+          thresholdPercent: number;
+          superseded: boolean;
+          replacement?: {
+            stage: PendingPostCompactStage;
+            conversation: string;
+            notice: RestorePendingThresholdExceeded;
+            isObservationCurrent?: () => boolean;
+          };
+        } | undefined = pendingOverThreshold && threshold
           ? {
             sessionName: input.sessionName,
             conversation: threshold.conversation,
@@ -1743,6 +1767,19 @@ export class ClaudeCompactionEnforcer {
             superseded: false,
           }
           : undefined;
+        const promoteInFlightReplacement = () => {
+          const replacement = inFlight?.replacement;
+          if (replacement && this.records.get(input.sessionName) === targetRecord && targetRecord.record.attemptId === attemptId
+            && this.pendingPostCompactRestore.get(input.sessionName) === replacement.stage
+            && targetRecord.record.thresholdNoticeReportedAt === undefined
+            && (!replacement.isObservationCurrent || replacement.isObservationCurrent())) {
+            this.pendingThresholdRetry.set(input.sessionName, {
+              attemptId, stage: replacement.stage, conversation: replacement.conversation, notice: replacement.notice,
+            });
+          } else if (this.pendingThresholdRetry.get(input.sessionName)?.attemptId === attemptId) {
+            this.pendingThresholdRetry.delete(input.sessionName);
+          }
+        };
         if (inFlight) this.pendingThresholdNoticeInFlight.set(attemptId, inFlight);
         void Promise.resolve().then(async () => {
           const current = this.records.get(input.sessionName);
@@ -1772,9 +1809,7 @@ export class ClaudeCompactionEnforcer {
             }
           }
           if (pendingOverThreshold && (thresholdInvalidated || thresholdStale)) {
-            if (thresholdInvalidated && this.pendingThresholdRetry.get(input.sessionName)?.attemptId === attemptId) {
-              this.pendingThresholdRetry.delete(input.sessionName);
-            }
+            if (thresholdInvalidated) promoteInFlightReplacement();
             if (!failureEscalation) return false;
             await this.onRestoreDeliveryFailure!({
               sessionName: input.sessionName, attemptId, mapPath: targetRecord.record.mapPath,
@@ -1803,6 +1838,8 @@ export class ClaudeCompactionEnforcer {
                 && targetRecord.record.thresholdNoticeReportedAt === undefined) {
                 this.persist(input.sessionName, attemptId, { thresholdNoticeReportedAt: this.now() });
               }
+            } else if (!sent && inFlight.superseded) {
+              promoteInFlightReplacement();
             }
           }
         }, error => {
@@ -1811,9 +1848,7 @@ export class ClaudeCompactionEnforcer {
               this.pendingThresholdNoticeInFlight.delete(attemptId);
             }
             if (inFlight.superseded) {
-              if (this.pendingThresholdRetry.get(input.sessionName)?.attemptId === attemptId) {
-                this.pendingThresholdRetry.delete(input.sessionName);
-              }
+              promoteInFlightReplacement();
             } else if (dispatchedThreshold && threshold && this.records.get(input.sessionName) === targetRecord && targetRecord.record.attemptId === attemptId
               && targetStage !== undefined && this.pendingPostCompactRestore.get(input.sessionName) === targetStage
               && targetRecord.record.thresholdNoticeReportedAt === undefined) {
@@ -1837,13 +1872,21 @@ export class ClaudeCompactionEnforcer {
     const activeRetry = retry?.attemptId === attemptId ? retry : undefined;
     if (!inFlight && !activeRetry) return;
     if (thresholdPercent === undefined) {
-      if (inFlight) inFlight.superseded = true;
+      if (inFlight) {
+        inFlight.superseded = true;
+        inFlight.replacement = undefined;
+      }
       if (activeRetry) this.pendingThresholdRetry.delete(sessionName);
       return;
     }
-    if (inFlight && thresholdPercent !== inFlight.thresholdPercent) {
-      inFlight.superseded = true;
-      if (activeRetry) this.pendingThresholdRetry.delete(sessionName);
+    if (inFlight) {
+      if (thresholdPercent !== inFlight.thresholdPercent) {
+        inFlight.superseded = true;
+        if (activeRetry) this.pendingThresholdRetry.delete(sessionName);
+      }
+      if (inFlight.replacement && thresholdPercent !== inFlight.replacement.notice.thresholdPercent) {
+        inFlight.replacement = undefined;
+      }
     }
     if (activeRetry && thresholdPercent !== activeRetry.notice.thresholdPercent) {
       this.pendingThresholdRetry.delete(sessionName);
@@ -1894,16 +1937,43 @@ export class ClaudeCompactionEnforcer {
     const retry = this.pendingThresholdRetry.get(input.sessionName);
     const activeRetry = retry?.attemptId === attemptId ? retry : undefined;
     if (!inFlight && !activeRetry) return;
+    let policy: ClaudeCompactionPolicy | null = null;
     try {
-      this.resolvePolicyForSeat(input.sessionName);
+      policy = this.resolvePolicyForSeat(input.sessionName);
     } catch { /* ignore policy read failure here; normal evaluation handles it */ }
     if (input.usedPercentage == null || !Number.isFinite(input.usedPercentage) || typeof input.sampledAt !== "string") return;
     if (input.isObservationCurrent && !input.isObservationCurrent()) return;
     const sampleMs = Date.parse(input.sampledAt);
     if (!Number.isFinite(sampleMs)) return;
-    if (inFlight && input.sessionId === inFlight.conversation && sampleMs > inFlight.sampleMs) {
+    if (inFlight && !record.record.conversationIdentityUnresolved && input.sessionId === inFlight.conversation && sampleMs > inFlight.sampleMs) {
       inFlight.superseded = true;
+      inFlight.sampleMs = sampleMs;
+      inFlight.replacement = undefined;
       if (activeRetry) this.pendingThresholdRetry.delete(input.sessionName);
+      const stage = this.pendingPostCompactRestore.get(input.sessionName);
+      const pendingSinceMs = stage ? this.pendingStageSinceMs(input.sessionName) : null;
+      if (stage && pendingSinceMs !== null && !this.awaitingCompactSignal.has(input.sessionName)
+        && record.record.thresholdNoticeReportedAt === undefined
+        && policy && (policy.enabled || this.isOperatorInitiatedAttempt(input.sessionName, attemptId))
+        && isValidThresholdPercent(policy.thresholdPercent)) {
+        const sequenceBaseline = record.record.compactSignalSeenAt ?? record.record.restoreOwedSince ?? pendingSinceMs;
+        const baseline = stage === "turn_boundary" ? sequenceBaseline : Math.max(sequenceBaseline, pendingSinceMs);
+        if (sampleMs > baseline && input.usedPercentage >= policy.thresholdPercent) {
+          inFlight.replacement = {
+            stage,
+            conversation: inFlight.conversation,
+            notice: {
+              stage,
+              pendingSince: new Date(pendingSinceMs).toISOString(),
+              pendingMs: Math.max(0, this.now() - pendingSinceMs),
+              usedPercentage: input.usedPercentage,
+              thresholdPercent: policy.thresholdPercent,
+              sampledAt: input.sampledAt,
+            },
+            ...(input.isObservationCurrent ? { isObservationCurrent: input.isObservationCurrent } : {}),
+          };
+        }
+      }
     }
     if (activeRetry && input.sessionId === activeRetry.conversation) {
       const retrySampleMs = Date.parse(activeRetry.notice.sampledAt);
