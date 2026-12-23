@@ -1166,6 +1166,16 @@ describe("OPR.0.5.6.1 §8 — the production composition is live (R2 B-1/B-2/B-3
     expect((db.prepare("SELECT state FROM watchdog_jobs WHERE job_id = ?").get(armed.jobId) as { state: string }).state).toBe("terminal");
   });
 
+  it("#5234: a delay too long to be a date throws before any job exists, so the caller posts at once and nothing waits forever", async () => {
+    const row = await repo.create({ sourceSession: "a@r", destinationSession: "alex@external", body: "x", nudge: false });
+    const activeJobs = () => (db.prepare("SELECT COUNT(*) AS n FROM watchdog_jobs WHERE state = 'active'").get() as { n: number }).n;
+    const before = activeJobs();
+    expect(() => armDeliveryDeferral({ jobsRepo: new WatchdogJobsRepository(db), queueRepo: repo, qitemId: row.qitemId, entityId: "alex",
+      minutes: 1e20, notificationKey: `${row.qitemId}:ep1`, permissionAlertDelay: { occupants: ["occupant-1"] } })).toThrow(RangeError);
+    expect(activeJobs(), "no job is left that can never reach its end").toBe(before);
+    expect(repo.listTransitions(row.qitemId).some((t) => t.transitionNote?.startsWith("delivery-deferral-armed"))).toBe(false);
+  });
+
   it("B-3 delivery-seam guard: a deferral-fire payload for an already-receipted episode posts NOTHING (replay/second-decision belt — RED at candidate: it posts)", async () => {
     const mod = await operatorEngineModule();
     expect(mod).not.toBeNull();
@@ -1432,6 +1442,8 @@ describe("#5234 — when a delay counts its prompt answered (the ladder's record
     closureReason: "no-follow-on", transitionNote: RETIRED_NOTE });
   const state = (row: QueueItem, overdueMs = 60_000, occupants = ["occupant-1"]) =>
     permissionAlertDelayState(repo, { qitemId: row.qitemId, jobId: "job-1", occupants, overdueMs }, CONFIRM_MS);
+  const read = (reading: "blocked" | "clear" | "unknown", episode = "occupant-1") =>
+    [{ destination: DELAY_SEAT, state: reading, episode, observedAt: new Date().toISOString(), evidenceRef: "permission hook" }];
 
   it("answered: the ladder read the prompt clear after the delay began and closed the alert", async () => {
     const row = await alertWithDelay();
@@ -1442,7 +1454,9 @@ describe("#5234 — when a delay counts its prompt answered (the ladder's record
     expect(state(row)).toBe("answered");
   });
 
-  it("owed: a clear from before the delay, a clear from anyone but the ladder, or a close with no clear", async () => {
+  /** Three alerts closed after their delay began with no ladder clear since: one the ladder read clear before the delay,
+   *  one only an agent wrote a clear on, and one just closed. */
+  async function closedWithoutTheLaddersClear(): Promise<{ early: QueueItem; byAgent: QueueItem; closedOnly: QueueItem }> {
     const early = await repo.create({ sourceSession: "daemon@kernel", destinationSession: "human@kernel", body: "x", nudge: false,
       summary: "Waiting on the person: a permission prompt", evidenceRef: "permission hook",
       tags: [PROMPT_ALERT_TAG, `prompt-destination:${DELAY_SEAT}`, `prompt-episode:${DELAY_SEAT}|permission-hook:occupant-1|after:start`] });
@@ -1450,16 +1464,53 @@ describe("#5234 — when a delay counts its prompt answered (the ladder's record
     repo.update({ qitemId: early.qitemId, actorSession: "daemon@kernel",
       transitionNote: `delivery-deferral-armed job_id=job-1 fire_at=2026-01-01T00:10:00.000Z notification_key=${early.qitemId}:operator-rung who=alex kind=permission-alert-delay` });
     repo.update({ qitemId: early.qitemId, actorSession: "human@kernel", state: "done", closureReason: "no-follow-on" });
-    expect(state(repo.getById(early.qitemId)!)).toBe("owed");
 
     const byAgent = await alertWithDelay();
     ladder(byAgent.qitemId, CLEARED_NOTE, "lead@demo-rig");
     repo.update({ qitemId: byAgent.qitemId, actorSession: "human@kernel", state: "done", closureReason: "no-follow-on" });
-    expect(state(repo.getById(byAgent.qitemId)!)).toBe("owed");
 
     const closedOnly = await alertWithDelay();
     repo.update({ qitemId: closedOnly.qitemId, actorSession: "human@kernel", state: "done", closureReason: "no-follow-on" });
-    expect(state(repo.getById(closedOnly.qitemId)!)).toBe("owed");
+    return { early: repo.getById(early.qitemId)!, byAgent: repo.getById(byAgent.qitemId)!, closedOnly: repo.getById(closedOnly.qitemId)! };
+  }
+
+  it("owed while the seat doesn't read clear for the delay's occupant: a clear from before the delay, a clear from anyone but the ladder, or a close with no clear", async () => {
+    const { early, byAgent, closedOnly } = await closedWithoutTheLaddersClear();
+    for (const reading of [[], read("blocked"), read("unknown"), read("clear", "occupant-2")]) {
+      live = reading;
+      const seen = JSON.stringify(reading);
+      expect(state(early), seen).toBe("owed");
+      expect(state(byAgent), seen).toBe("owed");
+      expect(state(closedOnly), seen).toBe("owed");
+    }
+  });
+
+  it("confirming while the seat reads clear: an alert an agent closed before the ladder marked it waits for that mark, in the window", async () => {
+    const { early, byAgent, closedOnly } = await closedWithoutTheLaddersClear();
+    live = read("clear");
+    // The ladder marks a closed alert on its next pass when its seat reads clear; only that mark drops the post.
+    expect(state(closedOnly)).toBe("confirming");
+    expect(state(byAgent)).toBe("confirming");
+    expect(state(closedOnly, -60_000)).toBe("owed"); // before the end: not answered yet
+    expect(state(closedOnly, CONFIRM_MS)).toBe("owed"); // the window is over
+    // It marks a closed alert once, so one that already carries its mark gets no other: it posts at the end, as before.
+    expect(state(early)).toBe("owed");
+    const joined = await alertWithDelay();
+    ladder(joined.qitemId, CLEARED_NOTE);
+    ladder(joined.qitemId, NEW_PROMPT_NOTE);
+    repo.update({ qitemId: joined.qitemId, actorSession: "human@kernel", state: "done", closureReason: "no-follow-on" });
+    expect(state(repo.getById(joined.qitemId)!)).toBe("owed");
+    // Another occupant's prompt on the alert is owed whatever this one's seat reads.
+    const other = await alertWithDelay([`prompt-episode:${DELAY_SEAT}|permission-hook:occupant-2|after:start`]);
+    repo.update({ qitemId: other.qitemId, actorSession: "human@kernel", state: "done", closureReason: "no-follow-on" });
+    expect(state(repo.getById(other.qitemId)!)).toBe("owed");
+    // Every closed state counts, as it does for "answered"; an owner's hold (blocked) never does (below).
+    const canceled = await alertWithDelay();
+    repo.update({ qitemId: canceled.qitemId, actorSession: "daemon@kernel", state: "canceled", transitionNote: "withdrawn" });
+    expect(state(repo.getById(canceled.qitemId)!)).toBe("confirming");
+    const doneCanceled = await alertWithDelay();
+    repo.update({ qitemId: doneCanceled.qitemId, actorSession: "human@kernel", state: "done", closureReason: "canceled" });
+    expect(state(repo.getById(doneCanceled.qitemId)!)).toBe("confirming");
   });
 
   it("owed: a new prompt joined after the clear, or the alert carries another occupant's prompt", async () => {
@@ -1479,8 +1530,6 @@ describe("#5234 — when a delay counts its prompt answered (the ladder's record
 
   it("confirming: only past the end, inside the window, on an open alert no owner holds, while the same occupant reads clear", async () => {
     const row = await alertWithDelay();
-    const read = (reading: "blocked" | "clear" | "unknown", episode = "occupant-1") =>
-      [{ destination: DELAY_SEAT, state: reading, episode, observedAt: new Date().toISOString(), evidenceRef: "permission hook" }];
     live = read("clear");
     expect(state(row, 60_000)).toBe("confirming");
     expect(state(row, -60_000)).toBe("owed"); // before the end: not answered yet
@@ -1635,6 +1684,28 @@ describe("#5234 — a person's delay before a permission-prompt alert posts, end
     expect(notesOf(alertId).some((n) => n.startsWith("delivery-deferral-dispatching"))).toBe(false);
     await tick(d);
     expect(await evaluate(d, jobId, due + 2 * 60_000)).toMatchObject({ dropped: true });
+    await settle();
+    expect(slackPosts()).toHaveLength(0);
+  });
+
+  it("answered and closed by an agent just before the end, before the ladder's next pass: nothing posts, and that pass drops it", async () => {
+    const d = delivery({ deliveryClass: "B", availability: "available", permissionAlertDelayMinutes: DELAY_MINUTES });
+    const { alertId, jobId, due } = await raise(d);
+    const carrier = repo.getById(alertId)!.destinationSession;
+    repo.claim({ qitemId: alertId, destinationSession: carrier });
+    seat = { ...seat, state: "clear" };
+    repo.update({ qitemId: alertId, actorSession: carrier, state: "done", closureReason: "no-follow-on", transitionNote: "answered the seat's prompt" });
+    // The delay ends while the ladder hasn't recorded the answer yet: the seat reads clear, so it waits for that record.
+    expect(await evaluate(d, jobId, due + 1_000)).toEqual({ fired: false, permissionAlertDelay: true });
+    expect(notesOf(alertId).some((n) => n.startsWith("delivery-deferral-dispatching"))).toBe(false);
+    await settle();
+    expect(slackPosts()).toHaveLength(0);
+    // The ladder's pass reads the seat clear and marks the closed alert, and the delay drops.
+    await tick(d);
+    expect(notesOf(alertId).filter((n) => n === CLEARED_NOTE)).toHaveLength(1);
+    expect(await evaluate(d, jobId, due + 2 * 60_000)).toEqual({ fired: false, dropped: true, permissionAlertDelay: true });
+    expect(notesOf(alertId).filter((n) => n.startsWith(`delivery-deferral-dropped job_id=${jobId} `) && n.endsWith("reason=prompt-answered"))).toHaveLength(1);
+    expect(delayJobs()[0]!.state).toBe("terminal");
     await settle();
     expect(slackPosts()).toHaveLength(0);
   });

@@ -87,6 +87,8 @@ export function armDeliveryDeferral(input: ArmDeliveryDeferralInput): { jobId: s
       `  occupants: "${delay.occupants.map((o) => encodeURIComponent(o)).join(",")}"`,
     ] : []),
   ].join("\n");
+  // Work out the end before registering, so a delay too long to be a date throws here and leaves no job that can never end.
+  const fireAt = new Date(Date.parse(armedAt) + input.minutes * 60_000).toISOString();
   const job = input.jobsRepo.register({
     policy: DELIVERY_DEFERRAL_POLICY,
     specYaml,
@@ -102,7 +104,7 @@ export function armDeliveryDeferral(input: ArmDeliveryDeferralInput): { jobId: s
     transitionNote: [
       DELIVERY_DEFERRAL_ARMED_PREFIX,
       `job_id=${job.jobId}`,
-      `fire_at=${new Date(Date.parse(armedAt) + input.minutes * 60_000).toISOString()}`,
+      `fire_at=${fireAt}`,
       `notification_key=${key}`,
       `who=${input.entityId}`,
       ...(delay ? [`kind=${PERMISSION_ALERT_DELAY_KIND}`] : []),

@@ -46,10 +46,9 @@ const ALLOWED_BINDING_KEYS = new Set(["kind", "connectorRef", "secretsRef", "rol
 // / whitespace) — it is compared to an inbound sender id and spliced into teaching text.
 export const HANDLE_PATTERN = /^[A-Za-z0-9._-]+$/;
 const ALLOWED_PREFS_KEYS = new Set(["deliveryClass", "away", "availability", "permissionAlertDelayMinutes"]);
-/** The longest delay a person can choose before a permission-prompt alert posts to them (#5234), in minutes. */
-export const PERMISSION_ALERT_DELAY_MAX_MINUTES = 60;
+/** A person's delay before a permission-prompt alert posts to them (#5234): whole minutes, 1 or more. */
 function isPermissionAlertDelay(value: unknown): value is number {
-  return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= PERMISSION_ALERT_DELAY_MAX_MINUTES;
+  return typeof value === "number" && Number.isInteger(value) && value >= 1;
 }
 
 /** Attention subscriptions: where a person's items go besides Steering and the TUI, each a saved filter plus a
@@ -154,7 +153,7 @@ export interface HumanPrefs {
   away?: boolean;
   /** OPR.0.5.6.1 — availability mode (available | focus | away | off). */
   availability?: "available" | "focus" | "away" | "off";
-  /** #5234 — minutes (1 to PERMISSION_ALERT_DELAY_MAX_MINUTES) to wait before OpenRig's automatic alert that a seat is at
+  /** #5234 — whole minutes (1 or more) to wait before OpenRig's automatic alert that a seat is at
    *  a permission prompt posts to this person. Nothing posts if the prompt is answered during the wait. Absent: the alert
    *  posts at once, as before. */
   permissionAlertDelayMinutes?: number;
@@ -283,7 +282,7 @@ export function validateHumanFragment(raw: unknown): ValidateResult {
     return { ok: false, error: `prefs.away=true conflicts with prefs.availability "${String(prefs.availability)}" — set availability alone (away is the legacy spelling)` };
   }
   if (prefs.permissionAlertDelayMinutes !== undefined && !isPermissionAlertDelay(prefs.permissionAlertDelayMinutes)) {
-    return { ok: false, error: `prefs.permissionAlertDelayMinutes must be a whole number of minutes from 1 to ${PERMISSION_ALERT_DELAY_MAX_MINUTES} when present (got ${JSON.stringify(prefs.permissionAlertDelayMinutes)})` };
+    return { ok: false, error: `prefs.permissionAlertDelayMinutes must be a whole number of minutes, 1 or more, when present (got ${JSON.stringify(prefs.permissionAlertDelayMinutes)})` };
   }
   const validatedPrefs: HumanPrefs = { deliveryClass: prefs.deliveryClass as HumanPrefs["deliveryClass"] };
   if (prefs.away !== undefined) validatedPrefs.away = prefs.away;
@@ -742,7 +741,7 @@ export function showHuman(entityId: string, home: string = getOpenRigHome()): Sh
 }
 
 const SETTABLE_FIELDS_TEACHING =
-  "settable fields: display-name, delivery-class, away, availability (available|focus|away|off, or unset), slack-subscription (every-ask|urgent-only, or unset for every-ask), permission-alert-delay (1-60 minutes, or unset to post at once), binding.<n> (binding.<n> takes a full kind:connectorRef:secretsRef:role[:handle=<id>] spec, or unset to remove that binding)";
+  "settable fields: display-name, delivery-class, away, availability (available|focus|away|off, or unset), slack-subscription (every-ask|urgent-only, or unset for every-ask), permission-alert-delay (whole minutes, 1 or more, or unset to post at once), binding.<n> (binding.<n> takes a full kind:connectorRef:secretsRef:role[:handle=<id>] spec, or unset to remove that binding)";
 
 function formatRemainingBindingSlot(b: RemainingHumanBindingSummary): string {
   return `${b.slot}: ${b.kind}:${b.connectorRef} role=${b.role}${b.handle ? ` handle=${b.handle}` : " [outbound-only]"}`;
@@ -870,10 +869,10 @@ export function setHumanField(
     else delete raw.subscriptions;
   } else if (field === "permission-alert-delay") {
     // #5234: minutes to wait before a permission-prompt alert posts. `unset` removes it, so the alert posts at once; the
-    // add-time validator checks the range.
+    // add-time validator refuses 0.
     if (value === "unset") delete rawPrefs.permissionAlertDelayMinutes;
     else if (/^\d+$/.test(value)) rawPrefs.permissionAlertDelayMinutes = Number(value);
-    else return { ok: false, error: `permission-alert-delay must be a whole number of minutes from 1 to ${PERMISSION_ALERT_DELAY_MAX_MINUTES}, or unset (got "${value}")` };
+    else return { ok: false, error: `permission-alert-delay must be a whole number of minutes, 1 or more, or unset (got "${value}")` };
     raw.prefs = rawPrefs;
   } else if (field.startsWith("binding.")) {
     const idxRaw = field.slice("binding.".length);

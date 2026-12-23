@@ -214,18 +214,23 @@ focus or away it posts without a mention unless their delivery class is A, and o
 
 That permission-prompt alert posts at once by default. A person whose team usually answers these prompts quickly can
 choose a short wait before it reaches them: `rig gateway human set <id> permission-alert-delay 10` waits 10 minutes
-(1 to 60), and `unset` goes back to posting at once. The wait changes only the post to that person. The alert still
-reaches the team's agents at once, and nothing is approved, denied or closed for anyone.
+(any whole number of minutes, 1 or more), and `unset` goes back to posting at once. The wait changes only the post to
+that person. The alert still reaches the team's agents at once, and nothing is approved, denied or closed for anyone.
 
 - **Answered during the wait:** nothing is posted, and the alert's row records `delivery-deferral-dropped`.
 - **Still waiting when the wait ends, or OpenRig can't tell:** the alert posts then, once, as loud as the person's
   settings make it. An answer counts only for the prompts the alert carries: if a new prompt joins it after the answer,
   or another agent takes over the seat with a prompt of its own, the alert posts when the wait ends.
+- **A prompt no agent on the team can answer still waits the whole delay.** OpenRig doesn't end the wait early when
+  only a person can approve the prompt, so the person hears of it only when the wait ends. Choose a wait you'd accept
+  for those prompts too.
 - **The wait's end is fixed** when the alert would first have posted. Claiming the alert, waking its seat or anything
   else that happens to the alert doesn't restart it, and a daemon restart doesn't change it.
-- **Confirming an answer:** OpenRig closes a permission-prompt alert on its wake-retry cycle
-  (`queue.wake_retry_interval_seconds`, 5 minutes by default). If the seat reads answered when the wait ends but the
-  alert isn't closed yet, OpenRig waits up to one more cycle for that, then posts if it's still not closed.
+- **Confirming an answer:** OpenRig records that a seat's prompt was answered on its wake-retry cycle
+  (`queue.wake_retry_interval_seconds`, 5 minutes by default), and closes the alert then if an agent hasn't already.
+  If the seat reads answered when the wait ends but OpenRig hasn't recorded it yet, OpenRig waits up to one more cycle
+  for that record, then posts if it's still not there. That holds whether the alert is still open or an agent has
+  already closed it. If someone is holding the alert as blocked when the wait ends, it posts then.
 - **A post that can't be sent:** each try is recorded on the alert's row (`delivery-deferral-dispatching ... attempt=N`,
   and `delivery-deferral-attempt-failed ... attempt=N` for a failed one). Until OpenRig records the post, a try is
   repeated no more often than every 5 minutes, or the wait if that's longer, and a repeat never posts twice. A try

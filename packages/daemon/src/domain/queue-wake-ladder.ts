@@ -1481,9 +1481,10 @@ export function permissionPromptOccupants(tags: readonly unknown[] | null | unde
  *  alert after the delay began, and the seat as it reads now:
  *  - "answered": the ladder read the seat's prompt clear (its clear marker or its retirement), no new prompt joined the
  *    alert after that, the alert is closed, and every prompt it carries is one of the occupants the delay began for.
- *  - "confirming": the delay has ended, the alert is still open and not held by an owner, and the seat reads clear now for
- *    one of those occupants. The ladder closes the alert at its next pass, so the deferral waits for that, for at most
- *    `confirmMs` past the end.
+ *  - "confirming": the delay has ended, the seat reads clear now for one of those occupants, and the ladder's next pass
+ *    can still record it: the alert is open and no owner holds it (the ladder retires it), or it's closed and carries no
+ *    clear marker yet (an agent answered the prompt and closed the alert first; the ladder marks a closed alert once, so
+ *    one that has a marker gets no other). The deferral waits for that record, for at most `confirmMs` past the end.
  *  - "owed": anything else, including a different occupant, a prompt still waiting, and a row or seat that can't be read.
  *    Once the delay ends, the post goes out.
  *  Claims, wakes and other notes on the alert change none of this, and nothing here moves the delay's end. */
@@ -1507,8 +1508,10 @@ export function permissionAlertDelayState(
         || (t.actorSession === row.sourceSession && note === PROMPT_RETIRED_NOTE)) cleared = true;
       else if (t.actorSession === LADDER_ACTOR && note.startsWith(PROMPT_NEW_NOTE)) cleared = false;
     }
-    if (cleared && !["pending", "in-progress", "blocked"].includes(row.state)) return "answered";
-    if (check.overdueMs < 0 || check.overdueMs >= confirmMs || (row.state !== "pending" && row.state !== "in-progress")) return "owed";
+    const closed = !["pending", "in-progress", "blocked"].includes(row.state);
+    if (cleared && closed) return "answered";
+    if (check.overdueMs < 0 || check.overdueMs >= confirmMs || row.state === "blocked"
+      || (closed && transitions.some(t => t.actorSession === LADDER_ACTOR && t.transitionNote === PROMPT_CLEARED_NOTE))) return "owed";
     const dest = promptAlertDestination(row.tags);
     if (!dest) return "owed";
     const current = queueRepo.readPermissionPrompts(dest).find(o => o.destination === dest);
