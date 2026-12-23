@@ -181,3 +181,15 @@ test("a denied request reads Denied in the drawer, never Done", () => {
     stepOf({ seq: 2, type: "queue.updated", qitemId: "d", createdAt: "2026-01-01 11:05:00", fromState: "pending", toState: "denied", actorSession: "maker@ops" })].filter(Boolean)).requests.get("d");
   assert.equal(done.st, "done"); assert.match(stateWords(done, NOW).text, /^Denied/, "Core's denied close, through the log");
 });
+
+test("the feed's window is real lines: a claim followed by 250 notes (title steps, which draw nothing) still shows the claim", async () => {
+  const at = (m) => new Date(Date.parse("2026-01-01T11:00:00Z") + m * 1000).toISOString().replace("T", " ").replace(/\.\d{3}Z$/, "");
+  const page = [{ seq: 1, type: "queue.created", qitemId: "q9", createdAt: at(0), sourceSession: "lead@ops", destinationSession: "maker@ops", summary: "Busy one" },
+    { seq: 2, type: "queue.claimed", qitemId: "q9", createdAt: at(1), destinationSession: "maker@ops" },
+    ...Array.from({ length: 250 }, (_, i) => ({ seq: 3 + i, type: "queue.updated", qitemId: "q9", createdAt: at(2 + i), fromState: "in-progress", toState: "in-progress", actorSession: "maker@ops", summary: "Busy one" }))];
+  const el = fakeEl({}), ac = new AbortController();
+  const api = async (p) => (p === "/api/live/open" ? { events: [] } : p.startsWith("/api/live/page") ? { events: page, next: 252, more: false } : null);
+  await liveMain(el, { api, href: (t) => JSON.stringify(t) }, ac.signal, { win: {}, now: () => NOW });
+  const h = text(el.innerHTML); ac.abort();
+  assert.match(h, /maker claimed/, "the claim is still in the feed's 200 lines");
+});

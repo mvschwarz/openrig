@@ -170,7 +170,9 @@ export async function liveMain(el, ctx, signal, { win = globalThis, now = () => 
   }
 
   function feedTpl(t, reqs) {
-    const recent = steps.slice(-200), nm = feedNames(recent.map((s) => [s, reqs.get(s.id)]));
+    // The window is the last 200 lines a person can read: title steps draw nothing (a note's quiet one is kept in the log for the order),
+    // so they never take a line's place.
+    const recent = steps.filter((s) => s.k !== "title").slice(-200), nm = feedNames(recent.map((s) => [s, reqs.get(s.id)]));
     let prev = recent[0]?.t ?? t, saidCut = false;
     return html`<div class="lv-feed" tabindex="0" aria-label="Feed">${recent.map((s) => {
       const line = sentence(s, reqs.get(s.id), false, nm); if (!line) return nothing;
