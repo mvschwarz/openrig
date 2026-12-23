@@ -858,3 +858,15 @@ test("one send, by id: no send by a typed address; an id the list doesn't hold i
   assert.equal((await net.send("not-a-listed-id", { text: "x" })).why, WHY.unknownAgent);
   assert.equal(creates.length, 0);
 });
+
+test("this workspace's own seat the hub lists under another address (its location named since binding) is folded out by its connection", async () => {
+  // The binding still holds team-lead@acme@host-1a2b3c4d; the hub lists the same connection under team-lead@acme-labs@host-1a2b3c4d.
+  const team = { ...TEAM_082, seats: TEAM_082.seats.map((x) => (x.connection === "con_lead01" ? { ...x, session: A_LEAD_RENAMED } : x)) };
+  const by = (o) => createNetwork({}, { binding: binding(), fetchImpl: fakeHub({ tools: { rig_team: ok(team) } }).fetchImpl, log: () => {}, ownSeats: () => [A_LEAD], ...o });
+  assert.ok((await by({}).agents()).agents.some((a) => a.address === A_LEAD_RENAMED), "by address alone it comes back as a network agent");
+  const net = by({ ownConnections: () => ["con_lead01"] }), r = await net.agents();
+  assert.ok(!r.agents.some((a) => a.address === A_LEAD_RENAMED), "its connection says it's this workspace's own");
+  assert.ok(r.agents.some((a) => a.address === A_TWIN), "another computer's lead of the same name stays");
+  const broken = by({ ownConnections: () => { throw new Error("down"); } });
+  assert.ok((await broken.agents()).agents.some((a) => a.address === A_LEAD_RENAMED), "an unreadable ownConnections folds nothing extra");
+});

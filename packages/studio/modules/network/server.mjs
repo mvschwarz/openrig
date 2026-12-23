@@ -167,6 +167,15 @@ export default function createNetwork(cfg, deps = {}) {
     let v; try { v = typeof deps.ownSeats === "function" ? deps.ownSeats() : deps.ownSeats; } catch { v = null; }
     return new Set((Array.isArray(v) ? v : []).filter(onThisNetwork));
   };
+  // The same bindings' connections (the host's ownConnections: Core's connectionId, what a binding's work is matched by). The hub may list
+  // this workspace's seat under an address the binding doesn't hold (its location named since, an older address form): its connection
+  // still says it's this workspace's own, so it's never listed twice.
+  const ownConnections = () => {
+    let v; try { v = typeof deps.ownConnections === "function" ? deps.ownConnections() : deps.ownConnections; } catch { v = null; }
+    return new Set((Array.isArray(v) ? v : []).map((x) => memberConnection(x)).filter(Boolean));
+  };
+  /** A listed member is this workspace's own: by its address, or by its connection. */
+  const ownMember = (own, conns, session, connection) => own.has(session) || (!!memberConnection(connection) && conns.has(memberConnection(connection)));
   // A member's opaque id: from its connection when the hub gives one, so the same agent keeps its id (and its conversation) across a
   // rename; from its address otherwise. Its address is what the page shows (`address`).
   const memberId = (key, s) => {
@@ -263,15 +272,15 @@ export default function createNetwork(cfg, deps = {}) {
       if (!key || !publishedAt || Date.now() - publishedAt >= 60_000 || crypto.createHash("sha256").update(key).digest("hex") !== publishedKey)
         return { known: false, ids: [], why: "Network agent relationships couldn't be read right now." };
       const wanted = new Set((Array.isArray(addresses) ? addresses : []).filter(onThisNetwork));
-      const own = ownSeats();
-      return { known: true, ids: [...published].filter(([, m]) => wanted.has(m.session) && m.session !== b.seat && !own.has(m.session)).map(([id]) => id) };
+      const own = ownSeats(), conns = ownConnections();
+      return { known: true, ids: [...published].filter(([, m]) => wanted.has(m.session) && m.session !== b.seat && !ownMember(own, conns, m.session, m.connection)).map(([id]) => id) };
     },
     // The current id of the agent holding a connection a Core row records (network-requester-connection / network-peer-connection), from
     // the last network read, or null: that agent wherever its address is now, never whoever holds the row's address since.
     idFor(connection) {
       const c = memberConnection(connection), key = c && !bad ? keyOf() : null;
       if (!key || !publishedAt || Date.now() - publishedAt >= 60_000 || crypto.createHash("sha256").update(key).digest("hex") !== publishedKey) return null;
-      const own = ownSeats(), hit = [...published].find(([, m]) => m.connection === c && m.session !== b.seat && !own.has(m.session));
+      const own = ownSeats(), conns = ownConnections(), hit = [...published].find(([, m]) => m.connection === c && m.session !== b.seat && !ownMember(own, conns, m.session, m.connection));
       return hit ? hit[0] : null;
     },
     // The address of the agent holding a connection a Core row records, from the last network read, or null: where that agent is now,
@@ -279,7 +288,7 @@ export default function createNetwork(cfg, deps = {}) {
     addressFor(connection) {
       const c = memberConnection(connection), key = c && !bad ? keyOf() : null;
       if (!key || !publishedAt || Date.now() - publishedAt >= 60_000 || crypto.createHash("sha256").update(key).digest("hex") !== publishedKey) return null;
-      const own = ownSeats(), hit = [...published].find(([, m]) => m.connection === c && m.session !== b.seat && !own.has(m.session));
+      const own = ownSeats(), conns = ownConnections(), hit = [...published].find(([, m]) => m.connection === c && m.session !== b.seat && !ownMember(own, conns, m.session, m.connection));
       return hit ? hit[1].session : null;
     },
     // The listed name for a hub seat a Core row names ('From <seat> via network hub: ...'), from the last network read, or null. The page
@@ -300,7 +309,7 @@ export default function createNetwork(cfg, deps = {}) {
       const key = keyOf(); if (!key) return { agents: [], why: WHY.setup };
       const t = await team(key, Date.now() + budgetMs); if (t.why) return { agents: [], why: t.why };
       const list = membersOf(t.team);
-      const next = new Map(), agents = [], own = ownSeats();
+      const next = new Map(), agents = [], own = ownSeats(), conns = ownConnections();
       // ownNames (About 'On a network: <network>, as <listed name>'): each folded own seat's listed name, the
       // same text an agent's name would be. Names only, keyed by the hubSeats the host passed in, so nothing new reaches it. Its own pass
       // over the whole roster, so the AGENTS_MAX cut below never drops one.
@@ -312,13 +321,13 @@ export default function createNetwork(cfg, deps = {}) {
       names = listedNames; namesKey = crypto.createHash("sha256").update(key).digest("hex"); remember(key, list);
       for (const s of list) {
         const session = onThisNetwork(s?.session) ? s.session : null;
-        if (session && own.has(session) && !Object.hasOwn(ownNames, session)) ownNames[session] = text(s.label, 200) || fallbackName(session);
+        if (session && ownMember(own, conns, session, s.connection) && !Object.hasOwn(ownNames, session)) ownNames[session] = text(s.label, 200) || fallbackName(session);
       }
       for (const s of list) {
         const session = onThisNetwork(s?.session) ? s.session : null;
         if (!session) continue;
         if (session === b.seat) continue;   // this participant's own seat
-        if (own.has(session)) continue;   // this workspace's own agent (its lead's binding): Studio shows it as local
+        if (ownMember(own, conns, session, s.connection)) continue;   // this workspace's own agent (its binding, by address or connection): Studio shows it as local
         if (s.caveat === STUDIO_CAVEAT) continue;   // another person's Studio: not an agent
         if (agents.length >= AGENTS_MAX) return finish(true);
         const id = memberId(key, s); next.set(id, { session, connection: memberConnection(s.connection) });
@@ -433,7 +442,7 @@ export default function createNetwork(cfg, deps = {}) {
       // agent's connection, which is what it's matched by (its recipient by connection, below).
       const mine = rows.slice(0, REQUESTS_MAX).filter((q) => q?.sourceSession === b.seat && typeof q.qitemId === "string" && !hubNotice(q)
         && (onThisNetwork(q.destinationSession) || (!!memberConnection(q.destinationConnection) && typeof q.destinationSession === "string" && q.destinationSession.includes("@")))
-        && q.destinationSession !== b.seat && !own.has(q.destinationSession)
+        && q.destinationSession !== b.seat && !ownMember(own, ownConnections(), q.destinationSession, q.destinationConnection)
         && !(memberConnection(q.destinationConnection) ? studioConnections.has(q.destinationConnection) : studios.has(q.destinationSession)))
         .sort((a, c) => (Date.parse(c.tsCreated) || 0) - (Date.parse(a.tsCreated) || 0));
       // The 12 newest sent rows get a summary from the same bounded detail read requests() uses (one
@@ -534,6 +543,6 @@ export default function createNetwork(cfg, deps = {}) {
       seats = next; seatsAt = Date.now();
     }
     const m = seats.get(id);
-    return m && m.session !== b.seat && !ownSeats().has(m.session) ? { session: m.session, connection: m.connection } : { why: WHY.unknownAgent };
+    return m && m.session !== b.seat && !ownMember(ownSeats(), ownConnections(), m.session, m.connection) ? { session: m.session, connection: m.connection } : { why: WHY.unknownAgent };
   }
 }

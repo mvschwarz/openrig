@@ -714,6 +714,15 @@ export function aboutOf(node, { logicalId = null, networkAlias = null, network =
 // This workspace's own agents as the network lists them (listed once, as local agents): the hub seat of each of the box's
 // network bindings (Core GET /api/network/bindings) whose localSession is one of THIS workspace's seats. An explicit binding only, never a
 // name. The network module leaves these out (createNetwork deps.ownSeats), so the fold happens inside the module.
+/** The same bindings' hub connections (Core's connectionId, what a binding's work is matched by): a seat the hub lists under an address the
+ *  binding doesn't hold (its location named since, an older address form) is still this workspace's own (the network module's ownConnections).
+ *  @param {any} bindings @param {string[]} ownSessions */
+export function ownHubConnections(bindings, ownSessions) {
+  const list = Array.isArray(bindings) ? bindings : bindings?.bindings;
+  if (!Array.isArray(list)) return [];
+  const own = new Set(ownSessions);
+  return list.filter((b) => b && own.has(b.localSession) && typeof b.connectionId === "string" && b.connectionId).map((b) => b.connectionId.slice(0, 200));
+}
 export function ownHubSeats(bindings, ownSessions) {
   const list = Array.isArray(bindings) ? bindings : bindings?.bindings;
   if (!Array.isArray(list)) return [];
@@ -1121,10 +1130,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   };
   // The hub seats of this workspace's own agents, refreshed before each network read (refreshOwnSeats below); the module calls ownSeats per
   // read. An unreadable bindings list leaves it empty: nothing folded, the list stays whole rather than guessed.
-  let ownSeatsCache = [];
+  let ownSeatsCache = [], ownConnectionsCache = [];
   let net = network ?? null;
   if (network === undefined && cfg.network) {
-    try { net = (await import(pathToFileURL(path.resolve(HERE, "..", cfg.network.module)).href)).default(cfg, { binding: cfg.network.binding, ownSeats: () => ownSeatsCache }); }
+    try { net = (await import(pathToFileURL(path.resolve(HERE, "..", cfg.network.module)).href)).default(cfg, { binding: cfg.network.binding, ownSeats: () => ownSeatsCache, ownConnections: () => ownConnectionsCache }); }
     catch (e) { console.error(`studio-ui: the network module couldn't load (${e.message})`); net = null; }
   }
   // No network key: the network through Core's OWN binding (modules/network/core.mjs).
@@ -1142,7 +1151,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     // Core's /peers (the hub roster) gets its own bound, 8 s: Core holds it to its own 30 s deadline with no cache, a healthy hub answers in
     // 4-5 s, and a hanging one should cost a Studio with no roster yet one short wait.
     const coreGet = (p) => (p === "/api/network/bindings" && lastBindings && now() - lastBindings.at < 5000 ? Promise.resolve(lastBindings.r) : daemon(p, /\/peers$/.test(p) ? PEERS_MS : undefined));
-    net = createCoreNetwork(cfg, { get: coreGet, post: (p, b) => daemonPost(p, b), lead: cfg.lead ?? null, ownSeats: () => ownSeatsCache,
+    net = createCoreNetwork(cfg, { get: coreGet, post: (p, b) => daemonPost(p, b), lead: cfg.lead ?? null, ownSeats: () => ownSeatsCache, ownConnections: () => ownConnectionsCache,
       secret: cfg.bearer ? createHash("sha256").update(`openrig studio network ids v1\n${cfg.bearer}`).digest() : networkIdSeed(cfg.dataDir) });
     coreNet = true;
   }
@@ -1644,6 +1653,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const refreshOwnSeats = async (viewer) => {
     const [b, r] = await Promise.all([daemon("/api/network/bindings"), roster(viewer)]);
     ownSeatsCache = b.status === 200 ? ownHubSeats(b.body, r.agents.map((a) => a.id)) : [];
+    ownConnectionsCache = b.status === 200 ? ownHubConnections(b.body, r.agents.map((a) => a.id)) : [];
   };
   // Core's nodes for the agents' rigs: GET /api/ps lists the rigs (or, tolerated, nodes or rigs carrying nodes); each wanted rig's nodes come
   // from GET /api/rigs/<rigId>/nodes. A failed list or wanted rig read is unqualified, so the last good enrichment stays available.
@@ -1993,7 +2003,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const [bound, nodes, current] = await Promise.all([boundP, rigs.length ? nodesLast(JSON.stringify(rigs), () => localNodes(new Set(rigs))) : null, signin !== undefined ? signin : signinCurrent(cfg, { fetchImpl })]);
         const b = bound ?? { status: 0, body: null };
         const seats = await leadHubSeats(b);
-        if (b.status === 200) ownSeatsCache = ownHubSeats(b.body, r.agents.map((a) => a.id));
+        if (b.status === 200) { ownSeatsCache = ownHubSeats(b.body, r.agents.map((a) => a.id)); ownConnectionsCache = ownHubConnections(b.body, r.agents.map((a) => a.id)); }
         const leadNet = refreshLeadNetwork(seats);
         const bySession = new Map(); for (const n of nodes ?? []) for (const k of [n.canonicalSessionName, n.sessionName]) if (typeof k === "string" && k && !bySession.has(k)) bySession.set(k, n);
         await memberLabels(r.agents.map((a) => a.id).filter((id) => { const n = bySession.get(id); return !n || !Object.prototype.hasOwnProperty.call(n, "label"); }));

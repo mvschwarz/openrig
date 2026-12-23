@@ -6,7 +6,7 @@ import http from "node:http";
 import fs from "node:fs";
 import { createHost } from "../server/host.mjs";
 import { tabsFor, NET_TABS, localAboutRows, networkAboutRows, sentStatus, workState, threadItem as threadItemTpl, splitRosterName, netName, netWhose, clipTitle, netWorkTitle as netWorkTitleTpl, raceTimeout, aboutOf, aboutBar as aboutBarTpl, netHeaderLine } from "../web/places/agents/index.mjs";
-import { ownHubSeats, leadNetworkOf } from "../server/host.mjs";
+import { ownHubSeats, ownHubConnections, leadNetworkOf } from "../server/host.mjs";
 // The Agents place draws through lit-html, so these return templates; the checks read them as the HTML lit-html draws
 // (test/browser/agents.mjs checks that reading against a real render). What needs a page (main(), the Network group) is checked there.
 import { toHtml } from "./browser/tpl-string.mjs";
@@ -175,9 +175,14 @@ test("own agents are folded INSIDE the network module by their explicit bindings
   assert.deepEqual(ownHubSeats(B, ["lead@team", "dev-qa@team"]), ["lead@team@host-abc"]);
   assert.deepEqual(ownHubSeats({ bindings: B }, ["lead@team"]), ["lead@team@host-abc"], "the wrapped shape too");
   for (const bad of [null, {}, "x", { bindings: "x" }]) assert.deepEqual(ownHubSeats(bad, ["lead@team"]), [], String(bad));
+  // And their connections (Core's connectionId, what a binding's work is matched by): an address the binding doesn't hold is still its own.
+  const C = [{ localSession: "lead@team", hubSeat: "lead@team@host-abc", connectionId: "con_lead" }, { localSession: "someone@else", connectionId: "con_else" }, { localSession: "dev-qa@team", connectionId: null }];
+  assert.deepEqual(ownHubConnections(C, ["lead@team", "dev-qa@team"]), ["con_lead"]);
+  assert.deepEqual(ownHubConnections({ bindings: C }, ["lead@team"]), ["con_lead"]);
+  for (const bad of [null, {}, "x"]) assert.deepEqual(ownHubConnections(bad, ["lead@team"]), [], String(bad));
   // The host hands the module its function, and no longer filters by any session itself (the module never sends one to the host).
   const host = fs.readFileSync(new URL("../server/host.mjs", import.meta.url), "utf8");
-  assert.match(host, /default\(cfg, \{ binding: cfg\.network\.binding, ownSeats: \(\) => ownSeatsCache \}\)/);
+  assert.match(host, /default\(cfg, \{ binding: cfg\.network\.binding, ownSeats: \(\) => ownSeatsCache, ownConnections: \(\) => ownConnectionsCache \}\)/);
   assert.doesNotMatch(host, /a\.session/);
   const l = await (await serve(t, { fetchImpl: daemon({ "/api/network/bindings": [200, [{ id: "b1", localSession: "lead@team", hubSeat: "lead@team@host-abc" }]] }).fetchImpl, network }))("/api/studio/network");
   assert.deepEqual(l.agents.map((a) => a.id), ["leadnet", "samenam", "sam1", "sam2"], "an injected module's list is passed through whole: the fold is the module's");

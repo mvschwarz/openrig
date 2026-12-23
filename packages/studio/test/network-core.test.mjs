@@ -56,6 +56,20 @@ function fakeCore({ bindings = [binding()], team = TEAM, rows = [], post = null,
   return { state, calls, deps: { get, post: postFn, lead: LEAD_LOCAL, ownSeats: () => [LEAD_HUB], secret: Buffer.alloc(32, 7), log: () => {} } };
 }
 
+test("this machine's own seat listed under another address (its location named after binding) is still its own, by its connection, and listed once", async () => {
+  // The binding holds the address it was bound with; the hub lists the same connection under the newer one (pod-seat@rig@<named location>).
+  const MOVED = `${LEAD_LOCAL}@north-box`;
+  const team = { ...TEAM, seats: [entry(MOVED, "workshop-lead", { connection: "con_lead" }), entry(ANSWERER, "qa-answerer", { connection: "con_answerer" })] };
+  const c = fakeCore({ team });
+  const before = await createCoreNetwork({}, c.deps).agents();
+  assert.deepEqual(before.agents.map((a) => a.address), [MOVED, ANSWERER], "by address alone, the machine's own seat comes back as a network agent (the twice-listed agents)");
+  const n = createCoreNetwork({}, { ...c.deps, ownConnections: () => ["con_lead"] }), r = await n.agents();
+  assert.deepEqual(r.agents.map((a) => a.address), [ANSWERER], "its connection says it's this machine's own: listed once, as a local agent");
+  assert.equal(n.matchSeats([MOVED, ANSWERER]).ids.length, 1, "never placed under another machine either");
+  assert.equal(n.addressFor("con_lead"), null); assert.equal(n.idFor("con_lead"), null);
+  assert.equal(n.addressFor("con_answerer"), ANSWERER, "another agent's connection still names it");
+});
+
 test("agents: the network's agents through the lead's binding; own seat and people's Studios left out; the network's id and the agent a send comes from", async () => {
   const c = fakeCore(), n = createCoreNetwork({}, c.deps);
   const r = await n.agents();
