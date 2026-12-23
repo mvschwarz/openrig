@@ -148,7 +148,9 @@ export function agentTpl(m, address, ctx) {
     return html`<li class=${s.cls} data-ls-req=${r.id}><b class="ls-t" title=${titleOf(r)}>${titleOf(r)}</b><span class="sub">${name(r.from)} ${LS_WORDS.asked} · ${where}</span><span class="ls-s">${r.st === "done" ? `${clock(endOf(r) ?? m.now)} · ` : ""}${s.text}</span></li>`; };
   const list = (/** @type {string} */ head, /** @type {any[]} */ rs, cls = "") => (rs.length ? html`<h3 class="lab">${head}</h3><ol class=${`ls-chain${cls}`}>${repeat(rs, (r) => r.id, entry)}</ol>` : nothing);
   const read = readStateOf(m.read), note = LS_WORDS.readNote[read] ?? "", any = x.has.length || x.waiting.length;
-  return html`<div class="ls"><p class="ls-now">${any ? LS_WORDS.doing(x.has.length, x.waiting.length) : LS_WORDS.agentNone[read] ?? LS_WORDS.free}<span class="sub">${LS_WORDS.since(x.done.length, clock(m.from), x.hold)}</span></p>${any && note ? html`<p class="sub" role="status" data-ls-note>${note}</p>` : nothing}
+  // Work on hold is known work too: its agent is free right now, whatever else the read missed, so the partial-read "none" line never
+  // stands beside "1 on hold" (the note says what may be missing).
+  return html`<div class="ls"><p class="ls-now">${any ? LS_WORDS.doing(x.has.length, x.waiting.length) : x.hold ? LS_WORDS.free : LS_WORDS.agentNone[read] ?? LS_WORDS.free}<span class="sub">${LS_WORDS.since(x.done.length, clock(m.from), x.hold)}</span></p>${(any || x.hold) && note ? html`<p class="sub" role="status" data-ls-note>${note}</p>` : nothing}
     ${x.busy.length ? html`<div class="ls-when" role="img" aria-label=${LS_WORDS.busy}>${x.busy.slice(0, 200).map(([a, b]) => html`<i style=${`left:${at(a).toFixed(2)}%;width:${Math.max(0.6, at(b) - at(a)).toFixed(2)}%`}></i>`)}</div>
       <p class="sub ls-ends"><span>${clock(m.from)}</span><span>${clock(m.now)}</span></p>` : nothing}
     ${list(LS_WORDS.now, x.has)}${list(LS_WORDS.waiting, x.waiting)}

@@ -141,15 +141,19 @@ export function sayTpl({ requests, now, scope = null, live, r, ctx, stuck: judge
 /** A mission whose records couldn't be read (Work's read: { id, ok: false, why }) has no slices to place its requests in: its open
  *  requests, whichever slice they name, by its folder name and any recorded id Work could still read (recordedIds).
  *  @param {Map<string, any>} requests @param {any} m @param {string} [project] */
-export function unreadPiecesOf(requests, m, project = "") {
-  const ms = new Set([m?.id, m?.recordedId, ...(Array.isArray(m?.recordedIds) ? m.recordedIds : [])].filter(Boolean).map(String));
+export function unreadPiecesOf(requests, m, project = "", readable = []) {
+  const own = new Set(readable.map(String));   // a readable mission's own id is never an unread one's (it keeps its requests)
+  const ms = new Set([m?.id, m?.recordedId, ...(Array.isArray(m?.recordedIds) ? m.recordedIds : [])].filter(Boolean).map(String).filter((x) => !own.has(x)));
   return [...requests.values()].filter((q) => q.st !== "done" && inProject(q, project) && inMissions(q, ms)).sort((a, b) => a.asked - b.asked);
 }
 /** The requests a project's views place: all but those whose every mission couldn't be read. Those are shown with their mission instead
- *  (unreadPiecesOf), so they never read as "Not in a mission or service". @param {Map<string, any>} requests @param {any[]} unread */
-export function placedOf(requests, unread) {
+ *  (unreadPiecesOf), so they never read as "Not in a mission or service". An id a readable mission has (readable: their id and recorded
+ *  id) stays that mission's, even when an unreadable one records it too (a copied folder with an edited manifest id).
+ *  @param {Map<string, any>} requests @param {any[]} unread @param {string[]} [readable] */
+export function placedOf(requests, unread, readable = []) {
   if (!unread.length) return requests;
-  const names = new Set(unread.flatMap((m) => [m.id, m.recordedId, ...(Array.isArray(m.recordedIds) ? m.recordedIds : [])].filter(Boolean).map(String)));
+  const own = new Set(readable.map(String));
+  const names = new Set(unread.flatMap((m) => [m.id, m.recordedId, ...(Array.isArray(m.recordedIds) ? m.recordedIds : [])].filter(Boolean).map(String)).filter((x) => !own.has(x)));
   return new Map([...requests].filter(([, q]) => { const ms = missionsOf(q); return !ms.length || ms.some((x) => !names.has(x)); }));
 }
 /** The requests on a slice (or a mission's, slice null: those in no slice), oldest first. @param {Map<string, any>} requests @param {{ mission: string[], slice?: string[] | null, project?: string }} at */

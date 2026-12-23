@@ -71,6 +71,8 @@ const STATE_STEPS = new Set(["ask", "need", "claim", "back", "pass", "done", "an
 /** One step as a feed sentence. */
 /** A request's title in quotes, or "an untitled request" (the readings in the drawer say "Untitled request"). @param {any} r */
 const titled = (r) => (String(r?.title ?? "").trim() ? `“${String(r.title).trim()}”` : "an untitled request");
+/** The step kinds sentence() draws a line for; the others (activity, hold, unhold, gate, route, reopen, title) draw nothing. */
+export const DRAWN = new Set(["ask", "need", "claim", "back", "pass", "answer", "file", "done", "message"]);
 /** @param {any} s @param {any} r @param {boolean} [named] the request's title is already written beside it: say "it" */
 export function sentence(s, r, named = false, nm = nameOf) {
   const t = named ? "it" : titled(r), A = (a) => html`<b>${nm(a)}</b>`;
@@ -170,9 +172,9 @@ export async function liveMain(el, ctx, signal, { win = globalThis, now = () => 
   }
 
   function feedTpl(t, reqs) {
-    // The window is the last 200 lines a person can read: title steps draw nothing (a note's quiet one is kept in the log for the order),
-    // so they never take a line's place.
-    const recent = steps.filter((s) => s.k !== "title").slice(-200), nm = feedNames(recent.map((s) => [s, reqs.get(s.id)]));
+    // The window is the last 200 lines a person can read: only the kinds sentence() draws (DRAWN). Activity, hold, gate, route, reopen and
+    // title steps draw nothing (a note's quiet title step is kept in the log for the order), so they never take a line's place.
+    const recent = steps.filter((s) => DRAWN.has(s.k)).slice(-200), nm = feedNames(recent.map((s) => [s, reqs.get(s.id)]));
     let prev = recent[0]?.t ?? t, saidCut = false;
     return html`<div class="lv-feed" tabindex="0" aria-label="Feed">${recent.map((s) => {
       const line = sentence(s, reqs.get(s.id), false, nm); if (!line) return nothing;

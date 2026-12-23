@@ -38,3 +38,14 @@ test("a mission that can't be shown carries the recorded id its manifest still s
   assert.equal(byId.pantry.ok, false);
   assert.equal(byId.pantry.recordedIds, undefined, "no id recorded: the folder name alone");
 }));
+
+test("an unreadable mission that records a readable mission's id never takes that mission's requests", async () => {
+  const { placedOf, unreadPiecesOf } = await import("../web/places/work/live-work.mjs");
+  // 'kitchen' (unreadable) records 'menu' (a copied folder with an edited manifest id) beside a readable 'menu'.
+  const requests = new Map([["q1", { id: "q1", st: "wait", mission: "menu", asked: 1 }], ["q2", { id: "q2", st: "wait", mission: "kitchen", asked: 2 }]]);
+  const kitchen = { id: "kitchen", ok: false, recordedIds: ["menu"] };
+  const placed = placedOf(requests, [kitchen], ["menu"]);
+  assert.ok(placed.has("q1"), "menu's request stays on menu's row");
+  assert.ok(!placed.has("q2"), "kitchen's own request is still shown beside kitchen");
+  assert.deepEqual(unreadPiecesOf(requests, kitchen, "", ["menu"]).map((q) => q.id), ["q2"], "and nothing shows twice beside kitchen");
+});

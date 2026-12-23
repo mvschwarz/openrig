@@ -193,3 +193,36 @@ test("the feed's window is real lines: a claim followed by 250 notes (title step
   const h = text(el.innerHTML); ac.abort();
   assert.match(h, /maker claimed/, "the claim is still in the feed's 200 lines");
 });
+
+test("'At least' needs no pruned range either: a request already counted can have lost its close there", async () => {
+  // A cut-short snapshot, then the catch-up page says its range was pruned (retention): it reads through, but the held request's close
+  // may be among what was pruned, so "at least" would count a request Core closed.
+  const page = [{ seq: 41, type: "queue.created", qitemId: "q2", createdAt: "2026-01-01 11:40:00", sourceSession: "lead@ops", destinationSession: "maker@ops", summary: "Recent", mission: "launch" }];
+  const el = fakeEl({}), ac = new AbortController();
+  const api = async (p) => (p === "/api/live/open" ? { events: OPEN_ONE.events.slice(0, 1), more: true } : p.startsWith("/api/live/page") ? { events: page, next: 41, more: false, pruned: true } : null);
+  await liveMain(el, { api, href: (t) => JSON.stringify(t) }, ac.signal, { win: {}, now: () => NOW });
+  const h = text(el.innerHTML); ac.abort();
+  assert.doesNotMatch(h, /At least \d+ open/, "pruned: no floor"); assert.doesNotMatch(h, /\b\d+ open\b/, "and no count at all");
+});
+
+test("an agent whose only work is on hold reads free, with the read's note, never 'none of the open requests'", () => {
+  const ev = [{ type: "queue.created", qitemId: "h1", createdAt: "2026-01-01T11:00:00.000Z", sourceSession: "lead@ops", destinationSession: "maker@ops", summary: "Parked" },
+    { type: "queue.updated", qitemId: "h1", createdAt: "2026-01-01T11:05:00.000Z", fromState: "pending", toState: "blocked", actorSession: "maker@ops" }];
+  const requests = applyLog(ev.map((e) => stepOf(e)).filter(Boolean)).requests;
+  const h = text(toHtml(agentTpl({ requests, now: NOW, from: FROM, read: "partial", place: () => null }, "maker@ops", ctx0)));
+  assert.match(h, /1 on hold/, "its held request is counted"); assert.match(h, /Free right now\./, "free, as before");
+  assert.doesNotMatch(h, /None of the open requests/, "never 'none of the open requests is this agent's' beside it");
+  assert.match(h, /Some open requests aren't shown\./, "the partial read's note");
+});
+
+test("the feed's window counts only lines it draws: a claim followed by 250 activity steps still shows the claim", async () => {
+  const at = (m) => new Date(Date.parse("2026-01-01T11:00:00Z") + m * 1000).toISOString().replace("T", " ").replace(/\.\d{3}Z$/, "");
+  const page = [{ seq: 1, type: "queue.created", qitemId: "q9", createdAt: at(0), sourceSession: "lead@ops", destinationSession: "maker@ops", summary: "Busy one" },
+    { seq: 2, type: "queue.claimed", qitemId: "q9", createdAt: at(1), destinationSession: "maker@ops" },
+    ...Array.from({ length: 250 }, (_, i) => ({ seq: 3 + i, type: "agent.activity", createdAt: at(2 + i), sessionName: "maker@ops", activity: "working" }))];
+  const el = fakeEl({}), ac = new AbortController();
+  const api = async (p) => (p === "/api/live/open" ? { events: [] } : p.startsWith("/api/live/page") ? { events: page, next: 252, more: false } : null);
+  await liveMain(el, { api, href: (t) => JSON.stringify(t) }, ac.signal, { win: {}, now: () => NOW });
+  const h = text(el.innerHTML); ac.abort();
+  assert.match(h, /maker claimed/, "the claim is still in the feed's 200 lines");
+});
