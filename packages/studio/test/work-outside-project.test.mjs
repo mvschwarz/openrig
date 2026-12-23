@@ -11,7 +11,8 @@ import { createHost } from "../server/host.mjs";
 import { toHtml } from "./browser/tpl-string.mjs";
 import { makeRouter } from "../web/shell/router.mjs";
 import work from "../web/places/work/index.mjs";
-import { handle, forgetCatalog } from "../server/places/work.mjs";
+import { handle, forgetCatalog, readCatalog, CATALOG_MS } from "../server/places/work.mjs";
+import hostfs from "../server/places/lib/hostfs.mjs";
 import { _closeStores, _resetAgents } from "../server/places/lib/context.mjs";
 
 const router = makeRouter([work]), dirs = [];
@@ -38,12 +39,16 @@ function element() {
   return node();
 }
 const tmp = (name) => { const d = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), name))); dirs.push(d); return d; };
-/** A Studio whose Files root holds nothing for "acme", and a Core whose catalog answers `catalog(acmeRoot)`. */
+/** A file as a Studio names it to a person: its own path, the home folder written "~". */
+const shown = (file) => { const home = os.homedir(); return file.startsWith(home + path.sep) ? `~${file.slice(home.length)}` : file; };
+/** A Studio OpenRig started (its config the one OpenRig composes from its studio.json) whose Files root holds nothing for "acme", and a
+ *  Core whose catalog answers `catalog(acmeRoot)`. */
 function fixture(catalog) {
   const root = tmp("outside-root-"), dataDir = tmp("outside-data-"), studio = tmp("outside-studio-"), acme = path.join(tmp("outside-elsewhere-"), "acme-app");
   fs.mkdirSync(acme); fs.writeFileSync(path.join(acme, "project.yaml"), "schema: openrig.project/v0alpha1\nkind: project\nmetadata:\n  id: acme\n");
   fs.writeFileSync(path.join(studio, "studio.json"), "{}\n");
-  const cfg = { daemon: "http://invented", daemonId: `outside-${path.basename(root)}`, dataDir, studioDir: studio, roots: { workspace: root } };
+  const cfg = { daemon: "http://invented", daemonId: `outside-${path.basename(root)}`, dataDir, studioDir: studio,
+    configFile: path.join(studio, ".runtime", "core", "studio-ui.json"), roots: { workspace: root } };
   const daemon = async (u) => (u === "/api/scopes/projects" ? catalog(acme) : { status: 200, body: [] });
   const ctx = { href: router.href, has: () => false, go: () => {}, api: async (url) => {
     if (url === "/api/places/machines/") return { machines: [] };
@@ -58,7 +63,7 @@ function fixture(catalog) {
     }
     return { ok: false, status: 404 };
   } };
-  return { ctx, studio };
+  return { ctx, studio, daemon, named: shown(path.join(studio, "studio.json")) };
 }
 const registered = (acme) => ({ status: 200, body: { projects: [{ id: "acme", root: acme }] } });
 const until = async (read, ok, ms = 3000) => { const end = Date.now() + ms; let v = read(); while (!ok(v) && Date.now() < end) { await new Promise((r) => setTimeout(r, 20)); v = read(); } return v; };
@@ -80,6 +85,41 @@ test("the sidebar names it 'outside Studio's folders', never 'not set up'", asyn
   const html = await until(() => side.innerHTML, (h) => h.includes("outside Studio") || h.includes("not set up"));
   assert.match(html, /outside Studio(&#39;|&#x27;|')s folders/);
   assert.doesNotMatch(html, /not set up/);
+  assert.doesNotMatch(html, /As of OpenRig/, "a list read well just now has no time to say");
+});
+
+test("after a failed read, the sidebar's outside row says in its title the time of the last good list it comes from", async () => {
+  let up = true;
+  const f = fixture((acme) => (up ? registered(acme) : { status: 503, body: { error: "down" } })), side = element(), t0 = Date.now();
+  await readCatalog(f.daemon, t0);
+  up = false; await readCatalog(f.daemon, t0 + CATALOG_MS + 1);
+  await work.sidebar(side, {}, f.ctx, new AbortController().signal);
+  const html = await until(() => side.innerHTML, (h) => h.includes("outside Studio") || h.includes("not set up"));
+  assert.match(html, /outside Studio(&#39;|&#x27;|')s folders/);
+  assert.match(html, new RegExp(`As of OpenRig(&#39;|&#x27;|')s list of projects at ${new Date(t0).toISOString()}`));
+});
+
+// The folder said and whether it's said as of an earlier list come from one catalog read: a good read that lands while the answer is
+// being made (the Files roots' real paths are read on the way) never takes the time off a folder from the list before it.
+test("a good catalog read landing while the answer is made never pairs the old list's folder with the new list's freshness", async (t) => {
+  let state = "up";
+  const f = fixture((acme) => (state === "up" ? registered(acme) : state === "moved" ? { status: 200, body: { projects: [{ id: "acme", root: path.join(path.dirname(acme), "acme-moved") }] } }
+    : { status: 503, body: { error: "down" } }));
+  const t0 = Date.now();
+  await readCatalog(f.daemon, t0);
+  state = "down"; await readCatalog(f.daemon, t0 + CATALOG_MS + 1);
+  // hostfs's realpath, as the answer resolves a Files root: first a good read in which acme moved lands, then the path comes back.
+  const realpath = hostfs.realpath; let landed = false;
+  t.after(() => { hostfs.realpath = realpath; });
+  hostfs.realpath = async (p) => {
+    if (!landed && /\bcatalogPlace\b/.test(new Error().stack ?? "")) { landed = true; state = "moved"; await readCatalog(f.daemon, t0 + 3 * CATALOG_MS); }
+    return realpath(p);
+  };
+  const plan = await f.ctx.api("/api/places/work/plan?project=acme&missions=1");
+  assert.ok(landed, "the good read landed while the answer was being made");
+  assert.deepEqual(plan, { ok: false, outside: true, folder: "acme-app", config: f.named, asOf: new Date(t0).toISOString() }, "the old list's folder, said as of that list");
+  hostfs.realpath = realpath;
+  assert.deepEqual(await f.ctx.api("/api/places/work/plan?project=acme&missions=1"), { ok: false, outside: true, folder: "acme-moved", config: f.named }, "the next answer is the new list's");
 });
 
 test("a catalog that couldn't be read is said on the page, never 'no project folder'", async () => {
@@ -91,13 +131,16 @@ test("a catalog that couldn't be read is said on the page, never 'no project fol
 });
 
 // The host hands each place its own short config, so the studio.json named is the one this Studio was started with only if that
-// config carries the Studio's folder: read through the real host, not the place alone.
+// config carries the Studio's folder and the config file it was started with: read through the real host, not the place alone.
 test("through the real host, the way to add the folder names this Studio's own studio.json", async (t) => {
   const root = tmp("outside-root-"), dataDir = tmp("outside-data-"), studio = tmp("outside-studio-"), acme = path.join(tmp("outside-elsewhere-"), "acme-app");
   fs.writeFileSync(path.join(studio, "studio.json"), "{}\n");
   const cfg = { port: 0, origins: [], daemon: "http://daemon.invalid", daemonId: `outside-${path.basename(root)}`, workspace: "Desk", lead: "lead@team",
     owner: { name: "F" }, writes: false, roots: { workspace: root }, apps: [], appsRoot: null, dataDir, studioDir: studio };
-  const host = await createHost(cfg, { fetchImpl: async (input) => new Response(JSON.stringify(
+  // Started by OpenRig: --config is the file OpenRig composes from studio.json.
+  const configFile = path.join(studio, ".runtime", "core", "studio-ui.json");
+  fs.mkdirSync(path.dirname(configFile), { recursive: true }); fs.writeFileSync(configFile, JSON.stringify(cfg));
+  const host = await createHost(cfg, { configFile, fetchImpl: async (input) => new Response(JSON.stringify(
     new URL(input).pathname === "/api/scopes/projects" ? { projects: [{ id: "acme", root: acme }] } : [])) });
   const server = http.createServer(host); await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const origin = "http://127.0.0.1:" + server.address().port; cfg.port = server.address().port; cfg.origins = [origin];

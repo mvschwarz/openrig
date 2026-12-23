@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { handle, forgetCatalog, readCatalog, projectFolders, CATALOG_MS } from "../server/places/work.mjs";
+import { handle, forgetCatalog, readCatalog, projectFolders, CATALOG_MS, CATALOG_MAX } from "../server/places/work.mjs";
 import { _closeStores, _resetAgents } from "../server/places/lib/context.mjs";
 
 const dirs = [];
@@ -99,19 +99,57 @@ test("a Files root set through a link finds a project Core names by its real pat
 const missions = (cfg, daemon, project) => get(cfg, daemon, "/plan", `project=${project}&missions=1`);
 /** The studio.json a Studio names to a person: its own path, the home folder written "~". */
 const shown = (file) => { const home = os.homedir(); return file.startsWith(home + path.sep) ? `~${file.slice(home.length)}` : file; };
+/** The config OpenRig composes from a Studio's studio.json and starts it with (--config). */
+const composed = (studio) => path.join(studio, ".runtime", "core", "studio-ui.json");
 
 test("a project registered outside the Files roots reads as outside them, by id or alias, its folder by name and never read", async () => {
   const work = tmp(), outside = tmp(), acme = path.join(outside, "acme-app"), studio = tmp();
   library(acme, "acme");   // a real project with a mission there: never read, so none of it shows
   fs.writeFileSync(path.join(studio, "studio.json"), "{}\n");
   const { daemon } = core([{ id: "acme", aliases: ["acme-old"], root: acme }]);
-  const cfg = { ...cfgOf(work), studioDir: studio };
+  const cfg = { ...cfgOf(work), studioDir: studio, configFile: composed(studio) };
   assert.deepEqual((await get(cfg, daemon, "/projects")).projects ?? [], [], "not a recorded project: its project.yaml isn't read");
   for (const id of ["acme", "acme-old"]) {
     assert.deepEqual(await missions(cfg, daemon, id), { ok: false, outside: true, folder: "acme-app", config: shown(path.join(studio, "studio.json")) }, id);
   }
   // A Studio with no studio.json of its own (started by hand with its own config file) names no file.
   assert.deepEqual(await missions({ ...cfgOf(work), daemonId: "catalog-hand" }, daemon, "acme"), { ok: false, outside: true, folder: "acme-app", config: null });
+});
+
+// A Studio's Files roots are its --config file's. OpenRig starts a Studio with the config it composes from that Studio's studio.json
+// (<studioDir>/.runtime/core/studio-ui.json), so studio.json is the file to edit there. One started by hand reads its own config file's
+// roots, even when that config names a Studio folder holding a studio.json, so that studio.json isn't named.
+test("studio.json is named only for a Studio OpenRig started from it; one started by hand gets the generic words", async () => {
+  const work = tmp(), studio = tmp();
+  fs.writeFileSync(path.join(studio, "studio.json"), "{}\n");
+  const { daemon } = core([{ id: "acme", root: path.join(tmp(), "acme-app") }]);
+  const outside = (config) => ({ ok: false, outside: true, folder: "acme-app", config });
+  assert.deepEqual(await missions({ ...cfgOf(work), daemonId: "catalog-by-hand", studioDir: studio, configFile: path.join(tmp(), "studio-ui.json") }, daemon, "acme"),
+    outside(null), "started by hand with its own config file: its folder's studio.json doesn't set its roots");
+  assert.deepEqual(await missions({ ...cfgOf(work), daemonId: "catalog-composed", studioDir: studio, configFile: composed(studio) }, daemon, "acme"),
+    outside(shown(path.join(studio, "studio.json"))), "started by OpenRig: its studio.json");
+});
+
+// A name the catalog registers as an alias (an old name that items still carry) is the project whose project.yaml records its id: once
+// that folder is in a Files root, the alias's page lists its missions. An alias two projects share still decides nothing.
+test("an alias's page lists the project's missions once its folder is in a Files root; a shared alias still finds none", async () => {
+  const work = tmp(), lib = path.join(work, "acme");
+  library(lib, "acme");
+  const { daemon } = core([{ id: "acme", aliases: ["acme-old", "shared"], root: lib }, { id: "other", aliases: ["shared"], root: path.join(work, "other") }]);
+  const cfg = cfgOf(work);
+  for (const id of ["acme", "acme-old"]) {
+    const plan = await missions(cfg, daemon, id);
+    assert.equal(plan.ok, true, `${id}: ${plan.why}`);
+    assert.deepEqual(plan.missions.map((/** @type {any} */ m) => m.id), ["tidy"], id);
+  }
+  assert.equal((await missions(cfg, daemon, "shared")).notFound, true, "two projects share the alias: neither's folder is its");
+});
+
+test("a project past the catalog's first 200 entries still reads as outside the Files roots, never 'no project folder'", async () => {
+  const work = tmp(), elsewhere = tmp();
+  const many = Array.from({ length: CATALOG_MAX }, (_, i) => ({ id: `p${i}`, root: path.join(elsewhere, `p${i}`) }));
+  const { daemon } = core([...many, { id: "acme", root: path.join(elsewhere, "acme-app") }]);
+  assert.deepEqual(await missions(cfgOf(work), daemon, "acme"), { ok: false, outside: true, folder: "acme-app", config: null });
 });
 
 test("registered inside a Files root but not found there, not registered, or a Core with no catalog: today's 'no project folder'", async () => {

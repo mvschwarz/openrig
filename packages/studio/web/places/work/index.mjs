@@ -639,7 +639,9 @@ function projectTreeHtml(p, listed, a, r = {}, { solo = false, open = {}, gid = 
   // carries it, and then it says it was never set up. Its work is still in the views.
   if (state === "none") return p.count ? { ...none, missions: a(P, "project", p.id, name, "", "tn", html`<span class="or-tree-meta" title=${WKWORDS.notSetUpWhy(p.id)}>${WKWORDS.notSetUp}</span>`) } : none;
   // Registered with OpenRig, its folder outside the folders this Studio reads: said as that, never "not set up"; its page says how to add it.
-  if (state === "outside") return p.count ? { ...none, missions: a(P, "project", p.id, name, "", "tn", html`<span class="or-tree-meta" title=${WKWORDS.outsideWhy(p.id, listed.folder)}>${WKWORDS.outside}</span>`) } : none;
+  // From the last good list after a failed read, its title says that list's time, as the page does.
+  if (state === "outside") { const why = `${WKWORDS.outsideWhy(p.id, listed.folder)}${typeof listed.asOf === "string" ? ` ${WKWORDS.outsideAsOf(listed.asOf)}` : ""}`;
+    return p.count ? { ...none, missions: a(P, "project", p.id, name, "", "tn", html`<span class="or-tree-meta" title=${why}>${WKWORDS.outside}</span>`) } : none; }
   const isOpen = (/** @type {string} */ key, /** @type {boolean} */ dflt) => (key && key in open ? !!open[key] : dflt);
   // A mission's slices as the tree lists them: one canonical entry per recorded slice, counting the open work tagged with ANY of its
   // recorded addresses (folder, SPEC id, the manifest's alias).

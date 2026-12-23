@@ -193,8 +193,10 @@ export async function readCatalog(daemon, now = Date.now()) {
       const rootOf = (/** @type {any} */ x) => (typeof x?.root === "string" && nodePath.isAbsolute(x.root) && !x.root.includes("\0") ? nodePath.resolve(x.root) : null);
       catalog.roots = [...new Set(r.body.projects.map(rootOf).filter(Boolean))].slice(0, CATALOG_MAX);
       const strs = (/** @type {unknown} */ a) => (Array.isArray(a) ? a.filter((v) => typeof v === "string" && v) : []);
-      const listed = r.body.projects.filter((x) => typeof x?.id === "string" && x.id).slice(0, CATALOG_MAX);
-      catalog.entries = listed.map((x) => ({ id: x.id, aliases: strs(x.aliases), rigs: strs(x.rigs) }));
+      const listed = r.body.projects.filter((x) => typeof x?.id === "string" && x.id);
+      catalog.entries = listed.slice(0, CATALOG_MAX).map((x) => ({ id: x.id, aliases: strs(x.aliases), rigs: strs(x.rigs) }));
+      // Every entry's place, past the cap too: the cap bounds the folders scanned per root (projectFolders), and catalogPlace reads no
+      // folder per place, so a project listed 201st is still placed.
       catalog.places = listed.map((x) => ({ names: [x.id, ...strs(x.aliases)], root: rootOf(x) })).filter((p) => p.root !== null);
       catalog.okAt = now; catalog.failed = false;
     } else if (r?.status === 404) {
@@ -218,10 +220,12 @@ export const forgetCatalog = () => { catalog.at = 0; catalog.roots = []; catalog
  *  Only paths are compared, and only the Files roots themselves are resolved: the project's own folder is never read.
  *  @param {Record<string, string>} roots @param {string} project */
 async function catalogPlace(roots, project) {
-  if (!catalog.okAt) return { unread: true };
-  const byId = catalog.places.filter((p) => p.names[0] === project);
-  const hits = byId.length ? byId : catalog.places.filter((p) => p.names.includes(project));
-  if (hits.length !== 1) return catalog.failed ? { unread: true } : null;
+  // One read's list, its time and whether a read has failed since, taken together before the Files roots are resolved: a read that lands
+  // meanwhile never pairs this list's folder with the next list's freshness.
+  const { places, failed, okAt } = catalog;
+  if (!okAt) return { unread: true };
+  const hits = placesNamed(places, project);
+  if (hits.length !== 1) return failed ? { unread: true } : null;
   const root = hits[0].root, under = (/** @type {string} */ base) => root === base || root.startsWith(base.endsWith(nodePath.sep) ? base : base + nodePath.sep);
   for (const base of Object.values(roots ?? {})) {
     const b = nodePath.resolve(base);
@@ -229,8 +233,17 @@ async function catalogPlace(roots, project) {
     const real = await fs.realpath(b).catch(() => null);   // a root set through a link: Core reports real paths
     if (real && under(real)) return null;
   }
-  return { outside: nodePath.basename(root) || root, ...(catalog.failed ? { asOf: new Date(catalog.okAt).toISOString() } : {}) };
+  return { outside: nodePath.basename(root) || root, ...(failed ? { asOf: new Date(okAt).toISOString() } : {}) };
 }
+/** The catalog's places a name picks out, as Core resolves a project's name: those whose id it is, else those that list it as an alias.
+ *  @param {{ names: string[], root: string }[]} places @param {string} project */
+function placesNamed(places, project) {
+  const byId = places.filter((p) => p.names[0] === project);
+  return byId.length ? byId : places.filter((p) => p.names.includes(project));
+}
+/** The id the catalog registers a name under: the name itself, or the id of the one project that lists it as an alias (catalogPlace's
+ *  rule); the name when the catalog doesn't place it, or more than one project claims it. @param {string} project */
+const catalogIdOf = (project) => { const hits = placesNamed(catalog.places, project); return hits.length === 1 ? hits[0].names[0] : project; };
 
 /** Where a mission's folder is: <root>/missions/<m>, <root>/<m> (a root that is a missions folder), or <project>/missions/<m> in a
  *  project folder (projectFolders: <root>/<project> or <root>/projects/<project>). */
@@ -1111,20 +1124,27 @@ export async function servedMissions(key, read, now = Date.now(), { join = false
 /** Tests: forget the served missions. */
 export const _forgetMissions = () => missionsServed.clear();
 /** The file whose "roots" lists this Studio's Files folders, as a person would find it: the Studio's studio.json, the home folder
- *  written "~". Null when this Studio has none (one started by hand reads the roots of its own config file). @param {any} cfg */
+ *  written "~". A Studio's roots are its --config file's, and OpenRig starts a Studio with the config it composes from that Studio's
+ *  studio.json (<studioDir>/.runtime/core/studio-ui.json), so studio.json is named only then. Null otherwise: a Studio started by hand
+ *  reads the roots of its own config file, even when that config names a Studio folder holding a studio.json. @param {any} cfg */
 async function studioConfigFile(cfg) {
   const dir = typeof cfg?.studioDir === "string" && nodePath.isAbsolute(cfg.studioDir) ? cfg.studioDir : null;
-  if (!dir || !(await fs.stat(nodePath.join(dir, "studio.json")).then((st) => st.isFile(), () => false))) return null;
-  const home = os.homedir(), file = nodePath.join(dir, "studio.json");
+  if (!dir || typeof cfg?.configFile !== "string" || nodePath.resolve(cfg.configFile) !== nodePath.join(dir, ".runtime", "core", "studio-ui.json")) return null;
+  const file = nodePath.join(dir, "studio.json");
+  if (!(await fs.stat(file).then((st) => st.isFile(), () => false))) return null;
+  const home = os.homedir();
   return home && file.startsWith(home + nodePath.sep) ? `~${file.slice(home.length)}` : file;
 }
 /** A project's missions from its OWN folder, so a planned mission with no work
  *  items is reachable. The project is found only by its recorded project.yaml metadata.id; each mission is read as its map would be. */
 async function projectMissions(c, daemon, roots, project, { own = false, config = /** @type {string | null} */ (null) } = {}) {
+  // A name this Core's catalog registers only as an alias (an old name its items still carry) is that project: its project.yaml records
+  // the catalog's id, so the folder is found by either. Everything else stays the name asked for.
+  const id = own ? catalogIdOf(project) : project;
   const dirs = [];
   for (const base of Object.values(roots ?? {})) for (const d of await projectFolders(base)) {
-    const t = await readText(roots, nodePath.join(d, "project.yaml"));
-    if (metadataId(t.text, "openrig.project/v0alpha1") === project) { const inside = await realInside(roots, d); if (inside && !dirs.some((x) => x.real === inside.real)) dirs.push({ ...inside, title: projectTitle(t.text) }); }
+    const t = await readText(roots, nodePath.join(d, "project.yaml")), recorded = metadataId(t.text, "openrig.project/v0alpha1");
+    if (recorded === project || recorded === id) { const inside = await realInside(roots, d); if (inside && !dirs.some((x) => x.real === inside.real)) dirs.push({ ...inside, title: projectTitle(t.text) }); }
   }
   // No Files folder holds it, on a Studio with Files folders of its own (this Core's catalog; never a paired machine's project): what the
   // catalog says. A project registered with its folder elsewhere is said as such, with its folder's name and the file that adds folders
