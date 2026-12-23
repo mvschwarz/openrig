@@ -455,7 +455,7 @@ export function restoreExistingRigUnattended(
     if (!result.ok) return { errors: [result.message] };
     const { rigResult, nodes } = result.result;
     if (rigResult !== "failed" && rigResult !== "not_attempted") return { errors: [] };
-    const nodeErrors = nodes.filter((node) => node.error).map((node) => `${node.logicalId}: ${node.error}`);
+    const nodeErrors = nodes.filter((node) => node.error && node.status !== "left_attached").map((node) => `${node.logicalId}: ${node.error}`);
     return { errors: nodeErrors.length > 0 ? nodeErrors : [`restore ${rigResult}`] };
   });
 }

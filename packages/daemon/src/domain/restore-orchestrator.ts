@@ -163,8 +163,9 @@ export function rollupRestoreRigResult(nodes: RestoreNodeResult[]): RestoreRigRe
   // L3: `attention_required` is non-terminal failure (alive but blocked on
   // operator action). It rolls up as `partially_restored`. `operator_recovered`
   // is a clean post-reconciliation outcome and rolls up like `resumed`.
-  const allFailed = nodes.every((node) => node.status === "failed");
-  if (allFailed) return "failed";
+  // A seat left in its external attachment wasn't launched, so it doesn't soften a restore whose every launch failed.
+  const launched = nodes.filter((node) => node.status !== "left_attached");
+  if (launched.length > 0 && launched.every((node) => node.status === "failed")) return "failed";
   // A seat running without part of its guidance keeps its own status; the rig isn't fully restored.
   if (nodes.some((node) => (node.guidanceGaps?.length ?? 0) > 0)) return "partially_restored";
   // A seat left in its external attachment wasn't restored here: the rig isn't fully restored, and the seat says why.
