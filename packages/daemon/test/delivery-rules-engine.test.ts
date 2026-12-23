@@ -9,7 +9,7 @@
 // exhausts in the same breath, and no digest/deferral machinery exists.
 // Every section below fails at base for exactly those reasons.
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -23,7 +23,10 @@ import { OUTBOUND_OP } from "../src/domain/gateway/slack/outbound-driver.js";
 import { resolveSlackHandle, validateHumanFragment } from "../src/domain/gateway/human-registry.js";
 import { WatchdogJobsRepository, PHASE_D_POLICIES } from "../src/domain/watchdog-jobs-repository.js";
 import { DispatchBuffer } from "../src/domain/gateway/dispatch-buffer.js";
-import { runWakeLadderTick } from "../src/domain/queue-wake-ladder.js";
+import { runWakeLadderTick, PROMPT_ALERT_TAG, permissionAlertDelayState, permissionPromptOccupants } from "../src/domain/queue-wake-ladder.js";
+import { decideDelivery } from "../src/domain/gateway/delivery-rules-engine.js";
+import { buildDeferralFirePayload, makeOperatorDeliveryEngine } from "../src/domain/gateway/operator-delivery-engine.js";
+import { armDeliveryDeferral, fireDeliveryDeferralIfDue, makeDeliveryDeferralPolicy, type DeferralFireOptions } from "../src/domain/policies/delivery-deferral.js";
 import { cloneAllMigrationsTestDb, createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // The engine is imported dynamically so each section carries its own RED
@@ -1322,5 +1325,513 @@ describe("OPR.0.5.6.1 §8 — the production composition is live (R2 B-1/B-2/B-3
     expect(second.decision).toBe("accepted");
     expect(second.decision).not.toBe("posted");
     expect(repo.getById(created.qitemId)?.state).toBe("pending");
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// #5234 — a person's own delay before a permission-prompt alert posts to them.
+// The alert still reaches agents at once; only the post to the person waits, on
+// the away rule's one-shot deferral, and it posts nothing when the ladder's own
+// record shows the prompt answered first. Without the setting, nothing changes.
+// ─────────────────────────────────────────────────────────────────────────────
+
+const DELAY_SEAT = "worker@demo-rig";
+const DELAY_MINUTES = 10;
+const CONFIRM_MS = 6 * 60_000;
+const LADDER_ACTOR = "wake-ladder@system";
+const CLEARED_NOTE = "prompt escalation: the seat's prompt read clear";
+const RETIRED_NOTE = "prompt escalation retired: the seat's prompt read clear; not a delivery receipt";
+const NEW_PROMPT_NOTE = "prompt escalation: a new permission prompt joined this alert; human@kernel not woken: it has no session on this host";
+const delayPerson = (prefs: Record<string, unknown>) => ({
+  ok: true as const,
+  entities: [{
+    entityId: "alex", class: "human" as const, displayName: "Alex", address: "alex@external",
+    connectorBindings: [{ kind: "slack" as const, connectorRef: "primary", secretsRef: "env:SLACK_BOT_TOKEN", role: "primary" as const, handle: "UALEX" }],
+    prefs,
+  }],
+});
+
+describe("#5234 — the rules engine's permission-alert delay", () => {
+  const dials = { minimumLevelThatPosts: "NOTICE" as const, minimumLevelThatInterrupts: "ALERT" as const };
+  const human = (deliveryClass: "A" | "B" | "C" | "D", availability: "available" | "focus" | "away" | "off") =>
+    ({ entityId: "alex", deliveryClass, availability });
+
+  it("without the delay every decision is exactly what it was, and a permission-prompt escalation still interrupts at once", () => {
+    expect(decideDelivery({ level: "ALERT", escalation: true, human: human("B", "available"), dials })).toEqual({ outcome: "interrupt", mention: true });
+    for (const cls of ["A", "B", "C", "D"] as const) {
+      for (const availability of ["available", "focus", "away", "off"] as const) {
+        for (const escalation of [true, false]) {
+          const plain = decideDelivery({ level: "ALERT", escalation, human: human(cls, availability), dials });
+          expect(plain).not.toHaveProperty("permissionAlertDelay");
+          expect(decideDelivery({ level: "ALERT", escalation, human: human(cls, availability), dials, permissionAlertDelayMinutes: undefined })).toEqual(plain);
+          expect(decideDelivery({ level: "ALERT", escalation, human: human(cls, availability), dials, permissionAlertDelayMinutes: null })).toEqual(plain);
+        }
+      }
+    }
+  });
+
+  it("a permission-prompt escalation waits the chosen minutes and keeps its loudness; the away deferral is never shortened", () => {
+    expect(decideDelivery({ level: "ALERT", escalation: true, human: human("B", "available"), dials, permissionAlertDelayMinutes: 10 }))
+      .toEqual({ outcome: "interrupt", mention: true, deferMinutes: 10, permissionAlertDelay: true });
+    // Whatever the class: interrupt-always is still an interrupt, after the wait the person chose.
+    expect(decideDelivery({ level: "ALERT", escalation: true, human: human("A", "available"), dials, permissionAlertDelayMinutes: 10 }))
+      .toEqual({ outcome: "interrupt", mention: true, deferMinutes: 10, permissionAlertDelay: true });
+    // Off still posts unmentioned, after the wait.
+    expect(decideDelivery({ level: "ALERT", escalation: true, human: human("B", "off"), dials, permissionAlertDelayMinutes: 10 }))
+      .toMatchObject({ outcome: "notify", mention: false, deferMinutes: 10, permissionAlertDelay: true });
+    // Away: the longer of the two.
+    expect(decideDelivery({ level: "ALERT", escalation: true, human: human("B", "away"), dials, permissionAlertDelayMinutes: 10 }))
+      .toMatchObject({ outcome: "interrupt", deferMinutes: 30, permissionAlertDelay: true });
+    expect(decideDelivery({ level: "ALERT", escalation: true, human: human("B", "away"), dials, permissionAlertDelayMinutes: 45 }))
+      .toMatchObject({ outcome: "interrupt", deferMinutes: 45, permissionAlertDelay: true });
+    // Not an escalation: no wait.
+    expect(decideDelivery({ level: "ALERT", escalation: false, human: human("B", "available"), dials, permissionAlertDelayMinutes: 10 }))
+      .toEqual({ outcome: "notify", mention: false });
+  });
+
+  it("only an alert that carries a seat's permission-hook prompt names occupants for the delay", () => {
+    const dest = DELAY_SEAT;
+    expect(permissionPromptOccupants([PROMPT_ALERT_TAG, `prompt-destination:${dest}`,
+      `prompt-episode:${dest}|permission-hook:occupant-1|prompt:2026-01-01T00:00:00.000Z|after:start`,
+      `prompt-episode:${dest}|permission-hook:g|1|after:qitem-older`])).toEqual(["occupant-1", "g|1"]);
+    // A choice prompt, a hook review, routed work, another seat's tag, or no alert tag: none.
+    expect(permissionPromptOccupants([PROMPT_ALERT_TAG, `prompt-destination:${dest}`, "prompt-choice",
+      `prompt-episode:${dest}|hook-review:occupant-1|after:start`, `prompt-episode:${dest}|routed-work:qitem-1|after:start`,
+      "prompt-episode:other@demo-rig|permission-hook:occupant-1|after:start"])).toEqual([]);
+    expect(permissionPromptOccupants([`prompt-destination:${dest}`, `prompt-episode:${dest}|permission-hook:occupant-1|after:start`])).toEqual([]);
+    expect(permissionPromptOccupants(null)).toEqual([]);
+  });
+});
+
+describe("#5234 — when a delay counts its prompt answered (the ladder's record, after the delay began)", () => {
+  let db: Database.Database;
+  let repo: QueueRepository;
+  let live: Array<{ destination: string; state: "blocked" | "clear" | "unknown"; episode: string; observedAt: string; evidenceRef: string }>;
+
+  beforeEach(() => {
+    db = createAllMigrationsTestDb();
+    ensureFinalColumns(db);
+    repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+    live = [];
+    repo.attachPermissionPromptReader(() => live);
+  });
+  afterEach(() => db.close());
+
+  async function alertWithDelay(extraTags: string[] = []): Promise<QueueItem> {
+    const alert = await repo.create({ sourceSession: "daemon@kernel", destinationSession: "human@kernel", body: "waiting on the person", nudge: false,
+      summary: "Waiting on the person: a permission prompt", evidenceRef: "permission hook",
+      tags: [PROMPT_ALERT_TAG, `prompt-destination:${DELAY_SEAT}`,
+        `prompt-episode:${DELAY_SEAT}|permission-hook:occupant-1|prompt:2026-01-01T00:00:00.000Z|after:start`, ...extraTags] });
+    repo.update({ qitemId: alert.qitemId, actorSession: "daemon@kernel",
+      transitionNote: `delivery-deferral-armed job_id=job-1 fire_at=2026-01-01T00:10:00.000Z notification_key=${alert.qitemId}:operator-rung who=alex kind=permission-alert-delay` });
+    return repo.getById(alert.qitemId)!;
+  }
+  const ladder = (qitemId: string, note: string, actorSession = LADDER_ACTOR) =>
+    repo.transitionLog.append({ qitemId, state: repo.getById(qitemId)!.state, actorSession, transitionNote: note });
+  const retire = (row: QueueItem) => repo.update({ qitemId: row.qitemId, actorSession: row.sourceSession, state: "done",
+    closureReason: "no-follow-on", transitionNote: RETIRED_NOTE });
+  const state = (row: QueueItem, overdueMs = 60_000, occupants = ["occupant-1"]) =>
+    permissionAlertDelayState(repo, { qitemId: row.qitemId, jobId: "job-1", occupants, overdueMs }, CONFIRM_MS);
+
+  it("answered: the ladder read the prompt clear after the delay began and closed the alert", async () => {
+    const row = await alertWithDelay();
+    expect(state(row)).toBe("owed");
+    ladder(row.qitemId, CLEARED_NOTE);
+    retire(row);
+    expect(state(row, -5 * 60_000)).toBe("answered");
+    expect(state(row)).toBe("answered");
+  });
+
+  it("owed: a clear from before the delay, a clear from anyone but the ladder, or a close with no clear", async () => {
+    const early = await repo.create({ sourceSession: "daemon@kernel", destinationSession: "human@kernel", body: "x", nudge: false,
+      summary: "Waiting on the person: a permission prompt", evidenceRef: "permission hook",
+      tags: [PROMPT_ALERT_TAG, `prompt-destination:${DELAY_SEAT}`, `prompt-episode:${DELAY_SEAT}|permission-hook:occupant-1|after:start`] });
+    ladder(early.qitemId, CLEARED_NOTE);
+    repo.update({ qitemId: early.qitemId, actorSession: "daemon@kernel",
+      transitionNote: `delivery-deferral-armed job_id=job-1 fire_at=2026-01-01T00:10:00.000Z notification_key=${early.qitemId}:operator-rung who=alex kind=permission-alert-delay` });
+    repo.update({ qitemId: early.qitemId, actorSession: "human@kernel", state: "done", closureReason: "no-follow-on" });
+    expect(state(repo.getById(early.qitemId)!)).toBe("owed");
+
+    const byAgent = await alertWithDelay();
+    ladder(byAgent.qitemId, CLEARED_NOTE, "lead@demo-rig");
+    repo.update({ qitemId: byAgent.qitemId, actorSession: "human@kernel", state: "done", closureReason: "no-follow-on" });
+    expect(state(repo.getById(byAgent.qitemId)!)).toBe("owed");
+
+    const closedOnly = await alertWithDelay();
+    repo.update({ qitemId: closedOnly.qitemId, actorSession: "human@kernel", state: "done", closureReason: "no-follow-on" });
+    expect(state(repo.getById(closedOnly.qitemId)!)).toBe("owed");
+  });
+
+  it("owed: a new prompt joined after the clear, or the alert carries another occupant's prompt", async () => {
+    const joined = await alertWithDelay();
+    ladder(joined.qitemId, CLEARED_NOTE);
+    ladder(joined.qitemId, NEW_PROMPT_NOTE);
+    repo.update({ qitemId: joined.qitemId, actorSession: "human@kernel", state: "done", closureReason: "no-follow-on" });
+    expect(state(repo.getById(joined.qitemId)!)).toBe("owed");
+
+    const other = await alertWithDelay([`prompt-episode:${DELAY_SEAT}|permission-hook:occupant-2|after:start`]);
+    ladder(other.qitemId, CLEARED_NOTE);
+    retire(other);
+    expect(state(repo.getById(other.qitemId)!)).toBe("owed");
+    // The same records with both occupants in the delay are answered.
+    expect(state(repo.getById(other.qitemId)!, 60_000, ["occupant-1", "occupant-2"])).toBe("answered");
+  });
+
+  it("confirming: only past the end, inside the window, on an open alert no owner holds, while the same occupant reads clear", async () => {
+    const row = await alertWithDelay();
+    const read = (reading: "blocked" | "clear" | "unknown", episode = "occupant-1") =>
+      [{ destination: DELAY_SEAT, state: reading, episode, observedAt: new Date().toISOString(), evidenceRef: "permission hook" }];
+    live = read("clear");
+    expect(state(row, 60_000)).toBe("confirming");
+    expect(state(row, -60_000)).toBe("owed"); // before the end: not answered yet
+    expect(state(row, CONFIRM_MS)).toBe("owed"); // the window is over
+    live = read("clear", "occupant-2");
+    expect(state(row, 60_000)).toBe("owed");
+    live = read("blocked");
+    expect(state(row, 60_000)).toBe("owed");
+    live = read("unknown");
+    expect(state(row, 60_000)).toBe("owed");
+    repo.attachPermissionPromptReader(() => { throw new Error("fixture unreadable"); });
+    expect(state(row, 60_000)).toBe("owed");
+    repo.attachPermissionPromptReader(() => live);
+    live = read("clear");
+    repo.update({ qitemId: row.qitemId, actorSession: "human@kernel", state: "blocked", blockedOn: "external:person-answer",
+      transitionNote: "holding it" });
+    expect(state(repo.getById(row.qitemId)!, 60_000)).toBe("owed");
+  });
+});
+
+describe("#5234 — a person's delay before a permission-prompt alert posts, end to end", () => {
+  let db: Database.Database;
+  let repo: QueueRepository;
+  let home: string;
+  let requests: Array<{ url: string; body: Record<string, unknown> }>;
+  let seat: { state: "blocked" | "clear" | "unknown"; episode: string; prompt: string };
+  let wires: Array<ReturnType<typeof buildSlackGatewayWire>>;
+  let wireLog: string[];
+  const read = (destination?: string) => (destination && destination !== DELAY_SEAT ? [] : [{
+    destination: DELAY_SEAT, state: seat.state, episode: seat.episode, ...(seat.state === "blocked" ? { prompt: seat.prompt } : {}),
+    observedAt: new Date().toISOString(), evidenceRef: "permission hook",
+  }]);
+
+  beforeEach(() => {
+    db = createAllMigrationsTestDb();
+    ensureFinalColumns(db);
+    repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+    repo.attachPermissionPromptReader(read);
+    home = mkdtempSync(join(tmpdir(), "permission-alert-delay-"));
+    requests = [];
+    wires = [];
+    wireLog = [];
+    seat = { state: "blocked", episode: "occupant-1", prompt: "2026-01-01T00:00:00.000Z" };
+  });
+  afterEach(() => {
+    for (const wire of wires.splice(0)) wire.stop();
+    db.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  /** The production gateway wire and operator port for one person, and the daemon's deferral fire (startup.ts) on it. */
+  function delivery(prefs: Record<string, unknown>) {
+    const registry = delayPerson(prefs);
+    const secrets = join(home, "slack.env");
+    writeFileSync(secrets, "SLACK_BOT_TOKEN=xoxb-EXAMPLE-fake\n", { mode: 0o600 });
+    saveConfig({ ...DEFAULT_CONFIG, enabled: true, channel: "C-TEAM", secretsEnvFile: secrets }, home);
+    const wire = buildSlackGatewayWire({
+      home,
+      queueRepo: repo,
+      registry: { loadHumanRegistry: () => registry, resolveSlackHandle },
+      outboundIntervalMs: 60_000,
+      log: (line) => wireLog.push(line),
+      fetchImpl: async (url, init) => {
+        requests.push({ url: String(url), body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown> });
+        return new Response(JSON.stringify({ ok: true, ts: `1800.000${requests.length}` }), { status: 200, headers: { "content-type": "application/json" } });
+      },
+    });
+    wires.push(wire);
+    wire.startServices?.();
+    const port = makeOperatorDeliveryEngine({ home, queueRepo: repo, readiness: async () => ({ ready: true, reason: "fixture delivery ready" }),
+      registry: { loadHumanRegistry: () => registry },
+      dispatch: (op, ref, payload, opts) => wire.dispatcher.dispatch(op, ref, payload, opts) });
+    const fire = async (qitemId: string, notificationKey: string, opts?: DeferralFireOptions) => {
+      const row = repo.getById(qitemId);
+      if (!row) return { ok: false };
+      const payload = buildDeferralFirePayload(row, notificationKey, opts);
+      return { ok: wire.dispatcher.dispatch(OUTBOUND_OP, String(payload["destinationSession"] ?? ""), payload, { decisionId: `deferral:${notificationKey}` }).ok };
+    };
+    return { registry, port, fire };
+  }
+  type Delivery = ReturnType<typeof delivery>;
+
+  const tick = (d: Delivery) => runWakeLadderTick({ db, queueRepo: repo, deliveryEngine: d.port, resolveOrchestrator: () => null,
+    readPermissionPrompts: read, attemptWake: async () => "failed:inert", retryIntervalSeconds: 300, retryCap: 3,
+    unconfirmedWindowMinutes: 30, swapGraceSeconds: 0, loadHumanRegistry: () => d.registry, log: () => {} } as never);
+  const alerts = () => repo.list({ limit: 100 }).filter((r) => (r.tags ?? []).includes(PROMPT_ALERT_TAG)).sort((a, b) => a.tsCreated.localeCompare(b.tsCreated));
+  const notesOf = (qitemId: string) => repo.listTransitions(qitemId).map((t) => t.transitionNote ?? "");
+  const slackPosts = () => requests.filter((r) => r.url.endsWith("/chat.postMessage")).map((r) => r.body);
+  const delayJobs = () => db.prepare("SELECT job_id AS jobId, state, interval_seconds AS intervalSeconds FROM watchdog_jobs WHERE policy = 'delivery-deferral' ORDER BY registered_at, rowid")
+    .all() as Array<{ jobId: string; state: string; intervalSeconds: number }>;
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 40));
+  const receiptsOf = (qitemId: string) => notesOf(qitemId).filter((n) => n.startsWith("slack-owner-notification-posted "));
+  /** One post reached Slack and its receipt is on the alert. The gateway writes the receipt after it has read Slack's
+   *  answer, so it lands a little after the request does; a step that reads the receipt waits for it. */
+  const postedOnce = (qitemId: string) => vi.waitFor(() => {
+    expect(slackPosts(), wireLog.join("\n")).toHaveLength(1);
+    expect(receiptsOf(qitemId), wireLog.join("\n")).toHaveLength(1);
+  }, { timeout: 5_000 });
+  const evaluate = (d: Delivery, jobId: string, atMs: number, opts: { jobsRepo?: WatchdogJobsRepository; queueRepo?: QueueRepository;
+    deliverInterrupt?: Delivery["fire"] } = {}) => {
+    const queueRepo = opts.queueRepo ?? repo;
+    return fireDeliveryDeferralIfDue({ jobsRepo: opts.jobsRepo ?? new WatchdogJobsRepository(db), queueRepo, jobId,
+      deliverInterrupt: opts.deliverInterrupt ?? d.fire,
+      permissionAlertState: (check) => permissionAlertDelayState(queueRepo, check, CONFIRM_MS), now: new Date(atMs) });
+  };
+
+  /** The ladder raises the seat's alert and its operator rung hands it to the gateway, which arms the person's delay. */
+  async function raise(d: Delivery, existing = 0): Promise<{ alertId: string; jobId: string; due: number; key: string }> {
+    await tick(d);
+    const alert = alerts()[existing];
+    expect(alert, "the ladder raises the seat's permission-prompt alert").toBeDefined();
+    await vi.waitFor(() => expect(notesOf(alert!.qitemId).some((n) => n.startsWith("delivery-deferral-armed "))).toBe(true));
+    const armed = notesOf(alert!.qitemId).find((n) => n.startsWith("delivery-deferral-armed "))!;
+    const jobs = delayJobs();
+    expect(jobs).toHaveLength(existing + 1);
+    return { alertId: alert!.qitemId, jobId: jobs[existing]!.jobId, due: Date.parse(/fire_at=(\S+)/.exec(armed)![1]!),
+      key: /notification_key=(\S+)/.exec(armed)![1]! };
+  }
+
+  it("answered during the delay: the alert reaches the agents' queue at once, nothing posts to the person, and the row says why", async () => {
+    const d = delivery({ deliveryClass: "B", availability: "available", permissionAlertDelayMinutes: DELAY_MINUTES });
+    const { alertId, jobId, due } = await raise(d);
+    // Only the post waits: the alert is already a queue row, not addressed to the person, and the operator rung ran.
+    const alert = repo.getById(alertId)!;
+    expect(alert.state).toBe("pending");
+    expect(alert.destinationSession).not.toBe("alex@external");
+    expect(notesOf(alertId).some((n) => n.startsWith("escalation-rung: operator dispatched-to-engine")
+      && n.includes(`decision=interrupt-deferred-${DELAY_MINUTES}m`))).toBe(true);
+    expect(notesOf(alertId).find((n) => n.startsWith("delivery-deferral-armed "))).toContain("kind=permission-alert-delay");
+    expect(delayJobs()[0]!.intervalSeconds).toBe(60);
+    await settle();
+    expect(slackPosts()).toHaveLength(0);
+
+    // The prompt is answered; the ladder's next pass reads it clear and retires the alert.
+    seat = { ...seat, state: "clear" };
+    await tick(d);
+    expect(repo.getById(alertId)!.state).toBe("done");
+    expect(await evaluate(d, jobId, due - 5 * 60_000)).toEqual({ fired: false, dropped: true, permissionAlertDelay: true });
+    expect(notesOf(alertId).filter((n) => n.startsWith(`delivery-deferral-dropped job_id=${jobId} `) && n.endsWith("reason=prompt-answered"))).toHaveLength(1);
+    expect(delayJobs()[0]!.state).toBe("terminal");
+    expect(await evaluate(d, jobId, due + 60_000)).toEqual({ fired: false });
+    await settle();
+    expect(slackPosts()).toHaveLength(0);
+    expect(notesOf(alertId).some((n) => n.startsWith("delivery-deferral-dispatching"))).toBe(false);
+  });
+
+  it("answered just before the end: a seat that reads clear waits for the ladder's pass, then nothing posts", async () => {
+    const d = delivery({ deliveryClass: "B", availability: "available", permissionAlertDelayMinutes: DELAY_MINUTES });
+    const { alertId, jobId, due } = await raise(d);
+    seat = { ...seat, state: "clear" };
+    expect(await evaluate(d, jobId, due + 1_000)).toEqual({ fired: false, permissionAlertDelay: true });
+    expect(notesOf(alertId).some((n) => n.startsWith("delivery-deferral-dispatching"))).toBe(false);
+    await tick(d);
+    expect(await evaluate(d, jobId, due + 2 * 60_000)).toMatchObject({ dropped: true });
+    await settle();
+    expect(slackPosts()).toHaveLength(0);
+  });
+
+  it("still waiting when the delay ends: posts once, to the person, with the mention; the receipt ends the delay and settles the rung", async () => {
+    const d = delivery({ deliveryClass: "B", availability: "available", permissionAlertDelayMinutes: DELAY_MINUTES });
+    const { alertId, jobId, due, key } = await raise(d);
+    await tick(d); // the ladder passes again: the same prompt, nothing new
+    expect(await evaluate(d, jobId, due - 1_000)).toEqual({ fired: false, permissionAlertDelay: true });
+    await settle();
+    expect(slackPosts()).toHaveLength(0);
+    expect(await evaluate(d, jobId, due + 1_000)).toEqual({ fired: false, permissionAlertDelay: true });
+    await postedOnce(alertId);
+    const post = JSON.stringify(slackPosts()[0]);
+    expect(post).toContain("<@UALEX>");
+    expect(post).toContain(DELAY_SEAT);
+    expect(notesOf(alertId).filter((n) => n.startsWith(`delivery-deferral-dispatching job_id=${jobId} `)))
+      .toEqual([`delivery-deferral-dispatching job_id=${jobId} notification_key=${key} attempt=1`]);
+    expect(notesOf(alertId).filter((n) => n.startsWith("slack-owner-notification-posted ") && n.split(/\s+/).includes(`notification_key=${key}`))).toHaveLength(1);
+    expect(await evaluate(d, jobId, due + 2 * 60_000)).toEqual({ fired: true });
+    expect(delayJobs()[0]!.state).toBe("terminal");
+    await evaluate(d, jobId, due + 30 * 60_000);
+    // A repeat of the same fire (a redrive before its receipt was seen) posts nothing more.
+    await d.fire(alertId, key, { permissionAlertDelay: { person: "alex@external" } });
+    await settle();
+    expect(slackPosts()).toHaveLength(1);
+    await tick(d);
+    expect(notesOf(alertId).filter((n) => n.startsWith("ladder-exhausted:"))).toHaveLength(1);
+  });
+
+  it.each(["unknown", "unreadable"] as const)("%s when the delay ends: the alert posts", async (kind) => {
+    const d = delivery({ deliveryClass: "B", availability: "available", permissionAlertDelayMinutes: DELAY_MINUTES });
+    const { alertId, jobId, due } = await raise(d);
+    if (kind === "unknown") seat = { ...seat, state: "unknown" };
+    else repo.attachPermissionPromptReader(() => { throw new Error("fixture unreadable"); });
+    await evaluate(d, jobId, due + 1_000);
+    await postedOnce(alertId);
+    expect(JSON.stringify(slackPosts()[0])).toContain("<@UALEX>");
+  });
+
+  it("a seat that reads clear but whose alert the ladder never closes still posts once the confirm window is over", async () => {
+    const d = delivery({ deliveryClass: "B", availability: "available", permissionAlertDelayMinutes: DELAY_MINUTES });
+    const { alertId, jobId, due } = await raise(d);
+    seat = { ...seat, state: "clear" };
+    await evaluate(d, jobId, due + 1_000);
+    await evaluate(d, jobId, due + CONFIRM_MS - 1_000);
+    await settle();
+    expect(slackPosts()).toHaveLength(0);
+    await evaluate(d, jobId, due + CONFIRM_MS + 1_000);
+    await postedOnce(alertId);
+  });
+
+  it("off: the delayed post still lands, unmentioned", async () => {
+    const d = delivery({ deliveryClass: "B", availability: "off", permissionAlertDelayMinutes: DELAY_MINUTES });
+    const { alertId, jobId, due } = await raise(d);
+    await evaluate(d, jobId, due + 1_000);
+    await postedOnce(alertId);
+    expect(JSON.stringify(slackPosts()[0])).not.toContain("<@UALEX>");
+  });
+
+  it("claiming the alert, a note on it, a wake record, another ladder pass and a repeat of the same decision don't move the end", async () => {
+    const d = delivery({ deliveryClass: "B", availability: "available", permissionAlertDelayMinutes: DELAY_MINUTES });
+    const { alertId, jobId, due, key } = await raise(d);
+    const carrier = repo.getById(alertId)!.destinationSession;
+    repo.claim({ qitemId: alertId, destinationSession: carrier });
+    repo.update({ qitemId: alertId, actorSession: carrier, transitionNote: "looking at the seat" });
+    repo.recordNudgeAttempt(alertId, "verified");
+    await tick(d);
+    // The same decision delivered again (a lost ladder marker) reuses the armed delay.
+    expect(armDeliveryDeferral({ jobsRepo: new WatchdogJobsRepository(db), queueRepo: repo, qitemId: alertId, entityId: "alex",
+      minutes: DELAY_MINUTES, notificationKey: key, permissionAlertDelay: { occupants: ["occupant-1"] } })).toEqual({ jobId });
+    expect(delayJobs()).toHaveLength(1);
+    const armed = notesOf(alertId).filter((n) => n.startsWith("delivery-deferral-armed "));
+    expect(armed).toHaveLength(1);
+    expect(armed[0]).toContain(`fire_at=${new Date(due).toISOString()}`);
+    expect(await evaluate(d, jobId, due - 1_000)).toEqual({ fired: false, permissionAlertDelay: true });
+    await settle();
+    expect(slackPosts()).toHaveLength(0);
+    await evaluate(d, jobId, due + 1_000);
+    await postedOnce(alertId);
+  });
+
+  it("another occupant reading clear doesn't count as this prompt's answer: the alert posts", async () => {
+    const d = delivery({ deliveryClass: "B", availability: "available", permissionAlertDelayMinutes: DELAY_MINUTES });
+    const { alertId, jobId, due } = await raise(d);
+    seat = { state: "clear", episode: "occupant-2", prompt: seat.prompt };
+    await tick(d);
+    expect(repo.getById(alertId)!.state).toBe("pending");
+    expect(await evaluate(d, jobId, due + 1_000)).toEqual({ fired: false, permissionAlertDelay: true });
+    await postedOnce(alertId);
+  });
+
+  it("an answered prompt drops only its own alert: the seat's next prompt gets its own alert, delay and post", async () => {
+    const d = delivery({ deliveryClass: "B", availability: "available", permissionAlertDelayMinutes: DELAY_MINUTES });
+    const first = await raise(d);
+    seat = { ...seat, state: "clear" };
+    await tick(d);
+    seat = { state: "blocked", episode: "occupant-1", prompt: "2026-01-01T00:03:00.000Z" };
+    const second = await raise(d, 1);
+    expect(second.alertId).not.toBe(first.alertId);
+    expect(await evaluate(d, first.jobId, first.due + 1_000)).toMatchObject({ dropped: true });
+    expect(await evaluate(d, second.jobId, second.due + 1_000)).toEqual({ fired: false, permissionAlertDelay: true });
+    await postedOnce(second.alertId);
+    expect(receiptsOf(first.alertId)).toHaveLength(0);
+  });
+
+  it("a delayed post that can't be sent is on the row, retried on the redrive interval, and posts exactly once", async () => {
+    const d = delivery({ deliveryClass: "B", availability: "available", permissionAlertDelayMinutes: DELAY_MINUTES });
+    const { alertId, jobId, due, key } = await raise(d);
+    let refuse = true;
+    const flaky: Delivery["fire"] = async (qitemId, notificationKey, opts) => (refuse ? { ok: false } : d.fire(qitemId, notificationKey, opts));
+    await evaluate(d, jobId, due + 1_000, { deliverInterrupt: flaky });
+    expect(notesOf(alertId)).toContain(`delivery-deferral-attempt-failed job_id=${jobId} notification_key=${key} attempt=1`);
+    // Inside the redrive interval: no new attempt, even though the gateway is back.
+    refuse = false;
+    await evaluate(d, jobId, due + 2 * 60_000, { deliverInterrupt: flaky });
+    expect(notesOf(alertId).filter((n) => n.startsWith(`delivery-deferral-dispatching job_id=${jobId} `))).toHaveLength(1);
+    await settle();
+    expect(slackPosts()).toHaveLength(0);
+    // Past it: the second attempt, counted, posts once.
+    await evaluate(d, jobId, due + DELAY_MINUTES * 60_000 + 2_000, { deliverInterrupt: flaky });
+    await postedOnce(alertId);
+    expect(notesOf(alertId)).toContain(`delivery-deferral-dispatching job_id=${jobId} notification_key=${key} attempt=2`);
+    expect(await evaluate(d, jobId, due + 2 * DELAY_MINUTES * 60_000 + 3_000, { deliverInterrupt: flaky })).toEqual({ fired: true });
+    await settle();
+    expect(slackPosts()).toHaveLength(1);
+  });
+
+  it("a try the gateway refused, then the prompt answered: nothing posts, and the refused try stays on the row", async () => {
+    const d = delivery({ deliveryClass: "B", availability: "available", permissionAlertDelayMinutes: DELAY_MINUTES });
+    const { alertId, jobId, due } = await raise(d);
+    await evaluate(d, jobId, due + 1_000, { deliverInterrupt: async () => ({ ok: false }) });
+    expect(notesOf(alertId).some((n) => n.startsWith(`delivery-deferral-attempt-failed job_id=${jobId} `) && n.endsWith("attempt=1"))).toBe(true);
+    seat = { ...seat, state: "clear" };
+    await tick(d);
+    expect(await evaluate(d, jobId, due + 2 * 60_000)).toMatchObject({ dropped: true });
+    await settle();
+    expect(slackPosts()).toHaveLength(0);
+  });
+
+  it("a try that went in isn't recalled by a later answer: the delay goes on until its receipt", async () => {
+    const d = delivery({ deliveryClass: "B", availability: "available", permissionAlertDelayMinutes: DELAY_MINUTES });
+    const { alertId, jobId, due } = await raise(d);
+    const accepted: Delivery["fire"] = async () => ({ ok: true }); // taken by the gateway, not posted yet
+    await evaluate(d, jobId, due + 1_000, { deliverInterrupt: accepted });
+    seat = { ...seat, state: "clear" };
+    await tick(d);
+    expect(repo.getById(alertId)!.state).toBe("done");
+    expect(await evaluate(d, jobId, due + 2 * 60_000, { deliverInterrupt: accepted })).toEqual({ fired: false, permissionAlertDelay: true });
+    expect(notesOf(alertId).some((n) => n.startsWith("delivery-deferral-dropped "))).toBe(false);
+    expect(delayJobs()[0]!.state).toBe("active");
+  });
+
+  it("survives a daemon restart mid-delay: the same job and end, one post", async () => {
+    const prefs = { deliveryClass: "B", availability: "available", permissionAlertDelayMinutes: DELAY_MINUTES };
+    const d = delivery(prefs);
+    const { alertId, jobId, due } = await raise(d);
+    // The restart: fresh repositories and a fresh gateway wire over the same database and home.
+    for (const wire of wires.splice(0)) wire.stop();
+    repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+    repo.attachPermissionPromptReader(read);
+    const jobs = new WatchdogJobsRepository(db);
+    const after = delivery(prefs);
+    expect(jobs.getById(jobId)!.state).toBe("active");
+    expect(await evaluate(after, jobId, due - 1_000, { jobsRepo: jobs })).toEqual({ fired: false, permissionAlertDelay: true });
+    await evaluate(after, jobId, due + 1_000, { jobsRepo: jobs });
+    await postedOnce(alertId);
+    expect(await evaluate(after, jobId, due + 2 * 60_000, { jobsRepo: jobs })).toEqual({ fired: true });
+    expect(delayJobs()).toHaveLength(1);
+    expect(receiptsOf(alertId)).toHaveLength(1);
+  });
+
+  it("the policy's waits are quiet and its ends are terminal", async () => {
+    const d = delivery({ deliveryClass: "B", availability: "available", permissionAlertDelayMinutes: DELAY_MINUTES });
+    const { jobId } = await raise(d);
+    const policy = makeDeliveryDeferralPolicy({ jobsRepo: new WatchdogJobsRepository(db), queueRepo: repo, deliverInterrupt: d.fire,
+      permissionAlertState: (check) => permissionAlertDelayState(repo, check, CONFIRM_MS) });
+    expect(await policy.evaluate({ jobId } as never)).toEqual({ action: "skip", reason: "not_due" });
+    seat = { ...seat, state: "clear" };
+    await tick(d);
+    expect(await policy.evaluate({ jobId } as never)).toMatchObject({ action: "terminal" });
+    await settle();
+    expect(slackPosts()).toHaveLength(0);
+  });
+
+  it("control: without the setting, the alert posts at once with its mention and no delay is armed, as before", async () => {
+    const d = delivery({ deliveryClass: "B", availability: "available" });
+    await tick(d);
+    const [alert] = alerts();
+    expect(alert).toBeDefined();
+    // The receipt, not only the request, before the ladder's next pass reads it.
+    await postedOnce(alert!.qitemId);
+    expect(JSON.stringify(slackPosts()[0])).toContain("<@UALEX>");
+    expect(delayJobs()).toEqual([]);
+    expect(notesOf(alert!.qitemId).some((n) => n.startsWith("delivery-deferral-"))).toBe(false);
+    expect(notesOf(alert!.qitemId).find((n) => n.startsWith("escalation-rung: operator dispatched-to-engine"))).toContain("decision=interrupt resolved=");
+    await tick(d);
+    expect(notesOf(alert!.qitemId).filter((n) => n.startsWith("ladder-exhausted:"))).toHaveLength(1);
   });
 });

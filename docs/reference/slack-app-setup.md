@@ -210,7 +210,31 @@ Slack for urgent asks only sets `rig gateway human set <id> slack-subscription u
 `--alert` posts, and the rest wait on Steering and the TUI. `urgent-only` applies to asks. When a seat is stuck at a
 permission prompt, OpenRig's own escalation to the person isn't an ask: it posts as an alert without the `--alert`
 mark, even under `urgent-only`, because the seat can't continue until that prompt is answered. An ask marked `--alert` stands out either way: while the person is available it's an interrupt with a mention, but in
-focus or away it posts without a mention unless their delivery class is A, and off never mentions. By default every post goes to the one channel from `rig slack setup --channel`.
+focus or away it posts without a mention unless their delivery class is A, and off never mentions.
+
+That permission-prompt alert posts at once by default. A person whose team usually answers these prompts quickly can
+choose a short wait before it reaches them: `rig gateway human set <id> permission-alert-delay 10` waits 10 minutes
+(1 to 60), and `unset` goes back to posting at once. The wait changes only the post to that person. The alert still
+reaches the team's agents at once, and nothing is approved, denied or closed for anyone.
+
+- **Answered during the wait:** nothing is posted, and the alert's row records `delivery-deferral-dropped`.
+- **Still waiting when the wait ends, or OpenRig can't tell:** the alert posts then, once, as loud as the person's
+  settings make it. An answer counts only for the prompts the alert carries: if a new prompt joins it after the answer,
+  or another agent takes over the seat with a prompt of its own, the alert posts when the wait ends.
+- **The wait's end is fixed** when the alert would first have posted. Claiming the alert, waking its seat or anything
+  else that happens to the alert doesn't restart it, and a daemon restart doesn't change it.
+- **Confirming an answer:** OpenRig closes a permission-prompt alert on its wake-retry cycle
+  (`queue.wake_retry_interval_seconds`, 5 minutes by default). If the seat reads answered when the wait ends but the
+  alert isn't closed yet, OpenRig waits up to one more cycle for that, then posts if it's still not closed.
+- **A post that can't be sent:** each try is recorded on the alert's row (`delivery-deferral-dispatching ... attempt=N`,
+  and `delivery-deferral-attempt-failed ... attempt=N` for a failed one). Until OpenRig records the post, a try is
+  repeated no more often than every 5 minutes, or the wait if that's longer, and a repeat never posts twice. A try
+  OpenRig's gateway refused sent nothing, so if the prompt is answered before the next try, nothing posts.
+
+`rig gateway human show <id>` prints the setting as `permission-alert-delay`. An older daemon doesn't know this setting
+and refuses a person's file that has it, so unset it before going back to an older version.
+
+By default every post goes to the one channel from `rig slack setup --channel`.
 To follow each rig separately, post a rig's items, or a single seat's, to its own channel:
 
 ```bash

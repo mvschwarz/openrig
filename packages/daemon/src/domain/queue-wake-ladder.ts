@@ -1455,6 +1455,68 @@ const PROMPT_RETIRED_NOTE = "prompt escalation retired: the seat's prompt read c
  * A transition, not the resolution: a fallback route may already hold that field's text. */
 const PROMPT_CLEARED_NOTE = "prompt escalation: the seat's prompt read clear";
 const PROMPT_NEW_NOTE = "prompt escalation: a new permission prompt joined this alert";
+
+/** The seat occupants (hook generations) whose permission prompts a prompt alert carries, read from its permission-hook
+ *  episode tags; none for any other row. A person's permission-alert delay (#5234) applies only to an alert with some. */
+export function permissionPromptOccupants(tags: readonly unknown[] | null | undefined): string[] {
+  if (!Array.isArray(tags) || !tags.includes(PROMPT_ALERT_TAG)) return [];
+  const dest = promptAlertDestination(tags);
+  if (!dest) return [];
+  const prefix = `${PROMPT_EPISODE_TAG}${dest}|permission-hook:`;
+  const occupants = new Set<string>();
+  for (const tag of tags) {
+    if (typeof tag !== "string" || !tag.startsWith(prefix)) continue;
+    // `<occupant>[|prompt:<start>]|after:<alert id or start>`: the occupant is what's left once the end is cut off.
+    let rest = tag.slice(prefix.length);
+    const after = rest.lastIndexOf("|after:");
+    if (after >= 0) rest = rest.slice(0, after);
+    const prompt = rest.lastIndexOf("|prompt:");
+    if (prompt >= 0) rest = rest.slice(0, prompt);
+    if (rest) occupants.add(rest);
+  }
+  return [...occupants];
+}
+
+/** Where a person's delay before a permission-prompt alert posts (#5234) stands, from what this ladder recorded on the
+ *  alert after the delay began, and the seat as it reads now:
+ *  - "answered": the ladder read the seat's prompt clear (its clear marker or its retirement), no new prompt joined the
+ *    alert after that, the alert is closed, and every prompt it carries is one of the occupants the delay began for.
+ *  - "confirming": the delay has ended, the alert is still open and not held by an owner, and the seat reads clear now for
+ *    one of those occupants. The ladder closes the alert at its next pass, so the deferral waits for that, for at most
+ *    `confirmMs` past the end.
+ *  - "owed": anything else, including a different occupant, a prompt still waiting, and a row or seat that can't be read.
+ *    Once the delay ends, the post goes out.
+ *  Claims, wakes and other notes on the alert change none of this, and nothing here moves the delay's end. */
+export function permissionAlertDelayState(
+  queueRepo: Pick<QueueRepository, "getById" | "transitionLog" | "readPermissionPrompts">,
+  check: { qitemId: string; jobId: string; occupants: readonly string[]; overdueMs: number },
+  confirmMs: number,
+): "answered" | "confirming" | "owed" {
+  try {
+    const row = queueRepo.getById(check.qitemId);
+    if (!row) return "owed";
+    const transitions = queueRepo.transitionLog.listForQitem(check.qitemId);
+    const armed = transitions.findIndex(t => (t.transitionNote ?? "").startsWith(`delivery-deferral-armed job_id=${check.jobId} `));
+    if (armed < 0) return "owed";
+    // A prompt of another occupant joined the alert: a clear the ladder read for it says nothing of this delay's prompts.
+    if (permissionPromptOccupants(row.tags).some(occupant => !check.occupants.includes(occupant))) return "owed";
+    let cleared = false;
+    for (const t of transitions.slice(armed + 1)) {
+      const note = t.transitionNote ?? "";
+      if ((t.actorSession === LADDER_ACTOR && note === PROMPT_CLEARED_NOTE)
+        || (t.actorSession === row.sourceSession && note === PROMPT_RETIRED_NOTE)) cleared = true;
+      else if (t.actorSession === LADDER_ACTOR && note.startsWith(PROMPT_NEW_NOTE)) cleared = false;
+    }
+    if (cleared && !["pending", "in-progress", "blocked"].includes(row.state)) return "answered";
+    if (check.overdueMs < 0 || check.overdueMs >= confirmMs || (row.state !== "pending" && row.state !== "in-progress")) return "owed";
+    const dest = promptAlertDestination(row.tags);
+    if (!dest) return "owed";
+    const current = queueRepo.readPermissionPrompts(dest).find(o => o.destination === dest);
+    return current?.state === "clear" && check.occupants.includes(current.episode) ? "confirming" : "owed";
+  } catch {
+    return "owed";
+  }
+}
 /** Rows whose tag text could hold the prompt alert tag: valid JSON stores a string verbatim or with backslash
  * escapes, so this superset (LIKE also ignores case) loses no row the exact json_each test below accepts. It only
  * spares JSON parsing of the rows that cannot match. The alert tag holds no LIKE wildcard. */
