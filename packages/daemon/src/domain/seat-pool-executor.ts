@@ -26,6 +26,7 @@ import type { SeatPoolDispatchGuardRunner, SeatPoolDispatchGuardVerdict } from "
 import { deriveCanonicalSessionName } from "./session-name.js";
 import { hasOtherSeatHistory, resolveCurrentSessionAddress } from "./session-registry.js";
 import { seatLaunchAdditionPathsForNode } from "./seat-launch-additions.js";
+import { hasSeatStartupText } from "./seat-startup-text.js";
 import type { SeatSkillPaths } from "./seat-skill-storage.js";
 import type { AddMemberOutcome } from "./rigspec-instantiator.js";
 import { launchStatusIsRunning } from "./restore-orchestrator.js";
@@ -880,6 +881,8 @@ interface NewNumberInputs {
   pod: string;
   rigRoot: string;
   launchAdditionsFrom: SeatSkillPaths | undefined;
+  /** The add's `notCarried` note when the model has seat-specific startup text, which its new agents start without. */
+  notCarried?: string;
 }
 
 /** The outcome of the add call, as kept on the slot row. */
@@ -2312,10 +2315,14 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
             const inherited = Object.fromEntries(Object.entries(raw).filter(([key]) => !NOT_INHERITED.includes(key)));
             const pod = modelPod(deps.db, modelNodeId);
             if (pod === null) return "add refused: the model member has no pod";
+            const recipe = deps.rigRepo.getNodeLaunchRecipe(modelNodeId);
             return {
               raw, inherited, pod,
-              rigRoot: deps.rigRepo.getNodeLaunchRecipe(modelNodeId)?.rigRoot ?? ".",
+              rigRoot: recipe?.rigRoot ?? ".",
               launchAdditionsFrom: seatLaunchAdditionPathsForNode(deps.db, modelNodeId),
+              // The text the rig export names as not carried (seatStartupTextNotCarried) is not the member's either, so a
+              // new agent starts without it. Named, never refused: the add goes ahead.
+              ...(hasSeatStartupText(recipe) ? { notCarried: "not carried: the model's seat-specific startup text; a new pool agent starts without it" } : {}),
             };
           };
           let refused: string | undefined;
@@ -2516,6 +2523,7 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
             ...(comebackNotes.length ? { comebacks: comebackNotes } : {}),
             ...(failedAddNote ?? {}),
             ...(issuedView.length ? { issued: issuedView } : {}),
+            ...(issuedView.length && typeof inputs === "object" && inputs.notCarried ? { notCarried: inputs.notCarried } : {}),
             ...(notIssued.length ? { failed: notIssued } : {}),
             ...(cancelled.length ? { cancelled } : {}),
           };
