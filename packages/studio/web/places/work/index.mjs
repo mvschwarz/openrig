@@ -321,7 +321,7 @@ function missionLevel(el, r, d, plan, ctx, signal, planQ) {
     shown.lwUnder = true;   // the sentence and the time bar go under the mission's title
     shown.lwVisual = v === "rows" ? rowsTpl({ missions: one, services: [], requests: o.requests, project: r.project ?? "", r, ctx, now: o.now })
       : v === "diagram" ? diagramTpl({ missions: one, requests: o.requests, project: r.project ?? "", ctx, now: o.now, r })
-      : v === "agents" ? agentsTpl({ requests: o.requests, r, ctx, now: o.now, scope: new Set(names), missions: one }) : null;
+      : v === "agents" ? agentsTpl({ requests: o.requests, r, ctx, now: o.now, scope: new Set(names), missions: one, read: o.read }) : null;
     // Live: the slices table is the feed, beside the page on a wide window (live-work.css's one width), after it on a narrow one.
     shown.lwAside = o.live;
     if (!o.live) { missionMain(body, r, d, shown, ctx, signal); return; }
@@ -442,7 +442,7 @@ export function projectMissionsHtml(plan, project, ctx, lw = /** @type {any} */ 
   const placed = lw ? placedOf(lw.requests, missions.filter((m) => m.ok === false)) : null;
   const visual = (/** @type {any[]} */ ms) => (v === "board" ? boardTpl({ missions: readable(ms), requests: placed, project, r: lw.r, ctx, now: lw.now, all: lw.all, end: lw.end })
     : v === "diagram" ? diagramTpl({ missions: readable(ms), requests: placed, project, ctx, now: lw.now, r: lw.r })
-    : v === "agents" ? agentsTpl({ requests: placed, r: lw.r, ctx, now: lw.now, scope: new Set(readable(ms).flatMap((m) => [m.id, m.recordedId].filter(Boolean).map(String))), missions: readable(ms) })
+    : v === "agents" ? agentsTpl({ requests: placed, r: lw.r, ctx, now: lw.now, scope: new Set(readable(ms).flatMap((m) => [m.id, m.recordedId].filter(Boolean).map(String))), missions: readable(ms), read: lw.read })
     : rowsTpl({ missions: readable(ms), services: [], requests: placed, project, r: lw.r, ctx, now: lw.now }));
   const unreadTpl = (/** @type {any[]} */ ms) => ((xs) => (xs.length ? html`<ul class="outl">${list(xs, (m) => li(m, piecesTpl(unreadPiecesOf(lw.requests, m, project), { now: lw.now })))}</ul>` : ""))(ms.filter((m) => m.ok === false));
   const feed = (/** @type {any[]} */ ms) => html`<h3 class="h3s">${lw.live ? LW_WORDS.latest : "Slices"}</h3>${feedTpl({ rows: feedRows(readable(ms), project), latest: latestOf(lw.steps, lw.now), live: lw.live, ctx, project, cap: 5, key: lw.key, within: readable(ms),
@@ -829,7 +829,7 @@ async function overviewMain(el, k, ctx, signal, r = /** @type {any} */ ({})) {
     if (k === "workspace" && lw?.past) for (const g of groups) g.missions = g.missions.map((/** @type {any} */ m) => missionAt({ ...m, project: m.project ?? g.project }, lw.requests));
     if (k === "workspace") setPlaces(groups.flatMap((g) => g.missions.map((/** @type {any} */ m) => ({ ...m, project: m.project ?? g.project }))));
     const wsView = shownView(r, ["work", "agents"]);
-    const body = k === "workspace" && lw ? html`<h2 class="t lw-wst">${hereName(ctx)}</h2><div data-lw-under></div>${besideTpl(wsView === "agents" ? agentsTpl({ requests: lw.requests, r, ctx, now: lw.now, missions: groups.flatMap((g) => [...g.missions, ...g.services].map((/** @type {any} */ m) => ({ ...m, project: m.project ?? g.project }))) }) : workspaceTpl({ groups, requests: lw.requests, r, ctx, now: lw.now, all: lw.all, end: lw.end }),
+    const body = k === "workspace" && lw ? html`<h2 class="t lw-wst">${hereName(ctx)}</h2><div data-lw-under></div>${besideTpl(wsView === "agents" ? agentsTpl({ requests: lw.requests, r, ctx, now: lw.now, missions: groups.flatMap((g) => [...g.missions, ...g.services].map((/** @type {any} */ m) => ({ ...m, project: m.project ?? g.project }))) , read: lw.read }) : workspaceTpl({ groups, requests: lw.requests, r, ctx, now: lw.now, all: lw.all, end: lw.end }),
         feedTpl({ rows: feedRows(groups.flatMap((g) => g.missions.filter((/** @type {any} */ m) => !m.ended).map((/** @type {any} */ m) => ({ ...m, project: m.project ?? g.project })))), latest: latestOf(lw.steps, lw.now), live: lw.live, ctx, cap: 8, key: el, now: lw.now,
           more: wsMore, onMore: () => { wsMore = !wsMore; paint(); }, many: true, compact: true, r, within: groups.flatMap((g) => [...g.missions, ...g.services]), everywhere: true }))}`
       : k === "services" ? servicesOverview(groups.filter((g) => g.services.length), ctx, { failed, unread }) : k === "missions" && lw?.past ? html`${missionsOverview(groups, ctx, card, { failed, unread, moving, at: (/** @type {any} */ m) => missionRowAt(m, lw.requests) })}${

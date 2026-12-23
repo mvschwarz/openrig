@@ -1166,7 +1166,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     } catch { return { status: 503, body: null }; }
   };
   // Live's reads beside the stream (live.mjs): what's usual (cached), bounded pages of the log, and where the viewer left off.
-  const liveReads = createLiveReads({ daemon, file: cfg.dataDir ? path.join(cfg.dataDir, "live-seen.json") : null, readFile: fs.readFileSync, writeFile: fs.writeFileSync });
+  // The seen point's writer makes its own folder (as the apps archive's does): nothing else is sure to have, with a bearer or the network
+  // off, so where the person left off would otherwise last only until a restart.
+  const liveReads = createLiveReads({ daemon, file: cfg.dataDir ? path.join(cfg.dataDir, "live-seen.json") : null, readFile: fs.readFileSync,
+    writeFile: (/** @type {string} */ f, /** @type {string} */ v) => { fs.mkdirSync(path.dirname(f), { recursive: true, mode: 0o700 }); fs.writeFileSync(f, v); } });
   // The one daemon write place servers may make: mission-control actions. Every other path is refused here.
   // Also Core's open-all (Herdr on this computer's desktop), which takes the TERMINAL token (Core's terminalAuth), and only from
   // a browser on this same computer (herdrDesktop below).

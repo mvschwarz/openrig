@@ -109,8 +109,12 @@ export async function liveMain(el, ctx, signal, { win = globalThis, now = () => 
   };
 
   // The opening log: the open requests (however old), then the window's events, a bounded number of pages.
-  const [open, seen, u] = await Promise.all([ctx.api("/api/live/open").catch(() => null), ctx.api("/api/live/seen").catch(() => null), ctx.api("/api/live/usual").catch(() => null)]);
+  const [open, seen, u] = await Promise.all([ctx.api("/api/live/open", { fresh: true }).catch(() => null), ctx.api("/api/live/seen").catch(() => null), ctx.api("/api/live/usual").catch(() => null)]);
   if (signal.aborted) return;
+  // The open snapshot, read fresh (never the page cache's last answer): failed (no answer, a rejected read, Core's ok:false) or cut short
+  // (more) is kept apart from the connection and from the history read after it, so neither a reconnect nor a whole history makes the
+  // count of open requests exact again.
+  const openFailed = !open || open.ok === false || !Array.isArray(open.events), openMore = !openFailed && !!open.more;
   usual = u?.agents ? u : null; seenSeq = Number(seen?.seq) || 0;
   followStuck(ctx, signal, (m) => { stuck = m; draw(); }, { win });
   steps = (open?.events ?? []).map((e) => stepOf(e, { isPerson })).filter(Boolean);
@@ -118,11 +122,11 @@ export async function liveMain(el, ctx, signal, { win = globalThis, now = () => 
   // end from the pages' own cursor; Behind live until then, and for good if the snapshot was cut short or events were pruned.
   const opening = (/** @type {any[]} */ evs) => { for (const e of evs) { if (Number(e.seq) > lastSeq) lastSeq = Number(e.seq); const s = stepOf(e, { isPerson }); if (s) steps.push(s); } };
   const cover = coverage(ctx, signal, { limit: PAGE_LIMIT, pagesMax: PAGES_MAX, add: (evs) => (opened ? add(evs, { live: true }) : opening(evs)), changed: () => { if (opened) draw(); } });
-  await cover.start(`since=${encodeURIComponent(new Date(now() - WINDOW_MS).toISOString())}&limit=${PAGE_LIMIT}`, !!open?.events && !open.more);
+  await cover.start(`since=${encodeURIComponent(new Date(now() - WINDOW_MS).toISOString())}&limit=${PAGE_LIMIT}`, !openFailed && !openMore);
   if (signal.aborted) return;
   steps = mergeSteps(steps);
   // Nothing could be read at all (no snapshot and no history): this computer's OpenRig can't show its work. Otherwise it's up, behind or not.
-  if (!open && cover.state().cursor === null) status = "unreadable";
+  if (openFailed && cover.state().cursor === null) status = "unreadable";
   // Where you left off: what changed after it is marked, and the feed says so once.
   if (seenSeq > 0) { const first = steps.find((s) => s.seq > seenSeq); if (first) { cut = first.t; for (const s of steps) if (s.seq > seenSeq) changed.add(s.id); } }
   opened = true;
@@ -148,7 +152,8 @@ export async function liveMain(el, ctx, signal, { win = globalThis, now = () => 
     const look = worthALook(state, t, usual, steps, { live: status === "up" && !paused, whole: cover.whole(), stuck });
     const openN = [...reqs.values()].filter((r) => r.st !== "done").length, needN = [...reqs.values()].filter((r) => r.st !== "done" && r.need).length;
     const statusWords = status === "down" ? "Not live right now: showing what was read last. It catches up when it reconnects." : status === "unreadable" ? "This computer's OpenRig can't show its work live yet."
-      : `${status === "up" && cover.whole() ? "" : "Behind live. "}${openN} open${needN ? `, ${needN} waiting on you` : ""}.`;   // history it couldn't read whole: behind, said
+      : `${status === "up" && cover.whole() ? "" : "Behind live. "}${openFailed ? "Studio couldn't read the open requests just now, so it can't say how many are open."
+        : `${openMore ? "At least " : ""}${openN} open${needN ? `, ${needN} waiting on you` : ""}.`}`;   // history it couldn't read whole: behind, said
     return html`<div class="lv">
       <p class="q"><a class="lnk" href="${ctx.href({ work: { view: "in-flight" } })}">Work</a> › Live</p>
       <div class="lv-top"><div><h1>Live</h1><p class="q">${statusWords}</p></div>
