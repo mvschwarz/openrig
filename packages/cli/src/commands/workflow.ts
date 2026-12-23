@@ -8,6 +8,7 @@ import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
 import { followInstance } from "./workflow-follow.js";
 import {
+  type AttentionRollup,
   composeAttentionRollup,
   renderInstanceList,
   renderInstanceShow,
@@ -1161,14 +1162,16 @@ Examples:
     .action(async (opts: { json?: boolean }) => {
       const deps = getDeps();
       await withClient(deps, async (client) => {
-        const res = await client.get<unknown>("/api/workflow/list");
+        // #5295: finished instances only as counts, so the daemon doesn't inspect every one it ever ran. A daemon from
+        // before this ignores the parameter and returns every row, which the rollup counts itself.
+        const res = await client.get<unknown>("/api/workflow/list?finished=counts");
         if (res.status >= 400) {
           printResult(opts.json ?? false, res.data, res.status);
           return;
         }
-        const body = res.data as { instances?: unknown[] } | unknown[];
+        const body = res.data as { instances?: unknown[]; counts?: AttentionRollup["counts"] } | unknown[];
         const rows = (Array.isArray(body) ? body : body?.instances ?? []) as Parameters<typeof composeAttentionRollup>[0];
-        const rollup = composeAttentionRollup(rows);
+        const rollup = composeAttentionRollup(rows, Array.isArray(body) ? undefined : body?.counts);
         if (opts.json) {
           console.log(JSON.stringify(rollup));
           return;
