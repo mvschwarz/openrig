@@ -5,8 +5,11 @@
 // asked (a rig on this machine, another location, or a chat app on the network), the asker's priority (routine, urgent, critical), and when
 // it was asked. Core has no "approve" or "review" kind, no deadline and no rank (rig queue create), so there's no Approve or Review
 // chip, no To approve or Overdue tile, and Most important first orders by the asker's priority alone, then newest. Never a score made up here.
+import { kernelRole } from "../agents/names.mjs";
 
 /** The words. */
+/** A name that starts a sentence ("your Operator decided" -> "Your Operator decided"); a name of its own is left as it is. @param {string} w */
+export const capFirst = (w) => (typeof w === "string" && /^your /.test(w) ? `Y${w.slice(1)}` : w);
 export const NWORDS = {
   // Nobody chosen: everything that needs anyone on the team, each card for its person; picking a name puts theirs first.
   everyoneLine: "These need someone on your team. To see yours first, pick your name:",
@@ -42,8 +45,8 @@ export const NWORDS = {
   done: "Done", doneWords: "Done.",
   // A search with nothing in this view, when another view has matching cards: where they are, one click away.
   elsewhere: (/** @type {number} */ n, /** @type {string} */ view) => `${n === 1 ? "1 card matches" : `${n} cards match`} in ${view}.`,
-  chose: (/** @type {string} */ who, /** @type {string} */ what) => `${who} chose: ${what}`,
-  answeredBy: (/** @type {string} */ who) => `${who} answered`,
+  chose: (/** @type {string} */ who, /** @type {string} */ what) => `${capFirst(who)} chose: ${what}`,
+  answeredBy: (/** @type {string} */ who) => `${capFirst(who)} answered`,
   noRef: (/** @type {string} */ r) => `No card has the ref ${r}.`,
   // An old page's ask that was closed without an answer: said where the link lands, never a dead page.
   // What find answered, said honestly: several items, a read that failed, or a still-open item not in the list yet.
@@ -78,21 +81,21 @@ export const NWORDS = {
   answeredIn: (/** @type {string} */ asker, /** @type {string} */ at) => `You answered in your conversation with ${asker}${at ? ` · ${at}` : ""}`,
   // A seat's permission prompt answered by an agent (Core's answeredAs): passed on as the person's answer, or decided on the person's words.
   yourAgent: "The agent you were talking to",
-  passedOn: (/** @type {string} */ who, /** @type {string} */ words, /** @type {string} */ at) => `${who} passed on your answer${words ? `: “${words}”` : ""}${at ? ` · ${at}` : ""}`,
+  passedOn: (/** @type {string} */ who, /** @type {string} */ words, /** @type {string} */ at) => `${capFirst(who)} passed on your answer${words ? `: “${words}”` : ""}${at ? ` · ${at}` : ""}`,
   // Core records the person's words as the agent reported them (reported); its reason is only in its own prose, so the line names the words.
   decidedFor: (/** @type {string} */ who, /** @type {string} */ option, /** @type {string} */ words, /** @type {string} */ at) =>
-    `${who} decided for you${option ? `: ${option}` : ""}${words ? `, from your words “${words}”` : ""}${at ? ` · ${at}` : ""}`,
+    `${capFirst(who)} decided for you${option ? `: ${option}` : ""}${words ? `, from your words “${words}”` : ""}${at ? ` · ${at}` : ""}`,
   // The conversation that answered isn't necessarily the viewer's.
   answeredInThe: (/** @type {string} */ asker, /** @type {string} */ at) => `Answered in the conversation with ${asker}${at ? ` · ${at}` : ""}`,
-  answeredWith: (/** @type {string} */ who, /** @type {string} */ words, /** @type {string} */ at) => `${who} answered: ${words}${at ? ` · ${at}` : ""}`,
+  answeredWith: (/** @type {string} */ who, /** @type {string} */ words, /** @type {string} */ at) => `${capFirst(who)} answered: ${words}${at ? ` · ${at}` : ""}`,
   // A seat's permission prompt answered in the person's own words (Core's answeredAs "words"): their words as sent, never a yes, and who
   // decides on them now. Nothing was allowed or denied by the words themselves. That agent is the person's conversation's, whose address
   // never reaches the page, so it's named by its role, not the asker's name (the asker isn't who gets the words).
   wordsSent: (/** @type {string} */ who, /** @type {string} */ words, /** @type {string} */ at) =>
-    `${who} answered: “${words}”${at ? ` · ${at}` : ""}. The agent you were talking to has your words. It acts on them, or asks you if it isn't sure.`,
+    `${capFirst(who)} answered: “${words}”${at ? ` · ${at}` : ""}. The agent you were talking to has your words. It acts on them, or asks you if it isn't sure.`,
   // The same words, whose prompt then ended before any agent acted on them (Core's ended): answered in its terminal, or ended another way.
   wordsEnded: (/** @type {string} */ who, /** @type {string} */ words, /** @type {string} */ at, /** @type {boolean} */ inTerminal) =>
-    `${who} answered: “${words}”${at ? ` · ${at}` : ""}. ${inTerminal ? "The prompt was then answered in its terminal, before anyone acted on your words." : "The prompt ended before anyone acted on your words."}`,
+    `${capFirst(who)} answered: “${words}”${at ? ` · ${at}` : ""}. ${inTerminal ? "The prompt was then answered in its terminal, before anyone acted on your words." : "The prompt ended before anyone acted on your words."}`,
   answeredAtTerminal: (/** @type {string} */ words, /** @type {string} */ at) => `Answered at the terminal: ${words}${at ? ` · ${at}` : ""}`,
   answeredElsewhere: (/** @type {string} */ at) => `Answered elsewhere${at ? ` · ${at}` : ""}`,
   conversationUnread: "Questions from your conversations couldn't all be read just now, so some may be missing.",
@@ -114,10 +117,13 @@ export const NWORDS = {
   feedOn: "Show their questions here",
   feedFailed: "That didn't turn on just now. Try again in a moment.",
 };
-/** An agent as the page names it (work/view.mjs whoWords' rule for one): its name, else its seat; read apart from a namesake on the page
- *  (named: Live's one rule over the page's parties). @param {any} w @param {any} [named] */
-export const agentName = (w, named = null) => { const a = typeof w?.address === "string" && w.address ? w.address : "", n = a && typeof named === "function" ? named(a) : "";
-  return n.includes(" · ") ? n : w?.name || (a ? a.split("@")[0] : "an agent"); };
+/** An agent as people know it: read apart from a namesake on the page first (named: Live's one rule over the page's parties); then its
+ *  listed name, unless that's only its seat (advisor-lead), when a kernel seat is "your Advisor"; else its address's short form.
+ *  @param {any} w @param {any} [named] */
+export const agentName = (w, named = null) => { const a = typeof w?.address === "string" ? w.address : "", short = a.split("@")[0], n = a && typeof named === "function" ? named(a) : "";
+  if (n.includes(" · ")) return n;
+  if (w?.name && w.name !== short) return w.name;
+  return (a && kernelRole(a)) || w?.name || short || "an agent"; };
 /** The option chosen on an ask, by its label ("Allow once"), from Core's answers; "" when none can be named. @param {any} i */
 const chosenLabel = (i) => { for (const [q, o] of Object.entries(i?.ask?.answers ?? {})) { const l = (i.ask?.questions ?? []).find((x) => x.id === q)?.options?.find((x) => x.id === o)?.label; if (l) return l; } return ""; };
 /** Who answered a conversation question in Studio, as the line's subject: "You", a person's name, else "Someone". @param {any} by */

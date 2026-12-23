@@ -1025,6 +1025,7 @@ export function setupCommand(depsOverride?: SetupDeps): Command {
     .option("--providers <list>", "The person's provider choice: claude, codex, or both. One not chosen is skipped (not installed or checked), never failed")
     .option("--policy <name>", `Record a deliberate permission-policy choice into an existing spec (${POLICY_CHOICES.join("|")})`)
     .option("--spec <path>", "Existing rig spec (file or directory) to record the --policy choice into")
+    .option("--guided", "Another guide gives the next steps (a setup paste or script): print what setup did and checked, without the installing-agent path, the manual path or the permission menu")
     .option("--router-line <answer>", "The person's yes or no on the one line (plus OpenRig's markers) OpenRig can add to shared guidance files; saved as skills.router_line.enabled. No answer is never a yes. With no other setup option, it saves just that answer and runs no other setup step")
     .addHelpText("after", `
 tmux scrollback:
@@ -1032,7 +1033,7 @@ tmux scrollback:
   To keep more:  rig config set terminal.history_limit 50000   then rerun  rig setup
   A running tmux server keeps its old limit until it restarts or you run
   tmux source-file ~/.tmux.conf; before tmux 3.7 that changes new panes only.`)
-    .action(async (opts: { dryRun?: boolean; json?: boolean; full?: boolean; herdr?: boolean; ghostty?: boolean; providers?: string; policy?: string; spec?: string; routerLine?: string }) => {
+    .action(async (opts: { dryRun?: boolean; json?: boolean; full?: boolean; herdr?: boolean; ghostty?: boolean; providers?: string; policy?: string; spec?: string; routerLine?: string; guided?: boolean }) => {
       const providers = opts.providers === undefined ? undefined : parseSetupProviders(opts.providers);
       if (providers && "error" in providers) {
         console.error(providers.error);
@@ -1049,7 +1050,7 @@ tmux scrollback:
       // Answering the router line is one answer, not another setup run: with no other setup option, save it and report
       // it. Beside another option (the person asked for setup too), setup runs as before and saves it as one of its steps.
       const otherSetupOption = opts.full === true || opts.herdr === false || opts.ghostty !== undefined
-        || providers !== undefined || opts.policy !== undefined || opts.spec !== undefined;
+        || providers !== undefined || opts.policy !== undefined || opts.spec !== undefined || opts.guided === true;
       if (routerLine !== undefined && !otherSetupOption) {
         const answer = runRouterLineAnswer(deps, routerLine, opts.dryRun === true);
         if (opts.json) console.log(JSON.stringify(answer, null, 2));
@@ -1122,9 +1123,12 @@ tmux scrollback:
       // Every run, as doctor says it: a setup that's ready for the providers chosen can still meet a built-in team's other one.
       console.log("A harness needs a login only when a seat you start runs on it (rerun with --providers to leave it out). A built-in team can use one you didn't select: starter runs its reviewer on Codex.");
       // Keep the conversation route available even after a dry run or incomplete setup,
-      // before the optional menu so a short output read still includes the handoff.
-      console.log("");
-      for (const line of goldenPathNextSteps()) console.log(line);
+      // before the optional menu so a short output read still includes the handoff. A guided run (--guided) leaves the next
+      // steps to its guide: none of the paths, the menu or the reminder below are printed, so the guide's agent meets no second path.
+      if (!opts.guided) {
+        console.log("");
+        for (const line of goldenPathNextSteps()) console.log(line);
+      }
       // Before the daemon starts: why its default bind adds this machine's Tailscale address, and how to keep it local.
       if (result.daemonBind) {
         console.log(`\nDaemon address: ${result.daemonBind.why}`);
@@ -1132,12 +1136,16 @@ tmux scrollback:
       }
 
       // The router-line question the person answers; then the permission menu, which records no choice.
-      for (const line of routerLineLines(result.routerLine)) console.log(line);
-      console.log("");
-      for (const line of permissionPolicyMenuLines()) console.log(line);
-      // The installing agent's reminder again, last, so an agent that reads only setup's end still meets it.
-      console.log("");
-      for (const line of installingAgentReminderLines()) console.log(line);
+      // A guided run that already answered the router line (its guide passed --router-line) isn't asked it again.
+      const answered = routerLine !== undefined || result.routerLine.answer === "yes" || result.routerLine.answer === "no";
+      if (!(opts.guided && answered)) for (const line of routerLineLines(result.routerLine)) console.log(line);
+      if (!opts.guided) {
+        console.log("");
+        for (const line of permissionPolicyMenuLines()) console.log(line);
+        // The installing agent's reminder again, last, so an agent that reads only setup's end still meets it.
+        console.log("");
+        for (const line of installingAgentReminderLines()) console.log(line);
+      }
       if (!opts.dryRun && !result.ready) process.exitCode = 1;
     });
 

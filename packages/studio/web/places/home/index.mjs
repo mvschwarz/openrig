@@ -24,7 +24,7 @@ import { namesOf } from "../../live-log.mjs";   // Live's one naming rule: names
 import { olderFront, olderJournal, olderPost, olderWelcome } from "./older.mjs";
 import { setConversationDraft } from "../agents/index.mjs";
 import { parseStreams, streamsHref, streamsMain, SWORDS } from "./streams.mjs";
-import { nextSignin, providersUsed } from "../accounts/index.mjs";
+import { nextSignin, placingOf, providersUsed } from "../accounts/index.mjs";
 import { FWORDS, parseFind, findParams, finding, findOnly, carry, seatsOf, authorQuery, findUrl, findBarTpl, findSpineTpl, resultsTpl, stepperTpl, needsCount } from "./find.mjs";
 
 /** The frame's sandbox: links may move this page on a click and open new tabs; never scripts, never Studio's origin (press-read.mjs). */
@@ -148,6 +148,8 @@ export const TWORDS = Object.freeze({
   signIn: (/** @type {string} */ app) => `Sign in to ${app}`,
   // Neither the team's list nor Core could say which coding agent the lead runs: no app is named (never a guess), and Sign-ins shows both.
   needsSigninAny: "Your team's lead needs to be signed in first.", openSignins: "Go to Sign-ins",
+  // Sign-ins saved a Claude sign-in that isn't the agents' yet (placingOf): not "needs Claude signed in", which it is. Sign-ins has the retry.
+  placing: "Your Claude sign-in worked, but your agents aren't using it yet.",
   // Core couldn't start the team because no coding agent is signed in (its kernel status, auth_blocked). Core checks only when OpenRig
   // starts, so a sign-in alone doesn't start the team: the next step is starting OpenRig again, in Core's own commands.
   signedOut: Object.freeze({
@@ -252,9 +254,12 @@ export function machinesTodayTpl(m, now = Date.now()) {
  * checking: it still couldn't be read after CHECKING_AFTER_MS, so the lead's line says the page is checking. noShell: the person has no terminal
  * here (the host's noShell), so no step is a command: the restart is what happens on its own, never "rig daemon stop / start", and a
  * sign-in is on Studio's Sign-ins page, never "claude auth login", "codex login" or "rig config get provider.selected".
- * @param {{ name: string, lead: string, talk: string, askTo?: string, leadUp?: boolean | null, askReading?: boolean, checking?: boolean, noShell?: boolean, apps: any[] | null, done: any[] | null, needs: number | string | null, foot: any, ctx: any, now?: number, signin?: string, signinSure?: boolean, missed?: any, tour?: any, machines?: any, blocked?: boolean, signinOk?: boolean, providers?: string[] | null, signedIn?: string[], kernelStarting?: boolean, kernelFailed?: boolean }} o
+ * @param {{ name: string, lead: string, talk: string, askTo?: string, leadUp?: boolean | null, askReading?: boolean, checking?: boolean, noShell?: boolean, apps: any[] | null, done: any[] | null, needs: number | string | null, foot: any, ctx: any, now?: number, signin?: string, signinSure?: boolean, missed?: any, tour?: any, machines?: any, blocked?: boolean, signinOk?: boolean, providers?: string[] | null, signedIn?: string[], kernelStarting?: boolean, kernelFailed?: boolean, placing?: boolean }} o
  */
-export function todayTpl({ name, lead, talk, askTo = lead, leadUp = /** @type {boolean | null} */ (true), askReading = false, checking = false, noShell = false, apps, done, needs, foot, ctx, now = Date.now(), signin = "", signinSure = true, missed = /** @type {any} */ (nothing), machines = /** @type {any} */ (null), blocked = false, signinOk = false, providers = /** @type {string[] | null} */ ([]), signedIn = /** @type {string[]} */ ([]), kernelStarting = false, kernelFailed = false }) {
+export function todayTpl({ name, lead, talk, askTo = lead, leadUp = /** @type {boolean | null} */ (true), askReading = false, checking = false, noShell = false, apps, done, needs, foot, ctx, now = Date.now(), signin = "", signinSure = true, missed = /** @type {any} */ (nothing), machines = /** @type {any} */ (null), blocked = false, signinOk = false, providers = /** @type {string[] | null} */ ([]), signedIn = /** @type {string[]} */ ([]), kernelStarting = false, kernelFailed = false, placing = false }) {
+  // A Claude sign-in that worked but isn't the agents' yet: its own line on top, in place of the "needs ... signed in" lines (it is signed
+  // in), and the rest of Today as it would be (the Ask box stays for a team whose lead already runs).
+  if (placing) { blocked = false; signin = ""; }
   const W = /@kernel$/.test(String(lead ?? "")) ? { ...TWORDS, ...TWORDS.kernel } : TWORDS;
   const allToday = !!done?.length && done.every((/** @type {any} */ i) => isToday(i.at, now));
   const rows = [...(apps ?? []).map((/** @type {any} */ a) => html`<li data-today-app=${a.id}><span>${TWORDS.made(a.name)}</span> <a class="or-link" href=${ctx.href({ app: a.id })}>${TWORDS.open}</a></li>`),
@@ -275,6 +280,8 @@ export function todayTpl({ name, lead, talk, askTo = lead, leadUp = /** @type {b
   // One of the chosen agents is signed in already (Sign-ins' own read): never "needs ... signed in" then, only the restart.
   const nowIn = chosen.filter((p) => signedIn.includes(p)), inNames = nowIn.map((p) => (p === "claude" ? "Claude Code" : "Codex"));
   const restart = noShell ? html`<p data-today-restart>${S.restartNoShell}</p>` : html`<p data-today-restart>${S.restart} ${cmd("rig daemon stop")}, ${S.then} ${cmd("rig daemon start")}.</p>`;
+  const placingTpl = placing ? html`<p class="press-welcome-line" data-today-placing>${TWORDS.placing}</p>
+    <p><a class="or-btn primary" href="/accounts" data-today-signin-go>${TWORDS.openSignins}</a></p>` : nothing;
   const out = blocked && nowIn.length ? html`<p class="press-welcome-line" data-today-signedout data-today-signedin>${S.signedIn(inNames)}</p>
     ${restart}`
     : blocked && unread ? html`<p class="press-welcome-line" data-today-signedout data-today-unread>${S.unread}</p>
@@ -286,7 +293,7 @@ export function todayTpl({ name, lead, talk, askTo = lead, leadUp = /** @type {b
     : noShell ? html`<p data-today-signin-cmd>${S.signinNoShell}</p><p><a class="or-btn primary" href="/accounts" data-today-signin-go>${TWORDS.openSignins}</a></p>`
     : html`<p data-today-signin-cmd>${S.commands} ${cmds.length === 2 ? html`${cmds[0]} ${S.or} ${cmds[1]}` : cmds[0]}.</p>`}
     ${restart}` : null;
-  return html`<div class="press-page press-today" data-today><h2>${name || TWORDS.heading}</h2>${missed}${out ? out : lead && app && !signinSure ? html`<p class="press-welcome-line" data-today-signin>${W.needsSigninAny}</p>
+  return html`<div class="press-page press-today" data-today><h2>${name || TWORDS.heading}</h2>${missed}${placingTpl}${out ? out : lead && app && !signinSure ? html`<p class="press-welcome-line" data-today-signin>${W.needsSigninAny}</p>
     <p><a class="or-btn primary" href="/accounts" data-today-signin-go>${TWORDS.openSignins}</a></p>` : lead && app ? html`<p class="press-welcome-line" data-today-signin>${W.needsSignin(app)}</p>
     <p><a class="or-btn primary" href=${`/accounts?start=${signin}`} data-today-signin-go>${TWORDS.signIn(app)}</a></p>` : lead && askReading ? (checking ? html`<p class="press-welcome-line" data-today-checking>${TWORDS.checking}</p>` : nothing)
     : kernelFailed ? html`<p class="press-welcome-line" data-today-failed>${TWORDS.failed}</p>${noShell ? html`<p data-today-restart>${TWORDS.failedNoShell}</p>`
@@ -904,10 +911,10 @@ const home = /** @satisfies {import("../../types").Place} */ ({
       let kernelFailed = false;   // Core says the kernel's boot failed (the host's kernelFailed)
       let readinessKnown = false;   // an agents answer has read Core's readiness (not the host's kernelUnknown, and not a failed read)
       const readingSince = Date.now(), checking = () => !readinessKnown && Date.now() - readingSince >= CHECKING_AFTER_MS;
-      let blocked = false, signinOk = false, providers = /** @type {string[] | null} */ ([]), signedIn = /** @type {string[]} */ ([]);   // Core's team couldn't start for want of a sign-in (kernelBlocked), and whether Sign-ins works here
+      let blocked = false, signinOk = false, providers = /** @type {string[] | null} */ ([]), signedIn = /** @type {string[]} */ ([]), placing = false;   // Core's team couldn't start for want of a sign-in (kernelBlocked), and whether Sign-ins works here
       let machines = /** @type {any} */ (null);   // the other machines' lines: drawn when their read answers, never holding Today up
       Promise.resolve(ctx.api("/api/places/fleetwork/today")).catch(() => null).then((m) => { if (signal.aborted || !m) return; machines = m; drawToday(); });
-      const drawToday = () => { if (!signal.aborted) render(todayTpl({ name: String(ctx.workspace ?? ""), lead, talk: talkTo(), askTo, leadUp, askReading, checking: askReading && checking(), noShell: typeof ctx.has === "function" && ctx.has("noShell"), apps, done, needs: needsN, foot, ctx, signin, signinSure, missed: missedTpl(p, ctx, nameOf), machines, blocked, signinOk, providers, signedIn, kernelStarting, kernelFailed }), root); };
+      const drawToday = () => { if (!signal.aborted) render(todayTpl({ name: String(ctx.workspace ?? ""), lead, talk: talkTo(), askTo, leadUp, askReading, checking: askReading && checking(), noShell: typeof ctx.has === "function" && ctx.has("noShell"), apps, done, needs: needsN, foot, ctx, signin, signinSure, missed: missedTpl(p, ctx, nameOf), machines, blocked, signinOk, providers, signedIn, kernelStarting, kernelFailed, placing }), root); };
       drawToday();
       const [ar, wr, nb, si, ro] = await Promise.all([ctx.api("/api/studio/apps").catch(() => null), ctx.api("/api/places/work/latest").catch(() => null), ctx.api("/api/places/needs/badge").catch(() => null),
         Promise.resolve(ctx.api("/api/signin")).catch(() => null), Promise.resolve(ctx.api("/api/studio/agents")).catch(() => null)]);
@@ -915,6 +922,8 @@ const home = /** @satisfies {import("../../types").Place} */ ({
       apps = ar && ar.ok !== false ? madeApps(ar) : null; done = doneOf(wr); needsN = nb ? needsCount(nb) : null;
       signinOk = !!si && si.ok !== false;
       signedIn = signinOk ? ["claude", "codex"].filter((p) => si?.current?.[p]?.signedIn === true) : [];
+      // A Claude sign-in that worked but isn't the agents' yet (Sign-ins' placingOf), while the agents have none.
+      placing = signinOk && si?.current?.claude?.signedIn === false && placingOf(si, "claude") !== null;
       /** What the agents answer says: Core's reason the team couldn't start, the Ask's target, the lead's readiness and its sign-in. */
       const fromRoster = (/** @type {any} */ ro) => {
         // A page drawn before the lead was configured takes it from the answer once the host names it; until then, Core's kernel status

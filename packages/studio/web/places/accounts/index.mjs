@@ -72,7 +72,12 @@ const W = Object.freeze({
     // No comma before "since", and the shared date shape (when() below).
     // The account it signed in as, when the Sign in app names one; never the app's own name ("Signed in as Claude.").
     // Nothing when it would only repeat the chip ("Signed in · Signed in." with no account or time known: a staged login).
-    signedIn: (who, when) => (who || when ? `Signed in${who ? ` as ${who}` : ""}${when ? ` since ${when}` : ""}.` : ""), again: "Sign in again", add: "+ Add another Claude account" },
+    signedIn: (who, when) => (who || when ? `Signed in${who ? ` as ${who}` : ""}${when ? ` since ${when}` : ""}.` : ""), again: "Sign in again", add: "+ Add another Claude account",
+    // The sign-in worked and the account is saved, but putting it in place for the agents didn't finish (placingOf): said as that, with
+    // the one way on, never as a login that ended elsewhere.
+    placingFailed: (/** @type {string} */ who) => `Signed in${who ? ` as ${who}` : ""}, but your agents couldn't switch to it yet.`,
+    // Half done and stopped: nothing is running; the next account action (Finish) completes it. Never said as work in progress.
+    placingUnfinished: (/** @type {string} */ who) => `Switching your agents to ${who || "this account"} stopped before it finished. Finish completes it.`, finishPlacing: "Finish" },
   codex: { name: "Codex", what: "Your agents use Codex with this ChatGPT account.", none: "Not signed in yet.", start: "Sign in with ChatGPT",
     open: "Open OpenAI's sign-in page →", type: "Type this code there:", back: "This page notices when you're done.", check: "Check",
     signedIn: (label) => (label ? `Signed in. Your agents use the account called ${label}.` : ""), add: "+ Add another ChatGPT account" },
@@ -385,6 +390,19 @@ function draw(el, tpl) { if (slots.get(el)?.parentNode !== el) slots.set(el, mou
 
 /** The newest attempt for a provider. */
 export const latest = (attempts, p) => (attempts || []).filter((a) => a.provider === p).sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0] || null;
+/** A Claude sign-in that worked but isn't the agents' yet: the latest attempt verified, the Sign in app saved its account, and putting it
+ *  in place for the agents failed (the agents' config stayed locked, or wasn't JSON) or is half done (activation "failed" | "unfinished",
+ *  the Sign in app's own word on the attempt). Use puts it in place and clears the word. Null otherwise, and for Codex (no such step).
+ *  @param {any} s the Sign in app's read (signin) @param {"claude" | "codex"} p
+ *  @returns {{ accountId: string, label: string, unfinished: boolean } | null} */
+export function placingOf(s, p) {
+  if (p !== "claude") return null;
+  const a = latest(s?.attempts, p);
+  if (!a || a.status !== "verified" || (a.activation !== "failed" && a.activation !== "unfinished") || typeof a.accountId !== "string") return null;
+  const x = (Array.isArray(s?.accounts?.[p]) ? s.accounts[p] : []).find((/** @type {any} */ y) => y?.accountId === a.accountId);
+  if (!x || x.active) return null;
+  return { accountId: x.accountId, label: x.label || a.account || "", unfinished: a.activation === "unfinished" };
+}
 export const openNow = (a, now = Date.now()) => a?.status === "waiting" && Boolean(a.link) && Date.parse(a.expiresAt || "") > now;
 /** The rebind's promise ("within a minute or two") is kept for 5 minutes; after that the card says who can restart it. The clock is Sign
  *  in's joinedAt when it has one (when this machine's join completed, the same on a reload; the rebind follows the join), else
@@ -743,7 +761,11 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const tokenCard = (p, P) => card(p, P.name, status("ok", W.token.chip), html`<p>${W.token.line(P.name)}</p><p class="or-hint">${W.token.hint}</p>`);
     // The card's state word, by the same branch its body takes: an open sign-in waits for you, one being finished is signing in.
     const signinState = (cur, a, can, p) => (can && openNow(a) ? status("wait", W.state.waiting) : a?.status === "verifying" && !a.stale ? status("wait", W.state.finishing)
-      : cur.signedIn ? status("ok", W.state.in) : cur.signedIn === false ? (seatSaysIn(st.data, p) ? status("ok", W.state.here) : null) : status("wait", "Couldn't check"));
+      : cur.signedIn ? status("ok", W.state.in) : cur.signedIn === false ? (seatSaysIn(st.data, p) && !endedElsewhere(st.data, p) ? status("ok", W.state.here) : null) : status("wait", "Couldn't check"));
+    // The card says a login ended elsewhere (savedRows' line): Core's own reading of the seat can lag a logout, so the chip never says
+    // "Signed in on this computer" beside "aren't signed in ... any more".
+    const endedElsewhere = (/** @type {any} */ d, /** @type {string} */ p) => pool(d, p).length > 0 && d?.signin?.accounts?.[`${p}Other`] !== true
+      && d?.signin?.accounts?.[`${p}SignedOutHere`] !== true && !placingOf(d?.signin, /** @type {any} */ (p));
     // The agents a provider's sign-in holds, named on its card (Core's reading; the Sign in app can read an expired login as
     // signed in, so "stopped working" leads even then, with the card's own Sign in again).
     const heldTpl = (/** @type {{ lost: string[], waiting: string[], checking?: string[] }} */ h, /** @type {string} */ p) => html`${
@@ -779,6 +801,11 @@ export default /** @satisfies {import("../../types").Place} */ ({
           ${active?.cameBack ? say({ text: W.cameBack(active.label || P.name), bad: true, asIs: true }) : nothing}`;
         acts = can ? html`${!checking ? btn(P.again, () => act("claude", "/api/signin/start", startBody("claude", active ? { mode: "reauth", account: active.accountId } : {})), { busy }) : nothing}
           ${signOutBtn("claude", active ?? (d.signin?.accounts?.claudeOther === true ? OTHER_ROW : null))}${linkBtn(P.add, () => act("claude", "/api/signin/start", startBody("claude", { mode: "add" })), "add")}` : nothing;
+      } else if (cur.signedIn === false && placingOf(s, "claude")) {
+        // Signed in, but not yet the agents' sign-in: that, and the one way on (Use), never "Not signed in yet." or a login ended elsewhere.
+        const pl = /** @type {{ accountId: string, label: string, unfinished: boolean }} */ (placingOf(s, "claude"));
+        body = html`<p class="or-hint acct-say bad" role="status" data-placing>${pl.unfinished ? P.placingUnfinished(pl.label) : P.placingFailed(pl.label)}</p>`;
+        acts = can ? btn(pl.unfinished ? P.finishPlacing : W.tryAgain, () => act("claude", "/api/signin/use", { provider: "claude", accountId: pl.accountId }), { primary: true, busy, attr: "placing" }) : nothing;
       } else if (cur.signedIn === false) {
         // "Not signed in yet." is the Sign in app's own answer; under "Signed in on this computer" it would contradict the state word. So
         // would an old attempt's failure line ("The sign-in stopped before it finished."): left out too.

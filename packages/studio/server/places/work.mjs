@@ -1604,6 +1604,12 @@ export async function handle(req, res, args) {
   // The recorded projects, a separate read so the queue tree (and Views) never waits on the
   // Files scan.
   // On a fleet primary, each paired machine with its projects, so the sidebar can say which machines it's still reading.
+  // The library's chats line (read after the page, so the hub's answer never holds Work up).
+  // The network's chats from Studio's own network roster (the host's networkChats), each with whether it has reported.
+  if (kind === "chats") {
+    const chats = typeof args?.networkChats === "function" ? await Promise.resolve(args.networkChats()).catch(() => null) : null;
+    return json(res, 200, Array.isArray(chats) ? { ok: true, chats } : { ok: false });
+  }
   if (kind === "projects") {
     const projects = await cachedProjects(roots).catch(() => []), own = Object.keys(cfg?.roots ?? {}).length > 0;
     const machines = own ? [] : machinesOfProjects(roots).map((m) => ({ ...m, projects: m.projects.filter((id) => projects.includes(id)) })).filter((m) => m.projects.length);
