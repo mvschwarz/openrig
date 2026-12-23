@@ -6,7 +6,8 @@ import type Database from "better-sqlite3";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { diagnoseSeatParked } from "../src/domain/parked-query.js";
-import { createStuckSweepStatus, runStuckSweep, STUCK_SWEEP_FINDING_TAG } from "../src/domain/queue-stuck-sweep.js";
+import { createStuckSweepStatus, findingDedupTag, runStuckSweep, STUCK_SWEEP_FINDING_TAG } from "../src/domain/queue-stuck-sweep.js";
+import { recoveryTag } from "../src/domain/queue-recovery.js";
 import { makeParkedOwnerConsumerPolicy, makeRigAnchor, PARKED_OWNER_POLICY_NAME } from "../src/domain/policies/parked-owner-consumer.js";
 import type { PolicyJob } from "../src/domain/policies/types.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
@@ -526,6 +527,61 @@ describe("#4712 blocker loops", () => {
       const second = await loopFinding();
       expect(second).toMatchObject({ qitemId: z, action: "created" });
       expect(second?.findingQitemId).not.toBe(first.findingQitemId);
+    });
+
+    /** A recovery of another kind on the row, as the sweep writes one. */
+    const otherRecovery = async (qitemId: string): Promise<string> => (await repo.create({
+      sourceSession: "orch@rig", destinationSession: "ops@rig", nudge: false,
+      body: `STUCK SWEEP FINDING (unconsumed-wait)\n${qitemId} waits on a wake nobody consumed`,
+      tags: [STUCK_SWEEP_FINDING_TAG, findingDedupTag("unconsumed-wait", qitemId), recoveryTag(qitemId)],
+    })).qitemId;
+    const closeRow = (qitemId: string) =>
+      repo.update({ qitemId, actorSession: "ops@rig", state: "done", closureReason: "no-follow-on", transitionNote: "handled" });
+
+    it("reports a loop that formed under a recovery of another kind once that recovery closes", async () => {
+      const x = await claimed("a@rig");
+      const y = await claimed("b@rig");
+      const z = await claimed("c@rig");
+      const other = await otherRecovery(z);
+      park(x, "a@rig", y);
+      park(y, "b@rig", x);
+      park(z, "c@rig", x);
+      // The open recovery owns z: the loop is only noted on it.
+      at(6 * 60);
+      expect(await loopFinding()).toMatchObject({ qitemId: z, findingQitemId: other, action: "refreshed" });
+
+      // It closes; nothing on the loop's path changes, and the loop is reported to its own recipient.
+      at(6 * 60 + 1);
+      closeRow(other);
+      at(6 * 60 + 2);
+      const created = await loopFinding();
+      expect(created).toMatchObject({ qitemId: z, action: "created" });
+      expect(created?.findingQitemId).not.toBe(other);
+      expect(repo.getById(created!.findingQitemId!)?.body).toContain("STUCK SWEEP FINDING (blocker-loop)");
+      at(6 * 60 + 3);
+      expect(await loopFinding()).toMatchObject({ qitemId: z, findingQitemId: created!.findingQitemId, action: "refreshed" });
+    });
+
+    it("does not report a loop again after a recovery of another kind closes, when the loop was already reported", async () => {
+      const x = await claimed("a@rig");
+      const y = await claimed("b@rig");
+      const z = await claimed("c@rig");
+      park(x, "a@rig", y);
+      park(y, "b@rig", x);
+      park(z, "c@rig", x);
+      at(6 * 60);
+      const first = (await loopFinding())!;
+      expect(first).toMatchObject({ qitemId: z, action: "created" });
+      at(6 * 60 + 1);
+      closeRow(first.findingQitemId!);
+
+      // A recovery of another kind comes and goes on z; the loop has nothing newer than its own closed finding.
+      at(6 * 60 + 2);
+      const other = await otherRecovery(z);
+      at(6 * 60 + 3);
+      closeRow(other);
+      at(12 * 60 + 4);
+      expect(await loopFinding()).toBeUndefined();
     });
   });
 });

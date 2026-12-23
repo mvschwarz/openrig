@@ -2323,10 +2323,17 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         && evidenceIsNewer(c.row.closureRequiredAt ?? "", sharedRow.tsUpdated);
       // #4712: a closed blocker-loop finding is renewed only by evidence newer than its closure: a loop that formed again
       // (downstream of a waiting row that never changed) is a new episode. With no newer evidence, whoever closed it (the
-      // sweep or its owner) stays closed.
+      // sweep or its owner) stays closed. A loop that formed while a recovery of another kind owned the row was only noted
+      // on it, never reported: once that recovery closes, the loop is measured against the last blocker-loop finding on the
+      // row instead (none: it was never reported), so its recipient hears about it without waiting for a change on its path.
+      const lastLoopReport = c.kind === "blocker-loop" && sharedRow && findingKindOf(sharedRow) !== "blocker-loop"
+        ? (deps.db.prepare(`SELECT ts_updated FROM queue_items WHERE (tags LIKE '%"stuck-sweep:%') AND tags LIKE ?
+            ORDER BY ts_updated DESC LIMIT 1`).get(`%"${dedupTag}"%`) as { ts_updated: string } | undefined)?.ts_updated
+          ?? new Date(0).toISOString()
+        : sharedRow?.tsUpdated;
       const renewedLoop = c.kind === "blocker-loop" && !!sharedRow
         && !["pending", "in-progress", "blocked"].includes(sharedRow.state)
-        && evidenceIsNewer(c.evidenceAt, sharedRow.tsUpdated);
+        && evidenceIsNewer(c.evidenceAt, lastLoopReport ?? "");
       const renewed = renewedDeadline || renewedLoop;
       if (shared && !renewed) {
         if (keptOnBoundedRead(c) && ["pending", "in-progress", "blocked"].includes(shared.state)) continue;
