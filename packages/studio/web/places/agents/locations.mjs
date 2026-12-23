@@ -46,7 +46,8 @@ export const LWORDS = Object.freeze({
   // All agents' one first action: the lead of the team with the most recent activity, or adding a team.
   // A local rig by the product's word for it, as the sidebar shows it ("the starter rig's lead"); a Hosted team by its own name.
   talkTo: (/** @type {string} */ name, /** @type {string} */ team, rig = false) => team === KERNEL_RIG ? `Talk to ${name} →` : rig ? `Talk to ${name}, the ${team} rig's lead →`
-    : `Talk to ${name}, your ${/\bteam$/i.test(team) ? `${team}'s` : `${team} team's`} lead →`,
+    // A team named with its own "Your" ("Your Design team") isn't given a second one: "your Design team's lead".
+    : ((t) => `Talk to ${name}, your ${/\bteam$/i.test(t) ? `${t}'s` : `${t} team's`} lead →`)(team.replace(/^\s*your\s+/i, "")),
   addFirstTeam: "Add a team to get started →",
   offlineGroup: (/** @type {number} */ n) => `Offline · ${n}`, offlineSub: "Stopped on their machines, or disconnected for more than a day.",
   showAll: (/** @type {number} */ n) => `Show all ${n}`, openPage: "Open its page",
