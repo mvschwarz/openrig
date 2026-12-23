@@ -664,9 +664,10 @@ export const fromWords = (from, named = null) => { const a = from?.kind === "age
   const apart = named && partyAddress(from) ? named(partyAddress(from)) : "";
   if (apart && apart.includes(" · ")) return apart;
   return a && /^[^\s@]+@[^\s@]+(@[^\s@]+)?$/.test(a) ? seatWords(a) : whoWords(from); };
-/** An agent's seat in the person's words: a kernel member by its kernel name, "your Operator" (kernelNameOf), else its short name.
- *  @param {string} address */
-export const seatWords = (address) => { const k = kernelNameOf(address); return k ? `your ${k}` : String(address).split("@")[0]; };
+/** An agent's seat in the person's words: a kernel member by its kernel name (kernelNameOf), "your Operator" for this computer's own
+ *  (a two-part address); another computer's (a three-part one) is never "your": "Operator · <its location>", the only place the card
+ *  names. Any other agent by its short name. @param {string} address */
+export const seatWords = (address) => { const [seat, , loc] = String(address).split("@"), k = kernelNameOf(address); return k ? (loc ? `${k} · ${loc}` : `your ${k}`) : seat; };
 /** A To-do (no questions, not an update) that can be answered here gets a one-click Done. @param {any} i @param {any} data */
 const todoDone = (i, data, layer = "") => !i?.update && kindKey(i) === "todo" && answerableHere(i, data, layer);
 export const answerableHere = (i, data, layer = "") => {

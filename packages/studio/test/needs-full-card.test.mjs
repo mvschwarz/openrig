@@ -190,6 +190,14 @@ test("a card's asker and Apps' New app line name an agent, never its address", a
   // The one kernel mapping (kernelNameOf): the Queue worker by its name, never "your Queue"; OpenRig's own sender is no member.
   assert.equal(seatWords("queue-worker@kernel"), "your Queue worker");
   assert.equal(seatWords("daemon@kernel"), "daemon");
+  // Another computer's kernel member (a three-part address) is never "your": it reads with its location, the one place the card names,
+  // even alone on the page (no namesake to read it apart).
+  const { fromWords } = await import("../web/places/needs/index.mjs");
+  assert.equal(seatWords("operator-agent@kernel@macmini"), "Operator · macmini");
+  assert.equal(seatWords("advisor-lead@kernel@cloud1"), "Advisor · cloud1");
+  assert.equal(seatWords("dev-build@starter@macmini"), "dev-build");
+  assert.equal(fromWords({ kind: "agent", address: "operator-agent@kernel@macmini" }, () => "Operator"), "Operator · macmini", "a lone remote Operator");
+  assert.equal(fromWords({ kind: "agent", address: "operator-agent@kernel" }), "your Operator", "this computer's own");
   const src = fs.readFileSync(new URL("../web/places/needs/index.mjs", import.meta.url), "utf8");
   assert.ok(src.includes('? seatWords(a) : whoWords(from); };'), "the card's from line uses it");
   assert.ok(src.includes('const apart = named && partyAddress(from) ? named(partyAddress(from)) : "";'), "and reads a namesake on the page apart first");
