@@ -235,7 +235,36 @@ rules (`kernel-authority.ts:46`). A Codex seat launching at
 and its pod's state directory, each created first and skipped with a warning if
 it is the home directory or an ancestor of it
 (`packages/daemon/src/domain/codex-team-workspace.ts:18`), on fresh, fork and
-resume launches (`codex-runtime-adapter.ts:378`, `codex-resume.ts:103`).
+resume launches (`codex-runtime-adapter.ts:378`, `codex-resume.ts:103`) when
+Codex is older than `0.178.0` (or its version is unknown, in which case resume
+and fork emit a warning naming the unknown version when `--add-dir` is kept).
+Codex `>= 0.178.0` restores each conversation's saved workspace folders on resume
+and refuses `--add-dir` on both `resume` and `fork`, so there resume and fork
+leave it out and fresh launches keep it. The version is read from the seat's own
+launch binary, `launch_wrapper`, `PATH`, `CODEX_HOME` and working directory
+(`packages/daemon/src/domain/codex-version.ts`); a prerelease is judged by
+major.minor and named in the launch's warnings.
+On `>= 0.178.0` resume, a `workspace-write` envelope with no writable roots of
+its own (stored `[]` or left out) leaves `sandbox_workspace_write.writable_roots`
+out so the saved folders come back, and a nonempty list is kept (it replaces
+them). The printed recovery command takes the form of the Codex version the
+seat's last managed launch recorded with its launch facts, and repeats the plain
+floor's recorded network choice; a fact that wasn't recorded is named in its
+recovery notes instead of guessed (`native-resume-probe.ts`
+`codexResumeDisplayNotes`). OpenRig reads what Codex
+will restore as Codex does (`packages/daemon/src/domain/codex-thread-roots.ts`:
+the conversation's newest own `thread_settings_applied` record, else its
+first-line `session_meta`, with the saved working folder re-pointed at `-C`) and
+warns about each expected folder that won't come back, the working folder
+included when a saved list leaves it out, and about resume
+permission arguments that replace a different saved selection. Flags are never
+removed to match it.
+On `>= 0.178.0` fork, which also refuses `sandbox_workspace_write` overrides
+(unless read-only), the launch leaves out the plain floor's network-on override
+and an envelope's `sandbox_workspace_write` fields and warns with what the fork
+gets from Codex's own configuration instead; a fork's only workspace folder is
+its working folder. A Codex profile that Codex won't fork with is refused before
+launch in Codex's words; nothing else is refused for being unverifiable.
 
 ### ClaudeCodeAdapter (`claude-code-adapter.ts:55`)
 

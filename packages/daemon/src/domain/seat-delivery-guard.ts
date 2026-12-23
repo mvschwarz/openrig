@@ -700,6 +700,15 @@ export class SeatDeliveryGuard {
       && (composerContainsOwnedText(input, left.text) || !!left.collapsedPaste && input.cursorAtEnd && input.collapsedPaste === left.collapsedPaste);
   }
 
+  /** The preflight recognized our withheld-Enter paste. Transport must let it reach the adapter's existing recovery
+   * check instead of treating it as a person's draft. This is not permission to press Enter: the adapter rechecks
+   * ownership and this delivery's checks immediately before that key. */
+  recognizedOwnLeftover(name: string): boolean {
+    if (!this.needsInputCheck(name)) return false;
+    const target = this.target(name);
+    return this.scope.getStore()?.get(target.nodeId)?.ownLeftover === "recognized";
+  }
+
   /** Whether this delivery submitted a paste the guard had left unsubmitted, so its result can say so. */
   submittedOwnLeftover(name: string): boolean {
     const target = this.maybeTarget(name);

@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Work: how much reaches you</title>
+<link rel="stylesheet" href="/web/kit/tokens.css"><link rel="stylesheet" href="/web/kit/components.css"><link rel="stylesheet" href="/web/shell/studio.css">
+<link rel="stylesheet" href="/web/places/home/home.css"></head>
+<body><div class="brief" id="host"></div><div id="other"></div>
+<!-- Drawn by the real section from recorded-shaped reads (no daemon). The e2e gate runs window.harness.run(); every check must pass. -->
+<script type="module">
+import { drawTrust } from "/web/places/work/trust.mjs";
+const DAY = 86_400_000, start = Date.UTC(2026, 8, 29);
+const days = Array.from({ length: 56 }, (_, i) => ({ day: new Date(start + i * DAY).toISOString().slice(0, 10), n: Math.max(0, Math.round(9 - i / 7 + (i % 5) - 2)) }));
+const total = days.reduce((a, d) => a + d.n, 0), max = Math.max(...days.map((d) => d.n));
+const draw = async (el, answer) => { await drawTrust(el, { api: async () => answer }, new AbortController().signal); return el; };
+window.harness = {
+  async run() {
+    const out = [], check = (name, ok, detail = "") => out.push({ name, ok: !!ok, detail: String(detail) });
+    const host = await draw(document.getElementById("host"), { known: true, decisions: { known: true, partial: false, perDay: days }, shipped: { known: false } });
+    const t = host.textContent;
+    check("the heading and its line", /How much reaches you/.test(t) && /As your agents learn, this should fall\./.test(t), t.slice(0, 120));
+    check("the series says its total in weeks past 28 days", t.includes(`Decisions that reached you · ${total} in the last 8 weeks`), t);
+    const bars = host.querySelectorAll(".tday"), ticks = [...host.querySelectorAll(".ttick")].map((x) => x.textContent);
+    check("one bar slot per day, each with its hover title", bars.length === 56 && [...bars].every((b) => b.querySelector("title")?.textContent.includes(":")), bars.length);
+    check("the axis starts at zero and names the most in a day", ticks.includes("0") && ticks.includes(String(max)), ticks.join(","));
+    check("a table view for screen readers", host.querySelectorAll(".ttable tbody tr").length === 56);
+    check("only what exists: no shipped series yet, and no line about it", !/Work shipped/.test(t));
+    const svgBox = host.querySelector("svg").getBoundingClientRect();
+    check("the chart fits its column (no sideways scroll)", svgBox.width <= host.getBoundingClientRect().width + 1, `${svgBox.width} vs ${host.getBoundingClientRect().width}`);
+    const other = document.getElementById("other");
+    await draw(other, { ok: false, status: 404 });
+    check("a Studio without the route draws nothing", other.textContent.trim() === "", other.textContent);
+    await draw(other, { known: true, decisions: { known: true, partial: true, perDay: days.slice(0, 7) }, shipped: { known: false } });
+    check("a cut-short read says some older days may be missing", /Some older days may be missing/.test(other.textContent) && /in the last 7 days/.test(other.textContent), other.textContent);
+    await draw(other, { known: true, decisions: { known: false, why: "The decisions that reached you couldn't be read." }, shipped: { known: false } });
+    check("an unread series says why instead of drawing", /couldn't be read/.test(other.textContent) && !other.querySelector("svg"));
+    return out;
+  },
+};
+window.harnessReady = true;
+window.drawn = true;
+</script>
+</body></html>

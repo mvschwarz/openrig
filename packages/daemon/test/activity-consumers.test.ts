@@ -25,7 +25,9 @@ function entryFor(session: string | null): NodeInventoryEntry {
 }
 
 function fakeDb(): Database.Database {
-  return { transaction: (read: () => unknown) => read, prepare: () => ({ all: () => [], iterate: () => [][Symbol.iterator]() }) } as unknown as Database.Database;
+  // A transaction function as better-sqlite3 gives it: callable, with the begin-mode variants (a read-only snapshot asks for .deferred()).
+  const transaction = (read: () => unknown) => Object.assign(() => read(), { deferred: () => read(), immediate: () => read(), exclusive: () => read() });
+  return { transaction, prepare: () => ({ all: () => [], iterate: () => [][Symbol.iterator]() }) } as unknown as Database.Database;
 }
 
 describe("S19 A8 — the enrichment serves the arbitrated taxonomy state", () => {

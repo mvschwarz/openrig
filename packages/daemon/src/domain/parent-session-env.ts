@@ -43,6 +43,15 @@ export function parentSessionEnvKeys(env: Readonly<Record<string, string | undef
   return keys.filter((key) => key in env);
 }
 
+/** The names the daemon's entry removed from its own environment (index.ts), kept for readers that run after they're
+ *  gone. Empty when the daemon wasn't started through its entry. */
+let launchingSessionKeys: readonly string[] = [];
+export function recordLaunchingSessionEnv(removed: readonly string[]): void { launchingSessionKeys = [...removed]; }
+/** Whether this daemon was started by a command a Claude Code session ran: its entry removed CLAUDECODE. */
+export function startedFromClaudeCode(): boolean {
+  return launchingSessionKeys.some((key) => key.toUpperCase() === "CLAUDECODE");
+}
+
 /** Remove the parent session's identity from `env` in place; nothing else is
  * set or changed. Returns the removed names. */
 export function removeParentSessionEnv(env: Record<string, string | undefined>, platform: NodeJS.Platform = process.platform): string[] {

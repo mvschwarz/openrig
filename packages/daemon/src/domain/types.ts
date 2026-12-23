@@ -822,6 +822,8 @@ export interface AgentActivity {
   /** #99: when a Claude usage limit (StopFailure/rate_limit) says it resets, read by the relay from Claude's own
    *  message. Only the instant is kept, never the message. */
   resetsAt?: string | null;
+  /** Claude Code's own permission_mode on this hook ("default" is Manual): the mode the seat runs in. */
+  claudePermissionMode?: string;
   rawEvent?: string | null;
   rawSubtype?: string | null;
   runtime?: string | null;
@@ -1061,6 +1063,10 @@ export interface NodeInventoryEntry {
   arbitratedNeedsInput?: boolean | null;
   needsInputEvidence?: import("./activity-taxonomy.js").ArbitratedSeatState["needsInputEvidence"];
   agentActivity?: AgentActivity;
+  /** A Claude seat's live occupant's newest finished turn (a Stop hook) that no later sign-in or billing failure followed:
+   *  evidence its sign-in works, kept while the seat idles. Null when there's none or it can't be read; absent for other
+   *  runtimes and on inventory that wasn't enriched. */
+  finishedTurnAt?: string | null;
   contextUsage?: ContextUsage;
   statusLineDecision?: StatusLineDecision;
   /** Health of the daemon-owned transcript capture for this seat. */
