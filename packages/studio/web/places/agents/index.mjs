@@ -753,10 +753,18 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   const keepUnconfirmed = () => { const u = state.echoes.filter((e) => (e.durable && e.phase !== "sent") || e.phase === "failed").slice(-UNCONFIRMED_KEPT)
     .map(({ text, at, before, phase, why }) => (phase === "failed" ? { text, at, before, phase, why: why ?? "" } : { text, at, before }));
     drafts.set(unconfirmedKey, u.length ? u : ""); };
-  form.text.oninput = () => { drafts.set(draftKey, form.text.value); opts.onDraft?.(form.text.value); if (state.status === ARRIVE_WORDS.kept) { state.status = ""; out.textContent = ""; } };
+  form.text.oninput = () => { drafts.set(draftKey, form.text.value); opts.onDraft?.(form.text.value); if (state.status === ARRIVE_WORDS.kept) { state.status = ""; out.textContent = ""; }
+    if (drafts.get(requestKey, "")) controls(); };   // an unconfirmed request's hold lets go once its words are edited
   // A send never waits on a read. The host says whether this Studio sends; a failed read never takes that away.
   let canSend = opts.canSend === true, previous = null, drawId = 0, shown = /** @type {any[]} */ ([]);
-  let requestHeld = false;   // an unconfirmed queue request: Send stays off until its words are edited
+  // A queue request this box sent, kept beside its draft so it outlives the page (a person who leaves while it's on its way, or after an
+  // unconfirmed one, comes back to the same hold): { words, state: "pending" | "unknown" }. Send stays off while it's on its way, and while
+  // an unconfirmed one's words are still in the box, so a second click can't send it twice; editing the words lets it go.
+  const requestKey = "request:" + key;
+  const requestHeld = () => {
+    const h = drafts.get(requestKey, "");
+    return !!h && typeof h === "object" && (h.state === "pending" || (h.state === "unknown" && form.text.value.trim() === String(h.words ?? "").trim()));
+  };
   // A wall's tile can hand over its already-drawn rows (trusted: our own renderer) so the first paint isn't empty.
   render(opts.seedHtml ? trusted(opts.seedHtml) : trusted(waiting(api.reading ?? `Reading ${a.name}'s conversation…`)), cv);
   const controls = () => {
@@ -769,7 +777,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     if (req && req.disabled !== onlyRequest) { req.disabled = onlyRequest; req.checked = onlyRequest; }
     const hint = form.querySelector(".v2a-chint"); if (hint) hint.textContent = onlyRequest ? CWORDS.requestOnly(a.name) : CWORDS.enterHint;
     form.text.disabled = !canSend && !onlyRequest;
-    form.querySelector("button").disabled = (!canSend && !onlyRequest) || state.pending || requestHeld;
+    form.querySelector("button").disabled = (!canSend && !onlyRequest) || state.pending || requestHeld();
     // One orange at a time: while the agent needs a sign-in (the head's Sign in is it) or a card in the thread asks (its action is it),
     // Send is quiet. A wall tile keeps its own button.
     if (v2) form.querySelector("button").classList.toggle("primary", !needsSignIn(a) && !opts.asks?.items?.some((/** @type {any} */ x) => !x.done));
@@ -1060,14 +1068,20 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     if (!text || !opts.request) return;
     // Conversation reads repaint the status too: keep a request's answer in the same state as ordinary sends.
     const say = (/** @type {string} */ words) => { state.status = words; state.statusLink = false; out.textContent = words; };
-    const btn = /** @type {HTMLButtonElement} */ (form.querySelector("button[type=submit]")); btn.disabled = true; say(CWORDS.requestSending);
-    const r = await opts.request.send(text).catch(() => null); if (signal.aborted) return;
-    // An unconfirmed request may have arrived: its words stay and Send stays off until they're edited, so a second click can't send it twice
-    // (as Work's Ask did).
-    if (r?.unknown) { say(r.why || CWORDS.requestFailed); requestHeld = true; form.text.addEventListener("input", () => { requestHeld = false; controls(); }, { once: true, signal }); return; }
-    btn.disabled = false;
-    if (r?.ok) { form.text.value = ""; drafts.set(draftKey, ""); opts.onDraft?.(""); if (asRequest && !asRequest.disabled) asRequest.checked = false; say(CWORDS.requestSent(a.name)); return; }
-    say(r?.why || CWORDS.requestFailed);
+    if (requestHeld()) return;
+    // On its way: held in the store, not just on this button, so a conversation read's repaint (controls) keeps Send off, and so does a
+    // return to the page before the answer comes.
+    drafts.set(requestKey, { words: text, state: "pending" }); say(CWORDS.requestSending); controls();
+    const r = await opts.request.send(text).catch(() => null);
+    // The outcome is kept even when the person has left (the store outlives the page): an unconfirmed request may have arrived, so its words
+    // stay held until they're edited (as Work's Ask did); any other outcome lets go. A sent request clears only the words it sent: anything
+    // typed while it was on its way stays.
+    drafts.set(requestKey, r?.unknown ? { words: text, state: "unknown" } : "");
+    if (r?.ok && String(drafts.get(draftKey, "") ?? "").trim() === text) { drafts.set(draftKey, ""); if (!signal.aborted) opts.onDraft?.(""); }
+    if (signal.aborted) return;
+    if (r?.unknown) { say(r.why || CWORDS.requestFailed); controls(); return; }
+    if (r?.ok) { if (asRequest && !asRequest.disabled) asRequest.checked = false; say(CWORDS.requestSent(a.name)); controls(); return; }
+    say(r?.why || CWORDS.requestFailed); controls();
   };
   form.onsubmit = (e) => { e.preventDefault(); const t = form.text.value.trim(); if (asRequest?.checked) { void sendRequest(t); return; } send(t, true); };
   // Enter sends, Shift+Enter starts a new line (a chat box's keys); never while an input method is composing.

@@ -17,8 +17,9 @@ async function studio(t, { coreDelayMs = 0 } = {}) {
   const node = () => ({ logicalId: "x.lead", canonicalSessionName: "lead@team", runtime: "codex", startupStatus: "ready",
     activityState: s.prompt ? { display: "needs-input", needsInput: { reason: "selection_prompt" } } : { display: "idle" } });
   const cfg = { ...CFG, agentRigs: "all", lead: "lead@team" };
-  const chat = { handle: async (_req, verb) => verb === "roster" ? [200, { groups: [{ agents: [{ key: "k-lead", seat: "lead@team", runtime: "codex",
-    logicalId: "x.lead", available: true, conversation: "c", state: "running", activity: { state: "idle", at: "2026-12-08T15:00:10.000Z" } }] }] }] : [404, {}] };
+  const lead = { key: "k-lead", seat: "lead@team", runtime: "codex", logicalId: "x.lead", available: true, conversation: "c", state: "running", activity: { state: "idle", at: "2026-12-08T15:00:10.000Z" } };
+  // s.rigUnread: box-chat lists the lead's rig as one it couldn't read this time (all rigs: { rig, why } and no agents).
+  const chat = { handle: async (_req, verb) => verb === "roster" ? [200, { groups: [s.rigUnread ? { rig: "team", why: "That rig couldn't be read just now.", agents: [] } : { rig: "team", agents: [lead] }] }] : [404, {}] };
   const fetchImpl = async (url) => {
     const p = new URL(String(url)).pathname;
     if (p === "/api/ps") {
@@ -152,4 +153,15 @@ test("no lead, but the roster read itself fails after a good one: answered from 
   const a = await get("/api/studio/agents");
   assert.equal(a.noLead, undefined, "the agents route never calls a failed read the no-lead note");
   assert.equal(a.readFailed, true);
+});
+
+test("a rig the roster couldn't read keeps its cards as they were and makes the badge partial, never Cleared or a sure count (#5164 round: O4, H1)", async (t) => {
+  const s = await studio(t); s.prompt = true;
+  assert.deepEqual(await s.badge(), { count: 1 }, "the lead's prompt counts");
+  s.rigUnread = true; s.clock = T0 + 60_000;   // past the window: the next read can't read the lead's rig
+  const b = await s.badge();
+  assert.equal(b.count, 1, `its card stays as it was, not Cleared: ${JSON.stringify(b)}`);
+  assert.equal(b.partial, true, `and the count isn't a sure one: ${JSON.stringify(b)}`);
+  s.rigUnread = false; s.prompt = false; s.clock = T0 + 120_000;
+  assert.deepEqual(await s.badge(), { count: 0 }, "read again, the answered prompt clears");
 });

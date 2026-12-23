@@ -2220,6 +2220,13 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       // this machine's when its roster read says why (failed, or not every rig read), another machine's when the list or its agents
       // weren't read, a stopped agent's when its open work wasn't.
       /** @type {string[]} */ const unknown = served.body.why ? ["recovery:signin:here:", "recovery:stopped:", "recovery:prompt:here:"] : served.body.activityUnread ? ["recovery:prompt:here:"] : [];
+      // A rig the roster couldn't read this time (all rigs: unreadRigs): its agents' cards stay as they were, never Cleared on a carried
+      // reading, and this machine's sign-in cards too (they group agents of every rig by provider).
+      const lostRigs = new Set((Array.isArray(served.body.unreadRigs) ? served.body.unreadRigs : []).map((u) => String(u?.rig ?? "")).filter(Boolean));
+      if (lostRigs.size) {
+        unknown.push("recovery:signin:here:");
+        for (const a of agents) if (lostRigs.has(String(a?.rig ?? String(a?.id ?? "").split("@")[1] ?? ""))) unknown.push(`recovery:prompt:here:${a.id}`, `recovery:stopped:${a.id}`);
+      }
       const list = await machinesPlace.machinesOf?.(daemon).catch(() => null);
       if (!Array.isArray(list?.machines)) unknown.push("recovery:signin:", "recovery:prompt:");
       const machines = [];
@@ -2238,12 +2245,12 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         unknown.push(...got.unknown);
       });
       const cards = await conditionsOf({ here: { name: cfg.workspace || "This machine", agents }, machines, openOf, unknown });
-      // unread: this machine's roster, or its agents' activity from Core, couldn't be read this time, so no count built on it is a sure one
+      // unread: this machine's roster (or a rig of it), or its agents' activity from Core, couldn't be read this time, so no count built on it is a sure one
       // (the badge says n+). A Studio with no lead of its own answers its roster with the chat provider's "isn't configured" why on every
       // read (the agents route's noLead: its agents are on paired machines). That's how it's set up, not a failed read, so it never makes
       // the badge n+; a read that failed (readFailed, answered from the kept roster) is unread on any Studio.
       const rosterUnread = !!served.body.readFailed || (!!served.body.why && !!cfg.lead);
-      const value = { ...conditionHistory.note(cards, unknown), ...(rosterUnread || served.body.activityUnread ? { unread: true } : {}) };
+      const value = { ...conditionHistory.note(cards, unknown), ...(rosterUnread || served.body.activityUnread || lostRigs.size ? { unread: true } : {}) };
       recoveryKept = { at: now(), value };
       return value;
     })().finally(() => { recoveryFlight = null; }));

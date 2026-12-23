@@ -229,6 +229,26 @@ window.harness.run = async () => {
   check("unknown request: the words stay and Send is off", h.ta().value === "maybe sent" && sendBtn().disabled, `${h.ta().value} ${sendBtn().disabled}`);
   h.ta().value = "maybe sent!"; h.ta().dispatchEvent(new Event("input"));
   check("unknown request: an edit turns Send back on", !sendBtn().disabled);
+  // On its way (#5164 round, O3 and +1): a conversation read's repaint keeps Send off until the answer, and words typed meanwhile stay.
+  let reply = null;
+  request.send = (text) => new Promise((r) => { reply = (v) => { H.requests.push(text); r(v); }; });
+  req().checked = true; h.ta().value = "one request"; h.ta().dispatchEvent(new Event("input")); sendBtn().click(); await h.wait(50);
+  check("pending request: Send is off", sendBtn().disabled);
+  await tick();
+  check("pending request: a conversation read's repaint keeps Send off", sendBtn().disabled && !!reply);
+  h.ta().value = "one request, and more"; h.ta().dispatchEvent(new Event("input"));
+  reply({ ok: true }); await h.wait(50);
+  check("pending request: words typed while it was on its way stay after it's sent", h.ta().value === "one request, and more" && !sendBtn().disabled, `${h.ta().value} ${sendBtn().disabled}`);
+  // O1: the person leaves while it's on its way, its outcome is unknown, and they come back: the same words are still held.
+  req().checked = true; h.ta().value = "sent while I left"; h.ta().dispatchEvent(new Event("input")); sendBtn().click(); await h.wait(50);
+  h.leave(); reply({ ok: false, unknown: true, why: "We couldn't confirm it was sent." }); await h.wait(50);
+  await h.open({ request });
+  check("left and back: the unconfirmed words are still held, Send off", h.ta().value === "sent while I left" && sendBtn().disabled, `${h.ta().value} ${sendBtn().disabled}`);
+  // And a request that went through while the person was away: back, its words are gone and Send is free.
+  req().checked = true; h.ta().value = "went through while away"; h.ta().dispatchEvent(new Event("input")); sendBtn().click(); await h.wait(50);
+  h.leave(); reply({ ok: true }); await h.wait(50);
+  await h.open({ request });
+  check("left and back after it went: no words held, Send on", h.ta().value === "" && !sendBtn().disabled, `${h.ta().value} ${sendBtn().disabled}`);
   h.leave();
   return out;
 };
