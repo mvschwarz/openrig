@@ -73,7 +73,9 @@ export function parseWindowPinLine(line: string): SeatWindowPin | null {
     windowSize: windowWidth !== null && windowHeight !== null ? { width: windowWidth, height: windowHeight } : null,
     windowSizeMode: ws,
     pin: hasPin ? { width: pinWidth!, height: pinHeight! } : null,
-    handFixed: ws === "manual" && pinWidth === null,
+    // A temporary pin (@openrig-window-size-prior, a readable capture's or a fixed-geometry
+    // browser terminal's) holds the window without a seat pin: that is not a hand fix.
+    handFixed: ws === "manual" && pinWidth === null && prior === "",
     holderActive: prior !== "",
     focusedClient: focused !== "" ? focused : null,
     statusLines: statusLineCount(st),

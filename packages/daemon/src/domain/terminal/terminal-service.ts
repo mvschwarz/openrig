@@ -730,7 +730,7 @@ export class TerminalService {
   }
 
   private async runDaemonTmux(args: string[], serverArgs: readonly string[] = this.getTmuxServerArgs(), options?: { signal?: AbortSignal }): Promise<string> {
-    if (this.deps.tmuxExec) return this.deps.tmuxExec(args, options);
+    if (this.deps.tmuxExec) return options ? this.deps.tmuxExec(args, options) : this.deps.tmuxExec(args);
     const bin = (await this.resolveLocalTmux()) ?? "tmux";
     return execArgvCommand([bin, ...serverArgs, ...args], options);
   }
@@ -1275,7 +1275,12 @@ export class TerminalService {
         status: await selected.provider.status(), liveness: await selected.provider.liveness() }] };
     }
     const names: string[] = providerName ? [providerName] : ["herdr", "cmux", "rex"];
-    // Checked side by side, so a slow provider never delays the others.
+    // Checked side by side, so a slow provider never delays the others. The pin read starts
+    // alongside them for the same reason: its deadline must not stack on top of provider time
+    // (a 1500ms pin read after a 4s provider phase would outrun the caller's 5s CLI budget).
+    const seatPinsPromise = providerName === undefined ? this.readSeatPins() : null;
+    // (A provider-filtered call narrows the provider reports, so it narrows the pin report
+    // too; pins carry no provider to filter by, so a filtered call omits them.)
     const providers = await Promise.all(names.map(async (name): Promise<ProviderStatusReport> => {
       const p = this.deps.resolveProvider(name);
       if (!p) {
@@ -1287,9 +1292,7 @@ export class TerminalService {
       }
       return { name, status: await p.status(), liveness: await p.liveness() };
     }));
-    // A provider-filtered call narrows the provider reports, so it narrows the pin report too;
-    // pins carry no provider to filter by, so a filtered call omits them (the doctor path is unfiltered).
-    const seatPins = providerName === undefined ? await this.readSeatPins() : null;
+    const seatPins = await seatPinsPromise;
     return { providers, following: this.following?.list() ?? [], ...(tmux ? { tmux } : {}),
       ...(seatPins === "pin_read_timeout" || seatPins === "pin_inventory_unavailable" ? { pinsOmitted: seatPins }
         : seatPins ? { pins: seatPins.pins, handFixed: seatPins.handFixed } : {}) };
