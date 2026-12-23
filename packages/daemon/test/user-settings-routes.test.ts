@@ -159,7 +159,7 @@ describe("config routes (User Settings v0)", () => {
     // + 1 retention.recaps_keep (#4690).
     // + 1 policies.claude_compaction.live_conversation_max_delay_minutes (#4839 opt-in live-conversation delay; default 0, off).
     // + 1 files.studio_socket (the local Studio Files service's socket; default empty, none).
-    expect(Object.keys(body.settings).length).toBe(127); // + studio.environment_file + skills.core_leave_out + retention.recaps_keep + main's #4839 delay + files.studio_socket
+    expect(Object.keys(body.settings).length).toBe(128); // + press.enabled + studio.environment_file + skills.core_leave_out + retention.recaps_keep + main's #4839 delay + files.studio_socket
     expect(body.settings["retention.recaps_keep"]).toMatchObject({ value: 0, source: "default", defaultValue: 0 });
     expect(body.settings["queue.stuck_sweep_max_rows_per_pass"]).toMatchObject({ value: 200, source: "default", defaultValue: 200 });
     expect(body.settings["daemon.queue_wait_max_seconds"]).toMatchObject({ value: 50, source: "default", defaultValue: 50 });

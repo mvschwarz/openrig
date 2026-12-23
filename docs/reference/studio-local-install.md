@@ -12,6 +12,24 @@ Studio configuration, registered extensions and data live under `OPENRIG_HOME/st
 
 Studio has no sign-in in this release. If `studio.environment_file` is set, Studio stays off: `/healthz` shows `studio.state` as `failed` with the reason, and `rig daemon start` prints it. Clear it with `rig config set studio.environment_file ""`; Studio starts on the daemon's next try, with no restart.
 
+## Turning off the Press
+
+Studio schedules each team's daily post, the front page and the workstream journals as reminders registered by `openrig-studio`. To turn
+that off and keep it off:
+
+```bash
+rig config set press.enabled false
+rig daemon stop && rig daemon start
+```
+
+The setting is read at every Studio start (`OPENRIG_PRESS_ENABLED` sets it too); the default is `true`. With `false`, Studio registers
+no Press reminder and stops the active ones `openrig-studio` registered, recording why; `rig watchdog list --all` still shows them.
+Reminders you, a seat or anyone else registered keep running, as do another Studio's (those naming a different `--config`). Turning it
+back on and restarting sets the reminders up again, without duplicates; one you stopped yourself with no reason stays off.
+
+Turning Studio itself off (`ui.enabled false`) stops no reminder and removes no one: change `press.enabled` while Studio is on if you
+want the reminders stopped.
+
 ## What Studio needs
 
 Studio runs on the Node.js that runs OpenRig. Three parts of it need more on this computer: Sign-ins needs Python 3 to sign agents in to Claude and Codex, the Terminal app's Shell tab needs ttyd, and Herdr in the browser needs ttyd and Herdr. Each is described below.

@@ -21,6 +21,12 @@ describe("local Studio composition", () => {
     expect(config.profileKeep).toEqual(["files", "content", "terminal"]);
   });
 
+  it("carries press.enabled false into the UI config as pressDuties, and leaves it out when on", () => {
+    expect(localStudioComposition(options()).uiConfig).not.toHaveProperty("pressDuties");
+    expect(localStudioComposition({ ...options(), pressEnabled: true }).uiConfig).not.toHaveProperty("pressDuties");
+    expect(localStudioComposition({ ...options(), pressEnabled: false }).uiConfig).toMatchObject({ pressDuties: false });
+  });
+
   it("always runs the UI with its SDK runtime, the shape Studio's live-sdk-routes test loads", () => {
     // packages/studio/test/live-sdk-routes.test.mjs builds this config to prove Live's /api/live/* stay with the UI host.
     expect(localStudioComposition(options()).uiConfig).toMatchObject({ port: 9440, frontDoor: "desk", sdkRuntime: "http://127.0.0.1:9450",

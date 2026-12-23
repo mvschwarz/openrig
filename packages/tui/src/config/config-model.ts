@@ -79,6 +79,7 @@ const LABELS: Record<string, string> = {
   "transport.draft_delivery": "Send to a seat with a draft at its prompt",
   "terminal.history_limit": "tmux scrollback rows",
   "ui.enabled": "Web UI",
+  "press.enabled": "Studio Press",
   "health.context_pressure.warning_percent": "Context warning threshold",
   "health.context_pressure.critical_percent": "Context critical threshold",
   "recovery.auto_drive_provider_prompts": "Drive provider prompts",

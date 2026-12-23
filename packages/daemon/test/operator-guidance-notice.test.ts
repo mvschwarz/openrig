@@ -132,3 +132,21 @@ describe("an upgraded kernel operator is told its guidance changed, once", () =>
     expect(JSON.parse(readFileSync(stateFile, "utf8"))).toHaveProperty("roleSha256");
   });
 });
+
+describe("the kernel's guidance on turning the Press off", () => {
+  const shipped = (seat: string) => readFileSync(new URL(`../specs/rigs/launch/kernel/agents/${seat}/guidance/role.md`, import.meta.url), "utf8").replace(/\s+/g, " ");
+
+  it("has the Advisor hand it to the Operator, never restart the daemon itself", () => {
+    const advisor = shipped("advisor/lead");
+    expect(advisor).toContain("hand it to the Operator (`operator.agent`) to set `press.enabled false` and restart");
+    expect(advisor).not.toContain("rig daemon stop");
+  });
+
+  it("keeps the Operator's setting for every team, apart from one team's \"no Press\", one rig command at a time", () => {
+    const operator = shipped("operator/agent");
+    expect(operator).toContain("Only when the person wants the Press off for every team on this computer");
+    expect(operator).toContain("`rig daemon stop`, then `rig daemon start`");
+    expect(operator).toContain('One team\'s "no Press" uses the steps below');
+    expect(operator).not.toContain("rig daemon stop &&");
+  });
+});

@@ -277,6 +277,18 @@ test("draft post run with --config registers the location's front page with that
   assert.ok(spec.includes(`write front-page <your page> --config ${cfg}.`), spec);
 });
 
+test("draft post on a Studio with pressDuties: false registers no front page", { skip }, async (t) => {
+  const dir = tmp(t), fx = { whoami: { identity: { podNamespace: "shop", sessionName: "shop-lead@demo" } }, nodes: NODES, jobs: [] };
+  const rig = rigOnDisk(dir, fx), cfg = path.join(dir, "studio.json"), out = path.join(dir, "draft.json"), registered = path.join(dir, "registered.yaml");
+  fs.writeFileSync(rig.env.RIG_BIN, fs.readFileSync(rig.env.RIG_BIN, "utf8").replace('else if (a[0] === "watchdog" && a[1] === "list")',
+    `else if (a[0] === "watchdog" && a[1] === "register") { fs.writeFileSync(${JSON.stringify(registered)}, "registered"); out = { jobId: "front-1" }; }\nelse if (a[0] === "watchdog" && a[1] === "list")`));
+  fs.writeFileSync(cfg, JSON.stringify({ roots: { work: dir }, dataDir: path.join(dir, "data"), pressDuties: false }));
+  await run$(process.execPath, [script, "draft", "post", "--pod", "shop", "--studio", STUDIO_DIR, "--config", cfg, "--press-folder", path.join(dir, "press"),
+    "--folder", path.join(dir, "editions"), "--tz", "UTC", "--spec-dir", path.join(dir, "specs"), "--out", out], { env: rig.env });
+  assert.equal(JSON.parse(fs.readFileSync(out, "utf8")).frontPage, undefined);
+  assert.equal(fs.existsSync(registered), false, "nothing registered");
+});
+
 // ---- the proof: draft front-page at 07:00 --------------------------------------------------------------------------------------
 test("the proof: work finished at 23:30, after the team's last post (22:00), is on the 07:00 front page; work in the post isn't repeated; the edge lands once", { skip }, async (t) => {
   const dir = tmp(t), pressDir = path.join(dir, "press"), D = "2026-12-08", Z = (s) => Date.parse(`${s}Z`);
