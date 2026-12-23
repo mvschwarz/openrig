@@ -296,12 +296,14 @@ rig queue update <local item> --state done --closure-reason no-follow-on --resol
 
 On a hub whose `rig_queue_update` declares `attachments`, the seat can send one image back with its answer, and the
 requester reads it with the request. Each request the connector brings the seat says how.
-- **Name the file on the close:** add `--evidence-ref <absolute path>` to the close above. When the item closes, the
-  connector reads the item's evidence file and sends it in the close's `attachments`. Nothing else on this machine is
-  sent, and the model never carries the bytes.
-- **The evidence file is the item's last `--evidence-ref`,** whichever update set it. The queue keeps one per item, so
-  an image named earlier, such as on a wait for the seat's person, goes with the answer unless the close names another.
-  Each request tells the seat so: never leave a file there the requester shouldn't get.
+- **Name the file on the close:** add `--evidence-ref <absolute path>` to the close above. The connector reads that one
+  file and sends it in the close's `attachments`. Nothing else on this machine is sent, and the model never carries the
+  bytes.
+- **Only the close's own choice goes.** The queue keeps what the closing update named (`closeEvidenceRef` on the item)
+  apart from the item's evidence, which any update may set. A close that names no file sends none, even when an earlier
+  update, such as a wait on the seat's person, left evidence on the item; name it again on the close to send it. A later
+  evidence update doesn't change what the close chose, and a retry sends the same file. An item closed before this
+  version sends none.
 - **Which files can go:**
   - one PNG, JPEG, GIF or WebP image, up to 2 MiB;
   - inside one of this OpenRig's shared roots (`rig config get files.allowlist`; the workspace root by default). A writer
@@ -314,8 +316,12 @@ requester reads it with the request. Each request the connector brings the seat 
   limits.
 - **The seat hears what happened:** once the result is settled, the connector notes on the local item either "<name>
   went with the answer (<type>, <size> bytes, <id>)", matched by sha256 against the hub's own copy, or why it didn't
-  go, in the hub's words when the hub refused it. On a hub that doesn't take files, only an image the item names gets
+  go, in the hub's words when the hub refused it. On a hub that doesn't take files, only an image the close names gets
   that note.
+- **The requester hears why a file didn't come:** when the file the close names won't go, the close's own note on the
+  hub item says why in one line, with the file's name only, never its path. For example, "The file chart.png couldn't
+  be read on <the seat's network address>, so the answer went without it." A file the hub itself refuses is the hub's
+  to explain.
 - A retry after a lost answer is read back from the hub, so a file isn't sent twice.
 
 A client connected straight to this OpenRig (`rig mcp serve`) reads the same images itself: `rig_artifact_read`

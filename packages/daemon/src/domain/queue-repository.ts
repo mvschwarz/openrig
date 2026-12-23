@@ -748,6 +748,11 @@ export interface QueueItem {
   /** The shared roots evidenceRef's writer may read, recorded with it (migration 196): a list is a scoped grant's roots
    *  and limits what the Slack connector attaches; absent is a writer with no root grant, attached as before. */
   evidenceRefRoots?: string[];
+  /** The evidence the row's own close named (--evidence-ref on that closing update; migration 239), and its writer's roots
+   *  when recorded. Absent when the close named none, or the row is open. Unlike evidenceRef, no other update changes it:
+   *  a network answer sends only this file (network-connector.ts). */
+  closeEvidenceRef?: string;
+  closeEvidenceRefRoots?: string[];
   /** Set only on a row whose content queue erasure removed (queue-erasure.ts): its body and other content are empty
    *  because they were erased, not because the row was written that way. */
   contentErasedAt?: string;
@@ -812,6 +817,8 @@ interface QueueItemRow {
   summary: string | null;
   evidence_ref: string | null;
   evidence_ref_roots?: string | null;
+  close_evidence_ref?: string | null;
+  close_evidence_ref_roots?: string | null;
   content_erased_at?: string | null;
   closure_reason: string | null;
   closure_target: string | null;
@@ -1471,6 +1478,9 @@ export function createLinkedSuccessorLookup(db: Database.Database, sourceQitemId
   };
 }
 
+/** The final states a close's own evidence is kept for (close_evidence_ref, migration 239): those a network answer reports. */
+const CLOSE_EVIDENCE_STATES: ReadonlySet<string> = new Set(["done", "failed", "canceled", "denied"]);
+
 /** PL-007 — defensive column probe. Older test fixtures bypass the
  *  canonical migration list, so target_repo may be absent. Mirrors
  *  the `hasNodeColumn` pattern in rig-repository.ts. */
@@ -1792,6 +1802,7 @@ export class QueueRepository {
   private readonly hasDelegatedDecisionColumn: boolean;
   private readonly hasEvidenceRefColumn: boolean;
   private readonly hasEvidenceRefRootsColumn: boolean;
+  private readonly hasCloseEvidenceColumns: boolean;
   private readonly hasMintingGenColumn: boolean;
   private readonly hasClaimedGenColumn: boolean;
   private readonly hasQueueTransitionsTable: boolean;
@@ -1917,6 +1928,7 @@ export class QueueRepository {
     this.hasDelegatedDecisionColumn = detectQueueColumn(db, "delegated_decision");
     this.hasEvidenceRefColumn = detectQueueColumn(db, "evidence_ref");
     this.hasEvidenceRefRootsColumn = detectQueueColumn(db, "evidence_ref_roots");
+    this.hasCloseEvidenceColumns = detectQueueColumn(db, "close_evidence_ref") && detectQueueColumn(db, "close_evidence_ref_roots");
     this.hasQueueTransitionsTable = detectTable(db, "queue_transitions");
     this.hasErasedIdsTable = detectTable(db, "queue_erased_ids");
     const transitionColumns = this.hasQueueTransitionsTable
@@ -6586,7 +6598,16 @@ export class QueueRepository {
     // stored, on a park on a person too: a blank one would erase the row's
     // subject or evidence link, and the route reports it as not stored.
     if (hasValidSummary) this.persistSummary(input.qitemId, input.summary!);
-    if (hasValidEvidenceRef) this.persistEvidenceRef(input.qitemId, input.evidenceRef!, this.namedEvidenceRoots(qitem, input.evidenceRef, input.evidenceRefRoots));
+    const namedRoots = hasValidEvidenceRef ? this.namedEvidenceRoots(qitem, input.evidenceRef, input.evidenceRefRoots) : null;
+    if (hasValidEvidenceRef) this.persistEvidenceRef(input.qitemId, input.evidenceRef!, namedRoots);
+    // The evidence this state write itself names, apart from evidence_ref (migration 239): a final state keeps the close's
+    // own --evidence-ref, or none when it names none; any other state clears it; nothing else changes it. A network answer
+    // sends only this, so an evidence_ref an earlier update left (a wait on a person, say) never goes on its own.
+    if (this.hasCloseEvidenceColumns) {
+      const selected = CLOSE_EVIDENCE_STATES.has(input.state) && hasValidEvidenceRef;
+      this.db.prepare("UPDATE queue_items SET close_evidence_ref = ?, close_evidence_ref_roots = ? WHERE qitem_id = ?")
+        .run(selected ? input.evidenceRef! : null, selected && namedRoots ? JSON.stringify([...namedRoots]) : null, input.qitemId);
+    }
 
     const transition = this.transitionLog.append({
       qitemId: input.qitemId,
@@ -10698,6 +10719,8 @@ export class QueueRepository {
       // applied; legacy fixtures degrade to null.
       evidenceRef: row.evidence_ref ?? null,
       ...(row.evidence_ref_roots ? { evidenceRefRoots: evidenceRefRootsOf(row.evidence_ref_roots) } : {}),
+      ...(row.close_evidence_ref ? { closeEvidenceRef: row.close_evidence_ref } : {}),
+      ...(row.close_evidence_ref && row.close_evidence_ref_roots ? { closeEvidenceRefRoots: evidenceRefRootsOf(row.close_evidence_ref_roots) } : {}),
       humanIntent: row.human_intent ?? null,
       humanDetail: row.human_detail ?? null,
       replyTo: row.reply_to ?? null,

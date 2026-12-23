@@ -29,6 +29,8 @@ export const QUEUE_TRANSFER_COLUMNS = {
     "relayed_answers",
     // 196: the shared roots the evidence_ref's writer may read, which limit what the Slack connector attaches from it
     "evidence_ref_roots",
+    // 239: the evidence the close itself named, and its writer's roots: the only file a network answer sends
+    "close_evidence_ref", "close_evidence_ref_roots",
   ],
   // 025:17–24, 067:15, 140:15, 076:11–12, 205. Archive base and archived_at 054:38–46; additions 082:7, 140:16, 076:13–14, 205.
   queue_transitions: ["transition_id", "qitem_id", "ts", "state", "transition_note", "actor_session", "closure_reason",
@@ -161,7 +163,7 @@ export function readQueueTransfer(db: Database.Database, selection: QueueExportS
       if (scrubbed) {
         scrubbedIds.push(id);
         item.body = "";
-        for (const key of ["summary", "resolution", "tags", "blocked_on", "chain_of_record", "evidence_ref", "evidence_ref_roots", "human_detail",
+        for (const key of ["summary", "resolution", "tags", "blocked_on", "chain_of_record", "evidence_ref", "evidence_ref_roots", "close_evidence_ref", "close_evidence_ref_roots", "human_detail",
           "human_questions", "human_answers", "delegated_decision", "last_nudge_input_box"]) item[key] = null;
         scrubClosureTarget(item);
       }
