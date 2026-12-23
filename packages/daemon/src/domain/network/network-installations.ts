@@ -303,6 +303,10 @@ export interface NetworkMessages {
 
 const MESSAGE_TEXT_MAX = 16_000;
 const short = (value: unknown, max: number): string | null => (typeof value === "string" && value.trim() ? value.trim().slice(0, max) : null);
+/** An agent address as shown: pod-seat@rig or pod-seat@rig@location, kept byte-exact; the flat slug@n-<id> form is never one. */
+const AGENT_ADDRESS = /^[A-Za-z0-9][\w.-]*(@[A-Za-z0-9][\w.-]*){1,2}$/;
+const addressOf = (value: unknown): string | null =>
+  typeof value === "string" && value.length <= 200 && AGENT_ADDRESS.test(value) && !/^[^@]+@n-[A-Za-z0-9]+$/.test(value) ? value : null;
 /** A side's seat or address as the account gives it, trimmed: at most 200 characters, else none (never cut short into another name). */
 const bounded = (value: unknown): string | null => {
   const v = typeof value === "string" ? value.trim() : "";
