@@ -79,7 +79,9 @@ starting with `qitem-` gets the advisory lookup. One with no `@host` is looked
 up on this host: if it isn't found, the row still closes and carries an
 advisory saying so (check for a typo, or, for a successor on another host,
 record it as `<id>@<host>`). A `qitem-…@host` successor on another host isn't
-checked here. The daemon enforces the required targets at
+checked here. If the local lookup can't be completed, the row still closes
+with an advisory that the successor's presence is unknown; check it again by ID.
+The daemon enforces the required targets at
 the domain layer; every surface (CLI, MCP, future UI) inherits the same
 guarantee.
 
