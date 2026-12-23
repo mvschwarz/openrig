@@ -82,13 +82,14 @@ function readWindowHints(adapter: TmuxAdapter): Promise<Map<string, WindowHint> 
   return adapter.readAllSessionWindowActivity().then((m) => m && new Map([...m].map(([s, activity]) => [s, { activity }])));
 }
 
-/** The window listing every reader of this adapter shares: one list-windows in flight at a time, reused while under a
- *  cadence old. `fresh` asks for a listing that starts now; while an older one is still running it gets null instead.
+/** The window listing every reader of this adapter shares: one list-windows in flight at a time, reused while under half
+ *  a cadence old, so ticks a full cadence apart never share one even when a timer reads a little early. `fresh` asks for a
+ *  listing that starts now; while an older one is still running it gets null instead.
  *  A reader past the 1 s deadline gets null and captures; the pending listing stays owned until its child exits. */
 export function windowSnapshot(adapter: TmuxAdapter, cadence: number, fresh = false): Promise<Map<string, WindowHint> | null> {
   let snapshot = activitySnapshots.get(adapter);
   if (snapshot?.pending && fresh) return Promise.resolve(null);
-  if (!snapshot || (!snapshot.pending && (fresh || Date.now() - snapshot.at >= Math.min(cadence, 1000)))) {
+  if (!snapshot || (!snapshot.pending && (fresh || Date.now() - snapshot.at >= Math.min(cadence, 1000) / 2))) {
     const next = { at: Date.now(), pending: true, result: Promise.resolve<Map<string, WindowHint> | null>(null) };
     // Hints are advisory. A stalled tmux metadata call must not block otherwise
     // functioning pane captures. Keep pending tied to the actual child, rather

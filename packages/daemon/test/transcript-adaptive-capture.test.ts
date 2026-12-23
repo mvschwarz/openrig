@@ -216,3 +216,18 @@ describe("adaptive capture", () => {
     expect(getTranscriptCaptureStats()).toMatchObject({ captures: 2, failures: 1, capturedBytes: 3 });
   });
 });
+
+describe("the window listing at a tick that reads a millisecond early", () => {
+  it("captures output written since the last listing on its due tick", async () => {
+    vi.setSystemTime(1_800_000_000_000);
+    let text = "first\n", hint = Math.floor(Date.now() / 1000) - 5;
+    const adapter = { capturePaneContent: vi.fn(async () => text), readAllSessionWindowActivity: vi.fn(async () => new Map([["seat", hint]])) };
+    const file = start(adapter, "seat", () => ({ lines: 1000, pollIntervalMs: 2000 }));
+    await vi.advanceTimersByTimeAsync(1000);
+    text = "first\nsecond\n"; hint = Math.floor(Date.now() / 1000);
+    // A 1000 ms timer often reads 999 ms on the wall clock: the tick at 2 s must still take its own listing.
+    vi.setSystemTime(Date.now() - 1);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(fs.readFileSync(file, "utf8")).toBe("first\nsecond\n");
+  });
+});
