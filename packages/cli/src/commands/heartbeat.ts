@@ -512,13 +512,17 @@ function printHumanHeartbeat(result: HeartbeatResult): void {
 function defaultSend(session: string, text: string): Promise<{ ok: boolean; message: string }> {
   return new Promise((resolve) => {
     execFile("rig", ["send", session, text], { timeout: 10_000 }, (error, stdout, stderr) => {
-      if (error) {
-        resolve({ ok: false, message: (stderr || error.message).trim() });
-      } else {
-        resolve({ ok: true, message: stdout.trim() || "sent" });
-      }
+      resolve(nudgeSendResult(error, stdout, stderr));
     });
   });
+}
+
+/** A nudge's result from its `rig send`. A nonzero exit is not sent: a refusal, a message recorded or held for the seat
+ *  ("Retained, not delivered", which prints only its result line), or an unconfirmed effect. Its message is what the send
+ *  printed about it, its error lines first, rather than the command line that ran. */
+export function nudgeSendResult(error: Error | null, stdout: string, stderr: string): { ok: boolean; message: string } {
+  if (error) return { ok: false, message: (stderr.trim() || stdout.trim() || error.message).trim() };
+  return { ok: true, message: stdout.trim() || "sent" };
 }
 
 function escapeRegex(value: string): string {

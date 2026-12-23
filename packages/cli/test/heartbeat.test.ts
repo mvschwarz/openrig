@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { heartbeatCommand, analyzeHeartbeat } from "../src/commands/heartbeat.js";
+import { heartbeatCommand, analyzeHeartbeat, nudgeSendResult } from "../src/commands/heartbeat.js";
 
 const NOW = new Date("2026-04-24T12:00:00Z");
 
@@ -329,5 +329,18 @@ describe("rig heartbeat", () => {
     const parsed = JSON.parse(logs.join("\n"));
     expect(parsed.nudgeResults).toHaveLength(2);
     expect(parsed.nudgeResults.map((result: { id: string }) => result.id).sort()).toEqual(["stalled", "unproven"]);
+  });
+
+  // rig send exits 1 for a held message, so a held nudge reports failed, not sent. It prints only its result line, which is
+  // then its message, rather than execFile's "Command failed: rig send <seat> <the whole nudge>" line. Red before: no
+  // such mapping, and a held nudge's send exited 0, so it read as sent.
+  it("a nudge whose send exits nonzero is not sent; its message is what the send printed, error lines first", () => {
+    const failed = new Error("Command failed: rig send dev-impl@alpha [heartbeat-nudge] Your task is stalled.");
+    expect(nudgeSendResult(failed, "Retained, not delivered to dev-impl@alpha. Held, not delivered.\n", ""))
+      .toEqual({ ok: false, message: "Retained, not delivered to dev-impl@alpha. Held, not delivered." });
+    expect(nudgeSendResult(failed, "Recorded, not delivered to dev-impl@gone.\n", "Destination status: No live seat by this name.\n"))
+      .toEqual({ ok: false, message: "Destination status: No live seat by this name." });
+    expect(nudgeSendResult(failed, "", "")).toEqual({ ok: false, message: failed.message });
+    expect(nudgeSendResult(null, "Sent to dev-impl@alpha\n", "")).toEqual({ ok: true, message: "Sent to dev-impl@alpha" });
   });
 });

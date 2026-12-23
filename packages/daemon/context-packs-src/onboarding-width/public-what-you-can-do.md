@@ -238,11 +238,15 @@ unseen — which makes messages the one delivery channel that never gets skipped
   prints "Recorded, not delivered" and `rig walk` stops there. It reached no seat's terminal (the
   Destination status line says why: no such seat or rig, an archived rig, a hosted member, or a
   conversation that reads the queue), so `rig send` exits 1 for it, as for a refusal (earlier
-  versions exited 0 unless `--verify` was given). Exit 0 still covers `Typed into <seat>,
-  unconfirmed` and a message the seat's own setting held (`Retained, not delivered`), so read the
-  printed result to tell those from `Sent to <seat>`. A daemon that can't be reached, or whose
-  answer is lost, exits 1 too, and a lost answer may still have delivered: check with
-  `rig capture <seat>` before resending. A queue
+  versions exited 0 unless `--verify` was given). A send the seat's own setting held
+  (`Retained, not delivered`) exits 1 too: the message is saved with its reason, `rig seat
+  held-messages` lists it, and in a send to several seats or a `rig broadcast` one held recipient
+  makes the command exit 1 while the summary counts it as held. Exit 0 still covers `Typed into <seat>,
+  unconfirmed`, so read the printed result to tell it from `Sent to <seat>`. A daemon that can't be
+  reached, or whose answer is lost, exits 1 too, and a lost answer may still have delivered: check
+  with `rig capture <seat>` before resending. A nonzero exit is not blanket permission to resend:
+  a lost response may have delivered, and a retained draft-only attempt may still have recovery
+  pending. Inspect the recorded outcome before deciding what to do. A queue
   row to an absent rig or seat keeps its exact address, with a destination advisory
   (`destination_status`, or `unmatched_destination_seat` for a missing seat in a known rig) naming
   missing, archived, hosted or unknown. Nothing is forwarded or retried: restore the seat or
