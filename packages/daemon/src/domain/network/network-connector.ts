@@ -669,14 +669,21 @@ function answerFileNote(file: AnswerFile, takesFiles: boolean | null, shown: Hub
   return why?.message ? why.message.slice(0, 500) : `The answer went without ${file.name}: the hub's copy of the answer doesn't list it.`;
 }
 
-/** The line the requester reads in the close's own note on the hub item when the file the close named won't go, naming
- *  the file only. It's known before the close; a file the hub itself refuses is the hub's to explain. Null when the file
- *  goes or there's nothing to say: as with the seat's note, a hub that doesn't take files hears only of an image that could
- *  have gone. */
+/** The line the requester reads at the end of the answer when the file the close named won't go, naming the file only.
+ *  It's known before the close; a file the hub itself refuses is the hub's to explain. Null when the file goes or there's
+ *  nothing to say: as with the seat's note, a hub that doesn't take files hears only of an image that could have gone. */
 function answerFileReaderLine(file: AnswerFile, takesFiles: boolean | null, where: string): string | null {
   if ("skipped" in file) return takesFiles === false ? null : file.reader;
   if (takesFiles === false) return `This network's hub doesn't take files, so the answer went without ${file.name}.`;
   return takesFiles === null ? `${where} couldn't tell whether this network's hub takes files, so the answer went without ${file.name}.` : null;
+}
+
+/** Whether the hub item's resolution is the answer this OpenRig sent: its words, alone or followed by one line about its
+ *  file. That line can differ between a close whose answer was lost and its retry (the hub's tool list read on one pass and
+ *  not the other), and the close is still ours. */
+function sentResolution(shown: string | null | undefined, words: string): boolean {
+  if (shown === words) return true;
+  return !!shown?.startsWith(`${words}\n\n`) && !shown.slice(words.length + 2).includes("\n");
 }
 
 /** The hub items a binding's result never reached because someone else closed them first, for status. */
@@ -806,15 +813,17 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
           takesFiles = null;
         }
       }
-      // When the named file won't go, the requester reads why in the close's own note.
+      // When the named file won't go, the requester reads why at the end of the answer itself: a chat client's read of a
+      // closed request shows its resolution, not the close's notes.
       const readerLine = file ? answerFileReaderLine(file, takesFiles, binding.hubSeat) : null;
+      const resolution = readerLine ? `${words}\n\n${readerLine}` : words;
       let refused: HubCloseResult["attachmentsRefused"] = [];
       // A final check before the close: a hub item already closed, by our own close whose answer was lost or by someone
       // else, gets no write, so another actor's failure or cancel never becomes our done.
       let shown = await hub.show(receipt.hub_qitem_id);
       if (!HUB_CLOSED.has(shown.state)) {
         try {
-          const closed = await hub.close(receipt.hub_qitem_id, { state, closureReason, resolution: words, note: `Closed on the connected OpenRig.${pickedUp}${readerLine ? ` ${readerLine}` : ""}`,
+          const closed = await hub.close(receipt.hub_qitem_id, { state, closureReason, resolution, note: `Closed on the connected OpenRig.${pickedUp}`,
             ...(takesFiles && file && "data" in file ? { attachments: [{ name: file.name, data: file.data }] } : {}) });
           if (closed) refused = closed.attachmentsRefused;
         } catch (error) {
@@ -829,7 +838,7 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
       }
       // It counts as our result only when the hub item shows our state, closure reason and resolution. Otherwise the
       // local result stays here, and status shows the hub item as closed elsewhere.
-      if (shown.state !== state || shown.resolution !== words || (shown.closureReason ?? null) !== closureReason) {
+      if (shown.state !== state || !sentResolution(shown.resolution, words) || (shown.closureReason ?? null) !== closureReason) {
         mark("settled_at", receipt, "closed_on_hub", `The hub item was closed elsewhere (${shown.state}${shown.closureReason ? `, ${shown.closureReason}` : ""}) before this result reached it. The result stays on ${local.qitemId}.`);
         deps.log?.(`network ${binding.id}: hub item ${receipt.hub_qitem_id} was closed elsewhere; its local result stays on ${local.qitemId}`);
         continue;

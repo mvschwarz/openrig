@@ -318,10 +318,11 @@ requester reads it with the request. Each request the connector brings the seat 
   went with the answer (<type>, <size> bytes, <id>)", matched by sha256 against the hub's own copy, or why it didn't
   go, in the hub's words when the hub refused it. On a hub that doesn't take files, only an image the close names gets
   that note.
-- **The requester hears why a file didn't come:** when the file the close names won't go, the close's own note on the
-  hub item says why in one line, with the file's name only, never its path. For example, "The file chart.png couldn't
-  be read on <the seat's network address>, so the answer went without it." A file the hub itself refuses is the hub's
-  to explain.
+- **The requester hears why a file didn't come:** when the file the close names won't go, the answer the hub item
+  carries ends with one line saying why, with the file's name only, never its path. For example, "The file chart.png
+  couldn't be read on <the seat's network address>, so the answer went without it." It's in the answer itself because a
+  chat client's read of a closed request shows the answer, not the item's notes. A file the hub itself refuses is the
+  hub's to explain.
 - A retry after a lost answer is read back from the hub, so a file isn't sent twice.
 
 A client connected straight to this OpenRig (`rig mcp serve`) reads the same images itself: `rig_artifact_read`
