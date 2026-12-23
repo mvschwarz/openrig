@@ -5,7 +5,7 @@ import { PARKED_OWNER_COMPACTION_PENDING, PARKED_OWNER_POLICY_NAME } from "./pol
 import { writtenFact, type SessionTransport } from "./session-transport.js";
 import { readSendOutcome } from "./connection-contract.js";
 import { cutReminderForNote, parkedRowNote, sliceWholeChars } from "./park-wake-text.js";
-import type { QueuePriority } from "./queue-repository.js";
+import type { QueuePriority, QueueRepository } from "./queue-repository.js";
 import { NOTED_ON_PARKED_ROW, NOTED_ON_QUEUED_ROW, QUEUED_AS_ROW } from "./watchdog-history-log.js";
 import type { WatchdogUsageLimitState } from "./watchdog-usage-limit.js";
 import {
@@ -26,6 +26,21 @@ export interface QueueOnlyReminderRow {
   /** The row's priority, so a reminder's urgency stays visible in the queue. No watchdog reminder is urgent today, and
    *  without one the row is routine. */
   priority?: QueuePriority;
+  /** Commit the scheduled occurrence receipt in the row's transaction. */
+  recordDelivery?: () => void;
+}
+
+/** Production queue writers shared with the recovery fixtures. */
+export function watchdogQueueWriters(queue: QueueRepository) {
+  return {
+    createQueueRow: ({ recordDelivery, ...row }: QueueOnlyReminderRow) =>
+      queue.create({ ...row, sourceSession: "watchdog@system", nudge: false, wakeTrigger: "openrig" }, recordDelivery)
+      .then(({ qitemId, state }) => ({ qitemId, state })),
+    noteParkedRows: ({ owner, notes, recordDelivery }: { owner: string; notes: Array<{ qitemId: string; jobId: string; note: string }>; recordDelivery?: () => void }) =>
+      queue.noteParkedRows(owner, notes, recordDelivery),
+    noteQueuedRow: ({ jobId, destinationSession, note, recordDelivery }: { jobId: string; destinationSession: string; note: string; recordDelivery?: (qitemId: string) => void }) =>
+      queue.noteOpenWatchdogRow(jobId, destinationSession, note, recordDelivery),
+  };
 }
 
 /** The most ids one occurrence tries past a closed row of its own before giving up with no input. */
@@ -57,15 +72,15 @@ export function makeWatchdogDeliver(deps: {
   resolveSharedParkReminder?: (jobId: string) => string | null;
   /** Writes each note on its parked row, in one transaction, while the row is still `owner`'s and its current park is
    *  still the job's; returns the rows noted. */
-  noteParkedRows?: (input: { owner: string; notes: Array<{ qitemId: string; jobId: string; note: string }> }) => string[];
+  noteParkedRows?: (input: { owner: string; notes: Array<{ qitemId: string; jobId: string; note: string }>; recordDelivery?: () => void }) => string[];
   /** Notes a later occurrence on the job's earlier cold row at the seat while that row is open (claimed or not), and
    *  returns its id; null when there is none. */
-  noteQueuedRow?: (input: { jobId: string; destinationSession: string; note: string }) => string | null;
+  noteQueuedRow?: (input: { jobId: string; destinationSession: string; note: string; recordDelivery?: (qitemId: string) => void }) => string | null;
 }): DeliveryFn {
   /** At a queue-only seat the reminder is never typed. About a parked row of the seat, it's noted on that row, here,
    *  before the delivery says so; a later occurrence of a job whose cold row is still open is noted on that row;
    *  anything else becomes one cold row. A row or note that can't be written leaves the occurrence owed, with no input. */
-  const queueOnly = async (targetSession: string, message: string, continuity: boolean, source: WatchdogDeliverySource): Promise<DeliveryOutcome> => {
+  const queueOnly = async (targetSession: string, message: string, continuity: boolean, source: WatchdogDeliverySource, recordDelivery?: DeliveryRequest["recordQueueDelivery"]): Promise<DeliveryOutcome> => {
     // The parked-owner reminder is about rows already in the seat's queue, which are the reminder: its policy skips a
     // queue-only seat. A seat that turned queue-only after the policy decided holds it, never as a row or a note.
     if (source.policy === PARKED_OWNER_POLICY_NAME) return { status: "retained", sent: false, inputPhase: "not_reached", outboxIds: [] };
@@ -77,12 +92,13 @@ export function makeWatchdogDeliver(deps: {
           : (deps.resolveParkedRows?.({ jobId: source.jobId, targetSession }) ?? [])
             .map(qitemId => ({ qitemId, jobId: source.jobId, note: parkedRowNote(source.jobId, message) })));
       if (parked.length) {
-        const noted = deps.noteParkedRows?.({ owner: targetSession, notes: parked }) ?? [];
+        const noted = deps.noteParkedRows?.({ owner: targetSession, notes: parked, recordDelivery: () => recordDelivery?.({ code: NOTED_ON_PARKED_ROW, targetSession }) }) ?? [];
         if (!noted.length) return failed("The parked row the reminder is about could not be noted (it left its park); nothing was typed.");
         return { status: "ok", code: NOTED_ON_PARKED_ROW, sentMessage: message };
       }
       if (!source.members) {
         const noted = deps.noteQueuedRow?.({ jobId: source.jobId, destinationSession: targetSession,
+          recordDelivery: qitemId => recordDelivery?.({ code: NOTED_ON_QUEUED_ROW, targetSession, queuedQitemId: qitemId }),
           note: `watchdog reminder again: watchdog ${source.jobId}; delivery=${NOTED_ON_QUEUED_ROW}; nothing typed\nreminder: ${cutReminderForNote(message.trim(), source.jobId)}` }) ?? null;
         if (noted) return { status: "ok", code: NOTED_ON_QUEUED_ROW, queuedQitemId: noted, sentMessage: message };
       }
@@ -95,7 +111,9 @@ export function makeWatchdogDeliver(deps: {
       // a closed row is never the reminder.
       const base = queueOnlyRowId(source.occurrenceId);
       for (let n = 1; n <= QUEUE_ONLY_ROW_ID_TRIES; n++) {
-        const stored = await deps.createQueueRow!({ ...row, qitemId: n === 1 ? base : `${base}-${n}` });
+        const qitemId = n === 1 ? base : base + "-" + n;
+        const stored = await deps.createQueueRow!({ ...row, qitemId,
+          recordDelivery: () => recordDelivery?.({ code: QUEUED_AS_ROW, targetSession, queuedQitemId: qitemId }) });
         if (OPEN_ROW_STATES.has(stored.state)) return { status: "ok", code: QUEUED_AS_ROW, queuedQitemId: stored.qitemId, sentMessage: message };
       }
       return failed(`Every queue row id for this occurrence up to ${base}-${QUEUE_ONLY_ROW_ID_TRIES} is a closed row; nothing was created or typed.`);
@@ -117,7 +135,8 @@ export function makeWatchdogDeliver(deps: {
     const recipientMoved = (): DeliveryOutcome => ({ status: "failed", sent: false, inputPhase: "not_reached", recipientChanged: true,
       error: "The reminder recipient changed before input; nothing was written, and the next pass delivers it to the current recipient.",
       targetSession, continuityActionCompleted });
-    // An unresolved recipient (a draining seat) before any input is not a spent attempt: the receipt gives its claim back.
+    // An unresolved recipient (the job gone or changed, or its seat draining) before any input is not a spent attempt:
+    // the receipt gives its claim back.
     let recipientUnresolved = false;
     const unresolved = (): DeliveryOutcome => ({ status: "failed", sent: false, inputPhase: "not_reached", recipientUnresolved: true,
       error: "The current recipient could not be resolved.", targetSession });
@@ -131,7 +150,9 @@ export function makeWatchdogDeliver(deps: {
     try {
       const initialTarget = refreshTarget?.();
       if (initialTarget === null) return unresolved();
-      if (initialTarget) targetSession = initialTarget;
+      // A caller that passes its own refresh (the receipts) chose this attempt's recipient: a different one now is a
+      // move, checked below. Otherwise the attempt starts at the current recipient.
+      if (initialTarget && !request.refreshTarget) targetSession = initialTarget;
       const sharedReminder = source.members ? null : deps.resolveSharedParkReminder?.(source.jobId) ?? null;
       // The queue-only writer names the row from main's occurrence id where the policy keeps one (#4420).
       const queueSource = source.queueRowOccurrenceId ? { ...source, occurrenceId: source.queueRowOccurrenceId } : source;
@@ -156,7 +177,7 @@ export function makeWatchdogDeliver(deps: {
         const current = recipientCurrent();
         if (current === null) return unresolved();
         if (!current) return recipientMoved();
-        return { ...await queueOnly(targetSession, message, continuityAction !== undefined, queueSource), continuityActionCompleted, targetSession };
+        return { ...await queueOnly(targetSession, message, continuityAction !== undefined, queueSource, request.recordQueueDelivery), continuityActionCompleted, targetSession };
       }
       if (source.policy === "periodic-reminder") {
         const owed = () => source.parkedRows
@@ -177,7 +198,7 @@ export function makeWatchdogDeliver(deps: {
       if (current === null) return unresolved();
       if (!current) return recipientMoved();
       if (deps.isQueueOnlySeat?.(targetSession) && deps.createQueueRow) {
-        return { ...await queueOnly(targetSession, message, continuityAction !== undefined, queueSource), continuityActionCompleted, targetSession };
+        return { ...await queueOnly(targetSession, message, continuityAction !== undefined, queueSource, request.recordQueueDelivery), continuityActionCompleted, targetSession };
       }
       // A receipt-tracked send never replays uncertain input, so only an untracked one can repeat.
       const tracked = source.policy === "periodic-reminder" || source.policy === "artifact-pool-ready" || source.policy === "edge-artifact-required";
@@ -210,7 +231,7 @@ export function makeWatchdogDeliver(deps: {
       }
       const fact = readSendOutcome(result, writtenFact(result));
       // A held reminder keeps the transport's own reason (what held it), as a failure does, so its history can name it.
-      if (result.outcome === "retained") return { status: "retained", outboxIds: result.outboxIds, continuityActionCompleted, fact, targetSession,
+      if (result.outcome === "retained") return { status: "retained", sent: result.sent, inputPhase: result.inputPhase, outboxIds: result.outboxIds, continuityActionCompleted, fact, targetSession,
         ...(result.reason ? { transportReason: result.reason } : {}) };
       return result.ok
         ? { status: "ok", continuityActionCompleted, fact, targetSession, ...(sharedReminder === null ? {} : { sentMessage: message }) }

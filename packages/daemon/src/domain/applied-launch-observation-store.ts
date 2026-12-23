@@ -41,6 +41,8 @@ interface ObservationRow {
   reason: string | null;
   approval_policy: CodexObservedApprovalPolicy | null;
   daemon_opt_out?: number | null;
+  network_override?: number | null;
+  codex_version?: string | null;
   claude_auto_mode_json?: string | null;
   observed_at: string;
   status_line_decision_json?: string | null;
@@ -58,6 +60,8 @@ function rowToStoredObservation(row: ObservationRow): StoredAppliedLaunchObserva
     ...(row.reason ? { reason: row.reason } : {}),
     ...(row.approval_policy ? { approvalPolicy: row.approval_policy } : {}),
     ...(row.daemon_opt_out === 0 || row.daemon_opt_out === 1 ? { daemonOptOut: row.daemon_opt_out === 1 } : {}),
+    ...(row.network_override === 0 || row.network_override === 1 ? { networkOverride: row.network_override === 1 } : {}),
+    ...(row.codex_version ? { codexVersion: row.codex_version } : {}),
     ...(row.claude_auto_mode_json != null ? { claudeAutoMode: parseAppliedAutoMode(row.claude_auto_mode_json) } : {}),
     observedAt: row.observed_at,
   };
@@ -90,6 +94,17 @@ export class AppliedLaunchObservationStore {
     }
   }
 
+  /** A fallback restart changed its permission arguments. Update only the retained current observation. */
+  updateCurrentPermissionObservation(nodeId: string, generationUuid: string, observation: AppliedLaunchObservation): boolean {
+    try {
+      return this.db.transaction(() => {
+        const prior = this.readCurrent(nodeId);
+        if (!prior || prior.generationUuid !== generationUuid) return false;
+        return this.recordGeneration(generationUuid, { ...prior, ...observation });
+      })();
+    } catch { return false; }
+  }
+
   recordGeneration(generationUuid: string, observation: AppliedLaunchObservation): boolean {
     try {
       const autoModeColumn = this.hasAutoModeColumn();
@@ -114,11 +129,12 @@ export class AppliedLaunchObservationStore {
   /** Writes the permission observation. Where the column exists it resets the auto mode block to unknown (NULL). */
   private upsert(generationUuid: string, observation: AppliedLaunchObservation, autoModeColumn: boolean): boolean {
     const statusLineColumn = this.hasStatusLineDecisionColumn();
+    const resumeFactColumns = this.hasCodexResumeFactColumns();
     return this.db.prepare(`
       INSERT INTO applied_launch_observations (
-        generation_uuid, runtime, axis, observation_state, value, reason, approval_policy, daemon_opt_out, observed_at${statusLineColumn ? ", status_line_decision_json" : ""}
+        generation_uuid, runtime, axis, observation_state, value, reason, approval_policy, daemon_opt_out, observed_at${statusLineColumn ? ", status_line_decision_json" : ""}${resumeFactColumns ? ", network_override, codex_version" : ""}
       )
-      SELECT ?, ?, ?, ?, ?, ?, ?, ?, datetime('now')${statusLineColumn ? ", ?" : ""}
+      SELECT ?, ?, ?, ?, ?, ?, ?, ?, datetime('now')${statusLineColumn ? ", ?" : ""}${resumeFactColumns ? ", ?, ?" : ""}
        WHERE NOT EXISTS (
          SELECT 1
            FROM applied_launch_observation_invalidations
@@ -133,6 +149,7 @@ export class AppliedLaunchObservationStore {
         approval_policy = excluded.approval_policy,
         daemon_opt_out = excluded.daemon_opt_out,${autoModeColumn ? "\n        claude_auto_mode_json = NULL," : ""}
         ${statusLineColumn ? "status_line_decision_json = excluded.status_line_decision_json," : ""}
+        ${resumeFactColumns ? "network_override = excluded.network_override, codex_version = excluded.codex_version," : ""}
         observed_at = excluded.observed_at
     `).run(
       generationUuid,
@@ -144,8 +161,19 @@ export class AppliedLaunchObservationStore {
       observation.approvalPolicy ?? null,
       observation.daemonOptOut === undefined ? null : observation.daemonOptOut ? 1 : 0,
       ...(statusLineColumn ? [observation.statusLineDecision ? JSON.stringify(observation.statusLineDecision) : null] : []),
+      ...(resumeFactColumns
+        ? [observation.networkOverride === undefined ? null : observation.networkOverride ? 1 : 0, observation.codexVersion ?? null]
+        : []),
       generationUuid,
     ).changes > 0;
+  }
+
+  private codexResumeFactColumns: boolean | undefined;
+  /** Databases without migration 237 have neither column; they still record the other launch facts. */
+  private hasCodexResumeFactColumns(): boolean {
+    this.codexResumeFactColumns ??= (this.db.prepare("PRAGMA table_info(applied_launch_observations)").all() as { name: string }[])
+      .some(column => column.name === "codex_version");
+    return this.codexResumeFactColumns;
   }
 
   private statusLineDecisionColumn: boolean | undefined;

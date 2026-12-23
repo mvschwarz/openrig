@@ -9,6 +9,7 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { QueueDeps } from "../src/commands/queue.js";
+import { queueRecoveryCommand } from "../src/queue-recovery-command.js";
 import type { CrossHostResult } from "../src/cross-host-executor.js";
 import type { HostEntry } from "../src/host-registry.js";
 import { QUEUE_PULL_PROTOCOL, type PullCursor, type PullCursorStore } from "../src/queue-pull.js";
@@ -33,6 +34,7 @@ function makeDeps(answers: { get?: (path: string) => Answer; post?: (path: strin
     clientFactory: (baseUrl: string) => ({
       baseUrl,
       isLocalInstance: vi.fn(async () => answers.localInstance ?? true),
+      localInstanceId: vi.fn(async () => (answers.localInstance ?? true) ? "laptop-home" : undefined),
       get: vi.fn(async (path: string) => { calls.push({ method: "GET", path }); return answers.get?.(path) ?? { status: 200, data: {} }; }),
       getText: vi.fn(async () => ({ status: 200, data: "" })),
       post: vi.fn(async (path: string, body: unknown) => { calls.push({ method: "POST", path, body }); return answers.post?.(path, body) ?? { status: 200, data: {} }; }),
@@ -167,7 +169,7 @@ describe("rig queue pull", () => {
     await rig(deps, ["pull", "--host", "vm-a", "--host", "vm-z", "--json"]);
 
     expect(process.exitCode).toBe(1);
-    expect(JSON.parse(stdout.join("\n"))).toEqual({ ok: false, error: "not an ssh entry with queue_pull: true: vm-z. Opt an entry in with: rig host edit <id> --queue-pull" });
+    expect(JSON.parse(stdout.join("\n"))).toEqual({ ok: false, error: "not an ssh or http entry with queue_pull: true: vm-z. Opt an entry in with: rig host edit <id> --queue-pull" });
     expect(remote).toEqual([]);
     expect(calls.filter((c) => c.method === "POST")).toEqual([]);
   });
@@ -339,6 +341,9 @@ describe("rig queue staged-ack", () => {
 });
 
 describe("rig queue create answered with a staged row", () => {
+  const destinationRead = process.platform === "win32"
+    ? queueRecoveryCommand("qitem-req-1", "<destination-daemon-url>")
+    : "OPENRIG_URL='<destination-daemon-url>' rig queue show 'qitem-req-1' --full --json";
   const staged = { qitemId: "qitem-staged-1", staged: true, delivery: "pull", receiver: "laptop", state: "awaiting-pull" };
 
   it("prints the Staged for pull line, and --verify waits for no delivery", async () => {
@@ -406,11 +411,11 @@ describe("rig queue create answered with a staged row", () => {
       "This CLI's host registry says destination host 'laptop' receives by pull. If the daemon this command reached does too, this create " +
       "is staged there, not sent: at the same endpoint and OPENRIG_HOME, run rig queue staged --state all --json, and while 'qitem-req-1' " +
       "isn't listed and the answer names a nextAfter, run it again with --after <nextAfter>. If that daemon pushes to 'laptop' instead, " +
-      "replace <destination-daemon-url> with its registered daemon URL and run: OPENRIG_URL='<destination-daemon-url>' rig queue show 'qitem-req-1' --full --json."],
+      `replace <destination-daemon-url> with its registered daemon URL and run: ${destinationRead}.`],
     ["can't be read: the hint keeps the destination daemon's read-back",
       () => ({ ok: false as const, error: "host registry not found at /fixture/hosts.yaml" }),
       "For destination host 'laptop', replace <destination-daemon-url> with its registered daemon URL and run: " +
-      "OPENRIG_URL='<destination-daemon-url>' rig queue show 'qitem-req-1' --full --json."],
+      `${destinationRead}.`],
   ])("the request-ID recovery hint, when this CLI's registry %s", async (_label, hostRegistryLoader, reconcile) => {
     const { deps, calls } = makeDeps({
       post: () => ({ status: 502, data: { error: "destination_unconfirmed", outcome: "indeterminate" } }),
@@ -469,7 +474,7 @@ describe("rig queue staged and staged-ack refuse a daemon that isn't this home's
   it("the laptop reports such a sender as failed, not unsupported, and clears nothing", async () => {
     const { runQueuePull } = await import("../src/queue-pull.js");
     const report = await runQueuePull({
-      isLocalDaemon: async () => true,
+      localDaemonHostId: async () => "laptop-home",
       loadRegistry: () => ({ ok: true, registry: { hosts: [{ id: "team-a", transport: "ssh", target: "a", queue_pull: true, queue_pull_as: "laptop" }], pullReceivers: [] } }),
       crossHostRun: async () => ({ ok: false, failedStep: "remote-command-failed", remoteExitCode: 1, stderr: "",
         stdout: JSON.stringify({ error: "pull_sender_not_local", message: "x" }) }),

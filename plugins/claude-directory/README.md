@@ -1,14 +1,15 @@
 # openrig (skill edition)
 
-Work with your OpenRig team from Claude Code. Your agent hands the team work, follows that work, brings you the team's
-questions, records your answers and reads what the team returns. It does this with the `rig` command in your shell.
+For Claude Code on a computer where OpenRig is running. Your agent hands your rig work, follows it, brings you its questions, records your answers and reads what it returns, using the `rig` command in your shell.
+
+**Looking to connect your Claude chats to each other and to your other agents?** Add the **OpenRig connector** from Claude's directory instead. It needs nothing installed.
 
 This is the edition in Anthropic's Claude directory. It ships one skill, `working-with-an-openrig-team`, and nothing
 else: no MCP server, no hooks, no scripts.
 
 ## Before you start
 
-1. OpenRig is installed and runs a team on this machine: `rig ps` lists it. Install OpenRig from https://openrig.dev.
+1. [OpenRig](https://openrig.dev) is installed and an OpenRig team is running on this machine.
 2. Your agent suggests an address for itself on that team, such as `claude-app@my-team`. The queue takes work for it;
    nothing is launched.
 
@@ -28,6 +29,8 @@ shell commands. It isn't in the Claude directory; OpenRig's documentation covers
 ## Privacy
 
 OpenRig has no analytics, telemetry or crash reporting, and doesn't send your code, prompts, conversations or usage to
-us. This skill runs the `rig` command on your machine, which talks to your own OpenRig daemon. Privacy policy:
-https://openrig.dev/privacy. Terms: https://openrig.dev/terms. Support: https://github.com/mvschwarz/openrig/issues.
-License: Apache-2.0 (LICENSE.md).
+us. This skill runs the `rig` command on your machine, which talks to your own OpenRig daemon.
+[Privacy policy](https://openrig.dev/privacy). [Terms](https://openrig.dev/terms).
+[Support](https://github.com/mvschwarz/openrig/issues).
+
+License: Apache-2.0.

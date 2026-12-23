@@ -26,7 +26,7 @@ import { resolveAuthoredRecapPointer, resolveSeatRecapDirectory, retireRebuildRe
 import { buildRebuildPrimingChain } from "../domain/rebuild-priming-chain.js";
 import { OPENRIG_HOME } from "../openrig-compat.js";
 import { SettingsStore } from "../domain/user-settings/settings-store.js";
-import { transportSenderSession } from "./require-sender-identity.js";
+import { localSeatAddress, transportSenderSession } from "./require-sender-identity.js";
 import type { SessionTransport } from "../domain/session-transport.js";
 import { DeliveryGuardError, UNATTRIBUTED_GUARD_ACTOR } from "../domain/seat-delivery-guard.js";
 import { WakeWindowError, readWakeWindow, setWakeWindow } from "../domain/seat-wake-window.js";
@@ -226,12 +226,21 @@ seatRoutes.get("/status/:seatRef", async (c) => {
   const service = new SeatStatusService({ rigRepo, activityStore: c.get("agentActivityStore" as never) as import("../domain/agent-activity-store.js").AgentActivityStore | undefined,
     seatActivity: c.get("seatActivityService" as never) as import("../domain/seat-activity-service.js").SeatActivityService | undefined,
     compactionEnforcer: c.get("compactionEnforcer" as never) as ClaudeCompactionEnforcer | undefined });
-  const result = service.getStatus(c.req.param("seatRef")!);
+  // A seat at this machine's own location is this machine's, as send, capture and transcript read it. Another machine's relay
+  // asks here which seat a name reaches (typing-off.ts seatOn), so its typing_off choice follows the seat in that form too.
+  const seatRef = localSeatAddress(c.req.param("seatRef")!, rigRepo.db);
+  const result = service.getStatus(seatRef);
 
   if (result.ok) {
     const guard = (c.get("tmuxAdapter" as never) as TmuxAdapter | undefined)?.deliveryGuard;
-    const target = guard?.maybeTarget(c.req.param("seatRef")!);
-    const node = rigRepo.getRig(result.status.rig_id)?.nodes.find((candidate) => candidate.logicalId === result.status.logical_id);
+    const target = guard?.maybeTarget(seatRef);
+    const node = rigRepo.db.prepare(`
+      SELECT n.id, b.tmux_pane
+      FROM nodes n JOIN rigs r ON r.id = n.rig_id
+      LEFT JOIN bindings b ON b.node_id = n.id
+      WHERE n.rig_id = ? AND n.logical_id = ?
+      ORDER BY n.created_at LIMIT 1
+    `).get(result.status.rig_id, result.status.logical_id) as { id: string; tmux_pane: string | null } | undefined;
     const nodeId = node?.id;
     const runtimeSwitch = nodeId ? runtimeSwitchSummary(rigRepo.db, { nodeId }) : null;
     // #3253: a seat with process limits says where they stand, read back from its process, never from the spec alone. A
@@ -244,7 +253,7 @@ seatRoutes.get("/status/:seatRef", async (c) => {
     catch (error) { limitsError = (error as Error).message; }
     const tmux = c.get("tmuxAdapter" as never) as TmuxAdapter | undefined;
     const running = result.status.session_status === "running";
-    const pane = node?.binding?.tmuxPane ?? null;
+    const pane = node?.tmux_pane ?? null;
     const readTarget = pane ?? result.status.current_occupant;
     const readFrom = pane ? "the seat's pane" : "the session's active pane (no pane is recorded for the seat)";
     const processLimits: import("../adapters/tmux.js").SeatProcessLimitsReport | null = limitsError
@@ -315,7 +324,7 @@ function handoverDeps(c: Context): ConstructorParameters<typeof SeatHandoverServ
     claudeProcessStartedAt: (sessionName: string) => observeClaudePaneStartedAt({ target: sessionName, tmux: c.get("tmuxAdapter" as never) as TmuxAdapter }),
     // Wire the predecessor-recap resolver so the successor boot packet fires
     // with a bounded from-record recap. Reuses the full ContextUsageStore from context (readAndNormalize
-    // = claude transcript_path; readCodexAndNormalize = codex rollout_path) + a resume-token lookup for
+    // = claude transcript_path; the observed Codex record path) + a resume-token lookup for
     // the codex thread id; parseJsonlExchanges is the resolver's default. Absent store → resolver omitted
     // (recap sections omitted honestly). Firing proven live in the money-proof e2e.
     predecessorRecapResolver: (() => {
@@ -329,10 +338,10 @@ function handoverDeps(c: Context): ConstructorParameters<typeof SeatHandoverServ
           const usage = store.readAndNormalize(sessionName);
           return { transcriptPath: usage.transcriptPath, sessionId: usage.sessionId ?? null };
         },
-        readCodexTranscriptPath: (args) => store.readCodexAndNormalize(args).transcriptPath,
+        readCodexTranscriptPath: ({ threadId, sessionName }) => store.readObservedCodexTranscriptPathForSession(threadId, sessionName),
         lookupResumeToken: (nodeId, sessionName) => {
           const row = db
-            .prepare("SELECT resume_token FROM sessions WHERE node_id = ? AND session_name = ? ORDER BY id DESC LIMIT 1")
+            .prepare("SELECT resume_token FROM sessions WHERE node_id = ? AND session_name = ? ORDER BY rowid DESC LIMIT 1")
             .get(nodeId, sessionName) as { resume_token: string | null } | undefined;
           return row?.resume_token ?? null;
         },
@@ -351,10 +360,10 @@ function handoverDeps(c: Context): ConstructorParameters<typeof SeatHandoverServ
     // (rebuild-priming-chain.ts): RECAP.md, LEARNED.md, latest restore packet
     // when the seat's restore-pending marker names one, superseded recaps
     // newest-first from the rebuild's snapshot. The service existence-filters (named gaps).
-    rebuildPrimingResolver: (seatRef, generation) => buildRebuildPrimingChain(seatRef, {
+    rebuildPrimingResolver: (seatRef, generation, predecessor) => buildRebuildPrimingChain(seatRef, {
       topologyRoot: String(new SettingsStore().resolveOne("topology.root").value),
       openrigHome: OPENRIG_HOME,
-    }, generation),
+    }, generation, predecessor),
     retireRebuildHistory: (seatRef, generation) => {
       const parsed = parseSessionName(seatRef);
       if (parsed.kind !== "canonical") return [`Rebuild recap history retained: invalid seat ref ${seatRef}`];
@@ -453,6 +462,7 @@ seatRoutes.post("/set-runtime/:seatRef", async (c) => {
     run.catch((error: unknown) => console.warn(`[seat] runtime switch ${w.switchId} for ${w.seat} ended with an error: ${(error as Error).message}`));
     return c.json({ ok: true, waiting: true, switchId: w.switchId, seat: { ref: w.seat }, to: fields.runtime,
       ask: { id: w.askId, askedOf: w.askedOf, answerBy: w.answerBy },
+      ...(w.warnings?.length ? { warnings: w.warnings } : {}),
       message: `Waiting on a person: the ${fields.runtime} successor asked a permission question (${w.askId}); it's ${askedPlace(w.askedOf)}. `
         + `The switch waits in the daemon up to an hour from its start for the person, then gives the successor its usual time to confirm, `
         + `and the seat moves when it confirms. Until the switch ends, messages and queue wakes to ${w.seat} are held, not typed. If the `
@@ -593,7 +603,11 @@ export function seatLifecycleService(c: { get(key: never): unknown }): SeatLifec
     runtimeAdapters: (c.get("runtimeAdapters" as never) as Record<string, import("../domain/runtime-adapter.js").RuntimeAdapter> | undefined) ?? undefined,
     occupantInvalidator: (c.get("occupantInvalidator" as never) as import("../domain/occupant-invalidator.js").OccupantInvalidator | undefined) ?? undefined,
     activityOracle: (c.get("seatActivityService" as never) as import("../domain/seat-activity-service.js").SeatActivityService | undefined) ?? undefined,
-    transcripts: (c.get("contextUsageStore" as never) as ContextUsageStore | undefined) ?? undefined,
+    transcripts: (() => {
+      const store = c.get("contextUsageStore" as never) as ContextUsageStore | undefined;
+      return store ? { readSidecar: store.readSidecar.bind(store),
+        readCodexTranscriptPathForSession: store.readObservedCodexTranscriptPathForSession.bind(store) } : undefined;
+    })(),
     piRecords: (c.get("currentModelReader" as never) as import("../domain/model-divergence/current-model-reader.js").CurrentModelReader | undefined) ?? undefined,
     humanRegistry: queueRepo ? () => queueRepo.humanRegistry() : undefined,
     hookBridge: (c.get("hookBridge" as never) as import("../domain/hook-bridge.js").HookBridge | undefined) ?? undefined,

@@ -3,7 +3,7 @@ import type Database from "better-sqlite3";
 import { createFullTestDb } from "./helpers/test-app.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
-import { discoverResumeToken } from "../src/domain/agent-images/resume-token-discovery.js";
+import { discoverResumeToken, discoverClaudeConversationRecords } from "../src/domain/agent-images/resume-token-discovery.js";
 
 // #4723: a fork resolves a Claude seat's conversation through discoverResumeToken. The status-line telemetry
 // (context_usage) keeps the previous conversation's id once its feed stops, so it must not win over a token
@@ -44,10 +44,23 @@ describe("discoverResumeToken (claude-code)", () => {
 
   it("keeps preferring telemetry over a resume token no hook recorded", () => {
     sessionRegistry.updateResumeToken(sessionId, "claude_id", CURRENT, "scrape");
+    db.prepare("UPDATE context_usage SET occupant_generation = ? WHERE node_id = ?")
+      .run(sessionRegistry.currentOccupantTenure(nodeId)!.generationUuid, nodeId);
     expect(nativeId()).toBe(STALE);
   });
 
   it("falls back to telemetry when no resume token is recorded", () => {
+    db.prepare("UPDATE context_usage SET occupant_generation = ? WHERE node_id = ?")
+      .run(sessionRegistry.currentOccupantTenure(nodeId)!.generationUuid, nodeId);
     expect(nativeId()).toBe(STALE);
+  });
+  it("does not recover an earlier writer from a fresh context row", () => {
+    sessionRegistry.updateResumeToken(sessionId, "claude_id", CURRENT, "scrape");
+    db.prepare("UPDATE context_usage SET occupant_generation = 'retired' WHERE node_id = ?").run(nodeId);
+    expect(nativeId()).toBe(CURRENT);
+    expect(discoverClaudeConversationRecords(db, SEAT)).toMatchObject({ telemetry: STALE, resumeToken: CURRENT });
+  });
+  it("leaves unidentified telemetry unknown when there is no current resume token", () => {
+    expect(nativeId()).toBeNull();
   });
 });

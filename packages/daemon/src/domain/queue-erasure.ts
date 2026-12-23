@@ -6,6 +6,7 @@ import type Database from "better-sqlite3";
 import { isOpenRigSender, OPENRIG_SENDER } from "../lib/pane-envelope.js";
 import { KEPT_HANDOFF_NOTE_PREFIX } from "./queue-transition-log.js";
 import { REPLY_TO_CHOICE_ACTOR } from "./reply-to-choice.js";
+import { noteEventsRewritten } from "./event-rewrites.js";
 import { awaitingStagedPulls, awaitingStagedPullsOf, removeAwaitingStagedPulls, selfHostIdOf } from "./queue-pull.js";
 import { REPLY_LINKED_NOTE_PREFIX, replyLinkedNoteSqlFor } from "./queue-transition-log.js";
 
@@ -265,7 +266,8 @@ const ROWS_PER_TRANSACTION = 100;
 function cutoffIso(nowIso: string, days: number): string {
   const now = new Date(nowIso);
   if (Number.isNaN(now.getTime())) throw new Error(`queue-erasure: invalid nowIso ${JSON.stringify(nowIso)}`);
-  return new Date(now.getTime() - days * 86_400_000).toISOString();
+  // #5282: as in queue-retention, a window past the earliest date JavaScript has keeps everything.
+  return new Date(Math.max(-8_640_000_000_000_000, now.getTime() - days * 86_400_000)).toISOString();
 }
 
 function yieldToLoop(): Promise<void> {
@@ -278,8 +280,9 @@ const MEMBERS = "(SELECT value FROM json_each(@members))";
  *  events use these others. */
 const EVENT_ID_KEYS = ["qitemId", "promotedQitemId", "priorQitemId", "nextQitemId"] as const;
 /** The content keys of row-naming events; a scrubbed event keeps its type and ids. closureTarget goes too, unless it
- *  names a successor. */
-const EVENT_CONTENT_KEYS = ["summary", "reason", "error"] as const;
+ *  names a successor. project, mission, slice, filedFrom and gates are copies of the row's tags (queue.created and a tag-add's
+ *  queue.updated carry them for Live), so they go with the tags the scrub clears. */
+const EVENT_CONTENT_KEYS = ["summary", "reason", "error", "project", "mission", "slice", "missions", "filedFrom", "gates"] as const;
 /** instr is a cheap prefilter for row-naming events: every id key ends in "temId" (qitemId, promotedQitemId, ...). */
 const NAMES_A_ROW = "instr(payload, 'temId') > 0";
 
@@ -1222,6 +1225,7 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
             keeps: row.action === "scrub" || (goneBeforeBatch.has(row.qitemId) && !carried.has(row.qitemId)) })), batch);
         for (const [payload, seq] of planned.events.rewrite) rewriteEvent.run(payload, seq);
         for (const seq of planned.events.remove) removeEvent.run(seq);
+        if (planned.events.rewrite.length || planned.events.remove.length) noteEventsRewritten();
         eraseCopies(st, planned.owned.scrub, "scrub", erasureOutbox, opts.nowIso);
         eraseCopies(st, planned.owned.delete, "delete", erasureOutbox, opts.nowIso);
         const scrub = planned.rows.filter((row) => row.action === "scrub").map((row) => row.qitemId);

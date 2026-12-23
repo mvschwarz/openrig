@@ -452,6 +452,10 @@ predecessor's own conversation and process, without adding fresh-launch grants. 
 or policy choice, or a differing declared successor profile, takes precedence. Missing, stale or unsupported observations keep the existing launch
 behaviour and are reported as unverified in the handover result; requested modes and profiles alone don't prove
 preservation. The result reports what was emitted, not native successor equivalence.
+Permission carry also requires proof of the predecessor's running Codex home. If that proof is unavailable,
+OpenRig does not fall back to a matching thread in the daemon's home or another declared home: a copied thread
+can carry a different policy. The rebuild can still proceed with existing launch behaviour, explicitly unverified;
+it does not guarantee that the successor's permissions equal the predecessor's.
 
 **Adopt it promptly.** The saved directory doesn't move the running process, but background work can use it before
 adoption. Saved configuration isn't the live process's directory, and these examples aren't the only consumers. For a
@@ -625,7 +629,7 @@ name breaks those reads until the next resume puts the session name back.
 | `send_text` delivery after ready | **Supported** | Reliable. Requires harness to be ready. |
 | Hooks | **Through plugins, limited** | `resources.hooks` is refused. OpenRig loads the shipped `openrig-core` plugin's hooks into a Claude seat that selects it (Claude Code v2.1.280 or later); a plugin you declare under `resources.plugins[]` is projected, but its hooks are not loaded. |
 | Runtime resource projection | **Supported for recognized fragments** | `claude_settings_fragment`, `claude_mcp_fragment`, and `codex_config_fragment` are applied to provider config. Unknown types are copied to runtime extension directories. |
-| Permission configuration | **Native settings plus managed launch flags** | OpenRig launches Claude with `acceptEdits` and Codex with `workspace-write` unless an explicit supported selection changes them; a seat with no policy, selection or named Codex profile also gets the per-launch [team default](rig-spec.md#team-launch-defaults), and the `kernel` rig's seats get a wider operational default ([rig spec, "At launch"](rig-spec.md)). Neither is written to a settings file. Use [the first-user permission guide](getting-started.md#opt-in-permissive-operation) for opt-in and custom choices. |
+| Permission configuration | **Native settings plus managed launch flags** | OpenRig records native Auto for new Claude teams without a declared policy, native rules or saved choice; existing teams retain their settings. Codex keeps `workspace-write` unless explicitly changed. See [team defaults and choosing Manual](rig-spec.md#team-launch-defaults), and the `kernel` rig's seats get a wider operational default ([rig spec, "At launch"](rig-spec.md)). Neither is written to a settings file. Use [the first-user permission guide](getting-started.md#opt-in-permissive-operation) for opt-in and custom choices. |
 | MCP installation | **Supported for Claude fragments** | A selected `claude_mcp_fragment` is merged into the project's `.mcp.json`. Claude asks to approve new servers found there; that prompt stops startup as `mcp_gate` until someone answers it and runs `rig seat continue`. Otherwise use `/mcp` or `claude mcp add`, or describe the servers in startup files for the agent to configure. |
 | System dependency installation | **Not deterministic** | Describe in startup files; agent handles via shell commands. |
 | Recurring tasks / wake timers | **Runtime-dependent** | Claude Code supports recurring tasks via the `/loop` command. Codex does not have a confirmed equivalent. Orchestrators should include `/loop` instructions in startup for Claude Code agents. |
@@ -731,6 +735,7 @@ record command with those values. It works for Claude Code and Codex seats.
   same id with a different request applies nothing.
 - **What changes.** Only the seat's home and an audit record (`seat.runtime_home_recorded`). No running process,
   pane, login, credential, conversation, model, effort or cwd changes; nothing is copied, switched or launched.
+
 - **Where it's stored, and credentials.** In the place that decides the seat's home today, so credential handling
   stays as it is. A seat on a home chosen by an account switch keeps that, with provider credentials still unset at
   launch, and gets the new path. Any other seat gets its own `env:` value for the home variable, as a seat that declares
@@ -765,6 +770,12 @@ record command with those values. It works for Claude Code and Codex seats.
 
   A recording made after the review, even to the same home, changes the review's revision, so a resume reviewed before
   it doesn't run. Review again and decide.
+
+A fresh Codex handover reads the predecessor recap from its verified running home,
+using the departing conversation's recorded thread. The next-launch home can hold
+an older copy of that thread without selecting it for the recap. If the running
+home cannot be verified, the packet names the missing recap instead of searching
+another home.
 
 ### Codex guidance at launch
 

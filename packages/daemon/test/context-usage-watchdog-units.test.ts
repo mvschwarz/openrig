@@ -1,16 +1,4 @@
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { coreSchema } from "../src/db/migrations/001_core_schema.js";
-import { bindingsSessionsSchema } from "../src/db/migrations/002_bindings_sessions.js";
-import { eventsSchema } from "../src/db/migrations/003_events.js";
-import { contextUsageSchema } from "../src/db/migrations/018_context_usage.js";
-import { watchdogJobsSchema } from "../src/db/migrations/031_watchdog_jobs.js";
-import { watchdogHistorySchema } from "../src/db/migrations/032_watchdog_history.js";
-import { occupantTenuresSchema } from "../src/db/migrations/060_occupant_tenures.js";
-import { contextUsageWatchdogSchema } from "../src/db/migrations/074_context_usage_watchdog.js";
-import { contextUsageWatchdogGenerationSchema } from "../src/db/migrations/075_context_usage_watchdog_generation.js";
-import { idleGateFiredConditionSchema } from "../src/db/migrations/078_idle_gate_fired_condition.js";
-import { contextUsageWatchdogUnitsSchema } from "../src/db/migrations/124_context_usage_watchdog_units.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { WatchdogHistoryLog } from "../src/domain/watchdog-history-log.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
@@ -39,20 +27,7 @@ describe("context-usage-threshold token/percent units", () => {
   let clock: Date;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, [
-      coreSchema,
-      bindingsSessionsSchema,
-      eventsSchema,
-      contextUsageSchema,
-      watchdogJobsSchema,
-      watchdogHistorySchema,
-      occupantTenuresSchema,
-      contextUsageWatchdogSchema,
-      contextUsageWatchdogGenerationSchema,
-      idleGateFiredConditionSchema,
-      contextUsageWatchdogUnitsSchema,
-    ]);
+    db = createAllMigrationsTestDb();
     db.prepare("INSERT INTO rigs (id, name) VALUES ('rig-1', 'rig')").run();
     db.prepare("INSERT INTO nodes (id, rig_id, logical_id) VALUES ('node-1', 'rig-1', 'target')").run();
     db.prepare("INSERT INTO sessions (id, node_id, session_name) VALUES ('session-1', 'node-1', 'target@rig')").run();
@@ -109,6 +84,7 @@ describe("context-usage-threshold token/percent units", () => {
     db.prepare(`INSERT INTO context_usage(node_id,session_name,availability,source,used_percentage,context_window_size,sampled_at)
       VALUES ('node-1','target@rig','known','runner_reported',99,1000000,?)`).run(sampleAt);
     expect(repo.findContextUsageForSession("target@rig", "gen-1")).toBeNull();
+    db.prepare("UPDATE context_usage SET occupant_generation = 'gen-1'").run();
     for (const source of ["claude_statusline_json", null]) {
       db.prepare("UPDATE context_usage SET source=? WHERE node_id='node-1'").run(source);
       expect(repo.findContextUsageForSession("target@rig", "gen-1")).toMatchObject({ usedPercentage: 99, fresh: true });

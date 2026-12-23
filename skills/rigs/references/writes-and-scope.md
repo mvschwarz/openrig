@@ -8,7 +8,10 @@ Tell the person what you're about to run and why before you run it. Don't instal
 machine without a yes, and don't start a team, including `rig up`, without their yes to what it will start; a yes they
 already gave for that same launch counts, so don't ask twice. A yes covers the steps you described for it (setup,
 starting the daemon, the config writes below, starting the team), so don't ask again for each command; ask again only
-for a change outside what you described. Starting OpenRig and a team writes files: Codex hooks and settings in
+for a change outside what you described. Starting OpenRig and a team writes files. Lead with one plain line, such as
+"OpenRig adds some settings and skills for Claude Code and Codex in your home folder; starting a team adds its files to
+your project and may update your CLAUDE.md or AGENTS.md and your project's local Claude Code settings," and give the
+detail when they ask: Codex hooks and settings in
 `~/.codex/config.toml`, Claude Code workspace trust in `~/.claude.json`, discovery skills in `~/.claude/skills` and
 `~/.agents/skills`, and, in the repository, managed guidance in `AGENTS.md` or `CLAUDE.md`, plus the team's skills
 and plugins; for Codex seats, the shared Codex config changes below. A Claude Code seat that OpenRig starts gets its
@@ -18,7 +21,8 @@ line in `.claude/settings.local.json` unless that file already sets another one.
 per-seat choice or (for Codex) a named profile applies, the kernel's own seats run with an operational default:
 Codex with `-s danger-full-access -a never`, and Claude Code with its file
 tools, web fetches and operational commands, including reads under the home folder, allowed without asking. Say so
-before you start OpenRig ([the full list](https://github.com/mvschwarz/openrig#what-openrig-changes-on-your-machine), in
+in plain words, in setup's one message ("OpenRig's own helper agents work without asking you each time"), before you
+start OpenRig ([the full list](https://github.com/mvschwarz/openrig#what-openrig-changes-on-your-machine), in
 OpenRig's README). If they'd rather approve more themselves, a per-seat choice selects different native permission
 settings for that seat's future launches, and its approvals then follow those settings and the rules the seat already has.
 The kernel's seats start once with the default; a choice applies from that seat's next launch. For a Claude Code seat,
@@ -44,7 +48,7 @@ in plain words, without pasting the config. They go in the selected Codex config
   (`https://mcp.context7.com/mcp`): configured there for those sessions to use, which isn't a record of any call to them;
 - **when you are Codex, last in this same message: the optional openrig plugin question** ("When you are Codex", below). A
   writes message from Codex without it isn't finished. Leave it out only when their config already has
-  `[plugins."openrig@openrig-app"]` or they've already answered it.
+  `[plugins."openrig@openrig-app"]` or they've already answered it or said not to ask about the plugin.
 
 *Example, from Codex:* "Before the team's Codex seats start, OpenRig writes these to `~/.codex/config.toml`: [the writes
 above, in plain words]. OK to go ahead? Separately: do you also want the optional openrig plugin for this conversation
@@ -63,8 +67,12 @@ No such line isn't evidence that nothing changed: the record is held in the runn
 from a conversation takes it (a task it creates, or any update, a note or park included), and a daemon restart before
 then loses it.
 
-**When you are Codex, name the optional openrig plugin in that same message.** It's a separate choice, not one of the
-team's writes. Say:
+**When you are Codex, ask about the optional openrig plugin in that same message.** It's a separate choice, not one of the
+team's writes. A project-only request or caution about settings doesn't answer this question. Ask even if you think
+they'll decline: "I'll leave it uninstalled unless requested" isn't an offer they can answer. If they already said
+no to the plugin, even unprompted, keep that answer. "Don't ask me about the plugin" suppresses this offer and
+all reminders, even if said before the first offer; it is not permission to install. "Don't ask again" or
+"ask once" also rules out a later reminder. When an offer is still due, say:
 - what it adds: the team's questions and its result come into this conversation. With a Codex whose `codex queue` has
   `--resume` (0.171.0 does), they come in by themselves; an older Codex, such as 0.162.1, still holds them until
   their next message here, so offer the upgrade with it. Without the plugin, nothing wakes you between turns, so a
@@ -87,7 +95,8 @@ Ask it as its own question after what the launch asks, for example "Separately: 
 this conversation?" A yes to the launch, to the team's writes or to `openrig-core` isn't a yes to it. A reply that
 clearly answers it ("yes to both", "and the plugin too") counts, with no second confirmation. A bare "yes", or one that
 answers only the launch, doesn't: go on with the launch they approved, and ask about the plugin once more, alone, in
-your next message. Keep a no or a condition as they said it. If the config already has `[plugins."openrig@openrig-app"]`
+your next message, unless they said "don't ask about the plugin", "don't ask again" or "ask once". In that case,
+skip the follow-up: the unanswered plugin question is neither permission to install nor a denial. Keep a no or a condition as they said it. If the config already has `[plugins."openrig@openrig-app"]`
 with `enabled = false`, it's off by their own choice: say so, and don't run the install unless they now ask for it.
 Before you run it then, say that `codex plugin add` turns that entry back on. Never add it without their answer, on a team or headless launch included. This placement is for Codex only:
 in Claude Code, the offer stays at its point in SKILL.md step 2.

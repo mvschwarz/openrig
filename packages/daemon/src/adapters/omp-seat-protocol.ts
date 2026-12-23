@@ -2,9 +2,11 @@
 
 import nodePath from "node:path";
 import { shellQuote } from "./shell-quote.js";
+import { powershellQuote, renderWindowsManagedLaunch } from "./windows-launch.js";
+import { resolveWindowsCommand } from "../domain/windows-command.js";
 import { SEAT_PROXY_CA_ENV_VARS, validateSeatEnvName } from "../domain/seat-env.js";
 import {
-  EFFORT_SHAPE, OMP_PROVIDER_ENV_VARS, OMP_PROVIDER_EXTRA_ENV_VARS, piSeatPaths, providerFromModel,
+  EFFORT_SHAPE, OMP_PROVIDER_ENV_VARS, OMP_PROVIDER_EXTRA_ENV_VARS, WINDOWS_PROCESS_ENV_VARS, piSeatPaths, providerFromModel,
   buildPendingRunnerState, parsePiRunnerState, type PiRunnerState,
 } from "./pi-runner-protocol.js";
 
@@ -249,6 +251,44 @@ export function buildOmpLaunchCommand(opts: OmpLaunchOpts): string {
     shellQuote(opts.ompCommand),
     ...buildOmpArgs(opts).map(shellQuote),
   ].join(" ");
+}
+
+export interface WindowsOmpLaunchScope {
+  /** The PATH and PATHEXT `omp` (and an npm entry's Node) is resolved on. */
+  searchPath: string;
+  pathExt?: string;
+  /** The directory a relative PATH entry is resolved against. */
+  resolveCwd: string;
+  /** The seat's identity and daemon address from the seat launch environment. Only names OMP is forwarded are kept,
+   *  and they win over the pane's copies, as the assignments in front of `env -i` do on POSIX. */
+  seatEnv?: Readonly<Record<string, string>>;
+  /** A resolved launch_wrapper argv, started in front of OMP. */
+  wrapper?: readonly string[];
+  /** The paired `rig` folder, put in front of the pane's PATH. */
+  prependPath?: string;
+}
+
+/**
+ * The same OMP launch for a native Windows pane (psmux's PowerShell): OMP's arguments and the deny-by-default
+ * environment of buildOmpLaunchCommand, started directly with no POSIX shell. OMP is resolved through PATHEXT; an npm
+ * shim becomes its Node entry. The child also gets the system's process locations, and USERPROFILE is the seat home
+ * next to HOME, as the OMP RPC runner's child does, so OMP's settings and sessions stay in the seat folder.
+ */
+export function buildWindowsOmpLaunch(opts: OmpLaunchOpts, scope: WindowsOmpLaunchScope): string {
+  const program = resolveWindowsCommand([opts.ompCommand], scope.searchPath, scope.pathExt, scope.resolveCwd);
+  const [executable, ...args] = [...(scope.wrapper ?? []), ...program, ...buildOmpArgs(opts)];
+  const forwarded = ompForwardedEnvNames(opts.model, opts.seatEnvKeys);
+  const forwardedUpper = new Set(forwarded.map(name => name.toUpperCase()));
+  const fixed: Record<string, string> = {
+    ...Object.fromEntries(Object.entries(scope.seatEnv ?? {}).filter(([name]) => name.toUpperCase() !== "PATH" && forwardedUpper.has(name.toUpperCase()))),
+    ...buildOmpFixedEnv(opts),
+    USERPROFILE: opts.paths.seatRoot,
+  };
+  const fixedUpper = new Set(Object.keys(fixed).map(name => name.toUpperCase()));
+  const inherited = [...forwarded, ...WINDOWS_PROCESS_ENV_VARS].filter(name => !fixedUpper.has(name.toUpperCase()));
+  const pathStep = scope.prependPath === undefined ? ""
+    : `$openrigStart.EnvironmentVariables['PATH']=${powershellQuote(scope.prependPath)}+';'+$openrigStart.EnvironmentVariables['PATH']`;
+  return renderWindowsManagedLaunch(executable!, args, opts.cwd, fixed, inherited, pathStep);
 }
 
 /** The folder a selected plugin is copied to under the seat's plugins directory. A plugin's id can carry a source

@@ -1,4 +1,4 @@
-import { windowsPowerShell } from "@openrig/daemon/windows-launch";
+import { ADD_TYPE_TEMP, windowsPowerShell } from "@openrig/daemon/windows-launch";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
@@ -9,7 +9,7 @@ import path from "node:path";
 export async function windowsDaemonJobNeedsBreakaway(): Promise<boolean> {
   if (process.platform !== "win32") return false;
   const script = String.raw`
-$ErrorActionPreference='Stop'
+$ErrorActionPreference='Stop'`+ADD_TYPE_TEMP+String.raw`
 Add-Type @'
 using System;using System.Runtime.InteropServices;using System.ComponentModel;
 public static class OpenRigDaemonJobProbe {
@@ -32,7 +32,7 @@ if([OpenRigDaemonJobProbe]::NeedsBreakaway()){[Console]::Write('yes')}else{[Cons
 // does not leave that job. Re-exec the finite startup CLI with an explicit,
 // OS-authorized breakaway; its ordinary child/lock/identity checks stay intact.
 const HELPER = String.raw`
-$ErrorActionPreference='Stop'
+$ErrorActionPreference='Stop'`+ADD_TYPE_TEMP+String.raw`
 Add-Type -TypeDefinition @'
 using System;using System.Text;using System.Collections.Generic;using System.ComponentModel;using System.Runtime.InteropServices;
 public static class OpenRigDaemonBreakaway {

@@ -1,4 +1,5 @@
-// Event snapshots (a fresh launch, a handover commit, a runtime or provider switch) are kept by kind, as periodic ones are,
+// Event snapshots (a fresh launch, a handover commit, a runtime or provider switch, a rehydrate, a restore's undo point) are kept
+// by kind, as periodic ones are,
 // so a busy team's database doesn't grow with every launch. A restore still finds the newest usable snapshot of each kind,
 // and an explicit choice of a pruned one says plainly that it's gone. Real SQLite, the real repository and capture.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -13,8 +14,9 @@ import { SnapshotRepository } from "../src/domain/snapshot-repository.js";
 import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
 import type { SnapshotData } from "../src/domain/types.js";
 
-/** The four event kinds, named here so a build without them still loads this file and fails on behaviour. */
-const KINDS = ["fresh-launch", "handover", "provider-switch", "runtime-switch"];
+/** The six event kinds, named here so a build without them still loads this file and fails on behaviour. The rehydrate
+ *  capture and a restore's undo point joined the four in #4826: each is a whole rig snapshot taken at an event. */
+const KINDS = ["auto-rehydrate", "fresh-launch", "handover", "pre_restore", "provider-switch", "runtime-switch"];
 const usableData = (rigId: string): SnapshotData => ({
   rig: { id: rigId, name: "r01", createdAt: "2026-12-05", updatedAt: "2026-12-05" }, nodes: [], edges: [], sessions: [], checkpoints: {},
 });
@@ -37,7 +39,7 @@ describe("event snapshots are kept by kind", () => {
   }
   const idsOf = (rigId: string, kind: string) => repo.listSnapshots(rigId, { kind }).map((s) => s.id);
 
-  it("covers the four event kinds, keeping ten of each", () => {
+  it("covers the six event kinds, keeping ten of each", () => {
     expect([...(snapshots.EVENT_SNAPSHOT_KINDS ?? [])].sort()).toEqual(KINDS);
     expect(snapshots.EVENT_SNAPSHOT_KEEP).toBe(10);
   });

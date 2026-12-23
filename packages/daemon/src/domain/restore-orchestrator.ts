@@ -23,7 +23,7 @@ import { isLaunchWrapperRuntime, readSeatLaunchWrapper } from "./launch-wrapper.
 import type { RigRepository } from "./rig-repository.js";
 import { storedPoolAdvisories } from "./seat-pool-spec.js";
 import { resolvePersistedRestorePosture } from "./permission-policy/persisted-restore-posture.js";
-import { claudeResumeRotation, type SessionRegistry } from "./session-registry.js";
+import { claudeResumeRotation, SessionAddressConflict, type SessionRegistry } from "./session-registry.js";
 import type { EventBus } from "./event-bus.js";
 import { carriesDownSeatResumeSources, type SnapshotRepository } from "./snapshot-repository.js";
 import type { SnapshotCapture } from "./snapshot-capture.js";
@@ -47,7 +47,7 @@ import { observeClaudeDelivery, observeClaudeResumeLaunch, processArgv, verifyCl
 import type { NodeBinding } from "./runtime-adapter.js";
 import { readNativeExecutablePaths } from "./native-process-executable.js";
 import { reanchorBuiltinStartupFile, reanchorShippedProjectionEntry, withContextEntryFloor } from "./builtin-startup-files.js";
-import { absentGuidanceBlocks, applySeatSkillsLineRule, seatGuidance, restoreMissingGuidance, missingGuidanceBlocks, guidanceFileSharedByLink, lstatLinkInfo } from "./restore-guidance.js";
+import { absentGuidanceBlocks, applySeatSkillsLineRule, seatGuidance, restoreMissingGuidance, missingGuidanceBlocks, guidanceFileSharedByLink, lstatLinkInfo, locatedGuidanceContext } from "./restore-guidance.js";
 import { decideManagedBlock, managedBlockRecords } from "./managed-block-records.js";
 import type { DesiredClaudeActivityHooks } from "./desired-claude-activity-hooks.js";
 import { readFootprintAnswer } from "./footprint-choice.js";
@@ -195,6 +195,13 @@ export const NON_RUNNING_LAUNCH_STATUSES: ReadonlySet<string> = new Set([
  *  successful launch): resumed / rebuilt / fresh / fresh-primed / operator_recovered. */
 export function launchStatusIsRunning(status: string): boolean {
   return !NON_RUNNING_LAUNCH_STATUSES.has(status);
+}
+
+/** The folder a restore resumes a seat in, as passed to its runtime (Codex's -C): the planned node's cwd, else the live
+ *  seat's, else "." for the daemon's own working directory, which the seat's terminal, started with no folder, inherits.
+ *  The original-only review reports this same value as the cwd its resume applies. */
+export function restoreLaunchCwd(planned: string | null | undefined, live?: string | null): string {
+  return planned ?? live ?? ".";
 }
 
 /** The facts effectiveRestorePolicy reads for one saved seat: its saved runtime, the runtime it has now, and its recorded sessions. */
@@ -1320,6 +1327,17 @@ export class RestoreOrchestrator {
     return this.noticeBareShells(rigId, `${label} ${completed.seq}`, result.nodes, result.warnings);
   }
 
+  /** Whether this seat may take `sessionName`, by the launcher's own address check: false when another seat holds it. */
+  private addressIsOwn(nodeId: string, sessionName: string): boolean {
+    try {
+      this.sessionRegistry.assertAddressAvailable(nodeId, sessionName);
+      return true;
+    } catch (error) {
+      if (error instanceof SessionAddressConflict) return false;
+      throw error;
+    }
+  }
+
   /** Why a keep_alive relaunch of this seat must not happen now (#2940), read under its lifecycle lease: the latest session
    *  records a stop request (a seat stop or a rig down, pending or confirmed), or the seat no longer declares keep_alive.
    *  Null when the relaunch may go on. */
@@ -1964,7 +1982,18 @@ export class RestoreOrchestrator {
     // derived name back to the binding, defeating the pin. Selection-only — no
     // identity re-key, no schema/derive-helper change. Fallback to the existing
     // derive (below) is observable, never a silent divergence.
-    const pinnedTarget = priorState.binding?.tmuxSession ?? kernelSeat?.seat.sessionName ?? null;
+    //
+    // The seat's newest session row, on the live node the launch registers on. `rig seat stop`, `rig seat clean` and
+    // `rig down` delete the binding row but keep the session rows, and every launch registers its session under the name
+    // it binds. So with no binding row the newest session names the address the seat last ran under, a name the person
+    // chose included (an adopted name an earlier restore kept, a handover successor's), and a name the seat was given
+    // after an older snapshot wins over the snapshot's. Only a session OpenRig launched counts: an adopted one released
+    // with `rig unclaim` keeps running under its name as its owner's. A seat with no such row (none, or an adopted
+    // newest) derives below; a binding row without a tmux session keeps deriving as before. The startup review reads the
+    // same row (routes/startup.ts).
+    const latest = this.sessionRegistry.newestSession(seatNodeId);
+    const lastLaunchedName = !priorState.binding && latest?.origin === "launched" ? latest.sessionName : null;
+    const pinnedTarget = priorState.binding?.tmuxSession ?? kernelSeat?.seat.sessionName ?? lastLaunchedName;
     let pinnedTargetUsed = false;
     let unusablePin: { name: string; problem: string } | null = null;
     if (pinnedTarget) {
@@ -1983,12 +2012,11 @@ export class RestoreOrchestrator {
         unusablePin = { name: pinnedTarget, problem };
       }
     } else {
-      // A supported stop deliberately removes the binding after recording an intentional exit.
-      // Keep the warning for unclean/legacy state and incomplete binding rows.
-      const latest = this.db.prepare(
-        "SELECT status, intentionally_stopped FROM sessions WHERE node_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
-      ).get(nodeId) as { status: string; intentionally_stopped: number } | undefined;
-      if (priorState.binding || latest?.status !== "exited" || latest.intentionally_stopped !== 1) {
+      // Reached with no launched session to keep (none, or an adopted newest one) or a binding row with no tmux session.
+      // A launched seat stopped with a supported stop now keeps its name above, so this quiet case is left to a seat whose
+      // newest row OpenRig didn't launch and whose exit was recorded as intentional: it derives without a warning. Keep the
+      // warning for unclean/legacy state and incomplete binding rows.
+      if (priorState.binding || latest?.status !== "exited" || !latest.intentionallyStopped) {
         warnings?.push(`FR-5: no durably-bound session name for ${node.logicalId}; falling back to a derived session name.`);
       }
     }
@@ -2021,7 +2049,9 @@ export class RestoreOrchestrator {
     // Write transcript boundary marker BEFORE launch (before pipe-pane attaches)
     // so the marker appears before any post-restore terminal output.
     // Uses "restore attempt" language — honest even if launch subsequently fails.
-    if (this.transcriptStore?.enabled && rig && expectedSessionName) {
+    // Only under an address this seat may take: a kept name another seat now runs under is that seat's transcript, and the
+    // launch below refuses it (address_conflict) anyway.
+    if (this.transcriptStore?.enabled && rig && expectedSessionName && this.addressIsOwn(seatNodeId, expectedSessionName)) {
       const markerOk = this.transcriptStore.writeBoundaryMarker(
         rig.rig.name,
         expectedSessionName,
@@ -2152,6 +2182,13 @@ export class RestoreOrchestrator {
 
     // Launch succeeded — do NOT compensate on post-launch failures
     // (the new session/binding are now the current state)
+
+    // Its tenure is registered now: an OMP seat's saved guidance file follows the folder this launch runs in, for every
+    // reader below (the repair before a resume, the replay and the check after the launch). locatedGuidanceContext.
+    if (savedStartup && data.nodeStartupContext) {
+      data.nodeStartupContext[nodeId] = (await locatedGuidanceContext(savedStartup, opts?.adapters?.["omp-tui"],
+        { ...launchResult.binding, cwd: savedCwd ?? "." })) ?? savedStartup;
+    }
 
     // Propagate launch warnings (includes transcript attach failures)
     if (launchResult.warnings?.length) {
@@ -2618,7 +2655,7 @@ export class RestoreOrchestrator {
         if (kept) {
           if (kept !== otherwise) {
             warnings?.push(`Restore: ${node.logicalId}: selected ${kept} for this launch (--keep-model) in place of ${otherwise
-              ? `${otherwise}, the model it would otherwise use` : "the runtime's default model"}; the seat's saved model is unchanged.`);
+              ? `${otherwise}, the model it would otherwise use` : "the model it would otherwise resolve (none is recorded on the seat)"}; the seat's saved model is unchanged.`);
           }
           opts?.onKeptModel?.({ model: kept, insteadOf: otherwise });
         } else if (node.model && restoreModel !== node.model) {
@@ -2687,11 +2724,8 @@ export class RestoreOrchestrator {
     // directory when neither is set (tmux new-session without -c inherits it;
     // "." is the codebase-wide convention for that case). Projecting hooks
     // with the snapshot cwd alone would write another project's settings when
-    // the live node moved the seat.
-    const launchCwd = node.cwd
-      ?? this.rigRepo.getRig(rigId)?.nodes.find(current => current.logicalId === node.logicalId
-        && (!selected || current.id === node.id))?.cwd
-      ?? ".";
+    // the live node moved the seat. currentNode is that live node, read just above.
+    const launchCwd = restoreLaunchCwd(node.cwd, currentNode?.cwd);
     const restorePolicy = effectiveRestorePolicy(seatFacts(data, node.id, node.runtime, liveRuntime, currentNode?.restorePolicy), session?.restorePolicy);
     const noConversation = isOrdinaryTerminalSeat(seatFacts(data, node.id, node.runtime, liveRuntime));
     // A terminal's restore is its shell and its saved startup: one whose startup failed wasn't restored whole.
@@ -3675,19 +3709,23 @@ export class RestoreOrchestrator {
     const nonInterruptive = node ? this.rigRepo.getRigNonInterruptive(node.rig_id) : false;
     let kernelAuthority = false;
     let teamPermissionDefault = false;
+    let claudeNativeDefault = false;
     let claudePermissions: import("./claude-permission-rules.js").ClaudePermissionRules | undefined;
     let claudeAutoMode: import("./claude-auto-mode.js").ClaudeAutoModeChoice | undefined;
     let claudeMcp: ClaudeMcp | undefined;
     let launchWrapper: string[] | undefined;
     let codexPermissions: import("./codex-member-permissions.js").CodexMemberPermissions | undefined;
     let permissionMode: string | undefined;
+    let automaticPermissionFallback: import("./native-permission-selection.js").AutomaticPermissionFallback | undefined;
     try {
       const runtime = this.claudeResume.canResume(resumeType, resumeToken) ? "claude-code"
         : this.codexResume.canResume(resumeType, resumeToken) ? "codex"
         : this.ompTuiResume?.canResume(resumeType, resumeToken) ? "omp-tui" : this.ompResume?.canResume(resumeType, resumeToken) ? "omp" : "pi";
       const override = new NativePermissionStore(this.db).launchOverride(nodeId, runtime);
+      automaticPermissionFallback = override.automaticPermissionFallback;
       kernelAuthority = override.kernelAuthority === true;
       teamPermissionDefault = override.teamPermissionDefault === true;
+      claudeNativeDefault = override.claudeNativeDefault === true;
       claudePermissions = override.claudePermissions;
       claudeAutoMode = override.claudeAutoMode;
       claudeMcp = runtime === "claude-code" ? readSeatClaudeMcp(this.db, nodeId) : undefined;
@@ -3724,11 +3762,19 @@ export class RestoreOrchestrator {
         launchGeneration,
         ...(observeClaudeReopen ? [true] : []),
       ];
-      // #3245: only a launch with the setting off says so, so an ordinary resume's arguments stay as they were.
+      // A seat on Claude's own mode resumes without a permission flag, as it launched (native-permission-store), and OpenRig's
+      // new-team Auto default carries its fallback. Their slots follow the reopen observation (14) and the script (15) that the
+      // resume signature carries before them: the native default at 16, the fallback at 17.
+      const nativeTail = claudeNativeDefault || automaticPermissionFallback
+        ? [...generationTail, ...Array(Math.max(0, 16 - generationTail.length)).fill(undefined), claudeNativeDefault ? true : undefined,
+          ...(automaticPermissionFallback ? [automaticPermissionFallback] : [])]
+        : generationTail;
+      // #3245: only a launch with the setting off says so, so an ordinary resume's arguments stay as they were. Its slot
+      // follows the native default (16) and the fallback (17): 18.
       const resumeTail = claudeSideload === false
-        ? [...generationTail, ...Array(Math.max(0, 16 - generationTail.length)).fill(undefined), false] : generationTail;
+        ? [...nativeTail, ...Array(Math.max(0, 18 - nativeTail.length)).fill(undefined), false] : nativeTail;
       const result = await this.claudeResume.resume(sessionName, resumeType, resumeToken, cwd, resolvedPosture, model, permissionMode, nodeId,
-        ...(resumeTail as [...typeof launchTail, advisor?: string, launchAdditions?: SeatLaunchAdditions, claudePermissions?: import("./claude-permission-rules.js").ClaudePermissionRules, beforeNativeDispatch?: () => boolean, executable?: string, claudeMcp?: ClaudeMcp, launchWrapper?: readonly string[], continuation?: ClaudeContinuationLaunch, claudeAutoMode?: import("./claude-auto-mode.js").ClaudeAutoModeChoice, occupantGeneration?: string, observeClaudeReopen?: boolean, script?: string, claudeSideload?: boolean]));
+        ...(resumeTail as [...typeof launchTail, advisor?: string, launchAdditions?: SeatLaunchAdditions, claudePermissions?: import("./claude-permission-rules.js").ClaudePermissionRules, beforeNativeDispatch?: () => boolean, executable?: string, claudeMcp?: ClaudeMcp, launchWrapper?: readonly string[], continuation?: ClaudeContinuationLaunch, claudeAutoMode?: import("./claude-auto-mode.js").ClaudeAutoModeChoice, occupantGeneration?: string, observeClaudeReopen?: boolean, script?: string, claudeNativeDefault?: boolean, automaticPermissionFallback?: import("./native-permission-selection.js").AutomaticPermissionFallback, claudeSideload?: boolean]));
       if (result.ok) {
         // OPR.0.7.0.9: the resumed conversation's own start, as on the pod-aware path.
         const promptNote = launch.additions?.appendSystemPromptFile && nodeId && resumeToken ? systemPromptPendingNoteForNode(this.db, nodeId, resumeToken) : undefined;

@@ -11,6 +11,13 @@ describe("wrapSendBody — pre-release CLI/daemon Item 2 (email-style envelope)"
     expect(out).toContain('↩ Reply: rig send driver-3@my-rig "..."');
   });
 
+  it("shows the hub requester without replacing local provenance or changing the body", () => {
+    const out = wrapSendBody("daemon@kernel", "worker@rig", "Check your queue.", { networkRequester: "alice@network\r\ncontinued" });
+    expect(out).toContain("From: daemon@kernel\n");
+    expect(out).toContain("Requester: alice@network  continued (via network hub)\n");
+    expect(out.split("\n---\n")[1]).toBe("Check your queue.");
+  });
+
   it.each([false, true, undefined])("routes an issued conversation's reply through its queue (reachable=%s)", (senderReachable) => {
     const sender = "conversation-0123456789ab@kernel";
     const body = "Question from the person's conversation.";
@@ -54,7 +61,8 @@ describe("wrapSendBody — pre-release CLI/daemon Item 2 (email-style envelope)"
     "a forwarded person %s gets a queue hint retaining the origin host",
     (sender) => {
       const body = "Original body\nkept verbatim.";
-      expect(resolveQueueHostDestination(sender)).toEqual({ ok: true, destination: sender.slice(0, sender.lastIndexOf("@")), hostId: "host-origin" });
+      // The origin host came from the address, so it's a location, not a --host choice (hostExplicit false).
+      expect(resolveQueueHostDestination(sender)).toEqual({ ok: true, destination: sender.slice(0, sender.lastIndexOf("@")), hostId: "host-origin", hostExplicit: false });
       const out = wrapSendBody(sender, "driver@receiver", body);
       expect(out).toContain("From: " + sender + "\nTo: driver@receiver\n");
       expect(out.split("\n---\n")[1]).toBe(body);

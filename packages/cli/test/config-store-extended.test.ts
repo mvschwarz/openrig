@@ -76,6 +76,7 @@ function clearEnv(): () => void {
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_MESSAGE_INLINE",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_MESSAGE_FILE_PATH",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION",
+    "OPENRIG_POLICIES_CLAUDE_COMPACTION_LIVE_CONVERSATION_MAX_DELAY_MINUTES",
     "OPENRIG_POLICIES_IDLE_GATE_QITEM_SCAN_INTERVAL_SECONDS",
     "OPENRIG_POLICIES_IDLE_GATE_QITEM_ACTIVE_WAKE_INTERVAL_SECONDS",
     "RIGGED_PORT", "RIGGED_HOST", "RIGGED_DB",
@@ -149,15 +150,21 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
       "specs.builtins_visible",
       "skills.root",
       "skills.router_line.enabled",
+      "skills.core_leave_out",
       "onboarding.default_pack.enabled",
       "launch.non_interruptive",
       "launch.codex_login_shell",
       "launch.claude_sideload",
       "health.context_pressure.warning_percent",
       "health.context_pressure.critical_percent",
-      "files.allowlist", "progress.scan_roots",
+      "files.allowlist",
+      // The local Studio Files service's socket (the roots it serves are saved through it).
+      "files.studio_socket",
+      "progress.scan_roots",
       "ui.preview.refresh_interval_seconds", "ui.preview.max_pins", "ui.preview.default_lines", "ui.timezone",
       "ui.enabled",
+      // Require sign-in: the managed Studio's environment file.
+      "studio.environment_file",
       "ui.topology_remote_seats",
       // The legacy web client's cap on simultaneously-live terminals; the daemon store
       // resolves it, so `rig config` must accept it too.
@@ -188,6 +195,7 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
       "policies.claude_compaction.message_inline",
       "policies.claude_compaction.message_file_path",
       "policies.claude_compaction.post_restore_audit_instruction",
+      "policies.claude_compaction.live_conversation_max_delay_minutes",
       // OPR.0.5.1 51-06 W2c — tunable watchdog auto-registration cadence.
       "policies.idle_gate_qitem.scan_interval_seconds",
       "policies.idle_gate_qitem.active_wake_interval_seconds",

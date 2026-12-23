@@ -29,6 +29,8 @@ const readWait = argv.includes("--read-wait") ? argv[argv.indexOf("--read-wait")
 const readQuery = readWait === "none" ? "" : `?waitSeconds=${readWait}`;
 const withdrawAfterStop = argv.includes("--withdraw-after-stop");
 const readRetries = argv.includes("--read-retries") ? Number(argv[argv.indexOf("--read-retries") + 1]) : 0;
+// A deliberately slow answer tests the conformance check's unchanged 2 s response limit.
+const permissionDelayMs = argv.includes("--permission-delay") ? Number(argv[argv.indexOf("--permission-delay") + 1]) : 0;
 const startupIdleMs = argv.includes("--startup-idle") ? Number(argv[argv.indexOf("--startup-idle") + 1]) : null;
 const interruptDelayMs = argv.includes("--interrupt-delay") ? Number(argv[argv.indexOf("--interrupt-delay") + 1]) : 0;
 const notifyDelayMs = argv.includes("--notify-delay") ? Number(argv[argv.indexOf("--notify-delay") + 1]) : 0;
@@ -109,7 +111,7 @@ const quote = (arg) => `'${arg.replace(/'/g, `'"'"'`)}'`;
 const prefix = wrapper.length && !breaks.has("ignore-wrapper") ? wrapper.map(quote).join(" ") + " " : "";
 const childEnv = { ...env };
 if (!breaks.has("leak-wrapper")) delete childEnv.OPENRIG_LAUNCH_WRAPPER;
-const agent = spawn("/bin/sh", ["-c", `exec ${prefix}${agentCommand} acp`], { stdio: ["pipe", "pipe", "ignore"], env: childEnv });
+const agent = spawn("/bin/sh", ["-c", `exec ${prefix}${agentCommand} acp`], { stdio: ["pipe", "pipe", "ignore"], env: childEnv, detached: argv.includes("--detach-agent") });
 agent.stdin.on("error", () => { /* the agent has gone; its exit is reported below */ });
 let nextId = 1;
 const pending = new Map();
@@ -192,6 +194,7 @@ const allowOf = (options) => {
   return undefined;
 };
 async function onPermission(msg) {
+  if (permissionDelayMs) await new Promise((resolve) => setTimeout(resolve, permissionDelayMs));
   const { toolCall, options } = msg.params;
   if (!breaks.has("silent-permission")) show(`permission asked: ${toolCall?.title}`);
   const refuseAndHold = () => {

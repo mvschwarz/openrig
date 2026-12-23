@@ -18,7 +18,7 @@
 // It checks the runner's side only. How OpenRig reads those posts (working, idle, needs input) is OpenRig's own tests'
 // job, and one real run with your agent is still the useful check (section 10 of the contract). Passing this is
 // evidence for the versions you ran, not certification.
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -61,7 +61,13 @@ try { opts = parseArgs(process.argv.slice(2)); } catch (error) { console.error(`
 if (spawnSync("tmux", ["-V"]).status !== 0) { console.error("tmux is required: the check drives your runner in a tmux pane, as OpenRig does."); process.exit(2); }
 
 const socket = `openrig-runner-check-${process.pid}`;
-const tmux = (...args) => spawnSync("tmux", ["-L", socket, ...args], { encoding: "utf8" });
+// The same process serves the runner's permission requests. Waiting synchronously for a tmux command would block
+// those replies and charge the check's own process latency to the runner's response and withdrawal windows.
+const tmux = (...args) => new Promise((resolve) => {
+  execFile("tmux", ["-L", socket, ...args], { encoding: "utf8" }, (error, stdout, stderr) => {
+    resolve({ status: error ? error.code ?? 1 : 0, stdout, stderr });
+  });
+});
 const sh = (value) => `'${String(value).replaceAll("'", "'\\''")}'`;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // Settling times and per-step bounds grow with --wait-ms on a slow machine; they never shrink below these values. The
@@ -74,7 +80,7 @@ const scale = (ms) => Math.round(ms * Math.max(1, opts.waitMs / 8000));
 async function waitFor(read, ms = opts.waitMs) {
   const deadline = Date.now() + ms;
   for (;;) {
-    const value = read();
+    const value = await read();
     if (value) return value;
     if (Date.now() > deadline) return undefined;
     await sleep(50);
@@ -180,7 +186,16 @@ function submitAsk(h, body, raw, send) {
   if ([...h.asks.byKey.values()].some((e) => e.requestId === requestId && e.turnId !== turnId)) return send(409, { ok: false, code: "duplicate_request" });
   const entry = { askId: `ask-${h.label}-${h.asks.byKey.size + 1}`, requestId, turnId, created: Date.now(), waiters: new Set() };
   entry.wake = () => { for (const w of [...entry.waiters]) w(); entry.waiters.clear(); };
-  if (script.answer) setTimeout(entry.wake, script.answer.afterMs ?? 0);
+  if (script.answer) {
+    // Timers can fire just before the clock reaches the answer's deadline. Keep its wake armed: replying pending
+    // early would leave the runner's next long read asleep until its own timeout.
+    const wakeAtAnswer = () => {
+      const remaining = entry.created + (script.answer.afterMs ?? 0) - Date.now();
+      if (remaining > 0) setTimeout(wakeAtAnswer, remaining);
+      else entry.wake();
+    };
+    setTimeout(wakeAtAnswer, script.answer.afterMs ?? 0);
+  }
   h.asks.byKey.set(key, entry);
   h.asks.byId.set(entry.askId, entry);
   return send(200, { ok: true, askId: entry.askId, created: true });
@@ -189,6 +204,103 @@ await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 const base = `http://127.0.0.1:${server.address().port}`;
 
 const launches = [];
+// The tmux server outlives this process, and every runner in it with it, so a check that's stopped (Ctrl-C, a
+// caller's timeout) ends the server before it goes. A stubborn agent ignores the hangup, so its pane's process group
+// is killed first, and the agent itself by the pid it logged, but only while that pid still reads as the process the
+// check identified (a pid can be another process's by now). A launch tmux still has in hand can reach a server after
+// this process has gone, so its launch script finds the mark left here and ends at once. Nothing is waited for: a
+// caller may not wait, so each tmux call is bounded, and one that fails never keeps the server from being ended.
+// The listeners stay until that's done: a second signal mustn't cut it short.
+const stopSignals = ["SIGINT", "SIGTERM", "SIGHUP"];
+const TMUX_STOP_MS = 2000;
+const psRun = (args) => spawnSync("ps", args, { encoding: "utf8", timeout: TMUX_STOP_MS, env: { ...process.env, LC_ALL: "C" } });
+// What `ps` says of a pid: its start, `gone` (ps ran and found no such process), or `unreadable` (it failed, timed out
+// or printed nothing it should have). Only the first two are evidence about the process; the third is not.
+function readStart(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return { unreadable: true };
+  const run = psRun(["-o", "lstart=", "-p", String(pid)]);
+  if (run.error || run.signal) return { unreadable: true };
+  const out = (run.stdout ?? "").trim().replace(/\s+/g, " ");
+  if (run.status === 0 && out) return { start: out };
+  return run.status === 1 && !out && !(run.stderr ?? "").trim() ? { gone: true } : { unreadable: true };
+}
+const startOf = (pid) => readStart(pid).start;
+// The processes of one process group, as they read now: undefined when the table can't be read.
+function groupTable() {
+  const run = psRun(["-axo", "pid=,pgid=,lstart="]);
+  if (run.error || run.signal || run.status !== 0) return undefined;
+  const rows = [];
+  for (const line of (run.stdout ?? "").split("\n")) {
+    const match = /^\s*(\d+)\s+(\d+)\s+(\S.*)$/.exec(line);
+    if (match) rows.push({ pid: Number(match[1]), pgid: Number(match[2]), start: match[3].trim().replace(/\s+/g, " ") });
+  }
+  return rows.length ? rows : undefined;
+}
+// The members of a process group while the pane that owns it is there, so a later signal can tell the group is still this launch's.
+function snapshotGroup(group) {
+  const rows = Number.isSafeInteger(group) && group > 1 ? groupTable() : undefined;
+  const members = rows?.filter((row) => row.pgid === group).map(({ pid, start }) => ({ pid, start }));
+  return members?.length ? { group, members } : undefined;
+}
+// `ours` while a process recorded in the group still runs in it as recorded, `changed` when none does (the number can be
+// another group's by now, or nothing's), `unknown` when the group can't be read.
+function groupState(snapshot) {
+  const rows = snapshot ? groupTable() : undefined;
+  if (!rows) return "unknown";
+  return rows.some((row) => row.pgid === snapshot.group && snapshot.members.some((m) => m.pid === row.pid && m.start === row.start)) ? "ours" : "changed";
+}
+// The agent a stubborn launch logged. It's observed whatever group it's in (`agentSeen`, which only says what became of
+// it), and taken as that launch's own, so it may be signalled (`agentProcess`), only if it sits in its pane's process group.
+function identifyAgent(h) {
+  if (h.agentProcess) return true;
+  const pid = h.events("started")[0]?.pid;
+  if (!Number.isSafeInteger(pid) || pid <= 1) return false;
+  const panes = spawnSync("tmux", ["-L", socket, "list-panes", "-a", "-F", "#{session_name} #{pane_pid}"], { encoding: "utf8", timeout: TMUX_STOP_MS }).stdout ?? "";
+  const pane = panes.split("\n").map((line) => line.split(" ")).find(([name]) => name === h.target)?.[1];
+  const group = spawnSync("ps", ["-o", "pgid=", "-p", String(pid)], { encoding: "utf8", timeout: TMUX_STOP_MS }).stdout?.trim();
+  const start = startOf(pid);
+  if (start) h.agentSeen ??= { pid, start };
+  if (!pane || !start || group !== pane || start !== h.agentSeen.start) return false;
+  h.agentProcess = h.agentSeen;
+  h.paneGroup = snapshotGroup(Number(pane));
+  return true;
+}
+// `running` while the observed agent still reads as it did, `gone` once its pid is absent or is another process's, and
+// `unknown` while its identity can't be read (which proves neither). `unobserved` when none was ever read.
+function agentState(h) {
+  if (!h.agentSeen) return "unobserved";
+  const now = readStart(h.agentSeen.pid);
+  if (now.unreadable) return "unknown";
+  return now.start === h.agentSeen.start ? "running" : "gone";
+}
+const agentRuns = (h) => agentState(h) === "running";
+for (const signal of stopSignals) process.on(signal, () => {
+  for (const h of launches) try { writeFileSync(join(h.dir, "stopped"), ""); } catch { /* the folder is already gone */ }
+  try {
+    const stubborn = launches.filter((h) => h.stubborn);
+    // Each agent is read once, and that one reading decides both whether it's signalled and whether its files are kept: one
+    // that can't be read isn't confirmed ended, so nothing of its launch is signalled and its launch files stay, as a
+    // finished 7c would keep them.
+    const states = stubborn.map((h) => [h, agentState(h)]);
+    for (const [h, state] of states) if (state === "unknown" || (state === "running" && !h.agentProcess)) h.unresolved = true;
+    const pids = states.filter(([h, state]) => state === "running" && h.agentProcess).map(([h]) => h.agentProcess.pid);
+    // A pane's group is signalled only while a process recorded in it at launch still runs there, as 7c does: its number can
+    // be another group's by now, and a pane's process reading as a group leader now says nothing about the launch's own.
+    // One that can't be read, or was never recorded, isn't confirmed ended either, so its launch files stay.
+    const groups = [];
+    for (const [h, state] of states) {
+      if (state === "unknown" && h.agentProcess) continue;
+      const group = groupState(h.paneGroup);
+      if (group === "ours") groups.push(-h.paneGroup.group);
+      else if (group === "unknown") h.unresolved = true;
+    }
+    for (const pid of [...groups, ...pids]) try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
+  } catch { /* nothing learned here may keep the server from being ended */ }
+  spawnSync("tmux", ["-L", socket, "kill-server"], { timeout: TMUX_STOP_MS });
+  if (!opts.keep) for (const h of launches) try { if (!h.unresolved) rmSync(h.dir, { recursive: true, force: true }); } catch { /* left in the temp folder */ }
+  for (const each of stopSignals) process.removeAllListeners(each);
+  process.kill(process.pid, signal);
+});
 async function launch(label, { scenario = {}, env = {}, asks, launchWrapper = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), `runner-check-${label}-`));
   const cwd = join(dir, "work");
@@ -199,7 +311,7 @@ async function launch(label, { scenario = {}, env = {}, asks, launchWrapper = fa
   const h = {
     label, dir, cwd, startedAt: Date.now(), token: randomBytes(16).toString("hex"), session: `check-${label}@runner-check`, nodeId: `node-${label}-${id}`,
     generation: `gen-${id}`, attempt: `attempt-${id}`, recordPath: join(dir, "launch", "record.json"), agentLog: join(dir, "agent.jsonl"),
-    target: `check-${label}`,
+    target: `check-${label}`, stubborn: Boolean(scenario.stubborn),
   };
   if (asks) h.asks = { script: asks, byKey: new Map(), byId: new Map(), submitted: [] };
   tokens.set(h.token, h);
@@ -224,10 +336,8 @@ async function launch(label, { scenario = {}, env = {}, asks, launchWrapper = fa
   };
   const assignments = Object.entries(vars).filter(([, value]) => value !== undefined).map(([key, value]) => `${key}=${sh(value)}`).join(" ");
   const command = opts.runner.replaceAll("{agent}", sh(agent));
-  writeFileSync(join(dir, "launch.sh"), `#!/bin/sh\ncd ${sh(cwd)} || exit 1\nexec /usr/bin/env -i ${assignments} /bin/sh -c ${sh(command)}\n`);
+  writeFileSync(join(dir, "launch.sh"), `#!/bin/sh\n[ -e ${sh(join(dir, "stopped"))} ] && exit 0\ncd ${sh(cwd)} || exit 1\nexec /usr/bin/env -i ${assignments} /bin/sh -c ${sh(command)}\n`);
   chmodSync(join(dir, "launch.sh"), 0o755);
-  const started = tmux("new-session", "-d", "-s", h.target, "-x", "200", "-y", "50", join(dir, "launch.sh"));
-  if (started.status !== 0) throw new Error(`tmux couldn't start the runner: ${started.stderr.trim()}`);
   Object.assign(h, {
     log: () => !existsSync(h.agentLog) ? [] : readFileSync(h.agentLog, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)),
     received: (method) => h.log().filter((e) => e.dir === "in" && e.msg.method === method),
@@ -241,19 +351,30 @@ async function launch(label, { scenario = {}, env = {}, asks, launchWrapper = fa
       && p.path.startsWith("/api/activity/permission-requests") && p.path.endsWith(suffix)),
     hooks: (event, subtype) => h.posts().filter((p) => p.body?.hookEvent === event && (subtype === undefined || p.body?.subtype === subtype)),
     record: () => { if (!existsSync(h.recordPath)) return undefined; try { return JSON.parse(readFileSync(h.recordPath, "utf8")); } catch { return { unreadable: true }; } },
-    paste: (text) => {
+    paste: async (text) => {
       const file = join(dir, `paste-${randomBytes(3).toString("hex")}`);
       writeFileSync(file, text);
       const buffer = `b-${randomBytes(3).toString("hex")}`;
-      tmux("load-buffer", "-b", buffer, file);
-      tmux("paste-buffer", "-t", h.target, "-b", buffer, "-d", "-r", "-p");
-      tmux("send-keys", "-t", h.target, "Enter");
+      await tmux("load-buffer", "-b", buffer, file);
+      await tmux("paste-buffer", "-t", h.target, "-b", buffer, "-d", "-r", "-p");
+      await tmux("send-keys", "-t", h.target, "Enter");
     },
     keys: (...keys) => tmux("send-keys", "-t", h.target, ...keys),
     stop: () => tmux("kill-session", "-t", h.target),
-    screen: () => tmux("capture-pane", "-p", "-t", h.target).stdout ?? "",
+    screen: async () => (await tmux("capture-pane", "-p", "-t", h.target)).stdout ?? "",
   });
-  launches.push(h);
+  // A stubborn agent is identified as soon as it logs its pid: while it runs, and only if it is in its pane's own process
+  // group, so a pid another process holds later can't be taken for it. Without that identity, no pid is ever signalled.
+  if (h.stubborn) {
+    let tries = 0;
+    const timer = setInterval(() => {
+      try { if (identifyAgent(h) || ++tries > 1200) clearInterval(timer); } catch { /* no usable log yet */ }
+    }, 50);
+    timer.unref();
+  }
+  launches.push(h); // before tmux has it, so a stop knows of a launch that's still starting
+  const started = await tmux("new-session", "-d", "-s", h.target, "-x", "200", "-y", "50", join(dir, "launch.sh"));
+  if (started.status !== 0) throw new Error(`tmux couldn't start the runner: ${started.stderr.trim()}`);
   return h;
 }
 
@@ -336,24 +457,24 @@ const cases = {
     const h = await launch("2", { scenario: { turns: [{}, { holdMs: scale(15000) }, { holdMs: scale(15000), ignoreCancel: true, endAfterCancelMs: scale(300) }, {}] } });
     if (!r.check("the runner opens its conversation", await ready(h), "no launch record")) return r;
     const block = message(h, "first line\n/abort\nthird line");
-    h.paste(block);
+    await h.paste(block);
     await waitFor(() => h.prompts().length >= 1);
     await waitFor(() => nonExitStops(h).length >= 1);
     await sleep(scale(500));
     r.check("one pasted block is exactly one session/prompt", h.prompts().length === 1, `got ${h.prompts().length} prompts`);
     r.check("the prompt holds the whole block, byte for byte", h.prompts()[0] === block, `got ${JSON.stringify(h.prompts()[0])}`);
 
-    h.paste(message(h, "please hold"));
+    await h.paste(message(h, "please hold"));
     if (!r.check("the next block starts the next turn", await waitFor(() => h.prompts().length >= 2), "no second prompt")) return r;
     // A block that arrives while the agent works, with a line reading /abort, is still one message for later.
     const queued = message(h, "sent while the agent works\n/abort\nstill part of the message");
-    h.paste(queued);
+    await h.paste(queued);
     await sleep(scale(1200));
     r.check("a block sent mid-turn waits for the next turn", h.prompts().length === 2, `got ${h.prompts().length} prompts during the turn`);
     r.check("a line reading /abort inside a block isn't control", h.received("session/cancel").length === 0, "the runner sent session/cancel");
 
     const before = Date.now();
-    h.paste("/abort");
+    await h.paste("/abort");
     const cancel = await waitFor(() => h.received("session/cancel")[0], scale(3000));
     r.check("a block that is exactly /abort sends session/cancel", cancel, "no session/cancel");
     const stopped = await waitFor(() => nonExitStops(h, before)[0]);
@@ -366,7 +487,7 @@ const cases = {
     // late on a busy machine still has a turn to cancel. Only its delivery is timed, by the per-step bound.
     const interrupted = Date.now();
     await sleep(scale(200));
-    h.keys("C-c");
+    await h.keys("C-c");
     r.check("Ctrl-C outside a paste sends session/cancel", await waitFor(() => h.received("session/cancel").length >= 2), "no second session/cancel");
     const ended = await waitFor(() => nonExitStops(h, interrupted)[0], scale(300) + opts.waitMs);
     r.check("cancelled is reported only on the agent's own stop reason", ended?.body?.subtype === "end_turn",
@@ -378,7 +499,7 @@ const cases = {
     const r = result("3", "Activity: turn boundaries, posted in order with the seat's identity");
     const h = await launch("3");
     if (!r.check("the runner opens its conversation", await ready(h), "no launch record")) return r;
-    h.paste(message(h, "a short turn"));
+    await h.paste(message(h, "a short turn"));
     const accepted = await waitFor(() => h.hooks("UserPromptSubmit", "accepted")[0]);
     r.check("UserPromptSubmit/accepted when the prompt is given", accepted, `posts: ${h.posts().map((p) => p.body?.hookEvent).join(", ")}`);
     r.check("the accepted post names a turnId", accepted && accepted.body.turnId !== undefined && accepted.body.turnId !== "", "no turnId");
@@ -413,7 +534,7 @@ const cases = {
     const at = (p) => Date.parse(p.body.occurredAt);
     const h = await launch("3b", { scenario: { turns: [{ silent: true, holdMs: quiet }, {}] } });
     if (!r.check("the runner opens its conversation", await ready(h), "no launch record")) return r;
-    h.paste(message(h, "a long, quiet turn"));
+    await h.paste(message(h, "a long, quiet turn"));
     const accepted = await waitFor(() => h.hooks("UserPromptSubmit", "accepted")[0]);
     const end = await waitFor(() => h.hooks("Stop", "end_turn")[0], quiet + opts.waitMs);
     await sleep(scale(11000)); // room for a beat a runner wrongly sends after the Stop
@@ -439,7 +560,7 @@ const cases = {
     const p = await launch("3b-asked", { scenario: { turns: [{ permission: true, silent: true, holdMs: quiet }, {}] },
       asks: { answer: { afterMs: scale(12000), state: "answered", optionId: "allow-once" } } });
     if (!r.check("asked: the runner opens its conversation", await ready(p), "no launch record")) return r;
-    p.paste(message(p, "edit the notes"));
+    await p.paste(message(p, "edit the notes"));
     const submitted = await waitFor(() => p.permissionCalls("POST").find((c) => c.path === "/api/activity/permission-requests"), scale(5000));
     if (!r.check("asked: the request is submitted", submitted, "no submit")) return r;
     await waitFor(() => p.hooks("Stop", "end_turn")[0], scale(12000) + quiet + opts.waitMs);
@@ -455,7 +576,7 @@ const cases = {
     const q = await launch("3b-permitted", { scenario: { turns: [{ permission: true, silent: true, holdMs: quiet }, {}] },
       asks: { submit: { permitted: true } } });
     if (!r.check("permitted at submit: the runner opens its conversation", await ready(q), "no launch record")) return r;
-    q.paste(message(q, "edit the notes"));
+    await q.paste(message(q, "edit the notes"));
     const qEnd = await waitFor(() => q.hooks("Stop", "end_turn")[0], quiet + opts.waitMs);
     const qBeats = q.hooks("active", "liveness").filter((b) => !qEnd || seqOf(b) < seqOf(qEnd));
     r.check("permitted at submit: the quiet turn's beats go on, with no ask to resolve", qBeats.length > 0, "no beat in the quiet turn after the permit");
@@ -487,7 +608,7 @@ const cases = {
       const turns = [{ permission: { options }, holdMs: hold }, {}];
       const h = await launch(`4-${label.replace(/[^a-z0-9]+/g, "-")}`, { scenario: { turns }, asks });
       if (!r.check(`${label}: the runner opens its conversation`, await ready(h), "no launch record")) return;
-      h.paste(message(h, "edit the notes"));
+      await h.paste(message(h, "edit the notes"));
       const asked = await waitFor(() => h.sent("session/request_permission")[0]);
       if (!r.check(`${label}: the agent's permission request is sent`, asked, "the turn never reached the request")) return;
       // A runner may take a moment to find OpenRig unreachable; everything else is answered at once.
@@ -507,11 +628,11 @@ const cases = {
         `answer: ${JSON.stringify(answer.msg.result ?? answer.msg.error)}`);
       const shown = await waitFor(() => h.hooks("Notification", "permission_prompt")[0]);
       r.check(`${label}: Notification/permission_prompt is posted`, shown, "no permission_prompt post");
-      if (label === "denied_by_seat") r.check(`${label}: what was asked is shown in the pane`, await waitFor(() => h.screen().includes("Edit notes.txt"), scale(3000)),
+      if (label === "denied_by_seat") r.check(`${label}: what was asked is shown in the pane`, await waitFor(async () => (await h.screen()).includes("Edit notes.txt"), scale(3000)),
         "the pane never showed the tool call's title, Edit notes.txt");
       // A cancelled turn is still a turn's end: the refusal stays held until the next accepted prompt.
       if (abort) {
-        h.paste("/abort");
+        await h.paste("/abort");
         r.check(`${label}: /abort sends session/cancel`, await waitFor(() => h.received("session/cancel")[0], scale(3000)), "no session/cancel");
       }
       await waitFor(() => h.log().some((e) => e.dir === "out" && e.msg.result?.stopReason), scale(abort ? 6000 : 4000));
@@ -526,7 +647,7 @@ const cases = {
           `posted ${held.map((p) => `Stop/${p.body.subtype}`).join(", ")}`);
       }
       const next = Date.now();
-      h.paste(message(h, "carry on"));
+      await h.paste(message(h, "carry on"));
       r.check(`${label}: the next prompt is accepted as usual, which clears it`,
         await waitFor(() => h.hooks("UserPromptSubmit", "accepted").some((p) => p.at >= next)), "no accepted post for the next prompt");
     }));
@@ -558,7 +679,7 @@ const cases = {
     const open = async (label, asks, turns = [{ permission: true }, {}]) => {
       const h = await launch(`4b-${label}`, { scenario: { turns }, asks });
       if (!await ready(h)) { check(h, `${label}: the runner opens its conversation`, false, "no launch record"); return undefined; }
-      h.paste(message(h, "edit the notes"));
+      await h.paste(message(h, "edit the notes"));
       await waitFor(() => h.sent("session/request_permission")[0]);
       return h;
     };
@@ -661,11 +782,11 @@ const cases = {
         if (check(h, "pending: the prompt's accepted post arrives", turn, "no UserPromptSubmit/accepted for the prompt")) {
           check(h, "pending: no idle Stop while it waits", stopsAfter(h, turn).length === 0, stopsAfter(h, turn).map((p) => p.body.subtype).join(", "));
         }
-        h.paste(message(h, "allow it"));
+        await h.paste(message(h, "allow it"));
         await sleep(scale(800));
         check(h, "pending: a pasted message isn't an answer", answers(h).length === 0, `got ${JSON.stringify(outcome(h))}`);
         const abortedAt = Date.now();
-        h.paste("/abort");
+        await h.paste("/abort");
         const withdrawn = await waitFor(() => withdraws(h)[0], scale(3000));
         check(h, "pending: /abort withdraws the ask with turn_cancelled", withdrawn?.body?.reason === "turn_cancelled", `withdraw: ${JSON.stringify(withdrawn?.body)}`);
         check(h, "pending: the agent's request is answered cancelled", (await waitFor(() => outcome(h), scale(3000)))?.outcome === "cancelled",
@@ -712,7 +833,7 @@ const cases = {
     const h = await launch("4c", { scenario: { turns: [{ permission: true }, {}] },
       asks: { answer: { afterMs: 300, state: "permitted", optionId: "allow-once", said } } });
     if (!r.check("the runner opens its conversation", await ready(h), "no launch record")) return r;
-    h.paste(message(h, "edit the notes"));
+    await h.paste(message(h, "edit the notes"));
     if (!r.check("the first turn ends", await waitFor(() => h.hooks("Stop", "end_turn")[0]), "no Stop/end_turn")) return r;
     const later = await waitFor(() => h.prompts().slice(1).find((prompt) => prompt?.includes(said)), scale(4000));
     r.check("the person's words are queued to the agent as a prompt, after the turn", later, `prompts: ${JSON.stringify(h.prompts())}`);
@@ -723,7 +844,7 @@ const cases = {
     const r = result("5", "Generation: every post carries the launch's occupant generation");
     const h = await launch("5");
     if (!r.check("the runner opens its conversation", await ready(h), "no launch record")) return r;
-    h.paste(message(h, "a short turn"));
+    await h.paste(message(h, "a short turn"));
     await waitFor(() => h.hooks("Stop", "end_turn")[0]);
     const all = h.posts();
     r.check("the runner posted something", all.length > 0, "no posts");
@@ -774,7 +895,7 @@ const cases = {
     const r = result("7", "Death mid-turn: Stop/<preset>_exited, never an idle report");
     const h = await launch("7", { scenario: { turns: [{ exit: true }] } });
     if (!r.check("the runner opens its conversation", await ready(h), "no launch record")) return r;
-    h.paste(message(h, "this turn kills the agent"));
+    await h.paste(message(h, "this turn kills the agent"));
     const died = await waitFor(() => h.events("exit")[0]);
     if (!r.check("the agent exits mid-turn", died, "the agent didn't exit")) return r;
     const exited = await waitFor(() => h.hooks("Stop", `${opts.name}_exited`)[0]);
@@ -790,7 +911,7 @@ const cases = {
     const r = result("7b", "Errors: a failed prompt is a runtime error, not a permission request");
     const h = await launch("7b", { scenario: { turns: [{ error: true }, {}] } });
     if (!r.check("the runner opens its conversation", await ready(h), "no launch record")) return r;
-    h.paste(message(h, "this prompt fails"));
+    await h.paste(message(h, "this prompt fails"));
     const posted = await waitFor(() => h.hooks("Notification", "runtime_error")[0]);
     r.check("a failed session/prompt posts Notification/runtime_error", posted,
       `posts: ${h.posts().map((p) => `${p.body?.hookEvent}/${p.body?.subtype}`).join(", ")}`);
@@ -804,11 +925,52 @@ const cases = {
     const r = result("7c", "Shutdown: closing the pane ends the agent (proposed in section 9; advisory)", { proposed: true });
     const h = await launch("7c", { scenario: { stubborn: true } });
     if (!r.check("the runner opens its conversation", await ready(h), "no launch record")) return r;
-    const pid = h.events("started")[0]?.pid;
-    h.stop();
-    const gone = await waitFor(() => { try { process.kill(pid, 0); return false; } catch { return true; } }, scale(5000));
-    r.check("closing the pane ends the agent process", gone, `agent pid ${pid} still running ${scale(5000) / 1000} s later; list it in limits if that's expected`);
-    if (!gone) try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
+    // The pane's process group, taken while the pane is there and recorded on the launch, so a stop at any point judges it by
+    // this record: what a stubborn agent left in it can be ended by it.
+    const paneGroup = Number((spawnSync("tmux", ["-L", socket, "list-panes", "-a", "-F", "#{session_name} #{pane_pid}"], { encoding: "utf8", timeout: 2000 }).stdout ?? "")
+      .split("\n").map((line) => line.split(" ")).find(([name]) => name === h.target)?.[1]);
+    // An agent already identified has recorded its group; for one that isn't yet, it's recorded before the wait to identify it.
+    if (!h.agentProcess) h.paneGroup ??= snapshotGroup(paneGroup);
+    const known = await waitFor(() => h.agentProcess, scale(2000));
+    h.paneGroup ??= snapshotGroup(paneGroup);
+    const groupBefore = h.paneGroup;
+    await h.stop();
+    // Judged by the process observed at launch, never by the logged pid's current holder. A read that fails isn't
+    // evidence the agent is gone: it's retried within the wait, and if it never reads, the agent is unresolved.
+    const seen = h.agentSeen;
+    let state = agentState(h);
+    const gone = seen ? await waitFor(() => (state = agentState(h)) === "gone", scale(5000)) : false;
+    const after = `${scale(5000) / 1000} s`;
+    const alone = "it couldn't be identified as this launch's own, so it was left alone";
+    r.check("closing the pane ends the agent process", gone, !seen
+      ? `the agent process couldn't be identified as this launch's own, so it was left alone`
+      : state === "unknown"
+        ? `agent pid ${seen.pid}: its identity couldn't be read for ${after}, so it isn't known to have ended and nothing was signalled`
+        : `agent pid ${seen.pid} still running ${after} later; ${known ? "list it in limits if that's expected" : alone}`);
+    // Only an identified agent is signalled. Its launch files stay unless it's then read as gone.
+    let ended = gone;
+    if (known && !gone && state === "running") {
+      try { process.kill(known.pid, "SIGKILL"); } catch { /* already gone */ }
+      ended = await waitFor(() => agentState(h) === "gone", scale(5000));
+    }
+    if (!ended) {
+      h.unresolved = true;
+      const why = !seen ? "the agent was never read, so it isn't known to have ended"
+        : state === "unknown" ? "the agent's identity couldn't be read"
+        : `agent pid ${seen.pid} ${known ? "was signalled and isn't confirmed ended" : "is still running"}`;
+      r.unresolved = `${why}; launch files are kept under ${h.dir}`;
+    }
+    if (!known && paneGroup > 1) {
+      // The saved group number is signalled only while a process recorded in it still runs there: the number can be
+      // another group's by now. Otherwise it's left alone, and unread, the launch is unresolved.
+      const group = groupState(groupBefore);
+      if (group === "ours") try { process.kill(-paneGroup, "SIGKILL"); } catch { /* nothing left in the group */ }
+      else if (group === "unknown") {
+        h.unresolved = true;
+        r.unresolved = `the pane's process group couldn't be confirmed as this launch's own, so it wasn't signalled; launch files are kept under ${h.dir}`;
+      }
+    }
+    h.stubborn = false; // ended: a later stop mustn't signal a pid another process may now hold
     return r;
   },
 
@@ -820,7 +982,7 @@ const cases = {
     const answer = await waitFor(() => h.answerTo("fake/unknown_method"));
     r.check("the unknown request is answered -32601", answer?.msg.error?.code === -32601, `answer: ${JSON.stringify(answer?.msg ?? null)}`);
     if (!r.check("the runner opens its conversation", opened, "no launch record")) return r;
-    h.paste(message(h, "still working?"));
+    await h.paste(message(h, "still working?"));
     r.check("the next prompt still goes through", await waitFor(() => h.prompts().length === 1), "no prompt after the unknown request");
     return r;
   },
@@ -865,11 +1027,12 @@ try {
     try { return await cases[id](); } catch (error) { return { id, title: id, status: "fail", checks: [{ name: "the case ran", ok: false, detail: error.message }] }; }
   }));
 } finally {
-  tmux("kill-server");
+  await tmux("kill-server");
   server.close();
   // A runner or agent can still be writing its last lines as its pane closes, so cleanup waits a moment and never fails the report.
   await sleep(scale(300));
-  if (!opts.keep) for (const h of launches) try { rmSync(h.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* left in the temp folder */ }
+  // A launch whose agent couldn't be confirmed ended keeps its files: they're the record of what may still run.
+  if (!opts.keep) for (const h of launches) try { if (!h.unresolved) rmSync(h.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* left in the temp folder */ }
 }
 
 // A proposed duty's result is advisory: it says whether the runner met it, outside pass, fail and the exit status.
@@ -881,9 +1044,10 @@ if (opts.json) {
   console.log(`OpenRig runner conformance check (docs/reference/harness-runner-contract.md)\nrunner: ${opts.runner}\npreset: ${opts.name}\n`);
   for (const r of results) {
     const label = r.status === "advisory" ? "NOTE" : r.status.toUpperCase();
-    const outcome = r.status === "advisory" ? (r.met ? ": met" : ": not met") : r.reason ? `: ${r.reason}` : "";
+    const outcome = r.status === "advisory" ? (r.met ? ": met" : r.unresolved ? ": not met (unresolved)" : ": not met") : r.reason ? `: ${r.reason}` : "";
     console.log(`${label.padEnd(5)} ${r.id.padEnd(3)} ${r.title}${outcome}`);
     for (const c of r.checks.filter((c) => !c.ok)) console.log(`      x ${c.name}: ${c.detail}`);
+    if (r.unresolved) console.log(`      ! unresolved: ${r.unresolved}`);
   }
   console.log(`\n${summary.pass} pass, ${summary.fail} fail, ${summary.skip} skipped, ${summary.advisory} advisory (not counted)${opts.keep ? `; launch folders kept under ${tmpdir()}` : ""}`);
 }

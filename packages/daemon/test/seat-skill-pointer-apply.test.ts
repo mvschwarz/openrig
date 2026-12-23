@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { CodexRuntimeAdapter } from "../src/adapters/codex-runtime-adapter.js";
@@ -139,6 +139,38 @@ describe("B: `rig skill loadout --seat` reconciles a seat's own selection and te
     expect(successor.delivery).toMatchObject({ state: "sent", record: { occupant: "gen-2" } });
     expect(f.sent).toHaveLength(2);
     expect(f.sent[1]!.deliveryId).not.toBe(f.sent[0]!.deliveryId);
+  });
+
+  it("reads an occupant's attempts through the outbox key's index, and only that occupant's", async () => {
+    const f = seatFixture();
+    await applySeatSkills({ db: f.db, seat: f.seat, occupant: "gen-1", catalogRoot: f.cat.catalog, sender: f.sender("delivered") });
+    // Neighbours of the prefix: another occupant, another seat, another kind of outbox row.
+    const insert = f.db.prepare(`INSERT INTO outbox_entries (outbox_id, sender_session, destination_session, body, ts_dispatched, delivery_state)
+      VALUES (?, 'openrig@kernel', 'dev-impl@team', 'body', '2026-01-01T00:00:00Z', 'delivered')`);
+    for (const id of ["seat-skill-list:node-1:gen-10:x:1", "seat-skill-list:node-1:gen-1;x", "seat-skill-list:node-10:gen-1:x:1", "wake-intent-q1"]) insert.run(id);
+    for (let i = 0; i < 50; i++) insert.run(`outbox-${i}`);
+
+    const real = f.db.prepare.bind(f.db);
+    const seen: Array<{ sql: string; args: unknown[] }> = [];
+    vi.spyOn(f.db, "prepare").mockImplementation(((sql: string) => {
+      const statement = real(sql);
+      if (sql.includes("SELECT outbox_id FROM outbox_entries WHERE")) {
+        const all = statement.all.bind(statement);
+        statement.all = ((...args: unknown[]) => { seen.push({ sql, args }); return all(...args); }) as typeof statement.all;
+      }
+      return statement;
+    }) as typeof f.db.prepare);
+    const again = await applySeatSkills({ db: f.db, seat: f.seat, occupant: "gen-1", catalogRoot: f.cat.catalog, sender: f.sender("delivered") });
+    vi.restoreAllMocks();
+    expect(again.delivery).toMatchObject({ state: "already-delivered", record: { deliveryId: f.sent[0]!.deliveryId } });
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.flatMap(({ sql, args }) => (real(sql).all(...args) as Array<{ outbox_id: string }>).map((r) => r.outbox_id)))
+      .toEqual(seen.map(() => f.sent[0]!.deliveryId));
+    for (const { sql, args } of seen) {
+      const plan = (real(`EXPLAIN QUERY PLAN ${sql}`).all(...args) as Array<{ detail: string }>).map((r) => r.detail).join(" | ");
+      expect(plan).toMatch(/SEARCH outbox_entries USING INDEX sqlite_autoindex_outbox_entries_1 \(outbox_id>\? AND outbox_id<\?\)/);
+      expect(plan).not.toMatch(/SCAN outbox_entries/);
+    }
   });
 
   it("reconciles a changed catalog into the seat's storage, and sends the changed list as a replacement", async () => {

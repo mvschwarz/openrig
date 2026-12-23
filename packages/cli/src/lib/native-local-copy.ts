@@ -70,8 +70,13 @@ export async function runNativeLocalCopy(plan: CopyPlan, moveEntry = moveLocalEn
         const directoryStage = path.join(path.dirname(dst), `.openrig-copy-${randomUUID()}`);
         const firstChange = changes.length;
         try { await copy(src, directoryStage); }
-        catch (error) { staged ??= directoryStage; throw error; }
-        for (let i = firstChange; i < changes.length; i++) changes[i] = changes[i]!.replace(directoryStage, dst);
+        catch (error) {
+          // Dry-run never creates the stage, so only the final path is reported.
+          if (plan.dryRun) for (let i = firstChange; i < changes.length; i++) changes[i] = changes[i]!.replace(directoryStage, () => dst);
+          else staged ??= directoryStage;
+          throw error;
+        }
+        for (let i = firstChange; i < changes.length; i++) changes[i] = changes[i]!.replace(directoryStage, () => dst);
         if (plan.dryRun) return;
         staged = directoryStage;
         const original = path.join(path.dirname(dst), `.openrig-replaced-${randomUUID()}`);
@@ -104,7 +109,17 @@ export async function runNativeLocalCopy(plan: CopyPlan, moveEntry = moveLocalEn
         while(!await stat(selected)){
           const parent=path.dirname(selected);if(parent===selected)throw new Error("Cannot establish destination case sensitivity");selected=parent;
         }
-        if(!isWindowsDirectoryCaseSensitive(selected))throw new Error(`Directory contains names that collide on Windows: ${src}`);
+        if (!isWindowsDirectoryCaseSensitive(selected)) {
+          const collision = new Error(`Directory contains names that collide on Windows: ${src}`);
+          if (!plan.dryRun && !destination) {
+            // No children have been copied. Remove only the empty directory created here.
+            try { await rmdir(dst); }
+            catch (cleanup) {
+              throw new AggregateError([collision, cleanup], `${collision.message}; could not remove newly created directory: ${dst}`);
+            }
+          }
+          throw collision;
+        }
       }
       const borrowedMode = !plan.dryRun && process.platform !== "win32" && destination && names.length
         && (destination.mode & 0o700) !== 0o700 ? destination.mode & 0o7777 : undefined;
@@ -206,12 +221,15 @@ export async function runNativeLocalCopy(plan: CopyPlan, moveEntry = moveLocalEn
     const src = path.resolve(plan.src.path);
     const dst = path.resolve(plan.dst.path);
     const source = await entryStat(src);
+    const contentsOnly = plan.src.path.endsWith(path.sep) || plan.src.path.endsWith("/");
+    if (contentsOnly && source.isFile()) {
+      throw new Error(`Source with a trailing separator must be a directory: ${src}`);
+    }
     const destination = await stat(dst);
     const directoryRequired = plan.dst.path.endsWith(path.sep) || plan.dst.path.endsWith("/");
     if (directoryRequired && destination && !destination.isDirectory()) {
       throw new Error(`Destination with a trailing separator must be a directory: ${dst}`);
     }
-    const contentsOnly = plan.src.path.endsWith(path.sep) || plan.src.path.endsWith("/");
     const nestSource = (directoryRequired || destination?.isDirectory()) && !(source.isDirectory() && contentsOnly);
     const target = nestSource ? path.join(dst, path.basename(src)) : dst;
     await rejectOverlap(src, target, source.isDirectory());

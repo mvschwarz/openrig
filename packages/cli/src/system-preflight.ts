@@ -104,7 +104,7 @@ export function buildWritableHomeCheck(
     pathsToCheck.push({ path: dbDir, label: "Database directory" });
   }
   const transcriptPath = config.transcripts.path;
-  if (transcriptPath && !coveredByHome(transcriptPath)) {
+  if (config.transcripts.enabled && transcriptPath && !coveredByHome(transcriptPath)) {
     pathsToCheck.push({ path: transcriptPath, label: "Transcript directory" });
   }
 

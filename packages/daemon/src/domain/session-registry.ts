@@ -187,8 +187,19 @@ const CURRENT_SESSION = `SELECT r.name, r.archived_at, n.id AS nodeId, n.logical
       AND s.id=(SELECT id FROM sessions WHERE node_id=n.id ORDER BY id DESC LIMIT 1)`;
 const EXACT_CURRENT_SESSION = `${CURRENT_SESSION} WHERE b.tmux_session=? AND r.archived_at IS NULL
         AND COALESCE(s.status, '') NOT IN ('superseded', 'detached', 'exited')`;
-const DERIVED_CURRENT_SESSION = `${CURRENT_SESSION}
-    WHERE replace(n.logical_id, '.', '-') || '@' || r.name=?`;
+// A derived address ends in '@' and the rig's name, so the rig is one named by the text after one of the address's '@'s
+// (the second parameter lists them). Only those rigs' seats are compared, instead of every binding ever recorded: an
+// address whose rig is gone, such as an old queue row's destination, finds no rig and reads nothing more.
+// CROSS JOIN keeps that order: those rigs first, then their seats by (rig_id, logical_id), then each seat's binding and
+// latest session.
+const DERIVED_CURRENT_SESSION = `SELECT r.name, r.archived_at, n.id AS nodeId, n.logical_id AS logicalId,
+      s.id AS sessionId, s.session_name AS sessionName, s.status,
+      replace(n.logical_id, '.', '-') || '@' || r.name AS senderAddress
+    FROM rigs r CROSS JOIN nodes n ON n.rig_id=r.id
+    CROSS JOIN bindings b ON b.node_id=n.id AND b.tmux_session IS NOT NULL
+    CROSS JOIN sessions s ON s.node_id=n.id AND s.session_name=b.tmux_session
+      AND s.id=(SELECT id FROM sessions WHERE node_id=n.id ORDER BY id DESC LIMIT 1)
+    WHERE r.name IN (SELECT value FROM json_each(?)) AND replace(n.logical_id, '.', '-') || '@' || r.name=?`;
 type CurrentSessionRow = CurrentSessionAddress & { name: string; archived_at?: string | null; status: string };
 
 // Inventory passes physical names for every seat. The OR with a derived alias made each lookup walk all nodes (or all
@@ -202,11 +213,19 @@ const CURRENT_SESSION_ROWS = `WITH exact AS NOT MATERIALIZED (${EXACT_CURRENT_SE
     UNION ALL
     ${DERIVED_CURRENT_SESSION} AND NOT EXISTS (SELECT 1 FROM exact)`;
 
+/** Every text that follows an '@' in the address: the names its rig could have. */
+function rigNamesIn(address: string): string[] {
+  const names: string[] = [];
+  for (let at = address.indexOf("@"); at >= 0; at = address.indexOf("@", at + 1)) names.push(address.slice(at + 1));
+  return names;
+}
+
 /** Explicit node/binding join: never reverse-parse a flattened team address.
  * Physical names win over derived names. Archived/historical bindings cannot
  * advertise a new alias, and two current matches never pick an arbitrary seat. */
 export function resolveCurrentSessionAddress(db: Database.Database, address: string): CurrentSessionAddress | null {
-  const rows = reusedStatement(db, CURRENT_SESSION_ROWS).all(address, address) as CurrentSessionRow[];
+  const rows = reusedStatement(db, CURRENT_SESSION_ROWS)
+    .all(address, JSON.stringify(rigNamesIn(address)), address) as CurrentSessionRow[];
   const active = rows.filter(row => row.archived_at == null && !['superseded', 'detached', 'exited'].includes(row.status));
   const exact = active.filter(row => row.sessionName === address);
   // A derived address cannot take another seat's saved spelling. The same seat
@@ -1132,6 +1151,18 @@ export class SessionRegistry {
     return null;
   }
 
+  /** #4488: the node's most recent Claude launch record, on any of its rows: the start path its next launch reuses. */
+  latestClaudeLaunch(nodeId: string): ClaudeLaunchRecord | null {
+    if (!this.hasClaudeLaunchColumn()) return null;
+    const rows = this.db.prepare("SELECT claude_launch FROM sessions WHERE node_id = ? AND claude_launch IS NOT NULL").all(nodeId) as Array<{ claude_launch: string }>;
+    let latest: ClaudeLaunchRecord | null = null;
+    for (const row of rows) {
+      const record = parseClaudeLaunchRecord(row.claude_launch);
+      if (record && (!latest || (record.recordedAt || record.startedAt) > (latest.recordedAt || latest.startedAt))) latest = record;
+    }
+    return latest;
+  }
+
   private claudeLaunchColumn: boolean | undefined;
   private hasClaudeLaunchColumn(): boolean {
     this.claudeLaunchColumn ??= (this.db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name: string }>)
@@ -1374,6 +1405,17 @@ export class SessionRegistry {
       communityHarness: r.community_harness,
       origin: r.origin,
     }));
+  }
+
+  /** The node's newest session row of any origin, by created_at then id. With no binding row, a newest row OpenRig launched
+   *  names the address the seat last ran under (`rig seat stop`, `rig seat clean` and `rig down` delete the binding row and
+   *  keep the session rows): restore launches it there, and the startup review looks for it there. A newest row OpenRig
+   *  didn't launch (an adopted seat's) names nothing to keep. */
+  newestSession(nodeId: string): { sessionName: string; status: string; intentionallyStopped: boolean; origin: string } | null {
+    const row = this.db.prepare(
+      "SELECT session_name, status, intentionally_stopped, origin FROM sessions WHERE node_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
+    ).get(nodeId) as { session_name: string; status: string; intentionally_stopped: number; origin: string } | undefined;
+    return row ? { sessionName: row.session_name, status: row.status, intentionallyStopped: row.intentionally_stopped === 1, origin: row.origin } : null;
   }
 
   getBindingForNode(nodeId: string): Binding | null {

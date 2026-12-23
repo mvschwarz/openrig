@@ -222,16 +222,45 @@ export function compactionRoutes(opts?: { bearerToken?: string | null; home?: st
     const body = await c.req.json<{ session?: string }>().catch(() => ({} as { session?: string }));
     if (!body.session) return c.json({ ok: false, error: "Missing required field: session" }, 400);
     const db = c.get("db" as never) as Database.Database | undefined;
-    const seat = db ? resolveSeatNode(db, body.session) : undefined;
-    const resolved = await transport.resolveSessions({ session: seat?.sessionName ?? body.session });
+    // The enforcer keeps a seat's attempts under its physical session name, as the context monitor polls it: resolve that name
+    // first, as /rearm does, so a cancel under the seat's alias ends that seat's attempt instead of answering ok for nothing.
+    const physical = db ? physicalSessionName(db, body.session) : body.session;
+    const seat = db ? resolveSeatNode(db, physical) : undefined;
+    const session = seat?.sessionName ?? physical;
+    const resolved = await transport.resolveSessions({ session });
     if (!resolved.ok) return c.json({ ok: false, error: resolved.error }, resolved.code === "ambiguous" ? 409 : 404);
     if (seat?.node.runtime === "pi") return c.json({ ok: false, session: body.session, runtime: "pi", reason: "runtime_filter" }, 422);
     if (!enforcer) return c.json({ ok: false, reason: "compaction_unavailable" }, 503);
-    const preparation = enforcer.cancelPreparation(body.session);
-    return c.json({ ok: true, session: body.session, preparation,
+    // #5053: pick the seat's record up first, as a state read does, so a cancel right after a restart ends the late-report
+    // watch that record keeps instead of leaving it for the next poll to bring back.
+    if (seat) enforcer.recoverSeat({ sessionName: session, cwd: seat.node.cwd, runtime: seat.node.runtime });
+    const preparation = enforcer.cancelPreparation(session);
+    // The cancel stops managed work in this daemon at once; whether a restart keeps it stopped depends on its record being saved.
+    const cancellationSaved = !enforcer.hasUnsavedRecord(session);
+    return c.json({ ok: true, session: body.session, preparation, cancellationSaved,
       ...(preparation ? { compact: compactResultText(preparation.compact) } : {}),
-      guidance: "Managed preparation and pending restore/audit are disarmed. Cancellation sent no input. It cannot undo a submitted /compact or confirm whether it ran. No restore request follows cancellation: check the pane before retrying. If it compacted or you cannot tell, send a normal restore request naming preparation.mapPath from --state, asking it to skip reading if it did not compact; a retry would compact it again. An explicit retry still requires the live pane to be idle.",
+      guidance: `Managed preparation and pending restore/audit are disarmed. Cancellation sent no input. It cannot undo a submitted /compact or confirm whether it ran. ${cancellationSaved
+        ? "No restore request follows cancellation: check the pane before retrying."
+        : "No restore request follows cancellation in this daemon, but its record isn't saved yet (cancellationSaved is false). OpenRig retries the write on later polls; until it's saved, a daemon restart can bring back the late-report watch or restore it ended. Check the pane before retrying."} If it compacted or you cannot tell, send a normal restore request naming preparation.mapPath from --state (or the unconfirmedCompaction.mapPath kept from --state before cancelling), asking it to skip reading if it did not compact; a retry would compact it again. An explicit retry still requires the live pane to be idle.`,
     });
+  });
+
+  router.post("/rearm", async (c) => {
+    const enforcer = c.get("compactionEnforcer" as never) as ClaudeCompactionEnforcer | undefined;
+    const transport = c.get("sessionTransport" as never) as SessionTransport | undefined;
+    const db = c.get("db" as never) as Database.Database | undefined;
+    if (!enforcer || !transport || !db) return c.json({ ok: false, reason: "compaction_unavailable" }, 503);
+    const body = await c.req.json<{ session?: string }>().catch(() => ({} as { session?: string }));
+    if (!body.session) return c.json({ ok: false, error: "Missing required field: session" }, 400);
+    const seat = resolveSeatNode(db, physicalSessionName(db, body.session));
+    const session = seat?.sessionName ?? body.session;
+    const resolved = await transport.resolveSessions({ session });
+    if (!resolved.ok) return c.json({ ok: false, error: resolved.error }, resolved.code === "ambiguous" ? 409 : 404);
+    if (!seat) return c.json({ ok: false, reason: "session_missing" }, 404);
+    if (seat.node.runtime !== "claude-code") return c.json({ ok: false, reason: "runtime_filter" }, 422);
+    enforcer.recoverSeat({ sessionName: session, cwd: seat.node.cwd, runtime: seat.node.runtime });
+    if (!enforcer.rearmAutomaticThreshold(session)) return c.json({ ok: false, reason: "already_in_progress" }, 409);
+    return c.json({ ok: true, session, guidance: "Threshold deduplication cleared. Other policy, cooldown and idle gates still apply; no input was sent." });
   });
 
   router.get("/state", (c) => {
@@ -242,7 +271,7 @@ export function compactionRoutes(opts?: { bearerToken?: string | null; home?: st
     }
     // After a restart, the first look at a seat picks up its record, as the context monitor's first poll would.
     const db = c.get("db" as never) as Database.Database | undefined;
-    const resolved = db ? resolveSeatNode(db, session) : undefined;
+    const resolved = db ? resolveSeatNode(db, physicalSessionName(db, session)) : undefined;
     const seat = resolved?.node;
     if (resolved?.node.runtime === "pi") {
       const service = c.get("piCompactionService" as never) as PiCompactionService | undefined;
@@ -250,14 +279,25 @@ export function compactionRoutes(opts?: { bearerToken?: string | null; home?: st
       return c.json({ ok: true, session, runtime: "pi", state: service.getState(resolved.sessionName, resolved.node.node_id) });
     }
     if (!enforcer) return c.json({ ok: false, reason: "compaction_unavailable" }, 503);
+    // #4839: the context monitor polls a seat by its physical session name, and the delay is kept under that name.
+    const physical = resolved?.sessionName ?? session;
     if (seat) enforcer.recoverSeat({ sessionName: session, cwd: seat.cwd, runtime: seat.runtime });
-    const preparation = enforcer.getPreparationState(session);
-    const stranded = enforcer.getStrandedCompaction(session);
-    const owedRestore = enforcer.getOwedRestore(session);
-    const preparationNotice = enforcer.getPreparationNotice(session);
-    return c.json({ ok: true, session, state: enforcer.getManualCompactionState(session), preparation,
+    if (seat && physical !== session) enforcer.recoverSeat({ sessionName: physical, cwd: seat.cwd, runtime: seat.runtime });
+    // Attempts and manual requests are kept under the physical session name too, as /request and /cancel resolve it.
+    const preparation = enforcer.getPreparationState(physical);
+    const stranded = enforcer.getStrandedCompaction(physical);
+    const owedRestore = enforcer.getOwedRestore(physical);
+    const preparationNotice = enforcer.getPreparationNotice(physical);
+    // #5053: a /compact with no confirmed compaction, which no preparation or owed restore shows any more.
+    // Keyed, like the context monitor's attempts, by the physical session name.
+    const unconfirmedCompaction = enforcer.getUnconfirmedCompaction(physical);
+    // #4839: why a new automatic preparation is waiting and until when, or that its maximum delay expired.
+    const liveConversationDelay = enforcer.getLiveConversationDelay(physical);
+    return c.json({ ok: true, session, automaticThresholdLatched: enforcer.getAutomaticThresholdLatch(physical), state: enforcer.getManualCompactionState(physical), preparation,
+      ...(liveConversationDelay ? { liveConversationDelay } : {}),
       ...(owedRestore ? { owedRestore } : {}),
       ...(preparationNotice ? { preparationNotice } : {}),
+      ...(unconfirmedCompaction ? { unconfirmedCompaction } : {}),
       ...(preparation ? { compact: compactResultText(preparation.compact) } : {}),
       ...(preparation?.reason === "occupant_generation_unavailable"
         ? { guidance: manualReasonMessage(session, preparation.reason) } : {}),

@@ -30,7 +30,7 @@ export async function verifyPiRecovery(input: RecoveryVerificationInput, adapter
   if (!pane.ok) return fail("runner_missing", pane.detail);
   const panePid = await input.tmux.getPanePid(pane.pane);
   if (!panePid) return fail("runner_missing", "The seat's pane has no live process.");
-  const nativeWindows = adapter.runtime === "omp" && input.tmux.isNativeWindows;
+  const nativeWindows = input.tmux.isNativeWindows;
 
   const observe = async () => {
     const rows = await (input.listProcesses ?? listNativeProcesses)();

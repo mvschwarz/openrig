@@ -67,6 +67,16 @@ first_input: true                # optional: launcher takes the first turn, with
   for assisted startup below, the seat is called ready while something other than a shell runs in its pane, which says
   nothing about which conversation it is.
 
+### Member identity, in the launch's environment
+
+Every launch's command gets two more variables through the same `/usr/bin/env`, whatever the preset declares:
+
+- **`OPENRIG_AGENT_LOGICAL_ID`** - the member's logical ID.
+- **`OPENRIG_PERMISSION_POLICY`** - the member's own permission-policy REFERENCE (`builtin:<name>` or a path), not its
+  resolved policy. A custom reference is relative to the declaring spec's directory. It's absent when the member has no
+  override of its own, even when the rig carries a default policy - absence here means "no override on this member",
+  never "no policy at all".
+
 ### Assisted startup
 
 Set `startup_assisted: true` when startup submission needs a person's check. The seat may start its first turn
@@ -422,6 +432,17 @@ Neither is a Google-supported integration.
   typed into the pane and doesn't use the runner channel.
 - **Quote each `limits:` item in your copy.** An unquoted item containing `: ` is read as a mapping, not text, and
   OpenRig refuses the preset with "limits must be a list of non-empty strings".
+
+### Optional selected MCP servers
+
+The ACP runner accepts `--mcp-config PATH` for one explicitly selected Claude-style
+server map. It leaves out and names unsupported or invalid entries, validates
+transports before helpers, and sends the retained declarations on both fresh and
+resumed sessions. Without the flag its empty list is unchanged. Choosing a file
+permits its commands and helpers to run; the native agent receives any resulting
+credentials. See [the input contract, helper limits and evidence boundaries](community-harness-examples/agy/README.md).
+A successful session response establishes that the list was sent, not that the
+connectors authenticated or connected.
 
 ### The fallback: `agy-plain.yaml` and `openrig-agy-launch`
 

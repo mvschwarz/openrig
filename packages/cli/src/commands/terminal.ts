@@ -174,7 +174,7 @@ function humanOpen(r: OpenViewResult, viaWindow: boolean): string {
       : r.ok && r.placement?.mode === "core"
         ? `Placed in herdr-core on ${r.placement.host} as view ${r.placement.viewId}. Any herdr-app connected to ${r.placement.host} shows it; OpenRig can't see that window.`
       : r.ok && r.reusedWorkspace
-        ? `${viaWindow ? "Terminal window requested. " : ""}Reused ${target} workspace ${r.reusedWorkspace.id} for view ${JSON.stringify(r.reusedWorkspace.view)}.`
+        ? `${viaWindow ? "Terminal window requested. " : ""}Reused ${target} ${r.provider === "rex" ? "session" : "workspace"} ${r.reusedWorkspace.id} for view ${JSON.stringify(r.reusedWorkspace.view)}.`
         : tiled > 0
           ? `${r.window ? "Terminal window requested. " : ""}Prepared ${tiled} tile(s) in ${target}${r.pages > 1 ? ` across ${r.pages} page(s)` : ""}.`
           : `No tiles ${r.degraded.some(d => d.code === "pane_unconfirmed") ? "confirmed" : "opened"} in ${target}.`,
@@ -463,8 +463,8 @@ export function terminalCommand(depsOverride?: TerminalDeps): Command {
           }
           expectedPlan = preview.data.planId;
         }
-        // Herdr focuses a workspace that still shows this view live instead of adding a copy (#3052).
-        const reuseLive = !following && opts.provider?.trim() === "herdr";
+        // Herdr and Rex focus a workspace or session that still shows this view live instead of adding a copy (#3052).
+        const reuseLive = !following && ["herdr", "rex"].includes(opts.provider?.trim() ?? "");
         const body = { view, ...(opts.provider ? { provider: opts.provider } : {}), ...(session !== undefined ? { session } : {}), ...(expectedPlan !== undefined ? { expectedPlan } : {}), ...(reuseLive ? { reuseLive } : {}) };
         const res = await client.post<OpenViewResult>(following ? "/api/terminal/follow" : "/api/terminal/open",
           { ...body, ...following }, { timeoutMs: TERMINAL_OPEN_TIMEOUT_MS, ...(following ? { headers: terminalAuthHeaders() } : {}) });

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
-import type { ClosureReason } from "./hot-potato-enforcer.js";
+import type { ClosureReason } from "@openrig/work-rules/hot-potato-enforcer";
 import { archiveWhereClause } from "./rig-repository.js";
 import { isHumanSeatSessionRef, parseSessionName } from "./session-name.js";
 import { REPLY_TO_CHOICE_ACTOR } from "./reply-to-choice.js";
@@ -564,16 +564,37 @@ export class QueueTransitionLog {
   }
 
   listForQitem(qitemId: string): QueueTransition[] {
+    if (!this.hasTransferOrigins) {
+      const rows = this.db.prepare(
+        `SELECT * FROM ${this.historySource} WHERE qitem_id = ? ORDER BY transition_id ASC`,
+      ).all(qitemId) as QueueTransitionRow[];
+      return rows.map((row) => this.rowToTransition(row));
+    }
+
+    // Imported and local transitions can coexist in either history table.
+    // The origin's primary key attaches provenance in the same indexed read.
     const rows = this.db
       .prepare(
-        `SELECT * FROM ${this.historySource} WHERE qitem_id = ? ORDER BY transition_id ASC`
+        `SELECT history.*, origin.origin_host_id, origin.origin_minted_at, origin.origin_transition_id
+         FROM ${this.historySource} AS history
+         LEFT JOIN queue_transfer_transition_origins AS origin ON origin.transition_id = history.transition_id
+         WHERE history.qitem_id = ?
+         ORDER BY history.transition_id ASC`,
       )
-      .all(qitemId) as QueueTransitionRow[];
-    const origins = this.hasTransferOrigins ? this.db.prepare<[number], NonNullable<QueueTransition["importedFrom"]>>(`SELECT origin_host_id AS hostId, origin_minted_at AS mintedAt,
-      origin_transition_id AS transitionId FROM queue_transfer_transition_origins WHERE transition_id = ?`) : null;
-    return rows.map((r) => {
-      const importedFrom = origins?.get(r.transition_id);
-      return { ...this.rowToTransition(r), ...(importedFrom ? { importedFrom } : {}) };
+      .all(qitemId) as Array<QueueTransitionRow & (
+        | { origin_host_id: null; origin_minted_at: null; origin_transition_id: null }
+        | { origin_host_id: string; origin_minted_at: string; origin_transition_id: number }
+      )>;
+    return rows.map((row) => {
+      const transition = this.rowToTransition(row);
+      if (row.origin_host_id !== null) {
+        transition.importedFrom = {
+          hostId: row.origin_host_id,
+          mintedAt: row.origin_minted_at,
+          transitionId: row.origin_transition_id,
+        };
+      }
+      return transition;
     });
   }
 

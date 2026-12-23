@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { createServer } from "node:net";
 import { fileURLToPath } from "node:url";
 import type { ChildProcess } from "node:child_process";
-import { DaemonClient, ForeignLocalDaemonError, connectionErrorCode, formatDaemonHostForUrl, openRigUrlEntranceProblem, openRigUrlHeaders, openRigUrlRefusalProblem } from "./client.js";
+import { DaemonClient, ForeignLocalDaemonError, connectionErrorCode, formatDaemonHostForUrl, openRigUrlEntranceProblem, readOpenRigUrlRefusalBody, openRigUrlHeaders, openRigUrlRefusalProblem } from "./client.js";
 import { daemonFetch, SandboxProxyError } from "./daemon-transport.js";
 import { readHostHeaders, redirectWithHeaders } from "@openrig/daemon/host-headers";
 import { blockedConnectionGuidance, daemonMayAnswer, isBlockedConnectionCode } from "./daemon-reachability.js";
@@ -760,20 +760,19 @@ export async function daemonBearerChecks(env: Record<string, string>): Promise<B
 
 /** Resolve OPERATOR BIND INTENT from the dedicated surfaces ONLY: the --host flag, the
  *  daemon.host config key read from the FILE, or the dedicated OPENRIG_BIND_HOST env.
- *  A daemon.host value resolved from ENV is the overloaded routing channel
+ *  Read the file layer directly so an injected OPENRIG_HOST cannot hide a declaration
+ *  (#5009). Env-only daemon.host is the overloaded routing channel
  *  (ENV_MAP maps daemon.host ← OPENRIG_HOST) and NEVER creates intent. */
 export function resolveBindIntent(input: {
   flagHost: string | undefined;
   envBindHost: string | undefined;
-  configSource: string;
-  configHost: string;
+  fileConfigHost: string | undefined;
 }): { explicit: boolean; host: string | undefined } {
   if (input.flagHost !== undefined) return { explicit: true, host: input.flagHost };
   const envBind = input.envBindHost?.trim() || undefined;
   if (envBind) return { explicit: true, host: envBind };
-  if (input.configSource === "file") return { explicit: true, host: input.configHost };
-  // "env"-sourced daemon.host is the overloaded routing channel — never intent;
-  // "default" is no declaration at all.
+  const fileHost = typeof input.fileConfigHost === "string" ? input.fileConfigHost.trim() || undefined : undefined;
+  if (fileHost) return { explicit: true, host: fileHost };
   return { explicit: false, host: undefined };
 }
 
@@ -1862,8 +1861,13 @@ export async function getDaemonStatus(
       if (probeHeaders && res.status !== undefined && res.status >= 300 && res.status < 400) {
         return { state: "unverified", ...endpoint, entranceRedirect: res.status };
       }
-      // A 401 there likewise: the daemon doesn't refuse /healthz itself, so the daemon behind it wasn't checked. Unverified, never down.
-      const refused = probeHeaders && res.status !== undefined ? openRigUrlRefusalProblem(probeHeaders, res.status, { frontDoor: res.frontDoor }) : undefined;
+      // A 401, or the door's distinctive 403 body, leaves the daemon behind it unchecked. The health probe already
+      // consumed its finite body inside its deadline; a failed JSON read keeps the original HTTP status meaning.
+      let refusalBody: string | undefined;
+      if (probeHeaders && Object.keys(probeHeaders).length > 0 && res.status === 403) {
+        try { refusalBody = JSON.stringify(await res.json?.()); } catch { /* Not an identifiable door response. */ }
+      }
+      const refused = probeHeaders && res.status !== undefined ? openRigUrlRefusalProblem(probeHeaders, res.status, { frontDoor: res.frontDoor, body: refusalBody }) : undefined;
       if (refused) return { state: "unverified", ...endpoint, entranceRefusal: refused };
       const ev = await readHealthEvidence(res);
       const url = new URL(openrigUrl);
@@ -1875,6 +1879,7 @@ export async function getDaemonStatus(
         healthy: ev.healthy, reason: ev.reason, eventLoop: ev.eventLoop,
         ...(ev.databaseWarnings ? { databaseWarnings: ev.databaseWarnings } : {}), ...(ev.terminals ? { terminals: ev.terminals } : {}),
         ...(ev.backgroundWork ? { backgroundWork: ev.backgroundWork } : {}), ...(ev.listeners ? { listeners: ev.listeners } : {}),
+        ...(recorded && recorded.port === probedPort && ev.pid === recorded.pid ? { pid: recorded.pid } : {}),
         ...(recorded && recorded.port === probedPort ? describedBearerChecks(recorded, ev.pid) : {}),
       };
     } catch (err) {
@@ -2249,6 +2254,8 @@ export interface KernelReadyResult {
   /** The daemon is restoring an existing kernel a reboot left down, not booting a first one:
    *  whether that restore is still running or has returned. */
   existingRestore?: "in_progress" | "finished";
+  /** The kernel started a runtime whose sign-in check couldn't decide: why it wasn't confirmed. */
+  signInUnconfirmed?: string;
   /** OPENRIG_URL's entrance stopped the wait before the deadline: its headers file couldn't be read, or it redirected (an expired
    *  pass, say). The wait says nothing about the kernel behind it; the same words are in `detail`. */
   entrance?: string;
@@ -2270,6 +2277,45 @@ export function skippedKernelMessage(detail: string | null): string {
     : d.startsWith("kernel rig already managed") || d.startsWith("Interrupted kernel restore ")
       ? `Kernel auto-boot skipped: ${d}`
       : "Kernel auto-boot skipped (--no-kernel or test mode), including the operator that helps you start a team. To start it later, run rig, set up or select kernel, then start its operator seat.";
+}
+
+export type StudioReadiness = {
+  state: "not-configured" | "starting" | "ready" | "failed" | "stopping" | "unknown"; url?: string;
+  /** What Core changed to get Studio ready; on failure, the real reason and the command that fixes it. */
+  notice?: string; reason?: string; command?: string;
+};
+
+/** Core stays available while Studio starts; the command waits for the UI's actual readiness. */
+export async function waitForStudioReady(
+  baseUrl: string,
+  deps: Pick<LifecycleDeps, "fetch">,
+  timeoutMs = 120_000,
+  pollIntervalMs = 250,
+): Promise<StudioReadiness> {
+  const deadline = Date.now() + timeoutMs;
+  let last: StudioReadiness = { state: "unknown" };
+  while (Date.now() < deadline) {
+    try {
+      const response = await deps.fetch(`${baseUrl}/healthz`, {
+        signal: AbortSignal.timeout(Math.max(1, Math.min(1_500, deadline - Date.now()))),
+      });
+      if (response.ok) {
+        const body = await response.json?.() as { studio?: Record<string, unknown> } | undefined;
+        // Legacy/disabled daemons have no Studio projection; their startup behavior is unchanged.
+        if (!body?.studio) return { state: "not-configured" };
+        const studio = body.studio, { state, url } = studio;
+        const said: Pick<StudioReadiness, "notice" | "reason" | "command"> = Object.fromEntries(["notice", "reason", "command"]
+          .filter(key => typeof studio[key] === "string" && studio[key]).map(key => [key, studio[key]]));
+        if (state === "ready" && typeof url === "string" && url) return { state, url, ...said };
+        if (state === "failed" || state === "stopping") return { state, ...said };
+        // A Studio still starting after a rollback says so, as failed and ready do.
+        last = state === "starting" ? { state, ...said } : { state: "unknown" };
+      }
+    } catch { last = { state: "unknown" }; }
+    const remaining = deadline - Date.now();
+    if (remaining > 0) await new Promise(resolve => setTimeout(resolve, Math.min(pollIntervalMs, remaining)));
+  }
+  return last;
 }
 
 export function kernelStartupFailed(state: string | null | undefined): boolean {
@@ -2302,7 +2348,7 @@ export async function waitForKernelReady(
         ...(Object.keys(door).length > 0 ? { headers: door } : {}), ...(redirect ? { redirect } : {}),
       });
       // The entrance redirected or refused (an expired pass, say): no poll will get past it, so say so now rather than at the deadline.
-      const redirected = openRigUrlEntranceProblem(door, res.status, { frontDoor: res.headers?.has("x-openrig-front-door") === true });
+      const redirected = openRigUrlEntranceProblem(door, res.status, { frontDoor: res.headers?.has("x-openrig-front-door") === true, body: await readOpenRigUrlRefusalBody(door, res) });
       if (redirected) return { ...last, detail: `kernel status ${redirected}`, entrance: `kernel status ${redirected}` };
       if (res.ok) {
         const body = (await res.json()) as {
@@ -2310,6 +2356,7 @@ export async function waitForKernelReady(
           variant?: string | null;
           detail?: string | null;
           existing_restore?: string;
+          sign_in_unconfirmed?: string;
         };
         last = {
           ok: body.kernel_state === "ready" || body.kernel_state === "partial_ready",
@@ -2318,6 +2365,7 @@ export async function waitForKernelReady(
           detail: body.detail ?? null,
           ...(body.existing_restore === "in_progress" || body.existing_restore === "finished"
             ? { existingRestore: body.existing_restore } : {}),
+          ...(typeof body.sign_in_unconfirmed === "string" && body.sign_in_unconfirmed ? { signInUnconfirmed: body.sign_in_unconfirmed } : {}),
         };
         if (last.ok) return last;
         // A restore of an existing kernel that has returned without a ready kernel won't change.

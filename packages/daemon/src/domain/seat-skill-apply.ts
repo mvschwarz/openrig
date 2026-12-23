@@ -114,8 +114,10 @@ function recordOf(entry: OutboxEntry, occupant: string): SeatDeliveryRecord {
 /** This occupant's attempts, oldest first. */
 function attemptsFor(db: Database.Database, seat: SeatRef, occupant: string): SeatDeliveryRecord[] {
   const prefix = attemptPrefix(seat, occupant);
-  const rows = db.prepare(`SELECT outbox_id FROM outbox_entries WHERE substr(outbox_id, 1, ?) = ? ORDER BY ts_dispatched ASC, rowid ASC`)
-    .all(prefix.length, prefix) as Array<{ outbox_id: string }>;
+  // A range on the key reads only this occupant's rows through its unique index; substr() on the key scanned the whole
+  // outbox. The prefix ends in ":", so every id that starts with it sorts below the same prefix ending in ";".
+  const rows = db.prepare(`SELECT outbox_id FROM outbox_entries WHERE outbox_id >= ? AND outbox_id < ? ORDER BY ts_dispatched ASC, rowid ASC`)
+    .all(prefix, `${prefix.slice(0, -1)};`) as Array<{ outbox_id: string }>;
   const outbox = new OutboxHandler(db);
   return rows.map((row) => outbox.getById(row.outbox_id)).filter((e): e is OutboxEntry => e !== null).map((e) => recordOf(e, occupant));
 }

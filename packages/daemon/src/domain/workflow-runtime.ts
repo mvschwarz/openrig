@@ -24,6 +24,7 @@ import type { QueueRepository } from "./queue-repository.js";
 import {
   type CreateWorkflowInstanceInput,
   WorkflowInstanceStore,
+  type WorkflowInstanceCounts,
   WorkflowInstanceError,
 } from "./workflow-instance-store.js";
 import { resolveExceptionRoute, type ExceptionRoute } from "./workflow-exception-router.js";
@@ -65,7 +66,7 @@ import {
   roleResolutionContext,
   tryResolveRoleByCapability,
 } from "./workflow-role-context.js";
-import { isHumanSeatSession } from "./human-route-enforcer.js";
+import { isHumanSeatSession } from "@openrig/work-rules/human-route-enforcer";
 import { parseSessionName } from "./session-name.js";
 import type {
   WorkflowFailureOccurrence,
@@ -75,6 +76,13 @@ import type {
   WorkflowStepTrailEntry,
 } from "./workflow-types.js";
 import { lifecycleScope, normalizeWorkflowScope, packetScopeTags, type WorkflowScope } from "./workflow-scope.js";
+import {
+  isRequestCorrection,
+  isWorkflowOperationRefusal,
+  reportWorkflowOperationRefusal,
+  withRefusalAnswer,
+  type WorkflowRefusalAnswer,
+} from "./workflow-refusal-notice.js";
 import { compileProjectLifecycle, type LifecycleCompilation } from "./project-lifecycle-compiler.js";
 
 export interface WorkflowRuntimeDeps {
@@ -215,7 +223,12 @@ export class WorkflowRuntime {
   recoverOperation(key: string) { return recoverGraphOperation(this.db, key); }
   /** Applies an inspected revision, then wakes each step it projected, after commit, as ordinary projection does. */
   async reviseGraph(input: Parameters<typeof reviseGraph>[2]) {
-    const result = reviseGraph(this.db, this.eventBus, input, this.projector);
+    const result = await this.reportingRefusal({
+      operation: "revise",
+      instanceId: input.instanceId,
+      attempted: `rig workflow revise ${input.instanceId} --apply (operation key ${input.operationKey}) by ${input.actorSession}, reason: ${input.reason}`,
+      actorSession: input.actorSession,
+    }, (known) => reviseGraph(this.db, this.eventBus, input, this.projector, known));
     for (const packet of result.projected) {
       await this.queueRepo.deliverWakeForSuccessor(packet.qitemId, packet.owner, packet.nudge, input.actorSession);
     }
@@ -975,7 +988,17 @@ export class WorkflowRuntime {
 
   async project(input: ProjectStepInput): Promise<ProjectStepResult> {
     const owner = this.queueRepo.getById(input.currentPacketId)?.destinationSession;
-    const projected = await this.projector.project(input);
+    const projected = await this.reportingRefusal({
+      operation: "project",
+      instanceId: input.instanceId,
+      attempted: `rig workflow project of packet ${input.currentPacketId} with exit ${input.exit} by ${input.actorSession}`,
+      actorSession: input.actorSession,
+      identityProvenance: input.identityProvenance,
+      writerRuntime: input.writerRuntime,
+    }, (known) => {
+      if (this.instanceStore.getById(input.instanceId)) known();
+      return this.projector.project(input);
+    });
     const destinationAdvisories = this.packetDestinationAdvisories(
       projected.nextQitemIds ?? (projected.nextQitemId ? [projected.nextQitemId] : []));
     const result = destinationAdvisories.length
@@ -1114,8 +1137,16 @@ export class WorkflowRuntime {
     const closedPacketIds: string[] = [];
     const alreadyClosedPacketIds: string[] = [];
     const advisories: string[] = [];
-    this.eventBus.withNotifyEnvelope((register) => {
+    await this.reportingRefusal({
+      operation: "abort",
+      instanceId: input.instanceId,
+      attempted: `rig workflow abort by ${input.actorSession}, reason: ${input.reason}`,
+      actorSession: input.actorSession,
+      identityProvenance: input.identityProvenance,
+      writerRuntime: input.writerRuntime,
+    }, (known) => this.eventBus.withNotifyEnvelope((register) => {
       const instance = this.instanceStore.getByIdOrThrow(input.instanceId);
+      known();
       if (instance.status === "completed" || instance.status === "aborted") {
         throw new WorkflowProjectorError("instance_not_abortable", `instance ${instance.instanceId} is ${instance.status}`, { instanceId: instance.instanceId, status: instance.status });
       }
@@ -1182,13 +1213,50 @@ export class WorkflowRuntime {
       });
       if (this.watchdogJobsRepo) disarmAllWorkflowKeepalives(this.watchdogJobsRepo, instance.instanceId, `workflow_aborted: ${input.reason}`);
       register(this.eventBus.persistWithinTransaction({ type: "workflow.failed", instanceId: instance.instanceId, workflowName: instance.workflowName, reason: `aborted: ${input.reason}` }));
-    });
+    }));
     return {
       instanceId: input.instanceId,
       closedPacketIds,
       ...(alreadyClosedPacketIds.length > 0 ? { alreadyClosedPacketIds, advisories } : {}),
       status: "aborted",
     };
+  }
+
+  /** Runs one operation on an instance (abort, route, project, resume, revise). A named refusal raised after `known()`
+   *  (the request named a known instance, and passed the operation's own input checks) has rolled back whole: the
+   *  instance's owner hears about it through the failed-step notice's route (or the instance's open failed-step notice
+   *  is named), and the same refusal is rethrown carrying the committed state, a supported next action and what was
+   *  sent. Input refused before an instance is known, and a refusal that only asks the caller to correct its request
+   *  (isRequestCorrection), notify no one and keep their existing answer. */
+  private async reportingRefusal<T>(
+    request: Pick<Parameters<typeof reportWorkflowOperationRefusal>[0],
+      "operation" | "instanceId" | "attempted" | "actorSession" | "identityProvenance" | "writerRuntime">,
+    run: (known: () => void) => T | Promise<T>,
+  ): Promise<T> {
+    let instanceKnown = false;
+    try {
+      return await run(() => { instanceKnown = true; });
+    } catch (error) {
+      if (!instanceKnown || !isWorkflowOperationRefusal(error) || isRequestCorrection(error.code)) throw error;
+      let answer: WorkflowRefusalAnswer;
+      try {
+        answer = await reportWorkflowOperationRefusal({
+          ...request,
+          db: this.db,
+          queueRepo: this.queueRepo,
+          refusal: { code: error.code, message: error.message },
+          readBack: () => this.inspect(request.instanceId),
+          resolveRoute: (instance) => this.resolveExceptionRouteFor(
+            instance.workflowName, instance.workflowVersion, "unmapped_failed", instance.boundRig, instance.instanceId),
+          humanFallbackSeat: this.exceptionDial?.humanFallbackSeat,
+        });
+      } catch (reportError) {
+        // The report never replaces the refusal.
+        answer = { committedState: null, nextAction: null, ownerNotice: { state: "not_recorded",
+          message: `No owner notice was created: ${reportError instanceof Error ? reportError.message : String(reportError)}` } };
+      }
+      throw withRefusalAnswer(error, answer);
+    }
   }
 
   /**
@@ -1254,8 +1322,23 @@ export class WorkflowRuntime {
     exceptionItemsClosed: number;
     absorbedReplay?: boolean;
   }> {
+    return this.reportingRefusal({
+      operation: "resume",
+      instanceId: input.instanceId,
+      attempted: `rig workflow resume ${input.instanceId}${input.occurrenceId ? ` --occurrence ${input.occurrenceId}` : ""}${input.ownerSession?.trim() ? ` --owner ${input.ownerSession}` : ""} by ${input.actorSession}${input.decision ? `, decision: ${input.decision}` : ""}`,
+      actorSession: input.actorSession,
+      identityProvenance: input.identityProvenance,
+      writerRuntime: input.writerRuntime,
+    }, (known) => {
+      if (this.instanceStore.getById(input.instanceId)) known();
+      return this.resumeInstance(input);
+    });
+  }
+
+  /** resume's own work; the public resume reports a refusal of it to the instance's owner. */
+  private async resumeInstance(input: Parameters<WorkflowRuntime["resume"]>[0]): ReturnType<WorkflowRuntime["resume"]> {
     if (input.ownerSession !== undefined && !input.ownerSession.trim()) {
-      const result = await this.resume({ ...input, ownerSession: undefined });
+      const result = await this.resumeInstance({ ...input, ownerSession: undefined });
       // An absorbed replay redrove nothing, so it resolved no owner: say it was already resumed instead.
       const ownerNote = result.absorbedReplay
         ? `--owner was empty; replay absorbed, already resumed to ${result.ownerSession}`
@@ -1723,8 +1806,16 @@ export class WorkflowRuntime {
     };
     let nudgeTo: { qitemId: string; session: string; nudge: boolean | undefined } | null = null;
 
-    this.eventBus.withNotifyEnvelope((register) => {
+    await this.reportingRefusal({
+      operation: "route",
+      instanceId: input.instanceId,
+      attempted: `rig workflow route ${input.instanceId}${input.packetId ? ` --packet ${input.packetId}` : ""} --to ${input.toSession} by ${input.actorSession}${input.reason ? `, reason: ${input.reason}` : ""}`,
+      actorSession: input.actorSession,
+      identityProvenance: input.identityProvenance,
+      writerRuntime: input.writerRuntime,
+    }, (known) => this.eventBus.withNotifyEnvelope((register) => {
       const instance = this.instanceStore.getByIdOrThrow(input.instanceId);
+      known();
       if (instance.status !== "active" && instance.status !== "waiting") {
         throw new WorkflowProjectorError(
           "instance_not_active",
@@ -2075,7 +2166,7 @@ export class WorkflowRuntime {
       // always closes the old frontier packet terminally (handed-off) and always
       // creates its successor, so the pairing here is unconditional.
       this.queueRepo.assertTerminalClosureHasIntent(oldPacketId, created.qitemId, created.nudge);
-    });
+    }));
     if (nudgeTo) {
       const n = nudgeTo as { qitemId: string; session: string; nudge: boolean | undefined };
       // P34: shared staged-intent delivery (see the resume path above).
@@ -2156,6 +2247,21 @@ export class WorkflowRuntime {
     filters?: Omit<Parameters<WorkflowInstanceStore["listFiltered"]>[0], "status">,
   ): WorkflowInstanceWithInspection[] {
     const rows = filters ? this.instanceStore.listFiltered({ ...filters, status }) : status ? this.instanceStore.listByStatus(status) : this.instanceStore.listAll();
+    return this.withInspection(rows);
+  }
+
+  /** #5295: how many instances match, by status, and full rows for only those not completed or aborted. A finished instance
+   *  has no deadline to miss and no failure to resume, so a caller asking what needs attention needs only its count. */
+  listUnfinishedWithCounts(
+    filters: Parameters<WorkflowInstanceStore["listFiltered"]>[0],
+  ): { counts: WorkflowInstanceCounts; instances: WorkflowInstanceWithInspection[] } {
+    return {
+      counts: this.instanceStore.countByStatus(filters),
+      instances: this.withInspection(this.instanceStore.listFiltered({ ...filters, unfinishedOnly: true })),
+    };
+  }
+
+  private withInspection(rows: WorkflowInstance[]): WorkflowInstanceWithInspection[] {
     return rows.map((row) => {
       const inspected = this.inspect(row.instanceId);
       return {

@@ -1,3 +1,4 @@
+import { contextSampleOwnership } from "./context-sample-ownership.js";
 import type Database from "better-sqlite3";
 import { createHash } from "node:crypto";
 import { parseDocument, stringify } from "yaml";
@@ -6,6 +7,7 @@ import { readCompactionCondition, type CompactionCondition } from "./compaction-
 import { resolveExternalCliNode, resolveGuardTarget } from "./seat-delivery-guard.js";
 import { LAST_DATE_MS } from "./watchdog-due.js";
 import { RIG_DOWN_STOP_REASON } from "./declared-watchdogs.js";
+import { retargetedJobSpec, sameValue } from "./yaml-spec-edit.js";
 
 /**
  * Watchdog jobs repository (PL-004 Phase C; extended in Phase D).
@@ -243,7 +245,9 @@ function detectWatchdogColumn(db: Database.Database, columnName: string): boolea
   }
 }
 
-function scheduleWithoutRecipient(specYaml: string): string | null {
+/** A spec's parsed values apart from its recipient, compared with sameValue: key order alone doesn't make two equal
+ *  schedules differ, and nothing is written back. */
+function scheduleWithoutRecipient(specYaml: string): Record<string, unknown> | null {
   try {
     const document = parseDocument(specYaml);
     if (document.errors.length || !document.contents) return null;
@@ -256,7 +260,7 @@ function scheduleWithoutRecipient(specYaml: string): string | null {
       delete otherTargetFacts.session;
       value.target = Object.keys(otherTargetFacts).length > 0 ? otherTargetFacts : null;
     } else return null;
-    return JSON.stringify(value);
+    return value;
   } catch {
     return null;
   }
@@ -267,7 +271,8 @@ function scheduleWithoutRecipient(specYaml: string): string | null {
 export function sameSpecApartFromRecipient(left: string | undefined, right: string | undefined): boolean {
   if (left === undefined || right === undefined) return false;
   const schedule = scheduleWithoutRecipient(left);
-  return schedule !== null && schedule === scheduleWithoutRecipient(right);
+  const other = scheduleWithoutRecipient(right);
+  return schedule !== null && other !== null && sameValue(schedule, other);
 }
 
 export class WatchdogJobsRepository {
@@ -354,8 +359,7 @@ export class WatchdogJobsRepository {
 
   /**
    * Issue #1180 — the latest context-usage sample recorded for a seat under its
-   * CURRENT occupant generation (sampled after the live tenure's boot, mirroring
-   * the GHOST-STAGE generation guard in ContextUsageStore). Null = no usable
+   * CURRENT occupant, using the same writer identity as ContextUsageStore. Null = no usable
    * sample; the caller decides between skip and terminal.
    */
   findContextUsageForSession(
@@ -371,9 +375,7 @@ export class WatchdogJobsRepository {
     if (!occupantGeneration) return null;
     const row = this.db
       .prepare(
-        `SELECT usage.used_percentage, usage.context_window_size,
-                usage.total_input_tokens, usage.total_output_tokens,
-                usage.sampled_at
+        `SELECT usage.*
            FROM sessions AS session
            JOIN occupant_tenures AS tenure
              ON tenure.node_id = session.node_id
@@ -385,18 +387,22 @@ export class WatchdogJobsRepository {
             AND usage.availability = 'known'
             AND COALESCE(usage.source, '') != 'runner_reported'
             AND usage.sampled_at IS NOT NULL
-            AND julianday(usage.sampled_at) >= julianday(tenure.boot_at)
           ORDER BY session.id DESC
           LIMIT 1`,
       )
       .get(occupantGeneration, targetSession, targetSession) as {
+      node_id: string;
+      session_id: string | null;
+      session_name: string | null;
+      occupant_generation?: string | null;
       used_percentage: number | null;
       context_window_size: number | null;
       total_input_tokens: number | null;
       total_output_tokens: number | null;
       sampled_at: string | null;
     } | undefined;
-    if (!row) return null;
+    if (!row || contextSampleOwnership(this.db, row.node_id, { sessionId: row.session_id,
+      sessionName: row.session_name, occupantGeneration: row.occupant_generation }, occupantGeneration) !== "current") return null;
     const contextWindowSize = row.context_window_size ?? null;
     const usedPercentage = row.used_percentage ?? null;
     // Token estimate: seat-reported totals when present (Codex token_count),
@@ -576,7 +582,7 @@ export class WatchdogJobsRepository {
     if (!occupantGeneration) return null;
     const row = this.db
       .prepare(
-        `SELECT usage.transcript_path
+        `SELECT usage.node_id, usage.session_id, usage.session_name, usage.occupant_generation, usage.transcript_path
            FROM sessions AS session
            JOIN occupant_tenures AS tenure
              ON tenure.node_id = session.node_id
@@ -588,12 +594,14 @@ export class WatchdogJobsRepository {
             AND usage.transcript_path IS NOT NULL
             AND usage.transcript_path != ''
             AND usage.sampled_at IS NOT NULL
-            AND julianday(usage.sampled_at) >= julianday(tenure.boot_at)
           ORDER BY session.id DESC
           LIMIT 1`,
       )
-      .get(occupantGeneration, targetSession, targetSession) as { transcript_path: string } | undefined;
-    return row?.transcript_path ?? null;
+      .get(occupantGeneration, targetSession, targetSession) as { node_id: string; session_id: string | null;
+        session_name: string | null; occupant_generation: string | null; transcript_path: string } | undefined;
+    if (!row || contextSampleOwnership(this.db, row.node_id, { sessionId: row.session_id,
+      sessionName: row.session_name, occupantGeneration: row.occupant_generation }, occupantGeneration) !== "current") return null;
+    return row.transcript_path;
   }
 
   recordWatchedFileBinding(jobId: string, watchedFilePath: string, occupantGeneration: string): void {
@@ -869,11 +877,9 @@ export class WatchdogJobsRepository {
     return rows.map(rowToJob);
   }
 
-  /** One page of jobs, filtered in SQL by state and target, in a stable order (registration time, then id). The answer and
-   *  its decoding are bounded by the page; the database still reads and sorts every job the filter selects, since no index
-   *  covers that order. `after` continues after that job. `nextAfter` is the page's last id when more jobs match, and null
-   *  when this page completes the selection. */
-  listPage(opts: { states?: readonly WatchdogJobState[]; target?: string; limit?: number; after?: string }): { jobs: WatchdogJob[]; nextAfter: string | null } {
+  /** Filters by state, target and policy in SQL and orders by registration time, then job id.
+   * `after` continues after that job; `nextAfter` is the last returned id if more jobs match, otherwise null. */
+  listPage(opts: { states?: readonly WatchdogJobState[]; target?: string; policy?: string; limit?: number; after?: string }): { jobs: WatchdogJob[]; nextAfter: string | null } {
     const where: string[] = [];
     const args: unknown[] = [];
     if (opts.states && opts.states.length > 0) {
@@ -883,6 +889,10 @@ export class WatchdogJobsRepository {
     if (opts.target !== undefined) {
       where.push("target_session = ?");
       args.push(opts.target);
+    }
+    if (opts.policy !== undefined) {
+      where.push("policy = ?");
+      args.push(opts.policy);
     }
     if (opts.after !== undefined) {
       const cursor = this.db.prepare(`SELECT registered_at FROM watchdog_jobs WHERE job_id = ?`).get(opts.after) as { registered_at: string } | undefined;
@@ -924,23 +934,27 @@ export class WatchdogJobsRepository {
       "SELECT spec_yaml, interval_seconds FROM watchdog_jobs WHERE job_id = ? AND state = 'active' AND target_session = ?",
     ).get(input.jobId, input.expectedTargetSession) as { spec_yaml: string; interval_seconds: number } | undefined;
     if (!row || createHash("sha256").update(row.spec_yaml).digest("hex") !== input.expectedSpecHash) return false;
-    let specYaml: string;
-    try {
-      const document = parseDocument(row.spec_yaml);
-      if (document.errors.length || !document.contents) return false;
-      // Resolve aliases to independent values before changing the recipient: a target scalar/map may also
-      // be aliased by an artifact-pool path, which must keep its original value.
-      const value = document.toJSON() as Record<string, unknown> | null;
-      if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-      const target = value.target;
-      if (typeof target === "string") value.target = input.destinationSession;
-      else if (target === undefined || target === null) value.target = { session: input.destinationSession };
-      else if (typeof target === "object" && !Array.isArray(target)) {
-        value.target = { ...(target as Record<string, unknown>), session: input.destinationSession };
-      } else return false;
-      specYaml = stringify(value);
-    } catch {
-      return false;
+    // The recipient is edited in the stored YAML, so its comments and formatting stay. A spec that edit can't change
+    // without changing another value (retargetedJobSpec) is written from its resolved values, as before.
+    let specYaml = retargetedJobSpec(row.spec_yaml, input.destinationSession);
+    if (specYaml === null) {
+      try {
+        const document = parseDocument(row.spec_yaml);
+        if (document.errors.length || !document.contents) return false;
+        // Resolve aliases to independent values before changing the recipient: a target scalar/map may also
+        // be aliased by an artifact-pool path, which must keep its original value.
+        const value = document.toJSON() as Record<string, unknown> | null;
+        if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+        const target = value.target;
+        if (typeof target === "string") value.target = input.destinationSession;
+        else if (target === undefined || target === null) value.target = { session: input.destinationSession };
+        else if (typeof target === "object" && !Array.isArray(target)) {
+          value.target = { ...(target as Record<string, unknown>), session: input.destinationSession };
+        } else return false;
+        specYaml = stringify(value);
+      } catch {
+        return false;
+      }
     }
     const result = this.db.prepare(
       `UPDATE watchdog_jobs
@@ -949,10 +963,8 @@ export class WatchdogJobsRepository {
     ).run(input.destinationSession, specYaml, input.jobId, input.expectedTargetSession, row.spec_yaml);
     if (result.changes !== 1) return false;
     const started = this.inFlight.get(input.jobId);
-    const beforeSchedule = scheduleWithoutRecipient(row.spec_yaml);
-    const movedSchedule = scheduleWithoutRecipient(specYaml);
     if (started?.specYaml === row.spec_yaml && started.intervalSeconds === row.interval_seconds
-      && beforeSchedule !== null && beforeSchedule === movedSchedule) {
+      && sameSpecApartFromRecipient(row.spec_yaml, specYaml)) {
       const replaced = [...(this.updatedFrom.get(input.jobId) ?? []), { specYaml: row.spec_yaml, intervalSeconds: row.interval_seconds }];
       this.updatedFrom.set(input.jobId, replaced.slice(-8));
     }
@@ -962,7 +974,7 @@ export class WatchdogJobsRepository {
   /** Record the evaluation and attempted fire. A delivery's schedule snapshot
    * advances the due boundary only while the active schedule still matches. */
   recordEvaluation(jobId: string, evaluatedAt: string, fired: boolean,
-    schedule?: Pick<WatchdogJob, "specYaml" | "intervalSeconds" | "lastEvaluationAt">): void {
+    schedule?: Pick<WatchdogJob, "specYaml" | "intervalSeconds" | "lastEvaluationAt">, scheduleAnchor?: string): void {
     if (fired) {
       if (schedule) {
         // A delivery may yield while its owner reschedules the next wake. The
@@ -971,8 +983,10 @@ export class WatchdogJobsRepository {
         const current = this.getById(jobId);
         const unchanged = current?.state === "active" && current.lastEvaluationAt === schedule.lastEvaluationAt
           && this.scheduleUnchanged(current, schedule);
+        // An occurrence that finished late counts from its own due time, so the next one keeps the schedule.
+        const evaluation = scheduleAnchor && Date.parse(scheduleAnchor) < Date.parse(evaluatedAt) ? scheduleAnchor : evaluatedAt;
         this.db.prepare(`UPDATE watchdog_jobs SET last_fire_at = ?${unchanged ? ", last_evaluation_at = ?" : ""} WHERE job_id = ?`)
-          .run(...(unchanged ? [evaluatedAt, evaluatedAt, jobId] : [evaluatedAt, jobId]));
+          .run(...(unchanged ? [evaluatedAt, evaluation, jobId] : [evaluatedAt, jobId]));
         return;
       }
       this.db

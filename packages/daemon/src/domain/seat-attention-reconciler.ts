@@ -1,3 +1,5 @@
+import { shellQuote } from "../adapters/shell-quote.js";
+import { readPendingStartupContext } from "./startup-orchestrator.js";
 // OPR.0.3.4.10 — seat attention reconciler: evidence-gated clear of stuck
 // startup_status=attention_required. Managed writer + append-only audit.
 
@@ -9,7 +11,7 @@ import type { AgentActivity, SeatIdentityVerdict } from "./types.js";
 import type { TmuxAdapter } from "../adapters/tmux.js";
 import { classifyPaneRuntimeMatch, tmuxUnavailableIdentity } from "./seat-identity-reconciler.js";
 import { SeatIdentityStore } from "./seat-identity-store.js";
-import { nativeProcessIdentityChanged, nativeProcessContradicts, explainNativeRejection, subtreeNamesClaudeExecutable, observeClaudeDelivery, observeClaudePaneProcess, observeClaudePaneRuntime, observeCodexPaneProcess, verifyClaudePaneProcess, verifyClaudePaneRuntime, verifyCodexPaneProcess, verifyPaneIdleShell, type NativeProcessRow, type NativeProcessLister, type ClaudeResumeRotation, findExactNativeResumeProcess, listNativeProcesses, listNativeProcessesOrThrow } from "./native-process-lineage.js";
+import { mergeNativeProcessEvidence, nativeProcessEvidence, nativeProcessIdentityChanged, nativeProcessContradicts, explainNativeRejection, subtreeNamesClaudeExecutable, observeClaudeDelivery, observeClaudePaneProcess, observeClaudePaneRuntime, observeCodexPaneProcess, verifyClaudePaneProcess, verifyClaudePaneRuntime, verifyCodexPaneProcess, verifyPaneIdleShell, type NativeProcessRow, type NativeProcessLister, type ClaudeResumeRotation, findExactNativeResumeProcess, listNativeProcesses, listNativeProcessesOrThrow } from "./native-process-lineage.js";
 import { isShellForeground } from "./shell-classifier.js";
 import { communityHarnessOf } from "./built-in-runtimes.js";
 import { sessionCommunityHarnessSelect } from "./session-registry.js";
@@ -94,7 +96,7 @@ async function describeLineageFailure(input: {
     // looks like an empty table (and a missing pane pid like no process), so neither may be reported as an absence.
     const pid = await input.tmux.getPanePid(input.target);
     const executable = input.launchedExecutable;
-    const nativeOptions = { selectedExecutable: executable?.path, scriptLaunch: executable?.isScript };
+    const nativeOptions = { selectedExecutable: executable?.path, scriptLaunch: executable?.isScript, selectedScript: executable?.script };
     const rows = pid ? await Promise.resolve((input.listProcesses ?? (() => listNativeProcesses({
       frozenExecutable: executable?.path, claudeLaunchPaths: executable?.isScript === true })))()).catch((): NativeProcessRow[] => []) : [];
     if (!pid || !rows.some((row) => row.pid === pid)) return "The pane's process could not be found in the process listing (the listing may have failed), so the runtime could not be verified";
@@ -259,7 +261,13 @@ export async function rebindAndVerifyPaneIdentity(input: {
   const claudeVersionLabel = input.runtime === "claude-code"
     && input.requireExactResumeLineage !== true
     && /^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(normalizedCommand);
-  const claudeProcessProof = claudeWrapper || claudeVersionLabel;
+  // A Node-run Claude (Windows npm's cli.js) labels its pane `node`. When this launch selected that Node and script, the
+  // same exact process verification applies: it accepts only Node running that script, never Node alone.
+  const claudeNodeScript = input.runtime === "claude-code"
+    && input.requireExactResumeLineage !== true
+    && !!input.launchedExecutable?.script
+    && /^node(?:\.exe)?$/.test(normalizedCommand);
+  const claudeProcessProof = claudeWrapper || claudeVersionLabel || claudeNodeScript;
   let processReadFailure: string | undefined;
   const processSamples: NativeProcessRow[][] = [];
   let nativeIdentityChanged = false;
@@ -275,7 +283,7 @@ export async function rebindAndVerifyPaneIdentity(input: {
     if (!second && processSamples.length >= 2 && observedNativePanePid !== null
       && nativeProcessIdentityChanged(first, processSamples[processSamples.length - 1]!, observedNativePanePid,
         input.runtime === "codex" ? "codex" : "claude-code", input.launchedExecutable?.path, input.launchedExecutable?.isScript)) nativeIdentityChanged = true;
-    return second?.fingerprint === first.fingerprint ? second : null;
+    return second && mergeNativeProcessEvidence(nativeProcessEvidence(first), nativeProcessEvidence(second)) ? second : null;
   };
   const listProcesses = async () => {
     try {
@@ -347,8 +355,10 @@ export async function rebindAndVerifyPaneIdentity(input: {
     // A known token always requires exact proof. Only non-strict, tokenless
     // wrappers and version labels may use runtime occupancy; this never proves resume continuity.
     runtimeMatch = "match";
-    const observation = { target: pane.id, tmux: observationTmux, listProcesses,
-      selectedExecutable: input.launchedExecutable?.path, scriptLaunch: input.launchedExecutable?.isScript };
+    // A Windows pane's proof also reads the pane's foreground name (observeNativePaneProcess); without it, none passes.
+    const observation = { target: pane.id, tmux: { ...observationTmux, getPaneCommand: (target: string) => input.tmux.getPaneCommand(target) },
+      listProcesses, selectedExecutable: input.launchedExecutable?.path, scriptLaunch: input.launchedExecutable?.isScript,
+      selectedScript: input.launchedExecutable?.script };
     const native = expectedResumeToken !== null
       ? await verifyObservedNative(() => observeClaudePaneProcess({ ...observation, expectedToken: expectedResumeToken,
         rotation: input.requireExactResumeLineage ? input.resumeRotation ?? null : storedRotation(input.db, input.nodeId, expectedResumeToken) }))
@@ -604,7 +614,16 @@ export class SeatAttentionReconciler {
     return restored?.ok === true;
   }
 
-  async clearAttention(
+  async clearAttention(sessionName: string, opts?: { reason?: string }): Promise<ClearAttentionResult> {
+    const result = await this.clearAttentionUnchecked(sessionName, opts);
+    const session = result.ok ? this.findLatestSessionByName(sessionName) : null;
+    if (session && readPendingStartupContext(this.deps.sessionRegistry.db, session.nodeId, session.id)) {
+      result.detail = `Automatic startup retry is stopped. Clearing attention sent no startup context. If you already supplied it by hand, no further action is needed; otherwise inspect the terminal and run:\nrig seat continue ${shellQuote(sessionName)}`;
+    }
+    return result;
+  }
+
+  private async clearAttentionUnchecked(
     sessionName: string,
     opts?: { reason?: string },
   ): Promise<ClearAttentionResult> {

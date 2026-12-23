@@ -1,3 +1,4 @@
+import { NativePermissionSupportUnavailable } from "../src/domain/native-permission-selection.js";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -6,7 +7,7 @@ import nodePath from "node:path";
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { ClaudeCodeAdapter, type ClaudeAdapterFsOps } from "../src/adapters/claude-code-adapter.js";
 import { claudeManagedSettingsPath } from "../src/domain/claude-core-plugin-env.js";
-import { WRAPPED_CLAUDE_LOOKUP_REFUSAL } from "../src/domain/seat-launch-environment.js";
+import { SeatLaunchEnvironment, WRAPPED_CLAUDE_LOOKUP_REFUSAL } from "../src/domain/seat-launch-environment.js";
 import type { NodeBinding, ResolvedStartupFile } from "../src/domain/runtime-adapter.js";
 import { isAttentionRequiredReadinessCode } from "../src/domain/runtime-adapter.js";
 import type { ProjectionPlan, ProjectionEntry } from "../src/domain/projection-planner.js";
@@ -17,6 +18,7 @@ import { claudeCommandSessionToken } from "../src/domain/native-process-lineage.
 import { ObservationPass } from "../src/domain/process-observation-pass.js";
 import { CLAUDE_PROCESS_ONLY_RESUME, claudeResumeSignInMessage } from "../src/domain/native-resume-probe.js";
 import { transportClaudeSettings } from "../src/adapters/claude-settings-transport.js";
+import type { ClaudeLaunchRecord } from "../src/domain/claude-launch-record.js";
 
 const probeEvidence = expect.objectContaining({
   status: expect.any(String), code: expect.any(String),
@@ -91,6 +93,143 @@ it.each(["fresh", "resume", "fork"] as const)("delivers oversized composed Claud
     expect(fs.statSync(file!).mode & 0o777).toBe(0o600);
     expect(command).not.toContain(deny[0]);
   } finally { fs.rmSync(stateDir, { recursive: true, force: true }); }
+});
+
+// A classic launch that types `claude` names the file its pane shell writes the lookup to, on every route, so startup
+// records the start path the shell found (an alias or function included) rather than reconstructing it.
+it.each(["fresh", "resume", "fork"] as const)("a classic %s launch returns its lookup file", async kind => {
+  const stateDir = fs.mkdtempSync(nodePath.join(os.tmpdir(), "claude-lookup-"));
+  try {
+    const adapter = new ClaudeCodeAdapter({ tmux: mockTmux(), fsOps: mockFs(), stateDir, sleep: async () => {} });
+    const result = await adapter.launchHarness(makeBinding(), { name: "seat", ...(kind === "resume" ? { resumeToken: "previous" } : {}),
+      ...(kind === "fork" ? { forkSource: { kind: "native_id" as const, value: "parent" } } : {}) });
+    expect(result).toMatchObject({ ok: true, classicLookupFile: expect.stringContaining(nodePath.join(stateDir, "run", "claude-lookup", "n1-")) });
+  } finally { fs.rmSync(stateDir, { recursive: true, force: true }); }
+});
+
+describe("automatic new-team Auto availability", () => {
+  const fallback = { kernelAuthority: false, teamPermissionDefault: true };
+  it.each(["missing", "context", "capability"] as const)("reports %s support and sends the prior launch arguments", async kind => {
+    const tmux = mockTmux();
+    const prepare = vi.fn(async () => { throw new NativePermissionSupportUnavailable(kind + " unavailable"); });
+    const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {},
+      ...(kind === "missing" ? {} : { claudeManagedLaunch: { prepare } as never }) });
+    const result = await adapter.launchHarness({ ...makeBinding(), permissionMode: "auto", automaticPermissionFallback: fallback }, { name: "seat" });
+    expect(result).toMatchObject({ ok: true });
+    expect(result.warnings?.join(" ")).toMatch(/Native Auto default unavailable/);
+    const command = vi.mocked(tmux.sendText).mock.calls[0]![1];
+    expect(command).toContain("--permission-mode acceptEdits");
+    expect(command).not.toContain("--permission-mode auto");
+  });
+  it.each(["manual", "auto"])("keeps an explicit %s choice when support is unavailable", async mode => {
+    const tmux = mockTmux();
+    const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs() });
+    expect(await adapter.launchHarness({ ...makeBinding(), permissionMode: mode }, { name: "seat" })).toMatchObject({ ok: false });
+    expect(tmux.sendText).not.toHaveBeenCalled();
+  });
+  it("does not treat a conflicting target as unavailable support", async () => {
+    const tmux = mockTmux();
+    const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), claudeManagedLaunch: {
+      prepare: async () => { throw new Error("Claude managed launch target disagrees with the current binding"); },
+    } as never });
+    expect(await adapter.launchHarness({ ...makeBinding(), permissionMode: "auto", automaticPermissionFallback: fallback }, { name: "seat" }))
+      .toMatchObject({ ok: false, error: expect.stringContaining("disagrees") });
+    expect(tmux.sendText).not.toHaveBeenCalled();
+  });
+  it("still sends native Auto when the managed launch is available", async () => {
+    const tmux = mockTmux(); tmux.sendShellCommand = vi.fn(async () => ({ ok: true as const }));
+    const command = vi.fn((_args: string[]) => "managed-launch");
+    const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), claudeManagedLaunch: {
+      prepare: async () => ({ command, warnings: [], assertCurrent: () => {} }),
+    } as never });
+    const result = await adapter.launchHarness({ ...makeBinding(), permissionMode: "auto", automaticPermissionFallback: fallback }, { name: "seat" });
+    expect(result).toMatchObject({ ok: true });
+    expect(command.mock.calls[0]![0]).toEqual(expect.arrayContaining(["--permission-mode", "auto"]));
+    expect(result.warnings?.join(" ") ?? "").not.toContain("Auto default unavailable");
+  });
+  it("does not put a POSIX folder guard around a Windows restart fallback", async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+    try {
+      const command = vi.fn(async () => "WINDOWS_RENDERED_LAUNCH");
+      const adapter = new ClaudeCodeAdapter({ tmux: mockTmux(), fsOps: mockFs(),
+        seatLaunchEnvironment: { command } as unknown as SeatLaunchEnvironment });
+      const result = await adapter.buildRestartCommand({ ...makeBinding("C:\\work"), permissionMode: "auto", automaticPermissionFallback: fallback },
+        { resumeToken: "11111111-2222-4333-8444-555555555555", executable: "claude", args: [], configDir: null });
+      expect(result).toMatchObject({ ok: true, command: "WINDOWS_RENDERED_LAUNCH", posix: false });
+      expect(command).toHaveBeenCalledTimes(1);
+    } finally { Object.defineProperty(process, "platform", platform); }
+  });
+  it.each([true, false].flatMap(hasCwd => ["plain", "token", "account", "account-token-wrapper", "fish", "no-envelope"].map(prefix => ({ hasCwd, prefix }))))(
+    "rebuilds a restart with the prior mode, restore reads and cwd ($hasCwd, $prefix)", async ({ hasCwd, prefix }) => {
+    const tmux = mockTmux();
+    const stateDir = fs.mkdtempSync(nodePath.join(os.tmpdir(), "restart-fallback-"));
+    try {
+      const cwd = nodePath.join(stateDir, "project's folder"); fs.mkdirSync(cwd);
+      const account = prefix.startsWith("account"), tokenStep = prefix.includes("token"), wrapped = prefix.includes("wrapper");
+      const identity = { OPENRIG_NODE_ID: "n1", OPENRIG_SESSION_NAME: "r01-impl", OPENRIG_RUNTIME: "claude-code", OPENRIG_OCCUPANT_GENERATION: "old-generation" };
+      tmux.getSessionEnv = vi.fn(async (_session, key) => identity[key as keyof typeof identity] ?? null);
+      tmux.getPaneCommand = vi.fn(async () => prefix === "fish" ? "fish" : "sh");
+      const rig = nodePath.join(stateDir, "rig"); fs.writeFileSync(rig, "#!/bin/sh\nprintf paired-rig\n", { mode: 0o700 });
+      const wrapper = nodePath.join(stateDir, "wrapper");
+      fs.writeFileSync(wrapper, '#!/bin/sh\nexport WRAPPER_CWD="$PWD"\nexec "$@"\n', { mode: 0o700 });
+      const launch = new SeatLaunchEnvironment(tmux, { OPENRIG_HOME: stateDir, OPENRIG_URL: "http://127.0.0.1:1", PATH: process.env.PATH }, stateDir, rig,
+        undefined, () => account ? nodePath.join(stateDir, "account") : undefined);
+      const managed = { prepare: async () => { throw new NativePermissionSupportUnavailable("fixture support unavailable"); },
+        seatTokenLaunch: () => tokenStep ? { step: 'export TOKEN_STEP_CWD="$PWD"', warnings: [], ref: { kind: "api-key" } } : null };
+      const executable = nodePath.join(stateDir, "claude");
+      fs.writeFileSync(executable, `#!${process.execPath}\nconsole.log(JSON.stringify({cwd:process.cwd(),args:process.argv.slice(2),packetRoot:process.env.OPENRIG_COMPACTION_PACKET_ROOT,node:process.env.OPENRIG_NODE_ID,session:process.env.OPENRIG_SESSION_NAME,runtime:process.env.OPENRIG_RUNTIME,generation:process.env.OPENRIG_OCCUPANT_GENERATION,path:process.env.PATH,config:process.env.CLAUDE_CONFIG_DIR,resume:process.env.OPENRIG_RESUME_LAUNCH,tokenCwd:process.env.TOKEN_STEP_CWD,wrapperCwd:process.env.WRAPPER_CWD,providerPresent:!!process.env.ANTHROPIC_API_KEY}));\n`, { mode: 0o700 });
+      const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), stateDir, restoreReadPolicy: () => ({ workspaceRoot: "/team" }),
+        ...(prefix === "no-envelope" ? {} : { seatLaunchEnvironment: launch, claudeManagedLaunch: managed as never }) });
+      const token = "11111111-1111-4111-8111-111111111111";
+      const result = await adapter.buildRestartCommand({ ...makeBinding(hasCwd ? cwd : ""), launchGeneration: "current-generation", ...(wrapped ? { launchWrapper: [wrapper] } : {}), permissionMode: "auto", automaticPermissionFallback: fallback }, {
+        resumeToken: token, executable, configDir: prefix === "no-envelope" ? null : nodePath.join(stateDir, "running config"),
+        args: ["--permission-mode", "auto", "--model", "sonnet", "--settings", JSON.stringify({ custom: "kept", permissions: { allow: ["Read(/old-restore)"] } })],
+      });
+      expect(result.ok).toBe(true); if (!result.ok) return;
+      expect(result.command).toContain("'--permission-mode' 'acceptEdits'");
+      expect(result.command).not.toContain("'auto'");
+      expect(result.command).toContain("'--model' 'sonnet'");
+      // Execute the exact built command from a different directory; the stand-in only reports its own argv/env/cwd.
+      const inherited = { PATH: "/usr/bin:/bin", OPENRIG_NODE_ID: "inherited-node", OPENRIG_SESSION_NAME: "inherited-session", OPENRIG_RUNTIME: "inherited-runtime", OPENRIG_OCCUPANT_GENERATION: "inherited-generation", ANTHROPIC_API_KEY: "fixture-only" };
+      // Exercise fish itself when installed, as well as its command-composer branch on every platform.
+      const shell = prefix === "fish" && fs.existsSync("/usr/bin/fish") ? "/usr/bin/fish" : "/bin/sh";
+      const shellArgs = shell.endsWith("/fish") ? ["--no-config", "-c"] : ["-c"];
+      const sent = JSON.parse(execFileSync(shell, [...shellArgs, result.command], { cwd: stateDir, env: inherited, encoding: "utf8" }));
+      expect(sent.cwd).toBe(hasCwd ? cwd : stateDir);
+      if (prefix !== "no-envelope") {
+        expect(sent).toMatchObject({ node: "n1", session: "r01-impl", runtime: "claude-code", generation: "current-generation", config: nodePath.join(stateDir, "running config") });
+        const [owned, ...rest] = sent.path.split(":");
+        expect(rest.join(":")).toBe(inherited.PATH);
+        expect(fs.realpathSync(nodePath.join(owned, "rig"))).toBe(fs.realpathSync(rig));
+        expect(sent.providerPresent).toBe(!account);
+      }
+      expect(sent.resume).toBe(token);
+      expect(sent.tokenCwd).toBe(tokenStep ? sent.cwd : undefined);
+      expect(sent.wrapperCwd).toBe(wrapped ? sent.cwd : undefined);
+      expect(result.posix).toBe(hasCwd || tokenStep);
+      tmux.sendShellCommand = vi.fn(async () => ({ ok: true as const }));
+      vi.spyOn(adapter, "verifyRestartInPane").mockResolvedValue({ ok: true });
+      await adapter.sendRestartCommand(makeBinding(hasCwd ? cwd : ""), result, { resumeToken: token, executable });
+      expect(tmux.sendShellCommand).toHaveBeenCalledWith("r01-impl", result.command, undefined,
+        { sourceInPane: true, ...(hasCwd || tokenStep ? { posix: true } : {}) });
+      // The cwd guard must also stop every setup statement when the folder is gone.
+      if (hasCwd) {
+        fs.rmdirSync(cwd);
+        expect(() => execFileSync(shell, [...shellArgs, result.command], { cwd: stateDir, env: inherited, stdio: "pipe" })).toThrow();
+      }
+      expect(sent.args[sent.args.indexOf("--permission-mode") + 1]).toBe("acceptEdits");
+      expect(sent.args[sent.args.indexOf("--model") + 1]).toBe("sonnet");
+      expect(sent.args.slice(-2)).toEqual(["--resume", token]);
+      const settings = JSON.parse(sent.args[sent.args.indexOf("--settings") + 1]);
+      expect(settings.custom).toBe("kept");
+      expect(sent.packetRoot).toEqual(expect.any(String));
+      expect(settings.permissions.allow).toContain(`Read(/${sent.packetRoot}/${token}-*/restore-instructions.md)`);
+      expect(settings.permissions.allow).toContain(`Read(/${stateDir}/compaction/restore-pending/r01-impl.json)`);
+      expect(result.warnings.join(" ")).toContain("Native Auto default unavailable");
+      expect(result).toMatchObject({ appliedLaunch: { value: "acceptEdits", state: "observed", claudeAutoMode: null } });
+    } finally { fs.rmSync(stateDir, { recursive: true, force: true }); }
+  });
 });
 
 it("checks the captured settings actually sent on a provider continuation", async () => {
@@ -178,6 +317,44 @@ it.each([
   const ready = await adapter.checkReady(binding);
   if (own) expect(ready).toMatchObject({ ready: true });
   else expect(ready).toMatchObject({ ready: false, code: "awaiting_runtime" });
+});
+
+// A Windows npm Claude runs as Node with the package's cli.js. A managed in-place launch that selected that pair (a reused
+// start path) is ready only once its current-launch proof finds Node running that script, on a fork as on a fresh launch,
+// and its result names both, so the launch's record can observe it and name Claude's file.
+it.each(["fresh", "fork"] as const)("a managed in-place %s launch of a Windows npm Claude is proved as Node running its cli.js", async kind => {
+  const node = "C:\\Program Files\\nodejs\\node.exe";
+  const cli = "C:\\Users\\person\\AppData\\Roaming\\npm\\node_modules\\@anthropic-ai\\claude-code\\cli.js";
+  const token = "11111111-2222-4333-8444-555555555555";
+  const pane = { pid: 100, ppid: 1, platform: "win32" as const, executableName: "pwsh.exe", executablePath: "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
+    command: "pwsh.exe", startedAt: "2026-01-01T00:00:00.000Z" };
+  const claude = (script: string) => ({ pid: 200, ppid: 100, platform: "win32" as const, executableName: "node.exe", executablePath: node,
+    command: `"${node}" "${script}" --permission-mode acceptEdits${kind === "fork" ? " --resume parent --fork-session" : ""} --session-id ${token} --name seat`,
+    startedAt: "2026-01-01T00:00:01.000Z" });
+  let rows = [pane, claude(cli)];
+  const tmux = { ...mockTmux(), sendShellCommand: vi.fn(async () => ({ ok: true as const })) } as unknown as TmuxAdapter;
+  tmux.getPaneCommand = vi.fn(async () => "node");
+  // The pane's history, and the in-place launch's own current frame, which in-place readiness reads.
+  tmux.capturePaneContent = vi.fn(async () => "Claude Code v2.1.330\n─────────\n❯ predecessor finished turn\n─────────\n  ⏵⏵ accept edits on (shift+tab to cycle)");
+  (tmux as unknown as { capturePaneScreen: () => Promise<string> }).capturePaneScreen =
+    vi.fn(async () => "Restored conversation\n─────────\n❯ \n─────────\n  ⏵⏵ accept edits on");
+  tmux.listPanes = vi.fn(async () => [{ id: "%1" }]) as unknown as TmuxAdapter["listPanes"];
+  tmux.getPanePid = vi.fn(async () => 100);
+  const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {}, listProcesses: async () => rows as never, sessionIdFactory: () => token,
+    claudeManagedLaunch: { prepare: async () => ({ command: () => "claude", assertCurrent: () => {}, configDir: "/fixture",
+      executable: node, executableIsScript: false, selectedScript: cli }) } as never });
+  const binding = { ...makeBinding(), tmuxPane: "%1", permissionMode: "acceptEdits" };
+  const launch = { name: "seat", inPlace: true, ...(kind === "fork" ? { forkSource: { kind: "native_id" as const, value: "parent" } } : {}) };
+  const result = await adapter.launchHarness(binding, launch);
+  expect(result).toMatchObject({ ok: true, resumeToken: token });
+  const ready = await adapter.checkReady(binding);
+  expect(ready, JSON.stringify(ready)).toMatchObject({ ready: true });
+  expect(result).toMatchObject({ launchedExecutable: { path: node, isScript: false, script: cli } });
+  // Node running another script, with the same conversation, isn't this launch's Claude.
+  rows = [pane, claude("C:\\work\\tools\\helper.js")];
+  await adapter.launchHarness(binding, launch);
+  const other = await adapter.checkReady(binding);
+  expect(other, JSON.stringify(other)).toMatchObject({ ready: false });
 });
 
 it("reduces enumerations for a sequential poll of Claude idle shells", async () => {
@@ -270,6 +447,119 @@ it.each([
   const block = choice && !("unreadable" in choice) ? choice : undefined;
   expect(JSON.parse(sent[sent.indexOf("--settings") + 1]!)).toEqual({ permissions: running.permissions, ...(block ? { autoMode: block } : {}) });
   expect(result).toMatchObject({ ok: true, appliedLaunch: { claudeAutoMode: block ?? null } });
+});
+
+// #4488: a launch that names no executable (a move back, a mode change, a fresh relaunch) starts through the seat's
+// most recent recorded start path, on either route; with no usable record, each route keeps its own lookup.
+describe("a launch that names no executable reuses the seat's recorded start path", () => {
+  const record = (launcher: string | null, extra: Partial<ClaudeLaunchRecord> = {}): ClaudeLaunchRecord =>
+    ({ pid: 1, startedAt: "Sat Jan  1 12:00:00 2000", launcher, launcherHow: "the pane shell's `claude`", executable: launcher, version: "2.1.1", by: "startup", ...extra });
+  function launcherFile(name = "claude"): { launcher: string; done: () => void } {
+    const dir = fs.mkdtempSync(nodePath.join(os.tmpdir(), "claude-start-path-"));
+    const launcher = nodePath.join(dir, name);
+    fs.mkdirSync(nodePath.dirname(launcher), { recursive: true });
+    fs.writeFileSync(launcher, "#!/bin/sh\nexec true\n", { mode: 0o755 });
+    return { launcher, done: () => fs.rmSync(dir, { recursive: true, force: true }) };
+  }
+
+  it("classic: runs the recorded launcher and records it as the start path again", async () => {
+    const { launcher, done } = launcherFile();
+    try {
+      const tmux = mockTmux();
+      const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {}, seatStartPath: () => record(launcher) });
+      const result = await adapter.launchHarness(makeBinding(), { name: "seat", resumeToken: "same" });
+      // The launcher is resolved at this launch (an update repoints it), and the record names both.
+      const selected = fs.realpathSync(launcher);
+      expect(result, JSON.stringify(result)).toMatchObject({ ok: true,
+        launchedExecutable: { path: selected, isScript: true, launcher, launcherHow: "the seat's recorded start path, reused" } });
+      expect(vi.mocked(tmux.sendText).mock.calls[0]![1]).toContain(`exec '${selected}'`);
+    } finally { done(); }
+  });
+
+  it("a native installer's launcher repointed by an update: the next launch runs the new version through the same launcher", async () => {
+    const dir = fs.realpathSync(fs.mkdtempSync(nodePath.join(os.tmpdir(), "claude-start-path-")));
+    try {
+      const versions = nodePath.join(dir, "share", "claude", "versions"), launcher = nodePath.join(dir, "bin", "claude");
+      fs.mkdirSync(versions, { recursive: true }); fs.mkdirSync(nodePath.dirname(launcher));
+      for (const v of ["2.1.300", "2.1.301"]) fs.writeFileSync(nodePath.join(versions, v), "\x7fELF", { mode: 0o755 });
+      fs.symlinkSync(nodePath.join(versions, "2.1.300"), launcher);
+      const tmux = mockTmux();
+      const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {}, seatStartPath: () => record(launcher) });
+      const first = await adapter.launchHarness(makeBinding(), { name: "seat", resumeToken: "same" });
+      fs.rmSync(launcher); fs.symlinkSync(nodePath.join(versions, "2.1.301"), launcher);
+      const second = await adapter.launchHarness(makeBinding(), { name: "seat", resumeToken: "same" });
+      expect(first).toMatchObject({ launchedExecutable: { path: nodePath.join(versions, "2.1.300"), launcher } });
+      expect(second).toMatchObject({ launchedExecutable: { path: nodePath.join(versions, "2.1.301"), launcher } });
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("managed: hands the recorded launcher to the managed launch instead of OpenRig's PATH", async () => {
+    const { launcher, done } = launcherFile();
+    try {
+      const tmux = mockTmux();
+      tmux.sendShellCommand = vi.fn(async () => ({ ok: true as const }));
+      const prepare = vi.fn(async () => ({ command: vi.fn(() => "private-launch"), assertCurrent: () => {}, warnings: [] }));
+      const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {}, claudeManagedLaunch: { prepare } as never,
+        seatStartPath: () => record(launcher) });
+      await adapter.launchHarness({ ...makeBinding(), permissionMode: "auto" }, { name: "seat", resumeToken: "same" });
+      expect(prepare).toHaveBeenCalledWith(expect.objectContaining({ executable: fs.realpathSync(launcher) }), "auto");
+    } finally { done(); }
+  });
+
+  it.each([
+    ["a version file", "versions/2.1.300"],
+    ["a launcher that's gone", null],
+  ] as const)("%s isn't reused: the classic launch looks `claude` up in its shell", async (_label, name) => {
+    const made = name ? launcherFile(name) : null;
+    try {
+      const tmux = mockTmux();
+      const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {},
+        seatStartPath: () => record(made?.launcher ?? "/no/such/install/claude") });
+      const result = await adapter.launchHarness(makeBinding(), { name: "seat", resumeToken: "same" });
+      expect(result).toMatchObject({ ok: true });
+      expect(result.ok && result.launchedExecutable).toBeFalsy();
+      expect(vi.mocked(tmux.sendText).mock.calls[0]![1]).not.toContain("exec '");
+    } finally { made?.done(); }
+  });
+
+  it("an executable the launch names wins over the record", async () => {
+    const { launcher, done } = launcherFile();
+    try {
+      const tmux = mockTmux();
+      const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {}, seatStartPath: () => record(launcher) });
+      await adapter.launchHarness({ ...makeBinding(), claudeExecutable: "/native/claude" }, { name: "seat", resumeToken: "same" });
+      const command = vi.mocked(tmux.sendText).mock.calls[0]![1];
+      expect(command).toContain("'/native/claude'");
+      expect(command).not.toContain(launcher);
+    } finally { done(); }
+  });
+
+  it.each(["alias", "function"] as const)("a recorded shell %s: a managed launch says it ran OpenRig's `claude`; a classic one says nothing", async (kind) => {
+    const tmux = mockTmux();
+    tmux.sendShellCommand = vi.fn(async () => ({ ok: true as const }));
+    const prepare = vi.fn(async () => ({ command: vi.fn(() => "private-launch"), assertCurrent: () => {}, warnings: [] }));
+    const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {}, claudeManagedLaunch: { prepare } as never,
+      seatStartPath: () => record(null, { paneShell: kind }) });
+    const managed = await adapter.launchHarness({ ...makeBinding(), permissionMode: "auto" }, { name: "seat", resumeToken: "same" });
+    expect(prepare).toHaveBeenCalledWith(expect.not.objectContaining({ executable: expect.anything() }), "auto");
+    expect(managed.ok && managed.warnings?.join(" ")).toContain(`a shell ${kind} in its pane`);
+    const classic = await adapter.launchHarness(makeBinding(), { name: "seat", resumeToken: "same" });
+    expect(classic.ok && (classic.warnings ?? []).join(" ")).not.toContain("in its pane");
+  });
+
+  // When a new team's automatic Auto default isn't available, the launch falls back to a classic one, and the pane's shell
+  // runs its own alias or function: no warning says OpenRig's `claude` ran instead.
+  it.each(["alias", "function"] as const)("a recorded shell %s with an automatic Auto default that falls back to a classic launch: no PATH warning", async (kind) => {
+    const tmux = mockTmux();
+    const prepare = vi.fn(async () => { throw new NativePermissionSupportUnavailable("capability unavailable"); });
+    const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {}, claudeManagedLaunch: { prepare } as never,
+      seatStartPath: () => record(null, { paneShell: kind }) });
+    const result = await adapter.launchHarness({ ...makeBinding(), permissionMode: "auto",
+      automaticPermissionFallback: { kernelAuthority: false, teamPermissionDefault: true } }, { name: "seat", resumeToken: "same" });
+    expect(result).toMatchObject({ ok: true });
+    expect(result.warnings?.join(" ")).toMatch(/Native Auto default unavailable/);
+    expect(result.warnings?.join(" ")).not.toContain("in its pane");
+  });
 });
 
 // 51-07 A1 — a per-agent model declared in the spec must reach the claude launch command.

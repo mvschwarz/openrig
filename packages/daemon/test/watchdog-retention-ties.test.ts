@@ -47,8 +47,8 @@ describe("watchdog retention timestamp ties", () => {
     db.prepare("INSERT INTO sessions (id, node_id, session_name) VALUES ('session', 'node', 'worker@rig')").run();
     db.prepare(`INSERT INTO occupant_tenures (id, node_id, generation_ordinal, generation_uuid, kind, boot_at)
       VALUES ('tenure', 'node', 1, 'generation', 'initial', '2026-08-28T09:00:00.000Z')`).run();
-    db.prepare(`INSERT INTO context_usage (node_id, session_id, session_name, availability, transcript_path, sampled_at)
-      VALUES ('node', 'session', 'worker@rig', 'known', ?, '2026-08-28T09:00:01.000Z')`).run(transcript);
+    db.prepare(`INSERT INTO context_usage (node_id, session_id, session_name, availability, transcript_path, sampled_at, occupant_generation)
+      VALUES ('node', 'session', 'worker@rig', 'known', ?, '2026-08-28T09:00:01.000Z', 'generation')`).run(transcript);
     const job = jobs.register({ policy: "context-usage-threshold", targetSession: "worker@rig",
       registeredBySession: "daemon@kernel", intervalSeconds: 60, thresholdBytes: 8,
       watchedFilePath: null,

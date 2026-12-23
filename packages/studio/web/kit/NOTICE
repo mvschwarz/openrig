@@ -1,0 +1,36 @@
+OpenRig UI kit
+
+The icons in icons/ and their drawings in icons.mjs are from Lucide (https://lucide.dev), under the ISC License; the Lucide icons derived
+from the Feather project are under the MIT License. Both licences, with their copyright notices, are in icons/LICENSE, which travels with
+every copy of the kit.
+
+The marks in logos.mjs are their owners' trademarks, used only to name the products OpenRig works with; no endorsement is implied.
+Their sources and licences (each named again in logos.mjs, beside the marks):
+- LobeHub Icons (npm @lobehub/icons 6.20.0, tarball sha256 e48f99eb85ab466a487ce955f9134b90722f80b15eacbb19872e29f3045a5d48), whose
+  LICENSE file reads, verbatim:
+
+    MIT License
+
+    Copyright (c) 2023 LobeHub
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
+
+- Simple Icons (npm simple-icons 16.38.1): CC0 1.0 Universal (public domain dedication).
+- The Agent Client Protocol logomark: from the ACP brand page (agentclientprotocol.com/brand), which provides it for use.
+

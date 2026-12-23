@@ -3,6 +3,7 @@ import { Button } from "@/components/ui/button";
 import { useBundleInspect, type InspectResult } from "../hooks/useBundles.js";
 import { cn } from "@/lib/utils";
 import { WorkspacePage } from "./WorkspacePage.js";
+import { appPath } from "@/lib/app-path";
 
 export function BundleInspector() {
   const [bundlePath, setBundlePath] = useState("");
@@ -193,7 +194,7 @@ export function BundleInspector() {
           )}
 
           {/* Install button */}
-          <Button variant="tactical" data-testid="install-btn" onClick={() => window.location.href = `/bundles/install?bundlePath=${encodeURIComponent(bundlePath)}`}>
+          <Button variant="tactical" data-testid="install-btn" onClick={() => window.location.href = appPath(`/bundles/install?bundlePath=${encodeURIComponent(bundlePath)}`)}>
             INSTALL THIS BUNDLE
           </Button>
         </div>

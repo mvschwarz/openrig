@@ -75,6 +75,7 @@ import {
   VellumBgSmall,
   VellumBgAllover,
 } from "./components/lab/VellumBackgroundLab.js";
+import { APP_BASE } from "@/lib/app-path";
 
 // Root route — wraps everything in AppShell
 const rootRoute = createRootRoute({
@@ -596,7 +597,7 @@ export const routeTree = rootRoute.addChildren([
   steeringRedirectRoute,
 ]);
 
-export const router = createRouter({ routeTree });
+export const router = createRouter({ routeTree, basepath: APP_BASE || "/" });
 
 declare module "@tanstack/react-router" {
   interface Register {

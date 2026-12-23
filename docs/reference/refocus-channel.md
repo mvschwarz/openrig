@@ -206,8 +206,10 @@ With the switch on:
   as `--work-root` so it runs on its own; otherwise they are workspace.root's.
   The project-level chain appears only as labelled orientation.
 - A tag that does not resolve on this host is named, never replaced. A
-  retargeted handoff or a remote ancestor gives no assumed mission. A mission
-  named only in body text is not evidence.
+  retargeted handoff, a remote ancestor or a lineage id kept qualified by its
+  sender (`pushed:<host>:<id>`, `pulled:<entry>:<id>`) gives no assumed
+  mission, even when a local row has that id. A mission named only in body
+  text is not evidence.
 - A row that names a mission but no `project:` is read in the catalog project
   whose entry lists the seat's rig, when that project is healthy, and its label
   says the project was inferred from the seat's rig. A row whose mission
@@ -239,6 +241,26 @@ With the switch on:
 
 `trace-to-root.py --packet --work-candidates <path|->` renders the same packet
 by hand.
+
+## After a compaction: the work-context summary
+
+A post-compaction refocus opens with a short summary of the seat's work, ahead of the traces:
+
+- **The selected project install:** the project and how it was selected, its intent, the context files and skills it declares, and
+  each world's exact post-compaction profile command. It's read with `rig context work-install --json`, the same resolver as that
+  command.
+- **The current workflow packet:** its step, objective, close command and packet-bound guidance. It's read with
+  `rig queue whoami --json --workflow-packets`, which lists the seat's open packets on their instance's current frontier (up to 10).
+  The close command is printed whole, or, when it's longer than 1,500 bytes, a plain line names the `rig workflow show` command that
+  prints it.
+
+When several projects or several packets apply, the summary lists them all, each with the command to settle it, and chooses none.
+Missing or unavailable guidance is one plain line, and the restore continues. A seat with no project and no packet gets one line.
+The install part is bounded to 1,500 bytes and the workflow part to 3,000, and a cut says what was left out and where to read it.
+Because the summary comes first, the existing output limits keep it inline and move only the trace tail to the saved full text. An
+on-demand refocus doesn't include it. After a managed Claude compaction, it arrives with the restore request, like the traces.
+
+Without `--workflow-packets`, the `rig queue whoami` answer is unchanged.
 
 ## With nothing in progress: held and pending work as context
 

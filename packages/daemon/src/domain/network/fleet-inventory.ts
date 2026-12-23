@@ -16,6 +16,8 @@ import { remoteJsonRequest } from "../hosts/remote-daemon-http.js";
 import type { NetworkBinding } from "./network-bindings.js";
 import { NetworkBindingError } from "./network-bindings.js";
 import type { NetworkInstallation } from "./network-installations.js";
+import { BUILD_INFO } from "../../build-info.js";
+import { CORE_CAPABILITIES, type MachineDirectory, type NetworkDirectory } from "./machine-directory.js";
 
 export const INVENTORY_SCHEMA = 1;
 /** The account's caps for one snapshot. Over them, origins are cut from the end (never seats within an origin, which
@@ -115,19 +117,16 @@ export function loadInventoryRegistry(path: string = defaultHostRegistryPath()):
  *  installation id at the time. Only that enrollment's copy of the snapshot carries the seat's participant. */
 export interface ParticipantEnrollment { enrollment: string; account: string }
 
-/** The participant a local seat is connected as through an enrollment: the account's network (its rig, `n-<network>`,
- *  without the prefix), the name, and the enrollment it was made through. A `--hub` binding, or an account rig of
- *  another form, has none. */
+/** The participant a local seat is connected as through an enrollment: the network the hub said it's on (the binding's
+ *  own network id, never read from its address), the name it's listed as, and the enrollment it was made through. A
+ *  `--hub` binding, or one whose network the hub hasn't said yet, has none. */
 function participantsByNode(bindings: NetworkBinding[]): Map<string, { network: string; name: string; through: ParticipantEnrollment }> {
   const out = new Map<string, { network: string; name: string; through: ParticipantEnrollment }>();
   for (const binding of bindings) {
     if (binding.state !== "active" || !binding.installationId || !binding.accountInstallationId || !binding.participantName
-      || out.has(binding.nodeId)) continue;
-    const rig = binding.hubSeat.slice(binding.hubSeat.lastIndexOf("@") + 1);
-    if (rig.startsWith("n-") && rig.length > 2) {
-      out.set(binding.nodeId, { network: rig.slice(2), name: binding.participantName,
-        through: { enrollment: binding.installationId, account: binding.accountInstallationId } });
-    }
+      || !binding.networkId || out.has(binding.nodeId)) continue;
+    out.set(binding.nodeId, { network: binding.networkId, name: binding.participantName,
+      through: { enrollment: binding.installationId, account: binding.accountInstallationId } });
   }
   return out;
 }
@@ -371,7 +370,18 @@ export interface FleetInventoryDeps extends FleetInventoryReadDeps {
     putInventory(installation: NetworkInstallation, snapshot: InventorySnapshot | InventoryOptOut): Promise<{ status: number; body: unknown; retryAfterSeconds: number | null }>;
     /** Whether the enrollment's network is its person's own (the account's ownAccount): null, with why, when that isn't known. */
     ownAccount(installation: NetworkInstallation): Promise<{ ownAccount: boolean | null; reason: string | null }>;
+    /** The network's machine directory read (machine-directory.ts): the account's answer as it came. */
+    readDirectory?(installation: NetworkInstallation, report: { coreVersion: string | null; capabilities: readonly string[] }): Promise<{ status: number; body: unknown }>;
   };
+  /** Each enrollment's seat runtimes, sent on their own (no participant list) when they changed since this process last sent
+   *  them (network-installations.ts refreshRuntimes). Checked every round, shared or not: what agent a connected seat runs
+   *  is part of its listing, not of the fleet inventory. */
+  identities?: { refreshRuntimes(installation: NetworkInstallation): Promise<"sent" | "unchanged" | "busy" | "none" | "refused"> };
+  /** Where each enrollment's machine directory is kept. With it, each round also reads the directory of every enrollment
+   *  that's due, whether or not its inventory is shared: discovery doesn't depend on sharing. */
+  directory?: MachineDirectory;
+  /** The version this daemon reports with the directory read (display only); the build's stamp by default. */
+  coreVersion?: () => string | null;
   log?: (line: string) => void;
 }
 
@@ -412,6 +422,8 @@ export class FleetInventoryExporter {
   private readonly fresh = new Set<string>();
   private lastRound: FleetInventoryStatus["lastRound"] = null;
   private readonly due = new Map<string, Due>();
+  /** When each enrollment's machine directory is read next, for the account installation it was read for. */
+  private readonly directoryDue = new Map<string, { account: string; nextAt: number }>();
 
   constructor(private readonly deps: FleetInventoryDeps, private readonly opts: { startDelayMs?: number; tickMs?: number } = {}) {}
 
@@ -447,6 +459,13 @@ export class FleetInventoryExporter {
     if (this.inFlight) return this.inFlight;
     this.inFlight = (async () => {
       const at = this.now();
+      // Where this machine's environment has just made the directory file's folder: this build's report beside it, without
+      // waiting for a restart.
+      try {
+        this.deps.directory?.ensureCoreReport((this.deps.coreVersion ?? (() => BUILD_INFO.semver))());
+      } catch (error) {
+        this.deps.log?.(`machine directory: couldn't write hosted/core-report.json (${(error as Error).message})`);
+      }
       const installations = this.deps.installations.list();
       for (const id of [...this.due.keys()]) if (!installations.some((i) => i.id === id)) this.due.delete(id);
       // Consume successful enrollment notifications after any older in-flight send has settled. A renewed key resumes its
@@ -455,10 +474,16 @@ export class FleetInventoryExporter {
       for (const id of this.kicked) {
         const state = this.due.get(id)?.state.state;
         if (state === "stopped" || state === "unavailable") this.due.delete(id);
+        // A renewed or new enrollment reads its directory at once, whatever the last answer was.
+        this.directoryDue.delete(id);
       }
       this.kicked.clear();
       for (const id of this.fresh) this.due.delete(id);
       this.fresh.clear();
+      await this.readDirectories(installations, at);
+      if (this.stopRequested) return;
+      await this.refreshRuntimes(installations);
+      if (this.stopRequested) return;
       const due = installations.filter((installation) => {
         const entry = this.entry(installation);
         if (entry.state.state === "stopped") return false;
@@ -513,6 +538,51 @@ export class FleetInventoryExporter {
       }
     })();
     try { await this.inFlight; } finally { this.inFlight = null; }
+  }
+
+  /** Every network's machine directory this daemon holds (machine-directory.ts), in enrollment order, then a provided file's;
+   *  none without a directory store. */
+  directoryNetworks(): NetworkDirectory[] {
+    return this.deps.directory?.networks(this.deps.installations.list()) ?? [];
+  }
+
+  /** The directory of each enrollment that's due, one at a time, each bounded by the account deadline. A read that fails
+   *  keeps the last good list (marked stale); one the account refuses as no longer enrolled waits for a kick. */
+  private async readDirectories(installations: NetworkInstallation[], at: Date): Promise<void> {
+    const directory = this.deps.directory;
+    const read = this.deps.installations.readDirectory?.bind(this.deps.installations);
+    if (!directory || !read) return;
+    directory.retain(installations);
+    for (const id of [...this.directoryDue.keys()]) if (!installations.some((i) => i.id === id)) this.directoryDue.delete(id);
+    const report = { coreVersion: (this.deps.coreVersion ?? (() => BUILD_INFO.semver))(), capabilities: CORE_CAPABILITIES };
+    for (const installation of installations) {
+      if (this.stopRequested) return;
+      const due = this.directoryDue.get(installation.id);
+      if (due && due.account === installation.installationId && due.nextAt > at.getTime()) continue;
+      let answer: { status: number; body: unknown } | { error: string };
+      try {
+        answer = await read(installation, report);
+      } catch (error) {
+        answer = { error: error instanceof NetworkBindingError ? error.code : "local_error" };
+      }
+      const waitMs = directory.record(installation, answer);
+      this.directoryDue.set(installation.id, { account: installation.installationId, nextAt: this.now().getTime() + waitMs });
+    }
+  }
+
+  /** Each enrollment's seat runtimes, one at a time, each bounded by the account deadline. Nothing goes unless they changed;
+   *  a failure is logged and tried again later, and never holds up the inventory. */
+  private async refreshRuntimes(installations: NetworkInstallation[]): Promise<void> {
+    const identities = this.deps.identities;
+    if (!identities) return;
+    for (const installation of installations) {
+      if (this.stopRequested) return;
+      try {
+        if (await identities.refreshRuntimes(installation) === "sent") this.deps.log?.(`seat runtimes: sent for ${installation.id}`);
+      } catch (error) {
+        this.deps.log?.(`seat runtimes: ${installation.id} not delivered (${error instanceof NetworkBindingError ? error.code : "local_error"})`);
+      }
+    }
   }
 
   status(): FleetInventoryStatus {

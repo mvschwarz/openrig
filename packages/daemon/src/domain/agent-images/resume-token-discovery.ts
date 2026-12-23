@@ -1,3 +1,4 @@
+import { contextSampleOwnership } from "../context-sample-ownership.js";
 import { savedSessionName } from "../session-registry.js";
 // Fork Primitive + Starter Agent Images v0 (PL-016) — runtime-specific
 // resume-token discovery.
@@ -35,11 +36,13 @@ export interface DiscoveryFailure {
 
 export type DiscoveryOutcome = { ok: true; result: DiscoveryResult } | { ok: false; failure: DiscoveryFailure };
 
-export function discoverResumeToken(db: Database.Database, sourceSession: string): DiscoveryOutcome {
+export function discoverResumeToken(db: Database.Database, sourceSession: string, nodeId?: string): DiscoveryOutcome {
   sourceSession = savedSessionName(db, sourceSession);
-  const sessionRow = db
-    .prepare("SELECT id, node_id, resume_token FROM sessions WHERE session_name = ? ORDER BY id DESC LIMIT 1")
-    .get(sourceSession) as { id: string; node_id: string; resume_token: string | null } | undefined;
+  // A caller that has selected a node must not borrow a newer archived same-name node's conversation.
+  const sessionRow = (nodeId === undefined
+    ? db.prepare("SELECT id, node_id, resume_token FROM sessions WHERE session_name = ? ORDER BY id DESC LIMIT 1").get(sourceSession)
+    : db.prepare("SELECT id, node_id, resume_token FROM sessions WHERE node_id = ? AND session_name = ? ORDER BY id DESC LIMIT 1").get(nodeId, sourceSession)
+  ) as { id: string; node_id: string; resume_token: string | null } | undefined;
   if (!sessionRow) {
     return {
       ok: false,
@@ -109,7 +112,8 @@ export function discoverClaudeConversationRecords(db: Database.Database, sourceS
     sessionName,
     nodeId: sessionRow.node_id,
     nodeCwd: nodeRow.cwd ?? null,
-    telemetry: discoverClaudeContextSessionId(db, sessionRow.node_id, sessionName),
+    // Diagnostic comparison keeps the raw record; it is not selected as current conversation authority.
+    telemetry: discoverClaudeContextSessionId(db, sessionRow.node_id, sessionName, false),
     resumeToken: sessionRow.resume_token?.trim() || null,
   };
 }
@@ -129,19 +133,22 @@ function discoverClaudeContextSessionId(
   db: Database.Database,
   nodeId: string,
   sourceSession: string,
+  requireCurrentOwner = true,
 ): string | null {
   try {
     const row = db
       .prepare(`
-        SELECT session_id, session_name
+        SELECT session_id, session_name, occupant_generation
         FROM context_usage
         WHERE node_id = ?
         LIMIT 1
       `)
-      .get(nodeId) as { session_id: string | null; session_name: string | null } | undefined;
+      .get(nodeId) as { session_id: string | null; session_name: string | null; occupant_generation?: string | null } | undefined;
 
     if (!row) return null;
     if (row.session_name && row.session_name !== sourceSession) return null;
+    if (requireCurrentOwner && contextSampleOwnership(db, nodeId, { sessionId: row.session_id, sessionName: row.session_name,
+      occupantGeneration: row.occupant_generation }) !== "current") return null;
     const nativeId = row.session_id?.trim();
     return nativeId ? nativeId : null;
   } catch {

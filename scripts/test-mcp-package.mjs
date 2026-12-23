@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { rewriteDaemonImports } from "./rewrite-daemon-imports.mjs";
+import { rewriteDaemonImports, rewriteWorkRulesImports } from "./rewrite-daemon-imports.mjs";
 import { packEntry } from "./npm-pack-json.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -38,8 +38,12 @@ try {
   fs.copyFileSync(path.join(daemonAssets, windowsRuntime), path.join(stage, "daemon/assets", windowsRuntime));
   fs.mkdirSync(path.join(stage, "tui"));
   fs.cpSync(path.join(root, "packages/tui/dist"), path.join(stage, "tui/dist"), { recursive: true });
-  // Use the actual release import rewrite, including declaration imports, on the staged compiled bytes.
+  // The release ships the work rules beside the daemon (build-package.sh), and the daemon imports them.
+  fs.mkdirSync(path.join(stage, "work-rules"));
+  fs.cpSync(path.join(root, "packages/work-rules/dist"), path.join(stage, "work-rules/dist"), { recursive: true });
+  // Use the actual release import rewrites, including declaration imports, on the staged compiled bytes.
   rewriteDaemonImports({ cliDir: stage, daemonPackageJsonPath: path.join(root, "packages/daemon/package.json") });
+  rewriteWorkRulesImports({ cliDir: stage, workRulesPackageJsonPath: path.join(root, "packages/work-rules/package.json") });
   const packed = packEntry(run("npm", ["pack", "--ignore-scripts", "--json", "--pack-destination", temp], stage,
     { ...env, HOME: path.join(temp, "pack-home"), npm_config_cache: path.join(temp, "npm-cache") }));
   const modules = path.join(consumer, "node_modules");

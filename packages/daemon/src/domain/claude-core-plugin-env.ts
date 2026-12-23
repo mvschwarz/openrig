@@ -15,7 +15,8 @@ import { readPlatformEnv } from "./platform-env.js";
 //
 // Only a seat whose resolved plugin selection includes the shipped plugin gets it. That is the plugin's resolved
 // location, which is what the profile resolver gives for every way of selecting it (`openrig-core`, `shared:openrig-core`,
-// a resource of another name that points at the vendored copy); a seat that selected nothing is launched as before.
+// a resource of another name that points at the vendored copy); a seat that selected nothing is launched as before, and
+// the rig preflight names it with the line that selects the plugin (rigspec-preflight.ts, missingCorePluginWarning).
 //
 // The value is added to the seat's declared environment (its spec's `env:` and a one-off `rig up --env`), so every path
 // that already carries that environment carries this: fresh launch, restore, handover successor and the managed `env -i`

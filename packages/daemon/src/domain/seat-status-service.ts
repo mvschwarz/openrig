@@ -6,18 +6,18 @@ import { homedir } from "node:os";
 import { readPlatformEnv } from "./platform-env.js";
 import { TerminalPolicyStore } from "./terminal-policy.js";
 import type { RigRepository } from "./rig-repository.js";
-import { attachTerminalActivityAndWork, deriveCanonicalFromEntry, getNodeInventory } from "./node-inventory.js";
+import { attachTerminalActivityAndWork, deriveCanonicalFromEntry, getNodeInventory, getNodeInventoryEntry } from "./node-inventory.js";
 import type { SeatActivityService } from "./seat-activity-service.js";
 import { parseSessionName } from "./session-name.js";
 import { recordedRunner, resolveCurrentSessionAddress, sessionCommunityRunnerSelect } from "./session-registry.js";
 import type { NodeInventoryEntry, SeatIdentityVerdict } from "./types.js";
-import { NativePermissionStore, type StoredNativePermissionSelection, type ResolvedSeatPermission } from "./native-permission-store.js";
+import { isNewTeamAutoDefault, NativePermissionStore, type StoredNativePermissionSelection, type ResolvedSeatPermission } from "./native-permission-store.js";
 import { AppliedLaunchObservationStore, type StoredAppliedLaunchObservation } from "./applied-launch-observation-store.js";
 import { planPermissionAccount, type PermissionAccount } from "./permission-account.js";
 import { seatAccountHome, RUNTIME_HOME_VAR, seatRuntimeHome, type HomeRuntime } from "./seat-runtime-home.js";
 import { claudeSeatTokenFallbackNotice, claudeSeatTokenFileProblem, readClaudeSeatTokenRef } from "./claude-seat-token.js";
 import { unavailablePermissionStop, type PermissionStopStatus } from "./permission-stop-observation.js";
-import type { AgentActivityStore } from "./agent-activity-store.js";
+import { latestClaudePermissionMode, type AgentActivityStore } from "./agent-activity-store.js";
 import { readRefocusRecord, type RefocusRecord } from "./refocus-record.js";
 import { readGuidanceProjection, type GuidanceProjection, type GuidanceSession } from "./guidance-projection.js";
 import { readNodeStartupSnapshot, seatGuidanceFile } from "./restore-guidance.js";
@@ -97,7 +97,7 @@ export interface SeatStatus {
   guidance?: GuidanceProjection;
   terminalPolicy: ReturnType<TerminalPolicyStore["account"]> | { state: "unknown"; error: string };
   permissions: {
-    selectionState: "explicit" | "inherit" | "unknown";
+    selectionState: "explicit" | "automatic" | "inherit" | "unknown";
     desired: StoredNativePermissionSelection | null;
     lastLaunchArguments: StoredAppliedLaunchObservation | null;
     nativeEffect: "unverified";
@@ -172,7 +172,7 @@ export class SeatStatusService {
     if (!id) return { ok: false, code: "seat_ref_required", message: "node ID is required", guidance: SEAT_LOOKUP_GUIDANCE };
     const row = this.rigRepo.db.prepare(`SELECT n.rig_id FROM nodes n JOIN rigs r ON r.id = n.rig_id
       WHERE n.id = ? AND r.archived_at IS NULL`).get(id) as { rig_id: string } | undefined;
-    const entry = row && this.entriesForRig(row.rig_id).find(candidate => candidate.nodeId === id);
+    const entry = row && this.entryForNode(row.rig_id, id);
     if (!entry) return { ok: false, code: "seat_not_found", message: `Node "${id}" not found in an active rig.`, guidance: SEAT_LOOKUP_GUIDANCE };
     return { ok: true, status: this.projectStatus(entry.canonicalSessionName ?? deriveCanonicalFromEntry(entry) ?? entry.logicalId, entry) };
   }
@@ -215,7 +215,15 @@ export class SeatStatusService {
     if (!current) return null;
     const row = this.rigRepo.db.prepare(`SELECT n.rig_id FROM nodes n JOIN rigs r ON r.id = n.rig_id
       WHERE n.id = ? AND r.archived_at IS NULL`).get(current.nodeId) as { rig_id: string } | undefined;
-    return (row && this.entriesForRig(row.rig_id).find((entry) => entry.nodeId === current!.nodeId)) ?? null;
+    return (row && this.entryForNode(row.rig_id, current.nodeId)) ?? null;
+  }
+
+  private entryForNode(rigId: string, nodeId: string): NodeInventoryEntry | undefined {
+    const db = this.rigRepo.db;
+    const entry = getNodeInventoryEntry(db, rigId, nodeId);
+    return entry && this.seatActivity
+      ? attachTerminalActivityAndWork([entry], { db, seatActivity: this.seatActivity })[0]
+      : entry;
   }
 
   private entriesForRig(rigId: string): NodeInventoryEntry[] {
@@ -379,8 +387,11 @@ export class SeatStatusService {
     try { desired = store.read(nodeId); } catch (error) { errors.push((error as Error).message); }
     try { if (runtime) effective = store.resolve(nodeId, runtime); } catch (error) { errors.push((error as Error).message); }
     try { account = planPermissionAccount(this.rigRepo.db, nodeId, seat, runtime ?? null); } catch (error) { errors.push((error as Error).message); }
-    return { selectionState: desired === undefined ? "unknown" : desired ? "explicit" : "inherit", desired: desired ?? null, lastLaunchArguments,
+    // The mode Claude itself reports from this occupant's hooks: what the seat runs in, not what its launch asked for.
+    const claudeModeNow = runtime === "claude-code" ? latestClaudePermissionMode(this.rigRepo.db, nodeId) : null;
+    return { selectionState: desired === undefined ? "unknown" : isNewTeamAutoDefault(desired) ? "automatic" : desired ? "explicit" : "inherit", desired: desired ?? null, lastLaunchArguments,
       nativeEffect: "unverified", ...(effective ? { effective } : {}), ...(account ? { account } : {}),
+      ...(claudeModeNow ? { claudeModeNow } : {}),
       ...(errors.length ? { error: errors.join("; ") } : {}), ...autoModeStatus(account) };
   }
 

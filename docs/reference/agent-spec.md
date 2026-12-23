@@ -151,6 +151,7 @@ startup:
 | `name` | string | yes | — | Agent name. Used in spec library identification and validation messages. |
 | `version` | string | yes | — | Spec version. Quote it (`"1.0"`): an unquoted number fails as a non-string. An importing spec that pins `imports[].version` must match it exactly. |
 | `description` | string | no | — | Human-readable description. Shown in spec library and review surfaces. |
+| `summary` | string | no | — | A short sentence, for a person, saying what the agent is for. OpenRig trims it but keeps any line breaks inside it, so write it as one line. A seat made from this spec shows it as `agentSummary` on the node list and detail (`GET /api/rigs/<id>/nodes`), ahead of its profile's `summary`. `description` is never used for it. It's recorded each time OpenRig resolves the seat's spec to launch it, a runtime or account switch included, and cleared then if neither the spec nor the profile declares one. A seat that hasn't launched since OpenRig started recording it reads `null`. |
 | `defaults` | Defaults | no | — | Default runtime, model, and lifecycle settings. Applied when not overridden by the rig spec or profile. |
 | `imports` | Import[] | no | `[]` | Other AgentSpecs to import. Resources from imported specs become available for profile `uses` references. |
 | `wraps` | Wraps | no | — | The one stock AgentSpec this spec extends: it keeps that spec whole and adds resources and profile selections. See "Wrapping a Stock Spec". |
@@ -301,6 +302,8 @@ itself through `CLAUDE_CODE_PLUGIN_DIRS`, including its skills and hooks, withou
 
 ---
 
+Run `rig agent validate /path/to/agent.yaml` to check a wrapper's reference chain with the same resolver used at launch. A missing reference, version mismatch, absent stock profile or cycle is reported as “not resolvable”, with the resolver's reason (exit 1). The check reads referenced files on the daemon's host, relative to the submitted spec's folder. The CLI sends that folder when it is using the recorded local daemon. This includes the loopback `OPENRIG_URL` used by managed seats when the probed port and health response's PID match the startup record. An unmatched URL or a discovered daemon without a local record leaves wrapper resolution unknown; structure is still checked. To check the references, run validation on the spec's host and unset `OPENRIG_URL` to use its recorded daemon, or point it at that daemon's loopback address. If the source location is unavailable or a referenced path cannot be read, it reports “resolution unknown” (`valid: null` in JSON, exit 0), rather than declaring the spec valid or invalid. Pasted YAML without a source path has that same limit; the MCP tool returns that unknown result and its reason without marking it as a tool error. This advisory command does not change launch behavior or check a particular rig member's runtime and resource selections.
+
 ## Profiles
 
 ```yaml
@@ -325,7 +328,7 @@ profiles:
 
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
-| `summary` | string | no | — | Profile description. Spec review surfaces read a profile `description` instead. |
+| `summary` | string | no | — | Profile description. Spec review surfaces read a profile `description` instead. A seat shows it as `agentSummary` when the spec has no top-level `summary`. |
 | `preferences` | object | no | — | Runtime/model/effort/Advisor preferences for this profile. |
 | `preferences.runtime` | string | no | — | Preferred runtime. |
 | `preferences.model` | string | no | — | Preferred model. |

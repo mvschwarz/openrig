@@ -2,7 +2,8 @@
 // Packaging step (build-package.sh): point the CLI's and TUI's compiled imports and declarations of
 // `@openrig/daemon/<subpath>` at the daemon copy the CLI package already ships in
 // `daemon/dist`, so the published package has no dependency on the unpublished
-// `@openrig/daemon` and any package manager can install it (#66).
+// `@openrig/daemon` and any package manager can install it (#66). The same is done for the unpublished
+// `@openrig/work-rules`, shipped in `work-rules/dist`, whose importers include the shipped daemon.
 //
 // Files are parsed with the TypeScript compiler the build already uses, and only real
 // module specifiers are rewritten: import and export declarations, and `import()` or
@@ -19,10 +20,10 @@ import { fileURLToPath } from "node:url";
 import ts from "typescript";
 
 const PACKAGE = "@openrig/daemon";
-const isDaemonSpecifier = (value) => value === PACKAGE || value.startsWith(`${PACKAGE}/`);
+const isPackageSpecifier = (value, pkg) => value === pkg || value.startsWith(`${pkg}/`);
 
-// The daemon module specifiers in one file, from its syntax tree.
-function daemonSpecifiers(text, file) {
+// One package's module specifiers in one file, from its syntax tree.
+function daemonSpecifiers(text, file, pkg = PACKAGE) {
   const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, file.endsWith(".d.ts") ? ts.ScriptKind.TS : ts.ScriptKind.JS);
   if (source.parseDiagnostics.length > 0) {
     throw new Error(`${file}: cannot parse (${source.parseDiagnostics[0].messageText})`);
@@ -39,11 +40,11 @@ function daemonSpecifiers(text, file) {
         || (ts.isIdentifier(node.expression) && node.expression.text === "require"))) {
       const argument = node.arguments[0];
       if (argument && ts.isStringLiteralLike(argument)) literal = argument;
-      else if (argument && argument.getText(source).includes(PACKAGE)) {
+      else if (argument && argument.getText(source).includes(pkg)) {
         throw new Error(`${file}: cannot rewrite non-literal module argument ${argument.getText(source)}`);
       }
     }
-    if (literal && ts.isStringLiteralLike(literal) && isDaemonSpecifier(literal.text)) {
+    if (literal && ts.isStringLiteralLike(literal) && isPackageSpecifier(literal.text, pkg)) {
       found.push({ value: literal.text, start: literal.getStart(source), end: literal.getEnd() });
     }
     ts.forEachChild(node, visit);
@@ -63,12 +64,12 @@ export function loadSubpathTargets(daemonPackageJsonPath) {
 }
 
 // Rewrites one file's text. `targetFor(subpath)` returns the absolute target path or throws.
-export function rewriteSource(text, file, targetFor) {
-  const found = daemonSpecifiers(text, file);
+export function rewriteSource(text, file, targetFor, pkg = PACKAGE) {
+  const found = daemonSpecifiers(text, file, pkg);
   let output = text;
   // Replace from the end so earlier offsets stay valid; keep each literal's own quotes.
   for (const { value, start, end } of [...found].reverse()) {
-    const target = targetFor(value.slice(PACKAGE.length), file);
+    const target = targetFor(value.slice(pkg.length), file);
     let specifier = relative(dirname(file), target).split(sep).join("/");
     if (!specifier.startsWith(".")) specifier = `./${specifier}`;
     output = `${output.slice(0, start + 1)}${specifier}${output.slice(end - 1)}`;
@@ -76,8 +77,8 @@ export function rewriteSource(text, file, targetFor) {
   return { output, count: found.length };
 }
 
-export function remainingDaemonImports(text, file = "<input>") {
-  return daemonSpecifiers(text, file).map(({ value }) => value);
+export function remainingDaemonImports(text, file = "<input>", pkg = PACKAGE) {
+  return daemonSpecifiers(text, file, pkg).map(({ value }) => value);
 }
 
 function moduleFiles(root) {
@@ -91,27 +92,26 @@ function moduleFiles(root) {
   return files;
 }
 
-export function rewriteDaemonImports({ cliDir, daemonPackageJsonPath }) {
-  const targets = loadSubpathTargets(daemonPackageJsonPath);
-  const stagedDaemon = join(cliDir, "daemon");
+// Rewrites one unpublished package's imports in the staged roots to the copy staged in `stagedDir`.
+export function rewritePackageImports({ pkg, label, stagedDir, packageJsonPath, roots }) {
+  const targets = loadSubpathTargets(packageJsonPath);
   const targetFor = (subpath, file) => {
     const target = targets.get(`.${subpath}`);
     if (!target) {
-      throw new Error(`${file}: @openrig/daemon${subpath} has no entry in the daemon exports map`);
+      throw new Error(`${file}: ${pkg}${subpath} has no entry in the ${label} exports map`);
     }
-    const absolute = resolve(stagedDaemon, target);
+    const absolute = resolve(stagedDir, target);
     if (!existsSync(absolute)) {
-      throw new Error(`${file}: @openrig/daemon${subpath} maps to ${target}, which is not staged at ${absolute}`);
+      throw new Error(`${file}: ${pkg}${subpath} maps to ${target}, which is not staged at ${absolute}`);
     }
     return absolute;
   };
 
   let rewritten = 0;
   let files = 0;
-  const roots = [join(cliDir, "dist"), join(cliDir, "tui", "dist")];
   for (const file of roots.flatMap(moduleFiles)) {
     const text = readFileSync(file, "utf8");
-    const { output, count } = rewriteSource(text, file, targetFor);
+    const { output, count } = rewriteSource(text, file, targetFor, pkg);
     if (count === 0) continue;
     writeFileSync(file, output);
     rewritten += count;
@@ -119,9 +119,24 @@ export function rewriteDaemonImports({ cliDir, daemonPackageJsonPath }) {
   }
 
   const left = roots.flatMap(moduleFiles).flatMap((file) =>
-    remainingDaemonImports(readFileSync(file, "utf8"), file).map((found) => `${file}: ${found}`));
-  if (left.length > 0) throw new Error(`daemon imports left after rewrite:\n${left.join("\n")}`);
+    remainingDaemonImports(readFileSync(file, "utf8"), file, pkg).map((found) => `${file}: ${found}`));
+  if (left.length > 0) throw new Error(`${label} imports left after rewrite:\n${left.join("\n")}`);
   return { rewritten, files };
+}
+
+export function rewriteDaemonImports({ cliDir, daemonPackageJsonPath }) {
+  return rewritePackageImports({
+    pkg: PACKAGE, label: "daemon", stagedDir: join(cliDir, "daemon"), packageJsonPath: daemonPackageJsonPath,
+    roots: [join(cliDir, "dist"), join(cliDir, "tui", "dist")],
+  });
+}
+
+// The shipped daemon imports @openrig/work-rules too, so its staged copy is one of the roots.
+export function rewriteWorkRulesImports({ cliDir, workRulesPackageJsonPath }) {
+  return rewritePackageImports({
+    pkg: "@openrig/work-rules", label: "work-rules", stagedDir: join(cliDir, "work-rules"), packageJsonPath: workRulesPackageJsonPath,
+    roots: [join(cliDir, "dist"), join(cliDir, "tui", "dist"), join(cliDir, "daemon", "dist")],
+  });
 }
 
 // Run only when executed directly. Compare real file paths, not a hand-built URL:
@@ -142,6 +157,11 @@ if (invokedDirectly()) {
       daemonPackageJsonPath: join(repoRoot, "packages", "daemon", "package.json"),
     });
     console.log(`Rewrote ${rewritten} @openrig/daemon import(s) in ${files} file(s) to the shipped daemon/dist.`);
+    const rules = rewriteWorkRulesImports({
+      cliDir: join(repoRoot, "packages", "cli"),
+      workRulesPackageJsonPath: join(repoRoot, "packages", "work-rules", "package.json"),
+    });
+    console.log(`Rewrote ${rules.rewritten} @openrig/work-rules import(s) in ${rules.files} file(s) to the shipped work-rules/dist.`);
   } catch (error) {
     console.error(`rewrite-daemon-imports: ${error.message}`);
     process.exitCode = 1;

@@ -8,6 +8,7 @@ import { QueueRepository, type QueueItem } from "../src/domain/queue-repository.
 import { QueueWakeRepository } from "../src/domain/queue-wake-repository.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
+import { OPENRIG_SENDER } from "../src/lib/pane-envelope.js";
 import { runWakeLadderTick, PROMPT_ALERT_TAG } from "../src/domain/queue-wake-ladder.js";
 import { runStuckSweep, createStuckSweepStatus } from "../src/domain/queue-stuck-sweep.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
@@ -72,7 +73,7 @@ describe("a permission prompt is the person's to answer", () => {
   });
 
   it.each(["pending", "in-progress", "blocked"] as const)("a permission prompt updates an existing %s alert without replacing its history", async state => {
-    const alert = await repo.create({ sourceSession: LEAD, destinationSession: LEAD,
+    const alert = await repo.create({ sourceSession: OPENRIG_SENDER, destinationSession: LEAD,
       body: "Earlier choice alert body", summary: "Wake escalation: a choice waits",
       tags: [PROMPT_ALERT_TAG, `prompt-destination:${SEAT}`], nudge: false });
     db.prepare("UPDATE queue_items SET state = ?, last_nudge_result = ? WHERE qitem_id = ?")
@@ -109,13 +110,55 @@ describe("a permission prompt is the person's to answer", () => {
     if (disposition === "claimed") expect(gate).toBe(blocker);
     await ladder("blocked");
     const after = repo.getById(alert.qitemId)!;
-    expect(after.summary).toMatch(/^Waiting on the person:/);
+    expect(after.summary).toBe(before.summary);
     expect(after.evidenceRef).toBe("permission hook");
     expect(after.state).toBe(before.state);
     expect(after.blockedOn).toBe(before.blockedOn);
     expect(wakes.getStatus(alert.qitemId)).toEqual(wake);
     expect(jobs.getById(wake!.ref)).toEqual(job);
     expect(repo.retainedClaimBlocker(alert.qitemId)).toBe(gate);
+  });
+
+  it.each([
+    ["Person will answer after lunch", undefined],
+    ["Wake escalation: owner will answer after lunch", "Owner changed the title"],
+    ["Wake escalation: a choice waits", undefined],
+  ])("keeps the owner's title %s before the first permission guidance", async (summary, transitionNote) => {
+    const alert = await repo.create({ sourceSession: OPENRIG_SENDER, destinationSession: LEAD,
+      body: "Earlier choice alert body", summary: "Wake escalation: a choice waits",
+      tags: [PROMPT_ALERT_TAG, `prompt-destination:${SEAT}`], nudge: false });
+    await repo.update({ qitemId: alert.qitemId, actorSession: LEAD, summary, transitionNote });
+    await ladder("blocked");
+    expect(repo.getById(alert.qitemId)).toMatchObject({ summary, body: alert.body, state: alert.state,
+      evidenceRef: "permission hook" });
+    await ladder("blocked");
+    expect(repo.getById(alert.qitemId)!.summary).toBe(summary);
+    expect(repo.listTransitions(alert.qitemId).filter(t => t.transitionNote?.includes("Tell them what it asks; don't answer it for them.")))
+      .toHaveLength(1);
+  });
+
+  it("keeps an owner's title supplied with a park before guidance arrives", async () => {
+    const alert = await repo.create({ sourceSession: OPENRIG_SENDER, destinationSession: LEAD,
+      body: "Earlier choice alert body", summary: "Wake escalation: a choice waits",
+      tags: [PROMPT_ALERT_TAG, `prompt-destination:${SEAT}`], nudge: false });
+    const summary = "Wake escalation: owner will answer after lunch";
+    await repo.update({ qitemId: alert.qitemId, actorSession: LEAD, state: "blocked", summary,
+      blockedOn: "external:person-answer", wakeAfterSeconds: 90, transitionNote: "Park until the person replies" });
+    const wake = new QueueWakeRepository(db).getStatus(alert.qitemId);
+    await ladder("blocked");
+    expect(repo.getById(alert.qitemId)).toMatchObject({ summary, state: "blocked", blockedOn: "external:person-answer" });
+    expect(new QueueWakeRepository(db).getStatus(alert.qitemId)).toEqual(wake);
+    expect(repo.listTransitions(alert.qitemId).filter(t => t.transitionNote?.includes("Tell them what it asks; don't answer it for them.")))
+      .toHaveLength(1);
+  });
+
+  it("does not treat an authored generated-looking title as the ladder's title", async () => {
+    const alert = await repo.create({ sourceSession: LEAD, destinationSession: LEAD,
+      body: "Owner's alert", summary: "Wake escalation: owner will answer after lunch",
+      tags: [PROMPT_ALERT_TAG, `prompt-destination:${SEAT}`], nudge: false });
+    await ladder("blocked");
+    expect(repo.getById(alert.qitemId)!.summary).toBe(alert.summary);
+    expect(repo.listTransitions(alert.qitemId).some(t => t.transitionNote?.includes("Tell them what it asks; don't answer it for them."))).toBe(true);
   });
 
   it("does not repeat permission guidance or undo the owner's later title", async () => {

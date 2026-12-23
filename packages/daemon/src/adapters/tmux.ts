@@ -1,4 +1,5 @@
 import type { InputReadDiagnostic } from "../domain/input-read-diagnostic.js";
+import { isSessionAbsenceError, tmuxDiagnosticStart, tmuxReportedError } from "./tmux-diagnostics.js";
 import { DeliveryGuardError, type SeatDeliveryGuard } from "../domain/seat-delivery-guard.js";
 import { writeFile as fsWriteFile, unlink as fsUnlink, readFile as fsReadFile, mkdir as fsMkdir } from "node:fs/promises";
 import { accessSync, statSync, constants as fsConstants } from "node:fs";
@@ -7,6 +8,7 @@ import { getDefaultOpenRigPath } from "../openrig-compat.js";
 import { randomUUID } from "node:crypto";
 import type { ComposerSnapshot } from "../domain/composer-prompts.js";
 import type { TerminalServerObservation } from "../domain/terminal-server-reachability.js";
+import stringWidth from "string-width";
 import { inspectComposerInput } from "../domain/session-transport.js";
 import { parentSessionEnvKeys, removeParentSessionEnv } from "../domain/parent-session-env.js";
 import { SEAT_ENV_KEYS_VAR, parseSeatEnvKeys } from "../domain/seat-env.js";
@@ -55,7 +57,7 @@ export interface TmuxShellCommandOptions {
   execInScript?: boolean;
   /** Preserve rc aliases/functions in POSIX or fish panes; other shells use /bin/sh. */
   sourceInPane?: boolean;
-  /** The staged script is POSIX shell only (a Claude seat's token step): with sourceInPane, a POSIX pane still sources it,
+  /** The staged script is POSIX shell only (a Claude seat's token step or folder guard): with sourceInPane, a POSIX pane still sources it,
    *  but a fish pane runs it with /bin/sh instead of sourcing it. */
   posix?: boolean;
   /** Reports the exact line about to be sent to the pane, including any staging. */
@@ -69,7 +71,11 @@ export interface TmuxShellCommandOptions {
  * Windows/psmux no POSIX quoting or `/dev/null` redirections to depend on.
  * When absent every method uses the legacy shell-string path unchanged.
  */
-export type ArgvExecFn = ((argv: string[], options?: { env?: Readonly<Record<string,string|undefined>> }) => Promise<string>) & {
+export type ArgvExecFn = ((argv: string[], options?: {
+  env?: Readonly<Record<string,string|undefined>>;
+  /** A shorter deadline for this one call; the command is ended at it, as at the usual one. */
+  timeoutMs?: number;
+}) => Promise<string>) & {
   supportsEnvironment?: true;
 };
 
@@ -120,7 +126,7 @@ export type TmuxResult =
   | { ok: true; warnings?: string[]; stopPhase?: StopPhase;
     /** #3253: a recovery that went ahead without the seat's requested limit. */
     processLimits?: SeatProcessLimitsNotice }
-  | { ok: false; code: string; message: string; stopPhase?: StopPhase; inputReadFailure?: InputReadDiagnostic;
+  | { ok: false; code: string; message: string; stopPhase?: StopPhase; inputReadFailure?: InputReadDiagnostic; inputIssued?: boolean;
     /** #3253: a fresh launch whose limit can't be applied (`process_limits_*`); retryable when unverified. */
     retryable?: boolean; processLimits?: SeatProcessLimitsProblem };
 
@@ -235,11 +241,6 @@ function serverDiagnostic(error: unknown): string {
   return tmuxDiagnosticStart(message).split(/\r?\n/, 1)[0]!.trim();
 }
 
-/** Injected executors may retain exec's one-line command wrapper instead of stderr. */
-function tmuxDiagnosticStart(message: string): string {
-  return message.replace(/^Command failed:[^\r\n]*\r?\n/, "");
-}
-
 const TMUX_FIELD_SEPARATOR = "|";
 const SESSION_FORMAT = [
   "#{session_name}",
@@ -281,13 +282,6 @@ export function isNoServerError(err: unknown): boolean {
   return error instanceof Error && probeShowsNoServer({ state: "transport_unavailable", cause: error.message });
 }
 
-/** The error tmux reported, without the stdout an exec error carries: in a chain that stdout is the earlier panes'
- *  text, which an agent controls. Errors that kept no stderr classify on their message. */
-export function tmuxReportedError(err: unknown): unknown {
-  const stderr = (err as { execStderr?: unknown } | null)?.execStderr;
-  return typeof stderr === "string" ? new Error(stderr) : err;
-}
-
 /** No server answers on the socket: tmux's "no server running", or a socket that is missing or refuses, read from what
  *  tmux said (its stderr when the exec kept it, else the message past an exec's "Command failed" line). */
 function isServerMissingError(err: unknown): boolean {
@@ -295,12 +289,6 @@ function isServerMissingError(err: unknown): boolean {
   if (!(reported instanceof Error)) return false;
   const said = new Error(tmuxDiagnosticStart(reported.message).trim());
   return isNoServerError(said) || isTmuxTransportAbsentError(said);
-}
-
-export function isSessionAbsenceError(err: unknown): boolean {
-  if (!(err instanceof Error)) return false;
-  const msg = tmuxDiagnosticStart(err.message).toLowerCase();
-  return /^(?:session not found|can't find session|no current target|no sessions?)\b/.test(msg);
 }
 
 function isPaneAbsenceError(err: unknown): boolean {
@@ -2519,7 +2507,7 @@ export class TmuxAdapter {
   prepareWindowsCodexComposer?(target: string): Promise<TmuxResult>;
 
   /** A host that delivers text to the pane's process itself (Windows console input); null uses tmux buffers. */
-  protected async deliverNativeText(_target: string, _path: string, _bracketed: boolean, _beforeWrite: () => void,
+  protected async deliverNativeText(_target: string, _path: string, _bracketed: boolean, _beforeWrite: () => void, _onDispatch: () => void,
     _policy?: { beforePaste: () => Promise<void>; afterPaste: () => Promise<void> }): Promise<TmuxResult | null> {
     return null;
   }
@@ -2529,11 +2517,12 @@ export class TmuxAdapter {
     const path = this.fileOps.tmpName();
     const buffer = this.fileOps.bufferName();
     let bufferLoaded = false;
+    let inputIssued = false;
     let created = false;
     try {
       await this.fileOps.writeFile(path, text, { mode: 0o600, flag: "wx" });
       created = true;
-      const native = await this.deliverNativeText(target, path, bracketed, beforeWrite, policy);
+      const native = await this.deliverNativeText(target, path, bracketed, beforeWrite, () => { inputIssued = true; }, policy);
       if (native) return native;
       await this.run(["tmux", "load-buffer", "-b", buffer, path],
         `tmux load-buffer -b ${shellQuote(buffer)} ${shellQuote(path)}`, target);
@@ -2543,6 +2532,7 @@ export class TmuxAdapter {
       // Explicit prompt answers need key input, not bracketed-paste framing.
       // Keep their bytes in the file: tmux command parsing and argv limits must
       // not alter semicolons or reject long answers (#519, #602).
+      inputIssued = true;
       await this.run(["tmux", "paste-buffer", "-t", target, "-b", buffer, "-d", "-r", ...(bracketed ? ["-p"] : [])],
         `tmux paste-buffer -t ${shellQuote(target)} -b ${shellQuote(buffer)} -d -r${bracketed ? " -p" : ""}`);
       if (policy) await policy.afterPaste();
@@ -2556,7 +2546,8 @@ export class TmuxAdapter {
         `tmux delete-buffer -b ${shellQuote(buffer)}`, target);
         } catch { /* best-effort cleanup */ }
       }
-      return classifyWriteError(err);
+      const failure = classifyWriteError(err);
+      return failure.ok ? failure : { ...failure, inputIssued };
     } finally {
       if (created) {
         try {
@@ -2607,7 +2598,7 @@ export class TmuxAdapter {
   }
 
   /** Stage or send a launch while leaving a consumed script's cleanup to the receiving shell. */
-  protected async sendShellCommandUnchecked(target: string, command: string, beforeInput: (() => void) | undefined, options: TmuxShellCommandOptions, _observedPane: string): Promise<TmuxResult> {
+  protected async sendShellCommandUnchecked(target: string, command: string, beforeInput: (() => void) | undefined, options: TmuxShellCommandOptions, observedPane: string): Promise<TmuxResult> {
     const commandBytes = Buffer.byteLength(command, "utf8");
     // POSIX shells retain subshell isolation; unknown/unreadable panes use sh.
     const paneShell = options.sourceInPane ? (await this.getPaneCommand(target) ?? "").replace(/^-/, "") : "";
@@ -2643,17 +2634,12 @@ export class TmuxAdapter {
         created = true;
       }
       options.onInvocation?.(invocation);
+      const prompt = await this.launchPrompt(observedPane);
       const text = await this.sendText(target, invocation, beforeInput);
       if (!text.ok) return text;
-      const enter = await this.sendKeys(target, ["Enter"], beforeInput);
-      if (!enter.ok) {
-        if (!beforeInput) await this.sendKeys(target, ["C-c"]);
-        else {
-          try { beforeInput(); await this.sendKeys(target, ["C-c"], beforeInput); }
-          catch { /* The target changed; do not clear another occupant's input. */ }
-        }
-        return enter;
-      }
+      // A check that refuses throws inside the key send when no delivery guard wraps it, and returns a failure with one.
+      const enter = await this.sendKeys(target, ["Enter"], beforeInput).catch(classifyWriteError);
+      if (!enter.ok) return this.withdrawInvocation(target, observedPane, prompt, invocation, enter, beforeInput);
       // The receiver now owns removal. Unlinking here races shell startup.
       created = false;
       if (path) this.stagedLaunches.set(target, { path, typed: invocation, read: false }); else this.stagedLaunches.delete(target);
@@ -2664,6 +2650,59 @@ export class TmuxAdapter {
       if (created && path) {
         try { await this.fileOps.unlink(path); } catch { /* best-effort cleanup */ }
       }
+    }
+  }
+
+  /** Only a known empty shell prompt can authorize withdrawal. A custom prompt or a draft already
+   *  present at paste time must not become a prefix we later clear with C-c. */
+  protected async launchPrompt(pane: string): Promise<string | undefined> {
+    const screen = await this.capturePaneContent(pane, 12, { joinWrappedLines: true });
+    const row = screen?.split(/\r?\n/).filter(line => line.trim()).at(-1);
+    if (!row) return undefined;
+    // Bare POSIX prompts, the default bash prompt, and drive-rooted PowerShell and cmd prompts.
+    if (!/^(?:[$#%]|bash-\d+\.\d+[$#]|(?:PS )?[A-Za-z]:\\[^<>]*>) ?$/.test(row)) return undefined;
+    if (row.endsWith(" ")) return row;
+    // psmux drops the trailing prompt space on an empty line. Restore it only when the cursor confirms it.
+    const cursor = await this.getPaneCursorPosition(pane);
+    return cursor?.x === stringWidth(row) + 1 ? row + " " : row;
+  }
+
+  /** Enter failed. Even if the launch selection changed, we can withdraw our own unchanged line.
+   *  Use the resolved pane after sendKeys' lookup and retain its delivery and input checks. */
+  protected async withdrawInvocation(target: string, observedPane: string, prompt: string | undefined, invocation: string, failure: Extract<TmuxResult, { ok: false }>, beforeInput?: () => void): Promise<TmuxResult> {
+    let cleared: TmuxResult;
+    try {
+      let allowed = true;
+      try { beforeInput?.(); } catch { allowed = false; }
+      cleared = await this.sendKeys(target, ["C-c"], allowed ? beforeInput : undefined, {
+        beforeKeys: async pane => {
+          if (pane !== observedPane || !prompt || !await this.paneInputIs(pane, prompt, invocation)) {
+            throw new Error("the pane's input is no longer exactly this launch's invocation");
+          }
+        },
+      });
+    } catch (error) { cleared = classifyWriteError(error); }
+    return cleared.ok ? failure : { ...failure,
+      message: `${failure.message}. The launch invocation was typed into the pane but not submitted, and it could not be cleared (${cleared.message}): it remains in the pane's input. Pressing Enter may run it.` };
+  }
+
+  /** Allow a delayed echo at the original prompt. Never discard a prefix on the first row of a wrapped command. */
+  private async paneInputIs(target: string, prompt: string, typed: string): Promise<boolean> {
+    const expected = prompt + typed;
+    for (let waited = 0; ; waited += 100) {
+      const pane = await this.capturePaneContent(target, 12, { joinWrappedLines: true });
+      if (!pane) return false;
+      const rows = pane.split(/\r?\n/);
+      let line = rows.pop() ?? "";
+      while (!line && rows.length) line = rows.pop()!;
+      while (!line.startsWith(prompt) && line !== prompt.trimEnd() && line.length < expected.length && rows.length) {
+        line = rows.pop()! + line;
+      }
+      if (line === expected) return true;
+      // PowerShell can echo just the leading "&" first. Wait only for a prefix of our own line.
+      if (!expected.startsWith(line)) return false;
+      if (waited >= 1_000) return false;
+      await new Promise(resolve => setTimeout(resolve, 100));
     }
   }
 
@@ -3445,7 +3484,10 @@ export class TmuxAdapter {
   async unsetSessionEnv(session: string, key: string, opts?: { beforeWrite?: () => void }): Promise<void> {
     if (!/^[A-Z_][A-Z0-9_]*$/.test(key)) throw new Error("Invalid session environment key.");
     const target = exactTarget(session);
-    const mustNotInherit = isTmuxCredentialEnvKey(key) || parentSessionEnvKeys(await this.globalEnvironment()).includes(key);
+    // A member's permission-policy override is identity, not ordinary configuration - it must never fall back to
+    // a value seeded on the server globally (daemon startup, or a stray `set-environment -g`).
+    const mustNotInherit = isTmuxCredentialEnvKey(key) || key === "OPENRIG_PERMISSION_POLICY"
+      || parentSessionEnvKeys(await this.globalEnvironment()).includes(key);
     const flag = mustNotInherit ? "-r" : "-u";
     opts?.beforeWrite?.();
     await this.run(["tmux", "set-environment", "-t", target, flag, key],

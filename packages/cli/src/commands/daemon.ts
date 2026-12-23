@@ -12,10 +12,12 @@ import { fetchWithTimeout } from "../fetch-with-timeout.js";
 import { daemonFetch } from "../daemon-transport.js";
 import { personRegistrationOffer } from "../person-registration-offer.js";
 import { daemonExposure, daemonListenerBearerWarning, daemonListenerLines, interfacesWhenLocal } from "../daemon-listener-diagnostics.js";
+import { DAEMON_RESTART_HINT } from "../daemon-restart-hint.js";
 import { networkInterfaces } from "node:os";
 import { ensureDefaultWorkspace } from "@openrig/daemon/instance-initialization";
 import {
   startDaemon,
+  waitForStudioReady,
   stopDaemon,
   getDaemonStatus,
   pendingStartEndpoint,
@@ -264,16 +266,14 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
         // user-explicit from default-fallback so the daemon can
         // multi-bind (loopback + tailscale auto-detect) when the operator
         // never opted in to a specific host.
-        const hostResolution = configStore.resolveWithSource("daemon.host");
         // S20 — bind intent comes ONLY from the dedicated surfaces: the --host flag,
-        // a FILE-sourced daemon.host, or OPENRIG_BIND_HOST. An env-sourced daemon.host
-        // is the overloaded routing channel (ENV_MAP maps it from OPENRIG_HOST — the
-        // exact injected state a managed environment carries) and never creates intent.
+        // daemon.host read directly from the FILE layer, or OPENRIG_BIND_HOST. The
+        // injected OPENRIG_HOST routing channel never creates intent and must not
+        // hide a file declaration (#5009).
         const intent = resolveBindIntent({
           flagHost: opts.host,
           envBindHost: process.env["OPENRIG_BIND_HOST"],
-          configSource: hostResolution.source,
-          configHost: config.daemon.host,
+          fileConfigHost: configStore.resolveFileValue("daemon.host") as string | undefined,
         });
         const hostUserExplicit = intent.explicit;
         const effectiveHost = intent.host ?? "127.0.0.1";
@@ -344,6 +344,19 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
           console.log(`Daemon started on port ${state.port} (pid ${state.pid})`);
           console.log(`Bearer checks, from this start's environment: ${bearerChecksPhrase(state.bearerChecks)}.`);
         }
+        // Either way a daemon is running: say whether its Studio is ready, and why not when it isn't.
+        const studio = await waitForStudioReady(
+          `http://${formatDaemonHostForUrl(state.host ?? "127.0.0.1")}:${state.port}`, getDeps(),
+        );
+        if (studio.state === "ready") console.log(`Studio ready at ${studio.url}${studio.notice ? `\n${studio.notice}` : ""}`);
+        else if (studio.state !== "not-configured") {
+          const what = studio.state === "starting" ? "is still starting" : studio.state === "failed" ? "could not start" : studio.state === "stopping" ? "is stopping" : "readiness could not be confirmed";
+          // What Core already changed (a rollback) comes first, then why Studio still can't start.
+          console.error((studio.notice ? `${studio.notice}\n` : "") + (studio.reason
+            ? `Core is running, but Studio ${what}. ${studio.reason}${studio.command ? `\nRun: ${studio.command}` : ""}\nCore remains available.`
+            : `Core is running, but Studio ${what}. See the daemon log for its result; Core remains available.`));
+          process.exitCode = 1;
+        }
         // The daemon leaves a workspace.root that holds a project of its own as it is, and its log says so; so does this
         // output, from the same read-only check.
         const workspace = ensureDefaultWorkspace({ root: config.workspace.root, dryRun: true });
@@ -358,18 +371,26 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
         // need a kernel-ready signal opt in here.
         if (opts.waitForKernel) {
           const { waitForKernelReady, skippedKernelMessage, kernelEntranceMessage, kernelStartupFailed } = await import("../daemon-lifecycle.js");
-          const { attentionLines, checkKernelAttention } = await import("../seat-attention.js");
+          const { attentionLines, checkKernelAttention, kernelSignInConfirmed, withoutContinueAdvice } = await import("../seat-attention.js");
           const { DaemonClient } = await import("../client.js");
           const timeoutMs = opts.waitForKernelMs && /^\d+$/.test(opts.waitForKernelMs)
             ? parseInt(opts.waitForKernelMs, 10)
             : 60_000;
           const baseUrl = `http://${formatDaemonHostForUrl(state.host ?? "127.0.0.1")}:${state.port}`;
           const result = await waitForKernelReady(baseUrl, timeoutMs);
-          // A kernel seat held at a startup prompt or sign-in keeps the kernel short of ready: name it and why.
-          const heldLines = result.kernelState !== "ready" && result.kernelState !== "skipped"
-            ? attentionLines(await checkKernelAttention(new DaemonClient(baseUrl)), "pane").map(line => `  ${line}`) : [];
+          // A kernel seat held at a startup prompt or sign-in keeps the kernel short of ready: name it and why. A kernel that started
+          // Claude with its sign-in unconfirmed is checked too, since its seats having started doesn't show they can work.
+          const check = result.kernelState !== "skipped" && (result.kernelState !== "ready" || result.signInUnconfirmed)
+            ? await checkKernelAttention(new DaemonClient(baseUrl)) : null;
+          const heldLines = check ? attentionLines(check, "pane").map(line => `  ${line}`) : [];
+          // "Ready" only once every Claude seat has answered a turn; until then the kernel has started, nothing more is known.
+          // The exit status stays 0: the wait was for the kernel to start, and an unknown sign-in isn't a failure.
+          const signInOpen = !!result.signInUnconfirmed && !kernelSignInConfirmed(check?.signIn);
           if (result.ok) {
-            console.log(`Kernel ${result.kernelState}; variant=${result.variant ?? "(none)"}`);
+            console.log(signInOpen
+              ? `Kernel started, but its Claude seats' sign-in isn't confirmed (kernel_state=${result.kernelState}); variant=${result.variant ?? "(none)"}`
+              : `Kernel ${result.kernelState}; variant=${result.variant ?? "(none)"}`);
+            if (signInOpen) console.log(`  ${result.signInUnconfirmed}`);
             for (const line of heldLines) console.log(line);
           } else if (result.entrance) {
             // OPENRIG_URL's entrance stopped the wait early, so this says nothing about the kernel: name the entrance, not a timeout
@@ -381,14 +402,17 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
             console.error(skippedKernelMessage(result.detail));
             process.exitCode = 1;
           } else {
-            // Honest 3-part error per banked discipline.
+            // Honest 3-part error per banked discipline. #5275: the detail drops its advice to continue a seat whose sign-in failed
+            // while the sign-in is unconfirmed; that seat's one recovery, the fresh launch, is in the seat lines below.
+            const detail = result.detail ? withoutContinueAdvice(result.detail, check?.signIn?.signedOut ?? []) : "";
             console.error(
               (kernelStartupFailed(result.kernelState) ? "Error: kernel failed to start.\n" : `Error: kernel did not reach ready / partial_ready within ${timeoutMs}ms.\n`) +
                 `Reason: kernel_state=${result.kernelState ?? "unknown"}` +
-                (result.detail ? `; ${result.detail}` : "") +
+                (detail ? `; ${detail}` : "") +
                 "\n" +
                 "Fix: inspect `rig ps --rig kernel` for stalled agents, or run `claude auth status` / `codex login status` to confirm runtime auth.",
             );
+            if (result.signInUnconfirmed) console.error(`  ${result.signInUnconfirmed}`);
             for (const line of heldLines) console.error(line);
             process.exitCode = 1;
           }
@@ -439,7 +463,7 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
                 + `utilization ${(el.utilization * 100).toFixed(0)}%, last-tick age ${el.lastTickAgeMs.toFixed(0)}ms`,
               );
             }
-            console.log("  Recovery: restart the daemon only (`rig daemon stop && rig daemon start`) — this preserves the tmux seats.");
+            console.log(`  Recovery: restart the daemon only (${DAEMON_RESTART_HINT}) — this preserves the tmux seats.`);
           } else {
             console.log(`Daemon running on port ${status.port}${pidSuffix}`);
           }

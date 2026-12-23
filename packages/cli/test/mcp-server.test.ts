@@ -1402,6 +1402,25 @@ describe("MCP Server", () => {
     await cleanup();
   });
 
+  it.each([
+    ["unknown resolution", 200, null, "unknown", false],
+    ["known invalid spec", 200, false, "not_resolvable", true],
+    ["HTTP client failure", 400, null, "unknown", true],
+    ["HTTP server failure", 500, null, "unknown", true],
+  ] as const)("rig_agent_validate preserves %s without mistaking uncertainty for failure", async (_case, status, valid, resolution, isError) => {
+    const data = { valid, resolution, errors: ["The source location is unavailable."] };
+    await setup({ postText: vi.fn(async () => ({ status, data })) });
+    try {
+      const result = await mcpClient.callTool({
+        name: "rig_agent_validate",
+        arguments: { yaml: 'name: wrapper\nversion: "1.0"\nwraps: { ref: "local:../base" }\nprofiles: {}\n' },
+      });
+      expect(Boolean(result.isError)).toBe(isError);
+      const content = result.content as Array<{ type: string; text: string }>;
+      expect(JSON.parse(content[0].text)).toEqual(data);
+    } finally { await cleanup(); }
+  });
+
   // T11: MCP tools URL-encode path parameters
   it("snapshot_create URL-encodes rigId in path", async () => {
     const postFn = vi.fn(async () => ({
@@ -1449,6 +1468,33 @@ describe("MCP Server", () => {
     expect(Array.isArray(parsed)).toBe(true);
     expect(parsed[0].nodeKind).toBe("agent");
     await cleanup();
+  });
+
+  // #5275: an assistant reading the kernel's seats sees what rig ps shows for a seat whose sign-in failed while the kernel's
+  // sign-in is unconfirmed: that failure and its fresh launch, not a recorded startup error that says to continue it.
+  it("rig_rig_nodes gives a kernel seat whose Claude sign-in failed only the fresh launch", async () => {
+    const seat = "queue-worker@kernel";
+    const recorded = "Claude is running but cannot continue until the user logs in.; The seat hasn't read its startup context. "
+      + "Continuing delivers the whole startup again, the refused turn included.; "
+      + `After resolving it in ${seat}, run: rig seat continue '${seat}'`;
+    const kernelStatus = (signedIn: boolean) => ({ status: 200, data: { kernel_state: "bootstrap_failed", agents: [{ session_name: seat, runtime: "claude-code" }],
+      ...(signedIn ? {} : { sign_in_unconfirmed: "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran." }) } });
+    for (const signedIn of [false, true]) {
+      const getFn = vi.fn(async (path: string) => path.includes("/nodes") ? { status: 200, data: [{ rigId: "rig-k", rigName: "kernel", logicalId: "queue.worker",
+        canonicalSessionName: seat, runtime: "claude-code", needsAttention: true, startupStatus: "attention_required", latestError: recorded,
+        agentActivity: { state: "unknown", reason: "provider_auth_error", evidenceSource: "runtime_hook", rawEvent: "StopFailure",
+          rawSubtype: "authentication_failed", stale: false } }] }
+        : path === "/api/kernel/status" ? kernelStatus(signedIn) : { status: 200, data: {} });
+      await setup({ get: getFn });
+      const result = await mcpClient.callTool({ name: "rig_rig_nodes", arguments: { rigId: "rig-k" } });
+      const latestError = JSON.parse((result.content as Array<{ text: string }>)[0]!.text)[0].latestError as string;
+      if (signedIn) expect(latestError).toBe(recorded);
+      else {
+        expect(latestError).not.toContain(`rig seat continue '${seat}'`);
+        expect(latestError).toContain(`rig seat launch ${seat} --fresh --stop --reason "Claude sign-in"`);
+      }
+      await cleanup();
+    }
   });
 
   // T14: rig_send returns structured result

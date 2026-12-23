@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { runningShippedContextPacksRoot, runningShippedSpecsRoot } from "./builtin-startup-files.js";
+import { seatMissionsRoot } from "./workspace/project-read.js";
 import { homedir, tmpdir } from "node:os";
 
 export interface RestoreReadContext {
@@ -17,6 +18,8 @@ export interface RestoreReadContext {
   skillReads?: { files: string[]; trees: string[] };
   /** `workspace.root`: the work tree whose chain files (SPEC, NOTES, PROGRESS) the restore reads. */
   workspaceRoot?: string | null;
+  /** `workspace.catalog_path`: the project catalog that names the project this seat works on (seatMissionsRoot). */
+  catalogPath?: string | null;
   /** `topology.root`: the topology tree whose chain files (LEARNED, and the seat's recap and maps) the restore reads. */
   topologyRoot?: string | null;
   /** `context.root`: the context library (with its `system` folder) whose packs the restore's world profile serves. */
@@ -26,7 +29,7 @@ export interface RestoreReadContext {
 }
 
 /** The settings a launch passes so the restore can read the files they name. */
-export type RestoreReadPolicy = Pick<RestoreReadContext, "extraInstructionFile" | "preparationRoot" | "workspaceRoot" | "topologyRoot" | "contextRoot">;
+export type RestoreReadPolicy = Pick<RestoreReadContext, "extraInstructionFile" | "preparationRoot" | "workspaceRoot" | "catalogPath" | "topologyRoot" | "contextRoot">;
 
 /** The context packs a managed restore re-enters the world from: the restore skill runs `rig context profile … --situation
  *  post-compaction` and `rig context get onboarding-width`, and a seat then opens the pack files the output names (or that
@@ -59,6 +62,15 @@ function chainFileReads(context: RestoreReadContext): string[] {
     reads.push(`${rig}/LEARNED.md`, ...["LEARNED.md", "RECAP.md", "RESTORE-MAP-*.md", "RESTORED-*.md"].map(file => `${folder}/${file}`));
   }
   return reads;
+}
+
+/** The mission files of the project this seat works on, read only: everything under that project's missions root
+ *  (seatMissionsRoot), so a seat working elsewhere reads its missions' SPEC, notes and evidence without a native prompt.
+ *  Only that project's missions: not the rest of the workspace, and not another project's. None when no project is chosen. */
+function projectMissionReads(context: RestoreReadContext): string[] {
+  if (!context.workspaceRoot) return [];
+  const root = seatMissionsRoot({ workspaceRoot: context.workspaceRoot, catalogPath: context.catalogPath, session: context.session, cwd: context.cwd });
+  return root ? spellings(root).map(missions => `${missions}/**`) : [];
 }
 
 /** A preparation attempt's map, and the RESTORED note a restore writes beside it, which the next restore reads. */
@@ -164,7 +176,7 @@ export function withManagedRestoreReads(args: string[], context: RestoreReadCont
 }
 
 /** OpenRig's own Read grants for a managed restore, as permission rules: the files the restore reads and this conversation's
- *  packet files. A launch merges them into its one settings value (above). A continuation, which keeps the running Claude's
+ *  packet files, and the mission files of the project the seat works on. A launch merges them into its one settings value (above). A continuation, which keeps the running Claude's
  *  own arguments, adds them with --allowedTools instead (resumedClaudeArguments), so a seat whose Claude started before a
  *  grant existed gets it too. None without an OpenRig home. */
 export function managedRestoreReadRules(context: RestoreReadContext): string[] {
@@ -179,6 +191,11 @@ export function managedRestoreReadRules(context: RestoreReadContext): string[] {
     ...contextPackReads(context),
     ...spellings(context.openrigHome).flatMap(home => [
       `${home}/compaction/restore-pending/${seat}.json`,
+      // The complete text this seat's Claude hooks saved when their context was too long for the hook field
+      // (hooks/scripts/context-output.cjs): the restore bridge's beside its marker, the refocus's beside its state file.
+      // Each notice asks the seat to read it, so without these an ordinary-mode seat stops at a native Read prompt.
+      `${home}/compaction/restore-pending/${seat}.json.*.context.txt`,
+      `${home}/refocus/${seat}__*.context.txt`,
       `${home}/plugins/openrig-core/skills/refocusing/SKILL.md`,
       `${home}/plugins/openrig-core/skills/claude-compaction-restore/SKILL.md`,
       `${home}/compaction/post-compact-extra/${seat}.md`,
@@ -191,6 +208,7 @@ export function managedRestoreReadRules(context: RestoreReadContext): string[] {
     ...(extra ? spellings(extra) : []),
     ...(context.preparationRoot ? spellings(context.preparationRoot).flatMap(root => attemptFiles(`${root}/${seat}`)) : []),
     ...chainFileReads(context),
+    ...projectMissionReads(context),
     ...(context.skillReads?.files ?? []).flatMap(file => spellings(file)),
     ...(context.skillReads?.trees ?? []).flatMap(tree => spellings(tree).map(dir => `${dir}/**`)),
   ];

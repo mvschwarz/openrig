@@ -334,6 +334,16 @@ profiles:
       }
       expect(envOf("codex"), "codex").not.toHaveProperty(PLUGIN_ENV);
       expect(envOf("codex"), "codex").not.toHaveProperty(SEAT_ENV_KEYS_VAR);
+      // The launch's warnings name each Claude seat whose profile selects no openrig-core, with the line that adds it, and
+      // the seats start as written. A plugin the profile selects by that name is its choice, and Codex isn't concerned. (A
+      // resource of another name counts by where it resolves, the OpenRig home's copy, which this scratch plugins folder
+      // isn't, so `custom` is left to rigspec-preflight.test.ts.)
+      const warnings = result.ok ? result.result.warnings ?? [] : [];
+      const noCore = (member: string) => warnings.filter((w) => w.startsWith(`dev.${member}: this Claude Code seat starts without OpenRig's operating skills, `));
+      for (const member of ["qualified", "unqualified", "namesake", "codex"]) expect(noCore(member), member).toEqual([]);
+      expect(noCore("nothing")).toEqual([expect.stringContaining(`${RIG_ROOT}/agents/nothing/agent.yaml doesn't select the openrig-core plugin.`
+        + " To add them, use this line for profiles.default.uses.plugins in that file: plugins: [shared:openrig-core]. The seat starts anyway.")]);
+      expect(noCore("other")).toEqual([expect.stringContaining("in that file: plugins: [extras, openrig-core], and add this entry under resources.plugins: ")]);
     } finally {
       db.close();
     }
@@ -904,6 +914,17 @@ describe("a Claude seat's launch env, on the launch paths that don't re-resolve 
     const own = restoreHarness([], { [PLUGIN_ENV]: OWN_LIST });
     await own.run();
     expect(own.created[0]).toMatchObject({ [PLUGIN_ENV]: OWN_LIST });
+  });
+
+  // A restore launches each seat from its saved selection and runs no rig preflight, so the warning a launch gives a Claude
+  // seat whose profile selects no openrig-core (rigspec-preflight.test.ts) isn't part of a restore. The seat comes back
+  // with its saved selection as it was: nothing is added to it.
+  it("restore: a saved selection without the plugin comes back as saved, and the restore gives no openrig-core warning", async () => {
+    const saved = restoreHarness([{ category: "plugin", absolutePath: "/elsewhere" }]);
+    const result = await saved.run();
+    expect(saved.created).toHaveLength(1);
+    expect(saved.created[0]).not.toHaveProperty(PLUGIN_ENV);
+    expect(JSON.stringify(result)).not.toContain("OpenRig's operating skills");
   });
 
   // The lost-host exercise: the snapshot was taken under /old-home, and the daemon now runs with its home at `root`.

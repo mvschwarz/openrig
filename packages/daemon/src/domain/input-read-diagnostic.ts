@@ -41,7 +41,8 @@ export function inputReadDiagnostic(check: InputReadDiagnostic["check"], reading
     reason: reasons.has(derived) ? derived : "capture_unavailable",
     cursor: { present: !!cursor, valid: cursor ? [cursor.x, cursor.y, cursor.width, cursor.height].every(Number.isInteger)
       && cursor.x >= 0 && cursor.y >= 0 && cursor.width > cursor.x && cursor.height > cursor.y : null,
-      atEnd: typeof reading?.cursorAtEnd === "boolean" ? reading.cursorAtEnd : null },
+      // An unknown composer has no text boundary to compare with the cursor.
+      atEnd: status !== "unknown" && typeof reading?.cursorAtEnd === "boolean" ? reading.cursorAtEnd : null },
     timedOut: timeout ? true : null,
   };
 }

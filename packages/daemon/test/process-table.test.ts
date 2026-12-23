@@ -4,7 +4,9 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { readProcChildren, readProcessChildrenNow, readProcessTable, readProcessTableCensusNow, readProcTable, readProcessTableCensus, readProcCensus } from "../src/domain/process-table.js";
-import { claudeCommandSessionToken, listNativeProcesses, processArgv, verifyCodexPaneProcess, verifyPaneIdleShell } from "../src/domain/native-process-lineage.js";
+import * as processTable from "../src/domain/process-table.js";
+import { ProcessCensus } from "../src/domain/process-census.js";
+import { claudeCommandSessionToken, listNativeProcessesOrThrow, observeCodexPaneProcess, listNativeProcesses, processArgv, verifyClaudePaneProcess, observeClaudeDelivery, verifyCodexPaneProcess, verifyPaneIdleShell } from "../src/domain/native-process-lineage.js";
 import { defaultListProcessesStrict } from "../src/domain/resume-metadata-refresher.js";
 import { restoreProc, serveProcRoot, writeFakeProc, readPermissionHiddenProc } from "./helpers/fake-proc.js";
 
@@ -34,6 +36,17 @@ const stat = (pid: number, comm: string, state: string, ppid: number, pgrp: numb
   `${pid} (${comm}) ${state} ${ppid} ${pgrp} ${pgrp} 34816 ${tpgid} 4194560 1 0 0 0 0 0 0 0 20 0 1 0 ${ticks} 1000 200 18446744073709551615\n`;
 
 describe("readProcTable", () => {
+  it("carries Claude's prompt boundaries from the same /proc sample into both identity readers", async () => {
+    const token = "00000000-0000-7000-8000-000000000001";
+    const argv = ["claude", "--resume", token, "Read --session-id other and --fork-session as text."];
+    const root = fakeProc(0, { 41: { stat: stat(41, "claude", "S", 1, 41, 41, 0), cmdline: argv.join("\0") + "\0" } });
+    serveProcRoot(root);
+    expect((await listNativeProcesses())[0]?.argv).toEqual(argv);
+    const actual = { target: "%1", tmux: { getPanePid: async () => 41 }, expectedToken: token };
+    expect((await verifyClaudePaneProcess(actual))?.process.pid).toBe(41);
+    expect((await observeClaudeDelivery(actual)).state).toBe("verified");
+  });
+
   it("carries exact Codex argv from the same fake /proc sample, including a spaced value and empty arg", async () => {
     const token = "00000000-0000-7000-8000-000000000001";
     const root = fakeProc(0, {
@@ -64,8 +77,8 @@ describe("readProcTable", () => {
       { pid: 1, ppid: 0, pgid: 1, tpgid: -1, executableName: "systemd", state: "S", startedAt: "Tue Oct  6 09:00:12 2026", command: "/sbin/init splash" },
       { pid: 2, ppid: 0, pgid: 0, tpgid: -1, executableName: "kworker/u32:4-e", state: "I", startedAt: "Tue Oct  6 09:00:00 2026", command: "[kworker/u32:4-events_unbound]" },
       { pid: 40, ppid: 1, pgid: 40, tpgid: -1, executableName: "tmux: server (x", state: "S", startedAt: "Tue Oct  6 09:05:01 2026", command: "tmux new-session -d" },
-      { pid: 41, ppid: 40, pgid: 41, tpgid: 41, executableName: "claude", state: "S", startedAt: "Tue Oct  6 10:00:00 2026", command: "claude --resume tok-1 a.b x y ??" },
-      { pid: 42, ppid: 40, pgid: 41, tpgid: 41, executableName: "sh", state: "Z", startedAt: "Tue Oct  6 10:00:00 2026", command: "[sh] <defunct>" },
+      { pid: 41, ppid: 40, pgid: 41, tpgid: 41, executableName: "claude", state: "S", startedAt: "Tue Oct  6 10:00:00 2026", command: "claude --resume tok-1 a.b x y ??", argv: ["claude", "--resume", "tok-1", "a\tb", "x\ny", "é", ""] },
+      { pid: 42, ppid: 40, pgid: 41, tpgid: 41, executableName: "sh", state: "Z", startedAt: "Tue Oct  6 10:00:00 2026", command: "[sh] <defunct>", argv: null },
     ]);
   });
 
@@ -171,7 +184,7 @@ describe("readProcTable", () => {
     // A process that exited between its stat and its command line.
     fs.rmSync(path.join(root, "8", "cmdline"));
     expect(await readProcTable(root)).toEqual([
-      { pid: 7, ppid: 1, pgid: 7, tpgid: 7, executableName: "node", state: "S", startedAt: expect.any(String), command: "[node]" },
+      { pid: 7, ppid: 1, pgid: 7, tpgid: 7, executableName: "node", state: "S", startedAt: expect.any(String), command: "[node]", argv: null },
     ]);
   });
 
@@ -337,4 +350,36 @@ describe("readProcessTable", () => {
     expect((await defaultListProcessesStrict()).some((row) => row.pid === process.pid)).toBe(true);
     expect(fs.existsSync(marker)).toBe(false);
   });
+});
+
+
+it.runIf(process.platform === "linux")("a fresh native census preserves foreground identity and detects PID reuse after a home read", async () => {
+  const root = fakeProc(1700000000, {
+    51: { stat: stat(51, "sh", "S", 1, 51, 52, 100), cmdline: "sh\0" },
+    52: { stat: stat(52, "codex", "S", 51, 52, 52, 200), cmdline: "codex\0" },
+  });
+  serveProcRoot(root);
+  const census = new ProcessCensus({ list: opts => listNativeProcessesOrThrow(opts) });
+  const tmux = { getPanePid: async () => 51 };
+  const first = await observeCodexPaneProcess({ target: "%1", tmux, listProcesses: () => census.list() });
+  expect(first?.process.pid).toBe(52);
+  fs.writeFileSync(path.join(root, "52", "stat"), stat(52, "codex", "S", 51, 52, 52, 300));
+  const last = await observeCodexPaneProcess({ target: "%1", tmux, listProcesses: () => census.listFresh() });
+  expect(last?.process.pid).toBe(52);
+  expect(last?.fingerprint).not.toBe(first?.fingerprint);
+});
+
+
+it.skipIf(process.platform === "win32")("a fresh native observation cannot join an older census still in flight", async () => {
+  let finish!: (rows: Awaited<ReturnType<typeof readProcessTable>>) => void;
+  const older = new Promise<Awaited<ReturnType<typeof readProcessTable>>>(resolve => { finish = resolve; });
+  const row = (pid: number) => ({ pid, ppid: 1, executableName: "sh", command: "sh", startedAt: "start" });
+  const shared = vi.spyOn(processTable, "readProcessTable").mockReturnValue(older);
+  const fresh = vi.spyOn(processTable, "readProcessTableCensusNow").mockResolvedValue({ rows: [row(2)], permissionHiddenPids: [] });
+  try {
+    const result = listNativeProcessesOrThrow({ fresh: true });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    finish([row(1)]);
+    expect((await result).map(process => process.pid)).toEqual([2]);
+  } finally { finish([]); shared.mockRestore(); fresh.mockRestore(); }
 });

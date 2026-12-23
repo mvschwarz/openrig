@@ -557,6 +557,7 @@ describe("daemon health projection route", () => {
       const sampleAt = (offsetSeconds: number) => new Date(baseMs + offsetSeconds * 1000).toISOString();
       db.prepare("UPDATE occupant_tenures SET boot_at = ? WHERE node_id = ?")
         .run(sampleAt(-10), node.id);
+      const generation = setup.sessionRegistry.currentOccupantTenure(node.id)!.generationUuid;
       const samples = new UsageSamplesStore(db);
       const writeUsage = (usedPercentage: number, offsetSeconds: number) => {
         const sampledAt = sampleAt(offsetSeconds);
@@ -564,15 +565,15 @@ describe("daemon health projection route", () => {
           node_id, session_id, session_name, availability, reason, source,
           used_percentage, remaining_percentage, context_window_size,
           total_input_tokens, total_output_tokens, current_usage,
-          transcript_path, sampled_at, updated_at
+          transcript_path, sampled_at, updated_at, occupant_generation
         ) VALUES (?, ?, ?, 'known', NULL, 'codex_token_count_jsonl', ?, ?, 250000,
-          205000, 5000, NULL, NULL, ?, ?)
+          205000, 5000, NULL, NULL, ?, ?, ?)
         ON CONFLICT(node_id) DO UPDATE SET
           used_percentage = excluded.used_percentage,
           remaining_percentage = excluded.remaining_percentage,
           sampled_at = excluded.sampled_at,
           updated_at = excluded.updated_at`)
-          .run(node.id, session.id, session.sessionName, usedPercentage, 100 - usedPercentage, sampledAt, sampledAt);
+          .run(node.id, session.id, session.sessionName, usedPercentage, 100 - usedPercentage, sampledAt, sampledAt, generation);
         samples.appendContextSample({
           nodeId: node.id,
           seatSession: session.sessionName,

@@ -12,7 +12,7 @@
 // One class-fix at the entry, not per-command patches.
 import type { Command } from "commander";
 import { InvalidArgumentError } from "commander";
-import { DaemonConnectionError, DaemonResponseError, DaemonTimeoutError, requestMayHaveArrived } from "./client.js";
+import { DaemonHttpRefusalError, DaemonConnectionError, DaemonResponseError, DaemonTimeoutError, requestMayHaveArrived } from "./client.js";
 import { blockedConnectionGuidance, isBlockedConnectionCode } from "./daemon-reachability.js";
 import { resetSenderSession } from "./sender-identity.js";
 
@@ -105,7 +105,15 @@ export function renderDaemonTransportError(
 ): boolean {
   let parts: { code: string; outcome: "unknown" | "not_delivered"; fact: string; consequence: string; action: string; causeCode?: string } | undefined;
   // DaemonTimeoutError is a subclass of DaemonConnectionError — check it FIRST.
-  if (e instanceof DaemonResponseError) {
+  if (e instanceof DaemonHttpRefusalError) {
+    parts = {
+      code: "daemon_http_refused",
+      outcome: "not_delivered",
+      fact: e.message,
+      consequence: "The sign-in door refused the request before it reached the daemon.",
+      action: "Renew the pass in OPENRIG_HEADERS_FILE and retry the command.",
+    };
+  } else if (e instanceof DaemonResponseError) {
     parts = {
       code: "daemon_bad_response",
       outcome: "unknown",
@@ -171,6 +179,14 @@ export function renderCaughtTransportError(e: unknown, json = false): boolean {
   return renderDaemonTransportError(e, { out: (l) => console.log(l), err: (l) => console.error(l), json });
 }
 
+/** Commander writes help and version text straight to stdout. When the reader is already gone (`rig queue update --help | head -n 1`),
+ *  that write fails with EPIPE after the text is out: the output simply ends. Any other stdout failure is still raised. */
+const endOnClosedReader = (e: NodeJS.ErrnoException) => { if (e.code !== "EPIPE") throw e; };
+const writeHelpOut = (text: string) => {
+  if (!process.stdout.listeners("error").includes(endOnClosedReader)) process.stdout.on("error", endOnClosedReader);
+  process.stdout.write(text);
+};
+
 /**
  * Parse+run the program through the shared error path. Injectable IO for tests.
  * Returns the process exit code (0 on success / clean help/version).
@@ -188,7 +204,7 @@ export async function runProgram(program: Command, argv: string[], io: RunProgra
   // Commander itself wrote an error, so the catch below can tell what is still unprinted.
   let commanderWrote = false;
   const suppressErr = (cmd: Command) => {
-    cmd.configureOutput({ writeErr: (str: string) => { commanderWrote = true; if (!json) err(str.replace(/\n$/, "")); } });
+    cmd.configureOutput({ writeOut: writeHelpOut, writeErr: (str: string) => { commanderWrote = true; if (!json) err(str.replace(/\n$/, "")); } });
     for (const sub of cmd.commands) suppressErr(sub);
   };
   suppressErr(program);

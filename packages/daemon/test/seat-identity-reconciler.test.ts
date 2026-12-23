@@ -330,6 +330,21 @@ describe("A3 Claude shell sampling", () => {
     expect(f.listProcesses).toHaveBeenCalledTimes(2);
   });
 
+  it.each(["argv-recovers", "argv-unavailable", "boundaries-change"] as const)("keeps Claude's two-sample identity honest when %s", async mode => {
+    const f = fixture("sh", "claude-code");
+    const argv = ["claude", "--resume", "saved-token", "--name", "seat", "--model", "sonnet"];
+    let reads = 0;
+    f.listProcesses.mockImplementation(async () => {
+      const second = ++reads === 2;
+      const observedArgv = mode === "argv-recovers" && !second || mode === "argv-unavailable" && second ? null
+        : mode === "boundaries-change" && second ? ["claude", "--resume", "saved-token", "--name", "seat --model sonnet"] : argv;
+      return f.rows().map(row => row.pid === 11 ? { ...row, command: argv.join(" "), argv: observedArgv } : row);
+    });
+    await f.rec.reconcileAll();
+    expect(f.verdict()?.verdict).toBe(mode === "boundaries-change" ? "unconfirmed" : "verified");
+    expect(f.listProcesses).toHaveBeenCalledTimes(2);
+  });
+
   it("leaves Codex sampling and command count unchanged", async () => {
     const f = fixture("codex", "codex");
     await f.rec.reconcileAll();
@@ -1058,6 +1073,31 @@ describe("seat_identity_verdicts schema (migration 046)", () => {
 
 
 describe("SeatIdentityReconciler — bounded polling", () => {
+  it("reports a failed fallback write and polls again on the next tick", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const db = createFullTestDb();
+    seedSeat(db, { nodeId: "n1", sessionName: "s1@rig", pane: "%1" });
+    const tmux = makeTmux({ sessions: ["s1@rig"], panePid: { "%1": 42 }, paneCommand: { "%1": "claude" } });
+    const rec = new SeatIdentityReconciler({ db, tmux });
+    const busy = () => { throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" }); };
+    const write = vi.spyOn(SeatIdentityStore.prototype, "upsert").mockImplementationOnce(busy).mockImplementationOnce(busy);
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      rec.start(100);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(write).toHaveBeenCalledTimes(2);
+      expect(log).toHaveBeenCalledWith(expect.stringContaining("identity"), expect.objectContaining({ code: "SQLITE_BUSY" }));
+      await vi.advanceTimersByTimeAsync(100);
+      expect(new SeatIdentityStore(db).getForNode("n1")?.verdict).toBe("verified");
+    } finally {
+      rec.stop();
+      log.mockRestore();
+      write.mockRestore();
+      vi.useRealTimers();
+      db.close();
+    }
+  });
+
   it("holds one sweep through delayed listing and verdict reads, then observes a changed occupant", async () => {
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
     const db = createFullTestDb();

@@ -1,3 +1,4 @@
+import { NativePermissionStore } from "../src/domain/native-permission-store.js";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type Database from "better-sqlite3";
 import { createFullTestDb } from "./helpers/test-app.js";
@@ -115,7 +116,7 @@ describe("Node Inventory Projection", () => {
     const context = new ContextUsageStore(db, { stateDir: "/unused" });
     const sampledAt = new Date(Date.now() - (state === "stale" ? FRESHNESS_THRESHOLD_MS : 1000)).toISOString();
     if (state !== "missing") context.persist("node-1", context.normalizeSample({
-      session_id: "conversation", session_name: "dev-impl@test-rig", sampled_at: sampledAt,
+      session_id: "conversation", session_name: "dev-impl@test-rig", sampled_at: sampledAt, occupant_generation: generation,
       context_window: { used_percentage: 42, remaining_percentage: 58, context_window_size: 200000 },
     }));
     const entry = getNodeInventoryWithContext(db, "rig-1", context).find(n => n.nodeId === "node-1")!;
@@ -247,6 +248,15 @@ describe("Node Inventory Projection", () => {
     } finally {
       setDaemonTmuxServer([]);
     }
+  });
+
+  it("Claude inventory resume keeps its existing launch display when automatic Auto is recorded", () => {
+    seedPodAwareRig(db);
+    seedSession(db, "node-1", "dev-impl@test-rig", { resumeType: "claude", resumeToken: "abc-123-def" });
+    new NativePermissionStore(db).recordNewTeamDefault("node-1");
+    // The batched permission resolver serves Codex; Claude's displayed resume is not a fresh-launch plan.
+    expect(getNodeInventory(db, "rig-1").find(e => e.logicalId === "dev.impl")?.resumeCommand)
+      .toBe("claude --permission-mode acceptEdits --resume 'abc-123-def'");
   });
 
   // Test 5: resumeCommand uses correct runtime syntax
@@ -736,6 +746,36 @@ describe("Node Inventory Projection", () => {
         expect(select.mock.results.every((r) => (r.value as { id?: string } | null)?.id === "snap-down")).toBe(true);
       } finally {
         select.mockRestore();
+      }
+    });
+
+    it("a rig's stopped seats share one fresh-occupant relation read per inventory build", () => {
+      seedPodAwareRig(db);
+      db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime, cwd, pod_id) VALUES ('node-3', 'rig-1', 'dev.qa', 'claude-code', '/project', 'pod-1')").run();
+      const data = {
+        rig: { id: "rig-1", name: "test-rig", createdAt: "2026-04-28T00:00:00Z", updatedAt: "2026-04-28T00:00:00Z" },
+        nodes: [{ id: "node-1", logicalId: "dev.impl", runtime: "claude-code" }, { id: "node-3", logicalId: "dev.qa", runtime: "claude-code" }],
+        edges: [], sessions: [], checkpoints: {},
+        activeOccupantsByNode: { "node-1": { kind: "absent" }, "node-3": { kind: "absent" } },
+      };
+      db.prepare("INSERT INTO snapshots (id, rig_id, kind, status, data) VALUES ('snap-down', 'rig-1', 'auto-periodic', 'complete', ?)").run(JSON.stringify(data));
+      seedSession(db, "node-1", "dev-impl@test-rig", { id: "sess-impl", status: "exited", resumeType: "claude_id", resumeToken: "impl-conversation" });
+      seedSession(db, "node-3", "dev-qa@test-rig", { id: "sess-qa", status: "exited", resumeType: "claude_id", resumeToken: "qa-conversation" });
+      // The rig-wide fresh-launch read (readFreshOccupantRelations), told apart from the ready-fence read by its shape.
+      const original = db.prepare;
+      let relationReads = 0;
+      db.prepare = function(sql: string) {
+        if (sql.includes("SELECT e.payload AS payload FROM nodes n")) relationReads++;
+        return original.call(this, sql);
+      } as typeof db.prepare;
+      try {
+        for (const entries of [getNodeInventory(db, "rig-1"), getNodeInventoryForAllRigs(db).get("rig-1") ?? []]) {
+          expect(entries.find((e) => e.logicalId === "dev.impl")?.lifecycleState).toBe("recoverable");
+          expect(entries.find((e) => e.logicalId === "dev.qa")?.lifecycleState).toBe("recoverable");
+        }
+        expect(relationReads).toBe(2); // one read per build, shared by both stopped seats
+      } finally {
+        db.prepare = original;
       }
     });
 

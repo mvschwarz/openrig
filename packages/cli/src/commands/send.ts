@@ -10,7 +10,7 @@ import type { StatusDeps } from "./status.js";
 import { loadHostRegistry, resolveHost, hostDisplayTarget, type HttpHostEntry } from "../host-registry.js";
 import { runCrossHostCommand, SEND_FROM_ANOTHER_HOST_ENV, type RunCrossHostCommandOpts } from "../cross-host-executor.js";
 import { emitCrossHostError, emitCrossHostFailure, emitRemoteHttpFailure } from "../cross-host-cli-helpers.js";
-import { resolveCrossHostTarget } from "../cross-host-target.js";
+import { loadCrossHostNetworkView, resolveCrossHostTarget } from "../cross-host-target.js";
 import { requestMayHaveArrived, runRemoteHttpOp } from "../remote-host-ops.js";
 import { readMessageFile, TEXT_FILE_HELP } from "../prose-input.js";
 import { readOpenRigUrl } from "../openrig-compat.js";
@@ -55,6 +55,8 @@ export interface EnvelopeScope {
   seats?: number;
 }
 export interface EnvelopeMeta {
+  /** Display-only hub attribution. The From line still names the recorded local sender. */
+  networkRequester?: string;
   /** ISO-8601, stamped ONCE at transport send-time; render READS it, never re-derives. */
   stampISO?: string;
   scope?: EnvelopeScope;
@@ -121,6 +123,7 @@ export function wrapSendBody(
   const senderParts = senderLabel.split("@");
   const personAddress = senderParts.length === 3 && senderParts[2] ? senderParts.slice(0, 2).join("@") : senderLabel;
   const header = [`From: ${senderLabel}`, renderToLine(recipient, meta?.scope)];
+  if (meta?.networkRequester) header.push(`Requester: ${meta.networkRequester.replace(/[\r\n]/g, " ")} (via network hub)`);
   if (meta?.stampISO) {
     // GHOST-STAGE (g): the sender's occupant generation rides the Sent: line as a short suffix
     // (first8 of the uuid — discriminates at per-node scale; the ledger keeps the full uuid for
@@ -227,7 +230,7 @@ export function refuseEmptyMessage(body: string, verb: "send" | "broadcast", jso
  *  threw the result away at the first branch. Owning the probe here also
  *  keeps the single-seat and fan-out callers from having to sequence it
  *  identically in two places. */
-async function resolveLocalDaemonUrl(deps: SendDeps): Promise<string> {
+export async function resolveLocalDaemonUrl(deps: Pick<StatusDeps, "lifecycleDeps">): Promise<string> {
   const envUrl = readOpenRigUrl();
   if (envUrl) return envUrl;
   const status = await getDaemonStatus(deps.lifecycleDeps);
@@ -397,10 +400,15 @@ entry's transport decides the path: ssh hosts run the same command via
 single-hop ssh (SSH success is NOT verify success: the remote rig's
 'Verified: yes/no' line is what counts and is surfaced verbatim); http hosts
 (e.g. pair-registered) go CLI-direct to the remote daemon's send route — the
-result and verify verdict are the REMOTE's, verbatim. A target of the form
-agent@rig@host is sugar for --host when the suffix is a REGISTERED host id
-(explicit --host > target sugar > persisted selection; a conflict between
---host and the sugar is an error).`)
+result and verify verdict are the REMOTE's, verbatim. A target
+pod-seat@rig@location names the seat at a machine: this machine when the
+location is its id; else the registered host whose machine id it is (declared,
+or learned by rig host doctor); else the host with that name in hosts.yaml,
+and the result says which machine that is. On a machine connected to a
+network, a location nothing here knows is refused: the network carries work,
+not terminal input (rig queue create --destination). --host names a registered
+host directly (explicit --host > the address > persisted selection; naming two
+different hosts is an error).`)
     .action(async (session: string | undefined, text: string | undefined, opts: { textFile?: string; to?: string[]; pod?: string; rig?: string; verify?: boolean; force?: boolean; waitForIdle?: string; raw?: boolean; dangerouslyInteract?: boolean; typeWithoutChecking?: boolean; reason?: string; urgent?: boolean; host?: string; from?: string; context?: string; json?: boolean }) => {
       // OPR.0.4.6.MH1 FR-2: selected-host routing — explicit --host wins;
       // else the persisted selection feeds the SHIPPED --host path; no
@@ -521,7 +529,11 @@ agent@rig@host is sugar for --host when the suffix is a REGISTERED host id
       // the hint rides any later failure. Precedence: explicit --host >
       // sugar > persisted selection (already folded into opts.host above).
       // 51-09 incr 3: a suffix == this host's self-id strips-and-routes-home.
-      const targetResolution = resolveCrossHostTarget(session, explicitHost, deps.hostRegistryLoader, selfHostId);
+      // 0.8.2: a location this machine doesn't know is refused when it's on a network (the network carries
+      // work, not terminal input); `@<network id>` is stripped only for this machine's own network. A network
+      // view the daemon can't give refuses nothing: the target goes as it would off a network, and that's said.
+      const targetResolution = await resolveCrossHostTarget(session, explicitHost, deps.hostRegistryLoader, selfHostId, undefined,
+        () => loadCrossHostNetworkView(deps.clientFactory(localDaemonUrl)));
       if (!targetResolution.ok) {
         console.error(targetResolution.error);
         process.exitCode = 1;
@@ -530,6 +542,7 @@ agent@rig@host is sugar for --host when the suffix is a REGISTERED host id
       session = targetResolution.target;
       const crossHostHint = targetResolution.hint;
       if (targetResolution.warning) console.error(targetResolution.warning);
+      if (targetResolution.notice) console.error(targetResolution.notice);
       opts.host = targetResolution.localHost ? undefined : explicitHost ?? targetResolution.sugarHost ?? opts.host;
 
       // Reject --context after resolving the target, before a remote send can

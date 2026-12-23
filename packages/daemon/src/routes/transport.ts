@@ -2,7 +2,7 @@ import { expectedActivity, expectedConversation, EXPECTED_ACTIVITY_SUPERSEDED, t
 import { Hono, type Context } from "hono";
 import { CAPTURE_INPUT_BOX_DEADLINE_MS, CAPTURE_READABLE_BUDGET_MS, type SessionTransport, type TargetSpec } from "../domain/session-transport.js";
 import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
-import { requireSenderIdentity, resolveRecordedIdentity, transportSenderSession } from "./require-sender-identity.js";
+import { localSeatAddress, requireSenderIdentity, resolveRecordedIdentity, transportSenderSession } from "./require-sender-identity.js";
 import { OCCUPANT_GENERATION_HEADER, runtimeSwitchCustodyRefusal } from "./runtime-switch-custody.js";
 import { runtimeSwitchCommittedSince, runtimeSwitchSummary } from "../domain/seat-runtime-switch-service.js";
 import type Database from "better-sqlite3";
@@ -16,6 +16,7 @@ import { physicalSessionName } from "../domain/session-registry.js";
 import { isIssuedConversationAddress } from "../domain/issued-conversation-address.js";
 import { getSelfHostId, resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
 import { broadcastToRemoteHost, captureRemoteSeat, sendToRemoteSeat, UNKNOWN_SENDER_RELAYED_NOTICE, type TalkDeps } from "../domain/hosts/remote-talk.js";
+import { broadcastTargetOf } from "../domain/hosts/typing-off.js";
 import { loadHostRegistry, type HostRegistryLoadResult } from "../domain/hosts/hosts-registry-reader.js";
 import { loadLearnedHostBindings, type LearnedHostBindingsFile } from "../domain/hosts/learned-host-bindings.js";
 import { correctReplyRouteHint } from "../domain/hosts/reply-route-hint.js";
@@ -41,7 +42,7 @@ function talkDeps(c: Context): TalkDeps {
 // Held to the S1 truthfulness bar for a success payload: what happened, what the
 // recipient cannot know, and the concrete fix (sign).
 const UNKNOWN_SENDER_NOTICE =
-  "Delivered without sender identity: this request carried no X-OpenRig-Session header, so your recipient has no way of knowing who sent it. Follow up and sign it: from a seat shell the header stamps automatically; from anywhere else, send it as a declared sender, `rig queue create --source <you>@external --destination <seat> --summary \"<one line>\" --body-file <file>` (recorded as declared; a registered human gets a reply route), or join this shell to a seat, `eval \"$(rig attach --self --rig <rigId> --node <logicalId> --print-env)\"`, so its sends carry that seat's name (`rig attach --help` covers adding a new member).";
+  "Delivered without sender identity: this request carried no X-OpenRig-Session header, so your recipient has no way of knowing who sent it. Follow up and sign it: from a seat shell the header stamps automatically; from anywhere else, send it as a declared sender, `rig queue create --source <you>@external --destination <seat> --summary \"<one line>\" --body-file <file>` (recorded as declared; a registered human gets a reply route). The seat's answer comes back on that task, not on its screen: once the task is closed, `rig queue show <id> --full`, with the ID the create printed, gives who closed it and their whole note. Or join this shell to a seat, `eval \"$(rig attach --self --rig <rigId> --node <logicalId> --print-env)\"`, so its sends carry that seat's name (`rig attach --help` covers adding a new member).";
 
 
 // A fan-out where every recipient holds the text hasn't delivered yet, but the text still arrives unsigned.
@@ -86,6 +87,7 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       deliveryId?: string;
       expectedIdentity?: unknown;
       expectedActivity?: unknown;
+      deliverNowOrNotAtAll?: boolean;
       text: string;
       verify?: boolean;
       force?: boolean;
@@ -184,21 +186,26 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
     const switchHeld = runtimeSwitchCustodyRefusal(db, derivedActor, c.req.header(OCCUPANT_GENERATION_HEADER));
     if (switchHeld) return c.json(switchHeld.body, switchHeld.status);
 
-    // Talk: a seat on another registered machine. That machine's own route delivers it, so its guards and outcomes decide;
-    // the local-only modes (an expected-identity send, an Enter-only retry, a delivery id) aren't carried there.
+    // Talk: a seat on another registered machine. That machine's own route delivers it, so its guards and outcomes decide.
+    // A delivery id and an expected conversation go with it, and that machine's outbox and identity check answer them, as
+    // they answer a local checked send. The Enter-only retry and an activity condition stay this machine's own.
     const host = remoteHost(body.host);
     if (host) {
-      if (expectedIdentity || body.submitOnly || body.deliveryId !== undefined) {
+      if (body.submitOnly || activity) {
         return c.json({ ok: false, host, reason: "remote_send_unsupported_option",
-          error: "A send to another machine's seat takes a plain message: expectedIdentity, submitOnly and deliveryId apply to this machine's seats only. No text was sent." }, 400);
+          error: "A send to another machine's seat can't take submitOnly or an activity condition: they apply to this machine's seats only. No text was sent." }, 400);
       }
       const reply = await sendToRemoteSeat({ host, session: body.session, text: body.text, sender: derivedActor,
         senderIssuedConversation: !!db && !!derivedActor && isIssuedConversationAddress(db, derivedActor), verify: body.verify,
         force: body.force, waitForIdleMs: body.waitForIdleMs, dangerouslyInteract: body.dangerouslyInteract,
-        typeWithoutChecking: body.typeWithoutChecking, reason: body.reason, urgent: body.urgent === true, readsBack: body.readsBack === true }, talkDeps(c));
+        typeWithoutChecking: body.typeWithoutChecking, reason: body.reason, urgent: body.urgent === true, readsBack: body.readsBack === true,
+        deliveryId: body.deliveryId, expectedIdentity }, talkDeps(c));
       return c.json(reply.body, reply.status);
     }
 
+    // A seat at this machine's own location is this machine's. A sender that hasn't learned this
+    // machine's id sends the address whole; one that has drops the location itself, and this matches it.
+    if (body.session) body.session = localSeatAddress(body.session, db);
     const resolved = await transport.resolveSessions({ session: body.session });
     if (!resolved.ok) {
       // Status is best-effort teaching only after transport finds no receiver.
@@ -270,6 +277,7 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
     const result = await transport.send(body.session, text, {
       deliveryId: body.deliveryId,
       expectedIdentity,
+      ...(expectedIdentity && body.deliverNowOrNotAtAll === true ? { deliverNowOrNotAtAll: true } : {}),
       ...(activity ? { expectedActivity: activity } : {}),
       verify: body.verify,
       force: body.force,
@@ -311,11 +319,13 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
         retained_quota_full: 409,
         delivery_already_attempted: 409,
         delivery_in_progress: 409,
+        native_input_pending: 409,
         delivery_indeterminate: 409,
         override_input_present: 409,
         draft_input_busy: 409,
         draft_input_unknown: 409,
         draft_input_changed: 409,
+        draft_held_behind_earlier: 409,
         draft_hold_expired: 409,
         draft_wake_superseded: 409,
         session_missing: 404,
@@ -423,6 +433,8 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       const reply = await captureRemoteSeat(host, forward as Record<string, unknown>, talkDeps(c));
       return c.json(reply.body, reply.status);
     }
+    // As for a send: a seat at this machine's own location is this machine's.
+    if (body.session) body.session = localSeatAddress(body.session, c.get("db" as never) as Database.Database | undefined);
     // Read an agent seat's input box only when the request asks: `rig capture` and the MCP tool do; send --verify and
     // walk read only the pane text. The same readers learn when a pane is too small to show a prompt.
     const inputBox = body.inputBox === true;
@@ -531,14 +543,8 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       envelopeSender = derivedActor ?? UNKNOWN_SENDER_MARKER;
     }
 
-    const target: Exclude<TargetSpec, { session: string }> =
-      body.sessions && body.sessions.length > 0
-        ? { sessions: body.sessions }
-        : body.pod
-          ? { pod: body.pod, rig: body.rig }
-          : body.rig
-            ? { rig: body.rig }
-            : { global: true };
+    // Read as the relay's typing_off check reads a forwarded broadcast (one reading for both).
+    const target: Exclude<TargetSpec, { session: string }> = broadcastTargetOf(body);
 
     // A broadcast naming another registered machine is that machine's to resolve and send, with this relay's typing_off
     // list held. It never falls through to a rig of the same name on this machine.

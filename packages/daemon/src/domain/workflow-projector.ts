@@ -38,7 +38,7 @@ import type {
   WorkflowStepSpec,
 } from "./workflow-types.js";
 import { exceedsMaxHops, MAX_HOPS_BASELINE_V1 } from "./workflow-deadline.js";
-import { isHumanSeatSession } from "./human-route-enforcer.js";
+import { isHumanSeatSession } from "@openrig/work-rules/human-route-enforcer";
 import { selectRoleSeat } from "./workflow-role-resolver.js";
 import {
   roleResolutionContext,
