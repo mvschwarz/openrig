@@ -110,6 +110,10 @@ test("setup --workstream keeps the journal reminder it registered when the --con
     specYaml: `message: |\n  node /s/digests.mjs draft journal payments --config ${quoted(config)}\n` }], `Sam's Studio.json`);
   assert.match(block.setup("--workstream", "payments", "--lead", lead), /already exists \(block\); nothing registered/, "a block-scalar spec holds the path as written");
   assert.equal(block.jobs().length, 1);
+  const commented = fixture(t, (config) => [{ jobId: "commented", policy: "periodic-reminder", state: "active", targetSession: lead,
+    specYaml: `message: ${JSON.stringify(`node /s/digests.mjs draft journal payments --config ${quoted(config)}.`)} # journal\n` }], `Sam's Studio.json`);
+  assert.match(commented.setup("--workstream", "payments", "--lead", lead), /already exists \(commented\); nothing registered/, "a trailing YAML comment after the quoted message");
+  assert.equal(commented.jobs().length, 1);
 });
 
 test("setup --workstream reads a quoted journal reminder's --config decoded: a path with one backslash isn't one with two", t => {

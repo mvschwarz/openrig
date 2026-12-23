@@ -579,7 +579,7 @@ export function journalReminders(run, { workstream, lead, config = null }) {
   const word = config ? shellWord(config) : "";
   const mine = config ? new RegExp(`--config ${word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![^\\s,."]|\\.[^\\s"])`) : null;
   const messageOf = (/** @type {string} */ spec) => {
-    const q = /^message:[ \t]*(".*")[ \t]*$/m.exec(spec);
+    const q = /^message:[ \t]*("(?:[^"\\\n]|\\.)*")[ \t]*(?:#.*)?$/m.exec(spec);
     if (q) { try { return String(JSON.parse(q[1])); } catch { /* not a JSON string: read the spec as it is */ } }
     return spec;
   };
