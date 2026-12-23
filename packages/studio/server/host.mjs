@@ -2080,7 +2080,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // ready only on "ready" (every kernel node has a session and its agents are ready), and says it's starting only while it is (kernelStarting).
   // unread: Core didn't answer (no answer, a timeout or a 5xx), so nothing is known about the kernel. Never the same as a Core that answered
   // with no kernel state (an older Core, say), which says nothing about a team.
-  let kernelKept = /** @type {{ at: number, v: KernelBlock, state: string | null, agents: any[] | null, unread: boolean } | null} */ (null), kernelFlight = /** @type {Promise<KernelBlock> | null} */ (null);
+  // signInUnconfirmed: Core started Claude while its sign-in check couldn't decide (sign_in_unconfirmed), so its seats having started
+  // doesn't show they can work: Home makes no "ready" claim for the kernel then.
+  let kernelKept = /** @type {{ at: number, v: KernelBlock, state: string | null, agents: any[] | null, unread: boolean, signInUnconfirmed: boolean } | null} */ (null), kernelFlight = /** @type {Promise<KernelBlock> | null} */ (null);
   const kernelBlocked = async () => {
     if (kernelKept && now() - kernelKept.at < 10_000) return kernelKept.v;
     return (kernelFlight ??= (async () => {
@@ -2097,7 +2099,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const chosen = raw && raw.filter((x) => x === "claude" || x === "codex");
         v = { why: "auth", providers: !raw ? null : !raw.length ? [] : chosen?.length ? [...new Set(chosen)] : null };
       }
-      kernelKept = { at: now(), v, state, agents, unread: !r || !r.status || r.status >= 500 };
+      kernelKept = { at: now(), v, state, agents, unread: !r || !r.status || r.status >= 500,
+        signInUnconfirmed: r?.status === 200 && typeof r.body?.sign_in_unconfirmed === "string" && r.body.sign_in_unconfirmed !== "" };
       return v;
     })().finally(() => { kernelFlight = null; }));
   };
@@ -2896,7 +2899,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         // served roster. A read still on its way leaves readiness unsaid (its answer is kept for the next request when it lands).
         const leadRead = cfg.lead && listed && !leadEntry && !kernelLead ? await within(leadRuntime(), 1500).then(() => true, () => false) : true;
         const kr = kernelLead ? await kernelReadiness() : null, ks = kr?.state ?? null;
-        const leadUp = !cfg.lead ? null : kernelLead ? (ks === "ready" ? true : kernelStarting(ks) === true ? false : null)
+        const leadUp = !cfg.lead ? null : kernelLead ? (ks === "ready" ? (kernelKept?.signInUnconfirmed ? null : true) : kernelStarting(ks) === true ? false : null)
           : leadEntry ? startupUp(leadEntry.about ?? {})
           : leadRead && leadRt.lead === String(cfg.lead) && typeof leadRt.up === "boolean" ? leadRt.up : null;
         // Core's own reason when its team couldn't start: no coding agent signed in (kernelBlocked above). Only with no agent listed.
