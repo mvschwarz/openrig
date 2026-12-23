@@ -24,9 +24,10 @@ describe("factory orch-lead shipped CRAFT parking guidance", () => {
       "rig queue block <row> --on <blocker-qitem> --continuation <what-resumes>",
     );
     expect(text).toContain("on this daemon");
-    expect(text).toContain(
-      "when the blocker closes, or when its handoff successor closes if the blocker was handed off",
-    );
+    expect(text).toContain("Any seat that owns a row may block it");
+    expect(text).toContain("including when it's handed back to the row's owner");
+    expect(text).toContain("the wait moves to that seat's new row");
+    expect(text).toContain("so no separate watchdog is needed");
     expect(text).not.toContain("when that row closes");
     expect(text).toContain("`external:`");
   });
