@@ -248,7 +248,9 @@ describe("a community seat's exit never reads idle", () => {
       captureStartedAt: "2026-10-28T11:59:59.000Z", evidence: null };
     expect((await seat.inventory(pane))?.agentActivity?.state).toBe("unknown");
     seat.later(2000);
-    expect((await seat.inventory({ ...pane, observedAt: "2026-10-28T12:00:02.000Z" }))?.agentActivity?.state).toBe("idle");
+    expect((await seat.inventory({ ...pane, observedAt: "2026-10-28T12:00:02.000Z" }))?.agentActivity?.state).toBe("unknown");
+    expect((await seat.inventory({ ...pane, captureStartedAt: undefined, observedAt: "2026-10-28T12:00:02.000Z" }))?.agentActivity?.state).toBe("unknown");
+    expect((await seat.inventory({ ...pane, captureStartedAt: "2026-10-28T12:00:02.000Z", observedAt: "2026-10-28T12:00:03.000Z" }))?.agentActivity?.state).toBe("idle");
   });
 
   it("keeps a launched occupant's hook through a no-launch adoption", async () => {

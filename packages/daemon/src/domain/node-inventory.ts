@@ -2167,7 +2167,7 @@ export function hookOrPaneActivity(
   // A verified process exit outranks a pane sample taken before that exit. A later pane observation can still win.
   if (hookActivity?.rawEvent === "Stop" && isRunnerExit(hookActivity.rawSubtype, runtime ?? null)
     && hookActivity.generationProvenance === "resolved" && hookActivity.stale !== true
-    && Date.parse(hookActivity.eventAt ?? "") >= Date.parse(structural?.observedAt ?? "")) {
+    && !(Date.parse(structural?.captureStartedAt ?? "") > Date.parse(hookActivity.eventAt ?? ""))) {
     return { source: "hook", activity: hookActivity };
   }
   // A current hook-review menu can follow Stop without posting another lifecycle hook. Only a capture begun after
