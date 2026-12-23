@@ -16,8 +16,22 @@ function getEventBus(c: { get: (key: string) => unknown }): EventBus {
   return c.get("eventBus" as never) as EventBus;
 }
 
+/**
+ * `?types=a,b.` keeps only those event types: an exact type, or a prefix ending in "." (queue.). The Studio host's one upstream for Live,
+ * Work and Needs you asks only for what they draw, so the daemon never serializes the rest for it. Absent or empty: every type, as before.
+ * At most 32 entries, each a short type name; anything else is ignored rather than refused.
+ */
+export function typesFilter(raw: string | undefined): ((type: string) => boolean) | null {
+  if (!raw) return null;
+  const parts = raw.split(",").map((t) => t.trim()).filter((t) => /^[a-z][a-z0-9_.-]{0,63}$/.test(t)).slice(0, 32);
+  if (!parts.length) return null;
+  const exact = new Set(parts.filter((t) => !t.endsWith("."))), prefixes = parts.filter((t) => t.endsWith("."));
+  return (type) => exact.has(type) || prefixes.some((p) => type.startsWith(p));
+}
+
 eventsRoute.get("/", (c) => {
   const rigId = c.req.query("rigId"); // Optional — omit for global stream
+  const wanted = typesFilter(c.req.query("types"));
   // `?replay=<n>` asks for the newest n events (0: none); `all`, no `replay` or any other value, the whole log, as before
   // the parameter existed.
   const replay = c.req.query("replay");
@@ -41,6 +55,7 @@ eventsRoute.get("/", (c) => {
       // stream carries stored events only, live and replayed alike.
       if (event.transient) return;
       if (OMITTED_TYPES.includes(event.type)) return;
+      if (wanted && !wanted(event.type)) return;
       // Rig-scoped: filter by rigId. Global: accept all events.
       if (rigId) {
         const eventRigId = "rigId" in event ? (event as { rigId: string }).rigId : null;
@@ -77,8 +92,9 @@ eventsRoute.get("/", (c) => {
       for (let page = eventBus.replayPage(lastSeq, upTo, REPLAY_PAGE, rigId, OMITTED_TYPES); page.length > 0 && !stream.aborted;
         page = eventBus.replayPage(maxReplayedSeq, upTo, REPLAY_PAGE, rigId, OMITTED_TYPES)) {
         for (const event of page) {
-          await stream.writeSSE({ id: String(event.seq), data: JSON.stringify(event) });
           if (event.seq > maxReplayedSeq) maxReplayedSeq = event.seq;
+          if (wanted && !wanted(event.type)) continue;   // skipped, never serialized; the cursor still moves past it
+          await stream.writeSSE({ id: String(event.seq), data: JSON.stringify(event) });
         }
       }
 
@@ -103,4 +119,40 @@ eventsRoute.get("/", (c) => {
       unsubscribe();
     }
   });
+});
+
+/** The first seq at or after a time (EventBus.seqAtOrAfter). Exported for its test. */
+export const seqAtOrAfter = (bus: EventBus, atMs: number): number => bus.seqAtOrAfter(atMs);
+
+/** Most events one page answers; a page reads at most PAGE_SCAN stored events to fill it, so a narrow filter can't read the whole log. */
+export const PAGE_MAX = 500, PAGE_SCAN = 5_000;
+
+/**
+ * GET /api/events/page: a bounded page of stored events, as JSON, for Live's catch-up (from where a viewer left off) and replay (a past
+ * range). `after=<seq>` or `since=<ISO time>` starts it; `until=<ISO time>` ends it; `limit` (default and most PAGE_MAX); `types` as the
+ * stream. Answers { events, next, upTo, more, floor, pruned }: pass `next` as `after` for the following page; `pruned` says the range began below the
+ * events retention floor, so some of it is gone. Read only when a page asks; never live.
+ */
+eventsRoute.get("/page", (c) => {
+  const bus = getEventBus(c), wanted = typesFilter(c.req.query("types"));
+  const lim = Number.parseInt(c.req.query("limit") ?? "", 10), limit = Number.isInteger(lim) && lim > 0 ? Math.min(lim, PAGE_MAX) : PAGE_MAX;
+  const afterRaw = c.req.query("after"), sinceMs = Date.parse(c.req.query("since") ?? ""), untilMs = Date.parse(c.req.query("until") ?? "");
+  const after = afterRaw !== undefined && /^\d+$/.test(afterRaw) ? Number(afterRaw) : Number.isFinite(sinceMs) ? seqAtOrAfter(bus, sinceMs) - 1 : bus.maxSeq();
+  const upTo = Number.isFinite(untilMs) ? seqAtOrAfter(bus, untilMs) - 1 : bus.maxSeq();
+  const events: PersistedEvent[] = [];
+  let cursor = Math.max(0, after), scanned = 0;
+  while (events.length < limit && cursor < upTo && scanned < PAGE_SCAN) {
+    const page = bus.replayPage(cursor, upTo, Math.min(REPLAY_PAGE, PAGE_SCAN - scanned), undefined, OMITTED_TYPES);
+    if (!page.length) { cursor = upTo; break; }
+    for (const e of page) {
+      scanned++; cursor = e.seq;
+      if (wanted && !wanted(e.type)) continue;
+      events.push(e);
+      if (events.length >= limit) break;
+    }
+  }
+  // The retention floor: events at or below it may have been pruned, so a page starting there doesn't hold the whole range it was asked for
+  // (pruned): Live then says its history isn't complete instead of reading less work as the truth.
+  const floor = bus.retentionFloor();
+  return c.json({ events, next: cursor, upTo, more: cursor < upTo, floor, pruned: floor > 0 && after < floor });
 });

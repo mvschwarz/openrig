@@ -26,7 +26,7 @@ import { resolveAuthoredRecapPointer, resolveSeatRecapDirectory, retireRebuildRe
 import { buildRebuildPrimingChain } from "../domain/rebuild-priming-chain.js";
 import { OPENRIG_HOME } from "../openrig-compat.js";
 import { SettingsStore } from "../domain/user-settings/settings-store.js";
-import { transportSenderSession } from "./require-sender-identity.js";
+import { localSeatAddress, transportSenderSession } from "./require-sender-identity.js";
 import type { SessionTransport } from "../domain/session-transport.js";
 import { DeliveryGuardError, UNATTRIBUTED_GUARD_ACTOR } from "../domain/seat-delivery-guard.js";
 import { WakeWindowError, readWakeWindow, setWakeWindow } from "../domain/seat-wake-window.js";
@@ -226,11 +226,14 @@ seatRoutes.get("/status/:seatRef", async (c) => {
   const service = new SeatStatusService({ rigRepo, activityStore: c.get("agentActivityStore" as never) as import("../domain/agent-activity-store.js").AgentActivityStore | undefined,
     seatActivity: c.get("seatActivityService" as never) as import("../domain/seat-activity-service.js").SeatActivityService | undefined,
     compactionEnforcer: c.get("compactionEnforcer" as never) as ClaudeCompactionEnforcer | undefined });
-  const result = service.getStatus(c.req.param("seatRef")!);
+  // A seat at this machine's own location is this machine's, as send, capture and transcript read it. Another machine's relay
+  // asks here which seat a name reaches (typing-off.ts seatOn), so its typing_off choice follows the seat in that form too.
+  const seatRef = localSeatAddress(c.req.param("seatRef")!, rigRepo.db);
+  const result = service.getStatus(seatRef);
 
   if (result.ok) {
     const guard = (c.get("tmuxAdapter" as never) as TmuxAdapter | undefined)?.deliveryGuard;
-    const target = guard?.maybeTarget(c.req.param("seatRef")!);
+    const target = guard?.maybeTarget(seatRef);
     const node = rigRepo.db.prepare(`
       SELECT n.id, b.tmux_pane
       FROM nodes n JOIN rigs r ON r.id = n.rig_id

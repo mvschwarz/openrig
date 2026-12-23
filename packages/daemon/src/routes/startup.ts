@@ -299,7 +299,7 @@ startupRoutes.post("/kernel", (c) => exclusive(c, "kernel", async () => {
   if (existing.length > 1) return c.json({ ok: false, message: "More than one kernel exists; select an exact rig before continuing." }, 409);
   if (existing.length === 1) return c.json({ ok: true, rigId: existing[0]!.id, reused: true });
   const auth = await defaultProbeRuntimes();
-  if ((body.runtime === "codex" ? auth.codex : auth.claudeCode) !== "ok") return c.json({ ok: false, code: "provider_prerequisite", message: "The selected runtime is unavailable or unauthenticated. Repair that prerequisite and retry; fresh history will not fix it." }, 409);
+  if ((body.runtime === "codex" ? auth.codex : auth.claudeCode) === "unavailable") return c.json({ ok: false, code: "provider_prerequisite", message: "The selected runtime is unavailable or unauthenticated. Repair that prerequisite and retry; fresh history will not fix it." }, 409);
   const root = kernelRoot();
   const source = readFileSync(root + (body.runtime === "codex" ? "rig-codex-only.yaml" : "rig-claude-only.yaml"), "utf8");
   const result = await dep<PodRigInstantiator>(c, "podInstantiator").materialize(source, root, {
@@ -329,7 +329,7 @@ startupRoutes.get("/:rigId", async (c) => {
   for (const [i, node] of rig.nodes.entries()) {
     const forecast = plan.nodes.find((entry) => entry.logicalId === node.logicalId)!;
     const hasHistory = history.some((session) => session.nodeId === node.id);
-    const available = node.runtime === "codex" ? auth.codex === "ok" : node.runtime === "claude-code" ? auth.claudeCode === "ok" : true;
+    const available = node.runtime === "codex" ? auth.codex !== "unavailable" : node.runtime === "claude-code" ? auth.claudeCode !== "unavailable" : true;
     const observed = observations[i]!;
     seats.push({ ...forecast, hasHistory, nodeId: node.id, runtime: node.runtime, model: node.model,
       revision: startupRevision(repo(c).db, node), observed,
@@ -614,7 +614,7 @@ async function applySelectedHistory(c: Context, original = false) {
     // the selected seat home at the existing native adapter; no daemon login is represented as its account proof.
     if (!original) {
       const prerequisites = await defaultProbeRuntimes();
-      if ((facts.node.runtime === "codex" ? prerequisites.codex : prerequisites.claudeCode) !== "ok") return c.json({ ok: false, code: "provider_prerequisite", message: "The selected provider is unavailable or unauthenticated. No resume was started." }, 409);
+      if ((facts.node.runtime === "codex" ? prerequisites.codex : prerequisites.claudeCode) === "unavailable") return c.json({ ok: false, code: "provider_prerequisite", message: "The selected provider is unavailable or unauthenticated. No resume was started." }, 409);
     }
     const beforeEffect = () => {
       const again = listSharedHistories(sharedHistoryDeps(c), rigId, nodeId, refs);
@@ -764,7 +764,7 @@ startupRoutes.post("/:rigId/:logicalId", async (c) => {
       message: observed.detail, sessionName: observed.sessionName }, observed.state === "running" ? 200 : 409);
     if (node.runtime === "codex" || node.runtime === "claude-code") {
       const auth = await defaultProbeRuntimes();
-      if ((node.runtime === "codex" ? auth.codex : auth.claudeCode) !== "ok") return c.json({ ok: false, code: "provider_prerequisite", freshAllowed: false,
+      if ((node.runtime === "codex" ? auth.codex : auth.claudeCode) === "unavailable") return c.json({ ok: false, code: "provider_prerequisite", freshAllowed: false,
         message: `${node.runtime} is unavailable or unauthenticated. Repair it and retry. Starting a fresh conversation cannot repair authentication.` }, 409);
     }
     if (body.revision !== startupRevision(repo(c).db, node)) return c.json({ ok: false, code: "selection_changed",

@@ -27,6 +27,12 @@ describe("local Studio composition", () => {
     expect(localStudioComposition({ ...options(), pressEnabled: false }).uiConfig).toMatchObject({ pressDuties: false });
   });
 
+  it("always runs the UI with its SDK runtime, the shape Studio's live-sdk-routes test loads", () => {
+    // packages/studio/test/live-sdk-routes.test.mjs builds this config to prove Live's /api/live/* stay with the UI host.
+    expect(localStudioComposition(options()).uiConfig).toMatchObject({ port: 9440, frontDoor: "desk", sdkRuntime: "http://127.0.0.1:9450",
+      origins: ["http://127.0.0.1:9440", "http://localhost:9440"], publicOrigins: [] });
+  });
+
   it("names versioned roots for the UI only when Core gives some", () => {
     expect(localStudioComposition(options()).uiConfig).not.toHaveProperty("versioned");
     expect(localStudioComposition({ ...options(), versioned: [] }).uiConfig).not.toHaveProperty("versioned");

@@ -1849,6 +1849,31 @@ export class ConfigStore {
     return this.resolveOne(key, fileConfig, workspaceRoot);
   }
 
+  /**
+   * Read a validated file declaration without environment overrides or default
+   * substitution (#5009: resolveWithSource reports only the winning layer, so an
+   * env value can hide whether the file declared anything). Same file-branch
+   * validation as the resolver; paired-key cross-validation (context pressure)
+   * remains resolveWithSource's job.
+   */
+  resolveFileValue(key: string): string | number | boolean | undefined {
+    const removedMessage = removedContextSettingMessage(key);
+    if (removedMessage) throw new Error(removedMessage);
+    const feedHost = parseFeedHostSubscriptionKey(key);
+    if (feedHost) {
+      const fileVal = getNestedValue(this.readConfigFile(), ["feed", "subscriptions", feedHost.hostId, "enabled"]);
+      return typeof fileVal === "boolean" ? fileVal : undefined;
+    }
+    if (!isValidKey(key)) {
+      throw new Error(`Unknown config key "${key}". Valid keys: ${VALID_KEYS.join(", ")}`);
+    }
+    const fileConfig = this.readConfigFile();
+    // Same workspace-root derivation as resolveWithSource, so legacy-default
+    // detection in the file branch answers identically on both paths.
+    const workspaceRoot = this.resolveOne("workspace.root", fileConfig, DEFAULT_WORKSPACE_ROOT).value as string;
+    return this.resolveFileValueFromConfig(key, fileConfig, workspaceRoot);
+  }
+
   /** Resolve all valid keys with sources. Convenience for the UI. */
   resolveAllWithSource(): Record<ValidKey, ResolvedSetting> {
     const fileConfig = this.readConfigFile();
@@ -1936,18 +1961,29 @@ export class ConfigStore {
       }
     }
     // 2. Config file
+    const fileVal = this.resolveFileValueFromConfig(key, fileConfig, workspaceRoot);
+    if (fileVal !== undefined) return { value: fileVal, source: "file", defaultValue };
+    // 3. Default
+    return { value: defaultValue, source: "default", defaultValue };
+  }
+
+  private resolveFileValueFromConfig(
+    key: ValidKey,
+    fileConfig: Record<string, unknown>,
+    workspaceRoot: string,
+  ): string | number | boolean | undefined {
     const fileVal = getNestedValue(fileConfig, KEY_TO_PATH[key]);
     if (fileVal !== undefined && fileVal !== null && fileVal !== "") {
       const legacyDefault = deriveLegacyWorkspaceDefault(key, workspaceRoot);
       if (legacyDefault !== null && matchesLegacyWorkspaceDefault(fileVal, legacyDefault)) {
-        return { value: defaultValue, source: "default", defaultValue };
+        return undefined;
       }
       // Validate the file-source value too. Hand-edited config.json with
       // a bad threshold (e.g. thresholdPercent: 0 or "80abc") falls back
       // to default rather than poisoning the trigger contract.
       try {
         validateTypedFileValue(key, fileVal as string | number | boolean);
-        return { value: fileVal as string | number | boolean, source: "file", defaultValue };
+        return fileVal as string | number | boolean;
       } catch (err) {
         const reason = err instanceof Error ? err.message : String(err);
         process.stderr.write(
@@ -1955,8 +1991,7 @@ export class ConfigStore {
         );
       }
     }
-    // 3. Default
-    return { value: defaultValue, source: "default", defaultValue };
+    return undefined;
   }
 
   get(key: string): string | number | boolean {

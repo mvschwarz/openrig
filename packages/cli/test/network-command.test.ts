@@ -13,6 +13,8 @@ import { STATE_FILE, type LifecycleDeps } from "../src/daemon-lifecycle.js";
 import { ALL_MIGRATIONS } from "../../daemon/src/db/all-migrations.js";
 import { migrate } from "../../daemon/src/db/migrate.js";
 import { RigRepository } from "../../daemon/src/domain/rig-repository.js";
+import { QueueRepository } from "../../daemon/src/domain/queue-repository.js";
+import { EventBus } from "../../daemon/src/domain/event-bus.js";
 import { networkRoutes } from "../../daemon/src/routes/network.js";
 
 let db: Database.Database;
@@ -332,9 +334,9 @@ it.each([
 });
 
 // A refused list shows the account's own words (a network may say what this version needs); a lost enrollment gets Core's
-// remedy, whatever the account says.
+// remedy, whatever the account says. A names refusal is the next test's.
 it.each([
-  [400, "bad_names", "Reconnect instead."],
+  [400, "bad_request", "Reconnect instead."],
   [401, "not_enrolled", "The account doesn't recognize this installation any more. Get a new code from the account page and run rig network enroll <code> --site https://account.example/ --replace."],
   [409, "other_conflict", "Reconnect instead."],
 ] as const)("an account %s %s refusal shows the account's words, or Core's remedy for a lost enrollment", async (status, error, message) => {
@@ -346,6 +348,28 @@ it.each([
   await cli().parseAsync(["node", "rig", "network", "enroll", CODE, ...SITE]);
   await cli().parseAsync(["node", "rig", "network", "connect", SEAT, "--json"]);
   expect(JSON.parse(String(err.mock.calls.at(-1)?.[0]))).toEqual({ error, message });
+  expect(process.exitCode).toBe(1);
+});
+
+// A names refusal of a seat that keeps the network's rule (an account whose hub doesn't take this version's names, say) keeps
+// the account's words, says the hub may not be updated yet, and says the seat isn't connected while the enrollment stays.
+it("an account's names refusal of a seat that keeps the rule keeps its words and says the hub may not be updated yet", async () => {
+  app = routesWith(null, async (url, init) => new URL(url).pathname === "/api/connector/identities"
+    ? { status: 400, json: async () => ({ error: "bad_names", message: "Names are lowercase letters, digits and inner dashes." }) }
+    : accountFetch(url, init));
+  vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  await cli().parseAsync(["node", "rig", "network", "enroll", CODE, ...SITE]);
+  await cli().parseAsync(["node", "rig", "network", "connect", SEAT, "--json"]);
+  const shown = JSON.parse(String(err.mock.calls.at(-1)?.[0])) as { error: string; message: string };
+  expect(shown.error).toBe("bad_names");
+  expect(shown.message).toContain(`The account refused ${SEAT}: "Names are lowercase letters, digits and inner dashes." ${SEAT} keeps`);
+  expect(shown.message).toContain("so the account's network hub may not be updated for this version of OpenRig yet.");
+  expect(shown.message).toMatch(new RegExp(`${SEAT} isn't connected, and this machine's enrollment \\(neti-[0-9a-f]{20}\\) is kept`));
+  // Printed for a person, the code shows once, after the words.
+  await cli().parseAsync(["node", "rig", "network", "connect", SEAT]);
+  const printed = String(err.mock.calls.at(-1)?.[0]);
+  expect(printed).toBe(`${shown.message} (bad_names)`);
   expect(process.exitCode).toBe(1);
 });
 
@@ -929,4 +953,64 @@ it.each([false, true])("a retryable local request failure is visible and exits n
   expect(process.exitCode).toBe(2);
   expect(out).not.toHaveBeenCalled();
   expect(err.mock.calls.at(-1)?.[0]).toBe(json ? JSON.stringify({ error: "local_request_failed", message }) : message + " (local_request_failed)");
+});
+
+// A held seat's binding (its member dashed) carried to the seat a rename in the rig spec made. Red before: --binding was an
+// unknown option.
+it("connect --binding carries a held seat's binding to the named seat through the daemon, says what brings its new key when the account can't answer, and is refused beside a hub URL", async () => {
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  await cli().parseAsync(["node", "rig", "network", "enroll", CODE, ...SITE]);
+  const enrolled = db.prepare("SELECT id, installation_id FROM network_installations").get() as { id: string; installation_id: string };
+  devSeat("research-helper", "s-held");
+  const renamed = devSeat("researcher", "s-renamed");
+  const held = new NetworkBindingStore(db, home).create({ session: "dev-research-helper@lab", hubUrl: "https://account.example/mcp", hubSeat: "dev-research-helper@lab@host-a",
+    token: "tok-held", connection: "con_held", network: LAB_NETWORK.id, installation: { id: enrolled.id, name: "dev-research-helper@lab", account: enrolled.installation_id } });
+  // The network the seat was held on: a held connection listed by a name that keeps the rule comes back with a new key.
+  let accountDown = true;
+  const network = async (url: string, init: { method: string; body: string }) => {
+    const identities = new URL(url).pathname === "/api/connector/identities";
+    if (identities && accountDown) throw new Error("connect ECONNREFUSED");
+    const res = await accountFetch(url, init);
+    if (!identities) return res;
+    const answer = await res.json() as { participants: Array<Record<string, unknown>> };
+    return { status: res.status, json: async () => ({ ...answer, participants: answer.participants.map((p) => (p.local && p.connection === "con_held" ? { ...p, bearer: "bear-renamed" } : p)) }) };
+  };
+  // The carry moves the binding's open work too, so the route needs the daemon's queue.
+  const queueRepo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+  app = new Hono();
+  app.use("*", async (c, n) => { c.set("rigRepo" as never, rigs as never); c.set("queueRepo" as never, queueRepo as never); await n(); });
+  app.route("/api/network", networkRoutes({ home, accountFetch: network as never, selfHostId: () => HOST }));
+
+  await cli().parseAsync(["node", "rig", "network", "connect", "dev-researcher@lab", "--hub", "https://hub.example/mcp", "--binding", held.id]);
+  expect(process.exitCode).toBe(1);
+  expect(String(err.mock.calls.at(-1)?.[0])).toBe("A carried binding stays on its own network and connection: give only the seat and --binding.");
+  process.exitCode = undefined;
+  posts.length = 0;
+
+  // Red before: the words promised the connector's next pass, which never runs for a binding waiting for its key.
+  await cli().parseAsync(["node", "rig", "network", "connect", "dev-researcher@lab", "--binding", held.id]);
+  expect(process.exitCode).toBeUndefined();
+  expect(posts.map((p) => p.url)).toEqual(["/api/network/bindings"]);
+  expect(posts[0]!.timeoutMs).toBeGreaterThanOrEqual(45_000);
+  const waiting = String(out.mock.calls.at(-1)?.[0]).split("\n");
+  expect(waiting[0]).toBe(`Carried ${held.id}  dev-researcher@lab -> dev-research-helper@lab@host-a at https://account.example/mcp  in ${LAB_NETWORK.id}  disconnected (Carried to dev-researcher@lab. Its held key isn't used again, so it takes no network work until the account gives it a new key for dev-researcher@lab: run rig network connect dev-researcher@lab --binding ${held.id} again, or restart this daemon.)`);
+  expect(waiting[1]).toBe("It had no open work at dev-research-helper@lab to move.");
+  expect(waiting[2]).toMatch(/^The account didn't give it a new key yet \(neti-[0-9a-f]{20} \(network not yet known\): The account at https:\/\/account\.example\/ couldn't be reached: connect ECONNREFUSED\.\), so it takes no network work, and its held key isn't used\. Run this command again once the account answers, or restart the daemon: either lists it again\.$/);
+  expect(waiting).toHaveLength(3);
+
+  // The account answers: the same command lists it by its new name, with its connection, and it takes its new key.
+  accountDown = false;
+  await cli().parseAsync(["node", "rig", "network", "connect", "dev-researcher@lab", "--binding", held.id]);
+  expect(process.exitCode).toBeUndefined();
+  expect(new NetworkBindingStore(db, home).get(held.id)).toMatchObject({ nodeId: renamed.id, localSession: "dev-researcher@lab", connectionId: "con_held",
+    participantName: "dev-researcher@lab", state: "active", credentialRevision: 1 });
+  expect(identityPuts.at(-1)!.participants).toEqual([{ local: "dev-researcher@lab", connection: "con_held" }]);
+  const said = String(out.mock.calls.at(-1)?.[0]).split("\n");
+  expect(said[0]).toBe(`Carried ${held.id}  dev-researcher@lab -> dev-researcher@lab@host-a at https://account.example/mcp  in Lab (labnet)  no contact yet`);
+  expect(said.slice(1)).toEqual([
+    "It was on dev-researcher@lab already, so nothing moved.",
+    "The network lists it as dev-researcher@lab@host-a, on the same connection: its work goes on from dev-researcher@lab.",
+  ]);
+  expect(printed(out, err)).not.toContain("bear-renamed");
 });

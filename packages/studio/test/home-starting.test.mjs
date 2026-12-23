@@ -23,14 +23,14 @@ test("the words", () => {
 
 /** The host's agents answer, for the lead `lead`, over a Core whose lead's rig lists `nodes` (null: no such rig yet), whose kernel status
  *  reads `kernel` (its kernel_state; null: unread), and a roster listing `roster`. */
-async function agents(t, { lead = LEAD, roster = null, nodes = null, psOk = true, kernel = null, kernelAgents = [] } = {}) {
+async function agents(t, { lead = LEAD, roster = null, nodes = null, psOk = true, kernel = null, kernelAgents = [], kernelMore = {} } = {}) {
   const cfg = { ...CFG, lead };
   const rig = lead.split("@")[1];
   const chat = { handle: async (_req, verb) => verb === "roster" ? (roster ? [200, { groups: [{ agents: roster }] }] : [500, { why: "The Studio's team couldn't be read." }]) : [404, {}] };
   const fetchImpl = async (url) => { const u = String(url);
     if (u.endsWith("/api/ps")) return psOk ? new Response(JSON.stringify(nodes ? [{ rigId: "rig-k", name: rig }] : []), { status: 200 }) : new Response("{}", { status: 503 });
     if (u.endsWith("/api/rigs/rig-k/nodes")) return new Response(JSON.stringify(nodes ?? []), { status: 200 });
-    if (u.endsWith("/api/kernel/status")) return kernel ? new Response(JSON.stringify({ kernel_state: kernel, agents: kernelAgents }), { status: 200 }) : new Response("{}", { status: 503 });
+    if (u.endsWith("/api/kernel/status")) return kernel ? new Response(JSON.stringify({ kernel_state: kernel, agents: kernelAgents, ...kernelMore }), { status: 200 }) : new Response("{}", { status: 503 });
     return new Response("{}", { status: 404 }); };
   const h = await createHost(cfg, { boxChat: chat, fetchImpl });
   const s = http.createServer(h); await new Promise((r) => s.listen(0, "127.0.0.1", r)); t.after(() => s.close()); cfg.port = s.address().port;
@@ -50,6 +50,10 @@ test("the host says the kernel is ready only on Core's kernel_state ready: start
   assert.equal((await agents(t, { kernel: null, roster: [listed(LEAD, "operator.agent")], nodes: operator })).leadUp, undefined,
     "the kernel's status unread: nothing said, never ready");
   assert.equal((await agents(t, { kernel: "degraded", nodes: operator })).leadUp, false, "degraded (past Core's 90 s deadline, still going): still starting, never ready");
+  // #5275: Core started Claude while its sign-in check couldn't decide. Its seats having started doesn't show they can work.
+  assert.equal((await agents(t, { kernel: "ready", roster: [listed(LEAD, "operator.agent")], nodes: operator,
+    kernelMore: { sign_in_unconfirmed: "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran." } })).leadUp, undefined,
+    "ready with Claude's sign-in unconfirmed: no ready claim, and not starting either");
 });
 
 // Core's partial_ready also covers a kernel agent that's down, failed or waiting for attention: that team isn't starting, so Home claims

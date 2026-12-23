@@ -326,15 +326,47 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
     });
 
   cmd.command("connect")
-    .description("Connect a local seat to its network: through the enrolled account, as its own name, or with a hub URL and token file")
+    .description("Connect a local seat to its network: through the enrolled account, as its own name, or with a hub URL and token file. With --binding, carry a held seat's binding to it")
     .argument("<seat>", "The local seat to connect (its name, pod-seat@rig). Its address on the network is that name at this machine's id, pod-seat@rig@location")
     .option("--as <address>", "With --hub only: the seat's address the hub assigned, pod-seat@rig@location, where the location is this machine's id")
     .option("--hub <url>", "The hub's MCP URL, to connect without the account (with --token-file and --as)")
     .option("--token-file <path>", "A file holding the participant's token (with --hub)")
     .option("--allow-http", "Accept a plain-http hub for this binding: its token and work cross the network unencrypted")
     .option("--network <network>", "Through the account, when this daemon is enrolled in several networks: the one to connect through (its handle, id or label)")
+    .option("--binding <binding id>", "Carry a held seat's binding, with its connection and open work, to <seat>: the new seat a rename in the rig spec made. rig network status shows the id")
     .option("--json", "Print JSON")
-    .action(async (seat: string, opts: { hub?: string; as?: string; tokenFile?: string; allowHttp?: boolean; network?: string; json?: boolean }) => {
+    .action(async (seat: string, opts: { hub?: string; as?: string; tokenFile?: string; allowHttp?: boolean; network?: string; binding?: string; json?: boolean }) => {
+      if (opts.binding !== undefined) {
+        if (opts.hub || opts.tokenFile || opts.as !== undefined || opts.network !== undefined || opts.allowHttp) {
+          console.error("A carried binding stays on its own network and connection: give only the seat and --binding.");
+          process.exitCode = 1;
+          return;
+        }
+        const daemon = await client();
+        if (!daemon) return;
+        const res = await daemon.post<Record<string, unknown>>("/api/network/bindings", { session: seat, binding: opts.binding },
+          { headers: operatorAuthHeaders(), timeoutMs: ACCOUNT_WRITE_TIMEOUT_MS });
+        finish(res.status, res.data, opts.json, (raw) => {
+          type Carry = { from: string | null; moved?: Array<{ from: string; to: string }>; listed?: boolean; problem?: string | null };
+          const b = raw as unknown as Binding & { carried?: Carry };
+          const carried: Carry = b.carried ?? { from: null };
+          const moved = carried.moved ?? [];
+          const lines = [`Carried ${line(b)}`];
+          if (carried.from === null) lines.push(`It was on ${seat} already, so nothing moved.`);
+          else lines.push(moved.length
+            ? `Its open work moved from ${carried.from}: ${moved.map((m) => (m.from === m.to ? `${m.from} (still waiting)` : `${m.from} is ${m.to} now`)).join(", ")}.`
+            : `It had no open work at ${carried.from} to move.`);
+          // A binding still active kept a key that works; one carried from a held seat waits, with no key, for its new one,
+          // and only a list brings that: this command again, or the daemon's start.
+          lines.push(carried.listed
+            ? `The network lists it as ${b.hubSeat}, on the same connection: its work goes on from ${seat}.`
+            : b.state === "active"
+              ? `The account didn't confirm it under ${seat}'s name yet (${carried.problem ?? "no answer"}). It keeps working with its key; run this command again to list it.`
+              : `The account didn't give it a new key yet (${carried.problem ?? "no answer"}), so it takes no network work, and its held key isn't used. Run this command again once the account answers, or restart the daemon: either lists it again.`);
+          return lines.join("\n");
+        });
+        return;
+      }
       if (!opts.hub !== !opts.tokenFile) {
         console.error("Give both --hub and --token-file, or neither to connect through the enrolled account.");
         process.exitCode = 1;
