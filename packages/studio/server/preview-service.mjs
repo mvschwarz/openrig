@@ -86,8 +86,10 @@ export function previewService(cfg, { listeners = () => machineListeners(), git,
         if (!one) return { status: 404, body: { ok: false, why: PREVIEW_API_WORDS.unknown } };
         id = one.id;
         if (!slots.length) return { status: 503, body: { ok: false, preview: card(one), why: PREVIEW_API_WORDS.not_set_up } };
-        // From the Host the person used to reach Studio; with none (a caller in this process), the slot's first origin as before.
-        const o = gw().openUrl(id, url.searchParams.get("to") ?? "/", req.headers?.host ? { from: String(req.headers.host) } : {});
+        // From the Host the person used to reach Studio; with none (a caller in this process), the slot's first origin as before. Behind a
+        // door, the admitted sign-in's exp: the preview's cookie ends with it.
+        const exp = req.openrigPrincipal?.exp;
+        const o = gw().openUrl(id, url.searchParams.get("to") ?? "/", { ...(req.headers?.host ? { from: String(req.headers.host) } : {}), ...(exp !== undefined ? { exp } : {}) });
         if (o.why === "not_here") return { status: 409, body: { ok: false, preview: card(one), why: PREVIEW_API_WORDS.not_here, here: hereFor(req.headers?.host) } };
         if (o.why) return { status: o.why === "unknown" ? 404 : 503, body: { ok: false, preview: card(one), why: PREVIEW_API_WORDS[o.why] ?? PREVIEW_API_WORDS.unknown } };
         // A stopped or removed preview still opens ITS own slot (which says so honestly); the card carries the same state for Studio's bar.

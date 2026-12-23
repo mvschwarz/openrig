@@ -18,9 +18,11 @@ const tmp = (p) => fs.mkdtempSync(path.join(os.tmpdir(), p));
 const listen = (srv) => new Promise((r) => srv.listen(0, "127.0.0.1", () => r(srv.address().port)));
 const freePort = async () => { const s = net.createServer(); const p = await listen(s); await new Promise((r) => s.close(r)); return p; };
 
-// A door, as an operator would write one: a cookie s=ada is Ada's sign-in; anything else goes to the sign-in page.
+// A door, as an operator would write one: a cookie s=ada is Ada's sign-in (and e=<seconds>, when there, its exp); anything else goes to
+// the sign-in page.
 const DOOR = `
-  const who = (req) => /(?:^|;\\s*)s=ada(?:;|$)/.test(String(req.headers.cookie ?? "")) ? { person: "ada", email: "ada@example.test" } : null;
+  const exp = (req) => { const m = /(?:^|;\\s*)e=(\\d+)(?:;|$)/.exec(String(req.headers.cookie ?? "")); return m ? { exp: Number(m[1]) } : {}; };
+  const who = (req) => /(?:^|;\\s*)s=ada(?:;|$)/.test(String(req.headers.cookie ?? "")) ? { person: "ada", email: "ada@example.test", ...exp(req) } : null;
   export default async function install() {
     return { describe: "a test sign-in", admission: {
       http(req, res, next) { const p = who(req); if (p) return next(p); res.writeHead(302, { location: "/sign-in" }); res.end(); },
@@ -71,6 +73,19 @@ test("behind a door: the list and /open need admission; an admitted /open gives 
   assert.match(cookie, new RegExp(`^openrig_preview_${w.slotPort}=`));
   assert.equal(await (await fetch(`${w.slot}/page`, { headers: { cookie } })).text(), "shed /page", "the team's dev server, on the slot's own origin");
   assert.equal(w.seen.filter((u) => u !== "/json/version").length, 1);
+});
+
+test("behind a door: the slot's cookie ends when the sign-in that opened the preview expires, if that's within 12 hours", async (t) => {
+  const w = await world(t);
+  const cookieFor = async (headers) => {
+    const open = await (await w.get("/api/studio/previews/shed-site/main/open", headers)).json();
+    const enter = await fetch(open.to, { redirect: "manual" });
+    assert.equal(enter.status, 303);
+    return Number(/;\s*Max-Age=(\d+)/.exec(enter.headers.get("set-cookie") ?? "")?.[1]);
+  };
+  const soon = await cookieFor({ cookie: `s=ada; e=${Math.floor(Date.now() / 1000) + 600}` });
+  assert.ok(soon <= 600 && soon >= 590, `Max-Age ${soon}: the ten minutes the sign-in has left`);
+  assert.equal(await cookieFor(SIGNED_IN), 12 * 3600, "a sign-in with no exp: 12 hours, as before");
 });
 
 test("a slot refuses a request without a valid ticket or cookie, and one marked as coming through Funnel; none reaches the app", async (t) => {

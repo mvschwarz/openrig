@@ -97,11 +97,12 @@ The principal is the contract's, `{ email?, workspace?, access?, exp?, session?,
   the principal's `email` recorded beside it as who acted. A person your door has just registered acts as themselves
   within a few seconds.
 - **`exp`** (seconds since the epoch) closes the principal's open live connections when it passes, with close code
-  `4001` and the reason `sign-in expired`.
+  `4001` and the reason `sign-in expired` (except a preview's, below).
 - **`sessions`** `{ register(session, onClose) -> unregister }` lets your door end a live connection when a sign-in
   ends: call `onClose({ code, reason })`. The connection gets a close frame with that code (`4000`-`4999`; any other
   is sent as `4000`) and reason (printable ASCII, at most 120 characters; none, or one that can't be read, is sent as
-  `session ended`). Every later request is asked again, so a door that starts refusing refuses the next one too.
+  `session ended`). Every later request is asked again, so a door that starts refusing refuses the next one too. A
+  preview's slot is the exception (below).
 - **How a connection closes:** from the moment it is closed (at `exp`, or your `onClose`), nothing more the browser
   sends reaches the app or agent behind it; the UI host still reads the browser's bytes so it can take its close and
   hang-up, and drops them. The UI host passes a socket's bytes through as they come, so it sends the close frame between
@@ -132,7 +133,10 @@ the machine adds), so decide by the credentials, not the
 Apps lists your team's running dev servers under Previews and opens each on its own origin, a preview slot. The list and
 the way into a preview go through your door like every other request. The slot listeners don't: a slot lets a browser in
 only with a two-minute ticket that Studio gives an admitted person when they open the preview, which the slot swaps for
-its own cookie. Slots listen on 127.0.0.1 only. A preview opens at the slot's own https origin when the environment file
+its own cookie. That cookie ends at the principal's `exp`, and lasts at most 12 hours (12 hours when there's no `exp`).
+A sign-out, or your `onClose`, before then doesn't end it, and a preview's open live connections aren't closed at `exp`:
+ending a preview at a sign-out would need a list of ended sign-ins that the slots check, which isn't built. Slots listen on
+127.0.0.1 only. A preview opens at the slot's own https origin when the environment file
 gives one (your door's name for it, which your tunnel brings to the slot's port), else at the slot's loopback address or
 the owner's Tailscale Serve address for its port. From one of your `origins` with none of those, Apps says that previews
 open only on the computer that runs them.

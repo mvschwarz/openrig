@@ -33,13 +33,13 @@ async function devServer(t, name) {
 }
 
 // Slots on real loopback ports, the gateway over a stub registry.
-async function gateway(t, previews, { studioOrigin = "https://studio.example.test" } = {}) {
+async function gateway(t, previews, { studioOrigin = "https://studio.example.test", now } = {}) {
   const ports = await Promise.all([0, 1].map(async () => { const s = net.createServer(); const p = await listen(s); await new Promise((r) => s.close(r)); return p; }));
   const slots = ports.map((p) => ({ port: p, origin: `http://127.0.0.1:${p}` }));
   const reg = { get: (id) => (previews[id] ? { id, ...previews[id] } : null) };
   const live = async (id) => previews[id]?.live ?? null;
   const key = crypto.randomBytes(32);
-  const gw = previewGateway({ slots, key, reg, live, studioOrigin });
+  const gw = previewGateway({ slots, key, reg, live, studioOrigin, ...(now ? { now } : {}) });
   const servers = gw.listen(); t.after(() => servers.forEach((s) => { s.closeAllConnections(); s.close(); }));
   await new Promise((r) => setTimeout(r, 30));
   return { gw, slots, servers, key, tag: (id) => cookieTag(id, key) };
@@ -579,4 +579,55 @@ test("a preview server that drops mid-answer ends that answer at once (it hung o
   assert.deepEqual(escaped.map(String), [], "the upstream's 'error' had a listener");
   const r = await fetch(`${e.o.origin}/ok`, { headers: { cookie: e.cookie } });
   assert.equal(await r.text(), "whole");
+});
+
+// A preview's cookie ends when the sign-in that opened it does: Studio passes the principal's exp (seconds) to openUrl, the ticket carries
+// it, and the slot's cookie takes the sooner of 12 hours and that exp, in its own signed body (which the slot checks) and in its Max-Age.
+test("a preview's cookie ends at the sign-in's exp when that's sooner than 12 hours; no exp, or a later one, keeps 12 hours", async (t) => {
+  const a = await devServer(t, "main");
+  let clock = Date.parse("2026-12-01T00:00:00Z");
+  const { gw } = await gateway(t, { "shed/main": { project: "shed", branch: "main", worktree: "/w/a", live: a.port } }, { now: () => clock });
+  const cookieOf = async (opts) => {
+    const r = await fetch(gw.openUrl("shed/main", "/", opts).to, { redirect: "manual" });
+    const line = r.headers.get("set-cookie") ?? "";
+    const [kv] = line.split(";"), body = kv.slice(kv.indexOf("=") + 1).split(".")[0];
+    return { status: r.status, line, kv, exp: body ? JSON.parse(Buffer.from(body, "base64url").toString("utf8")).exp : null, maxAge: Number(/;\s*Max-Age=(-?\d+)/.exec(line)?.[1]) };
+  };
+  const secs = clock / 1000;
+  const soon = await cookieOf({ exp: secs + 3600 });
+  assert.equal(soon.status, 303);
+  assert.equal(soon.maxAge, 3600, "Max-Age: the hour the sign-in has left, not 12 hours");
+  assert.equal(soon.exp, clock + 3_600_000, "the cookie's own exp: the sign-in's");
+  for (const [label, opts] of [["no exp", {}], ["exp null", { exp: null }], ["a later exp", { exp: secs + 48 * 3600 }]]) {
+    const c = await cookieOf(opts);
+    assert.equal(c.status, 303, label); assert.equal(c.maxAge, 12 * 3600, `${label}: 12 hours, as before`); assert.equal(c.exp, clock + 12 * 3_600_000, label);
+  }
+  // The slot checks the cookie's own exp: an hour on, the sign-in's cookie no longer opens the preview; a 12-hour one still does.
+  const full = await cookieOf({});
+  clock += 3_600_000 + 1000;
+  assert.equal((await fetch(`${gw.slotOf("shed/main").origin}/page`, { headers: { cookie: soon.kv } })).status, 403, "past the sign-in's exp: the way in again");
+  assert.equal((await fetch(`${gw.slotOf("shed/main").origin}/page`, { headers: { cookie: full.kv } })).status, 200, "a 12-hour cookie an hour on");
+});
+
+test("a sign-in already past its exp, or with an exp that isn't a number, gets no preview cookie: the same refusal as a bad ticket", async (t) => {
+  const a = await devServer(t, "main");
+  const { gw } = await gateway(t, { "shed/main": { project: "shed", branch: "main", worktree: "/w/a", live: a.port } });
+  for (const exp of [Math.floor(Date.now() / 1000) - 10, "not a time"]) {
+    const r = await fetch(gw.openUrl("shed/main", "/", { exp }).to, { redirect: "manual" });
+    assert.equal(r.status, 403, String(exp));
+    assert.equal(r.headers.get("set-cookie"), null, `${exp}: no cookie`);
+    assert.match((await r.text()).replace(/&#39;/g, "'"), new RegExp(PREVIEW_WORDS.enter.replace(/[.']/g, (c) => `\\${c}`)));
+  }
+  assert.equal(a.seen.length, 0, "nothing reached the app");
+});
+
+test("a ticket minted before the sign-in's exp was carried (no u in its body) still gives a 12-hour cookie", async (t) => {
+  const a = await devServer(t, "main");
+  const { gw, key } = await gateway(t, { "shed/main": { project: "shed", branch: "main", worktree: "/w/a", live: a.port } });
+  const slot = gw.assign("shed/main");
+  const body = Buffer.from(JSON.stringify({ s: slot.index, id: "shed/main", exp: Date.now() + 60_000 })).toString("base64url");
+  const t0 = `${body}.${crypto.createHmac("sha256", key).update(`t.${body}`).digest("base64url")}`;
+  const r = await fetch(`${slot.origin}/_openrig/preview-enter?t=${encodeURIComponent(t0)}&to=%2F`, { redirect: "manual" });
+  assert.equal(r.status, 303);
+  assert.match(r.headers.get("set-cookie") ?? "", /; Max-Age=43200(;|$)/);
 });

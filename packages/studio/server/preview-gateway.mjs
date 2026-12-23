@@ -143,9 +143,11 @@ export function previewGateway({ slots = [], key, reg, live, studioOrigin = "", 
   }
   const slotOf = (id) => { const i = held.findIndex((h) => h?.id === id); return i >= 0 && i < slots.length ? { index: i, ...slots[i] } : null; };
 
-  /** A ticket for opening preview id in its slot: short-lived, bound to the slot and the id. */
-  function ticket(id, slot) {
-    const body = b64(JSON.stringify({ s: slot.index, id, exp: now() + TICKET_MS }));
+  /** A ticket for opening preview id in its slot: short-lived, bound to the slot and the id. until (ms since the epoch, or null): when the
+   *  sign-in that asked for it ends; the ticket ends by then, and carries it (u) so the slot's cookie ends then too. */
+  function ticket(id, slot, until = null) {
+    const end = now() + TICKET_MS;
+    const body = b64(JSON.stringify({ s: slot.index, id, ...(until === null ? { exp: end } : { exp: Math.min(end, until), u: until }) }));
     return `${body}.${sign(`t.${body}`)}`;
   }
   const readSigned = (tok, kind) => {
@@ -219,15 +221,18 @@ export function previewGateway({ slots = [], key, reg, live, studioOrigin = "", 
       const url = new URL(req.url, slot.origin);
       if (url.pathname === "/_openrig/preview-enter" && req.method === "GET") {
         const t = readSigned(url.searchParams.get("t"), "t");
-        if (!t || t.s !== slot.index || held[slot.index]?.id !== t.id) return page(res, 403, "Preview", PREVIEW_WORDS.enter);
-        const body = b64(JSON.stringify({ s: slot.index, id: t.id, exp: now() + COOKIE_MS }));
+        // The slot's cookie lasts 12 hours, or until the sign-in that opened it ends (the ticket's u), whichever comes first. A ticket
+        // without u (no sign-in exp, or one minted before u was carried) keeps 12 hours.
+        const n = now(), end = Math.min(n + COOKIE_MS, Number.isFinite(t?.u) ? t.u : Infinity), age = Math.floor((end - n) / 1000);
+        if (!t || t.s !== slot.index || held[slot.index]?.id !== t.id || age < 1) return page(res, 403, "Preview", PREVIEW_WORDS.enter);
+        const body = b64(JSON.stringify({ s: slot.index, id: t.id, exp: end }));
         const secure = slot.origin.startsWith("https:");
         // back: a top-level first entry (a slot behind a sign-in signs the person in at top level, never inside a frame) returns to Studio's
         // own page for this preview; only to studioOrigin, never anywhere else. Otherwise to a path on this slot.
         const back = (() => { try { const b = new URL(url.searchParams.get("back") ?? ""); return studios.has(b.origin) && b.pathname.startsWith("/apps/preview/") ? b.href : null; } catch { return null; } })();
         const to = back ?? (/^\/(?![\/\\])[^\s\\]*$/.test(url.searchParams.get("to") ?? "") ? url.searchParams.get("to") : "/");
         res.writeHead(303, { location: to, "cache-control": "no-store",
-          "set-cookie": `${cookieName(slot)}=${body}.${sign(`c.${body}`)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${COOKIE_MS / 1000}${secure ? "; Secure" : ""}` });
+          "set-cookie": `${cookieName(slot)}=${body}.${sign(`c.${body}`)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${age}${secure ? "; Secure" : ""}` });
         return res.end();
       }
       const a = admit(req, slot);
@@ -336,16 +341,19 @@ export function previewGateway({ slots = [], key, reg, live, studioOrigin = "", 
     /**
      * Studio's "open" for preview id, for a person who reached Studio at host `from` (its Host; none: the slot's first origin):
      * { to, origin, top? } (the slot's enter URL on the origin they can reach, with a fresh ticket) or { why }. not_here: its slot isn't
-     * reachable from there (a desk Studio's previews not shared on its tailnet yet).
+     * reachable from there (a desk Studio's previews not shared on its tailnet yet). exp: the admitted principal's `exp` (seconds since
+     * the epoch), when it has one: the slot's cookie ends then, at most 12 hours on. One that isn't a number is taken as already ended,
+     * as a live connection takes it (host.mjs holdSession), so its ticket opens nothing.
      */
-    openUrl(id, to = "/", { from } = {}) {
+    openUrl(id, to = "/", { from, exp } = {}) {
       if (!PREVIEW_ID.test(String(id)) || !reg.get(id)) return { why: "unknown" };
       const slot = assign(id);
       if (!slot) return { why: "no_slot" };
       const face = from === undefined ? slot.origin : faceFor(slot, from);
       if (!face) return { why: "not_here" };
       const path_ = /^\/(?![\/\\])[^\s\\]*$/.test(String(to)) ? to : "/";
-      const enter = (extra = "") => `${face}/_openrig/preview-enter?t=${encodeURIComponent(ticket(id, slot))}&to=${encodeURIComponent(path_)}${extra}`;
+      const until = exp === undefined || exp === null ? null : Number.isFinite(Number(exp)) ? Number(exp) * 1000 : 0;
+      const enter = (extra = "") => `${face}/_openrig/preview-enter?t=${encodeURIComponent(ticket(id, slot, until))}&to=${encodeURIComponent(path_)}${extra}`;
       // top: the same entry made at top level, coming back to Studio's page for the preview (a door-protected slot's first visit in a tab).
       const home = from === undefined ? studioOrigin : studioFor(from);
       return { to: enter(), origin: face, ...(home ? { top: enter(`&back=${encodeURIComponent(`${home}/apps/preview/${id}`)}`) } : {}) };
