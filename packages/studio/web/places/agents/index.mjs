@@ -335,7 +335,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // back in the composer, unsent, once it runs again (the redraw followReturn makes).
     // Where this machine offers no shell, an agent that has dropped to its shell (about.shellBlocked) is stopped too: its terminal takes no
     // typing there, so the same line and Restart, in place, keep the person from being stuck.
-    const stopped = !need && canSend && (OFFLINE_STATES.has(a.state) || a.about?.shellBlocked === true);
+    const stoppedNow = (/** @type {any} */ x) => OFFLINE_STATES.has(x?.state) || x?.about?.shellBlocked === true;
+    const stopped = !need && canSend && stoppedNow(a);
     const draftContext = aboutOf(route), draftItem = draftContext?.item ?? (draftContext ? `${draftContext.kind}:${draftContext.folder.root}:${draftContext.folder.path}` : "");
     const draftKept = stopped ? String(kept(ctx).get("draft:" + JSON.stringify([a.id, draftItem]), "") ?? "") : "";
     const extra = html`${stopped ? html`<div class="v2a-note" role="status" data-stopped><p>${STOPPED_WORDS.line(a.name)}${draftKept ? html` <span data-draft-kept>${STOPPED_WORDS.draft(a.name)}</span>` : nothing}</p><div class="v2a-row" data-restart-here></div><p class="sub" data-restart-said hidden></p></div>` : nothing}<div data-limit-slot></div>${a.why ? html`<p class="v2a-note" role="status">${a.why}</p>` : nothing}${
@@ -398,11 +399,11 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const busyRecovery = () => recoveryEditing(el, globalThis.document?.activeElement);
     let stopRead = false;
     const refreshStopped = () => {
-      if (stopped || need || !OFFLINE_STATES.has(a.state) || signal.aborted || busyRecovery() || stopRead) return;
+      if (stopped || need || !stoppedNow(a) || signal.aborted || busyRecovery() || stopRead) return;
       stopRead = true;
       Promise.resolve(ctx.api("/api/studio/agents", { signal, fresh: true })).then((r) => {
         stopRead = false;
-        if (!signal.aborted && !busyRecovery() && r?.ok !== false && r?.agents?.some((x) => x.id === a.id && OFFLINE_STATES.has(x.state))) ctx.go(location.pathname + location.search, { replace: true });
+        if (!signal.aborted && !busyRecovery() && r?.ok !== false && r?.agents?.some((x) => x.id === a.id && stoppedNow(x))) ctx.go(location.pathname + location.search, { replace: true });
       }, () => { stopRead = false; });
     };
     el.addEventListener("focusout", () => queueMicrotask(refreshStopped), { signal });
@@ -414,7 +415,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         chip(); refreshAsks(); drawLimit();
         // The page may have opened while it ran. A confirmed stop changes its available actions too, not just its state chip. The draft
         // is already kept on input; wait for active editing, then redraw from a fresh roster so Restart and the kept words appear.
-        if (!stopped && !need && OFFLINE_STATES.has(a.state)) { refreshStopped(); return; }
+        if (!stopped && !need && stoppedNow(a)) { refreshStopped(); return; }
         if (a.about?.activity === "working") el.querySelector(".v2a-note[data-signin-hint]")?.remove(); el.dispatchEvent(new CustomEvent("agent-state", { bubbles: true }));
       },
     });
@@ -1385,16 +1386,20 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     // A local agent where this machine offers no shell the same (the info's typingAt): once it drops to its shell ("gone"), asked every 2 s.
     const typingAt = paired?.typingAt ?? (typeof r.typingAt === "string" ? r.typingAt : ""), typingEvery = paired ? TYPING_RECHECK_MS : LOCAL_TYPING_RECHECK_MS;
     let typeTimer = null;
+    // A local terminal that opened while its reading was unknown (Watch, no Type) keeps asking too; once the reading is "on" again the tab
+    // redraws with its controls back. A failed local ask is unknown (fails closed): the tab goes to Watch and says why.
+    const unsure = !paired && r.typing === "unknown";
     const recheckTyping = async () => {
       if (signal.aborted) return;
       if (!document.hidden) {
         const t = await ctx.api(typingAt, { signal, fresh: true }).catch(() => null);
         if (signal.aborted) return;
-        if (t?.typing === "off" || t?.typing === "unknown" || t?.typing === "gone") { if (paired) pairedTypeChosen(""); ctx.go(location.pathname + location.search, { replace: true }); return; }
+        const said = t?.typing ?? (paired ? null : "unknown");
+        if (unsure ? said === "on" : (said === "off" || said === "unknown" || said === "gone")) { if (paired) pairedTypeChosen(""); ctx.go(location.pathname + location.search, { replace: true }); return; }
       }
       typeTimer = setTimeout(recheckTyping, typingEvery);
     };
-    if (typingAt && mode === "type") typeTimer = setTimeout(recheckTyping, typingEvery);
+    if (typingAt && (mode === "type" || unsure)) typeTimer = setTimeout(recheckTyping, typingEvery);
     // Input only into an OPEN socket (./term-socket.mjs). Down: the terminal takes no input, and the overlay says so with Reconnect. A
     // new socket after a drop; after a reconnect that never opened, a reload. The reload is the person's own click, so it can't loop.
     const tdown = el.querySelector("#tdown"), typing = mode === "type";

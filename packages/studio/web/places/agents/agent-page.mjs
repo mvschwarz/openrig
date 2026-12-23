@@ -224,6 +224,9 @@ export function nowLine(el, /** @type {any} */ a, /** @type {any} */ ctx, /** @t
     // chip and the Terminal banner follow (onState), instead of saying 'waiting' after the person answered.
     let moved = false;
     for (const k of /** @type {const} */ (["state", "activity", "lastActivity"])) if (x[k] !== undefined && (k === "state" ? a.state : a.about?.[k]) !== x[k]) { if (k === "state") a.state = x[k]; else if (a.about) a.about[k] = x[k]; moved = true; }
+    // And whether its agent has dropped to its shell (Core's reading; shellBlocked where this machine offers no shell), both ways, so
+    // the chip and the stopped line with Restart follow an exit, or a return, while the page is open.
+    for (const k of /** @type {const} */ (["agentGone", "shellBlocked"])) if (typeof x[k] === "boolean" && a.about && (a.about[k] === true) !== x[k]) { if (x[k]) a.about[k] = true; else delete a.about[k]; moved = true; }
     // And its usage limit (null: none now), so the page's note follows a limit reached or over while it's open.
     if (x.usageLimit !== undefined && a.about && JSON.stringify(a.about.usageLimit ?? null) !== JSON.stringify(x.usageLimit)) {
       if (x.usageLimit) a.about.usageLimit = x.usageLimit; else delete a.about.usageLimit;
@@ -604,7 +607,12 @@ export function aboutWrites(el, /** @type {any} */ a, /** @type {any} */ ctx, /*
         const d = await ctx.api("/api/studio/agents", { signal, fresh: true }).catch(() => null);
         busy = false; if (signal.aborted) return;
         const cur = Array.isArray(d?.agents) ? d.agents.find((/** @type {any} */ x) => x.id === a.id) : null;
-        if (runsNow(cur)) { a.state = cur.state; ask = null; said = RWORDS.backAlready(a.name); onAgent?.(); draw(); return; }
+        // Core reports a shell in front some seconds after the fact, so where this machine offers no shell the pane itself is read now
+        // too: an agent back in front there (typing "on") isn't stopped and started over.
+        const back = runsNow(cur) || (cur?.about?.shellBlocked === true
+          && (await ctx.api(`/api/studio/agents/${encodeURIComponent(a.id)}/typing?fresh=1`, { signal, fresh: true }).catch(() => null))?.typing === "on");
+        if (signal.aborted) return;
+        if (back) { a.state = cur.state; if (a.about) { delete a.about.agentGone; delete a.about.shellBlocked; } ask = null; said = RWORDS.backAlready(a.name); onAgent?.(); draw(); return; }
       }
       // The confirm closes at once and the button says it's working; the answer is kept for whichever drawing of About is there then.
       // What the agent was when pressed, so a read-back can say it restarted only with evidence: it was stopped then, or Core's start time

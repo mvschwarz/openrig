@@ -83,7 +83,7 @@ async function host(t, { noShell, n, pane = async () => null, psFails = false })
     : new Response(JSON.stringify(String(url).endsWith("/api/ps") ? [n] : {}), { status: String(url).endsWith("/api/ps") ? 200 : 404 })) });
   const server = http.createServer(handler); await new Promise((r) => server.listen(0, "127.0.0.1", r)); t.after(() => server.close()); cfg.port = server.address().port;
   const get = async (p) => { const r = await fetch(`http://127.0.0.1:${cfg.port}${p}`); assert.equal(r.status, 200, p); return r.json(); };
-  return { agents: (await get("/api/studio/agents")).agents, term: await get("/api/studio/agents/lead%40team/terminal"), typing: async () => (await get("/api/studio/agents/lead%40team/typing")).typing };
+  return { agents: (await get("/api/studio/agents")).agents, term: await get("/api/studio/agents/lead%40team/terminal"), typing: async () => (await get("/api/studio/agents/lead%40team/typing")).typing, get };
 }
 
 test("through the host, no shell here and an agent dropped to its shell: the page is told (shellBlocked; terminal typing 'gone', watch kept)", async (t) => {
@@ -150,3 +150,110 @@ test("no shell here, and neither the pane nor Core can be read: typing waits (un
   assert.equal(WATCH_WORDS.unsure("lead"), "Nothing was sent. Studio can't tell right now whether lead is running, so typing is off until it can.");
 });
 
+
+// The terminal's own input filter reads the pane fresh (CodeRabbit 5028921849): the page's typing polls may keep a reading for a second,
+// but a key typed in the second after the agent exits to its shell is never let through on it. Reads already under way are shared.
+async function liveHost(t, { pane }) {
+  const got = [];
+  const core = net.createServer((s) => { got.push(Buffer.alloc(0)); const i = got.length - 1; s.on("data", (d) => { got[i] = Buffer.concat([got[i], d]); }); });
+  await new Promise((r) => core.listen(0, "127.0.0.1", r)); t.after(() => core.close());
+  const cfg = { port: 0, daemon: `http://127.0.0.1:${core.address().port}`, bearer: "", workspace: "Bench", lead: "lead@team", customer: null, owner: { name: "Ada" }, writes: false, appsRoot: null,
+    roots: {}, origins: [], dataDir: null, terminalWs: true, noShell: true, paneGeometry: async () => null, paneCommand: pane };
+  const chat = { handle: async (_req, verb) => (verb === "roster" ? [200, { groups: [{ agents: [seat] }] }] : [404, {}]) };
+  const handler = await createHost(cfg, { boxChat: chat, fetchImpl: async (url) => new Response(JSON.stringify(String(url).endsWith("/api/ps") ? [node()] : {}), { status: String(url).endsWith("/api/ps") ? 200 : 404 }) });
+  const server = http.createServer(handler); server.on("upgrade", handler.upgrade);
+  await new Promise((r) => server.listen(0, "127.0.0.1", r)); t.after(() => server.close()); cfg.port = server.address().port;
+  const typing = async (q = "") => (await (await fetch(`http://127.0.0.1:${cfg.port}/api/studio/agents/lead%40team/typing${q}`)).json()).typing;
+  /** Opens the agent's terminal socket and resolves once Core has the upgrade; returns the client socket. */
+  const open = () => new Promise((ok, no) => {
+    const before = got.length;
+    const c = net.connect(cfg.port, "127.0.0.1", () => c.write(`GET ${LOCAL} HTTP/1.1\r\nHost: 127.0.0.1:${cfg.port}\r\nOrigin: http://127.0.0.1:${cfg.port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: abcdefghijklmnop\r\nSec-WebSocket-Version: 13\r\n\r\n`));
+    c.on("error", no); t.after(() => c.destroy());
+    const wait = setInterval(() => { if (got.length > before && got[got.length - 1].length) { clearInterval(wait); ok(c); } }, 5);
+  });
+  return { got, typing, open };
+}
+const settle = (ms) => new Promise((r) => setTimeout(r, ms));
+
+test("the input filter reads the pane fresh: the agent exits to its shell inside the typing poll's 1 s keep, and the next key never reaches Core", async (t) => {
+  let front = "claude";
+  const w = await liveHost(t, { pane: async () => front });
+  assert.equal(await w.typing(), "on", "the poll reads the agent in front, and keeps that reading a second");
+  const c = await w.open();
+  front = "zsh";   // the agent exits; well inside the poll's keep
+  c.write(TEXT); c.write(KEYS); await settle(150);
+  const core = Buffer.concat(w.got);
+  assert.match(core.toString("latin1"), /^GET \/api\/terminal\/lead%40team HTTP\/1\.1\r\n/, "the screen's socket opened");
+  assert.ok(!has(core, TEXT) && !has(core, KEYS), "no key or text into the shell on the poll's older reading");
+  c.write(SCROLL); await settle(80);
+  assert.ok(has(Buffer.concat(w.got), SCROLL), "scroll-back still passes");
+  front = "claude"; const back = frame({ type: "text", text: "BACK" });
+  c.write(back); await settle(80);
+  assert.ok(has(Buffer.concat(w.got), back), "the agent back in front types again at once");
+});
+
+test("the input filter's pane reads under way are shared: two viewers typing at once cost one tmux call", async (t) => {
+  let reads = 0;
+  const w = await liveHost(t, { pane: async () => { reads += 1; await settle(100); return "claude"; } });
+  const a = await w.open(), b = await w.open();
+  await settle(50); reads = 0;
+  const ta = frame({ type: "text", text: "FROM-A" }), tb = frame({ type: "text", text: "FROM-B" });
+  a.write(ta); b.write(tb); await settle(250);
+  assert.equal(reads, 1, "one tmux call for both frames");
+  const core = Buffer.concat(w.got);
+  assert.ok(has(core, ta) && has(core, tb), "both typed: the agent is in front");
+});
+
+test("a Restart's confirm-time look (?fresh=1) reads the pane now, while the typing polls keep their reading a second", async (t) => {
+  let front = "zsh";
+  const w = await liveHost(t, { pane: async () => front });
+  assert.equal(await w.typing(), "gone", "the poll reads the shell in front and keeps it");
+  front = "claude";   // the agent comes back (another tab's Restart) inside the poll's keep
+  assert.equal(await w.typing(), "gone", "the poll's kept reading");
+  assert.equal(await w.typing("?fresh=1"), "on", "the confirm's look sees the agent back, so Restart doesn't stop and start it over");
+});
+
+test("a watch frame passes first: scroll-back never waits on a slow liveness read (CodeRabbit 5028921855)", async () => {
+  let asked = 0;
+  const got = await through({ gone: () => { asked += 1; return new Promise(() => {}); }, later: [SCROLL] });
+  assert.ok(has(got, SCROLL), "scroll-back reached Core with the liveness read still under way");
+  assert.equal(asked, 0, "a watch frame never asks");
+});
+
+test("the live read carries whether the agent dropped to its shell, both ways (CodeRabbit 4992027665)", async (t) => {
+  const latest = async (h) => (await h.get("/api/studio/agents/latest?ids=lead%40team")).agents[0];
+  const gone = await latest(await host(t, { noShell: true, n: node(SHELL) }));
+  assert.equal(gone.agentGone, true); assert.equal(gone.shellBlocked, true);
+  const back = await latest(await host(t, { noShell: true, n: node() }));
+  assert.equal(back.agentGone, false, "explicitly false, so a page that drew it gone hears it's back"); assert.equal(back.shellBlocked, false);
+});
+
+test("the agent page's Now read follows those flags into the agent and tells the page, both ways", async (t) => {
+  const { nowLine } = await import("../web/places/agents/agent-page.mjs");
+  const a = { id: "lead@team", name: "lead", state: "running", capabilities: { conversation: true }, about: { activity: "idle" } };
+  const row = { id: a.id, state: "running", activity: "idle", lastActivity: null, usageLimit: null, chat: { changed: false } };
+  let answer = { agents: [{ ...row, agentGone: true, shellBlocked: true }] }, moved = 0;
+  const ac = new AbortController(); t.after(() => ac.abort());
+  nowLine({ addEventListener() {} }, a, { api: async () => answer }, ac.signal, () => { moved++; }, { win: { document: { visibilityState: "visible" } }, paint: () => {}, everyMs: 10 });
+  await settle(30);
+  assert.equal(a.about.agentGone, true); assert.equal(a.about.shellBlocked, true, "an exit after the page opened reaches it (its stopped line and Restart)");
+  const after = moved; assert.ok(after >= 1);
+  answer = { agents: [{ ...row, agentGone: false, shellBlocked: false }] };
+  await settle(40); ac.abort();
+  assert.equal(a.about.agentGone, undefined); assert.equal(a.about.shellBlocked, undefined, "and a return");
+  assert.ok(moved > after);
+});
+
+test("the page: an exit while it's open redraws it stopped (Restart in place); its Restart looks at the pane first; Watch comes back from unknown", async () => {
+  const fs = await import("node:fs");
+  const index = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
+  const ap = fs.readFileSync(new URL("../web/places/agents/agent-page.mjs", import.meta.url), "utf8");
+  assert.match(index, /const stoppedNow = \(\/\*\* @type \{any\} \*\/ x\) => OFFLINE_STATES\.has\(x\?\.state\) \|\| x\?\.about\?\.shellBlocked === true;/);
+  assert.match(index, /if \(!stopped && !need && stoppedNow\(a\)\) \{ refreshStopped\(\); return; \}/);
+  assert.match(index, /r\?\.agents\?\.some\(\(x\) => x\.id === a\.id && stoppedNow\(x\)\)/);
+  assert.match(ap, /cur\?\.about\?\.shellBlocked === true\n\s+&& \(await ctx\.api\(`\/api\/studio\/agents\/\$\{encodeURIComponent\(a\.id\)\}\/typing\?fresh=1`/);
+  const term = index.slice(index.indexOf("async function terminal("), index.indexOf("\n}\n", index.indexOf("async function terminal(")));
+  assert.match(term, /const unsure = !paired && r\.typing === "unknown";/);
+  assert.match(term, /const said = t\?\.typing \?\? \(paired \? null : "unknown"\);/, "a failed local ask is unknown");
+  assert.match(term, /if \(typingAt && \(mode === "type" \|\| unsure\)\) typeTimer = setTimeout\(recheckTyping, typingEvery\);/);
+});

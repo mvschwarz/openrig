@@ -1730,15 +1730,26 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     return val;
   };
   // Where this machine offers no shell (noShell), an agent whose pane has dropped to its shell is watch-only: its terminal refuses keys and
-  // text. Read from the pane itself first (tmux, kept PANE_TTL_MS): Core only reports shell_foreground some seconds after an exit, and a
-  // page left open in Type would type into the shell meanwhile. Where the pane can't be read, ask Core freshly (kept GONE_TTL_MS), never
-  // About's older or partially kept nodes. An unread answer or an absent seat is unknown. cfg.paneCommand stands in for tmux in tests.
-  const goneSeats = new Map(), paneSeats = new Map(), GONE_TTL_MS = 3000, PANE_TTL_MS = 1000;
+  // text. Read from the pane itself first (tmux): Core only reports shell_foreground some seconds after an exit, and a page left open in
+  // Type would type into the shell meanwhile. The page's typing polls keep a pane reading PANE_TTL_MS; the terminal's input filter asks
+  // fresh ({ fresh: true }), so a key in the second after the agent exits is never let through on an older reading. Reads of one seat's
+  // pane already under way are shared (a burst across viewers, or a poll and a key together, costs one tmux call). Where the pane can't
+  // be read, ask Core freshly (kept GONE_TTL_MS), never About's older or partially kept nodes. An unread answer or an absent seat is
+  // unknown. cfg.paneCommand stands in for tmux in tests.
+  const goneSeats = new Map(), paneSeats = new Map(), paneReads = new Map(), GONE_TTL_MS = 3000, PANE_TTL_MS = 1000;
   const commandOfSeat = (/** @type {string} */ seat) => (typeof cfg.paneCommand === "function" ? cfg.paneCommand : paneCommand)(seat, { tmpdir: tmuxDir() });
-  const seatShell = async (/** @type {string} */ seat) => {
+  const readPane = (/** @type {string} */ seat) => {
+    let r = paneReads.get(seat);
+    if (!r) {
+      r = Promise.resolve().then(() => commandOfSeat(seat)).catch(() => null).finally(() => { if (paneReads.get(seat) === r) paneReads.delete(seat); });
+      paneReads.set(seat, r);
+    }
+    return r;
+  };
+  const seatShell = async (/** @type {string} */ seat, { fresh = false } = {}) => {
     const p = paneSeats.get(seat);
-    if (p && now() - p.at < PANE_TTL_MS) return p.shell;
-    const command = await Promise.resolve(commandOfSeat(seat)).catch(() => null);
+    if (!fresh && p && now() - p.at < PANE_TTL_MS) return p.shell;
+    const command = await readPane(seat);
     if (command) {
       const shell = isShellCommand(command);
       paneSeats.set(seat, { shell, at: now() }); if (paneSeats.size > 200) paneSeats.delete(paneSeats.keys().next().value);
@@ -1758,9 +1769,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   /** Whether this agent's terminal takes typing now: "on" everywhere a shell is allowed. Where this machine offers no shell (noShell), "gone"
    *  while its pane shows a shell, and "unknown" while that can't be read: a line this machine holds fails closed, so a pane that may be a
    *  shell never takes keys (the screen still streams). */
-  const typingOf = async (/** @type {string} */ seat) => {
+  const typingOf = async (/** @type {string} */ seat, { fresh = false } = {}) => {
     if (cfg.noShell !== true) return "on";
-    const shell = await seatShell(seat).catch(() => null);
+    const shell = await seatShell(seat, { fresh }).catch(() => null);
     return shell === true ? "gone" : shell === null ? "unknown" : "on";
   };
   // "Who you are": whose Needs you view THIS browser shows, and the person its
@@ -2437,7 +2448,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const movedChat = (had) => ({ cursor: had ?? null, changed: false, messages: null, unavailable: "unreadable", why: "This agent's conversation changed. Checking again." });
   const latestOne = async (viewer, a, raw, had, deadline, labels = null) => {
     // Its usage limit rides along (null: none), so an open page's note follows it; a rig that couldn't be read (no about) says nothing.
-    const base = { id: a.id, state: a.state, activity: a.about?.activity ?? null, lastActivity: a.about?.lastActivity ?? null, ...(a.about ? { usageLimit: a.about.usageLimit ?? null } : {}), ...(a.readAt ? { readAt: a.readAt } : {}) };
+    const base = { id: a.id, state: a.state, activity: a.about?.activity ?? null, lastActivity: a.about?.lastActivity ?? null, ...(a.about ? { usageLimit: a.about.usageLimit ?? null, agentGone: a.about.agentGone === true, shellBlocked: a.about.shellBlocked === true } : {}), ...(a.readAt ? { readAt: a.readAt } : {}) };
     if (a.why) return { ...base, chat: { cursor: had ?? null, changed: false, messages: null, unavailable: "unreadable", why: a.why } };   // its rig couldn't be read
     if (!a.capabilities?.conversation || !raw?.conversation) return { ...base, chat: { cursor: null, changed: false, messages: null, unavailable: "no-chat-record" } };
     // transient: a budget miss, not a failure. The wall keeps a tile's drawn messages quietly through it (with every read
@@ -3300,7 +3311,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         }
         // Whether the open Terminal tab may still type (no shell on this machine: not once the agent's pane has dropped to its shell). Read
         // whatever the roster says of the agent, since Core may already list it as not running.
-        if (what === "typing") return json(res, 200, { typing: await typingOf(a.seat) });
+        // ?fresh=1 (a Restart's confirm-time look) reads the pane now, never the polls' kept reading.
+        if (what === "typing") return json(res, 200, { typing: await typingOf(a.seat, { fresh: url.searchParams.get("fresh") === "1" }) });
         // The pane size alone: the Terminal tab polls it while open, so a resize of the agent's real terminal reaches the view.
         if (what === "terminal-size") {
           if (!a.available) return json(res, 200, { ok: false, why: "This agent isn't running." });
@@ -3428,7 +3440,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const terminal = terminalUpgrade(cfg, (viewer, id) => {
     const a = cfg.agentRigs === "all" ? agentsList?.find((x) => x.seat === id) : null;
     return a ? roster(viewer, { key: a.key, seat: id }) : roster(viewer);
-  }, undefined, pairedSeat, pairedTyping, cfg.noShell === true ? async (/** @type {string} */ seat) => (await seatShell(seat).catch(() => null)) !== false : null);   // the default connect (`net` here is the network module)
+  }, undefined, pairedSeat, pairedTyping, cfg.noShell === true ? async (/** @type {string} */ seat) => (await seatShell(seat, { fresh: true }).catch(() => null)) !== false : null);   // the default connect (`net` here is the network module)
   const team = teamUpgrade(cfg), shell = shellUpgrade(cfg);
   // Every upgrade passes the same Funnel check first (door); a refusal closes before any handshake.
   handler.upgrade = async (req, socket, head) => {
@@ -3609,8 +3621,9 @@ export function terminalUpgrade(cfg, roster, connect = net.connect, paired = nul
       target = `/api/terminal/${encodeURIComponent(a.seat)}`;
       if (typeof gone === "function") {
         const seatId = a.seat;
-        // A check that fails is taken as a shell (fails closed): keys and text wait, the screen still streams.
-        filter = wsInputFilter({ allow: async (payload) => !(await Promise.resolve(gone(seatId)).catch(() => true)) || watchFrame(payload) });
+        // A check that fails is taken as a shell (fails closed): keys and text wait, the screen still streams. A watch frame (scroll-back)
+        // passes first, never waiting on a slow liveness read.
+        filter = wsInputFilter({ allow: async (payload) => watchFrame(payload) || !(await Promise.resolve(gone(seatId)).catch(() => true)) });
         filter.on("error", () => socket.destroy()); filter.on("close", () => socket.destroy());
       }
     } else {
@@ -3622,7 +3635,7 @@ export function terminalUpgrade(cfg, roster, connect = net.connect, paired = nul
       target = `/api/terminal/${encodeURIComponent(t.seat)}?host=${encodeURIComponent(t.machine.id)}`;
       if (typeof typing === "function") {
         const machineId = t.machine.id, seatId = t.seat;
-        filter = wsInputFilter({ allow: async (payload) => (await typing(machineId, seatId, { stale: true }).catch(() => "unknown")) === "on" || watchFrame(payload) });
+        filter = wsInputFilter({ allow: async (payload) => watchFrame(payload) || (await typing(machineId, seatId, { stale: true }).catch(() => "unknown")) === "on" });
         filter.on("error", () => socket.destroy()); filter.on("close", () => socket.destroy());
       }
     }

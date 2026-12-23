@@ -316,8 +316,8 @@ test("typing_off on the machine's entry: that agent's info says Watch only; anot
   assert.match(term, /\$\{typingOff \? nothing : html`<button type="button" data-wm="type"/, "no Type control");
   assert.match(term, /typingOff \? html`<span>\$\{r\.typing === "gone" \? WATCH_WORDS\.gone\(a\.name\) : r\.typing === "unknown" \? \(paired \? WATCH_WORDS\.unchecked\(paired\.machine \|\| "that machine"\) : WATCH_WORDS\.unsure\(a\.name\)\) : WATCH_WORDS\.off\(a\.name\)\}<\/span>`/, "the line, with no Type button");
   // Open in Type when the list changes: back to Watch (the socket already refuses its keys), asked again only while open and shown.
-  assert.match(term, /if \(t\?\.typing === "off" \|\| t\?\.typing === "unknown" \|\| t\?\.typing === "gone"\) \{ if \(paired\) pairedTypeChosen\(""\); ctx\.go\(location\.pathname \+ location\.search, \{ replace: true \}\); return; \}/);
+  assert.match(term, /if \(unsure \? said === "on" : \(said === "off" \|\| said === "unknown" \|\| said === "gone"\)\) \{ if \(paired\) pairedTypeChosen\(""\); ctx\.go\(location\.pathname \+ location\.search, \{ replace: true \}\); return; \}/);
   assert.match(term, /const typingAt = paired\?\.typingAt \?\? \(typeof r\.typingAt === "string" \? r\.typingAt : ""\), typingEvery = paired \? TYPING_RECHECK_MS : LOCAL_TYPING_RECHECK_MS;/);
-  assert.match(term, /if \(typingAt && mode === "type"\) typeTimer = setTimeout\(recheckTyping, typingEvery\);/);
+  assert.match(term, /if \(typingAt && \(mode === "type" \|\| unsure\)\) typeTimer = setTimeout\(recheckTyping, typingEvery\);/);
   assert.match(term, /clearTimeout\(typeTimer\)/, "stops when the tab goes");
 });
