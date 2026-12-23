@@ -95,19 +95,28 @@ export async function liveMain(el, ctx, signal, { win = globalThis, now = () => 
   const changed = new Set();
   let opened = false;   // the opening read is done: later pages go through add(), which holds them while paused
   let root = null;
+  // What arrived while paused, as news: a title step that renames nothing (quiet) is kept for the order, never counted.
+  const heldN = () => held.filter((s) => !(s.k === "title" && s.quiet)).length;
   const draw = () => { if (signal.aborted) return; if (!root || root.parentNode !== el) root = mount(el); render(page(), root); };
   const add = (events, { live = false } = {}) => {
     const fresh = events.map((e) => { if (Number(e.seq) > lastSeq) lastSeq = Number(e.seq); return stepOf(e, { isPerson }); }).filter(Boolean);
     if (!fresh.length) return;
-    if (live && paused) { held = mergeSteps(held, fresh).filter((s) => !steps.some((p) => p.seq > 0 && p.seq === s.seq)); draw(); return; }
+    // Merged with what's shown, so a rename is judged against the title the request has (mergeSteps); a note's same title is quiet, no news.
+    if (live && paused) { const had = new Set(steps), seqs = new Set(steps.map((p) => p.seq).filter((q) => q > 0)); held = mergeSteps(steps, held, fresh).filter((s) => !had.has(s) && !seqs.has(s.seq)); draw(); return; }
     steps = mergeSteps(steps, fresh);
-    for (const s of fresh) if (s.id) changed.add(s.id);
+    const news = fresh.filter((s) => s.k !== "title" || !s.quiet);
+    if (!news.length) return;
+    for (const s of news) if (s.id) changed.add(s.id);
     draw();
   };
 
   // The opening log: the open requests (however old), then the window's events, a bounded number of pages.
-  const [open, seen, u] = await Promise.all([ctx.api("/api/live/open").catch(() => null), ctx.api("/api/live/seen").catch(() => null), ctx.api("/api/live/usual").catch(() => null)]);
+  const [open, seen, u] = await Promise.all([ctx.api("/api/live/open", { fresh: true }).catch(() => null), ctx.api("/api/live/seen").catch(() => null), ctx.api("/api/live/usual").catch(() => null)]);
   if (signal.aborted) return;
+  // The open snapshot, read fresh (never the page cache's last answer): failed (no answer, a rejected read, Core's ok:false) or cut short
+  // (more) is kept apart from the connection and from the history read after it, so neither a reconnect nor a whole history makes the
+  // count of open requests exact again.
+  const openFailed = !open || open.ok === false || !Array.isArray(open.events), openMore = !openFailed && !!open.more;
   usual = u?.agents ? u : null; seenSeq = Number(seen?.seq) || 0;
   followStuck(ctx, signal, (m) => { stuck = m; draw(); }, { win });
   steps = (open?.events ?? []).map((e) => stepOf(e, { isPerson })).filter(Boolean);
@@ -115,11 +124,11 @@ export async function liveMain(el, ctx, signal, { win = globalThis, now = () => 
   // end from the pages' own cursor; Behind live until then, and for good if the snapshot was cut short or events were pruned.
   const opening = (/** @type {any[]} */ evs) => { for (const e of evs) { if (Number(e.seq) > lastSeq) lastSeq = Number(e.seq); const s = stepOf(e, { isPerson }); if (s) steps.push(s); } };
   const cover = coverage(ctx, signal, { limit: PAGE_LIMIT, pagesMax: PAGES_MAX, add: (evs) => (opened ? add(evs, { live: true }) : opening(evs)), changed: () => { if (opened) draw(); } });
-  await cover.start(`since=${encodeURIComponent(new Date(now() - WINDOW_MS).toISOString())}&limit=${PAGE_LIMIT}`, !!open?.events && !open.more);
+  await cover.start(`since=${encodeURIComponent(new Date(now() - WINDOW_MS).toISOString())}&limit=${PAGE_LIMIT}`, !openFailed && !openMore);
   if (signal.aborted) return;
   steps = mergeSteps(steps);
   // Nothing could be read at all (no snapshot and no history): this computer's OpenRig can't show its work. Otherwise it's up, behind or not.
-  if (!open && cover.state().cursor === null) status = "unreadable";
+  if (openFailed && cover.state().cursor === null) status = "unreadable";
   // Where you left off: what changed after it is marked, and the feed says so once.
   if (seenSeq > 0) { const first = steps.find((s) => s.seq > seenSeq); if (first) { cut = first.t; for (const s of steps) if (s.seq > seenSeq) changed.add(s.id); } }
   opened = true;
@@ -145,11 +154,15 @@ export async function liveMain(el, ctx, signal, { win = globalThis, now = () => 
     const look = worthALook(state, t, usual, steps, { live: status === "up" && !paused, whole: cover.whole(), stuck });
     const openN = [...reqs.values()].filter((r) => r.st !== "done").length, needN = [...reqs.values()].filter((r) => r.st !== "done" && r.need).length;
     const statusWords = status === "down" ? "Not live right now: showing what was read last. It catches up when it reconnects." : status === "unreadable" ? "This computer's OpenRig can't show its work live yet."
-      : `${status === "up" && cover.whole() ? "" : "Behind live. "}${openN} open${needN ? `, ${needN} waiting on you` : ""}.`;   // history it couldn't read whole: behind, said
+      // Read failed: no count. Cut short: "at least" only while the log since then was read through, so every request it counts has its
+      // whole story there (one asked in the log whose close is on a page not yet read would otherwise count as open); else no count yet.
+      : `${status === "up" && cover.whole() ? "" : "Behind live. "}${openFailed ? "Studio couldn't read the open requests just now, so it can't say how many are open."
+        : openMore && !cover.historyWhole() ? "Studio hasn't read all the open requests yet, so it can't say how many are open."
+        : `${openMore ? "At least " : ""}${openN} open${needN ? `, ${openMore ? "at least " : ""}${needN} waiting on you` : ""}.`}`;   // history it couldn't read whole: behind, said
     return html`<div class="lv">
       <p class="q"><a class="lnk" href="${ctx.href({ work: { view: "in-flight" } })}">Work</a> › Live</p>
       <div class="lv-top"><div><h1>Live</h1><p class="q">${statusWords}</p></div>
-        <button class="lv-btn" aria-pressed=${paused ? "true" : "false"} @click=${() => { paused = !paused; if (!paused && held.length) { const h = held; held = []; steps = mergeSteps(steps, h); for (const s of h) if (s.id) changed.add(s.id); } draw(); }}>${paused ? (held.length ? `Play ${held.length} new` : "Play") : "Pause"}</button></div>
+        <button class="lv-btn" aria-pressed=${paused ? "true" : "false"} @click=${() => { paused = !paused; if (!paused && held.length) { const h = held; held = []; steps = mergeSteps(steps, h); for (const s of h) if (s.id) changed.add(s.id); } draw(); }}>${paused ? (heldN() ? `Play ${heldN()} new` : "Play") : "Pause"}</button></div>
       ${cover.incomplete() ? html`<p class="q" role="status">Some history could not be shown. The view may be incomplete.</p>` : nothing}
       ${look.length ? html`<ul class="lv-look" aria-live="polite" aria-label="Worth a look">${look.map((l) => html`<li class=${l.you ? "you" : ""}><p>${l.text}</p>${l.id ? html`<a class="lv-btn" href="${ctx.href({ item: l.id })}">${l.you ? "Answer" : "Follow it"}</a>` : nothing}</li>`)}</ul>` : nothing}
       ${feedTpl(t, reqs)}
@@ -157,14 +170,16 @@ export async function liveMain(el, ctx, signal, { win = globalThis, now = () => 
   }
 
   function feedTpl(t, reqs) {
-    const recent = steps.slice(-200), nm = feedNames(recent.map((s) => [s, reqs.get(s.id)]));
+    // The window is the last 200 lines a person can read: title steps draw nothing (a note's quiet one is kept in the log for the order),
+    // so they never take a line's place.
+    const recent = steps.filter((s) => s.k !== "title").slice(-200), nm = feedNames(recent.map((s) => [s, reqs.get(s.id)]));
     let prev = recent[0]?.t ?? t, saidCut = false;
     return html`<div class="lv-feed" tabindex="0" aria-label="Feed">${recent.map((s) => {
       const line = sentence(s, reqs.get(s.id), false, nm); if (!line) return nothing;
       const gap = Math.round(Math.min(30, Math.max(0, (s.t - prev) / 60_000 - 0.4) * 4)); prev = s.t;
       const mark = cut && !saidCut && s.t >= cut ? (saidCut = true) : false;
       return html`${mark ? html`<hr><p class="q">Since you last looked, ${clock(cut)}</p>` : nothing}<a class=${line.cls} href=${s.id ? ctx.href({ item: s.id }) : nothing} style="margin-top:${gap}px"><time>${clock(s.t)}</time><span>${line.text}</span></a>`;
-    })}${held.length ? html`<p class="q">${held.length} new while paused.</p>` : nothing}</div>`;
+    })}${heldN() ? html`<p class="q">${heldN()} new while paused.</p>` : nothing}</div>`;
   }
 
   draw();

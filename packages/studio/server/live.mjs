@@ -117,18 +117,25 @@ export function createLiveHub({ daemon, bearer = "", fetchImpl = fetch, types = 
 }
 
 /** GET /api/live/stream: one page's subscription, as SSE. Each batch is one "batch" event; status changes are "status" events; a comment
- *  every KEEPALIVE_MS keeps proxies from closing an idle stream. Ends when the page goes (and, behind a door, when its sign-in ends). */
+ *  every KEEPALIVE_MS keeps proxies from closing an idle stream. Ends when the page goes (and, behind a door, when its sign-in ends), or
+ *  when the page stops reading it (STREAM_BUFFER_MAX). */
 export const KEEPALIVE_MS = 25_000;
-export function serveLive(req, res, hub, { setTimer = setInterval, clearTimer = clearInterval } = {}) {
+/** A page that has stopped reading its stream (a frozen tab, or a connection something holds open without reading) has its stream ended
+ *  once more than this is waiting to be sent to it. Otherwise every batch would wait in the host's memory with no limit, because the hub's
+ *  own cap empties into the response each flush. The page's browser reconnects by itself, and the host's "up" then makes each place catch
+ *  up (web/live.mjs), as after any drop. Only that one page's stream ends; every other page and the upstream carry on. */
+export const STREAM_BUFFER_MAX = 1024 * 1024;
+export function serveLive(req, res, hub, { setTimer = setInterval, clearTimer = clearInterval, bufferMax = STREAM_BUFFER_MAX } = {}) {
   if (req.aborted || res.destroyed) return () => {};
   res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-store", connection: "keep-alive", "x-accel-buffering": "no" });
   res.write(": live\n\n");
+  const write = (/** @type {string} */ text) => { if (res.write(text) === false && (res.writableLength ?? 0) > bufferMax) res.destroy(); };
   const send = (msg) => {
-    if (msg.events) res.write(`event: batch\ndata: ${JSON.stringify(msg.events)}\n\n`);
-    else res.write(`event: status\ndata: ${JSON.stringify({ status: msg.status })}\n\n`);
+    if (msg.events) write(`event: batch\ndata: ${JSON.stringify(msg.events)}\n\n`);
+    else write(`event: status\ndata: ${JSON.stringify({ status: msg.status })}\n\n`);
   };
   const off = hub.subscribe(send);
-  const ka = setTimer(() => { try { res.write(": keep-alive\n\n"); } catch { /* closing */ } }, KEEPALIVE_MS);
+  const ka = setTimer(() => { try { write(": keep-alive\n\n"); } catch { /* closing */ } }, KEEPALIVE_MS);
   let ended = false;
   const end = () => { if (ended) return; ended = true; clearTimer(ka); off(); };
   // IncomingMessage may already have completed while the host checked the door. The response owns this long-lived stream.

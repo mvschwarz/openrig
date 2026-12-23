@@ -34,6 +34,11 @@ export const LW_WORDS = Object.freeze({
   notYet: (/** @type {number} */ n) => `Where ${n === 1 ? "1 slice" : `${n} slices`} stood at this moment isn't recorded, so ${n === 1 ? "it isn't" : "they aren't"} placed.`, more: (/** @type {number} */ n) => `and ${n} more`, onHold: "On hold", noOne: "No one on it", nobody: "No one", notStarted: "Not started", done: "Done",
   services: "Services", missions: "Missions",
   partial: "Some open requests aren't shown.", unreadOpen: "Studio couldn't read the open requests just now.",
+  // The Agents view with no agent to show, by how the open requests were read (readOf): only a complete read says nobody has work.
+  agentsNone: /** @type {Record<string, string>} */ ({ complete: "No agent has work here right now.", loading: "Reading the work…",
+    failed: "Studio couldn't read the open requests just now, so it can't say which agents have work here.",
+    partial: "None of the open requests Studio could read is for this view. Some aren't shown." }),
+  unreadSome: "Studio couldn't read the open requests just now, so older work may be missing.",
   // The night's history couldn't be read whole (a failed read, the page cap, or events pruned by retention): the replay may miss steps.
   historyPartial: "Some of the night's history couldn't be read, so the replay may be missing steps.",
 });
@@ -133,6 +138,20 @@ export function sayTpl({ requests, now, scope = null, live, r, ctx, stuck: judge
 }
 
 // ---- request pieces: a slice's requests as small pieces (done, being worked on, waiting), from the log at a moment
+/** A mission whose records couldn't be read (Work's read: { id, ok: false, why }) has no slices to place its requests in: its open
+ *  requests, whichever slice they name, by its folder name and any recorded id Work could still read (recordedIds).
+ *  @param {Map<string, any>} requests @param {any} m @param {string} [project] */
+export function unreadPiecesOf(requests, m, project = "") {
+  const ms = new Set([m?.id, m?.recordedId, ...(Array.isArray(m?.recordedIds) ? m.recordedIds : [])].filter(Boolean).map(String));
+  return [...requests.values()].filter((q) => q.st !== "done" && inProject(q, project) && inMissions(q, ms)).sort((a, b) => a.asked - b.asked);
+}
+/** The requests a project's views place: all but those whose every mission couldn't be read. Those are shown with their mission instead
+ *  (unreadPiecesOf), so they never read as "Not in a mission or service". @param {Map<string, any>} requests @param {any[]} unread */
+export function placedOf(requests, unread) {
+  if (!unread.length) return requests;
+  const names = new Set(unread.flatMap((m) => [m.id, m.recordedId, ...(Array.isArray(m.recordedIds) ? m.recordedIds : [])].filter(Boolean).map(String)));
+  return new Map([...requests].filter(([, q]) => { const ms = missionsOf(q); return !ms.length || ms.some((x) => !names.has(x)); }));
+}
 /** The requests on a slice (or a mission's, slice null: those in no slice), oldest first. @param {Map<string, any>} requests @param {{ mission: string[], slice?: string[] | null, project?: string }} at */
 export function piecesOf(requests, { mission, slice = null, project = "" }) {
   const ms = new Set(mission.map(String)), ss = slice ? new Set(slice.map(String)) : null, out = [];
@@ -402,6 +421,9 @@ export function latestOf(steps, t = Infinity) {
     let r = at.get(s.id);
     if (s.k === "ask" || s.k === "need") { r = { id: s.id, title: s.title, to: s.to, mission: s.mission, missions: missionsOf(s), slice: s.slice, project: s.project }; at.set(s.id, r); }
     if (!r) continue;
+    if (s.k !== "ask" && s.k !== "need" && typeof s.title === "string") r.title = s.title;
+    // Renamed: the rows that already name it say the new title, and a rename isn't what happened last on its slice.
+    if (s.k === "title") { for (const v of out.values()) if (v.r.id === s.id) v.r.title = s.title; continue; }
     if (s.k === "file") { if (s.project !== undefined) r.project = s.project; if (s.mission !== undefined) r.mission = s.mission; if (s.slice !== undefined) r.slice = s.slice;
       if (s.missions) r.missions = s.missions; else if (s.mission !== undefined) r.missions = s.mission ? [s.mission] : []; }
     if (s.k === "claim" && s.to) r.to = s.to;
@@ -498,7 +520,9 @@ export async function followLog(ctx, signal, { win = globalThis, now = () => Dat
   /** @type {any[]} */ let steps = []; let lastSeq = 0, status = "reading", ready = false;
   const { from } = lastNight(now());
   const seqOf = (/** @type {any[]} */ evs) => { for (const e of evs) if (Number(e.seq) > lastSeq) lastSeq = Number(e.seq); return evs.map((e) => stepOf(e, { isPerson })).filter(Boolean); };
-  const add = (/** @type {any[]} */ evs) => { const fresh = seqOf(evs); if (!fresh.length) return; steps = mergeSteps(steps, fresh); if (ready) onSteps(steps, fresh); };
+  // A title step that renames nothing at its place in the log (mergeSteps marks it quiet: a note's same title) is no news.
+  const add = (/** @type {any[]} */ evs) => { const fresh = seqOf(evs); if (!fresh.length) return; steps = mergeSteps(steps, fresh);
+    const news = fresh.filter((/** @type {any} */ s) => s.k !== "title" || !s.quiet); if (ready && news.length) onSteps(steps, news); };
   // Two kinds of evidence, kept apart: the stream's own state (transport: up only once the stream says so; the shared client's state when
   // this page attaches, connecting until then, none without a stream) and whether the log was read whole (live-cover.mjs). Live needs both;
   // down or unreadable is said as such; anything else (connecting, a gap being read, a read that ended short) is Behind live. A gap makes
@@ -604,7 +628,7 @@ const throttle = (fn, ms) => { let t = 0, due = false; return () => { if (t) { d
  * first with no requests (the page shows at once), then with the log's requests, then at each moment Live shows. reread() reads the
  * level's records again and paints: Live calls it when something in scope happened (debounced), and whatever changed place glides there.
  * @param {HTMLElement} el @param {{ r: any, ctx: any, signal: AbortSignal, head: { at: number, project?: string, projectTitle?: string,
- *   mission?: string, missionTitle?: string, views?: string[] }, paint: (body: HTMLElement, o: { requests: Map<string, any>, steps: any[], now: number, live: boolean, past: boolean, all: Map<string, any>, end: number }) => void,
+ *   mission?: string, missionTitle?: string, views?: string[] }, paint: (body: HTMLElement, o: { requests: Map<string, any>, steps: any[], now: number, live: boolean, past: boolean, all: Map<string, any>, end: number, read: "loading" | "failed" | "partial" | "complete" }) => void,
  *   scope?: () => Set<string> | null, reread?: (() => Promise<void>) | null, missions?: () => any[], win?: any, now?: () => number }} o
  */
 export async function runLevel(el, { r, ctx, signal, head, paint, scope = () => null, reread = null, missions = () => [], win = globalThis, now = () => Date.now() }) {
@@ -616,6 +640,10 @@ export async function runLevel(el, { r, ctx, signal, head, paint, scope = () => 
   /** @type {Map<string, any> | null} */ let stuckNow = null;   // Core's stuck judgement, read now and every STUCK_MS (null: not known)
   let following = true;   // the time bar follows Now (its { live }); otherwise it shows a past moment, however recent
   const inScope = () => { const s = scope(), at = now(); return [...requests.values()].filter((q) => q.st !== "done" && !onHold(q, at) && inProject(q, r?.project) && (!s || inMissions(q, s))).length; };
+  // How the open requests were read, for every reading of them (paint's views, the drawer's moment): loading until the open read answers,
+  // then failed (nothing read), partial (cut short) or complete. Only a complete read may say nobody has work or an agent is free.
+  let answered = false;
+  const readOf = () => (unread ? "failed" : partial ? "partial" : answered ? "complete" : "loading");
   // The level line and the switches on top; under the page's title (its [data-lw-under] spot), what's moving and stuck, then the time bar.
   const top = () => { if (f.top) render(html`${levelLine({ ...head, r, ctx })}<div class="lw-h">${switchesTpl(r, ctx, head.views ?? viewsOf(r))}</div>`, f.top);
     if (f.say) render(html`${unread ? html`<p class="sub" role="status" data-lw-unread>${LW_WORDS.unreadOpen}${live ? nothing : html` <a href=${ctx.href({ work: { ...r, live: true } })}>${LW_WORDS.watch}</a>`}</p>` : nothing}${unread || partial || (count === null && !requests.size) ? nothing : sayTpl({ requests, now: live ? reqAt : now(), scope: scope(), live, r, ctx, stuck: !live || following ? stuckNow : null })}${partial ? html`<p class="sub" role="status">${LW_WORDS.partial}${live ? nothing : html` <a href=${ctx.href({ work: { ...r, live: true } })}>${LW_WORDS.watch}</a>`}</p>` : nothing}${historyPartial ? html`<p class="sub" role="status" data-lw-history-partial>${LW_WORDS.historyPartial}</p>` : nothing}`, f.say); };
@@ -625,7 +653,7 @@ export async function runLevel(el, { r, ctx, signal, head, paint, scope = () => 
   /** @type {Map<string, string>} */ let was = new Map();
   /** @type {Map<string, any>} */ let all = new Map();   // every request in the log, as it stands at its end
   const draw = () => { if (signal.aborted) return; const at = live ? reqAt : now(), shownSteps = live ? steps.filter((x) => x.t <= at) : steps;
-    showMoment({ requests, now: at, from: logFrom || lastNight(at).from, place: placeOf, stuck: !live || following ? stuckNow : null }); top();
+    showMoment({ requests, now: at, from: logFrom || lastNight(at).from, place: placeOf, stuck: !live || following ? stuckNow : null, read: readOf() }); top();
     // A past moment (the time bar playing, paused or dragged: anything but following Now): slices stand where the log puts them then
     // (missionAt), never in today's step. The replay moves them too: the ones whose step changed since the last draw glide there.
     const past = live && !following;
@@ -634,7 +662,7 @@ export async function runLevel(el, { r, ctx, signal, head, paint, scope = () => 
     for (const [k, v] of stood) if (was.has(k) && was.get(k) !== v) { gone.add(k); bare.add(k.slice(k.indexOf("/") + 1)); }
     was = stood;
     const a = gone.size ? [snap(f.body, "data-lw-slice", gone), snap(f.body, "data-step-slice", bare)] : null;
-    paint(f.body, { requests, steps: shownSteps, now: at, live, past, all: live ? all : requests, end: now() }); spot();
+    paint(f.body, { requests, steps: shownSteps, now: at, live, past, all: live ? all : requests, end: now(), read: readOf() }); spot();
     if (a) { glide(f.body, "data-lw-slice", a[0], { win, only: gone, fast: past }); glide(f.body, "data-step-slice", a[1], { win, only: bare, fast: past }); } };
   let logFrom = 0; signal.addEventListener("abort", () => showMoment(null), { once: true });
   top(); draw();
@@ -647,7 +675,7 @@ export async function runLevel(el, { r, ctx, signal, head, paint, scope = () => 
     stuckNow = await readStuck(ctx); if (signal.aborted) return;
     // A read that failed (Core's 502 while it can't list its open requests, or no answer) read nothing: it never says "Nothing is being
     // worked on", only that the open requests couldn't be read.
-    unread = !open || open.ok === false || !Array.isArray(open.events);
+    unread = !open || open.ok === false || !Array.isArray(open.events); answered = true;
     partial = !unread && !!open?.more; count = partial || unread ? null : inScope(); top(); draw(); return;
   }
   if (!f.bar) return;
@@ -661,7 +689,7 @@ export async function runLevel(el, { r, ctx, signal, head, paint, scope = () => 
     if (busy) { moveAgain(); return; } busy = true;
     try { const was = snap(f.body, "data-lw-slice"), was2 = snap(f.body, "data-step-slice"); await reread(); if (signal.aborted) return; glide(f.body, "data-lw-slice", was, { win }); glide(f.body, "data-step-slice", was2, { win }); }
     finally { busy = false; } }, 1_500); };
-  const log = await followLog(ctx, signal, { win, now, onOpen: (o) => { unread = o.failed; partial = o.more; }, onStatus: (status, c) => { connection = status; historyPartial = !!c?.incomplete; top(); }, onSteps: (s, fresh) => {
+  const log = await followLog(ctx, signal, { win, now, onOpen: (o) => { unread = o.failed; partial = o.more; answered = true; }, onStatus: (status, c) => { connection = status; historyPartial = !!c?.incomplete; top(); }, onSteps: (s, fresh) => {
     steps = s; bar?.setSteps(s); all = requestsAt(s, Infinity);
     if (fresh.length) { if (movesScope(fresh.map((x) => ({ ...all.get(x.id), ...x })), scope(), r?.project)) moveAgain(); }
     shown();
@@ -715,10 +743,10 @@ const peekHref = (/** @type {any} */ ctx, /** @type {any} */ r, /** @type {strin
 /**
  * Agents (the workspace's second view, and a project's or mission's fourth): one line for each agent, what it's working on now (a block per
  * slice, its requests as dots), then what's waiting for it; here, how much it holds elsewhere. Click an agent for its sidebar.
- * @param {{ requests: Map<string, any>, r: any, ctx: any, now?: number, scope?: Set<string> | null, missions?: any[] }} p scope: this level's missions (null: all);
- *   missions: for the slices' names
+ * @param {{ requests: Map<string, any>, r: any, ctx: any, now?: number, scope?: Set<string> | null, missions?: any[], read?: "loading" | "failed" | "partial" | "complete" }} p scope: this level's missions (null: all);
+ *   missions: for the slices' names; read: how the open requests were read (runLevel's readOf; absent or unknown: still loading, never complete)
  */
-export function agentsTpl({ requests, r, ctx, now = Date.now(), scope = null, missions = [] }) {
+export function agentsTpl({ requests, r, ctx, now = Date.now(), scope = null, missions = [], read = "loading" }) {
   const titles = new Map(missions.flatMap((m) => (m.slices ?? []).flatMap((/** @type {any} */ s) => [m.id, m.recordedId].filter(Boolean).flatMap((mi) => [s.key, s.id].filter(Boolean).flatMap((k) => placeKeys({ project: m.project ?? r?.project, mission: mi, slice: k }).map((key) => [key, String(s.title ?? s.key)]))))));
   // Work in no slice goes by its mission's (or service's) name, and opens that.
   const places = new Map(missions.flatMap((m) => [m.id, m.recordedId].filter(Boolean).flatMap((mission) => placeKeys({ project: m.project ?? r?.project, mission }).map((key) => [key, String(m.title ?? m.id)]))));
@@ -729,8 +757,10 @@ export function agentsTpl({ requests, r, ctx, now = Date.now(), scope = null, mi
   // Each block names its slice (two lines at most), so a person can tell them apart.
   const blocks = (/** @type {any[]} */ rs) => bySliceOf(rs).map(([k, qs]) => { const q = qs[0], name = q.slice ? titles.get(k) ?? String(q.slice) : q.mission ? places.get(k) ?? String(q.mission) : LW_WORDS.notInMission;
     return html`<a class="lw-ab-b" href=${q.slice ? peekHref(ctx, r, SLICE_PEEK, k) : ctx.href({ work: q.mission ? { mission: q.mission, ...(q.project ? { project: q.project } : {}), ...(isLive(r) ? { live: true } : {}) } : { view: "not-in-a-slice" } })} title=${name} data-lw-slice=${k}><span class="lw-bn">${name}</span><span class="lw-ds">${dots(qs)}</span></a>`; });
-  if (!here.length) return html`<p class="sub">No agent has work here right now.</p>`;
-  return html`<section class="lw-agents">${legendTpl()}<div class="lw-al lw-alh" aria-hidden="true"><span></span><span class="lab">Working on now</span><span class="lab">Waiting for it</span>${scope ? html`<span class="lab">Elsewhere</span>` : nothing}</div>
+  // How the open requests were read decides the empty line, and qualifies a list that may be missing some (known work stays shown).
+  if (!here.length) return html`<p class="sub" data-lw-agents-empty=${read}>${LW_WORDS.agentsNone[read] ?? LW_WORDS.agentsNone.loading}</p>`;
+  const note = read === "failed" ? LW_WORDS.unreadSome : read === "partial" ? LW_WORDS.partial : "";
+  return html`${note ? html`<p class="sub" role="status" data-lw-agents-note>${note}</p>` : nothing}<section class="lw-agents">${legendTpl()}<div class="lw-al lw-alh" aria-hidden="true"><span></span><span class="lab">Working on now</span><span class="lab">Waiting for it</span>${scope ? html`<span class="lab">Elsewhere</span>` : nothing}</div>
     ${((label) => repeat(here, (a) => a.address, (a) => html`<div class="lw-al" data-lw-agent=${a.name}><a class="lw-n lnk" href=${peekHref(ctx, r, AGENT_PEEK, a.address)} title=${a.address}>${label(a.address)}</a>
       <span class="lw-bks">${blocks(a.claimed)}</span><span class="lw-bks">${blocks(a.waiting)}${a.hold.length ? html`<span class="sub lw-holdn">${a.hold.length} on hold</span>` : nothing}</span>
       ${scope ? html`<span class="sub">${a.elsewhere ? `${a.elsewhere} slice${a.elsewhere === 1 ? "" : "s"}` : "—"}</span>` : nothing}</div>`))(namesOf(here.map((a) => a.address)))}</section>`;

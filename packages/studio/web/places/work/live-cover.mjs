@@ -48,6 +48,9 @@ export function coverage(ctx, signal, { limit, pagesMax, add, changed = () => {}
     streamed: (/** @type {any[]} */ events) => { if (owed || reading) return; for (const e of events) { const s = Number(e?.seq); if (Number.isFinite(s) && (cursor === null || s > cursor)) cursor = s; } },
     /** Whether the page shows the whole log up to now. */
     whole: () => opening && !lost && !owed && !reading,
+    /** Whether the log was read through to now, apart from the snapshot: nothing owed and no read under way. A pruned range doesn't break it
+     *  for a count: an ask the log lost is never counted at all. With it, a request counted from the log has its whole story there. */
+    historyWhole: () => !owed && !reading,
     /** Whether something is missing that a read under way isn't about to fill: the snapshot, pruned events, or a read that ended short. */
     incomplete: () => !opening || lost || (owed && !reading),
     state: () => ({ opening, lost, owed, reading, cursor }),

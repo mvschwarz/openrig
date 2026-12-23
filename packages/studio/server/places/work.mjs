@@ -95,6 +95,24 @@ function tree(items, c, folded = []) {
 // Core. Read at request time; nothing is stored.
 const DIR = /^[A-Za-z0-9][\w.-]{0,120}$/;
 const FILE_MAX = 512 * 1024;
+/** The recorded ids a mission that can't be shown still has (best-effort, never throws): its manifest's metadata.id or older top-level
+ *  id, and its SPEC's id, by the same rules the plan reads them. Work places such a mission's open requests on its row by these and its
+ *  folder name, so a request labelled with the recorded id isn't left unplaced beside it. [] when neither file can be read.
+ *  @param {any} roots @param {{ real: string }} dir @param {string} folder */
+async function recordedIdsOf(roots, dir, folder) {
+  const out = new Set();
+  try {
+    const my = await readText(roots, nodePath.join(dir.real, "mission.yaml"));
+    if (my.text !== null) {
+      const a = metadataId(my.text, "openrig.mission/v0alpha1"); if (a) out.add(a);
+      try { const o = readMissionYaml(my.text).olderId; if (o) out.add(o); } catch { /* an unreadable list still may name its id above */ }
+    }
+    const sp = await readText(roots, nodePath.join(dir.real, "SPEC.md"));
+    if (sp.text !== null) { const id = parseSpec(sp.text, { folder })?.id; if (id && DIR.test(id)) out.add(id); }
+  } catch { /* best-effort: the folder name still places it */ }
+  out.delete(folder);
+  return [...out].filter((x) => typeof x === "string" && DIR.test(x)).slice(0, 4);
+}
 function metadataId(text, schema) {
   if (!String(text ?? "").split(/\r?\n/).some((l) => l.replace(/\s+#.*$/, "").trim().replace(/["']/g, "") === `schema: ${schema}`)) return null;
   // Only metadata's OWN id field (its direct child), never an id nested under another metadata field. A second
@@ -1139,7 +1157,7 @@ async function projectMissions(c, daemon, roots, project) {
     const dir = await realInside(roots, nodePath.join(root, m));
     if (!dir || !((await isDir(nodePath.join(dir.real, "slices"))) || (await readText(roots, nodePath.join(dir.real, "mission.yaml"))).text !== null)) return null;
     let plan; try { plan = await planOf(c, daemon, roots, { mission: m, project, dir, listOnly: true }); } catch { plan = { ok: false, why: "unreadable" }; }
-    if (!plan?.ok) return { id: m, ok: false, why: plan?.why ?? "unreadable" };
+    if (!plan?.ok) { const ids = await recordedIdsOf(roots, dir, m); return { id: m, ok: false, why: plan?.why ?? "unreadable", ...(ids.length ? { recordedIds: ids } : {}) }; }
     const items = (plan.items?.length ?? 0) + (plan.mayBeRelated?.length ?? 0);
     // The Work sidebar lists every mission by title, joined to the items' tags by the recorded ids
     // (proposed slices are marked, so the sidebar never lists them).
