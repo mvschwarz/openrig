@@ -1561,8 +1561,10 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (closed) { chosen.delete(keyOf(i)); notes.delete(`own:${keyOf(i)}`); clearDraft(i); sessionDecided(ctx, keyOf(i)); }
       // It's in History now: the count goes up at once, and the next card takes its place (opened, when this one was).
       if (closed && r.layer !== "decided") {
-        // A remote answer enters full History but does not add a closed row to this machine's quick count.
-        if (historyCount.key === historyKey(d.viewKey, 14) && (historyCount.scope !== "closed-items" || !i.machine)) historyCount.since++;
+        // The quick count reads local closed rows addressed to the viewed person, not every card this team view can answer.
+        const person = `${d.viewKey}@external`;
+        const countedHere = !i.machine && i.assignee?.address === person && (!i.for || i.for.address === person);
+        if (historyCount.key === historyKey(d.viewKey, 14) && (historyCount.scope !== "closed-items" || countedHere)) historyCount.since++;
         ctx.refreshSidebar?.()?.catch?.(() => {});
         if (r.open === keyOf(i)) { nextOpen = after0 ? keyOf(after0) : ""; focusChoiceFor = nextOpen; }
         else if (at0 >= 0 && !triageFocus.has(d.viewKey)) triageFocus.set(d.viewKey, at0);
