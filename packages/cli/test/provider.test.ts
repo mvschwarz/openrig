@@ -475,6 +475,19 @@ describe("rig provider switch --seat tells the person what follows", () => {
     expect(after.logs).toContain("If the pane shows no running Claude, stop the seat first.");
   });
 
+  // #5311: the seat was relaunched, but a switch whose token didn't take effect must not read as switched to a script.
+  it("a Claude seat's switch exits 1 when its token didn't take effect, and 0 when it did or OpenRig couldn't tell", async () => {
+    const reporting = (tokenApplied: boolean | null) => switchDeps(async () => ({ status: 200, data: { outcome: "rebind_in_progress", message: "Relaunched dev-a@rig in its own pane.",
+      seat: { account: "work", tokenFile: "/tokens/work", conversation: "conv-1", loginChanged: true, tokenApplied, warnings: [], undo: null, peers: [] } } }));
+    const args = ["switch", "--seat", "dev-a@rig", "--to-account", "work", "--token-file", "/tokens/work"];
+    expect((await run(args, reporting(false))).exitCode).toBe(1);
+    expect((await run([...args, "--json"], reporting(false))).exitCode).toBe(1);
+    expect((await run(args, reporting(true))).exitCode).toBeFalsy();
+    const unknown = await run(args, reporting(null));
+    expect(unknown.exitCode).toBeFalsy();
+    expect(unknown.logs).toContain(`Claude token: "work", read from /tokens/work (reference saved; whether the token took effect is unknown)`);
+  });
+
   it("a Claude seat's switch prints which effort its relaunch used, and why", async () => {
     const effort = "kept the running effort high: the seat has no effort choice of its own.";
     const kept = switchDeps(async () => ({ status: 200, data: { outcome: "rebind_in_progress", message: "Relaunched dev-a@rig in its own pane.",
@@ -776,6 +789,16 @@ describe("rig provider assign (#3625 slices 2 and 3: the plan, and applying it)"
       "  it was waiting for input when it was reached: work in flight, including background commands, may not have carried over",
     ]);
     expect(logs[logs.indexOf("moved@fleet: switched: d") + 1]).toMatch(/^  it was working/);
+  });
+
+  // #5311: as for one switch, a Claude seat whose token didn't take effect makes the apply exit 1; one it couldn't tell doesn't.
+  it("exits 1 when a Claude seat's token didn't take effect, though it reads switched; not when it couldn't be told", async () => {
+    const result = (seat: string, tokenApplied?: boolean | null) => ({ seat, kind: "switched", detail: "d", activity: "idle", at: "t",
+      ...(tokenApplied !== undefined ? { tokenApplied } : {}) });
+    const apply = ["assign", "fleet", "--provider", "codex", "--account", "team", "--apply", "--plan", "0123456789ab"];
+    expect((await run(apply, fake(reportWith([result("on@fleet", true), result("off@fleet", false)])))).exitCode).toBe(1);
+    expect((await run([...apply, "--json"], fake(reportWith([result("off@fleet", false)])))).exitCode).toBe(1);
+    expect((await run(apply, fake(reportWith([result("on@fleet", true), result("maybe@fleet", null), result("codex@fleet")])))).exitCode).toBeFalsy();
   });
 
   it("quotes a value with a space in the apply command it prints", async () => {

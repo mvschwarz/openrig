@@ -16,6 +16,7 @@ import { resolveWindowsCommand } from "./windows-command.js";
 import { buildWindowsOmpLaunch, type OmpLaunchOpts } from "../adapters/omp-seat-protocol.js";
 import { readPlatformEnv } from "./platform-env.js";
 import { durableNodeExecutable, homebrewNodeExecutable } from "./durable-node-executable.js";
+import { SEAT_NOT_PROVEN } from "./claude-seat-token.js";
 
 // Explicit public launch metadata, not a prefix/denylist over credential names.
 // Provider keys and OPENRIG_ACTIVITY_HOOK_TOKEN keep their non-typed channel.
@@ -94,6 +95,38 @@ export function seatFolderEnvWarningIn(text: string | null | undefined): string 
   if (!text || end < 0) return undefined;
   const start = text.lastIndexOf(SEAT_FOLDER_ENV_WARNING_HEAD, end);
   return start < 0 ? undefined : text.slice(start, end + SEAT_FOLDER_ENV_WARNING_TAIL.length);
+}
+
+/** The seat's OpenRig identity, which a classic Claude launch reads back from the tmux session before it stages the seat's
+ *  token step (readSeatSessionIdentity). */
+const SEAT_IDENTITY_ENV_NAMES = ["OPENRIG_NODE_ID", "OPENRIG_SESSION_NAME"] as const;
+
+/** The identity names a launch would write into its session: the ones unset there, when each one that's set already holds
+ *  this launch's value. Null when one holds another value (another seat's or another session's), which is never replaced. */
+function seatIdentityToRecord(current: Readonly<Record<string, string | undefined>>,
+  launch: Readonly<Record<string, string | undefined>>): string[] | null {
+  const missing: string[] = [];
+  for (const name of SEAT_IDENTITY_ENV_NAMES) {
+    if (!launch[name]) return null;
+    if (!current[name]) missing.push(name);
+    else if (current[name] !== launch[name]) return null;
+  }
+  return missing;
+}
+
+/** #5311: a kept-pane relaunch puts back the seat's identity in a tmux session that lost it (a seat resumed by hand can
+ *  leave its session without OPENRIG_NODE_ID and OPENRIG_SESSION_NAME). The respawn gives the new pane both with `-e`,
+ *  which tmux doesn't store in the session, and a Claude launch reads them from the session, so without this every
+ *  relaunch, a switch's included, left the seat's token step out. The takeover has checked that the pane is in the seat's
+ *  bound session, so the names it lacks are written from this launch. A name holding another value is never replaced,
+ *  and a session that can't be read or written is left as it is: the launch checks again and says why. */
+export async function recordSeatIdentityInSession(tmux: Pick<TmuxAdapter, "getSessionEnv" | "setSessionEnv">,
+  session: string, launchEnv: Readonly<Record<string, string | undefined>>): Promise<void> {
+  try {
+    const current: Record<string, string | undefined> = {};
+    for (const name of SEAT_IDENTITY_ENV_NAMES) current[name] = await tmux.getSessionEnv(session, name);
+    for (const name of seatIdentityToRecord(current, launchEnv) ?? []) await tmux.setSessionEnv(session, name, launchEnv[name]!);
+  } catch { /* the launch's own read of the session reports it */ }
 }
 
 export function publicSeatEnvironment(env: Readonly<Record<string, string | undefined>>, platform: NodeJS.Platform = process.platform): Record<string, string> {
@@ -227,7 +260,7 @@ function shellCantRunTokenStep(shell: string): string {
 }
 
 /** Why a launch's session isn't proven this seat's: the check that stopped it, for a Claude launch that then leaves its token step out. */
-const notProvenSeat = (why: string): string => `${why}, so the pane wasn't proven to be this seat's`;
+const notProvenSeat = (why: string): string => `${why}${SEAT_NOT_PROVEN}`;
 
 /** Fixed names for the pane shells OpenRig recognises, for a launch warning; any other pane command is never named. */
 const SHELL_LABELS: ReadonlyMap<string, string> = new Map([["bash", "bash"], ["zsh", "zsh"], ["sh", "sh"], ["dash", "dash"], ["ksh", "ksh"],
@@ -252,15 +285,19 @@ async function readSeatSessionIdentity(tmux: Pick<TmuxAdapter, "getSessionEnv">,
  *  couldn't be checked now (`unchecked`); null when it names the seat. */
 export type ClaudeTokenStepSessionRead = { problem: string } | { unchecked: true } | null;
 
-/** What one read of `session` finds when it would make a classic Claude launch leave the seat's token step out: the session
- *  doesn't name the seat. `command` makes the same check, and a kept-pane relaunch doesn't change the session's environment,
- *  so this can be read before anything is stopped; it's an observation at this read, and the launch checks again. Null when
- *  the session names the seat. `unchecked` when it can't be read now (no tmux adapter, or the read failed), so the
- *  relaunch's own launch decides; a later read may succeed. */
+/** What one read of `session` finds when it would make a kept-pane relaunch's classic Claude launch leave the seat's token
+ *  step out: the session doesn't name the seat, and the relaunch won't write the identity it lacks
+ *  (recordSeatIdentityInSession; it never replaces another value). `command` makes the same check after that write, so
+ *  this can be read before anything is stopped; it's an observation at this read, and the launch checks again. Null when
+ *  the session names the seat, or will once the relaunch writes it. `unchecked` when it can't be read now (no tmux
+ *  adapter, or the read failed), so the relaunch's own launch decides; a later read may succeed. */
 export async function claudeTokenStepSessionProblem(tmux: Pick<TmuxAdapter, "getSessionEnv"> | undefined, session: string, nodeId: string):
   Promise<ClaudeTokenStepSessionRead> {
   if (!tmux) return { unchecked: true };
   try {
+    const current: Record<string, string | undefined> = {};
+    for (const name of SEAT_IDENTITY_ENV_NAMES) current[name] = await tmux.getSessionEnv(session, name);
+    if (seatIdentityToRecord(current, { OPENRIG_NODE_ID: nodeId, OPENRIG_SESSION_NAME: session })?.length) return null;
     const read = await readSeatSessionIdentity(tmux, session, nodeId);
     return "problem" in read ? { problem: read.problem } : null;
   } catch { return { unchecked: true }; }

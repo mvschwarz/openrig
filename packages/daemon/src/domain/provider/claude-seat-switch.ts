@@ -1,6 +1,6 @@
 import { shellQuote } from "../../adapters/shell-quote.js";
 import { powershellQuote } from "../../adapters/windows-launch.js";
-import { claudeSeatTokenFileProblem, claudeSeatTokenRefProblem, claudeSeatTokenStepForecastNotice, claudeSeatTokenStepUncheckedNotice, isClaudeSeatTokenFallback, isClaudeSeatTokenUnknown, type ClaudeSeatTokenRef } from "../claude-seat-token.js";
+import { claudeSeatTokenFileProblem, claudeSeatTokenRefProblem, claudeSeatTokenStepForecastNotice, claudeSeatTokenStepUncheckedNotice, isClaudeSeatTokenFallback, isClaudeSeatTokenUnknown, SEAT_NOT_PROVEN, type ClaudeSeatTokenRef } from "../claude-seat-token.js";
 import type { ClaudeSwitchView, PrecheckReason, PrecheckResult } from "./provider-types.js";
 import type { ClaudeCredentialPrecedence, ClaudeSeatRelaunch, ProviderPrecheckInput, ProviderSwitchInput, ProviderSwitchResult, SeatSwitchReport } from "./provider-service.js";
 
@@ -49,8 +49,8 @@ export async function checkClaudeSeat(input: ProviderPrecheckInput, seat: Claude
       + `${found.conflicts.map((c) => `${c.name} (${c.source}; ${c.remedy})`).join("; ")}.`, claude);
   }
   // A running seat is relaunched in its own pane. Its classic launch reads that pane's tmux session for the seat's identity
-  // before it stages the token step; the takeover doesn't change that session, so a missing or other seat's identity can be
-  // seen now, before the seat's process is ended. It's what this read found, reported only: the switch goes ahead, and the
+  // before it stages the token step; the takeover writes only the identity a session lacks (#5311), so another seat's
+  // identity can be seen now, before the seat's process is ended. It's what this read found, reported only: the switch goes ahead, and the
   // launch checks again and reports what its token step did. A session that couldn't be read now is said too, so it doesn't
   // read as fine. `tokenStepProblem` says nothing for a relaunch that takes the managed launch, which doesn't read it.
   if (seat.running && ref && ref.kind !== "api-key" && tokenStepProblem) {
@@ -236,7 +236,9 @@ async function switchHeld(input: ProviderSwitchInput, relaunch: ClaudeSeatRelaun
 
     report.next = report.tokenApplied
       ? `After the seat completes a turn with a tool call, its /status shows the auth method it uses: the token (CLAUDE_CODE_OAUTH_TOKEN). "${account}" is your label for it: Claude doesn't report which account a token belongs to (claude auth status says only that a token is set).`
-      : `Fix the token file, then relaunch the seat (or switch it again); until then its /status shows the login it uses instead.`;
+      : fallback.some((warning) => warning.includes(SEAT_NOT_PROVEN))
+        ? `The token file isn't the problem: the warning says why the seat's tmux session wasn't proven to be its own. Fix that, then switch it again; until then its /status shows the login it uses instead.`
+        : `Fix the token file, then relaunch the seat (or switch it again); until then its /status shows the login it uses instead.`;
     return { outcome: "rebind_in_progress", seat: report, message: report.tokenApplied
       ? `Relaunched ${input.seat} in its own pane on its own token ("${account}"), resuming its conversation. Work in flight when it stopped didn't carry over.`
       : `Relaunched ${input.seat} in its own pane, resuming its conversation, and saved its token reference ("${account}"), but the token didn't take effect: ${fallback.join(" ")}` };

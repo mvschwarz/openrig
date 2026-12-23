@@ -674,7 +674,8 @@ command, and isn't retried. A resumed seat's report says whether the token took 
 when the launch couldn't apply the file, so Claude runs on whatever credential it would otherwise receive (the config dir's
 stored login, a token the daemon gives every seat, or one in the seat's env:), which may be another account; null when
 OpenRig couldn't tell, with the reason. Null doesn't mean the token failed: the seat's pane shows OpenRig's notice when it
-didn't take effect.
+didn't take effect. A switch whose token didn't take effect exits 1, though the seat was relaunched; null exits 0, with
+its reason.
 The relaunch uses the seat's own effort choice (rig seat set-effort) when there is one; otherwise
 it asks to keep the running effort, and uses the seat's saved effort when it can't. The report's effort line says which.
 A stopped seat isn't relaunched, and no snapshot is taken: the reference is saved only when the seat's next launch would
@@ -855,6 +856,9 @@ CLAUDE_CONFIG_DIR and are not isolated by an account home; check them before rel
         }
       }
       if (res.data.outcome !== "rebind_in_progress" && res.data.outcome !== "succeeded") process.exitCode = 1;
+      // #5311: the seat was relaunched, but the token asked for didn't take effect, so a script mustn't read it as switched.
+      // Null (OpenRig couldn't tell) isn't a failure and keeps exit 0: its line says so, and a retry would relaunch again.
+      if (res.data.seat?.tokenApplied === false) process.exitCode = 1;
     });
 
   // Slice 18 — subscription move reports: what the agent that moved a Codex home reports, kept as queue items tagged
@@ -1088,7 +1092,7 @@ that machine. Only the command and its output cross the connection.`);
     accountHome?: string; rows: PlanRow[]; codexHomes: Array<{ home: string; seats: Array<{ seat: string; rig: string; rigId?: string; effect: string }> }>;
     intent?: { label: string; reference: string; requestedBy: string | null; at: string }; digest: string; note: string };
   type ApplyReport = { daemon: string; rig: string; provider: string; account: { label: string; reference: string }; digest: string;
-    results: Array<{ seat: string; kind: string; detail: string; recovery?: string; activity: string; at: string }>;
+    results: Array<{ seat: string; kind: string; detail: string; recovery?: string; activity: string; at: string; tokenApplied?: boolean | null }>;
     otherRigPeers: Array<{ seat: string; rig: string; home: string; command?: string; why?: string }> };
   const kindWords = (kind: string) => kind.replace(/_/g, "-");
   const printPlan = (plan: Plan, again: string) => {
@@ -1176,7 +1180,8 @@ rolled back or retried, and an unknown result names its recovery command. When a
 that home's other seats are skipped. Seats in other rigs on a switched home are listed, never restarted.
 The rig's assignment is stored with the first seat that's on the account or may be, so an apply where every seat was
 refused leaves the earlier one. Afterwards the plan shows the assignment and each seat's last result, and rig provider
-status shows each seat against it. It exits 1 when any seat failed or is unknown.`)
+status shows each seat against it. It exits 1 when any seat failed or is unknown, or a Claude seat's token didn't take
+effect.`)
     .action(async (rig: string, opts: { provider?: string; account?: string; includeOverrides?: boolean; accountHome?: string; apply?: boolean; plan?: string;
       host?: string; json?: boolean }) => {
       const problem = providerProblem(opts.provider, true) ?? (opts.account ? null : "Name the account: --account <label> (rig provider account list).")
@@ -1244,7 +1249,7 @@ status shows each seat against it. It exits 1 when any seat failed or is unknown
         if (handleHttpError(applied, "assignment apply")) return;
         printApply(applied.data.report!);
       }
-      if (applied.data.report?.results.some((r) => r.kind === "failed_before_effect" || r.kind === "unknown")) process.exitCode = 1;
+      if (applied.data.report?.results.some((r) => r.kind === "failed_before_effect" || r.kind === "unknown" || r.tokenApplied === false)) process.exitCode = 1;
     });
 
   return cmd;

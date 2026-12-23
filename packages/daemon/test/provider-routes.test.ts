@@ -554,8 +554,10 @@ describe("provider account reference routes (#3625)", () => {
       registry.updateStatus(session.id, "running");
       registry.updateBinding(node.id, { attachmentType: "tmux", tmuxSession: "dev-a@fixture-rig", tmuxPane: "%101" });
       if (mode) new NativePermissionStore(db).write(node.id, { runtime: "claude-code", mode }, "fixture", "managed launch");
-      // The session has no OpenRig identity, so the classic launch would leave the token step out.
-      const getSessionEnv = vi.fn(async () => undefined);
+      // The session names another seat, so the classic launch would leave the token step out. (One with no identity at all
+      // is no forecast: the relaunch writes the identity a session lacks, #5311.)
+      const identity: Record<string, string> = { OPENRIG_NODE_ID: "another-node", OPENRIG_SESSION_NAME: "dev-a@fixture-rig" };
+      const getSessionEnv = vi.fn(async (_session: string, key: string) => identity[key]);
       const resolveRestorePosture = vi.fn(() => posture);
       let lent!: ClaudeSeatRelaunch;
       const app = new Hono();
@@ -571,7 +573,7 @@ describe("provider account reference routes (#3625)", () => {
       const read = await lent.tokenStepProblem!("dev-a@fixture-rig", node.id);
       expect(resolveRestorePosture).toHaveBeenCalledWith(node.id, rig.id);
       if (classic) {
-        expect(read).toEqual({ problem: expect.stringContaining("the tmux session has no OpenRig identity") });
+        expect(read).toEqual({ problem: expect.stringContaining("the tmux session's OPENRIG_NODE_ID names another seat") });
         expect(getSessionEnv).toHaveBeenCalled();
       } else {
         expect(read).toBeNull();
