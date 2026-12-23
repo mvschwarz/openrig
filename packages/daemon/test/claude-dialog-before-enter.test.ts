@@ -9,17 +9,21 @@ import { createFullTestDb } from "./helpers/test-app.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 
 // Claude shows a tool's permission dialog once its PreToolUse hooks return, so it can be drawn after an ordinary send's
-// readiness check and before that send's Enter. Claude Code 2.1.316 then takes the Enter as the dialog's highlighted
-// "Yes". The frames are Claude Code's auto-mode ask dialog (2.1.316 and 2.1.356), captured on a test machine.
+// readiness check and before that send's Enter. Claude Code 2.1.316 draws it in place of the input box and takes the Enter
+// as the dialog's highlighted "Yes". 2.1.356 keeps the box, with the typed text, under the dialog, and queues the message.
+// The frames are Claude Code's own screens, captured on a test machine: its auto-mode ask dialog with no input box drawn
+// (2.1.316 and 2.1.356), and 2.1.356 just after a paste (claude-2.1.356-typed-under-dialog.json).
 const frames = JSON.parse(readFileSync(new URL("./fixtures/claude-permission-auto-mode.json", import.meta.url), "utf8")) as Record<string, string>;
 const border = "────────────────────────────────────────────";
 const screen = (composer: string) => ["● Bash(echo probe)", "  ⎿  Waiting…", border, composer, border,
   "⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt"].join("\n");
 const TEXT = "Ordinary synthetic peer message";
+const typed = JSON.parse(readFileSync(new URL("./fixtures/claude-2.1.356-typed-under-dialog.json", import.meta.url), "utf8")) as
+  Record<string, { text: string; screen: string }>;
 
-/** A send to a Claude seat whose PreToolUse hook just arrived: the readiness check reads a running tool and an empty input
- *  box, and every read after the paste reads `after`. */
-async function sendWhileTyping(after: string, text = TEXT) {
+/** A send to a Claude seat whose PreToolUse hook just arrived (or another hook): the readiness check reads a running tool
+ *  and an empty input box, and every read after the paste reads `after`. */
+async function sendWhileTyping(after: string, text = TEXT, hookEvent = "PreToolUse") {
   const db = createFullTestDb();
   try {
     const repo = new RigRepository(db), registry = new SessionRegistry(db), rig = repo.createRig("dialog-enter");
@@ -35,12 +39,13 @@ async function sendWhileTyping(after: string, text = TEXT) {
       isRegisteredOccupantGeneration: (id, g) => Boolean(db.prepare(
         "SELECT 1 FROM occupant_tenures WHERE node_id=? AND generation_uuid=?").get(id, g)),
     });
-    expect(store.recordHookEvent({ runtime: "claude-code", sessionName: name, hookEvent: "PreToolUse", generation,
+    expect(store.recordHookEvent({ runtime: "claude-code", sessionName: name, hookEvent, generation,
       occurredAt: new Date(now.getTime() - 300).toISOString() }).ok).toBe(true);
     let pasted = false;
     const paste = vi.fn(async () => { pasted = true; return { ok: true as const }; });
     const keys = vi.fn(async () => ({ ok: true as const }));
-    const capture = vi.fn(async () => pasted ? after : screen("❯ "));
+    let readsAfterPaste = 0;
+    const capture = vi.fn(async () => { if (pasted) readsAfterPaste++; return pasted ? after : screen("❯ "); });
     const adapter = { hasSession: async () => true, probeSession: async () => ({ state: "present" as const }),
       getPaneCommand: async () => "claude", getPanePid: async () => null, listPanes: async () => [],
       hasSessionEnv: async () => false, capturePaneContent: capture, sendText: paste, sendKeys: keys,
@@ -48,12 +53,13 @@ async function sendWhileTyping(after: string, text = TEXT) {
     const transport = new SessionTransport({ db, rigRepo: repo, sessionRegistry: registry, tmuxAdapter: adapter,
       agentActivityStore: store, now: () => now, sleep: async () => undefined, activityEndpointFile: () => null });
     const result = await transport.send(name, text);
-    return { result, pastes: paste.mock.calls.length, enters: keys.mock.calls.filter((c) => JSON.stringify(c).includes("Enter")).length };
+    return { result, pastes: paste.mock.calls.length, enters: keys.mock.calls.filter((c) => JSON.stringify(c).includes("Enter")).length,
+      readsAfterPaste };
   } finally { db.close(); }
 }
 
 describe("a dialog drawn while a message is being typed doesn't take its Enter", () => {
-  it.each(["2.1.316", "2.1.356"])("Claude %s's ask dialog after the paste: Enter is withheld, and the result says the text was typed", async (version) => {
+  it.each(["2.1.316", "2.1.356"])("Claude %s's ask dialog with no input box under it after the paste: Enter is withheld, and the result says the text was typed", async (version) => {
     const sent = await sendWhileTyping(frames[version]!);
     expect(sent.pastes).toBe(1);
     expect(sent.enters).toBe(0);
@@ -61,6 +67,36 @@ describe("a dialog drawn while a message is being typed doesn't take its Enter",
       activity: { state: "needs_input", reason: "permission_prompt" } });
     expect(sent.result.error).toMatch(/Enter was not sent: a prompt opened there while the message was being typed/);
     expect(writtenFact(sent.result)).toBe("text_only");
+  });
+
+  // Claude Code 2.1.356's own screens just after the paste: the input box at the bottom holds the message, so the Enter goes
+  // there (under a dialog, Claude queues the message and the dialog stays open). Prompt-like words above the box, or in the
+  // message itself, are not a dialog.
+  it.each([
+    ["a permission dialog drawn over the typed message", "dialogOverText"],
+    ["a permission dialog drawn before the paste", "dialogThenPasted"],
+    ["a busy seat and a one-line message asking \"do you want to run…\"", "phrase"],
+    ["a busy seat and a message quoting another seat's \"❯ 1. Yes\" choice", "quoted"],
+    ["a busy seat whose last prompt quoted \"Do you want to continue?\", and a message shown as Claude's collapsed paste label", "collapsed"],
+  ])("Claude 2.1.356, %s: the Enter goes to its input box, so it's sent", async (_name, key) => {
+    const { text, screen: after } = typed[key]!;
+    const sent = await sendWhileTyping(after, text);
+    expect(sent.pastes).toBe(1);
+    expect(sent.enters).toBe(1);
+    expect(sent.result.ok).toBe(true);
+  });
+
+  it("control: the same dialog over a box that doesn't hold this message withholds the Enter", async () => {
+    const sent = await sendWhileTyping(typed.dialogOverText!.screen, "A different message");
+    expect(sent.enters).toBe(0);
+    expect(sent.result).toMatchObject({ ok: false, reason: "target_needs_input", inputPhase: "written", activity: { reason: "permission_prompt" } });
+  });
+
+  // The read before the Enter is skipped only for a seat the readiness check read idle.
+  it.each([["Stop", 0], ["PreToolUse", 1]] as const)("after a fresh %s hook, the screen is read %i time(s) after the paste", async (hookEvent, reads) => {
+    const sent = await sendWhileTyping(screen(`❯ ${TEXT}`), TEXT, hookEvent);
+    expect(sent.enters).toBe(1);
+    expect(sent.readsAfterPaste).toBe(reads);
   });
 
   it("no dialog after the paste: the message, now in the input box, is submitted as before", async () => {

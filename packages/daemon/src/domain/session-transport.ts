@@ -274,6 +274,22 @@ function isOwnFirstLine(evidence: string | null | undefined, text: string, scree
   return false;
 }
 
+/** Whether an Enter pressed now goes into Claude's own input box with this send's text in it. The box is the one Claude draws
+ *  at the bottom of its screen: a top rule, the prompt row, the closing rule, then the composer footer. It holds this text,
+ *  or Claude's collapsed label for a paste of its line count. Claude Code 2.1.316 draws a permission prompt or a picker in
+ *  place of that box, and an Enter there answers it. 2.1.356 keeps the box, with the typed text, under a prompt, and queues
+ *  what is sent. The box is read from its own top rule down, so the text's own lines (a quoted prompt or choice) and
+ *  prompt-like rows above the box are neither a dialog nor the start of the box. */
+function enterGoesToOwnClaudeBox(screen: string, text: string): boolean {
+  const close = (composerRegion(screen, "claude-code").closingRuleLine ?? 0) - 1;
+  if (close < 0) return false;
+  const lines = screen.split("\n").map((line) => line.trimEnd());
+  let top = close - 1;
+  while (top >= 0 && !/^[ \t]*─{3,}(?: .+ ─+)?$/.test(lines[top]!)) top--;
+  if (top < 0 || top + 1 >= close || !isFramedClaudePrompt(lines[top]!, lines[top + 1]!, /^[ \t]*/.exec(lines[top]!)![0])) return false;
+  return startupOwnCollapsedPaste(screen, text, "claude-code") || boxHoldsText(stripBoxGlyph(lines.slice(top + 1, close)), text) !== "other";
+}
+
 function enterWithheld(reason: string | undefined): boolean {
   return typeof reason === "string" && (reason.startsWith("expected_identity_") || reason === EXPECTED_ACTIVITY_SUPERSEDED
     || reason.startsWith("draft_") || reason === "managed_compaction_pending" || reason === "target_needs_input");
@@ -4866,11 +4882,12 @@ export class SessionTransport {
             : "prompt-override: answer sent as unbracketed input; no input box was recognized on the screen, so Enter was sent without confirming the staged answer."].filter(Boolean).join(" ");
       }
 
-      // A dialog drawn after the readiness check, while this message was being typed, takes the Enter as its answer: Claude
-      // Code 2.1.316 accepts a permission prompt's highlighted Yes. A seat mid-turn can start a tool and show its permission
-      // dialog at any moment, so unless the check read the seat idle, the screen is read once more just before the Enter,
-      // with the readiness check's own dialog reader, and a dialog there withholds it. A deliberate answer
-      // (--dangerously-interact) has its own check above.
+      // A dialog drawn after the readiness check, while this message was being typed, can take the Enter as its answer:
+      // Claude Code 2.1.316 draws a permission prompt in place of the input box and accepts its highlighted Yes. A seat
+      // mid-turn can start a tool and show its permission dialog at any moment, so unless the check read the seat idle, the
+      // screen is read once more just before the Enter, with the readiness check's own dialog reader. A dialog there
+      // withholds it, unless Claude's own input box is still drawn under it holding this text (2.1.356 keeps the box and
+      // queues the message). A deliberate answer (--dangerously-interact) has its own check above.
       if (!promptOverride && (checkedActivity ?? waitEvidence.activity)?.state !== "idle") {
         const dialog = await this.dialogOnScreen({ sessionName, runtime, attachmentType: sessionMeta.attachmentType, binding: observed?.binding, text,
           ...(boxBefore ? { screen: boxBefore.pane } : {}) });
@@ -5147,8 +5164,9 @@ export class SessionTransport {
 
   /** A dialog on the screen now, classified as the readiness check's dialog reader classifies one, on a runtime declared
    *  to read dialogs: a permission prompt or a picker (on Codex, its command approval or hook trust gate). This send's own
-   *  first line isn't a dialog: one that starts "1. " sits in the input box as a numbered row (isOwnFirstLine). Null when
-   *  there is none, or the screen can't be read in time. */
+   *  first line isn't a dialog: one that starts "1. " sits in the input box as a numbered row (isOwnFirstLine). On Claude,
+   *  nothing is a dialog while its own input box is drawn holding this text (enterGoesToOwnClaudeBox): the Enter goes
+   *  there. Null when there is none, or the screen can't be read in time. */
   private async dialogOnScreen(input: {
     sessionName: string; runtime: string | null; attachmentType: string | null; binding?: ObservedBinding;
     /** The text this send pasted, to tell its own first line in the input box from a dialog's numbered row. */
@@ -5169,6 +5187,7 @@ export class SessionTransport {
     const screen = typeof input.screen === "string" ? input.screen
       : await this.readWithinDeadline("session_transport.pre_enter_dialog", () => this.tmuxAdapter.capturePaneContent(target, 20));
     if (typeof screen !== "string") return null;
+    if (runtime === "claude-code" && enterGoesToOwnClaudeBox(screen, input.text)) return null;
     const seen = classifyPaneActivity(screen, { runtime, currentClaudeDialogueOnly: true });
     if (seen.reason === "selection_prompt" && isOwnFirstLine(seen.evidence, input.text, screen)) return null;
     const dialog = seen.reason === "selection_prompt"
