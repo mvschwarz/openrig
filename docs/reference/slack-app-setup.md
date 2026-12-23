@@ -19,6 +19,7 @@ rig slack manifest          # the manifest as YAML
 rig slack manifest --url    # Slack's create-app link with the manifest prefilled
 rig slack manifest --json   # the manifest, its scopes and events, and why each scope is requested
 rig slack manifest --private-channel  # opt in to private-channel scopes and message.groups
+rig slack manifest --direct-messages  # opt in to one-to-one DMs with the app (see below)
 ```
 
 The TUI shows the same link on the Connections page while Slack is not configured. Neither the
@@ -33,7 +34,7 @@ not fill in; if so, follow the form.
 1. Open the link from `rig slack manifest --url` in a browser.
    > **Note on Slack's manifest dialog:** If opening the link results in an empty manifest `{}`
    > or Slack reports an error translating the manifest, copy the output of `rig slack manifest`
-   > (run without `--url`, and with `--private-channel` if you chose it) and paste it directly into
+   > (run without `--url`, and with `--private-channel` or `--direct-messages` if you chose them) and paste it directly into
    > the **YAML** tab in Slack's "Create an app from an app manifest" dialog.
 2. Sign in to Slack if asked, pick the workspace, review the prefilled manifest, and click
    **Next**, then **Create**. (If **Create** stays disabled, go **Back** and check that a
@@ -109,7 +110,8 @@ the default manifest lists.
 
 The app subscribes to messages in public channels it is a member of (`message.channels`), to
 mentions of the app (`app_mention`), and to emoji reactions (`reaction_added`). The default manifest does
-not request direct-message or private-channel access.
+not request direct-message or private-channel access ([Direct messages with the app](#direct-messages-with-the-app-optional)
+and [Using a private channel](#using-a-private-channel) add them).
 
 ### Using a private channel
 
@@ -141,7 +143,64 @@ the existing `--required-scopes` option:
 rig slack setup --required-scopes chat:write,channels:history,channels:read,groups:history,groups:read
 ```
 
-Direct messages are not supported.
+### Direct messages with the app (optional)
+
+Each registered person can talk to the app in their own one-to-one direct message (DM): they open the app in Slack,
+go to its **Messages** tab and write there. One app and one rig serve everyone, and each person has their own DM with
+the app. Group DMs aren't covered.
+
+To set it up:
+
+1. Create the app from `rig slack manifest --direct-messages` (add `--url` for the prefilled link), or update an existing
+   app to match it, then reinstall the app to the workspace. The manifest adds two bot scopes, `im:history` (the app
+   receives a person's DM and can read it back to confirm a post) and `im:write` (the app opens a person's DM to post
+   there). It also adds the `message.im` event and turns on App Home's **Messages** tab with "Allow users to send Slash
+   commands and messages from the messages tab". The default manifest adds none of these.
+2. Register each person with their Slack user ID (`rig gateway human add`), as for a channel.
+3. Optionally, run `rig slack setup --direct-messages on` so that each registered person's new asks and notices go to
+   their DM rather than to the channel. Without it (the default), they keep posting to the channel, and only what belongs
+   to a conversation in a person's DM goes to the DM. Either way, a conversation already in a channel (a person's message
+   there, or an ask already posted there) stays in the channel. A running connector picks the setting up when it rewires,
+   which a daemon restart does (`rig daemon stop`, then `rig daemon start`).
+4. With direct messages on, `rig slack verify` checks the two scopes and opens each registered person's DM (opening a DM
+   posts nothing in it). It reports NOT ready when a scope is missing or a person's DM won't open. A bot token can't see
+   the `message.im` subscription or the **Messages** tab setting, so verify says so: a DM from a registered person that
+   reaches the agent confirms both.
+
+How a DM conversation works:
+
+- **Who answers.** A person's new message in their DM goes where a new message in the default channel goes: the
+  connector's inbound destination (the host's default receiving agent, or the seat `rig slack setup
+  --inbound-destination` names). Every post shows on its first line which seat it comes from. When two people's DMs
+  reach the same agent, that agent can use what it learned from both: a DM doesn't start a separate agent conversation.
+- **Answers appear in the main DM.** When the agent answers a person's message in their DM (`rig queue create
+  --destination <the person> --human-intent update --reply-to <the item their message became>`), the answer appears in
+  the DM itself, not in a new thread under their message. When the person replies in a thread, the answer to that reply
+  stays in the thread.
+- **Questions are their own messages.** A question for the person is a message of its own in their DM, and they answer
+  it by replying in its thread or with its buttons. A message they type in the DM itself reaches the agent as a new
+  message, never as the answer to the latest question. A question about a DM the person sent goes to that same DM. With
+  direct messages on, a new question or notice for a registered person goes to their DM.
+- **Nothing goes to a channel instead.** A post for a person's DM (one that belongs to a conversation there, or, with
+  direct messages on, a new ask or notice) is posted only in that DM. If it can't be posted there (the DM can't be opened, or Slack refuses the post), the item stays
+  undelivered with the reason on it, where `rig queue undelivered` and `--verify` show it, and the post is retried with
+  OpenRig's other undelivered posts. When Slack didn't confirm whether a post went through, OpenRig looks for it in the DM
+  before trying again, so it isn't posted twice; if the DM can't be read back, the retry says it may be a repeat.
+- **Handoffs and restarts.** Where a post goes comes from the conversation it belongs to, which OpenRig records with the
+  queue items, not from whichever conversation was most recent. A seat the work was handed to answers in the same DM, and
+  so does any seat after a daemon restart.
+
+Limits:
+
+- One-to-one DMs only. Group DMs, mentions of the app in threads, and a separate agent context for each thread aren't
+  part of this.
+- Missed-message recovery covers channels, not DMs: a DM sent while the daemon was stopped, and not redelivered by Slack,
+  isn't found later.
+- On one app shared across machines, DMs are handled by the machine that holds the app-level token.
+- A person registered without a Slack user ID has no DM to open, so their asks keep posting to the channel.
+- An answer addressed to someone other than the person whose DM it answers goes where that other person's posts go.
+- The socket's delivery check counts only posts in channels, because a post in a DM comes back to the app only when it
+  subscribes to `message.im`.
 
 A reaction added to an ask reaches the agent that asked, as a note naming who reacted and with
 which emoji; the agent decides what it means. Every message OpenRig posted for the ask counts:
@@ -285,7 +344,8 @@ The map is stored as `channelMap` in `slack-connector.json`, as a list of `{ "ma
 entries, each with an optional `"inbound"` seat. Saving refuses any other field. A field written by a newer OpenRig is ignored when the
 connector reads the file, and `rig slack status` names it. A private channel can be a target once
 the app has the private-channel scopes ([Using a private channel](#using-a-private-channel)).
-Direct messages are not supported targets.
+A DM isn't a map target: with direct messages on, a person's asks go to their DM whatever the map says
+([Direct messages with the app](#direct-messages-with-the-app-optional)).
 
 ## Named bots (optional)
 

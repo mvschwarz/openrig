@@ -26,6 +26,7 @@ import type { OutboundDecision } from "../protocol.js";
 import type { SubsystemDeliverFn, SubsystemDeliveryOutcome } from "../gateway-subsystem.js";
 import type { OutboundPostPayload } from "./outbound-driver.js";
 import { resolveAllowedAbsoluteFile, FilePathSafetyError, type AllowlistRoot } from "../../files/path-safety.js";
+import { isDirectMessageChannel } from "./direct-messages.js";
 
 export interface SubsystemSlackDeliveryOpts {
   botToken: string;
@@ -269,7 +270,8 @@ function deliverSinglePart(opts: SubsystemSlackDeliveryOpts, markEpisode = true)
     // chosen inside the channel the post actually goes to (and went to, on a retry).
     const pinned = firstAttemptChannel(opts, opts.attempted.load(), decision.decisionId);
     const channel = pinned ?? opts.resolveChannel?.(q) ?? opts.channel;
-    if (!pinned && opts.pinChannel) {
+    // #871: a post to a person's DM records its channel too, map or not, so its retries and reconcile scans stay in that DM.
+    if (!pinned && (opts.pinChannel || isDirectMessageChannel(channel))) {
       try {
         opts.attempted.mark(`${decision.decisionId}${CHANNEL_DECIDED_PREFIX}${channel}`, "channel-decided");
       } catch (e) {
