@@ -609,7 +609,9 @@ export function aboutWrites(el, /** @type {any} */ a, /** @type {any} */ ctx, /*
         const cur = Array.isArray(d?.agents) ? d.agents.find((/** @type {any} */ x) => x.id === a.id) : null;
         // Core reports a shell in front some seconds after the fact, so where this machine offers no shell the pane itself is read now
         // too: an agent back in front there (typing "on") isn't stopped and started over.
-        const back = runsNow(cur) || (cur?.about?.shellBlocked === true
+        // Back only from a confirmed reading: running, and Core's enrichment read it (agentGone false, never merely absent). A roster read that
+        // couldn't enrich the seat is unknown, and the Restart the person confirmed goes ahead (CodeRabbit 5031334649).
+        const back = (runsNow(cur) && cur?.about?.agentGone === false) || (cur?.about?.shellBlocked === true
           && (await ctx.api(`/api/studio/agents/${encodeURIComponent(a.id)}/typing?fresh=1`, { signal, fresh: true }).catch(() => null))?.typing === "on");
         if (signal.aborted) return;
         if (back) { a.state = cur.state; if (a.about) { delete a.about.agentGone; delete a.about.shellBlocked; } ask = null; said = RWORDS.backAlready(a.name); onAgent?.(); draw(); return; }

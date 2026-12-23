@@ -360,6 +360,27 @@ window.harness.run = async () => {
     c.abort(); main().replaceChildren();
     H.roster = H.roster.filter((x) => x.id !== "husk@team" && x.id !== "desk@team");
   }
+  // CodeRabbit 5031334649: the Restart confirm takes the agent as back only from a confirmed reading (running, and Core's enrichment read it:
+  // agentGone false). A roster read that lists it running but couldn't enrich it (no agentGone at all) sends the Restart the person confirmed.
+  {
+    const now = new Date().toISOString();
+    for (const [read, back] of [[{ activity: null }, false], [{ activity: "idle", lastActivity: now, agentGone: false, shellBlocked: false }, true]]) {
+      _forgetRestarts();
+      H.roster = [...H.roster.filter((x) => x.id !== "husk@team"), agent("husk", "team", { about: { activity: "idle", lastActivity: now, agentGone: true, shellBlocked: true } })];
+      const c = new AbortController();
+      await place.main(main(), { agent: "husk@team", tab: "work", restart: "" }, fresh(), c.signal); await wait(50);
+      $("#main [data-stopped] [data-restart]")?.click(); await wait(50);
+      // The agent's next roster read: running, with or without Core's enrichment.
+      H.roster = [...H.roster.filter((x) => x.id !== "husk@team"), agent("husk", "team", { about: read })];
+      const sent = (H.writes ?? []).length; H.restartAnswers = [{ ok: true }];
+      $("#main [data-stopped] [data-confirm-go]")?.click(); await wait(120);
+      const said = $("#main [data-restart-said]")?.textContent ?? "";
+      if (back) check("a confirmed running reading (agentGone false): back already, nothing sent", (H.writes ?? []).length === sent && /running again/.test(said), `${(H.writes ?? []).length - sent} ${said}`);
+      else check("an unenriched running reading: the confirmed Restart is sent, never 'running again'", (H.writes ?? []).length === sent + 1 && !/running again/.test(said), `${(H.writes ?? []).length - sent} ${said}`);
+      c.abort(); _forgetRestarts(); main().replaceChildren();
+    }
+    H.roster = H.roster.filter((x) => x.id !== "husk@team");
+  }
   return out;
 };
 window.harnessReady = true;
