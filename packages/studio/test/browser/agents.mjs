@@ -381,6 +381,22 @@ window.harness.run = async () => {
     }
     H.roster = H.roster.filter((x) => x.id !== "husk@team");
   }
+  // A page opened STOPPED keeps base's rule: a running row, enriched or not, is real evidence it came back (another tab's Restart), so the
+  // confirm sends nothing and says so.
+  {
+    _forgetRestarts();
+    H.roster = [...H.roster.filter((x) => x.id !== "husk@team"), agent("husk", "team", { state: "stopped", about: { activity: null } })];
+    const c = new AbortController();
+    await place.main(main(), { agent: "husk@team", tab: "work", restart: "" }, fresh(), c.signal); await wait(50);
+    $("#main [data-stopped] [data-restart]")?.click(); await wait(50);
+    H.roster = [...H.roster.filter((x) => x.id !== "husk@team"), agent("husk", "team", { about: { activity: null } })];
+    const sent = (H.writes ?? []).length; H.restartAnswers = [{ ok: true }];
+    $("#main [data-stopped] [data-confirm-go]")?.click(); await wait(120);
+    const said = $("#main [data-restart-said]")?.textContent ?? "";
+    check("a page opened stopped: an unenriched running read is back already, nothing sent", (H.writes ?? []).length === sent && /running again/.test(said), `${(H.writes ?? []).length - sent} ${said}`);
+    c.abort(); _forgetRestarts(); main().replaceChildren();
+    H.roster = H.roster.filter((x) => x.id !== "husk@team");
+  }
   return out;
 };
 window.harnessReady = true;

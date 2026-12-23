@@ -271,6 +271,10 @@ export function followReturn(a, ctx, signal, onBack, /** @type {{ everyMs?: numb
   // Stopped, or (no shell on this machine) dropped to its shell with Restart offered in place (about.shellBlocked): the page redraws once
   // it runs.
   if (!(OFFLINE.has(a?.state) || a?.about?.shellBlocked === true) || signal.aborted) return;
+  // A page that opened stopped takes "running" as back (base's rule). One that opened shell-blocked was already "running" with a shell in
+  // front, so only a confirmed reading is a return: running and Core's enrichment read it (agentGone false, never merely absent).
+  const openedStopped = OFFLINE.has(a?.state);
+  const returned = (/** @type {any} */ cur) => (openedStopped ? runsNow(cur) : runsNow(cur) && cur?.about?.agentGone === false);
   let timer = /** @type {any} */ (null), missing = 0, back = false;
   const read = async () => {
     timer = null;
@@ -285,7 +289,7 @@ export function followReturn(a, ctx, signal, onBack, /** @type {{ everyMs?: numb
       // A failed start may leave it stopped but expose the actual sign-in requirement. Replace Restart with that action too.
       const signIn = (x) => ["claude", "codex"].includes(x?.about?.signinNeeded) ? x.about.signinNeeded : null;
       const changedSignIn = complete && cur?.about && Object.hasOwn(cur.about, "signinNeeded") && signIn(cur) !== signIn(a);
-      if (runsNow(cur) || changedSignIn) { back = true; if (!busy()) { onBack(); return; } }
+      if (returned(cur) || changedSignIn) { back = true; if (!busy()) { onBack(); return; } }
       // Three complete rosters without it: it left, so the page stops asking (waitForConversation's rule).
       missing = complete && !cur ? missing + 1 : 0;
       if (missing >= 3) return;
@@ -609,9 +613,11 @@ export function aboutWrites(el, /** @type {any} */ a, /** @type {any} */ ctx, /*
         const cur = Array.isArray(d?.agents) ? d.agents.find((/** @type {any} */ x) => x.id === a.id) : null;
         // Core reports a shell in front some seconds after the fact, so where this machine offers no shell the pane itself is read now
         // too: an agent back in front there (typing "on") isn't stopped and started over.
-        // Back only from a confirmed reading: running, and Core's enrichment read it (agentGone false, never merely absent). A roster read that
-        // couldn't enrich the seat is unknown, and the Restart the person confirmed goes ahead (CodeRabbit 5031334649).
-        const back = (runsNow(cur) && cur?.about?.agentGone === false) || (cur?.about?.shellBlocked === true
+        // A page opened stopped: a running row is back (base's rule; real evidence, such as another tab's Restart). A page opened
+        // shell-blocked: back only from a confirmed reading, running and Core's enrichment read it (agentGone false, never merely absent); a
+        // roster read that couldn't enrich the seat is unknown, and the Restart the person confirmed goes ahead (CodeRabbit 5031334649).
+        const confirmed = OFFLINE.has(a?.state) ? runsNow(cur) : runsNow(cur) && cur?.about?.agentGone === false;
+        const back = confirmed || (cur?.about?.shellBlocked === true
           && (await ctx.api(`/api/studio/agents/${encodeURIComponent(a.id)}/typing?fresh=1`, { signal, fresh: true }).catch(() => null))?.typing === "on");
         if (signal.aborted) return;
         if (back) { a.state = cur.state; if (a.about) { delete a.about.agentGone; delete a.about.shellBlocked; } ask = null; said = RWORDS.backAlready(a.name); onAgent?.(); draw(); return; }
