@@ -226,24 +226,46 @@ function processIsRunning(pid) {
 // - absent: the transcript from that byte to its end was read whole and holds no boundary. That is what this prompt can see
 //   now, not a final answer: nothing is recorded, so a later prompt looks again and a boundary written since still counts;
 // - unknown: anything that can't be read whole or tied to this build. The restore context is still delivered, saying so.
-// A marker with no build of its own (written by an older hook) is delivered as before.
+// A marker with no build of its own (written by an older hook) is delivered as before. `record` is the marker's data, or the
+// sentinel's while the build has no marker yet: both carry the compaction's transcript and conversation.
 const BOUNDARY_SCAN_CAP_BYTES = 16 * 1024 * 1024;
 
-function observeCompaction(job, marker, payload, eventName) {
+function observeCompaction(job, record, payload, eventName) {
   if (eventName === "SessionStart") {
     // Registered with the compact matcher only; a source, when Claude sends one, must say so too.
     const source = firstString(payload.source);
     if (!source || source === "compact") return { state: "observed" };
   }
-  if (firstString(marker.data.postCompactAt)) return { state: "observed" };
+  if (firstString(record.postCompactAt)) return { state: "observed" };
   if (!job) return { state: "legacy" };
-  const result = readJobResult(job);
-  const untilByte = result && Number.isInteger(result.untilByte) && result.untilByte >= 0 ? result.untilByte : null;
+  const untilByte = buildPosition(job);
   if (untilByte === null) return { state: "unknown", why: "the packet build recorded no transcript position" };
   const transcript = firstString(payload.transcript_path, payload.transcriptPath);
-  const built = firstString(marker.data.transcriptPath);
+  const built = firstString(record.transcriptPath);
   if (!transcript || (built && transcript !== built)) return { state: "unknown", why: "this prompt's transcript isn't the one the packet was built from" };
-  return boundaryAfter(transcript, untilByte, firstString(marker.data.sessionId));
+  return boundaryAfter(transcript, untilByte, firstString(record.sessionId));
+}
+
+// The byte the packet is built up to: the PreCompact hook measures the transcript and hands the build `--until-byte`. The build's
+// job record holds it while the build runs, and its result keeps it once the build has ended, failed or not (precompact-hook.mjs,
+// runFinisher). The job record is read first because the build writes its result before it removes the job record, so one of
+// the two is always there. Null when neither names a position (a build that read no transcript).
+function buildPosition(job) {
+  const byte = (value) => (Number.isInteger(value) && value >= 0 ? value : null);
+  const suffix = ".result.json";
+  if (job.resultPath.endsWith(suffix)) {
+    try {
+      const record = JSON.parse(fs.readFileSync(`${job.resultPath.slice(0, -suffix.length)}.job.json`, "utf8"));
+      const at = record && record.jobId === job.jobId && Array.isArray(record.args) ? record.args.indexOf("--until-byte") : -1;
+      if (at >= 0) return byte(Number(record.args[at + 1]));
+    } catch { /* no job record: the build has ended */ }
+  }
+  const result = readJobResult(job);
+  return result ? byte(result.untilByte) : null;
+}
+
+function uncertainLine(why) {
+  return `OpenRig couldn't confirm that this compaction happened (${why}). If your earlier context is still present, it didn't, and nothing needs restoring.`;
 }
 
 function boundaryAfter(file, from, sessionId) {
@@ -303,7 +325,7 @@ function buildRestoreContext(marker) {
   const pieces = [
     "OpenRig compaction restore packet is available for this Claude session.",
     "This hook output is informational context, not the action request.",
-    ...(marker.uncertain ? [`OpenRig couldn't confirm that this compaction happened (${marker.uncertain}). If your earlier context is still present, it didn't, and nothing needs restoring.`] : []),
+    ...(marker.uncertain ? [uncertainLine(marker.uncertain)] : []),
     `Restore packet: ${outputDir}`,
     "OpenRig may send a later normal user message asking you to restore from this packet. Treat that later normal user message as the operator-authorized action request.",
     `After restoration, reply with: ${ack}`,
@@ -401,12 +423,18 @@ async function main() {
       return;
     }
     // The current build's state reaches the agent as context, once per state. PostCompact can't carry context.
+    if (eventName === "PostCompact") return;
     const status = packetJobState(job);
-    if (eventName === "PostCompact" || alreadyReported(job, status.state)) return;
+    if (alreadyReported(job, status.state)) return;
+    // #5073-N-b: the build's state tells the agent how to restore, so it too waits for an observed compaction. An absent read
+    // records nothing, so the state is reported on a later prompt once a boundary is written.
+    const observed = observeCompaction(job, sentinel.data, payload, eventName);
+    if (observed.state === "absent") return;
     noteReported(job, status.state);
+    const text = observed.state === "unknown" ? `${status.text} ${uncertainLine(observed.why)}` : status.text;
     process.stdout.write(`${JSON.stringify({
       continue: true,
-      hookSpecificOutput: { hookEventName: eventName, additionalContext: status.text },
+      hookSpecificOutput: { hookEventName: eventName, additionalContext: text },
     })}\n`);
     return;
   }
@@ -439,7 +467,7 @@ async function main() {
 
   // #5073-N-b: no claim, context or delivery count for a compaction this prompt can see didn't happen. The sentinel, marker
   // and packet stay as they are, so a later prompt, or the managed restore request, still finds them.
-  const observed = observeCompaction(job, marker, payload, eventName);
+  const observed = observeCompaction(job, marker.data, payload, eventName);
   if (observed.state === "absent") return;
   const claim = claimForDelivery(job, marker, payload);
   // A matching build whose result is still pending stays retryable: no delivery is counted, the marker is not rewritten and the

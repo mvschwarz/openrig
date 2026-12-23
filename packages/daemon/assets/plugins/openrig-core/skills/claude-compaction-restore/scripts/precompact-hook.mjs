@@ -326,6 +326,9 @@ function isCurrentJob(input, jobId) {
 function runFinisher(jobPath) {
   const job = JSON.parse(fs.readFileSync(jobPath, "utf8"));
   const result = spawnSync(process.execPath, job.args, { encoding: "utf8" });
+  // Every result keeps the byte the packet was built up to, failed builds too: once the job record is gone, the bridge reads
+  // it there to tell a compaction that happened from one that was blocked (#5073-N-b).
+  const untilByte = untilByteOf(job.args);
   let outcome;
   if (result.status === 0) {
     try {
@@ -335,12 +338,12 @@ function runFinisher(jobPath) {
       const published = isCurrentJob(job.input, job.jobId);
       if (published) writeJsonAtomic(markerPath, marker);
       outcome = { ok: true, outputDir: parsed.outputDir, markerPath, published, marker,
-        transcriptPath: parsed.jsonlPath || null, untilByte: parsed.untilByte ?? untilByteOf(job.args) };
+        transcriptPath: parsed.jsonlPath || null, untilByte: parsed.untilByte ?? untilByte };
     } catch (error) {
-      outcome = { ok: false, reason: error.message };
+      outcome = { ok: false, reason: error.message, untilByte };
     }
   } else {
-    outcome = { ok: false, reason: (result.error?.message || result.stderr || result.stdout || "unknown error").trim() };
+    outcome = { ok: false, reason: (result.error?.message || result.stderr || result.stdout || "unknown error").trim(), untilByte };
   }
   writeJsonAtomic(job.resultPath, { jobId: job.jobId, ...outcome, endedAt: nowIso() });
   fs.rmSync(jobPath, { force: true });

@@ -3,9 +3,9 @@
 // hook can block it, and a compaction can fail after it starts. These tests run the real PreCompact hook (sentinel, packet
 // build, marker, keep record), then the real bridge, against one conversation's transcript.
 
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join, resolve, dirname } from "node:path";
 import { tmpdir } from "node:os";
@@ -34,15 +34,50 @@ function env(): NodeJS.ProcessEnv {
   } as NodeJS.ProcessEnv;
 }
 
-function precompact(): void {
-  const out = spawnSync(process.execPath, [HOOK_SCRIPT], {
+function precompact(hook = HOOK_SCRIPT, extraEnv: NodeJS.ProcessEnv = {}): void {
+  const out = spawnSync(process.execPath, [hook], {
     input: JSON.stringify({ hook_event_name: "PreCompact", trigger: "manual", cwd: root, transcript_path: transcript, session_id: SESSION,
       custom_instructions: "OpenRig managed compaction; wait for the restore request." }),
-    encoding: "utf8", env: env(),
+    encoding: "utf8", env: { ...env(), ...extraEnv },
   });
   expect(out.status).toBe(0);
-  expect(existsSync(markerPath()), "the packet build published its marker").toBe(true);
+  if (hook === HOOK_SCRIPT) expect(existsSync(markerPath()), "the packet build published its marker").toBe(true);
 }
+
+// A packet build still running when the PreCompact hook returns: the hook copied beside a stand-in restore script (the hook
+// runs the one in its own folder) that waits until the test releases it, then writes a packet or fails. It gives up after
+// 30 s, so a build never outlives its test.
+function slowBuild(outcome: "packet" | "failure"): { release: () => void; done: () => Promise<Record<string, unknown>> } {
+  const scripts = join(root, "slow-skill", "scripts");
+  mkdirSync(scripts, { recursive: true });
+  copyFileSync(HOOK_SCRIPT, join(scripts, "precompact-hook.mjs"));
+  const go = join(root, "release-the-build");
+  const finish = outcome === "failure"
+    ? `process.stderr.write("fixture build failure"); process.exit(1);`
+    : `const dir = path.join(process.env.OPENRIG_COMPACTION_OUT_ROOT, "late-packet"); fs.mkdirSync(dir, { recursive: true });
+       for (const f of ["transcript.txt", "transcript-narrative.txt", "touched-files.md", "restore-instructions.md"]) fs.writeFileSync(path.join(dir, f), "x");
+       fs.writeFileSync(path.join(dir, "restore-summary.json"), JSON.stringify({ sessionId: ${JSON.stringify(SESSION)}, records: 0 }));
+       process.stdout.write(JSON.stringify({ ok: true, outputDir: dir }));`;
+  writeFileSync(join(scripts, "restore-from-jsonl.mjs"), `import fs from "node:fs"; import path from "node:path";
+setTimeout(() => process.exit(2), 30_000).unref();
+const wait = setInterval(() => { if (!fs.existsSync(${JSON.stringify(go)})) return; clearInterval(wait); ${finish} }, 25);
+`);
+  precompact(join(scripts, "precompact-hook.mjs"), { OPENRIG_COMPACTION_RESTORE_TIMEOUT_MS: "100" });
+  expect(existsSync(markerPath()), "the build is still running when the hook returns").toBe(false);
+  const { resultPath } = JSON.parse(readFileSync(sentinelPath(), "utf8")).packetJob;
+  return {
+    release: () => writeFileSync(go, ""),
+    done: async () => {
+      await vi.waitFor(() => expect(existsSync(resultPath)).toBe(true), { timeout: 15_000, interval: 50 });
+      return JSON.parse(readFileSync(resultPath, "utf8"));
+    },
+  };
+}
+const blocked = () => {
+  appendFileSync(transcript, line({ type: "system", sessionId: SESSION, content: "Compaction blocked by PreCompact hook" }));
+  appendFileSync(transcript, ordinary("an ordinary next message"));
+};
+const reportedFiles = () => readdirSync(jobsDir()).filter((name) => name.endsWith(".reported.json"));
 
 function bridge(input: Record<string, unknown>): string {
   const out = spawnSync(process.execPath, [BRIDGE_SCRIPT], {
@@ -181,5 +216,63 @@ describe("restore context needs an observed compaction (#5073-N-b)", () => {
     precompact();
     truncateSync(transcript, statSync(transcript).size + 17 * 1024 * 1024);
     expect(delivered(prompt(), { confirmed: false })).toContain("grown past what one prompt reads");
+  });
+});
+
+// Before its build publishes a marker, the bridge tells the agent what the build is doing ("still being built … restore from your
+// restore map", "failed … fall back to the JSONL restore"). That is restore guidance too, so it waits for the same observation.
+describe("the packet build's status before its marker also needs an observed compaction (#5073-N-b)", () => {
+  it("a blocked compaction while its packet is still building: no status, nothing recorded; nor once the build publishes", async () => {
+    const build = slowBuild("packet");
+    blocked();
+    expect(prompt()).toBe("");
+    expect(prompt()).toBe("");
+    expect(reportedFiles(), "an absent read records nothing").toEqual([]);
+    expect(existsSync(sentinelPath())).toBe(true);
+    build.release();
+    expect(await build.done()).toMatchObject({ ok: true, untilByte: expect.any(Number) });
+    const before = { marker: readFileSync(markerPath(), "utf8"), keep: keepRecord() };
+    expect(prompt()).toBe("");
+    untouched(before);
+  });
+
+  it("a real compaction while its packet is still building: the status is reported once, then the packet is delivered", async () => {
+    const build = slowBuild("packet");
+    appendFileSync(transcript, boundary());
+    expect(contextOf(prompt())).toContain("the restore packet is still being built");
+    expect(prompt(), "each state is reported once").toBe("");
+    build.release();
+    await build.done();
+    delivered(prompt(), { confirmed: true });
+  });
+
+  it("a blocked compaction whose packet build failed: no status, and the failure keeps the packet's position", async () => {
+    const size = statSync(transcript).size;
+    const build = slowBuild("failure");
+    blocked();
+    build.release();
+    expect(await build.done()).toMatchObject({ ok: false, reason: "fixture build failure", untilByte: size });
+    expect(prompt()).toBe("");
+    expect(prompt()).toBe("");
+    expect(reportedFiles()).toEqual([]);
+    expect(existsSync(sentinelPath())).toBe(true);
+  });
+
+  it("a real compaction whose packet build failed: the failure is reported", async () => {
+    const build = slowBuild("failure");
+    appendFileSync(transcript, boundary());
+    build.release();
+    await build.done();
+    expect(contextOf(prompt())).toContain("the restore packet build failed: fixture build failure");
+  });
+
+  it("unknown while the packet is building: the status is reported, saying OpenRig couldn't confirm the compaction", async () => {
+    const build = slowBuild("packet");
+    truncateSync(transcript, 0);
+    const context = contextOf(prompt());
+    expect(context).toContain("the restore packet is still being built");
+    expect(context).toContain(`${UNCONFIRMED} (the transcript is shorter than when the packet was built)`);
+    build.release();
+    await build.done();
   });
 });
