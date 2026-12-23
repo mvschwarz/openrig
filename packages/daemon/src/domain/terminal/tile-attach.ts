@@ -65,7 +65,8 @@ function bindTileToNode(argv: string[], nodeId?: string, retrySeconds = 30): str
     'case "$probe_node" in OPENRIG_NODE_ID=?*) ;; *) probe_node=;; esac;',
     'if [ -n "$probe_node" ]; then',
     'if [ "$probe_node" != "OPENRIG_NODE_ID=${0#openrig-tile:}" ]; then printf "%s\\n" "Seat identity changed for $target; reopen its view."; exit 1; fi;',
-    'snapshot=$probe; break; fi; fi; fi;',
+    'snapshot=$probe; break; fi; fi;',
+    'if [ "$identity_waiting_for" != "$probe_session" ]; then printf "%s\\n" "Found $target; waiting for its OpenRig identity."; identity_waiting_for=$probe_session; fi; fi;',
   ].join(" "));
   // Keep observers' server/activity/identity/capture frame, using the same identity source as attach and giveback.
   argv[2] = argv[2]!.replace(

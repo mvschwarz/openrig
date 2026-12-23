@@ -114,7 +114,11 @@ not add an automatic workspace cleaner: modified or
 unconfirmed old workspaces are still kept, and an ordinary open can add a
 numbered copy beside one.
 
-Writable tiles attach immediately, as in 0.7.10. Their visible terminal sizes
+Tiles opened with a registered node ID first wait for their session and matching
+OpenRig identity, including writable cmux, Rex and plain tmux tiles. Finding the
+session name alone does not attach them; a second line says when the session was
+found but its OpenRig identity is still pending. Once both are ready, writable
+tiles attach directly. Their visible terminal sizes
 the agent's PTY under tmux's normal client sizing policy, and resizing the
 terminal reflows new output. A Herdr view's local writable tiles
 (`--provider herdr`, `rig terminal open --all`, and Herdr's following views and

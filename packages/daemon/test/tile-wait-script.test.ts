@@ -102,6 +102,7 @@ exit 1
     const completed = execution.then(result => result.stdout, () => "failed");
     await expect.poll(() => { try { return readFileSync(visible, "utf8").trim(); } catch { return ""; } }, { timeout: 5000 }).toBe("visible");
     await expect.poll(() => stdout, { timeout: 2000 }).toContain("intended output");
+    expect(stdout).toContain("Found seat; waiting for its OpenRig identity.");
     child.kill("SIGTERM"); expect(await completed).toContain("intended output");
   } finally { child?.kill("SIGKILL"); rmSync(dir, { recursive: true, force: true }); }
 }, 10000);
