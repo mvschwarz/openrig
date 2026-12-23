@@ -12,7 +12,7 @@ import { markdown } from "../../shell/markdown.mjs";
 import { ICONS } from "../../kit/icons.mjs";
 
 /** Apps with none yet (not a failed read): what lands here and the one way to get one, asking the team's lead. @param {any} ctx */
-export const emptyTpl = (ctx) => { const lead = typeof ctx?.lead === "string" && ctx.lead ? ctx.lead : "", name = lead.split("@")[0];
+export const emptyTpl = (ctx) => { const lead = typeof ctx?.lead === "string" && ctx.lead ? ctx.lead : "", k = kernelNameOf(lead), name = k ? `your ${k}` : lead.split("@")[0];
   return html`<div class="ap-empty" data-apps-empty><span class="ap-empty-ic" aria-hidden="true"><or-icon name="apps" size="22"></or-icon></span><h2 class="ap-empty-t">${AWORDS.emptyTitle}</h2><p class="v2-sub">${AWORDS.emptyLede}</p>${
     lead ? html`<a class="or-btn small" href=${ctx.href({ agent: lead })} data-apps-ask>${AWORDS.askTitle(name)}</a>` : nothing}</div>`; };
 export const AWORDS = Object.freeze({
