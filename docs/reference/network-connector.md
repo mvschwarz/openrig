@@ -321,10 +321,11 @@ rig queue update <local item> --state done --closure-reason no-follow-on --resol
     For a seat whose name changed, the same words follow its binding's line. The next start sends the list again.
   - An answer that the account sent but this daemon never stored is lost. Most of what it carried comes again with the
     next list. A new key doesn't: the account gives one only after its owner's Reconnect, for a carried held seat, or
-    for a seat revived under its earlier name, and only once. If such an answer is lost, the binding waits without a
-    key, and `rig network status` says so, until its owner presses Disconnect and then Reconnect for it on the account
-    page and you run `rig network connect <seat>` or restart the daemon. The same happens when any answer is lost to a
-    network drop or a crash.
+    for a seat revived under its earlier name, and only once. If such an answer is lost, the binding is left without a
+    usable key. One that still holds its earlier key may look connected, and `rig network status` may not show the loss,
+    until the account refuses that key. It stays so until its owner presses Disconnect and then Reconnect for it on the
+    account page and you run `rig network connect <seat>` or restart the daemon. The same happens when any answer is lost
+    to a network drop or a crash.
   - The cutoff is that connector step, not the moment the stop begins: an answer that arrives during the shutdown steps
     before it is still stored.
   - Only these two lists are cut short. A `connect`, `disconnect` or carry that's waiting on the account isn't, and the
