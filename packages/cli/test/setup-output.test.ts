@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Command } from "commander";
-import { setupCommand, type SetupDeps, type SetupResult } from "../src/commands/setup.js";
+import { goldenPathNextSteps, installingAgentReminderLines, setupCommand, type SetupDeps, type SetupResult } from "../src/commands/setup.js";
 
 // Exercise the real command/result path without probing or changing this host. A case can set the doctor checks.
 const doctor = vi.hoisted(() => ({ checks: [] as Array<Record<string, unknown>> }));
@@ -128,7 +128,9 @@ describe("the installer's setup boundary", () => {
     const deps: SetupDeps = { platform: "darwin", env: {}, exec: vi.fn(exec), readFile: () => null, exists: () => false, writeFile: vi.fn(), mkdirp: vi.fn() };
     await new Command().addCommand(setupCommand(deps)).parseAsync(["node", "rig", "setup", ...flags]);
     const output = logs.join("\n");
-    return { exitCode: process.exitCode, output, attention: output.slice(output.indexOf("Some steps need attention:")) };
+    // The list itself, up to the line after it: setup's closing lines repeat each item's Fix at the very end.
+    const attention = output.slice(output.indexOf("Some steps need attention:"), output.indexOf("A harness needs a login only"));
+    return { exitCode: process.exitCode, output, attention };
   };
   const ok = (cmd: string) => cmd === "cmux capabilities --json" ? '{"capabilities":[]}' : "available";
 
@@ -304,6 +306,91 @@ describe("setup's whole run: the router line beside other options, --json progre
       const r = await run(["--providers", "claude"], { daemonBind: () => facts });
       expect(r.output).not.toContain("Daemon address:");
       expect((JSON.parse((await run(["--json", "--providers", "claude"], { daemonBind: () => facts })).logs[0]!) as SetupResult).daemonBind).toBeUndefined();
+    }
+  });
+});
+
+// Two readers meet setup's end. The person at the terminal finds the outcome and their next step last, or what's still
+// to fix; an installing agent that reads only the end (`rig setup | tail -40`) still meets its whole reminder just above.
+describe("setup's end: the person's outcome last, the installing agent's reminder whole just above it", () => {
+  const TAIL = 40;
+  const READY = "Setup complete. Next: rig daemon start (if it isn't running), then rig terminal open saved:kernel --window to talk to the operator.";
+  const ok = (cmd: string) => cmd === "cmux capabilities --json" ? '{"capabilities":[]}' : "available";
+  const notReady = (cmd: string) => {
+    if (cmd === "claude auth status") throw new Error("Not logged in");
+    if (cmd === "codex --version" || cmd === "npm install -g @openai/codex") throw new Error("npm ERR! network");
+    return ok(cmd);
+  };
+  const run = async (exec: (cmd: string) => string, flags: readonly string[]) => {
+    process.exitCode = undefined;
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 503 })));
+    const logs: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((...args) => { logs.push(args.map(String).join(" ")); });
+    const deps: SetupDeps = {
+      platform: "darwin", env: {}, exec: vi.fn(exec), readFile: () => null, exists: () => false, writeFile: vi.fn(), mkdirp: vi.fn(),
+      routerLineStore: { resolveWithSource: () => ({ value: false, source: "default", defaultValue: false }), set: vi.fn() },
+      recordProviders: vi.fn(), daemonBind: () => ({ explicit: false, tailscaleIp: null }),
+    };
+    await new Command().addCommand(setupCommand(deps)).parseAsync(["node", "rig", "setup", ...flags]);
+    return { exitCode: process.exitCode, logs, lines: logs.join("\n").split("\n") };
+  };
+  // The reminder's last whole copy: how many lines from the end it starts, and the non-blank lines printed after it.
+  const lastReminder = (lines: string[]) => {
+    const reminder = installingAgentReminderLines();
+    for (let at = lines.length - reminder.length; at >= 0; at--) {
+      if (reminder.every((line, k) => lines[at + k] === line)) {
+        return { fromEnd: lines.length - at, after: lines.slice(at + reminder.length).filter((line) => line.trim()) };
+      }
+    }
+    return { fromEnd: Number.POSITIVE_INFINITY, after: [] as string[] };
+  };
+
+  it("ready: the last line is Setup complete with the next step, and the reminder is whole within the tail", async () => {
+    const r = await run(ok, ["--providers", "claude"]);
+    expect(r.exitCode).toBeUndefined();
+    const end = lastReminder(r.lines);
+    expect(end.after).toEqual([READY]);
+    expect(end.fromEnd).toBeLessThanOrEqual(TAIL);
+  });
+
+  it("ready with a warning: Setup complete with the next step, then the warning with its Fix", async () => {
+    doctor.checks = [{ name: "rig_login_shell", status: "warn",
+      message: "rig runs in this shell (/home/sam/.npm-global/bin/rig), but a login shell (zsh -l) doesn't find it.",
+      fix: "Add its folder to PATH in ~/.zprofile: export PATH=\"/home/sam/.npm-global/bin:$PATH\", then restart the app." }];
+    try {
+      const r = await run(ok, ["--providers", "claude"]);
+      expect(r.exitCode).toBeUndefined();
+      const end = lastReminder(r.lines);
+      expect(end.after).toEqual([
+        READY,
+        "Also worth fixing (details above):",
+        "  rig_login_shell: Add its folder to PATH in ~/.zprofile: export PATH=\"/home/sam/.npm-global/bin:$PATH\", then restart the app.",
+      ]);
+      expect(end.fromEnd).toBeLessThanOrEqual(TAIL);
+    } finally {
+      doctor.checks = [];
+    }
+  });
+
+  it("not ready: the last lines name each step still to fix with its Fix, and the reminder is whole within the tail", async () => {
+    const r = await run(notReady, []);
+    expect(r.exitCode).toBe(1);
+    const end = lastReminder(r.lines);
+    expect(end.after).toEqual([
+      "Setup isn't complete. Still to fix (details above):",
+      "  claude_auth: Run `claude auth login` or open `claude` once to complete authentication, then rerun `rig setup`.",
+      "  codex_install: Install Codex with `npm install -g @openai/codex`.",
+    ]);
+    expect(end.fromEnd).toBeLessThanOrEqual(TAIL);
+  });
+
+  it("--json is unchanged: one JSON result, its nextSteps exactly the golden path, and none of the closing lines", async () => {
+    for (const [exec, flags] of [[ok, ["--providers", "claude"]], [notReady, []], [ok, ["--dry-run"]]] as const) {
+      const r = await run(exec, ["--json", ...flags]);
+      expect(r.logs).toHaveLength(1);
+      const result = JSON.parse(r.logs[0]!) as SetupResult & { nextSteps: string[] };
+      expect(result.nextSteps).toEqual(goldenPathNextSteps());
+      expect(r.logs[0]).not.toMatch(/Setup complete\. Next|Setup isn't complete|Still to fix|Also worth fixing|Plan only: no setup changes were made\. Next/);
     }
   });
 });
