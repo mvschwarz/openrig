@@ -40,3 +40,15 @@ test("nothing is guessed: reports unread or not offered is null for every chat; 
   const bounded = await network({ status: 200, body: { offered: true, complete: false, reporters: [{ address: "maya-claude1@chats@claude", connection: "con_trip" }] } }).chats();
   assert.deepEqual(bounded.map((c) => c.reported), [true, null, null]);
 });
+
+// A chat agent that takes over an address another connection used never inherits that connection's report; the same connection under an
+// earlier address keeps its own; a report from before connections were recorded matches by address. Two connections, one address, in turn.
+test("a report matches its connection, never another connection that later holds the same address; one without a connection, by address", async () => {
+  const one = (reporter) => network({ status: 200, body: { bindingId: BINDING, offered: true, complete: true, reporters: [reporter] } }).chats()
+    .then((cs) => cs.find((c) => c.address === "maya-claude1@chats@claude")?.reported);
+  assert.equal(await one({ address: "old-claude1@chats@claude", connection: "con_trip" }), true, "same connection, an earlier address");
+  assert.equal(await one({ address: "maya-claude1@chats@claude", connection: "con_previous" }), false, "a different connection at the same address");
+  assert.equal(await one({ address: "maya-claude1@chats@claude", connection: null }), true, "a report with no connection, by address");
+  const gemini = await network({ status: 200, body: { bindingId: BINDING, offered: true, complete: true, reporters: [{ address: "maya-gemini1@chats@gemini", connection: "con_any" }] } }).chats();
+  assert.equal(gemini.find((c) => c.address === "maya-gemini1@chats@gemini")?.reported, true, "a chat the roster gives no connection: by address");
+});

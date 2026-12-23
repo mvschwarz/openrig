@@ -76,7 +76,8 @@ const W = Object.freeze({
     // The sign-in worked and the account is saved, but putting it in place for the agents didn't finish (placingOf): said as that, with
     // the one way on, never as a login that ended elsewhere.
     placingFailed: (/** @type {string} */ who) => `Signed in${who ? ` as ${who}` : ""}, but your agents couldn't switch to it yet.`,
-    placingUnfinished: (/** @type {string} */ who) => `Still switching your agents to ${who || "this account"}.`, finishPlacing: "Finish" },
+    // Half done and stopped: nothing is running; the next account action (Finish) completes it. Never said as work in progress.
+    placingUnfinished: (/** @type {string} */ who) => `Switching your agents to ${who || "this account"} stopped before it finished. Finish completes it.`, finishPlacing: "Finish" },
   codex: { name: "Codex", what: "Your agents use Codex with this ChatGPT account.", none: "Not signed in yet.", start: "Sign in with ChatGPT",
     open: "Open OpenAI's sign-in page →", type: "Type this code there:", back: "This page notices when you're done.", check: "Check",
     signedIn: (label) => (label ? `Signed in. Your agents use the account called ${label}.` : ""), add: "+ Add another ChatGPT account" },

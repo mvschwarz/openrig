@@ -435,8 +435,11 @@ export default function createCoreNetwork(cfg, deps = {}) {
       return t.overdue ? { ...agentListOf(t), asOf: new Date(t.at).toISOString() } : agentListOf(t);
     },
     /** The network's chat agents still connected (this roster's, by their recorded app), each with whether it has filed a report there:
-     *  Core's one read of the network's report items (GET /api/network/bindings/:id/reports), matched by connection, else address. null
-     *  when the roster can't be read; reported is null for every chat when the reports can't be (nothing is guessed). */
+     *  Core's one read of the network's report items (GET /api/network/bindings/:id/reports). A report and a chat that both name a
+     *  connection match only on it: a chat that took over an address never inherits a report another connection filed under it. A report
+     *  or chat with no connection (filed before connections were recorded) matches by address. The network keeps a report's tag while it's
+     *  open and for 30 days after it closes, so false means no report in the last 30 days, never "never reported". null when the roster
+     *  can't be read; reported is null for every chat when the reports can't be, and for an unmatched chat when the read was bounded. */
     async chats() {
       const t = await team();
       if (t.why) return null;
@@ -444,9 +447,10 @@ export default function createCoreNetwork(cfg, deps = {}) {
       if (!list.length) return [];
       const r = await Promise.resolve(get(`/api/network/bindings/${encodeURIComponent(t.bindingId)}/reports`)).catch(() => null);
       const known = r?.status === 200 && r.body?.offered === true && Array.isArray(r.body.reporters) ? r.body.reporters : null;
-      const byConn = new Set((known ?? []).map((x) => x?.connection).filter(Boolean)), byAddr = new Set((known ?? []).map((x) => x?.address).filter(Boolean));
+      const filed = (/** @type {any} */ a) => { const conn = t.connections?.get(a.id) || null;
+        return (known ?? []).some((x) => (x?.connection && conn ? x.connection === conn : !!x?.address && x.address === a.address)); };
       return list.map((a) => ({ address: a.address, name: a.name, app: a.app, chatUrl: a.chatUrl ?? null,
-        reported: known ? (byConn.has(t.connections?.get(a.id)) || byAddr.has(a.address)) || (r.body.complete === false ? null : false) : null }));
+        reported: known ? filed(a) || (r.body.complete === false ? null : false) : null }));
     },
     async requests(agentId) {
       // The rows are Core's own, on this machine: when the hub can't be read they still show, from the last good roster of this network,

@@ -91,7 +91,8 @@ export interface HubSession {
    *  (empty when none is written), who wrote it, when it last changed, and the hub's own note on what it covers. */
   policy?(): Promise<HubPolicy>;
   /** Who has filed a report on this network: the senders of items tagged "report", open or closed, across the team (rig_queue_list,
-   *  which any member may read), up to `limit` items, newest first. Each by address and, when the hub gives it, connection. */
+   *  which any member may read), up to `limit` items, newest first. Each by address and, when the hub gives it, connection. The hub's
+   *  rig_report tool writes these (a joined chat's report, from its own address and connection); the hub keeps a closed item's tags 30 days. */
   reports?(limit: number): Promise<Array<{ address: string; connection: string | null }>>;
   end(): Promise<void>;
 }

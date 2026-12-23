@@ -40,21 +40,21 @@ test("the chats part: those that reported counted after the sessions; one that h
   const h = toHtml(fromTpl(DONE, [chat("a@chats@claude", true), chat("b@chats@chatgpt", true, { app: "chatgpt" }), chat("c@chats@claude", true),
     chat("trip@chats@claude", false, { name: "Trip planner", chatUrl: "https://claude.ai/chat/t" }), chat("bad@chats@claude", false, { chatUrl: "javascript:x" }), chat("x@chats@grok", null)]));
   assert.match(h, /data-first-pass[^>]*>From this computer: 48 Claude Code and 12 Codex sessions · 3 chats joined and reporting</);
-  assert.match(h, /data-chat="trip@chats@claude">Trip planner joined but hasn't reported yet\. <button[^>]*data-copy="Report what you've been working on\."[^>]*data-ask-report>Ask it to report<\/button> <a class="or-link" href="https:\/\/claude\.ai\/chat\/t"/);
+  assert.match(h, /data-chat="trip@chats@claude">No report from Trip planner in the last 30 days\. <button[^>]*data-copy="Report what you've been working on\."[^>]*data-ask-report>Ask it to report<\/button> <a class="or-link" href="https:\/\/claude\.ai\/chat\/t"/);
   assert.doesNotMatch(h, /x@chats@grok/, "a chat whose report couldn't be read is neither counted nor asked");
   // No chat reported yet: the sessions alone, and the asks.
   const none = toHtml(fromTpl(DONE, [chat("trip@chats@claude", false)]));
-  assert.match(none, />From this computer: 48 Claude Code and 12 Codex sessions</); assert.match(none, />trip joined but hasn/);
+  assert.match(none, />From this computer: 48 Claude Code and 12 Codex sessions</); assert.match(none, />No report from trip in the last 30 days\./);
   assert.equal(toHtml(fromTpl({ ...DONE, reading: true }, [chat("a@chats@claude", true)])), "", "not while the first pass reads");
   assert.equal(LWORDS.chatsReporting(1), "1 chat joined and reporting");
 });
 
 test("a chat link that isn't https (or claude:) is never drawn as a link", () => {
   const h = toHtml(fromTpl(DONE, [chat("bad@chats@claude", false, { chatUrl: "javascript:alert(1)" })]));
-  assert.doesNotMatch(h, /javascript:/); assert.match(h, />bad joined but hasn't reported yet\. <button/);
+  assert.doesNotMatch(h, /javascript:/); assert.match(h, />No report from bad in the last 30 days\. <button/);
 });
 
-import { libraryHome } from "../web/places/work/library.mjs";
+import { libraryHome, freshChats } from "../web/places/work/library.mjs";
 test("a chats answer that lands after the person opened another page draws nothing; on the same page it redraws once", async () => {
   const plan = { ok: true, library: { status: DONE }, missions: [{ id: "trip", title: "Trip" }] };
   const run = async (abortFirst, project) => {
@@ -67,4 +67,27 @@ test("a chats answer that lands after the person opened another page draws nothi
   };
   assert.equal(await run(true, "lib-a"), 1, "aborted: only the first draw");
   assert.equal(await run(false, "lib-b"), 2, "still shown: the first draw and one with the chats");
+});
+
+// A chats read is shown for a minute. Past that, or after a failed refresh, the line says nothing of chats (unknown) instead of an old
+// answer as if current; a later good read draws it again.
+test("the chats line: a good read shows, an expired one doesn't, a failed refresh never brings the old one back, and recovery redraws", async (t) => {
+  assert.equal(freshChats({ at: 1000, chats: [] }, 1000 + 59_999)?.length, 0); assert.equal(freshChats({ at: 1000, chats: [] }, 1000 + 60_000), null);
+  assert.equal(freshChats({ at: 0, chats: [chat("a@chats@claude", true)] }, 5), null, "a read with no time is never fresh");
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+  const plan = { ok: true, library: { status: DONE }, missions: [{ id: "trip", title: "Trip" }] };
+  const quiet = [chat("trip@chats@claude", false, { name: "Trip planner" })];
+  const open = () => { let answer; const draws = [], ctx = { href: () => "/x", api: () => new Promise((r) => { answer = r; }) };
+    libraryHome({}, { project: "lib-n2" }, { items: [] }, plan, ctx, (_el, tpl) => draws.push(toHtml(tpl)), new AbortController().signal);
+    return { draws, answer: async (a) => { answer(a); await new Promise((r) => setImmediate(r)); } }; };
+  const said = (h) => /data-chat="trip@chats@claude"/.test(h);
+  // Success: the first draw knows nothing yet; the answer redraws with the chat.
+  let v = open(); assert.equal(said(v.draws[0]), false); await v.answer({ ok: true, chats: quiet }); assert.equal(said(v.draws.at(-1)), true, "a good read shows");
+  // Expiry: a minute on, the page draws without it while a fresh read is asked for.
+  t.mock.timers.tick(60_001); v = open(); assert.equal(said(v.draws[0]), false, "an expired read is not shown as current");
+  // Failure: no redraw, and the next visit still has nothing old to show.
+  await v.answer({ ok: false }); assert.equal(v.draws.length, 1, "a failed read draws nothing");
+  v = open(); assert.equal(said(v.draws[0]), false, "a failed refresh never brings the old answer back");
+  // Recovery: the next good read draws the line again.
+  await v.answer({ ok: true, chats: quiet }); assert.equal(said(v.draws.at(-1)), true, "recovered");
 });

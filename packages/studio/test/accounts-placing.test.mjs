@@ -32,7 +32,8 @@ test("placingOf: only the latest Claude attempt, verified, with a failed or unfi
 test("the card: the placing state comes before 'Not signed in yet.' and the saved-copies line, with Try again (Use) or Finish", () => {
   assert.equal(W.claude.placingFailed("maya@example.invalid"), "Signed in as maya@example.invalid, but your agents couldn't switch to it yet.");
   assert.equal(W.claude.placingFailed(""), "Signed in, but your agents couldn't switch to it yet.");
-  assert.equal(W.claude.placingUnfinished("maya@example.invalid"), "Still switching your agents to maya@example.invalid.");
+  assert.equal(W.claude.placingUnfinished("maya@example.invalid"), "Switching your agents to maya@example.invalid stopped before it finished. Finish completes it.");
+  assert.doesNotMatch(W.claude.placingUnfinished("maya@example.invalid"), /^Still|switching your agents to [^ ]+\.$/, "a half-done switch is never said as one under way");
   for (const w of [W.claude.placingFailed("x"), W.claude.placingUnfinished("x")]) assert.doesNotMatch(w, /any more|\/logout/i);
   const branch = page.indexOf('} else if (cur.signedIn === false && placingOf(s, "claude")) {'), plain = page.indexOf("} else if (cur.signedIn === false) {");
   assert.ok(branch > 0 && branch < plain, "checked before the plain signed-out state, whose body has 'Not signed in yet.' and savedRows");

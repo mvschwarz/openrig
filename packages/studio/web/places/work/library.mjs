@@ -22,7 +22,8 @@ export const LWORDS = Object.freeze({
   },
   // The network's chats that joined and filed a report; one that joined and hasn't gets the words to ask it (copied, never sent).
   chatsReporting: (/** @type {number} */ n) => `${n} chat${n === 1 ? "" : "s"} joined and reporting`,
-  notReported: (/** @type {string} */ name) => `${name} joined but hasn't reported yet.`,
+  // The network keeps a report's tag for 30 days after it closes (open ones always), so an absence says only that much.
+  notReported: (/** @type {string} */ name) => `No report from ${name} in the last 30 days.`,
   askReport: "Ask it to report", reportWords: "Report what you've been working on.", openChat: "Open the chat ↗",
   copied: "Copied. Paste it into that chat.",
   none: "No missions yet. New ones appear here as your Operator files them.",
@@ -83,7 +84,7 @@ export function fromWords(status) {
   return LWORDS.fromComputer(Number(status.apps.claude) || 0, Number(status.apps.codex) || 0);
 }
 /** The library home's line once the first pass is done: what it read from this computer, then the network's chats that joined and
- *  reported (Core's chats read; nothing said of chats when it couldn't be read). Each chat that joined and hasn't reported, with
+ *  reported (Core's chats read; nothing said of chats when it couldn't be read). Each chat with no report in the last 30 days, with
  *  Ask it to report (the words, copied to paste in that chat) and its chat link when the network keeps one.
  *  @param {any} status @param {any[] | null} [chats] */
 export function fromTpl(status, chats = null) {
@@ -279,9 +280,12 @@ export function followLibrary(url, plan, ctx, signal, { win = globalThis, busy =
   schedule();
 }
 
-/** The network's chats per library (project id): the last good read and when, or a read in flight. A good read is kept a minute, so a
- *  chat that reports later shows on the next visit; a failed read isn't kept, so the next draw asks again. */
+/** The network's chats per library (project id): the last good read and when, or a read in flight. A good read is shown for a minute, so
+ *  a chat that reports later shows on the next visit. Past that, or after a failed read, nothing is said of chats (unknown, never an old
+ *  answer as current) until a fresh read lands and redraws the line. */
 const CHATS = new Map(), CHATS_TTL = 60_000;
+/** The chats to show for a library, or null: only a good read under a minute old. @param {any} h @param {number} [now] */
+export const freshChats = (h, now = Date.now()) => (Array.isArray(h?.chats) && h.at > 0 && now - h.at < CHATS_TTL ? h.chats : null);
 /** The library itself (Work's project page for it): the progress line, then each project with its counts; before any, the first look.
  *  The chats line's read comes after the page is drawn (the hub's answer never holds Work up), and redraws it only while this view is
  *  still the one shown (its signal), never over a page the person opened since.
@@ -293,11 +297,11 @@ export function libraryHome(el, r, d, plan, ctx, draw, signal = null) {
   const card = (/** @type {any} */ m) => html`<a class="rel" href=${ctx.href({ work: { mission: m.id, project: r.project } })}><b>${plainTitle(m.title) || m.id}</b>${
     m.intent ? html`<span class="sub">${m.intent}</span>` : nothing}<span class="sub">${countsWords(m.slices) || LWORDS.empty}</span></a>`;
   const key = String(r?.project ?? ""), held = CHATS.get(key);
-  if (status?.reading === false && typeof ctx?.api === "function" && !held?.pending && !(held?.chats && Date.now() - held.at < CHATS_TTL)) {
-    CHATS.set(key, { ...(held ?? { at: 0, chats: null }), pending: true });
+  if (status?.reading === false && typeof ctx?.api === "function" && !held?.pending && !freshChats(held)) {
+    CHATS.set(key, { at: 0, chats: null, pending: true });
     Promise.resolve(ctx.api("/api/places/work/chats")).catch(() => null).then((c) => {
       const ok = !!c?.ok && Array.isArray(c.chats);
-      CHATS.set(key, ok ? { at: Date.now(), chats: c.chats } : { at: 0, chats: held?.chats ?? null });
+      CHATS.set(key, ok ? { at: Date.now(), chats: c.chats } : { at: 0, chats: null });
       if (ok && !signal?.aborted) libraryHome(el, r, d, plan, ctx, draw, signal);
     });
   }
@@ -307,7 +311,7 @@ export function libraryHome(el, r, d, plan, ctx, draw, signal = null) {
   }
   // The library's own page carries no kind label, only its name; before any project exists its title is "Missions".
   draw(el, html`<div class="v2-page wk-page lib-page"><div class="v2-headtext"><h1 class="v2-title">${ms.length ? plan.title || r.project : LWORDS.home}</h1></div>${teachMissions(TEACH_LIBRARY)}${
-    ms.length ? html`${progressTpl(status)}${fromTpl(status, CHATS.get(key)?.chats ?? null)}${chatsTpl(plan.library, true)}<div class="relcards">${ms.map(card)}</div>` : firstLookTpl(status)}${workTpl(d?.items, ctx)}</div>`);
+    ms.length ? html`${progressTpl(status)}${fromTpl(status, freshChats(CHATS.get(key)))}${chatsTpl(plan.library, true)}<div class="relcards">${ms.map(card)}</div>` : firstLookTpl(status)}${workTpl(d?.items, ctx)}</div>`);
 }
 
 /** A project (a library mission): its threads, each with its rows. @param {any} el @param {any} r @param {any} d @param {any} plan @param {any} ctx @param {(el: any, t: any) => void} draw */
