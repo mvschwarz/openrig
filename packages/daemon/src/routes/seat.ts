@@ -305,7 +305,8 @@ seatRoutes.get("/codex-tool-hooks/:seatRef", async (c) => {
   const observeCodex = async (): Promise<RunningCodexEvidence | undefined> => {
     const row = tmux && target ? (await observeCodexPaneProcess({ target, tmux, requireArgv: true }))?.process : undefined;
     const startedAt = lstartToMinTs(row?.startedAt), argv = row && codexProcessArgv(row), home = row && (await readHomes?.([row.pid]))?.get(row.pid);
-    const activity = (c.get("agentActivityStore" as never) as import("../domain/agent-activity-store.js").AgentActivityStore | undefined)?.getLatestForNode({ nodeId: node.id, sessionName: status.current_occupant });
+    const activity = (c.get("agentActivityStore" as never) as import("../domain/agent-activity-store.js").AgentActivityStore | undefined)
+      ?.latestRecorded({ nodeId: node.id, sessionName: status.current_occupant }, (record) => codexHookRanAt(record) !== undefined);
     return startedAt !== undefined && argv && home ? { startedAt, argv, home, hookRanAt: codexHookRanAt(activity) } : undefined;
   };
   return c.json({ hooks: await readCodexToolHookStatus({

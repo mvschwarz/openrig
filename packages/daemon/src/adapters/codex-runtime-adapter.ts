@@ -1105,6 +1105,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     if (mode === "resume") return [];
     const configPath = this.resolveCodexConfigPath(home);
     const warnings = declaration.problems.map((problem) => `Codex tool hooks not written: ${problem}`);
+    let outcome = "left untouched";
     try {
       const recordPath = codexToolHookRecordPath(configPath);
       const saved = readOwnedCodexRecord(recordPath);
@@ -1133,7 +1134,16 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
         const before = record.hooks.filter((hook) => !plan.record.hooks.some((kept) => isDeepStrictEqual([kept.event, kept.group], [hook.event, hook.group])));
         writeOwnedCodexRecord(recordPath, `${JSON.stringify({ ...plan.record, hooks: [...plan.record.hooks, ...before] }, null, 2)}\n`);
         try { this.writeCodexConfig(configPath, config); }
-        catch (err) { writeOwnedCodexRecord(recordPath, saved); throw err; }
+        catch (err) {
+          // A write that fails partway can leave the file cut short: put its text back before the record.
+          if (this.configText(configPath) !== existing) {
+            outcome = "it may be incomplete, so check it before the next Codex launch";
+            this.writeCodexConfig(configPath, existing);
+            outcome = "its previous text was put back";
+          }
+          writeOwnedCodexRecord(recordPath, saved);
+          throw err;
+        }
       }
       if (recorded) writeOwnedCodexRecord(recordPath, next);
       if (config !== existing) {
@@ -1141,7 +1151,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
           plan.events.some(({ groups }) => groups.some((entry) => entry.off)) ? " A new one that may replace a hook a person turned off starts turned off." : ""}`);
       }
     } catch (err) {
-      warnings.push(`Codex tool hooks not written to ${configPath}: ${(err as Error).message}; left untouched`);
+      warnings.push(`Codex tool hooks not written to ${configPath}: ${(err as Error).message}; ${outcome}`);
     }
     return warnings;
   }

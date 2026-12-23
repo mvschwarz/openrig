@@ -326,6 +326,35 @@ describe("a declaration that can't be written", () => {
     expect(f.read().hooks!.PreToolUse).toEqual([{ hooks: [{ type: "command", command: "theirs" }] }]);
   });
 
+  it("changes nothing when its record would be too large to read back, so a later launch can still remove it", async () => {
+    const f = fixture(), long = `guard.sh ${"x".repeat(33000)}`;
+    await f.launch("seat", file({ PreToolUse: [guard(long)] }));
+    const before = fs.readFileSync(f.config, "utf8");
+    // While config.toml changes, the record names the old hook and the new one: together they pass the limit.
+    expect((await f.launch("seat", file({ PreToolUse: [guard(long, { timeout: 20 })] }))).join("\n")).toMatch(/too large to read back; left untouched/);
+    expect(fs.readFileSync(f.config, "utf8")).toBe(before);
+    await f.launch("seat");
+    expect(f.read().hooks!.PreToolUse).toBeUndefined();
+  });
+
+  it.each([
+    ["puts the old text back", 1, /ENOSPC; its previous text was put back/],
+    ["says the file may be incomplete when it can't put the old text back", 2, /ENOSPC; it may be incomplete/],
+  ])("%s when the write to config.toml fails partway", async (_, failures, warning) => {
+    const f = fixture();
+    await f.launch("seat", file({ PreToolUse: [guard()] }));
+    const before = fs.readFileSync(f.config, "utf8"), ops = (f.adapter as any).fs, write = ops.writeFile;
+    let left = failures;
+    ops.writeFile = (target: string, content: string) => {
+      if (target !== f.config || left === 0) return write(target, content);
+      left -= 1;
+      write(target, content.slice(0, 20));
+      throw new Error("ENOSPC");
+    };
+    expect((await f.launch("seat", file({ PreToolUse: [guard("new.sh")] }))).join("\n")).toMatch(warning);
+    expect(fs.readFileSync(f.config, "utf8")).toBe(failures === 1 ? before : before.slice(0, 20));
+  });
+
   it("changes nothing when OpenRig's own record can't be read", async () => {
     const f = fixture();
     await f.launch("seat", file({ PreToolUse: [guard()] }));

@@ -79,13 +79,16 @@ function pluginContentHash(root: string, strict: boolean, shipped: boolean, leav
   return `sha256:${hash.digest("hex")}`;
 }
 
+/** The largest record read back. */
+const OWNED_RECORD_MAX_BYTES = 65536;
+
 export function readOwnedCodexRecord(file: string): string | undefined {
   let fd: number;
   try { fd = fs.openSync(file, readFlags); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
   try {
     const info = fs.fstatSync(fd);
-    if (!info.isFile() || info.size > 65536 || (process.platform !== "win32" && (info.mode & 0o022) !== 0)
+    if (!info.isFile() || info.size > OWNED_RECORD_MAX_BYTES || (process.platform !== "win32" && (info.mode & 0o022) !== 0)
       || (process.getuid && info.uid !== process.getuid())) throw new Error("unreadable OpenRig record");
     return fs.readFileSync(fd, "utf8");
   } finally { fs.closeSync(fd); }
@@ -189,6 +192,7 @@ export function planOwnedCodexContentApproval(input: {
 export function writeOwnedCodexRecord(file: string, content: string | undefined): void {
   if (readOwnedCodexRecord(file) === content) return;
   if (content === undefined) { fs.unlinkSync(file); return; }
+  if (Buffer.byteLength(content) > OWNED_RECORD_MAX_BYTES) throw new Error("OpenRig's record would be too large to read back");
   const temporary = `${file}.${randomUUID()}.tmp`;
   try { fs.writeFileSync(temporary, content, { flag: "wx", mode: 0o600 }); fs.renameSync(temporary, file); }
   finally { try { fs.unlinkSync(temporary); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; } }
