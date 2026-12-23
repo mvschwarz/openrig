@@ -60,7 +60,7 @@ not fill in; if so, follow the form.
    registry, or with an invalid one, it is refused.
    A message from anyone else goes to no agent. Its sender gets one short reply in the message's
    thread saying so, and how to be let in (`rig gateway human add`, or `rig gateway channel add`
-   for the channel), at most once an hour per person. A message recovery finds later gets none.
+   for the channel), about once an hour per person. A message recovery finds later gets none.
 10. Run `rig slack setup --channel <channel-id> --secrets-env-file <path>`, then
     `rig slack verify`, then `rig slack enable`.
 11. Enabling treats the asks already open as seen, so none of them post. To see them in Slack, run
