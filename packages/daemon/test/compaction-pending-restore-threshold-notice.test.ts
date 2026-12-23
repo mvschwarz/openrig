@@ -131,6 +131,7 @@ describe("pending restore step over threshold (#5231)", () => {
 
     return {
       policy,
+      settings,
       sent,
       signals,
       transport,
@@ -807,6 +808,7 @@ describe("pending restore step over threshold (#5231)", () => {
       },
     }));
     await flushNotices();
+    expect(postSendChecks).toBe(2);
     expect(seen).toHaveLength(1);
     expect(seen[0]!.pendingOverThreshold).toBeUndefined();
 
@@ -867,6 +869,365 @@ describe("pending restore step over threshold (#5231)", () => {
       stage: "restore_prompt",
       pendingMs: 20 * 60_000,
       usedPercentage: 60,
+      thresholdPercent: 40,
+    });
+  });
+
+  it("discards a failed threshold notice when a newer reading arrives while the callback is in flight", async () => {
+    let rejectInFlight!: (error: Error) => void;
+    let inFlightStarted!: () => void;
+    const started = new Promise<void>(resolve => { inFlightStarted = resolve; });
+    const reported: RestoreDeliveryFailure[] = [];
+    let attemptCount = 0;
+    const h = makeHarness({
+      thresholdPercent: 40,
+      onRestoreDeliveryFailure: async (failure) => {
+        attemptCount++;
+        if (attemptCount === 1) {
+          inFlightStarted();
+          await new Promise<void>((_resolve, reject) => { rejectInFlight = reject; });
+        }
+        reported.push(failure);
+      },
+    });
+    const enforcer = h.makeEnforcer("daemon-1");
+    await enforcer.maybeAutoCompact(h.sample(50));
+    await enforcer.maybeAutoCompact(h.sample(50));
+
+    // Busy poll reaches threshold and starts the async notice callback.
+    h.setBusy(true);
+    clock += 10 * 60_000;
+    await enforcer.maybeAutoCompact(h.sample(55));
+    await started;
+
+    // A newer same-conversation below-threshold reading arrives before the callback settles.
+    clock += 60_000;
+    await enforcer.maybeAutoCompact(h.sample(25));
+
+    // Now the earlier in-flight 55% callback rejects.
+    rejectInFlight(new RangeError("transient failure"));
+    await flushNotices();
+    expect(reported).toHaveLength(0);
+
+    // An unsampled follow-up poll must not dispatch the superseded 55% reading.
+    clock += 60_000;
+    await enforcer.drainPendingPostCompactStage({ sessionName: SEAT, runtime: "claude-code", sessionId: SESSION_ID });
+    await flushNotices();
+    expect(reported).toHaveLength(0);
+    expect(attemptCount).toBe(1);
+  });
+
+  it("drops a retained threshold retry when threshold_percent changes before an unsampled poll", async () => {
+    let failFirst = true;
+    const reported: RestoreDeliveryFailure[] = [];
+    const h = makeHarness({
+      thresholdPercent: 40,
+      onRestoreDeliveryFailure: async (failure) => {
+        if (failFirst) {
+          failFirst = false;
+          throw new RangeError("transient failure");
+        }
+        reported.push(failure);
+      },
+    });
+    const enforcer = h.makeEnforcer("daemon-1");
+    await enforcer.maybeAutoCompact(h.sample(50));
+    await enforcer.maybeAutoCompact(h.sample(50));
+
+    // Fail once at 55% against threshold 40% so a retry is retained.
+    h.setBusy(true);
+    clock += 10 * 60_000;
+    await enforcer.maybeAutoCompact(h.sample(55));
+    await flushNotices();
+    expect(reported).toHaveLength(0);
+
+    // Change the policy threshold before the next unsampled poll.
+    h.policy.thresholdPercent = 65;
+    clock += 60_000;
+    await enforcer.drainPendingPostCompactStage({ sessionName: SEAT, runtime: "claude-code", sessionId: SESSION_ID });
+    await flushNotices();
+    expect(reported).toHaveLength(0);
+
+    // A fresh sample meeting the new threshold reports using the current threshold.
+    clock += 60_000;
+    await enforcer.maybeAutoCompact(h.sample(70));
+    await flushNotices();
+    expect(reported).toHaveLength(1);
+    expect(reported[0]!.pendingOverThreshold).toMatchObject({
+      stage: "turn_boundary",
+      usedPercentage: 70,
+      thresholdPercent: 65,
+    });
+  });
+
+  it("drops a retained retry when threshold_percent lowers so an unsampled poll does not report the stale threshold", async () => {
+    let failFirst = true;
+    const reported: RestoreDeliveryFailure[] = [];
+    const h = makeHarness({
+      thresholdPercent: 50,
+      onRestoreDeliveryFailure: async (failure) => {
+        if (failFirst) {
+          failFirst = false;
+          throw new RangeError("transient failure");
+        }
+        reported.push(failure);
+      },
+    });
+    const enforcer = h.makeEnforcer("daemon-1");
+    await enforcer.maybeAutoCompact(h.sample(60));
+    await enforcer.maybeAutoCompact(h.sample(60));
+
+    h.setBusy(true);
+    clock += 10 * 60_000;
+    await enforcer.maybeAutoCompact(h.sample(55));
+    await flushNotices();
+    expect(reported).toHaveLength(0);
+
+    // Lower threshold_percent: the retained retry carries the old 50% threshold and must be dropped.
+    h.policy.thresholdPercent = 35;
+    clock += 60_000;
+    await enforcer.drainPendingPostCompactStage({ sessionName: SEAT, runtime: "claude-code", sessionId: SESSION_ID });
+    await flushNotices();
+    expect(reported).toHaveLength(0);
+  });
+
+  it("discards an in-flight retry when a newer poll enters before rejection even if that poll's restore send throws", async () => {
+    let rejectInFlight!: (error: Error) => void;
+    let inFlightStarted!: () => void;
+    const started = new Promise<void>(resolve => { inFlightStarted = resolve; });
+    const reported: RestoreDeliveryFailure[] = [];
+    let attemptCount = 0;
+    const h = makeHarness({
+      thresholdPercent: 40,
+      onRestoreDeliveryFailure: async (failure) => {
+        attemptCount++;
+        if (attemptCount === 1) {
+          inFlightStarted();
+          await new Promise<void>((_resolve, reject) => { rejectInFlight = reject; });
+        }
+        reported.push(failure);
+      },
+    });
+    const enforcer = h.makeEnforcer("daemon-1");
+    await enforcer.maybeAutoCompact(h.sample(50));
+    await enforcer.maybeAutoCompact(h.sample(50));
+
+    h.setBusy(true);
+    clock += 10 * 60_000;
+    await enforcer.maybeAutoCompact(h.sample(55));
+    await started;
+
+    // A newer below-threshold poll enters and pauses in send() while the 55% callback rejects, then throws.
+    let failSecondSend!: (err: Error) => void;
+    let secondSendEntered!: () => void;
+    const secondEntered = new Promise<void>(resolve => { secondSendEntered = resolve; });
+    h.setSendOverride(() => {
+      secondSendEntered();
+      return new Promise((_resolve, reject) => { failSecondSend = reject; });
+    });
+    clock += 60_000;
+    const secondPoll = enforcer.maybeAutoCompact(h.sample(25));
+    await secondEntered;
+    rejectInFlight(new RangeError("transient failure"));
+    await flushNotices();
+    failSecondSend(new Error("transport glitch"));
+    await expect(secondPoll).rejects.toThrow("transport glitch");
+
+    h.setSendOverride(null);
+    clock += 60_000;
+    await enforcer.drainPendingPostCompactStage({ sessionName: SEAT, runtime: "claude-code", sessionId: SESSION_ID });
+    await flushNotices();
+    expect(reported).toHaveLength(0);
+    expect(attemptCount).toBe(1);
+  });
+
+  it("skips dispatching a selected threshold notice if threshold_percent changes before the microtask runs", async () => {
+    const reported: RestoreDeliveryFailure[] = [];
+    const h = makeHarness({
+      thresholdPercent: 40,
+      onRestoreDeliveryFailure: async (failure) => { reported.push(failure); },
+    });
+    const enforcer = h.makeEnforcer("daemon-1");
+    await enforcer.maybeAutoCompact(h.sample(50));
+    await enforcer.maybeAutoCompact(h.sample(50));
+
+    let sendReturned = false;
+    let postSendPolicyReads = 0;
+    const origResolve = h.settings.resolveClaudeCompactionPolicy.bind(h.settings);
+    vi.spyOn(h.settings, "resolveClaudeCompactionPolicy").mockImplementation(() => {
+      const current = origResolve();
+      if (sendReturned) {
+        postSendPolicyReads++;
+        if (postSendPolicyReads === 2) {
+          // Read #1 is drainPendingStage's isCurrent(); read #2 is pendingThresholdNotice() selection.
+          // Flip threshold after selection reads 40% so read #3 (the dispatch microtask) observes 65%.
+          const snapshot = { ...current };
+          h.policy.thresholdPercent = 65;
+          return snapshot;
+        }
+      }
+      return current;
+    });
+    h.setSendOverride(async () => {
+      sendReturned = true;
+      return {
+        ok: false,
+        sessionName: SEAT,
+        sent: false,
+        reason: "wait_for_idle_timeout",
+        activity: { state: "running", reason: "pane_active", evidenceSource: "pane_heuristic", sampledAt: new Date(clock).toISOString() },
+      };
+    });
+    clock += 10 * 60_000;
+    await enforcer.maybeAutoCompact(h.sample(55));
+    await flushNotices();
+    expect(postSendPolicyReads).toBe(3);
+    expect(reported).toHaveLength(0);
+  });
+
+  it("drops a retained automatic threshold retry if compaction is disabled and later re-enabled", async () => {
+    let failFirst = true;
+    const reported: RestoreDeliveryFailure[] = [];
+    const h = makeHarness({
+      thresholdPercent: 40,
+      onRestoreDeliveryFailure: async (failure) => {
+        if (failFirst) {
+          failFirst = false;
+          throw new RangeError("transient failure");
+        }
+        reported.push(failure);
+      },
+    });
+    const enforcer = h.makeEnforcer("daemon-1");
+    await enforcer.maybeAutoCompact(h.sample(50));
+    await enforcer.maybeAutoCompact(h.sample(50));
+
+    h.setBusy(true);
+    clock += 10 * 60_000;
+    await enforcer.maybeAutoCompact(h.sample(55));
+    await flushNotices();
+    expect(reported).toHaveLength(0);
+
+    // Disable automatic compaction during a poll, then re-enable before an unsampled busy poll.
+    h.policy.enabled = false;
+    clock += 60_000;
+    await enforcer.maybeAutoCompact(h.sample(55, { sampledAt: new Date(clock - 60_000).toISOString() }));
+    h.policy.enabled = true;
+    clock += 60_000;
+    await enforcer.drainPendingPostCompactStage({ sessionName: SEAT, runtime: "claude-code", sessionId: SESSION_ID });
+    await flushNotices();
+    expect(reported).toHaveLength(0);
+  });
+
+  it("drops a retained automatic threshold retry if compaction is disabled mid-send on an unsampled poll", async () => {
+    let failFirst = true;
+    const reported: RestoreDeliveryFailure[] = [];
+    const h = makeHarness({
+      thresholdPercent: 40,
+      onRestoreDeliveryFailure: async (failure) => {
+        if (failFirst) {
+          failFirst = false;
+          throw new RangeError("transient failure");
+        }
+        reported.push(failure);
+      },
+    });
+    const enforcer = h.makeEnforcer("daemon-1");
+    await enforcer.maybeAutoCompact(h.sample(50));
+    await enforcer.maybeAutoCompact(h.sample(50));
+
+    h.setBusy(true);
+    clock += 10 * 60_000;
+    await enforcer.maybeAutoCompact(h.sample(55));
+    await flushNotices();
+    expect(reported).toHaveLength(0);
+
+    // Poll starts enabled, then compaction is disabled while send() is awaiting.
+    h.setSendOverride(async () => {
+      h.policy.enabled = false;
+      return {
+        ok: false,
+        sessionName: SEAT,
+        sent: false,
+        reason: "wait_for_idle_timeout",
+        activity: { state: "running", reason: "pane_active", evidenceSource: "pane_heuristic", sampledAt: new Date(clock).toISOString() },
+      };
+    });
+    clock += 60_000;
+    await enforcer.drainPendingPostCompactStage({ sessionName: SEAT, runtime: "claude-code", sessionId: SESSION_ID });
+    await flushNotices();
+    expect(reported).toHaveLength(0);
+
+    // Re-enabling must not resurrect the dropped retry on a later unsampled busy poll.
+    h.setSendOverride(null);
+    h.policy.enabled = true;
+    clock += 60_000;
+    await enforcer.drainPendingPostCompactStage({ sessionName: SEAT, runtime: "claude-code", sessionId: SESSION_ID });
+    await flushNotices();
+    expect(reported).toHaveLength(0);
+  });
+
+  it("preserves a retained threshold retry when a later unsampled poll goes stale at dispatch", async () => {
+    let failFirst = true;
+    const reported: RestoreDeliveryFailure[] = [];
+    const h = makeHarness({
+      thresholdPercent: 40,
+      onRestoreDeliveryFailure: async (failure) => {
+        if (failFirst) {
+          failFirst = false;
+          throw new RangeError("transient failure");
+        }
+        reported.push(failure);
+      },
+    });
+    const enforcer = h.makeEnforcer("daemon-1");
+    await enforcer.maybeAutoCompact(h.sample(50));
+    await enforcer.maybeAutoCompact(h.sample(50));
+
+    // Poll 1: 55% notice fails transiently and is retained for retry.
+    h.setBusy(true);
+    clock += 10 * 60_000;
+    await enforcer.maybeAutoCompact(h.sample(55));
+    await flushNotices();
+    expect(reported).toHaveLength(0);
+
+    // Poll 2: unsampled poll selects the retry, but its observation goes stale at dispatch.
+    let sendReturned = false;
+    let postSendChecks = 0;
+    h.setSendOverride(async () => {
+      sendReturned = true;
+      return {
+        ok: false,
+        sessionName: SEAT,
+        sent: false,
+        reason: "wait_for_idle_timeout",
+        activity: { state: "running", reason: "pane_active", evidenceSource: "pane_heuristic", sampledAt: new Date(clock).toISOString() },
+      };
+    });
+    clock += 60_000;
+    await enforcer.drainPendingPostCompactStage({
+      sessionName: SEAT,
+      runtime: "claude-code",
+      sessionId: SESSION_ID,
+      isObservationCurrent: () => {
+        if (!sendReturned) return true;
+        postSendChecks++;
+        return postSendChecks === 1;
+      },
+    });
+    await flushNotices();
+    expect(postSendChecks).toBe(2);
+    expect(reported).toHaveLength(0);
+
+    // Poll 3: a subsequent current unsampled poll must still deliver the preserved 55% retry.
+    h.setSendOverride(null);
+    clock += 60_000;
+    await enforcer.drainPendingPostCompactStage({ sessionName: SEAT, runtime: "claude-code", sessionId: SESSION_ID });
+    await flushNotices();
+    expect(reported).toHaveLength(1);
+    expect(reported[0]!.pendingOverThreshold).toMatchObject({
+      stage: "turn_boundary",
+      usedPercentage: 55,
       thresholdPercent: 40,
     });
   });
