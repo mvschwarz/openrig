@@ -633,10 +633,12 @@ function answerFile(deps: NetworkConnectorDeps, end: QueueItem, where: string): 
   if (!ref) return null;
   const name = path.basename(ref) || ref;
   if (!path.isAbsolute(ref)) return { name, skipped: "it isn't an absolute path to a file on this machine", reader: null };
+  // The requester's line is one line, so the name is said on one: a file's name can hold a line break.
+  const said = oneLine(name);
   if (!ANSWER_FILE_EXT.has(path.extname(ref).toLowerCase())) {
-    return { name, skipped: "only a PNG, JPEG, GIF or WebP image can go with an answer", reader: `${name} isn't a PNG, JPEG, GIF or WebP image, so the answer went without it.` };
+    return { name, skipped: "only a PNG, JPEG, GIF or WebP image can go with an answer", reader: `${said} isn't a PNG, JPEG, GIF or WebP image, so the answer went without it.` };
   }
-  const unreadable = `The file ${name} couldn't be read on ${where}, so the answer went without it.`;
+  const unreadable = `The file ${said} couldn't be read on ${where}, so the answer went without it.`;
   const shared = deps.filesAllowlist?.() ?? [];
   const written = end.closeEvidenceRefRoots;
   const read = defaultReadLocalImage(ref, { roots: Array.isArray(written) ? shared.filter((root) => written.includes(root.name)) : shared }, ANSWER_FILE_MAX_BYTES);
@@ -647,8 +649,8 @@ function answerFile(deps: NetworkConnectorDeps, end: QueueItem, where: string): 
     // hears the size in MB, rounded up so it never reads as within the cap.
     const size = /^(\d+) bytes is over /.exec(read.skipped)?.[1];
     return { name, skipped: outside ? "it isn't inside one of this OpenRig's shared roots (rig config get files.allowlist lists them)" : read.skipped,
-      reader: outside ? `The file ${name} isn't in a folder ${where} shares, so the answer went without it.`
-        : size ? `${name} is ${(Math.ceil(Number(size) / 104857.6) / 10).toFixed(1)} MB; a file can travel with an answer up to 2 MB, so the answer went without it.`
+      reader: outside ? `The file ${said} isn't in a folder ${where} shares, so the answer went without it.`
+        : size ? `${said} is ${(Math.ceil(Number(size) / 104857.6) / 10).toFixed(1)} MB; a file can travel with an answer up to 2 MB, so the answer went without it.`
         : unreadable };
   }
   const bytes = Buffer.from(read.bytes);
@@ -674,15 +676,20 @@ function answerFileNote(file: AnswerFile, takesFiles: boolean | null, shown: Hub
  *  nothing to say: as with the seat's note, a hub that doesn't take files hears only of an image that could have gone. */
 function answerFileReaderLine(file: AnswerFile, takesFiles: boolean | null, where: string): string | null {
   if ("skipped" in file) return takesFiles === false ? null : file.reader;
-  if (takesFiles === false) return `This network's hub doesn't take files, so the answer went without ${file.name}.`;
-  return takesFiles === null ? `${where} couldn't tell whether this network's hub takes files, so the answer went without ${file.name}.` : null;
+  if (takesFiles === false) return `This network's hub doesn't take files, so the answer went without ${oneLine(file.name)}.`;
+  return takesFiles === null ? `${where} couldn't tell whether this network's hub takes files, so the answer went without ${oneLine(file.name)}.` : null;
 }
 
-/** Whether the hub item's resolution is the answer this OpenRig sent: its words, alone or followed by one line about its
- *  file. That line can differ between a close whose answer was lost and its retry (the hub's tool list read on one pass and
- *  not the other), and the close is still ours. */
-function sentResolution(shown: string | null | undefined, words: string): boolean {
-  if (shown === words) return true;
+/** A file's name on one line, for the requester's line about it. */
+function oneLine(name: string): string {
+  return name.replace(/\s+/g, " ");
+}
+
+/** Whether the hub item's resolution is the answer this OpenRig sent: exactly this pass's own, or its words alone or
+ *  followed by one line about its file. That line can differ between a close whose answer was lost and its retry (the hub's
+ *  tool list read on one pass and not the other), and the close is still ours. */
+function sentResolution(shown: string | null | undefined, words: string, sent: string): boolean {
+  if (shown === sent || shown === words) return true;
   return !!shown?.startsWith(`${words}\n\n`) && !shown.slice(words.length + 2).includes("\n");
 }
 
@@ -838,7 +845,7 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
       }
       // It counts as our result only when the hub item shows our state, closure reason and resolution. Otherwise the
       // local result stays here, and status shows the hub item as closed elsewhere.
-      if (shown.state !== state || !sentResolution(shown.resolution, words) || (shown.closureReason ?? null) !== closureReason) {
+      if (shown.state !== state || !sentResolution(shown.resolution, words, resolution) || (shown.closureReason ?? null) !== closureReason) {
         mark("settled_at", receipt, "closed_on_hub", `The hub item was closed elsewhere (${shown.state}${shown.closureReason ? `, ${shown.closureReason}` : ""}) before this result reached it. The result stays on ${local.qitemId}.`);
         deps.log?.(`network ${binding.id}: hub item ${receipt.hub_qitem_id} was closed elsewhere; its local result stays on ${local.qitemId}`);
         continue;
