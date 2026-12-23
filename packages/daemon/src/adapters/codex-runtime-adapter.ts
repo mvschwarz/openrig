@@ -1137,8 +1137,10 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
         catch (err) {
           // A write that fails partway can leave the file cut short: put its text back before the record. What isn't the
           // start of this write came from someone else in between, and stays; so does the record, as it may hold the new hooks.
+          // Compared as bytes: a write can stop inside a character, which then reads back as another one.
           const left = this.configText(configPath);
-          if (left !== null && left !== existing && !config.startsWith(left)) {
+          const bytes = left ? this.fs.readBytes?.(configPath) ?? Buffer.from(left) : Buffer.alloc(0);
+          if (left !== existing && !Buffer.from(config).subarray(0, bytes.length).equals(bytes)) {
             outcome = "something else changed it meanwhile, and that was kept";
             throw err;
           }

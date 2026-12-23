@@ -24,7 +24,7 @@ function fixture() {
   fs.writeFileSync(path.join(bin, "codex"), `#!${process.execPath}\nif(process.argv.includes('--help'))console.log('Usage: codex [OPTIONS]\\n  --no-daemon');else if(process.argv.includes('--version'))console.log('codex-cli 0.155.1');\n`, { mode: 0o700 });
   const adapter = new CodexRuntimeAdapter({
     tmux: { getPaneCommand: vi.fn(async () => "bash"), getSessionEnv: vi.fn(async () => undefined), sendShellCommand: vi.fn(async () => ({ ok: true })) } as any,
-    fsOps: { homedir: home, readFile: (p) => fs.readFileSync(p, "utf8"), writeFile: (p, c) => fs.writeFileSync(p, c), exists: fs.existsSync, mkdirp: (p) => { fs.mkdirSync(p, { recursive: true }); } },
+    fsOps: { homedir: home, readFile: (p) => fs.readFileSync(p, "utf8"), readBytes: (p) => fs.readFileSync(p), writeFile: (p, c) => fs.writeFileSync(p, c), exists: fs.existsSync, mkdirp: (p) => { fs.mkdirSync(p, { recursive: true }); } },
     codexHome, launchPath: `${bin}:${path.dirname(process.execPath)}:/usr/bin:/bin`, activityRelayPath: relay,
     resolveGitAddDirs: async () => [], resolveManagedConfigSettings: async () => ({ enabled: true, codexVersion: "0.155.1" }),
   });
@@ -353,6 +353,23 @@ describe("a declaration that can't be written", () => {
     };
     expect((await f.launch("seat", file({ PreToolUse: [guard("new.sh")] }))).join("\n")).toMatch(warning);
     expect(fs.readFileSync(f.config, "utf8")).toBe(failures === 1 ? before : before.slice(0, 20));
+  });
+
+  it("puts the old text back when the write to config.toml stops inside a character", async () => {
+    const f = fixture();
+    await f.launch("seat", file({ PreToolUse: [guard()] }));
+    f.append("\n# configuração\n");
+    const before = fs.readFileSync(f.config, "utf8"), ops = (f.adapter as any).fs, write = ops.writeFile;
+    let failed = false;
+    ops.writeFile = (target: string, content: string) => {
+      if (target !== f.config || failed) return write(target, content);
+      failed = true;
+      const bytes = Buffer.from(content);
+      fs.writeFileSync(target, bytes.subarray(0, bytes.indexOf("ç") + 1));
+      throw new Error("ENOSPC");
+    };
+    expect((await f.launch("seat", file({ PreToolUse: [guard("new.sh")] }))).join("\n")).toMatch(/ENOSPC; its previous text was put back/);
+    expect(fs.readFileSync(f.config, "utf8")).toBe(before);
   });
 
   it("keeps what someone else wrote to config.toml while its own write failed", async () => {
