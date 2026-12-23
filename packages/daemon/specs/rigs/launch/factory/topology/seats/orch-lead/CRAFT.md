@@ -12,7 +12,8 @@
   settled decisions.
 - Any seat that owns a row may block it on another live queue row on this
   daemon with `rig queue block <row> --on <blocker-qitem> --continuation <what-resumes>`; it keeps custody and
-  the native blocker wake fires when that row closes, so no separate watchdog
+  the native blocker wake fires when the blocker closes, or when its handoff
+  successor closes if the blocker was handed off, so no separate watchdog
   is needed. The blocker must be a row ID the queue recognizes as a row, not
   one shaped like a typed gate (`fold:`, `auth:`, `external:`), and not a row
   on another daemon. A block on anything else, such as a typed gate or an
