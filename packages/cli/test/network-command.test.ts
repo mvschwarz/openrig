@@ -289,6 +289,9 @@ it("enrolls with the account page's code, connects a seat by name through it, an
   const disconnected = String(out.mock.calls.at(-1)?.[0]);
   expect(disconnected).toMatch(/\nThe account stopped listing dev-impl@lab, which revokes it there\.$/);
   expect(disconnected).not.toContain("Remove the participant on the hub");
+  // Its first line names the network as status does, never by its raw id (a walk read "in net…" there).
+  expect(disconnected.split("\n")[0]).toMatch(/^Disconnected netb-[0-9a-f]{20}  dev-impl@lab -> dev-impl@lab@host-a at https:\/\/account\.example\/mcp  in Lab \(labnet\)  /);
+  expect(disconnected).not.toContain(LAB_NETWORK.id);
   // Every network write waits past the daemon's 30 s account deadline, so the account's own answer is what's shown.
   expect(posts.map((p) => p.url)).toEqual(["/api/network/installations", "/api/network/bindings", expect.stringMatching(/^\/api\/network\/bindings\/.+\/disconnect$/)]);
   for (const p of posts) expect(p.timeoutMs).toBeGreaterThanOrEqual(45_000);

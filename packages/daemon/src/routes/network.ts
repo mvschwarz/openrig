@@ -185,7 +185,8 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
     try {
       const enrolled = installations(c);
       const ended = await enrolled.removeAtAccount(bindings, bindings.get(target.id)!);
-      return cleanup ? refused(c, cleanup) : c.json({ ...ended, accountRemoval: enrolled.removalOf(ended) });
+      // Its network as status and connect name it, so the CLI's first line reads the network's name, never its raw id.
+      return cleanup ? refused(c, cleanup) : c.json({ ...ended, network: enrolled.networkOf(ended), accountRemoval: enrolled.removalOf(ended) });
     } catch (error) { return refused(c, cleanup ?? error); }
   });
 
