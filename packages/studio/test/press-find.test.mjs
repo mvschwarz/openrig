@@ -214,7 +214,7 @@ test("the address: search, filters and reading round-trip on every shape, a link
 test("the sidebar: the search box and the Kind / Workstream / Author menus in step 1's slot, each item with its count; a chosen filter can be cleared", () => {
   const f = find(cfgOf(FIX), "ws=booking");
   const bar = toHtml(findBarTpl({ ws: "booking" }, f.counts, { hrefFor: homeHref, seats: null }));
-  assert.match(bar, /<input type="search" data-pq placeholder="Search titles, text, an author or a workstream"/);
+  assert.match(bar, /<input type="search" data-pq placeholder="Search the Press"/);
   assert.match(bar, /<summary class="or-chip">Kind<span class="press-caret"/);
   assert.match(bar, /<summary class="or-chip on">Booking<\/summary>/, "the chosen workstream names itself");
   assert.match(bar, /<a class="press-fclear" href="\/home" aria-label="Clear Workstream">×<\/a>/);
@@ -235,7 +235,7 @@ test("the filtered spine: the matching days only, by day; a post under its journ
   assert.match(h, /<p class="press-fsum" role="status">Booking only · 1 journal, 3 posts<\/p>/);
   assert.match(h, /<b>Thu 3 Dec<\/b><span class="or-tree-sub"> · today<\/span>/);
   assert.match(h, /href="\/home\/2026-12-03\/journals\/booking\?ws=booking"/, "links keep the filter");
-  assert.match(h, /Booking journal<\/span><span class="or-tree-count">3<\/span>/);
+  assert.match(h, /Booking<\/span><span class="or-tree-count">3<\/span>/);
   assert.match(h, /aria-current="page"[^>]*>.*Checkout is two steps now/s);
   assert.doesNotMatch(h, /Payments journal|Front page|Wed 2 Dec/, "only what matches");
   const q = find(cfgOf(FIX), "q=sundays");

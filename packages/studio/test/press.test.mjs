@@ -79,6 +79,16 @@ test("a page's header: exactly one inert JSON block, never another script; a pos
   assert.match(bad(["# a comment"]), /only "key: value" lines/);
 });
 
+test("a journal's status: ok, warn or bad (on track, needs watching, at risk), carried on the piece; only a journal has one", () => {
+  const at = { kind: "journal", date: "2026-12-03", slug: "booking" };
+  for (const v of ["ok", "warn", "bad"]) assert.deepEqual(checkHeader({ ...J, status: v }, at), [], v);
+  assert.match(checkHeader({ ...J, status: "green" }, at).join(), /status must be one of ok, warn, bad/);
+  assert.match(checkHeader({ kind: "post", date: "2026-12-03", author: "booking-lead@harbor", title: "T", status: "ok" }, { kind: "post", date: "2026-12-03", slug: "p" }).join(), /status is a journal's/);
+  assert.match(checkHeader({ kind: "front-page", date: "2026-12-03", author: "a@b", title: "T", status: "bad" }, { kind: "front-page", date: "2026-12-03", slug: null }).join(), /status is a journal's/);
+  assert.equal(parsePiece("2026-12-03/journals/booking.html", page({ ...J, status: "warn" })).piece.status, "warn");
+  assert.equal(parsePiece("2026-12-03/journals/booking.html", page(J)).piece.status, null, "none given: null, never a colour");
+});
+
 test("the fields: kind and date match where the file is; author, title, summary, workstream, drewOn, needs, at; every reason at once", () => {
   assert.deepEqual(checkHeader(J, { kind: "journal", date: "2026-12-03", slug: "booking" }), []);
   const w = (h, where = { kind: "journal", date: "2026-12-03", slug: "booking" }) => checkHeader(h, where).join(" | ");
@@ -113,7 +123,7 @@ test("the fields: kind and date match where the file is; author, title, summary,
   assert.equal(w({ ...J, at: "2026-12-03T06:30:00-08:00" }), "");
   // Every reason is listed, not only the first.
   assert.equal(checkHeader({ kind: "x", colour: 1 }, { kind: "post", date: "2026-12-03", slug: "t" }).length >= 4, true);
-  assert.deepEqual([...FIELDS], ["kind", "date", "author", "title", "summary", "workstream", "drewOn", "needs", "at"]);
+  assert.deepEqual([...FIELDS], ["kind", "date", "author", "title", "summary", "workstream", "drewOn", "needs", "at", "status"]);
 });
 
 test("parsePiece: a good page and post, the time from the header or else the file's, and the 1 MB cap (text or stat)", () => {
@@ -452,8 +462,8 @@ test("the sidebar: days newest first, today open, journals with how many posts t
   assert.match(h, /<div class="press-find" data-press-find data-pfind-area><\/div>/, "no search or chips drawn yet: the slot is empty");
   assert.doesNotMatch(h, /<input|Kind|Author|Search/, "no search or chips drawn yet");
   assert.match(h, /<b>Thu 3 Dec<\/b><span class="or-tree-sub"> · today<\/span>/);
-  assert.match(h, /Booking journal<\/span><span class="or-tree-count">3<\/span>/);
-  assert.match(h, /Payments journal<\/span><span class="or-tree-count">2<\/span>/);
+  assert.match(h, /Booking<\/span><span class="or-tree-count">3<\/span>/);
+  assert.match(h, /Payments<\/span><span class="or-tree-count">2<\/span>/);
   assert.match(h, /Checkout is two steps now\. Here's what we cut\.<span class="or-tree-sub"> · checkout-lead<\/span><\/span><span class="press-also-row">also in Payments journal<\/span>/);
   assert.match(h, /also in Booking journal/);
   assert.equal((h.match(/aria-current="page"/g) ?? []).length, 1, "a post under two journals is current once, under its first");
@@ -506,7 +516,7 @@ test("the main area: breadcrumb, Made by <author> · <time>, Also in the <X> jou
 test("the phone: a drill list of today and this week, then the piece; a day's own rows; older groups as one row each", () => {
   const h = toHtml(drillTpl(press(), {}, new Map()));
   assert.match(h, /class="or-tree v2-drill"/);
-  assert.match(h, /Thu 3 Dec · today/); assert.match(h, /Front page/); assert.match(h, /Booking journal/);
+  assert.match(h, /Thu 3 Dec · today/); assert.match(h, /Front page/); assert.match(h, />Booking</);
   assert.match(h, /Other posts<\/span><span class="or-tree-count">2/);
   assert.match(h, /href="\/home\/2026-12-03\/posts\/weekend"/);
   const day = toHtml(drillTpl(press(), { date: "2026-12-02" }, new Map()));

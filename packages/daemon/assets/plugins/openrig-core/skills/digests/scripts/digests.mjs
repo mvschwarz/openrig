@@ -104,7 +104,8 @@ export async function loadStudio(dir) {
 }
 
 const validZone = (z) => { try { new Intl.DateTimeFormat("en-US", { timeZone: z }); return true; } catch { return false; } };
-/** The owner's time zone, in this order: --tz, Studio's owner.timeZone, OPENRIG_OWNER_TZ, the machine's. */
+/** The owner's time zone, in this order: --tz, Studio's (its config's owner.timeZone, else the zone a browser recorded: configOf),
+ *  OPENRIG_OWNER_TZ, the machine's. */
 export function zoneOf(flags, cfg, env = process.env) {
   for (const z of [flags.tz, cfg?.timeZone, env.OPENRIG_OWNER_TZ]) if (typeof z === "string" && z && validZone(z)) return z;
   return Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -112,13 +113,30 @@ export function zoneOf(flags, cfg, env = process.env) {
 /** Today's date in a time zone (the day folder a piece written now belongs in). */
 export const dayIn = (timeZone, now = new Date()) => new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }).format(now);
 
+/** Studio's data folder from its config, as Studio's host reads it: dataDir, else <studioDir>/data/studio-ui, else null. */
+const dataDirOf = (c, abs) => (c.dataDir ? abs(c.dataDir) : c.studioDir ? path.join(abs(c.studioDir), "data", "studio-ui") : null);
+
+/** The owner record in Studio's data folder (Studio's store.mjs FILES.owner): the owner's zone as a person's browser reported it, which
+ *  Studio keeps when its config names none (server/places/lib/owner-zone.mjs). Studio writes it; this script only reads it. */
+export const OWNER_RECORD = "owner.json";
+const OWNER_SCHEMA = "openrig.studio-owner.v1";
+/** The zone a browser recorded for this Studio, or null: no data folder, no record, or one that can't be read or names no zone here. */
+export function recordedZoneOf(dataDir) {
+  if (!dataDir) return null;
+  let j; try { j = JSON.parse(fs.readFileSync(path.join(dataDir, OWNER_RECORD), "utf8")); } catch { return null; }
+  if (!j || typeof j !== "object" || (j.schema !== undefined && j.schema !== OWNER_SCHEMA)) return null;
+  const z = j.timeZone;
+  return typeof z === "string" && z && z.length <= 64 && validZone(z) ? z : null;
+}
+
 /** Studio's config as Studio reads its folders: { home, roots } with roots made absolute. */
 export function configOf(configFile, home = os.homedir()) {
   let c = {};
   if (configFile) { try { c = JSON.parse(fs.readFileSync(configFile, "utf8")); } catch { c = {}; } }
   const abs = (p) => path.resolve(String(p).startsWith("~") ? path.join(home, String(p).slice(1)) : String(p));
-  // owner.timeZone (an IANA name): the owner's day, which Studio's Today and day folders follow too; none set: machine time.
-  const tz = typeof c.owner?.timeZone === "string" && validZone(c.owner.timeZone) ? c.owner.timeZone : null;
+  // owner.timeZone (an IANA name): the owner's day, which Studio's Today and day folders follow too; else the zone a browser recorded
+  // in Studio's data folder (Studio's own order); neither: machine time.
+  const tz = (typeof c.owner?.timeZone === "string" && validZone(c.owner.timeZone) ? c.owner.timeZone : null) ?? recordedZoneOf(dataDirOf(c, abs));
   // localSocket: the Studio's own local socket when its config names one; else the default (~/.studio-ui/local.sock), then the port.
   return { home: c.home, port: Number(c.port) || null, timeZone: tz, roots: Object.fromEntries(Object.entries(c.roots ?? {}).map(([k, p]) => [k, abs(p)])),
     ...(typeof c.localSocket === "string" && c.localSocket ? { localSocket: abs(c.localSocket) } : {}) };
@@ -132,7 +150,7 @@ export function foldersOf(studio, configFile, flags = {}, home = os.homedir()) {
   const roots = Object.fromEntries(Object.entries(c.roots ?? {}).map(([k, p]) => [k, abs(p)]));
   const picked = studio?.editionsDir ? studio.editionsDir({ home: c.home, roots }) : { why: "Studio's folder rule isn't available here." };
   const editions = flags.folder ? path.resolve(flags.folder) : picked.dir ?? null;
-  const data = c.dataDir ? abs(c.dataDir) : c.studioDir ? path.join(abs(c.studioDir), "data", "studio-ui") : null;
+  const data = dataDirOf(c, abs);
   return { editions, data, why: editions ? null : picked.why ?? "No editions folder: pass --folder or --config." };
 }
 
@@ -774,7 +792,7 @@ export function postFrontPage({ press, pod, run, register, registerAs = null, up
   if (!press || !pod?.me || pod.me !== leadOf(pod)) return null;
   try {
     const owner = registerAs ? standingRegistrar(run, { pod: pod.pod, lead: pod.me }) : null;
-    // A reminder moves only to a SAVED zone (`saved`: --tz or Studio's owner.timeZone), never to this machine's own.
+    // A reminder moves only to a SAVED zone (`saved`: --tz or Studio's owner zone), never to this machine's own.
     const got = ensureFrontPage({ run, register: owner ? (args) => registerAs(owner, args) : register, update: saved ? update : null, lead: pod.me, me: owner ?? pod.me, tz: saved ?? tz, specDir, now, config });
     return got.words ?? null;
   } catch { return null; }
@@ -971,7 +989,8 @@ async function main(argv) {
       // The front page is a default duty: every team gets its front page with no extra setup step, as the daily post reminder makes sure
       // the location has its one front-page reminder. Only the pod's lead, only on a Studio with the Press, and
       // never a stop: anything that can't be read or registered leaves the post as it was.
-      // A front-page reminder moves only to a SAVED zone (--tz or Studio's owner.timeZone), never to this machine's own.
+      // A front-page reminder moves only to a SAVED zone (--tz or Studio's owner zone: its config's, else the one a browser recorded),
+      // never to this machine's own.
       const saved = [flags.tz, cfg?.timeZone].find((z) => typeof z === "string" && z && validZone(z)) ?? null;
       // The reminders (the location's front page, this pod's 05:00 post) are the writer's own team's matter, never another rig's.
       const frontPage = other ? null : postFrontPage({ press: !!press, pod: p, run: rigRun, register: (args) => rigRun(args), registerAs: (who, args) => rigRun(args, registrarEnv(who)), update: (id, secs, spec) => rigRun(["watchdog", "update", String(id), "--interval-seconds", String(secs), "--spec", spec, "--json"]), tz, saved, specDir: flags["spec-dir"] || path.join(os.homedir(), ".openrig", "digests"), config: flags.config ?? null });

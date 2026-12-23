@@ -29,7 +29,7 @@ test("the list: what a workstream is, New, the ask line, and each workstream's l
   assert.match(h, /data-ws-ask="advisor-lead@kernel"[^>]*>Or ask advisor-lead to set one up/);
   assert.match(h, /href="\/home\/workstreams\/kitchen-ops">Kitchen operations/);
   assert.match(h, /Lead Ops lead · Rigs ops · Missions test-capacity/);
-  assert.match(h, /Latest journal: <a href="\/home\/2026-12-17\/journals\/kitchen-ops">Thu 17 Dec · Two machines back/);
+  assert.match(h, /<a class="ws-latest" href="\/home\/2026-12-17\/journals\/kitchen-ops"><span class="ws-k">Latest journal: Thu 17 Dec<\/span><span class="ws-headline">Two machines back/, "its newest headline, first");
   assert.match(h, /No lead yet, so no journal is written · Only work tagged with it/);
   assert.match(toHtml(listTpl([], new Map(), { agents })), /No workstreams yet\./);
 });
@@ -42,7 +42,8 @@ test("one workstream: its lead (to their conversation), what it covers, Edit, it
   assert.match(h, /<a href="\/agents\/kitchen-lead@ops">Ops lead<\/a>/);
   assert.match(h, /href="\/home\/workstreams\/kitchen-ops\?edit=1"[^>]*>Edit/);
   assert.match(h, /href="\/work\?stream=kitchen-ops">Its work in Work →/);
-  assert.match(h, /<a href="\/home\/2026-12-17\/journals\/kitchen-ops">Two machines back<\/a><span class="ws-sub"> · Thu 17 Dec · Ops lead/);
+  assert.match(h, /<li><span class="ws-when">Thu 17 Dec<\/span><span><a href="\/home\/2026-12-17\/journals\/kitchen-ops">Two machines back<\/a><span class="ws-sub"> · Ops lead/);
+  assert.match(h, /data-ws-feature><span class="ws-k">Latest journal · Thu 17 Dec<\/span><span class="ws-headline">Two machines back/, "the newest journal, featured");
   assert.match(h, /No post about it yet\./);
   assert.match(toHtml(oneTpl(OPS, { journals: null, posts: null, agents, ctx })), /couldn't be read just now/);
 });

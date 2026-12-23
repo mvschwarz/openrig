@@ -7,7 +7,8 @@
 // press/ beside it: <that folder's parent>/press when its path ends in "briefings" (so the default is <first Files root>/project/press),
 // else <that folder>/press. pressDir(cfg) below is the one rule.
 //
-// THE FILES, one folder per day (the owner's day: studio-ui.json's owner.timeZone, an IANA name; with none, this machine's local time):
+// THE FILES, one folder per day (the owner's day: studio-ui.json's owner.timeZone, an IANA name, else the zone a browser recorded
+// (owner-zone.mjs zoneOf); with neither, this machine's local time):
 //   press/<YYYY-MM-DD>/front-page.html            at most one a day
 //   press/<YYYY-MM-DD>/journals/<workstream>.html
 //   press/<YYYY-MM-DD>/posts/<id>.md
@@ -30,6 +31,7 @@
 //               the day before (the evening's posts a morning journal or front page draws on) is named <YYYY-MM-DD>/<id>, that day only.
 //   needs       the Needs you refs the writing links (e.g. ND-0141)
 //   at          optional ISO time it was written (with Z or an offset); without it Studio uses the file's modified time
+//   status      a journal's, optional: ok (on track), warn (needs watching) or bad (at risk); not on a post or a front page
 // Any other field is refused (the skill imports this validator, so a new field is added here and in the skill together).
 // Cap: 1 MB per file. A file that breaks any rule is listed as "can't be read, because <reasons>" with every reason; it is never dropped
 // and never shown as content.
@@ -67,7 +69,9 @@ export const MEDIA_TYPE = "application/openrig-press+json";
 export const MAX_BYTES = 1024 * 1024;
 export const LIMITS = Object.freeze({ title: 200, summary: 400, author: 120, drewOn: 200, needs: 60, workstreams: 12 });
 export const KINDS = Object.freeze(["front-page", "journal", "post"]);
-export const FIELDS = Object.freeze(["kind", "date", "author", "title", "summary", "workstream", "drewOn", "needs", "at"]);
+export const FIELDS = Object.freeze(["kind", "date", "author", "title", "summary", "workstream", "drewOn", "needs", "at", "status"]);
+/** A journal's status, the same word on its pill and the front page's dot: on track, needs watching, at risk. */
+export const STATUSES = Object.freeze(["ok", "warn", "bad"]);
 export const SLUG = /^[a-z0-9][a-z0-9-]{0,63}$/;
 export const DATE = /^\d{4}-\d{2}-\d{2}$/;
 export const SEAT = /^[A-Za-z0-9][\w.-]*@[A-Za-z0-9][\w.-]*$/;
@@ -270,6 +274,10 @@ export function checkHeader(h, where) {
     where.kind === "front-page" ? "must be a post id, <the day before>/<post id>, or journal:<workstream>" : "must be a post id, or <the day before>/<post id>");
   list("needs", LIMITS.needs, (x) => NEED_REF.test(x), "must be a Needs you ref like ND-0141");
   if (h.at !== undefined && !(typeof h.at === "string" && ISO.test(h.at) && Number.isFinite(Date.parse(h.at)))) why.push("at must be an ISO time with Z or an offset (2026-12-03T06:30:00Z)");
+  if (h.status !== undefined) {
+    if (where.kind !== "journal") why.push("status is a journal's (on track, needs watching or at risk)");
+    else if (!STATUSES.includes(h.status)) why.push(`status must be one of ${STATUSES.join(", ")} (on track, needs watching, at risk)`);
+  }
   return why;
 }
 
@@ -277,6 +285,7 @@ export function checkHeader(h, where) {
  * One Press file: its path, its text and (optionally) its stat ({ size, mtimeMs }). Pure: reads nothing.
  * Returns { ok: true, piece } or { ok: false, reasons } with every reason found.
  * piece: { kind, date, slug, rev, rel, file, author, title, summary, workstream (the main one), workstreams (all, in order), drewOn, needs, at,
+ * status (a journal's ok | warn | bad, else null),
  * atFrom: "header" | "file" | null, size,
  * body (a post's Markdown without its front matter; null for a page) }.
  * @param {string} p
@@ -300,7 +309,7 @@ export function parsePiece(p, text, stat = null) {
     kind: where.kind, date: where.date, slug: where.slug, rev: where.rev, rel: where.rel, file: where.file,
     author: h.author, title: h.title.trim(), summary: typeof h.summary === "string" && h.summary.trim() ? h.summary.trim() : null,
     workstream: (Array.isArray(h.workstream) ? h.workstream[0] : h.workstream) ?? null, workstreams: Array.isArray(h.workstream) ? [...h.workstream] : h.workstream ? [h.workstream] : [],
-    drewOn: h.drewOn ?? [], needs: h.needs ?? [], at, atFrom: h.at ? "header" : at ? "file" : null, size,
+    drewOn: h.drewOn ?? [], needs: h.needs ?? [], at, atFrom: h.at ? "header" : at ? "file" : null, size, status: h.status ?? null,
     body: where.kind === "post" ? hd.body : null,
   } };
 }

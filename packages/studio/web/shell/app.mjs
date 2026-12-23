@@ -36,6 +36,7 @@ import { makeRouter } from "./router.mjs";
 import { waiting } from "../kit/waiting.mjs";   // the kit's one waiting mark: any page or sidebar slow to draw shows it
 import { machineName } from "./machine-name.mjs";
 import { column } from "./column.mjs";
+import { reportOwnerZone } from "./owner-zone.mjs";
 const R = makeRouter(PLACES, location.origin);
 const placeOf = R.placeOf;
 export const parse = () => R.parse(location.href);
@@ -100,7 +101,7 @@ function ctxFor(place, read = S.read ?? cache.reader()) {
     // The chosen person's id (the You menu; null until one is chosen). Anything kept per person keys on this, never on the owner's name.
     get person() { return S.info.person?.id ?? null; },
     get lead() { return S.info.lead; },
-    // The team's saved time zone (studio-ui.json owner.timeZone): its daily schedule follows it. null when none was saved.
+    // The team's saved time zone (studio-ui.json owner.timeZone, else the one a browser recorded): its daily schedule follows it. null when none.
     get teamZone() { return typeof S.info.teamZone === "string" ? S.info.teamZone : null; },
     get workspace() { return workspaceName(); },
     // What this Studio has set up, from the host's info (network): a place skips a read the Studio can't answer, so nothing 404s.
@@ -499,6 +500,14 @@ addEventListener("pagehide", saveScroll);
 // Who and where: the host's own answer (workspace name, the lead, the resolved person). Missing: neutral words, never invented.
 S.info = await api("/api/studio/info").then((r) => (r.ok === false ? S.info : r)).catch(() => S.info); drawExposed();
 upd.start(S.info);   // the version this page's code came with
+// A Studio that knows no owner's zone yet (its config names none) takes this browser's, once: its Press then follows the person's day.
+let ownerZoneReady = false;
+await reportOwnerZone(S.info, { post: api, onZone: (timeZone) => {
+  S.info.teamZone = timeZone; delete S.info.ownerZoneKnown;
+  cache.reset();   // no Press answer from before the write stands in for the owner's new day
+  if (ownerZoneReady && parse().place.id === "home" && !S.touched && !S.live && !busyTyping(app.querySelector(".vmain"), document.activeElement)) render({ soft: true }).catch(() => {});
+} }).catch(() => {});
+ownerZoneReady = true;
 // Studio opens on Home. /?s=<app> is the SDK project-app server's return from its sign-in round trip: Apps,
 // with that app open.
 if (location.pathname === "/") {

@@ -31,13 +31,27 @@ export function readStreams(cfg, store, { name = "" } = {}) {
   const whose = name || p.from.machine;
   let text;
   try { text = fs.readFileSync(path.join(/** @type {string} */ (p.dir), PRESS_FILE), "utf8"); }
-  catch { return { ok: false, why: `The workstreams come with ${whose}'s Press, and haven't arrived here yet.` }; }
+  catch { return { ok: false, why: `The workstreams are kept on ${whose}, with its Press, and haven't arrived here yet.` }; }
   try {
     const j = JSON.parse(text);
     if (!j || j.schema !== PRESS_SCHEMA || !Array.isArray(j.streams)) throw new Error("form");
     return { ok: true, data: { streams: j.streams.filter((/** @type {any} */ s) => s && typeof s === "object"), retiredCodes: Array.isArray(j.retiredCodes) ? j.retiredCodes.filter((/** @type {any} */ c) => typeof c === "string") : [] } };
   } catch { return { ok: false, why: `The workstreams that came with ${whose}'s Press couldn't be read.` }; }
 }
+
+/** Reasons already said in the log: each is said once per process, so a Press folder this Studio can't write to (a link, unreadable
+ *  records, a write that failed) is visible without filling the log. Normal skips (another machine's Press, none set up, unchanged) aren't said. */
+const told = new Set();
+/** @param {{ wrote: boolean, why?: string }} r */
+function tell(r) {
+  const why = r.why ?? "";
+  if (r.wrote || !(why === "not-a-folder" || why === "unread" || why.startsWith("failed"))) return r;
+  const key = why.startsWith("failed") ? "failed" : why;
+  if (!told.has(key)) { told.add(key); console.warn(`studio-ui: the workstreams' copy in this Studio's Press wasn't written (${why}); a Studio showing this Press from another machine won't see changes until it is.`); }
+  return r;
+}
+/** Tests: forget what the log was told. */
+export function _forgetTold() { told.clear(); }
 
 /**
  * Write this Studio's workstreams into its own Press folder, for a Studio that shows this Press from another machine. Only when the Press
@@ -46,7 +60,10 @@ export function readStreams(cfg, store, { name = "" } = {}) {
  * @param {any} cfg @param {{ read: (kind: string) => any, writable?: boolean }} store
  * @returns {{ wrote: boolean, why?: string }}
  */
-export function publishStreams(cfg, store) {
+export function publishStreams(cfg, store) { return tell(publishOnce(cfg, store)); }
+
+/** @param {any} cfg @param {{ read: (kind: string) => any, writable?: boolean }} store @returns {{ wrote: boolean, why?: string }} */
+function publishOnce(cfg, store) {
   try {
     const p = pressDir(cfg);
     if (p.from || !p.dir) return { wrote: false, why: p.from ? "paired" : "no-press" };
