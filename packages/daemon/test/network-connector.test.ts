@@ -1149,7 +1149,7 @@ describe("network connector", () => {
     expect(lines).toEqual([`network connector: removed the credentials of ended bindings ${b.id}`]);
   });
 
-  it("a credential that can't be removed under a long home path still records how to retry", async () => {
+  it("a credential that can't be removed under a long home path still records why and how to retry", async () => {
     const { chmodSync } = await import("node:fs");
     // The system error repeats the credential's path, so a long home fills the recorded error twice over.
     const longHome = join(home, "h".repeat(200));
@@ -1161,7 +1161,7 @@ describe("network connector", () => {
     chmodSync(secrets, 0o500);
     try {
       expect(await pass(b.id)).toMatchObject({ error: "revoked" });
-      expect(bindings.get(b.id)!.lastError).toContain(`Run \`rig network disconnect ${b.id}\` again to retry.`);
+      expect(bindings.get(b.id)!.lastError).toContain(`couldn't be removed (EACCES). Run \`rig network disconnect ${b.id}\` again to retry.`);
     } finally {
       chmodSync(secrets, 0o700);
     }
