@@ -238,6 +238,9 @@ but complete setup from OMP has not been verified. OMP isn't a kernel provider; 
 signed in. To invoke the skill in OMP, type `/skill:rigs`; if OMP was already open when you installed it, type
 `/reload-plugins` first.
 
+skills.sh may show a rating or an install count while it installs. Neither is a trust check, good or bad: check that
+the source is `github.com/mvschwarz/openrig` at the release tag in the commands above.
+
 If OpenRig is already installed, use the release tag matching your installed `rig --version` instead: replace the tag
 after `tree/` with it, including its `v` prefix. `rig --version` prints the version and a commit, for example
 `0.6.11 (379f0a0d)`; the tag is `v0.6.11`. The skill is in the repository from v0.6.6; on an older install, use the
