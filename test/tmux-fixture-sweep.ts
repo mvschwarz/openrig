@@ -150,17 +150,19 @@ export function sweepStaleTmuxServers(): void {
 /** The file in a worker TMPDIR naming the worker that made it. */
 export const OWNER_PID_FILE = ".owner-pid";
 
-/** The `-S` socket path in a tmux command line, or undefined. Only options before the command are read. */
+/** The `-S` socket path in effect in a tmux command line, or undefined. Only options before the command are
+ *  read; when `-S` is given more than once the last one wins, as in tmux. */
 export function tmuxSocketArg(args: string[]): string | undefined {
   if (path.basename(args[0] ?? "") !== "tmux") return undefined;
+  let socket: string | undefined;
   for (let i = 1; i < args.length && args[i]!.startsWith("-"); i++) {
     const flag = args[i]!;
     if (flag === "--") break;
-    if (flag === "-S") return args[i + 1];
-    if (flag.startsWith("-S")) return flag.slice(2);
+    if (flag === "-S") { socket = args[i + 1]; i++; continue; }
+    if (flag.startsWith("-S")) { socket = flag.slice(2); continue; }
     if (["-L", "-f", "-c", "-T"].includes(flag)) i++;
   }
-  return undefined;
+  return socket;
 }
 
 /** Running tmux processes started with `-S`, with their socket path. */
@@ -174,7 +176,9 @@ function socketTmuxProcesses(): { pid: number; socketPath: string }[] {
     if (!match) continue;
     const pid = Number(match[1]);
     const socketPath = tmuxSocketArg(match[2]!.trim().split(/\s+/));
-    if (socketPath && pid !== process.pid) found.push({ pid, socketPath: path.resolve(socketPath) });
+    // A relative path depends on the process's own working directory, which `ps` does not show: skip it
+    // rather than resolve it against ours.
+    if (socketPath && path.isAbsolute(socketPath) && pid !== process.pid) found.push({ pid, socketPath: path.normalize(socketPath) });
   }
   return found;
 }
@@ -201,10 +205,11 @@ function stop(pids: number[]): void {
   waitFor(10);
 }
 
-/** Stop every tmux server (or client) whose `-S` socket lives under `root`. */
+/** Stop every tmux server (or client) whose `-S` socket is `root` itself (a kept sibling's socket entry) or lives under it. */
 export function killTmuxServersUnder(root: string): void {
-  const prefix = path.resolve(root) + path.sep;
-  stop(socketTmuxProcesses().filter(({ socketPath }) => socketPath.startsWith(prefix)).map(({ pid }) => pid));
+  const exact = path.resolve(root);
+  const prefix = exact + path.sep;
+  stop(socketTmuxProcesses().filter(({ socketPath }) => socketPath === exact || socketPath.startsWith(prefix)).map(({ pid }) => pid));
 }
 
 /** Stop `-S` servers inside dead workers' TMPDIRs (`<base>/o-*` carrying an owner pid that is gone): the

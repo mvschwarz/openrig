@@ -257,7 +257,12 @@ describe("tmux fixture sweep", () => {
 // used to delete their socket and leave them running. They are stopped before the removal, and a dead worker's
 // are reaped at the next startup through the folder's owner pid.
 describe("tmux -S servers under a worker TMPDIR", () => {
-  const pidState = (pid: number) => { try { process.kill(pid, 0); return "alive"; } catch { return "dead"; } };
+  // A zombie has ended (its parent has not reaped it yet): count it as dead, as the sweep's own wait does.
+  const pidState = (pid: number) => {
+    try { process.kill(pid, 0); } catch { return "dead"; }
+    try { if (/^\S+ \(.*\) Z /s.test(fs.readFileSync(`/proc/${pid}/stat`, "utf8"))) return "dead"; } catch { /* no /proc */ }
+    return "alive";
+  };
   let base: string;
   // Registered before the first tmux command: a server that started but failed a later lookup is still stopped.
   const started: { socketPath: string; pids: number[] }[] = [];
@@ -284,6 +289,45 @@ describe("tmux -S servers under a worker TMPDIR", () => {
     expect(tmuxSocketArg(["tmux", "-L", "-S", "new-session"])).toBeUndefined();
     expect(tmuxSocketArg(["tmux", "new-session", "-S", "/tmp/o-1/s"])).toBeUndefined();
     expect(tmuxSocketArg(["sleep", "-S", "/tmp/o-1/s"])).toBeUndefined();
+  });
+
+  it("reads the -S that takes effect when several are given", () => {
+    expect(tmuxSocketArg(["tmux", "-S", "/tmp/o-1/a", "-S", "/tmp/elsewhere/b", "new-session"])).toBe("/tmp/elsewhere/b");
+    expect(tmuxSocketArg(["tmux", "-S/tmp/elsewhere/b", "-S", "/tmp/o-1/a", "list-panes"])).toBe("/tmp/o-1/a");
+  });
+
+  it.runIf(available)("leaves a server whose -S path is relative, and one overridden by a later -S", async () => {
+    const dir = path.join(base, "o-own");
+    const elsewhere = path.join(base, "elsewhere");
+    fs.mkdirSync(dir);
+    fs.mkdirSync(elsewhere);
+    // Relative: its directory is the server's, which ps does not show; ours must not be used to guess it.
+    const relative = path.join(dir, "rel");
+    started.push({ socketPath: relative, pids: [] });
+    await exec(`cd ${q(dir)} && tmux -S rel new-session -d -x 80 -y 24 ${q("sleep 300")}`);
+    const relativePane = Number((await exec(`tmux -S ${q(relative)} list-panes -a -F '#{pane_pid}'`)).trim());
+    started.at(-1)!.pids.push(relativePane);
+    // Overridden: the first -S is under the folder, the one in effect is not.
+    const overridden = path.join(elsewhere, "s");
+    started.push({ socketPath: overridden, pids: [] });
+    await exec(`tmux -S ${q(path.join(dir, "ignored"))} -S ${q(overridden)} new-session -d -x 80 -y 24 ${q("sleep 300")}`);
+    const overriddenPane = Number((await exec(`tmux -S ${q(overridden)} list-panes -a -F '#{pane_pid}'`)).trim());
+    started.at(-1)!.pids.push(overriddenPane);
+    // Run from `dir`, where a relative path would wrongly resolve under the folder if we guessed with our cwd.
+    const cwd = process.cwd();
+    process.chdir(dir);
+    try { killTmuxServersUnder(dir); } finally { process.chdir(cwd); }
+    expect(pidState(relativePane)).toBe("alive");
+    expect(pidState(overriddenPane)).toBe("alive");
+  });
+
+  it.runIf(available)("stops a server whose socket is the entry itself, as when a sibling is kept", async () => {
+    const dir = path.join(base, "o-own");
+    fs.mkdirSync(dir);
+    const socketPath = path.join(dir, "s");
+    const pane = await start(socketPath);
+    killTmuxServersUnder(socketPath);
+    await expect.poll(() => pidState(pane), { timeout: 10_000 }).toBe("dead");
   });
 
   it.runIf(available)("stops the servers whose socket is under the folder and leaves the others", async () => {
