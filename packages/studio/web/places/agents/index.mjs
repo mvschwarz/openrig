@@ -11,6 +11,7 @@ import { markdown, limited } from "../../shell/markdown.mjs";
 import { html, render, nothing, repeat, trusted, mount, appIcon } from "../../shell/tpl.mjs";
 import { waiting } from "../../kit/waiting.mjs";   // one way to say a view is waiting on a read
 import { splitRosterName, isTeamLeadLabel } from "./names.mjs";
+import { kernelNameOf } from "./kernel-team.mjs";   // the kernel's members by their names (Advisor, Operator)
 import { machineAgent, isMachineAgent, isAddMachine, hereName, forgetMachines, parseMachineAgent, hhmm } from "./machines.mjs";
 // The tree, Cards | Table | Graph and a location's page. The old Wall and Everything views became Cards and Table there.
 import { agentsSidebar, agentsMain, addLocationView } from "./views.mjs";
@@ -1591,13 +1592,15 @@ export const requestsEnded = (requests, id) => Array.isArray(requests) && reques
  * A network agent and the agent here it hears from (Core's binding: sentAs, by its seat sentAsAddress) when they share a short name: Live's
  * one naming rule over both addresses, so the thread and composer read them apart ("dev-build · beta sees this from dev-build · alpha").
  * The binding's own seat is that agent; this Studio's lead stands in only where an older host doesn't serve the seat, and only when its short
- * name is sentAs. A machine with no kernel has no lead, and the binding still names its agent. -> { pair: ((a) => string) | null, seat }
+ * name is sentAs. A machine with no kernel has no lead, and the binding still names its agent. This computer's own kernel member (its
+ * Operator or Advisor) needs no pair: it's "your Operator" (sentAsLine), and Live's rule would name both by their addresses' locations, ids.
+ * -> { pair: ((a) => string) | null, seat }
  * @param {{ name: string, address?: unknown, sentAs?: string | null, sentAsAddress?: unknown, lead?: unknown }} o
  */
 export function bindingPair({ name, address, sentAs, sentAsAddress, lead }) {
   const bound = typeof sentAsAddress === "string" && sentAsAddress ? sentAsAddress : "";
   const seat = bound || (typeof lead === "string" && lead && sentAs && lead.split("@")[0] === sentAs ? lead : "");
-  const pair = sentAs && sentAs === name && seat && typeof address === "string" && address && address !== seat ? namesOf([address, seat]) : null;
+  const pair = sentAs && sentAs === name && seat && !kernelNameOf(seat) && typeof address === "string" && address && address !== seat ? namesOf([address, seat]) : null;
   return { pair, seat };
 }
 /**
@@ -1605,8 +1608,12 @@ export function bindingPair({ name, address, sentAs, sentAsAddress, lead }) {
  * network; else the name the person knows, then the network's once.
  * @param {string} agent @param {string} sentAs the lead's name on the network @param {string | null | undefined} lead this Studio's lead seat
  * @param {string} network @param {boolean} [isLead] false on a machine with no lead (no kernel): the line names no title
+ * @param {unknown} [from] the binding's own seat (sentAsAddress): this computer's Operator or Advisor reads "your Operator", by its kernel
+ *   name, never as a team's lead agent
  */
-export function sentAsLine(agent, sentAs, lead, network = "", isLead = true) {
+export function sentAsLine(agent, sentAs, lead, network = "", isLead = true, from = "") {
+  const kernel = kernelNameOf(from);
+  if (kernel) return NWORDS.sentAsKernel(agent, kernel);
   const here = typeof lead === "string" ? lead.split("@")[0] : "";
   if (!isLead) return NWORDS.sentAsPlain(agent, sentAs);
   return here && here !== sentAs ? NWORDS.sentAsRenamed(agent, here, sentAs, network) : NWORDS.sentAs(agent, sentAs);
@@ -1671,7 +1678,9 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   // This agent and the team's lead it hears from, when they share a short name (one dev-build here, another on the network): read apart by
   // Live's one rule, each by its address, wherever the thread and composer name both ("dev-build · beta sees this from dev-build · alpha").
   const { pair, seat: leadSeat } = bindingPair({ name, address: a.address, sentAs, sentAsAddress: list.sentAsAddress, lead: ctx.lead });
-  const shownName = pair ? pair(a.address) : name, shownSentAs = pair ? pair(leadSeat) : sentAs;
+  // This computer's own Operator or Advisor sends as "your Operator", in the thread as in the composer (sentAsLine).
+  const kernelFrom = kernelNameOf(list.sentAsAddress);
+  const shownName = pair ? pair(a.address) : name, shownSentAs = pair ? pair(leadSeat) : sentAs && kernelFrom ? `your ${kernelFrom}` : sentAs;
   // Header: the name, then only what's known, in words: its app, whose it is, which network.
   // '<App> · <Whose> · on the <network> network', leaving out absent parts; the app's own logo when known.
   const app = netApp(a);
@@ -1732,7 +1741,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
     return;
   }
   render(html`<p class="sub" id="nread-note" role="status" hidden></p><div class="conv-b" id="nthread"></div>${
-    html`<div class="composer" style="padding:12px 24px 16px"><form class="box" id="nreq"><textarea name="text" aria-label="Message ${name}" placeholder="Message ${name}…"></textarea><button class="btn pri" type="submit">Send</button></form>${sentAs ? html`<span class="sub" data-sent-as>${sentAsLine(shownName, shownSentAs, pair ? null : ctx.lead, networkName, typeof ctx.lead === "string" && !!ctx.lead)}</span>` : nothing}<span class="sub" id="nconn" role="status">${offlineLine(a, name)}</span><span class="sub">Each message is tracked as an item, so it shows in Work too.</span><span class="sub" id="nsent" role="status"></span><button class="btn ghost sm" id="ncheck" type="button">Check again</button></div>`}`, body);
+    html`<div class="composer" style="padding:12px 24px 16px"><form class="box" id="nreq"><textarea name="text" aria-label="Message ${name}" placeholder="Message ${name}…"></textarea><button class="btn pri" type="submit">Send</button></form>${sentAs ? html`<span class="sub" data-sent-as>${sentAsLine(shownName, shownSentAs, pair ? null : ctx.lead, networkName, typeof ctx.lead === "string" && !!ctx.lead, list.sentAsAddress)}</span>` : nothing}<span class="sub" id="nconn" role="status">${offlineLine(a, name)}</span><span class="sub">Each message is tracked as an item, so it shows in Work too.</span><span class="sub" id="nsent" role="status"></span><button class="btn ghost sm" id="ncheck" type="button">Check again</button></div>`}`, body);
   const f = body.querySelector("#nreq"), out = body.querySelector("#nsent"), history = body.querySelector("#nthread");
   const draftKey = "network-draft:" + id;
   // echo: the message just sent, shown in the thread at once ("Sending…") until the request's own row has it; a refused one stays with Retry.

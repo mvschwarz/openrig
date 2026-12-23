@@ -187,9 +187,12 @@ test("a card's asker and Apps' New app line name an agent, never its address", a
   assert.equal(seatWords("dev-build@starter"), "dev-build");
   assert.equal(seatWords("operator-agent@kernel"), "your Operator");
   assert.equal(seatWords("advisor-lead@kernel"), "your Advisor");
+  // The one kernel mapping (kernelNameOf): the Queue worker by its name, never "your Queue"; OpenRig's own sender is no member.
+  assert.equal(seatWords("queue-worker@kernel"), "your Queue worker");
+  assert.equal(seatWords("daemon@kernel"), "daemon");
   const src = fs.readFileSync(new URL("../web/places/needs/index.mjs", import.meta.url), "utf8");
   assert.ok(src.includes('? seatWords(a) : whoWords(from); };'), "the card's from line uses it");
   assert.ok(src.includes('const apart = named && partyAddress(from) ? named(partyAddress(from)) : "";'), "and reads a namesake on the page apart first");
   const apps = fs.readFileSync(new URL("../web/places/apps/index.mjs", import.meta.url), "utf8");
-  assert.ok(apps.includes('const lead = ctx.lead ? (/@kernel$/.test(ctx.lead) ? `your ${(([p]) => p[0].toUpperCase() + p.slice(1))(short(ctx.lead).split("-"))}` : short(ctx.lead)) : "";'));
+  assert.ok(apps.includes('const lead = ctx.lead ? ((k) => (k ? `your ${k}` : short(ctx.lead)))(kernelNameOf(ctx.lead)) : "";'), "Apps reads the same mapping");
 });
