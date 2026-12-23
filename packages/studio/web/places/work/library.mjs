@@ -299,7 +299,9 @@ export function libraryHome(el, r, d, plan, ctx, draw, signal = null) {
   const key = String(r?.project ?? ""), held = CHATS.get(key);
   if (status?.reading === false && typeof ctx?.api === "function" && !held?.pending && !freshChats(held)) {
     CHATS.set(key, { at: 0, chats: null, pending: true });
-    Promise.resolve(ctx.api("/api/places/work/chats")).catch(() => null).then((c) => {
+    // fresh: past the shell's shared cache, which hands a render's first read the last good answer and never lets a failure replace it, so
+    // a failed refresh read the old chats back as a new good read.
+    Promise.resolve(ctx.api("/api/places/work/chats", { fresh: true })).catch(() => null).then((c) => {
       const ok = !!c?.ok && Array.isArray(c.chats);
       CHATS.set(key, ok ? { at: Date.now(), chats: c.chats } : { at: 0, chats: null });
       if (ok && !signal?.aborted) libraryHome(el, r, d, plan, ctx, draw, signal);

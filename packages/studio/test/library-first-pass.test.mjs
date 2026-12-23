@@ -91,3 +91,25 @@ test("the chats line: a good read shows, an expired one doesn't, a failed refres
   // Recovery: the next good read draws the line again.
   await v.answer({ ok: true, chats: quiet }); assert.equal(said(v.draws.at(-1)), true, "recovered");
 });
+
+// On a real Studio the page's ctx.api is the shell's shared cache (web/shell/cache.mjs), which answers a
+// render's first read of a URL with the last good answer and never lets a failure replace it. Through it, a failed refresh came back as
+// the old chats, stamped as a new good read. The chats read goes past the cache (fresh), so a failure says nothing of chats.
+test("through the shell's shared cache, a failed chats refresh never shows the old chats as current", async (t) => {
+  const { swrCache } = await import("../web/shell/cache.mjs");
+  t.mock.timers.enable({ apis: ["Date"], now: 2_000_000 });
+  const plan = { ok: true, library: { status: DONE }, missions: [{ id: "trip", title: "Trip" }] };
+  let hostUp = true;
+  const host = async (path) => (path === "/api/places/work/chats" ? (hostUp ? { ok: true, chats: [chat("trip@chats@claude", false, { name: "Trip planner" })] } : { ok: false }) : { ok: false });
+  const cache = swrCache(host, { now: () => Date.now() });
+  const said = (h) => /data-chat="trip@chats@claude"/.test(h);
+  const visit = async () => { const draws = [], ctx = { href: () => "/x", api: cache.reader() };
+    libraryHome({}, { project: "lib-swr" }, { items: [] }, plan, ctx, (_el, tpl) => draws.push(toHtml(tpl)), new AbortController().signal);
+    await new Promise((r) => setImmediate(r)); await new Promise((r) => setImmediate(r)); return draws; };
+  assert.equal(said((await visit()).at(-1)), true, "a good read shows");
+  hostUp = false; t.mock.timers.tick(60_001);
+  const after = await visit();
+  assert.equal(after.some(said), false, "the cache's old answer is never drawn as the chats after a failed refresh");
+  hostUp = true;
+  assert.equal(said((await visit()).at(-1)), true, "a good read draws it again");
+});
