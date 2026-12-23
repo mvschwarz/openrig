@@ -379,3 +379,37 @@ selector. YAML `target.session` takes precedence over `--target-session`, so kee
 aligned. If YAML omits the target, the CLI target is the fallback. Put a non-empty
 `message` in YAML: `--message` is a shortcut only for `context-usage-threshold`.
 The first reminder is due after the interval; this example repeats every 600 seconds.
+
+### Pausing a reminder while the team is parked
+
+`rig watchdog stop` is permanent. To keep a reminder but leave it quiet for a while, pause it:
+
+```bash
+rig watchdog pause <jobId> --until 66h --reason "team parked until the usage window resets"
+rig watchdog resume <jobId>
+```
+
+A paused job keeps its id, history, target and queue attachments, and it doesn't fire until it is resumed by hand or
+at `--until`. It stays `active` in `rig watchdog list`, with `pausedAt` (and `pausedUntil`) shown. Without `--until` it
+stays paused until you resume it.
+
+When it resumes, its schedule starts again from that moment: it next fires one interval later, and the runs it missed
+while paused are not replayed. Nothing fires at the resume. The answer to `pause` and to `resume` says when it next fires.
+Pausing a paused job again replaces its end time.
+
+`--until` takes a duration from now (`90m`, `12h`, `72h`, the `--wake-after` form), `HH:MM` (its next occurrence in
+this machine's timezone) or an ISO time with an offset (`2026-12-26T09:00:00-05:00`).
+
+To pause every plain reminder that wakes a rig's seats, or one seat, use `--rig` or `--session`:
+
+```bash
+rig watchdog pause --rig my-team --until 2026-12-26T09:00:00-05:00
+rig watchdog pause --session orch@my-team
+rig watchdog resume --rig my-team
+```
+
+These pause only `periodic-reminder` jobs, whether registered with `rig watchdog register` or declared in the rig
+spec. They leave running, and list with the reason: recovery and delivery jobs (every other policy), queue timers and
+waits (`rig queue block`), a reminder attached to a blocked row, a delivery drain's review reminder, daemon-managed
+jobs and jobs already paused. Pause one of those by its id if you mean to. `resume --rig` or `--session` lifts every
+pause on a job that wakes those seats. OpenRig never pauses a job on its own.

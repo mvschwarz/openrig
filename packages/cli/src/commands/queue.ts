@@ -6,7 +6,7 @@ import { getDaemonStatus, getDaemonUrl , daemonStatusGuard, resolveOriginSelfHos
 import { readOpenRigEnv } from "../openrig-compat.js";
 import { sessionRigOf, isHumanSeatSessionRef, parseSessionName } from "../session-name.js";
 import { realDeps } from "./daemon.js";
-import { enumArg, positiveIntArg } from "../cli-error.js";
+import { enumArg, positiveIntArg, wakeDurationSeconds } from "../cli-error.js";
 import type { StatusDeps } from "./status.js";
 import { resolveContextRef } from "../context-resolve.js";
 import { runCrossHostCommand, shellQuote } from "../cross-host-executor.js";
@@ -1414,19 +1414,6 @@ function warnIfUnknownStates(value?: string): void {
   if (unknown.length === 0) return;
   const effect = unknown.length === names.length ? " Nothing is filed under these names, so an empty result doesn't mean an empty queue." : "";
   console.error(`Warning: unrecognized --state '${unknown.join("', '")}'. Supported states: ${QUEUE_STATE_NAMES.join(", ")}.${effect}`);
-}
-
-// Commander option parser. InvalidArgumentError (like positiveIntArg/enumArg) is what Commander
-// renders as its usual "option ... argument ... is invalid" error; a plain Error would escape parse.
-const WAKE_DURATION_FORMAT = "must be a positive integer with an optional s, m or h suffix (for example 90s, 15m, 168h)";
-function wakeDurationSeconds(value: string): number {
-  const match = /^(\d+)(s|m|h)?$/i.exec(value.trim());
-  if (!match) throw new InvalidArgumentError(`${WAKE_DURATION_FORMAT}; got '${value}'`);
-  const amount = Number.parseInt(match[1]!, 10);
-  const factor = match[2]?.toLowerCase() === "h" ? 3600 : match[2]?.toLowerCase() === "m" ? 60 : 1;
-  const seconds = amount * factor;
-  if (!Number.isSafeInteger(seconds) || seconds <= 0) throw new InvalidArgumentError(`${WAKE_DURATION_FORMAT}; got '${value}'`);
-  return seconds;
 }
 
 export interface BodyPreview {

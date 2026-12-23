@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import type { WatchdogDeps } from "../src/commands/watchdog.js";
+import { runProgram } from "../src/cli-error.js";
 import { createProgram } from "../src/index.js";
 
 vi.mock("../src/daemon-lifecycle.js", async () => {
@@ -90,6 +91,8 @@ describe("rig watchdog CLI (PL-004 Phase C)", () => {
     expect(subs).toContain("show");
     expect(subs).toContain("status");
     expect(subs).toContain("stop");
+    expect(subs).toContain("pause");
+    expect(subs).toContain("resume");
   });
 
   it("register POSTs /api/watchdog/register with spec file contents + structured fields", async () => {
@@ -723,6 +726,98 @@ describe("rig watchdog CLI (PL-004 Phase C)", () => {
     it("exits non-zero when the daemon refuses", async () => {
       await runUpdate(["--interval-seconds", "5", "--json"], { status: 409, data: { error: "job_stopped" } });
       expect(process.exitCode).toBe(1);
+    });
+  });
+
+  describe("pause and resume (#5132)", () => {
+    async function run(args: string[], routes: Record<string, StubResponse> = {}) {
+      const { deps, calls } = makeDeps({ routes });
+      const program = createProgram({ watchdogDeps: deps });
+      program.exitOverride();
+      await program.parseAsync(["node", "rig", "watchdog", ...args]);
+      return calls;
+    }
+    const sub = (name: string) => {
+      const { deps } = makeDeps();
+      return createProgram({ watchdogDeps: deps }).commands.find((c) => c.name() === "watchdog")!
+        .commands.find((c) => c.name() === name)!;
+    };
+
+    it("pauses one job with no end and no other field", async () => {
+      expect(await run(["pause", "job-1", "--json"])).toEqual([{ method: "POST", path: "/api/watchdog/job-1/pause", body: {} }]);
+    });
+
+    it("sends an ISO time with the machine's timezone, or a duration as seconds", async () => {
+      const at = await run(["pause", "job-1", "--until", "2026-12-25T09:00:00-05:00", "--json"]);
+      expect(at[0]!.body).toEqual({ until: "2026-12-25T09:00:00-05:00", timezone: expect.any(String) });
+      const hours = await run(["pause", "job-1", "--until", "12h", "--json"]);
+      expect(hours[0]!.body).toEqual({ forSeconds: 43200 });
+      const clock = await run(["pause", "job-1", "--until", "09:00", "--json"]);
+      expect(clock[0]!.body).toEqual({ until: "09:00", timezone: expect.any(String) });
+    });
+
+    it("refuses a duration the --wake-after form doesn't take, before any daemon call", async () => {
+      const { deps, calls } = makeDeps();
+      const err: string[] = [];
+      let exitCode = 0;
+      await runProgram(createProgram({ watchdogDeps: deps }), ["node", "rig", "watchdog", "pause", "job-1", "--until", "7d"],
+        { out: () => {}, err: (line) => err.push(line), exit: (code) => { exitCode = code; } });
+      expect(err.join("\n")).toContain("must be a positive integer with an optional s, m or h suffix (for example 90s, 15m, 168h)");
+      expect(exitCode).not.toBe(0);
+      expect(calls).toEqual([]);
+    });
+
+    it("sends the reason", async () => {
+      expect((await run(["pause", "job-1", "--reason", "parked", "--json"]))[0]!.body).toEqual({ reason: "parked" });
+    });
+
+    it("pauses by rig or by seat through the selector route", async () => {
+      expect((await run(["pause", "--rig", "team", "--json"]))[0]).toMatchObject({ path: "/api/watchdog/pause", body: { rig: "team" } });
+      expect((await run(["pause", "--session", "orch@team", "--json"]))[0]).toMatchObject({ path: "/api/watchdog/pause", body: { session: "orch@team" } });
+    });
+
+    it("needs exactly one of a job id, --rig and --session, and calls nothing otherwise", async () => {
+      expect(await run(["pause", "--json"])).toEqual([]);
+      expect(errors.join("\n")).toContain("Give one of <jobId>, --rig <rig> or --session <seat>");
+      expect(process.exitCode).toBe(1);
+      expect(await run(["pause", "job-1", "--rig", "team", "--json"])).toEqual([]);
+      expect(await run(["resume", "--json"])).toEqual([]);
+    });
+
+    it("says so on stderr when a rig or seat has nothing to pause, and still exits 0", async () => {
+      await run(["pause", "--rig", "team", "--json"], { "POST /api/watchdog/pause": { status: 200, data: { matched: 0, paused: [], skipped: [] } } });
+      expect(errors.join("\n")).toContain("No active watchdog job wakes a seat in rig team");
+      expect(process.exitCode).toBeUndefined();
+    });
+
+    it("resumes one job, or every paused job of a rig or seat", async () => {
+      expect(await run(["resume", "job-1", "--json"])).toEqual([{ method: "POST", path: "/api/watchdog/job-1/resume", body: {} }]);
+      expect((await run(["resume", "--rig", "team", "--json"]))[0]).toMatchObject({ path: "/api/watchdog/resume", body: { rig: "team" } });
+    });
+
+    it("exits non-zero when the daemon refuses", async () => {
+      await run(["pause", "job-1", "--json"], { "POST /api/watchdog/job-1/pause": { status: 409, data: { error: "job_stopped" } } });
+      expect(process.exitCode).toBe(1);
+    });
+
+    it("list keeps pausedAt and pausedUntil on a paused job and adds nothing to the others", async () => {
+      const job = { jobId: "a", policy: "periodic-reminder", targetSession: "w@rig", intervalSeconds: 60, state: "active" };
+      await run(["list", "--json"], { "GET /api/watchdog/list?state=active": { status: 200, data: { jobs: [
+        { ...job, pausedAt: "2026-12-22T00:00:00.000Z", pausedUntil: null }, { ...job, jobId: "b", pausedAt: null, pausedUntil: null }], nextAfter: null } } });
+      const result = JSON.parse(logs.at(-1)!) as Array<Record<string, unknown>>;
+      expect(result.find((j) => j.jobId === "a")).toMatchObject({ pausedAt: "2026-12-22T00:00:00.000Z", pausedUntil: null });
+      expect(result.find((j) => j.jobId === "b")).not.toHaveProperty("pausedAt");
+    });
+
+    it("says in the help what resume does and what the shortcut leaves running; stop points to pause", () => {
+      const pause = sub("pause");
+      let help = "";
+      pause.configureOutput({ writeOut: (text) => { help += text; } });
+      pause.outputHelp();
+      expect(help).toContain("not replayed");
+      expect(help).toContain("ISO time with an offset");
+      expect(help).toContain("OpenRig never pauses");
+      expect(sub("stop").description()).toContain("rig watchdog pause");
     });
   });
 });

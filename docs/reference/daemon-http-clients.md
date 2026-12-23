@@ -660,6 +660,19 @@ Detail reads remain separate; clients need not fetch every body just to label co
   An unknown state returns 400 `state_invalid` and a bad `limit` 400 `limit_invalid`, each with the reason in
   `message`, and an `after` that names no job returns 404 `job_not_found`. `rig watchdog list` asks for active jobs this
   way, and `--state` and `--target` pass through.
+- **Pausing a watchdog job:** `POST /api/watchdog/:job_id/pause` takes `{ until?, timezone?, forSeconds?, reason? }`:
+  `until` is an ISO time with an offset, or `HH:MM` resolved in `timezone` (default UTC); `forSeconds` is a duration from
+  now; give at most one, and none pauses with no end. Any other key is 400 `field_unknown`, a bad time 400
+  `until_invalid`, a past one 400 `until_passed`; a stopped or terminal job is 409 `job_stopped` / `job_terminal`. The
+  job stays `active` with `pausedAt`, `pausedUntil` and `pauseReason` set, and the answer is `{ job, alreadyPaused,
+  pausedUntil, nextDueAt, effect }`. `POST /api/watchdog/:job_id/resume` (body `{}`) answers `{ job, resumed, nextDueAt,
+  dueNow, effect }`; the schedule restarts from the resume, so the job next fires one interval later and the runs it
+  missed are not replayed. `POST /api/watchdog/pause` and `/resume` take `{ rig }` or `{ session }` (exactly one, else
+  400 `selector_invalid`) instead of a job id: pause answers `{ selector, matched, pausedUntil, paused, skipped }`
+  (each skipped job names why it was left running), resume answers `{ selector, matched, resumed }`. A paused job's
+  `GET /api/watchdog/:job_id/status` carries `pause`. `watchdog.job_paused` and `watchdog.job_resumed` (`trigger`
+  `operator` or `until`) arrive on `/api/watchdog/sse`. A per-rig delivery drain differs: it holds every job for the
+  rig and they fire when it ends, while a pause skips the missed runs.
 - **`POST /api/transport/send`** takes `urgent: true`, the same as `rig send --urgent`. The daemon records who
   marked it from the sender identity, not from the body.
 - **A seat on another registered machine:** `POST /api/transport/send` and `POST /api/transport/capture` take

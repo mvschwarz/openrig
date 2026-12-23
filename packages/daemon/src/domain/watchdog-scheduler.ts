@@ -18,6 +18,8 @@ export const yieldToLoop = (): Promise<void> => new Promise<void>((resolve) => s
  *   - For each due job, calls policyEngine.evaluate(job). The engine
  *     records meaningful outcomes; pure not-due polls are filtered
  *     here and never reach history.
+ *   - A paused job (`rig watchdog pause`, #5132) is left out. Each pass first resumes the jobs whose pause has reached its
+ *     end time, measuring their schedule from that pass, so a resume never fires at once or replays what was missed.
  *   - SQLite is the canonical schedule state — restart recovery is
  *     automatic: on startup, `listActive()` returns the same set
  *     and `last_evaluation_at` determines next-due.
@@ -48,6 +50,8 @@ export interface WatchdogSchedulerDeps {
   clearTimer?: (handle: NodeJS.Timeout) => void;
   /** Reconcile durable domain state before taking the due-job snapshot. */
   beforeTick?: () => void;
+  /** A pause whose --until has come, lifted by this pass. */
+  onPauseEnded?: (job: WatchdogJob) => void;
   /** Notification on tick errors (for telemetry; defaults to console.error). */
   onTickError?: (err: unknown) => void;
 }
@@ -60,6 +64,7 @@ export class WatchdogScheduler {
   private readonly setTimer: (cb: () => void, ms: number) => NodeJS.Timeout;
   private readonly clearTimer: (handle: NodeJS.Timeout) => void;
   private readonly beforeTick?: () => void;
+  private readonly onPauseEnded?: (job: WatchdogJob) => void;
   private readonly onTickError: (err: unknown) => void;
 
   private timer: NodeJS.Timeout | null = null;
@@ -70,6 +75,7 @@ export class WatchdogScheduler {
   constructor(deps: WatchdogSchedulerDeps) {
     this.jobsRepo = deps.jobsRepo;
     this.beforeTick = deps.beforeTick;
+    this.onPauseEnded = deps.onPauseEnded;
     this.policyEngine = deps.policyEngine;
     this.tickIntervalMs = deps.tickIntervalMs ?? 1000;
     this.now = deps.now ?? (() => new Date());
@@ -138,12 +144,18 @@ export class WatchdogScheduler {
     const passStartedAt = this.now();
     const nowMs = passStartedAt.getTime();
     this.beforeTick?.();
+    let resumed: WatchdogJob[] = [];
+    try { resumed = this.jobsRepo.resumeDuePauses(passStartedAt); } catch (err) { this.onTickError(err); }
+    for (const job of resumed) {
+      try { this.onPauseEnded?.(job); } catch (err) { this.onTickError(err); }
+    }
     const active = this.jobsRepo.listActive();
     // Parked-row reminders due in this pass are held and sent at its end, one message per seat.
     const pass: ReminderPass = { held: [] };
     let evaluated = false;
     for (const job of active) {
       if (this.shuttingDown) return;
+      if (job.pausedAt !== null) continue;
       if (!isDue(job, nowMs)) continue;
       // Everything done for one job is inside its own error boundary, so a failure is that job's and the pass goes on.
       try {
@@ -159,7 +171,8 @@ export class WatchdogScheduler {
         if (evaluated) {
           await yieldToLoop();
           if (this.shuttingDown) return;
-          if (this.jobsRepo.getById(job.jobId)?.state !== "active") continue;
+          const current = this.jobsRepo.getById(job.jobId);
+          if (current?.state !== "active" || current.pausedAt !== null) continue;
         }
         evaluated = true;
         if (passOver === "check") { this.policyEngine.passOverInvalidSpec(job); continue; }

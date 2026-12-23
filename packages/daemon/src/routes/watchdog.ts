@@ -1,4 +1,5 @@
 import { statSync } from "node:fs";
+import type Database from "better-sqlite3";
 import { Hono } from "hono";
 import { isMap, parseDocument } from "yaml";
 import { streamSSE } from "hono/streaming";
@@ -13,6 +14,8 @@ import {
 } from "../domain/watchdog-jobs-repository.js";
 import { parseWatchdogSpec, type WatchdogPolicyEngine } from "../domain/watchdog-policy-engine.js";
 import { updateWatchdogJob } from "../domain/watchdog-job-update.js";
+import { pauseBySelector, pauseWatchdogJob, resumeBySelector, resumeWatchdogJob } from "../domain/watchdog-pause.js";
+import { projectedNextFire } from "../domain/watchdog-due.js";
 import { requireSenderIdentity } from "./require-sender-identity.js";
 
 /** The most jobs one page of GET /list returns. */
@@ -27,12 +30,16 @@ const WATCHDOG_LIST_PAGE_MAX = 1000;
  *
  * Endpoints:
  *   POST /register          register a new watchdog job
+ *   POST /pause             pause every plain reminder that wakes a rig's seats or one seat ({ rig } or { session })
+ *   POST /resume            resume every paused job that wakes a rig's seats or one seat
  *   GET  /list              list all watchdog jobs (active + stopped + terminal)
  *   GET  /sse               SSE stream of watchdog.* events
  *   GET  /:job_id           show one job
  *   GET  /:job_id/status    job + recent history (compact summary) + quiet count since the daemon started
  *   POST /:job_id/stop      operator stop
  *   POST /:job_id/update    change an active job's interval, spec or message in place
+ *   POST /:job_id/pause     pause a job (until a time, or with no end); the scheduler leaves it out until it resumes
+ *   POST /:job_id/resume    lift a pause; the schedule restarts from now and missed runs are not replayed
  */
 export function watchdogRoutes(): Hono {
   const app = new Hono();
@@ -48,6 +55,10 @@ export function watchdogRoutes(): Hono {
   }
   function getPolicyEngine(c: { get: (key: string) => unknown }): WatchdogPolicyEngine | undefined {
     return c.get("watchdogPolicyEngine" as never) as WatchdogPolicyEngine | undefined;
+  }
+
+  function getDb(c: { get: (key: string) => unknown }): Database.Database | undefined {
+    return c.get("db" as never) as Database.Database | undefined;
   }
 
   function errorResponse(
@@ -74,6 +85,10 @@ export function watchdogRoutes(): Hono {
         : err.code === "policy_not_updatable" ? 409
         : err.code === "spec_not_updatable" ? 409
         : err.code === "target_not_updatable" ? 409
+        : err.code === "until_invalid" ? 400
+        : err.code === "until_passed" ? 400
+        : err.code === "selector_invalid" ? 400
+        : err.code === "field_unknown" ? 400
         : 500;
       return c.json(
         { error: err.code, message: err.message, ...(err.details ?? {}) },
@@ -209,6 +224,41 @@ export function watchdogRoutes(): Hono {
     }
   });
 
+  // The selector shortcuts. Literal paths, before any /:job_id route.
+  app.post("/pause", async (c) => {
+    const body = await c.req.json<unknown>().catch(() => ({}));
+    const db = getDb(c);
+    if (!db) {
+      return c.json({ error: "internal_error",
+        message: "the queue's wake records can't be read, so a --rig/--session pause can't tell which jobs the queue owns" }, 500);
+    }
+    try {
+      const result = pauseBySelector(db, getJobsRepo(c), body);
+      const reason = (body as { reason?: string }).reason?.trim() ? (body as { reason: string }).reason : null;
+      for (const paused of result.paused) {
+        getEventBus(c).emit({ type: "watchdog.job_paused", jobId: paused.jobId, pausedUntil: paused.pausedUntil, reason });
+      }
+      return c.json(result);
+    } catch (err) {
+      return errorResponse(c, err);
+    }
+  });
+
+  app.post("/resume", async (c) => {
+    const body = await c.req.json<unknown>().catch(() => ({}));
+    const db = getDb(c);
+    if (!db) return c.json({ error: "internal_error", message: "the database handle is unavailable" }, 500);
+    try {
+      const result = resumeBySelector(db, getJobsRepo(c), body);
+      for (const resumed of result.resumed) {
+        getEventBus(c).emit({ type: "watchdog.job_resumed", jobId: resumed.jobId, trigger: "operator", nextDueAt: resumed.nextDueAt });
+      }
+      return c.json(result);
+    } catch (err) {
+      return errorResponse(c, err);
+    }
+  });
+
   // GET /list — every watchdog job, as an array (unchanged). With state, target, limit or after present, one page:
   // { jobs, nextAfter }, filtered and paged in the repository, so the answer is bounded by the page (the database still
   // sorts every job the filter selects). An empty state selection filters no state. A null nextAfter means the page
@@ -256,7 +306,9 @@ export function watchdogRoutes(): Hono {
           event.type !== "watchdog.evaluation_terminal" &&
           event.type !== "watchdog.job_registered" &&
           event.type !== "watchdog.job_stopped" &&
-          event.type !== "watchdog.job_updated"
+          event.type !== "watchdog.job_updated" &&
+          event.type !== "watchdog.job_paused" &&
+          event.type !== "watchdog.job_resumed"
         ) return;
         const sse = { id: String(event.seq), data: JSON.stringify(event) };
         stream.writeSSE(sse).catch(() => {});
@@ -279,9 +331,10 @@ export function watchdogRoutes(): Hono {
     const recentHistory = getHistoryLog(c).listForJob(jobId, 20);
     // #3643: the quiet count comes from the engine that evaluates the jobs; without one nothing is counted, so it's left out.
     const engine = getPolicyEngine(c);
-    if (!engine) return c.json({ job, recentHistory });
+    const pause = job.pausedAt === null ? {} : { pause: pauseStatus(job) };
+    if (!engine) return c.json({ job, recentHistory, ...pause });
     const invalid = engine.invalidSpec(job);
-    return c.json({ job, recentHistory, quiet: engine.quietCount(jobId), ...(invalid ? { invalid } : {}) });
+    return c.json({ job, recentHistory, quiet: engine.quietCount(jobId), ...(invalid ? { invalid } : {}), ...pause });
   });
 
   app.post("/:job_id/stop", async (c) => {
@@ -297,6 +350,31 @@ export function watchdogRoutes(): Hono {
         reason: body.reason ?? "operator_stopped",
       });
       return c.json(job);
+    } catch (err) {
+      return errorResponse(c, err);
+    }
+  });
+
+  app.post("/:job_id/pause", async (c) => {
+    const jobId = c.req.param("job_id");
+    const body = await c.req.json<unknown>().catch(() => ({}));
+    try {
+      const result = pauseWatchdogJob(getJobsRepo(c), jobId, body);
+      getEventBus(c).emit({ type: "watchdog.job_paused", jobId, pausedUntil: result.pausedUntil, reason: result.job.pauseReason });
+      return c.json(result);
+    } catch (err) {
+      return errorResponse(c, err);
+    }
+  });
+
+  app.post("/:job_id/resume", async (c) => {
+    const jobId = c.req.param("job_id");
+    try {
+      const result = resumeWatchdogJob(getJobsRepo(c), jobId);
+      if (result.resumed) {
+        getEventBus(c).emit({ type: "watchdog.job_resumed", jobId, trigger: "operator", nextDueAt: result.nextDueAt });
+      }
+      return c.json(result);
     } catch (err) {
       return errorResponse(c, err);
     }
@@ -336,6 +414,20 @@ export function watchdogRoutes(): Hono {
   });
 
   return app;
+}
+
+/** A paused job's pause, as `status` shows it: when it began and ends, why, and when it next fires. */
+function pauseStatus(job: WatchdogJob) {
+  const nextDueAt = projectedNextFire(job, Date.now()).nextDueAt;
+  return {
+    pausedAt: job.pausedAt,
+    pausedUntil: job.pausedUntil,
+    reason: job.pauseReason,
+    nextDueAt,
+    effect: job.pausedUntil
+      ? `Paused until ${job.pausedUntil}; it resumes on its own then and next fires at ${nextDueAt}.`
+      : `Paused with no end; it fires again only after rig watchdog resume ${job.jobId}.`,
+  };
 }
 
 /** The spec with `context.watched_file` set to the named file; everything else in it is kept as written. */

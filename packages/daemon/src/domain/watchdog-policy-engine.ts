@@ -514,10 +514,11 @@ export class WatchdogPolicyEngine {
 
   private inactiveJobResult(jobId: string): EvaluationResult | null {
     const job = this.jobsRepo.getByIdOrThrow(jobId);
-    if (job.state === "active") return null;
+    if (job.state === "active" && job.pausedAt === null) return null;
     return {
       job,
-      outcome: { action: "skip", reason: "job_not_active" },
+      // #5132: a paused job is active but is left alone until it resumes, as a stopped one is.
+      outcome: { action: "skip", reason: job.state === "active" ? "job_paused" : "job_not_active" },
       history: null,
       delivery: null,
       meaningful: false,
