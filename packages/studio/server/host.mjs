@@ -1650,6 +1650,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // discovery still lists the agents), so the roster says activityUnread and no count built on it is a sure one. Per rig set, so two reads
   // of different sets never mark each other's roster.
   const nodesReadOk = new Map();
+  // The oldest node reading a refresh may take (servedAgents' maxAge): a stricter caller (the badge's conditions, RECOVERY_MS) sets it when it
+  // drops the kept nodes, so box-chat's shared discovery, which may be younger than ENRICH_ALL_MS but older than that, isn't taken back up
+  // as fresh (CodeRabbit 4991957872). Only ever raised.
+  let nodesFloor = 0;
   // When each node object was read from Core (ms): a rig whose read fails keeps its last good nodes, and their read time with them.
   const nodeReadAt = new WeakMap();
   // Desk all-rigs: box-chat's roster has just read every rig's nodes itself (the Agents read asks it first), so About reuses that
@@ -1661,7 +1665,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const sharedNodes = async (rigs) => {
     let c = null; try { c = chat; } catch { c = null; }   // the conversation backend is set up later in createHost
     if (cfg.agentRigs !== "all" || typeof c?.discovery !== "function") return null;
-    const fresh = (/** @type {any} */ d) => !!d && Number.isFinite(d.at) && now() - d.at < ENRICH_ALL_MS && Array.isArray(d.rigs);
+    const fresh = (/** @type {any} */ d) => !!d && Number.isFinite(d.at) && now() - d.at < ENRICH_ALL_MS && d.at >= nodesFloor && Array.isArray(d.rigs);
     let d = null; try { d = c.discovery(); } catch { return null; }
     // A discovery in flight is waited on briefly and quietly: one that fails or hangs never fails or holds About, which then reads on its own.
     if (!fresh(d) && d?.inflight) {
@@ -1680,13 +1684,19 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     }
     return { val, at: d.at, complete };
   };
-  const localNodes = async (rigs) => {
+  // mark: whether this read records its rig set's completeness (nodesReadOk, which the agents answer reads). A read outside the agents
+  // answer (the lead's runtime) never does, so it can't overwrite the roster's own reading of the same set (CodeRabbit 5031633557).
+  const localNodes = async (rigs, { mark = true } = {}) => {
     const want = JSON.stringify([...rigs].sort());
+    const markOk = (/** @type {boolean} */ ok) => {
+      if (!mark) return;
+      nodesReadOk.delete(want); nodesReadOk.set(want, ok);   // newest last, so the prune below drops the oldest set, on every path
+      if (nodesReadOk.size > 50) nodesReadOk.delete(nodesReadOk.keys().next().value);
+    };
     if (cfg.agentRigs === "all" && nodesRecent?.key === want && now() - nodesRecent.at < ENRICH_ALL_MS) return nodesRecent.val;
     const shared = await sharedNodes(rigs);
-    if (shared) { nodesReadOk.set(want, shared.complete); nodesRecent = { key: want, at: shared.at, val: shared.val }; return shared.val; }   // kept only as long as the discovery is young
-    nodesReadOk.set(want, false);
-    if (nodesReadOk.size > 50) nodesReadOk.delete(nodesReadOk.keys().next().value);
+    if (shared) { markOk(shared.complete); nodesRecent = { key: want, at: shared.at, val: shared.val }; return shared.val; }   // kept only as long as the discovery is young
+    markOk(false);
     const ps = await daemon("/api/ps");
     if (ps.status !== 200 || !Array.isArray(ps.body)) return null;
     const direct = [], reads = [];
@@ -1700,7 +1710,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     // The all-rigs list also enriches About from Core. Bound these inventory projections just like box-chat's roster reads.
     const groups = new Array(reads.length); let next = 0;
     await Promise.all(Array.from({ length: Math.min(5, reads.length) }, async () => { while (next < reads.length) { const i = next++; groups[i] = await reads[i](); } }));
-    nodesReadOk.set(want, groups.every((nodes) => nodes !== null));
+    markOk(groups.every((nodes) => nodes !== null));
     const ids = reads.map((r) => r.rigId);
     groups.forEach((nodes, i) => { if (nodes) nodesByRig.set(ids[i], nodes); });
     const readNow = now();
@@ -1915,7 +1925,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   };
   const roster = async (viewer, rosterLookup) => {
     const [code, r] = await call(viewer, "roster", { rosterLookup });
-    if (code !== 200 || r?.why || r?.partial === true || r?.complete === false || !Array.isArray(r?.groups)) return { agents: [], why: r?.why || r?.reason || "This machine's agents could not be read completely." };
+    // failed: anything but box-chat's own answer with a why (its "isn't configured" on a Studio with no lead), so a roster read that failed
+    // without throwing is unread on any Studio (CodeRabbit 5031458569, 4992001105).
+    if (code !== 200 || r?.why || r?.partial === true || r?.complete === false || !Array.isArray(r?.groups)) return { agents: [], why: r?.why || r?.reason || "This machine's agents could not be read completely.",
+      ...(code === 200 && r?.why && r?.partial !== true && r?.complete !== false ? {} : { failed: true }) };
     const list = (r.groups ?? []).flatMap((g) => g.agents ?? []);
     // Desk all-rigs: box-chat lists a rig it couldn't read as its own group with why. That rig's agents are unknown, not gone.
     const unread = (r.groups ?? []).filter((g) => g?.why && typeof g.rig === "string" && g.rig).map((g) => ({ rig: g.rig, why: String(g.why).slice(0, 300) }));
@@ -2045,7 +2058,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       agentsList = [...r.list, ...(agentsList ?? []).filter((x) => lost.has(String(x.seat).split("@")[1]) && !listed.has(x.seat))];
       pruneLate(agentsList, true);
     }
-    return { agents: [...agents, ...carried], workspace: cfg.workspace, canSend: cfg.writes === true, ...(r.why ? { why: r.why } : {}), ...(lost.size ? { unreadRigs: r.unread } : {}),
+    return { agents: [...agents, ...carried], workspace: cfg.workspace, canSend: cfg.writes === true, ...(r.why ? { why: r.why } : {}), ...(r.failed ? { rosterFailed: true } : {}), ...(lost.size ? { unreadRigs: r.unread } : {}),
       ...(rigs.length && nodesReadOk.get(JSON.stringify(rigs)) === false ? { activityUnread: true } : {}) };
   };
   // Last good roster (<= 10 min) served at once while one refresh runs behind; a failure never replaces it. Within 5 s it's simply reused.
@@ -2140,7 +2153,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     const lead = String(cfg.lead ?? ""), m = /^[^\s@/]{1,120}@([^\s@/]{1,120})$/.exec(lead);
     if (!m) return null;
     if (leadRt.lead === lead && now() - leadRt.at < leadRt.ttl) return leadRt.v;
-    const nodes = await localNodes(new Set([m[1]])).catch(() => null);
+    const nodes = await localNodes(new Set([m[1]]), { mark: false }).catch(() => null);
     // Core's own node for the lead first (a lead whose runtime changed later is still right). Before the lead's rig is up (Core lists
     // no kernel rig before its first sign-in), the runtime configured for the lead in this config (leadRuntime: "codex" | "claude-code"). Nothing past that: no node and no config key gives no answer, never a guess.
     const node = Array.isArray(nodes) ? nodes.find((x) => x?.canonicalSessionName === lead) : undefined;
@@ -2166,6 +2179,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     if (agentsServed.good && age < AGENTS_KEEP_MS) {
       // The nodes the roster is built from are kept too (ENRICH_ALL_MS): no older than maxAge either, or the refresh rebuilds the old activity.
       if (!agentsServed.flight && nodesRecent && now() - nodesRecent.at >= maxAge) nodesRecent = null;
+      if (maxAge < AGENTS_KEEP_MS) nodesFloor = Math.max(nodesFloor, now() - maxAge);
       return { body: await refreshAgents(viewer, signin).catch(() => kept()) };
     }
     return { body: await refreshAgents(viewer, signin) };
@@ -2262,7 +2276,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       // (the badge says n+). A Studio with no lead of its own answers its roster with the chat provider's "isn't configured" why on every
       // read (the agents route's noLead: its agents are on paired machines). That's how it's set up, not a failed read, so it never makes
       // the badge n+; a read that failed (readFailed, answered from the kept roster) is unread on any Studio.
-      const rosterUnread = !!served.body.readFailed || (!!served.body.why && !!cfg.lead);
+      const rosterUnread = !!served.body.readFailed || !!served.body.rosterFailed || (!!served.body.why && !!cfg.lead);
       const value = { ...conditionHistory.note(cards, unknown), ...(rosterUnread || served.body.activityUnread || lostRigs.size ? { unread: true } : {}) };
       recoveryKept = { at: now(), value };
       return value;

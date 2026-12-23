@@ -790,9 +790,15 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     .map(({ text, at, before, phase, why }) => (phase === "failed" ? { text, at, before, phase, why: why ?? "" } : { text, at, before }));
     drafts.set(unconfirmedKey, u.length ? u : ""); };
   form.text.oninput = () => { drafts.set(draftKey, form.text.value); opts.onDraft?.(form.text.value); if (state.status === ARRIVE_WORDS.kept) { state.status = ""; out.textContent = ""; }
-    if (drafts.get(requestKey, "")) controls(); };   // an unconfirmed request's hold lets go once its words are edited
+    // An unconfirmed (or old pending) request's hold lets go once its words are edited, and its stored copy of the words goes with it: the
+    // browser keeps no second copy of an Ask the person has since changed. A request still on its way keeps its hold.
+    const h = drafts.get(requestKey, "");
+    if (h) { if (!requestHeld() && !(h.state === "pending" && Date.now() - (Number(h.at) || 0) < pendingMs)) drafts.set(requestKey, ""); controls(); } };
   // A send never waits on a read. The host says whether this Studio sends; a failed read never takes that away.
   let canSend = opts.canSend === true, previous = null, drawId = 0, shown = /** @type {any[]} */ ([]);
+  // The first conversation read has answered (or failed): only then is canSend this agent's own, so an arriving ask waits for it rather than
+  // taking the request route on the page's starting canSend (CodeRabbit 5031633570).
+  let readSettled = false;
   // A queue request this box sent, kept beside its draft so it outlives the page (a person who leaves while it's on its way, or after an
   // unconfirmed one, comes back to the same hold): { words, state: "pending" | "unknown" }. Send stays off while it's on its way, and while
   // an unconfirmed one's words are still in the box, so a second click can't send it twice; editing the words lets it go. A pending one is
@@ -825,7 +831,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     // waits for that one, so it's never dropped), the asked words go through the same send as the Send button (its bubble, Sending…, then
     // Sent or why not), once. Only while the box still holds exactly those words: an edit (here, or in another tab) is the person's own and
     // waits for their Send. An ask whose box held the person's own words is never sent (kept).
-    if (arrival && !form.text.disabled && !(arrival.send && state.pending)) {
+    if (arrival && readSettled && !form.text.disabled && !(arrival.send && state.pending)) {
       const words = form.text.value.trim(), go = arrival.send === true && !arrival.kept && words === String(arrival.words ?? "").trim();
       arrival = null; focusEnd(form.text);
       // On a machine this Studio can't type into, the box only sends as a request: the ask goes the way Send would take it.
@@ -989,6 +995,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     if (local && previous === null) { if (unread) unreadView(); return; }   // nothing read yet: the first read paints it
     const r = local ? { messages: shown, canSend } : await readConversation(); if (signal.aborted || thisDraw !== drawId) return;
     if (r.ok !== false) canSend = r.canSend === true;
+    if (!local) readSettled = true;
     if (!local) {
     // box-chat's can't-confirm answer (terminal:true) is already a whole sentence, so no prefix, and it points at the agent's
     // Terminal, where its work shows. The link only where the agent HAS a Terminal tab (tabsFor); otherwise the sentence alone.
@@ -1111,17 +1118,24 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     if (requestHeld()) return;
     // On its way: held in the store, not just on this button, so a conversation read's repaint (controls) keeps Send off, and so does a
     // return to the page before the answer comes.
-    drafts.set(requestKey, { words: text, state: "pending", at: Date.now() }); say(CWORDS.requestSending); controls();
+    // Each request's hold names it (id), so an older one settling late never touches a newer one's hold or status (CodeRabbit 5031633576).
+    const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    drafts.set(requestKey, { id, words: text, state: "pending", at: Date.now() }); say(CWORDS.requestSending); controls();
     const r = await opts.request.send(text).catch(() => null);
+    const held = drafts.get(requestKey, ""), mine = !!held && typeof held === "object" && held.id === id;
     // The outcome is kept even when the person has left (the store outlives the page): an unconfirmed request may have arrived, so its words
     // stay held until they're edited (as Work's Ask did); any other outcome lets go. A sent request clears only the words it sent: anything
     // typed while it was on its way stays.
-    drafts.set(requestKey, r?.unknown ? { words: text, state: "unknown" } : "");
+    if (mine) drafts.set(requestKey, r?.unknown ? { id, words: text, state: "unknown" } : "");
     if (r?.ok && String(drafts.get(draftKey, "") ?? "").trim() === text) { drafts.set(draftKey, ""); if (!signal.aborted) opts.onDraft?.(""); }
+    // Its outcome's words go into the conversation's shared status even when the view has closed (a return draws them, never a stale
+    // "Sending…"; CodeRabbit 5031633585, 4992060117); only the page's own nodes wait for an open view.
+    const words = r?.unknown ? (r.why || CWORDS.requestFailed) : r?.ok ? CWORDS.requestSent(a.name) : (r?.why || CWORDS.requestFailed);
+    if (mine) { state.status = words; state.statusLink = false; }
     if (signal.aborted) return;
-    if (r?.unknown) { say(r.why || CWORDS.requestFailed); controls(); return; }
-    if (r?.ok) { if (asRequest && !asRequest.disabled) asRequest.checked = false; say(CWORDS.requestSent(a.name)); controls(); return; }
-    say(r?.why || CWORDS.requestFailed); controls();
+    if (r?.ok && asRequest && !asRequest.disabled) asRequest.checked = false;
+    if (mine) out.textContent = words;
+    controls();
   };
   form.onsubmit = (e) => { e.preventDefault(); const t = form.text.value.trim(); if (asRequest?.checked) { void sendRequest(t); return; } send(t, true); };
   // Enter sends, Shift+Enter starts a new line (a chat box's keys); never while an input method is composing.

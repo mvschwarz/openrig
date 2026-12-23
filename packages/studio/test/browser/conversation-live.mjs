@@ -258,6 +258,18 @@ window.harness.run = async () => {
   check("an old pending request reads as unconfirmed: its words held, Send off", h.ta().value === "closed mid-send" && sendBtn().disabled, `${h.ta().value} ${sendBtn().disabled}`);
   h.ta().value = "closed mid-send, again"; h.ta().dispatchEvent(new Event("input"));
   check("an old pending request: an edit turns Send back on", !sendBtn().disabled);
+  // CodeRabbit 5031633576: an older request settling late never clears a newer one's hold.
+  const replies = [];
+  request.send = () => new Promise((r) => { replies.push(r); });
+  h.leave(); await h.open({ request, requestPendingMs: 100 });
+  req().checked = true; h.ta().value = "request A"; h.ta().dispatchEvent(new Event("input")); sendBtn().click(); await h.wait(150);   // A pending, past its 100 ms
+  req().checked = true; h.ta().value = "request B"; h.ta().dispatchEvent(new Event("input")); sendBtn().click(); await h.wait(50);
+  replies[0]({ ok: true }); await h.wait(50);   // A settles after B started
+  check("an older request settling never clears a newer one's hold", sendBtn().disabled && h.ta().value === "request B", `${sendBtn().disabled} ${h.ta().value}`);
+  // CodeRabbit 5031633585 / 4992060117: B settles while the view is closed; back, the status says its outcome, never "Sending…".
+  h.leave(); replies[1]({ ok: true }); await h.wait(50);
+  await h.open({ request, requestPendingMs: 100 });
+  check("a request settled while the view was closed: back, its outcome shows, never 'Sending…'", document.querySelector("#sent")?.textContent === "Added to lead's queue.", document.querySelector("#sent")?.textContent);
   h.leave();
   return out;
 };

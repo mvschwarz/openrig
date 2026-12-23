@@ -165,3 +165,19 @@ test("a rig the roster couldn't read keeps its cards as they were and makes the 
   s.rigUnread = false; s.prompt = false; s.clock = T0 + 120_000;
   assert.deepEqual(await s.badge(), { count: 0 }, "read again, the answered prompt clears");
 });
+
+test("a Studio with no lead: its roster read that fails without throwing is unread (n+); box-chat's own 'isn't configured' answer isn't (CodeRabbit 5031458569, 4992001105)", async (t) => {
+  const nolead = async (answer) => {
+    const cfg = { ...CFG, lead: null };
+    const chat = { handle: async (_req, verb) => (verb === "roster" ? answer() : [404, {}]) };
+    const fetchImpl = async (url) => { const p = new URL(String(url)).pathname; const body = ({ "/api/ps": [], "/api/team-operations/capabilities": { capabilities: { "needs-me.read": "supported" } },
+      "/api/attention": { items: [], sources: [{ source: "queue", state: "complete" }] } })[p]; return new Response(JSON.stringify(body ?? {}), { status: body ? 200 : 404 }); };
+    const handler = await createHost(cfg, { boxChat: chat, now: () => T0, fetchImpl });
+    const server = http.createServer(handler); await new Promise((r) => server.listen(0, "127.0.0.1", r)); t.after(() => server.close()); cfg.port = server.address().port;
+    return (await fetch(`http://127.0.0.1:${cfg.port}/api/places/needs/badge`)).json();
+  };
+  const failed = await nolead(() => [503, { reason: "Conversations aren't set up on this machine." }]);
+  assert.equal(failed.partial, true, `a failed read: ${JSON.stringify(failed)}`);
+  const configured = await nolead(() => [200, { why: "No lead is configured on this machine.", groups: [] }]);
+  assert.equal(configured.partial, undefined, `box-chat's own answer: ${JSON.stringify(configured)}`);
+});
