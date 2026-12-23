@@ -567,13 +567,14 @@ export function missionNotFoundError(
   });
 }
 
-/** Mission folders (with a node file) directly under `missionsRoot`; 0 when there's no such folder. */
-function countMissions(missionsRoot: string): number {
+/** Mission folders (with a node file) directly under `missionsRoot`: 0 when there's no such folder, null when the folder
+ *  is there but can't be read, so an unknown count never reads as none. */
+function countMissions(missionsRoot: string): number | null {
   try {
     return fs.readdirSync(missionsRoot, { withFileTypes: true })
       .filter((entry) => entry.isDirectory() && resolveNodeFile(path.join(missionsRoot, entry.name)) !== null).length;
-  } catch {
-    return 0;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? 0 : null;
   }
 }
 
@@ -596,7 +597,8 @@ function otherProjectLines(selectedRoot: string, cwd: string, configPath?: strin
   const here = projectHoldingCwd(catalogPath, cwd);
   return projects.map((project) => {
     const count = countMissions(project.missionsRoot);
-    const details = [`${count === 0 ? "no" : count} mission${count === 1 ? "" : "s"}`, ...(project.id === here ? ["the working directory is inside it"] : [])];
+    const missions = count === null ? "missions not readable" : `${count === 0 ? "no" : count} mission${count === 1 ? "" : "s"}`;
+    const details = [missions, ...(project.id === here ? ["the working directory is inside it"] : [])];
     return `Also catalogued, not used here: project ${project.id} at ${project.root} (${details.join("; ")}). Select it with: rig scope --workspace ${shellWord(project.root)} mission ls`;
   });
 }

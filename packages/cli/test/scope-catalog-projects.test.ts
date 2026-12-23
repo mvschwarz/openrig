@@ -105,6 +105,20 @@ describe("rig scope with a mission in another catalogued project", () => {
     ].join("\n"));
   });
 
+  // chmod does not stop root from reading, and Windows has no such mode bits.
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "says a project's missions aren't readable when its missions folder can't be read, never no missions", async () => {
+      const missions = path.join(habits, "missions");
+      fs.chmodSync(missions, 0o000);
+      try {
+        const result = await run(["mission", "ls"]);
+        expect(result.exitCode, result.stderr).toBe(0);
+        expect(result.stderr).toContain(`Also catalogued, not used here: project habits at ${habits} (missions not readable; the working directory is inside it). Select it with: ${route("ls")}`);
+      } finally {
+        fs.chmodSync(missions, 0o755);
+      }
+    });
+
   it("points mission show, slice ls, slice create and audit at the project that has the mission", async () => {
     for (const args of [
       ["mission", "show", "habit-tracker"],
