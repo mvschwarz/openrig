@@ -1331,7 +1331,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // Every write names the view it was drawn for (null with nobody chosen); the card's own row is what it acts on, whoever it's for.
     const viewOf = (/** @type {any} */ _i) => d.viewKey ?? null;
     // applyRead is the read's landing: everything after the fetch. reread adds the place's own fetch; the shared watch's
-    // read (slice 03) feeds applyRead directly when this view's url is the watch's own — so the place never reads in parallel
+    // read feeds applyRead directly when this view's url is the watch's own — so the place never reads in parallel
     // with the watch, one fetch per trigger.
     const applyRead = async (newer, seq = ++readSeq, mark = writeMark) => {
       if (signal.aborted || seq !== readSeq || mark !== writeMark) return;   // overtaken by a newer read, or by the person's own write
@@ -1385,7 +1385,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // Needs you keeps itself current while
     // it's open (an ask filed from the CLI used to show only on reload). A bounded poll, one read every NEEDS_POLL_MS while the page is visible, stopped by the route's signal. A newer read lands
     // in place (keyed cards), so an open card, a draft, a choice and focus all stay; an unchanged read draws nothing.
-    // Slice 03 lifted this loop into the shared shell-level watch when the shell passes one (ctx.needsWatch): the same two
+    // The loop above was lifted into the shared shell-level watch when the shell passes one (ctx.needsWatch): the same two
     // triggers and floors, one items read per trigger feeding the place, the alerts and the badge. While alerts are off the
     // watch's behaviour is this loop's own (it pauses while hidden, reads on return); while they are on it runs wherever the
     // person is, hidden included, and this place stays current through it. Without a watch (this module's own tests), the

@@ -88,3 +88,19 @@ test("the seen key names the viewer, with a fixed sentinel for nobody chosen", (
   assert.equal(seenKey(null), `openrig.needs.seen:${VIEWER_DEFAULT}`);
   assert.equal(VIEWER_DEFAULT, "~default");
 });
+
+test("an item from another machine keys by its machine-qualified identity, and two machines' same raw id never collapse", () => {
+  const seen = new Map([["q1", NOW]]);   // the home machine's q1, already seen
+  const r = alertable(read([item("q1"), item("q1", { machine: "station-b" }), item("q2", { machine: "station-b" })]), { seen, chosen: "maya@x", now: NOW });
+  assert.deepEqual(r.alerts.sort(), ["station-b/q1", "station-b/q2"], "the remote q1 is a different item from the home q1");
+  assert.deepEqual([...r.seen.keys()].sort(), ["q1", "station-b/q1", "station-b/q2"]);
+  const next = alertable(read([item("q1"), item("q1", { machine: "station-b" })]), { seen: r.seen, chosen: "maya@x", now: NOW });
+  assert.deepEqual(next.alerts, [], "each machine's item alerted once, never merged");
+});
+
+test("a read whose references are unknown is incomplete: it alerts nothing and keeps the set", () => {
+  const seen = new Map([["q1", NOW]]);
+  const r = alertable(read([item("q2")], { referencesKnown: false }), { seen, chosen: "maya@x", now: NOW });
+  assert.deepEqual(r.alerts, [], "unknown references make the list's identity untrustworthy: no alerts");
+  assert.deepEqual([...r.seen.keys()], ["q1"], "and the protected set is kept");
+});

@@ -1,14 +1,15 @@
 // The desktop-alert core for Needs you, pure: which items of a read deserve one alert each. The impure sides (the shared
 // watcher that runs the read, the Notification calls, the switch) live around it; everything here is a function of its
 // arguments, so the rules are testable without a browser.
-import { incompleteOf, incompleteRead } from "../places/needs/index.mjs";
+import { incompleteOf, incompleteRead, keyOf } from "../places/needs/index.mjs";
 
 // The badge's own population test, not a second derivation: with nobody chosen every current item counts (the badge's
 // "everyone"); with a person chosen, the unattributed-and-theirs ones — which the server's view rewrite marks by carrying
 // no `for` (it keeps `for`, rewritten, exactly on other people's asks).
 export const countsAsYours = (item, chosen) => (chosen ? item?.for == null : true);
-// A read is complete only when it is neither partial nor still running; anything else alerts nothing and keeps the set.
-const complete = (d) => d?.known !== false && d?.ok !== false && !incompleteOf(d) && !incompleteRead(d);
+// A read is complete only when it is neither partial nor still running and its references are known; anything else alerts
+// nothing and keeps the set (unknown references make the whole list's identity untrustworthy, so the baseline must not move).
+const complete = (d) => d?.known !== false && d?.ok !== false && d?.referencesKnown !== false && !incompleteOf(d) && !incompleteRead(d);
 // The seen set lives per viewed person; nobody chosen is its own stable key, not collidable with a real address.
 export const VIEWER_DEFAULT = "~default";
 export const seenKey = (viewer) => `openrig.needs.seen:${viewer || VIEWER_DEFAULT}`;
@@ -30,7 +31,10 @@ export function alertable(d, { seen, chosen = null, viewerChanged = false, now =
   const alerts = [];
   for (const it of items) {
     if (it?.layer !== "current" || !countsAsYours(it, chosen)) continue;
-    const k = String(it.id);
+    // The machine-qualified identity the page and server key a card by (keyOf/itemKey): two machines can hold the same raw
+    // id, so the id alone would collapse them into one alert and one click target.
+    const k = keyOf(it);
+    if (k == null) continue;
     present.set(k, now);
     if (!baseline && !seen.has(k)) alerts.push(k);
   }

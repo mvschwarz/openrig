@@ -65,12 +65,12 @@ window.harness.run = async () => {
 
   // The click: focus and the card's open href — a no-reference card, then another machine's.
   notifs[0].onclick();
-  data = { known: true, items: [{ id: "GEN-0001", layer: "current" }, { id: "machine/qitem-20261223-abcd", title: "From another machine", layer: "current" }] };
+  data = { known: true, items: [{ id: "GEN-0001", layer: "current" }, { id: "qitem-20261223-abcd", machine: "machine-a", title: "From another machine", layer: "current" }] };
   move(); await wait(600);
   c("the other machine's item alerts too", notifs.length === 2, `${notifs.length}`);
   notifs[1].onclick();
   c("a click opens the no-reference card by its key", gone[0] === "/needs?open=GEN-0001", gone[0]);
-  c("a click opens another machine's card by its machine-qualified key", gone[1] === "/needs?open=machine/qitem-20261223-abcd", gone[1]);
+  c("a click opens another machine's card by its machine-qualified key", gone[1] === "/needs?open=machine-a/qitem-20261223-abcd", gone[1]);
 
   // The quiet rule: on the Needs place, visible and focused, new keys are added silently.
   await closeAll();
@@ -91,6 +91,14 @@ window.harness.run = async () => {
   c("an unfocused window alerts", notifs.length === 4 && notifs[3].tag === "GEN-0004", `${notifs.length}`);
   focused(true);
 
+  // Two machines, one raw id: never one alert collapsed — the identity is machine-qualified, as the page and server key it.
+  await closeAll();
+  const collide = mk();
+  await collide.a.setOn(true);
+  data = { known: true, items: [{ id: "q-same", machine: "m1", title: "One machine", layer: "current" }, { id: "q-same", machine: "m2", title: "Another machine", layer: "current" }] };
+  move(); await wait(600);
+  c("two machines' same raw id alert as two items", notifs.length === 6 && notifs[4].tag === "m1/q-same" && notifs[5].tag === "m2/q-same", `${notifs.map((n) => n.tag).join(",")}`);
+
   // Two tabs of one origin: the shared store and the shared lock make the second check find the key already seen.
   await closeAll();
   const tabs = new Map();
@@ -99,9 +107,9 @@ window.harness.run = async () => {
   await tabTwo.a.setOn(true);
   data = { known: true, items: [{ id: "GEN-0009", title: "Two tabs", layer: "current" }] };
   move(); await wait(600);
-  c("the first tab's check alerts the new item", notifs.length === 5, `${notifs.length}`);
+  c("the first tab's check alerts the new item", notifs.length === 7, `${notifs.length}`);
   tabTwo.w.readAll(); await wait(300);
-  c("the second tab's check over the shared lock and store stays silent", notifs.length === 5, `${notifs.length}`);
+  c("the second tab's check over the shared lock and store stays silent", notifs.length === 7, `${notifs.length}`);
 
   // A denied permission: the switch refuses with the why, nothing arms, and the mounted watch still reads (the page works).
   await closeAll();

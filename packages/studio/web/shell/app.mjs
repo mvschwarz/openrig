@@ -115,7 +115,7 @@ function ctxFor(place, read = S.read ?? cache.reader()) {
       set: (k, v) => { try { sessionStorage.setItem(ns + k, JSON.stringify(v)); } catch { /* private mode: view state only */ } },
     },
     badge: (n) => { S.badges[place.id] = n; drawStrip(); },
-    // The shared Needs-you watch (slice 03): the place rides it instead of its own loop. null-free at call time by construction —
+    // The shared Needs-you watch: the place rides it instead of its own loop. null-free at call time by construction —
     // it is created at module load, before any place mounts.
     get needsWatch() { return needsW; },
     // openrig.ai's pages for this Studio (frame.mjs siteLinks): Account, Plan & billing, Invite people, a hosted machine; "" when unknown.
@@ -257,7 +257,7 @@ const title = titleSync({
     return p?.badge ? Promise.resolve(p.badge(ctxFor(p, cache.reader()), new AbortController().signal)).then((n) => { if (n !== S.badges.needs) { S.badges.needs = n; drawStrip(); } return n; }) : Promise.resolve(null); },
   live: liveClient(globalThis),
 });
-// The shared Needs-you watch (slice 03): the items read and its two triggers (the live stream's queue events under the place's
+// The shared Needs-you watch: the items read and its two triggers (the live stream's queue events under the place's
 // own floor, and the poll floor — the only way other machines' items appear) lifted out of the place. One read per trigger feeds
 // the place when mounted, the alerts when armed, and the badge through titleSync's own refresh — never a second badge fetch, so
 // the badge keeps its one reader and one floor. While alerts are off the place's behaviour is exactly today's (the watch pauses
@@ -270,7 +270,7 @@ const needsW = needsWatch({
   onBadge: () => { void title.refresh(); },
   pollMs: needsPollMs,
 });
-// The alert delivery (slice 03): the person's opt-in switch, one Notification per new viewer-owned item, and the seen set that
+// The alert delivery: the person's opt-in switch, one Notification per new viewer-owned item, and the seen set that
 // makes it one per item across tabs. Quiet exactly while the person is on the Needs place, the tab visible and the window
 // focused; a click focuses Studio and opens the card.
 const alerts = needsAlerts({
@@ -503,7 +503,7 @@ document.addEventListener("change", (e) => {
   const t = e.target?.closest?.("[data-icon-badge]"); if (!t || !app.contains(t)) return;
   void title.setIconOn(/** @type {HTMLInputElement} */ (t).checked).then((r) => { S.iconBadgeWhy = r.ok ? "" : (r.why ?? ""); drawHeader(); });
 });
-// The desktop-alerts switch (slice 03): the same shape — the one permission ask is at turn-on; refused or unsupported, it
+// The desktop-alerts switch: the same shape — the one permission ask is at turn-on; refused or unsupported, it
 // stays off with the why and the menu re-renders the unchecked box.
 document.addEventListener("change", (e) => {
   const t = e.target?.closest?.("[data-needs-alerts]"); if (!t || !app.contains(t)) return;

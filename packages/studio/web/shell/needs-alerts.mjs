@@ -1,8 +1,9 @@
-// The desktop-alert delivery for Needs you (#5338's shape): the person's own opt-in switch, the Notification calls, and the
+// The desktop-alert delivery for Needs you: the person's own opt-in switch, the Notification calls, and the seen set that
 // seen set that makes one alert per item. The rules live in needs-alert.mjs (pure) and the triggers in needs-watch.mjs; this
 // module is the impure side that binds them to a page. A permission is asked exactly once — when the switch is turned on —
 // and a denied, unsupported or insecure platform leaves Studio exactly as it is, with the one-line why.
 import { alertable, seenKey } from "./needs-alert.mjs";
+import { keyOf } from "../places/needs/index.mjs";
 
 export const ALERTS_ON = "studio:needs-alerts";
 
@@ -20,15 +21,23 @@ export function needsAlerts({ watch, read, go, openHref, viewer, isOnNeeds, win 
   const flag = (v) => { try { ls.setItem(ALERTS_ON, v); } catch { /* private mode: this page's choice only */ } };
   let on = false, why = "";
   try { on = ls.getItem(ALERTS_ON) === "1"; } catch { /* as above */ }
+  // A choice kept from before is only as good as the platform now: an unsupported browser, or a permission denied since the
+  // choice was made, puts it back off with the why — in memory and in storage, the same as a refusal at turn-on, so neither
+  // a checked switch nor a reload keeps a choice the platform no longer honours.
+  if (on && !supported) { on = false; why = "This browser doesn't support desktop alerts here."; flag("0"); }
+  else if (on && win.Notification.permission === "denied") { on = false; why = "The browser said no to notifications, so it stays off."; flag("0"); }
 
   const loadSeen = (v) => { try { const raw = JSON.parse(ls.getItem(seenKey(v)) ?? "null"); return raw && typeof raw === "object" ? new Map(Object.entries(raw).map(([k, at]) => [k, Number(at) || 0])) : null; } catch { return null; } };
   const saveSeen = (v, seen) => { try { ls.setItem(seenKey(v), JSON.stringify(Object.fromEntries(seen))); } catch { /* no storage: this page's set only */ } };
   const clearSeen = (v) => { try { ls.removeItem(seenKey(v)); } catch { /* as above */ } };
 
   let lastViewer = viewer();
+  // The item's summary line for the notification's body, falling back to its identity (the machine-qualified key the
+  // click opens) when the item carries no title.
+  const bodyOf = (item, key) => (typeof item?.title === "string" && item.title ? item.title.slice(0, 200) : String(key));
   const notify = (key, item) => {
     try {
-      const n = new win.Notification("Needs you", { body: typeof item?.title === "string" ? item.title.slice(0, 200) : "", tag: key });
+      const n = new win.Notification("Needs you", { body: bodyOf(item, key), tag: key });
       n.onclick = () => { win.focus?.(); go(openHref(key)); n.close?.(); };
     } catch { /* a platform that throws on the call: no alert, and nothing else changes */ }
   };
@@ -49,7 +58,7 @@ export function needsAlerts({ watch, read, go, openHref, viewer, isOnNeeds, win 
     // Quiet exactly when the person is looking at the Needs place: on it, the tab visible, the window focused. Anywhere
     // else — another place with focus, or a hidden tab — the alert sounds; the keys are added either way.
     const quiet = isOnNeeds() && doc?.visibilityState === "visible" && (doc?.hasFocus?.() ?? false);
-    if (!quiet) for (const k of r.alerts) { const item = (Array.isArray(d?.items) ? d.items : []).find((x) => String(x?.id) === k); notify(k, item); }
+    if (!quiet) for (const k of r.alerts) { const item = (Array.isArray(d?.items) ? d.items : []).find((x) => keyOf(x) === k); notify(k, item); }
   };
   const offWatch = watch.add((d) => void check(d));
   watch.arm(on);

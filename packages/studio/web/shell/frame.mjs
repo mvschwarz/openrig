@@ -19,7 +19,7 @@ export const WORDS = Object.freeze({
   deskKept: (at) => (at ? `Couldn't reach openrig.ai. Showing your networks as of ${at}.` : "Couldn't reach openrig.ai."),
   atDesk: "At my desk", away: "Away", soon: "Coming soon", backToDefault: "Back to this browser's default", browserDefault: "this browser's default",
   iconBadge: "Count on app icon",   // the account menu's opt-in for the app-icon badge; the tab title needs no switch
-  needsAlerts: "Desktop alerts for new Needs-you items",   // the account menu's opt-in for the desktop alert (slice 03)
+  needsAlerts: "Desktop alerts for new Needs-you items",   // the account menu's opt-in for the desktop alert
 });
 
 /** The header's label beside the O mark: "Studio · <machine>" on a machine's Studio, plain "Studio" when its name isn't known yet (openrig.ai,

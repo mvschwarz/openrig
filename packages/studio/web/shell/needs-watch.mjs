@@ -1,4 +1,4 @@
-// The Needs-you watch, shared by the place and the alerts (#5338's shape): ONE items read, woken by the same two triggers
+// The Needs-you watch, shared by the place and the alerts: ONE items read, woken by the same two triggers
 // the place has always had — a live event that moves Needs you (the place's own floor) and the poll floor (the only way
 // other machines' items appear, the local stream never carrying them). The place's own loop is untouched while alerts are
 // off (today's behaviour, exactly); while alerts are on, the watch runs wherever the person is — off the Needs place, and

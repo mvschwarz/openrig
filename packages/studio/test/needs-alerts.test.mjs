@@ -20,7 +20,7 @@ const setup = (o = {}) => {
   const watchers = [];
   const win = {
     document: { visibilityState: o.visibility ?? "hidden", hasFocus: () => o.focused ?? false },
-    Notification,
+    Notification: "notification" in o ? o.notification : Notification,
     isSecureContext: true,
     navigator: { locks },
     ...(o.winLocalStorage === false ? {} : { localStorage: { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) } }),
@@ -113,10 +113,35 @@ test("two tabs sharing storage: the second check finds the key already seen and 
 test("a click focuses the window and goes to the card's open href", async () => {
   const { a, feed, notifs, gone } = setup({});
   await a.setOn(true);
-  feed({ known: true, items: [{ id: "machine/qitem-x1", title: "From another machine", layer: "current" }] });
+  feed({ known: true, items: [{ id: "qitem-x1", machine: "machine-a", title: "From another machine", layer: "current" }] });
   await new Promise((res) => setImmediate(res));
   notifs[0].onclick();
-  assert.deepEqual(gone, ["/needs?open=machine/qitem-x1"]);
+  assert.deepEqual(gone, ["/needs?open=machine-a/qitem-x1"]);
+});
+
+test("an item with no title falls back to its identity as the body", async () => {
+  const { a, feed, notifs } = setup({});
+  await a.setOn(true);
+  feed({ known: true, items: [{ id: "q-refless", layer: "current" }, { id: "q-remote", machine: "machine-b", layer: "current" }] });
+  await new Promise((res) => setImmediate(res));
+  assert.equal(notifs.length, 2);
+  assert.equal(notifs.find((n) => n.tag === "q-refless").body, "q-refless", "no title: the id is the body");
+  assert.equal(notifs.find((n) => n.tag === "machine-b/q-remote").body, "machine-b/q-remote", "a remote card with no title: its machine-qualified identity is the body");
+});
+
+test("a stored-on choice meeting a denied permission now: off with the why, nothing armed, the stored choice cleared", async () => {
+  const { a, armed, store } = setup({ permission: "denied", stored: new Map([["studio:needs-alerts", "1"]]) });
+  assert.equal(a.isOn(), false, "the kept choice does not survive a platform that now says no");
+  assert.match(a.why(), /said no/);
+  assert.equal(store.get("studio:needs-alerts"), "0", "cleared in storage too, like a refusal at turn-on");
+  assert.deepEqual(armed, [false], "the watch is not armed");
+});
+
+test("a stored-on choice on a platform without Notification: off with the why", async () => {
+  const { a, armed } = setup({ stored: new Map([["studio:needs-alerts", "1"]]), notification: null });
+  assert.equal(a.isOn(), false);
+  assert.match(a.why(), /doesn't support/);
+  assert.deepEqual(armed, [false]);
 });
 
 test("a viewer change resets to a baseline for the new person", async () => {
