@@ -252,6 +252,15 @@ function wireFingerprint(wire: { text: string; at: string } | null): { wireSha25
   return { wireSha256: createHash("sha256").update(bytes).digest("hex"), wireBytes: bytes.length, writtenAt: wire.at };
 }
 
+/** Whether a numbered row read as a choice is this send's own text: the first line it pasted, as the input box shows it after
+ *  the prompt mark (a long first line wraps, and evidence may end "…", so the row is a start of that line). */
+function isOwnFirstLine(evidence: string | null | undefined, text: string): boolean {
+  const squash = (s: string) => s.replace(/\s+/g, " ").trim();
+  const row = squash((evidence ?? "").replace(/^\s*[❯›»]\s*/, "").replace(/…$/, ""));
+  const first = squash(text.split(/\r?\n/).find((line) => line.trim()) ?? "");
+  return row.length > 0 && first.startsWith(row);
+}
+
 function enterWithheld(reason: string | undefined): boolean {
   return typeof reason === "string" && (reason.startsWith("expected_identity_") || reason === EXPECTED_ACTIVITY_SUPERSEDED
     || reason.startsWith("draft_") || reason === "managed_compaction_pending" || reason === "target_needs_input");
@@ -4809,7 +4818,8 @@ export class SessionTransport {
       } else await this.sleep(200);
 
       // With transport.verify_input_box on, one bounded read of the input box and its pane process before
-      // Enter (a 500 ms budget after the 200 ms wait). It only reports: nothing here decides whether Enter is sent.
+      // Enter (a 500 ms budget after the 200 ms wait). Its input-box reading only reports; its capture is also the screen the
+      // dialog check below reads, so the screen isn't captured twice.
       // The seat is read from the existing --verify capture taken before the paste (the whole screen); no new read.
       if (inputBoxRuntime && !promptOverride) {
         const read = await this.readWithinDeadline("session_transport.input_box_capture", () => Promise.all([
@@ -4847,7 +4857,7 @@ export class SessionTransport {
       // with the readiness check's own dialog reader, and a dialog there withholds it. A deliberate answer
       // (--dangerously-interact) has its own check above.
       if (!promptOverride && (checkedActivity ?? waitEvidence.activity)?.state !== "idle") {
-        const dialog = await this.dialogOnScreen({ sessionName, runtime, attachmentType: sessionMeta.attachmentType, binding: observed?.binding,
+        const dialog = await this.dialogOnScreen({ sessionName, runtime, attachmentType: sessionMeta.attachmentType, binding: observed?.binding, text,
           ...(boxBefore ? { screen: boxBefore.pane } : {}) });
         if (dialog) {
           if (rechecksBinding && bindingChanged()) return observe(changedRecipient(true));
@@ -5120,13 +5130,14 @@ export class SessionTransport {
     try { return this.verifyInputBox?.() === true; } catch { return false; }
   }
 
-  /** One input-box read, timed by the slow-op recorder and raced against the deadline. Null on timeout or
-   *  error; an abandoned read is ignored. A read never decides whether Enter is sent. */
   /** A dialog on the screen now, classified as the readiness check's dialog reader classifies one, on a runtime declared
    *  to read dialogs: a permission prompt or a picker (on Codex, its command approval or hook trust gate). A draft,
-   *  including text this send just pasted, isn't a dialog. Null when there is none, or the screen can't be read in time. */
+   *  including text this send just pasted, isn't a dialog: a first line that starts "1. " sits in the input box as a
+   *  numbered row, and that row is this message. Null when there is none, or the screen can't be read in time. */
   private async dialogOnScreen(input: {
     sessionName: string; runtime: string | null; attachmentType: string | null; binding?: ObservedBinding;
+    /** The text this send pasted, to tell its own first line in the input box from a dialog's numbered row. */
+    text: string;
     /** The capture this send already took after the paste (transport.verify_input_box), classified instead of capturing
      *  again; null when that capture didn't come back in time, which isn't read again (uncertainty is never a refusal). */
     screen?: string | null;
@@ -5144,6 +5155,7 @@ export class SessionTransport {
       : await this.readWithinDeadline("session_transport.pre_enter_dialog", () => this.tmuxAdapter.capturePaneContent(target, 20));
     if (typeof screen !== "string") return null;
     const seen = classifyPaneActivity(screen, { runtime, currentClaudeDialogueOnly: true });
+    if (seen.reason === "selection_prompt" && isOwnFirstLine(seen.evidence, input.text)) return null;
     const dialog = seen.reason === "selection_prompt"
       || (seen.reason === "permission_prompt" && (runtime !== "codex" || isCodexCommandApprovalEvidence(seen.evidence)))
       || (runtime === "codex" && seen.reason === "hook_trust_gate");
@@ -5151,6 +5163,8 @@ export class SessionTransport {
       sampledAt: this.now().toISOString(), fallback: true } : null;
   }
 
+  /** One input-box read, timed by the slow-op recorder and raced against the deadline. Null on timeout or
+   *  error; an abandoned read is ignored. A read never decides whether Enter is sent. */
   private async readWithinDeadline<T>(site: string, read: () => Promise<T>): Promise<T | null> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {

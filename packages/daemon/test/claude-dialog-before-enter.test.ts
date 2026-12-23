@@ -19,7 +19,7 @@ const TEXT = "Ordinary synthetic peer message";
 
 /** A send to a Claude seat whose PreToolUse hook just arrived: the readiness check reads a running tool and an empty input
  *  box, and every read after the paste reads `after`. */
-async function sendWhileTyping(after: string) {
+async function sendWhileTyping(after: string, text = TEXT) {
   const db = createFullTestDb();
   try {
     const repo = new RigRepository(db), registry = new SessionRegistry(db), rig = repo.createRig("dialog-enter");
@@ -47,7 +47,7 @@ async function sendWhileTyping(after: string) {
     } as unknown as TmuxAdapter;
     const transport = new SessionTransport({ db, rigRepo: repo, sessionRegistry: registry, tmuxAdapter: adapter,
       agentActivityStore: store, now: () => now, sleep: async () => undefined, activityEndpointFile: () => null });
-    const result = await transport.send(name, TEXT);
+    const result = await transport.send(name, text);
     return { result, pastes: paste.mock.calls.length, enters: keys.mock.calls.filter((c) => JSON.stringify(c).includes("Enter")).length };
   } finally { db.close(); }
 }
@@ -68,5 +68,23 @@ describe("a dialog drawn while a message is being typed doesn't take its Enter",
     expect(sent.pastes).toBe(1);
     expect(sent.enters).toBe(1);
     expect(sent.result.ok).toBe(true);
+  });
+
+  // The input box shows a message whose first line starts "1. " as a numbered row, which reads as a choice: that row is this
+  // message, so it's submitted. A long first line shows only its start (wrapped, or cut with "…").
+  it.each([
+    ["a numbered first line", "1. Review the change\n2. Then merge it", "❯ 1. Review the change"],
+    ["a long numbered first line, shown cut", `1. ${"Review the change and the notes beside it ".repeat(4)}`, `❯ 1. ${"Review the change and the notes beside it ".repeat(4).slice(0, 60)}…`],
+  ])("%s in the input box is this message, not a picker: it's submitted", async (_name, text, row) => {
+    const sent = await sendWhileTyping(screen(row), text);
+    expect(sent.pastes).toBe(1);
+    expect(sent.enters).toBe(1);
+    expect(sent.result.ok).toBe(true);
+  });
+
+  it("a numbered choice that isn't this message's text still withholds the Enter", async () => {
+    const sent = await sendWhileTyping(screen("❯ 1. Yes, and use auto mode"));
+    expect(sent.enters).toBe(0);
+    expect(sent.result).toMatchObject({ ok: false, reason: "target_needs_input", inputPhase: "written", activity: { reason: "selection_prompt" } });
   });
 });
