@@ -24,6 +24,7 @@ import type { TranscriptStore } from "./transcript-store.js";
 import type { AgentActivityStore } from "./agent-activity-store.js";
 import { claudeProviderFailureReason, isClaudeRateLimitHook } from "./provider/claude-interruption.js";
 import type { SeatActivityService } from "./seat-activity-service.js";
+import { LISTENING_GRACE_MS } from "./queue-inbox-wait.js";
 import { deriveDisplayActivity, type ArbitratedSeatState, type EvidenceRungId } from "./activity-taxonomy.js";
 import type { TmuxAdapter } from "../adapters/tmux.js";
 import { probeSessionActivity, mapPaneState } from "./session-transport.js";
@@ -1986,6 +1987,24 @@ export function attachTerminalActivityAndWork(
   const seatActivity = deps.seatActivity ?? null;
   const assignedByDest = deps.assignedByDest ?? readAssignedWorkBySession(deps.db);
   const now = deps.now ?? new Date();
+  // #5293: when a seat with a live background shell last read its own queue, while that's inside the listening window, with
+  // the window's end, so a kept copy can't show it past the window. A read, never what the shell is. Read once, and only
+  // when a seat has a shell.
+  let checkIns: Map<string, string> | null | undefined;
+  const queueCheckOf = (session: string): { at: string; until: string } | undefined => {
+    if (checkIns === undefined) {
+      try {
+        checkIns = new Map((deps.db.prepare("SELECT session, checked_at FROM queue_inbox_checkins").all() as Array<{ session: string; checked_at: string }>)
+          .map((row) => [row.session, row.checked_at]));
+      } catch {
+        checkIns = null;
+      }
+    }
+    const at = checkIns?.get(session);
+    const t = at ? Date.parse(at) : Number.NaN;
+    if (!at || !Number.isFinite(t) || now.getTime() - t > LISTENING_GRACE_MS) return undefined;
+    return { at, until: new Date(t + LISTENING_GRACE_MS).toISOString() };
+  };
   return entries.map((entry) => {
     const sessionMissing = identityVerdictConfirmsExecutorStopped(entry.identityVerdict);
     let terminalActive: boolean | null | undefined = sessionMissing ? false : undefined;
@@ -2017,13 +2036,18 @@ export function attachTerminalActivityAndWork(
             lastSwap: arb.lastSwap,
             // A typed usage limit and its stated reset, beside the unknown activity it explains.
             ...(arb.usageLimit ? { usageLimit: arb.usageLimit } : {}),
+            // #5293: a background shell the agent's own report says outlives its turn, beside the idle it qualifies.
+            ...(arb.backgroundWork ? { backgroundWork: arb.backgroundWork } : {}),
           }
         : null;
+      const queueCheck = arb?.backgroundWork ? queueCheckOf(entry.canonicalSessionName) : undefined;
+      if (activityState && queueCheck) activityState = { ...activityState, queueCheck };
     }
     // A seat whose tmux this sweep couldn't reach may be gone: an idle at its prompt is the last thing it said, as
-    // attachAgentActivity reads it. Working and waiting readings stay.
+    // attachAgentActivity reads it. Working and waiting readings stay. Its background shell is unknown with it.
     if (activityState && unseenByTmux(entry) && activityState.activity === "idle-at-prompt" && activityState.needsInput.count === 0) {
-      activityState = { ...activityState, activity: "unknown", display: "unknown" };
+      const { backgroundWork: _unknown, queueCheck: _unread, ...rest } = activityState;
+      activityState = { ...rest, activity: "unknown", display: "unknown" };
     }
     const work = countAssignedWorkForEntry(entry, assignedByDest);
     const arbitratedNeedsInput = arbitratedNeedsInputSignal(arb);
