@@ -612,7 +612,7 @@ export class RestoreOrchestrator {
         if (stopBeforeStart(this.db, current.id)) stoppedBeforeStart.set(current.logicalId, current.id);
       }
       // Daemon start brings back what a reboot took down, not a seat someone unclaimed: launching it would resume a
-      // conversation OpenRig was told to let go of. `rig up --existing` still brings it back.
+      // conversation OpenRig was told to let go of. A person's own restore of the stopped rig still brings it back.
       const unclaimed = new Map<string, string>();
       if (opts?.automatic) {
         for (const current of this.rigRepo.getRig(rigId)?.nodes ?? []) {
