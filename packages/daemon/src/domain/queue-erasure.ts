@@ -266,7 +266,8 @@ const ROWS_PER_TRANSACTION = 100;
 function cutoffIso(nowIso: string, days: number): string {
   const now = new Date(nowIso);
   if (Number.isNaN(now.getTime())) throw new Error(`queue-erasure: invalid nowIso ${JSON.stringify(nowIso)}`);
-  return new Date(now.getTime() - days * 86_400_000).toISOString();
+  // #5282: as in queue-retention, a window past the earliest date JavaScript has keeps everything.
+  return new Date(Math.max(-8_640_000_000_000_000, now.getTime() - days * 86_400_000)).toISOString();
 }
 
 function yieldToLoop(): Promise<void> {
