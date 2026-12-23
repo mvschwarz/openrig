@@ -85,6 +85,18 @@ test("refused outright (a bad link, a revoked binding): the card says it couldn'
   assert.equal(mailsOf(w.cfg, "owner").get(A)?.state, "couldnt");
 });
 
+test("the daily-email budget's held answer is final without claiming that mail was sent", async (t) => {
+  const w = world(t);
+  await w.pass(); w.at(T0 + SETTLE_MS); await w.pass();
+  const first = w.state.sends[0].requestId;
+  w.state.rows[first] = { state: "done", resolution: "The owner has had today's notices, so this goes in their daily email. It's in Needs you now.", tsUpdated: "2026-12-12T10:06:00Z" };
+  w.at(T0 + SETTLE_MS + 60_000); await w.pass();
+  assert.deepEqual(mailsOf(w.cfg, "owner").get(A), { state: "held", at: "2026-12-12T10:06:00Z" });
+  w.at(T0 + 10 * RETRY_MS); await w.pass();
+  assert.equal(w.state.sends.length, 1, "held for the daily email is not a delivery failure to retry");
+  assert.deepEqual(w.state.items, [A], "the question stays in Needs you");
+});
+
 test("no mail without an https address, a network, or a person; mails are only ever about this person's own cards", async (t) => {
   assert.equal(linkBase({ origins: ["http://127.0.0.1:1", "https://localhost:2"] }), null);
   assert.equal(linkBase({ origins: ["https://a.example.test/x"] }), "https://a.example.test");
@@ -119,6 +131,7 @@ test("the card's line: emailed with its time, or that it couldn't (still waiting
   assert.match(toHtml(mailLine({ mail: { state: "emailed", at: "2026-12-12T10:06:00Z" } })), /data-mailed>Emailed the owner about this at /);
   assert.match(toHtml(mailLine({ mail: { state: "couldnt", at: "x" } })), /Couldn't email the owner about this yet\. It's still waiting here\./);
   assert.equal(toHtml(mailLine({ mail: { state: "sending", at: "x" } })), "");
+  assert.equal(toHtml(mailLine({ mail: { state: "held", at: "x" } })), "", "no mail-sent claim, failure warning or extra held mark");
 });
 
 test("a stale link to a mailed card parked on the person (another agent's row) opens to its outcome, never 'no such card'", async (t) => {

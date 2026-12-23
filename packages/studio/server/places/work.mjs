@@ -8,6 +8,10 @@ import { recordedViaSlack, slackReplyStep, slackPosted } from "./lib/items.mjs";
 import { waiting, homeOf } from "./needs.mjs";
 import { isOpenRigHousekeeping, workBookkeeping } from "./lib/housekeeping.mjs";
 /** Home's Latest reads this many of each kind and shows the newest five that aren't OpenRig's own housekeeping. */
+/** The next item's state and who has it, as the missions read sends it with a slice's run: what Live's holder falls back to when no owner is
+ *  recorded (an agent this computer doesn't know as a seat). Only those two fields; nothing else of the item. @param {any} run */
+export const runNext = (run) => (run?.next ? { next: { state: run.next.state ?? null, who: run.next.who ? { kind: run.next.who.kind ?? null, name: run.next.who.name ?? null, address: run.next.who.address ?? null } : null } } : {});
+
 export const LATEST_READ = 12;
 /** What a link to one of OpenRig's own checks says. */
 export const OWN_CHECK_WHY = "This is one of OpenRig's own checks on the team's work, so it isn't shown as an item.";
@@ -697,6 +701,44 @@ export function pickupOf(row) {
   const evidence = s(p.evidence, 400), grace = s(p.grace, 40);
   return evidence || grace ? { state: s(p.state, 40), ...(grace ? { grace } : {}), ...(evidence ? { evidence } : {}) } : null;
 }
+/** "Unclaimed past its backstop" needs a waiting row's next backstop, which Core's compact rows leave out. Work takes it from the host's
+ *  one shared read of the waiting rows (args.stuckRead: the read behind Live's /api/live/stuck, made every few minutes and shared by every
+ *  tab), so Work and Live name the same stuck items and no page pays for a full read of its own. The same contract as Live's
+ *  (live-stuck.mjs readStuck): a read that failed, or was cut short at its row limit (more), isn't known, so nothing is called unclaimed
+ *  from it and the page says it couldn't check. A judgement holds only for a row still waiting and unmoved since its read began (at): a
+ *  row that changed from that second on (claimed and let go again: Core counts a new backstop from its return) isn't judged by it. A
+ *  host without the shared read judges each row as it is. -> { of(row), known }
+ *  @param {any} args */
+export async function sharedStuck(args) {
+  if (typeof args?.stuckRead !== "function") return { of: (/** @type {any} */ row) => stuckOf(row), known: true };
+  // A Work page waits for the shared read no longer than a page's own read (WORK_STUCK_WAIT_MS). The read itself may take longer on a busy
+  // machine and goes on in the background; until it lands this answer is a failed read (the couldn't-check notice, and each row's own
+  // stalled claims), and the next page uses the finished read.
+  const wait = Number.isFinite(args.stuckWaitMs) ? args.stuckWaitMs : WORK_STUCK_WAIT_MS;
+  let timer = /** @type {any} */ (null);
+  const r = await Promise.race([Promise.resolve().then(() => args.stuckRead()).catch(() => null),
+    new Promise((res) => { timer = setTimeout(() => res(null), wait); timer?.unref?.(); })]).finally(() => clearTimeout(timer));
+  const ok = r?.status === 200 && r.body?.stuck && typeof r.body.stuck === "object" && !Array.isArray(r.body.stuck);
+  const map = ok && !r.body.more ? r.body.stuck : null;
+  // Cut short only in its waiting list: the claimed list was read whole, so a stalled claim is still known (Live keeps the same). Cut short
+  // in its claimed list too, or not saying which: neither Work nor Live can say which claims are stalled, so none is named.
+  // (A read that failed outright isn't this: Work keeps what its own rows say, as before.)
+  const claimsKnown = !ok || !r.body.more || (r.body.cut?.waiting === true && r.body.cut?.claimed === false);
+  const ms = (/** @type {unknown} */ x) => (typeof x === "string" ? Date.parse(x) : NaN);
+  return { known: !!map, of: (/** @type {any} */ row) => {
+    const own = stuckOf(row); if (own?.kind === "stalled" && !claimsKnown) return null;
+    if (own || !map || row?.state !== "pending") return own;
+    const j = map[row.qitemId]; if (j?.kind !== "unclaimed") return null;
+    // Rows are dated to the millisecond and the read's start too; a change in that same second counts as after, so when in doubt it's dropped.
+    const at = ms(j.at ?? r.body.at), moved = ms(row.tsUpdated);
+    if (!Number.isFinite(at) || (Number.isFinite(moved) && moved >= Math.floor(at / 1000) * 1000)) return null;
+    return { kind: "unclaimed", since: j.since ?? row.tsCreated ?? null }; } };
+}
+/** How long a Work page waits for the shared stuck read: a page's own read limit (the host's 15 s), never the shared read's longer one. */
+export const WORK_STUCK_WAIT_MS = 15_000;
+/** Said where the shared read couldn't answer: stuck isn't known, never "nothing's stuck" (the services' words). */
+export const STUCK_UNKNOWN = "Studio couldn't check whether open items are past their pickup deadline, so some stuck items may not be marked.";
+const judgedAsIs = { of: (/** @type {any} */ row) => stuckOf(row), known: true };
 /** A service's (or area's) health from its items: open count, the oldest open item's creation, what needs you, what's stuck, and the newest
  *  item (rough edge 2: the newest ROW's time, summary and state, not its newest transition). */
 export function healthOf(items) {
@@ -836,11 +878,13 @@ async function planOf(c, daemon, roots, { mission, slice, project, dir = null, c
   // Every slice binding is kept (an item may name several), and a row Studio can't read, or a state it doesn't know, leaves
   // the collection incomplete: completion is then Not known, never established by its absence.
   let unreadableRows = 0;
+  // A service reads its open rows in full (waitingOf); every other mission takes the shared read (sharedStuck), once per request.
+  const judge = isService || typeof c.judge !== "function" ? judgedAsIs : await c.judge();
   let items = rows ? rows.map((r) => {
     const i = c.item(r);
     if (!i) { if (!systemRow(r)) unreadableRows++; return null; }
     i.gates = tagValues(r.tags, "gate"); i.slices = tagValues(r.tags, "slice"); i.missions = tagValues(r.tags, "mission");
-    const st = stuckOf(waitingOf?.has(r.qitemId) ? { ...r, waiting: waitingOf.get(r.qitemId) } : r); if (st) i.stuck = st;
+    const st = waitingOf?.has(r.qitemId) ? stuckOf({ ...r, waiting: waitingOf.get(r.qitemId) }) : judge.of(r); if (st) i.stuck = st;
     // A row with no project tag is marked, so a lead can see which rows need one.
     if (!tagValues(r.tags, "project").length) i.noProject = true;
     if (!Object.hasOwn(STATE_WORDS, i.state)) i.unknownState = true;
@@ -1037,14 +1081,14 @@ async function planOf(c, daemon, roots, { mission, slice, project, dir = null, c
     if (!isService) { const folder = nodePath.join(mdir.real, "slices", s.key);
       const detail = await sliceScopeKept(daemon, { project: projectId ?? project, mission: nodePath.basename(mdir.real), slice: s.key }, { folder, sig: await listingSig(folder) });
       if (detail) s.scope = { ...(s.scope ?? {}), detail }; }
-    return { ok: true, mission: { id: mission, recordedId: missionId, project: projectId ?? (project || null), ...(mspec.text === null && mspec.why !== "missing" ? { specWhy: mspec.why } : {}), identityWhy, title: ms?.title ?? mission, intent: ms?.intent ?? null, shape, ...wsOut, ...(endedRec ? { ended: endedRec } : {}), ...(library ? { library, folderKey: nodePath.basename(mdir.real) } : {}) }, slice: s, itemsKnown, itemsWhy, mayBeRelated: [...mayBeRelated, ...possible] };
+    return { ok: true, ...(judge.known ? {} : { stuckWhy: STUCK_UNKNOWN }), mission: { id: mission, recordedId: missionId, project: projectId ?? (project || null), ...(mspec.text === null && mspec.why !== "missing" ? { specWhy: mspec.why } : {}), identityWhy, title: ms?.title ?? mission, intent: ms?.intent ?? null, shape, ...wsOut, ...(endedRec ? { ended: endedRec } : {}), ...(library ? { library, folderKey: nodePath.basename(mdir.real) } : {}) }, slice: s, itemsKnown, itemsWhy, mayBeRelated: [...mayBeRelated, ...possible] };
   }
   // With the mission's identity in doubt, its items are possible, not the mission's.
   if (missionWhy) asPossible(items ?? []);
   const missionOpen = isService ? (items ?? []).filter((i) => i.open).length   // a service counts only its own project's rows
     : (rows ?? []).map((r) => c.item(r)).filter((i) => i?.open).length;   // A proposed release's real open work
   const ended = endedRec ? { ...endedRec, open: missionOpen } : null;
-  return { ok: true, mission: { id: mission, recordedId: missionId, project: projectId ?? (project || null), ...(mspec.text === null && mspec.why !== "missing" ? { specWhy: mspec.why } : {}), identityWhy: missionWhy, title: ms?.title ?? mission, intent: ms?.intent ?? null, shape, ...wsOut, ...(delivered ? { delivered } : {}), ...(lifecycle ? { lifecycle } : {}), folder: { root: mdir.id, path: mdir.rel }, open: missionOpen, ...(spaceFiles ? { files: spaceFiles.entries, filesBounded: spaceFiles.bounded } : {}), listed: !!listed, ...(ended ? { ended } : {}), ...(library ? { library, folderKey: nodePath.basename(mdir.real) } : {}) }, slices: out,
+  return { ok: true, ...(judge.known ? {} : { stuckWhy: STUCK_UNKNOWN }), mission: { id: mission, recordedId: missionId, project: projectId ?? (project || null), ...(mspec.text === null && mspec.why !== "missing" ? { specWhy: mspec.why } : {}), identityWhy: missionWhy, title: ms?.title ?? mission, intent: ms?.intent ?? null, shape, ...wsOut, ...(delivered ? { delivered } : {}), ...(lifecycle ? { lifecycle } : {}), folder: { root: mdir.id, path: mdir.rel }, open: missionOpen, ...(spaceFiles ? { files: spaceFiles.entries, filesBounded: spaceFiles.bounded } : {}), listed: !!listed, ...(ended ? { ended } : {}), ...(library ? { library, folderKey: nodePath.basename(mdir.real) } : {}) }, slices: out,
     itemsKnown: missionItemsKnown, itemsWhy: missionItemsWhy, mayBeRelated: [...mayBeRelated, ...possible],
     items: missionWhy ? [] : (items ?? []).map(({ body, ...i }) => i),
     // Drift, shown, never hidden: this mission's work in none of its slices, and its health (open, needs you, stuck, last movement).
@@ -1113,9 +1157,13 @@ async function projectMissions(c, daemon, roots, project) {
       ...(plan.mission?.service ? { service: (({ lately, attention, docs, ...sum }) => sum)(plan.mission.service) } : {}),
       // The overview's one line and the sidebar's health line: needs you, stuck, open, last movement, and work in no slice.
       ...(plan.health ? { health: { open: plan.health.open, needsYou: plan.health.needsYou, stuck: plan.health.stuck, last: plan.health.last?.at ?? null }, notInSlice: plan.notInSlice?.length ?? 0 } : {}),
+      // Its stuck count couldn't be checked in full (the shared read failed): said with the counts, wherever they're shown.
+      ...(plan.stuckWhy ? { stuckWhy: plan.stuckWhy } : {}),
       slices: (plan.slices ?? []).map((x) => ({ key: x.key, id: x.id ?? null, aliases: x.aliases ?? [], title: x.title ?? x.key, stage: x.stage ?? null, ...(x.unlabelled ? { unlabelled: x.unlabelled } : {}),
-        ...(x.scope ? { scope: x.scope } : {}), ...(x.run ? { run: { owner: x.run.owner, open: x.run.open, needsYou: x.run.needsYou, stuck: x.run.stuck, noOne: x.run.noOne, ...(x.run.awaitingProof ? { awaitingProof: true } : {}), last: x.run.last?.at ?? null } } : {}),
+        ...(x.scope ? { scope: x.scope } : {}), ...(x.run ? { run: { owner: x.run.owner, open: x.run.open, needsYou: x.run.needsYou, stuck: x.run.stuck, noOne: x.run.noOne, ...(x.run.awaitingProof ? { awaitingProof: true } : {}), last: x.run.last?.at ?? null, ...(x.run.since ? { since: x.run.since } : {}), ...runNext(x.run) } } : {}),
         ...(x.runUnknown ? { runUnknown: true } : {}),
+        // The step board's two gate facts (plan.mjs sliceStep: In review, In QA), so a read of every mission places each slice (Live's structure).
+        ...(x.reviewLinked ? { reviewLinked: true } : {}), ...(x.qaLinked ? { qaLinked: true } : {}),
         // A library thread's line counts, for its project's one line ("3 open · 1 next · 2 done").
         ...(x.cited ? { cited: { done: x.cited.done.length, open: x.cited.open.length, next: x.cited.next.length } } : {}), ...(x.notes ? { notes: { files: x.notes.files, updated: x.notes.updated } } : {}), ...(x.proposed ? { proposed: x.proposed } : {}),
         ...(x.area ? { area: (({ docs, items, ...sum }) => sum)(x.area) } : {}) })), noWork: plan.itemsKnown !== false && items === 0 && (plan.slices ?? []).every((x) => !x.itemCount) };
@@ -1436,6 +1484,8 @@ export async function handle(req, res, args) {
   };
   const withUnread = (/** @type {any} */ x) => { const out = unreadOut(); if (!out.machinesUnread || !x || typeof x !== "object") return x; return x.ok === false && x.notFound ? { ...x, why: unreadWhy(), ...out } : { ...x, ...out }; };
   const c = await requestContext({ viewer, daemon, cfg, netName: args?.netName, netId: args?.netId, netAddress: args?.netAddress });
+  /** @type {Promise<{ of: (row: any) => any, known: boolean }> | null} */ let judged = null;
+  /** @type {any} */ (c).judge = () => (judged ??= sharedStuck(args));
   const url = new URL(req.url, "http://x");
   // A project on more than one paired machine (a fleet Studio) is listed once per machine and asked for as
   // "<id>@<machine>": every read for it (its missions, a mission, a slice, its names) sees only that machine's folders, so it resolves to
@@ -1639,7 +1689,8 @@ export async function handle(req, res, args) {
     // permission ask is the person's to answer.
     const fold = route.view !== "needs-you";
     // Work's "Stuck": Core's own pickup record on the row (stuckOf, the services' rule), never a guess from its age alone.
-    for (const r of rows) { const it = c.item(r); if (it) { const st = stuckOf(r); if (st) it.stuck = st; const pk = pickupOf(r); if (pk) it.pickup = pk; if (fold && workBookkeeping(r, c.who)) { folded.push(it); continue; } items.push(it); } else if (!systemRow(r)) unreadable++; }
+    const judge = route.view === "done" ? judgedAsIs : await /** @type {any} */ (c).judge();
+    for (const r of rows) { const it = c.item(r); if (it) { const st = judge.of(r); if (st) it.stuck = st; const pk = pickupOf(r); if (pk) it.pickup = pk; if (fold && workBookkeeping(r, c.who)) { folded.push(it); continue; } items.push(it); } else if (!systemRow(r)) unreadable++; }
     let shown = items, shownFolded = folded;
     if (route.view === "not-in-a-slice") { shown = items.filter((i) => !i.mission && !i.slice); shownFolded = folded.filter((i) => !i.mission && !i.slice); }
     // A workstream's list: the rows in it by the rule, as its main workstream or as one it's also in.
@@ -1648,7 +1699,7 @@ export async function handle(req, res, args) {
     // Where each open row is in its workflow, read beside closersFor (they
     // write different fields), so a cold list waits at most the larger budget.
     if (kind === "list") await Promise.all([closersFor(daemon, shown, c), stepsFor(daemon, shown, rows, c)]);
-    const out = { ok: true, readAt: new Date().toISOString(), tookMs: Date.now() - t0, bounded: win ? !!rows.capped : rows.length >= PAGE, unreadable, notices: c.missing,
+    const out = { ok: true, readAt: new Date().toISOString(), tookMs: Date.now() - t0, bounded: win ? !!rows.capped : rows.length >= PAGE, unreadable, notices: judge.known ? c.missing : [...c.missing, STUCK_UNKNOWN],
       ...(win ? { window: { days: win.days, since: win.since, next: win.next, bounded: rows.historyCapped ? { limit: win.limit } : null } } : {}) };
     if (kind === "tree") return json(res, 200, { ...out, tree: tree(items, c, folded) });
     return json(res, 200, { ...out, route, items: shown.map(({ body, ...i }) => i), bookkeeping: shownFolded.map(({ body, ...i }) => i) });
