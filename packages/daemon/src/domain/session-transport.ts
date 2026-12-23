@@ -5607,12 +5607,14 @@ export class SessionTransport {
     });
     // Managed compaction must read a tiled Claude pane at the same size as a readable capture.
     let enlarged = input.readinessFromPaneOnly === true && input.runtime === "claude-code";
-    let probe = enlarged ? await this.readEnlarged(input.sessionName, readPane) : await readPane();
+    // Enlarge the window holding the pane that is read; the session may be showing another one.
+    const enlargeTarget = binding?.pane ?? input.sessionName;
+    let probe = enlarged ? await this.readEnlarged(enlargeTarget, readPane) : await readPane();
     // A Codex permission hook fires whether or not a person is asked, and a pane tiled to a few rows reads unknown:
     // read it at a readable size before refusing on that hook.
     if (probe.state === "unknown" && input.runtime === "codex"
         && (permissionPending || (hookActivity && latestHookWaitsOnPerson(hookActivity, input.runtime)))) {
-      probe = await this.readEnlarged(input.sessionName, readPane);
+      probe = await this.readEnlarged(enlargeTarget, readPane);
       enlarged = true;
     }
     // Enlarging and giving back takes seconds, and a request that arrives meanwhile isn't on the screen that was read.
