@@ -160,7 +160,7 @@ export interface TerminalStatusResult {
   handFixed?: number;
   /** The pin report was dropped because its read outran its own deadline: the reason the
    *  reader sees instead of guessing between "no drift" and "not read". */
-  pinsOmitted?: "pin_read_timeout";
+  pinsOmitted?: "pin_read_timeout" | "pin_inventory_unavailable";
   error?: string;
   code?: string;
 }
@@ -1172,7 +1172,7 @@ export class TerminalService {
    *  provider liveness it asked for. On the deadline the in-flight read-only tmux calls are
    *  aborted (the signal reaches the exec child) and this returns the timeout reason for the
    *  status response to name, instead of the pins. */
-  private async readSeatPins(): Promise<{ pins: SeatPinStatus[]; handFixed: number } | "pin_read_timeout" | null> {
+  private async readSeatPins(): Promise<{ pins: SeatPinStatus[]; handFixed: number } | "pin_read_timeout" | "pin_inventory_unavailable" | null> {
     const abort = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timedOut = new Promise<"pin_read_timeout">((resolve) => {
@@ -1187,10 +1187,19 @@ export class TerminalService {
     }
   }
 
-  private async readSeatPinsWithin(signal: AbortSignal): Promise<{ pins: SeatPinStatus[]; handFixed: number } | null> {
+  private async readSeatPinsWithin(signal: AbortSignal): Promise<{ pins: SeatPinStatus[]; handFixed: number } | "pin_inventory_unavailable" | null> {
     try {
       const identities = await this.rigIdentities();
-      const inventory = await this.deps.listRigSeatsBatch?.(identities.map((rig) => rig.id));
+      // Without the batch seat reader there is no managed-session set: an empty report would
+      // read as "no pins anywhere", so the caller says the inventory is unavailable instead.
+      if (!this.deps.listRigSeatsBatch) return "pin_inventory_unavailable";
+      let inventory: Awaited<ReturnType<NonNullable<TerminalServiceDeps["listRigSeatsBatch"]>>> | undefined;
+      try {
+        inventory = await this.deps.listRigSeatsBatch(identities.map((rig) => rig.id));
+      } catch {
+        return "pin_inventory_unavailable";
+      }
+      if (inventory === undefined) return "pin_inventory_unavailable";
       // Only a tmux attachment's row names a managed tmux session; an external_cli seat's
       // canonicalSessionName is not one, and admitting it would let an unrelated namesake
       // window into the report (the same filter deriveViewMembers applies).
@@ -1209,16 +1218,19 @@ export class TerminalService {
         .filter((read) => managed.has(read.session));
       const clientsBySession = new Map<string, TmuxClientSize[]>();
       for (const client of clients) {
-        const list = clientsBySession.get(client.session) ?? [];
+        const list = clientsBySession.get(client.sessionId) ?? [];
         list.push(client);
-        clientsBySession.set(client.session, list);
+        clientsBySession.set(client.sessionId, list);
       }
       let handFixed = 0;
       const pins: SeatPinStatus[] = [];
       for (const read of windows) {
         if (read.handFixed) { handFixed += 1; continue; }
         if (!read.pin) continue;
-        const tiles = seatTiles(clientsBySession.get(read.session) ?? [], read.statusLines);
+        // Matching by instance id: a session recreated under the same name between the client
+        // snapshot and this read has a new id, finds no clients, and reads unknown — never drift
+        // or in-sync across two different instances.
+        const tiles = seatTiles(clientsBySession.get(read.sessionId) ?? [], read.statusLines);
         const comparable = tiles.filter((tile) => tile.comparable && tile.size !== null);
         const sizes = comparable.map((tile) => tile.size!);
         const state = pinDriftState(read.pin, sizes);
@@ -1277,7 +1289,7 @@ export class TerminalService {
     // pins carry no provider to filter by, so a filtered call omits them (the doctor path is unfiltered).
     const seatPins = providerName === undefined ? await this.readSeatPins() : null;
     return { providers, following: this.following?.list() ?? [], ...(tmux ? { tmux } : {}),
-      ...(seatPins === "pin_read_timeout" ? { pinsOmitted: "pin_read_timeout" }
+      ...(seatPins === "pin_read_timeout" || seatPins === "pin_inventory_unavailable" ? { pinsOmitted: seatPins }
         : seatPins ? { pins: seatPins.pins, handFixed: seatPins.handFixed } : {}) };
   }
 

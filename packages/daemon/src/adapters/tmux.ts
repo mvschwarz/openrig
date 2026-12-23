@@ -220,6 +220,9 @@ export interface TmuxClientSize {
   name: string;
   pid: number | null;
   session: string;
+  /** The attached session's instance id: the pin report matches clients to windows by it, so a
+   *  session recreated under the same name between reads cannot cross instances. */
+  sessionId: string;
   width: number | null;
   height: number | null;
   readOnly: boolean;
@@ -291,6 +294,7 @@ export const CLIENT_SIZE_FORMAT = [
   "#{client_name}",
   "#{client_pid}",
   "#{client_session}",
+  "#{session_id}",
   "#{client_width}",
   "#{client_height}",
   "#{client_readonly}",
@@ -299,16 +303,17 @@ export const CLIENT_SIZE_FORMAT = [
 
 export function parseClientSizeLine(line: string): TmuxClientSize | null {
   const parts = line.split(TMUX_FIELD_SEPARATOR);
-  if (parts.length < 7) return null;
-  // The session runs to the four trailing fields, so a separator inside a session
+  if (parts.length < 8) return null;
+  // The session runs to the five trailing fields, so a separator inside a session
   // name stays part of it (the same assumption CLIENT_FORMAT makes the other way).
-  const session = parts.slice(2, -4).join(TMUX_FIELD_SEPARATOR);
+  const session = parts.slice(2, -5).join(TMUX_FIELD_SEPARATOR);
   if (session === "") return null;
   const number = (value: string): number | null => (/^\d+$/.test(value) ? Number(value) : null);
   return {
     name: parts[0]!,
     pid: number(parts[1]!),
     session,
+    sessionId: parts.at(-5) ?? "",
     width: number(parts.at(-4)!),
     height: number(parts.at(-3)!),
     readOnly: parts.at(-2) === "1",

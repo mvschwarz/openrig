@@ -11,7 +11,9 @@ import { type TmuxClientSize } from "../../adapters/tmux.js";
 const PIN_FOCUS_OPTION = "@openrig-pin-focused-client";
 
 /** One `list-windows -a -F` line: every field a pinned seat's drift state needs. Empty options
- *  read as empty fields. */
+ *  read as empty fields. The trailing `session_id` is the instance identity: a session recreated
+ *  under the same name gets a new one, so the client snapshot and the window read stay tied to
+ *  the same instance or the state reads unknown. */
 export const WINDOW_PIN_FORMAT = [
   "#{session_name}",
   "#{window_id}",
@@ -23,10 +25,13 @@ export const WINDOW_PIN_FORMAT = [
   `#{${SEAT_PIN_HEIGHT_OPTION}}`,
   `#{${WINDOW_SIZE_PRIOR_OPTION}}`,
   `#{${PIN_FOCUS_OPTION}}`,
+  "#{session_id}",
 ].join("|");
 
 export interface SeatWindowPin {
   session: string;
+  /** The session instance's unique id: same name, new instance, different id. */
+  sessionId: string;
   window: string;
   windowSize: { width: number; height: number } | null;
   windowSizeMode: string;
@@ -43,12 +48,12 @@ export interface SeatWindowPin {
 
 export function parseWindowPinLine(line: string): SeatWindowPin | null {
   const parts = line.split("|");
-  if (parts.length < 10) return null;
+  if (parts.length < 11) return null;
   // A session name may itself contain separators (session-name.ts permits them), so the
-  // nine trailing metadata fields are fixed and everything before them is the session.
-  const session = parts.slice(0, -9).join("|");
-  const [window, ww, wh, ws, st, pw, ph, prior, focused] = parts.slice(-9) as [string, string, string, string, string, string, string, string, string];
-  if (session === "" || window === "") return null;
+  // ten trailing metadata fields are fixed and everything before them is the session.
+  const session = parts.slice(0, -10).join("|");
+  const [window, ww, wh, ws, st, pw, ph, prior, focused, sessionId] = parts.slice(-10) as [string, string, string, string, string, string, string, string, string, string];
+  if (session === "" || window === "" || sessionId === "") return null;
   const number = (value: string): number | null => (/^\d+$/.test(value) ? Number(value) : null);
   const windowWidth = number(ww);
   const windowHeight = number(wh);
@@ -57,6 +62,7 @@ export function parseWindowPinLine(line: string): SeatWindowPin | null {
   const hasPin = ws === "manual" && pinWidth !== null && pinHeight !== null;
   return {
     session,
+    sessionId,
     window,
     windowSize: windowWidth !== null && windowHeight !== null ? { width: windowWidth, height: windowHeight } : null,
     windowSizeMode: ws,

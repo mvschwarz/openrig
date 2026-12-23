@@ -129,7 +129,7 @@ describe("GET /api/terminal/views + /status", () => {
   });
 });
 
-describe("GET /api/terminal/status — the seat pin report's bearer boundary", () => {
+describe("GET /api/terminal/status — the seat pin report rides with the rest of status", () => {
   const pinReport = {
     providers: [{ name: "herdr", status: { provider: "herdr", available: true, capabilities: {} }, liveness: { alive: true } }],
     pins: [{ session: "seat@rig", window: "@1", pin: { width: 100, height: 29 }, tile: { width: 100, height: 29 }, tiles: { writable: 1, readOnly: 0 }, focusFitted: false, state: "in-sync" }],
@@ -154,18 +154,18 @@ describe("GET /api/terminal/status — the seat pin report's bearer boundary", (
     expect(await lower.json()).toEqual(pinReport);
   });
 
-  it("with a bearer configured and none sent, the report is omitted with the reason, liveness kept", async () => {
+  it("with a bearer configured and none sent, the report still rides: the bearer gates control, not this read", async () => {
     const { app } = makeApp({ service: pinService, terminalBearerToken: "secret" });
     const res = await app.request("/api/terminal/status");
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ providers: pinReport.providers, pinsOmitted: "terminal_bearer_required" });
+    expect(await res.json()).toEqual(pinReport);
   });
 
-  it("with a bearer configured and a wrong one sent, the same as none", async () => {
+  it("with a bearer configured and a wrong one sent, the report still rides", async () => {
     const { app } = makeApp({ service: pinService, terminalBearerToken: "secret" });
     const res = await app.request("/api/terminal/status", { headers: { Authorization: "Bearer wrong" } });
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ providers: pinReport.providers, pinsOmitted: "terminal_bearer_required" });
+    expect(await res.json()).toEqual(pinReport);
   });
 });
 

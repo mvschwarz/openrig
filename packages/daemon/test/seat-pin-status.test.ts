@@ -81,25 +81,34 @@ function readSeat(seat: ReturnType<typeof seatOn>) {
   return { ...window, tiles: seatTiles(clients, window.statusLines) };
 }
 
-const statusService = (seats: ReturnType<typeof seatOn>[], opts?: { countCalls?: Map<string, number>; extraRows?: BulkSeatRow[]; failingInventory?: boolean }) => {
+const statusService = (seats: ReturnType<typeof seatOn>[], opts?: { countCalls?: Map<string, number>; extraRows?: BulkSeatRow[]; failingInventory?: boolean; noBatchReader?: boolean; afterFirstClientRead?: () => void }) => {
   const rows: BulkSeatRow[] = seats.map((seat) => ({ canonicalSessionName: seat.session, attachmentType: "tmux", tmuxSession: seat.session }));
+  let clientReads = 0;
   const svc = new TerminalService({
     resolveProvider: () => null, viewsStore: { get: () => null, list: () => [] },
     listRigSeats: () => null, listPodSeats: () => null, listRigNames: () => ["rig1"],
-    listRigSeatsBatch: () => opts?.failingInventory ? Promise.reject(new Error("inventory unavailable")) : Promise.resolve(new Map([["rig1", [...rows, ...(opts?.extraRows ?? [])]]])),
+    ...(opts?.noBatchReader ? {} : { listRigSeatsBatch: () => opts?.failingInventory ? Promise.reject(new Error("inventory unavailable")) : Promise.resolve(new Map([["rig1", [...rows, ...(opts?.extraRows ?? [])]]])) }),
     resolveHost: () => null, hasSession: () => true,
     tmuxExec: (args: string[]) => {
       if (opts?.countCalls) opts.countCalls.set(args[0]!, (opts.countCalls.get(args[0]!) ?? 0) + 1);
-      return Promise.resolve(tmux(seats[0]!.socket, args));
+      const result = Promise.resolve(tmux(seats[0]!.socket, args));
+      if (args[0] === "list-clients") {
+        clientReads += 1;
+        if (clientReads === 1 && opts?.afterFirstClientRead) {
+          result.then(() => opts.afterFirstClientRead!());
+        }
+      }
+      return result;
     },
   } as unknown as TerminalServiceDeps);
   return svc;
 };
 
-const statusOf = async (seats: ReturnType<typeof seatOn>[], opts?: { countCalls?: Map<string, number>; extraRows?: BulkSeatRow[]; failingInventory?: boolean }) =>
+const statusOf = async (seats: ReturnType<typeof seatOn>[], opts?: { countCalls?: Map<string, number>; extraRows?: BulkSeatRow[]; failingInventory?: boolean; noBatchReader?: boolean; afterFirstClientRead?: () => void }) =>
   statusService(seats, opts).status() as Promise<{
     pins?: Array<{ session: string; state: string; pin: { width: number; height: number }; tile: { width: number; height: number } | null; tiles: { writable: number; readOnly: number } }>;
     handFixed?: number;
+    pinsOmitted?: string;
   }>;
 
 const comparableSizes = (read: ReturnType<typeof readSeat>) =>
@@ -332,11 +341,43 @@ describe("reading a seat's pin back, strictly read-only", () => {
     expect(statusStale.pins![0]!.focusFitted).toBe(false);
   });
 
-  it("a failing seat inventory omits the report without failing the status itself", async () => {
+  it("a failing seat inventory reports the pins unavailable, never as zero", async () => {
     const seat = seatOn("invfail", "seat@rig", []);
     const status = await statusOf([seat], { failingInventory: true });
     expect(status.pins).toBeUndefined();
     expect(status.handFixed).toBeUndefined();
+    expect(status.pinsOmitted).toBe("pin_inventory_unavailable");
+  });
+
+  it("a missing batch seat reader reports the pins unavailable, never as zero", async () => {
+    const seat = seatOn("nordr", "seat@rig", []);
+    const status = await statusOf([seat], { noBatchReader: true });
+    expect(status.pins).toBeUndefined();
+    expect(status.handFixed).toBeUndefined();
+    expect(status.pinsOmitted).toBe("pin_inventory_unavailable");
+  });
+
+  it("a session recreated between the client and window reads reports unknown, whatever the size", async () => {
+    for (const [name, size] of [["same-size", ["100", "30"]], ["other-size", ["140", "44"]]] as const) {
+      const seat = seatOn(`recreated-${name}`, "seat@rig", []);
+      const tile = tileOn(seat);
+      expect(await awaitClients(seat)).toBe(1);
+      expect(await eventually(() => seat.option(SEAT_PIN_WIDTH_OPTION), "100")).toBe("100");
+      const status = await statusOf([seat], {
+        afterFirstClientRead: () => {
+          // The session dies and is recreated under the SAME name between the two reads; the
+          // client snapshot now belongs to a different session instance than the window.
+          tmux(seat.socket, ["kill-session", "-t", seat.session]);
+          tmux(seat.socket, ["new-session", "-d", "-s", seat.session, "-x", size[0]!, "-y", size[1]!, "-e", "OPENRIG_NODE_ID=node1", "sleep 120"]);
+          tmux(seat.socket, ["set-option", "-w", "-t", `=${seat.session}:`, "window-size", "manual"]);
+          tmux(seat.socket, ["set-option", "-w", "-t", `=${seat.session}:`, SEAT_PIN_WIDTH_OPTION, size[0]!]);
+          tmux(seat.socket, ["set-option", "-w", "-t", `=${seat.session}:`, SEAT_PIN_HEIGHT_OPTION, size[1]!]);
+        },
+      });
+      expect(status.pins).toHaveLength(1);
+      expect(status.pins![0]!.state).toBe("unknown");
+      expect(status.pins![0]!.tile).toBeNull();
+    }
   });
 
   it("a provider-filtered call omits the pin report; the unfiltered doctor path keeps it", async () => {
