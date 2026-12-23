@@ -39,10 +39,21 @@ export const QUEUE_WAIT_DEFAULT_SECONDS = 45;
 const QUEUE_WAIT_PROGRESS_SECONDS = 20;
 /** The most text rig_context_get and rig_artifact_read return in one call; a longer file or section is cut, and says so. */
 const CONTEXT_TEXT_LIMIT = 48_000;
-/** The images rig_artifact_read also returns as MCP image content, by extension, and the most bytes one may be (as a
- *  network answer's file). Other files stay text only. */
-const ARTIFACT_IMAGE_TYPES: ReadonlyMap<string, string> = new Map([[".png", "image/png"], [".jpg", "image/jpeg"], [".jpeg", "image/jpeg"], [".gif", "image/gif"], [".webp", "image/webp"]]);
+/** The files rig_artifact_read also reads as an image (by extension, to decide whether to fetch the bytes at all), and the
+ *  most bytes one may be (as a network answer's file). Other files stay text only. */
+const ARTIFACT_IMAGE_EXTENSIONS: ReadonlySet<string> = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp"]);
 const ARTIFACT_IMAGE_MAX_BYTES = 2 * 1024 * 1024;
+
+/** An image's type as its first bytes show it (PNG, JPEG, GIF or WebP), or null. The block's type comes from here, never
+ *  the name: a model's API refuses an image whose bytes don't match its declared type. */
+function imageTypeOf(bytes: Uint8Array): string | null {
+  const starts = (sig: number[], at = 0) => bytes.length >= at + sig.length && sig.every((b, i) => bytes[at + i] === b);
+  if (starts([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return "image/png";
+  if (starts([0xff, 0xd8, 0xff])) return "image/jpeg";
+  if (starts([0x47, 0x49, 0x46, 0x38])) return "image/gif";
+  if (starts([0x52, 0x49, 0x46, 0x46]) && starts([0x57, 0x45, 0x42, 0x50], 8)) return "image/webp";
+  return null;
+}
 
 /** Where a cut of text at end goes: one unit earlier when end falls inside a surrogate pair (an emoji, say), so the
  *  cut text and the rest after it both hold whole characters. */
@@ -3276,11 +3287,12 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
           const result = mapResult({ status: 200, data: artifactView(source, file, offset ?? 0) }, undefined, { structured: true });
           // An image also comes as MCP image content, read through the same root and path (the daemon's own containment),
           // so a client that shows images to its model can look at the picture. Past the cap, or unread, it stays text only.
-          const mimeType = ARTIFACT_IMAGE_TYPES.get(nodePath.extname(inside).toLowerCase());
-          if (!mimeType || (file.size ?? 0) > ARTIFACT_IMAGE_MAX_BYTES) return result;
-          // The picture is extra: a read of it that fails leaves the text answer as it is.
+          if (!ARTIFACT_IMAGE_EXTENSIONS.has(nodePath.extname(inside).toLowerCase()) || (file.size ?? 0) > ARTIFACT_IMAGE_MAX_BYTES) return result;
+          // The picture is extra: a read of it that fails, or bytes that aren't one of those images, leave the text answer.
           const bytes = await client.getBytes(`/api/files/asset?${where}`).catch(() => null);
           if (!bytes || bytes.status !== 200 || bytes.data.length === 0 || bytes.data.length > ARTIFACT_IMAGE_MAX_BYTES) return result;
+          const mimeType = imageTypeOf(bytes.data);
+          if (!mimeType) return result;
           return { ...result, content: [...result.content, { type: "image", data: Buffer.from(bytes.data).toString("base64"), mimeType }] };
         };
         // A network member reads a room item's evidence through the item: that item's evidenceRef, in whichever shared root

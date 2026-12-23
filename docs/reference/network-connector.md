@@ -296,25 +296,31 @@ rig queue update <local item> --state done --closure-reason no-follow-on --resol
 
 On a hub whose `rig_queue_update` declares `attachments`, the seat can send one image back with its answer, and the
 requester reads it with the request. Each request the connector brings the seat says how.
-- **Name the file on the close:** add `--evidence-ref <absolute path>` to the close above. The connector reads that one
-  file and sends it in the close's `attachments`. Nothing else on this machine is sent, and the model never carries the
-  bytes.
+- **Name the file on the close:** add `--evidence-ref <absolute path>` to the close above. When the item closes, the
+  connector reads the item's evidence file and sends it in the close's `attachments`. Nothing else on this machine is
+  sent, and the model never carries the bytes.
+- **The evidence file is the item's last `--evidence-ref`,** whichever update set it. The queue keeps one per item, so
+  an image named earlier, such as on a wait for the seat's person, goes with the answer unless the close names another.
+  Each request tells the seat so: never leave a file there the requester shouldn't get.
 - **Which files can go:**
   - one PNG, JPEG, GIF or WebP image, up to 2 MiB;
   - inside one of this OpenRig's shared roots (`rig config get files.allowlist`; the workspace root by default). A writer
     whose evidence roots were recorded (a scoped grant) attaches only from those.
-  - It's read the way Slack reads a row's evidence: one open, no link followed out of a root, and the size checked before
-    the read. Copy a file into a shared root first if it lives elsewhere.
+  - It's read the way Slack reads an item's evidence: one open, no link followed out of a root, and the size checked
+    before the read. Copy a file into a shared root first if it lives elsewhere.
 - **The answer goes whatever becomes of the file.** A file that can't go (outside the shared roots, not an image, too
-  large, missing, or refused by the hub), or a hub that doesn't take files, never holds the answer back. The hub
-  checks the file's type by its first bytes and keeps its own limits.
+  large, missing, or refused by the hub), a hub that doesn't take files, or a hub whose tool list can't be read never
+  holds the answer back, or any other answer. The hub checks the file's type by its first bytes and keeps its own
+  limits.
 - **The seat hears what happened:** once the result is settled, the connector notes on the local item either "<name>
   went with the answer (<type>, <size> bytes, <id>)", matched by sha256 against the hub's own copy, or why it didn't
-  go, in the hub's words when the hub refused it.
+  go, in the hub's words when the hub refused it. On a hub that doesn't take files, only an image the item names gets
+  that note.
 - A retry after a lost answer is read back from the hub, so a file isn't sent twice.
 
 A client connected straight to this OpenRig (`rig mcp serve`) reads the same images itself: `rig_artifact_read`
-returns an image in a shared root, up to 2 MiB, as MCP image content beside its text answer.
+returns an image in a shared root, up to 2 MiB, as MCP image content beside its text answer, typed by its first bytes.
+A file whose bytes aren't a PNG, JPEG, GIF or WebP stays text only.
 
 ## Retries, restarts and unknown outcomes
 

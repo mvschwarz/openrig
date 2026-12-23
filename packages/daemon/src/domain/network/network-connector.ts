@@ -492,15 +492,15 @@ async function ensureLocal(deps: NetworkConnectorDeps, binding: NetworkBinding, 
         "",
         "---",
         // What leaves this install is what reportBack sends: the queued and pickup notes, then the result (closingWords),
-        // and on a hub that takes files, the one file the close names (answerFile).
+        // and on a hub that takes files, the item's evidence file when it's an image (answerFile).
         takesFiles
-          ? "The requester gets back only this item's progress (queued, picked up, closed, an explicit wait on a requester question, or an outcome that isn't known), your answer (the resolution you close it with, or without one, your own note on the close) and the one file your close names, if it names one. The connector does not copy other notes, unrelated items or other files to the hub."
+          ? "The requester gets back only this item's progress (queued, picked up, closed, an explicit wait on a requester question, or an outcome that isn't known), your answer (the resolution you close it with, or without one, your own note on the close) and this item's evidence file, if it's an image (below). The connector does not copy other notes, unrelated items or other files to the hub."
           : "The requester gets back only this item's progress (queued, picked up, closed, an explicit wait on a requester question, or an outcome that isn't known) and your answer: the resolution you close it with, or without one, your own note on the close. The connector does not copy other notes, unrelated items or files to the hub.",
         // The seat's standing instructions for this network, which OpenRig gave it (network-instructions.ts), by their id.
         instructions ? `Put in your answer only what this network's standing instructions allow: rig queue show ${instructions} reads them.`
           : "Put in your answer only what this seat's sharing instructions allow.",
         `Answer by closing this item with your result: rig queue update ${localId} --state done --closure-reason no-follow-on --resolution "<your answer>".`,
-        ...(takesFiles ? [`To send an image with your answer (PNG, JPEG, GIF or WebP, up to 2 MiB), add --evidence-ref <its absolute path> to that close. The file must be inside one of this OpenRig's shared roots (rig config get files.allowlist); copy it into one first if it isn't. OpenRig sends only that file, and notes on this item whether it went.`] : []),
+        ...(takesFiles ? [`To send an image with your answer (PNG, JPEG, GIF or WebP, up to 2 MiB), add --evidence-ref <its absolute path> to that close. The file must be inside one of this OpenRig's shared roots (rig config get files.allowlist); copy it into one first if it isn't. When this item closes, OpenRig sends its evidence file (the last --evidence-ref set on it, by the close or by any earlier update, a wait on your person included) if it's such an image, and nothing else, then notes on this item whether it went. So never leave a file there the requester shouldn't get.`] : []),
         `This request comes from inside your network: your own team asked for it. Do it as you would a request from your own person, within ${instructions ? "those standing instructions" : "this seat's sharing instructions"}.`,
         `If you need a decision or an OK before you act (a commit, a change outside what was asked, anything you'd ask your person about), ask the requester: rig network request --requester-of ${localId} --id <question-id> --body-file <question-file>. Its person answers there; on a supporting hub this keeps this same work blocked on the question receipt. Never ask only in your own pane or a private note: nobody on the network sees those. An unsupported hub writes no question or wait; keep the work open and report that limit. Never substitute your own answer for the person's decision.`,
         "OpenRig returns the resolution to the hub item.",
@@ -618,12 +618,13 @@ function closingWords(repo: QueueRepository, item: QueueItem): string {
   return note && !queueWrote && close.actorSession === item.destinationSession ? note : "Closed without a stated result.";
 }
 
-/** The file a closing seat named with its answer (its evidenceRef), read now, or why it can't go. */
+/** The closed item's evidence file (its evidenceRef), read now, or why it can't go. */
 type AnswerFile = { name: string; data: string; sha256: string } | { name: string; skipped: string };
 
-/** The one file the close names, read inside the daemon's shared roots by the same contained reader Slack uses for its
- *  evidence (one open, no link followed out of a root, the size checked before the read). A writer whose evidence roots
- *  were recorded (a scoped grant) attaches only from those. Null when the close names none. Nothing else is read. */
+/** The item's one evidence file: the last --evidence-ref set on it, by the close or any earlier update (the queue keeps one
+ *  per item). It's read inside the daemon's shared roots by the same contained reader Slack uses for an item's evidence
+ *  (one open, no link followed out of a root, the size checked before the read). A writer whose evidence roots were
+ *  recorded (a scoped grant) attaches only from those. Null when the item names none. Nothing else is read. */
 function answerFile(deps: NetworkConnectorDeps, end: QueueItem): AnswerFile | null {
   const ref = end.evidenceRef?.trim();
   if (!ref) return null;
@@ -642,15 +643,18 @@ function answerFile(deps: NetworkConnectorDeps, end: QueueItem): AnswerFile | nu
   return { name: read.filename, data: bytes.toString("base64"), sha256: createHash("sha256").update(bytes).digest("hex") };
 }
 
-/** What the seat hears about the file its close named, from the hub's own readback: kept (matched by sha256), or why not. */
-function answerFileNote(file: AnswerFile, takesFiles: boolean, shown: HubItem, refused: HubCloseResult["attachmentsRefused"]): string {
-  if (!takesFiles) return `The answer went without ${file.name}: this network's hub doesn't take files with answers.`;
+/** What the seat hears about this item's evidence file, from the hub's own readback: kept (matched by sha256), or why
+ *  not. `takesFiles` null: the hub's tool list couldn't be read. Null on a hub that doesn't take files, for evidence that
+ *  couldn't go anyway (a link, a document): that seat was never told a file could go. */
+function answerFileNote(file: AnswerFile, takesFiles: boolean | null, shown: HubItem, refused: HubCloseResult["attachmentsRefused"]): string | null {
+  if (takesFiles === null && "data" in file) return `The answer went without ${file.name}: this OpenRig couldn't read the hub's tool list, so it couldn't tell whether the hub keeps files.`;
+  if (takesFiles === false) return "data" in file ? `The answer went without ${file.name}: this network's hub doesn't take files with answers.` : null;
   if ("skipped" in file) return `The answer went without ${file.name}: ${file.skipped}.`;
   const kept = shown.attachments?.find((attachment) => attachment.sha256 === file.sha256);
   if (kept) return `${file.name} went with the answer (${kept.mimeType}, ${kept.size} bytes, ${kept.id}).`;
-  // The hub's own words already end "The answer went without it."
+  // The hub's own words already end "The answer went without it." Cut at 500 characters, as other hub text here is.
   const why = refused.find((entry) => entry.name === file.name) ?? refused[0];
-  return why?.message ? why.message : `The answer went without ${file.name}: the hub's copy of the answer doesn't list it.`;
+  return why?.message ? why.message.slice(0, 500) : `The answer went without ${file.name}: the hub's copy of the answer doesn't list it.`;
 }
 
 /** The hub items a binding's result never reached because someone else closed them first, for status. */
@@ -768,10 +772,18 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
       // The close carries its own note, so an earlier stage note ("Not picked up yet") isn't the item's last word. A pickup
       // that wasn't reported before the item ended is said here, in the same call.
       const pickedUp = !receipt.pickup_sent_at && local.claimedAt ? ` It was picked up at ${local.claimedAt}.` : "";
-      // The one file the close names goes with the answer to a hub that keeps files. The hub lands the answer whatever
+      // The item's evidence image goes with the answer to a hub that keeps files. The hub lands the answer whatever
       // becomes of the file, and the seat hears which it was once the result is settled.
       const file = answerFile(deps, end);
-      const takesFiles = file ? await hub.offers("rig_queue_update", "attachments") : false;
+      // Whether the hub keeps files: null when its tool list couldn't be read. Capability discovery can fail while show
+      // and update still work, so the answer then goes without the file; it never stops this or any other result.
+      let takesFiles: boolean | null = false;
+      if (file) {
+        try { takesFiles = await hub.offers("rig_queue_update", "attachments"); } catch (error) {
+          if (!(error instanceof HubError) || error.kind === "revoked" || !live()) throw error;
+          takesFiles = null;
+        }
+      }
       let refused: HubCloseResult["attachmentsRefused"] = [];
       // A final check before the close: a hub item already closed, by our own close whose answer was lost or by someone
       // else, gets no write, so another actor's failure or cancel never becomes our done.
@@ -800,9 +812,10 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
       }
       mark("settled_at", receipt, end.state);
       result.resultsSent++;
-      if (file) {
+      const fileNote = file ? answerFileNote(file, takesFiles, shown, refused) : null;
+      if (fileNote) {
         try {
-          deps.queueRepo.update({ qitemId: end.qitemId, actorSession: LOCAL_SOURCE, transitionNote: answerFileNote(file, takesFiles, shown, refused) });
+          deps.queueRepo.update({ qitemId: end.qitemId, actorSession: LOCAL_SOURCE, transitionNote: fileNote });
         } catch (error) {
           // The result is settled; a note that can't be written here is only logged.
           deps.log?.(`network ${binding.id}: couldn't note on ${end.qitemId} what became of its file: ${error instanceof Error ? error.message : String(error)}`);
