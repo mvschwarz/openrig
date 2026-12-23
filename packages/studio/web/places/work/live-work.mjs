@@ -37,7 +37,7 @@ export const LW_WORDS = Object.freeze({
   // The Agents view with no agent to show, by how the open requests were read (readOf): only a complete read says nobody has work.
   agentsNone: /** @type {Record<string, string>} */ ({ complete: "No agent has work here right now.", loading: "Reading the work…",
     failed: "Studio couldn't read the open requests just now, so it can't say which agents have work here.",
-    partial: "None of the open requests Studio could read is here. Some aren't shown." }),
+    partial: "None of the open requests Studio could read is for this view. Some aren't shown." }),
   unreadSome: "Studio couldn't read the open requests just now, so older work may be missing.",
   // The night's history couldn't be read whole (a failed read, the page cap, or events pruned by retention): the replay may miss steps.
   historyPartial: "Some of the night's history couldn't be read, so the replay may be missing steps.",
@@ -743,9 +743,9 @@ const peekHref = (/** @type {any} */ ctx, /** @type {any} */ r, /** @type {strin
  * Agents (the workspace's second view, and a project's or mission's fourth): one line for each agent, what it's working on now (a block per
  * slice, its requests as dots), then what's waiting for it; here, how much it holds elsewhere. Click an agent for its sidebar.
  * @param {{ requests: Map<string, any>, r: any, ctx: any, now?: number, scope?: Set<string> | null, missions?: any[], read?: "loading" | "failed" | "partial" | "complete" }} p scope: this level's missions (null: all);
- *   missions: for the slices' names; read: how the open requests were read (runLevel's readOf; absent: complete)
+ *   missions: for the slices' names; read: how the open requests were read (runLevel's readOf; absent or unknown: still loading, never complete)
  */
-export function agentsTpl({ requests, r, ctx, now = Date.now(), scope = null, missions = [], read = "complete" }) {
+export function agentsTpl({ requests, r, ctx, now = Date.now(), scope = null, missions = [], read = "loading" }) {
   const titles = new Map(missions.flatMap((m) => (m.slices ?? []).flatMap((/** @type {any} */ s) => [m.id, m.recordedId].filter(Boolean).flatMap((mi) => [s.key, s.id].filter(Boolean).flatMap((k) => placeKeys({ project: m.project ?? r?.project, mission: mi, slice: k }).map((key) => [key, String(s.title ?? s.key)]))))));
   // Work in no slice goes by its mission's (or service's) name, and opens that.
   const places = new Map(missions.flatMap((m) => [m.id, m.recordedId].filter(Boolean).flatMap((mission) => placeKeys({ project: m.project ?? r?.project, mission }).map((key) => [key, String(m.title ?? m.id)]))));
@@ -757,7 +757,7 @@ export function agentsTpl({ requests, r, ctx, now = Date.now(), scope = null, mi
   const blocks = (/** @type {any[]} */ rs) => bySliceOf(rs).map(([k, qs]) => { const q = qs[0], name = q.slice ? titles.get(k) ?? String(q.slice) : q.mission ? places.get(k) ?? String(q.mission) : LW_WORDS.notInMission;
     return html`<a class="lw-ab-b" href=${q.slice ? peekHref(ctx, r, SLICE_PEEK, k) : ctx.href({ work: q.mission ? { mission: q.mission, ...(q.project ? { project: q.project } : {}), ...(isLive(r) ? { live: true } : {}) } : { view: "not-in-a-slice" } })} title=${name} data-lw-slice=${k}><span class="lw-bn">${name}</span><span class="lw-ds">${dots(qs)}</span></a>`; });
   // How the open requests were read decides the empty line, and qualifies a list that may be missing some (known work stays shown).
-  if (!here.length) return html`<p class="sub" data-lw-agents-empty=${read}>${LW_WORDS.agentsNone[read] ?? LW_WORDS.agentsNone.complete}</p>`;
+  if (!here.length) return html`<p class="sub" data-lw-agents-empty=${read}>${LW_WORDS.agentsNone[read] ?? LW_WORDS.agentsNone.loading}</p>`;
   const note = read === "failed" ? LW_WORDS.unreadSome : read === "partial" ? LW_WORDS.partial : "";
   return html`${note ? html`<p class="sub" role="status" data-lw-agents-note>${note}</p>` : nothing}<section class="lw-agents">${legendTpl()}<div class="lw-al lw-alh" aria-hidden="true"><span></span><span class="lab">Working on now</span><span class="lab">Waiting for it</span>${scope ? html`<span class="lab">Elsewhere</span>` : nothing}</div>
     ${((label) => repeat(here, (a) => a.address, (a) => html`<div class="lw-al" data-lw-agent=${a.name}><a class="lw-n lnk" href=${peekHref(ctx, r, AGENT_PEEK, a.address)} title=${a.address}>${label(a.address)}</a>

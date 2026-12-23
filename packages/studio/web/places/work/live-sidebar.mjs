@@ -117,10 +117,13 @@ const coreSince = (r, m) => { const t = Date.parse(String(m.stuck?.get(r.id)?.si
 /** @param {Moment} m @param {string} ref @param {any} ctx */
 /** The requests asked by the moment shown: a reading never shows one asked after it. @param {Map<string, any>} requests @param {number} now */
 const byThen = (requests, now) => (Number.isFinite(now) && [...requests.values()].some((r) => r.asked > now) ? new Map([...requests].filter(([, r]) => !(r.asked > now))) : requests);
+/** The moment's read state; one not given or not known reads as still loading, never as complete (no "nobody" or "Free" on an
+ *  unknown read). @param {unknown} v */
+const readStateOf = (v) => (v === "complete" || v === "loading" || v === "failed" || v === "partial" ? v : "loading");
 export function sliceTpl(m, ref, ctx) {
   const [mission, slice, project] = splitRef(ref), p = m.place?.(mission, slice, project || undefined) ?? null;
   const x = sliceModel(byThen(m.requests, m.now), { missions: p?.missions ?? [mission], names: p?.names ?? [slice], project: project || p?.project }, m.now, m.stuck ?? null), c = x.cur, name = namesOf(x.requests.flatMap((r) => [r.from, r.to]));
-  const read = m.read ?? "complete", note = LS_WORDS.readNote[read] ?? "";
+  const read = readStateOf(m.read), note = LS_WORDS.readNote[read] ?? "";
   const say = !x.requests.length ? (LS_WORDS.sliceNone[read] ?? LS_WORDS.nobody) : !c ? (x.requests.every((r) => r.st === "done") ? LS_WORDS.allDone : `${LS_WORDS.onHold}.`)
     : c.st === "claim" ? (x.stuck ? LS_WORDS.quiet(name(c.to), span(m.now - coreSince(c, m))) : LS_WORDS.has(name(c.to)))
     : x.stuck ? LS_WORDS.waitsFor(name(c.to), span(m.now - coreSince(c, m))) : LS_WORDS.toPick(name(c.to));
@@ -144,7 +147,7 @@ export function agentTpl(m, address, ctx) {
     const where = home && r.slice ? html`<a class="lnk" href=${ctx.href({ work: { mission: home, slice: r.slice, ...((r.project || p?.project) ? { project: r.project || p.project } : {}) } })} @click=${peekClick(ctx, SLICE_PEEK, sliceRef(home, r.slice, r.project || p?.project))}>${p?.title ?? r.slice}</a>` : LS_WORDS.noSlice;
     return html`<li class=${s.cls} data-ls-req=${r.id}><b class="ls-t" title=${titleOf(r)}>${titleOf(r)}</b><span class="sub">${name(r.from)} ${LS_WORDS.asked} · ${where}</span><span class="ls-s">${r.st === "done" ? `${clock(endOf(r) ?? m.now)} · ` : ""}${s.text}</span></li>`; };
   const list = (/** @type {string} */ head, /** @type {any[]} */ rs, cls = "") => (rs.length ? html`<h3 class="lab">${head}</h3><ol class=${`ls-chain${cls}`}>${repeat(rs, (r) => r.id, entry)}</ol>` : nothing);
-  const read = m.read ?? "complete", note = LS_WORDS.readNote[read] ?? "", any = x.has.length || x.waiting.length;
+  const read = readStateOf(m.read), note = LS_WORDS.readNote[read] ?? "", any = x.has.length || x.waiting.length;
   return html`<div class="ls"><p class="ls-now">${any ? LS_WORDS.doing(x.has.length, x.waiting.length) : LS_WORDS.agentNone[read] ?? LS_WORDS.free}<span class="sub">${LS_WORDS.since(x.done.length, clock(m.from), x.hold)}</span></p>${any && note ? html`<p class="sub" role="status" data-ls-note>${note}</p>` : nothing}
     ${x.busy.length ? html`<div class="ls-when" role="img" aria-label=${LS_WORDS.busy}>${x.busy.slice(0, 200).map(([a, b]) => html`<i style=${`left:${at(a).toFixed(2)}%;width:${Math.max(0.6, at(b) - at(a)).toFixed(2)}%`}></i>`)}</div>
       <p class="sub ls-ends"><span>${clock(m.from)}</span><span>${clock(m.now)}</span></p>` : nothing}

@@ -76,6 +76,19 @@ test("the drawer: an agent is free, or nobody has been asked for a slice, only f
   assert.match(busy, /Draft/); assert.match(busy, /Some open requests aren't shown\./);
 });
 
+test("a caller that doesn't say how the open requests were read gets 'still reading', never empty or free", () => {
+  // A future caller that forgets `read`, or passes one these views don't know, fails safe: nothing reads as no work, free or nobody asked.
+  const none = (o) => text(toHtml(agentsTpl({ requests: new Map(), r: {}, ctx: ctx0, now: NOW, ...o })));
+  const m = (o) => ({ requests: new Map(), now: NOW, from: FROM, place: () => null, ...o });
+  const agent = (o) => text(toHtml(agentTpl(m(o), "maker@ops", ctx0))), slice = (o) => text(toHtml(sliceTpl(m(o), sliceRef("launch", "s1"), ctx0)));
+  for (const o of [{}, { read: "unread-yet" }]) {
+    const label = JSON.stringify(o);
+    assert.match(none(o), /Reading the work/, `Agents ${label}`); assert.doesNotMatch(none(o), /No agent has work here right now/, `Agents ${label}`);
+    assert.match(agent(o), /Reading the work/, `agent ${label}`); assert.doesNotMatch(agent(o), /Free right now/, `agent ${label}`);
+    assert.match(slice(o), /Reading the work/, `slice ${label}`); assert.doesNotMatch(slice(o), /Nobody has been asked yet/, `slice ${label}`);
+  }
+});
+
 test("the drawer, shared with a Work page and on its own: a failed open read never reads as an agent being free", async () => {
   // Shared: a Calm page whose read failed is showing, so the drawer draws its moment.
   const { ac } = await calm({ ok: false, status: 502 }, { keep: true });
