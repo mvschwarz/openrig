@@ -375,16 +375,21 @@ agent that takes the address later never receives it:
 - **A create pushed to one of your hosts first keeps its id.** `rig queue create` notes each push to a host here, by
   its id and that host, and what the host answered. When a retry with the same id would go through the network instead
   (for example, after the host's entry was removed):
-  - **If that host answered with its item,** nothing is sent and the create is refused (`qitem_id_reuse`). The answer
-    names the host and the id that host gave the item, which can differ from yours when it already held your id for other
-    work: read it there with `rig queue show <that id> --host <host>`. When the host isn't registered here any more, the
-    answer says so: the item stays on that host, and you can read it once the host is registered again.
+  - **If that host answered with its item, and no network request with that id is recorded here,** nothing is sent and
+    the create is refused (`qitem_id_reuse`). The answer names the host and the id that host gave the item, which can
+    differ from yours when it already held your id for other work: read it there with `rig queue show <that id> --host
+    <host>`. When the host isn't registered here any more, the answer says so: the item stays on that host, and you can
+    read it once the host is registered again.
+  - **If a network request with that id is already recorded here,** its retry returns that request's recorded result,
+    even when a host confirms a push of the id later. Unless the network request was refused, the answer still warns that
+    the work may be held in both places.
   - **If whether the push arrived isn't known** (its answer was lost or timed out, it answered with a server error, or it
-    was still out or cut off by a restart), the create is sent through the network, and its answer carries a
-    `possible_duplicate` advisory that names the host: this may be a second delivery of the same work. If that host has
-    it too, it's the same work.
-  - **A push the host refused, or one that never reached it** (the connection was never made), leaves no note, so its id
-    goes through the network as any other.
+    was still out or cut off by a restart), the create is sent through the network. Unless the hub refuses that request,
+    its answer carries a `possible_duplicate` advisory that names the host: the same work may now be held in both places.
+    If that host has it too, it's the same work.
+  - **A push the host refused, or one that never reached it** (the connection was never made), adds no note of its own.
+    The id's note stays while another push of it is still out, unknown or confirmed, because a refusal never erases
+    another push's note. An id with no note left goes through the network as any other.
 
   Once a create went through the network, the same id isn't pushed to a host here either (`qitem_id_reuse`).
   `rig network request` doesn't check these notes, so don't give it an id you've already pushed to a host. A daemon from
