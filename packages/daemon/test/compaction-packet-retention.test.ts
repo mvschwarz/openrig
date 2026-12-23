@@ -157,13 +157,23 @@ describe("retention is opt-in and shows its work before it changes anything", ()
     } finally { spy.mockRestore(); }
   });
 
-  it("keeps a packet with a malformed claim filename in the shared listing", () => {
-    const oldest = publishPacket("s1");
+  it.each(["", ".bad_id", ".x.claim.y"])("keeps a packet with malformed claim filename suffix %j", (suffix) => {
+    const oldest = publishPacket("s1", { jobId: "job-1" });
     publishPacket("s1");
-    writeFileSync(join(jobsDir(), `s1.${oldest.jobId}.claim.bad_id.json`), "{}\n");
+    writeFileSync(join(jobsDir(), `s1.${oldest.jobId}.claim${suffix}.json`), "{}\n");
     const preview = retention.preview({ home, limit: 1 });
     expect(preview.sessions.s1.eligible).toEqual([]);
     expect(keptReasons(preview, "s1", oldest.jobId)).toContain("claim-unrecognized");
+  });
+
+  it("ignores claim-like filenames for another packet or without a JSON suffix", () => {
+    const oldest = publishPacket("s1");
+    publishPacket("s1");
+    writeFileSync(join(jobsDir(), `s1.${oldest.jobId}-other.claim.json`), "{}\n");
+    writeFileSync(join(jobsDir(), `s1.${oldest.jobId}.claim.note.txt`), "{}\n");
+    const preview = retention.preview({ home, limit: 1 });
+    expect(preview.sessions.s1.eligible.map((packet) => packet.jobId)).toEqual([oldest.jobId]);
+    expect(keptReasons(preview, "s1", oldest.jobId)).toEqual([]);
   });
 });
 

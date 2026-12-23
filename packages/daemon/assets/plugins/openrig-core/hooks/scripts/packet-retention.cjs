@@ -32,8 +32,6 @@ const RESULT = /^(.+)\.([0-9A-Za-z-]+)\.result\.json$/;
 const JOBFILE = /^(.+)\.([0-9A-Za-z-]+)\.job\.json$/;
 const KEEP = /^(.+)\.([0-9A-Za-z-]+)\.keep\.json$/;
 const CLAIM = /^(.+)\.([0-9A-Za-z-]+)\.claim\.([0-9A-Za-z-]+)\.json$/;
-// Include malformed claim ids too: heldBy must still mark their records unrecognized.
-const CLAIM_FILE = /^(.+)\.([0-9A-Za-z-]+)\.claim\.(.*)\.json$/;
 
 function nowIso(explicit) {
   if (typeof explicit === "string" && explicit) return explicit;
@@ -569,7 +567,7 @@ function judge(home, session, list, claimNames) {
     if (!p.keep) reasons.push("no-keep-reason-recorded");
     else if (!p.keep.supersededBy) reasons.push("latest-usable");
     if (index === 0 && !reasons.includes("latest-usable")) reasons.push("newest-in-session");
-    const held = heldBy(home, session, p.jobId, claimNames === null ? null : claimNames?.get(`${session}.${p.jobId}`) || []);
+    const held = heldBy(home, session, p.jobId, claimNames);
     if (held) reasons.push(held);
     if (reasons.length) kept.push(...reasons.map((reason) => ({ jobId: p.jobId, reason })));
     else candidates.push(p);
@@ -604,16 +602,8 @@ function preview({ home, limit } = {}) {
   const packets = scan(home);
   // The preview is advisory; apply rechecks each claim under the packet lock.
   // A failed shared read still keeps every packet whose claim state is unknown.
-  let claimNames = new Map();
-  try {
-    for (const name of listDir(jobsDir(home))) {
-      const match = CLAIM_FILE.exec(name);
-      if (!match) continue;
-      const key = `${match[1]}.${match[2]}`;
-      const names = claimNames.get(key) || [];
-      names.push(name); claimNames.set(key, names);
-    }
-  } catch { claimNames = null; }
+  let claimNames;
+  try { claimNames = listDir(jobsDir(home)); } catch { claimNames = null; }
   const roots = new Set();
   const known = new Set();
   const sessions = {};
