@@ -57,8 +57,7 @@ machine and have things happen.
   via the agent-driven workflow.
 - **Honest auth-block, not silent fallback.** If neither Claude Code
   nor Codex is authenticated, the daemon refuses to boot the kernel
-  and surfaces a 3-part error (fact / reason / fix) per the
-  building-agent-software skill discipline. No best-effort
+  and surfaces a 3-part error (fact / reason / fix). No best-effort
   half-booted state.
 - **Use the current upgrade path.** The operator loads `openrig-upgrade`,
   follows the supported migration guidance for the installed version,

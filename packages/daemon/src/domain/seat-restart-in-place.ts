@@ -3,7 +3,6 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import nodePath from "node:path";
 import { promisify } from "node:util";
-import Database from "better-sqlite3";
 import type BetterSqlite3 from "better-sqlite3";
 import { isStagedSendScriptPath, noticeLine, notAppliedNotice, type SeatProcessLimitsNotice, type TmuxAdapter } from "../adapters/tmux.js";
 import type { ArbitratedSeatState } from "./activity-taxonomy.js";
@@ -15,7 +14,8 @@ import {
   codexProcessArgv, codexProcessResumeToken, listNativeProcesses, processArgv, verifyCodexPaneProcess,
   type NativeProcessLister, type NativeProcessRow,
 } from "./native-process-lineage.js";
-import { CodexThreadIdResolver, resolveCodexDbPaths, type CodexThreadEvidence } from "./codex-thread-id.js";
+import { CodexThreadIdResolver, type CodexThreadEvidence } from "./codex-thread-id.js";
+import { findCodexRollout } from "./codex-thread-roots.js";
 import { isShellForeground } from "./shell-classifier.js";
 import { terminatePaneInPlace, type PaneCutoverTiming } from "./pane-cutover.js";
 import { rebindAndVerifyPaneIdentity } from "./seat-attention-reconciler.js";
@@ -28,6 +28,8 @@ import { launchDirEnv } from "./seat-launch-environment.js";
 import { readNativeProcessLaunch } from "./native-process-arguments.js";
 import { shellWords } from "../adapters/shell-quote.js";
 import { codexCredentialStore } from "./codex-auth.js";
+import { AppliedLaunchObservationStore } from "./applied-launch-observation-store.js";
+import type { AppliedLaunchObservation } from "./permission-drift.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -52,14 +54,18 @@ export type InPlaceRestartTmux = Pick<TmuxAdapter,
 
 /** The Codex runtime adapter's resume surface this operation reuses. */
 export interface InPlaceCodexLauncher {
-  /** `preview` builds the same command without bringing the Codex config to OpenRig's managed state. */
+  /** `preview` builds the same command without bringing the Codex config to OpenRig's managed state. `appliedLaunch` is
+   *  the launch facts of the command it built, which a dispatched replacement records for the seat. */
   buildResumeCommand(binding: NodeBinding, opts: { name: string; resumeToken: string; running?: RunningCodexLaunch; launchShell?: string; preview?: boolean }):
-    Promise<{ ok: true; command: string; core: string; warnings?: string[] } | { ok: false; error: string }>;
+    Promise<{ ok: true; command: string; core: string; appliedLaunch?: AppliedLaunchObservation; omittedDefaultWritableRoots?: boolean; envelopeRootsEmpty?: boolean; warnings?: string[] } | { ok: false; error: string }>;
   /** `nodeId` lets the resume proof read the seat's own CODEX_HOME when it declares one; `home`, the one the running
    *  Codex was read using, wins over both that and the daemon's. */
   verifyResumeInPane(tmuxSession: string, resumeToken: string, nodeId?: string, home?: string): Promise<HarnessLaunchResult>;
   /** Types a built command into the pane's shell and verifies the resume, preparing nothing again. */
   sendResumeCommand(tmuxSession: string, command: string, resumeToken: string, nodeId?: string, home?: string): Promise<HarnessLaunchResult>;
+  /** A built command this operation ran itself (the direct-native respawn) was dispatched, so what its build deferred
+   *  until dispatch is committed, as sendResumeCommand does for a typed one. */
+  resumeCommandDispatched?(command: string): void;
   /** #3385: with the seat's old Codex stopped, complete an openrig-core upgrade waiting in `home` before its Codex starts
    *  again. Returns why it still waits, if it does. */
   upgradeCorePluginForResume?(nodeId: string, home: string): Promise<string | undefined>;
@@ -219,7 +225,7 @@ const NOT_VERIFIED = [
 
 interface Observed {
   ok: true; report: InPlaceRestartReport; codexPid: number; codexStartedAt: string | null; panePid: number;
-  relaunch: { command: string; core: string }; priorRemainOnExit: string | null;
+  relaunch: { command: string; core: string; appliedLaunch?: AppliedLaunchObservation }; priorRemainOnExit: string | null;
   cwd: string; oldExe: string | null;
 }
 
@@ -334,6 +340,7 @@ export class CodexInPlaceRestart {
       progress.stage = "resume";
       // The relaunch runs in the home the running Codex used (anything else refused as drift), so the proof reads that one.
       launch = await this.deps.codex.sendResumeCommand(sessionName, relaunch.command, report.conversationId, target.seat.nodeId, report.codexHome);
+      this.recordReplacementLaunch(target, relaunch, launch);
       if (!launch.ok) return this.incomplete(report, launch, recoveryCommand);
       this.logProcessLimits(report);
       progress.stage = "identity check";
@@ -378,6 +385,7 @@ export class CodexInPlaceRestart {
     if (!respawned.ok) {
       return this.afterFailedStop(target, report, observed, held, recoveryCommand, `the pane could not be respawned: ${respawned.message}`, progress);
     }
+    this.deps.codex.resumeCommandDispatched?.(relaunch.command);
     // The respawn returns its process-limits notice both as processLimits and as a warning line; the report keeps it
     // once, as processLimits, which the CLI prints as its own line.
     const limitsLine = respawned.processLimits ? noticeLine(respawned.processLimits) : undefined;
@@ -387,6 +395,7 @@ export class CodexInPlaceRestart {
     else this.logProcessLimits(report);
     progress.stage = "resume";
     launch = await this.deps.codex.verifyResumeInPane(sessionName, report.conversationId, target.seat.nodeId, report.codexHome);
+    this.recordReplacementLaunch(target, relaunch, launch);
     if (!launch.ok) return this.incomplete(report, launch, recoveryCommand, held);
     progress.stage = "identity check";
     const verified = await this.verifyReplacement(target, report, oldExe);
@@ -398,6 +407,18 @@ export class CodexInPlaceRestart {
     }
     progress.paneHeld = undefined;
     return verified;
+  }
+
+  /** #5016: a replacement the restart dispatched was started with the relaunch's arguments, so the relaunch's launch facts
+   *  replace the prior launch's in the seat's current observation, as a Claude in-place restart's do. The printed recovery command reads them:
+   *  the Codex version that decides a resume's writable_roots form, and the plain floor's network choice where the relaunch
+   *  made one. A version the relaunch didn't read clears the prior one, so the command says it isn't recorded instead of
+   *  repeating an older Codex's form. Planning, and a restart that dispatched nothing, keep the prior facts. */
+  private recordReplacementLaunch(target: InPlaceRestartTarget, relaunch: Observed["relaunch"], launched: HarnessLaunchResult): void {
+    const generation = target.binding.launchGeneration;
+    if (!generation || !relaunch.appliedLaunch || !(launched.ok || launched.recovery === "attention_required")) return;
+    new AppliedLaunchObservationStore(this.deps.db).updateCurrentPermissionObservation(target.seat.nodeId, generation,
+      { ...relaunch.appliedLaunch, codexVersion: relaunch.appliedLaunch.codexVersion });
   }
 
   /** #3385: between the old Codex's stop and the new one's start, the one moment this seat runs no Codex, complete an
@@ -608,9 +629,28 @@ export class CodexInPlaceRestart {
     // a manual resume can carry a person's override too. This restart doesn't rebuild startup guidance or preserve that
     // override. Let the restart proceed, and name the change in its plan/result instead of claiming ownership or retention.
     const changedSettings = settingsDrift(effective, relaunched);
+    // #5016: on Codex 0.178.0 or later a resume leaves out an envelope's empty writable_roots (stored [] or never set), so
+    // Codex restores the conversation's saved folders instead of replacing them; older Codex gets writable_roots=[]. For
+    // that envelope, a running Codex and its relaunch that each use one of those two forms aren't drift, whichever way the
+    // restart crosses 0.178.0 (an upgrade, or a rollback); any other list on either side still is.
+    const defaultRootsForm = (config: readonly string[]) => {
+      const entries = config.filter((entry) => entry.startsWith("sandbox_workspace_write.writable_roots="));
+      return entries.length === 0 || (entries.length === 1 && entries[0] === "sandbox_workspace_write.writable_roots=[]");
+    };
+    const dropLegacyDefaultWritableRoots = Boolean(relaunch.envelopeRootsEmpty ?? relaunch.omittedDefaultWritableRoots)
+      && defaultRootsForm(effective.config) && defaultRootsForm(relaunched.config);
+    // The two forms can give different folders: left out, Codex uses the conversation's saved writable roots; [] on older
+    // Codex replaces them. So when the form changes, the plan says which way, and that the folders weren't compared.
+    const sendsEmptyRoots = (config: readonly string[]) => config.includes("sandbox_workspace_write.writable_roots=[]");
+    const rootsFormChange = !dropLegacyDefaultWritableRoots || sendsEmptyRoots(effective.config) === sendsEmptyRoots(relaunched.config) ? ""
+      : sendsEmptyRoots(effective.config)
+        ? " Writable roots are the exception: the running Codex sends writable_roots=[], and the relaunch leaves it out, so Codex uses the conversation's saved writable roots. Those can differ from the running ones; OpenRig didn't compare them."
+        : " Writable roots are the exception: the running Codex leaves writable_roots out, so it uses the conversation's saved writable roots, and the relaunch sends writable_roots=[] in their place. The folders it can write can differ from the running ones; OpenRig didn't compare them.";
     const guidanceChanges = changedSettings.includes(DEVELOPER_INSTRUCTIONS_DRIFT);
     const drift = [
-      ...changedSettings.filter((key) => (key !== "effort" || !applyChoice) && key !== DEVELOPER_INSTRUCTIONS_DRIFT),
+      ...changedSettings.filter((key) => (key !== "effort" || !applyChoice)
+        && key !== DEVELOPER_INSTRUCTIONS_DRIFT
+        && (!dropLegacyDefaultWritableRoots || key !== "config sandbox_workspace_write.writable_roots")),
       ...(facts.cwd && facts.cwd !== cwd ? ["cwd"] : []),
       ...(relaunchHome !== codexHome ? ["codex home"] : []),
     ];
@@ -638,6 +678,7 @@ export class CodexInPlaceRestart {
         note: (applyChoice
           ? `The restart keeps the settings the running Codex uses (effective), except effort: it sends the seat's saved effort choice ${effort.relaunch} in place of ${effort.running ?? "no flag"}. Other saved choices are shown, not applied.`
           : "The restart keeps the settings the running Codex uses (effective), effort included. Saved choices for the next managed launch are shown, not applied.")
+          + rootsFormChange
           + (guidanceChanges ? " The observed developer_instructions command-line override changes on restart; it is not preserved. This in-place restart does not rebuild startup guidance. Use rig down, then rig up --existing for the normal restore path." : "") },
       codexHome,
       codexNoDaemonFlag: running.daemonOptOut
@@ -1304,16 +1345,7 @@ export function defaultInPlaceRestartIo(): InPlaceRestartIo {
       try { return { mtimeMs: fs.statSync(nodePath.join(codexHome, "auth.json")).mtimeMs }; } catch { return null; }
     },
     findRollout(codexHome, conversationId) {
-      for (const dbPath of resolveCodexDbPaths("", "state", undefined, codexHome)) {
-        try {
-          const db = new Database(dbPath, { readonly: true });
-          try {
-            const row = db.prepare("SELECT rollout_path FROM threads WHERE id = ?").get(conversationId) as { rollout_path: string | null } | undefined;
-            if (row?.rollout_path) return row.rollout_path;
-          } finally { db.close(); }
-        } catch { /* no native state in this file */ }
-      }
-      return null;
+      return findCodexRollout(codexHome, conversationId).path ?? null;
     },
     readRolloutTail(path) {
       const maxBytes = 4 * 1024 * 1024;

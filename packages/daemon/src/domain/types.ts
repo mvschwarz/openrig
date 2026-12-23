@@ -1063,6 +1063,10 @@ export interface NodeInventoryEntry {
   arbitratedNeedsInput?: boolean | null;
   needsInputEvidence?: import("./activity-taxonomy.js").ArbitratedSeatState["needsInputEvidence"];
   agentActivity?: AgentActivity;
+  /** A Claude seat's live occupant's newest finished turn (a Stop hook) that no later sign-in or billing failure followed:
+   *  evidence its sign-in works, kept while the seat idles. Null when there's none or it can't be read; absent for other
+   *  runtimes and on inventory that wasn't enriched. */
+  finishedTurnAt?: string | null;
   contextUsage?: ContextUsage;
   statusLineDecision?: StatusLineDecision;
   /** Health of the daemon-owned transcript capture for this seat. */

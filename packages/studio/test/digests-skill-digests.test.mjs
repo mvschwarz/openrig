@@ -118,7 +118,7 @@ test("a request that came through the network is the team's work, though its rig
   // A night on the kernel: the network's hourly checks reach the Advisor relayed by daemon@kernel, beside the
   // daemon's own notices. Before, every row from daemon@kernel was dropped, so a night of network work drafted as a quiet day.
   const net = (n, hh) => row({ n, destinationSession: "advisor@kernel", sourceSession: "daemon@kernel", tsUpdated: `${DAY}T${hh}:10:40.000Z`, closureReason: "no-follow-on",
-    summary: `From network-hub@n-netexample via network hub: Check the release checklist for ${DAY} ${hh}:10 UTC`, tags: ["network-binding:netb-example", `network-hub-item:qitem-check-${n}`] });
+    summary: `From network-hub@checks@hub via network hub: Check the release checklist for ${DAY} ${hh}:10 UTC`, tags: ["network-binding:netb-example", `network-hub-item:qitem-check-${n}`] });
   const run = fakeRig({ lists: { "advisor@kernel": [
     net(1, "02"), net(2, "03"), net(3, "04"),
     row({ n: 4, qitemId: "qitem-roster-ready-1", destinationSession: "advisor@kernel", sourceSession: "daemon@kernel", tags: [], summary: "Team seats and edges recorded (information only)", state: "pending", tsUpdated: `${DAY}T01:00:00.000Z` }),
@@ -128,7 +128,7 @@ test("a request that came through the network is the team's work, though its rig
   const d = draftTeam(run, { pod: "advisor", date: DAY, seats: ["advisor@kernel"], author: "advisor@kernel" });
   // The network's three hourly checks are one line (the latest), with the count; none of the daemon's own notices.
   assert.deepEqual(d.lines.map((l) => [l.facts.item, l.facts.count, l.facts.items]), [["row-3", 3, ["row-1", "row-2", "row-3"]]]);
-  assert.deepEqual([d.lines[0].facts.check, d.lines[0].facts.via, d.lines[0].facts.from, d.lines[0].facts.summary], [true, "network", "network-hub@n-netexample", `Check the release checklist for ${DAY} 04:10 UTC`]);
+  assert.deepEqual([d.lines[0].facts.check, d.lines[0].facts.via, d.lines[0].facts.from, d.lines[0].facts.summary], [true, "network", "network-hub@checks@hub", `Check the release checklist for ${DAY} 04:10 UTC`]);
   assert.match(d.notes.join(" "), /3 of these are checks the network scheduled/);
   assert.equal(d.empty, undefined, "a night of network work is never a quiet day");
 });
@@ -163,7 +163,7 @@ test("what a seat sent out through the network (a request, a question back) is i
 
 test("like checks are one line, and a check that found something keeps its words there", () => {
   const net = (n, hh, said) => row({ n, destinationSession: "advisor@kernel", sourceSession: "daemon@kernel", tsUpdated: `${DAY}T${hh}:10:40.000Z`, closureReason: "no-follow-on",
-    summary: `From network-hub@n-netexample via network hub: Check the release checklist for ${DAY} ${hh}:10 UTC`, tags: ["network-binding:netb-example", `network-hub-item:qitem-check-${n}`] });
+    summary: `From network-hub@checks@hub via network hub: Check the release checklist for ${DAY} ${hh}:10 UTC`, tags: ["network-binding:netb-example", `network-hub-item:qitem-check-${n}`] });
   const shows = { "row-1": { resolution: "No new changes at 02:10." }, "row-2": { resolution: "Asked whether to lead with command logs." }, "row-3": { resolution: "No new changes at 04:10." } };
   const d = draftTeam(fakeRig({ lists: { "advisor@kernel": [net(1, "02"), net(2, "03"), net(3, "04")] }, shows }), { pod: "advisor", date: DAY, seats: ["advisor@kernel"], author: "advisor@kernel" });
   assert.equal(d.lines.length, 1);

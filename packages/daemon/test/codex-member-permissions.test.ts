@@ -56,8 +56,10 @@ const observation = (over: Partial<CodexProfileObservation> = {}): CodexProfileO
   file: "present", sha256: "a".repeat(64), load: "ok", detail: "/codex-home/lease.config.toml loads.", observedAt: "2026-10-24T09:00:00.000Z", ...over });
 
 describe("the typed Codex envelope", () => {
-  it("normalizes workspace-write so every field the emitter sets is explicit", () => {
+  it("normalizes workspace-write while preserving omitted vs explicit empty writable_roots", () => {
     expect(validateCodexMemberPermissions({ sandbox: "workspace-write", approval: "untrusted" })).toEqual({ sandbox: "workspace-write",
+      approval: "untrusted", network_access: false, exclude_tmpdir_env_var: false, exclude_slash_tmp: false });
+    expect(validateCodexMemberPermissions({ sandbox: "workspace-write", approval: "untrusted", writable_roots: [] })).toEqual({ sandbox: "workspace-write",
       approval: "untrusted", network_access: false, writable_roots: [], exclude_tmpdir_env_var: false, exclude_slash_tmp: false });
     const args = codexEnvelopeArgs(codexMemberEnvelope({ ...lease, network_access: true, exclude_slash_tmp: true }));
     expect(args).toContain(" -s workspace-write -a never");

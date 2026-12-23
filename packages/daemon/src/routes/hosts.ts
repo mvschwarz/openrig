@@ -463,11 +463,19 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     return kept && kept.at === at ? kept.machineId : null;
   }
 
+  /** A directory name for a machine that gives no name of its own: the one name every network listing it agrees on. When the
+   *  networks name it differently, nothing here says which network the reader means, so it's null rather than whichever
+   *  network happens to be listed first. Each network's own name stays in `directory`. */
+  function directoryName(found: HostDirectoryRecord[]): string | null {
+    return new Set(found.map((r) => r.displayName)).size === 1 ? found[0]!.displayName : null;
+  }
+
   /** The networks' machine directories on this list (machine-directory.ts; nothing when this daemon holds none, so an older
    *  reader sees today's list):
    *  - every row carries `machineId`, the machine's own id as the directory names it (`machines[].id`), or null when unknown: a
    *    declared hostId, else a learned binding queue routing trusts, else the id the machine reports. It joins; it never routes;
-   *  - a known machine gets `directory`, one record per network, and the first network's name; `id` stays its `?host=` alias;
+   *  - a known machine gets `directory`, one record per network, and keeps the name it gives itself; only a machine that gives
+   *    none takes a name from the directory (directoryName); `id` stays its `?host=` alias;
    *  - this machine's own records go under `self`;
    *  - a listed machine with no entry here is `unrouted`, with `id` `directory:<machineId>`. No alias can be that, and resolving it
    *    says the machine has no route from here yet: a directory entry isn't a route or an authority. */
@@ -480,7 +488,7 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
       const found = h.machineId ? folded.machines.get(h.machineId) : undefined;
       if (!found) return h;
       claimed.add(h.machineId!);
-      return { ...h, name: found[0]!.displayName, directory: found };
+      return { ...h, name: h.name || directoryName(found), directory: found };
     });
     let selfMachine: string | null = null;
     const selfRecords: HostDirectoryRecord[] = [];
@@ -491,7 +499,7 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
         continue;
       }
       if (claimed.has(id)) continue;
-      listed.push({ id: `${DIRECTORY_HOST_PREFIX}${id}`, machineId: id, name: found[0]!.displayName, transport: null, status: "unrouted", terminal: false, directory: found });
+      listed.push({ id: `${DIRECTORY_HOST_PREFIX}${id}`, machineId: id, name: directoryName(found), transport: null, status: "unrouted", terminal: false, directory: found });
     }
     return { hosts: listed, extra: { networks: folded.networks, ...(selfMachine ? { self: { id: selfMachine, machineId: selfMachine, directory: selfRecords } } : {}) } };
   }
