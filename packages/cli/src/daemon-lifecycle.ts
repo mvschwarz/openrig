@@ -98,6 +98,20 @@ export interface StartedDaemon extends DaemonState {
 /** Linux' initial pid namespace: where an older record, which names no namespace, is read. */
 const INITIAL_PID_NAMESPACE = "pid:[4026531836]";
 
+/** Whether Claude Code ran this command in a pid namespace of its own. On Linux it does so for every Bash command while
+ *  CLAUDE_CODE_SUBPROCESS_ENV_SCRUB is set (Claude Code 2.1.98 and later), and what the command started ends with the
+ *  command, a detached daemon too: with Claude Code 2.1.356 the daemon stopped as its start command returned. Claude Code
+ *  sets CLAUDECODE in its commands and gives its own pid as CLAUDE_PID, which a command in such a namespace can't see.
+ *  Anything unknown reads as no, so nothing more is said than before. */
+export function inClaudeCodeCommandNamespace(env: NodeJS.ProcessEnv, namespace: string | undefined, isProcessAlive: (pid: number) => boolean): boolean {
+  if (!env.CLAUDECODE || !namespace || namespace === "host" || namespace === INITIAL_PID_NAMESPACE) return false;
+  const claudePid = Number(env.CLAUDE_PID);
+  return Number.isSafeInteger(claudePid) && claudePid > 0 && !isProcessAlive(claudePid);
+}
+
+/** What a start inside that namespace says: the daemon is up now, until the command ends, and how to keep it. */
+export const CLAUDE_CODE_NAMESPACE_WARNING = "Warning: Claude Code ran this command in a process namespace of its own, as it does on Linux when CLAUDE_CODE_SUBPROCESS_ENV_SCRUB is set, so this daemon stops when the command ends, and so does any agent it starts. To keep OpenRig running, start it in your own terminal, outside Claude Code: rig daemon start";
+
 /**
  * OPR.0.4.3.21 — event-loop wedge evidence read from the enriched `/healthz`
  * body. Present only when the daemon actually answered healthz with a monitor
@@ -1153,6 +1167,7 @@ async function startOwnedDaemon(opts: StartOptions, deps: LifecycleDeps, lock: D
       throw error;
     }
     for (const warning of databaseWarnings) console.error(`Warning: ${warning}`);
+    if (inClaudeCodeCommandNamespace(process.env, namespace, deps.isProcessAlive)) console.error(CLAUDE_CODE_NAMESPACE_WARNING);
     if (unverifiedSecondary) {
       console.error(`Warning: daemon started (pid ${pid}), but its listener on ${unverified!.join(", ")} could not be verified: the check got no clear answer, not a refusal. Check /healthz on that address before relying on it.`);
     }

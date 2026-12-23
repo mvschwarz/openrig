@@ -24,6 +24,8 @@ import {
   daemonStatusGuard,
   bearerChecksPhrase,
   statusBearerChecks,
+  inClaudeCodeCommandNamespace,
+  CLAUDE_CODE_NAMESPACE_WARNING,
   STATE_FILE,
   LOG_FILE,
   OPENRIG_DIR,
@@ -3344,5 +3346,53 @@ describe("#4181 — the bearer checks a start records and status shows", () => {
       .toBe("operator not configured, terminal not configured (a check with no token lets its routes' requests through this check)");
     expect(bearerChecksPhrase({ operator: "configured", terminal: "configured" })).toBe("operator configured, terminal configured");
     expect(bearerChecksPhrase({ operator: "empty", terminal: "configured" })).toBe("operator set to an empty value, terminal configured");
+  });
+});
+
+// On Linux with CLAUDE_CODE_SUBPROCESS_ENV_SCRUB set, Claude Code runs each Bash command in a pid namespace of its own, and a
+// daemon started there ends with that command. The start still starts it, and says so and how to keep OpenRig running.
+describe("a start in Claude Code's own command namespace", () => {
+  const SANDBOX = "pid:[4026532309]", CLAUDE = 2780929;
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("is named only for Claude Code's command in a nested namespace that can't see Claude Code's own process", () => {
+    const hidden = () => false, seen = () => true;
+    const claude = { CLAUDECODE: "1", CLAUDE_PID: String(CLAUDE) };
+    expect(inClaudeCodeCommandNamespace(claude, SANDBOX, hidden)).toBe(true);
+    // Claude Code in the same namespace (in a container, without the scrub) is visible: the daemon outlives the command.
+    expect(inClaudeCodeCommandNamespace(claude, SANDBOX, seen)).toBe(false);
+    // The host's own namespace, an OS without pid namespaces and an unreadable namespace say nothing.
+    expect(inClaudeCodeCommandNamespace(claude, "pid:[4026531836]", hidden)).toBe(false);
+    expect(inClaudeCodeCommandNamespace(claude, "host", hidden)).toBe(false);
+    expect(inClaudeCodeCommandNamespace(claude, undefined, hidden)).toBe(false);
+    // Not a command Claude Code ran, or no usable Claude Code pid: nothing is known, so nothing is said.
+    expect(inClaudeCodeCommandNamespace({ CLAUDE_PID: String(CLAUDE) }, SANDBOX, hidden)).toBe(false);
+    expect(inClaudeCodeCommandNamespace({ CLAUDECODE: "1" }, SANDBOX, hidden)).toBe(false);
+    expect(inClaudeCodeCommandNamespace({ CLAUDECODE: "1", CLAUDE_PID: "not-a-pid" }, SANDBOX, hidden)).toBe(false);
+  });
+
+  async function startIn(env: Record<string, string>, claudeVisible: boolean) {
+    for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const deps = startableDeps({ pidNamespace: () => SANDBOX, isProcessAlive: vi.fn((pid: number) => pid === 12345 || (claudeVisible && pid === CLAUDE)) });
+      const state = await startDaemon({ port: 7433 }, deps);
+      return { state, said: errors.mock.calls.map((args) => args.join(" ")) };
+    } finally {
+      errors.mockRestore();
+    }
+  }
+
+  it("starts and records the daemon as before, and says it stops when the command ends and how to keep it", async () => {
+    const { state, said } = await startIn({ CLAUDECODE: "1", CLAUDE_PID: String(CLAUDE) }, false);
+    expect(state).toMatchObject({ pid: 12345, port: 7433, pidNamespace: SANDBOX });
+    expect(said).toContain(CLAUDE_CODE_NAMESPACE_WARNING);
+    expect(CLAUDE_CODE_NAMESPACE_WARNING).toMatch(/this daemon stops when the command ends.*in your own terminal, outside Claude Code: rig daemon start$/);
+  });
+
+  it("says nothing new when Claude Code shares the daemon's namespace, or when Claude Code didn't run the start", async () => {
+    expect((await startIn({ CLAUDECODE: "1", CLAUDE_PID: String(CLAUDE) }, true)).said).not.toContain(CLAUDE_CODE_NAMESPACE_WARNING);
+    vi.unstubAllEnvs();
+    expect((await startIn({ CLAUDECODE: "", CLAUDE_PID: String(CLAUDE) }, false)).said).not.toContain(CLAUDE_CODE_NAMESPACE_WARNING);
   });
 });
