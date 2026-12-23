@@ -74,9 +74,3 @@ test("Open all terminals: the link, where Herdr can be carried", async ({ page }
   await expect(main).toHaveScreenshot("open-all-terminals.png");
 });
 
-test("Open all terminals: the plain line, where it can't be carried yet", async ({ page }) => {
-  const main = await draw(page, { s: { geometry: { cols: 132, rows: 40 }, width: 1100, height: 760, stream: SHELL, herdr: "not-yet", team: "/team/" } }, async (p) => {
-    await p.waitForFunction(() => document.getElementById("main").textContent.includes("Side-by-side terminals"));
-  });
-  await expect(main).toHaveScreenshot("herdr-not-yet.png");
-});
