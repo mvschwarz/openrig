@@ -748,6 +748,8 @@ export function leadNetworkOf(r, seats, connections = []) {
 export function projectNetworkAgents(list) {
   return (Array.isArray(list) ? list : []).filter((a) => /^[A-Za-z0-9_-]{1,80}$/.test(String(a?.id))).map((a) => ({
     id: String(a.id), ...(shownAddress(a.address) ? { address: a.address } : {}), name: String(a.name ?? ""), app: typeof a.app === "string" && a.app ? a.app : null,
+    // The computer it runs on, as its person named it (the hub's runsOn.machine), never an address or a customer id.
+    ...(typeof a.place === "string" && a.place && !/@|\bcus-/.test(a.place) ? { place: a.place.slice(0, 80) } : {}),
     // Its owner's opaque id too when the network sends one, so two members with the same name stay two people.
     owner: a.owner && typeof a.owner.label === "string" && a.owner.label ? { label: a.owner.label, role: ["yours", "member", "shared"].includes(a.owner.role) ? a.owner.role : null,
       ...(typeof a.owner.id === "string" && /^[A-Za-z0-9_-]{1,80}$/.test(a.owner.id) ? { id: a.owner.id } : {}) } : null,

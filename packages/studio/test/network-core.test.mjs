@@ -68,6 +68,9 @@ test("this machine's own seat listed under another address (its location named a
   assert.equal(n.matchSeats([MOVED, ANSWERER]).ids.length, 1, "never placed under another machine either");
   assert.equal(n.addressFor("con_lead"), null); assert.equal(n.idFor("con_lead"), null);
   assert.equal(n.addressFor("con_answerer"), ANSWERER, "another agent's connection still names it");
+  // The computer another agent runs on, as the hub says it (runsOn.machine), for Agents' "on <computer>".
+  const placed = createCoreNetwork({}, { ...fakeCore({ team: { ...TEAM, seats: [entry(ANSWERER, "qa-answerer", { connection: "con_answerer", runsOn: { machine: "Mac mini" } })] } }).deps });
+  assert.equal((await placed.agents()).agents[0].place, "Mac mini");
   assert.deepEqual(r.ownConnectionNames, { con_lead: "workshop-lead" }, "its listed name by its connection, for About");
 });
 
