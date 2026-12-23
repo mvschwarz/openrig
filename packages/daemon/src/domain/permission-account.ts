@@ -150,7 +150,7 @@ export function planPermissionAccount(db: Database.Database, nodeId: string, sea
   if (runtime === "claude-code") {
     controls.push(`rig seat set-permissions ${seat} --auto-mode <file.json> --reason "<why>" (this seat's auto mode block)`);
     if (planned.claudeAutoMode !== undefined) controls.push(`rig seat set-permissions ${seat} --clear-auto-mode --reason "<why>" (clears this seat's block; user and managed settings are unaffected)`);
-    controls.push(`rig seat set-permissions ${seat} --denied-mcp-servers <names...> --reason "<why>" (MCP servers this seat never connects)`);
+    controls.push(`rig seat set-permissions ${seat} --denied-mcp-servers <names...> --reason "<why>" (this seat doesn't load a server with one of these names)`);
     if (planned.claudeDeniedMcpServers !== undefined) controls.push(`rig seat set-permissions ${seat} --clear-denied-mcp-servers --reason "<why>" (clears this seat's list; user and managed settings are unaffected)`);
   }
   if (envelope) {

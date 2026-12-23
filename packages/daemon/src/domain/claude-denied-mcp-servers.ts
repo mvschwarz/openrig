@@ -6,17 +6,14 @@ export interface UnreadableClaudeDeniedMcpServers { unreadable: string }
 export type ClaudeDeniedMcpServersChoice = ClaudeDeniedMcpServers | UnreadableClaudeDeniedMcpServers;
 
 export function validateClaudeDeniedMcpServers(value: unknown, label = "claude_denied_mcp_servers"): ClaudeDeniedMcpServers {
-  if (!Array.isArray(value) || value.length === 0 || value.length > 100) {
-    throw new Error(`${label}: expected 1 to 100 server names; use --clear-denied-mcp-servers to clear the list`);
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new Error(`${label}: expected at least one server name; use --clear-denied-mcp-servers to clear the list`);
   }
-  const seen = new Set<string>();
   return value.map((name, index) => {
     if (typeof name !== "string") throw new Error(`${label}[${index}]: expected a string server name`);
-    if (name.length === 0 || name.length > 200) throw new Error(`${label}[${index}]: expected 1 to 200 characters`);
+    if (name.length === 0) throw new Error(`${label}[${index}]: an empty name is not allowed`);
     if (name.trim() !== name) throw new Error(`${label}[${index}]: leading or trailing whitespace is not allowed`);
-    if (/[\x00-\x1f\x7f]/.test(name)) throw new Error(`${label}[${index}]: control characters are not allowed`);
-    if (seen.has(name)) throw new Error(`${label}[${index}]: duplicate server name ${JSON.stringify(name)}`);
-    seen.add(name);
+    if (/[\u0000-\u001f\u007f]/.test(name)) throw new Error(`${label}[${index}]: control characters are not allowed`);
     return name;
   });
 }
@@ -62,7 +59,7 @@ export function claudeDeniedMcpServersStatus(db: Database.Database, nodeId: stri
   if (saved.state === "none" && lastLaunch.state !== "sent" && !(lastLaunch.state === "unknown" && lastLaunch.reason)) return undefined;
   const matchesLastLaunch = saved.state === "unavailable" || lastLaunch.state === "unknown" ? null
     : JSON.stringify(saved.state === "recorded" ? saved.names : null) === JSON.stringify(lastLaunch.state === "sent" ? lastLaunch.names : null);
-  const notes = ["Names match exactly and case-sensitively. The list adds to user and managed settings denies; it cannot remove them."];
+  const notes: string[] = [];
   if (matchesLastLaunch === false) notes.push("The saved list differs from the last launch's; it applies at the next managed launch or resume.");
   return { saved, lastLaunch, matchesLastLaunch, notes };
 }

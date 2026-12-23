@@ -27,18 +27,23 @@ describe("a Claude seat's denied MCP servers", () => {
 
   it.each([
     ["codex", names, /claude-code/],
-    ["claude-code", [], /empty|at least one|clear/i],
+    ["claude-code", [], /: expected at least one server name; use --clear-denied-mcp-servers to clear the list$/],
+    ["claude-code", "github", /: expected at least one server name; use --clear-denied-mcp-servers to clear the list$/],
+    ["claude-code", ["github", ""], /claude_denied_mcp_servers\[1\]: an empty name is not allowed/],
     ["claude-code", [" github"], /whitespace|padding/],
-    ["claude-code", ["github", "github"], /duplicate/],
     ["claude-code", [3], /string/],
     ["claude-code", ["git\u0007hub"], /control characters/],
-    ["claude-code", ["x".repeat(201)], /1 to 200 characters/],
-    ["claude-code", Array.from({ length: 101 }, (_, index) => `server-${index}`), /100/],
+    ["claude-code", ["git\u001fhub"], /control characters/],
+    ["claude-code", ["git\u007fhub"], /control characters/],
   ])("T2 refuses invalid list %j", (runtime, list, reason) => {
     const result = RigSpecSchema.validate(rig(runtime as string, list));
     expect(result.valid).toBe(false);
     expect(result.errors.join(" ")).toMatch(/dev\.claude|pods\[0\]\.members\[0\]/);
     expect(result.errors.join(" ")).toMatch(reason as RegExp);
+  });
+
+  it("accepts a name with a letter outside ASCII", () => {
+    expect(RigSpecSchema.validate(rig("claude-code", ["é"]))).toMatchObject({ valid: true });
   });
 
   it("T3 advises that claude_mcp none leaves nothing to deny", () => {
@@ -48,13 +53,16 @@ describe("a Claude seat's denied MCP servers", () => {
     expect((RigSpecSchema.validate(rig("claude-code", names)).advisories ?? []).join(" ")).not.toMatch(/nothing to deny/i);
   });
 
-  it("accepts 100 names and names of 1 and 200 characters, and refuses an empty name", () => {
-    const full = Array.from({ length: 100 }, (_, index) => `server-${index}`);
-    for (const accepted of [full, ["x", "y".repeat(200)]]) {
-      expect(RigSpecSchema.validate(rig("claude-code", accepted)), JSON.stringify(accepted).slice(0, 40)).toMatchObject({ valid: true });
-      expect(RigSpecSchema.normalize(rig("claude-code", accepted)).pods[0]!.members[0]!.claudeDeniedMcpServers).toEqual(accepted);
-    }
-    expect(RigSpecSchema.validate(rig("claude-code", ["github", ""])).errors.join(" ")).toContain("claude_denied_mcp_servers[1]: expected 1 to 200 characters");
+  it.each([
+    ["101 names", Array.from({ length: 101 }, (_, index) => `server-${index}`)],
+    ["a 201-character name", ["x", "y".repeat(201)]],
+    ["a repeated name", ["github", "github"]],
+    ["C1 control characters", ["git\u0085hub", "git\u009fhub"]],
+  ])("accepts %s and keeps the list exactly as given, through to the launch", (_name, list) => {
+    expect(RigSpecSchema.validate(rig("claude-code", list))).toMatchObject({ valid: true });
+    expect(RigSpecSchema.normalize(rig("claude-code", list)).pods[0]!.members[0]!.claudeDeniedMcpServers).toEqual(list);
+    const sent = operationalLaunchArgs("claude-code", { claudeDeniedMcpServers: list } as never);
+    expect(sentClaudeDeniedMcpServers(sent)).toEqual(list);
   });
 
   it("checks and normalises the list in a rig spec of nodes", () => {
@@ -111,13 +119,24 @@ describe("a Claude seat's denied MCP servers", () => {
     expect(args(["--model", "opus"], null)).toEqual(["--model", "opus", "--resume", "same"]);
   });
 
-  it("reports a sent list as unknown when it is sent twice or isn't a list of server names", () => {
+  it("reports a sent list as unknown when it isn't a list of server names", () => {
     const value = (deniedMcpServers: unknown) => ["--settings", JSON.stringify({ deniedMcpServers })];
     const github = value([{ serverName: "github" }]);
     expect(sentClaudeDeniedMcpServers(github)).toEqual(["github"]);
-    expect(sentClaudeDeniedMcpServers([...github, ...github])).toBeUndefined();
+    expect(sentClaudeDeniedMcpServers([...github, ...github])).toEqual(["github"]);
     for (const malformed of ["github", {}, ["github"], [null], [{ serverName: 3 }], [{ serverName: "github" }, { serverCommand: ["npx"] }]])
       expect(sentClaudeDeniedMcpServers(value(malformed))).toBeUndefined();
+  });
+
+  it("reports the list in the last of several settings values, and unknown only when the last is an unreadable file", () => {
+    const value = (settings: unknown) => ["--settings", JSON.stringify(settings)];
+    const list = (name: string) => value({ deniedMcpServers: [{ serverName: name }] });
+    expect(sentClaudeDeniedMcpServers([...list("github"), ...list("github")])).toEqual(["github"]);
+    expect(sentClaudeDeniedMcpServers([...list("github"), ...value({})])).toBeNull();
+    expect(sentClaudeDeniedMcpServers([...list("github"), ...list("slack")])).toEqual(["slack"]);
+    const file = ["--settings", "/tmp/foreign-settings.json"];
+    expect(sentClaudeDeniedMcpServers([...file, ...list("github")])).toEqual(["github"]);
+    expect(sentClaudeDeniedMcpServers([...list("github"), ...file])).toBeUndefined();
   });
 });
 

@@ -57,6 +57,15 @@ describe("S03 policy permissions compatibility", () => {
     expect(both.exit).toBe(1); expect(both.errors.join(" ")).toContain("Choose exactly one of");
     expect(posts).toHaveLength(2);
   });
+  it("describes denied MCP servers in the help without stating how Claude matches them", () => {
+    const command = seatCommand().commands.find(c => c.name() === "set-permissions")!;
+    let help = "";
+    command.configureOutput({ writeOut: text => { help += text; }, getOutHelpWidth: () => 10_000 });
+    command.outputHelp();
+    expect(help).toContain("doesn't load a server with one of these names");
+    expect(help).toContain('--denied-mcp-servers takes server names, each quoted if it has spaces, such as "claude.ai Slack". --clear-denied-mcp-servers stops OpenRig passing a list. In-place restart --keep-conversation keeps the list the running process was launched with.');
+    for (const gone of ["1 to 100", "case-sensitively", "unknown name", "denies in your user", "never connects", "claude.ai Gmail"]) expect(help).not.toContain(gone);
+  });
   it("posts denied MCP server names, or null to clear them, and refuses a second choice before posting", async () => {
     const posts: unknown[][] = [];
     let changed = true, advisories: string[] | undefined = [];

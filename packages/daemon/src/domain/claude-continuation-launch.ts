@@ -232,11 +232,10 @@ export function sentClaudeDeniedMcpServers(args: string[], seat?: ClaudeSettings
 }
 
 function sentManagedSetting(args: string[], key: string, seat?: ClaudeSettingsSeat): unknown | null | undefined {
-  const found = settingsValues(args, seat);
-  if (found.some(entry => !entry.value)) return undefined;
-  const blocks = found.filter(entry => entry.value![key] !== undefined);
-  if (blocks.length > 1) return undefined;
-  return blocks[0]?.value![key] ?? null;
+  // Claude reads only the last --settings value.
+  const last = settingsValues(args, seat).at(-1);
+  if (!last) return null;
+  return last.value ? last.value[key] ?? null : undefined;
 }
 
 /** Remove only named automatic allow rules from readable captured settings and native allow flags. Opaque authored

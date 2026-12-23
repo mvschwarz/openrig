@@ -1448,7 +1448,7 @@ export class SeatLifecycleService {
             nodeId: seat.nodeId, from, to, actor, reason, effect: "future_launches_only" });
         }
         return { ok: true as const, seat, from, to, changed, advisories: [] as string[],
-          effect: "The saved list applies at the next managed launch or resume. The current process and permission mode are unchanged. Names match exactly and case-sensitively; Claude ignores an unknown name without error. This list adds to user and managed settings denies and cannot remove them." };
+          effect: "The saved list applies at the next managed launch or resume. The current process and permission mode are unchanged." };
       })();
       if (persisted) this.eventBus.notifySubscribers(persisted);
       return result;

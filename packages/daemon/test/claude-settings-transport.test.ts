@@ -217,6 +217,21 @@ describe("Claude settings file transport", () => {
     expect(ownClaudeSettings(inline ? live[0]!.slice(11) : live[1]!, context)).toBe(value);
   });
 
+  it("reports no auto mode block when the last settings value has none", () => {
+    const block = { environment: ["earlier"] };
+    expect(sentClaudeAutoMode(["--settings", JSON.stringify({ autoMode: block }), "--settings", "{}"])).toBeNull();
+    expect(sentClaudeAutoMode(["--settings", "{}", "--settings", JSON.stringify({ autoMode: block })])).toEqual(block);
+  });
+
+  it("reads the auto mode block of the last settings value, and is unknown only when that one is an unreadable file", () => {
+    const block = { environment: ["last"] };
+    const value = ["--settings", JSON.stringify({ autoMode: block })];
+    const file = ["--settings", "/tmp/foreign-settings.json"];
+    expect(sentClaudeAutoMode([...value, ...value])).toEqual(block);
+    expect(sentClaudeAutoMode([...file, ...value])).toEqual(block);
+    expect(sentClaudeAutoMode([...value, ...file])).toBeUndefined();
+  });
+
   it("keeps foreign and modified files opaque rather than changing their auto mode", () => {
     const context = seat();
     const foreign = path.join(context.openrigHome, "operator.json");

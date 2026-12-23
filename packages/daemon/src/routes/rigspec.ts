@@ -64,7 +64,7 @@ export function handleExportYaml(c: Context): Response {
     notCarried.push(...exporter.claudeAutoModeNotCarried(rigId)
       .map((seat) => `# Not carried: ${seat}'s claude_auto_mode, because the saved block can't be read; set it again with rig seat set-permissions --auto-mode.\n`));
     notCarried.push(...exporter.claudeDeniedMcpServersNotCarried(rigId)
-      .map((seat) => `# Not carried: ${seat}'s claude_denied_mcp_servers, because the saved list can't be read; set it again with rig seat set-permissions --denied-mcp-servers.\n`));
+      .map((seat) => `# Not carried: ${escapeControlChars(seat)}'s claude_denied_mcp_servers, because the saved list can't be read; set it again with rig seat set-permissions --denied-mcp-servers.\n`));
     notCarried.push(...exporter.processLimitsNotCarried(rigId)
       .map((seat) => `# Not carried: ${seat}'s process_limits, because the saved value can't be read; it stays stored as it is. Fix it by ` +
         "re-applying the spec with process_limits: { tasks_max: <N>, memory_max: <size> }, or clear it with process_limits: {} (an ordinary re-apply: a " +

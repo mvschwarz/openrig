@@ -1,4 +1,5 @@
 import { isEscalationTargetRef } from "./escalation-target-ref.js";
+import { readClaudeDeniedMcpServersForLaunch } from "./claude-denied-mcp-servers.js";
 import { resourceDirectoryPath } from "./resource-directory-name.js";
 import { isLaunchWrapperRuntime, sameLaunchWrapper } from "./launch-wrapper.js";
 import { effectiveProcessLimits } from "./process-limits.js";
@@ -1535,11 +1536,15 @@ export class PodRigInstantiator {
     // #3253: a stored limit that can't be read is not compared, and the retry never writes over it (not even with `{}`):
     // it stays as stored, and the launch reports it `process_limits_invalid`.
     const limitsReadable = !node.processLimitsError;
+    // The same holds for a saved deny list: one that can't be read is not compared, and the launch reports it.
+    const savedDenied = readClaudeDeniedMcpServersForLaunch(this.db, nodeId);
+    const deniedReadable = savedDenied === undefined || Array.isArray(savedDenied);
     if (`${pod.id}.${member.id}` !== node.logicalId || !same(member.agentRef, node.agentRef) || !same(member.profile, node.profile)
       || !same(member.runtime, node.runtime) || !same(member.role, node.role) || !same(member.label, node.label) || !same(member.codexConfigProfile, node.codexConfigProfile)
       || !same(member.permissionPolicy, node.permissionPolicy) || !same(member.claudeMcp, node.claudeMcp)
       || !same(member.claudeRemoteControl, node.claudeRemoteControl) || !sameLaunchWrapper(member.launchWrapper, node.launchWrapper)
-      || (limitsReadable && !sameProcessLimits(member.processLimits, node.processLimits))) return refuse("Member source disagrees with the retained seat identity or policy.");
+      || (limitsReadable && !sameProcessLimits(member.processLimits, node.processLimits))
+      || (deniedReadable && JSON.stringify(member.claudeDeniedMcpServers) !== JSON.stringify(savedDenied))) return refuse("Member source disagrees with the retained seat identity or policy.");
     const resolved = resolveAgentRef(member.agentRef, rigRoot, this.deps.fsOps);
     if (!resolved.ok) return refuse(resolved.code === "validation_failed" ? resolved.errors.join("; ") : resolved.error);
     if (!node.resolvedSpecHash || resolved.resolved.hash !== node.resolvedSpecHash) return refuse("Agent source hash differs from the failed first start.");

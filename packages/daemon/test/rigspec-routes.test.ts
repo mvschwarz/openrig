@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { parse as parseYaml } from "yaml";
 import type Database from "better-sqlite3";
 import type { Hono } from "hono";
 import type { RigRepository } from "../src/domain/rig-repository.js";
@@ -114,6 +115,16 @@ describe("Rigspec export routes", () => {
       expect(body).not.toMatch(/claude_denied_mcp_servers:|"claudeDeniedMcpServers"/);
       if (path === "spec") expect(body).toContain("# Not carried: worker's claude_denied_mcp_servers, because the saved list can't be read; set it again with rig seat set-permissions --denied-mcp-servers.\n");
     }
+  });
+
+  it("keeps a seat name with line breaks inside its Not carried comment for claude_denied_mcp_servers", async () => {
+    const rig = rigRepo.createRig("denied-multiline");
+    const node = rigRepo.addNode(rig.id, "worker\n[\n", { runtime: "claude-code" });
+    db.pragma("ignore_check_constraints = ON");
+    db.prepare("UPDATE nodes SET claude_denied_mcp_servers_json='broken' WHERE id=?").run(node.id);
+    const body = await (await app.request(`/api/rigs/${rig.id}/spec`)).text();
+    expect(body).toContain("# Not carried: worker\\n[\\n's claude_denied_mcp_servers, because the saved list can't be read; set it again with rig seat set-permissions --denied-mcp-servers.\n");
+    expect(() => parseYaml(body)).not.toThrow();
   });
 
   it("GET /api/rigs/:rigId/spec -> 200 + YAML content-type", async () => {

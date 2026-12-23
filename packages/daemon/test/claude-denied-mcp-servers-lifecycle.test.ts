@@ -27,7 +27,8 @@ import type { TmuxAdapter } from "../src/adapters/tmux.js";
 
 const names = ["claude.ai Gmail", "github"];
 const opened: Database.Database[] = [];
-afterEach(() => { for (const db of opened.splice(0)) db.close(); });
+const roots: string[] = [];
+afterEach(() => { for (const db of opened.splice(0)) db.close(); for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
 
 function fixture() {
   const db = cloneAllMigrationsTestDb(); opened.push(db);
@@ -123,6 +124,7 @@ describe("saved denied MCP server names", () => {
       { status: { permissions: { account: { controls: string[] } } } }).status.permissions.account.controls.filter(line => line.includes("denied-mcp-servers"));
     const set = expect.stringContaining("rig seat set-permissions dev-claude@deny-test --denied-mcp-servers <names...>");
     expect(controls()).toEqual([set]);
+    expect(controls()[0]).toContain("this seat doesn't load a server with one of these names");
     await f.update(names);
     expect(controls()).toEqual([set, expect.stringContaining("rig seat set-permissions dev-claude@deny-test --clear-denied-mcp-servers")]);
   });
@@ -158,7 +160,7 @@ describe("saved denied MCP server names", () => {
     expect(await f.update([" github"])).toMatchObject({ ok: false, code: "permission_selection_refused", message: expect.stringContaining("whitespace") });
     expect(seen).toEqual([]);
     const saved = await f.service.setPermissions({ seatRef: "dev-claude@deny-test", deniedMcpServers: names, actor: " operator@deny-test ", reason: " quieter " } as never);
-    expect(saved).toMatchObject({ ok: true, advisories: [], effect: expect.stringMatching(/next managed launch or resume.*exactly and case-sensitively.*cannot remove them/) });
+    expect(saved).toMatchObject({ ok: true, advisories: [], effect: "The saved list applies at the next managed launch or resume. The current process and permission mode are unchanged." });
     expect(seen).toEqual([[expect.objectContaining({ actor: "operator@deny-test", reason: "quieter", to: names }), false]]);
     await f.update(names);
     expect(seen).toHaveLength(1);
@@ -189,18 +191,17 @@ describe("saved denied MCP server names", () => {
       return (new SeatStatusService({ rigRepo: f.rigRepo }).getStatus("dev-claude@deny-test") as unknown as
         { status: { permissions: { claudeDeniedMcpServers?: unknown } } }).status.permissions.claudeDeniedMcpServers;
     };
-    const match = "Names match exactly and case-sensitively. The list adds to user and managed settings denies; it cannot remove them.";
     const drift = "The saved list differs from the last launch's; it applies at the next managed launch or resume.";
     expect(status(undefined)).toBeUndefined();
     expect(status(null)).toBeUndefined();
-    expect(status({ unknown: "settings_file" })).toEqual({ saved: { state: "none" }, lastLaunch: { state: "unknown", reason: "settings_file" }, matchesLastLaunch: null, notes: [match] });
-    expect(status(names)).toEqual({ saved: { state: "none" }, lastLaunch: { state: "sent", names }, matchesLastLaunch: false, notes: [match, drift] });
+    expect(status({ unknown: "settings_file" })).toEqual({ saved: { state: "none" }, lastLaunch: { state: "unknown", reason: "settings_file" }, matchesLastLaunch: null, notes: [] });
+    expect(status(names)).toEqual({ saved: { state: "none" }, lastLaunch: { state: "sent", names }, matchesLastLaunch: false, notes: [drift] });
     await f.update(names);
-    expect(status(undefined)).toEqual({ saved: { state: "recorded", names }, lastLaunch: { state: "unknown" }, matchesLastLaunch: null, notes: [match] });
-    expect(status(null)).toEqual({ saved: { state: "recorded", names }, lastLaunch: { state: "none" }, matchesLastLaunch: false, notes: [match, drift] });
-    expect(status(names)).toEqual({ saved: { state: "recorded", names }, lastLaunch: { state: "sent", names }, matchesLastLaunch: true, notes: [match] });
+    expect(status(undefined)).toEqual({ saved: { state: "recorded", names }, lastLaunch: { state: "unknown" }, matchesLastLaunch: null, notes: [] });
+    expect(status(null)).toEqual({ saved: { state: "recorded", names }, lastLaunch: { state: "none" }, matchesLastLaunch: false, notes: [drift] });
+    expect(status(names)).toEqual({ saved: { state: "recorded", names }, lastLaunch: { state: "sent", names }, matchesLastLaunch: true, notes: [] });
     f.db.prepare("UPDATE nodes SET claude_denied_mcp_servers_json='broken' WHERE id=?").run(f.claude.id);
-    expect(status(names)).toMatchObject({ saved: { state: "unavailable" }, matchesLastLaunch: null, notes: [match] });
+    expect(status(names)).toMatchObject({ saved: { state: "unavailable" }, matchesLastLaunch: null, notes: [] });
   });
 
   it("status shows no list for a seat on another runtime", async () => {
@@ -270,7 +271,7 @@ describe("saved denied MCP server names", () => {
   it("a refused list creates no seat", () => {
     const f = fixture(), rigId = f.claude.rigId, count = () => f.rigRepo.getRig(rigId)!.nodes.length, before = count();
     expect(() => f.rigRepo.addNode(rigId, "dev.other", { runtime: "codex", claudeDeniedMcpServers: names } as never)).toThrow("claude_denied_mcp_servers requires a claude-code seat");
-    expect(() => f.rigRepo.addNode(rigId, "dev.other", { runtime: "claude-code", claudeDeniedMcpServers: ["github", "github"] } as never)).toThrow('claude_denied_mcp_servers[1]: duplicate server name "github"');
+    expect(() => f.rigRepo.addNode(rigId, "dev.other", { runtime: "claude-code", claudeDeniedMcpServers: [" github"] } as never)).toThrow("claude_denied_mcp_servers[0]: leading or trailing whitespace is not allowed");
     expect(count()).toBe(before);
     const added = f.rigRepo.addNode(rigId, "dev.other", { runtime: "claude-code", claudeDeniedMcpServers: names } as never);
     expect(new NativePermissionStore(f.db).launchOverride(added.id, "claude-code").claudeDeniedMcpServers).toEqual(names);
@@ -319,6 +320,19 @@ describe("saved denied MCP server names", () => {
     expect(exported()).not.toContain("claude.ai Gmail");
   });
 
+  it.each([
+    ["101 names", Array.from({ length: 101 }, (_, index) => `server-${index}`)],
+    ["a 201-character name", ["y".repeat(201)]],
+    ["a repeated name", ["github", "github"]],
+  ])("saves and exports %s exactly as given", async (_name, list) => {
+    const f = fixture(), pods = new PodRepository(f.db), pod = pods.createPod(f.claude.rigId, "dev", "Dev");
+    f.db.prepare("UPDATE nodes SET pod_id=? WHERE rig_id=?").run(pod.id, f.claude.rigId);
+    expect(await f.update(list)).toMatchObject({ ok: true, to: list });
+    expect(new NativePermissionStore(f.db).launchOverride(f.claude.id, "claude-code").claudeDeniedMcpServers).toEqual(list);
+    const exporter = new RigSpecExporter({ rigRepo: f.rigRepo, sessionRegistry: f.sessions, podRepo: pods });
+    expect(exporter.exportRig(f.claude.rigId).pods.flatMap(p => p.members).map(m => m.claudeDeniedMcpServers).filter(Boolean)).toEqual([list]);
+  });
+
   it("a first start that failed before launch can be retried with the list, and launches with it", async () => {
     const root = fs.mkdtempSync(nodePath.join(os.tmpdir(), "retry-denied-"));
     try {
@@ -348,5 +362,72 @@ describe("saved denied MCP server names", () => {
       vi.unstubAllEnvs();
       fs.rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  async function failedFirstStart(saved: string[] | undefined) {
+    const root = fs.mkdtempSync(nodePath.join(os.tmpdir(), "retry-denied-"));
+    roots.push(root);
+    vi.stubEnv("OPENRIG_HOME", nodePath.join(root, "home"));
+    const write = (file: string, text: string) => { const path = nodePath.join(root, file); fs.mkdirSync(nodePath.dirname(path), { recursive: true }); fs.writeFileSync(path, text); };
+    write("agent/agent.yaml", `name: implementer\nversion: "1.0.0"\nresources:\n  skills:\n    - id: review\n      path: skills/review\nprofiles:\n  default:\n    uses:\n      skills: [review]\n`);
+    write("agent/skills/review/SKILL.md", "# review");
+    const db = createFullTestDb(); opened.push(db);
+    let blocked = true;
+    const launchHarness = vi.fn(async (_binding: unknown) => ({ ok: true as const }));
+    const adapter = { runtime: "claude-code", listInstalled: async () => [], deliverStartup: async () => ({ delivered: 0, failed: [] }), checkReady: async () => ({ ready: true }), launchHarness,
+      project: async () => ({ projected: [], skipped: [], failed: blocked ? [{ effectiveId: "review", error: "EACCES: projection ancestor" }] : [] }) } as unknown as RuntimeAdapter;
+    const tmux = mockTmuxAdapter();
+    const setup = createTestApp(db, { tmux, adapters: { "claude-code": adapter }, podInstantiatorFsOps: { exists: fs.existsSync, readFile: (path: string) => fs.readFileSync(path, "utf8") } });
+    const rig = setup.rigRepo.createRig("retry-denied");
+    await setup.rigExpansionService.expand({ rigId: rig.id, pod: { id: "dev", label: "Dev", edges: [], members: [{ id: "sibling", agentRef: "builtin:terminal", profile: "none", runtime: "terminal", cwd: root }] } });
+    const member = (list: string[] | undefined) => ({ id: "impl", agent_ref: "local:agent", profile: "default", runtime: "claude-code", cwd: root,
+      ...(list ? { claude_denied_mcp_servers: list } : {}) });
+    expect(await setup.podInstantiator.addMemberToPod(rig.id, "dev", member(saved), root)).toMatchObject({ ok: true, result: { node: { status: "failed" } } });
+    tmux.probeSession = vi.fn(async () => ({ state: "absent" as const }));
+    expect(await new SeatLifecycleService({ ...setup, db, tmuxAdapter: tmux }).cleanSeat({ seatRef: "dev-impl@retry-denied", reason: "Projection failed" })).toMatchObject({ ok: true });
+    blocked = false;
+    const retry = (list: string[] | undefined, changed: Record<string, unknown> = {}) => setup.app.request(`/api/rigs/${rig.id}/nodes/dev.impl/launch`, { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ retryStartupFrom: { member: { ...member(list), ...changed }, rigRoot: root } }) });
+    const stored = () => (db.prepare("SELECT claude_denied_mcp_servers_json AS json FROM nodes WHERE rig_id = ? AND logical_id = 'dev.impl'").get(rig.id) as { json: string | null }).json;
+    return { db, retry, stored, launchHarness };
+  }
+
+  it.each([
+    ["a different list", names, ["slack"]],
+    ["no list while one is saved", names, undefined],
+    ["a list while none is saved", undefined, names],
+    ["the same names in another order", names, [...names].reverse()],
+  ])("refuses a first-start retry given %s", async (_case, saved, given) => {
+    try {
+      const f = await failedFirstStart(saved);
+      const before = f.stored();
+      const response = await f.retry(given);
+      expect(await response.json()).toMatchObject({ code: "first_start_retry_refused",
+        message: "Member source disagrees with the retained seat identity or policy." });
+      expect(f.launchHarness).not.toHaveBeenCalled();
+      expect(f.stored()).toBe(before);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it("still refuses a first-start retry whose process limit differs, though the list matches", async () => {
+    try {
+      const f = await failedFirstStart(names);
+      const response = await f.retry(names, { process_limits: { tasks_max: 8 } });
+      expect(await response.json()).toMatchObject({ code: "first_start_retry_refused",
+        message: "Member source disagrees with the retained seat identity or policy." });
+      expect(f.launchHarness).not.toHaveBeenCalled();
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it("retries a seat whose saved list can't be read, without comparing or replacing it", async () => {
+    try {
+      const f = await failedFirstStart(names);
+      f.db.pragma("ignore_check_constraints = ON");
+      f.db.prepare("UPDATE nodes SET claude_denied_mcp_servers_json='broken' WHERE logical_id='dev.impl'").run();
+      const response = await f.retry(["slack"]);
+      expect(response.status, await response.clone().text()).toBe(201);
+      expect(f.launchHarness.mock.calls[0]![0]).toMatchObject({ claudeDeniedMcpServers: { unreadable: expect.stringContaining("claude_denied_mcp_servers can't be read") } });
+      expect(f.stored()).toBe("broken");
+    } finally { vi.unstubAllEnvs(); }
   });
 });
