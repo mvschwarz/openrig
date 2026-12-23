@@ -32,7 +32,9 @@ export function needsWatch({ live, read, onBadge, minMs = NEEDS_EVENT_MIN_MS, po
   const offLive = live?.listen((msg) => { if (msg.status === "gap") { soon(0); return; } if (msg.events?.some(movesNeeds)) soon(1000); });
   const onActive = () => { lastActive = t.now(); };
   for (const ev of ["pointerdown", "keydown", "wheel"]) doc?.addEventListener?.(ev, onActive, { passive: true });
-  doc?.addEventListener?.("visibilitychange", () => { if (armed && doc.visibilityState === "visible") soon(0); });
+  // Returning to the tab reads once: while armed that serves the alert wherever the person was; while only mounted it is the
+  // place's own read-on-visible (its today behaviour) — the trigger is shared, never a second listener with its own fetch.
+  doc?.addEventListener?.("visibilitychange", () => { if (doc.visibilityState === "visible" && running()) soon(0); });
 
   return {
     /** The place on screen: today's loop (its own pausing while hidden, when alerts are off) plus the shared read. */

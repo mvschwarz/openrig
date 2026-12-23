@@ -56,6 +56,21 @@ test("mounted with alerts off (today's place): the poll reads; hidden, it pauses
   un();
 });
 
+test("mounted with alerts off: returning to the tab reads once (the place's today read-on-show)", async () => {
+  const vis = [];
+  const doc = { visibilityState: "hidden", addEventListener: (ev, fn) => { if (ev === "visibilitychange") vis.push(fn); }, removeEventListener: () => {} };
+  const { t, w, reads } = setup({ doc });
+  const un = w.mount();
+  t.advance(120_000);
+  assert.equal(reads.n, 0, "hidden with alerts off: paused, as today");
+  doc.visibilityState = "visible";
+  vis.forEach((fn) => fn());
+  t.advance(10_000);
+  await flush();
+  assert.equal(reads.n, 1, "the return read the place's own onShow used to make");
+  un();
+});
+
 test("alerts on, unmounted: the poll reads wherever the person is, hidden included", async () => {
   const doc = { visibilityState: "hidden", addEventListener: () => {}, removeEventListener: () => {} };
   const { t, w, reads } = setup({ doc });
