@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type Database from "better-sqlite3";
-import { COMPACTION_RECORD_FILE, type ClaudeCompactionEnforcer, type CompactionDebtEnded, type PreparationFailure, type PreparationNoticeUnaddressed, type RestoreDeliveryFailure, type RestoreUptakeUnknown } from "./claude-compaction-enforcer.js";
+import { COMPACTION_RECORD_FILE, formatPendingDuration, type ClaudeCompactionEnforcer, type CompactionDebtEnded, type PreparationFailure, type PreparationNoticeUnaddressed, type RestoreDeliveryFailure, type RestoreUptakeUnknown } from "./claude-compaction-enforcer.js";
 import type { EventBus } from "./event-bus.js";
 import type { QueueItem, QueueRepository } from "./queue-repository.js";
 import { defaultResolveOrchestrator } from "./queue-owner.js";
@@ -111,29 +111,68 @@ export function newestCompleteMap(attemptMapPath: string, sessionName: string): 
   return newest && { mapPath: newest.mapPath, attemptId: newest.attemptId, writtenAt: newest.writtenAt };
 }
 
+const PENDING_THRESHOLD_MARKER = "No new automatic compaction starts while this restore step is pending";
+
+/** True when this restore notice already recorded a pending-over-threshold report for the current restore sequence
+ *  (after any earlier system:compaction completion that a late compaction signal reopened). */
+function thresholdAlreadyReported(queue: QueueRepository, existing: QueueItem): boolean {
+  const transitions = queue.listTransitions(existing.qitemId);
+  let lastSystemDone = -1;
+  for (let i = transitions.length - 1; i >= 0; i--) {
+    const t = transitions[i]!;
+    if (t.actorSession === "system:compaction" && t.state === "done") {
+      lastSystemDone = i;
+      break;
+    }
+  }
+  if (lastSystemDone === -1 && existing.body?.includes(PENDING_THRESHOLD_MARKER)) return true;
+  return transitions.slice(lastSystemDone + 1).some(
+    (t) => t.actorSession === "system:compaction" && t.transitionNote?.includes(PENDING_THRESHOLD_MARKER) === true,
+  );
+}
+
 /** One existing diagnostic queue item per compaction attempt, also across restarts. */
 export async function reportRestoreDeliveryFailure(db: Database.Database, queue: QueueRepository, failure: RestoreDeliveryFailure, options?: { completed?: boolean; unable?: RecoveryInability }): Promise<void> {
   const { sessionName, attemptId, lastDelivery } = failure;
   const qitemId = `qitem-compaction-restore-${attemptId}`;
   const reason = [lastDelivery.reason, lastDelivery.activity?.reason, lastDelivery.errorClass].filter(Boolean).join("; ");
-  const summary = `Managed restore for ${sessionName}: ${lastDelivery.stage} ${lastDelivery.ok ? "delivered over an unreadable pane" : `undeliverable (${reason})`}${lastDelivery.reason === "conversation_identity_unknown" ? "; confirm the conversation before manual restore" : ""}`;
+  const delivered = lastDelivery.ok && lastDelivery.outcome !== "retained";
+  const awaitingFallback = lastDelivery.reason === "target_activity_unknown" && !lastDelivery.unknownAllowed;
+  const escalatedFailure = !delivered && lastDelivery.failures >= 2 && !awaitingFallback;
+  const existing = queue.getById(qitemId);
+  const rawThreshold = !delivered ? failure.pendingOverThreshold : undefined;
+  const duplicateThreshold = !!rawThreshold && !!existing && ["pending", "in-progress", "blocked"].includes(existing.state)
+    && thresholdAlreadyReported(queue, existing);
+  if (duplicateThreshold && !escalatedFailure) return;
+  const threshold = duplicateThreshold ? undefined : rawThreshold;
+  const pendingText = threshold ? formatPendingDuration(threshold.pendingMs) : "";
+  const thresholdSummary = threshold
+    ? `${threshold.stage} pending for ${pendingText} with context at ${threshold.usedPercentage}% (threshold ${threshold.thresholdPercent}%)`
+    : "";
+  const summary = threshold
+    ? escalatedFailure
+      ? `Managed restore for ${sessionName}: ${lastDelivery.stage} undeliverable (${reason}); ${thresholdSummary}${lastDelivery.reason === "conversation_identity_unknown" ? "; confirm the conversation before manual restore" : ""}`
+      : `Managed restore for ${sessionName}: ${thresholdSummary}${reason ? ` (${reason})` : ""}`
+    : `Managed restore for ${sessionName}: ${lastDelivery.stage} ${delivered ? "delivered over an unreadable pane" : `undeliverable (${reason})`}${lastDelivery.reason === "conversation_identity_unknown" ? "; confirm the conversation before manual restore" : ""}`;
+  const thresholdNote = threshold
+    ? `This step has been pending for ${pendingText} (since ${threshold.pendingSince}), and a fresh reading from the same conversation shows context at ${threshold.usedPercentage}% against the ${threshold.thresholdPercent}% compaction threshold (sampled ${threshold.sampledAt}). ${PENDING_THRESHOLD_MARKER}, and OpenRig keeps retrying it on its existing polls without dropping the restore. `
+    : "";
   const possibleWriteHold = lastDelivery.reason === "input_box_not_empty"
     ? "This step waits because this attempt's /compact may be waiting unsubmitted in the input box, where Enter could submit it; inspect the pane and clear or submit that text so the next poll can retry this restore step. If the box can't be read, cancel and restore by hand using the route below. "
     : "";
   const identityRecovery = "If the latest reason is conversation_identity_unknown, first confirm that the current conversation is the one the restore map or packet belongs to. Do not reuse that map or packet without this match. ";
-  const existing = queue.getById(qitemId);
   if (existing) {
     // A system completion settles the current sequence; a late compaction report may owe it again.
     // Preserve owner dispositions, using the actual closing transition rather than a later receipt/note.
     if (!["pending", "in-progress", "blocked"].includes(existing.state)) {
-      if (!lastDelivery.ok && existing.state === "done" && existing.closureReason === "no-follow-on"
+      if (!delivered && existing.state === "done" && existing.closureReason === "no-follow-on"
         && queue.closingTransition(qitemId, existing.state)?.actorSession === "system:compaction") {
         queue.update({ qitemId, actorSession: "system:compaction", state: "pending", reopen: true, summary,
-          transitionNote: `${summary}. A re-owed sequence failed after this attempt's automatic completion; its earlier completion remains in the history.` });
+          transitionNote: `${summary}. ${thresholdNote}A re-owed sequence failed after this attempt's automatic completion; its earlier completion remains in the history.` });
       }
       return;
     }
-    if (options?.completed && lastDelivery.ok && lastDelivery.stage === "compliance_prompt") {
+    if (options?.completed && delivered && lastDelivery.stage === "compliance_prompt") {
       const caveat = lastDelivery.reason === "delivered_over_unreadable_pane" ? " over an unreadable pane"
         : lastDelivery.reason === "delivered_over_unreadable_input_box" ? " over an unreadable input box" : "";
       const completed = `Managed restore for ${sessionName}: ${lastDelivery.stage} delivered at ${lastDelivery.at}${caveat}; current restore sequence delivered`;
@@ -146,14 +185,20 @@ export async function reportRestoreDeliveryFailure(db: Database.Database, queue:
     const kept = existing.summary?.endsWith(NO_CAPABLE_RECIPIENT) ? `${summary}${NO_CAPABLE_RECIPIENT}` : summary;
     if (existing.summary !== kept) {
       queue.update({ qitemId, actorSession: "system:compaction", summary: kept,
-        transitionNote: `${kept}. ${possibleWriteHold}${lastDelivery.reason === "conversation_identity_unknown" ? identityRecovery : ""}`.trim() });
+        transitionNote: `${kept}. ${thresholdNote}${possibleWriteHold}${lastDelivery.reason === "conversation_identity_unknown" ? identityRecovery : ""}`.trim() });
     }
     return;
   }
   // A successful fallback updates an existing diagnostic; it never starts a new owner wake.
-  if (lastDelivery.ok) return;
+  if (delivered) return;
   const recipient = recoveryRecipient(db, queue, sessionName, options?.unable);
   const seat = shellQuote(sessionName);
+  const humanLead = threshold
+    ? `${thresholdNote}This does not prove the compaction finished. On the OpenRig host, rig compact ${seat} --state shows the stage, how long it has been pending, why it waits and, when this compaction has one, its restore map.`
+    : `OpenRig still owes this stage after repeated delivery failures, and its existing poll keeps retrying. This does not prove the compaction finished. On the OpenRig host, rig compact ${seat} --state shows the stage, why it waits and, when this compaction has one, its restore map.`;
+  const agentLead = threshold
+    ? `${thresholdNote}Please inspect the seat and decide whether intervention is needed. This does not prove native compaction finished.`
+    : "OpenRig still owes this stage after repeated delivery failures. Please inspect the seat and decide whether intervention is needed. This does not prove native compaction finished. The existing poll retries with its delivery checks.";
   await queue.create({
     qitemId, sourceSession: sessionName,
     destinationSession: recipient.session,
@@ -161,8 +206,8 @@ export async function reportRestoreDeliveryFailure(db: Database.Database, queue:
     tags: ["compaction", "restore-delivery", `attempt:${attemptId}`],
     evidenceRef: recipient.kind === "agent" ? failure.mapPath : null,
     body: recipient.kind === "human"
-      ? `${summary}. ${recipient.note} OpenRig still owes this stage after repeated delivery failures, and its existing poll keeps retrying. This does not prove the compaction finished. On the OpenRig host, rig compact ${seat} --state shows the stage, why it waits and, when this compaction has one, its restore map. rig seat status ${seat} shows the seat. Do not issue another /compact. ${possibleWriteHold}${identityRecovery}To restore the seat yourself instead: read rig compact ${seat} --state first, then run rig compact ${seat} --cancel so OpenRig stops owing the remaining steps (a step it is already pasting at that moment can still land). Then send the seat a restore request naming the restore map --state showed. If it showed none, because this compaction skipped its map, ask the seat to restore from its restore-pending marker, or from its own transcript if the marker is missing.`
-      : `${summary}. ${recipient.note} OpenRig still owes this stage after repeated delivery failures. Please inspect the seat and decide whether intervention is needed. This does not prove native compaction finished. The existing poll retries with its delivery checks. Inspect rig compact ${shellQuote(sessionName)} --state --json and rig seat status ${shellQuote(sessionName)} before acting. Do not issue another /compact. Restore map: ${failure.mapPath}. The latest reason is in this item's summary and transition notes. Restore input follows ordinary delivery defaults: a draft can receive and submit the restore text unless the operator enabled draft protection. The seat's draft-aware mode and transport.draft_delivery=refuse keep their existing protections. A lost /compact result is not replayed. ${possibleWriteHold}${identityRecovery}To restore the seat yourself instead: first run rig compact ${shellQuote(sessionName)} --cancel, so OpenRig stops owing the remaining steps (a step it is already pasting at that moment can still land), then send the seat a restore request naming the restore map${failure.markerPath ? `, its restore-pending marker ${failure.markerPath}` : ""} and the packet the marker names.`,
+      ? `${summary}. ${recipient.note} ${humanLead} rig seat status ${seat} shows the seat. Do not issue another /compact. ${possibleWriteHold}${identityRecovery}To restore the seat yourself instead: read rig compact ${seat} --state first, then run rig compact ${seat} --cancel so OpenRig stops owing the remaining steps (a step it is already pasting at that moment can still land). Then send the seat a restore request naming the restore map --state showed. If it showed none, because this compaction skipped its map, ask the seat to restore from its restore-pending marker, or from its own transcript if the marker is missing.`
+      : `${summary}. ${recipient.note} ${agentLead} Inspect rig compact ${shellQuote(sessionName)} --state --json and rig seat status ${shellQuote(sessionName)} before acting. Do not issue another /compact. Restore map: ${failure.mapPath}. The latest reason is in this item's summary and transition notes. Restore input follows ordinary delivery defaults: a draft can receive and submit the restore text unless the operator enabled draft protection. The seat's draft-aware mode and transport.draft_delivery=refuse keep their existing protections. A lost /compact result is not replayed. ${possibleWriteHold}${identityRecovery}To restore the seat yourself instead: first run rig compact ${shellQuote(sessionName)} --cancel, so OpenRig stops owing the remaining steps (a step it is already pasting at that moment can still land), then send the seat a restore request naming the restore map${failure.markerPath ? `, its restore-pending marker ${failure.markerPath}` : ""} and the packet the marker names.`,
   });
 }
 
