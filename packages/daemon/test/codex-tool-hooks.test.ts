@@ -355,6 +355,35 @@ describe("a declaration that can't be written", () => {
     expect(fs.readFileSync(f.config, "utf8")).toBe(failures === 1 ? before : before.slice(0, 20));
   });
 
+  it("keeps what someone else wrote to config.toml while its own write failed", async () => {
+    const f = fixture();
+    await f.launch("seat", file({ PreToolUse: [guard()] }));
+    const ops = (f.adapter as any).fs, write = ops.writeFile, theirs = 'model = "theirs"\n';
+    ops.writeFile = (target: string, content: string) => {
+      if (target !== f.config) return write(target, content);
+      write(target, theirs);
+      throw new Error("ENOSPC");
+    };
+    expect((await f.launch("seat", file({ PreToolUse: [guard("new.sh")] }))).join("\n")).toMatch(/ENOSPC; something else changed it meanwhile/);
+    expect(fs.readFileSync(f.config, "utf8")).toBe(theirs);
+    expect(fs.readFileSync(codexToolHookRecordPath(f.config), "utf8")).toContain("new.sh");
+  });
+
+  it("says config.toml changed when only its record can't be updated after", async () => {
+    const f = fixture(), record = codexToolHookRecordPath(f.config);
+    await f.launch("seat", file({ PreToolUse: [guard()] }));
+    const ops = (f.adapter as any).fs, write = ops.writeFile;
+    ops.writeFile = (target: string, content: string) => {
+      write(target, content);
+      if (target === f.config) { fs.rmSync(record, { recursive: true }); fs.mkdirSync(record); }
+    };
+    const warnings = (await f.launch("seat", file({ PreToolUse: [guard("new.sh")] }))).join("\n");
+    expect(warnings).toMatch(/record of the Codex tool hooks in .* wasn't updated: /);
+    expect(warnings).toMatch(/Codex tool hooks changed in /);
+    expect(warnings).not.toMatch(/not written|left untouched/);
+    expect(f.read().hooks!.PreToolUse).toEqual([guard("new.sh")]);
+  });
+
   it("changes nothing when OpenRig's own record can't be read", async () => {
     const f = fixture();
     await f.launch("seat", file({ PreToolUse: [guard()] }));

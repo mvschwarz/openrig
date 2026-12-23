@@ -1135,8 +1135,14 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
         writeOwnedCodexRecord(recordPath, `${JSON.stringify({ ...plan.record, hooks: [...plan.record.hooks, ...before] }, null, 2)}\n`);
         try { this.writeCodexConfig(configPath, config); }
         catch (err) {
-          // A write that fails partway can leave the file cut short: put its text back before the record.
-          if (this.configText(configPath) !== existing) {
+          // A write that fails partway can leave the file cut short: put its text back before the record. What isn't the
+          // start of this write came from someone else in between, and stays; so does the record, as it may hold the new hooks.
+          const left = this.configText(configPath);
+          if (left !== null && left !== existing && !config.startsWith(left)) {
+            outcome = "something else changed it meanwhile, and that was kept";
+            throw err;
+          }
+          if (left !== existing) {
             outcome = "it may be incomplete, so check it before the next Codex launch";
             this.writeCodexConfig(configPath, existing);
             outcome = "its previous text was put back";
@@ -1145,7 +1151,13 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
           throw err;
         }
       }
-      if (recorded) writeOwnedCodexRecord(recordPath, next);
+      if (recorded) {
+        try { writeOwnedCodexRecord(recordPath, next); }
+        catch (err) {
+          if (config === existing) throw err;
+          warnings.push(`OpenRig's record of the Codex tool hooks in ${configPath} wasn't updated: ${(err as Error).message}`);
+        }
+      }
       if (config !== existing) {
         warnings.push(`Codex tool hooks changed in ${configPath} for this seat's declaration. Codex skips a new or edited hook until a person trusts it in Codex (/hooks), and every Codex session using that home reads them.${
           plan.events.some(({ groups }) => groups.some((entry) => entry.off)) ? " A new one that may replace a hook a person turned off starts turned off." : ""}`);
