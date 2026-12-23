@@ -2,6 +2,7 @@
 // routes for context_packs.
 //
 // Endpoints (Slice-03 Atom 5 — ref-primary; colon-id `/library/:id` removed):
+//   GET    /api/context-packs/seat-knowledge?rig=&seat= — a seat's LEARNED.md and RECAP.md (its folder, else its logical id's)
 //   GET    /api/context-packs/library                  — list all packs
 //   POST   /api/context-packs/library/sync             — re-walk discovery roots
 //   POST   /api/context-packs/library/compose          — compose files into a durable ref
@@ -27,8 +28,10 @@ import { composeNamedProfile, composeProfile, ProfileComposeError, type ComposeI
 import { isSeatRecapAddress, makeProfileReadFile, sourceKindForAddress, SourceResolutionError, type ProfileSourceRoots, type SourceReadRecord } from "../domain/context-packs/profile-source-resolver.js";
 import { AddressResolutionError, parseAddress, resolveAddress } from "../domain/markdown-address.js";
 import { SettingsStore, resolveLegacyTopologyRigsRoot } from "../domain/user-settings/settings-store.js";
-import { traceTopologyChain } from "../domain/topology-trace.js";
+import { traceTopologyChain, type TraceLevel } from "../domain/topology-trace.js";
 import { RecapWriteError, writeSeatRecapAt } from "../domain/context-packs/seat-recap-store.js";
+import type { RigRepository } from "../domain/rig-repository.js";
+import { parseSessionName } from "../domain/session-name.js";
 
 interface ComposeBody {
   outRef?: string;
@@ -60,20 +63,83 @@ function isRelativeMarkdownAddress(value: unknown): value is string {
     [".md", ".markdown"].includes(extname(path).toLowerCase());
 }
 
+const SEAT_FILES = ["LEARNED.md", "RECAP.md"] as const;
+
+/** The one other folder a seat's notes may be in: its logical id's (seats/advisor.lead for advisor-lead@team), which a seat
+ *  sometimes writes to instead of OpenRig's folder for it, the part of its session name before @. From the daemon's record of
+ *  the rig's seats, as the node inventory reads it (each seat's logical id and its latest session's name), which `rig context
+ *  recap-write` maps ids with. Only when the rig name is one rig, exactly one of its seats has `folder` as OpenRig's folder,
+ *  that seat's logical id differs from it, and no seat of the rig has the logical id as its own folder: never another seat's
+ *  folder, and never another rig's. Null otherwise. */
+function seatLogicalIdFolder(repo: RigRepository | undefined, rig: string, folder: string): string | null {
+  if (!repo) return null;
+  const rigs = repo.findUnarchivedRigsByName(rig);
+  if (rigs.length !== 1) return null;
+  const seats = (repo.db.prepare(`SELECT n.logical_id AS logicalId,
+      (SELECT s.session_name FROM sessions s WHERE s.node_id = n.id ORDER BY s.id DESC LIMIT 1) AS sessionName
+    FROM nodes n WHERE n.rig_id = ?`).all(rigs[0]!.id) as Array<{ logicalId: string; sessionName: string | null }>)
+    .map(({ logicalId, sessionName }) => {
+      const parsed = sessionName ? parseSessionName(sessionName) : null;
+      return { logicalId, folder: parsed?.kind === "canonical" ? parsed.member : null };
+    });
+  const mine = seats.filter((s) => s.folder === folder);
+  if (mine.length !== 1) return null;
+  const logicalId = mine[0]!.logicalId;
+  return logicalId !== folder && !seats.some((s) => s.folder === logicalId) ? logicalId : null;
+}
+
 export function contextPacksRoutes(): Hono {
   const router = new Hono();
 
   // Fixed seat knowledge, using the same canonical/legacy resolver as CLI context trace. No pack lookup or ancestor read.
+  // `seat` is OpenRig's folder for the seat: the part of its session name before @. Only when neither file is there (both
+  // absent, as the resolver reports it: an empty or unreadable file isn't absent), and the rig's records name one other folder
+  // for this seat, its logical id's (seatLogicalIdFolder), both files are read from that folder instead, under topology.root
+  // only. Each file found there says where it was read from and the folder it belongs in, and `logicalIdFolder` says why.
+  // When OpenRig's folder has a file and that other folder does too, the answer has only OpenRig's folder's files, and
+  // `logicalIdFolder` names the other one (hasFiles) without its content; a file there that can't be read gives no such hint.
+  // Nothing is moved, copied or written.
   router.get("/seat-knowledge", (c) => {
     const rig = c.req.query("rig"); const seat = c.req.query("seat");
     if (!rig || !seat) return c.json({ error: "invalid_target", message: "rig and seat are required" }, 400);
     try {
       const topologyRoot = String(new SettingsStore().resolveOne("topology.root").value);
       const legacyRigsRoot = resolveLegacyTopologyRigsRoot();
-      const files = ["LEARNED.md", "RECAP.md"].map((name) => {
-        const level = traceTopologyChain({ topologyRoot, legacyRigsRoot, rig, seat, name, altitudes: ["seat"] }).levels[0]!;
-        return { name, ...level, extent: level.source === "absent" ? "absent" : "whole-file" };
-      });
+      const read = (folder: string, legacy: string | null) => SEAT_FILES.map((name) =>
+        traceTopologyChain({ topologyRoot, legacyRigsRoot: legacy, rig, seat: folder, name, altitudes: ["seat"] }).levels[0]!);
+      const own = read(seat, legacyRigsRoot);
+      const files = own.map((level, i) => ({ name: SEAT_FILES[i]!, ...level, extent: level.source === "absent" ? "absent" : "whole-file" }));
+      const ownAbsent = own.every((level) => level.source === "absent");
+      let logicalId: string | null = null;
+      // The rig's records can't be read: OpenRig's folder alone, as before.
+      try { logicalId = seatLogicalIdFolder(c.get("rigRepo" as never) as RigRepository | undefined, rig, seat); }
+      catch { logicalId = null; }
+      if (logicalId) {
+        const at = join(topologyRoot, "rigs", rig, "seats", logicalId);
+        let there: TraceLevel[];
+        try { there = read(logicalId, null); }
+        catch (error) {
+          // Beside OpenRig's own files, a file there that can't be read gives no hint.
+          if (!ownAbsent || (error instanceof Error && /^invalid seat /.test(error.message))) return c.json({ rig, seat, topologyRoot, files });
+          // Present there but not readable: never shown as absent without saying so.
+          return c.json({ rig, seat, topologyRoot, files, logicalIdFolder: { logicalId, path: at, used: false,
+            note: `seats/${logicalId}/ (this seat's logical id) has a file that couldn't be read, so this answer shows only seats/${seat}/, the folder OpenRig reads this seat's files from.` } });
+        }
+        const found = there.some((level) => level.source !== "absent");
+        // OpenRig's folder has a file: its answer stands, and the other folder is only named.
+        if (found && !ownAbsent) {
+          return c.json({ rig, seat, topologyRoot, files, logicalIdFolder: { logicalId, path: at, used: false, hasFiles: true,
+            note: `seats/${logicalId}/ (this seat's logical id) also has notes, which this answer doesn't include; OpenRig reads this seat's files from seats/${seat}/.` } });
+        }
+        if (found) {
+          return c.json({ rig, seat, topologyRoot,
+            files: there.map((level, i) => level.source === "absent" ? files[i]! : { name: SEAT_FILES[i]!, altitude: level.altitude, path: own[i]!.path, source: "logical-id",
+              resolvedPath: level.resolvedPath, content: level.content, extent: "whole-file",
+              advisory: `${SEAT_FILES[i]} was found in seats/${logicalId}/ (this seat's logical id); OpenRig reads this seat's files from seats/${seat}/.` }),
+            logicalIdFolder: { logicalId, path: at, used: true,
+              note: `seats/${seat}/, the folder OpenRig reads this seat's files from, has neither LEARNED.md nor RECAP.md, so both were read from seats/${logicalId}/ (this seat's logical id). Nothing was moved or copied.` } });
+        }
+      }
       return c.json({ rig, seat, topologyRoot, files });
     } catch (error) {
       if (error instanceof Error && /^invalid (rig|seat|name) /.test(error.message)) return c.json({ error: "invalid_target", message: error.message }, 400);

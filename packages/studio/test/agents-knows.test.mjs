@@ -51,6 +51,59 @@ const LEARNED = '# LEARNED\n\n## Working here\n- **Commit and push separately.**
 const known = { ok: true, seat: 'builder3-impl', files: [{ name: 'RECAP.md', text: 'Now: **the launch**.' }, { name: 'LEARNED.md', text: LEARNED }],
   notes: [{ name: 'CARDS.md', at: '2026-11-22T10:00:00Z', bytes: 2048 }], handovers: [{ name: 'RESTORE-MAP-20261121-2203.md', at: '2026-11-21T22:03:00Z', bytes: 14346 }, { name: 'recap-superseded/RECAP-1.md', at: '2026-11-20T10:00:00Z', bytes: 900 }], filesRef: null };
 
+// After a fresh write in its own folder, the seat's notes in its logical id's folder would vanish from What it knows with no hint. A Core
+// that names that folder (used:false, hasFiles:true, no content) lets the page say notes are there too.
+test("the seat's own notes, with one line naming the folder that also has notes; Core asked again each open", async () => {
+  const fs = await import('node:fs'), os = await import('node:os'), path = await import('node:path');
+  const top = fs.mkdtempSync(path.join(os.tmpdir(), 'top-')), own = path.join(top, 'advisor-lead');
+  try {
+    fs.mkdirSync(own); fs.writeFileSync(path.join(own, 'LEARNED.md'), '- mine now');
+    let reads = 0;
+    const get = async () => { reads++; return { status: 200, body: { files: [{ name: 'LEARNED.md', path: path.join(own, 'LEARNED.md'), source: 'topology.root', content: '- mine now' }, { name: 'RECAP.md', path: path.join(own, 'RECAP.md'), source: 'absent' }],
+      logicalIdFolder: { logicalId: 'advisor.lead', path: path.join(top, 'advisor.lead'), used: false, hasFiles: true, note: 'seats/advisor.lead/ also has notes' } } }; };
+    const seat = { seat: 'advisor-lead@kernel', logicalId: 'advisor.lead' };
+    const r = await seatKnowledge(seat, { daemon: 'http://127.0.0.1:7433', get });
+    assert.deepEqual(r.files.map((f) => [f.name, f.text]), [['LEARNED.md', '- mine now']], 'its own folder, never the other folder mixed in');
+    assert.equal(r.alsoIn, 'advisor.lead'); assert.equal('foundUnder' in r, false);
+    await seatKnowledge(seat, { daemon: 'http://127.0.0.1:7433', get, now: () => Date.now() + 60_000 });
+    assert.equal(reads, 2, 'Core asked again, so the hint goes when that folder\'s notes do');
+    const html = await draw({ ...known, alsoIn: 'builder3.impl' }, undefined, 'learned');
+    assert.match(html, /data-knows-also-in[^>]*>This seat also has notes in seats\/builder3\.impl\/ \(its logical id's folder\), which aren't shown here\./);
+  } finally { fs.rmSync(top, { recursive: true, force: true }); }
+});
+
+test("What it knows says in one line when the notes came from the seat's logical id's folder, and nothing otherwise", async () => {
+  const under = await draw({ ...known, foundUnder: 'builder3.impl' }, undefined, 'learned');
+  assert.match(under, /data-knows-found-under[^>]*>These are from a folder named builder3\.impl, not builder3-impl's own folder\./);
+  assert.doesNotMatch(await draw(known, undefined, 'learned'), /data-knows-found-under|data-knows-also-in/);
+});
+
+// Core couldn't read the logical id's folder (logicalIdFolder used:false, no hasFiles): its answer is OpenRig's folder's, and the page
+// adds no line about another folder.
+test("a logical-id folder Core couldn't read: the seat's own answer, with no line about another folder", async () => {
+  const get = async () => ({ status: 200, body: { files: [{ name: 'LEARNED.md', path: '/nowhere/seats/qa-unread/LEARNED.md', source: 'absent' },
+    { name: 'RECAP.md', path: '/nowhere/seats/qa-unread/RECAP.md', source: 'topology.root', content: '# Recap\nmine' }],
+    logicalIdFolder: { logicalId: 'qa.unread', path: '/nowhere/seats/qa.unread', used: false, note: "seats/qa.unread/ has a file that couldn't be read" } } });
+  const r = await seatKnowledge({ seat: 'qa-unread@rig', logicalId: 'qa.unread' }, { daemon: 'http://127.0.0.1:7433', get });
+  assert.deepEqual(r.files.map((x) => [x.name, x.text]), [['RECAP.md', '# Recap\nmine']]);
+  assert.equal('foundUnder' in r, false); assert.equal('alsoIn' in r, false);
+});
+
+test("an empty LEARNED in the seat's own folder is its answer: the logical id's folder is only named, never read", async () => {
+  const fs = await import('node:fs'), os = await import('node:os'), path = await import('node:path');
+  const top = fs.mkdtempSync(path.join(os.tmpdir(), 'top-')), own = path.join(top, 'advisor-lead'), logical = path.join(top, 'advisor.lead');
+  try {
+    fs.mkdirSync(own); fs.writeFileSync(path.join(own, 'LEARNED.md'), '');
+    fs.mkdirSync(logical); fs.writeFileSync(path.join(logical, 'LEARNED.md'), '- older words');
+    const get = async () => ({ status: 200, body: { files: [{ name: 'LEARNED.md', path: path.join(own, 'LEARNED.md'), source: 'topology.root', content: '' },
+      { name: 'RECAP.md', path: path.join(own, 'RECAP.md'), source: 'absent' }],
+      logicalIdFolder: { logicalId: 'advisor.lead', path: logical, used: false, hasFiles: true, note: 'seats/advisor.lead/ also has notes' } } });
+    const r = await seatKnowledge({ seat: 'advisor-lead@kernel', logicalId: 'advisor.lead' }, { daemon: 'http://127.0.0.1:7433', get });
+    assert.deepEqual(r.files.map((f) => [f.name, f.text]), [['LEARNED.md', '']], "the seat's own empty file, never the other folder's words");
+    assert.equal(r.alsoIn, 'advisor.lead'); assert.equal('foundUnder' in r, false);
+  } finally { fs.rmSync(top, { recursive: true, force: true }); }
+});
+
 test('LEARNED.md as entries in its own groups: bullets with a bold lead or first sentence, paragraphs where a group has none', () => {
   const g = learnedOf(LEARNED);
   assert.deepEqual(g.map((x) => [x.section, x.items.map((i) => i.t)]), [['Working here', ['Commit and push separately.', 'Run the e2e gate before handing on.']], ['Older', ['A paragraph lesson.']]]);
@@ -150,22 +203,54 @@ test('Notes are .md and .txt only, and nothing named like a credential lists or 
   assert.equal(big.ok, true); assert.equal(big.truncated, true); assert.equal(big.text.length, 1024 * 1024);
 });
 
-// No rig on the host's PATH made every trace fail with ENOENT; the page now says so plainly.
-test('a trace whose rig command is missing says so plainly (and logs the reason)', async () => {
-  const seat = { seat: 'qa-norig@rig', logicalId: 'qa.norig' };
-  const trace = async () => { throw Object.assign(new Error('spawn rig ENOENT'), { code: 'ENOENT' }); };
+// Core answers the read (GET /api/context-packs/seat-knowledge), one request per open for both files; the CLI's trace is no longer spawned.
+test("Core's read: one request for both files, the seat's own level; a failed read is said plainly and logged", async () => {
+  const seen = [];
+  const get = async (p) => { seen.push(p); return { status: 200, body: { rig: 'rig', seat: 'qa-core', files: [
+    { name: 'LEARNED.md', path: '/nowhere/seats/qa-core/LEARNED.md', source: 'absent', extent: 'absent' },
+    { name: 'RECAP.md', path: '/nowhere/seats/qa-core/RECAP.md', source: 'topology.root', content: '# Recap\nNow: core.', extent: 'whole-file' }] } }; };
+  const r = await seatKnowledge({ seat: 'qa-core@rig', logicalId: 'qa.core' }, { daemon: 'http://127.0.0.1:7433', get });
+  assert.deepEqual(r.files.map((f) => [f.name, f.text]), [['RECAP.md', '# Recap\nNow: core.']]);
+  assert.deepEqual(seen, ['/api/context-packs/seat-knowledge?rig=rig&seat=qa-core'], 'one request, by the seat folder name');
+  assert.equal('foundUnder' in r, false);
   const logged = []; const err = console.error; console.error = (...a) => logged.push(a.join(' '));
   try {
-    const r = await seatKnowledge(seat, { daemon: 'http://127.0.0.1:7433', trace });
-    assert.equal(r.ok, false); assert.match(r.why, /can't find OpenRig's rig command/);
-    assert.match(logged.join('\n'), /"code":"ENOENT"/);
-    // A rig on the PATH that can't be run (e.g. /usr/bin/rig pointing into another user's folder) is EACCES.
-    const denied = await seatKnowledge({ seat: 'qa-denied@rig', logicalId: 'qa.denied' }, { daemon: 'http://127.0.0.1:7433', trace: async () => { throw Object.assign(new Error('spawn rig EACCES'), { code: 'EACCES' }); } });
-    assert.match(denied.why, /can't run OpenRig's rig command/, "present but failing is 'can't run'");
-    assert.match(denied.why, /OPENRIG_RIG_BIN/, "both keep the setup line");
-    const other = await seatKnowledge({ seat: 'qa-slow@rig', logicalId: 'qa.slow' }, { daemon: 'http://127.0.0.1:7433', trace: async () => { throw new Error('timeout'); } });
-    assert.match(other.why, /couldn't be read just now/);
+    for (const [seat, status] of [['qa-old', 404], ['qa-down', 503]]) {
+      const bad = await seatKnowledge({ seat: `${seat}@rig`, logicalId: seat.replace('-', '.') }, { daemon: 'http://127.0.0.1:7433', get: async () => ({ status, body: null }) });
+      assert.deepEqual(bad, { ok: false, why: "What this agent knows couldn't be read just now." }, seat);
+    }
+    assert.match(logged.join('\n'), /"status":404/);
+    assert.deepEqual(await seatKnowledge({ seat: 'qa-none@rig', logicalId: 'qa.none' }, { daemon: 'http://127.0.0.1:7433' }), { ok: false, why: "What this agent knows couldn't be read just now." }, 'no read at all');
   } finally { console.error = err; }
+});
+
+// A seat's notes saved in its logical id's folder (seats/advisor.lead/ for advisor-lead): a Core that reads that folder when OpenRig's own has
+// neither file says so (logicalIdFolder); Studio lists THAT folder, says so in one line, and asks Core again next time, so the seat's own
+// folder wins the moment it has a file.
+test("a seat's notes in its logical id's folder: shown from there, said in one line, and Core asked again next open", async () => {
+  const fs = await import('node:fs'), os = await import('node:os'), path = await import('node:path');
+  const top = fs.mkdtempSync(path.join(os.tmpdir(), 'top-')), own = path.join(top, 'advisor-lead'), logical = path.join(top, 'advisor.lead');
+  try {
+    fs.mkdirSync(own);   // its own folder exists, empty
+    fs.mkdirSync(logical); fs.writeFileSync(path.join(logical, 'LEARNED.md'), '- I prefer short replies'); fs.writeFileSync(path.join(logical, 'plan.md'), 'a plan');
+    let used = true, reads = 0;
+    const get = async () => { reads++; return { status: 200, body: used
+      ? { files: [{ name: 'LEARNED.md', path: path.join(own, 'LEARNED.md'), resolvedPath: path.join(logical, 'LEARNED.md'), source: 'logical-id', content: '- I prefer short replies' },
+                  { name: 'RECAP.md', path: path.join(own, 'RECAP.md'), source: 'absent' }], logicalIdFolder: { logicalId: 'advisor.lead', path: logical, used: true } }
+      : { files: [{ name: 'LEARNED.md', path: path.join(own, 'LEARNED.md'), source: 'topology.root', content: '- mine now' }, { name: 'RECAP.md', path: path.join(own, 'RECAP.md'), source: 'absent' }] } }; };
+    const seat = { seat: 'advisor-lead@kernel', logicalId: 'advisor.lead' };
+    const r = await seatKnowledge(seat, { daemon: 'http://127.0.0.1:7433', get });
+    assert.deepEqual(r.files.map((f) => [f.name, f.text]), [['LEARNED.md', '- I prefer short replies']]);
+    assert.equal(r.foundUnder, 'advisor.lead');
+    assert.deepEqual(r.notes.map((f) => f.name), ['plan.md'], 'the folder the notes are in is the one listed');
+    assert.equal(seatFile(seat, 'plan.md').text, 'a plan', 'and its files open');
+    // The seat's own folder gets a file: the next open (after the brief keep) reads Core again and shows it, with no line.
+    fs.writeFileSync(path.join(own, 'LEARNED.md'), '- mine now'); used = false;
+    const again = await seatKnowledge(seat, { daemon: 'http://127.0.0.1:7433', get, now: () => Date.now() + 60_000 });
+    assert.equal(reads, 2, 'Core asked again, not the old folder read from disk');
+    assert.deepEqual(again.files.map((f) => [f.name, f.text]), [['LEARNED.md', '- mine now']]);
+    assert.equal('foundUnder' in again, false);
+  } finally { fs.rmSync(top, { recursive: true, force: true }); }
 });
 
 // Managed compaction writes a seat's restore maps into its LAUNCH folder; they're Handovers too.
@@ -207,22 +292,20 @@ test('through the host: a roster agent (seat, no id) gets its launch folder\'s r
   const { createHost } = await import('../server/host.mjs');
   const { _resetAgents } = await import('../server/places/lib/context.mjs');
   _resetAgents();
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seat-')), cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'cwd-')), bin = fs.mkdtempSync(path.join(os.tmpdir(), 'rigbin-'));
-  const oldBin = process.env.OPENRIG_RIG_BIN;
-  t.after(() => { process.env.OPENRIG_RIG_BIN = oldBin ?? ''; if (oldBin === undefined) delete process.env.OPENRIG_RIG_BIN; for (const d of [dir, cwd, bin]) fs.rmSync(d, { recursive: true, force: true }); });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seat-')), cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'cwd-'));
+  t.after(() => { for (const d of [dir, cwd]) fs.rmSync(d, { recursive: true, force: true }); });
   fs.writeFileSync(path.join(dir, 'RECAP.md'), '# Recap');
   const base = path.join(cwd, '.openrig', 'compaction', 'preparation', 'qa-launch@rig', 'a1');
   fs.mkdirSync(base, { recursive: true }); fs.writeFileSync(path.join(base, 'RESTORE-MAP.md'), 'map one');
-  // A stand-in for `rig context trace … --json`: the seat level names the seat folder.
-  const rig = path.join(bin, 'rig');
-  fs.writeFileSync(rig, `#!/usr/bin/env node\nconst a=process.argv; const name=a[a.indexOf('--name')+1];\nprocess.stdout.write(JSON.stringify({ name, levels: [{ altitude: 'seat', path: ${JSON.stringify(dir)} + '/' + name, source: 'topology.root', content: '' }] }));\n`);
-  fs.chmodSync(rig, 0o755); process.env.OPENRIG_RIG_BIN = rig;
   const agent = { key: 'k1', seat: 'qa-launch@rig', runtime: 'claude-code', logicalId: 'qa.launch', available: true, conversation: 'c1', state: 'idle' };
   const chat = { handle: async (_req, verb) => (verb === 'roster' ? [200, { groups: [{ agents: [agent] }] }] : [200, {}]) };
   const fetchImpl = async (input) => {
     const u = new URL(input);
     if (u.pathname === '/api/rigs') return new Response(JSON.stringify([{ id: 'r1' }]));
     if (u.pathname === '/api/rigs/r1/nodes') return new Response(JSON.stringify([{ canonicalSessionName: 'qa-launch@rig', cwd }]));
+    // Core's own read of the seat's two files names the seat folder (the host asks Core, never the CLI).
+    if (u.pathname === '/api/context-packs/seat-knowledge' && u.searchParams.get('seat') === 'qa-launch' && u.searchParams.get('rig') === 'rig') return new Response(JSON.stringify({ rig: 'rig', seat: 'qa-launch',
+      files: ['LEARNED.md', 'RECAP.md'].map((name) => ({ name, path: path.join(dir, name), source: name === 'RECAP.md' ? 'topology.root' : 'absent', content: name === 'RECAP.md' ? '# Recap' : undefined })) }));
     return new Response('[]');
   };
   const cfg = { port: 0, daemon: 'http://127.0.0.1:7433', bearer: 'b', workspace: 'W', lead: 'qa-launch@rig', writes: false, appsRoot: null, roots: {}, origins: [], dataDir: null };
