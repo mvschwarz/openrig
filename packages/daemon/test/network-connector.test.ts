@@ -467,15 +467,15 @@ describe("network connector", () => {
       // The seat's note, then the line the requester reads at the end of the answer on the hub item (none for a link).
       const cases: Array<[string, string | null, string, string | null]> = [
         ["hub-g1", png(outside, "secret.png"), "The answer went without secret.png: it isn't inside one of this OpenRig's shared roots (rig config get files.allowlist lists them).",
-          `The file secret.png isn't in a folder ${PARTICIPANT} shares, so the answer went without it.`],
+          "secret.png didn't go: it isn't in a folder this team shares. The answer went without it."],
         ["hub-g2", (png(outside, "private.png"), join(root, "dir", "out", "private.png")), "The answer went without private.png: it isn't inside one of this OpenRig's shared roots (rig config get files.allowlist lists them).",
-          `The file private.png isn't in a folder ${PARTICIPANT} shares, so the answer went without it.`],
+          "private.png didn't go: it isn't in a folder this team shares. The answer went without it."],
         ["hub-g3", (writeFileSync(join(root, "PROOF.md"), "# proof"), join(root, "PROOF.md")), "The answer went without PROOF.md: only a PNG, JPEG, GIF or WebP image can go with an answer.",
-          "PROOF.md isn't a PNG, JPEG, GIF or WebP image, so the answer went without it."],
+          "PROOF.md didn't go: only PNG, JPEG, GIF and WebP images can travel with an answer. The answer went without it."],
         ["hub-g4", png(root, "big.png", 2 * 1024 * 1024 + 1), `The answer went without big.png: ${2 * 1024 * 1024 + 1} bytes is over the ${2 * 1024 * 1024}-byte attachment cap.`,
-          "big.png is 2.1 MB; a file can travel with an answer up to 2 MB, so the answer went without it."],
+          "big.png didn't go: it's 2.1 MB, and a file can travel with an answer up to 2 MB. The answer went without it."],
         ["hub-g5", join(root, "missing.png"), "The answer went without missing.png: missing or unreadable.",
-          `The file missing.png couldn't be read on ${PARTICIPANT}, so the answer went without it.`],
+          `missing.png didn't go: it couldn't be read on ${PARTICIPANT}. The answer went without it.`],
         ["hub-g6", "https://example.com/chart.png", "The answer went without chart.png: it isn't an absolute path to a file on this machine.", null],
       ];
       // All taken in one pass and closed before the next, so that one pass reports every result.
@@ -521,14 +521,14 @@ describe("network connector", () => {
       expect(hub.closeFiles.has("hub-h1")).toBe(true);
       expect(hub.closeFiles.get("hub-h1")).toBeUndefined();
       expect(lastNote(local!.qitemId)!.transitionNote).toBe("The answer went without chart.png: this network's hub doesn't take files with answers.");
-      expect(hub.items.get("hub-h1")!.resolution).toBe("Done.\n\nThis network's hub doesn't take files, so the answer went without chart.png.");
+      expect(hub.items.get("hub-h1")!.resolution).toBe("Done.\n\nchart.png didn't go: this network doesn't take files with answers yet. The answer went without it.");
       hub.takesFiles = true;
       deps.filesAllowlist = () => [];
       const none = await answer(b.id, "hub-h2", png(root, "chart2.png"));
       await pass(b.id);
       expect(hub.closeFiles.get("hub-h2")).toBeUndefined();
       expect(lastNote(none)!.transitionNote).toBe("The answer went without chart2.png: it isn't inside one of this OpenRig's shared roots (rig config get files.allowlist lists them).");
-      expect(hub.items.get("hub-h2")!.resolution).toBe(`The chart is attached.\n\nThe file chart2.png isn't in a folder ${PARTICIPANT} shares, so the answer went without it.`);
+      expect(hub.items.get("hub-h2")!.resolution).toBe("The chart is attached.\n\nchart2.png didn't go: it isn't in a folder this team shares. The answer went without it.");
     });
 
     it("a file the hub refuses still lets the answer land, and the seat hears the hub's own words, cut at 500 characters", async () => {
@@ -637,7 +637,7 @@ describe("network connector", () => {
         expect(hub.items.get("hub-s1")).toMatchObject({ state: "done" });
         expect(hub.closeFiles.get("hub-s1")).toBeUndefined();
         expect(lastNote(local)!.transitionNote).toBe("The answer went without chart.png: it isn't inside one of this OpenRig's shared roots (rig config get files.allowlist lists them).");
-        expect(hub.items.get("hub-s1")!.resolution).toBe(`The chart is attached.\n\nThe file chart.png isn't in a folder ${PARTICIPANT} shares, so the answer went without it.`);
+        expect(hub.items.get("hub-s1")!.resolution).toBe("The chart is attached.\n\nchart.png didn't go: it isn't in a folder this team shares. The answer went without it.");
       } finally {
         rmSync(other, { recursive: true, force: true });
       }
@@ -679,7 +679,7 @@ describe("network connector", () => {
       await answer(b.id, "hub-l3", png(outside, "two\nlines.png"));
       expect(await pass(b.id)).toMatchObject({ resultsSent: 1 });
       expect(hub.items.get("hub-l3")!.resolution)
-        .toBe(`The chart is attached.\n\nThe file two lines.png isn't in a folder ${PARTICIPANT} shares, so the answer went without it.`);
+        .toBe("The chart is attached.\n\ntwo lines.png didn't go: it isn't in a folder this team shares. The answer went without it.");
       // Red before: the line held the name's break, and the readback took its own close for someone else's.
       expect(networkClosedElsewhere(db, b.id)).toEqual([]);
     });
@@ -695,7 +695,7 @@ describe("network connector", () => {
       await pass(b.id);
       expect(hub.closes).toBe(1);
       expect(hub.items.get("hub-l2")!.resolution)
-        .toBe(`The chart is attached.\n\n${PARTICIPANT} couldn't tell whether this network's hub takes files, so the answer went without chart.png.`);
+        .toBe(`The chart is attached.\n\nchart.png didn't go: ${PARTICIPANT} couldn't check whether this network takes files with answers. The answer went without it.`);
       // The retry reads the tool list, so its own line would differ; the hub's answer is still ours.
       hub.failToolList = false;
       expect(await pass(b.id)).toMatchObject({ resultsSent: 1 });
@@ -4242,7 +4242,7 @@ describe("network connector", () => {
         await pass(b.id);
         // Red before: the failed tool list ended reporting at this close, and the answer below was never read.
         expect(hub.items.get("hub-in-f1")).toMatchObject({ state: "done",
-          resolution: `Done.\n\n${PARTICIPANT} couldn't tell whether this network's hub takes files, so the answer went without chart.png.` });
+          resolution: `Done.\n\nchart.png didn't go: ${PARTICIPANT} couldn't check whether this network takes files with answers. The answer went without it.` });
         expect(hub.closeFiles.has("hub-in-f1")).toBe(true);
         expect(hub.closeFiles.get("hub-in-f1")).toBeUndefined();
         expect(repo.listTransitions(local!.qitemId).at(-1)!.transitionNote)
