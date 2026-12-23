@@ -164,6 +164,25 @@ profiles:
       });
     });
 
+    it.each(["fresh", "post-compaction"])("warns about a registered any harness and composes only runtime-independent atoms for %s", async situation => {
+      const presets = join(tmp, "home", "community-harnesses");
+      mkdirSync(presets, { recursive: true });
+      writeFileSync(join(presets, "any.yaml"), "format: 1\nname: any\ncommand: example\nmaintainer: example\n");
+      writeFileSync(join(libRoot, "packs", "world", "manifest.yaml"), MANIFEST + `
+  - { id: claude-only, address: "walk.md#claude-only", taxonomy: world, situations: [fresh, post-compaction], purpose: depth, runtime: claude, order: 10, priority: core }
+`);
+      writeFileSync(join(libRoot, "packs", "world", "walk.md"), "## Welcome\nhello world\n\n## Claude-only\nCLAUDE-ONLY");
+      lib.scan();
+      expect(loadCommunityHarnessPreset("any").ok).toBe(true);
+      const res = await app.request(url(`situation=${situation}&runtime=any&rig=r1&seat=s1`));
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body).toMatchObject({ runtime: "any", pieces: [{ atomId: situation === "fresh" ? "welcome" : "recap" }],
+        warnings: expect.arrayContaining([expect.stringMatching(/any.*collid.*runtime-independent/i)]),
+      });
+      expect(JSON.stringify(body)).not.toContain("CLAUDE-ONLY");
+    });
+
     it.each(["missing", "invalid"])("names a runtime with a %s registration as unknown, without composing Claude", async mode => {
       const presets = join(tmp, "home", "community-harnesses");
       mkdirSync(presets, { recursive: true });
