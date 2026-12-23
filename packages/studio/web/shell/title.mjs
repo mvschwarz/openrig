@@ -37,7 +37,10 @@ export function titleSync({ read, live, moves = movesNeeds, minMs = NEEDS_EVENT_
   let value = undefined, lastRead = 0, pending = null;
   const supported = typeof nav?.setAppBadge === "function" && typeof nav?.clearAppBadge === "function";
 
-  const apply = (v = value) => {
+  // apply() re-applies the last read (the switch turning on); apply(undefined) is a reset (a viewer change emptied the
+  // badges) and must clear, never fall back to the stale value.
+  const apply = (...a) => {
+    const v = a.length ? a[0] : value;
     value = v;
     const { title, icon } = titleAndIcon(v, doc?.title);
     if (doc) doc.title = title;
