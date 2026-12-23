@@ -2144,7 +2144,9 @@ async function runFanOutPs(
             rigName: n.rigName ?? parentRigName,
           })));
         }
-        return { host: id, ok: true, failedStep: "none", data: nodes };
+        // #5275: a host's kernel seat whose sign-in failed reads as rig ps shows it on that host, from that host's kernel status.
+        const { withKernelSignInRecovery } = await import("../seat-attention.js");
+        return { host: id, ok: true, failedStep: "none", data: (await withKernelSignInRecovery(client, nodes, { headers, redirect })).nodes };
       } catch (err) {
         return { host: id, ok: false, failedStep: classifyHttpError(err), error: (err as Error).message };
       }

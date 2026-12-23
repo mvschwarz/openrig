@@ -559,6 +559,40 @@ describe("rig ps --all-hosts fan-out", () => {
     expect(byId["ssh-d"]).toBe("unsupported-transport");
   });
 
+  // #5275: a host's kernel seat whose Claude sign-in failed while that kernel's sign-in is unconfirmed reads as rig ps shows it on
+  // that host: the failure and its fresh launch, not the recorded startup error that says to continue it.
+  it("fan-out --nodes -A gives a host's kernel seat whose sign-in failed only the fresh launch, from that host's kernel status", async () => {
+    vi.stubEnv("TOK_B", "secret-b");
+    const seat = "queue-worker@kernel";
+    const recorded = "Claude is running but cannot continue until the user logs in.; The seat hasn't read its startup context. "
+      + "Continuing delivers the whole startup again, the refused turn included.; "
+      + `After resolving it in ${seat}, run: rig seat continue '${seat}'`;
+    for (const signedIn of [false, true]) {
+      const client = mockClient({
+        "/api/ps": { status: 200, data: [{ rigId: "k1", name: "kernel", rigName: "kernel" }] },
+        "/api/rigs/k1/nodes": { status: 200, data: [{ rigId: "k1", rigName: "kernel", logicalId: "queue.worker", canonicalSessionName: seat,
+          runtime: "claude-code", needsAttention: true, startupStatus: "attention_required", latestError: recorded,
+          agentActivity: { state: "unknown", reason: "provider_auth_error", evidenceSource: "runtime_hook", rawEvent: "StopFailure",
+            rawSubtype: "authentication_failed", stale: false } }] },
+        "/api/kernel/status": { status: 200, data: { kernel_state: "bootstrap_failed", agents: [{ session_name: seat, runtime: "claude-code" }],
+          ...(signedIn ? {} : { sign_in_unconfirmed: "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran." }) } },
+      });
+      const deps: PsDeps = { lifecycleDeps: {} as PsDeps["lifecycleDeps"], clientFactory: () => client,
+        hostRegistryLoader: mockRegistry([{ id: "host-b", transport: "http", url: "http://b", bearer_env: "TOK_B" }]) };
+      const { stdout } = await captureLogs(async () => {
+        await makeCmd(deps).parseAsync(["node", "rig", "ps", "--all-hosts", "--nodes", "-A", "--json"]);
+      });
+      const latestError = JSON.parse(stdout.join("")).items[0].latestError as string;
+      if (signedIn) expect(latestError).toBe(recorded);
+      else {
+        expect(latestError).not.toContain(`rig seat continue '${seat}'`);
+        expect(latestError).toContain(`rig seat launch ${seat} --fresh --stop --reason "Claude sign-in"`);
+      }
+      // The kernel's status is read from that host, with its bearer.
+      expect(client._calls.find(call => call.path === "/api/kernel/status")?.headers?.Authorization).toBe("Bearer secret-b");
+    }
+  });
+
   // OPR.0.4.4.21 rev1-r2 B1 — the SECURITY pin: explicit --fields on the
   // full fan-out ladder projects ONLY the named fields (+ the hostId origin
   // carriage) — resume material can never survive a projection.

@@ -616,7 +616,8 @@ ever run). Left-out rigs don't change the exit code.
         console.error(error);
         if (opts.json) console.log(JSON.stringify({ status: "started_with_errors", error, restoredRigs: [], previewErrors,
           leftOut: leftOut.length > 0 ? leftOut : undefined, kernelRestore, kernelSignIn,
-          kernelStatus: { state: kernelResult.kernelState, detail: kernelResult.detail } }));
+          // A failed kernel restore's detail is the one failedSignIn already took the sign-in failure's continue advice out of.
+          kernelStatus: { state: kernelResult.kernelState, detail: kernelRestore ? kernelRestore.detail : kernelResult.detail } }));
         process.exitCode = 1;
       };
       for (const ref of opts.fresh ?? []) {

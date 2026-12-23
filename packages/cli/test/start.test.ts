@@ -974,6 +974,28 @@ describe("rig start (OPR.0.3.4.1)", () => {
     expect(exitCode).toBe(1);
   });
 
+  it("#5275: a refused --fresh after a failed kernel restore carries the detail without the signed-out seat's continue advice", async () => {
+    const note = "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran.";
+    const detail = "Claude is running but cannot continue until the user logs in.; The seat hasn't read its startup context. "
+      + "Continuing delivers the whole startup again, the refused turn included.; "
+      + "After resolving it in queue-worker@kernel, run: rig seat continue 'queue-worker@kernel'";
+    const stripped = "Claude is running but cannot continue until the user logs in.; The seat hasn't read its startup context.";
+    routes["/api/kernel/status"] = () => ({ kernel_state: "bootstrap_failed", existing_restore: "finished", detail, sign_in_unconfirmed: note,
+      agents: [{ session_name: "queue-worker@kernel", runtime: "claude-code", startup_status: "attention_required" }] });
+    routes["/api/ps"] = () => [{ rigId: "k1", rigName: "kernel" }] as never;
+    routes["/api/rigs/:id/nodes"] = () => [{ canonicalSessionName: "queue-worker@kernel", runtime: "claude-code", needsAttention: true,
+      startupStatus: "attention_required", latestError: detail, agentActivity: { state: "unknown", reason: "provider_auth_error",
+        evidenceSource: "runtime_hook", rawEvent: "StopFailure", rawSubtype: "authentication_failed", stale: false } }] as never;
+    const { logs, exitCode } = await captureLogs(async () => {
+      await makeCmd().parseAsync(["node", "rig", "start", "--all", "--json", "--fresh", "not-a-seat"]);
+    });
+    const json = logs.find(line => line.startsWith("{") && line.includes("kernelStatus"))!;
+    expect(JSON.parse(json)).toMatchObject({ status: "started_with_errors",
+      kernelRestore: { state: "failed", detail: stripped }, kernelStatus: { state: "bootstrap_failed", detail: stripped } });
+    expect(json).not.toContain("rig seat continue 'queue-worker@kernel'");
+    expect(exitCode).toBe(1);
+  });
+
   // ---- IDEMPOTENT RERUN ----
 
   describe.each([
