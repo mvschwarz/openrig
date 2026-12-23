@@ -63,6 +63,25 @@ without an owner.
   criteria. Shape the qitem so the receiver knows the expected next
   action and closure evidence.
 
+## Before resuming older or parked work
+
+Read the work's current state, what settled or replaced it, and any effects
+already completed. Leave deliberately paused work paused.
+
+- **DROP** only with evidence such as a merge, closure or decision. Close work
+  you hold with the reason and its link, close your obsolete dispatches, and tell
+  the teammate further along. Leave their work to them.
+- **CONTINUE** when work is needed or uncertain. A teammate's activity alone is
+  not evidence to drop. Briefly state the goal, current state, remaining work and
+  next step, or what it waits on; no new orientation document is required.
+  For a code branch only, rebase if needed under project rules and check
+  conceptual conflicts, not just merge markers.
+
+Clean up only resources this work started, by recorded handle and within existing
+stop/delete authority, never by port or process name.
+
+Adapted from [tstack's catch-up skill](https://github.com/t3dotgg/tstack/blob/main/skills/catch-up/SKILL.md) (MIT).
+
 ## The hot-potato terminal-turn-rule
 
 Active work ends by passing the ball to a named next owner or to the

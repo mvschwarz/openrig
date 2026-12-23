@@ -332,6 +332,15 @@ test("two Cores on one box named alike are told apart by their entries; the same
   assert.deepEqual(r.machines.map((x) => [x.id, x.name]), [["shop-b", "box-04 (shop-b)"], ["shop-c", "BOX-04 (shop-c)"], ["lab", "lab-box"]]);
 });
 
+// A registry entry that names this machine's own daemon (Core marks it self: true) is this machine: listed once, as this machine.
+test("an entry Core marks as this machine itself (self: true) isn't listed a second time", async () => {
+  const m = createMachines({ now: () => 1_000_000 });
+  const r = await m.machines(async () => ({ status: 200, body: { hosts: [
+    { id: "home-box", transport: "http", url: "http://100.64.0.1:7433", name: "home-box", status: "reachable", self: true },
+    { id: "lab", transport: "http", url: "http://lab:7433", name: "lab-box", status: "reachable" }] } }));
+  assert.deepEqual(r.machines.map((x) => x.id), ["lab"]);
+});
+
 test("a machine's shell connection reaches its agent page: the per-machine read carries the noted ssh, fresh, kept and unreachable", async (t) => {
   const s = state(); HOSTS.push({ id: "shop-b", transport: "http", url: "http://127.0.0.1:44780", notes: "ssh -o ServerAliveInterval=30 ops@shop-b; a private note", status: "reachable" });
   t.after(() => HOSTS.pop());

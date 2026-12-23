@@ -13,6 +13,7 @@ import { BUILD_INFO } from "./build-info.js";
 import path from "node:path";
 import { existsSync } from "node:fs";
 import { spawn } from "node:child_process";
+import { constants } from "node:os";
 import {
   DaemonClient,
   DaemonConnectionError,
@@ -211,8 +212,22 @@ async function defaultLaunchTui(): Promise<number> {
       OPENRIG_URL: client.baseUrl,
       OPENRIG_TUI_CLI_ENTRY: path.join(import.meta.dirname, "bin-wrapper.js"),
       OPENRIG_TUI_CLI_IDENTITY: `${BUILD_INFO.semver ?? "version unstamped"} · ${BUILD_INFO.commit ?? "commit unstamped"}${BUILD_INFO.dirty === true ? " · dirty" : ""}` } });
-    child.on("error", reject);
-    child.on("exit", (code) => resolve(code ?? 0));
+    const signals = ["SIGTERM", "SIGINT", "SIGHUP"] as const;
+    const forward = (signal: NodeJS.Signals) => { child.kill(signal); };
+    const stopChild = () => {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+    };
+    const cleanup = () => {
+      process.off("exit", stopChild);
+      for (const signal of signals) process.off(signal, forward);
+    };
+    process.once("exit", stopChild);
+    for (const signal of signals) process.on(signal, forward);
+    child.once("error", (error) => { cleanup(); reject(error); });
+    child.once("exit", (code, signal) => {
+      cleanup();
+      resolve(code ?? (signal ? 128 + constants.signals[signal] : 1));
+    });
   });
 }
 
