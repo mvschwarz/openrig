@@ -699,6 +699,8 @@ export const HELLO = Object.freeze({
  * @param {{ a: any, lead?: string | null, canSend: boolean, messages: any[], echoes?: any[] }} o */
 export const helloShows = ({ a, lead, canSend, messages, echoes = [] }) => !!lead && a?.id === lead && canSend && !echoes.length && !messages.some((m) => m?.from === "me");
 /** The chat box's own words. */
+/** How long a request on its way holds Send before it reads as unconfirmed (its page reloaded or closed before the answer). */
+export const REQUEST_PENDING_MS = 60_000;
 export const CWORDS = Object.freeze({
   enterHint: "Enter to send",   // fewer words; Shift+Enter is in its title
   asRequest: "Send as a queue request",   // "request" alone was too generic
@@ -759,11 +761,15 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   let canSend = opts.canSend === true, previous = null, drawId = 0, shown = /** @type {any[]} */ ([]);
   // A queue request this box sent, kept beside its draft so it outlives the page (a person who leaves while it's on its way, or after an
   // unconfirmed one, comes back to the same hold): { words, state: "pending" | "unknown" }. Send stays off while it's on its way, and while
-  // an unconfirmed one's words are still in the box, so a second click can't send it twice; editing the words lets it go.
-  const requestKey = "request:" + key;
+  // an unconfirmed one's words are still in the box, so a second click can't send it twice; editing the words lets it go. A pending one is
+  // stamped (at): one older than REQUEST_PENDING_MS, whose page was reloaded or closed before the answer came, reads as unconfirmed, so Send
+  // is never off for good (review-r1 on #5164).
+  const requestKey = "request:" + key, pendingMs = Number.isFinite(opts.requestPendingMs) ? opts.requestPendingMs : REQUEST_PENDING_MS;
   const requestHeld = () => {
     const h = drafts.get(requestKey, "");
-    return !!h && typeof h === "object" && (h.state === "pending" || (h.state === "unknown" && form.text.value.trim() === String(h.words ?? "").trim()));
+    if (!h || typeof h !== "object") return false;
+    if (h.state === "pending" && Date.now() - (Number(h.at) || 0) < pendingMs) return true;
+    return (h.state === "pending" || h.state === "unknown") && form.text.value.trim() === String(h.words ?? "").trim();
   };
   // A wall's tile can hand over its already-drawn rows (trusted: our own renderer) so the first paint isn't empty.
   render(opts.seedHtml ? trusted(opts.seedHtml) : trusted(waiting(api.reading ?? `Reading ${a.name}'s conversation…`)), cv);
@@ -1071,7 +1077,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     if (requestHeld()) return;
     // On its way: held in the store, not just on this button, so a conversation read's repaint (controls) keeps Send off, and so does a
     // return to the page before the answer comes.
-    drafts.set(requestKey, { words: text, state: "pending" }); say(CWORDS.requestSending); controls();
+    drafts.set(requestKey, { words: text, state: "pending", at: Date.now() }); say(CWORDS.requestSending); controls();
     const r = await opts.request.send(text).catch(() => null);
     // The outcome is kept even when the person has left (the store outlives the page): an unconfirmed request may have arrived, so its words
     // stay held until they're edited (as Work's Ask did); any other outcome lets go. A sent request clears only the words it sent: anything

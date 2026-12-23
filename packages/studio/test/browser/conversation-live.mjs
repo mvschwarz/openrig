@@ -249,6 +249,15 @@ window.harness.run = async () => {
   h.leave(); reply({ ok: true }); await h.wait(50);
   await h.open({ request });
   check("left and back after it went: no words held, Send on", h.ta().value === "" && !sendBtn().disabled, `${h.ta().value} ${sendBtn().disabled}`);
+  // review-r1 on #5164: a request whose page closed before its answer (no answer ever comes back to it) holds Send only for a while; then it
+  // reads as unconfirmed: its words stay held, and an edit lets them go.
+  request.send = () => new Promise(() => {});
+  req().checked = true; h.ta().value = "closed mid-send"; h.ta().dispatchEvent(new Event("input")); sendBtn().click(); await h.wait(50);
+  h.leave(); await h.wait(120);
+  await h.open({ request, requestPendingMs: 100 });
+  check("an old pending request reads as unconfirmed: its words held, Send off", h.ta().value === "closed mid-send" && sendBtn().disabled, `${h.ta().value} ${sendBtn().disabled}`);
+  h.ta().value = "closed mid-send, again"; h.ta().dispatchEvent(new Event("input"));
+  check("an old pending request: an edit turns Send back on", !sendBtn().disabled);
   h.leave();
   return out;
 };
