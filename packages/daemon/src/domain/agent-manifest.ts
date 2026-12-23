@@ -56,7 +56,19 @@ function validateImportRef(ref: string, index: number): string | null {
   if (ref.startsWith("path:")) {
     const path = ref.slice("path:".length);
     if (!path) return `imports[${index}].ref: path: ref must have a path`;
-    if (!path.startsWith("/")) return `imports[${index}].ref: path: ref must be an absolute path (got "${ref}")`;
+    // Absolute POSIX and Windows drive forms are operator-managed paths. Reject drive-relative
+    // spellings (C:rel) and any traversal segment so the resolver never receives a ..-carrying ref.
+    const normalized = path.replace(/\\/g, "/");
+    // Judge POSIX absoluteness on the original spelling: a leading backslash must not
+    // become a leading slash through normalization and pass as an absolute path.
+    const isPosixAbsolute = path.startsWith("/");
+    const isWindowsAbsolute = /^[A-Za-z]:\//.test(normalized);
+    if (!isPosixAbsolute && !isWindowsAbsolute) {
+      return `imports[${index}].ref: path: ref must be an absolute path (got "${ref}")`;
+    }
+    if (normalized.split("/").some((segment) => segment === "..")) {
+      return `imports[${index}].ref: path: ref must not contain traversal (..) segments (got "${ref}")`;
+    }
   }
   return null;
 }
