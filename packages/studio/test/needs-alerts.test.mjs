@@ -23,6 +23,7 @@ const setup = (o = {}) => {
     Notification,
     isSecureContext: true,
     navigator: { locks },
+    ...(o.winLocalStorage === false ? {} : { localStorage: { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) } }),
   };
   const a = needsAlerts({
     watch: { add: (fn) => { watchers.push(fn); return () => watchers.splice(0); }, arm: (b) => armed.push(b) },
@@ -31,7 +32,7 @@ const setup = (o = {}) => {
     openHref: (k) => `/needs?open=${k}`,
     viewer: () => o.viewer ?? null,
     isOnNeeds: () => o.onNeeds ?? false,
-    win, store: { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) },
+    win, ...(o.passStore === false ? {} : { store: { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) } }),
   });
   const feed = (d) => { data = d; watchers.forEach((fn) => fn(d)); };
   return { a, notifs, gone, armed, store, shown, feed, readCount: () => asked, locks, watchers };
@@ -129,6 +130,16 @@ test("a viewer change resets to a baseline for the new person", async () => {
   feed({ known: true, items: [{ id: "q1", layer: "current" }, { id: "q2", layer: "current" }] });
   await new Promise((res) => setImmediate(res));
   assert.equal(notifs.length, 1, "the new person's first read is their baseline");
+});
+
+test("without a store handed in, the page's own localStorage keeps the choice and the seen set (the real shell's path)", async () => {
+  const { a, feed, notifs, store } = setup({ passStore: false });   // the real shell passes no store: the window's own must be used
+  await a.setOn(true);
+  assert.equal(store.get("studio:needs-alerts"), "1", "the choice persisted through win.localStorage");
+  feed({ known: true, items: [{ id: "q1", layer: "current" }] });
+  await new Promise((res) => setImmediate(res));
+  assert.equal(notifs.length, 1, "the alert fired with the default store");
+  assert.ok(String(store.get("openrig.needs.seen:~default")).includes("q1"), "the seen set persisted");
 });
 
 test("turning it off stops the watch and clears the choice", async () => {

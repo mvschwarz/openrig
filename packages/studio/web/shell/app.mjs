@@ -277,7 +277,7 @@ const alerts = needsAlerts({
   watch: needsW,
   read: needsRead,
   go: (h) => go(h),
-  openHref: (k) => (needsPlace ? needsPlace.href({ open: k }) : `/needs?open=${encodeURIComponent(k)}`),
+  openHref: (k) => href({ needs: { open: k } }),   // the same href the place's own open-card links take (ctx.href({ needs: { open } }))
   viewer: () => S.info.person?.id ?? null,
   isOnNeeds: () => parse().place?.id === "needs",
 });

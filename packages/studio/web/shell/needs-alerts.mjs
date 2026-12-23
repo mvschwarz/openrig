@@ -10,7 +10,12 @@ export const ALERTS_ON = "studio:needs-alerts";
  *            isOnNeeds: () => boolean, win?: any, store?: Storage }} o */
 export function needsAlerts({ watch, read, go, openHref, viewer, isOnNeeds, win = globalThis, store }) {
   const doc = win.document, nav = win.navigator;
-  const ls = store ?? { getItem: () => null, setItem: () => {}, removeItem: () => {} };
+  // The page's own localStorage unless a stand-in is handed in: the person's choice and their seen set must survive the
+  // page (the whole point of the baseline and the per-person key). Access itself can throw in the most private modes — every
+  // use below is guarded, and the no-op fallback keeps such a page working with this page's memory only.
+  let ls = store ?? null;
+  if (!ls) { try { ls = win.localStorage ?? null; } catch { /* as private a mode as it gets: this page's memory only */ } }
+  if (!ls) ls = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
   const supported = typeof win.Notification === "function" && win.isSecureContext !== false;
   const flag = (v) => { try { ls.setItem(ALERTS_ON, v); } catch { /* private mode: this page's choice only */ } };
   let on = false, why = "";
