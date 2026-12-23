@@ -26,12 +26,17 @@ export const WINDOW_PIN_FORMAT = [
   `#{${WINDOW_SIZE_PRIOR_OPTION}}`,
   `#{${PIN_FOCUS_OPTION}}`,
   "#{session_id}",
+  // The server's pid: a restarted tmux server reuses $N session ids, so only the server
+  // instance tells a window on the new server apart from a client snapshot on the old one.
+  "#{pid}",
 ].join("|");
 
 export interface SeatWindowPin {
   session: string;
   /** The session instance's unique id: same name, new instance, different id. */
   sessionId: string;
+  /** The tmux server's pid: with sessionId, the full instance identity (a restart reuses $N). */
+  serverPid: string;
   window: string;
   windowSize: { width: number; height: number } | null;
   windowSizeMode: string;
@@ -48,12 +53,12 @@ export interface SeatWindowPin {
 
 export function parseWindowPinLine(line: string): SeatWindowPin | null {
   const parts = line.split("|");
-  if (parts.length < 11) return null;
+  if (parts.length < 12) return null;
   // A session name may itself contain separators (session-name.ts permits them), so the
-  // ten trailing metadata fields are fixed and everything before them is the session.
-  const session = parts.slice(0, -10).join("|");
-  const [window, ww, wh, ws, st, pw, ph, prior, focused, sessionId] = parts.slice(-10) as [string, string, string, string, string, string, string, string, string, string];
-  if (session === "" || window === "" || sessionId === "") return null;
+  // eleven trailing metadata fields are fixed and everything before them is the session.
+  const session = parts.slice(0, -11).join("|");
+  const [window, ww, wh, ws, st, pw, ph, prior, focused, sessionId, serverPid] = parts.slice(-11) as [string, string, string, string, string, string, string, string, string, string, string];
+  if (session === "" || window === "" || sessionId === "" || serverPid === "") return null;
   const number = (value: string): number | null => (/^\d+$/.test(value) ? Number(value) : null);
   const windowWidth = number(ww);
   const windowHeight = number(wh);
@@ -63,6 +68,7 @@ export function parseWindowPinLine(line: string): SeatWindowPin | null {
   return {
     session,
     sessionId,
+    serverPid,
     window,
     windowSize: windowWidth !== null && windowHeight !== null ? { width: windowWidth, height: windowHeight } : null,
     windowSizeMode: ws,

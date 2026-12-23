@@ -52,7 +52,7 @@ function makeApp(opts: {
     (c.set.bind(c) as (k: string, v: unknown) => void)("terminalBearerToken", opts.terminalBearerToken ?? null);
     await next();
   });
-  app.route("/api/terminal", terminalRoutes());
+  app.route("/api/terminal", terminalRoutes({ bearerToken: opts.terminalBearerToken ?? null }));
   app.route("/api/rigs/:rigId/terminal", rigTerminalRoutes);
   return { app, openCalls };
 }

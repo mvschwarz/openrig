@@ -1189,12 +1189,13 @@ export class TerminalService {
 
   private async readSeatPinsWithin(signal: AbortSignal): Promise<{ pins: SeatPinStatus[]; handFixed: number } | "pin_inventory_unavailable" | null> {
     try {
-      const identities = await this.rigIdentities();
       // Without the batch seat reader there is no managed-session set: an empty report would
       // read as "no pins anywhere", so the caller says the inventory is unavailable instead.
       if (!this.deps.listRigSeatsBatch) return "pin_inventory_unavailable";
+      let identities: Awaited<ReturnType<TerminalService["rigIdentities"]>> | undefined;
       let inventory: Awaited<ReturnType<NonNullable<TerminalServiceDeps["listRigSeatsBatch"]>>> | undefined;
       try {
+        identities = await this.rigIdentities();
         inventory = await this.deps.listRigSeatsBatch(identities.map((rig) => rig.id));
       } catch {
         return "pin_inventory_unavailable";
@@ -1218,19 +1219,20 @@ export class TerminalService {
         .filter((read) => managed.has(read.session));
       const clientsBySession = new Map<string, TmuxClientSize[]>();
       for (const client of clients) {
-        const list = clientsBySession.get(client.sessionId) ?? [];
+        const list = clientsBySession.get(`${client.serverPid}:${client.sessionId}`) ?? [];
         list.push(client);
-        clientsBySession.set(client.sessionId, list);
+        clientsBySession.set(`${client.serverPid}:${client.sessionId}`, list);
       }
       let handFixed = 0;
       const pins: SeatPinStatus[] = [];
       for (const read of windows) {
         if (read.handFixed) { handFixed += 1; continue; }
         if (!read.pin) continue;
-        // Matching by instance id: a session recreated under the same name between the client
-        // snapshot and this read has a new id, finds no clients, and reads unknown — never drift
-        // or in-sync across two different instances.
-        const tiles = seatTiles(clientsBySession.get(read.sessionId) ?? [], read.statusLines);
+        // Matching by full instance identity: a session recreated under the same name between
+        // the client snapshot and this read has a new id, and a restarted server reuses $N ids —
+        // either way the client snapshot finds no window of its instance and reads unknown,
+        // never drift or in-sync across two different instances.
+        const tiles = seatTiles(clientsBySession.get(`${read.serverPid}:${read.sessionId}`) ?? [], read.statusLines);
         const comparable = tiles.filter((tile) => tile.comparable && tile.size !== null);
         const sizes = comparable.map((tile) => tile.size!);
         const state = pinDriftState(read.pin, sizes);

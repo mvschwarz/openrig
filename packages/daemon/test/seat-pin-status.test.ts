@@ -380,6 +380,27 @@ describe("reading a seat's pin back, strictly read-only", () => {
     }
   });
 
+  it("a server restarted between the reads reports unknown: the session id alone can be reused", async () => {
+    const seat = seatOn("server-restart", "seat@rig", []);
+    const tile = tileOn(seat);
+    expect(await awaitClients(seat)).toBe(1);
+    expect(await eventually(() => seat.option(SEAT_PIN_WIDTH_OPTION), "100")).toBe("100");
+    const status = await statusOf([seat], {
+      afterFirstClientRead: () => {
+        // The whole server dies between the two reads. Its successor reuses the same session
+        // id for the recreated session, so only the server instance tells the two apart.
+        tmux(seat.socket, ["kill-server"]);
+        tmux(seat.socket, ["new-session", "-d", "-s", seat.session, "-x", "100", "-y", "30", "-e", "OPENRIG_NODE_ID=node1", "sleep 120"]);
+        tmux(seat.socket, ["set-option", "-w", "-t", `=${seat.session}:`, "window-size", "manual"]);
+        tmux(seat.socket, ["set-option", "-w", "-t", `=${seat.session}:`, SEAT_PIN_WIDTH_OPTION, "100"]);
+        tmux(seat.socket, ["set-option", "-w", "-t", `=${seat.session}:`, SEAT_PIN_HEIGHT_OPTION, "30"]);
+      },
+    });
+    expect(status.pins).toHaveLength(1);
+    expect(status.pins![0]!.state).toBe("unknown");
+    expect(status.pins![0]!.tile).toBeNull();
+  });
+
   it("a provider-filtered call omits the pin report; the unfiltered doctor path keeps it", async () => {
     const seat = seatOn("pfilter", "seat@rig", []);
     const tile = tileOn(seat);

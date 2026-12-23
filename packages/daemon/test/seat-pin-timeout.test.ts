@@ -19,8 +19,8 @@ function hangingExec() {
 
 // One comparable writable client (100x30) on the seat session, and a window pinned at
 // 100x29 with one status line: the tile computes 100x29, matching the pin (in-sync).
-const CLIENT_LINE = "/dev/ttys001|4242|seat@rig|$0|100|30|0|";
-const WINDOW_LINE = "seat@rig|0|100|29|manual|1|100|29|||$0";
+const CLIENT_LINE = "/dev/ttys001|4242|seat@rig|$0|100|30|0||6143";
+const WINDOW_LINE = "seat@rig|0|100|29|manual|1|100|29|||$0|6143";
 
 function scriptedExec(answers: Record<string, string>) {
   const calls: Array<{ args: string[]; signal?: AbortSignal }> = [];
