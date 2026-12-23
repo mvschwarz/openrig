@@ -250,6 +250,7 @@ export interface RiggedConfig {
     eventsDays: number;
     closedContentDays: number;
     closedMetadataDays: number;
+    sendLogTextDays: number;
     erasureLedger: string;
     batchSize: number;
   };
@@ -465,6 +466,7 @@ const DEFAULTS = {
     eventsDays: 0,
     closedContentDays: 0,
     closedMetadataDays: 0,
+    sendLogTextDays: 90,
     erasureLedger: "",
     batchSize: 500,
   },
@@ -658,6 +660,8 @@ export const VALID_KEYS = [
   // lockstep with the daemon twin.
   "retention.closed_content_days",
   "retention.closed_metadata_days",
+  // A completed send-log message's text goes N days after it was sent; 90 (default), 0 keeps it; lockstep with the daemon twin.
+  "retention.send_log_text_days",
   // Queue erasure's ledger file (JSON lines of erased ids and actions); empty keeps none; lockstep with the daemon twin.
   "retention.erasure_ledger",
   "stream.intake",
@@ -810,6 +814,7 @@ export const ENV_MAP: Record<ValidKey, { primary: string; legacy?: string }> = {
   "retention.events_days": { primary: "OPENRIG_RETENTION_EVENTS_DAYS" },
   "retention.closed_content_days": { primary: "OPENRIG_RETENTION_CLOSED_CONTENT_DAYS" },
   "retention.closed_metadata_days": { primary: "OPENRIG_RETENTION_CLOSED_METADATA_DAYS" },
+  "retention.send_log_text_days": { primary: "OPENRIG_RETENTION_SEND_LOG_TEXT_DAYS" },
   "retention.erasure_ledger": { primary: "OPENRIG_RETENTION_ERASURE_LEDGER" },
   "stream.intake": { primary: "OPENRIG_STREAM_INTAKE" },
   "retention.batch_size": { primary: "OPENRIG_RETENTION_BATCH_SIZE" },
@@ -944,6 +949,7 @@ const KEY_TO_PATH: Record<ValidKey, string[]> = {
   "retention.events_days": ["retention", "eventsDays"],
   "retention.closed_content_days": ["retention", "closedContentDays"],
   "retention.closed_metadata_days": ["retention", "closedMetadataDays"],
+  "retention.send_log_text_days": ["retention", "sendLogTextDays"],
   "retention.erasure_ledger": ["retention", "erasureLedger"],
   "stream.intake": ["stream", "intake"],
   "retention.batch_size": ["retention", "batchSize"],
@@ -1472,6 +1478,11 @@ const KEY_CONSTRAINTS: Partial<Record<ValidKey, (raw: string, coerced: string | 
       throw new Error(`Invalid value for retention.closed_metadata_days: must be an integer >= 0 (0 keeps the rows), got "${raw}"`);
     }
   },
+  "retention.send_log_text_days": (raw, coerced) => {
+    if (!/^-?\d+$/.test((raw ?? "").trim()) || typeof coerced !== "number" || !Number.isInteger(coerced) || coerced < 0) {
+      throw new Error(`Invalid value for retention.send_log_text_days: must be an integer >= 0 (0 keeps the text), got "${raw}"`);
+    }
+  },
   // Empty (the default) keeps no erasure ledger; otherwise an absolute file path, kept outside the backed-up data.
   "retention.erasure_ledger": (raw) => {
     const value = (raw ?? "").trim();
@@ -1782,6 +1793,7 @@ export class ConfigStore {
         eventsDays: v("retention.events_days") as number,
         closedContentDays: v("retention.closed_content_days") as number,
         closedMetadataDays: v("retention.closed_metadata_days") as number,
+        sendLogTextDays: v("retention.send_log_text_days") as number,
         erasureLedger: v("retention.erasure_ledger") as string,
         batchSize: v("retention.batch_size") as number,
       },

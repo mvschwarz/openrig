@@ -29,7 +29,7 @@ import { startLifecycleHeartbeat, type LifecycleHeartbeat } from "./db/heartbeat
 import { recordLaunchingSessionEnv, removeParentSessionEnv } from "./domain/parent-session-env.js";
 import { exposureLogLine, resolveBindPlan } from "./domain/bind-plan.js";
 import { getSelfHostId, getSelfHostIdSource } from "./domain/hosts/fanout-contract.js";
-import { runQueueRetentionSweep, RETENTION_DEFAULTS } from "./domain/queue-retention.js";
+import { runQueueRetentionSweep, RETENTION_DEFAULTS, type RetentionSweepSummary } from "./domain/queue-retention.js";
 import { answerOpenQueueWaits } from "./domain/queue-read-wait.js";
 import {
   createStuckSweepStatus,
@@ -138,11 +138,25 @@ export function startPeriodicSnapshotScheduler(deps: {
   deps.psProjectionService.setPeriodicSnapshotState(true, intervalS);
 }
 
+/** What a sweep did to the send log's text, for the daemon log: the messages whose text it removed, or, while the first
+ *  archive window is open, the date removal may start. Nothing when there was nothing to do. */
+export function sendLogRetentionLine(summary: Pick<RetentionSweepSummary, "sendLogScrubbed" | "sendLogKeptUntil">, days: number): string | null {
+  const save = "save messages with `rig queue outbox-list --rig <rig> --limit -1 --json`, or keep all text with `rig config set retention.send_log_text_days 0`.";
+  if (summary.sendLogScrubbed > 0)
+    return `[queue-retention] Removed the text of ${summary.sendLogScrubbed} completed sent message(s) older than ${days} days; their sender, recipient, times and delivery outcome stay. Before later messages reach that age, ${save}`;
+  if (summary.sendLogKeptUntil === "unknown")
+    return "[queue-retention] Completed sent messages keep their text: the send log's retention has no recorded start date.";
+  if (summary.sendLogKeptUntil)
+    return `[queue-retention] Completed sent messages older than ${days} days keep their text until ${summary.sendLogKeptUntil}, the end of the first archive window. Before then, ${save}`;
+  return null;
+}
+
 /** OPR.0.4.6.FS-1 W2 — start the queue-retention maintenance sweep (arch D3): a
  *  boot sweep + a daily tick that archives aged terminal `queue_transitions`
  *  (never-delete) and prunes `watchdog_history`, `usage_samples`, stream items and
  *  the history-only event types of `events`, and (opt-in) erases closed work
- *  (`retention.closed_content_days`, `retention.closed_metadata_days`), all in bounded batches with
+ *  (`retention.closed_content_days`, `retention.closed_metadata_days`), and removes completed send-log text after
+ *  `retention.send_log_text_days` (default 90, 0 keeps it), all in bounded batches with
  *  event-loop yields. Reads the `retention.*` settings (baked defaults via
  *  RETENTION_DEFAULTS). Fire-and-forget with error logging — a sweep failure must
  *  never crash the daemon. Returns the daily interval handle (cleared on
@@ -176,7 +190,11 @@ export function startQueueRetentionScheduler(deps: {
       eventsRetentionDays: num("retention.events_days", RETENTION_DEFAULTS.eventsRetentionDays),
       closedContentDays: num("retention.closed_content_days", RETENTION_DEFAULTS.closedContentDays),
       closedMetadataDays: num("retention.closed_metadata_days", RETENTION_DEFAULTS.closedMetadataDays),
+      sendLogTextDays: num("retention.send_log_text_days", RETENTION_DEFAULTS.sendLogTextDays),
       ...(ledger() ? { erasureLedgerPath: ledger() } : {}),
+    }).then((summary) => {
+      const line = sendLogRetentionLine(summary, num("retention.send_log_text_days", RETENTION_DEFAULTS.sendLogTextDays));
+      if (line) console.log(line);
     }).catch((err: unknown) => {
       console.error(`[queue-retention] sweep error: ${err instanceof Error ? err.message : String(err)}`);
     });
