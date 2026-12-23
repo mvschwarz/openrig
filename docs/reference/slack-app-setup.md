@@ -218,8 +218,8 @@ choose a short wait before it reaches them: `rig gateway human set <id> permissi
 that person. The alert still reaches the team's agents at once, and nothing is approved, denied or closed for anyone.
 
 - **Answered during the wait:** nothing is posted, and the alert's row records `delivery-deferral-dropped`.
-- **Still waiting when the wait ends, or OpenRig can't tell:** the alert posts then, once, as loud as the person's
-  settings make it. An answer counts only for the prompts the alert carries: if a new prompt joins it after the answer,
+- **Still waiting when the wait ends, or OpenRig can't tell:** the alert posts then, as loud as the person's settings
+  make it. An answer counts only for the prompts the alert carries: if a new prompt joins it after the answer,
   or another agent takes over the seat with a prompt of its own, the alert posts when the wait ends.
 - **A prompt no agent on the team can answer still waits the whole delay.** OpenRig doesn't end the wait early when
   only a person can approve the prompt, so the person hears of it only when the wait ends. Choose a wait you'd accept
@@ -232,9 +232,11 @@ that person. The alert still reaches the team's agents at once, and nothing is a
   for that record, then posts if it's still not there. That holds whether the alert is still open or an agent has
   already closed it. If someone is holding the alert as blocked when the wait ends, it posts then.
 - **A post that can't be sent:** each try is recorded on the alert's row (`delivery-deferral-dispatching ... attempt=N`,
-  and `delivery-deferral-attempt-failed ... attempt=N` for a failed one). Until OpenRig records the post, a try is
-  repeated no more often than every 5 minutes, or the wait if that's longer, and a repeat never posts twice. A try
-  OpenRig's gateway refused sent nothing, so if the prompt is answered before the next try, nothing posts.
+  and `delivery-deferral-attempt-failed ... attempt=N` for a failed one). OpenRig keeps trying until it records the
+  post, waiting longer each time: 5 minutes before the first repeat, or the wait if that's longer, then twice as long
+  before each one after, never more than an hour between tries. Each repeat reuses the same delivery ID, so a
+  recorded successful post prevents another post for that alert. A try OpenRig's gateway refused sent nothing, so if
+  the prompt is answered before the next try, nothing posts.
 
 `rig gateway human show <id>` prints the setting as `permission-alert-delay`. An older daemon doesn't know this setting
 and refuses a person's file that has it, so unset it before going back to an older version.

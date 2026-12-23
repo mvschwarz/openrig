@@ -1812,7 +1812,7 @@ describe("#5234 — a person's delay before a permission-prompt alert posts, end
     expect(receiptsOf(first.alertId)).toHaveLength(0);
   });
 
-  it("a delayed post that can't be sent is on the row, retried on the redrive interval, and posts exactly once", async () => {
+  it("a delayed post that can't be sent is on the row, retried after the first wait, and the retry posts", async () => {
     const d = delivery({ deliveryClass: "B", availability: "available", permissionAlertDelayMinutes: DELAY_MINUTES });
     const { alertId, jobId, due, key } = await raise(d);
     let refuse = true;
@@ -1832,6 +1832,38 @@ describe("#5234 — a person's delay before a permission-prompt alert posts, end
     expect(await evaluate(d, jobId, due + 2 * DELAY_MINUTES * 60_000 + 3_000, { deliverInterrupt: flaky })).toEqual({ fired: true });
     await settle();
     expect(slackPosts()).toHaveLength(1);
+  });
+
+  it("a delayed post that keeps failing waits twice as long before each retry, never more than an hour, and still posts when it can", async () => {
+    const d = delivery({ deliveryClass: "B", availability: "available", permissionAlertDelayMinutes: DELAY_MINUTES });
+    const { alertId, jobId, due, key } = await raise(d);
+    let refuse = true;
+    const flaky: Delivery["fire"] = async (qitemId, notificationKey, opts) => (refuse ? { ok: false } : d.fire(qitemId, notificationKey, opts));
+    const failing = { jobsRepo: new WatchdogJobsRepository(db), deliverInterrupt: flaky };
+    const tries = () => notesOf(alertId).filter((n) => n.startsWith(`delivery-deferral-dispatching job_id=${jobId} `));
+    // The watchdog checks the delay every minute: walk it minute by minute through ten refused tries, noting each one's minute.
+    const triedAt: number[] = [];
+    for (let minute = 0; triedAt.length < 10 && minute < 24 * 60; minute++) {
+      const before = tries().length;
+      await evaluate(d, jobId, due + minute * 60_000 + 1_000, failing);
+      if (tries().length > before) triedAt.push(minute);
+    }
+    // The first at the end, then 10, 20 and 40 minutes between tries, then an hour each time (not 80, 160, ...).
+    expect(triedAt).toEqual([0, 10, 30, 70, 130, 190, 250, 310, 370, 430]);
+    expect(tries()).toEqual(triedAt.map((_, i) => `delivery-deferral-dispatching job_id=${jobId} notification_key=${key} attempt=${i + 1}`));
+    expect(notesOf(alertId).filter((n) => n.startsWith(`delivery-deferral-attempt-failed job_id=${jobId} `))).toHaveLength(10);
+    expect(delayJobs()[0]!.state).toBe("active");
+    await settle();
+    expect(slackPosts()).toHaveLength(0);
+    // Still owed after ten failures: once the gateway is back, the next try an hour on posts.
+    refuse = false;
+    await evaluate(d, jobId, due + 489 * 60_000 + 1_000, failing);
+    expect(tries()).toHaveLength(10);
+    await evaluate(d, jobId, due + 490 * 60_000 + 1_000, failing);
+    await postedOnce(alertId);
+    expect(tries().at(-1)).toBe(`delivery-deferral-dispatching job_id=${jobId} notification_key=${key} attempt=11`);
+    expect(await evaluate(d, jobId, due + 491 * 60_000 + 1_000, failing)).toEqual({ fired: true });
+    expect(delayJobs()[0]!.state).toBe("terminal");
   });
 
   it("a try the gateway refused, then the prompt answered: nothing posts, and the refused try stays on the row", async () => {

@@ -26,8 +26,23 @@ export const DELIVERY_DEFERRAL_DROPPED_PREFIX = "delivery-deferral-dropped";
 /** The deferral kind a person's permission-alert delay records in its spec and armed note. */
 export const PERMISSION_ALERT_DELAY_KIND = "permission-alert-delay";
 const PERMISSION_ALERT_ANSWERED_REASON = "permission-alert delay ended: the prompt was answered, so nothing was posted";
-/** A delayed post that couldn't be dispatched, or whose receipt isn't seen yet, is tried again no sooner than this. */
+/** A delayed post that couldn't be dispatched, or whose receipt isn't seen yet, is tried again after a wait: first this
+ *  many minutes, or the delay if that's longer; each wait after is twice the one before. No wait is longer than the max. */
 const PERMISSION_ALERT_REDRIVE_MIN_MINUTES = 5;
+const PERMISSION_ALERT_REDRIVE_MAX_MINUTES = 60;
+
+/** When a delayed post's next try is due, from its end and the tries already on the row: the first at the end, each one
+ *  after it the doubled wait later. Only recorded facts go in, so a restart works out the same time. */
+function permissionAlertNextTryAt(fireAt: number, minutes: number, attempts: number): number {
+  const maxMs = PERMISSION_ALERT_REDRIVE_MAX_MINUTES * 60_000;
+  let waitMs = Math.min(Math.max(PERMISSION_ALERT_REDRIVE_MIN_MINUTES, minutes) * 60_000, maxMs);
+  let at = fireAt;
+  for (let i = 0; i < attempts; i++) {
+    at += waitMs;
+    waitMs = Math.min(waitMs * 2, maxMs);
+  }
+  return at;
+}
 
 /** Where a permission-alert delay stands (queue-wake-ladder.ts permissionAlertDelayState): answered posts nothing,
  *  confirming waits a little past the end for the ladder to close the alert, owed posts once the delay ends. */
@@ -157,7 +172,8 @@ function parseContext(specYaml: string): DeferralContext | null {
  *
  *  #5234: a permission-alert delay is checked at every evaluation. Answered before any dispatch, it ends with a dropped
  *  record and nothing posted. Otherwise it posts once its end passes, as above, and each dispatch it makes is numbered on
- *  the row (`attempt=N`), with a failed one recorded as such and tried again after the redrive interval. */
+ *  the row (`attempt=N`), with a failed one recorded as such and tried again after a wait that doubles each time, up to
+ *  an hour. */
 export async function fireDeliveryDeferralIfDue(input: FireDeliveryDeferralInput): Promise<{ fired: boolean; dropped?: boolean; permissionAlertDelay?: boolean }> {
   const job = input.jobsRepo.getById(input.jobId);
   if (!job || job.state !== "active") return { fired: false };
@@ -265,10 +281,10 @@ async function fireDelayedPermissionAlert(
     return { fired: false, dropped: true, permissionAlertDelay: true };
   }
   if (now.getTime() < fireAt || (state === "confirming" && !sent)) return { fired: false, permissionAlertDelay: true };
-  // One dispatch per redrive interval, counted from the delay's end: the same decision id each time, so a retry never
-  // posts twice, and a failure is on the row each time it happens.
-  const redriveMs = Math.max(PERMISSION_ALERT_REDRIVE_MIN_MINUTES, ctx.minutes) * 60_000;
-  if (now.getTime() < fireAt + attempts * redriveMs) return { fired: false, permissionAlertDelay: true };
+  // One dispatch per try, each wait between them twice the one before up to an hour, counted from the delay's end: the
+  // same decision id each time, so a recorded post stops a repeat (not exactly-once: see slack/outbound-driver.ts), and
+  // a failure is on the row each time it happens. It never gives up while no post is recorded.
+  if (now.getTime() < permissionAlertNextTryAt(fireAt, ctx.minutes, attempts)) return { fired: false, permissionAlertDelay: true };
   const attempt = attempts + 1;
   input.queueRepo.update({
     qitemId: ctx.qitemId,
