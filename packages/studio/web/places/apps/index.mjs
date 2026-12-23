@@ -7,6 +7,7 @@
 // versions or update times, so none are drawn.
 import { html, render, nothing, repeat, mount, trusted } from "../../shell/tpl.mjs";
 import { namesOf } from "../../live-log.mjs";   // the one naming rule (Live's): two with one short name read apart
+import { kernelNameOf } from "../agents/kernel-team.mjs";   // the kernel's members by their names (the one mapping)
 import { markdown } from "../../shell/markdown.mjs";
 import { ICONS } from "../../kit/icons.mjs";
 
@@ -169,7 +170,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const archived = apps.filter((a) => a.archived);
     // Who builds a new app, in the person's words: a kernel seat by its KERNEL-WORDS name ("your Operator", not
     // "ask operator-agent"), else the lead's short name.
-    const lead = ctx.lead ? (/@kernel$/.test(ctx.lead) ? `your ${(([p]) => p[0].toUpperCase() + p.slice(1))(short(ctx.lead).split("-"))}` : short(ctx.lead)) : "";
+    const lead = ctx.lead ? ((k) => (k ? `your ${k}` : short(ctx.lead)))(kernelNameOf(ctx.lead)) : "";
     // The board's "/" shows in the field (its .or-key hint); the shell's one installSearchKey (kit 1.13.0) moves focus there.
     const draw = () => {
       if (signal.aborted) return;

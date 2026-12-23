@@ -19,6 +19,7 @@ import { personSub } from "../../shell/people.mjs";
 import { dayWords, sinceClock } from "../../shell/times.mjs";
 import { installCopy } from "../../kit/copy.mjs";
 import { addressAfter } from "../agents/address-view.mjs";   // the asker's network address, muted, after its name
+import { kernelNameOf } from "../agents/kernel-team.mjs";   // the kernel's members by their names (the one mapping)
 import { icon } from "../../kit/icons.mjs";
 import { pairedMachines, hasPaired } from "../../shell/paired.mjs";
 import { seatWorkHref } from "../work/fleet.mjs";
@@ -663,9 +664,10 @@ export const fromWords = (from, named = null) => { const a = from?.kind === "age
   const apart = named && partyAddress(from) ? named(partyAddress(from)) : "";
   if (apart && apart.includes(" · ")) return apart;
   return a && /^[^\s@]+@[^\s@]+(@[^\s@]+)?$/.test(a) ? seatWords(a) : whoWords(from); };
-/** An agent's seat in the person's words: a kernel seat as "your <Pod>" (KERNEL-WORDS), else its short name. @param {string} address */
-export const seatWords = (address) => { const [seat, rig] = String(address).split("@"), pod = seat.split("-")[0];
-  return rig === "kernel" && pod ? `your ${pod[0].toUpperCase()}${pod.slice(1)}` : seat; };
+/** An agent's seat in the person's words: a kernel member by its kernel name (kernelNameOf), "your Operator" for this computer's own
+ *  (a two-part address); another computer's (a three-part one) is never "your": "Operator · <its location>", the only place the card
+ *  names. Any other agent by its short name. @param {string} address */
+export const seatWords = (address) => { const [seat, , loc] = String(address).split("@"), k = kernelNameOf(address); return k ? (loc ? `${k} · ${loc}` : `your ${k}`) : seat; };
 /** A To-do (no questions, not an update) that can be answered here gets a one-click Done. @param {any} i @param {any} data */
 const todoDone = (i, data, layer = "") => !i?.update && kindKey(i) === "todo" && answerableHere(i, data, layer);
 export const answerableHere = (i, data, layer = "") => {

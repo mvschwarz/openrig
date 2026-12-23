@@ -14,6 +14,7 @@
 // seats), so they're never read from here.
 import crypto from "node:crypto";
 import { CAVEAT_STATES, STUDIO_CAVEAT, NETWORK_ADDRESS, onNetworkAddress, memberConnection, ADDRESS_ONLY, unlistedName } from "./server.mjs";
+import { KERNEL_TEAM, kernelNameOf } from "../../web/places/agents/kernel-team.mjs";   // the kernel's members by their names (Advisor, Operator)
 
 // An agent's address on a network: <pod-seat>@<rig>@<location>, three parts, compared byte-exact (a computer seat's is its Core session
 // name and its machine's id, e.g. advisor-lead@kernel@host-1a2b3c4d; a chat's is the hub's, e.g. ada@chats@claude). The same address with
@@ -64,6 +65,24 @@ const shorten = (value, limit) => {
 const fallbackName = (session) => {
   const rest = String(session).split("@")[0].replace(/^cus-[a-z0-9]+-/i, "");
   return rest && !/cus-|cus_|@/i.test(rest) ? rest : "Unnamed agent";
+};
+// A kernel's member on the network, by kernelNameOf (the one kernel mapping). The network's own label wins when it's a real name; a label
+// that's only the seat, its logical id, seat@rig, the address or a bare kernel name ("Advisor", "Operator") isn't one. Otherwise another
+// computer's Advisor, Operator or Queue worker reads "<Name> · <place>": the name the network gives its computer (runsOn.machine: the one
+// its person gave it, or the machine's own name), unless that's only an id; else the address's location. The roster names no network's
+// default Advisor, so none reads plain. This computer's own (own) reads its kernel name alone. Null for any other agent. The address stays
+// the address.
+const KERNEL_NAMES = Object.values(KERNEL_TEAM).map((m) => m.name);
+// A machine name that's only an id: Core's machine id (host-<hex>), a bare hex or uuid, an IP address.
+const ID_ONLY = /^(?:host-[0-9a-f]{6,}|[0-9a-f]{8,}(?:-[0-9a-f]{4,})*|(?:ip-)?\d{1,3}(?:[.-]\d{1,3}){3})$/i;
+const kernelNetName = (s, label, own = false) => {
+  const session = String(s?.session ?? ""), k = kernelNameOf(session);
+  if (!k) return null;
+  const [seat, rig, location = ""] = session.split("@");
+  if (label && ![seat, seat.replace("-", "."), `${seat}@${rig}`, session, ...KERNEL_NAMES].includes(label)) return label;
+  if (own) return k;
+  const machine = text(s?.runsOn?.machine, 80), place = (machine && !ID_ONLY.test(machine) && !machine.includes("@") ? machine : "") || location;
+  return place ? `${k} · ${place}` : k;
 };
 /** The network a binding is on: Core's networkId for it (the hub's answer), or null until the hub has said it. */
 const networkOf = (b) => (typeof b?.networkId === "string" && NETWORK_ID.test(b.networkId) ? b.networkId : null);
@@ -238,11 +257,11 @@ export default function createCoreNetwork(cfg, deps = {}) {
     const r = await get(`/api/network/bindings/${encodeURIComponent(b.binding.id)}/peers`);
     const team = r?.status === 200 ? r.body?.team : null;
     if (!team || typeof team !== "object") return { why: r?.status === 200 ? WHY.answer : WHY.unreachable, network: b.network, asOf: roster?.at ?? null };
-    const seats = new Map(), listed = new Map(), connections = new Map(), byConnection = new Map();
+    const seats = new Map(), listed = new Map(), connections = new Map(), byConnection = new Map(), own = ownSeats();
     for (const s of membersOf(team)) {
       const session = typeof s.session === "string" && onNetwork(s.session, b.network.id) ? s.session : null;
       if (!session) continue;
-      const name = text(s.label, 200) || fallbackName(session);
+      const name = kernelNetName(s, text(s.label, 200), session === b.binding.hubSeat || own.has(session)) || text(s.label, 200) || fallbackName(session);
       listed.set(session, name);
       // The member's join-issued connection, from the hub's team read (0.8.2): the key its id, work and messages are kept under,
       // which a rename or a reused address never moves. Opaque: kept exactly as the hub gave it, never parsed.
@@ -334,7 +353,7 @@ export default function createCoreNetwork(cfg, deps = {}) {
       if (PERSON_SEAT.test(session)) continue;
       if (agents.length >= AGENTS_MAX) { for (const a of agents) delete a._seat; return { network: t.network, sentAs: t.listed.get(t.hubSeat) ?? fallbackName(t.hubSeat), sentAsAddress: t.hubSeat, agents, ownNames, bounded: true }; }
       const checked = s.presence?.checkIn?.lastCheckInAt;
-      agents.push({ id: memberId(session, memberConnection(s.connection)), address: session, name: yoursName(s) || fallbackName(session), app: appOf(s), owner: ownerOfWhose(s.whose),
+      agents.push({ id: memberId(session, memberConnection(s.connection)), address: session, name: kernelNetName(s, yoursName(s)) || yoursName(s) || fallbackName(session), app: appOf(s), owner: ownerOfWhose(s.whose),
         checkedInAt: iso(checked), connection: connectionOf(s), label: text(s.label, 200) || null,
         capabilities: Array.isArray(s.capabilities) ? s.capabilities.filter((c) => typeof c === "string").slice(0, 8).map((c) => text(c, 300)).filter(Boolean) : [],
         useWhen: text(s.useWhen, 300) || null, caveat: text(s.caveat, 300) || null, lastCallAt: iso(s.presence?.lastCallAt),

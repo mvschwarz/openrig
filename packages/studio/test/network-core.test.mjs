@@ -334,6 +334,8 @@ test("network: false is a Studio with no network: an ENDED binding Core still li
 import { NWORDS } from "../web/places/agents/network-words.mjs";
 import { threadItem as threadItemTpl } from "../web/places/agents/index.mjs";
 import { buildModel, LWORDS } from "../web/places/agents/locations.mjs";
+import { KERNEL_TEAM } from "../web/places/agents/kernel-team.mjs";
+const KERNEL_TEAM_NAMES = Object.values(KERNEL_TEAM).map((m) => m.name);
 import { toHtml } from "./browser/tpl-string.mjs";
 
 test("words: sent as the lead, From <lead>, word for word", () => {
@@ -1064,4 +1066,82 @@ test("the module has one send, by id; Core's address codes on it keep the send's
   // The agent left the network since this roster read: the send's own words, with or without a connection.
   assert.deepEqual(await n.send(agents.find((a) => a.address === ANSWERER).id, { text: "Hi" }), { ok: false, why: WHY.unknownAgent });
   assert.deepEqual(await n.send(agents.find((a) => a.address === OTHER_LEAD).id, { text: "Hi" }), { ok: false, why: "The network didn't accept this request." });
+});
+
+// A computer's Studio: its lead is the kernel's Operator, bound to the network. Another computer's kernel agents (the Advisor, the Operator, a
+// listed Queue worker) take the network's label when it's a real name; otherwise "<Name> · <place>": the name the network gives its computer
+// (runsOn.machine), unless that's only an id, else the address's location. The roster names no network's default Advisor, so none reads
+// plain; this computer's own read their kernel names alone. The address stays the address. A send's line names the Operator that sends it,
+// never "your team's lead agent". The hub's rig_team entries as it sends them.
+const OP_LOCAL = "operator-agent@kernel", OP_HUB = `${OP_LOCAL}@host-abcd1234`, ADV_HUB = "advisor-lead@kernel@host-abcd1234";
+const LABELLED = "advisor-lead@kernel@host-1a2b3c4d", NAMED = "advisor-lead@kernel@host-5e6f7a8b", UNNAMED = "advisor-lead@kernel@host-9c0d1e2f";
+const BARE_LABEL = "advisor-lead@kernel@host-3a4b5c6d", THEIR_OP = "operator-agent@kernel@host-5e6f7a8b", DOTTED = "advisor-lead@kernel@host-7d8e9f0a";
+const FRIENDLY_OP = "operator-agent@kernel@macmini", ID_MACHINE = "operator-agent@kernel@cloud1", THEIR_QUEUE = "queue-worker@kernel@host-5e6f7a8b";
+const RENAMED_OP = "operator-agent@kernel@host-2b3c4d5e";
+const kernelCore = () => {
+  const team = { ...TEAM, seats: [entry(OP_HUB, "operator-agent"), entry(ADV_HUB, "advisor-lead"),
+    entry(LABELLED, "Advisor · Mac mini", { connection: "con_adv1a2b", runsOn: { machine: "Mac mini" } }),
+    entry(NAMED, "advisor-lead", { connection: "con_adv5e6f", runsOn: { machine: "Studio desk" } }),
+    entry(UNNAMED, "advisor-lead", { connection: "con_adv9c0d" }),
+    entry(BARE_LABEL, "Advisor", { connection: "con_adv3a4b", runsOn: { machine: "Work laptop" } }),
+    entry(THEIR_OP, THEIR_OP, { connection: "con_op5e6f", runsOn: { machine: "Studio desk" } }),
+    entry(DOTTED, "advisor.lead", { connection: "con_adv7d8e", runsOn: { machine: "Den" } }),
+    entry(FRIENDLY_OP, "operator-agent", { connection: "con_opmacm" }),
+    entry(ID_MACHINE, "Operator", { connection: "con_opcld1", runsOn: { machine: "host-77aa88bb" } }),
+    entry(THEIR_QUEUE, "queue-worker", { connection: "con_qw5e6f", runsOn: { machine: "Studio desk" } }),
+    entry(RENAMED_OP, "Night shift", { connection: "con_op2b3c", runsOn: { machine: "Attic" } })] };
+  const c = fakeCore({ team, bindings: [binding({ localSession: OP_LOCAL, hubSeat: OP_HUB })] });
+  c.deps.lead = OP_LOCAL; c.deps.ownSeats = () => [OP_HUB, ADV_HUB];
+  return c;
+};
+const KERNEL_NAMES = [["Advisor · Mac mini", LABELLED], ["Advisor · Studio desk", NAMED], ["Advisor · host-9c0d1e2f", UNNAMED], ["Advisor · Work laptop", BARE_LABEL],
+  ["Operator · Studio desk", THEIR_OP], ["Advisor · Den", DOTTED], ["Operator · macmini", FRIENDLY_OP], ["Operator · cloud1", ID_MACHINE],
+  ["Queue worker · Studio desk", THEIR_QUEUE], ["Night shift", RENAMED_OP]];
+
+test("kernel agents on another computer: the network's real label, else <Name> · <its computer's name>, else · <its location>; never plain", async () => {
+  const n = createCoreNetwork({}, kernelCore().deps), r = await n.agents();
+  assert.deepEqual(r.agents.map((a) => [a.name, a.address]), KERNEL_NAMES);
+  assert.deepEqual([LABELLED, NAMED, UNNAMED, THEIR_OP, FRIENDLY_OP].map((x) => n.nameFor(x)),
+    ["Advisor · Mac mini", "Advisor · Studio desk", "Advisor · host-9c0d1e2f", "Operator · Studio desk", "Operator · macmini"], "an inbound item names them the same way");
+  // The roster says no network's default Advisor, so no other computer's kernel agent reads plain; a bare "Advisor" label is no name.
+  for (const a of r.agents) assert.ok(!KERNEL_TEAM_NAMES.includes(a.name), `never plain: ${a.name}`);
+  // A machine name that's only an id is never the place: the location stands in ("cloud1", not "host-77aa88bb").
+  assert.ok(!r.agents.some((a) => a.name.includes("host-77aa88bb")));
+  // This computer's own (the bound Operator, its Advisor) by their kernel names alone.
+  assert.deepEqual([OP_HUB, ADV_HUB].map((x) => n.nameFor(x)), ["Operator", "Advisor"]);
+  const other = buildModel({ hereName: "Studio", net: r }).locations.find((l) => l.kind === "elsewhere");
+  assert.equal(other?.name, LWORDS.elsewhereNet);
+  assert.deepEqual(other.rows.map((x) => [x.name, x.address]), KERNEL_NAMES, "each reads apart, with no '· #<id>'");
+  // Live's rule (namesOf) is the local agents' and is left alone: this computer's own Advisor keeps its plain name beside them.
+  const here = buildModel({ hereName: "Studio", agents: [{ id: "advisor-lead@kernel", name: "Advisor", rig: "kernel", pod: "advisor", app: "claude-code", state: "running", capabilities: { conversation: true }, about: {} }], net: r });
+  assert.equal(here.rows.find((x) => x.id === "advisor-lead@kernel")?.name, "Advisor");
+});
+
+test("a send from a computer's Studio: from your Operator (the bound seat, sentAsAddress), said by that name, never as the team's lead agent", async (t) => {
+  const r = await createCoreNetwork({}, kernelCore().deps).agents();
+  assert.deepEqual([r.sentAs, r.sentAsAddress], ["Operator", OP_HUB]);
+  const get = await serveCore(t, kernelCore(), { lead: OP_LOCAL });
+  const page = await (await get("/api/studio/network")).json();
+  assert.deepEqual([page.sentAs, page.sentAsAddress], ["Operator", OP_HUB], "no new payload field: the bound seat decides");
+  const { sentAsLine, bindingPair } = await import("../web/places/agents/index.mjs");
+  const line = (address) => sentAsLine(page.agents.find((a) => a.address === address).name, page.sentAs, OP_LOCAL, "Bench", true, page.sentAsAddress);
+  assert.equal(line(LABELLED), "Advisor · Mac mini sees this from your Operator.");
+  assert.equal(line(NAMED), "Advisor · Studio desk sees this from your Operator.");
+  assert.equal(line(UNNAMED), "Advisor · host-9c0d1e2f sees this from your Operator.");
+  assert.equal(line(THEIR_OP), "Operator · Studio desk sees this from your Operator.");
+  // A network that names their Operator plainly, as yours: "your" reads them apart, never Live's rule over two addresses' locations.
+  assert.equal(bindingPair({ name: "Operator", address: THEIR_OP, sentAs: page.sentAs, sentAsAddress: page.sentAsAddress, lead: OP_LOCAL }).pair, null);
+  assert.equal(sentAsLine("Operator", "Operator", OP_LOCAL, "Bench", true, OP_HUB), "Operator sees this from your Operator.");
+  assert.equal(sentAsLine("Operator", "Advisor", null, "Bench", true, ADV_HUB), "Operator sees this from your Advisor.");
+  assert.equal(NWORDS.sentAsKernel("Operator", "Advisor"), "Operator sees this from your Advisor.");
+});
+
+test("the composer's line for any other sender is 0.8.4's: a lead, a renamed lead, a machine with no lead, OpenRig's own sender", async () => {
+  const { sentAsLine } = await import("../web/places/agents/index.mjs");
+  assert.equal(sentAsLine("bench-answer", "workshop-lead", LEAD_LOCAL, "Bench", true, LEAD_HUB), "bench-answer sees this from workshop-lead, your team's lead agent.");
+  assert.equal(sentAsLine("bench-answer", "workshop-lead-2", LEAD_LOCAL, "Bench", true, LEAD_HUB),
+    "bench-answer sees this from your team's lead agent, workshop-lead, which is called workshop-lead-2 on Bench.");
+  assert.equal(sentAsLine("bench-answer", "dev-build", null, "Bench", false, "dev-build@alpha@host-1a2b3c4d"), "bench-answer sees this from dev-build.");
+  assert.equal(sentAsLine("bench-answer", "workshop-lead", LEAD_LOCAL, "Bench"), "bench-answer sees this from workshop-lead, your team's lead agent.", "no seat: as before");
+  assert.equal(sentAsLine("bench-answer", "daemon", null, "Bench", false, "daemon@kernel@host-abcd1234"), "bench-answer sees this from daemon.", "OpenRig's own sender is no kernel member");
 });
