@@ -368,6 +368,8 @@ function projectMissionsHtml(plan, project, ctx) {
   // A project with no folder here (a tag-only project, or no Files roots) shows just its items, as before; only real doubt is said.
   // A project with no project folder says plainly what's missing (its items are in the views), never an empty page.
   if (plan.ok === false) return plan.notFound || plan.noRoots ? html`<p class="sub" role="note">This project has no project folder, so Studio can't show its missions and services. Its items are in the views.</p>`
+    : projectState(plan) === "outside" ? html`<p class="sub" role="note">${WKWORDS.outsideWhy(project, plan.folder)} ${WKWORDS.outsideAdd(typeof plan.config === "string" ? plan.config : null)} Its items are in the views.${
+      typeof plan.asOf === "string" ? ` ${WKWORDS.outsideAsOf(plan.asOf)}` : ""}</p>`
     : plan.why ? html`<p class="sub" role="note">${plan.why}</p>` : "";
   if (!plan.missions?.length) return "";
   const line = (m) => (m.ok ? missionLine(m) : `Can't be read (${m.why})`);
@@ -526,7 +528,7 @@ const projectRefreshed = (ctx, id) => { const p = askMissions(ctx, id, { served:
   const m = projectMemo.get(ctx); p.then((y) => { if (y && m) m.set(`s:${id}`, Promise.resolve(y)); }); return p; };
 const projectState = (x) => (x?.ok === true && Array.isArray(x.missions)
   && x.missions.every((m) => typeof m?.id === "string" && m.id && (m.slices == null || (Array.isArray(m.slices) && m.slices.every((s) => typeof s?.key === "string" && s.key))))
-  ? "ok" : x?.ok === false && (x.notFound || x.noRoots) ? "none" : "failed");
+  ? "ok" : x?.ok === false && (x.notFound || x.noRoots) ? "none" : x?.ok === false && x.outside === true && typeof x.folder === "string" ? "outside" : "failed");
 /** Plain Work opens the one recorded library, including while its first pass is empty. An unread or ambiguous inventory keeps the
  * usual view. Explicit views and paired machines never use this choice. @param {any} ctx @param {AbortSignal} signal */
 async function openingLibrary(ctx, signal) {
@@ -636,6 +638,8 @@ function projectTreeHtml(p, listed, a, r = {}, { solo = false, open = {}, gid = 
   // A name in the items' tags with no project folder: nothing to show under it, so it isn't listed unless open work
   // carries it, and then it says it was never set up. Its work is still in the views.
   if (state === "none") return p.count ? { ...none, missions: a(P, "project", p.id, name, "", "tn", html`<span class="or-tree-meta" title=${WKWORDS.notSetUpWhy(p.id)}>${WKWORDS.notSetUp}</span>`) } : none;
+  // Registered with OpenRig, its folder outside the folders this Studio reads: said as that, never "not set up"; its page says how to add it.
+  if (state === "outside") return p.count ? { ...none, missions: a(P, "project", p.id, name, "", "tn", html`<span class="or-tree-meta" title=${WKWORDS.outsideWhy(p.id, listed.folder)}>${WKWORDS.outside}</span>`) } : none;
   const isOpen = (/** @type {string} */ key, /** @type {boolean} */ dflt) => (key && key in open ? !!open[key] : dflt);
   // A mission's slices as the tree lists them: one canonical entry per recorded slice, counting the open work tagged with ANY of its
   // recorded addresses (folder, SPEC id, the manifest's alias).

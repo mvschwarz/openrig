@@ -31,6 +31,13 @@ export const WKWORDS = Object.freeze({
   notSetUp: "not set up",
   nothingYet: "no missions yet",
   notSetUpWhy: (/** @type {string} */ id) => `Work is tagged ${id}, but ${id} has no project folder yet.`,
+  // A project OpenRig registers with its folder outside the folders this Studio reads (its folder by name, never its path).
+  outside: "outside Studio's folders",
+  outsideWhy: (/** @type {string} */ id, /** @type {string} */ folder) => `${id} is registered with OpenRig, but its folder, ${folder}, isn't one of the folders this Studio reads, so its missions and services can't be shown here.`,
+  outsideAdd: (/** @type {string | null} */ config) => config
+    ? `To show them, add that folder to "roots" in ${config} (a name and the folder's full path), then restart OpenRig: rig daemon stop, then rig daemon start.`
+    : `To show them, add that folder to "roots" in this Studio's config file (a name and the folder's full path).`,
+  outsideAsOf: (/** @type {string} */ at) => `(As of OpenRig's list of projects at ${at}; it couldn't be read just now.)`,
   stillReading: "still reading",
   healthStuck: (/** @type {number} */ n) => `${n} stuck`,
   healthNeeds: (/** @type {number} */ n) => `${n} need${n === 1 ? "s" : ""} you`,

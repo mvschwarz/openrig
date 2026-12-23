@@ -15,6 +15,7 @@ import { blockerOf, isOwnerHold } from "../../web/places/work/blocker.mjs";
 import { HOST_ID } from "./machinefiles.mjs";
 import fs, { machineBase, machinePathOf, setMachineReads, machinesUnread, noteMachineRead, machineDown, KEEP_MS, forgetReads, throttle, listingSig } from "./lib/hostfs.mjs";   // this machine's disk, or a paired machine's shared folder through home's Core (read only)
 import nodePath from "node:path";
+import os from "node:os";
 import { createHash } from "node:crypto";
 import { parseSpec, parseProof, readMissionYaml, missionShape, workshapeOf, deliveredRef, parseDelivered, releasePhases, missionEnded, projectTitle, parseSliceYaml, derive, layout, requirementRows, markMissingEvidence, evidenceTarget, frontmatter, unquote, noteLinks, flowMap, sourcesStatus } from "./lib/planproof.mjs";
 import { tagValues, STATE_WORDS, systemRow, namePeople, scrubHubBody, idForRef } from "./lib/items.mjs";
@@ -177,6 +178,11 @@ export async function projectFolders(base) {
 // when a read fails. A Studio with Files roots of its own reads its own Core's; a fleet primary reads paired machines' folders instead.
 export const CATALOG_MS = 30_000, CATALOG_MAX = 200;
 const catalog = { at: 0, roots: /** @type {string[]} */ ([]), entries: /** @type {{ id: string, aliases: string[], rigs: string[] }[]} */ ([]),
+  // Each registered project's root beside the names it's known by (id, then aliases), for a project no Files folder holds
+  // (catalogPlace). Kept here: a root is an absolute path, never sent to the page.
+  places: /** @type {{ names: string[], root: string }[]} */ ([]),
+  // When the catalog was last read well (0: never), and whether the latest read failed (the last good list stands meanwhile).
+  okAt: 0, failed: false,
   flight: /** @type {Promise<void> | null} */ (null) };
 /** @param {any} daemon @param {number} [now] */
 export async function readCatalog(daemon, now = Date.now()) {
@@ -184,17 +190,46 @@ export async function readCatalog(daemon, now = Date.now()) {
   return (catalog.flight ??= (async () => {
     const r = await Promise.resolve(daemon("/api/scopes/projects")).catch(() => null);
     if (r?.status === 200 && Array.isArray(r.body?.projects)) {
-      catalog.roots = [...new Set(r.body.projects.map((x) => (typeof x?.root === "string" && nodePath.isAbsolute(x.root) && !x.root.includes("\0") ? nodePath.resolve(x.root) : null)).filter(Boolean))].slice(0, CATALOG_MAX);
+      const rootOf = (/** @type {any} */ x) => (typeof x?.root === "string" && nodePath.isAbsolute(x.root) && !x.root.includes("\0") ? nodePath.resolve(x.root) : null);
+      catalog.roots = [...new Set(r.body.projects.map(rootOf).filter(Boolean))].slice(0, CATALOG_MAX);
       const strs = (/** @type {unknown} */ a) => (Array.isArray(a) ? a.filter((v) => typeof v === "string" && v) : []);
-      catalog.entries = r.body.projects.filter((x) => typeof x?.id === "string" && x.id).slice(0, CATALOG_MAX).map((x) => ({ id: x.id, aliases: strs(x.aliases), rigs: strs(x.rigs) }));
-    }
+      const listed = r.body.projects.filter((x) => typeof x?.id === "string" && x.id).slice(0, CATALOG_MAX);
+      catalog.entries = listed.map((x) => ({ id: x.id, aliases: strs(x.aliases), rigs: strs(x.rigs) }));
+      catalog.places = listed.map((x) => ({ names: [x.id, ...strs(x.aliases)], root: rootOf(x) })).filter((p) => p.root !== null);
+      catalog.okAt = now; catalog.failed = false;
+    } else if (r?.status === 404) {
+      // A Core with no project catalog: nothing is registered anywhere else, and that is known.
+      catalog.roots = []; catalog.entries = []; catalog.places = []; catalog.okAt = now; catalog.failed = false;
+    } else catalog.failed = true;
     catalog.at = now;   // a failed read waits CATALOG_MS too (its last good list stands), never one retry per Work read
   })().finally(() => { catalog.flight = null; }));
 }
 /** Core's catalog entries as last read (id, aliases, the rigs Core associates with each), for the library's Operator. One read for both. */
 export const catalogEntries = () => catalog.entries;
 /** Tests: forget the catalog. */
-export const forgetCatalog = () => { catalog.at = 0; catalog.roots = []; catalog.entries = []; catalog.flight = null; };
+export const forgetCatalog = () => { catalog.at = 0; catalog.roots = []; catalog.entries = []; catalog.places = []; catalog.okAt = 0; catalog.failed = false; catalog.flight = null; };
+/** Where Core's catalog puts a project that no Files folder holds:
+ *  - { outside: <its folder's name> } when the catalog registers it (by id, else by alias) with a root outside every Files root, and
+ *    with asOf when that comes from the last good list after a failed read;
+ *  - { unread: true } when the catalog hasn't been read well yet, so it isn't known;
+ *  - null when it isn't registered, more than one entry claims the name, or its root is inside a Files root where the scan didn't find
+ *    it (today's answer).
+ *  Only paths are compared, and only the Files roots themselves are resolved: the project's own folder is never read.
+ *  @param {Record<string, string>} roots @param {string} project */
+async function catalogPlace(roots, project) {
+  if (!catalog.okAt) return { unread: true };
+  const byId = catalog.places.filter((p) => p.names[0] === project);
+  const hits = byId.length ? byId : catalog.places.filter((p) => p.names.includes(project));
+  if (hits.length !== 1) return null;
+  const root = hits[0].root, under = (/** @type {string} */ base) => root === base || root.startsWith(base.endsWith(nodePath.sep) ? base : base + nodePath.sep);
+  for (const base of Object.values(roots ?? {})) {
+    const b = nodePath.resolve(base);
+    if (under(b)) return null;
+    const real = await fs.realpath(b).catch(() => null);   // a root set through a link: Core reports real paths
+    if (real && under(real)) return null;
+  }
+  return { outside: nodePath.basename(root) || root, ...(catalog.failed ? { asOf: new Date(catalog.okAt).toISOString() } : {}) };
+}
 
 /** Where a mission's folder is: <root>/missions/<m>, <root>/<m> (a root that is a missions folder), or <project>/missions/<m> in a
  *  project folder (projectFolders: <root>/<project> or <root>/projects/<project>). */
@@ -1074,13 +1109,29 @@ export async function servedMissions(key, read, now = Date.now(), { join = false
 }
 /** Tests: forget the served missions. */
 export const _forgetMissions = () => missionsServed.clear();
+/** The file whose "roots" lists this Studio's Files folders, as a person would find it: the Studio's studio.json, the home folder
+ *  written "~". Null when this Studio has none (one started by hand reads the roots of its own config file). @param {any} cfg */
+async function studioConfigFile(cfg) {
+  const dir = typeof cfg?.studioDir === "string" && nodePath.isAbsolute(cfg.studioDir) ? cfg.studioDir : null;
+  if (!dir || !(await fs.stat(nodePath.join(dir, "studio.json")).then((st) => st.isFile(), () => false))) return null;
+  const home = os.homedir(), file = nodePath.join(dir, "studio.json");
+  return home && file.startsWith(home + nodePath.sep) ? `~${file.slice(home.length)}` : file;
+}
 /** A project's missions from its OWN folder, so a planned mission with no work
  *  items is reachable. The project is found only by its recorded project.yaml metadata.id; each mission is read as its map would be. */
-async function projectMissions(c, daemon, roots, project) {
+async function projectMissions(c, daemon, roots, project, { own = false, config = /** @type {string | null} */ (null) } = {}) {
   const dirs = [];
   for (const base of Object.values(roots ?? {})) for (const d of await projectFolders(base)) {
     const t = await readText(roots, nodePath.join(d, "project.yaml"));
     if (metadataId(t.text, "openrig.project/v0alpha1") === project) { const inside = await realInside(roots, d); if (inside && !dirs.some((x) => x.real === inside.real)) dirs.push({ ...inside, title: projectTitle(t.text) }); }
+  }
+  // No Files folder holds it, on a Studio with Files folders of its own (this Core's catalog; never a paired machine's project): what the
+  // catalog says. A project registered with its folder elsewhere is said as such, with its folder's name and the file that adds folders
+  // (config, home as "~"); a catalog not read yet is said, never "no project folder", which isn't known then.
+  if (!dirs.length && own) {
+    const place = await catalogPlace(roots, project);
+    if (place && "unread" in place) return { ok: false, catalogUnread: true, why: "Studio couldn't read OpenRig's list of projects just now, so it can't tell where this project's folder is. Its items are in the views." };
+    if (place && "outside" in place) return { ok: false, outside: true, folder: place.outside, config, ...(place.asOf ? { asOf: place.asOf } : {}) };
   }
   // More than one folder: each is named where it is (the machine by its name, then its shared folder and the path inside), so a person or
   // the operator can act (three projects read only "couldn't be read", the folders unsaid). Never an absolute path.
@@ -1523,7 +1574,9 @@ export async function handle(req, res, args) {
       // its way (the sidebar's, opened together with the overview), never a second read beside it, and never an answer already back.
       // (Separate reads from the overview and the sidebar would share one machine's six read slots, and some would end
       // "couldn't be read".)
-      const key = JSON.stringify([project, roots, c?.person?.entityId ?? viewer?.entityId ?? ""]), read = () => projectMissions(c, daemon, roots, project);
+      const own = Object.keys(cfg?.roots ?? {}).length > 0;
+      const key = JSON.stringify([project, roots, c?.person?.entityId ?? viewer?.entityId ?? ""]),
+        read = async () => projectMissions(c, daemon, roots, project, { own, config: own ? await studioConfigFile(cfg) : null });
       const served = url.searchParams.get("served") === "1", join = url.searchParams.get("join") === "1";
       // A page's ask again after "still reading" (join=1) takes the read it started, or its answer if that just came back.
       const asked = servedMissions(key, read, Date.now(), served || join ? { join } : { readNow: true });

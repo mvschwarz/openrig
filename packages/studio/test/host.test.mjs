@@ -325,7 +325,7 @@ test("place servers: after sign-in only; the host's person; daemon.post only for
   } };
   const get = await serve(t, { ...CFG, daemonId: "d-12345678", dataDir: null }, { boxChat: fakeChat(), places, fetchImpl });
   const r = await (await get("/api/places/needs/answer", { method: "POST", body: "{}" })).json();
-  assert.deepEqual(r, { a: 200, b: 403, cfg: ["dataDir", "daemonId", "home", "lead", "workspace", "writes", "openrigHome", "owner", "roots"] }, "only the one write reaches the daemon; a place learns only whether this Studio makes changes (the paired Talk's rule), the owner's time zone only, and where this machine's OpenRig keeps daemon.json (the link's terminal line)");
+  assert.deepEqual(r, { a: 200, b: 403, cfg: ["dataDir", "studioDir", "daemonId", "home", "lead", "workspace", "writes", "openrigHome", "owner", "roots"] }, "only the one write reaches the daemon; a place learns only whether this Studio makes changes (the paired Talk's rule), the owner's time zone only, where this machine's OpenRig keeps daemon.json (the link's terminal line), and this Studio's folder (Work names its studio.json for a project outside its folders)");
   assert.ok(!calls.some(([p]) => p === "/api/queue/create"), "the refused write never left the host");
   assert.deepEqual(seen, ["person-1"]);
   assert.equal((await get("/api/places/needs/other")).status, 404);
