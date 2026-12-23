@@ -202,7 +202,10 @@ export function registerTerminalWs(
           openSocket: c.get("remoteSocketImpl") as RemoteTerminalDeps["openSocket"],
         });
       }
+      // `broker` is set once early frames have drained, so new frames go to it directly. `attached` is set as soon as
+      // attach succeeds, so a close during the drain detaches at once and the broker can drop input still queued.
       let broker: TerminalSessionBroker | null = null;
+      let attached: TerminalSessionBroker | null = null;
       let subscriber: TerminalSubscriber | null = null;
       // The WebSocket can close DURING the async attach (before the broker
       // reference resolves). Without this flag, onClose would find broker===null
@@ -275,7 +278,8 @@ export function registerTerminalWs(
           }
           // If the socket closed while attach was in flight, detach now so the
           // broker does not retain a dead subscriber (detach is idempotent).
-          if (closed) { broker = b; b.detach(sub); return; }
+          attached = b;
+          if (closed) { b.detach(sub); return; }
           // Drain any frames that arrived while attach was in flight, in order. The broker stays unset until the queue is
           // empty, so a frame that arrives during the drain is queued behind the earlier ones instead of passing them.
           while (earlyFrames.length > 0 && !closed) {
@@ -284,7 +288,6 @@ export function registerTerminalWs(
             await handleFrame(b, next);
           }
           broker = b;
-          if (closed) b.detach(sub);
         },
 
         async onMessage(evt: { data: unknown }, ws: { close(code: number, reason: string): void }) {
@@ -310,8 +313,8 @@ export function registerTerminalWs(
 
         async onClose() {
           closed = true;
-          if (broker && subscriber) {
-            broker.detach(subscriber);
+          if (attached && subscriber) {
+            attached.detach(subscriber);
           }
         },
       };

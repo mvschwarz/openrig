@@ -190,10 +190,14 @@ export class TerminalSessionBroker {
   // live view is disturbed (multi-subscriber-safe scrollback - vs pane-global copy-mode).
   private readonly scrollOffsets = new Map<TerminalSubscriber, number>();
   // The latest scroll each subscriber asked for. A scroll whose capture finishes after a newer one started neither paints
-  // nor changes the offset, so a late capture can't paint over the newer state.
+  // nor changes the offset, so a late capture can't paint over the newer state. The numbers come from one broker-wide
+  // counter, so a subscriber that detaches and attaches again never gets a number an older scroll still holds.
   private readonly scrollSeq = new Map<TerminalSubscriber, number>();
-  // The pane size each opted-in subscriber was last told ("<cols>x<rows>"), so a size is sent only when it changes.
-  private readonly sentGeometry = new Map<TerminalSubscriber, string>();
+  private scrollCount = 0;
+  // The pane size each opted-in subscriber was last told ("<cols>x<rows>") and the read it came from, so a size is sent
+  // only when it changes, and never from a read older than the one that told it.
+  private readonly sentGeometry = new Map<TerminalSubscriber, { key: string; read: number }>();
+  private geometryReads = 0;
   private geometryReadInFlight = false;
   // Broker-owned recent-output ring (AC-5): raw fanned-out bytes, bounded,
   // replayed to late subscribers so their scrollback matches the earlier ones.
@@ -382,7 +386,7 @@ export class TerminalSessionBroker {
     // A client sends any number: bound it (NaN reads as live) so the capture always gets a plain line count.
     const requested = Math.floor(offset);
     const clamped = requested > 0 ? Math.min(requested, MAX_SCROLL_OFFSET) : 0;
-    const seq = (this.scrollSeq.get(sub) ?? 0) + 1;
+    const seq = ++this.scrollCount;
     this.scrollSeq.set(sub, seq);
     const current = () => this.scrollSeq.get(sub) === seq;
     if (clamped === 0) {
@@ -427,10 +431,11 @@ export class TerminalSessionBroker {
     let snapshot: string | null = null;
     let cursor: TmuxCursorPosition | null = null;
     try { snapshot = await this.tmux.capturePaneScreen(this.sessionName, { escapeSequences: true }); } catch { snapshot = null; }
+    const read = ++this.geometryReads;
     try { cursor = await this.tmux.getPaneCursorPosition(this.sessionName); } catch { cursor = null; }
     // A viewer that left during these reads gets nothing: telling it the size would record it again after detach.
     if (!this.subscribers.has(sub)) return;
-    this.sendGeometry(sub, cursor);
+    this.sendGeometry(sub, cursor, read);
     // A newer scroll started during these reads: it owns the paint.
     if (snapshot !== null && current()) {
       try { sub.send(screenSnapshotEscape(snapshot, cursor)); } catch { /* dead */ }
@@ -555,8 +560,9 @@ export class TerminalSessionBroker {
     // A viewer that asked for the pane's size is told it before any output, so it sizes its grid before it paints.
     if (sub.geometry) {
       let size: TmuxCursorPosition | null = null;
+      const read = ++this.geometryReads;
       try { size = await this.tmux.getPaneCursorPosition(this.sessionName); } catch { size = null; }
-      this.sendGeometry(sub, size);
+      this.sendGeometry(sub, size, read);
     }
     // AC-5: replay the broker-owned recent-output ring FIRST so the late
     // subscriber's xterm builds the same scrollback the earlier subscribers
@@ -578,12 +584,13 @@ export class TerminalSessionBroker {
     } catch {
       snapshot = null;
     }
+    const read = ++this.geometryReads;
     try {
       cursor = await this.tmux.getPaneCursorPosition(this.sessionName);
     } catch {
       cursor = null;
     }
-    this.sendGeometry(sub, cursor);
+    this.sendGeometry(sub, cursor, read);
     if (snapshot != null) {
       try {
         sub.send(screenSnapshotEscape(snapshot, cursor));
@@ -674,18 +681,22 @@ export class TerminalSessionBroker {
     if (this.geometryReadInFlight || ![...this.subscribers].some((sub) => sub.geometry)) return;
     this.geometryReadInFlight = true;
     let size: TmuxCursorPosition | null = null;
+    const read = ++this.geometryReads;
     try { size = await this.tmux.getPaneCursorPosition(this.sessionName); } catch { size = null; } finally { this.geometryReadInFlight = false; }
     if (this.torndown) return;
-    for (const sub of this.subscribers) this.sendGeometry(sub, size);
+    for (const sub of this.subscribers) this.sendGeometry(sub, size, read);
   }
 
   /** Tell one opted-in subscriber the pane's size when it differs from what it was last told. An unreadable size sends
-   *  nothing, and the viewer keeps working without it. */
-  private sendGeometry(sub: TerminalSubscriber, size: TmuxCursorPosition | null): void {
+   *  nothing, and the viewer keeps working without it. `read` numbers the size read, taken before it started: a read
+   *  that started before the one this viewer was last told about is stale and sends nothing. */
+  private sendGeometry(sub: TerminalSubscriber, size: TmuxCursorPosition | null, read: number): void {
     if (!sub.geometry || !size) return;
+    const last = this.sentGeometry.get(sub);
+    if (last && last.read > read) return;
     const key = `${size.width}x${size.height}`;
-    if (this.sentGeometry.get(sub) === key) return;
-    this.sentGeometry.set(sub, key);
+    this.sentGeometry.set(sub, { key, read });
+    if (last?.key === key) return;
     try { sub.geometry(size.width, size.height); } catch { /* dead subscriber */ }
   }
 

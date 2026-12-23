@@ -594,42 +594,62 @@ describe("terminal WebSocket send-at-open buffering (initialText race)", () => {
     expect(sentTexts).toEqual([]);
   }, 10000);
 
+  // Serve the route on its own port with this tmux stub, counting the frames that reach the route's onMessage.
+  async function serveCounted(tmux: Record<string, unknown>) {
+    let frames = 0;
+    const app = new Hono();
+    app.use("*", async (c, next) => {
+      c.set("tmuxAdapter" as never, tmux as never);
+      await next();
+    });
+    const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const counted = (createEvents: (c: any) => any) => (upgradeWebSocket as any)((c: any) => {
+      const events = createEvents(c);
+      return {
+        ...events,
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        onMessage: (evt: any, ws: any) => { frames += 1; return events.onMessage(evt, ws); },
+      };
+    });
+    registerTerminalWs(app, counted as never, { bearerToken: EARLY_TOKEN });
+    const server = serve({ fetch: app.fetch, port: 0, hostname: "127.0.0.1" });
+    injectWebSocket(server);
+    await new Promise<void>((resolve) => {
+      if (server.listening) resolve();
+      else server.once("listening", resolve);
+    });
+    const port = (server.address() as { port: number }).port;
+    return {
+      open: (session: string) => new WebSocket(`ws://127.0.0.1:${port}/api/terminal/${session}?token=${EARLY_TOKEN}`),
+      frames: () => frames,
+      close: () => server.close(),
+    };
+  }
+
   it("a frame that arrives while early frames drain waits behind them", async () => {
     const order: string[] = [];
     let releaseFirst!: () => void;
     const firstHeld = new Promise<void>((resolve) => { releaseFirst = resolve; });
-    const app = new Hono();
-    app.use("*", async (c, next) => {
-      c.set("tmuxAdapter" as never, {
-        hasSession: async () => true,
-        setWindowOption: async () => ({ ok: true }),
-        resizeWindow: async () => ({ ok: true }),
-        startPipePane: async () => {
-          await new Promise((r) => setTimeout(r, 120));
-          return { ok: true };
-        },
-        stopPipePane: async () => ({ ok: true }),
-        sendKeys: async () => ({ ok: true }),
-        sendText: async (_name: string, text: string) => {
-          order.push(text);
-          if (text === "E1") await firstHeld;
-          return { ok: true };
-        },
-        capturePaneScreen: async () => null,
-        getPaneCursorPosition: async () => null,
-      });
-      await next();
+    const served = await serveCounted({
+      hasSession: async () => true,
+      setWindowOption: async () => ({ ok: true }),
+      resizeWindow: async () => ({ ok: true }),
+      startPipePane: async () => {
+        await new Promise((r) => setTimeout(r, 120));
+        return { ok: true };
+      },
+      stopPipePane: async () => ({ ok: true }),
+      sendKeys: async () => ({ ok: true }),
+      sendText: async (_name: string, text: string) => {
+        order.push(text);
+        if (text === "E1") await firstHeld;
+        return { ok: true };
+      },
+      capturePaneScreen: async () => null,
+      getPaneCursorPosition: async () => null,
     });
-    const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
-    registerTerminalWs(app, upgradeWebSocket as never, { bearerToken: EARLY_TOKEN });
-    const localServer = serve({ fetch: app.fetch, port: 0, hostname: "127.0.0.1" });
-    injectWebSocket(localServer);
-    await new Promise<void>((resolve) => {
-      if (localServer.listening) resolve();
-      else localServer.once("listening", resolve);
-    });
-    const port = (localServer.address() as { port: number }).port;
-    const ws = new WebSocket(`ws://127.0.0.1:${port}/api/terminal/early-drain?token=${EARLY_TOKEN}`);
+    const ws = served.open("early-drain");
     try {
       ws.onopen = () => {
         ws.send(JSON.stringify({ type: "text", text: "E1" }));
@@ -638,14 +658,70 @@ describe("terminal WebSocket send-at-open buffering (initialText race)", () => {
       // E1 is being written: the drain is in progress. A new frame now must not pass E2.
       await vi.waitFor(() => { expect(order).toEqual(["E1"]); }, { timeout: 2000 });
       ws.send(JSON.stringify({ type: "text", text: "N1" }));
-      await new Promise((r) => setTimeout(r, 50));
+      // The route has handled N1 (onMessage queues or forwards it synchronously) before E1 is released.
+      await vi.waitFor(() => { expect(served.frames()).toBe(3); }, { timeout: 2000 });
       releaseFirst();
       await vi.waitFor(() => { expect(order).toHaveLength(3); }, { timeout: 2000 });
       expect(order).toEqual(["E1", "E2", "N1"]);
     } finally {
       releaseFirst();
       ws.close();
-      localServer.close();
+      served.close();
+    }
+  }, 10000);
+
+  it("an early frame still waiting for the input queue is dropped when every viewer closes during the drain", async () => {
+    const order: string[] = [];
+    const stopped: string[] = [];
+    let cursorReads = 0;
+    let releaseFirst!: () => void;
+    const firstHeld = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    const served = await serveCounted({
+      hasSession: async () => true,
+      setWindowOption: async () => ({ ok: true }),
+      resizeWindow: async () => ({ ok: true }),
+      startPipePane: async () => {
+        await new Promise((r) => setTimeout(r, 120));
+        return { ok: true };
+      },
+      stopPipePane: async (name: string) => { stopped.push(name); return { ok: true }; },
+      sendKeys: async () => ({ ok: true }),
+      sendText: async (_name: string, text: string) => {
+        order.push(text);
+        if (text === "A1") await firstHeld;
+        return { ok: true };
+      },
+      // A slow seed keeps the second viewer's at-open frame early.
+      capturePaneScreen: async () => {
+        await new Promise((r) => setTimeout(r, 120));
+        return null;
+      },
+      getPaneCursorPosition: async () => { cursorReads += 1; return null; },
+    });
+    const a = served.open("early-close");
+    let b: WebSocket | null = null;
+    try {
+      a.onopen = () => { a.send(JSON.stringify({ type: "text", text: "A1" })); };
+      // A1 holds the broker's input queue.
+      await vi.waitFor(() => { expect(order).toEqual(["A1"]); }, { timeout: 2000 });
+      b = served.open("early-close");
+      const second = b;
+      second.onopen = () => { second.send(JSON.stringify({ type: "text", text: "B1" })); };
+      // B's seed has read the cursor, its last read: by this later check its drain has queued B1 behind A1.
+      await vi.waitFor(() => { expect(cursorReads).toBe(2); }, { timeout: 2000 });
+      expect(served.frames()).toBe(2);
+      second.close();
+      a.close();
+      // Both viewers detached, so the broker tears down while A1 is still held.
+      await vi.waitFor(() => { expect(stopped).toEqual(["early-close"]); }, { timeout: 1000 });
+      releaseFirst();
+      await new Promise((r) => setTimeout(r, 50));
+      expect(order).toEqual(["A1"]);
+    } finally {
+      releaseFirst();
+      a.close();
+      b?.close();
+      served.close();
     }
   }, 10000);
 });

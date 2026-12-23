@@ -1091,6 +1091,66 @@ describe("TerminalSessionBroker - per-subscriber scroll-back (OPR.0.4.0.39)", ()
     expect(a.received.join("")).not.toContain("LIVE-BYTES");
   });
 
+  it("a scroll-back capture from before a detach paints nothing after the same viewer attaches again", async () => {
+    let releaseStale!: () => void;
+    let staleStarted!: () => void;
+    const staleGate = new Promise<void>((resolve) => { releaseStale = resolve; });
+    const staleStartedGate = new Promise<void>((resolve) => { staleStarted = resolve; });
+    let captures = 0;
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      capturePaneContent: async () => {
+        captures += 1;
+        if (captures === 1) { staleStarted(); await staleGate; return "STALE-1\nSTALE-2\nSTALE-3\nSTALE-4"; }
+        return "NEW-1\nNEW-2\nNEW-3\nNEW-4";
+      },
+    }), { pollMs: 10, rows: 3 }));
+    await broker.attach(makeSub()); // keeps the broker alive across the detach
+    const a = makeSub();
+    await broker.attach(a);
+
+    const stale = broker.scroll(a, 2);
+    await staleStartedGate;
+    broker.detach(a);
+    await broker.attach(a);
+    await broker.scroll(a, 1);
+    a.received.length = 0;
+    releaseStale();
+    await stale;
+
+    expect(a.received.join("")).not.toContain("STALE-");
+  });
+
+  it("an older return to live whose size read finishes last does not send its older size", async () => {
+    let size = { x: 0, y: 0, width: 80, height: 24 };
+    let releaseOld!: () => void;
+    let oldStarted!: () => void;
+    const oldGate = new Promise<void>((resolve) => { releaseOld = resolve; });
+    const oldStartedGate = new Promise<void>((resolve) => { oldStarted = resolve; });
+    let holdNext = false;
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      capturePaneScreen: async () => "LIVE-SCREEN",
+      getPaneCursorPosition: async () => {
+        const read = size; // the size when the read starts
+        if (holdNext) { holdNext = false; oldStarted(); await oldGate; }
+        return read;
+      },
+    }), { pollMs: 10, rows: 3 }));
+    const sizes: Array<[number, number]> = [];
+    const a: TerminalSubscriber = { ...makeSub(), geometry: (cols, rows) => { sizes.push([cols, rows]); } };
+    await broker.attach(a);
+    expect(sizes).toEqual([[80, 24]]);
+
+    holdNext = true;
+    const older = broker.scroll(a, 0); // reads 80x24, then waits
+    await oldStartedGate;
+    size = { x: 0, y: 0, width: 100, height: 30 };
+    await broker.scroll(a, 0); // reads and sends 100x30
+    releaseOld();
+    await older;
+
+    expect(sizes).toEqual([[80, 24], [100, 30]]);
+  });
+
   it("clamps a very large or exponent-form offset before it reaches the capture", async () => {
     const capturePaneContent = vi.fn(async () => "h1\nh2\nh3");
     const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({ capturePaneContent }), { pollMs: 10, rows: 3 }));
