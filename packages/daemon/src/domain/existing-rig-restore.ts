@@ -210,9 +210,10 @@ function seatHolds(db: Database.Database, node: Rig["nodes"][number]): string {
   return JSON.stringify([attachmentType, tmuxSession, externalSessionName, newest?.id, newest?.status].map(value => value ?? null));
 }
 
-/** Whether every seat the attempt leaves alone is still in the rig and holds what it held when the attempt began. */
-function leftAloneUnchanged(db: Database.Database, rig: Rig, attempt: AutomaticRestore): boolean {
-  return [...attempt.leftAlone].every(([nodeId, held]) => {
+/** Whether every seat the attempt launched or leaves alone is still in the rig, and those it leaves alone hold what they
+ *  held when it began. */
+function attemptSeatsPresent(db: Database.Database, rig: Rig, attempt: AutomaticRestore): boolean {
+  return [...attempt.launched.keys()].every(nodeId => rig.nodes.some(node => node.id === nodeId)) && [...attempt.leftAlone].every(([nodeId, held]) => {
     const node = rig.nodes.find(node => node.id === nodeId);
     return !!node && seatHolds(db, node) === held;
   });
@@ -237,7 +238,7 @@ function seatsHeldByAttempt(db: Database.Database, rig: Rig, snapshot: Snapshot,
       WHERE node_id = ? AND status NOT IN ('superseded', 'exited')
       ORDER BY created_at DESC, id DESC LIMIT 1`,
   );
-  return leftAloneUnchanged(db, rig, attempt) && rig.nodes.every((node) => {
+  return attemptSeatsPresent(db, rig, attempt) && rig.nodes.every((node) => {
     if (attempt.leftAlone.has(node.id)) return true;
     const row = newest.get(node.id) as SeatRow | undefined;
     const target = resolveActiveSnapshotSession(snapshot.data, node.id);
@@ -319,7 +320,7 @@ async function attemptTerminalsAsLeft(db: Database.Database, rig: Rig, snapshot:
 
 /** Whether the finished attempt still owns its result: launched seats remain running and bound;
  *  only agents it explicitly kept down may remain unlaunched, with their original occupant and
- *  binding, still drained. Seats it left alone are `leftAloneUnchanged`'s to check; an external one makes the result
+ *  binding, still drained. Seats it left alone are `attemptSeatsPresent`'s to check; an external one makes the result
  *  partial, which is no shortfall of the attempt. Synchronous, so a caller can recheck after its last await. */
 function attemptStillOwnsResult(db: Database.Database, rig: Rig, snapshot: Snapshot, attempt: AutomaticRestore, newestStatement: Database.Statement | null): boolean {
   const done = attempt.settled;

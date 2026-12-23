@@ -125,6 +125,18 @@ describe("manual up while daemon start restores the kernel", () => {
     });
   });
 
+  it.each(["external", "released", "sibling"] as const)("doesn't join once the seat it restored was removed from the rig (beside: %s)", async beside => {
+    const h = await heldRestore({ at: "create", [beside]: true });
+    try {
+      await h.finish();
+      h.db.prepare("DELETE FROM nodes WHERE id = ?").run(h.node.id);
+      const body = await (await h.up()).json();
+      // With nothing left running an ordinary restore may go ahead; either way the removed seat isn't reported as resumed.
+      expect(JSON.stringify(body)).not.toContain("no second restore was started");
+      expect(body.nodes ?? []).not.toContainEqual(expect.objectContaining({ logicalId: "operator.agent", status: "resumed" }));
+    } finally { h.close(); }
+  });
+
   it("a plan stays read-only and is not merged", async () => {
     const h = await heldRestore({ at: "create" });
     try {
