@@ -1650,9 +1650,10 @@ export class SeatHandoverService {
   }
 
   /** A Codex seat whose failed handover left no record: the attempt, built from the seat's pane, when its one foreground
-   *  Codex carries an occupant generation that was never registered for the seat. Only a handover reserves a generation
-   *  that it registers after its successor is launched (at its commit), so an unregistered one in the seat's own pane
-   *  comes from a handover that never committed. The attempt is never stored, and the facts only a record would hold
+   *  Codex carries an occupant generation that was never registered for the seat. A launch registers its generation before
+   *  its agent starts (node-launcher.ts, registerSession, before the harness launch), and a handover registers it only at its
+   *  commit, so an unregistered one in the seat's own pane comes from a handover that never committed, or from an unfinished
+   *  runtime switch, which is refused to its own --recover. The attempt is never stored, and the facts only a record would hold
    *  (the step, the failure, what became of the context packet, how the predecessor ended) stay unknown. Null when there
    *  is nothing to recover: no Codex there, or one whose generation is registered (the seat's occupant) or absent. */
   private async codexUnrecordedAttempt(node: NodeRow, seatRef: string, reason: string, operator: string | null):
@@ -1669,6 +1670,16 @@ export class SeatHandoverService {
     if (!env) return unproven("its process's environment couldn't be read");
     const generation = env["OPENRIG_OCCUPANT_GENERATION"]?.trim();
     if (!generation || this.sessionRegistry.isOccupantGenerationRegistered(node.id, generation)) return null;
+    // A runtime switch also reserves a generation it registers only at its commit, and a Codex seat can switch to Codex (a new
+    // account home). One whose commit and swap back both failed leaves its successor in this pane: that's the switch's to finish
+    // (rig seat set-runtime --recover), never a handover's, so two recoveries never own one pane.
+    const switching = this.db.prepare(`SELECT 1 FROM seat_runtime_switches WHERE node_id = ? AND successor_generation = ?
+      AND (phase IN ('preparing', 'confirmed', 'committed') OR attention IS NOT NULL) LIMIT 1`).get(node.id, generation);
+    if (switching) {
+      return { result: { ok: false, code: "no_handover_to_recover",
+        message: `Seat "${seatRef}" has no failed handover to recover: the Codex in pane "${pane}" is the successor of an unfinished runtime switch.`,
+        guidance: `Finish the switch with: rig seat set-runtime ${shellQuote(seatRef)} --recover` } };
+    }
     if (env["OPENRIG_NODE_ID"] !== node.id || env["OPENRIG_SESSION_NAME"] !== latest.session_name) return unproven("its environment names another seat");
     if (codexProcessNamesConversation(native.process) !== false) {
       return unproven("its launch names a conversation to resume or fork, so without the handover's record its source can't be told");

@@ -251,6 +251,14 @@ describe("Codex recover: adopt the running successor of a failed Codex handover"
       ["its Codex's environment names another seat", () => { const g = unrecorded(); launchEnv = () => ({ ...envFor(g), OPENRIG_SESSION_NAME: "other@seat-rig" }); }, "successor_identity_unproven"],
       ["its Codex's environment can't be read", () => { unrecorded(); launchEnv = () => null; }, "successor_identity_unproven"],
       ["its launch resumes a conversation", () => { unrecorded(); codexRows = () => [codexIn(102, ["codex", "resume", previousThread])]; }, "successor_identity_unproven"],
+      // A Codex-to-Codex runtime switch (a new account home) whose commit and swap back failed: its successor is the switch's.
+      ["its Codex is an unfinished runtime switch's successor", () => {
+        const g = unrecorded();
+        db.prepare(`INSERT INTO seat_runtime_switches (id, node_id, canonical_session, staging_session, predecessor_pane, predecessor_generation,
+          successor_generation, from_runtime, to_runtime, phase, reason, plan_json, deadline_at, attention)
+          VALUES ('sw-1', ?, ?, 'stage-1', '%9', ?, ?, 'codex', 'codex', 'confirmed', 'new account', '{}', '2026-12-23T00:00:00Z', 'swap back failed')`)
+          .run(nodeId, SEAT, sessionRegistry.currentOccupantTenure(nodeId)!.generationUuid!, g);
+      }, "no_handover_to_recover"],
     ] as const)("isn't recovered when %s, and nothing changes", async (_label, arm, code) => {
       arm();
       const before = state();
