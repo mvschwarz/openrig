@@ -1,0 +1,23 @@
+{
+  "about": "An address and the team Live reads for it. The daemon (live-usual.ts teamOf) and Studio (web/live-log.mjs addressParts) both run this table, so the two readings stay one.",
+  "cases": [
+    ["maker@orders", "orders"],
+    ["maker@orders@mac-mini", "orders@mac-mini"],
+    ["qa-1@website@vps-2", "website@vps-2"],
+    ["daemon@kernel", ""],
+    ["queue@system", ""],
+    ["wake-ladder@system", ""],
+    ["system:wake", ""],
+    ["human@host", ""],
+    ["human-rosa@kernel", ""],
+    ["rosa@external", ""],
+    ["rosa.smith@external", ""],
+    ["rosa smith@external", "external"],
+    ["lead@host", ""],
+    ["person:p1", ""],
+    ["noat", ""],
+    ["@orders", ""],
+    ["maker@", ""],
+    ["", ""]
+  ]
+}

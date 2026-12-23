@@ -80,8 +80,10 @@ export function threadEntries(requests, messages) {
 /** One message in the thread: '<sender> to <recipient> · message · <time>', then its text as written (never Markdown, never a link). Each
  * side reads as its name, with its agent address in the tooltip where it has one, as Work's From -> To does.
  * @param {{ id: string, from: string, to: string, fromAddress?: string, toAddress?: string, text: string, truncated?: boolean }} m @param {string} at the time as the thread words it */
-export function threadMessage(m, at = "") {
-  const side = nameWithAddress;
+export function threadMessage(m, at = "", named = /** @type {((a: string) => string) | null} */ (null)) {
+  // named: the page's names (Live's one rule) when this agent and the lead share a short name, so each side reads apart.
+  const side = (/** @type {string} */ n, /** @type {string | undefined} */ addr) => { const x = named && addr ? named(addr) : "";
+    return nameWithAddress(x.includes(" · ") ? x : n, addr); };
   return html`<div class="msg dm" data-thread-message=${m.id}><span class="lab">${side(m.from, m.fromAddress)} ${DM_WORDS.to} ${side(m.to, m.toAddress)} · ${DM_WORDS.message}${at ? ` · ${at}` : ""}</span><div class="bub"><span style="white-space:pre-wrap">${m.text}</span></div>${
     m.truncated ? html`<span class="sub">${DM_WORDS.truncated}</span>` : nothing}</div>`;
 }
