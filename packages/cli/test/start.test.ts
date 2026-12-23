@@ -994,6 +994,15 @@ describe("rig start (OPR.0.3.4.1)", () => {
       kernelRestore: { state: "failed", detail: stripped }, kernelStatus: { state: "bootstrap_failed", detail: stripped } });
     expect(json).not.toContain("rig seat continue 'queue-worker@kernel'");
     expect(exitCode).toBe(1);
+
+    // A kernel whose sign-in was confirmed keeps the detail as recorded, in both fields.
+    routes["/api/kernel/status"] = () => ({ kernel_state: "bootstrap_failed", existing_restore: "finished", detail,
+      agents: [{ session_name: "queue-worker@kernel", runtime: "claude-code", startup_status: "attention_required" }] });
+    const confirmed = await captureLogs(async () => {
+      await makeCmd().parseAsync(["node", "rig", "start", "--all", "--json", "--fresh", "not-a-seat"]);
+    });
+    expect(JSON.parse(confirmed.logs.find(line => line.startsWith("{") && line.includes("kernelStatus"))!)).toMatchObject({
+      kernelRestore: { state: "failed", detail }, kernelStatus: { state: "bootstrap_failed", detail } });
   });
 
   // ---- IDEMPOTENT RERUN ----

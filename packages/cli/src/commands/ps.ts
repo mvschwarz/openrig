@@ -1489,6 +1489,8 @@ async function handleNodes(
   requestOptions?: Parameters<DaemonClient["get"]>[1],
   scopedToSessionRig?: boolean,
   backgroundWork?: DaemonStatus["backgroundWork"],
+  /** The registered host these nodes come from, when it isn't this machine's daemon. */
+  remoteHost?: string,
 ): Promise<void> {
   const rigRes = await client.get<PsEntry[]>(psApiPath(opts), requestOptions);
   if (classifyHttpFailedStep(rigRes.status) !== "none") {
@@ -1541,7 +1543,7 @@ async function handleNodes(
   // #5275: a kernel Claude seat whose sign-in failed while the kernel's sign-in is unconfirmed shows that failure and its fresh
   // launch, not a recorded startup error that says to continue it, in every view below (--json included).
   const { withKernelSignInRecovery } = await import("../seat-attention.js");
-  const signIn = await withKernelSignInRecovery(client, allNodes, requestOptions);
+  const signIn = await withKernelSignInRecovery(client, allNodes, requestOptions, remoteHost);
   let narrowed = signIn.nodes;
   if (opts.rig) narrowed = narrowed.filter((n) => n.rigName === opts.rig);
   if (opts.session) narrowed = narrowed.filter((n) => n.canonicalSessionName === opts.session);
@@ -1966,7 +1968,7 @@ async function runHttpPs(
       return;
     }
     if (opts.nodes) {
-      await handleNodes(client, opts, parsedFilter, limit, fields, useEnvelope, { headers, redirect });
+      await handleNodes(client, opts, parsedFilter, limit, fields, useEnvelope, { headers, redirect }, undefined, undefined, host.id);
       return;
     }
 
@@ -2144,9 +2146,10 @@ async function runFanOutPs(
             rigName: n.rigName ?? parentRigName,
           })));
         }
-        // #5275: a host's kernel seat whose sign-in failed reads as rig ps shows it on that host, from that host's kernel status.
+        // #5275: a host's kernel seat whose sign-in failed reads as rig ps shows it on that host, from that host's kernel status, and
+        // its recovery says to run it on that host.
         const { withKernelSignInRecovery } = await import("../seat-attention.js");
-        return { host: id, ok: true, failedStep: "none", data: (await withKernelSignInRecovery(client, nodes, { headers, redirect })).nodes };
+        return { host: id, ok: true, failedStep: "none", data: (await withKernelSignInRecovery(client, nodes, { headers, redirect }, id)).nodes };
       } catch (err) {
         return { host: id, ok: false, failedStep: classifyHttpError(err), error: (err as Error).message };
       }

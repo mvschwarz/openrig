@@ -70,6 +70,40 @@ describe("rig ps --host HTTP", () => {
     expect(client._calls[0]!.headers?.Authorization).toBe("Bearer remote-secret-123");
   });
 
+  // #5275: one registered host's kernel seat whose Claude sign-in failed while that kernel's sign-in is unconfirmed. Its fresh
+  // launch acts on the daemon of the shell it runs in, so the recovery names the host, in --json and in the Startup details line.
+  it("--nodes names the host a kernel seat whose sign-in failed lives on, in its recovery", async () => {
+    vi.stubEnv("HOST_B_TOKEN", "remote-secret");
+    const seat = "queue-worker@kernel";
+    const recorded = "Claude is running but cannot continue until the user logs in.; The seat hasn't read its startup context. "
+      + "Continuing delivers the whole startup again, the refused turn included.; "
+      + `After resolving it in ${seat}, run: rig seat continue '${seat}'`;
+    const client = mockClient({
+      "/api/ps": { status: 200, data: [{ rigId: "k1", name: "kernel", rigName: "kernel" }] },
+      "/api/rigs/k1/nodes": { status: 200, data: [{ rigId: "k1", rigName: "kernel", logicalId: "queue.worker", canonicalSessionName: seat,
+        runtime: "claude-code", needsAttention: true, startupStatus: "attention_required", latestError: recorded,
+        agentActivity: { state: "unknown", reason: "provider_auth_error", evidenceSource: "runtime_hook", rawEvent: "StopFailure",
+          rawSubtype: "authentication_failed", stale: false } }] },
+      "/api/kernel/status": { status: 200, data: { kernel_state: "bootstrap_failed", agents: [{ session_name: seat, runtime: "claude-code" }],
+        sign_in_unconfirmed: "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran." } },
+    });
+    const deps: PsDeps = { lifecycleDeps: {} as PsDeps["lifecycleDeps"], clientFactory: () => client,
+      hostRegistryLoader: mockRegistry([{ id: "host-b", transport: "http", url: "http://x", bearer_env: "HOST_B_TOKEN" }]) };
+    const onHost = `On host host-b, start it with: rig seat launch ${seat} --fresh --stop --reason "Claude sign-in"`;
+    const json = await captureLogs(async () => {
+      await makeCmd(deps).parseAsync(["node", "rig", "ps", "--host", "host-b", "--nodes", "--rig", "kernel", "--json"]);
+    });
+    const latestError = (JSON.parse(json.stdout.join("")) as Array<{ latestError: string }>)[0]!.latestError;
+    expect(latestError).toContain(onHost);
+    expect(latestError).not.toContain(`rig seat continue '${seat}'`);
+    const text = await captureLogs(async () => {
+      await makeCmd(deps).parseAsync(["node", "rig", "ps", "--host", "host-b", "--nodes", "--rig", "kernel"]);
+    });
+    expect(text.stdout.join("\n")).toContain(`Startup details (${seat}): provider_auth_error (authentication_failed).`);
+    expect(text.stdout.join("\n")).toContain(onHost);
+    expect(text.stdout.join("\n")).not.toContain("Start it with: rig seat launch");
+  });
+
   it("--nodes calls /api/rigs/:rigId/nodes with bearer", async () => {
     vi.stubEnv("HOST_B_TOKEN", "remote-secret");
     const client = mockClient({
@@ -586,7 +620,10 @@ describe("rig ps --all-hosts fan-out", () => {
       if (signedIn) expect(latestError).toBe(recorded);
       else {
         expect(latestError).not.toContain(`rig seat continue '${seat}'`);
-        expect(latestError).toContain(`rig seat launch ${seat} --fresh --stop --reason "Claude sign-in"`);
+        // rig seat launch acts on the daemon of the shell it runs in, and this machine may have a seat of the same name: the
+        // recovery says which host to run it on, never as a bare command for this one.
+        expect(latestError).toContain(`On host host-b, start it with: rig seat launch ${seat} --fresh --stop --reason "Claude sign-in"`);
+        expect(latestError).not.toContain("Start it with: rig seat launch");
       }
       // The kernel's status is read from that host, with its bearer.
       expect(client._calls.find(call => call.path === "/api/kernel/status")?.headers?.Authorization).toBe("Bearer secret-b");

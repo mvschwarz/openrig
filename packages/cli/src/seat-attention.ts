@@ -208,9 +208,11 @@ export function withoutContinueAdvice(text: string, seats: readonly string[]): s
 
 /** `rig ps`'s nodes, with each kernel Claude seat whose sign-in failed while the kernel's sign-in is unconfirmed showing that
  *  failure and its fresh launch in place of a recorded startup error that says to continue it (the rule checkSeatAttention
- *  applies). The kernel's status is read only when a listed seat could be one; an unreadable status leaves every seat as recorded. */
+ *  applies). The kernel's status is read only when a listed seat could be one; an unreadable status leaves every seat as recorded.
+ *  `host` names the registered host the nodes were read from, when it isn't this machine's daemon: `rig seat launch` acts on the
+ *  daemon of the shell it runs in, so the recovery says to run it on that host. */
 export async function withKernelSignInRecovery(client: DaemonClient, nodes: NodeEntry[],
-  options?: Parameters<DaemonClient["get"]>[1]): Promise<{ nodes: NodeEntry[]; signedOut: Set<string> }> {
+  options?: Parameters<DaemonClient["get"]>[1], host?: string): Promise<{ nodes: NodeEntry[]; signedOut: Set<string> }> {
   const signedOut = new Set<string>();
   const candidate = (node: NodeEntry) => signInFailureCandidate(node) && !!node.latestError?.includes("rig seat continue");
   if (!nodes.some(candidate)) return { nodes, signedOut };
@@ -221,7 +223,8 @@ export async function withKernelSignInRecovery(client: DaemonClient, nodes: Node
       const seat = node.canonicalSessionName;
       if (!seat || !candidate(node) || !kernel.claudeSeats.has(seat)) return node;
       signedOut.add(seat);
-      return { ...node, latestError: `${providerFailureReason(node)}. ${signInRecoverySentence([seat])} Start it with: ${signInLaunchCommand(seat)}` };
+      return { ...node, latestError: `${providerFailureReason(node)}. ${signInRecoverySentence([seat])} `
+        + `${host ? `On host ${host}, start it with` : "Start it with"}: ${signInLaunchCommand(seat)}` };
     }),
     signedOut,
   };
