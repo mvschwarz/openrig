@@ -350,9 +350,9 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
         let recent: WatchdogHistoryEntry[] = [];
         try { recent = deps.history.listForJob(job.jobId, 25); } catch { /* telemetry is not admission */ }
         // #5218: the waiting grace's run is read over the whole ceiling, which at a short interval is more than 25 ticks.
-        // The other readers keep the 25 rows above.
+        // The other readers keep the 25 rows above. A job with a scan interval runs on that (watchdog-due.ts), so it's the tick.
         let graceHistory = recent;
-        const graceRows = waitingGraceHistoryRows(job.intervalSeconds);
+        const graceRows = waitingGraceHistoryRows(job.scanIntervalSeconds ?? job.intervalSeconds);
         if (graceRows > 25) {
           try { graceHistory = deps.history.listForJob(job.jobId, graceRows); } catch { /* telemetry is not admission */ }
         }
