@@ -319,8 +319,8 @@ requester reads it with the request. Each request the connector brings the seat 
   go, in the hub's words when the hub refused it. On a hub that doesn't take files, only an image the close names gets
   that note.
 - **The requester hears why a file didn't come:** when the file the close names won't go, the answer the hub item
-  carries ends with one line saying why, with the file's name only, never its path. For example, "The file chart.png
-  couldn't be read on <the seat's network address>, so the answer went without it." It's in the answer itself because a
+  carries ends with one line saying why, with the file's name only, never its path. For example, "chart.png didn't go:
+  it couldn't be read on <the seat's network address>. The answer went without it." It's in the answer itself because a
   chat client's read of a closed request shows the answer, not the item's notes. A file the hub itself refuses is the
   hub's to explain.
 - A retry after a lost answer is read back from the hub, so a file isn't sent twice.
