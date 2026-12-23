@@ -7,7 +7,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import YAML from "yaml";
-import { selectRigProject, rigFromSession } from "@openrig/daemon/project-catalog";
+import { inferCatalogProject, readProjectCatalog, selectRigProject, rigFromSession, ProjectReadError } from "@openrig/daemon/project-catalog";
 import { ConfigStore } from "../../config-store.js";
 
 import type {
@@ -459,6 +459,7 @@ export function resolveMissionsRoot(opts: {
   if (configured) {
     if (!fromOverride && !(opts.targetPath && path.isAbsolute(opts.targetPath))) {
       console.error(`Project unbound: ${configured} (configured missions root)`);
+      for (const line of otherProjectLines(configured, cwd, opts.configPath)) console.error(line);
     }
     return configured;
   }
@@ -466,6 +467,137 @@ export function resolveMissionsRoot(opts: {
     fact: `Configured workspace.slices_root is not a readable directory: ${(new ConfigStore(opts.configPath).get("workspace.slices_root") as string) || "(unset)"}.`,
     consequence: "No mission tree to operate on.",
     action: "Set workspace.slices_root with `rig config set`, or pass --workspace /path/to/your/workspace.",
+  });
+}
+
+// ---------------------------------------------------------------------
+// Other catalogued projects
+// ---------------------------------------------------------------------
+
+/** A project in the workspace catalog, with the missions root its project.yaml declares. */
+interface CatalogProject { id: string; root: string; missionsRoot: string }
+
+function samePath(a: string, b: string): boolean {
+  const real = (p: string) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
+  return real(a) === real(b);
+}
+
+/**
+ * The projects in the workspace catalog (`workspace.catalog_path`, the catalog work-install and rig selection read)
+ * other than the one whose missions root is `selectedRoot`, each with its missions root. Nothing else is scanned.
+ * `problem` says why the catalog couldn't be read, so an unread catalog never reads as one with nothing else in it.
+ */
+function otherCatalogProjects(selectedRoot: string, configPath?: string): { catalogPath: string; projects: CatalogProject[]; problem: string | null } {
+  const configured = String(new ConfigStore(configPath).get("workspace.catalog_path") ?? "");
+  const catalogPath = configured ? path.resolve(configured) : "";
+  let entries: Array<{ id: string; root: string }> | null;
+  try {
+    entries = catalogPath ? readProjectCatalog(catalogPath) : null;
+  } catch (error) {
+    return { catalogPath, projects: [], problem: (error as Error).message };
+  }
+  const projects: CatalogProject[] = [];
+  for (const entry of entries ?? []) {
+    const root = path.resolve(path.dirname(catalogPath), entry.root);
+    if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) continue;
+    const missionsRoot = readProjectMissionsRoot(root, []);
+    if (!missionsRoot || samePath(missionsRoot, selectedRoot)) continue;
+    projects.push({ id: entry.id, root, missionsRoot });
+  }
+  return { catalogPath, projects, problem: null };
+}
+
+/** The other catalogued projects that have a mission named `name` (a bare name, as a `<mission>` argument is). */
+export function missionsNamedElsewhere(missionsRoot: string, name: string, configPath?: string): {
+  catalogPath: string;
+  found: Array<CatalogProject & { missionPath: string }>;
+  problem: string | null;
+} {
+  if (!name || name === "." || name === ".." || path.basename(name) !== name) return { catalogPath: "", found: [], problem: null };
+  const { catalogPath, projects, problem } = otherCatalogProjects(missionsRoot, configPath);
+  const found = projects
+    .map((project) => ({ ...project, missionPath: path.join(project.missionsRoot, name) }))
+    .filter((project) => resolveNodeFile(project.missionPath) !== null);
+  return { catalogPath, found, problem };
+}
+
+/** The command that shows mission `name` in `project`. */
+export function showMissionIn(project: { root: string }, name: string): string {
+  return `rig scope --workspace ${shellWord(project.root)} mission show ${shellWord(name)}`;
+}
+
+/** "a", "a and b", "a, b and c". */
+function listWords(words: string[]): string {
+  return words.length < 2 ? words.join("") : `${words.slice(0, -1).join(", ")} and ${words[words.length - 1]}`;
+}
+
+/**
+ * What to add to a refusal for mission `name`, which isn't under `missionsRoot`: where other catalogued projects have
+ * it (a sentence for the fact, which `lead` starts) and the --workspace option that selects each (the action); or, when
+ * the catalog couldn't be read, a sentence for the action saying so. Null when there is nothing to add. It never
+ * picks a project.
+ */
+function missionElsewhere(missionsRoot: string, name: string, lead: string): { fact?: string; action: string } | null {
+  const { catalogPath, found, problem } = missionsNamedElsewhere(missionsRoot, name);
+  if (found.length === 1) {
+    return {
+      fact: `${lead} in catalogued project ${found[0]!.id}: ${found[0]!.missionPath}.`,
+      action: `Select that project with the parent --workspace option and run the command again, for example: ${showMissionIn(found[0]!, name)}`,
+    };
+  }
+  if (found.length > 1) {
+    return {
+      fact: `Catalogued projects ${listWords(found.map((project) => project.id))} each have a mission named ${name}: ${found.map((project) => project.missionPath).join("; ")}.`,
+      action: `Select the one you mean with the parent --workspace option and run the command again: ${found.map((project) => `${showMissionIn(project, name)} (${project.id})`).join(", or ")}`,
+    };
+  }
+  return problem ? { action: `The project catalog (${catalogPath}) could not be read, so other projects were not checked: ${problem}` } : null;
+}
+
+/** The refusal for mission `name` not found under `missionsRoot`, naming any other catalogued project that has it. */
+export function missionNotFoundError(
+  missionsRoot: string, name: string, base: { fact: string; consequence: string; action: string }, lead = "It is",
+): ScopeCliError {
+  const elsewhere = missionElsewhere(missionsRoot, name, lead);
+  if (!elsewhere) return new ScopeCliError(base);
+  return new ScopeCliError({
+    fact: elsewhere.fact ? `${base.fact} ${elsewhere.fact}` : base.fact,
+    consequence: base.consequence,
+    action: elsewhere.fact ? elsewhere.action : `${base.action} ${elsewhere.action}`,
+  });
+}
+
+/** Mission folders (with a node file) directly under `missionsRoot`; 0 when there's no such folder. */
+function countMissions(missionsRoot: string): number {
+  try {
+    return fs.readdirSync(missionsRoot, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && resolveNodeFile(path.join(missionsRoot, entry.name)) !== null).length;
+  } catch {
+    return 0;
+  }
+}
+
+/** The catalogued project work-install would pick for `cwd` by its working directory (the deepest root holding it). */
+function projectHoldingCwd(catalogPath: string, cwd: string): string | null {
+  try {
+    const found = inferCatalogProject(catalogPath, new ProjectReadError("project_required", "no project holds the working directory"), { cwd }, []);
+    return found.selectedBy === "cwd" ? found.id : null;
+  } catch {
+    return null;
+  }
+}
+
+/** For a command that used the configured default root: one line for each other catalogued project, with the option
+ *  that selects it, so work filed there isn't mistaken for absent. */
+function otherProjectLines(selectedRoot: string, cwd: string, configPath?: string): string[] {
+  const { catalogPath, projects, problem } = otherCatalogProjects(selectedRoot, configPath);
+  if (problem) return [`warning: the project catalog (${catalogPath}) could not be read, so other catalogued projects are not listed: ${problem}`];
+  if (projects.length === 0) return [];
+  const here = projectHoldingCwd(catalogPath, cwd);
+  return projects.map((project) => {
+    const count = countMissions(project.missionsRoot);
+    const details = [`${count === 0 ? "no" : count} mission${count === 1 ? "" : "s"}`, ...(project.id === here ? ["the working directory is inside it"] : [])];
+    return `Also catalogued, not used here: project ${project.id} at ${project.root} (${details.join("; ")}). Select it with: rig scope --workspace ${shellWord(project.root)} mission ls`;
   });
 }
 
@@ -576,7 +708,7 @@ export function findMission(missionsRoot: string, identifier: string): MissionIn
       return buildMissionInfo(missionsRoot, candidate);
     }
   }
-  throw new ScopeCliError({
+  throw missionNotFoundError(missionsRoot, identifier, {
     fact: `Mission "${identifier}" not found under ${missionsRoot}.`,
     consequence: "Command did not run.",
     action: "List available missions with: rig scope mission ls. "
@@ -719,16 +851,26 @@ export function findSlice(
     }
   }
   if (firstContextError) throw firstContextError;
-  throw new ScopeCliError({
+  const base = {
     fact: `Slice "${slicePath}" not found.`,
     consequence: "Command did not run.",
     action: "Check the path. List slices in a mission with: rig scope slice ls --mission <name>",
-  });
+  };
+  // A hinted mission this tree doesn't have may be another catalogued project's.
+  if (hintMission && resolveNodeFile(path.join(missionsRoot, hintMission)) === null) {
+    throw missionNotFoundError(missionsRoot, hintMission, base, `Mission ${hintMission} is`);
+  }
+  throw new ScopeCliError(base);
 }
 
 /** POSIX single-quoting for a path shown in a command. */
 function quoteArg(value: string): string {
   return `'${value.replace(/'/g, `'"'"'`)}'`;
+}
+
+/** A command word as typed: bare when the shell reads it as is, else single-quoted. */
+export function shellWord(value: string): string {
+  return /^[A-Za-z0-9_@%+=:,./-]+$/.test(value) ? value : quoteArg(value);
 }
 
 /**

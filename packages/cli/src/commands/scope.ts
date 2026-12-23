@@ -48,6 +48,9 @@ import {
   enclosingMissionsRoot,
   projectIdPrefix,
   findMission,
+  missionNotFoundError,
+  missionsNamedElsewhere,
+  showMissionIn,
   indexerReadsStatusIn,
   readIndexerSliceStatus,
   resolveNodeFile,
@@ -470,7 +473,7 @@ function buildSliceCreateCommand(): Command {
   return new Command("create")
     .description("Create a new slice with SPEC.md, slice.yaml, PROGRESS.md, PROOF.md, and proof/. Conventions SSOT: docs/reference/sdlc-conventions.md (installed: $OPENRIG_HOME/reference/sdlc-conventions.md).")
     .argument("<mission>", "Mission name")
-    .argument("<slug>", "Short slug (becomes the folder name's suffix)")
+    .argument("<slug>", "Short slug; the folder is <NN>-<slug>, NN being the mission's next slice number. A leading two-digit number, as in 01-build-cli, is read as that number, not kept in the slug")
     .option("--template <kind>", `Template: ${SLICE_TEMPLATE_KINDS.join(" | ")}`, "placeholder")
     .option("--title <text>", "Display title (defaults to titlecased slug)")
     .option("--intent <text>", "Authored intent stored in SPEC.md frontmatter (defaults to title)")
@@ -490,14 +493,18 @@ function buildSliceCreateCommand(): Command {
             action: `Pick one of: ${SLICE_TEMPLATE_KINDS.join(", ")}.`,
           });
         }
-        const slug = slugify(rawSlug);
-        if (!slug) {
+        const given = slugify(rawSlug);
+        if (!given) {
           throw new ScopeCliError({
             fact: `Slug "${rawSlug}" reduces to empty after slugification.`,
             consequence: "Slice not created.",
             action: "Pick a slug containing letters or digits.",
           });
         }
+        // A name in the folder's own shape (01-build-cli) carries a slice number, not a longer slug. The number is
+        // still assigned in order below, so the folder is never numbered twice (01-01-build-cli).
+        const numbered = /^(\d{2})-(.+)$/.exec(given);
+        const slug = numbered ? numbered[2]! : given;
         const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace, strictOverride: true });
         const mission = findMission(missionsRoot, missionName);
         let nn = nextSliceNN(mission.absPath);
@@ -536,6 +543,13 @@ function buildSliceCreateCommand(): Command {
           if (tryClaimSliceNN(mission.absPath, nn, `slices/${sliceFolder}/slice.yaml`)) break;
           nn++;
           id = sliceIdFromMission(missionId, nn);
+        }
+        const advisories: string[] = [];
+        if (numbered && Number(numbered[1]) !== nn) {
+          const holder = listSlices(mission, "all").find((slice) => slice.nn === Number(numbered[1]));
+          advisories.push(holder
+            ? `Slice number ${numbered[1]} is taken by ${holder.name} (${holder.absPath}), so this slice is ${pad2(nn)}; the ${numbered[1]}- was dropped from its name.`
+            : `Slices are numbered in order, so this slice is ${pad2(nn)}; the ${numbered[1]}- was dropped from its name.`);
         }
         const createdDate = todayDateISO();
         const body = renderSliceTemplate(kind, {
@@ -597,6 +611,7 @@ function buildSliceCreateCommand(): Command {
             path: sliceAbs,
             readmePath,
             template: kind,
+            advisories,
           },
         };
         emit(out, payload, json, [
@@ -604,6 +619,7 @@ function buildSliceCreateCommand(): Command {
           `  id: ${payload.slice.id}`,
           `  template: ${kind}`,
           `  path: ${payload.slice.path}`,
+          ...advisories.map((advisory) => `  advisory: ${advisory}`),
         ]);
       } catch (err) {
         fail(err, json, out);
@@ -1508,6 +1524,14 @@ function buildMissionCreateCommand(): Command {
         } catch (error) {
           rootAdvisories.push(`The enclosing project's mission IDs couldn't be checked for ${id}: ${(error as Error).message}`);
         }
+        // Another catalogued project's mission of the same name is named, not refused: it may be the one meant.
+        const elsewhere = missionsNamedElsewhere(missionsRoot, name);
+        for (const project of elsewhere.found) {
+          rootAdvisories.push(`Catalogued project ${project.id} already has a mission named ${name} (${project.missionPath}). If that is the one you meant, work in it with ${showMissionIn(project, name)} and remove this new one.`);
+        }
+        if (elsewhere.problem) {
+          rootAdvisories.push(`Other catalogued projects couldn't be checked for a mission named ${name}: the project catalog (${elsewhere.catalogPath}) could not be read: ${elsewhere.problem}`);
+        }
         // Resolve titles + render templates before any filesystem side
         // effects. A stale current or legacy notes-template override must
         // fail before mkdir, or it leaks a half-created mission directory.
@@ -1751,7 +1775,7 @@ function buildAuditCommand(): Command {
 
         const missionDir = path.join(missionsRoot, missionName);
         if (!fs.existsSync(missionDir)) {
-          throw new ScopeCliError({ fact: `Mission "${missionName}" not found at ${missionDir}.`, consequence: "Cannot audit.", action: "Check the mission name." });
+          throw missionNotFoundError(missionsRoot, missionName, { fact: `Mission "${missionName}" not found at ${missionDir}.`, consequence: "Cannot audit.", action: "Check the mission name." });
         }
 
         const missionReadme = resolveNodeFile(missionDir) ?? path.join(missionDir, "SPEC.md");
@@ -2892,13 +2916,17 @@ Workspace: the parent option --workspace selects the missions root this command 
 A project root uses its project.yaml missions.root, else its missions/ folder; a
 folder named missions is used as is. Use it for a catalog project, for example
 $(rig config get workspace.projects_root)/<project>. Without --workspace,
-OPENRIG_WORK_ROOT applies, then the configured workspace.slices_root.`;
+OPENRIG_WORK_ROOT applies, then the project whose workspace.yaml entry lists
+this seat's rig, then the configured workspace.slices_root (and the other
+catalogued projects are named, with the --workspace value for each). A mission
+missing here is looked up by name in the other catalogued projects; scope never
+switches project by itself.`;
 }
 
 export function scopeCommand(): Command {
   const cmd = new Command("scope")
     .description("Scope tree primitive: missions, slices, sub-slices (per conventions/scope-and-versioning)")
-    .option("--workspace <path>", "Workspace root; use its project.yaml missions.root, else missions/. A directory named missions without its own missions/ child is used directly. If the tree is missing, fall back to configured workspace.slices_root, except slice create and approve, which refuse, and mission create, which refuses a path that isn't an existing directory and otherwise creates the missions tree inside it. Without this flag, OPENRIG_WORK_ROOT is tried first with the same exceptions.");
+    .option("--workspace <path>", "Workspace root; use its project.yaml missions.root, else missions/. A directory named missions without its own missions/ child is used directly. If the tree is missing, fall back to configured workspace.slices_root, except slice create and approve, which refuse, and mission create, which refuses a path that isn't an existing directory and otherwise creates the missions tree inside it. Without this flag, OPENRIG_WORK_ROOT is tried first with the same exceptions, then the catalogued project that lists this seat's rig; on the configured root, the other catalogued projects are named with the value of this flag for each.");
 
   const slice = new Command("slice").description("Slice-tier commands");
   slice.addCommand(buildSliceLsCommand());

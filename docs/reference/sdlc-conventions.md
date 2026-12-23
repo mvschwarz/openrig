@@ -403,7 +403,11 @@ work rather than opening another task for it.
 - **Scaffold**: `rig scope slice create` emits `SPEC.md` + `slice.yaml` +
   `PROGRESS.md` + `PROOF.md` + `proof/` for every template kind (and registers
   the slice in `mission.yaml` when that manifest exists; legacy missions
-  without one remain supported); `rig scope mission create` emits an
+  without one remain supported). The folder is `<NN>-<slug>`, NN being the
+  mission's next slice number; a name given in that shape (`01-build-cli`) is
+  read as number and slug, so the folder is never numbered twice, and an advisory
+  says when the number it asked for wasn't the one assigned.
+  `rig scope mission create` emits an
   intent-bearing `SPEC.md` + `mission.yaml` + `PROGRESS.md` + `NOTES.md` +
   `slices/` (plus `CAPABILITY-DELTA-v<version>.md` for a `release-X.Y.Z`
   mission). Core emits only this
