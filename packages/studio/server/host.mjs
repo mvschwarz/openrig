@@ -3229,8 +3229,11 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           let [code, t] = await curtain(a);
           const b = await fresher(code); if (b) { a = b; [code, t] = await curtain(a); }
           if (code !== 200 || typeof t?.text !== "string") return json(res, 200, { ok: false, why: t?.reason ?? "This agent's terminal couldn't be read." });
+          // No Herdr read here (its status probe waits up to 3 s behind the terminal's attach): the Terminal tab's Herdr button
+          // takes its answer from /api/studio/terminal/herdr — the read the Agents page already keeps for a minute — once the terminal
+          // is open, so attach never waits for Herdr (#5241).
           return json(res, 200, { watch: true, type: cfg.terminalWs === true, ws: cfg.terminalWs === true ? `/api/studio/agents/${encodeURIComponent(a.seat)}/terminal/ws` : null, session: a.seat, text: t.text.slice(-64 * 1024),
-            geometry: await geometryOfSeat(a.seat), herdr: (await herdrDesktop(req)) ? "desktop" : herdrForwarded(cfg) ? "forwarded" : cfg.sdkRuntime ? "not-yet" : null });
+            geometry: await geometryOfSeat(a.seat) });
         }
         // The pane size alone: the Terminal tab polls it while open, so a resize of the agent's real terminal reaches the view.
         if (what === "terminal-size") {

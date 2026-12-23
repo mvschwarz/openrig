@@ -74,7 +74,7 @@ test("a viewer the host didn't admit gets 403 on /team/ws and never reaches the 
 // On the owner's OWN computer, "Open all terminals" asks Core to open every rig in Herdr on this
 // desktop (POST /api/terminal/open-all, the terminal token). Only the local Studio, only a browser at a loopback name with nothing proxying it, only
 // while Core says Herdr is there and running.
-async function desk(t, { herdr = { available: true, alive: true }, openAll = { ok: true, provider: "herdr", rigs: [{ rig: "team", opened: ["a", "b"], absent: [] }] }, extra = {}, strict = false } = {}) {
+async function desk(t, { herdr = { available: true, alive: true }, openAll = { ok: true, provider: "herdr", rigs: [{ rig: "team", opened: ["a", "b"], absent: [] }] }, extra = {}, strict = false, statusDelay = 0 } = {}) {
   const seen = [];
   const core = http.createServer(async (req, res) => {
     let body = ""; for await (const c of req) body += c;
@@ -84,7 +84,7 @@ async function desk(t, { herdr = { available: true, alive: true }, openAll = { o
       res.writeHead(401, { "content-type": "application/json" }); return res.end(JSON.stringify({ error: "unauthorized" }));
     }
     res.writeHead(200, { "content-type": "application/json" });
-    if (req.url.startsWith("/api/terminal/status")) return res.end(JSON.stringify({ providers: [{ name: "herdr", status: { available: herdr.available }, liveness: { alive: herdr.alive } }] }));
+    if (req.url.startsWith("/api/terminal/status")) { if (statusDelay) await new Promise((r) => setTimeout(r, statusDelay)); return res.end(JSON.stringify({ providers: [{ name: "herdr", status: { available: herdr.available }, liveness: { alive: herdr.alive } }] })); }
     if (req.url === "/api/terminal/open-all") return res.end(JSON.stringify(openAll));
     if (req.url === "/api/ps") return res.end(JSON.stringify([{ rigId: "rig-01", name: "team" }, { rigId: "rig-02", name: "research" }]));
     if (req.url === "/api/terminal/open") return res.end(JSON.stringify({ ok: true, provider: "herdr", opened: ["a", "b", "c"], absent: [{ seat: "d" }] }));
@@ -97,7 +97,7 @@ async function desk(t, { herdr = { available: true, alive: true }, openAll = { o
   const h = await createHost(cfg, { boxChat: chatC }); const s = http.createServer(h);
   await new Promise((r) => s.listen(0, "127.0.0.1", r)); t.after(() => s.close()); cfg.port = s.address().port;
   const origin = () => `http://127.0.0.1:${cfg.port}`;
-  const info = async (headers = {}) => (await (await fetch(`${origin()}/api/studio/agents/team-lead%40team/terminal`, { headers })).json()).herdr;
+  const info = async (headers = {}) => await (await fetch(`${origin()}/api/studio/agents/team-lead%40team/terminal`, { headers })).json();
   const open = async (headers = {}, body = "{}") => { const r = await fetch(`${origin()}/api/studio/terminal/open-all`, { method: "POST", headers: { "content-type": "application/json", origin: origin(), ...headers }, body }); return { status: r.status, body: await r.json() }; };
   const where = async (headers = {}) => (await (await fetch(`${origin()}/api/studio/terminal/herdr`, { headers })).json()).herdr;
   return { info, open, where, seen, cfg };
@@ -105,7 +105,10 @@ async function desk(t, { herdr = { available: true, alive: true }, openAll = { o
 
 test("desk + a browser on this computer + Herdr running: 'desktop'; open-all goes to Core with the TERMINAL token and says what opened", async (t) => {
   const w = await desk(t);
-  assert.equal(await w.info(), "desktop");
+  // The attach's info route never reads Herdr (#5241): no field, no status probe; the button's answer is the Agents page's own read.
+  assert.equal((await w.info()).herdr, undefined);
+  assert.ok(!w.seen.some((x) => x.url.startsWith("/api/terminal/status")), "the info route never asks Core for Herdr's status");
+  assert.equal(await w.where(), "desktop");
   const r = await w.open();
   assert.equal(r.status, 200); assert.deepEqual(r.body, { ok: true, opened: 2, absent: 0 });
   const call = w.seen.find((x) => x.url === "/api/terminal/open-all");
@@ -116,22 +119,38 @@ test("desk + a browser on this computer + Herdr running: 'desktop'; open-all goe
 // runtime, so it also looks able to carry /team/ (herdrForwarded) while its place offers no /team/. A local Studio with Core's real token rule.
 test("a local Studio (direct SDK runtime, Core strict about the terminal token): 'desktop', and open-all opens", async (t) => {
   const w = await desk(t, { strict: true, extra: { sdkRuntime: "http://127.0.0.1:9" } });
-  assert.equal(await w.info(), "desktop");
+  assert.equal(await w.where(), "desktop");
   assert.equal(w.seen.find((x) => x.url.startsWith("/api/terminal/status"))?.auth, "Bearer term-token", "Herdr's status is read with the terminal token");
   const r = await w.open();
   assert.equal(r.status, 200); assert.deepEqual(r.body, { ok: true, opened: 2, absent: 0 });
   // Proxied, the same desk falls back to what it could carry (the client then shows /team/ only where the place offers it).
-  assert.equal(await w.info({ "x-forwarded-for": "100.64.0.9" }), "forwarded");
+  assert.equal(await w.where({ "x-forwarded-for": "100.64.0.9" }), "forwarded");
 });
 
 test("not offered (and open-all refused, Core never asked to open): Herdr not running, proxied, or a hosted box", async (t) => {
   const off = await desk(t, { herdr: { available: true, alive: false } });
-  assert.equal(await off.info(), null); const refused = await off.open(); assert.equal(refused.status, 409); assert.equal(refused.body.kind, "herdr_down");
+  assert.equal((await off.info()).watch, true, "the attach still answers while Herdr is down");
+  assert.equal(await off.where(), null); const refused = await off.open(); assert.equal(refused.status, 409); assert.equal(refused.body.kind, "herdr_down");
   assert.ok(!off.seen.some((x) => x.url === "/api/terminal/open-all"), "Core is never asked to open");
   const proxied = await desk(t);
-  assert.equal(await proxied.info({ "x-forwarded-for": "100.64.0.9" }), null);
+  assert.equal(await proxied.where({ "x-forwarded-for": "100.64.0.9" }), null);
   assert.equal((await proxied.open({ "cf-connecting-ip": "203.0.113.4" })).status, 409);
   assert.ok(!proxied.seen.some((x) => x.url === "/api/terminal/open-all"));
+});
+
+// The attach's critical path: a slow Herdr status read (Core's route timeout is 3 s, the transport probe 5 s; a Core that answers
+// late stands in for a slow one) delays only the button's own read, never the terminal info route (#5241).
+test("a slow Herdr status read delays the button's read, not the terminal attach", async (t) => {
+  const w = await desk(t, { statusDelay: 800 });
+  const t0 = performance.now();
+  const info = await w.info();
+  const attachMs = performance.now() - t0;
+  assert.equal(info.watch, true); assert.ok(!("herdr" in info), "no herdr in the info route's answer");
+  assert.ok(attachMs < 400, `the info route answered in ${attachMs.toFixed(0)} ms, not the status read's 800 ms`);
+  assert.ok(!w.seen.some((x) => x.url.startsWith("/api/terminal/status")), "Core's Herdr status was never read for the attach");
+  const t1 = performance.now();
+  assert.equal(await w.where(), "desktop", "the button's data source still answers");
+  assert.ok(performance.now() - t1 >= 550, "the button's own read pays the status delay");
 });
 
 // Everything's group action. 'Where Herdr opens' is its own small read, and { rig } opens that one rig: its id from Core's rig list,
