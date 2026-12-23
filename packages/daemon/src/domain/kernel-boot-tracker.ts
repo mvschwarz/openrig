@@ -72,6 +72,9 @@ export interface KernelBootStatus {
   /** The boot is the restore of an existing kernel a reboot or crash left down, not a first boot:
    *  whether that restore is still running or has returned. null for any other boot. */
   existingRestore: "in_progress" | "finished" | null;
+  /** Present when the boot started a runtime whose sign-in check couldn't decide: why it wasn't confirmed. The seats
+   *  themselves show whether they're signed in. */
+  signInUnconfirmed?: string;
 }
 
 export interface KernelBootTrackerDeps {
@@ -102,6 +105,7 @@ export class KernelBootTracker {
   private managedKernelDetail: string | null = null;
   private managedKernelPartialDetail: string | undefined;
   private existingRestore = false;
+  private signInUnconfirmed: string | null = null;
 
   constructor(private readonly deps: KernelBootTrackerDeps) {}
 
@@ -148,11 +152,12 @@ export class KernelBootTracker {
     variant: string | null,
     bootstrapPromise: Promise<Pick<BootstrapResult, "errors">>,
     expectedSeats?: readonly string[] | null,
-    opts: { existingRestore?: boolean } = {},
+    opts: { existingRestore?: boolean; signInUnconfirmed?: string | null } = {},
   ): void {
     if (this.bootstrapInFlight) return;
     this.bootstrapInFlight = true;
     this.existingRestore = opts.existingRestore === true;
+    this.signInUnconfirmed = opts.signInUnconfirmed ?? null;
     this.state = "booting";
     this.variant = variant;
     this.detail = null;
@@ -210,6 +215,7 @@ export class KernelBootTracker {
         : this.detail,
       lastBootFailure,
       existingRestore: this.existingRestore ? (this.bootstrapInFlight ? "in_progress" : "finished") : null,
+      ...(this.signInUnconfirmed ? { signInUnconfirmed: this.signInUnconfirmed } : {}),
     };
   }
 

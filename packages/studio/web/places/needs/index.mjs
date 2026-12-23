@@ -6,17 +6,19 @@
 // updates the cards in place and a reply draft, an option chosen or the focus stays put. trusted() takes only HTML we made and already
 // escaped: markdown()'s output, and the shared string helpers from work/view.mjs and shell/window.mjs (tagline, textHtml,
 // recordedAnswerHtml, tourChip, windowLine) until those have template versions.
+import { liveClient } from "../../live.mjs";
 import { qs } from "../../shell/html.mjs";
 import { oneLine, subjectOf, decisionText, savedTitle } from "./decision-title.mjs";
 import { splitCard } from "./card-parts.mjs";   // a card's text in its parts: read open, each answer's result, background folded
 import { html, render, nothing, repeat, live, trusted, mount } from "../../shell/tpl.mjs";
 import { waiting } from "../../kit/waiting.mjs";   // one way to say a view is waiting on a read
 import { markdown, withPaths } from "../../shell/markdown.mjs";
-import { age, when, whoWords, tagline, textHtml, opId, styles, recordedAnswerHtml, recordedAnswerAttribution, tourChip, netFromWords } from "../work/view.mjs";
+import { age, when, whoWords, tagline, textHtml, opId, styles, recordedAnswerHtml, recordedAnswerAttribution, tourChip, netFromWords, partyAddress, namesFor, partiesOf } from "../work/view.mjs";
 import { windowLine } from "../../shell/window.mjs";
 import { personSub } from "../../shell/people.mjs";
 import { dayWords, sinceClock } from "../../shell/times.mjs";
 import { installCopy } from "../../kit/copy.mjs";
+import { addressAfter } from "../agents/address-view.mjs";   // the asker's network address, muted, after its name
 import { icon } from "../../kit/icons.mjs";
 import { pairedMachines, hasPaired } from "../../shell/paired.mjs";
 import { seatWorkHref } from "../work/fleet.mjs";
@@ -25,6 +27,15 @@ export { kindOf };
 
 // How often an open Needs you reads again (filters.mjs, shared with an agent's page, whose asks follow the same clock).
 export { NEEDS_POLL_MS, NEEDS_IDLE_MS, NEEDS_IDLE_POLL_MS, needsPollMs };
+/** The shortest time between two reads a queue event brings forward (the poll is the floor; events only bring a read sooner). */
+export const NEEDS_EVENT_MIN_MS = 5_000;
+/** A person's address as Core reads one (session-name.ts isHumanSeatSessionRef: human or human-<name> at kernel or host, or <name>@external),
+ *  or a network person (person:<id>). */
+const PERSON_ADDRESS = /^person:|^[A-Za-z0-9._:-]+@external$|^human(?:-[A-Za-z0-9._-]+)?@(?:kernel|host)$/;
+/** Whether a stream event can change Needs you: an ask made of, claimed by or handed to a person, or a person's answer
+ *  recorded. Other queue traffic (agents' work, notes, tag-adds) waits for the poll. @param {any} e */
+export const movesNeeds = (e) => typeof e?.type === "string" && (e.type === "queue.answer_recorded"
+  || (["queue.created", "queue.claimed", "queue.unclaimed", "queue.handed_off"].includes(e.type) && [e.destinationSession, e.toSession].some((a) => PERSON_ADDRESS.test(String(a ?? "")))));
 /** The header's "N agents working" re-reads the roster at most this often (on entry and on return to the tab it reads at once). */
 export const WORKING_MS = 30_000;
 const LAYERS = ["current", "fyi", "later", "withdrawn", "decided", "replies"];
@@ -314,7 +325,16 @@ export function pruneDrafts(now = Date.now()) {
 export const WITHDRAW = { tell: (/** @type {string} */ asker) => `Decline it. Say why; we'll tell ${asker}.`,
   done: (/** @type {string} */ asker) => `Declined. ${asker} is told you won't answer this.`,
   told: (/** @type {string} */ asker) => `${asker} is told you won't answer it.` };
-const withdrawWords = (/** @type {any} */ from) => WITHDRAW.tell(from?.kind === "agent" ? from.name ?? whoWords(from) : whoWords(from));
+/** The page's names (Live's one rule), kept by the last render for what's drawn outside its card loop (a decided card's note, a decline's
+ *  note). @type {((a: string) => string) | null} */
+let pageNamed = null;
+/** The Needs-you page's one set of names (Live's rule) over everything its cards name: each card's parties, the path it came up through,
+ *  who answered it in a conversation or decided for the person, who resumed it, who withdrew it, another machine's asker. @param {any[]} page */
+export const needsNames = (page) => namesFor(page.flatMap((/** @type {any} */ i) => [...partiesOf(i), ...(Array.isArray(i?.path?.through) ? i.path.through : []),
+  i?.answeredIn?.by, i?.answeredIn?.decider, i?.resumed?.agent, i?.withdrawnBy, typeof i?.next?.asker === "string" ? i.next.asker : null]));
+/** A party's words on this page: its own plain words, or read apart from a namesake on the page. @param {any} w @param {any} named @param {string} plain */
+const nameIn = (w, named, plain) => { const a = partyAddress(w), n = a && named ? named(a) : ""; return n.includes(" · ") ? n : plain; };
+const withdrawWords = (/** @type {any} */ from, /** @type {any} */ named = pageNamed) => WITHDRAW.tell(nameIn(from, named, from?.kind === "agent" ? from.name ?? whoWords(from) : whoWords(from)));
 const updateButtons = (i, size) => html`<button class="btn ghost ${size}" type="button" data-layer="later" data-id=${keyOf(i)}>Acknowledge</button><button class="btn ghost ${size}" type="button" data-layer="withdrawn" data-id=${keyOf(i)}>Hide</button>`;
 
 // Every queue card takes a reply, and the person sees whether it landed.
@@ -326,9 +346,9 @@ export const RESUMED_WORDS = {
   result: (/** @type {string} */ agent) => `${agent}'s result`,
   open: (/** @type {string} */ agent) => `Open ${agent}'s conversation →`,
 };
-export function resumedHtml(/** @type {any} */ i, /** @type {any} */ ctx) {
+export function resumedHtml(/** @type {any} */ i, /** @type {any} */ ctx, /** @type {any} */ named = pageNamed) {
   const x = i?.resumed; if (!x || typeof x !== "object") return nothing;
-  const agent = x.agent ? whoWords(x.agent) : "The agent";
+  const agent = x.agent ? nameIn(x.agent, named, whoWords(x.agent)) : "The agent";
   const href = x.agent?.address && typeof ctx?.href === "function" ? ctx.href({ agent: x.agent.address }) : "";
   return html`<section aria-label="What happened next" data-resumed><p class="sub">${x.done ? RESUMED_WORDS.done(agent) : RESUMED_WORDS.working(agent)}${x.at ? ` · ${when(x.at)}` : ""}</p>${
     x.result ? html`<span class="lab">${RESUMED_WORDS.result(agent)}</span><div style="white-space:pre-wrap">${x.result}</div>` : nothing}${
@@ -397,10 +417,10 @@ function threadHtml(i, th, o, ctx, draft, activity = null) {
     th.status ? html`<p class=${th.warn ? "warn" : "muted"} role="status">${th.status}${th.term ? html` <a class="lnk" href=${ctx.href({ agent: o.address, tab: "term" })}>Open its terminal →</a>` : nothing}</p>` : nothing}</div>`;
 }
 // The path on the card (the server's walk of the queue's own record; no line when it isn't known).
-const pathName = (w) => (w?.kind === "unknown" && w.address ? w.address.split("@")[0] : whoWords(w));
+const pathName = (w, named = pageNamed) => nameIn(w, named, w?.kind === "unknown" && w.address ? w.address.split("@")[0] : whoWords(w));
 // The opened card has the count; the closed card says the path alone, in the same quiet style.
-const pathLine = (p, count = true) => (!p?.through?.length ? nothing
-  : html`<span class="sub path">Came up through ${p.bounded ? "… → " : ""}${p.through.map(pathName).join(" → ")}${count && p.settled ? ` · ${p.settled} already settled below you` : ""}</span>`);
+export const pathLine = (p, count = true, named = pageNamed) => (!p?.through?.length ? nothing
+  : html`<span class="sub path">Came up through ${p.bounded ? "… → " : ""}${p.through.map((/** @type {any} */ w) => pathName(w, named)).join(" → ")}${count && p.settled ? ` · ${p.settled} already settled below you` : ""}</span>`);
 // The session summary: counted from the first view of Needs you in this tab (sessionStorage), the decisions made here, and the minutes
 // from that first view to the last decision. Shown when nothing is waiting; the daily record lives on Home.
 const SESSION = "session", SESSION_MAX = 500;
@@ -418,8 +438,8 @@ export const sessionWords = (s) => {
   const n = s.decided.length, m = Math.max(1, Math.round(((s.last ?? s.start) - s.start) / 60_000));
   return `${n} decision${n === 1 ? "" : "s"} · ${m} minute${m === 1 ? "" : "s"} · 0 waiting on you`;
 };
-function replyBox(i, from, answered, draft = "", asking = false) {
-  const agent = from?.kind === "agent" ? from.name : whoWords(from);
+function replyBox(i, from, answered, draft = "", asking = false, named = pageNamed) {
+  const agent = nameIn(from, named, from?.kind === "agent" ? from.name : whoWords(from));
   // A refused or unconfirmed send keeps the words in the editor. live(): a newer read never overwrites what
   // the person is typing (the input listener keeps the draft, so it matches the box).
   // Where Ask can't open a thread, the card's note is never called Ask: "Add a note to this request" / "Add note".
@@ -434,12 +454,21 @@ const answeredSentence = (a) => !a ? "" : /^For /.test(a) ? ` ${a}.` : a.startsW
 const savedLine = (n, ctx) => (n.decision?.id && ctx?.href ? html`<a class="lnk" href=${ctx.href({ work: { decision: n.decision.id } })}>Saved to Decisions →</a>`
   : n.decisionWhy ? html`<span class="sub">${n.decisionWhy}</span>` : nothing);
 // Where the answer went: a person's own conversation by the card's words ("your conversation with Claude Code"), never its issued id.
-const sentToWords = (n) => (n.sentWho?.kind === "conversation" && n.sentWho.address === n.sentTo ? whoWords(n.sentWho) : n.sentTo.split("@")[0]);
+const sentToWords = (n, named = pageNamed) => (n.sentWho?.kind === "conversation" && n.sentWho.address === n.sentTo ? whoWords(n.sentWho)
+  : nameIn({ kind: "unknown", address: n.sentTo }, named, n.sentTo.split("@")[0]));
+/** The decided card's " Sent to …." line: where the answer went; the person's own words Core sent on to judge went to the agent they were
+ *  talking to (toConversation). @param {any} n */
+export const sentToLine = (n) => (n.sentTo && n.passedOn ? ` ${DECIDED_WORDS.passedOn(sentToWords(n), !!n.judge)}` : n.sentTo ? ` Sent to ${sentToWords(n)}.` : n.toConversation ? ` ${n.notNotified ? DECIDED_WORDS.toConversationNotNotified : DECIDED_WORDS.toConversation}` : "");
+/** The decided card's first words for an answer: the option picked, or the person's own words (a permission prompt's own-words answer
+ *  keeps its own line, its card's path). @param {any} i @param {any} body @param {boolean} [done] */
+export const answerWords = (i, body, done = false) => done ? NWORDS.doneWords
+  : typeof body?.text === "string" && body.text.trim() ? (i?.permission ? "Answered in your words." : DECIDED_WORDS.yourAnswer(body.text.trim()))
+  : Object.values(body?.choices ?? {}).map((o) => (i?.ask?.questions ?? []).flatMap((q) => q.options).find((x) => x.id === o)?.label).filter(Boolean).join(", ") + ".";
 // "Answered · just now" (the card turns in place the moment the answer is in).
-const decidedCard = (n, title, ctx = null) => html`<article class="ask-card"><div class="hd"><div><div class="meta"><span class="chip ok">${n.done ? NWORDS.done : "Answered"}</span><span class="sub" style="display:inline">${n.outcome === "already" ? "Already answered" : "just now"}</span></div><b>${title ?? "(no summary)"}</b><span class="sub">${n.words ?? ""}${answeredSentence(n.attribution)}${n.sentTo ? ` Sent to ${sentToWords(n)}.` : ""}</span>${savedLine(n, ctx)}${n.wordsKept ? html`<span class="sub" data-words-kept>${DECIDED_WORDS.wordsKept}</span><blockquote class="nd-unsent">${n.wordsKept}</blockquote><button class="or-link" type="button" data-copy=${n.wordsKept}>${NWORDS.copyAnswer}</button>` : nothing}${
+const decidedCard = (n, title, ctx = null) => html`<article class="ask-card"><div class="hd"><div><div class="meta"><span class="chip ok">${n.done ? NWORDS.done : "Answered"}</span><span class="sub" style="display:inline">${n.outcome === "already" ? "Already answered" : "just now"}</span></div><b>${title ?? "(no summary)"}</b><span class="sub">${n.words ?? ""}${answeredSentence(n.attribution)}${sentToLine(n)}</span>${savedLine(n, ctx)}${n.wordsKept ? html`<span class="sub" data-words-kept>${DECIDED_WORDS.wordsKept}</span><blockquote class="nd-unsent">${n.wordsKept}</blockquote><button class="or-link" type="button" data-copy=${n.wordsKept}>${NWORDS.copyAnswer}</button>` : nothing}${
   // Team recovery: the work this answer was holding up, one click away (its item in Work, where its progress and result show).
   n.unblocks && ctx?.href ? html`<a class="lnk" data-unblocked href=${ctx.href({ item: n.unblocks })}>${DECIDED_WORDS.unblocked}</a>` : nothing}${
-  n.sender?.address && ctx?.href ? html`<p class="muted" data-sender-terminal><a class="lnk" href=${ctx.href({ agent: n.sender.address, tab: "term" })}>${NWORDS.senderTerminal(agentName(n.sender))}</a></p>` : nothing}${nextLines(n.next)}</div></div></article>`;
+  n.sender?.address && ctx?.href ? html`<p class="muted" data-sender-terminal><a class="lnk" href=${ctx.href({ agent: n.sender.address, tab: "term" })}>${NWORDS.senderTerminal(agentName(n.sender, pageNamed))}</a></p>` : nothing}${nextLines(n.next)}</div></div></article>`;
 // After an answer the card leaves the list at once, so this one line says what was decided and who it went to, with the way to
 // History, where the answered card is in full.
 const answeredLine = (n, ctx) => html`<div class="nd-done" role="status" data-answered-line>${decidedCard(n, n.title, ctx)}${
@@ -450,7 +479,15 @@ export const ANSWER_WORDS = Object.freeze({ sending: "Sending…", notSent: "Not
   answering: (/** @type {number} */ s) => `Answering in ${s} s ·`, undo: "Undo" });
 export const DECIDED_WORDS = Object.freeze({ unblocked: "See the work it was holding up →",
   /** Picked options and own words both given: the picks were the answer. */
-  wordsKept: "Your choice was sent. Your own words weren't sent with it." });
+  wordsKept: "Your choice was sent. Your own words weren't sent with it.",
+  /** The person's own words on a seat's prompt, which went to the agent they were talking to, to judge. */
+  toConversation: "Sent to the agent you were talking to.",
+  /** The same, when that agent wasn't notified (too many messages already wait for it): the words are queued, and nothing was allowed. */
+  toConversationNotNotified: "Queued for the agent you were talking to, but it wasn't notified: too many messages are already waiting for it.",
+  /** A runner's permission request Core handed to its receiving agent: the person's words to judge, or their pick to decide on. */
+  passedOn: (/** @type {string} */ who, /** @type {boolean} */ words) => (words ? `Sent to ${who} to judge.` : `Sent to ${who} to decide.`),
+  /** A team's question answered in the person's own words. */
+  yourAnswer: (/** @type {string} */ words) => `Your answer: “${words}”.` });
 /** After an answer on another machine: where the agent stands with it there, and the work it was holding up, as that machine has them. */
 export const NEXT_WORDS = Object.freeze({
   /** The row that took the answer to the agent, by its state there. */
@@ -477,7 +514,7 @@ export const workAtLink = (/** @type {any} */ i) => html`${i?.machine && i.unrea
 /** The answered card's next lines for another machine's ask (the server's `next`), with one link to the work on that machine. */
 export function nextLines(/** @type {any} */ x) {
   if (!x || typeof x !== "object" || typeof x.machine !== "string" || typeof x.asker !== "string") return nothing;
-  const m = typeof x.machineName === "string" && x.machineName ? x.machineName : x.machine, agent = x.asker.split("@")[0];
+  const m = typeof x.machineName === "string" && x.machineName ? x.machineName : x.machine, agent = nameIn({ kind: "unknown", address: x.asker }, pageNamed, x.asker.split("@")[0]);   // apart from a namesake on the page
   if (x.older) return html`<span class="sub" data-next>${NEXT_WORDS.older(m)}</span>`;
   if (x.unreadable) return html`<span class="sub" data-next>${NEXT_WORDS.unreadable(m)}</span>`;
   const held = Array.isArray(x.held) ? x.held.filter((h) => h && typeof h.id === "string") : [];
@@ -620,7 +657,12 @@ export function pickOptionsOf(i, data, layer = "") {
 /** Who asked, as the card says it: an agent by its name, never its address (not "from dev-build@starter"). A kernel
  *  seat by its KERNEL-WORDS name ("your Operator", "your Advisor"); any other agent by its seat's short name (dev-build); a person or
  *  anything else in Studio's usual words. @param {any} from */
-const fromWords = (from) => (from?.kind === "agent" && typeof from.address === "string" && /^[^\s@]+@[^\s@]+$/.test(from.address) ? seatWords(from.address) : whoWords(from));
+export const fromWords = (from, named = null) => { const a = from?.kind === "agent" && typeof from.address === "string" ? from.address : "";
+  // Two askers on the page with one short name read apart, as Live names them: a live seat ("agent") or, as Core sends
+  // another machine's sender, "unknown" with an address; a two- or three-part address alike.
+  const apart = named && partyAddress(from) ? named(partyAddress(from)) : "";
+  if (apart && apart.includes(" · ")) return apart;
+  return a && /^[^\s@]+@[^\s@]+(@[^\s@]+)?$/.test(a) ? seatWords(a) : whoWords(from); };
 /** An agent's seat in the person's words: a kernel seat as "your <Pod>" (KERNEL-WORDS), else its short name. @param {string} address */
 export const seatWords = (address) => { const [seat, rig] = String(address).split("@"), pod = seat.split("-")[0];
   return rig === "kernel" && pod ? `your ${pod[0].toUpperCase()}${pod.slice(1)}` : seat; };
@@ -664,8 +706,8 @@ const inTerminalHtml = (i, ctx) => html`${i.permission ? nothing : (i.ask?.quest
   terminalHref(i, ctx) ? html`<p><a class="lnk" data-answer-there href=${terminalHref(i, ctx)}>${NWORDS.answerThere}</a></p>` : nothing}`;
 /** Where and when it was answered, once it's history: "You answered in your conversation with <asker> · <when>" with the words, or "You
  *  answered: <words> · <when>". */
-const conversationAnswerHtml = (i) => { const a = i.answeredIn;
-  return html`<section aria-label="Recorded answer"><span class="lab">Answered</span><p class="sub" data-answered-in>${conversationAnsweredLine(i, a.at ? ago(a.at) : "")}</p>${
+const conversationAnswerHtml = (i, named = pageNamed) => { const a = i.answeredIn;
+  return html`<section aria-label="Recorded answer"><span class="lab">Answered</span><p class="sub" data-answered-in>${conversationAnsweredLine(i, a.at ? ago(a.at) : "", named)}</p>${
     a.place !== "studio" && a.answeredAs !== "relayed" && a.answeredAs !== "agent" && a.words ? html`<div class="nd-words">${a.words}</div>` : nothing}</section>`; };
 /** A second answer to a question already answered in the other place (Core's 409): said, with the words given there; never a failure. What
  *  the person wrote here, when it differs, stays readable with Copy (it wasn't sent). */
@@ -689,7 +731,7 @@ export const everyoneTpl = (d) => (!d?.everyone ? nothing : html`<div class="nd-
 /** Whether the person was emailed about this card (the network mailed its owner; needs-notify.mjs). Nothing while it's being sent. */
 export const mailLine = (/** @type {any} */ i) => i?.mail?.state === "emailed" ? html`<p class="muted" data-mailed>${NWORDS.mailed(hhmm(i.mail.at))}</p>`
   : i?.mail?.state === "couldnt" ? html`<p class="warn" role="status" data-mail-failed>${NWORDS.mailFailed}</p>` : nothing;
-function itemCard(i, r, ctx, data, { chosen, notes }, rendered = null, evidenceHtml = "") {
+function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = null, evidenceHtml = "") {
   if (i.recovery) return recoveryCard(i);
   const open = r.open === keyOf(i);
   const n = notes.get(keyOf(i));
@@ -721,16 +763,16 @@ function itemCard(i, r, ctx, data, { chosen, notes }, rendered = null, evidenceH
   const streamLink = wsHref ? html` · <a class="nd-stream" href=${wsHref}>${i.stream.name}</a>` : i.stream && r.stream !== i.workstream ? ` · ${i.stream.name}` : nothing;
   const urgent = NWORDS.urgent[/** @type {"urgent"|"critical"} */ (i.urgency)];
   const meta = html`<div class="meta"><span class="chip ${i.declined ? "" : decided ? "ok" : kindOf(i) === "Decide" ? "hot" : ""}">${i.declined ? NWORDS.declined : decided ? NWORDS.answered : kindOf(i)}</span>${i.for ? html`<span class="chip nd-for" data-for=${i.for.id}>${NWORDS.forName(i.for.name)}</span>` : nothing}${
-    ref ? html`<button class="or-ref" type="button" data-copy=${ref} aria-label=${NWORDS.copy(ref)}>${ref} ${trusted(icon("copy", { size: 11 }))}</button>` : nothing}<span class="sub" style="display:inline">${decided && (i.answeredIn?.at ?? i.ask?.recorded?.at) ? `${when(i.answeredIn?.at ?? i.ask.recorded.at)} · ` : ""}${i.network ? netFromWords(i.network).replace(/^From /, "from ") : `from ${fromWords(from)}`}${i.askedIn === "conversation" && !i.for ? ` · ${NWORDS.forYou}` : ""}${i.machine ? ` · on ${i.machineName ?? i.machine}${i.asOf && Number.isFinite(Date.parse(i.asOf)) ? ` · as of ${hhmm(i.asOf)}` : ""}` : ""}${streamLink}${decided && i.answeredFor ? ` · ${recordedAnswerAttribution(i)}` : ""}${!decided ? cardTimes(i) : ""}${
-    !decided && isNew(i) ? html` <span class="nd-new">${NWORDS.newWord}</span>` : nothing}${!decided && urgent ? html` <span class="nd-urgent">· ${urgent}</span>` : nothing}</span>${i.withdrawnBy ? html`<span class="chip">Withdrawn by ${whoWords(i.withdrawnBy)}</span>` : nothing}${tourChip(i)}${
+    ref ? html`<button class="or-ref" type="button" data-copy=${ref} aria-label=${NWORDS.copy(ref)}>${ref} ${trusted(icon("copy", { size: 11 }))}</button>` : nothing}<span class="sub" style="display:inline">${decided && (i.answeredIn?.at ?? i.ask?.recorded?.at) ? `${when(i.answeredIn?.at ?? i.ask.recorded.at)} · ` : ""}${i.network ? html`${netFromWords(i.network).replace(/^From /, "from ")}${addressAfter("to" in i.network ? i.network.toAddress : i.network.fromAddress)}` : html`from ${((w) => (w.includes(" · ") ? html`<span title=${partyAddress(from)}>${w}</span>` : w))(fromWords(from, named))}`}${i.askedIn === "conversation" && !i.for ? ` · ${NWORDS.forYou}` : ""}${i.machine ? ` · on ${i.machineName ?? i.machine}${i.asOf && Number.isFinite(Date.parse(i.asOf)) ? ` · as of ${hhmm(i.asOf)}` : ""}` : ""}${streamLink}${decided && i.answeredFor ? ` · ${recordedAnswerAttribution(i, named)}` : ""}${!decided ? cardTimes(i) : ""}${
+    !decided && isNew(i) ? html` <span class="nd-new">${NWORDS.newWord}</span>` : nothing}${!decided && urgent ? html` <span class="nd-urgent">· ${urgent}</span>` : nothing}</span>${i.withdrawnBy ? html`<span class="chip">Withdrawn by ${nameIn(i.withdrawnBy, named, whoWords(i.withdrawnBy))}</span>` : nothing}${tourChip(i)}${
     i.declined?.reason ? html`<span class="sub nd-why" data-declined-why>${NWORDS.declinedWhy(i.declined.reason)}</span>` : nothing}</div>`;
   // A permission prompt's text is Core's brief to the agent relaying it ("Ask your person … rig seat decide-permission …"): the person sees
   // only "<agent> asks to run: <command>", what it holds up, and the actions.
   const personText = i.permission ? "" : i.ask?.detail || i.body || "";
   const preview = cardPreview(personText, i.title);
   const head = html`<div class="hd" data-open=${keyOf(i)} role="button" tabindex="0" aria-expanded=${String(open)} aria-label="${open ? "Hide" : "Show"} the details of ${i.reference?.ref ?? i.title ?? "this item"}"><div style="min-width:0">${meta}<b class="ttl"><span class="chev" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M6 3.5 10.5 8 6 12.5"/></svg></span><span>${i.permission ? html`${i.permission.lead} <code>${i.permission.command}</code>` : i.title ?? "(no summary)"}</span></b>${
-    i.askedIn === "conversation" ? html`<span class="sub" data-asked-in>${NWORDS.askedIn(agentName(from))}</span>` : nothing}${
-    open || !preview ? nothing : html`<span class="prevw">${preview}</span>`}${open ? nothing : pathLine(i.path, false)}${tagline(i, ctx, { hideStream: true, hideRef: true })}${
+    i.askedIn === "conversation" ? html`<span class="sub" data-asked-in>${NWORDS.askedIn(agentName(from, named))}</span>` : nothing}${
+    open || !preview ? nothing : html`<span class="prevw">${preview}</span>`}${open ? nothing : pathLine(i.path, false, named)}${tagline(i, ctx, { hideStream: true, hideRef: true })}${
     !open && n?.outcome === "refused" && n.why ? html`<p class="warn" role="status" data-refused>${n.why}</p>` : nothing}</div>${quick}</div>`;
   // A held answer (an open card's A) says so on any draw of its card, open or closed, with Undo, until it sends.
   const held = holds.get(keyOf(i));
@@ -771,17 +813,17 @@ function itemCard(i, r, ctx, data, { chosen, notes }, rendered = null, evidenceH
       long ? html`<button class="lnk" type="button" data-full=${keyOf(i)} aria-expanded=${String(full)} style="align-self:flex-start">${full ? "Show less" : "Show all"}</button>` : nothing}${
       sp?.background ? html`<details class="nd-bg" .open=${bgOpen.has(keyOf(i))}><summary data-bg=${keyOf(i)}><span class="bgchev" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M6 3.5 10.5 8 6 12.5"/></svg></span>Background <span class="sub" style="display:inline">· ${sp.folded.join(", ")}</span></summary><div class="why">${typeof sp.background === "string" ? trusted(sp.background) : sp.background}</div></details>` : nothing}` : nothing}${
     evidenceHtml ? html`<div class="why evidence">${typeof evidenceHtml === "string" ? trusted(evidenceHtml) : evidenceHtml}</div>` : nothing}${
-    pathLine(i.path)}${mailLine(i)}${th?.open ? threadHtml(i, th, owner, ctx, String(notes.get(`tdraft:${keyOf(i)}`) ?? ""), notes.get("activity")?.get?.(owner.address) ?? null) : nothing}${
-    decided ? html`${i.answeredIn ? conversationAnswerHtml(i) : recordedAnswerHtml(i)}${resumedHtml(i, ctx)}${workAtLink(i)}` : i.inTerminal ? inTerminalHtml(i, ctx) : link ? html`<p class="muted" data-link-request-note>${linkHref ? html`Accept or refuse this link on its own page, which says what the other Studio could then do on this machine. <a class="lnk" href=${linkHref} data-link-request>Open the link request →</a>`
+    pathLine(i.path, true, named)}${mailLine(i)}${th?.open ? threadHtml(i, th, owner, ctx, String(notes.get(`tdraft:${keyOf(i)}`) ?? ""), notes.get("activity")?.get?.(owner.address) ?? null) : nothing}${
+    decided ? html`${i.answeredIn ? conversationAnswerHtml(i, named) : recordedAnswerHtml(i, named)}${resumedHtml(i, ctx, named)}${workAtLink(i)}` : i.inTerminal ? inTerminalHtml(i, ctx) : link ? html`<p class="muted" data-link-request-note>${linkHref ? html`Accept or refuse this link on its own page, which says what the other Studio could then do on this machine. <a class="lnk" href=${linkHref} data-link-request>Open the link request →</a>`
       : `This link request is for ${i.machineName ?? i.machine}. Open ${i.machineName ?? i.machine}'s own Studio to accept or refuse it.`}</p>` : answerable ? html`${opts}<label class="own"><span class="sub">Or answer in your own words</span><textarea rows="1" data-keep=${keyOf(i)} data-own=${keyOf(i)} maxlength="4000" .value=${live(String(notes.get(`own:${keyOf(i)}`) ?? ""))}></textarea></label>${
-      promptTerminal ? html`<p><a class="lnk" data-answer-there href=${promptTerminal}>${NWORDS.answerThere}</a></p>` : nothing}` : !canAnswer ? html`<p class="muted">${data.answerWhy ?? data.readOnlyWhy ?? "This can't be answered from here right now."}</p>` : i.parked && i.machine ? html`<p class="muted" data-parked-there>${NEXT_WORDS.parkedThere(whoWords(i.assignee), i.machineName ?? i.machine)} <a class="lnk" href=${seatWorkHref(i.machine, i.assignee.address, i.id)}>${NEXT_WORDS.parkedOpen}</a></p>`
-      : i.parked ? html`<p class="muted" data-park-line>${PARK_WORDS.line(whoWords(i.assignee))} <a class="lnk" href=${ctx.href({ agent: i.assignee.address })}>${PARK_WORDS.talk(whoWords(i.assignee))}</a></p>` : i.ask?.intent === "update" ? html`<p class="muted">This is an update; it doesn't need an answer.</p>` : html`<p class="muted">This item can't be answered here. Ask ${whoWords(from)} about it instead.</p>`}${
+      promptTerminal ? html`<p><a class="lnk" data-answer-there href=${promptTerminal}>${NWORDS.answerThere}</a></p>` : nothing}` : !canAnswer ? html`<p class="muted">${data.answerWhy ?? data.readOnlyWhy ?? "This can't be answered from here right now."}</p>` : i.parked && i.machine ? html`<p class="muted" data-parked-there>${NEXT_WORDS.parkedThere(nameIn(i.assignee, named, whoWords(i.assignee)), i.machineName ?? i.machine)} <a class="lnk" href=${seatWorkHref(i.machine, i.assignee.address, i.id)}>${NEXT_WORDS.parkedOpen}</a></p>`
+      : i.parked ? html`<p class="muted" data-park-line>${PARK_WORDS.line(nameIn(i.assignee, named, whoWords(i.assignee)))} <a class="lnk" href=${ctx.href({ agent: i.assignee.address })}>${PARK_WORDS.talk(nameIn(i.assignee, named, whoWords(i.assignee)))}</a></p>` : i.ask?.intent === "update" ? html`<p class="muted">This is an update; it doesn't need an answer.</p>` : html`<p class="muted">This item can't be answered here. Ask ${nameIn(from, named, whoWords(from))} about it instead.</p>`}${
     note}${
     // UX10:17: a decision's answer and question are separate. Ask reveals its note editor; a kept draft stays visible after kind changes.
     // Core takes notes only on OPEN rows; closed cards have neither the editor nor a no-network Ask button.
     !link && !decided && i.open !== false && !i.inTerminal && !promptPick && data.canAnswer === true && data.canWrite !== false
       ? html`<div data-note-box=${keyOf(i)} ?hidden=${answerable && !notes.get(`ask-open:${keyOf(i)}`) && !String(notes.get(`draft:${keyOf(i)}`) ?? "").trim()}>${
-        replyBox(i, from, answered, notes.has(`draft:${keyOf(i)}`) ? notes.get(`draft:${keyOf(i)}`) : (["failed", "uncertain", "changed"].includes(notes.get(`reply:${keyOf(i)}`)?.outcome) ? notes.get(`reply:${keyOf(i)}`).text ?? "" : ""), !!answerable)}</div>` : nothing}<div data-reply-status=${keyOf(i)} style="display:contents">${replyState(notes.get(`reply:${keyOf(i)}`), i.parked ? whoWords(i.assignee) : "")}</div>${
+        replyBox(i, from, answered, notes.has(`draft:${keyOf(i)}`) ? notes.get(`draft:${keyOf(i)}`) : (["failed", "uncertain", "changed"].includes(notes.get(`reply:${keyOf(i)}`)?.outcome) ? notes.get(`reply:${keyOf(i)}`).text ?? "" : ""), !!answerable, named)}</div>` : nothing}<div data-reply-status=${keyOf(i)} style="display:contents">${replyState(notes.get(`reply:${keyOf(i)}`), i.parked ? nameIn(i.assignee, named, whoWords(i.assignee)) : "")}</div>${
     // What Decide will save sits above it: it changes what Decide does, so it's read before the press, not after.
     answerable && !promptPick ? decisionBits(i, notes, ch) : nothing}<div class="row">${
     answerable ? html`<button class="btn pri" type="button" data-decide=${keyOf(i)}>${verb}</button>` : nothing}${
@@ -792,12 +834,12 @@ function itemCard(i, r, ctx, data, { chosen, notes }, rendered = null, evidenceH
     // machine too). With conversations, another machine's agent is asked through the lead; only home's own agents are asked in the card.
     // With an owning agent, Ask opens the thread inside this card; without one it leaves for the lead's conversation, as before.
     link ? nothing : owner ? (th?.open ? nothing : html`<button class="btn ghost" type="button" data-tstart=${keyOf(i)}>Ask ${owner.name}</button>`)
-    : (noNetwork && (decided || i.open === false)) ? nothing : html`<button class="btn ghost" type="button" data-focusreply=${noNetwork ? keyOf(i) : nothing} data-ask=${noNetwork ? nothing : keyOf(i)}>${noNetwork ? "Add a note" : `Ask ${from?.kind === "agent" && !i.machine ? from.name : ctx.lead ? ctx.lead.split("@")[0] : "your lead"} about this`}</button>`}${
+    : (noNetwork && (decided || i.open === false)) ? nothing : html`<button class="btn ghost" type="button" data-focusreply=${noNetwork ? keyOf(i) : nothing} data-ask=${noNetwork ? nothing : keyOf(i)}>${noNetwork ? "Add a note" : `Ask ${from?.kind === "agent" && !i.machine ? nameIn(from, named, from.name) : ctx.lead ? ctx.lead.split("@")[0] : "your lead"} about this`}</button>`}${
     // The board: Decline sits apart at the row's end, in words; it opens the reason box (a Decline tells whoever asked).
     !link && canAct && canAnswer && r.layer === "current" && !i.inTerminal && !promptPick ? html`<button class="or-act nd-withdraw" type="button" data-more=${keyOf(i)} aria-expanded="false">Decline</button>` : nothing}</div>${
-    !link && canAct && canAnswer && !i.inTerminal && !promptPick ? html`<div class="withdraw" data-wd=${keyOf(i)} hidden><label><span class="sub">${withdrawWords(from)}</span><input type="text" maxlength="300" data-keep=${keyOf(i)} data-reason=${keyOf(i)}></label><div class="row"><button class="btn sec sm" type="button" data-withdraw=${keyOf(i)}>Decline</button></div></div>` : nothing}${
+    !link && canAct && canAnswer && !i.inTerminal && !promptPick ? html`<div class="withdraw" data-wd=${keyOf(i)} hidden><label><span class="sub">${withdrawWords(from, named)}</span><input type="text" maxlength="300" data-keep=${keyOf(i)} data-reason=${keyOf(i)}></label><div class="row"><button class="btn sec sm" type="button" data-withdraw=${keyOf(i)}>Decline</button></div></div>` : nothing}${
     // The sender's terminal: another way to answer, below the card's own (it used to sit between the reading and the answers).
-    senderHref && !i.inTerminal && !promptTerminal ? html`<p class="muted nd-term" data-sender-terminal><a class="lnk" href=${senderHref}>${NWORDS.senderTerminal(agentName(from))}</a></p>` : nothing}</div>`;
+    senderHref && !i.inTerminal && !promptTerminal ? html`<p class="muted nd-term" data-sender-terminal><a class="lnk" href=${senderHref}>${NWORDS.senderTerminal(agentName(from, named))}</a></p>` : nothing}</div>`;
   return html`<article class="ask-card open">${head}${heldRow}${body}</article>`;
 }
 
@@ -1207,6 +1249,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const openAt = r.open ? shown.findIndex((i) => keyOf(i) === r.open) : -1;
       const all = state.expanded === true || shown.length <= PAGE + 2 || openAt >= PAGE;
       const page = all ? shown : shown.slice(0, PAGE);
+      // The page's parties (each card's asker, assignee, answerer and closer), named by Live's one rule: two with one short name read apart.
+      const named = needsNames(page); pageNamed = named;
       const phoneViews = html`<div class="or-tabs segmented nd-views v2-phone-only" role="group" aria-label=${NWORDS.views}>${
         [["current", NWORDS.current], ["later", NWORDS.laterShort], ["withdrawn", NWORDS.withdrawn]].map(([l, w]) => html`<a href=${needsHref(ctx, { layer: l })} aria-current=${r.layer === l ? "page" : nothing}>${w}</a>`)}</div>`;
       render(html`<div class="v2-page nd-page"><header class="v2-head nd-head"><div class="v2-headtext"><h1 class="v2-title">${title}</h1><span class="v2-sub nd-sub" data-needs-summary tabindex="-1">${sub}</span>${toldLine ? html`<p class="v2-sub" role="status" data-not-told>${toldLine}</p>` : nothing}</div>${
@@ -1220,7 +1264,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         keyed(notSent, ([id]) => id, ([, n]) => html`<article class="ask-card" data-not-sent><div class="hd"><div><b>${n.title ?? "(no summary)"}</b>${n.outcome === "ended" ? endedLine(n, ctx) : html`<p class="warn" role="status">${n.why}</p>`}${n.typed ? html`<blockquote class="nd-unsent">${n.typed}</blockquote><button class="or-link" type="button" data-copy=${n.typed}>${NWORDS.copyAnswer}</button>` : nothing}</div></div></article>`)}${
         trusted(windowLine(d.window))}${   // the shared words; a [data-window] click keeps the window in the URL
         page.length ? (r.layer === "current" ? waitingGroups(page, { streams: [...(d.workstreams ?? []), ...(d.unregistered ?? []).map((/** @type {any} */ u) => ({ id: u.id, name: u.id }))], chosen: r.stream }) : [[null, page]]).map(([head, xs]) => html`${head ? html`<h3 class="nd-grouph" data-needs-group>${head} · ${xs.length}</h3>` : nothing}${
-          keyed(xs, (i) => keyOf(i), (i) => itemCard(i, r, ctx, d, state, i === opened ? rendered : null, i === opened ? evidenceHtml : ""))}`)
+          keyed(xs, (i) => keyOf(i), (i) => itemCard(i, r, ctx, d, { ...state, named }, i === opened ? rendered : null, i === opened ? evidenceHtml : ""))}`)
           : on.length && base.length ? html`<p class="muted">${NWORDS.noMatch}${otherView.q === q && otherView.n ? html` <a class="lnk" data-elsewhere href=${needsHref(ctx, { layer: otherView.layer, q })}>${NWORDS.elsewhere(otherView.n, VIEW_NAMES[/** @type {keyof typeof VIEW_NAMES} */ (otherView.layer)])}</a>` : nothing} <button class="or-act main" type="button" data-clear>${NWORDS.clear}</button></p>` : sessionDone(items) ?? html`<p class="muted">${empty}</p>`}${
         page.length < shown.length ? html`<button class="nd-more" type="button" data-more-cards>${NWORDS.more(shown.length - page.length, (r.sort ?? "newest") === "newest")}</button>` : nothing}</div>${
         r.layer !== "current" ? nothing : html`<p class="nd-phonemore v2-phone-only"><a href=${needsHref(ctx, { layer: "fyi" })}>${NWORDS.fyi}</a> · <a href=${needsHref(ctx, { layer: "replies" })}>${NWORDS.replies}</a></p>`}</div>`, root);
@@ -1346,8 +1390,19 @@ export default /** @satisfies {import("../../types").Place} */ ({
     for (const ev of ["pointerdown", "keydown", "wheel"]) el.addEventListener(ev, () => { lastActive = Date.now(); }, { passive: true, signal });
     const onShow = async () => { if (globalThis.document?.visibilityState === "visible" && !signal.aborted) { lastActive = Date.now(); await reread(); await readWorking(true); } };
     globalThis.document?.addEventListener?.("visibilitychange", onShow, { signal });
-    const poll = () => { pollTimer = setTimeout(async () => { if (signal.aborted) return; if (globalThis.document?.visibilityState !== "hidden") { await reread(); await readWorking(); } if (!signal.aborted) poll(); }, needsPollMs(Date.now() - lastActive)); pollTimer?.unref?.(); };   // unref: in Node (tests) a pending poll never holds the process open
-    signal.addEventListener("abort", () => clearTimeout(pollTimer), { once: true });
+    // Live (web/live.mjs): the poll above keeps running as the floor, stream or no stream: Needs you's read also holds the asks on the person's
+    // other machines and the working count, which this machine's stream never carries. A queue event (or a gap) only brings the next read
+    // sooner, at most once every NEEDS_EVENT_MIN_MS, so a busy fleet never reads more often than that.
+    let eventTimer = /** @type {any} */ (null), lastRead = 0;
+    const readAll = async () => { lastRead = Date.now(); await reread(); await readWorking(); };
+    const poll = () => { pollTimer = setTimeout(async () => { if (signal.aborted) return; if (globalThis.document?.visibilityState !== "hidden") await readAll(); if (!signal.aborted) poll(); }, needsPollMs(Date.now() - lastActive)); pollTimer?.unref?.(); };   // unref: in Node (tests) a pending poll never holds the process open
+    const soon = (ms) => { if (eventTimer || signal.aborted) return; eventTimer = setTimeout(async () => { eventTimer = null; if (signal.aborted) return; if (globalThis.document?.visibilityState !== "hidden") await readAll(); }, Math.max(ms, NEEDS_EVENT_MIN_MS - (Date.now() - lastRead))); eventTimer?.unref?.(); };
+    const liveFeed = liveClient(globalThis);
+    const offLive = liveFeed ? liveFeed.listen((msg) => {
+      if (msg.status === "gap") { soon(0); return; }
+      if (msg.events?.some(movesNeeds)) soon(1000);
+    }) : null;
+    signal.addEventListener("abort", () => { clearTimeout(pollTimer); clearTimeout(eventTimer); offLive?.(); }, { once: true });
     poll();
 
     // The open card's thread with its owner. A read draws only when the thread changed; reads stop THREAD_FOR_MS after the last
@@ -1485,7 +1540,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // one (the automatic check, or the card still holding its receipt) an earlier send may have landed, so it stays unconfirmed.
       const recheck = again || notes.get(keyOf(i))?.answerUnconfirmed === true;
       const res = recheck && sent?.outcome === "unread" ? { ...sent, outcome: "unknown" } : sent;
-      const words = done ? NWORDS.doneWords : body.text ? "Answered in your words." : Object.values(body.choices ?? {}).map((o) => i.ask.questions.flatMap((q) => q.options).find((x) => x.id === o)?.label).filter(Boolean).join(", ") + ".";
+      const words = answerWords(i, body, done);
       // Decided only when the item Core returns after the answer is closed (the server's own cache rule).
       // An item still open keeps its remaining questions usable; a sent answer whose item couldn't be read afterwards is unconfirmed.
       // The check after an unconfirmed answer: the first one landed only when Core's closed item holds THIS answer. The server answers every closed item 'changed', whoever closed it (Slack, another person, the agent, a withdraw).
@@ -1499,10 +1554,13 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const was = !landed && !res.ok && res.outcome === "changed" && res.already && typeof res.already.place === "string" ? res.already : null;
       const sh0 = lists().shown, at0 = sh0.findIndex((x) => keyOf(x) === keyOf(i)), after0 = at0 < 0 ? null : sh0[at0 + 1] ?? sh0[at0 - 1] ?? null;
       const notSent = !landed && !was && !res.ok && res.outcome === "changed" && res.item?.open === false;
+      // An answer in the person's own words may be one of Your replies now, confirmed on its first send or found landed on a retry: its
+      // count is read again on the next sidebar draw (the sidebar reads it only while it has none).
+      if (closed && typeof body.text === "string" && body.text.trim()) { primingReplies = null; repliesCount = null; }
       notes.set(keyOf(i), was ? { outcome: "elsewhere", title: i.title, layer: r.layer, workstream: i.workstream, words: typeof was.words === "string" ? was.words : "",
-          place: was.place, at: typeof was.at === "string" ? was.at : null, asker: agentName(i.asker ?? i.from),
+          place: was.place, at: typeof was.at === "string" ? was.at : null, asker: agentName(i.asker ?? i.from, pageNamed),
           typed: typeof body.text === "string" && body.text.trim() ? body.text.trim() : (Object.keys(body.choices ?? {}).length ? words.replace(/\.$/, "") : "") }
-        : closed ? { outcome: landed ? "already" : res.outcome, at: Date.now(), words, ...(done ? { done: true } : {}), attribution: recordedAnswerAttribution(res.item), sentTo: res.sentTo, sentWho: res.item?.from ?? i.from, title: i.title, layer: r.layer,
+        : closed ? { outcome: landed ? "already" : res.outcome, at: Date.now(), words, ...(done ? { done: true } : {}), attribution: recordedAnswerAttribution(res.item), sentTo: res.sentTo, ...(res.toConversation === true ? { toConversation: true, ...(res.notNotified === true ? { notNotified: true } : {}) } : {}), ...(res.passedOn === true ? { passedOn: true, judge: !!body.text } : {}), sentWho: res.item?.from ?? i.from, title: i.title, layer: r.layer,
           ...(localAgentSender(i) ? { sender: localAgentSender(i) } : {}),
           ...(Array.isArray(i.holdsUpIds) && typeof i.holdsUpIds[0] === "string" ? { unblocks: i.holdsUpIds[0] } : {}),
           ...(res.next && typeof res.next === "object" ? { next: res.next } : {}),
@@ -1517,7 +1575,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
           // and Check stay after the next list read drops it.
           return { outcome, why: outcome === "unknown" ? (again ? NOT_SAVED : CHECKING) : outcome === "unread" ? ANSWER_WORDS.notSent : res.why || ANSWER_WORDS.notSent,
             // A late pick: kept as a receipt (as a not-sent answer is), so the line stays when the prompt's card leaves the list.
-            ...(outcome === "ended" ? { answerNotSent: true, title: i.title, layer: r.layer, workstream: i.workstream, agent: agentName(i.asker ?? i.from),
+            ...(outcome === "ended" ? { answerNotSent: true, title: i.title, layer: r.layer, workstream: i.workstream, agent: agentName(i.asker ?? i.from, pageNamed),
               ...(typeof res.terminalOf === "string" && res.terminalOf && !i.machine ? { terminalOf: res.terminalOf } : {}) } : {}),
             ...(outcome === "unknown" ? { answerUnconfirmed: true, title: i.title, layer: r.layer, workstream: i.workstream } : {}) }; })());
       // An unconfirmed answer keeps what it sent (same item revision and body, so the same operation id), for Check to send it again.
@@ -1696,7 +1754,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         notes.set("declined:last", { key: ds.withdraw, title: find(ds.withdraw)?.title ?? "", layer: r.layer, at: Date.now(), words: NWORDS.declining }); draw();
         const res = await writeApi("/api/places/needs/layer", { method: "POST", body: { id: find(ds.withdraw)?.id ?? ds.withdraw, layer: "withdrawn", reason, viewKey: viewOf(find(ds.withdraw)), ...(find(ds.withdraw)?.machine ? { machine: find(ds.withdraw).machine } : {}) } }); if (res.ok === false) { notes.delete("declined:last"); notes.set(ds.withdraw, { outcome: "refused", why: res.why }); } else { const it = find(ds.withdraw), f = it?.from;
         notes.set("declined:last", { key: ds.withdraw, title: it?.title ?? "", layer: r.layer, at: Date.now(),
-          words: res.tell?.told === false ? String(res.tell.why ?? "") : WITHDRAW.told(f?.kind === "agent" ? f.name ?? whoWords(f) : whoWords(f)) }); } await moved(t, ds.withdraw, res); return; }
+          words: res.tell?.told === false ? String(res.tell.why ?? "") : WITHDRAW.told(nameIn(f, pageNamed, f?.kind === "agent" ? f.name ?? whoWords(f) : whoWords(f))) }); } await moved(t, ds.withdraw, res); return; }
       if (ds.tstart) {
         const id = ds.tstart;
         if (ctx.has && !ctx.has("network")) {   // no network module: only where the conversation can actually be read
@@ -1828,7 +1886,8 @@ async function repliesMain(el, ctx, signal) {
   render(html`<div class="pad"><h2 class="t">Your replies</h2>${trusted(waiting("Reading your replies…"))}</div>`, root);
   const d = await ctx.api("/api/places/needs/sent"); if (signal.aborted) return;
   if (d?.ok === false || !d?.known) { render(html`<div class="pad"><h2 class="t">Your replies</h2><p class="muted">${d?.why ?? "Your replies couldn't be read right now."}</p></div>`, root); return; }
-  const who = (b) => (b?.who?.kind === "agent" ? b.who.name : whoWords(b?.who));
+  const repliesNamed = namesFor((d.items ?? []).map((/** @type {any} */ x) => x?.by?.who));
+  const who = (b) => nameIn(b?.who, repliesNamed, b?.who?.kind === "agent" ? b.who.name : whoWords(b?.who));
   const state = (x) => x.status === "answered" ? html`<span class="sub">${`${who(x.by)} answered · ${when(x.by.at)}`}</span><span class="sub">${x.answer ?? ""}</span>`
     : x.status === "picked-up" ? html`<span class="sub">${`Picked up by ${who(x.by)} · ${when(x.by.at)}`}</span>` : html`<span class="sub">${`Sent · ${when(x.at)}`}</span>`;
   render(html`<div class="pad"><h2 class="t">Your replies</h2>${d.items.length ? html`<div class="feed">${keyed(d.items, (x) => x.id, (x) => html`<article class="ask-card"><div class="hd"><div style="min-width:0"><b class="ttl">${x.machine ? html`${x.title ?? "(no summary)"} <span class="sub" style="display:inline">· on ${x.machineName ?? x.machine}</span>` : html`<a class="lnk" href=${ctx.href({ work: { item: x.id } })}>${x.title ?? "(no summary)"}</a>`}</b><span class="prevw">${x.preview ?? ""}</span>${state(x)}</div></div></article>`)}</div>`

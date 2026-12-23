@@ -34,6 +34,10 @@ export async function api(path, init = {}) {
     // of a multi-part answer was taken. Dropping them made every such answer read "isn't waiting on you any more".
     ...(isObj(body?.item) ? { item: body.item } : {}), ...(isObj(body?.already) ? { already: body.already } : {}), ...(isObj(body?.next) ? { next: body.next } : {}),
     ...(body?.partlySent === true ? { partlySent: true } : {}),
+    // A retry that finds its answer already in (Needs you's 409 for a closed item holding it) carries the first send's receipt: where the answer
+    // went, and how. Dropped here, the card lost its "Sent to … to judge." line.
+    ...(typeof body?.sentTo === "string" ? { sentTo: body.sentTo } : {}), ...(body?.passedOn === true ? { passedOn: true } : {}),
+    ...(body?.toConversation === true ? { toConversation: true } : {}), ...(body?.notNotified === true ? { notNotified: true } : {}),
     // A pick that reached a seat's permission prompt after it ended (Needs you's 409 'ended'): the seat whose terminal may still take it, so
     // the line links it. Dropped here, the page said "answer in its terminal." with no link.
     ...(typeof body?.terminalOf === "string" && /^[^\s@/]{1,128}@[^\s@/]{1,128}$/.test(body.terminalOf) ? { terminalOf: body.terminalOf } : {}),

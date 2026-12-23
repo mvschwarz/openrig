@@ -20,6 +20,7 @@ import { pathToFileURL, fileURLToPath } from "node:url";
 import { resolveFileReference } from "./file-reference.mjs";
 import { HOST_ID as MACHINE_ID, machineRootOf } from "./places/machinefiles.mjs";   // a paired machine's id and shared-folder id: one rule
 import { splitRosterName } from "../web/places/agents/names.mjs";
+import { shownAddress } from "../web/places/agents/address.mjs";
 import { isNotSignedInBanner } from "../web/places/agents/signin-banner.mjs";
 import { displaySummary } from "./places/lib/items.mjs";
 import { workBookkeeping } from "./places/lib/housekeeping.mjs";
@@ -29,12 +30,13 @@ import { startNotify, promptsOf } from "./places/needs-notify.mjs";
 import { promptCommandOf, promptProgramOf } from "./places/lib/prompt-command.mjs";
 /** Core's person at the terminal, unattributed (human@host), and the view Studio reads Needs you under when no one is registered. */
 const UNATTRIBUTED_PERSON = "human@host", UNATTRIBUTED_VIEW = "human";
-import createCoreNetwork, { OWNER_NOTICE } from "../modules/network/core.mjs";
+import createCoreNetwork, { ADDRESS as NETWORK_ADDRESS } from "../modules/network/core.mjs";
+import { readNetworkMessages } from "./places/lib/network-messages.mjs";   // a network agent's direct messages, for its Conversation
 import { MARK_FILES, MARK_HEAD, markBytes, markManifest } from "../web/kit/mark.mjs";
 import { seatKnowledge, seatFile } from "./places/lib/seatknow.mjs";
 import { seatCwdOf, storeFor } from "./places/lib/context.mjs";
 import { publishStreams } from "./places/lib/press-streams.mjs";   // at start: the workstreams' copy in this Studio's own Press, for a Studio showing it from another machine
-import machinesPlace, { startupOf, agentOf, contextPendingOf } from "./places/machines.mjs";
+import machinesPlace, { startupOf, agentOf, contextPendingOf, usageLimitOf } from "./places/machines.mjs";
 import { ANSWER_HERE } from "./places/machinetalk.mjs";   // the line this Studio adds to a Talk send to another machine (deliveredBlocks)
 import { conditionsOf, createConditionHistory, machineRead } from "./places/recovery.mjs";
 import { signinEvidence, signinLostWithAccount, NOTES_WORDS } from "../web/places/agents/recovery.mjs";
@@ -43,7 +45,8 @@ import { zoneOf } from "./places/lib/press-read.mjs";
 import { protectedSeats, readProtected, watchFrame } from "./places/lib/protected-seats.mjs";
 import { wsInputFilter } from "./places/lib/ws-input-filter.mjs";
 import { studioServer } from "./http-server.mjs";
-import { kernelMember } from "./kernel-team.mjs";
+import { kernelMember } from "../web/places/agents/kernel-team.mjs";
+import { createLiveHub, createLiveReads, serveLive } from "./live.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 // What this host is, for agents on the box (a read-only, decisive signal: GET /api/studio/info from the box's own shell).
@@ -264,6 +267,8 @@ export function loadConfig(file, env = process.env, { log = (line) => console.lo
     // The network module: which module file (under modules/) and which binding. The browser never names either.
     // false is kept as false: this Studio has no network, so it never discovers Core's bindings; anything else not a module is null.
     network: c.network === false ? false : c.network && typeof c.network.module === "string" && /^modules\/[a-z0-9/_-]+\.mjs$/.test(c.network.module) ? { module: c.network.module, binding: c.network.binding ?? null } : null,
+    // No shell Terminal on this machine: the person has no terminal here, so the page never offers a command to run in one.
+    noShell: c.noShell === true,
     // The SDK runtime serving the registered apps' pages and their providers (an SDK studio on loopback), proxied behind this origin.
     sdkRuntime: typeof c.sdkRuntime === "string" && /^http:\/\/127\.0\.0\.1:\d+$/.test(c.sdkRuntime) ? c.sdkRuntime : null,
     apps: Array.isArray(c.apps) ? c.apps.filter((a) => a && /^[a-z0-9][a-z0-9-]{0,63}$/.test(String(a.id ?? "")) && typeof a.name === "string") : [],
@@ -661,6 +666,13 @@ export function workdirOf(cwd, home = homedir(), { platform = process.platform, 
   const shown = under ? (c.length === under.length ? "~" : `~/${c.slice(under.length + 1)}`) : c;
   return shown.length > 300 ? `${shown.slice(0, 299)}…` : shown;
 }
+/** Whether an agent is up, from Core's own startup state for its node (startupStatus, routes/rigs.ts; about.startupStatus carries it):
+ *  true once "ready"; false while its node has no session yet (null) or it's "pending" (Core creates a node before it launches it); null
+ *  when it says neither (attention_required, failed) or doesn't say (a Core without it). @param {any} n a node, or an agent's about */
+export const startupUp = (n) => {
+  const st = n && typeof n === "object" && Object.hasOwn(n, "startupStatus") ? n.startupStatus : undefined;
+  return st === "ready" ? true : st === null || st === "pending" ? false : null;
+};
 export function aboutOf(node, { logicalId = null, networkAlias = null, network = null, roots = null, home = homedir(), current = null } = {}) {
   // network (the lead only, when its binding exists and the module answered): { name, as }, both display words, never a hub address.
   const base = { logicalId: str(logicalId), rigName: null, runtime: null, model: null, modelObservation: null, lastActivity: null, hostSelfId: null, thisMachine: null, networkAlias: str(networkAlias),
@@ -690,6 +702,12 @@ export function aboutOf(node, { logicalId = null, networkAlias = null, network =
     signinNeeded: startup?.signinNeeded ?? null, signinLost: signinLostFor(startup, current), ...(startup?.signinErrorAt ? { signinErrorAt: startup.signinErrorAt } : {}),
     // Started without its setup notes (signed in since, answering, but Core never delivered its startup): the card and page say so, with Give it its notes.
     ...((cp) => (cp ? { contextPending: cp } : {}))(contextPendingOf(node)),
+    // Its provider stopped it for usage (Core's typed usage limit) and when that resets, for the agent's line: why it stopped, and when it
+    // resumes. A sign-in it waits on says more.
+    ...((u) => (u && !startup ? { usageLimit: u } : {}))(usageLimitOf(node)),
+    // Core's startup state for it ("pending", "ready", "attention_required", "failed"; null: no session yet), when Core says it: Home calls
+    // the lead ready only once it's "ready" (startupUp).
+    ...(Object.hasOwn(node, "startupStatus") ? { startupStatus: ["pending", "ready", "attention_required", "failed"].includes(node.startupStatus) ? node.startupStatus : null } : {}),
     // The daemon only inventories its own seats, and it's this workspace's daemon: a node it lists runs on this workspace's machine.
     thisMachine: true };
 }
@@ -712,10 +730,12 @@ export function leadNetworkOf(r, seats) {
   const safe = (x) => typeof x === "string" && x && !/@|\bcus-/.test(x) ? x : null;   // a hub address never reaches the page
   return { name: safe(str(r.network?.name)), as: safe(str(as)) };
 }
-// The network agents the page may see: a whitelist by name (the module already left this workspace's own seats out).
+// The network agents the page may see: a whitelist by name (the module already left this workspace's own seats out). Each keeps the
+// module's opaque id (keyed by its connection, so a rename keeps it) and its address (pod-seat@rig@location, byte-exact), the one name a
+// person sees and the page's links use. Never the flat <slug>@n-<id>.
 export function projectNetworkAgents(list) {
   return (Array.isArray(list) ? list : []).filter((a) => /^[A-Za-z0-9_-]{1,80}$/.test(String(a?.id))).map((a) => ({
-    id: String(a.id), name: String(a.name ?? ""), app: typeof a.app === "string" && a.app ? a.app : null,
+    id: String(a.id), ...(shownAddress(a.address) ? { address: a.address } : {}), name: String(a.name ?? ""), app: typeof a.app === "string" && a.app ? a.app : null,
     // Its owner's opaque id too when the network sends one, so two members with the same name stay two people.
     owner: a.owner && typeof a.owner.label === "string" && a.owner.label ? { label: a.owner.label, role: ["yours", "member", "shared"].includes(a.owner.role) ? a.owner.role : null,
       ...(typeof a.owner.id === "string" && /^[A-Za-z0-9_-]{1,80}$/.test(a.owner.id) ? { id: a.owner.id } : {}) } : null,
@@ -725,7 +745,6 @@ export function projectNetworkAgents(list) {
     useWhen: str(a.useWhen, 400), caveat: str(a.caveat, 400), lastCallAt: iso(a.lastCallAt),
     // Through Core's binding (core.mjs): the seat's own name when two agents share a name, and the hub's sentence for a disconnected one.
     ...(typeof a.tellApart === "string" && a.tellApart && !/@|\bcus-/.test(a.tellApart) ? { tellApart: a.tellApart.slice(0, 80) } : {}),
-    ...(typeof a.machineKey === "string" && /^[a-z0-9]{8}$/.test(a.machineKey) ? { machineKey: a.machineKey } : {}),
     ...(typeof a.unavailable === "string" && a.unavailable ? { unavailable: a.unavailable.slice(0, 300) } : {}),
     ...(iso(a.disconnectedAt) ? { disconnectedAt: iso(a.disconnectedAt) } : {}),
     ...(iso(a.connectedAt) ? { connectedAt: iso(a.connectedAt) } : {}),
@@ -812,7 +831,7 @@ function serveStatic(req, res, p, pageHeaders = () => SEC) {
   const f = path.resolve(WEB, "." + rel);
   // Static files come only from the app's own folders (the shell, the places and the UI kit); every other path is a place (a file path in
   // Files can end in .md).
-  const isAsset = /^\/(shell|places|kit)\//.test(rel) || rel === "/index.html";
+  const isAsset = /^\/(shell|places|kit)\//.test(rel) || rel === "/index.html" || rel === "/live.mjs" || rel === "/live-log.mjs";
   const page = () => { res.writeHead(200, { "content-type": TYPES[".html"], "cache-control": "no-cache", ...pageHeaders() }); res.end(indexHtml()); };
   if (rel === "/index.html") return page();
   // The O mark (kit mark.mjs): the tab's icon, the phone's home-screen icon and the manifest, the same on every OpenRig surface.
@@ -1133,6 +1152,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const homeTmux = path.join(homedir(), "tmux");
   const tmuxDir = () => cfg.tmuxTmpdir || process.env.TMUX_TMPDIR || (fs.existsSync(homeTmux) ? homeTmux : undefined);
   const geometryOfSeat = (seat) => (typeof cfg.paneGeometry === "function" ? cfg.paneGeometry : paneGeometry)(seat, { tmpdir: tmuxDir() });
+  // Live's one upstream to the daemon's events (live.mjs): opened only while a Live, Work or Needs you page is subscribed.
+  const live = createLiveHub({ daemon: cfg.daemon, bearer: cfg.bearer, fetchImpl });
   const daemon = async (p, timeoutMs = 15000) => {
     // Core's /api/terminal/* answers only the TERMINAL token (terminalAuth), as open-all below (with the operator bearer,
     // Herdr's status read answers 401, so "Open all terminals" would never show).
@@ -1143,7 +1164,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       if (p === "/api/network/bindings" && out.status === 200) lastBindings = { at: now(), r: out };
       return out;
     } catch { return { status: 503, body: null }; }
-  };  // The one daemon write place servers may make: mission-control actions. Every other path is refused here.
+  };
+  // Live's reads beside the stream (live.mjs): what's usual (cached), bounded pages of the log, and where the viewer left off.
+  const liveReads = createLiveReads({ daemon, file: cfg.dataDir ? path.join(cfg.dataDir, "live-seen.json") : null, readFile: fs.readFileSync, writeFile: fs.writeFileSync });
+  // The one daemon write place servers may make: mission-control actions. Every other path is refused here.
   // Also Core's open-all (Herdr on this computer's desktop), which takes the TERMINAL token (Core's terminalAuth), and only from
   // a browser on this same computer (herdrDesktop below).
   // And Core's open of ONE view (a rig: view rig:<id>), for a group's 'Open all terminals' in Everything, under the same rule.
@@ -1223,24 +1247,30 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const linkAccept = (p, b) => p === "/api/config/pairing.accept_network_tickets" && !!b && typeof b === "object"
     && (JSON.stringify(b) === JSON.stringify({ value: "true" }) || JSON.stringify(b) === JSON.stringify({ value: "false" }));
   // A network request through Core's binding (modules/network/core.mjs): Core's POST /api/network/bindings/<id>/requests, exactly
-  // { peer, requestId, body, summary }: a hub seat on a network, a minted request id, 1-4400 characters, a summary of at most 120 (the owner
-  // notice's fields up to OWNER_NOTICE_SUMMARY_MAX, below). No sender
+  // { peer, requestId, body, summary }, plus peerConnection for an agent the hub gave one: an agent's address on the network, a minted
+  // request id, 1-4400 characters, a summary of at most 120 (a person notice's fields up to OWNER_NOTICE_SUMMARY_MAX, below). No sender
   // header: Core records the request as the bound seat's (the team's lead), which the page says before sending.
   const NET_REQUEST_FIELDS = ["body", "peer", "requestId", "summary"];
   const OWNER_NOTICE_SUMMARY_MAX = 2200;   // 66 + 10 x (60 + 1 + 120 + 1) + newlines, with room
-  const CHAT_PEER = /^[a-z0-9][a-z0-9-]{0,39}@[a-z0-9][a-z0-9-]{0,62}@[a-z0-9][a-z0-9-]{0,62}$/;   // the same shape as core.mjs CHAT_ADDRESS
+  // A notice to a person: the hub's reserved person:owner, or person:<their shown name> (needs-notify.mjs's named notices, as core.mjs
+  // notifyOwner cleans it: up to 120 characters, no control character, no space at either end).
+  const personNotice = (peer) => typeof peer === "string" && /^person:[^\u0000-\u001f\u007f]{1,120}$/.test(peer) && peer.slice(7).trim() === peer.slice(7);
   const networkRequest = (p, b) => /^\/api\/network\/bindings\/[A-Za-z0-9._-]{1,80}\/requests$/.test(p) && !!b && typeof b === "object"
-    && JSON.stringify(Object.keys(b).sort()) === JSON.stringify(NET_REQUEST_FIELDS)
-    // A hub seat; a chat agent's own address, <pod-seat>@<rig>@<location> (the network lists chat agents by it, modules/network/core.mjs
-    // CHAT_ADDRESS; refused here, every send to a chat agent was "not a write this machine makes"); or the hub's reserved notice to the
-    // network's owner (needs-notify.mjs), whose body is one https link and nothing else.
-    && typeof b.peer === "string" && (/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}@n-[a-z0-9][a-z0-9-]{1,62}$/.test(b.peer) || CHAT_PEER.test(b.peer)
-      || (b.peer === OWNER_NOTICE && typeof b.body === "string" && /^https:\/\/[^\s<>"]{1,2000}$/.test(b.body)))
+    && JSON.stringify(Object.keys(b).filter((k) => k !== "peerConnection").sort()) === JSON.stringify(NET_REQUEST_FIELDS)
+    // An agent's address, <pod-seat>@<rig>@<location> (or with the network's id as a fourth part, or <pod-seat>@<rig> for an agent the
+    // network places on no computer yet), the one roster rule (NETWORK_ADDRESS: a
+    // computer's seat and a chat agent alike; a narrower gate here refused every send to a chat agent as "not a write this machine makes");
+    // or a notice to a person (the network's owner, or one named), whose body is one https link and nothing else.
+    && typeof b.peer === "string" && (NETWORK_ADDRESS.test(b.peer)
+      || (personNotice(b.peer) && typeof b.body === "string" && /^https:\/\/[^\s<>"]{1,2000}$/.test(b.body)))
+    // The agent's join-issued connection, which Core pins the request to (opaque, as modules/network/server.mjs memberConnection bounds
+    // it): only beside an agent's address, never a person notice.
+    && (!("peerConnection" in b) || (typeof b.peerConnection === "string" && /^[!-~]{1,256}$/.test(b.peerConnection) && NETWORK_ADDRESS.test(b.peer)))
     && typeof b.requestId === "string" && /^qitem-[0-9]{14}-[0-9a-f]{16}$/.test(b.requestId)
     && typeof b.body === "string" && b.body.trim().length >= 1 && b.body.length <= 4400 && typeof b.summary === "string"
-    // The owner notice's summary is its fields (needs-notify ownerNoticeSummary, cleaned by notifyOwner): one question is "asker=" (66) plus
+    // A person notice's summary is its fields (needs-notify ownerNoticeSummary, cleaned by notifyOwner): one question is "asker=" (66) plus
     // its question (300), several are up to 11 lines of "<name>\t<question>" (a 120-character cap refused owner notices with longer questions).
-    && b.summary.length <= (b.peer === OWNER_NOTICE ? OWNER_NOTICE_SUMMARY_MAX : 120);
+    && b.summary.length <= (personNotice(b.peer) ? OWNER_NOTICE_SUMMARY_MAX : 120);
   const daemonPost = async (p, body, timeoutMs = 15000) => {
     const talk = studioTalk(p, body), decide = linkDecide(p, body);
     if (!DAEMON_WRITES.has(p) && !DECISION_WRITE.test(p) && !decisionNotice(p, body) && !studioAsk(p, body) && !studioCorrection(p, body) && !talk && !linkStart(p, body) && !linkAttempt(p, body) && !decide && !linkForget(p, body) && !linkFeed(p, body) && !linkAccept(p, body) && !networkRequest(p, body)) return { status: 403, body: { error: "not a write this machine makes" } };
@@ -1982,6 +2012,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
             if (!held || over) about.activity = ["working", "idle", "needs-input", "unknown"].includes(raw.activity.state) ? raw.activity.state : null;
             if (over && held) { about.needsInput = null; about.promptCommand = null; about.promptProgram = null; }
             if (over && startupOf(node)) { about.signinNeeded = null; about.signinLost = false; }
+            if (over) delete about.usageLimit;   // working again since Core's read: the limit is over
             about.lastActivity = at;
           }
           // A "stopped working" line right under "Started the agent that was waiting for this sign-in" said the wrong thing while the
@@ -2039,8 +2070,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // The lead's coding agent as Core runs it ("claude" | "codex" | null), for a roster that couldn't list the team: Home and Sign-ins then
   // ask for the lead's own sign-in, never a guess by the page's order. Core's own node for the lead's address, through the same node read
   // as the roster's enrichment (localNodes), kept a minute per lead (a failed read 10 s), so a config reload that changes the lead reads again.
-  // up: whether Core lists the lead's own node (null when Core's nodes couldn't be read).
-  let leadRt = { lead: "", at: 0, ttl: 0, v: /** @type {"claude" | "codex" | null} */ (null), up: /** @type {boolean | null} */ (null) };
+  // up: whether the lead is ready, from Core's own startup state for its node (startupStatus, routes/rigs.ts): true once "ready"; false
+  // while Core lists no node for it, or its node has no session yet or is still "pending" (Core creates a node before it launches it);
+  // null when Core's nodes couldn't be read, or its state says neither (attention_required, failed, or a Core that doesn't say).
+  let leadRt = { lead: "", at: 0, ttl: 0, v: /** @type {"claude" | "codex" | null} */ (null), up: /** @type {boolean | null} */ (null), exists: /** @type {boolean | null} */ (null) };
   // Whether Core's kernel (the machine's team) couldn't start because no coding agent is signed in: Core's own state
   // (GET /api/kernel/status kernel_state "auth_blocked", kernel-boot-tracker.ts), never inferred from an empty roster. Core checks this
   // only when its daemon starts, so a sign-in alone doesn't start the team: the page says to start OpenRig again (Core's own fix text).
@@ -2049,11 +2082,19 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // withheld or unavailable) is providers: null, never [] (read, and none chosen): the page then names no coding agent as the fix.
   // Every outcome is kept 10 s (a failed read as nothing) and two reads at once share one call, so it's at most one Core call per 10 s.
   /** @typedef {{ why: "auth", providers: string[] | null } | null} KernelBlock */
-  let kernelKept = /** @type {{ at: number, v: KernelBlock } | null} */ (null), kernelFlight = /** @type {Promise<KernelBlock> | null} */ (null);
+  // The same read keeps Core's kernel_state ("ready", "booting", "partial_ready", ...; null when it couldn't be read): Home calls the kernel
+  // ready only on "ready" (every kernel node has a session and its agents are ready), and says it's starting only while it is (kernelStarting).
+  // unread: Core didn't answer (no answer, a timeout or a 5xx), so nothing is known about the kernel. Never the same as a Core that answered
+  // with no kernel state (an older Core, say), which says nothing about a team.
+  // signInUnconfirmed: Core started Claude while its sign-in check couldn't decide (sign_in_unconfirmed), so its seats having started
+  // doesn't show they can work: Home makes no "ready" claim for the kernel then.
+  let kernelKept = /** @type {{ at: number, v: KernelBlock, state: string | null, agents: any[] | null, unread: boolean, signInUnconfirmed: boolean } | null} */ (null), kernelFlight = /** @type {Promise<KernelBlock> | null} */ (null);
   const kernelBlocked = async () => {
     if (kernelKept && now() - kernelKept.at < 10_000) return kernelKept.v;
     return (kernelFlight ??= (async () => {
       const r = await daemon("/api/kernel/status", 1500).catch(() => null);
+      const state = r?.status === 200 && typeof r.body?.kernel_state === "string" ? r.body.kernel_state : null;
+      const agents = r?.status === 200 && Array.isArray(r.body?.agents) ? r.body.agents : null;
       /** @type {KernelBlock} */ let v = null;
       if (r?.status === 200 && r.body?.kernel_state === "auth_blocked") {
         const c = await daemon("/api/config?view=browser", 1500).catch(() => null);
@@ -2064,9 +2105,32 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const chosen = raw && raw.filter((x) => x === "claude" || x === "codex");
         v = { why: "auth", providers: !raw ? null : !raw.length ? [] : chosen?.length ? [...new Set(chosen)] : null };
       }
-      kernelKept = { at: now(), v };
+      kernelKept = { at: now(), v, state, agents, unread: !r || !r.status || r.status >= 500,
+        signInUnconfirmed: r?.status === 200 && typeof r.body?.sign_in_unconfirmed === "string" && r.body.sign_in_unconfirmed !== "" };
       return v;
     })().finally(() => { kernelFlight = null; }));
+  };
+  /** Core's kernel_state, through kernelBlocked's kept read: null when it couldn't be read. */
+  const kernelState = async () => { await kernelBlocked().catch(() => null); return kernelKept?.state ?? null; };
+  /** Core's kernel_state for the agents answer, never holding it past 1.5 s: { state, unread }. unread: the read failed or is still on its
+   *  way (its answer is kept for the next request when it lands), so readiness is unknown, never "no team" or "not starting". */
+  const kernelReadiness = () => within(kernelState().then((state) => ({ state, unread: !kernelKept || kernelKept.unread })), 1500)
+    .catch(() => ({ state: /** @type {string | null} */ (null), unread: true }));
+  // Whether the kernel is still STARTING, from Core's own status: "booting", or "partial_ready" while every kernel agent that isn't ready is
+  // still starting (startupStatus pending or none, and not down). Core's partial_ready also covers an agent that's down, failed or waiting
+  // for attention, and that team isn't starting: it gets no "ready" claim and no starting line. null when unread.
+  // Core's /api/kernel/status sends each agent as { session_name, runtime, startup_status, down? } (routes/kernel-status.ts). "booting" also
+  // means no agent is ready for ANY reason (both waiting for attention at a first boot, say), so it gets the same rule: starting only with
+  // no agents listed yet, or while every agent that isn't ready is still starting.
+  /** Core's kernel states for a boot that failed (kernel-boot-tracker.ts): not starting, and not ready. */
+  const KERNEL_FAILED = new Set(["bootstrap_failed", "spec_missing"]);
+  // Core's "degraded" is only "still booting past its deadline" (90 s by default, while a first boot takes about a minute per agent), and it
+  // turns ready by itself once every agent is: a slow start, so the same starting rule as booting, never "couldn't start".
+  const kernelStarting = (/** @type {string | null} */ ks) => {
+    if (ks !== "booting" && ks !== "partial_ready" && ks !== "degraded") return false;
+    const agents = kernelKept?.agents;
+    if (!agents) return null;
+    return agents.filter((/** @type {any} */ a) => a?.startup_status !== "ready" || a?.down).every((/** @type {any} */ a) => !a?.down && (a?.startup_status === "pending" || a?.startup_status == null));
   };
   const leadRuntime = async () => {
     const lead = String(cfg.lead ?? ""), m = /^[^\s@/]{1,120}@([^\s@/]{1,120})$/.exec(lead);
@@ -2078,7 +2142,12 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     const node = Array.isArray(nodes) ? nodes.find((x) => x?.canonicalSessionName === lead) : undefined;
     const rt = node?.runtime ?? cfg.leadRuntime;
     const v = rt === "codex" ? "codex" : rt === "claude-code" ? "claude" : null;
-    leadRt = { lead, at: now(), ttl: Array.isArray(nodes) ? 60_000 : 10_000, v, up: Array.isArray(nodes) ? !!node : null };
+    // Whether Core lists the lead's node at all (exists), apart from whether its agent is ready (up): a node that exists but is still
+    // starting means the team has started. A lead with no node yet, or one still starting, is read again in 10 s (as a failed read is),
+    // so Home's "starting" gives way soon after it's ready.
+    const exists = !Array.isArray(nodes) ? null : !!node;
+    const up = !Array.isArray(nodes) ? null : !node ? false : startupUp(node);
+    leadRt = { lead, at: now(), ttl: node && up !== false ? 60_000 : 10_000, v, up, exists };
     return v;
   };
   const servedAgents = async (viewer, signin = undefined) => {
@@ -2120,8 +2189,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       // Roster receipts are skipped below, so read past a seat's pile of them (one per team start) to its real work.
       const r = await daemon(`/api/queue/list?${new URLSearchParams({ destinationSession: a.id, state, limit: "25" })}`, 5000).catch(() => null);
       if (!(r?.status === 200 && Array.isArray(r.body))) throw new Error("queue unreadable");   // unknown, never "nothing open"
-      // A roster receipt records the team, not work left for a stopped agent. Use Work's exact Core markers.
-      const row = r.body.find((x) => typeof x?.qitemId === "string" && workBookkeeping(x) !== "team-notice");
+      // A roster receipt records the team, and a network's standing instructions are the seat's to read: neither is work left
+      // for a stopped agent. Use Work's exact Core markers.
+      const row = r.body.find((x) => typeof x?.qitemId === "string" && !["team-notice", "network-instructions"].includes(workBookkeeping(x) ?? ""));
       if (row) return { id: row.qitemId, title: displaySummary(row) || "an item in Work" };
     }
     return null;
@@ -2313,7 +2383,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   };
   const movedChat = (had) => ({ cursor: had ?? null, changed: false, messages: null, unavailable: "unreadable", why: "This agent's conversation changed. Checking again." });
   const latestOne = async (viewer, a, raw, had, deadline, labels = null) => {
-    const base = { id: a.id, state: a.state, activity: a.about?.activity ?? null, lastActivity: a.about?.lastActivity ?? null, ...(a.readAt ? { readAt: a.readAt } : {}) };
+    // Its usage limit rides along (null: none), so an open page's note follows it; a rig that couldn't be read (no about) says nothing.
+    const base = { id: a.id, state: a.state, activity: a.about?.activity ?? null, lastActivity: a.about?.lastActivity ?? null, ...(a.about ? { usageLimit: a.about.usageLimit ?? null } : {}), ...(a.readAt ? { readAt: a.readAt } : {}) };
     if (a.why) return { ...base, chat: { cursor: had ?? null, changed: false, messages: null, unavailable: "unreadable", why: a.why } };   // its rig couldn't be read
     if (!a.capabilities?.conversation || !raw?.conversation) return { ...base, chat: { cursor: null, changed: false, messages: null, unavailable: "no-chat-record" } };
     // transient: a budget miss, not a failure. The wall keeps a tile's drawn messages quietly through it (with every read
@@ -2535,6 +2606,17 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     const bad = requestGuard(req, cfg, { write: req.method !== "GET" && req.method !== "HEAD" });
     if (bad) return json(res, 403, { ok: false, why: bad });
     const viewer = viewerOf(req, cfg);
+    // Live (live.mjs): a person's view through the door, never the agent port or the local socket (both answered above).
+    if (p === "/api/live/stream" && req.method === "GET") return serveLive(req, res, live);
+    if (p === "/api/live/usual" && req.method === "GET") { const r = await liveReads.usual(); return json(res, r.status, r.body); }
+    if (p === "/api/live/page" && req.method === "GET") { const r = await liveReads.page(new URL(req.url, "http://studio").searchParams); return json(res, r.status, r.body); }
+    if (p === "/api/live/open" && req.method === "GET") { const r = await liveReads.open(); return json(res, r.status, r.body); }
+    if (p === "/api/live/stuck" && req.method === "GET") { const r = await liveReads.stuck(); return json(res, r.status, r.body); }
+    if (p === "/api/live/seen" && req.method === "GET") return json(res, 200, liveReads.seen());
+    if (p === "/api/live/seen" && req.method === "PUT") {
+      let b; try { b = JSON.parse(await readBody(req, 256) || "{}"); } catch { b = null; }
+      return liveReads.setSeen(b?.seq) ? json(res, 200, liveReads.seen()) : json(res, 400, { ok: false, why: "That isn't a point in the log." });
+    }
     try {
       if (p === "/api/studio/info" && req.method === "GET") {
         // Server-Timing says where this read's time went, for the next measurement.
@@ -2575,7 +2657,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         // A machine page has no lead of its own to ask (the lead lives in the account's Studio): no lead, and it says where home is.
         // home: false when this Studio has no folder for the Press (no Files root): Home stays hidden until the Press has something there.
         const account = await accountOf();
-        return json(res, 200, { ...UI, ...(exposed().length ? { exposed: { why: EXPOSED_WORDS.band } } : {}), ...(networkUnread.length ? { networkUnread } : {}), workspace: cfg.workspace, lead: !cfg.machinePage ? cfg.lead : null, owner: true, ...(cfg.machinePage ? { machinePage: cfg.machinePage, onMachinePage: true } : {}), me: { name: viewer.name }, person, choosable: (list?.length ?? 0) > 1, ...(account ? { account } : {}), ...(cfg.fleet ? { fleet: true } : {}), ...(pressDir(cfg).dir ? {} : { home: false }), ...(cfg.terminalWs === true ? { terminalWs: true } : {}), ...(zoneOf(cfg) ? { teamZone: zoneOf(cfg) } : {}), ...(deskNet.known && !deskNet.none ? { network: true, networks: deskNetworks(deskNet.networks), ...(deskNet.stale ? { networksStale: true, networksAsOf: Number.isFinite(deskNet.asOf) ? new Date(deskNet.asOf).toISOString() : null } : {}),
+        return json(res, 200, { ...UI, ...(exposed().length ? { exposed: { why: EXPOSED_WORDS.band } } : {}), ...(networkUnread.length ? { networkUnread } : {}), workspace: cfg.workspace, lead: !cfg.machinePage ? cfg.lead : null, owner: true, ...(cfg.machinePage ? { machinePage: cfg.machinePage, onMachinePage: true } : {}), me: { name: viewer.name }, person, choosable: (list?.length ?? 0) > 1, ...(account ? { account } : {}), ...(cfg.fleet ? { fleet: true } : {}), ...(pressDir(cfg).dir ? {} : { home: false }), ...(cfg.terminalWs === true ? { terminalWs: true } : {}), ...(cfg.noShell === true ? { noShell: true } : {}), ...(zoneOf(cfg) ? { teamZone: zoneOf(cfg) } : {}), ...(deskNet.known && !deskNet.none ? { network: true, networks: deskNetworks(deskNet.networks), ...(deskNet.stale ? { networksStale: true, networksAsOf: Number.isFinite(deskNet.asOf) ? new Date(deskNet.asOf).toISOString() : null } : {}),
           // The live binding (Core's, the one the roster reads) beside the enrollments: the header names it when no enrollment is connected
           // or the list is stale (old enrollments that read disconnected while the team's binding is live). The list stays as it is.
           // Only a binding read live now: a hub out of reach (stale: Core's last roster) adds nothing here, so the header says what the list
@@ -2649,10 +2731,18 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const v = { ...viewer, ownerName: cfg.owner?.name ? String(cfg.owner.name) : null, entityId: viewId, viewEntityId: viewId, ...(unregistered && viewId === UNATTRIBUTED_VIEW ? { unattributed: true } : {}), actorEntityId, actorSession, actorLocal: true, name: people?.find((h) => h.id === viewId)?.name ?? null, people: (people ?? []).map(({ id, name }) => ({ id, name })),
           // People the config hides from the people read (routing-only entities): a place that lists people to choose drops them too.
           ...(cfg.hiddenPeople?.length ? { hiddenPeople: [...cfg.hiddenPeople] } : {}) };
-        // A network hub seat's listed name for Work's titles, never its address.
-        const netName = (session) => { try { const n = net?.nameFor?.(session); return typeof n === "string" && n ? splitRosterName(n).name || n : null; } catch { return null; } };
-        // A network hub seat's agent id in the network module (matchSeats), so a page can say which machine a same-named agent runs on.
-        const netId = (session) => { try { const r = net?.matchSeats?.([session]); return r?.known === true && typeof r.ids?.[0] === "string" ? r.ids[0] : null; } catch { return null; } };
+        // A network agent's listed name for Work's titles, never its address. With the connection Core's row records (its requester's or
+        // its recipient's): that agent's, wherever its address is now, never whoever holds the row's address since.
+        const netName = (session, connection) => { try { const n = net?.nameFor?.(session, connection); return typeof n === "string" && n ? splitRosterName(n).name || n : null; } catch { return null; } };
+        // A network agent's id in the network module, so a page can say which machine a same-named agent runs on: by the row's connection
+        // when it records one (idFor; a module without it names none, never the address's holder), else by its address (matchSeats).
+        const netId = (session, connection) => { try {
+          if (connection) { const id = net?.idFor?.(connection); return typeof id === "string" && id ? id : null; }
+          const r = net?.matchSeats?.([session]); return r?.known === true && typeof r.ids?.[0] === "string" ? r.ids[0] : null;
+        } catch { return null; } };
+        // A network agent's address where it is now, by the row's connection (addressFor), for a page to show beside its name: never the
+        // address's later holder, never the flat form.
+        const netAddress = (_session, connection) => { try { return connection ? shownAddress(net?.addressFor?.(connection)) || null : null; } catch { return null; } };
         // The network this Studio shows, by id (core.mjs's chosen binding), for the machines place's Hosted names; a slow hub: unknown, never a wait.
         const deskNetwork = async () => {
           if (typeof net?.network !== "function") return null;
@@ -2660,7 +2750,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const id = /** @type {any} */ (r)?.network?.id;
           return typeof id === "string" && /^[a-z0-9][a-z0-9-]{1,62}$/.test(id) ? id : null;
         };
-        const done = await handle(req, res, { path: pm[2] ?? "/", viewer: v, netName, netId, daemon: pm[1] === "settings" ? settingsCore : { get: daemon, post: daemonPost }, protect, ...(pm[1] === "machines" ? { deskNetwork } : {}), ...(pm[1] === "needs" ? { recovery: (/** @type {any} */ _c, /** @type {{ keptOnly?: boolean }} */ o = {}) => recoveryFor(viewer, o),
+        const done = await handle(req, res, { path: pm[2] ?? "/", viewer: v, netName, netId, netAddress, daemon: pm[1] === "settings" ? settingsCore : { get: daemon, post: daemonPost }, protect, ...(pm[1] === "machines" ? { deskNetwork } : {}), ...(pm[1] === "work" ? { stuckRead: () => liveReads.stuck() } : {}), ...(pm[1] === "needs" ? { recovery: (/** @type {any} */ _c, /** @type {{ keptOnly?: boolean }} */ o = {}) => recoveryFor(viewer, o),
           dismissRecovery: (/** @type {string} */ id, /** @type {string | null} */ by) => { const r = conditionHistory.dismiss(id, by); if (r.ok) recoveryKept = null; return r; } } : {}), ...(pm[1] === "home" ? { pressDue: () => duties.firstDue(), pressMissed: () => duties.missed(), pressOff: () => duties.off(), canTurnOn: cfg.writes === true } : {}), json: (code, obj) => {
           if (pm[1] === "needs" && pm[2] === "/items" && Array.isArray(obj?.items)) {
             const addresses = obj.items.filter((x) => x.layer === "current").flatMap((x) => [x.from, x.asker]).filter((x) => x?.kind === "agent" && typeof x.address === "string").map((x) => x.address);
@@ -2695,6 +2785,15 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           return json(res, 200, { machineOf, ...(asOf ? { stale: true, asOf } : {}) });
         } catch { return json(res, 503, { ok: false, machineOf: {}, why: "Network agent relationships couldn't be read right now." }); }
       }
+      // A network agent's direct messages with other agents, for its Conversation beside its requests (places/lib/network-messages.mjs):
+      // read-only, for anyone admitted, names and text only. Never an error: anything but a good read is { available: false, messages: [], why },
+      // and the Conversation shows its requests as before, with a line saying its messages with other agents couldn't be shown.
+      const dmm = p.match(/^\/api\/studio\/network\/([A-Za-z0-9_-]{1,80})\/messages$/);
+      if (dmm && req.method === "GET") {
+        if (!net) return json(res, 200, { available: false, messages: [], why: "unavailable" });
+        try { await refreshOwnSeats(viewer); return json(res, 200, await readNetworkMessages({ net, get: (q) => daemon(q) }, dmm[1])); }
+        catch { return json(res, 200, { available: false, messages: [], why: "unavailable" }); }
+      }
       if (p === "/api/studio/network/sent" && req.method === "GET") {
         if (!net || typeof net.sent !== "function") return json(res, 404, { ok: false, why: "Network agents aren't available in Studio yet." });
         try {
@@ -2703,9 +2802,13 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           // Core's binding module on a Core with no network binding: exactly as with no module.
           if (r?.notSetUp === true) return json(res, 404, { ok: false, why: "Network agents aren't available in Studio yet." });
           return json(res, 200, { sent: (r?.sent ?? []).map((x) => ({ id: String(x.id), agentId: typeof x.agentId === "string" && x.agentId ? x.agentId : null,
+            // The agent's address where it is now (a listed one), for the name's tooltip.
+            ...(x.agentId && shownAddress(x.agentAddress) ? { agentAddress: x.agentAddress } : {}),
             agentName: splitRosterName(String(x.agentName ?? "")).name || String(x.agentName ?? ""), agentApp: typeof x.agentApp === "string" && x.agentApp ? x.agentApp : null,
             summary: typeof x.summary === "string" && x.summary ? x.summary : null, state: String(x.state ?? ""), at: String(x.at ?? ""), claimedAt: iso(x.claimedAt), answeredAt: iso(x.answeredAt), closureReason: typeof x.closureReason === "string" && /^[a-z_]{1,40}$/.test(x.closureReason) ? x.closureReason : null,
             ...(x.summaryTruncated === true ? { summaryTruncated: true } : {}),   // the summary was really cut
+            // Named by its address alone (a row from before rows carried the agent's connection): its agentName says so too.
+            ...(x.addressOnly === true ? { addressOnly: true } : {}),
             ...(x.textUnavailable === true ? { textUnavailable: true } : {}), ...(x.textNotLoaded === true && x.textUnavailable !== true ? { textNotLoaded: true } : {}),
             // Answered whenever sent() recorded an answer; its text may be '' once the shared answer
             // budget is spent, but answerLength is always set. Still a flag only: no answer text leaves the host.
@@ -2727,13 +2830,15 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
             // read's time (asOf).
             const id = typeof r?.network?.id === "string" && /^[a-z0-9][a-z0-9-]{1,62}$/.test(r.network.id) ? r.network.id : null;
             const sentAs = typeof r?.sentAs === "string" && r.sentAs && !/@|\bcus-/.test(r.sentAs) ? splitRosterName(r.sentAs).name || r.sentAs : null;
-            return json(res, 200, { network: { name: String(r?.network?.name ?? ""), ...(id ? { id } : {}) }, ...(sentAs ? { sentAs } : {}), bounded: r?.bounded === true, ...(r?.membersIncomplete === true ? { membersIncomplete: true } : {}),
+            // The binding's own seat address on the network (pod-seat@rig@location): the page reads it apart from a network agent with the same short name.
+            const sentAsAddress = sentAs && typeof r?.sentAsAddress === "string" && /^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+(?:@[A-Za-z0-9._-]+)?$/.test(r.sentAsAddress) ? r.sentAsAddress : null;
+            return json(res, 200, { network: { name: String(r?.network?.name ?? ""), ...(id ? { id } : {}) }, ...(sentAs ? { sentAs } : {}), ...(sentAsAddress ? { sentAsAddress } : {}), bounded: r?.bounded === true, ...(r?.membersIncomplete === true ? { membersIncomplete: true } : {}),
               ...(r?.ended && typeof r.ended === "object" ? { ended: { state: String(r.ended.state ?? "").slice(0, 20), at: iso(r.ended.at) } } : {}), ...(iso(r?.asOf) ? { asOf: iso(r.asOf) } : {}),
               // The hub couldn't be read: these are the last good read's agents, as of asOf (core.mjs lastGood), so the page greys them.
               ...networkReadIssue(r, "agents"), ...(r?.stale === true && r?.why && iso(r?.asOf) ? { stale: true } : {}), agents: projectNetworkAgents(r?.agents) });
           }
           if (nm[1] && coreNet) { const t = await net.network(); if (t?.notSetUp === true) return json(res, 404, { ok: false, notSetUp: true, why: "Network agents aren't available in Studio yet." }); }
-          if (nm[1] && req.method === "GET") { const r = await net.requests(nm[1]); return json(res, 200, { requests: (r?.requests ?? []).map((x) => ({ id: String(x.id), summary: String(x.summary ?? ""), ...(x.summaryTruncated === true ? { summaryTruncated: true } : {}), state: String(x.state ?? ""), direction: x.direction === "received" ? "received" : "sent", at: String(x.at ?? ""), claimedAt: iso(x.claimedAt), answeredAt: iso(x.answeredAt), closureReason: typeof x.closureReason === "string" && /^[a-z_]{1,40}$/.test(x.closureReason) ? x.closureReason : null, ...(typeof x.text === "string" ? { text: x.text, textLength: Number.isSafeInteger(x.textLength) && x.textLength >= x.text.length ? x.textLength : x.text.length, textTruncated: x.textTruncated === true } : {}), ...(x.textUnavailable === true ? { textUnavailable: true } : {}), ...(x.textNotLoaded === true && x.textUnavailable !== true ? { textNotLoaded: true } : {}), ...(typeof x.answer === "string" ? { answer: x.answer, ...(Number.isSafeInteger(x.answerLength) && x.answerLength >= x.answer.length ? { answerLength: x.answerLength, answerTruncated: x.answerTruncated === true } : {}) } : {}) })), bounded: r?.bounded === true, ...networkReadIssue(r, "requests") }); }
+          if (nm[1] && req.method === "GET") { const r = await net.requests(nm[1]); return json(res, 200, { requests: (r?.requests ?? []).map((x) => ({ id: String(x.id), summary: String(x.summary ?? ""), ...(x.summaryTruncated === true ? { summaryTruncated: true } : {}), state: String(x.state ?? ""), direction: x.direction === "received" ? "received" : "sent", at: String(x.at ?? ""), claimedAt: iso(x.claimedAt), answeredAt: iso(x.answeredAt), closureReason: typeof x.closureReason === "string" && /^[a-z_]{1,40}$/.test(x.closureReason) ? x.closureReason : null, ...(x.addressOnly === true ? { addressOnly: true } : {}), ...(typeof x.text === "string" ? { text: x.text, textLength: Number.isSafeInteger(x.textLength) && x.textLength >= x.text.length ? x.textLength : x.text.length, textTruncated: x.textTruncated === true } : {}), ...(x.textUnavailable === true ? { textUnavailable: true } : {}), ...(x.textNotLoaded === true && x.textUnavailable !== true ? { textNotLoaded: true } : {}), ...(typeof x.answer === "string" ? { answer: x.answer, ...(Number.isSafeInteger(x.answerLength) && x.answerLength >= x.answer.length ? { answerLength: x.answerLength, answerTruncated: x.answerTruncated === true } : {}) } : {}) })), bounded: r?.bounded === true, ...networkReadIssue(r, "requests") }); }
           if (nm[1] && req.method === "POST") {
             let b; try { b = JSON.parse(await readBody(req) || "{}"); } catch { return json(res, 400, { ok: false, why: "Not a valid message." }); }
             const text = String(b.text ?? "").trim(); if (!text || text.length > 4000) return json(res, 400, { ok: false, why: "Write the message first (up to 4,000 characters)." });
@@ -2798,12 +2903,40 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const listed = Array.isArray(body?.agents) && body.agents.length > 0;
         const leadApp = cfg.lead && !listed ? await leadRuntime().catch(() => null) : null;
         // leadNotUp: Core read fine and lists no node for the lead: its team hasn't started (before the first sign-in, where
-        // Core starts the kernel only then). Said as that, with Sign-ins, never as a roster that couldn't be read.
-        const leadNotUp = !!cfg.lead && !listed && leadRt.lead === String(cfg.lead) && leadRt.up === false;
+        // Core starts the kernel only then). Said as that, with Sign-ins, never as a roster that couldn't be read. A node that exists
+        // but is still starting isn't that: its team has started, so the roster's own reason stands (leadUp says it isn't ready yet).
+        const leadNotUp = !!cfg.lead && !listed && leadRt.lead === String(cfg.lead) && leadRt.exists === false;
+        // leadUp, for Home: whether the lead is ready, from Core's own readiness facts, never from a node or a roster entry merely existing
+        // (Core creates a node before it launches it). The kernel (a lead @kernel, the Advisor and Operator): Core's kernel_state, true
+        // only on "ready", false while it's still starting (kernelStarting). Any other lead: its node's startupStatus (leadRuntime's up). Left out
+        // when neither can say (a failed read, or a state that's neither), so Home claims nothing is ready.
+        // A listed lead's own startup state rides on its roster entry (about.startupStatus, from the same node read), so no read is added.
+        // The kernel's status is read at most once per 10 s, shared with kernelBlocked, and never holds this answer past 1.5 s.
+        const kernelLead = /@kernel$/.test(String(cfg.lead ?? ""));
+        const leadEntry = !!cfg.lead && listed ? body.agents.find((/** @type {any} */ a) => a?.id === cfg.lead) : undefined;
+        // A lead missing from a roster that lists others: its node's readiness, read with the kernel's cap, so a slow Core never holds the
+        // served roster. A read still on its way leaves readiness unsaid (its answer is kept for the next request when it lands).
+        const leadRead = cfg.lead && listed && !leadEntry && !kernelLead ? await within(leadRuntime(), 1500).then(() => true, () => false) : true;
+        const kr = kernelLead ? await kernelReadiness() : null, ks = kr?.state ?? null;
+        const leadUp = !cfg.lead ? null : kernelLead ? (ks === "ready" ? (kernelKept?.signInUnconfirmed ? null : true) : kernelStarting(ks) === true ? false : null)
+          : leadEntry ? startupUp(leadEntry.about ?? {})
+          : leadRead && leadRt.lead === String(cfg.lead) && typeof leadRt.up === "boolean" ? leadRt.up : null;
         // Core's own reason when its team couldn't start: no coding agent signed in (kernelBlocked above). Only with no agent listed.
         const blocked = !listed ? await kernelBlocked().catch(() => null) : null;
-        return json(res, 200, !cfg.lead && body?.why ? { ...body, noLead: true, ...((await ownRigsCount()) > 0 ? { ownRigs: true } : {}), ...(blocked ? { kernelBlocked: blocked.why, ...(blocked.providers === null ? { kernelProvidersUnread: true } : blocked.providers.length ? { kernelProviders: blocked.providers } : {}) } : {}) }
-          : { ...body, ...(leadApp ? { leadApp } : {}), ...(leadNotUp ? { leadNotUp: true } : {}), ...(blocked ? { kernelBlocked: blocked.why, ...(blocked.providers === null ? { kernelProvidersUnread: true } : blocked.providers.length ? { kernelProviders: blocked.providers } : {}) } : {}) });
+        // No lead configured yet (the kernel boots before this Studio's config names its lead): whether Core's kernel is starting, from its
+        // own status (kernelStarting), so Home says it's starting rather than that there's no lead. Never inferred from an empty lead.
+        const krNoLead = !cfg.lead ? await kernelReadiness() : null, ksNoLead = krNoLead?.state ?? null;
+        const startingNoLead = kernelStarting(ksNoLead) === true;
+        // The kernel's readiness couldn't be read this time (kernelUnknown): said outright, so Home keeps what it last knew and looks again,
+        // never turning a slow read during the team's start into "no team lead" or a lead with no "starting" line.
+        const kernelUnknown = !!(kr?.unread || krNoLead?.unread);
+        // A kernel whose boot failed (Core's bootstrap_failed, spec_missing, or degraded: booting too long) is neither starting nor a machine
+        // with no lead: said as that (kernelFailed), with no lead configured yet or the kernel's own lead.
+        const failedKernel = KERNEL_FAILED.has(String((!cfg.lead ? ksNoLead : kernelLead ? ks : null) ?? ""));
+        // The lead this answer is for, so an open page that drew before the lead was configured can aim its Ask (its address, as info says it).
+        const leadOf = cfg.lead ? { lead: String(cfg.lead) } : {};
+        return json(res, 200, !cfg.lead && body?.why ? { ...body, noLead: true, ...(startingNoLead ? { kernelStarting: true } : {}), ...(kernelUnknown ? { kernelUnknown: true } : {}), ...(failedKernel ? { kernelFailed: true } : {}), ...((await ownRigsCount()) > 0 ? { ownRigs: true } : {}), ...(blocked ? { kernelBlocked: blocked.why, ...(blocked.providers === null ? { kernelProvidersUnread: true } : blocked.providers.length ? { kernelProviders: blocked.providers } : {}) } : {}) }
+          : { ...body, ...leadOf, ...(startingNoLead ? { kernelStarting: true } : {}), ...(kernelUnknown ? { kernelUnknown: true } : {}), ...(failedKernel ? { kernelFailed: true } : {}), ...(leadApp ? { leadApp } : {}), ...(leadNotUp ? { leadNotUp: true } : {}), ...(leadUp !== null ? { leadUp } : {}), ...(blocked ? { kernelBlocked: blocked.why, ...(blocked.providers === null ? { kernelProvidersUnread: true } : blocked.providers.length ? { kernelProviders: blocked.providers } : {}) } : {}) });
       }
       // Follow the work: the agents on a mission, slice or task, from Core's own terminal view resolution
       // (GET /api/terminal/preview?view=<kind>:<id>, read-only; members = current obligation owners). Recorded membership only; an
@@ -3305,8 +3438,9 @@ export function attachHost(server, handler) {
 // app's ttyd) are the SDK's terminal pages; their sockets go through teamUpgrade and shellUpgrade.
 export const SDK_ROOT_FILES = Object.freeze(["/signal.js", "/file-viewer.js", "/surfaces.json", "/canvas-license.json"]);
 // /api/studio/place is the SDK's (it holds the verified role, the label, the account link and the desktop): Apps pages framed here ask for
-// it (Files, Desktop, Connections, Home), so it goes to the SDK like the rest of its API. Every other /api/studio/* is ours.
-export const SDK_PATH = /^\/(team\/|terminal\/|surfaces\/[A-Za-z0-9._-]+\.html|vendor\/|[a-z0-9-]+-assets\/|api\/(?:studio\/place$|(?!(?:studio|places)\/))|(?:signal|file-viewer)\.js$|(?:surfaces|canvas-license)\.json$)/;
+// it (Files, Desktop, Connections, Home), so it goes to the SDK like the rest of its API. Every other /api/studio/* is ours, and so are
+// /api/places/* and Live's /api/live/* (answered below the SDK check, so they must never match it).
+export const SDK_PATH = /^\/(team\/|terminal\/|surfaces\/[A-Za-z0-9._-]+\.html|vendor\/|[a-z0-9-]+-assets\/|api\/(?:studio\/place$|(?!(?:studio|places|live)\/))|(?:signal|file-viewer)\.js$|(?:surfaces|canvas-license)\.json$)/;
 // Request headers a forward may carry: plain request metadata only. x-openrig-conversation is a conversation key, not an identity.
 export const SDK_FORWARD = ["accept", "accept-language", "content-type", "range", "if-none-match", "if-modified-since", "origin", "x-openrig-conversation"];
 /** Headers for a forward, from an allowlist: one string value per allowed name (a repeated header is dropped, never joined). */

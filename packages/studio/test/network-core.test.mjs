@@ -8,25 +8,26 @@ import http from "node:http";
 import createCoreNetwork, { WHY } from "../modules/network/core.mjs";
 import { createHost, loadConfig } from "../server/host.mjs";
 
-const NET = "nett3orn85ga4spd1syzmgfnbylap", RIG = `n-${NET}`;
-const LEAD_LOCAL = "workshop-lead@hosted", LEAD_HUB = `ws-abcd1234-lead@${RIG}`;
+// 0.8.2's address: <pod-seat>@<rig>@<location>, a computer seat's Core session name and its machine's id; the binding carries its network.
+const NET = "nett3orn85ga4spd1syzmgfnbylap";
+const LEAD_LOCAL = "workshop-lead@hosted", LEAD_HUB = `${LEAD_LOCAL}@host-abcd1234`;
 const DISCONNECTED_CAVEAT = "Not connected now: requests wait until its person reconnects it.";
 const STUDIO_CAVEAT = "A person's own Studio: it isn't an agent and doesn't pick up requests.";
 const binding = (over = {}) => ({ id: "netb-0001", nodeId: "node-1", localSession: LEAD_LOCAL, hubUrl: "https://hub.example.test/n/bench/mcp", hubSeat: LEAD_HUB,
-  allowHttp: false, unencrypted: false, state: "active", stateReason: null, createdAt: "2026-12-06T06:00:00.000Z", updatedAt: "2026-12-06T06:00:00.000Z",
+  connectionId: "con_lead", networkId: NET, allowHttp: false, unencrypted: false, state: "active", stateReason: null, createdAt: "2026-12-06T06:00:00.000Z", updatedAt: "2026-12-06T06:00:00.000Z",
   lastContactAt: "2026-12-06T07:00:00.000Z", lastError: null, installationId: null, participantName: null, accountInstallationId: null, accountRemovedAt: null,
   provider: null, credentialRevision: 1, credentialCleanup: "complete", providerRemoval: null, providerRemovalRevision: null, providerRemovalReason: null,
   providerRemovalReceipt: null, closedElsewhere: [], accountRemoval: null, ...over });
 // teamOf's entry: logicalId, session, pod, role, runtime, kind, sessionStatus, activity, reportsTo, delegatesTo, label, roster, capabilities,
 // useWhen, caveat, participant, (connected:false, disconnectedAt, unavailable on a disconnected one), presence.
 const entry = (session, label, over = {}) => ({ logicalId: "workshop.caller-0123456789ab", session, pod: "workshop", role: null, runtime: "terminal", kind: "infrastructure",
-  sessionStatus: "remote", activity: "unknown", reportsTo: [], delegatesTo: [], label, roster: `network-${RIG}`,
+  sessionStatus: "remote", activity: "unknown", reportsTo: [], delegatesTo: [], label, roster: `network-${NET}`,
   capabilities: ["answers requests for the network's owner, who connected it"], useWhen: "Ask it something for the network's owner, who connected it.", caveat: null,
   participant: { app: "openrig", kind: "persistent" },
   presence: { lastCallAt: null, lastWake: null, lastWakeScope: "the latest ring among its 50 most recent rows",
     checkIn: { status: "checking-in", lastCheckInAt: "2026-12-06T07:20:00.000Z", expectedMinutes: 1, onRequest: false } }, ...over });
-const ANSWERER = `qa-answerer@${RIG}`, OTHER_LEAD = `ws-ffff0000-lead@${RIG}`, GONE_LEAD = `ws-0000aaaa-lead@${RIG}`, STUDIO = `ws-abcd1234-studio@${RIG}`;
-const TEAM = { rig: { id: "01T3ORN85GA4SPD1SYZMGFNBYL", name: RIG, displayName: "Bench" }, lead: null, leadNote: "No single lead: …",
+const ANSWERER = "qa-answerer@desk@host-1a2b3c4d", OTHER_LEAD = `${LEAD_LOCAL}@host-ffff0000`, GONE_LEAD = `${LEAD_LOCAL}@host-0000aaaa`, STUDIO = "maya-studio@studio@host-abcd1234";
+const TEAM = { rig: { id: "01T3ORN85GA4SPD1SYZMGFNBYL", name: NET, displayName: "Bench" }, lead: null, leadNote: "No single lead: …",
   seats: [entry(LEAD_HUB, "workshop-lead"), entry(OTHER_LEAD, "workshop-lead"), entry(ANSWERER, "qa-answerer"),
     entry(GONE_LEAD, "workshop-lead", { caveat: DISCONNECTED_CAVEAT, connected: false, disconnectedAt: "2026-12-05T16:30:00.000Z", unavailable: "workshop-lead is disconnected." }),
     entry(STUDIO, "Maya's Studio", { caveat: STUDIO_CAVEAT, participant: { app: "studio" } })], hostedMembers: [] };
@@ -62,21 +63,24 @@ test("agents: the network's agents through the lead's binding; own seat and peop
   assert.equal(r.sentAs, "workshop-lead", "Core records a Studio send as the lead's: the page says so before sending");
   assert.deepEqual(r.agents.map((a) => [a.name, a.connection]), [["workshop-lead", null], ["qa-answerer", null], ["workshop-lead", "disconnected"]]);
   assert.ok(!r.agents.some((a) => a.name === "Maya's Studio"), "a person's Studio isn't an agent");
-  assert.ok(!JSON.stringify(r.agents).includes("@n-"), "no hub address reaches the list");
+  // Each keeps its opaque id (keyed by its connection) and shows its address, byte-exact: the one name a person sees for it.
+  assert.ok(r.agents.every((a) => /^[A-Za-z0-9_-]{22}$/.test(a.id)), "ids stay opaque");
+  assert.deepEqual(r.agents.map((a) => a.address), [OTHER_LEAD, ANSWERER, GONE_LEAD]);
   assert.equal(r.agents[2].disconnectedAt, "2026-12-05T16:30:00.000Z");
   assert.notEqual(r.agents[0].id, r.agents[2].id, "two agents with one name have different ids");
-  assert.deepEqual(r.agents.map((a) => a.machineKey ?? null), ["ffff0000", null, "0000aaaa"], "a Hosted lead carries its workspace fragment, so the page can name its machine");
-  assert.deepEqual(r.agents.map((a) => a.tellApart ?? null), [null, null, null], "no seat or account fragment as a name");
+  assert.ok(r.agents.every((a) => !("machineKey" in a)), "no machine key: an address doesn't say whether it's a Hosted lead");
+  assert.deepEqual(r.agents.map((a) => a.tellApart ?? null), [null, null, null], "two of one name are told apart by their addresses, shown with them");
   assert.equal(r.agents[2].unavailable, "workshop-lead is disconnected.", "the hub's own sentence for a disconnected one");
   assert.equal(n.nameFor(ANSWERER), "qa-answerer", "inbound titles name the seat from the roster");
-  assert.equal(n.nameFor(`someone@${RIG}`), null);
+  assert.equal(n.nameFor("someone@desk@host-1a2b3c4d"), null, "an address the roster doesn't list");
+  assert.equal(n.nameFor("qa-answerer@desk"), null, "a two-part name the roster doesn't list");
   assert.deepEqual(c.calls.filter(([m]) => m === "GET").map(([, p]) => p), ["/api/network/bindings", "/api/network/bindings/netb-0001/peers"]);
 });
 
 test("a person's own seat (the hub's sender seat: person-<16>, or person-<16>-<6> for a member) is never an agent: the person is on People", async () => {
-  const owner = entry(`person-y80thga5ehlagoh5@${RIG}`, "The network's owner", { kind: "infrastructure", whose: { role: "yours" } });
-  const member = entry(`person-ab12cd34ef56gh78-9x8y7z@${RIG}`, "Blair");
-  const lookalike = entry(`person-builder@${RIG}`, "person-builder");   // an agent someone named person-…, not the hub's shape
+  const owner = entry("person-y80thga5ehlagoh5@people@hub", "The network's owner", { kind: "infrastructure", whose: { role: "yours" } });
+  const member = entry("person-ab12cd34ef56gh78-9x8y7z@people@hub", "Blair");
+  const lookalike = entry("person-builder@desk@host-1a2b3c4d", "person-builder");   // an agent someone named person-…, not the hub's shape
   const c = fakeCore({ team: { ...TEAM, seats: [...TEAM.seats, owner, member, lookalike] } }), n = createCoreNetwork({}, c.deps);
   const names = (await n.agents()).agents.map((a) => a.name);
   assert.ok(!names.includes("The network's owner") && !names.includes("Blair"), JSON.stringify(names));
@@ -85,12 +89,14 @@ test("a person's own seat (the hub's sender seat: person-<16>, or person-<16>-<6
 });
 
 test("which binding: the lead's; else the only active one; several and none the lead's is no guess; none at all is 'not set up'", async () => {
-  const two = [binding({ id: "netb-a", localSession: "x@r", hubSeat: `x-1@n-neta` }), binding({ id: "netb-b", localSession: LEAD_LOCAL })];
+  const two = [binding({ id: "netb-a", localSession: "x-1@r", hubSeat: "x-1@r@host-1a2b3c4d", networkId: "neta" }), binding({ id: "netb-b", localSession: LEAD_LOCAL })];
   assert.equal((await createCoreNetwork({}, fakeCore({ bindings: two }).deps).network()).network.id, NET, "the lead's binding wins");
-  const others = [binding({ id: "netb-a", localSession: "x@r", hubSeat: `x-1@n-neta` }), binding({ id: "netb-c", localSession: "y@r", hubSeat: `y-1@n-netc` })];
+  const others = [binding({ id: "netb-a", localSession: "x-1@r", hubSeat: "x-1@r@host-1a2b3c4d", networkId: "neta" }),
+    binding({ id: "netb-c", localSession: "y-1@r", hubSeat: "y-1@r@host-1a2b3c4d", networkId: "netc" })];
   assert.equal((await createCoreNetwork({}, fakeCore({ bindings: others }).deps).agents()).why, WHY.several);
   // Several on ONE network (one machine whose seats all joined it): read through one, the same one every time.
-  const same = [binding({ id: "netb-z", localSession: "zz@r", hubSeat: `zz-1@n-neta` }), binding({ id: "netb-y", localSession: "aa@r", hubSeat: `aa-1@n-neta` })];
+  const same = [binding({ id: "netb-z", localSession: "zz-1@r", hubSeat: "zz-1@r@host-1a2b3c4d", networkId: "neta" }),
+    binding({ id: "netb-y", localSession: "aa-1@r", hubSeat: "aa-1@r@host-1a2b3c4d", networkId: "neta" })];
   const c1 = fakeCore({ bindings: same }), c2 = fakeCore({ bindings: [...same].reverse() });
   const n1 = await createCoreNetwork({}, c1.deps).network(), n2 = await createCoreNetwork({}, c2.deps).network();
   assert.equal(n1.why, undefined, "no 'doesn't pick one'"); assert.equal(n1.network?.id, "neta");
@@ -104,9 +110,9 @@ test("which binding: the lead's; else the only active one; several and none the 
 
 test("networkBinding: a Studio whose lead is bound to a test network shows the team's network it's set to; an exact binding id wins; nothing matching says so", async () => {
   // This Studio's lead's own binding is on a test network; the team's network has several other seats on it.
-  const desk = binding({ id: "netb-stage", localSession: LEAD_LOCAL, hubSeat: "desk-1@n-netstage" });
-  const team = [binding({ id: "netb-po", localSession: "coord-lead@ai", hubSeat: "po-1@n-netteam" }),
-    binding({ id: "netb-ow", localSession: "owner-a@ai", hubSeat: "ow-1@n-netteam" })];
+  const desk = binding({ id: "netb-stage", localSession: LEAD_LOCAL, networkId: "netstage" });
+  const team = [binding({ id: "netb-po", localSession: "coord-lead@ai", hubSeat: "coord-lead@ai@host-1a2b3c4d", networkId: "netteam" }),
+    binding({ id: "netb-ow", localSession: "owner-a@ai", hubSeat: "owner-a@ai@host-1a2b3c4d", networkId: "netteam" })];
   const all = [desk, ...team];
   const peersOf = (c) => c.calls.filter(([m, p]) => m === "GET" && /\/peers$/.test(p)).map(([, p]) => p);
   // Control: with no setting, the lead's binding wins (the test network), exactly as before.
@@ -126,6 +132,40 @@ test("networkBinding: a Studio whose lead is bound to a test network shows the t
   const gone = await createCoreNetwork({ networkBinding: "netb-nope" }, c3.deps).agents();
   assert.equal(gone.why, WHY.pinnedMissing); assert.equal(gone.notSetUp, true);
   assert.deepEqual(peersOf(c3), []);
+});
+
+test("Studio shows a three-part binding: picked, with the network the binding carries (never read from its seat); a held one is shown held", async () => {
+  // Core 0.8.2's binding: hubSeat is the three-part address the hub answered, networkId the bare network id beside it.
+  const three = binding({ id: "netb-acme", localSession: "orch-lead@acme", hubSeat: "orch-lead@acme@box-c", connectionId: "con_alex", networkId: "net7f3a9c" });
+  const c = fakeCore({ bindings: [three] }), n = createCoreNetwork({}, c.deps);
+  const r = await n.network();
+  assert.equal(r.why, undefined); assert.equal(r.network?.id, "net7f3a9c", "the binding's own networkId");
+  assert.ok(c.calls.some(([m, p]) => m === "GET" && p === "/api/network/bindings/netb-acme/peers"), "read through that binding");
+  assert.deepEqual((await n.presence()).network, { id: "net7f3a9c", name: "Bench", hub: "hub.example.test" });
+  assert.equal((await createCoreNetwork({ networkBinding: "net7f3a9c" }, fakeCore({ bindings: [three] }).deps).network()).network?.id, "net7f3a9c", "a pin is that networkId");
+  // A binding the network holds (its seat's name breaks the naming rule) is kept by Core, active, with its pre-0.8.2 seat: Studio
+  // shows it as it is, held, in Core's own words, never as "not on a network", and never reads it as a network to show. Red before:
+  // the flat seat failed SEAT, the binding was dropped, and agents() said WHY.none with notSetUp.
+  const words = "research-helper@team can't join the network: its member 'research-helper' has a dash.";
+  const heldCore = fakeCore({ bindings: [binding({ hubSeat: "workshop-lead@n-net7f3a9c", networkId: "net7f3a9c", installationId: "neti-1", held: words })] });
+  const flat = await createCoreNetwork({}, heldCore.deps).agents();
+  assert.equal(flat.why, words); assert.equal(flat.notSetUp, undefined);
+  assert.ok(!heldCore.calls.some(([, p]) => /\/peers$/.test(p)), "a held binding's network isn't read through it");
+  // Without Core's held words (an older read), a still-flat seat is held all the same, in its last error, else Studio's words.
+  const lastError = await createCoreNetwork({}, fakeCore({ bindings: [binding({ hubSeat: "workshop-lead@n-net7f3a9c", lastError: words })] }).deps).agents();
+  assert.equal(lastError.why, words);
+  const bare = await createCoreNetwork({}, fakeCore({ bindings: [binding({ hubSeat: "workshop-lead@n-net7f3a9c" })] }).deps).agents();
+  assert.equal(bare.why, WHY.held); assert.equal(bare.notSetUp, undefined);
+  // A three-part binding Core says is held is held too; beside it, a binding that isn't is the one shown.
+  const heldThree = binding({ id: "netb-held", localSession: "research-helper@team", hubSeat: "research-helper@team@box-c", held: words });
+  assert.equal((await createCoreNetwork({}, fakeCore({ bindings: [heldThree] }).deps).agents()).why, words);
+  assert.equal((await createCoreNetwork({}, fakeCore({ bindings: [heldThree, three] }).deps).network()).network?.id, "net7f3a9c");
+  // A three-part binding the hub hasn't given its ids yet (its connection and network) is waiting for them, says so, and names no network;
+  // two such are never taken as one network. Red before: it was picked as a network with no id and said nothing; two said WHY.several.
+  const waiting = (id, local) => binding({ id, localSession: local, hubSeat: `${local}@host-1a2b3c4d`, connectionId: null, networkId: null });
+  const w1 = await createCoreNetwork({}, fakeCore({ bindings: [waiting("netb-w1", "orch-lead@acme")] }).deps).presence();
+  assert.equal(w1.why, WHY.waiting); assert.equal(w1.network, undefined);
+  assert.equal((await createCoreNetwork({}, fakeCore({ bindings: [waiting("netb-w1", "orch-lead@acme"), waiting("netb-w2", "qa-lead@acme")] }).deps).agents()).why, WHY.waiting);
 });
 
 test("unavailable: a revoked binding names its state and network; an unreachable hub keeps the last view's time; unread bindings before any read is 'not set up'", async () => {
@@ -156,7 +196,7 @@ test("the hub can't be read after a good read: the last good read's agents, stal
   t += 60_000;
   const m = n.matchSeats([ANSWERER, OTHER_LEAD]);
   assert.equal(m.known, true); assert.equal(m.stale, true); assert.equal(m.asOf, new Date(1_000_000).toISOString());
-  assert.deepEqual(m.ids.sort(), good.agents.filter((a) => a.name === "qa-answerer" || a.machineKey === "ffff0000").map((a) => a.id).sort());
+  assert.deepEqual(m.ids.sort(), good.agents.filter((a) => a.name === "qa-answerer" || (a.name === "workshop-lead" && a.connection === null)).map((a) => a.id).sort());
   // The hub back: fresh again, nothing stale.
   c.state.peersStatus = 200; t += 20_000;
   const back = await n.agents();
@@ -206,13 +246,15 @@ test("requests and Sent: read back from Core's own rows, so leaving and coming b
     ["qitem-20261206072000-fedcba9876543210", "done", "What changed today?"]]);
   assert.equal(r.requests[0].text, "Summarize the open invoices.\nOne line each.", "the request text without Core's header and footer");
   assert.equal(r.requests[1].answer, "Two invoices were paid."); assert.equal(r.requests[1].answeredAt, "2026-12-06T07:25:00.000Z");
-  assert.ok(!JSON.stringify(r).includes("@n-") && !JSON.stringify(r).includes("hub.example.test"), "no hub address or URL on the page");
+  assert.ok(![ANSWERER, LEAD_HUB].some((a) => JSON.stringify(r).includes(a)) && !JSON.stringify(r).includes("hub.example.test"), "no network address or hub URL on the page");
   const listed = c.calls.find(([m, p]) => m === "GET" && p.startsWith("/api/queue/list?"))[1];
   assert.deepEqual(new URLSearchParams(listed.split("?")[1]).getAll("tag"), ["network-direction:outbound", "network-binding:netb-0001", `network-peer:${ANSWERER}`]);
   const s = await n.sent();
   assert.deepEqual(s.sent.map((x) => [x.agentName, x.state, x.summary]), [["qa-answerer", "pending", "Summarize the open invoices."], ["qa-answerer", "done", "What changed today?"], ["workshop-lead", "pending", "Hello other lead"]]);
   assert.equal(s.sent[1].answerLength, "Two invoices were paid.".length);
-  assert.ok(!JSON.stringify(s).includes("@n-"));
+  // Each listed recipient's address beside its id, for the name's tooltip; never this Studio's own seat.
+  assert.deepEqual(s.sent.map((x) => x.agentAddress), [ANSWERER, ANSWERER, OTHER_LEAD]);
+  assert.ok(!JSON.stringify(s).includes(LEAD_HUB));
 });
 
 // The host: loaded by default when studio-ui.json has no network key; its one write is exactly the network request; a Core with no
@@ -308,8 +350,8 @@ test("words: sent as the lead, From <lead>, word for word", () => {
 
 
 test("Locations: same-named agents apart by when, or a short id; a failed read after a good one says as of when", () => {
-  const net = { network: { id: NET, name: "Bench" }, agents: [{ id: "a1", name: "workshop-lead", app: "openrig", machineKey: "ffff0000" }, { id: "a2", name: "qa-answerer", app: "openrig" },
-    { id: "a3", name: "workshop-lead", app: "openrig", machineKey: "0000aaaa", connection: "disconnected", disconnectedAt: "2026-12-05T16:30:00.000Z" },
+  const net = { network: { id: NET, name: "Bench" }, agents: [{ id: "a1", name: "workshop-lead", app: "openrig" }, { id: "a2", name: "qa-answerer", app: "openrig" },
+    { id: "a3", name: "workshop-lead", app: "openrig", connection: "disconnected", disconnectedAt: "2026-12-05T16:30:00.000Z" },
     { id: "a4", name: "workshop-lead", app: "openrig", tellApart: "#a4xx" }] };
   const right = buildModel({ hereName: "box", net, owner: true });
   const names = right.rows.filter((r) => r.net).map((r) => r.name);
@@ -323,7 +365,7 @@ test("Locations: same-named agents apart by when, or a short id; a failed read a
   assert.ok(fourNames.every((n) => /^workshop-lead · disconnected .+\d/.test(n)), "each carries its time");
   assert.ok(names.includes("workshop-lead · #a4xx"), "else the module's short id");
   assert.ok(names.includes("qa-answerer"), "a unique name carries nothing");
-  assert.ok(!names.some((n) => /ws-|@/.test(n)), "never a seat fragment or address");
+  assert.ok(!names.some((n) => /@/.test(n)), "never a seat fragment or address");
   // With the last good read's list shown (stale): as of then. With nothing shown, never a list it doesn't show.
   const stale = buildModel({ hereName: "box", net: { network: { id: NET, name: "Bench" }, agents: [{ id: "a1", name: "qa-answerer", app: "openrig" }], why: "The network isn't reachable right now.", asOf: "2026-12-06T07:30:00.000Z", stale: true }, owner: true });
   assert.ok(stale.notes.some((n) => /^Can't reach the network right now\. Showing it as of /.test(n)), "the outage line");
@@ -349,14 +391,29 @@ test("Work: an outbound network row reads as its task, Sent to <agent> through t
   const q = row("qitem-20261206073000-0123456789abcdef", ANSWERER, "What is the capital of Australia?", { state: "done", resolution: "Canberra." });
   const i = toItem(q, { who: { netName: (s) => (s === ANSWERER ? "bench-answer" : null) } });
   assert.equal(i.title, "What is the capital of Australia?");
-  assert.deepEqual(i.network, { from: null, to: "bench-answer" });
+  // The name, and the address the row recorded beside it (a row with no connection: a page shows it muted or in the name's tooltip).
+  assert.deepEqual(i.network, { from: null, to: "bench-answer", toAddress: ANSWERER });
   assert.equal(netFromWords(i.network), "Sent to bench-answer through the network");
   assert.equal(i.body, "What is the capital of Australia?");
   assert.equal(i.assignee.kind, "agent"); assert.equal(i.assignee.name, "bench-answer");
   const j = JSON.stringify(i);
-  assert.ok(!j.includes("hub.example.test") && !j.includes("rig queue show") && !j.includes("daemon") && !j.includes("@n-"), j);
+  assert.ok(!j.includes("hub.example.test") && !j.includes("rig queue show") && !j.includes("daemon") && !j.includes(LEAD_HUB), j);
+  // The address only as the recipient's: its network line (toAddress) and its party's naming address (networkAddress), never the
+  // title or body, and never the party's .address (nothing local acts on it).
+  assert.equal(j.split(ANSWERER).length - 1, 2, j);
+  assert.equal(i.assignee.networkAddress, ANSWERER); assert.equal(i.assignee.address, "");
+  assert.ok(!String(i.title).includes(ANSWERER) && !String(i.body).includes(ANSWERER), "never in the title or body");
   assert.equal(toItem(q, { who: {} }).network.to, "qa-answerer", "no roster read: the seat's own name, never the address");
   assert.equal(netFromWords({ from: "x" }), "From x via the network", "inbound words unchanged");
+});
+test("Work's table: a network agent with no namesake keeps the name the network lists for it, on its network line too", async () => {
+  const { listModel, tableTpl } = await import("../web/places/work/list.mjs");
+  const q = row("qitem-20261206073000-0123456789abcdef", ANSWERER, "What is the capital of Australia?", { state: "pending" });
+  const i = toItem(q, { who: { netName: (s) => (s === ANSWERER ? "bench-answer" : null) } });
+  const ctx = { href: (/** @type {any} */ x) => (x.item ? `/work/item/${x.item}` : "/") };
+  const text = toHtml(tableTpl(/** @type {any} */ (listModel([i])), ctx)).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
+  assert.match(text, /Sent to bench-answer through the network/);
+  assert.doesNotMatch(text, /Sent to qa-answerer/, "never its pod-seat in place of its listed name");
 });
 test("composer: Waiting ends when its own request is answered, failed or withdrawn; not for another request", () => {
   assert.equal(requestsEnded([{ id: "q1", state: "pending" }], "q1"), false);
@@ -387,7 +444,7 @@ test("host: POST /api/studio/network/machines turns each machine's seats into th
   const agents = (await (await get("/api/studio/network")).json()).agents;
   const idOf = (name, i = 0) => agents.filter((a) => a.name === name)[i].id;
   const ask = async (machines) => (await get("/api/studio/network/machines", { method: "POST", body: JSON.stringify({ machines }) })).json();
-  const r = await ask([{ id: "insmac", seats: [ANSWERER, "nobody@n-elsewhere"] }, { id: "wspffff0000rest", seats: [OTHER_LEAD] }, { id: "bad id!", seats: [GONE_LEAD] }]);
+  const r = await ask([{ id: "insmac", seats: [ANSWERER, "nobody@desk@host-9e9e9e9e"] }, { id: "wspffff0000rest", seats: [OTHER_LEAD] }, { id: "bad id!", seats: [GONE_LEAD] }]);
   assert.deepEqual(r, { machineOf: { [idOf("qa-answerer")]: "insmac", [idOf("workshop-lead", 0)]: "wspffff0000rest" } });
   assert.ok(!JSON.stringify(r).includes("@"), "no seat in the answer");
   // This Studio's own lead is never a network agent of a machine (own seats stay local).
@@ -452,9 +509,9 @@ test("same name: a work item names this Studio's own agent by this machine; the 
     "workshop-lead sees this from your team's lead agent, workshop-lead, which is called workshop-lead-2 on Bench.");
   assert.equal(sentAsLine("bench-answer", "workshop-lead", "workshop-lead@hosted", "Bench"), "bench-answer sees this from workshop-lead, your team's lead agent.");
   // The item carries the agent's id through the host's lookup (never the seat).
-  const t = networkToTitle(`To workshop-lead@${RIG} via network hub: Which database?`, { netName: () => "workshop-lead", netId: () => "a1" });
+  const t = networkToTitle(`To ${OTHER_LEAD} via network hub: Which database?`, { netName: () => "workshop-lead", netId: () => "a1" });
   assert.deepEqual([t.to, t.toId], ["workshop-lead", "a1"]);
-  assert.equal("toId" in networkToTitle(`To x@${RIG} via network hub: Hi`, { netName: () => "x", netId: () => "not ok!" }), false);
+  assert.equal("toId" in networkToTitle("To x@desk@host-1a2b3c4d via network hub: Hi", { netName: () => "x", netId: () => "not ok!" }), false);
 });
 
 // Network agents on a box, through the model the pages draw from.
@@ -511,12 +568,12 @@ test("same name, received: this Studio's own assignee by this machine; the item 
   const { netFromWords } = await import("../web/places/work/view.mjs");
   // Core's connector row (network-connector.ts): qitem-net-<20 hex>, from daemon@kernel, "From <seat> via network hub: <task>".
   const row = { qitemId: "qitem-net-00000000000000000007", sourceSession: "daemon@kernel", destinationSession: "workshop-lead@hosted", state: "pending",
-    summary: `From workshop-lead@${RIG} via network hub: Which database?`, body: "Which database?", tags: [], tsCreated: "2026-12-06T14:19:00.000Z", tsUpdated: "2026-12-06T14:19:00.000Z" };
-  const who = { netName: (s) => (s === `workshop-lead@${RIG}` ? "workshop-lead" : null), netId: (s) => (s === `workshop-lead@${RIG}` ? "a1" : null) };
+    summary: `From ${OTHER_LEAD} via network hub: Which database?`, body: "Which database?", tags: [], tsCreated: "2026-12-06T14:19:00.000Z", tsUpdated: "2026-12-06T14:19:00.000Z" };
+  const who = { netName: (s) => (s === OTHER_LEAD ? "workshop-lead" : null), netId: (s) => (s === OTHER_LEAD ? "a1" : null) };
   const item = toItem(row, { who });
-  assert.deepEqual(item.network, { from: "workshop-lead", fromId: "a1" }, "the sender's id, never its seat");
-  assert.ok(!JSON.stringify(item).includes("@n-"));
-  assert.equal("fromId" in networkTitle(`From x@${RIG} via network hub: Hi`, { netName: () => "x", netId: () => "not ok!" }), false, "a bad id isn't carried");
+  assert.deepEqual(item.network, { from: "workshop-lead", fromId: "a1", fromAddress: OTHER_LEAD }, "the sender's id, and its address to show");
+  assert.equal(item.title, "Which database?", "never the address in the title");
+  assert.equal("fromId" in networkTitle("From x@desk@host-1a2b3c4d via network hub: Hi", { netName: () => "x", netId: () => "not ok!" }), false, "a bad id isn't carried");
   const agents = new Map([["workshop-lead@hosted", { name: "workshop-lead" }]]);
   const ctx = { workspace: "General team" };
   const same = await sameNameOf(item, agents, ctx);
@@ -526,7 +583,7 @@ test("same name, received: this Studio's own assignee by this machine; the item 
   // The item page: "Assigned to" our own lead by this machine (never the same words twice).
   const src = fs.readFileSync(new URL("../web/places/work/index.mjs", import.meta.url), "utf8");
   assert.match(src, /netFromWords\(same \? \{ \.\.\.i\.network, \[same\.dir\]: same\.net \} : i\.network\)/);
-  assert.match(src, /same && agent\.name === same\.name \? \(same\.dir === "to" \? same\.net : same\.here\) : agent\.name/);
+  assert.match(src, /namedWords\(agent, named\)/);
 });
 
 test("a send while the network can't be reached: refused as unreachable, nothing sent; the composer says the outage line", async (t) => {
@@ -792,11 +849,13 @@ test("info: stale, disconnected enrollments beside a live binding: the bound net
 });
 
 test("chat agents by their own address (<pod-seat>@<rig>@<location>) are this network's agents; Cursor and VS Code read from their name", async () => {
-  // The hub's rig_team lists a chat agent by its chat address, never <name>@n-<network>: a Studio that kept only n- seats dropped every chat.
+  // The hub's rig_team lists every agent by its address, a chat's as a computer seat's. The four-part form (…@<network id>) is on the
+  // network its fourth part names: this one is listed, another network's never is.
   const chat = (session, label, app) => entry(session, label, { runtime: app, kind: "agent", participant: { app } });
   const team = { ...TEAM, seats: [...TEAM.seats, chat("teamdesk@chats@claude", "Team desk", "claude"), chat("secondopinion@chats@chatgpt", "Second opinion", "chatgpt"),
-    entry(`cursor-2@${RIG}`, "My editor", { participant: { app: "" } }), entry(`notes@${RIG}`, "Notes", { participant: { app: "" } }),
-    entry("someone@n-othernetwork", "Elsewhere", { participant: { app: "claude" } }),
+    entry("cursor-2@desk@host-1a2b3c4d", "My editor", { participant: { app: "" } }), entry("notes@desk@host-1a2b3c4d", "Notes", { participant: { app: "" } }),
+    entry("someone@chats@claude@netothernetwork", "Elsewhere", { participant: { app: "claude" } }),
+    chat(`ada@chats@claude@${NET}`, "Ada", "claude"),
     entry("builder-lead@studio@laptop", "Builder", { participant: { app: "openrig", kind: "persistent" } })] };
   const c = fakeCore({ team }), n = createCoreNetwork({}, c.deps);
   const r = await n.agents(), by = (name) => r.agents.find((a) => a.name === name);
@@ -805,10 +864,204 @@ test("chat agents by their own address (<pod-seat>@<rig>@<location>) are this ne
   assert.equal(by("My editor")?.app, "cursor", "no recorded app, a name starting cursor: Cursor (the network's only signal today)");
   assert.equal(by("Notes")?.app, null, "no recorded app and no known name: none claimed");
   assert.equal(by("Elsewhere"), undefined, "a seat of another network is still never listed");
+  assert.equal(by("Ada")?.app, "claude", "an address naming this network as its fourth part is this network's agent");
   assert.equal(n.nameFor("teamdesk@chats@claude"), "Team desk", "a chat agent's address names it in titles too");
   // A rig's seat on another computer has the same three-part shape: it's listed with its app, openrig, so the kit puts it under Other
   // computers, never Chat agents (a decision, not an accident).
   assert.equal(by("Builder")?.app, "openrig");
   const { placeOf } = await import("../web/kit/topology.mjs");
   assert.equal(placeOf(by("Builder")?.app), "elsewhere");
+});
+
+// 0.8.2: an agent is keyed by its join-issued connection, which a rename or a reused address never moves; the address is for words.
+// The hub mints a connection as "con" and 26 base32 characters (its newId("con")): these fixtures are that shape.
+const CON_A = "connv7hmoqdhnvetwcx5c3pq4gl3c", CON_B = "conzrksefaaj5ep7xfotjryv4cent";
+const ADDR_X = "team-lead@acme@host-1a2b3c4d", ADDR_Y = "team-lead@acme-labs@host-1a2b3c4d";
+// Core's outbound row with the recipient's pinned connection tagged beside its address (network-requests.ts, 0.8.2).
+const peerRow = (id, peer, request, connection, over = {}) => { const r = row(id, peer, request, over); return { ...r, tags: [...r.tags, ...(connection ? [`network-peer-connection:${connection}`] : [])] }; };
+const teamOf = (seats) => ({ ...TEAM, seats: [entry(LEAD_HUB, "workshop-lead"), ...seats] });
+
+test("A at X renames to Y and B later takes X: A's id and history stay with A, B gets a new id, and a send carries A's connection", async () => {
+  let t = 1_000_000;
+  const c = fakeCore({ team: teamOf([entry(ADDR_X, "team-lead", { connection: CON_A })]),
+    rows: [peerRow("qitem-20261220000000-aaaaaaaaaaaaaaaa", ADDR_X, "Before the rename", CON_A, { tsCreated: "2026-12-20T00:00:00.000Z" })] });
+  const n = createCoreNetwork({}, { ...c.deps, now: () => t });
+  const a = (await n.agents()).agents.find((x) => x.name === "team-lead").id;
+  c.state.team = teamOf([entry(ADDR_Y, "team-lead", { connection: CON_A }), entry(ADDR_X, "new lead", { connection: CON_B })]);
+  c.state.rows.push(peerRow("qitem-20261220000500-bbbbbbbbbbbbbbbb", ADDR_Y, "After the rename", CON_A, { tsCreated: "2026-12-20T00:05:00.000Z" }),
+    peerRow("qitem-20261220000600-cccccccccccccccc", ADDR_X, "To the new holder", CON_B, { tsCreated: "2026-12-20T00:06:00.000Z" }));
+  t += 20_000;
+  const listed = (await n.agents()).agents;
+  // Red before: the id was opaque("seat", <address>), so A's id changed on the rename and B took A's old id; requests() and sent() read
+  // the network-peer:<address> tag, so A's history split and its first row read as B's; the send posted the address only.
+  assert.equal(listed.find((x) => x.name === "team-lead").id, a, "A keeps its id across the rename");
+  const b = listed.find((x) => x.name === "new lead").id;
+  assert.notEqual(b, a, "B, at A's old address, gets an id of its own");
+  assert.deepEqual((await n.requests(a)).requests.map((x) => x.summary), ["After the rename", "Before the rename"], "A's whole history, across the rename");
+  assert.deepEqual((await n.requests(b)).requests.map((x) => x.summary), ["To the new holder"], "never A's");
+  assert.deepEqual((await n.sent()).sent.map((x) => [x.summary, x.agentName, x.agentId]),
+    [["To the new holder", "new lead", b], ["After the rename", "team-lead", a], ["Before the rename", "team-lead", a]]);
+  assert.equal((await n.send(a, { text: "Please review." })).ok, true);
+  const body = c.calls.filter(([m]) => m === "POST").at(-1)[2];
+  assert.deepEqual([body.peer, body.peerConnection], [ADDR_Y, CON_A], "the address for Core's words, and the connection Core pins the request to");
+  assert.ok(![CON_A, CON_B].some((v) => JSON.stringify(listed).includes(v)), "no connection on the page");
+  // What a person sees moves with the rename: A shows its new address under the id it kept; B shows A's old one under its own.
+  assert.deepEqual([listed.find((x) => x.id === a).address, listed.find((x) => x.id === b).address], [ADDR_Y, ADDR_X]);
+  // Core refuses a connection no member holds now (peer_not_found, nothing recorded): said as the agent not being on the list, not retried.
+  const left = fakeCore({ team: teamOf([entry(ADDR_X, "new lead", { connection: CON_B })]), post: () => ({ status: 404, body: { error: "peer_not_found", message: "gone" } }) });
+  const ln = createCoreNetwork({}, left.deps);
+  assert.deepEqual(await ln.send((await ln.agents()).agents.find((x) => x.name === "new lead").id, { text: "Hi" }), { ok: false, why: WHY.unknownAgent });
+  assert.equal(left.calls.filter(([m]) => m === "POST").length, 1);
+  // A title naming X by A's connection is A's (Work's lookups); by X alone, as before, the current holder.
+  assert.deepEqual([n.nameFor(ADDR_X, CON_A), n.idFor(CON_A), n.nameFor(ADDR_X), n.idFor(CON_B)], ["team-lead", a, "new lead", b]);
+  // The address a page shows beside a row's agent is where that agent is now, by its connection (addressFor): never X's new holder.
+  assert.deepEqual([n.addressFor(CON_A), n.addressFor(CON_B), n.addressFor("con_nobody")], [ADDR_Y, ADDR_X, null]);
+  // Through Core's binding: A leaves the list; its rows keep A's own name and no link, never B's.
+  c.state.team = teamOf([entry(ADDR_X, "new lead", { connection: CON_B })]); t += 20_000;
+  assert.deepEqual((await n.sent()).sent.map((x) => [x.agentName, x.agentId]),
+    [["new lead", b], ["team-lead (not on the network's list now)", null], ["team-lead (not on the network's list now)", null]]);
+  assert.equal(n.idFor(CON_A), null);
+  assert.equal(n.addressFor(CON_A), null, "an agent the network doesn't list now has no address to show");
+});
+
+test("a request row from before Core tagged its recipient's connection is matched by its address only, and says so through the host", async (t) => {
+  const team = teamOf([entry(ADDR_X, "new lead", { connection: CON_B })]);
+  const rows = [row("qitem-20261219000000-eeeeeeeeeeeeeeee", ADDR_X, "Older request")];
+  const n = createCoreNetwork({}, fakeCore({ team, rows }).deps);
+  const b = (await n.agents()).agents.find((x) => x.name === "new lead").id;
+  // Red before: the row was simply B's, with nothing saying the match rested on its address.
+  assert.deepEqual((await n.requests(b)).requests.map((x) => [x.summary, x.addressOnly]), [["Older request", true]]);
+  assert.deepEqual((await n.sent()).sent.map((x) => [x.agentName, x.agentId, x.addressOnly]), [["new lead (matched by address only)", b, true]]);
+  const get = await serveCore(t, fakeCore({ team, rows }));
+  const id = (await (await get("/api/studio/network")).json()).agents.find((x) => x.name === "new lead").id;
+  assert.deepEqual((await (await get("/api/studio/network/sent")).json()).sent.map((x) => [x.agentName, x.addressOnly]), [["new lead (matched by address only)", true]]);
+  assert.equal((await (await get(`/api/studio/network/${id}/requests`)).json()).requests[0].addressOnly, true);
+  // A roster with no connections (an older hub) keys by address throughout: nothing extra to say.
+  const plain = createCoreNetwork({}, fakeCore({ team: teamOf([entry(ADDR_X, "new lead")]), rows }).deps);
+  const p = (await plain.agents()).agents.find((x) => x.name === "new lead").id;
+  assert.equal((await plain.requests(p)).requests[0].addressOnly, undefined);
+});
+
+// The same older exchange, answered, as the page draws it: B's conversation and its wall tile name the answer's agent with the
+// match's uncertainty, never as B. An exchange that records its connection reads as before.
+test("an address-only exchange is drawn with its uncertainty in the conversation, the agent's Work tab and the wall, never as the current holder's", async () => {
+  const { threadItem, byAddressOnly } = await import("../web/places/agents/index.mjs");
+  const { exchangeMessages, tileMessages, netStatus } = await import("../web/places/agents/wall.mjs");
+  const { toHtml } = await import("./browser/tpl-string.mjs"), { trusted } = await import("../web/shell/tpl.mjs");
+  const team = teamOf([entry(ADDR_X, "new lead", { connection: CON_B })]);
+  const rows = [row("qitem-20261219000000-eeeeeeeeeeeeeeee", ADDR_X, "Older request", { state: "done", resolution: "The answer A gave", tsUpdated: "2026-12-19T00:10:00.000Z" }),
+    peerRow("qitem-20261220000600-cccccccccccccccc", ADDR_X, "To the new holder", CON_B, { tsCreated: "2026-12-20T00:06:00.000Z" })];
+  const n = createCoreNetwork({}, fakeCore({ team, rows }).deps);
+  const b = (await n.agents()).agents.find((x) => x.name === "new lead").id;
+  const [mine, older] = (await n.requests(b)).requests;
+  assert.deepEqual([mine.summary, mine.addressOnly, older.summary, older.addressOnly], ["To the new holder", undefined, "Older request", true]);
+  const words = byAddressOnly("new lead");
+  assert.equal(words, "new lead (matched by address only)", "the words Sent uses");
+  const drawn = toHtml(threadItem(older, "new lead", trusted(`<div class="bub">${older.answer}</div>`)));
+  // Red before: the answer's label was "new lead", saying B wrote A's answer.
+  assert.match(drawn, /<span class="lab">new lead \(matched by address only\)<\/span><div class="bub">The answer A gave<\/div>/);
+  assert.doesNotMatch(drawn, /<span class="lab">new lead<\/span>/);
+  assert.match(toHtml(threadItem({ ...older, direction: "received", answer: undefined }, "new lead")), /<span class="lab">new lead \(matched by address only\)/);
+  assert.match(toHtml(threadItem(mine, "new lead")), /You/, "an exchange with its connection reads as before");
+  const tile = toHtml(tileMessages({ name: "new lead" }, exchangeMessages([mine, older])));
+  // Red before: the tile's answer line read "new lead".
+  assert.match(tile, /new lead \(matched by address only\)[^<]*<\/span><div class="wtx">The answer A gave/);
+  assert.equal(netStatus({ name: "new lead" }, [{ ...older, direction: "sent", state: "in-progress", claimedAt: null, answer: undefined }]),
+    "Claimed by new lead (matched by address only)", "a status that names the agent says so too");
+});
+
+test("only a binding Core holds, or an old flat seat with its ids, is told to rename; one still waiting for the hub's ids says that", async () => {
+  // Red before: an account binding still on its old flat seat, waiting for its first identities answer (Core's held is null: its name
+  // fits), fell through to WHY.held and was told to rename its seat.
+  const flatWaiting = binding({ hubSeat: "workshop-lead@n-net7f3a9c", installationId: "neti-1", held: null, connectionId: null, networkId: null });
+  const c = fakeCore({ bindings: [flatWaiting] }), r = await createCoreNetwork({}, c.deps).agents();
+  assert.equal(r.why, WHY.waiting); assert.equal(r.notSetUp, undefined, "never 'not on a network'");
+  assert.ok(!c.calls.some(([, p]) => /\/peers$/.test(p)), "not read as a network to show");
+  const said = "Waiting for the hub's ids for this participant (its connection and network), so no work is taken yet.";
+  assert.equal((await createCoreNetwork({}, fakeCore({ bindings: [{ ...flatWaiting, lastError: said }] }).deps).agents()).why, said, "Core's words for its last pass");
+  const held = "research-helper@team can't join the network: its member 'research-helper' has a dash.";
+  assert.equal((await createCoreNetwork({}, fakeCore({ bindings: [{ ...flatWaiting, held }] }).deps).agents()).why, held, "Core's held words win");
+  assert.doesNotMatch(WHY.waiting, /renam/);
+  // The held words for an agent, exactly.
+  assert.equal(WHY.held, "This agent is held on the network: its name doesn't fit the network's naming rule (pod-seat, one dash, lowercase letters and digits), so it takes no network work until it's renamed in its rig.");
+});
+
+test("the pinned send and a person notice: the host's request check takes person:<name> as it takes person:owner, and a send's peerConnection beside an address", async () => {
+  const { OWNER_NOTICE, ADDRESS } = await import("../modules/network/core.mjs");
+  const src = fs.readFileSync(new URL("../server/host.mjs", import.meta.url), "utf8");
+  const def = src.slice(src.indexOf("const NET_REQUEST_FIELDS"), src.indexOf("const daemonPost"));
+  const networkRequest = new Function("OWNER_NOTICE", "NETWORK_ADDRESS", `${def}; return networkRequest;`)(OWNER_NOTICE, ADDRESS);
+  const p = "/api/network/bindings/netb-0001/requests", notice = { requestId: "qitem-20261220000000-0123456789abcdef", body: "https://studio.example.test/needs", summary: "asker=build" };
+  // Red before: only person:owner passed, so every named person's notice (needs-notify's person:<name>) was refused by the host.
+  assert.equal(networkRequest(p, { ...notice, peer: "person:Blair" }), true);
+  assert.equal(networkRequest(p, { ...notice, peer: OWNER_NOTICE }), true);
+  assert.equal(networkRequest(p, { ...notice, peer: "person:Blair", body: "hi" }), false, "one https link and nothing else");
+  for (const peer of ["person:", "person: Blair", "person:Blair\n", `person:${"x".repeat(121)}`]) assert.equal(networkRequest(p, { ...notice, peer }), false, JSON.stringify(peer));
+  // Red before: any fifth field was refused, so a send carrying the agent's connection never reached Core.
+  const send = { peer: ADDR_X, requestId: notice.requestId, body: "Please review.", summary: "Please review." };
+  assert.equal(networkRequest(p, send), true); assert.equal(networkRequest(p, { ...send, peerConnection: CON_A }), true);
+  assert.equal(networkRequest(p, { ...notice, peer: "person:Blair", peerConnection: CON_A }), false, "never beside a person notice");
+  for (const peerConnection of ["", "con a", 7]) assert.equal(networkRequest(p, { ...send, peerConnection }), false, JSON.stringify(peerConnection));
+  assert.equal(networkRequest(p, { ...send, peerConnection: CON_A, extra: 1 }), false, "no other field");
+  // Only a whole roster address (or a person notice) is a write this machine makes: a short one isn't.
+  for (const peer of ["advisor-lead", "name-claude1@n-net7f3a9c"]) assert.equal(networkRequest(p, { ...send, peer }), false, peer);
+});
+
+test("an old flat hub seat in a row from before the address change is still redacted in free text, never read as an address", async () => {
+  const { redactHub, displaySummary, networkTitle } = await import("../server/places/lib/items.mjs");
+  // Red before: the address change dropped the flat form from redactHub, so these read as written, account id and all.
+  assert.equal(redactHub("Ask cus-example0000001-northwind-research@n-cus-example0000001 for the copy"), "Ask a network agent for the copy");
+  assert.equal(displaySummary({ qitemId: "qitem-x", summary: "Ask demo-agent@n-test01 for the copy" }), "Ask a network agent for the copy");
+  assert.equal(redactHub("Reply to bob@n-tech.example today"), "Reply to bob@n-tech.example today", "an e-mail stays as written");
+  assert.equal(redactHub("Ask lead-agent@acme@host-1a2b3c4d."), "Ask lead-agent.", "the address form reads as before");
+  assert.equal(networkTitle("From claude-ai@n-netb0example00000000000000001 via network hub: x", {})?.from, null, "no name is read from it");
+});
+
+test("Work keys a network row's agent by the connection Core tagged it with (requester or recipient); an older row is named by its address", () => {
+  // The host's lookups (netName/netId): by the row's connection when it has one, else by address.
+  const byConnection = { [CON_A]: { name: "team-lead", id: "a1" } }, byAddress = { [ADDR_X]: { name: "new lead", id: "b1" } };
+  const who = { netName: (s, c) => (c ? byConnection[c]?.name : byAddress[s]?.name) ?? null, netId: (s, c) => (c ? byConnection[c]?.id : byAddress[s]?.id) ?? null,
+    netAddress: (s, c) => (c === CON_A ? ADDR_Y : null) };
+  const incoming = { qitemId: "qitem-net-00000000000000000008", sourceSession: "daemon@kernel", destinationSession: "workshop-lead@hosted", state: "pending",
+    summary: `From ${ADDR_X} via network hub: Which database?`, body: "Which database?", tags: [`network-requester:${ADDR_X}`, `network-requester-connection:${CON_A}`],
+    tsCreated: "2026-12-20T00:00:00.000Z", tsUpdated: "2026-12-20T00:00:00.000Z" };
+  // Red before: the lookups got the address only, so A's request read as from B, the agent at X now, and linked to B.
+  // A's address now (Y, by its connection) is the one shown beside its name, never X, which B holds now.
+  assert.deepEqual(toItem(incoming, { who }).network, { from: "team-lead", fromId: "a1", fromAddress: ADDR_Y });
+  assert.deepEqual(toItem({ ...incoming, tags: [`network-requester:${ADDR_X}`] }, { who }).network, { from: "new lead", fromId: "b1", fromAddress: ADDR_X }, "no connection tag: by address, as before");
+  assert.deepEqual(toItem(peerRow("qitem-20261220000000-dddddddddddddddd", ADDR_X, "Which database?", CON_A), { who }).network, { from: null, to: "team-lead", toId: "a1", toAddress: ADDR_Y });
+  // A connection Studio can't name now: no id, and never B's name or link.
+  const none = { netName: (s, c) => (c ? null : "new lead"), netId: (s, c) => (c ? null : "b1") };
+  assert.deepEqual(toItem(incoming, { who: none }).network, { from: "team-lead" }, "the row's own address names it, with no link and no address shown");
+});
+
+// ---------- One send: the agent page's, to the agent its opaque id names, pinned to its connection ----------
+// There is no send by a typed address. The agent page's send names the agent by its id; Core pins the request to that agent's connection.
+const ANSWERER_CON = "con_answerer0001";
+const pinnedTeam = { ...TEAM, seats: TEAM.seats.map((s) => (s.session === ANSWERER ? { ...s, connection: ANSWERER_CON } : s)) };
+
+test("through the host: no typed-address send route; the agent page's send delivers to that agent, pinned to its connection", async (t) => {
+  const core = fakeCore({ team: pinnedTeam });
+  const get = await serveCore(t, core);
+  const list = await (await get("/api/studio/network")).json();
+  const typed = await get("/api/studio/network/requests", { method: "POST", body: JSON.stringify({ to: ANSWERER, text: "Please review." }) });
+  assert.equal(typed.status, 404, "the typed-address send isn't a route");
+  assert.equal(core.calls.filter(([m]) => m === "POST").length, 0, "nothing reached Core");
+  const id = list.agents.find((a) => a.address === ANSWERER).id;
+  const sent = await (await get(`/api/studio/network/${id}/requests`, { method: "POST", body: JSON.stringify({ text: "Please review." }) })).json();
+  assert.equal(sent.ok, true);
+  const [, path, body] = core.calls.filter(([m]) => m === "POST").at(-1);
+  assert.equal(path, "/api/network/bindings/netb-0001/requests");
+  assert.deepEqual([body.peer, body.peerConnection], [ANSWERER, ANSWERER_CON]);
+});
+
+test("the module has one send, by id; Core's address codes on it keep the send's own words", async () => {
+  const c = fakeCore({ post: (_p, b) => (b.peer === ANSWERER ? { status: 404, body: { error: "peer_not_found", message: "none" } }
+    : { status: 409, body: { error: "peer_ambiguous", message: "several", matches: [OTHER_LEAD, GONE_LEAD] } }) });
+  const n = createCoreNetwork({}, c.deps);
+  assert.equal(n.sendTo, undefined, "no send by a typed address");
+  const agents = (await n.agents()).agents;
+  // The agent left the network since this roster read: the send's own words, with or without a connection.
+  assert.deepEqual(await n.send(agents.find((a) => a.address === ANSWERER).id, { text: "Hi" }), { ok: false, why: WHY.unknownAgent });
+  assert.deepEqual(await n.send(agents.find((a) => a.address === OTHER_LEAD).id, { text: "Hi" }), { ok: false, why: "The network didn't accept this request." });
 });

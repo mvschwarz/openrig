@@ -225,15 +225,15 @@ agent doing the setup. These use this release's tag:
 
 ```sh
 # Claude Code
-npx skills add "https://github.com/mvschwarz/openrig/tree/v0.8.0/skills/rigs" --skill rigs --agent claude-code
+npx skills add "https://github.com/mvschwarz/openrig/tree/v0.8.4/skills/rigs" --skill rigs --agent claude-code
 
 # Codex
-npx skills add "https://github.com/mvschwarz/openrig/tree/v0.8.0/skills/rigs" --skill rigs --agent codex
+npx skills add "https://github.com/mvschwarz/openrig/tree/v0.8.4/skills/rigs" --skill rigs --agent codex
 # OMP (Oh My Pi): the pi target installs to .agents/skills, which OMP reads
-npx skills add "https://github.com/mvschwarz/openrig/tree/v0.8.0/skills/rigs" --skill rigs --agent pi
+npx skills add "https://github.com/mvschwarz/openrig/tree/v0.8.4/skills/rigs" --skill rigs --agent pi
 ```
 
-**OMP:** this pin installs the shared skill only. The `v0.8.0` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
+**OMP:** this pin installs the shared skill only. The `v0.8.4` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
 but complete setup from OMP has not been verified. OMP isn't a kernel provider; Claude Code or Codex must still be
 signed in. To invoke the skill in OMP, type `/skill:rigs`; if OMP was already open when you installed it, type
 `/reload-plugins` first.
@@ -259,11 +259,11 @@ You can also read [`skills/rigs/SKILL.md`](../../skills/rigs/SKILL.md) directly.
 preview prints what the script will do and changes nothing:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.8.0/scripts/install.sh | sh -s -- --dry-run
+curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.8.4/scripts/install.sh | sh -s -- --dry-run
 ```
 
 The same command without `--dry-run`,
-`curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.8.0/scripts/install.sh | sh`, installs the
+`curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.8.4/scripts/install.sh | sh`, installs the
 latest published `@openrig/cli` with `npm install -g`, runs the Node.js and SQLite check if the installed checker is
 present (otherwise it reports the check skipped), then runs `rig setup --dry-run` and `rig setup`. `rig setup` checks both Claude Code and
 Codex and may install a missing one, as described below. A failed step prints
@@ -398,8 +398,38 @@ startup or missing-seat problems.
 `rig setup` itself does not start the daemon. Preserve a daemon and kernel that
 already exist: daemon startup does not boot a second kernel when one is managed,
 and `OPENRIG_NO_KERNEL=1` (`--no-kernel`) skips automatic kernel startup,
-including the restore below. If neither runtime is authenticated, kernel boot
-reports `auth_blocked`.
+including the restore below. If no runtime you selected at setup is signed in,
+kernel boot reports `auth_blocked`. When Claude is selected and its sign-in check
+can't decide, Claude doesn't count as signed out: the kernel starts Claude, and
+`rig daemon start --wait-for-kernel`, `rig start` and `rig status` say the kernel
+started but its Claude seats' sign-in isn't confirmed. That's the case for Claude
+signed in with `CLAUDE_CODE_OAUTH_TOKEN` when Claude Code runs `rig daemon start`:
+Claude Code doesn't pass the token to the commands it runs, so the daemon can't
+see it. The kernel's seats start in new terminals that run your shell's startup
+files, so a token exported there reaches them (unless a tmux `default-command`
+skips those files, as described above for Codex tool commands), and a token set
+only in the terminal you started Claude Code from doesn't. Those commands then
+list each Claude seat: one that failed a turn on its sign-in needs attention, one
+that finished a turn is signed in, and one that hasn't finished a turn yet can't
+be told either way, so look at it with `rig capture <seat>`. Once every Claude
+seat has finished a turn, the commands stop saying the sign-in is unconfirmed.
+`rig status` and `rig daemon start --wait-for-kernel` then show the kernel's own
+state: `ready` only when every seat is ready, so a Codex seat that isn't ready
+leaves it `partial_ready`. `rig start` says the kernel is ready in both cases, so
+check `rig status` for which. An unconfirmed sign-in
+doesn't change their exit status. `rig ps --nodes --rig kernel` flags a seat that
+isn't signed in only after a turn has failed on it.
+
+A seat whose turn failed on its sign-in (`rig status` lists it as needing
+attention with `provider_auth_error`) needs a new terminal for a token exported in
+your shell's startup files: `rig seat continue`, `rig seat restart` and a daemon
+restart keep its old terminal, which that token doesn't reach. Once the login is
+in place, start that seat again with
+`rig seat launch <seat> --fresh --stop --reason "Claude sign-in"`, which opens
+it in a new terminal that reads the login; `rig status` prints the command for
+each such seat. It replaces the seat's conversation, so don't use it for a seat
+that's only "not confirmed": that seat may be signed in and still on its first
+turn.
 
 Daemon startup restores one existing kernel by itself: a managed kernel whose
 seats are all `detached` and still bound to their newest session, which is what

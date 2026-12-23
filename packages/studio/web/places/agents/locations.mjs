@@ -9,7 +9,8 @@
 import { rowOf, sayOf, inFilter as rowFilter } from "./everything.mjs";
 import { machineRoute, isMachineAgent, hhmm, MWORDS } from "./machines.mjs";
 import { splitRosterName, pairedNameOf } from "./names.mjs";
-import { signinLine, checkingLine, NOTES_WORDS } from "./recovery.mjs";   // "stopped working" vs "isn't signed in"
+import { shownAddress } from "./address.mjs";   // a network agent's address, its card's line
+import { signinLine, checkingLine, NOTES_WORDS, limitLine } from "./recovery.mjs";   // "stopped working" vs "isn't signed in"
 import { agoWords } from "../../shell/times.mjs";   // "just now", "2 minutes ago": the network side's age words
 import { NWORDS } from "./network-words.mjs";   // the network read's words
 import { buildTopology, placeOf as kitPlaceOf, APPS as KIT_APPS, CODING as KIT_CODING } from "../../kit/topology.mjs";   // the one tree the network's pages draw too, and its one rule for where an agent runs
@@ -164,7 +165,7 @@ export function stateOf(s, now = Date.now()) {
 /**
  * @typedef {{ id: string, name: string, app: string, rig: string, pod: string, loc: string, cls: string, kind: string, words: string, detail?: string,
  *   whatFor?: string, needsMe: boolean, stuck: boolean, line: string, says: string, log: { at: string, text: string }[], ask: string, askText: string, terminal: boolean, conversation: boolean,
- *   net: boolean, whose: string, whoseId?: string, last: string | null, goneSince?: string | null, viewOnly?: boolean, machine?: string, seat?: string,
+ *   net: boolean, address?: string, whose: string, whoseId?: string, last: string | null, goneSince?: string | null, viewOnly?: boolean, machine?: string, seat?: string,
  *   studio?: { page?: string, reachId?: string, hostId?: string, name: string } | null,
  *   notes?: { continuable: boolean, here: boolean, why?: string } }} Row  viewOnly: an agent the network lists on a machine this Studio
  *   isn't connected to (its own Studio holds its conversation): shown, never opened here. studio: where its machine's own Studio is (a Hosted
@@ -332,7 +333,8 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
       cls: st.cls, words: st.words, ...(st.detail ? { detail: st.detail } : {}), line: st.line, needsMe: r.needsMe, stuck: false,
       // Core's current sign-in requirement takes precedence over an older conversation line, for home and paired agents alike.
       says: signin === "claude" || signin === "codex" ? ((a.signinChecking ?? a.about?.signinChecking) === true ? checkingLine(signin, where.machine) : signinLine(signin, (a.signinLost ?? a.about?.signinLost) === true))
-        : setup ? NOTES_WORDS.line(String(a.name ?? a.seat ?? id)) : background ? "" : said?.says ?? "", log: background ? [] : said?.log ?? [],
+        // Out of usage on its plan: why it stopped and when it resumes, over its last words (the kernel's background members too).
+        : limitLine(a) || (setup ? NOTES_WORDS.line(String(a.name ?? a.seat ?? id)) : background ? "" : said?.says ?? ""), log: background ? [] : said?.log ?? [],
       // Started without its setup notes (Core's held startup, never delivered after the sign-in): the card's line, and on this machine its action.
       ...(setup ? { notes: { continuable: setup.continuable === true, here: !where.machineId, ...(typeof setup.why === "string" ? { why: setup.why } : {}) } } : {}),
       ask: ask?.id ?? "", askText: askLine(ask), terminal: !!a.capabilities?.terminal,
@@ -383,9 +385,8 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
     const base = split.name || String(a.name ?? "");
     const tell = (nameCount.get(base) ?? 0) < 2 ? "" : a.connection === "disconnected" ? ` · ${disconnectedWhen(a.disconnectedAt ?? last)}`
       : typeof a.tellApart === "string" && a.tellApart ? ` · ${a.tellApart}` : "";
-    const r = { id: `net:${a.id}`, name: base + tell, app, rig: "", pod: "", loc: where, kind: st.kind,
-      // A Hosted machine's lead (its hub seat is ws-<id>-lead, which the network module reads as machineKey): Agents' first action names it.
-      ...(typeof a.machineKey === "string" && a.machineKey ? { hostedLead: true } : {}),
+    // Keyed by its id (net:<id>, its connection's), with its address for the card to show under the name.
+    const r = { id: `net:${a.id}`, ...(shownAddress(a.address) ? { address: a.address } : {}), name: base + tell, app, rig: "", pod: "", loc: where, kind: st.kind,
       cls: st.cls, words: st.words, line: st.line, needsMe: false, stuck: false, says: "", log: [], ask: "", askText: "", terminal: false, conversation: true, net: true, whose, last,
       // While it's disconnected, since when (the kit folds it into Not connected a week later).
       ...(a.connection === "disconnected" || a.connection === "removed" ? { goneSince: typeof (a.disconnectedAt ?? last) === "string" ? (a.disconnectedAt ?? last) : null } : {}),

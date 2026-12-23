@@ -163,7 +163,7 @@ test("the paired agent's header: 'Claude Code · main · Lane P', the Agents pag
   assert.match(fn, /const name = pairedName\(r\?\.machine \?\? \{ id: machine \}, list \?\? undefined\);/, "the tree's own name for it");
   assert.match(fn, /rowOf\(a, \{ machine: name, machineId: machine, seen: typeof r\.readAt === "string" \? r\.readAt : undefined, asks \}\)/, "a last-seen read is Last seen");
   assert.match(fn, /stateOf\(\{ kind: row\.kind, last: row\.last, askAt: row\.ask, seen: !!row\.seen, seenAt: row\.seen \}\)/);
-  assert.match(fn, /el\.addEventListener\("agent-state", chip, \{ signal \}\);/, "the Terminal saying Core's session is gone");
+  assert.match(fn, /el\.addEventListener\("agent-state", \(\) => \{ chip\(\); drawLimit\(\); \}, \{ signal \}\);/, "the Terminal saying Core's session is gone");
   assert.match(fn, /asks = new Map\(\[\.\.\.asksFrom\(d\)\]/, "an open ask from it is Needs you");
   assert.match(fn, /const who = \{ machine, seat, agent: a\.name, machineName: name, app: a\.app \};/);
 });

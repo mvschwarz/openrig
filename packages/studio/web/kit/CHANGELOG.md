@@ -1,5 +1,11 @@
 # OpenRig UI kit: changelog
 
+## 1.32.1 (2026-12-21)
+
+- **An agent's full address makes a link (`crossing.mjs` `networkAgentHref`):** the agent it names may be its whole address,
+  pod-seat@rig@location (and @ the network's id), up to 257 characters: a long name with its location went past the old 128 and gave no
+  link. Anything longer still gives "".
+
 ## 1.31.0 (2026-12-16)
 
 - Loading labels shrink inside their button, keeping the spinner visible and the button width steady.

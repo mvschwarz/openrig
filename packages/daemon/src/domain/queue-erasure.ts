@@ -279,8 +279,9 @@ const MEMBERS = "(SELECT value FROM json_each(@members))";
  *  events use these others. */
 const EVENT_ID_KEYS = ["qitemId", "promotedQitemId", "priorQitemId", "nextQitemId"] as const;
 /** The content keys of row-naming events; a scrubbed event keeps its type and ids. closureTarget goes too, unless it
- *  names a successor. */
-const EVENT_CONTENT_KEYS = ["summary", "reason", "error"] as const;
+ *  names a successor. project, mission, slice, filedFrom and gates are copies of the row's tags (queue.created and a tag-add's
+ *  queue.updated carry them for Live), so they go with the tags the scrub clears. */
+const EVENT_CONTENT_KEYS = ["summary", "reason", "error", "project", "mission", "slice", "missions", "filedFrom", "gates"] as const;
 /** instr is a cheap prefilter for row-naming events: every id key ends in "temId" (qitemId, promotedQitemId, ...). */
 const NAMES_A_ROW = "instr(payload, 'temId') > 0";
 
