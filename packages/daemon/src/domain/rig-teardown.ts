@@ -276,7 +276,7 @@ export class RigTeardownOrchestrator {
       for (const { session, report, sessionStopped } of reports) {
         (result.scopeStops ??= []).push({ session, ...report });
         if (report.state === "failed" || report.state === "unverified") {
-          result.errors.push(`Session ${session}: ${sessionStopped ? "stopped" : "stop failed"}; ${report.message}`);
+          result.errors.push(`Session ${session}: ${sessionStopped ? "stopped" : "stop not confirmed"}; ${report.message}`);
         }
       }
     };
@@ -672,10 +672,12 @@ export class RigTeardownOrchestrator {
     if (typeof tmux.signalPaneRuntime !== "function" || typeof tmux.paneTerminal !== "function") return [];
     const timing = this.deps.runtimeExitTiming ?? { pollMs: 100, timeoutMs: 3_000, sleep: (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)) };
     const exits = await Promise.all(sessions.map(async (session): Promise<NonNullable<TeardownResult["runtimeExits"]>[number] | null> => {
-      if (!runtimeExitStep(session.runtime) || this.downDisposition(session, archivedRig) !== "stop") return null;
-      const binding = this.deps.sessionRegistry.getBindingForNode(session.nodeId);
-      if (!binding?.tmuxPane || binding.tmuxSession !== session.sessionName) return null;
+      let prechecksComplete = false;
       try {
+        if (!runtimeExitStep(session.runtime) || this.downDisposition(session, archivedRig) !== "stop") return null;
+        const binding = this.deps.sessionRegistry.getBindingForNode(session.nodeId);
+        if (!binding?.tmuxPane || binding.tmuxSession !== session.sessionName) return null;
+        prechecksComplete = true;
         let observedRuntime = false;
         // An unreadable terminal or marker (a session already gone, say) leaves the seat to the stop below, which reports it.
         const terminal = await tmux.paneTerminal(binding.tmuxPane);
@@ -690,8 +692,8 @@ export class RigTeardownOrchestrator {
             },
             onTargetUnverified: () => {
               const scope = scopes.get(session.sessionId);
-              scopes.set(session.sessionId, { state: "unverified", ...(scope?.state === "captured" ? { unit: scope.unit } : {}),
-                message: `Scope ${scope?.state === "captured" ? scope.unit : "cleanup"} left alone: the native exit's process or terminal check failed.` });
+              scopes.set(session.sessionId, { state: "unverified", unit: scope?.unit,
+                message: `Scope ${scope?.unit ?? "cleanup"} left alone: the native exit's process or terminal check failed.` });
             },
           } : {}) }, timing, this.deps.listProcesses);
         // Before any runtime was observed, these outcomes sent no native input or signal. Leave no capture entry:
@@ -710,7 +712,10 @@ export class RigTeardownOrchestrator {
         // Not identified, not verified, still running after KILL, or its terminal changed: this step didn't see it end.
         return { ...at, path: "unverified", detail: outcome.detail };
       } catch (err) {
-        if (scopes) scopes.set(session.sessionId, { state: "unverified", message: "Scope left alone: the native exit could not verify its process or terminal." });
+        if (!prechecksComplete && !scopes) throw err;
+        const unit = scopes?.get(session.sessionId)?.unit;
+        if (scopes) scopes.set(session.sessionId, { state: "unverified", unit,
+          message: `Scope ${unit ?? "cleanup"} left alone: the native exit could not verify its process or terminal.` });
         return { session: session.sessionName, path: "unverified", detail: `Its agent's own exit couldn't be run: ${(err as Error).message}` };
       }
     }));

@@ -11,7 +11,7 @@ import { SnapshotRepository } from "../src/domain/snapshot-repository.js";
 import { CheckpointStore } from "../src/domain/checkpoint-store.js";
 import { DeliveryGuardError, SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
-import { Pane, claude, T, timing } from "./fixtures/runtime-exit-pane.js";
+import { Pane, claude, codexPane, T, timing } from "./fixtures/runtime-exit-pane.js";
 import { seatRoutes } from "../src/routes/seat.js";
 import { downRoutes } from "../src/routes/down.js";
 
@@ -273,6 +273,7 @@ describe("opt-in scope cleanup at stop boundaries", () => {
       expect.objectContaining({ session: later.sessionName, state: "unverified", unit: laterUnit }),
     ]);
     expect(result.errors.join(" ")).toContain(laterUnit);
+    expect(result.errors.join(" ")).not.toContain("stop failed");
     expect(stopScope).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ unit: UNIT }));
     expect(f.kill).toHaveBeenCalledExactlyOnceWith(f.session.sessionName, expect.any(Function));
   });
@@ -520,5 +521,62 @@ describe("opt-in scope cleanup at stop boundaries", () => {
     expect(result.errors).toHaveLength(1);
     expect(pane.effects).toContain("TERM 200");
     expect(f.effects.filter(effect => effect.includes("systemctl"))).toHaveLength(0);
+  });
+  it.each(["twice", "catch after capture", "catch after refusal"])("keeps a known unit when native-exit verification fails (%s)", async phase => {
+    const f = fixture(phase === "catch after capture" ? "claude-code" : "codex");
+    const captured = await f.adapter.captureSeatScope("%1", f.node.id);
+    if (captured.state !== "captured") throw new Error(JSON.stringify(captured));
+    const pane = phase === "catch after capture" ? new Pane([{ ...claude(), ppid: 1 }], 200) : codexPane();
+    pane.session = f.session.sessionName;
+    Object.assign(f.adapter, pane.tmux());
+    vi.spyOn(f.adapter, "getSessionEnv").mockResolvedValue(f.node.id);
+    vi.spyOn(f.adapter, "captureSeatScope").mockImplementation(async () => {
+      if (phase !== "catch after capture") pane.server = null;
+      return captured;
+    });
+    if (phase !== "twice") vi.spyOn(f.adapter, "signalPaneRuntime").mockRejectedValue(new Error("native exit failed"));
+    const stopScope = vi.spyOn(f.adapter, "stopSeatScope");
+    const result = await new RigTeardownOrchestrator({ ...f, listProcesses: pane.list, runtimeExitTiming: timing })
+      .teardown(f.rig.id, { stopScopes: true });
+    expect(result.runtimeExits?.[0]).toMatchObject({ path: "unverified" });
+    expect(result.scopeStops).toEqual([expect.objectContaining({ session: f.session.sessionName, state: "unverified", unit: UNIT })]);
+    expect(result.errors.join(" ")).toContain(UNIT);
+    expect(stopScope).not.toHaveBeenCalled();
+    if (phase === "twice") expect(pane.effects).toEqual(["refused type /exit", "refused TERM 300"]);
+  });
+  for (const stopScopes of [false, true]) it.each([1, 2])("contains native-exit precheck %s errors only with scope reports (stopScopes=" + stopScopes + ")", async read => {
+    const f = fixture("claude-code");
+    const laterNode = f.rigRepo.addNode(f.rig.id, "later", { runtime: "claude-code" });
+    const later = f.sessionRegistry.registerSession(laterNode.id, "later@scope-fixture");
+    f.sessionRegistry.updateStatus(later.id, "running");
+    f.sessionRegistry.updateStartupStatus(later.id, "ready");
+    f.sessionRegistry.updateBinding(laterNode.id, { attachmentType: "tmux", tmuxSession: later.sessionName, tmuxPane: "%2" });
+    const pane = new Pane([{ ...claude(), ppid: 1 }], 200);
+    pane.session = f.session.sessionName;
+    Object.assign(f.adapter, pane.tmux());
+    vi.spyOn(f.adapter, "getSessionEnv").mockResolvedValue(f.node.id);
+    let nativeExitStarted = false, laterReads = 0;
+    const terminal = pane.tmux().paneTerminal;
+    vi.spyOn(f.adapter, "paneTerminal").mockImplementation(async target => { nativeExitStarted = true; return terminal(target); });
+    const binding = f.sessionRegistry.getBindingForNode.bind(f.sessionRegistry);
+    const error = new Error("native precheck failed");
+    vi.spyOn(f.sessionRegistry, "getBindingForNode").mockImplementation(nodeId => {
+      if (nodeId === laterNode.id && nativeExitStarted && ++laterReads === read) throw error;
+      return binding(nodeId);
+    });
+    const stopScope = vi.spyOn(f.adapter, "stopSeatScope");
+    const stopping = new RigTeardownOrchestrator({ ...f, listProcesses: pane.list, runtimeExitTiming: timing })
+      .teardown(f.rig.id, { stopScopes });
+    if (!stopScopes) {
+      await expect(stopping).rejects.toBe(error);
+      await vi.waitFor(() => expect(pane.dead).toBe(true));
+      expect(stopScope).not.toHaveBeenCalled();
+      return;
+    }
+    const result = await stopping;
+    expect(result.runtimeExits).toContainEqual(expect.objectContaining({ session: later.sessionName, path: "unverified", detail: expect.stringContaining(error.message) }));
+    expect(result.scopeStops).toContainEqual(expect.objectContaining({ session: f.session.sessionName, state: "stopped", unit: UNIT }));
+    expect(result.scopeStops).toContainEqual(expect.objectContaining({ session: later.sessionName, state: "unverified" }));
+    expect(stopScope).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ unit: UNIT }));
   });
 });
