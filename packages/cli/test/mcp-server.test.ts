@@ -1470,6 +1470,33 @@ describe("MCP Server", () => {
     await cleanup();
   });
 
+  // #5275: an assistant reading the kernel's seats sees what rig ps shows for a seat whose sign-in failed while the kernel's
+  // sign-in is unconfirmed: that failure and its fresh launch, not a recorded startup error that says to continue it.
+  it("rig_rig_nodes gives a kernel seat whose Claude sign-in failed only the fresh launch", async () => {
+    const seat = "queue-worker@kernel";
+    const recorded = "Claude is running but cannot continue until the user logs in.; The seat hasn't read its startup context. "
+      + "Continuing delivers the whole startup again, the refused turn included.; "
+      + `After resolving it in ${seat}, run: rig seat continue '${seat}'`;
+    const kernelStatus = (signedIn: boolean) => ({ status: 200, data: { kernel_state: "bootstrap_failed", agents: [{ session_name: seat, runtime: "claude-code" }],
+      ...(signedIn ? {} : { sign_in_unconfirmed: "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran." }) } });
+    for (const signedIn of [false, true]) {
+      const getFn = vi.fn(async (path: string) => path.includes("/nodes") ? { status: 200, data: [{ rigId: "rig-k", rigName: "kernel", logicalId: "queue.worker",
+        canonicalSessionName: seat, runtime: "claude-code", needsAttention: true, startupStatus: "attention_required", latestError: recorded,
+        agentActivity: { state: "unknown", reason: "provider_auth_error", evidenceSource: "runtime_hook", rawEvent: "StopFailure",
+          rawSubtype: "authentication_failed", stale: false } }] }
+        : path === "/api/kernel/status" ? kernelStatus(signedIn) : { status: 200, data: {} });
+      await setup({ get: getFn });
+      const result = await mcpClient.callTool({ name: "rig_rig_nodes", arguments: { rigId: "rig-k" } });
+      const latestError = JSON.parse((result.content as Array<{ text: string }>)[0]!.text)[0].latestError as string;
+      if (signedIn) expect(latestError).toBe(recorded);
+      else {
+        expect(latestError).not.toContain(`rig seat continue '${seat}'`);
+        expect(latestError).toContain(`rig seat launch ${seat} --fresh --stop --reason "Claude sign-in"`);
+      }
+      await cleanup();
+    }
+  });
+
   // T14: rig_send returns structured result
   it("rig_send returns structured result", async () => {
     const postFn = vi.fn(async () => ({

@@ -16,6 +16,7 @@ import {
   type LifecycleDeps, daemonStatusGuard } from "../daemon-lifecycle.js";
 import { shouldAutoStartDaemon } from "../daemon-reachability.js";
 import { freshSeatCommand, launchFreshSeat } from "../fresh-seat-command.js";
+import { attentionLines, checkKernelAttention, kernelSignInConfirmed, withoutContinueAdvice, type AttentionCheck } from "../seat-attention.js";
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
 
@@ -323,6 +324,14 @@ ever run). Left-out rigs don't change the exit code.
       // Restoring an existing kernel a reboot left down: before that restore existed the kernel read
       // `skipped` here and start went on to the other rigs, so it still does, saying what it saw.
       let kernelRestore: { state: "restoring" | "failed"; kernelState: string | null; detail: string | null } | undefined;
+      // #5275: a kernel that failed with its Claude sign-in unconfirmed has each Claude seat checked. Its detail drops the advice to
+      // continue a seat whose sign-in failed, and the seat lines printed after it give that seat's one recovery, the fresh launch.
+      const failedSignIn = async (): Promise<{ detail: string; lines: string[] }> => {
+        const check = kernelResult.signInUnconfirmed ? await checkKernelAttention(client) : null;
+        const detail = kernelResult.detail ? withoutContinueAdvice(kernelResult.detail, check?.signIn?.signedOut ?? []) : "";
+        return { detail: detail || "none",
+          lines: check ? [`  ${kernelResult.signInUnconfirmed}`, ...attentionLines(check, "pane").map(line => `  ${line}`)] : [] };
+      };
       if (!kernelResult.ok && kernelResult.entrance) {
         // OPENRIG_URL's entrance (a sign-in door) stopped the wait, so this says nothing about the kernel: name the entrance. It comes
         // first, since a restore an earlier poll read is no longer known.
@@ -334,7 +343,10 @@ ever run). Left-out rigs don't change the exit code.
         const failed = kernelResult.existingRestore === "finished" || kernelResult.kernelState === "bootstrap_failed";
         kernelRestore = { state: failed ? "failed" : "restoring", kernelState: kernelResult.kernelState, detail: kernelResult.detail };
         if (failed) {
-          console.error(`Kernel restore did not bring the kernel up: state=${kernelResult.kernelState ?? "unknown"}, detail=${kernelResult.detail ?? "none"}`);
+          const { detail, lines } = await failedSignIn();
+          kernelRestore.detail = detail === "none" ? null : detail;
+          console.error(`Kernel restore did not bring the kernel up: state=${kernelResult.kernelState ?? "unknown"}, detail=${detail}`);
+          for (const line of lines) console.error(line);
           console.error("Recover it with: rig up kernel --existing");
           process.exitCode = 1;
         } else if (!opts.json) {
@@ -348,14 +360,30 @@ ever run). Left-out rigs don't change the exit code.
           if (!opts.json) console.log(skippedKernelMessage(kernelResult.detail));
         } else {
           const terminalFailure = kernelStartupFailed(kernelResult.kernelState);
-          console.error(`${terminalFailure ? "Kernel failed to start" : "Kernel did not report ready before the deadline"}: state=${kernelResult.kernelState ?? "unknown"}, detail=${kernelResult.detail ?? "none"}`);
+          const { detail, lines } = await failedSignIn();
+          console.error(`${terminalFailure ? "Kernel failed to start" : "Kernel did not report ready before the deadline"}: state=${kernelResult.kernelState ?? "unknown"}, detail=${detail}`);
+          for (const line of lines) console.error(line);
           console.error("Cannot proceed to rig restore without a working kernel.");
           console.error("Fix: resolve the kernel issue, then rerun: rig start");
           process.exitCode = 1;
           return;
         }
-      } else if (!opts.json) {
-        console.log("Kernel ready.");
+      }
+      // The kernel started Claude while its sign-in check couldn't decide: its seats having started doesn't show they can work. Each
+      // Claude seat is checked; the kernel reads as ready only once every one has answered a turn (--json: kernelSignIn).
+      let kernelSignIn: { claudeSignIn: "confirmed" | "unconfirmed"; note: string; attention: AttentionCheck } | undefined;
+      if (kernelResult.ok && kernelResult.signInUnconfirmed) {
+        const attention = await checkKernelAttention(client);
+        kernelSignIn = { claudeSignIn: kernelSignInConfirmed(attention.signIn) ? "confirmed" : "unconfirmed", note: kernelResult.signInUnconfirmed, attention };
+      }
+      if (kernelResult.ok && !opts.json) {
+        if (kernelSignIn?.claudeSignIn === "unconfirmed") {
+          console.log("Kernel started, but its Claude seats' sign-in isn't confirmed.");
+          console.log(`  ${kernelSignIn.note}`);
+        } else {
+          console.log("Kernel ready.");
+        }
+        for (const line of kernelSignIn ? attentionLines(kernelSignIn.attention, "pane") : []) console.log(`  ${line}`);
       }
 
       // Verify UI is actually serving before announcing the URL.
@@ -478,7 +506,7 @@ ever run). Left-out rigs don't change the exit code.
             restoredRigs: [],
             previewErrors: previewErrors.length > 0 ? previewErrors : undefined,
             leftOut: leftOut.length > 0 ? leftOut : undefined,
-            kernelRestore,
+            kernelRestore, kernelSignIn,
           }));
         } else {
           const notRestored = leftOut.filter((entry) => !entry.neverLaunched).length;
@@ -528,7 +556,7 @@ ever run). Left-out rigs don't change the exit code.
           console.error("No TTY available. Use --last, --all, or --rigs <names> for headless mode.");
           if (opts.json) {
             console.log(JSON.stringify({ status: "started", candidates: candidates.map((c) => ({ rigName: c.rigName, lifecycleState: c.lifecycleState })), restoredRigs: [],
-              leftOut: leftOut.length > 0 ? leftOut : undefined, kernelRestore }));
+              leftOut: leftOut.length > 0 ? leftOut : undefined, kernelRestore, kernelSignIn }));
           }
           process.exitCode = 1;
           return;
@@ -570,7 +598,7 @@ ever run). Left-out rigs don't change the exit code.
             restoredRigs: [],
             previewErrors: previewErrors.length > 0 ? previewErrors : undefined,
             leftOut: leftOut.length > 0 ? leftOut : undefined,
-            kernelRestore,
+            kernelRestore, kernelSignIn,
           }));
         }
         if (lastOnly && previewErrors.length > 0) process.exitCode = 1;
@@ -585,8 +613,9 @@ ever run). Left-out rigs don't change the exit code.
         const error = `${message} No selected rigs were restored.`;
         console.error(error);
         if (opts.json) console.log(JSON.stringify({ status: "started_with_errors", error, restoredRigs: [], previewErrors,
-          leftOut: leftOut.length > 0 ? leftOut : undefined, kernelRestore,
-          kernelStatus: { state: kernelResult.kernelState, detail: kernelResult.detail } }));
+          leftOut: leftOut.length > 0 ? leftOut : undefined, kernelRestore, kernelSignIn,
+          // A failed kernel restore's detail is the one failedSignIn already took the sign-in failure's continue advice out of.
+          kernelStatus: { state: kernelResult.kernelState, detail: kernelRestore ? kernelRestore.detail : kernelResult.detail } }));
         process.exitCode = 1;
       };
       for (const ref of opts.fresh ?? []) {
@@ -808,7 +837,7 @@ ever run). Left-out rigs don't change the exit code.
           restoredRigs: results,
           previewErrors: previewErrors.length > 0 ? previewErrors : undefined,
           leftOut: leftOut.length > 0 ? leftOut : undefined,
-          kernelRestore,
+          kernelRestore, kernelSignIn,
           warnings: warnings.length > 0 ? warnings : undefined,
           skippedFresh: skippedFresh.length ? skippedFresh : undefined,
         }));
