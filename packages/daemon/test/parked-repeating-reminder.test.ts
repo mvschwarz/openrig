@@ -129,6 +129,18 @@ describe("parked diagnosis for a row its owner's own repeating reminder serves",
     });
   });
 
+  it("a paused reminder doesn't serve its row, and serves it again once resumed (#5132)", async () => {
+    const q = await row();
+    const job = reminder();
+    park(q, { watchdogId: job });
+    fire(job, "ok");
+    expect(diagnose()).toMatchObject({ healthy: true, held: { servedByOwnReminder: true } });
+    jobs.pause(job, new Date().toISOString(), null, null);
+    expect(diagnose().held).toMatchObject({ healthy: false });
+    jobs.resume(job, new Date().toISOString());
+    expect(diagnose().held).toMatchObject({ servedByOwnReminder: true });
+  });
+
   it("names the served rows apart from the rows with a live wake", async () => {
     const served = await row();
     const job = reminder();

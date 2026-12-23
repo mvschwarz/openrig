@@ -226,13 +226,13 @@ export function watchdogRoutes(): Hono {
 
   // The selector shortcuts. Literal paths, before any /:job_id route.
   app.post("/pause", async (c) => {
-    const body = await c.req.json<unknown>().catch(() => ({}));
     const db = getDb(c);
     if (!db) {
       return c.json({ error: "internal_error",
         message: "the queue's wake records can't be read, so a --rig/--session pause can't tell which jobs the queue owns" }, 500);
     }
     try {
+      const body = await readJsonBody(c);
       const result = pauseBySelector(db, getJobsRepo(c), body);
       const reason = (body as { reason?: string }).reason?.trim() ? (body as { reason: string }).reason : null;
       for (const paused of result.paused) {
@@ -245,10 +245,10 @@ export function watchdogRoutes(): Hono {
   });
 
   app.post("/resume", async (c) => {
-    const body = await c.req.json<unknown>().catch(() => ({}));
     const db = getDb(c);
     if (!db) return c.json({ error: "internal_error", message: "the database handle is unavailable" }, 500);
     try {
+      const body = await readJsonBody(c);
       const result = resumeBySelector(db, getJobsRepo(c), body);
       for (const resumed of result.resumed) {
         getEventBus(c).emit({ type: "watchdog.job_resumed", jobId: resumed.jobId, trigger: "operator", nextDueAt: resumed.nextDueAt });
@@ -357,8 +357,8 @@ export function watchdogRoutes(): Hono {
 
   app.post("/:job_id/pause", async (c) => {
     const jobId = c.req.param("job_id");
-    const body = await c.req.json<unknown>().catch(() => ({}));
     try {
+      const body = await readJsonBody(c);
       const result = pauseWatchdogJob(getJobsRepo(c), jobId, body);
       getEventBus(c).emit({ type: "watchdog.job_paused", jobId, pausedUntil: result.pausedUntil, reason: result.job.pauseReason });
       return c.json(result);
@@ -414,6 +414,14 @@ export function watchdogRoutes(): Hono {
   });
 
   return app;
+}
+
+/** A request body as JSON: an empty body is `{}`; one that doesn't parse is refused before anything changes. */
+async function readJsonBody(c: { req: { text(): Promise<string> } }): Promise<unknown> {
+  const text = await c.req.text();
+  if (!text.trim()) return {};
+  try { return JSON.parse(text) as unknown; }
+  catch { throw new WatchdogJobsError("field_unknown", "the request body is malformed JSON"); }
 }
 
 /** A paused job's pause, as `status` shows it: when it began and ends, why, and when it next fires. */

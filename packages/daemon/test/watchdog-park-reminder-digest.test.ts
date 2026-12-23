@@ -371,6 +371,33 @@ describe("due parked-row reminders for one seat", () => {
     expect(deps.queueRepo.getParkWakeStatus(attached)).toMatchObject({ phase: "fired" });
   });
 
+  it("a held reminder paused, or paused and resumed, before the flush isn't sent and keeps the resume's boundary (#5132)", async () => {
+    const owner = seat();
+    const [a, b, c] = [await park(owner, "a"), await park(owner, "b"), await park(owner, "c")];
+    for (const r of [a, b, c]) due(r.jobId);
+    const engine = deps.watchdogPolicyEngine!;
+    const jobs = deps.watchdogJobsRepo!;
+    const flush = engine.deliverHeldReminders.bind(engine);
+    const resumedAt = new Date(Date.now() + 1000).toISOString();
+    vi.spyOn(engine, "deliverHeldReminders").mockImplementationOnce(async (...args) => {
+      jobs.pause(a.jobId, new Date().toISOString(), null, null);
+      jobs.resume(a.jobId, resumedAt);
+      jobs.pause(b.jobId, new Date().toISOString(), null, null);
+      return flush(...args);
+    });
+    await deps.watchdogScheduler!.runTickNow();
+    const texts = sends.filter((s) => s.session === owner).map((s) => s.text);
+    expect(texts).toHaveLength(1);
+    expect(texts[0]).toContain(c.qitemId);
+    expect(texts[0]).not.toContain(a.qitemId);
+    expect(texts[0]).not.toContain(b.qitemId);
+    expect(jobs.getByIdOrThrow(a.jobId)).toMatchObject({ state: "active", pausedAt: null, lastEvaluationAt: resumedAt });
+    expect(jobs.getByIdOrThrow(b.jobId)).toMatchObject({ state: "active" });
+    expect(jobs.getByIdOrThrow(b.jobId).pausedAt).not.toBeNull();
+    expect(deps.watchdogHistoryLog!.listForJob(a.jobId, 1)).toEqual([]);
+    expect(deps.watchdogHistoryLog!.listForJob(b.jobId, 1)).toEqual([]);
+  });
+
   it("stops between seats at shutdown: the send in flight finishes and is accounted, and later seats stay due", async () => {
     const [first, second] = [seat(), seat()];
     const rows = [await park(first, "f1"), await park(first, "f2"), await park(second, "s1"), await park(second, "s2")];

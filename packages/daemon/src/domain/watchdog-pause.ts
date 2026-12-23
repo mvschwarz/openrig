@@ -24,6 +24,8 @@ export interface WatchdogPauseResult {
   alreadyPaused: boolean;
   pausedUntil: string | null;
   nextDueAt: string | null;
+  /** What this job does, in a few words, so a pause of a recovery or delivery job reads as that when it happens. */
+  role: string;
   effect: string;
 }
 
@@ -57,6 +59,8 @@ export interface WatchdogResumeSelectorResult {
   selector: WatchdogSelector;
   matched: number;
   resumed: Array<{ jobId: string; policy: string; recipient: string; pausedAt: string | null; nextDueAt: string | null }>;
+  /** Paused jobs that wake the same seats but that this selector wouldn't have paused (paused by id): left paused. */
+  stillPaused: Array<{ jobId: string; policy: string; recipient: string; reason: string }>;
 }
 
 function invalid(message: string, details?: Record<string, unknown>): WatchdogJobsError {
@@ -140,7 +144,8 @@ export function pauseWatchdogJob(
     ? `Paused until ${pausedUntil}. It resumes on its own then and next fires at ${next}, one ${cadence}s interval later; ${missed}.`
     : `Paused with no end time. It fires again only after rig watchdog resume ${jobId}, one ${cadence}s interval after the resume; ${missed}.`;
   if (alreadyPaused) effect = `It was already paused (since ${job.pausedAt}); ${effect.charAt(0).toLowerCase()}${effect.slice(1)}`;
-  return { job, alreadyPaused, pausedUntil, nextDueAt: next, effect };
+  const role = jobRole(job);
+  return { job, alreadyPaused, pausedUntil, nextDueAt: next, role, effect: `${effect} This is a ${job.policy} job: it ${role}.` };
 }
 
 export function resumeWatchdogJob(
@@ -166,6 +171,12 @@ export function resumeWatchdogJob(
       effect: projected.nextDueAt
         ? `It wasn't paused, so nothing changed. Next fire at ${projected.nextDueAt}.`
         : "It wasn't paused, so nothing changed; it is due now.",
+    };
+  }
+  if (projected.nextDueAt === null) {
+    return {
+      job, resumed: true, nextDueAt: null, dueNow: true,
+      effect: `Resumed. A wake was marked while it was paused, so it wakes its owner once at the next pass (not a catch-up of the runs it missed since ${before.pausedAt}); after that it follows its ${cadenceSeconds(job)}s interval.`,
     };
   }
   return {
@@ -214,10 +225,19 @@ const POLICY_ROLES: Record<string, string> = {
   "edge-artifact-required": "wakes a producer when a required artifact is missing",
 };
 
-/** Why a --rig/--session pause leaves this job running, or null when it pauses it. The first reason that applies. */
-export function selectorSkipReason(db: Database.Database, job: WatchdogJob): string | null {
+/** What a job does, in a few words, for a pause's effect line. */
+export function jobRole(job: WatchdogJob): string {
+  if (job.policy === "periodic-reminder") return `sends a periodic reminder to ${jobRecipient(job)}`;
+  return POLICY_ROLES[job.policy] ?? "runs on its own policy";
+}
+
+/**
+ * Why a --rig/--session pause leaves this job running, or null when it pauses it. The first reason that applies.
+ * With `ignorePaused`, whether the job is already paused isn't a reason: a resume asks what the selector would pause.
+ */
+export function selectorSkipReason(db: Database.Database, job: WatchdogJob, options: { ignorePaused?: boolean } = {}): string | null {
   const byId = `rig watchdog pause ${job.jobId} pauses it on its own`;
-  if (job.pausedAt !== null) {
+  if (job.pausedAt !== null && !options.ignorePaused) {
     return `already paused ${job.pausedUntil ? `until ${job.pausedUntil}` : "with no end"}; rig watchdog pause ${job.jobId} --until <time> changes its end`;
   }
   if (job.policy !== "periodic-reminder") return `${job.policy}: ${POLICY_ROLES[job.policy] ?? "not a plain reminder"}; ${byId}`;
@@ -262,7 +282,10 @@ export function pauseBySelector(
   return result;
 }
 
-/** Resume every paused active job that wakes a rig's seats or one seat, whatever paused it. */
+/**
+ * Resume what the same selector would pause: the paused plain reminders that wake a rig's seats or one seat. Any other
+ * matching paused job (a recovery, delivery or queue job paused by its id) is listed as still paused; resume it by id.
+ */
 export function resumeBySelector(
   db: Database.Database,
   jobs: WatchdogJobsRepository,
@@ -276,12 +299,18 @@ export function resumeBySelector(
   if (extra.length > 0) throw new WatchdogJobsError("field_unknown", `${extra.join(", ")} cannot be set on a resume`, { fields: extra });
   const selector = parseSelector(body as Record<string, unknown>);
   const at = now();
-  const result: WatchdogResumeSelectorResult = { selector, matched: 0, resumed: [] };
+  const result: WatchdogResumeSelectorResult = { selector, matched: 0, resumed: [], stillPaused: [] };
   db.transaction(() => {
     for (const job of jobs.listActive()) {
       const recipient = jobRecipient(job);
       if (!selects(selector, recipient) || job.pausedAt === null) continue;
       result.matched += 1;
+      const own = selectorSkipReason(db, job, { ignorePaused: true });
+      if (own !== null) {
+        result.stillPaused.push({ jobId: job.jobId, policy: job.policy, recipient,
+          reason: `${own.replace(/; rig watchdog pause .*$/, "")}; still paused. rig watchdog resume ${job.jobId} resumes it` });
+        continue;
+      }
       if (!jobs.resume(job.jobId, at.toISOString())) continue;
       result.resumed.push({ jobId: job.jobId, policy: job.policy, recipient, pausedAt: job.pausedAt,
         nextDueAt: projectedNextFire(jobs.getByIdOrThrow(job.jobId), at.getTime()).nextDueAt });

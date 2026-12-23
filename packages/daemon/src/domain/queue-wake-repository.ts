@@ -217,7 +217,7 @@ export class QueueWakeRepository {
     const job = this.db.prepare(
       `SELECT j.policy, j.spec_yaml, j.state, j.target_session, q.destination_session, q.state AS row_state
          FROM watchdog_jobs j JOIN queue_items q ON q.qitem_id = ?
-        WHERE j.job_id = ?`,
+        WHERE j.job_id = ?${this.hasPausedAt() ? " AND j.paused_at IS NULL" : ""}`,
     ).get(qitemId, armed.wake_ref) as
       | { policy: string; spec_yaml: string; state: string; target_session: string; destination_session: string; row_state: string }
       | undefined;
@@ -243,6 +243,11 @@ export class QueueWakeRepository {
     ).get(armed.wake_ref) as { outcome: string; delivery_status: string | null; delivery_target_session: string | null } | undefined;
     return latest?.outcome === "sent" && deliveryReachedSeat(latest.delivery_status)
       && latest.delivery_target_session === job.destination_session;
+  }
+
+  /** #5132: whether the database has the pause columns; a paused reminder isn't serving anything. */
+  private hasPausedAt(): boolean {
+    return this.db.prepare("SELECT 1 FROM pragma_table_info('watchdog_jobs') WHERE name = 'paused_at'").get() !== undefined;
   }
 
   findBlockedQitemsByWatchdog(jobId: string, latestArmedOnly = false): Array<{ qitemId: string; kind: "watchdog" | "timer" }> {

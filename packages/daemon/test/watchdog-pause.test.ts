@@ -446,23 +446,124 @@ describe("watchdog pause and resume", () => {
       expect(res.body).toMatchObject({ matched: 0, paused: [], skipped: [] });
     });
 
-    it("resume --rig lifts every pause that wakes the rig, whatever paused it", async () => {
+    it("resume --rig lifts only what --rig would pause, and lists a job paused by its id as still paused", async () => {
       const ids = await team();
       await post("pause", { rig: "team" });
       await post(`${ids.recovery}/pause`);
       const res = await post("resume", { rig: "team" });
       expect(res.status).toBe(200);
       expect(res.body.resumed.map((r: { jobId: string }) => r.jobId).sort())
-        .toEqual([ids.operator, ids.declared, ids.recovery, ids.already].sort());
+        .toEqual([ids.operator, ids.declared, ids.already].sort());
       expect(res.body.resumed.every((r: { nextDueAt: string | null }) => typeof r.nextDueAt === "string")).toBe(true);
-      expect(jobs.listActive().filter((j) => j.pausedAt !== null)).toEqual([]);
-      expect(eventsOf("watchdog.job_resumed")).toHaveLength(4);
+      expect(res.body.stillPaused).toEqual([expect.objectContaining({ jobId: ids.recovery, policy: "context-usage-threshold" })]);
+      expect(res.body.stillPaused[0].reason).toContain(`rig watchdog resume ${ids.recovery}`);
+      expect(jobs.listActive().filter((j) => j.pausedAt !== null).map((j) => j.jobId)).toEqual([ids.recovery]);
+      expect(eventsOf("watchdog.job_resumed")).toHaveLength(3);
+      // By id lifts it.
+      expect((await post(`${ids.recovery}/resume`)).body.resumed).toBe(true);
+    });
+
+    it("pausing a recovery job by id is allowed, and the effect line says what the job does", async () => {
+      const ids = await team();
+      const res = await post(`${ids.recovery}/pause`);
+      expect(res.status).toBe(200);
+      expect(res.body.role).toContain("recovery job");
+      expect(res.body.effect).toContain("context-usage-threshold");
+      expect(res.body.effect).toContain("recovery job");
+      const plain = await post(`${ids.operator}/pause`);
+      expect(plain.body.role).toBe("sends a periodic reminder to orch@team");
     });
 
     it("needs exactly one of rig and session", async () => {
       expect(await post("pause", { rig: "team", session: "a@team" })).toMatchObject({ status: 400, body: { error: "selector_invalid" } });
       expect(await post("pause", {})).toMatchObject({ status: 400, body: { error: "selector_invalid" } });
       expect(await post("resume", {})).toMatchObject({ status: 400, body: { error: "selector_invalid" } });
+    });
+  });
+
+  describe("review follow-ups (#5280)", () => {
+    async function raw(path: string, body: string) {
+      const res = await app.request(`/api/watchdog/${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body });
+      return { status: res.status, body: await res.json() as Record<string, any> };
+    }
+
+    it("a malformed non-empty body is a 400 field_unknown on both pause routes and changes nothing", async () => {
+      const job = register();
+      const before = jobs.getByIdOrThrow(job.jobId);
+      const byId = await raw(`${job.jobId}/pause`, '{"forSeconds": 3600');
+      expect(byId).toMatchObject({ status: 400, body: { error: "field_unknown" } });
+      expect(byId.body.message).toMatch(/malformed JSON/);
+      const bySelector = await raw("pause", "{rig:");
+      expect(bySelector).toMatchObject({ status: 400, body: { error: "field_unknown" } });
+      const resume = await raw("resume", "nope");
+      expect(resume).toMatchObject({ status: 400, body: { error: "field_unknown" } });
+      expect(jobs.getByIdOrThrow(job.jobId)).toEqual(before);
+      expect(eventsOf("watchdog.job_paused")).toEqual([]);
+    });
+
+    it("an empty body is {}: a by-id pause has no end, and a selector pause asks for a selector", async () => {
+      const job = register();
+      const byId = await raw(`${job.jobId}/pause`, "");
+      expect(byId).toMatchObject({ status: 200, body: { pausedUntil: null } });
+      expect(jobs.getByIdOrThrow(job.jobId).pausedAt).not.toBeNull();
+      expect(await raw("pause", "")).toMatchObject({ status: 400, body: { error: "selector_invalid" } });
+    });
+
+    it("a job paused and resumed while an earlier delivery is pending isn't fired by that pass", async () => {
+      const first = register({ targetSession: "first@team", specYaml: spec("first@team"), intervalSeconds: 60 });
+      const bounced = register({ targetSession: "bounced@team", specYaml: spec("bounced@team"), intervalSeconds: 60 });
+      const delivered: string[] = [];
+      let release!: () => void;
+      let started!: () => void;
+      const deliveryStarted = new Promise<void>((resolve) => { started = resolve; });
+      const blocked = new Promise<void>((resolve) => { release = resolve; });
+      const engine = new WatchdogPolicyEngine({
+        jobsRepo: jobs, historyLog: history, eventBus: bus,
+        deliver: async (req) => {
+          delivered.push(req.targetSession);
+          if (req.targetSession === first.targetSession) { started(); await blocked; }
+          return { status: "ok" };
+        },
+      });
+      const s = new WatchdogScheduler({ jobsRepo: jobs, policyEngine: engine, now: () => new Date(Date.parse(bounced.registeredAt) + 60_000) });
+      const tick = s.runTickNow();
+      await deliveryStarted;
+      try {
+        expect((await post(`${bounced.jobId}/pause`)).status).toBe(200);
+        expect((await post(`${bounced.jobId}/resume`)).status).toBe(200);
+      } finally {
+        release();
+        await tick;
+      }
+      expect(delivered).toEqual([first.targetSession]);
+      expect(history.countForJob(bounced.jobId)).toBe(0);
+    });
+
+    it("a send's final recheck refuses a paused job", () => {
+      const job = register();
+      const engine = new WatchdogPolicyEngine({ jobsRepo: jobs, historyLog: history, eventBus: bus, deliver: async () => ({ status: "ok" }) });
+      const dispatch = (engine as unknown as { dispatchTarget(j: WatchdogJob, s: string): string | null }).dispatchTarget.bind(engine);
+      expect(dispatch(job, OWNER)).toBe(OWNER);
+      jobs.pause(job.jobId, new Date().toISOString(), null, null);
+      expect(dispatch(job, OWNER)).toBeNull();
+    });
+
+    it("a wake-now marker set during the pause wakes the owner once on resume, not a catch-up", async () => {
+      const job = register();
+      jobs.recordEvaluation(job.jobId, agoIso(10), true);
+      jobs.pause(job.jobId, new Date().toISOString(), null, null);
+      db.prepare("UPDATE watchdog_jobs SET last_evaluation_at = ? WHERE job_id = ?").run(new Date(0).toISOString(), job.jobId);
+      const res = await post(`${job.jobId}/resume`);
+      expect(res.body).toMatchObject({ resumed: true, dueNow: true, nextDueAt: null });
+      expect(res.body.effect).toMatch(/wake was marked/);
+      const delivered: string[] = [];
+      const engine = new WatchdogPolicyEngine({ jobsRepo: jobs, historyLog: history, eventBus: bus,
+        deliver: async (req) => { delivered.push(req.targetSession); return { status: "ok" }; } });
+      const s = new WatchdogScheduler({ jobsRepo: jobs, policyEngine: engine });
+      await s.runTickNow();
+      expect(delivered).toEqual([OWNER]);
+      await s.runTickNow();
+      expect(delivered).toEqual([OWNER]);
     });
   });
 

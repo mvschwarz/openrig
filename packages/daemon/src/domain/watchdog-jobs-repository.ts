@@ -1259,14 +1259,16 @@ export class WatchdogJobsRepository {
   /**
    * #5132: lift a pause. The schedule is measured from `resumedAt`, written as the job's last evaluation (the due boundary
    * the scheduler reads, as a park's re-arm does), so the runs it missed while paused are not replayed. Its fire record and
-   * history are unchanged. Returns whether the job was paused.
+   * history are unchanged. A wake-now marker set during the pause (the epoch, #860: a blocker change or custody move) is
+   * kept, so the owner is woken once on resume: one wake, not a catch-up burst. Returns whether the job was paused.
    */
   resume(jobId: string, resumedAt: string): boolean {
     if (!this.hasPauseColumns) return false;
     const changed = this.db.prepare(
-      `UPDATE watchdog_jobs SET paused_at = NULL, paused_until = NULL, pause_reason = NULL, last_evaluation_at = ?
+      `UPDATE watchdog_jobs SET paused_at = NULL, paused_until = NULL, pause_reason = NULL,
+         last_evaluation_at = CASE WHEN last_evaluation_at = ? THEN last_evaluation_at ELSE ? END
        WHERE job_id = ? AND state = 'active' AND paused_at IS NOT NULL`,
-    ).run(resumedAt, jobId).changes > 0;
+    ).run(new Date(0).toISOString(), resumedAt, jobId).changes > 0;
     if (changed) this.updatedFrom.delete(jobId);
     return changed;
   }

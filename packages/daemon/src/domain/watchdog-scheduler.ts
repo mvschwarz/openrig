@@ -172,7 +172,8 @@ export class WatchdogScheduler {
           await yieldToLoop();
           if (this.shuttingDown) return;
           const current = this.jobsRepo.getById(job.jobId);
-          if (current?.state !== "active" || current.pausedAt !== null) continue;
+          // A job paused and resumed meanwhile has a new schedule boundary: it isn't due until that boundary says so.
+          if (current?.state !== "active" || current.pausedAt !== null || !isDue(current, nowMs)) continue;
         }
         evaluated = true;
         if (passOver === "check") { this.policyEngine.passOverInvalidSpec(job); continue; }
