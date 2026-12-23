@@ -264,6 +264,58 @@ describe("refocus: overlapping events for one occupant", () => {
     expect(context(await hook(f, "UserPromptSubmit", "s1", {}, 60_000, undefined, harness))).toBe("");
   }, 30_000);
 
+  it.for(["claude", "codex"] as const)("gives one refocus per compaction when the first submission couldn't take the start guard (%s)", async (harness, { expect, onTestFinished }) => {
+    const f = fixture(onTestFinished);
+    await hook(f, "PostCompact", "s1", {}, 60_000, undefined, harness);
+    const guard = join(f.home, "refocus", `${SEAT}__s1.json.guard`);
+    const ready = join(f.root, "trace-ready");
+    const release = join(f.root, "trace-release");
+    // A live owner holds the state guard for longer than a hook waits for it, so the first submission starts without it.
+    symlinkSync(`${process.pid}-00000000-0000-4000-8000-000000000001`, guard);
+    const first = hook(f, "UserPromptSubmit", "s1", {
+      OPENRIG_REFOCUS_BUDGET_MS: "10000", STUB_TRACE_READY: ready, STUB_TRACE_RELEASE: release,
+    }, 60_000, undefined, harness);
+    try {
+      await vi.waitFor(() => expect(existsSync(ready)).toBe(true), { timeout: 10000 });
+    } finally {
+      // The owner lets go while the refocus renders, before it is written.
+      rmSync(guard, { force: true });
+      writeFileSync(release, "");
+    }
+    const firstRun = await first;
+    expect(firstRun.stderr).toContain("could not coordinate state");
+    expect(context(firstRun)).toContain("REFOCUS (just compacted");
+    // The next submission in the same continuing turn gets no second refocus for the same compaction.
+    const second = context(await hook(f, "UserPromptSubmit", "s1", {}, 60_000, undefined, harness));
+    expect([context(firstRun), second].filter(Boolean)).toHaveLength(1);
+    expect(stateOf(f, "s1").pendingOn).toBeUndefined();
+    // A second compaction in the same continuing turn still gets its own refocus, once.
+    await hook(f, "PostCompact", "s1", {}, 60_000, undefined, harness);
+    expect(context(await hook(f, "UserPromptSubmit", "s1", {}, 60_000, undefined, harness))).toContain("REFOCUS (just compacted");
+    expect(context(await hook(f, "UserPromptSubmit", "s1", {}, 60_000, undefined, harness))).toBe("");
+  }, 30_000);
+
+  it.for(["claude", "codex"] as const)("still delivers once after a submission without the start guard is stopped before writing (%s)", async (harness, { expect, onTestFinished }) => {
+    const f = fixture(onTestFinished);
+    await hook(f, "PostCompact", "s1", {}, 60_000, undefined, harness);
+    const guard = join(f.home, "refocus", `${SEAT}__s1.json.guard`);
+    const release = join(f.root, "trace-release");
+    symlinkSync(`${process.pid}-00000000-0000-4000-8000-000000000001`, guard);
+    try {
+      // The trace never finishes before the outer bound, so this attempt writes nothing.
+      const interrupted = await hook(f, "UserPromptSubmit", "s1", {
+        OPENRIG_REFOCUS_BUDGET_MS: "10000", STUB_TRACE_RELEASE: release,
+      }, 2000, undefined, harness);
+      expect(interrupted).toMatchObject({ killed: true, stdout: "" });
+    } finally {
+      rmSync(guard, { force: true });
+      writeFileSync(release, "");
+    }
+    expect(stateOf(f, "s1")).toMatchObject({ pendingOn: "PostCompact" });
+    expect(context(await hook(f, "UserPromptSubmit", "s1", {}, 60_000, undefined, harness))).toContain("REFOCUS (just compacted");
+    expect(context(await hook(f, "UserPromptSubmit", "s1", {}, 60_000, undefined, harness))).toBe("");
+  }, 30_000);
+
   it("preserves a PostCompact that lands while an earlier refocus is being delivered", async ({ expect, onTestFinished }) => {
     const f = fixture(onTestFinished);
     await hook(f, "UserPromptSubmit", "s1", { OPENRIG_REFOCUS_NOW: "1" });
