@@ -41,9 +41,9 @@ hand off.
 - A team's Press (its lead's post each morning, a journal per workstream and the morning front page, read on Home in
   Studio) is set up by Studio itself, as `openrig-studio`: when it starts and every 10 minutes it registers each team's
   daily post for its lead, the location's one front page and a journal for each workstream an agent here leads, keeping
-  any that already exist. A duty someone stopped with no reason stays off. To turn the Press off for good, run
-  `rig config set press.enabled false`, then `rig daemon stop && rig daemon start`: Studio sets none up and stops the
-  reminders it registered itself, keeping their history. When the person wants one Studio
+  any that already exist. A duty someone stopped with no reason stays off. When the person wants the Press off for every
+  team, hand it to the Operator (`operator.agent`) to set `press.enabled false` and restart, and tell the person what
+  changes: Studio sets none up and stops the reminders it registered itself, keeping their history. When the person wants one Studio
   didn't set up, or one that was stopped back on, set it up with the `digests` skill ("Setting up who writes").
 
 ## Topology you can reason about

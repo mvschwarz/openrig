@@ -574,10 +574,12 @@ configurations, as below; do not take the pin from a cached page summary.
      and every 10 minutes it reads the teams and registers each team's daily
      post for its lead, the location's one front page and a journal for each
      workstream an agent here leads, keeping any that already exist. A duty
-     someone stopped with no reason stays off. To turn the Press off for good
-     when the person asks, run `rig config set press.enabled false`, then
-     `rig daemon stop && rig daemon start`: Studio sets none up and stops the
-     reminders it registered itself, keeping their history. You don't set it up
+     someone stopped with no reason stays off. Only when the person wants the
+     Press off for every team on this computer, run `rig config set
+     press.enabled false`, then `rig daemon stop`, then `rig daemon start`:
+     Studio sets none up and stops the reminders it registered itself, keeping
+     their history. It has to be running to stop them. One team's "no Press"
+     uses the steps below instead. You don't set it up
      or offer it. Before this message, look
      for the team's post in `rig watchdog list --json --full` (without `--full` the list
      doesn't show what a job runs): it's the periodic reminder whose `specYaml`
