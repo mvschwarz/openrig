@@ -66,14 +66,17 @@ export function titleSync({ read, live, moves = movesNeeds, minMs = NEEDS_EVENT_
      *  (Notification permission on some macOS browsers); refused puts it back off, with the why. Turning it off clears the
      *  badge it had set — leaving it would outlive the choice. @param {boolean} v @returns {Promise<{ ok: boolean, why?: string }>} */
     setIconOn: async (v) => {
+      // Every refusal leaves the choice off in both places — memory and storage — or a persisted "1" from
+      // before would keep the switch checked through a refusal that never granted anything (and survive a reload).
+      const refuse = (why) => { on = false; flag("0"); return { ok: false, why }; };
       if (!v) { on = false; flag("0"); try { await nav?.clearAppBadge?.(); } catch { /* already gone */ } return { ok: true }; }
-      if (!supported) return { ok: false, why: "This browser doesn't support an app-icon badge." };
+      if (!supported) return refuse("This browser doesn't support an app-icon badge.");
       const set = () => nav.setAppBadge();
       try { await set(); } catch (/** @type {any} */ e) {
         if (e?.name === "NotAllowedError" && typeof win.Notification?.requestPermission === "function") {
-          if (await win.Notification.requestPermission() !== "granted") return { ok: false, why: "The browser said no to the badge's permission, so it stays off." };
-          try { await set(); } catch { return { ok: false, why: "The browser refused the app-icon badge." }; }
-        } else return { ok: false, why: "The browser refused the app-icon badge." };
+          if (await win.Notification.requestPermission() !== "granted") return refuse("The browser said no to the badge's permission, so it stays off.");
+          try { await set(); } catch { return refuse("The browser refused the app-icon badge."); }
+        } else return refuse("The browser refused the app-icon badge.");
       }
       on = true; flag("1"); apply(); return { ok: true };
     },

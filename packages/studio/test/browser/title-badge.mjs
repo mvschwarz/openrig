@@ -79,11 +79,18 @@ window.harness.run = async () => {
   const off = await title.setIconOn(false);
   c("turning it off clears the badge it had set", off.ok && calls.cleared > 0, `${calls.cleared} clears`);
 
-  // A platform that needs a permission and is refused: back off, with the why.
+  // A platform that needs a permission and is refused: back off, with the why — including when the preference was
+  // already on from a previous session (a persisted "1" must not keep the switch checked through a refusal that
+  // granted nothing, nor survive a reload as if it had).
+  fakeStore.set("studio:icon-badge", "1");
   const deniedNav = { setAppBadge: () => Promise.reject(Object.assign(new Error("denied"), { name: "NotAllowedError" })), clearAppBadge: () => Promise.resolve() };
   const refused = titleSync({ read, live: null, win: { ...win, navigator: deniedNav, Notification: { requestPermission: async () => "denied" } } });
-  await refused.setIconOn(true);
-  c("a refused permission keeps the switch off", !refused.isOn() && fakeStore.get("studio:icon-badge") !== "1", `${refused.isOn()}`);
+  c("a persisted-on preference is loaded at construction", refused.isOn(), `${refused.isOn()}`);
+  const refusedResult = await refused.setIconOn(true);
+  c("a refused permission reports not ok", refusedResult.ok === false, JSON.stringify(refusedResult));
+  c("a refusal puts the switch off in memory", !refused.isOn(), `${refused.isOn()}`);
+  c("a refusal clears the persisted preference", fakeStore.get("studio:icon-badge") === "0", String(fakeStore.get("studio:icon-badge")));
+  fakeStore.set("studio:icon-badge", "0");
 
   title.apply(null);
   c("the end state leaves the page's own title", document.title === "Harness base", document.title);
