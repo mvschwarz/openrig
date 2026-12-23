@@ -322,6 +322,27 @@ describe("ClaudeCompactionEnforcer", () => {
     expect(compact).not.toContain("\n");
   });
 
+  it("names the attempt's restore-map folder in the audit prompt, and asks for the note beside the map", async () => {
+    const { transport, send } = makeSessionTransport();
+    const enforcer = new ClaudeCompactionEnforcer(makeSettingsStore(POLICY_ENABLED_AT_80), transport, {
+      dedupWindowMs: 60_000,
+      postCompactRestoreCooldownMs: 0,
+      openrigHome: TEST_HOME,
+    });
+    const seatName = "claude-seat@rig";
+    const tick = (usedPercentage: number) => enforcer.maybeAutoCompact({
+      sessionName: seatName, runtime: "claude-code", usedPercentage, transcriptPath: "/tmp/claude.jsonl" });
+    expect(await tick(90)).toEqual({ triggered: true });
+    const { mapPath } = enforcer.getPreparationState(seatName)!;
+    expect(mapPath).toBeTruthy();
+    expect(await tick(95)).toEqual({ triggered: true });
+    for (let i = 0; i < 3; i++) expect(await tick(20)).toEqual({ triggered: true });
+    const audit = send.mock.calls.map(call => String(call[1])).find(text => text.includes("Now audit your compaction restore"))!;
+    expect(audit).toContain(dirname(mapPath));
+    expect(audit).toContain("RESTORED-");
+    expect(audit).toContain("RESTORE-MAP.md");
+  });
+
   it("HG-4: repeated high usage stays suppressed until usage drops below threshold and re-arms after post-compact compliance prompt", async () => {
     const settings = makeSettingsStore(POLICY_ENABLED_AT_80);
     const { transport, send } = makeSessionTransport();
@@ -504,7 +525,7 @@ describe("ClaudeCompactionEnforcer", () => {
       } finally { f.db.close(); }
     });
 
-    it("a cancel that ends nothing settles nothing: a posted uptake notice, whose check already ended, stays", async () => {
+    it("a cancel settles a posted uptake notice, because its check keeps watching for the note", async () => {
       let now = Date.now();
       let posted: string | undefined;
       const f = await withQueue({ now: () => now, onRestoreUptakeUnknown: async (u: { attemptId: string }) => { posted = await f.notice("uptake", u.attemptId); } });
@@ -518,8 +539,11 @@ describe("ClaudeCompactionEnforcer", () => {
         const before = f.reasons().length;
         f.enforcer.cancelPreparation(seat);
         await settled();
-        expect(f.reasons()).toHaveLength(before);
-        expect(f.queue.getById(posted!)?.state).toBe("pending");
+        // The watch outlives its notice, so this cancel ends the uptake check and settles the notice it opened.
+        expect(f.reasons()).toHaveLength(before + 1);
+        expect(f.reasons().at(-1)).toBe("compaction_cancelled");
+        expect(f.queue.getById(posted!)?.state).toBe("done");
+        expect(f.queue.listTransitions(posted!)?.at(-1)?.transitionNote).toContain("the compaction was cancelled");
       } finally { f.db.close(); }
     });
 
@@ -643,15 +667,17 @@ describe("ClaudeCompactionEnforcer", () => {
       let now = doneAt;
       const { transport } = makeSessionTransport();
       const unknown = vi.fn(async () => {});
+      const settledNotice = vi.fn(async () => {});
       const enforcer = new ClaudeCompactionEnforcer(makeSettingsStore(POLICY_ENABLED_AT_80), transport, {
-        postCompactRestoreCooldownMs: 0, dedupWindowMs: 0, now: () => now, onRestoreUptakeUnknown: unknown, ...opts,
+        postCompactRestoreCooldownMs: 0, dedupWindowMs: 0, now: () => now, onRestoreUptakeUnknown: unknown,
+        onRestoreUptakeSettled: settledNotice, ...opts,
       } as never);
       await enforcer.maybeAutoCompact({ sessionName: seat, runtime: "claude-code", usedPercentage: 90 });
       const { attemptId, mapPath } = enforcer.getPreparationState(seat)!;
       await enforcer.maybeAutoCompact({ sessionName: seat, runtime: "claude-code", usedPercentage: 91 });
       for (let i = 0; i < 3; i++) await enforcer.drainPendingPostCompactStage({ sessionName: seat, runtime: "claude-code" });
       expect(enforcer.getOwedRestore(seat)).toBeNull();
-      return { enforcer, unknown, attemptId, mapPath, doneAt, advance: (ms: number) => { now += ms; },
+      return { enforcer, unknown, settledNotice, attemptId, mapPath, doneAt, advance: (ms: number) => { now += ms; },
         poll: () => enforcer.drainPendingPreparedCompact({ sessionName: seat, runtime: "claude-code" }) };
     }
     // The seat's RESTORED note, written after its map.
@@ -683,11 +709,45 @@ describe("ClaudeCompactionEnforcer", () => {
       expect(f.unknown).toHaveBeenCalledTimes(1);
       expect(f.unknown).toHaveBeenCalledWith({ sessionName: seat, attemptId: f.attemptId, mapPath: f.mapPath,
         doneAt: new Date(f.doneAt).toISOString(), waitedMinutes: 30 });
-      // A note written late changes nothing: the check already ended.
+    });
+
+    it("settles the open notice when the seat's note arrives after the wait", async () => {
+      const f = await toDone();
+      f.advance(31 * 60_000);
+      await f.poll(); await settled();
+      expect(f.unknown).toHaveBeenCalledTimes(1);
+      expect(f.settledNotice).not.toHaveBeenCalled();
       writeNote(f.mapPath);
       f.advance(60_000);
       await f.poll(); await settled();
       expect(f.unknown).toHaveBeenCalledTimes(1);
+      expect(f.settledNotice).toHaveBeenCalledTimes(1);
+      expect(f.settledNotice).toHaveBeenCalledWith({ sessionName: seat, attemptId: f.attemptId, mapPath: f.mapPath,
+        notePath: join(dirname(f.mapPath), "RESTORED-20261121-0400.md") });
+      // The check ends with the settle: a later poll reports neither callback again.
+      f.advance(60_000);
+      await f.poll(); await settled();
+      expect(f.unknown).toHaveBeenCalledTimes(1);
+      expect(f.settledNotice).toHaveBeenCalledTimes(1);
+    });
+
+    it("settles a pre-restart notice when the note arrives after a restart", async () => {
+      const home = mkdtempSync(join(tmpdir(), "compaction-uptake-late-restart-")); fixtureHomes.push(home);
+      const f = await toDone({ openrigHome: home, daemonInstance: "before-restart" });
+      f.advance(31 * 60_000);
+      await f.poll(); await settled();
+      expect(f.unknown).toHaveBeenCalledTimes(1);
+      writeNote(f.mapPath);
+      const unknown = vi.fn(async () => {});
+      const settledNotice = vi.fn(async () => {});
+      const restarted = new ClaudeCompactionEnforcer(makeSettingsStore(POLICY_ENABLED_AT_80), makeSessionTransport().transport, {
+        openrigHome: home, daemonInstance: "after-restart", now: () => f.doneAt + 45 * 60_000, onRestoreUptakeUnknown: unknown,
+        onRestoreUptakeSettled: settledNotice,
+      } as never);
+      await restarted.drainPendingPreparedCompact({ sessionName: seat, runtime: "claude-code" }); await settled();
+      expect(unknown).not.toHaveBeenCalled();
+      expect(settledNotice).toHaveBeenCalledTimes(1);
+      expect(settledNotice).toHaveBeenCalledWith(expect.objectContaining({ attemptId: f.attemptId, mapPath: f.mapPath }));
     });
 
     it("drops the check when a new attempt starts", async () => {

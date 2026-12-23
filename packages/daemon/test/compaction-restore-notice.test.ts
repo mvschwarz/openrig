@@ -9,7 +9,7 @@ import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
-import { closeNoticesOfRemovedSeats, reportPreparationFailure, reportRestoreDeliveryFailure, reportRestoreUptakeUnknown, seatNameCarried, settleCompactionNotices, wireCompactionNoticeSeatRemoval } from "../src/domain/compaction-restore-notice.js";
+import { closeNoticesOfRemovedSeats, reportPreparationFailure, reportRestoreDeliveryFailure, reportRestoreUptakeUnknown, seatNameCarried, settleCompactionNotices, settleRestoreUptakeNotice, wireCompactionNoticeSeatRemoval } from "../src/domain/compaction-restore-notice.js";
 import { deriveCanonicalSessionName } from "../src/domain/session-name.js";
 import type { PreparationFailure, RestoreDeliveryFailure } from "../src/domain/claude-compaction-enforcer.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
@@ -163,6 +163,41 @@ it("a restore whose uptake is unknown tells the seat's owner once, with its map,
     expect(row.body).not.toMatch(/undeliverable|restore failed/);
     expect(row.evidenceRef).toBe("/maps/attempt-up/RESTORE-MAP.md");
     expect(row.tags).toEqual(expect.arrayContaining(["restore-uptake", "attempt:attempt-up"]));
+    expect(send).toHaveBeenCalledTimes(1);
+  } finally { db.close(); }
+});
+
+it("a late restore note settles the open uptake notice once, and leaves closed or missing rows alone", async () => {
+  const db = createAllMigrationsTestDb();
+  try {
+    const rigs = new RigRepository(db), sessions = new SessionRegistry(db);
+    const rig = rigs.createRig("uptake-settle");
+    const ownerName = deriveCanonicalSessionName("dev", "owner", "uptake-settle");
+    const seatName = deriveCanonicalSessionName("dev", "writer", "uptake-settle");
+    const owner = rigs.addNode(rig.id, "owner", { runtime: "claude-code" });
+    const seat = rigs.addNode(rig.id, "writer", { runtime: "claude-code" });
+    sessions.registerSession(owner.id, ownerName);
+    sessions.updateBinding(owner.id, { tmuxSession: ownerName });
+    sessions.registerSession(seat.id, seatName);
+    rigs.addEdge(rig.id, owner.id, seat.id, "delegates_to");
+    const send = vi.fn(async () => ({ ok: true, verified: true }));
+    const queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }), transport: { send } });
+    const unknown = { sessionName: seatName, attemptId: "attempt-late", mapPath: "/maps/attempt-late/RESTORE-MAP.md", doneAt: "2026-11-21T03:00:00.000Z", waitedMinutes: 30 };
+    await reportRestoreUptakeUnknown(db, queue, unknown);
+    const id = "qitem-compaction-uptake-attempt-late";
+    // A settle for an attempt whose notice never existed is a no-op.
+    await settleRestoreUptakeNotice(queue, { ...unknown, attemptId: "attempt-none", notePath: "/maps/attempt-late/RESTORED-20261121-0335.md" });
+    expect(queue.getById(id)).toMatchObject({ state: "pending" });
+    // The real settle closes the open row and says why.
+    await settleRestoreUptakeNotice(queue, { ...unknown, notePath: "/maps/attempt-late/RESTORED-20261121-0335.md" });
+    const row = queue.getById(id)!;
+    expect(row.state).toBe("done");
+    expect(row.summary).toContain("uptake confirmed");
+    const last = queue.listTransitions(id).at(-1)!;
+    expect(last.transitionNote).toContain("restore note appeared");
+    // Settling again, or after an owner closed it, changes nothing.
+    await settleRestoreUptakeNotice(queue, { ...unknown, notePath: "/maps/attempt-late/RESTORED-20261121-0336.md" });
+    expect(queue.listTransitions(id).at(-1)!.transitionId).toBe(last.transitionId);
     expect(send).toHaveBeenCalledTimes(1);
   } finally { db.close(); }
 });

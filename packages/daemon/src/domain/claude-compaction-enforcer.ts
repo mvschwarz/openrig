@@ -519,7 +519,7 @@ export function buildPostCompactRestorePrompt(input: {
   return pieces.join("\n");
 }
 
-function buildPostCompactCompliancePrompt(postRestoreAuditInstruction?: string | null): string {
+function buildPostCompactCompliancePrompt(postRestoreAuditInstruction?: string | null, mapFolder?: string | null): string {
   const pieces = [
     "Now audit your compaction restore: read the required items below before acting on the restored work, and keep any hold you verified as live.",
   ];
@@ -534,6 +534,11 @@ function buildPostCompactCompliancePrompt(postRestoreAuditInstruction?: string |
     "Required items are your restore map's ranked entries above your restore class's tier line (with no map: the instruction files and the packet's restore-instructions.md); the other restore packet files and the session JSONL stay lookup-only.",
     "Read every required item that is not FULL in full now, without skimming. Report the final read-depth table and the reconnect note as you resume; don't hold unaffected work for them.",
   );
+  // The uptake check looks for this note only beside the map, so the prompt names that folder; a seat told only to
+  // "write a RESTORED note" can reasonably put it beside its own seat or workspace folder instead.
+  if (mapFolder) {
+    pieces.push(`When you finish, write your restore-uptake note as a file named RESTORED-<UTC yyyymmdd-hhmm>.md in ${mapFolder}, the folder holding this attempt's RESTORE-MAP.md. OpenRig's uptake check looks for that note only there, and a reply here does not count.`);
+  }
   return pieces.join("\n");
 }
 
@@ -584,6 +589,16 @@ export interface RestoreUptakeUnknown {
   mapPath: string;
   doneAt: string;
   waitedMinutes: number;
+}
+
+/** A RESTORED note appeared beside the attempt's map after its uptake was reported unknown: the open uptake notice
+ *  settles, because the seat did take up the restore. */
+export interface RestoreUptakeSettled {
+  sessionName: string;
+  attemptId: string;
+  mapPath: string;
+  /** The note the check found, recorded on the settle. */
+  notePath: string;
 }
 
 /** #3688: a seat's compaction debt ended without a delivery, so the notices it opened can be settled with the reason.
@@ -1127,6 +1142,7 @@ export class ClaudeCompactionEnforcer {
   private readonly restoreUptake = new Map<string, { attemptId: string; mapPath: string; since: number; doneAt: number; notifying?: true }>();
   private readonly restoreUptakeWaitMs: number;
   private readonly onRestoreUptakeUnknown?: (unknown: RestoreUptakeUnknown) => Promise<void>;
+  private readonly onRestoreUptakeSettled?: (settled: RestoreUptakeSettled) => Promise<void>;
   /** Seats whose owed restore steps follow a /compact whose outcome is unknown; never replay that command. */
   private readonly afterUncertainCompact = new Set<string>();
   /** #3389: seats whose /compact write was accepted and whose compaction report has not come yet: the turn boundary waits. */
@@ -1194,6 +1210,7 @@ export class ClaudeCompactionEnforcer {
       onRestoreDeliveryComplete?: (receipt: RestoreDeliveryFailure) => Promise<void>;
       /** No RESTORED note appeared beside a done attempt's map within the wait. Once per attempt; nothing is resent. */
       onRestoreUptakeUnknown?: (unknown: RestoreUptakeUnknown) => Promise<void>;
+      onRestoreUptakeSettled?: (settled: RestoreUptakeSettled) => Promise<void>;
       /** #3688: a cancel, a new attempt or a replaced occupant ended the debt, or a restart stopped retrying it. */
       onCompactionDebtEnded?: (ended: CompactionDebtEnded) => Promise<void> | void;
       restoreUptakeWaitMs?: number;
@@ -1236,6 +1253,7 @@ export class ClaudeCompactionEnforcer {
     this.onRestoreDeliveryFailure = opts?.onRestoreDeliveryFailure;
     this.onRestoreDeliveryComplete = opts?.onRestoreDeliveryComplete;
     this.onRestoreUptakeUnknown = opts?.onRestoreUptakeUnknown;
+    this.onRestoreUptakeSettled = opts?.onRestoreUptakeSettled;
     this.onCompactionDebtEnded = opts?.onCompactionDebtEnded;
     this.restoreUptakeWaitMs = opts?.restoreUptakeWaitMs ?? RESTORE_UPTAKE_WAIT_MS_DEFAULT;
     this.onPreparationFailure = opts?.onPreparationFailure;
@@ -1867,9 +1885,11 @@ export class ClaudeCompactionEnforcer {
       return { triggered: true };
     }
     if (pendingStage === "compliance_prompt") {
+      // The record's mapPath is what the uptake check watches, so the folder the prompt names is the folder it looks in.
+      const mapPath = this.records.get(input.sessionName)?.record.mapPath ?? this.restoreMapFields(input.sessionName).attemptMapPath;
       const compliance = await this.sendRestoreStage(
         input.sessionName,
-        buildPostCompactCompliancePrompt(policy.postRestoreAuditInstruction),
+        buildPostCompactCompliancePrompt(policy.postRestoreAuditInstruction, mapPath === null || mapPath === undefined ? null : path.dirname(mapPath)),
         sendOpts,
       );
       if (!isCurrent()) return { triggered: false, reason: "preparation_stopped" };
@@ -2958,18 +2978,37 @@ export class ClaudeCompactionEnforcer {
   }
 
   /** A delivered restore isn't proof the seat took it up. When no RESTORED note newer than the map appears beside it within
-   *  the wait, say once that uptake is unknown. Nothing is resent or held, and the check ends either way. */
+   *  the wait, say once that uptake is unknown. Nothing is resent or held. A note arriving after the wait settles the open
+   *  notice, so the check keeps watching after its notice records; it ends on the note, a cancel or a newer attempt. */
   private checkRestoreUptake(session: string): void {
     const watch = this.restoreUptake.get(session);
     if (!watch) return;
     const dir = path.dirname(watch.mapPath);
     let restored = false;
+    let notePath: string | null = null;
     try {
-      restored = fs.readdirSync(dir).some(name => /^RESTORED-.*\.md$/.test(name) && fs.statSync(path.join(dir, name)).mtimeMs > watch.since);
+      restored = fs.readdirSync(dir).some(name => {
+        if (!/^RESTORED-.*\.md$/.test(name)) return false;
+        const file = path.join(dir, name);
+        return fs.statSync(file).mtimeMs > watch.since && (notePath ??= file, true);
+      });
     } catch { /* an unreadable folder holds no note */ }
-    if (restored) { this.restoreUptake.delete(session); return; }
+    if (restored) {
+      this.restoreUptake.delete(session);
+      // A note found after a notice recorded (or after its wait passed, so one may exist across a restart) settles that
+      // open notice: the seat did take up the restore. Before the wait, or with no notice, the check simply ends.
+      if (notePath !== null && (watch.notifying || this.now() - watch.doneAt >= this.restoreUptakeWaitMs)) {
+        const settled: RestoreUptakeSettled = { sessionName: session, attemptId: watch.attemptId, mapPath: watch.mapPath, notePath };
+        void Promise.resolve().then(() => this.onRestoreUptakeSettled?.(settled)).catch(error => {
+          console.warn("[compaction] restore uptake settle failed", { sessionName: session, attemptId: watch.attemptId,
+            errorClass: error instanceof Error ? error.name : typeof error });
+        });
+      }
+      return;
+    }
     if (this.now() - watch.doneAt < this.restoreUptakeWaitMs || watch.notifying) return;
-    // The check ends once the notice is recorded; a failed one stays for the next poll, and the notice's own id keeps it to one.
+    // The notice records once (notifying stays set); the watch stays after it, so a note arriving later still settles
+    // the open notice. A failed notice retries on the next poll, and the notice's own id keeps it to one.
     watch.notifying = true;
     const unknown: RestoreUptakeUnknown = { sessionName: session, attemptId: watch.attemptId, mapPath: watch.mapPath,
       doneAt: new Date(watch.doneAt).toISOString(), waitedMinutes: Math.round(this.restoreUptakeWaitMs / 60_000) };
@@ -2977,9 +3016,7 @@ export class ClaudeCompactionEnforcer {
       // A cancel or a new attempt that ran before this turn replaced the check, so its notice is no longer owed.
       if (this.restoreUptake.get(session) !== watch) return;
       return this.onRestoreUptakeUnknown?.(unknown);
-    }).then(() => {
-      if (this.restoreUptake.get(session) === watch) this.restoreUptake.delete(session);
-    }, error => {
+    }).catch(error => {
       delete watch.notifying;
       console.warn("[compaction] restore uptake notice failed", { sessionName: session, attemptId: watch.attemptId,
         errorClass: error instanceof Error ? error.name : typeof error });

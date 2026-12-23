@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type Database from "better-sqlite3";
-import { COMPACTION_RECORD_FILE, type ClaudeCompactionEnforcer, type CompactionDebtEnded, type PreparationFailure, type PreparationNoticeUnaddressed, type RestoreDeliveryFailure, type RestoreUptakeUnknown } from "./claude-compaction-enforcer.js";
+import { COMPACTION_RECORD_FILE, type ClaudeCompactionEnforcer, type CompactionDebtEnded, type PreparationFailure, type PreparationNoticeUnaddressed, type RestoreDeliveryFailure, type RestoreUptakeSettled, type RestoreUptakeUnknown } from "./claude-compaction-enforcer.js";
 import type { EventBus } from "./event-bus.js";
 import type { QueueItem, QueueRepository } from "./queue-repository.js";
 import { defaultResolveOrchestrator } from "./queue-owner.js";
@@ -185,6 +185,23 @@ export async function reportRestoreUptakeUnknown(db: Database.Database, queue: Q
       ? `${summary}. ${recipient.note} ${what} Check the seat with rig seat status ${seat} and rig capture ${seat} on the OpenRig host. If it's still at the boundary, ask it to restore from its newest restore map.`
       : `${summary}. ${recipient.note} ${what} Check the seat with rig seat status ${seat} and rig capture ${seat}. If it's still at the boundary, send it a restore request naming this map: ${mapPath}.`,
   });
+}
+
+/** A RESTORED note the wait missed settles the attempt's open uptake notice: the seat did take up the restore. No notice
+ *  recorded (the note arrived in time, or before the wait), or one an owner already closed, leaves nothing to settle. */
+export async function settleRestoreUptakeNotice(queue: QueueRepository, settled: RestoreUptakeSettled): Promise<void> {
+  const qitemId = `qitem-compaction-uptake-${settled.attemptId}`;
+  const item = queue.getById(qitemId);
+  if (!item || !OPEN_NOTICE_STATES.includes(item.state)) return;
+  const summary = `Managed restore for ${item.sourceSession}: uptake confirmed (the restore note appeared beside its map after the notice)`;
+  const note = `${noticeKind(item)!.label} for ${item.sourceSession}: no longer owed: the seat's restore note appeared beside its map (${settled.notePath}), so the uptake this notice asked about is confirmed. This settles the notice; it doesn't reopen anything.`;
+  try {
+    queue.update({ qitemId, actorSession: "system:compaction", expectState: item.state, state: "done",
+      closureReason: "canceled", summary, resolution: note, transitionNote: note });
+  } catch (error) {
+    // Claimed, moved or closed since it was read: the owner's disposition stands.
+    if ((error as { code?: unknown }).code !== "qitem_state_changed") throw error;
+  }
 }
 
 /** One diagnostic per seat/occupant: an owner's disposition stands across automatic attempt IDs and restarts. It carries
