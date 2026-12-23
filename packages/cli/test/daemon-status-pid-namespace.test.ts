@@ -218,7 +218,7 @@ describe("a record from another pid namespace, read from the host's own: looked 
   it("not there: the daemon is down, and status says to start it as for any stopped daemon", async () => {
     const locatePid = vi.fn(() => null);
     const status = await getDaemonStatus(fromHost(locatePid));
-    expect(locatePid).toHaveBeenCalledWith(DAEMON_NAMESPACE, SANDBOX_PID);
+    expect(locatePid).toHaveBeenCalledWith(DAEMON_NAMESPACE, SANDBOX_PID, STATE_FILE);
     expect(status.state).toBe("stale");
     expect(status.pidUnseen).toBeUndefined();
     expect(statusGuardMessage(status).fact).toBe("Daemon not running.");
@@ -253,11 +253,12 @@ describe("a record from another pid namespace, read from the host's own: looked 
 
 describe("locateInPidNamespace", () => {
   type Entry = { ns?: string; nspid?: string };
-  const proc = (own: string | undefined, entries: Record<string, Entry> | undefined) => ({
+  const proc = (own: string | undefined, entries: Record<string, Entry> | undefined, ownsRecord = true) => ({
     ownNamespace: () => own,
     list: () => (entries ? [...Object.keys(entries), "self", "sys"] : undefined),
     namespaceOf: (entry: string) => entries?.[entry]?.ns,
     statusOf: (entry: string) => (entries?.[entry]?.nspid !== undefined ? `Name:\tnode\nNSpid:\t${entries[entry]!.nspid}\n` : undefined),
+    ownsRecord: () => ownsRecord,
   });
   const HOST_VIEW: Record<string, Entry> = {
     "2781050": { ns: DAEMON_NAMESPACE, nspid: "2781050\t15" },
@@ -279,5 +280,22 @@ describe("locateInPidNamespace", () => {
   it("can't tell from any other namespace, an unreadable one, a platform without them, or without /proc", () => {
     for (const own of [SANDBOX_NAMESPACE, undefined, "host"]) expect(locateInPidNamespace(DAEMON_NAMESPACE, 16, proc(own, HOST_VIEW))).toBeUndefined();
     expect(locateInPidNamespace(DAEMON_NAMESPACE, 16, proc(INITIAL_NAMESPACE, undefined))).toBeUndefined();
+  });
+
+  // Another user's process shows its NSpid (/proc/<pid>/status is readable by anyone) but not its namespace: a daemon root
+  // started in a container that shares this OpenRig home looks just like this.
+  it("can't tell when another user's process has the recorded number in a namespace of its own, which can't be read here", () => {
+    const withOtherUsers: Record<string, Entry> = { ...HOST_VIEW, "3105": { nspid: "3105\t16" }, "3200": { nspid: "16" } };
+    expect(locateInPidNamespace("pid:[4026539999]", 16, proc(INITIAL_NAMESPACE, withOtherUsers))).toBeUndefined();
+    // Another user's host process (one number) is no match, and this user's daemon is still found when it's there.
+    expect(locateInPidNamespace("pid:[4026539999]", 16, proc(INITIAL_NAMESPACE, { ...HOST_VIEW, "3200": { nspid: "16" } }))).toBeNull();
+    expect(locateInPidNamespace(DAEMON_NAMESPACE, 16, proc(INITIAL_NAMESPACE, withOtherUsers))).toBe(2781157);
+  });
+
+  // Under hidepid, /proc doesn't list another user's processes at all, so for a record another user wrote, not being
+  // there is no evidence. It's still found when it is there.
+  it("can't tell, when it isn't there, for a record another user wrote", () => {
+    expect(locateInPidNamespace(DAEMON_NAMESPACE, 17, proc(INITIAL_NAMESPACE, HOST_VIEW, false))).toBeUndefined();
+    expect(locateInPidNamespace(DAEMON_NAMESPACE, 16, proc(INITIAL_NAMESPACE, HOST_VIEW, false))).toBe(2781157);
   });
 });

@@ -110,21 +110,29 @@ export function inClaudeCodeCommandNamespace(env: NodeJS.ProcessEnv, namespace: 
 }
 
 /** A process recorded in another pid namespace, in this shell's numbering. Only the host's own pid namespace sees every
- *  process, each with its namespace (`/proc/<pid>/ns/pid`) and its number in each namespace (`NSpid`, the last being its
- *  own namespace's), so only there can a recorded daemon be found, or shown not to be running: a daemon is the same user's
- *  process, so its entries can be read. Anywhere else (another sandbox, an OS without pid namespaces) this can't tell. */
+ *  process, with its number in each namespace (`NSpid`, the last being its own namespace's), and this user's processes
+ *  with their namespace too (`/proc/<pid>/ns/pid`), so only there can a recorded daemon be found, or shown not to be
+ *  running. Even there it can't tell when another user's process has the recorded number in a namespace of its own (its
+ *  namespace can't be read), or when another user wrote the record (its daemon may be one /proc doesn't list, under
+ *  `hidepid`). Nor can it anywhere else (another sandbox, an OS without pid namespaces). */
 export function locateInPidNamespace(namespace: string, pid: number, proc: {
   ownNamespace(): string | undefined; list(): string[] | undefined; namespaceOf(entry: string): string | undefined; statusOf(entry: string): string | undefined;
+  ownsRecord(): boolean;
 }): number | null | undefined {
   if (proc.ownNamespace() !== INITIAL_PID_NAMESPACE) return undefined;
   const entries = proc.list();
   if (!entries) return undefined;
+  let unreadableMatch = false;
   for (const entry of entries) {
-    if (!/^\d+$/.test(entry) || proc.namespaceOf(entry) !== namespace) continue;
+    if (!/^\d+$/.test(entry)) continue;
+    const entryNamespace = proc.namespaceOf(entry);
+    if (entryNamespace !== undefined && entryNamespace !== namespace) continue;
     const ids = proc.statusOf(entry)?.match(/^NSpid:\s+(.+)$/m)?.[1]?.trim().split(/\s+/);
-    if (ids && Number(ids[ids.length - 1]) === pid) return Number(entry);
+    if (!ids || Number(ids[ids.length - 1]) !== pid) continue;
+    if (entryNamespace === namespace) return Number(entry);
+    if (ids.length > 1) unreadableMatch = true;
   }
-  return null;
+  return unreadableMatch || !proc.ownsRecord() ? undefined : null;
 }
 
 /** What a start inside that namespace says: the daemon is up now, until the command ends, and how to keep it. */
@@ -426,9 +434,9 @@ export interface LifecycleDeps {
    *  Production: realDeps. Absent = no namespace evidence, a missing pid counts as dead. */
   pidNamespace?: () => string | undefined;
   /** A recorded daemon's process in this shell's numbering, found by the pid namespace it was recorded in and its pid
-   *  there (production: realDeps, locateInPidNamespace): the number, null when it isn't running, undefined when this
-   *  shell can't tell. Absent = can't tell. */
-  locatePid?: (namespace: string, pid: number) => number | null | undefined;
+   *  there, given the record's file (production: realDeps, locateInPidNamespace): the number, null when it isn't
+   *  running, undefined when this shell can't tell. Absent = can't tell. */
+  locatePid?: (namespace: string, pid: number, stateFile: string) => number | null | undefined;
   /** #3315 — this boot's ID (production: currentBootId). Absent = stop never acts on a start reservation. */
   bootId?: () => string | undefined;
   /** #3315 — a token naming one live process (production: processStartToken); a later process with its PID matches
@@ -1253,10 +1261,12 @@ function sharesPidNamespace(state: DaemonState, deps: LifecycleDeps): boolean {
 /** The recorded daemon's process from this shell, and whether a "dead" here is positive evidence. In the daemon's own
  *  namespace its number is read directly. A record from another pid namespace (as a daemon a Claude Code command started)
  *  names a number that means another process here, so it's looked up by that namespace where this shell can (from the
- *  host's own): found, its own process is checked; not there, it isn't running. Elsewhere a missing pid proves nothing. */
+ *  host's own, for a daemon this user ran): found, its own process is checked; not there, it isn't running. Elsewhere a
+ *  missing pid proves nothing. */
 function recordedPidLiveness(state: DaemonState, deps: LifecycleDeps): { liveness: ProcessLiveness; conclusive: boolean } {
   const shares = sharesPidNamespace(state, deps);
-  const located = state.pidNamespace && !shares ? deps.locatePid?.(state.pidNamespace, state.pid) : undefined;
+  const located = state.pidNamespace && !shares
+    ? deps.locatePid?.(state.pidNamespace, state.pid, resolveLifecycleFile(deps, "daemon.json")) : undefined;
   if (located === null) return { liveness: "dead", conclusive: true };
   const pid = located ?? state.pid;
   const liveness: ProcessLiveness = deps.processLiveness ? deps.processLiveness(pid) : deps.isProcessAlive(pid) ? "alive" : "dead";

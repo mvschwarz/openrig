@@ -125,12 +125,13 @@ export function realDeps(): LifecycleDeps {
     if (process.platform !== "linux") return "host";
     try { return fs.readlinkSync("/proc/self/ns/pid"); } catch { return undefined; }
   };
-  const locatePid = (namespace: string, pid: number): number | null | undefined => process.platform !== "linux" ? undefined
+  const locatePid = (namespace: string, pid: number, stateFile: string): number | null | undefined => process.platform !== "linux" ? undefined
     : locateInPidNamespace(namespace, pid, {
       ownNamespace: pidNamespace,
       list: () => { try { return fs.readdirSync("/proc"); } catch { return undefined; } },
       namespaceOf: (entry) => { try { return fs.readlinkSync(`/proc/${entry}/ns/pid`); } catch { return undefined; } },
       statusOf: (entry) => { try { return fs.readFileSync(`/proc/${entry}/status`, "utf-8"); } catch { return undefined; } },
+      ownsRecord: () => { try { return fs.statSync(stateFile).uid === process.getuid?.(); } catch { return false; } },
     });
 
   return {
